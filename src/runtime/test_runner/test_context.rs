@@ -186,7 +186,7 @@ impl TestContext {
         };
         let thrown = match thrown.to_error() {
             Some(thrown) => thrown,
-            None if thrown.is_exception(global.vm_ptr()) => return Ok(()),
+            None if thrown.is_exception(global.vm()) => return Ok(()),
             None => thrown,
         };
         if thrown.is_object() || thrown.is_symbol() {
@@ -505,7 +505,7 @@ fn mode(base: &BaseScope) -> &'static str {
 }
 
 fn file_name(buntest: &BunTest) -> Vec<u8> {
-    bun_paths::Path::relative(FileSystem::instance().top_level_dir(), buntest.file.path).into_portable().to_vec()
+    bun_paths::Path::relative(FileSystem::get().top_level_dir(), buntest.file.path).into_portable().to_vec()
 }
 
 #[optimize(size)]

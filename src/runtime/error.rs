@@ -24,12 +24,8 @@ pub enum Error {
     SyntaxError,
     #[error("JSError")]
     JSError,
-    #[error("FailedToOpenSocket")]
-    FailedToOpenSocket,
     #[error("InvalidPath")]
     InvalidPath,
-    #[error("failed to parse multipart data")]
-    FailedToParseMultipartData,
     #[error("boundary is too long")]
     BoundaryIsTooLong,
     #[error("missing final boundary")]
@@ -44,14 +40,6 @@ pub enum Error {
     TooSmall,
     #[error("InvalidValue")]
     InvalidValue,
-    #[error("ConnectionFailed")]
-    ConnectionFailed,
-    #[error("InvalidOptions")]
-    InvalidOptions,
-    #[error("FailedToInitPipe")]
-    FailedToInitPipe,
-    #[error("FailedToBindPipe")]
-    FailedToBindPipe,
     #[error("HTTPForbidden")]
     HTTPForbidden,
     #[error("ExampleNotFound")]
@@ -108,14 +96,8 @@ pub enum Error {
     CouldntReadCurrentDirectory,
     #[error("FailedToGetTempPath")]
     FailedToGetTempPath,
-    #[error("InvalidHeaderName")]
-    InvalidHeaderName,
     #[error("FormatError")]
     FormatError,
-    #[error("ReadError")]
-    ReadError,
-    #[error("OpenError")]
-    OpenError,
     #[error("BlobNotFound")]
     BlobNotFound,
     #[error("InvalidRoutePattern")]
@@ -243,29 +225,11 @@ impl From<bun_sys::Error> for Error {
     }
 }
 
-impl From<bun_uws::ConnectError> for Error {
-    #[inline]
-    fn from(_: bun_uws::ConnectError) -> Self {
-        Self::FailedToOpenSocket
-    }
-}
-
-impl From<bun_uws::ssl_wrapper::InitError> for Error {
-    #[inline]
-    fn from(e: bun_uws::ssl_wrapper::InitError) -> Self {
-        match e {
-            bun_uws::ssl_wrapper::InitError::OutOfMemory => Self::Alloc(bun_alloc::AllocError),
-            bun_uws::ssl_wrapper::InitError::InvalidOptions => Self::InvalidOptions,
-        }
-    }
-}
-
 impl From<bun_archive::Error> for Error {
     fn from(e: bun_archive::Error) -> Self {
         match e {
             bun_archive::Error::Sys(s) => Self::Sys(s),
             bun_archive::Error::Alloc(a) => Self::Alloc(a),
-            bun_archive::Error::LeavesDestination(e) => Self::Sys(e.into()),
             _ => Self::Unexpected,
         }
     }
@@ -335,9 +299,7 @@ impl Error {
             Self::SnapshotInConcurrentGroup => "SnapshotInConcurrentGroup",
             Self::SyntaxError => "SyntaxError",
             Self::JSError => "JSError",
-            Self::FailedToOpenSocket => "FailedToOpenSocket",
             Self::InvalidPath => "InvalidPath",
-            Self::FailedToParseMultipartData => "failed to parse multipart data",
             Self::BoundaryIsTooLong => "boundary is too long",
             Self::MissingFinalBoundary => "missing final boundary",
             Self::IsMissingHeaderEnd => "is missing header end",
@@ -345,10 +307,6 @@ impl Error {
             Self::IsMissingHeaderColonSeparator => "is missing header colon separator",
             Self::TooSmall => "TooSmall",
             Self::InvalidValue => "InvalidValue",
-            Self::ConnectionFailed => "ConnectionFailed",
-            Self::InvalidOptions => "InvalidOptions",
-            Self::FailedToInitPipe => "FailedToInitPipe",
-            Self::FailedToBindPipe => "FailedToBindPipe",
             Self::HTTPForbidden => "HTTPForbidden",
             Self::ExampleNotFound => "ExampleNotFound",
             Self::GitHubRepositoryNotFound => "GitHubRepositoryNotFound",
@@ -379,10 +337,7 @@ impl Error {
             Self::ThreadSpawnFailed => "ThreadSpawnFailed",
             Self::CouldntReadCurrentDirectory => "CouldntReadCurrentDirectory",
             Self::FailedToGetTempPath => "FailedToGetTempPath",
-            Self::InvalidHeaderName => "InvalidHeaderName",
             Self::FormatError => "FormatError",
-            Self::ReadError => "ReadError",
-            Self::OpenError => "OpenError",
             Self::BlobNotFound => "BlobNotFound",
             Self::InvalidRoutePattern => "InvalidRoutePattern",
             Self::InvalidRequest => "InvalidRequest",

@@ -139,6 +139,7 @@ test.skipIf(generated === undefined)(
         `--prebuilt-generated=${generated}`,
         `--engine-directory=${engineDirectory}`,
         `--types-only=${testSchemas.join(",")}`,
+        "--check",
       ],
       cwd: bunRoot,
       env: generatorEnv,

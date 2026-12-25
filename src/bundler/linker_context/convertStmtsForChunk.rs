@@ -54,7 +54,7 @@ pub(crate) fn convert_stmts_for_chunk(
     bump: &Bump,
     wrap: WrapKind,
     ast: &JSAst<'_>,
-) -> Result<(), crate::Error> {
+) {
     let should_extract_esm_stmts_for_wrap = wrap != WrapKind::None;
     let should_strip_exports = c.options.mode != LinkerOptionsMode::Passthrough
         || c.graph.files.items_entry_point_kind()[source_index as usize] != EntryPoint::Kind::None;
@@ -103,7 +103,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -123,7 +123,7 @@ pub(crate) fn convert_stmts_for_chunk(
                             s.import_record_index,
                             bump,
                             ast,
-                        )? {
+                        ) {
                             continue 'stmt_loop;
                         }
 
@@ -168,6 +168,9 @@ pub(crate) fn convert_stmts_for_chunk(
                         && !(record.source_index.is_valid()
                             && record.source_index.get() == source_index);
 
+                    let has_namespace_object = c.graph.parts_live[source_index as usize]
+                        .is_set(bun_ast::NAMESPACE_EXPORT_PART_INDEX as usize);
+
                     // Is this export star evaluated at run time?
                     if !record.source_index.is_valid()
                         && c.options.output_format.keep_es6_import_export_syntax()
@@ -208,6 +211,18 @@ pub(crate) fn convert_stmts_for_chunk(
                                 },
                                 stmt.loc,
                             );
+
+                            if should_extract_esm_stmts_for_wrap {
+                                stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
+                            } else if record.path.text == b"bun" {
+                                // Bun turns it into a variable, which is not hoisted above "__reExport"
+                                stmts.inside_wrapper_prefix.append_non_dependency(stmt);
+                            } else {
+                                stmts.append(StmtListWhich::InsideWrapperSuffix, stmt);
+                            }
+                            if !has_namespace_object {
+                                continue 'stmt_loop;
+                            }
 
                             // Prefix this module with "__reExport(exports, ns, module.exports)"
                             let export_star_ref = c.runtime_function(b"__reExport");
@@ -258,13 +273,14 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
+                            continue 'stmt_loop;
+                        }
 
-                            // Make sure these don't end up in the wrapper closure
-                            if should_extract_esm_stmts_for_wrap {
-                                stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
-                                continue 'stmt_loop;
-                            }
+                        // Make sure these don't end up in the wrapper closure
+                        if should_extract_esm_stmts_for_wrap {
+                            stmts.append(StmtListWhich::OutsideWrapperPrefix, stmt);
+                            continue 'stmt_loop;
                         }
                     } else {
                         if record.source_index.is_valid() {
@@ -272,27 +288,22 @@ pub(crate) fn convert_stmts_for_chunk(
                             let flag = c.graph.meta.items_flags()[other_source_index];
                             let wrapper_ref = c.graph.ast.items_wrapper_ref()[other_source_index];
                             if flag.wrap == WrapKind::Esm && wrapper_ref.is_valid() {
-                                stmts
-                                    .inside_wrapper_prefix
-                                    .append_non_dependency(Stmt::alloc(
-                                        S::SExpr {
-                                            value: Expr::init(
-                                                E::Call {
-                                                    target: Expr::init(
-                                                        E::Identifier {
-                                                            ref_: wrapper_ref,
-                                                            ..Default::default()
-                                                        },
-                                                        stmt.loc,
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                                stmt.loc,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        stmt.loc,
-                                    ))?;
+                                let init_call = Expr::init(
+                                    E::Call {
+                                        target: Expr::init_identifier(wrapper_ref, stmt.loc),
+                                        ..Default::default()
+                                    },
+                                    stmt.loc,
+                                );
+                                let starts_beside = || {
+                                    c.waits_for_importer(other_source_index as u32, source_index)
+                                };
+                                stmts.inside_wrapper_prefix.append_dependency_in_order(
+                                    init_call,
+                                    flag.is_async_or_has_async_dependency,
+                                    starts_beside,
+                                    c.promise_all_runtime_ref,
+                                );
                             }
                         }
 
@@ -323,6 +334,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         if record
                             .flags
                             .contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN)
+                            && has_namespace_object
                         {
                             let target: Expr = 'brk: {
                                 if record.source_index.is_valid()
@@ -385,7 +397,7 @@ pub(crate) fn convert_stmts_for_chunk(
                                         ..Default::default()
                                     },
                                     stmt.loc,
-                                ))?;
+                                ));
                         }
 
                         // Remove the export star statement
@@ -402,7 +414,7 @@ pub(crate) fn convert_stmts_for_chunk(
                         s.import_record_index,
                         bump,
                         ast,
-                    )? {
+                    ) {
                         continue 'stmt_loop;
                     }
 
@@ -620,8 +632,6 @@ pub(crate) fn convert_stmts_for_chunk(
 
         stmts.append(StmtListWhich::InsideWrapperSuffix, stmt);
     }
-
-    Ok(())
 }
 
 /// `module.exports = value;`

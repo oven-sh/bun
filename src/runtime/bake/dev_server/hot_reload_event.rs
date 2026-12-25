@@ -28,12 +28,12 @@ pub(super) struct PendingState {
     pub(super) scheduled: bool,
 }
 
-impl bun_event_loop::RefTask for PendingReloadEvent {
+impl bun_event_loop::Taskable for PendingReloadEvent {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::BakePendingReloadEvent;
-    type Ref = Arc<Self>;
-    fn release_unrun(_: Self::Ref) {}
+    type Payload = Arc<Self>;
+    fn release_unrun(_: Self::Payload) {}
     /// The dev server is the realm's.
-    fn context(_: &Self::Ref) -> bun_event_loop::ContextId {
+    fn context(_: &Self::Payload) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -66,19 +66,18 @@ impl HotReloadEvent {
 
                     while let Some(index) = it {
                         let dep = &dev.directory_watchers.dependencies[index as usize];
-                        let source_file_path = dep.source_file_path;
+                        let source_file_path = dev.graphs.abs_path(dep.source_file);
                         it = dep.next;
 
-                        let resolved = dev
-                            .server_transpiler
-                            .resolver
-                            .resolve(
-                                bun_paths::dirname_or_root(source_file_path.slice()),
-                                &dep.specifier,
-                                // Like an import statement, but it takes a path.
-                                bun_ast::ImportKind::EntryPointBuild,
-                            )
-                            .is_ok();
+                        let resolver = match (dep.resolved_in, &mut dev.ssr_transpiler) {
+                            (Graph::Client, _) => &mut dev.client_transpiler.resolver,
+                            (Graph::Ssr, Some(ssr)) => &mut ssr.resolver,
+                            _ => &mut dev.server_transpiler.resolver,
+                        };
+                        let source_dir = bun_paths::dirname_or_root(source_file_path);
+                        let kind = dep.kind;
+                        resolver.bust_dir_cache_of_new_package(source_dir, &dep.specifier, kind);
+                        let resolved = resolver.resolve(source_dir, &dep.specifier, kind).is_ok();
 
                         if resolved {
                             // this resolution result is not preserved as passing it
@@ -86,7 +85,7 @@ impl HotReloadEvent {
                             // cached, anyways.
                             // Note: inlined `append_file` body for disjoint borrow
                             // (`self.dirs.keys()` is held immutably across this loop).
-                            bun_core::handle_oom(self.files.get_or_put(source_file_path.slice()));
+                            self.files.insert(source_file_path, ());
                             dev.directory_watchers.free_dependency_index(index);
                         } else {
                             // rebuild a new linked list for unaffected files
@@ -108,24 +107,20 @@ impl HotReloadEvent {
 
         let mut rest_extra: &[u8] = &self.extra_files;
         while let Some(str_idx) = bun_core::strings::index_of_char_usize(rest_extra, 0) {
-            bun_core::handle_oom(self.files.put(&rest_extra[0..str_idx as usize], ()));
+            self.files.put(&rest_extra[0..str_idx as usize], ());
             rest_extra = &rest_extra[str_idx as usize + 1..];
         }
         if !rest_extra.is_empty() {
-            bun_core::handle_oom(self.files.put(rest_extra, ()));
+            self.files.put(rest_extra, ());
         }
 
         let changed_file_paths = self.files.keys();
-        bun_core::handle_oom(
-            dev.graphs
-                .server
-                .invalidate(changed_file_paths, entry_points),
-        );
-        bun_core::handle_oom(
-            dev.graphs
-                .client
-                .invalidate(changed_file_paths, entry_points),
-        );
+        dev.graphs
+            .server
+            .invalidate(changed_file_paths, entry_points);
+        dev.graphs
+            .client
+            .invalidate(changed_file_paths, entry_points);
 
         if entry_points.set.count() == 0 {
             bun_core::debug_warn!("nothing to bundle");
@@ -156,7 +151,7 @@ impl HotReloadEvent {
                     continue;
                 };
                 if file.file_kind() == FileKind::Css {
-                    bun_core::handle_oom(entry_points.append_css(abs_path));
+                    entry_points.append_css(abs_path);
                 }
             }
         }
@@ -170,7 +165,7 @@ impl HotReloadEvent {
 
     /// Records a changed file path in the pending hot-reload event (deduplicated).
     pub(crate) fn append_file(&mut self, file_path: &[u8]) {
-        bun_core::handle_oom(self.files.get_or_put(file_path));
+        self.files.insert(file_path, ());
     }
 
     /// Records a changed directory (and, when present, the changed entry
@@ -179,7 +174,7 @@ impl HotReloadEvent {
         if dir_path.is_empty() {
             return;
         }
-        bun_core::handle_oom(self.dirs.get_or_put(dir_path));
+        self.dirs.insert(dir_path, ());
 
         let Some(sub_path) = maybe_sub_path else {
             return;
@@ -222,7 +217,7 @@ impl PendingReloadEvent {
             bun_core::scoped_log!(DevServer, "HMR Task end");
         }
 
-        if dev.current_bundle.is_some() {
+        if dev.current_bundle.is_some() || dev.plugin_state == PluginState::Pending {
             dev.next_bundle.has_reload_event = true;
             return;
         }
@@ -237,7 +232,7 @@ impl PendingReloadEvent {
         match &mut dev.testing_batch_events {
             TestingBatchEvents::Disabled => {}
             TestingBatchEvents::Enabled(ev) | TestingBatchEvents::ReleaseAfterBundle(ev) => {
-                bun_core::handle_oom(ev.append(&entry_points));
+                ev.append(&entry_points);
                 dev.publish(
                     HmrTopic::TestingWatchSynchronization,
                     &[MessageId::TestingWatchSynchronization.char(), 1],

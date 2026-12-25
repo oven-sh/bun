@@ -234,7 +234,7 @@ impl<B: PathBackend, S: PathStyle> GenericPath<B, S> {
     pub fn set_extension<C: PathUnit>(&mut self, extension: &[C]) -> B::Output<()> {
         let (_, last) = last_component::<S>(self.as_slice());
         let name = &self.as_slice()[last.clone()];
-        if B::Unit::lit(b"..").starts_with(name) {
+        if B::Unit::DOT_DOT.starts_with(name) {
             return B::output(Ok(()));
         }
         B::output(self.try_replace_from(last.start + stem_len(name), extension))
@@ -279,6 +279,19 @@ impl<B: PathBackend, S: PathStyle> GenericPath<B, S> {
         if S::WIN32 && self.len > 0 {
             let result = self.edit(self.len, |buf| buf.strip_nt_prefix());
             debug_assert!(result.is_ok());
+        }
+    }
+}
+
+impl Path {
+    /// [`Self::resolve`], but keeps `..` on POSIX, which follows a link before it goes up.
+    pub fn resolve_as_os(base: &[u8], path: &[u8]) -> Path {
+        if cfg!(windows) || !crate::portable::has_dot_dot(path) {
+            Path::resolve(&[base, path])
+        } else if crate::is_absolute(path) {
+            Path::from(path)
+        } else {
+            Path::from_parts(&[base, path])
         }
     }
 }

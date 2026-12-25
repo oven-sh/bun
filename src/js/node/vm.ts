@@ -36,7 +36,6 @@ const vm: {
   createContext(contextObject?: object | symbol, options?: ContextOptions): Context;
   isContext(value: object): boolean;
   compileFunction(code: string, parameters?: string[], options?: object): (...args: unknown[]) => unknown;
-  isModuleNamespaceObject(value: unknown): boolean;
   kLinked: number;
   kEvaluated: number;
   kErrored: number;
@@ -131,7 +130,6 @@ const {
   createContext: createContextNative,
   isContext,
   compileFunction,
-  isModuleNamespaceObject,
   kLinked,
   kEvaluated,
   kErrored,
@@ -348,7 +346,7 @@ class Module {
         options.cachedData,
         options.initializeImportMeta,
         this,
-        options.importModuleDynamically ? importModuleDynamicallyWrap(options.importModuleDynamically) : undefined,
+        options.importModuleDynamically,
       );
     } else {
       $assert(syntheticEvaluationSteps);
@@ -524,16 +522,15 @@ class SourceTextModule extends Module {
 
     // Parse eagerly so a SyntaxError surfaces from the constructor and
     // moduleRequests is available immediately, matching Node where ModuleWrap
-    // compiles the module during construction. JSC has no source-phase
-    // imports, so every request is an evaluation-phase request.
+    // compiles the module during construction.
     const requests = this[kNative].createModuleRecord();
     this.#moduleRequests = ObjectFreeze(
-      ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object }) =>
+      ArrayPrototypeMap.$call(requests, (request: { specifier: string; attributes: object; phase: string }) =>
         ObjectFreeze({
           __proto__: null,
           specifier: request.specifier,
           attributes: request.attributes,
-          phase: "evaluation",
+          phase: request.phase,
         }),
       ) as ModuleRequest[],
     );
@@ -748,36 +745,6 @@ const constants = {
 
 function isModule(object: unknown): object is Module {
   return typeof object === "object" && object !== null && ObjectPrototypeHasOwnProperty.$call(object, kNative);
-}
-
-function importModuleDynamicallyWrap(this: unknown, importModuleDynamically: ImportModuleDynamically) {
-  const importModuleDynamicallyWrapper = async (
-    specifier: string,
-    referrer: unknown,
-    attributes: object,
-    phase?: string,
-  ) => {
-    // JSC has no source-phase imports, so every dynamic import is an
-    // evaluation-phase request (Node passes the phase name as 4th argument).
-    const m: unknown = await importModuleDynamically.$call(
-      this,
-      specifier,
-      referrer,
-      attributes,
-      phase ?? "evaluation",
-    );
-    if (isModuleNamespaceObject(m)) {
-      return m;
-    }
-    if (!isModule(m)) {
-      throw $ERR_VM_MODULE_NOT_MODULE();
-    }
-    if (m.status === "errored") {
-      throw m.error;
-    }
-    return m.namespace;
-  };
-  return importModuleDynamicallyWrapper;
 }
 
 function getConstructorOf(obj: object | null): { name: string } | undefined {

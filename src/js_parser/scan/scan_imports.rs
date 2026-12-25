@@ -2,11 +2,9 @@
 use crate::lower::lower_esm_exports_hmr::ConvertESMExportsForHmr;
 use crate::p::P;
 use crate::parser::{ImportItemForNamespaceMap, Ref};
-use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol};
-use bun_ast::{ImportRecord, import_record};
-use bun_collections::VecExt;
+use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol, import_record};
+use bun_collections::{HashMap, VecExt};
 use bun_core::strings;
-use bun_crash_handler::handle_oom::handle_oom;
 
 // `stmts` is a sub-slice of the input `stmts` argument (in-place compacted),
 // so it borrows from the caller.
@@ -22,27 +20,136 @@ fn raw_str(s: &'static [u8]) -> js_ast::StoreStr {
     js_ast::StoreStr::new(s)
 }
 
+/// "a" and "b" in "import a = b.c". `None` for "import a = require()".
+fn name_and_root_of_alias(decl: &G::Decl) -> Option<(Ref, Ref)> {
+    let js_ast::b::B::BIdentifier(name) = decl.binding.data else {
+        return None;
+    };
+    Some((name.r#ref, decl.value?.root_of_dot_chain()?))
+}
+
+impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
+    /// Removes unused import-equals statements, since those likely correspond to types instead of values.
+    /// Unlike in esbuild this goes before the imports are scanned, so a name that only they read is not imported.
+    pub(crate) fn scan_for_unused_ts_import_equals(&mut self, parts: &mut [js_ast::Part]) {
+        let as_import_equals = |stmt: &Stmt| match stmt.data {
+            js_ast::StmtData::SLocal(s) if s.origin.is_ts_import_equals() && !s.is_export => {
+                Some(s)
+            }
+            _ => None,
+        };
+        let stmts = parts.iter().flat_map(|part| part.stmts.iter());
+        let mut locals: Vec<_> = stmts.filter_map(as_import_equals).collect();
+        if locals.is_empty() {
+            return;
+        }
+
+        // They can come in any order, and removing one can leave another unused.
+        let (mut used, mut released) = (HashMap::<Ref, Ref>::default(), Vec::new());
+        let decls = locals.iter().flat_map(|local| local.decls.iter());
+        for (name, root) in decls.filter_map(name_and_root_of_alias) {
+            if self.is_unused_alias(name) {
+                released.push(root);
+            } else {
+                used.insert(name, root);
+            }
+        }
+        while let Some(root) = released.pop() {
+            self.ignore_usage(root);
+            if self.is_unused_alias(root) {
+                released.extend(used.remove(&root));
+            }
+        }
+        for local in &mut locals {
+            local.decls.retain(|decl| {
+                name_and_root_of_alias(decl).is_none_or(|(name, _)| !self.is_unused_alias(name))
+            });
+        }
+
+        for part in parts {
+            let stmts = part.stmts.slice_mut();
+            let mut stmts_end = 0;
+            for i in 0..stmts.len() {
+                if as_import_equals(&stmts[i]).is_none_or(|local| !local.decls.is_empty()) {
+                    stmts.swap(stmts_end, i);
+                    stmts_end += 1;
+                }
+            }
+            part.stmts.truncate(stmts_end);
+        }
+
+        // The linker can merge the rest with other declarations.
+        for mut local in locals {
+            local.origin = S::LocalOrigin::Normal;
+        }
+    }
+
+    fn is_unused_alias(&self, name: Ref) -> bool {
+        self.symbols[name.inner_index() as usize].use_count_estimate == 0
+    }
+
+    /// A name that only `emitDecoratorMetadata` reads may be a type, and importing one does not link:
+    /// `import { A } from "a"; typeof A` => `import * as ns from "a"; typeof ns.A`
+    #[cold]
+    fn read_possible_types_from_namespace(&mut self, import: &mut S::Import) {
+        let (namespace_ref, import_record_index) =
+            (import.namespace_ref, import.import_record_index);
+        // Its names are read from `globalThis.Bun`, which has no `default`.
+        if self.import_records.items()[import_record_index as usize]
+            .path
+            .text
+            == b"bun"
+        {
+            return;
+        }
+        let mut star_name_loc = None;
+        let mut move_to_namespace = |name: LocRef, alias| {
+            let index = name.ref_.inner_index() as usize;
+            if self.metadata_use_counts.get(&name.ref_) != Some(&self.ts_use_counts[index]) {
+                return false;
+            }
+            let symbol = &mut self.symbols[index];
+            symbol.import_item_status = js_ast::ImportItemStatus::MaybeType;
+            symbol.namespace_alias = Some(bun_alloc::ast_box(G::NamespaceAlias {
+                namespace_ref,
+                alias,
+                import_record_index,
+                was_originally_property_access: false,
+            }));
+            star_name_loc = Some(name.loc);
+            true
+        };
+
+        (import.default_name).take_if(|name| move_to_namespace(*name, raw_str(b"default")));
+        let items = import.items.slice_mut();
+        let mut items_end = 0;
+        for i in 0..items.len() {
+            if !move_to_namespace(items[i].name, items[i].alias) {
+                items.swap(items_end, i);
+                items_end += 1;
+            }
+        }
+        import.items.truncate(items_end);
+
+        // The record gets no `CONTAINS_IMPORT_STAR`: the linker still binds these by name.
+        if let Some(loc) = star_name_loc {
+            import.star_name_loc = loc;
+            let name = self.temp_var_name(self.load_name_from_ref(namespace_ref));
+            self.symbols[namespace_ref.inner_index() as usize].original_name = name;
+        }
+    }
+}
+
 impl<'a> ImportScanner<'a> {
     // Only the parser P is handled here — the bundler scans imports via its own
     // path and does not go through this function.
-    pub(crate) fn scan<
-        'p,
-        const TYPESCRIPT: bool,
-        const SCAN_ONLY: bool,
-        const HOT_MODULE_RELOADING_TRANSFORMATIONS: bool,
-    >(
-        p: &mut P<'p, TYPESCRIPT, SCAN_ONLY>,
+    pub(crate) fn scan<'p, const TYPESCRIPT: bool>(
+        p: &mut P<'p, '_, TYPESCRIPT>,
         stmts: &'a mut [Stmt],
         will_transform_to_common_js: bool,
-        // Const generics can't gate a param type on a const, so use Option and
-        // debug-assert presence matches the const.
         mut hot_module_reloading_context: Option<&mut ConvertESMExportsForHmr>,
     ) -> Result<ImportScanner<'a>, crate::Error> {
-        debug_assert_eq!(
-            HOT_MODULE_RELOADING_TRANSFORMATIONS,
-            hot_module_reloading_context.is_some()
-        );
-
+        let is_hot_module_reloading = hot_module_reloading_context.is_some();
         let mut scanner = ImportScanner::default();
         let mut stmts_end: usize = 0;
         // `arena` (p.arena) dropped — see §Allocators (AST crate).
@@ -56,97 +163,39 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SImport(mut import_ptr) => {
                     let st: &mut S::Import = &mut *import_ptr;
 
-                    let import_record_index = st.import_record_index;
-                    // We can't keep a long-lived `&mut ImportRecord` for the whole arm
-                    // alongside other `p.*` borrows. We take a raw pointer once and unsafe-deref
-                    // at each use site (no operation below grows `p.import_records`, so
-                    // the pointer stays valid for this iteration).
-                    let record: *mut ImportRecord =
-                        &raw mut p.import_records.items_mut()[import_record_index as usize];
-                    macro_rules! record {
-                        () => {
-                            // SAFETY: `record` points into `p.import_records`' backing storage;
-                            // nothing in this match arm reallocates that list.
-                            unsafe { &mut *record }
-                        };
-                    }
+                    // Minifying JavaScript drops the unused names and keeps the statement.
+                    let minifies_names = !is_typescript_enabled
+                        && p.options.bundle
+                        && p.should_mangle()
+                        // The uses of "$RefreshReg$" and "$RefreshSig$" are not counted
+                        && !p.options.features.react_fast_refresh
+                        && !p.module_scope().contains_direct_eval;
 
-                    if record!().path.namespace == crate::Macro::NAMESPACE {
+                    let import_record_index = st.import_record_index;
+                    let record = &mut p.import_records.items_mut()[import_record_index as usize];
+                    if record.path.namespace == crate::Macro::NAMESPACE {
                         // `Path::isMacro()` inlined (no Rust method yet).
-                        record!().flags.insert(import_record::Flags::IS_UNUSED);
-                        record!().path.is_disabled = true;
+                        record.flags.insert(import_record::Flags::IS_UNUSED);
+                        record.path.is_disabled = true;
                         continue;
                     }
 
-                    // The official TypeScript compiler always removes unused imported
-                    // symbols. However, we deliberately deviate from the official
-                    // TypeScript compiler's behavior doing this in a specific scenario:
-                    // we are not bundling, symbol renaming is off, and the tsconfig.json
-                    // "importsNotUsedAsValues" setting is present and is not set to
-                    // "remove".
-                    //
-                    // This exists to support the use case of compiling partial modules for
-                    // compile-to-JavaScript languages such as Svelte. These languages try
-                    // to reference imports in ways that are impossible for esbuild to know
-                    // about when esbuild is only given a partial module to compile. Here
-                    // is an example of some Svelte code that might use esbuild to convert
-                    // TypeScript to JavaScript:
-                    //
-                    //   <script lang="ts">
-                    //     import Counter from './Counter.svelte';
-                    //     export let name: string = 'world';
-                    //   </script>
-                    //   <main>
-                    //     <h1>Hello {name}!</h1>
-                    //     <Counter />
-                    //   </main>
-                    //
-                    // Tools that use esbuild to compile TypeScript code inside a Svelte
-                    // file like this only give esbuild the contents of the <script> tag.
-                    // These tools work around this missing import problem when using the
-                    // official TypeScript compiler by hacking the TypeScript AST to
-                    // remove the "unused import" flags. This isn't possible in esbuild
-                    // because esbuild deliberately does not expose an AST manipulation
-                    // API for performance reasons.
-                    //
-                    // We deviate from the TypeScript compiler's behavior in this specific
-                    // case because doing so is useful for these compile-to-JavaScript
-                    // languages and is benign in other cases. The rationale is as follows:
-                    //
-                    //   * If "importsNotUsedAsValues" is absent or set to "remove", then
-                    //     we don't know if these imports are values or types. It's not
-                    //     safe to keep them because if they are types, the missing imports
-                    //     will cause run-time failures because there will be no matching
-                    //     exports. It's only safe keep imports if "importsNotUsedAsValues"
-                    //     is set to "preserve" or "error" because then we can assume that
-                    //     none of the imports are types (since the TypeScript compiler
-                    //     would generate an error in that case).
-                    //
-                    //   * If we're bundling, then we know we aren't being used to compile
-                    //     a partial module. The parser is seeing the entire code for the
-                    //     module so it's safe to remove unused imports. And also we don't
-                    //     want the linker to generate errors about missing imports if the
-                    //     imported file is also in the bundle.
-                    //
-                    //   * If identifier minification is enabled, then using esbuild as a
-                    //     partial-module transform library wouldn't work anyway because
-                    //     the names wouldn't match. And that means we're minifying so the
-                    //     user is expecting the output to be as small as possible. So we
-                    //     should omit unused imports.
-                    //
                     let mut did_remove_star_loc = false;
-                    let keep_unused_imports = !p.options.features.trim_unused_imports;
+                    // Without its binding, `import defer` or `import source` would evaluate the module. So the binding goes only with the statement, when only deleted exports used it.
+                    let has_phase = record.phase != js_ast::ImportPhase::Evaluation;
+                    let keep_unused_imports =
+                        !(p.options.features.trim_unused_imports || minifies_names);
                     // Without trimming (JavaScript), exports deleted on request
                     // (`replace_exports`) still take the imports that only they used: a binding
                     // goes when its only uses were in them. An import that nothing used stays, for
                     // its side effects.
                     let only_deleted_exports_uses =
-                        keep_unused_imports && p.options.features.replace_exports.count() > 0;
+                        keep_unused_imports && p.options.replace_exports.is_some();
                     macro_rules! removable {
                         ($ref_:expr) => {{
                             let index = $ref_.inner_index();
                             p.symbols[index as usize].use_count_estimate == 0
-                                && (!only_deleted_exports_uses
+                                && (!(only_deleted_exports_uses || has_phase)
                                     || p.used_by_deleted_exports.contains(&index))
                         }};
                     }
@@ -184,16 +233,8 @@ impl<'a> ImportScanner<'a> {
                                 is_unused_in_typescript = false;
                             }
 
-                            // Remove the symbol if it's never used outside a dead code region.
-                            //
-                            // Never strip the namespace binding from an `import defer`
-                            // statement: the grammar requires `* as ns`, so dropping
-                            // it would force the printer to emit a bare side-effect
-                            // import — eagerly evaluating a module the user asked to
-                            // defer. Keeping the binding preserves the intended
-                            // semantics (the module is linked but never evaluated,
-                            // since nothing touches `ns` at runtime).
-                            if removable!(st.namespace_ref) && !st.phase_defer {
+                            // Remove the symbol if it's never used outside a dead code region
+                            if removable!(st.namespace_ref) {
                                 // Make sure we don't remove this if it was used for a property
                                 // access while bundling
                                 let mut has_any = false;
@@ -201,9 +242,12 @@ impl<'a> ImportScanner<'a> {
                                 if let Some(entry) =
                                     p.import_items_for_namespace.get(&st.namespace_ref)
                                 {
-                                    if entry.count() > 0 {
-                                        has_any = true;
-                                    }
+                                    // The items that only deleted exports read go with them.
+                                    has_any = entry.values().iter().any(|item| {
+                                        let index = item.ref_.inner_index();
+                                        p.symbols[index as usize].use_count_estimate > 0
+                                            || !p.used_by_deleted_exports.contains(&index)
+                                    });
                                 }
 
                                 if !has_any {
@@ -266,8 +310,7 @@ impl<'a> ImportScanner<'a> {
                         // so maybe if it errors, it shows a suggestion "retry without trimming unused imports"
                         // Exports deleted on request (`replace_exports`) take the imports that only
                         // they used with them.
-                        let unused_after_deleted_exports = p.options.features.replace_exports.count()
-                            > 0
+                        let unused_after_deleted_exports = p.options.replace_exports.is_some()
                             && found_imports
                             && st.star_name_loc.is_empty()
                             // SAFETY: arena-owned slice; see above.
@@ -277,8 +320,7 @@ impl<'a> ImportScanner<'a> {
                             || (!keep_unused_imports
                                 && is_typescript_enabled
                                 && found_imports
-                                && is_unused_in_typescript
-                                && !p.options.preserve_unused_imports_ts)
+                                && is_unused_in_typescript)
                             || (!is_typescript_enabled
                                 && p.options.features.trim_unused_imports
                                 && found_imports
@@ -289,12 +331,12 @@ impl<'a> ImportScanner<'a> {
                         {
                             // internal imports are presumed to be always used
                             // require statements cannot be stripped
-                            if !record!().flags.contains(import_record::Flags::IS_INTERNAL)
-                                && !record!()
+                            if !record.flags.contains(import_record::Flags::IS_INTERNAL)
+                                && !record
                                     .flags
                                     .contains(import_record::Flags::WAS_ORIGINALLY_REQUIRE)
                             {
-                                record!().flags.insert(import_record::Flags::IS_UNUSED);
+                                record.flags.insert(import_record::Flags::IS_UNUSED);
                                 continue;
                             }
                         }
@@ -307,7 +349,7 @@ impl<'a> ImportScanner<'a> {
                     // (see the matching guard above): converting it to a
                     // clause import would lose the defer phase entirely.
                     let convert_star_to_clause = !p.options.bundle
-                        && !st.phase_defer
+                        && !has_phase
                         && (p.symbols[namespace_ref.inner_index() as usize].use_count_estimate
                             == 0);
 
@@ -342,8 +384,7 @@ impl<'a> ImportScanner<'a> {
                             }
                             // Follow the chain of replacements to the live symbol.
                             let link = js_ast::symbol::follow_symbols(&p.symbols, name_ref);
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let name = symbol.original_name.slice();
+                            let name = symbol.original_name;
                             let member = p
                                 .module_scope()
                                 .get_member_with_hash(name, js_ast::Scope::get_member_hash(name));
@@ -357,14 +398,15 @@ impl<'a> ImportScanner<'a> {
                         }
                     }
 
-                    if record!().kind == js_ast::ImportKind::Dynamic {
+                    let record = &mut p.import_records.items_mut()[import_record_index as usize];
+                    if record.kind == js_ast::ImportKind::Dynamic {
                         stmts[stmts_end] = p.lower_import_to_dynamic(st, stmt.loc);
                         stmts_end += 1;
                         continue;
                     }
 
                     if st.default_name.is_some() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                     }
@@ -391,7 +433,7 @@ impl<'a> ImportScanner<'a> {
                                 sorted.push(arena.alloc_slice_copy(alias));
                             }
                             strings::sort_desc(&mut sorted);
-                            handle_oom(p.named_imports.ensure_unused_capacity(sorted.len()));
+                            p.named_imports.ensure_unused_capacity(sorted.len());
 
                             // Create named imports for these property accesses. This will
                             // cause missing imports to generate useful warnings.
@@ -401,7 +443,7 @@ impl<'a> ImportScanner<'a> {
                             // bare identifiers even if the namespace is still needed.
                             for alias in &sorted {
                                 let item: LocRef = *existing.get(alias).unwrap();
-                                handle_oom(p.named_imports.put(
+                                p.named_imports.put(
                                     item.ref_,
                                     js_ast::NamedImport {
                                         alias: Some(js_ast::StoreStr::new(*alias)),
@@ -412,7 +454,7 @@ impl<'a> ImportScanner<'a> {
                                         alias_is_star: false,
                                         is_exported: false,
                                     },
-                                ));
+                                );
 
                                 let name: LocRef = item;
                                 let name_ref = name.ref_;
@@ -420,8 +462,7 @@ impl<'a> ImportScanner<'a> {
                                 // Make sure the printer prints this as a property access
                                 let symbol: &mut Symbol =
                                     &mut p.symbols[name_ref.inner_index() as usize];
-                                // SAFETY: `original_name` is an arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
 
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
@@ -444,14 +485,14 @@ impl<'a> ImportScanner<'a> {
                             }
                         }
 
-                        handle_oom(p.named_imports.ensure_unused_capacity(
+                        p.named_imports.ensure_unused_capacity(
                             st_items.len()
                                 + usize::from(st.default_name.is_some())
                                 + usize::from(!st.star_name_loc.is_empty()),
-                        ));
+                        );
 
                         if let Some(loc) = st.star_name_loc.to_nullable() {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
                             p.named_imports.put_assume_capacity(
@@ -469,7 +510,7 @@ impl<'a> ImportScanner<'a> {
                         }
 
                         if let Some(default) = st.default_name {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                             p.named_imports.put_assume_capacity(
@@ -513,7 +554,7 @@ impl<'a> ImportScanner<'a> {
                         for item in st_items.iter() {
                             // SAFETY: `item.alias` is an arena-owned slice valid for 'p.
                             if strings::eql_comptime(item.alias.slice(), b"default") {
-                                record!()
+                                record
                                     .flags
                                     .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                             }
@@ -532,18 +573,17 @@ impl<'a> ImportScanner<'a> {
                                     alias_is_star: false,
                                     is_exported: false,
                                 },
-                            )?;
+                            );
 
                             // Make sure the printer prints this as a property access
                             let symbol: &mut Symbol =
                                 &mut p.symbols[name_ref.inner_index() as usize];
-                            if record!()
+                            if record
                                 .flags
                                 .contains(import_record::Flags::CONTAINS_IMPORT_STAR)
                                 || !st.star_name_loc.is_empty()
                             {
-                                // SAFETY: arena-owned slice valid for 'p.
-                                let original_name = symbol.original_name.slice();
+                                let original_name = symbol.original_name;
                                 symbol.namespace_alias =
                                     Some(bun_alloc::ast_box(G::NamespaceAlias {
                                         namespace_ref,
@@ -559,7 +599,7 @@ impl<'a> ImportScanner<'a> {
                             }
                         }
 
-                        if record!()
+                        if record
                             .flags
                             .contains(import_record::Flags::WAS_ORIGINALLY_REQUIRE)
                         {
@@ -577,12 +617,12 @@ impl<'a> ImportScanner<'a> {
                         .push(st.import_record_index);
 
                     if !st.star_name_loc.is_empty() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
                     }
                     if st.default_name.is_some() {
-                        record!()
+                        record
                             .flags
                             .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                     }
@@ -591,27 +631,35 @@ impl<'a> ImportScanner<'a> {
                         // SAFETY: arena-owned slice valid for 'p.
                         let alias = item.alias.slice();
                         if strings::eql_comptime(alias, b"default") {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_DEFAULT_ALIAS);
                         }
                         if strings::eql_comptime(alias, b"__esModule") {
-                            record!()
+                            record
                                 .flags
                                 .insert(import_record::Flags::CONTAINS_ES_MODULE_ALIAS);
                         }
+                    }
+
+                    if is_typescript_enabled
+                        && !p.metadata_use_counts.is_empty()
+                        && !keep_unused_imports
+                        && !has_phase
+                        && !is_hot_module_reloading
+                        && st.star_name_loc.is_empty()
+                        && !p.module_scope().contains_direct_eval
+                    {
+                        p.read_possible_types_from_namespace(st);
                     }
                 }
 
                 js_ast::StmtData::SFunction(st) => {
                     if st.func.flags.contains(bun_ast::flags::Function::IsExport) {
                         if let Some(name) = st.func.name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
-                            p.record_export(name.loc, original_name, name.ref_)?;
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
+                            p.record_export(name.loc, original_name, name.ref_);
                         } else {
                             p.log().add_range_error(
                                 Some(p.source),
@@ -627,12 +675,9 @@ impl<'a> ImportScanner<'a> {
                 js_ast::StmtData::SClass(st) => {
                     if st.is_export {
                         if let Some(name) = st.class.class_name {
-                            // SAFETY: arena-owned slice valid for 'p.
-                            let original_name: &'p [u8] = p.symbols
-                                [name.ref_.inner_index() as usize]
-                                .original_name
-                                .slice();
-                            p.record_export(name.loc, original_name, name.ref_)?;
+                            let original_name =
+                                p.symbols[name.ref_.inner_index() as usize].original_name;
+                            p.record_export(name.loc, original_name, name.ref_);
                         } else {
                             p.log().add_range_error(
                                 Some(p.source),
@@ -649,36 +694,6 @@ impl<'a> ImportScanner<'a> {
                     if st.is_export {
                         for decl in st.decls.slice() {
                             p.record_exported_binding(decl.binding);
-                        }
-                    }
-
-                    // Remove unused import-equals statements, since those likely
-                    // correspond to types instead of values
-                    if st.origin.is_ts_import_equals() && !st.is_export && st.decls.len_u32() > 0 {
-                        let decl = &st.decls.slice()[0];
-
-                        // Skip to the underlying reference
-                        let mut value: Option<Expr> = decl.value;
-                        if decl.value.is_some() {
-                            while let js_ast::ExprData::EDot(dot) = value.unwrap().data {
-                                value = Some(dot.target);
-                            }
-                        }
-
-                        // Is this an identifier reference and not a require() call?
-                        if let Some(val) = value {
-                            if let js_ast::ExprData::EIdentifier(id) = val.data {
-                                // Is this import statement unused?
-                                if let js_ast::b::B::BIdentifier(b_id) = decl.binding.data {
-                                    let b_id_ref = b_id.r#ref;
-                                    if p.symbols[b_id_ref.inner_index() as usize].use_count_estimate
-                                        == 0
-                                    {
-                                        p.ignore_usage(id.ref_);
-                                        continue;
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -710,7 +725,7 @@ impl<'a> ImportScanner<'a> {
                     // exports.default =
                     // But only if it's anonymous
                     // This monomorphization is the parser `P` only (see fn-level TODO).
-                    if !HOT_MODULE_RELOADING_TRANSFORMATIONS && will_transform_to_common_js {
+                    if !is_hot_module_reloading && will_transform_to_common_js {
                         let expr = core::mem::take(&mut st.value).to_expr();
                         // Arena allocation that persists in the AST.
                         let export_default_args = p.arena.alloc_slice_fill_default::<Expr>(2);
@@ -730,7 +745,7 @@ impl<'a> ImportScanner<'a> {
 
                     // This is defer'd so that we still record export default for identifiers
                     if let Some(ref_) = deferred_default_name.ref_.to_nullable() {
-                        let _ = p.record_export(deferred_default_name.loc, b"default", ref_);
+                        p.record_export(deferred_default_name.loc, b"default", ref_);
                         if alias_of_import.is_valid() {
                             p.export_default_alias_of_import = alias_of_import;
                         }
@@ -741,7 +756,7 @@ impl<'a> ImportScanner<'a> {
                     for item in st.items.slice().iter() {
                         // SAFETY: arena-owned alias slice valid for 'p.
                         let alias: &'p [u8] = item.alias.slice();
-                        p.record_export(item.alias_loc, alias, item.name.ref_)?;
+                        p.record_export(item.alias_loc, alias, item.name.ref_);
                     }
                 }
                 js_ast::StmtData::SExportStar(st) => {
@@ -761,13 +776,13 @@ impl<'a> ImportScanner<'a> {
                                 is_exported: true,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
-                        )?;
+                        );
                         let original: &'p [u8] = alias.original_name.slice();
-                        p.record_export(alias.loc, original, st.namespace_ref)?;
+                        p.record_export(alias.loc, original, st.namespace_ref);
                         p.import_records.items_mut()[st.import_record_index as usize]
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
-                    } else if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+                    } else if !is_hot_module_reloading {
                         // "export * from 'path'"
                         // (HMR lowering may merge the statement: `convert_stmt` lists the record it keeps)
                         p.export_star_import_records.push(st.import_record_index);
@@ -778,9 +793,7 @@ impl<'a> ImportScanner<'a> {
                         .push(st.import_record_index);
                     // SAFETY: arena-owned slice valid for 'p.
                     let items = st.items.slice();
-                    p.named_imports
-                        .ensure_unused_capacity(items.len())
-                        .expect("unreachable");
+                    p.named_imports.ensure_unused_capacity(items.len());
                     for item in items.iter() {
                         let ref_ = item.name.ref_;
                         // Note that the imported alias is not item.Alias, which is the
@@ -797,10 +810,10 @@ impl<'a> ImportScanner<'a> {
                                 is_exported: true,
                                 local_parts_with_uses: bun_alloc::AstAlloc::vec(),
                             },
-                        )?;
+                        );
                         // SAFETY: arena-owned alias slice valid for 'p.
                         let alias: &'p [u8] = item.alias.slice();
-                        p.record_export(item.name.loc, alias, ref_)?;
+                        p.record_export(item.name.loc, alias, ref_);
 
                         let record =
                             &mut p.import_records.items_mut()[st.import_record_index as usize];
@@ -820,18 +833,15 @@ impl<'a> ImportScanner<'a> {
                 _ => {}
             }
 
-            if HOT_MODULE_RELOADING_TRANSFORMATIONS {
-                hot_module_reloading_context
-                    .as_mut()
-                    .unwrap()
-                    .convert_stmt(p, stmt)?;
+            if let Some(context) = &mut hot_module_reloading_context {
+                context.convert_stmt(p, stmt)?;
             } else {
                 stmts[stmts_end] = stmt;
                 stmts_end += 1;
             }
         }
 
-        if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+        if !is_hot_module_reloading {
             scanner.stmts = &mut stmts[0..stmts_end];
         }
 

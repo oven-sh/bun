@@ -1,9 +1,25 @@
 import { describe, expect } from "bun:test";
-import { isWindows } from "harness";
+import { bunEnv, bunExe, isWindows } from "harness";
 import path from "node:path";
 import { type BundlerTestBundleAPI, itBundled } from "./expectBundled";
 
 describe("bundler", () => {
+  itBundled("html/empty-and-copy-loaders", {
+    outdir: "out/",
+    files: {
+      "/index.html": `<link rel="stylesheet" href="./a.css"><script src="./b.cjs"></script>`,
+      "/a.css": `a { color: red }`,
+      "/b.cjs": `var   copied`,
+    },
+    loader: { ".css": "empty", ".cjs": "copy" },
+    assetNaming: "assets/[name].[ext]",
+    onAfterBundle(api) {
+      api.expectFile("out/index.html").not.toContain("<link");
+      api.expectFile("out/index.html").toContain(`<script src="./assets/b.cjs"></script>`);
+      api.expectFile("out/assets/b.cjs").toBe("var   copied");
+    },
+  });
+
   // Basic test for bundling HTML with JS and CSS
   itBundled("html/basic", {
     outdir: "out/",
@@ -693,18 +709,6 @@ console.log('Loaded HTML!', badDefaultImport);`,
     bundleErrors: {
       "/in/entry.js": ['No matching export in "in/template.html" for import "default"'],
     },
-    onAfterBundle(api) {
-      const templateBundle = api.readFile("out/template.html");
-      expect(templateBundle).toContain("HTML Template");
-
-      // Get the entry.js file from looking at <script src="./template-*.js">
-      const entryJsPath = templateBundle.match(/(.\/.*template-.*\.js)">/)?.[1];
-      const entryBundle = api.readFile("out/" + entryJsPath!);
-
-      // Verify we DID bundle the HTML file
-      expect(entryBundle).not.toMatch(/\.\/template-.*\.html/);
-      console.log(entryBundle);
-    },
   });
 
   // Test circular dependencies between JS and HTML
@@ -932,7 +936,7 @@ body {
     },
   });
 
-  // Test that sourcemap comments are not included in HTML and CSS files
+  // Test that sourcemap comments are not included in HTML files
   itBundled("html/no-sourcemap-comments", {
     outdir: "out/",
     files: {
@@ -967,8 +971,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1016,8 +1021,9 @@ body {
       expect(cssMatch).not.toBeNull();
       const cssFile = cssMatch![1];
 
-      // Check CSS file doesn't contain sourcemap comments
-      api.expectFile("out/" + cssFile).not.toContain("sourceMappingURL");
+      // CSS has no "//" comments
+      api.expectFile("out/" + cssFile).not.toContain("//#");
+      api.expectFile("out/" + cssFile).toMatch(/\n\/\*# sourceMappingURL=\S+ \*\/\n$/);
       api.expectFile("out/" + cssFile).not.toContain("debugId");
 
       // Get the JS filename from the HTML
@@ -1380,6 +1386,125 @@ body {
         between: "",
         tail: "</body></html>",
       });
+    },
+  });
+
+  // A script that is CommonJS, or that another script calls `require()` on, is bundled in a function. Nothing on the
+  // page imports it, so the page's chunk has to call that function, ahead of the scripts that follow.
+  const wrappedScripts = {
+    "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<script type="module" src="./plain.js"></script>
+<script type="module" src="./esm.js"></script>
+<script type="module" src="./requires.js"></script>
+<script type="module" src="./last.js"></script>`,
+    "/common.js": `module.exports = 1; globalThis.order = ["common"];`,
+    "/plain.js": `import "./dependency.js"; order.push("plain"); export {};`,
+    "/dependency.js": `order.push("dependency"); export {};`,
+    "/last.js": `console.log(order.join()); export {};`,
+    "/esm.js": `export const x = 2; order.push("esm");`,
+    "/requires.js": `const { x } = require("./esm.js"); order.push("requires " + x);`,
+  };
+  for (const format of ["esm", "iife"] as const) {
+    for (const minify of [false, true]) {
+      itBundled(`html/wrapped-scripts-run-${format}${minify ? "-minified" : ""}`, {
+        outdir: "out/",
+        files: wrappedScripts,
+        entryPoints: ["/index.html"],
+        format,
+        chunkNaming: "[name].[ext]",
+        minifyWhitespace: minify,
+        minifyIdentifiers: minify,
+        minifySyntax: minify,
+        run: { file: "out/index.js", stdout: "common,dependency,plain,esm,requires 2" },
+      });
+    }
+  }
+  itBundled("html/wrapped-scripts-run-between-stylesheets", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./common.js"></script>
+<link rel="stylesheet" href="./linked.css">
+<script type="module" src="./entry.css"></script>
+<script type="module" src="./last.js"></script>`,
+      "/common.js": `module.exports = require("./names.module.css"); console.log("common");`,
+      "/names.module.css": `.name { top: 0 }`,
+      "/linked.css": `a { left: 0 }`,
+      "/entry.css": `b { right: 0 }`,
+      "/last.js": `import "./entry.css"; console.log("last");`,
+    },
+    entryPoints: ["/index.html", "/entry.css"],
+    outputPaths: ["/out/index.html", "/out/entry.css"],
+    format: "iife",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
+  itBundled("html/wrapped-script-with-top-level-await-runs", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<script type="module" src="./first.js"></script>
+<script type="module" src="./second.js"></script>
+<script type="module" src="./imports.js"></script>`,
+      "/first.js": `export const x = await Promise.resolve(1); console.log("first");`,
+      "/second.js": `console.log("second"); export {};`,
+      "/imports.js": `console.log("imports", (await import("./first.js")).x);`,
+    },
+    entryPoints: ["/index.html"],
+    format: "esm",
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "first\nsecond\nimports 1" },
+  });
+  itBundled("html/wrapped-worker-runs-only-if-it-is-a-script-too", {
+    outdir: "out/",
+    files: {
+      "/index.html": `
+<!DOCTYPE html>
+<link rel="preload" as="worker" href="./worker.js">
+<link rel="preload" as="worker" href="./common.js">
+<script type="module" src="./common.js"></script>
+<script type="module" src="./last.js"></script>`,
+      "/worker.js": `console.log("worker"); module.exports = 1;`,
+      "/common.js": `console.log("common"); module.exports = 1;`,
+      "/last.js": `console.log("last"); export {};`,
+    },
+    entryPoints: ["/index.html"],
+    chunkNaming: "[name].[ext]",
+    run: { file: "out/index.js", stdout: "common\nlast" },
+  });
+  itBundled("html/wrapped-scripts-run-from-a-shared-chunk", {
+    outdir: "out/",
+    files: {
+      ...wrappedScripts,
+      "/other.html": `<script type="module" src="./common.js"></script>
+<script type="module" src="./end.js"></script>`,
+      "/end.js": `console.log("other", order.join()); export {};`,
+    },
+    entryPoints: ["/index.html", "/other.html"],
+    format: "esm",
+    splitting: true,
+    async onAfterBundle(api) {
+      const run = async (page: string) => {
+        const script = api.readFile(`out/${page}`).match(/src="([^"]+)"/)![1];
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), api.join(`out/${script}`)],
+          env: bunEnv,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      expect(await run("index.html")).toEqual({
+        stdout: "common,dependency,plain,esm,requires 2\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await run("other.html")).toEqual({ stdout: "other common\n", stderr: "", exitCode: 0 });
     },
   });
 });

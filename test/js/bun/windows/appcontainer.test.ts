@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { copyFileSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunExe, isWindows, tempDirWithFiles } from "harness";
 import { dirname, join } from "path";
 
@@ -21,7 +21,9 @@ let preconditionHolds = false;
 let skipReason = "not windows";
 let workDir = "";
 let containerSidString = "";
+let containerTemp = "";
 let launchInContainer: ((cmdline: string, cwd: string, timeoutMs: number) => number) | undefined;
+let setVariable: ((name: string, value: string | undefined) => void) | undefined;
 // UpdateProcThreadAttribute stores raw pointers into these; keep them
 // reachable for the life of the module or the GC can reuse the memory.
 let keepAlive: Buffer[] = [];
@@ -59,6 +61,7 @@ if (isWindows) {
       TerminateProcess: { args: [FFIType.u64, FFIType.u32], returns: FFIType.i32 },
       CloseHandle: { args: [FFIType.u64], returns: FFIType.i32 },
       GetLastError: { args: [], returns: FFIType.u32 },
+      SetEnvironmentVariableW: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     }).symbols;
 
     const userenv = dlopen("userenv.dll", {
@@ -70,6 +73,7 @@ if (isWindows) {
         args: [FFIType.ptr, FFIType.ptr],
         returns: FFIType.i32,
       },
+      GetAppContainerFolderPath: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
     }).symbols;
 
     const advapi32 = dlopen("advapi32.dll", {
@@ -94,6 +98,10 @@ if (isWindows) {
     }).symbols;
 
     const wstr = (s: string) => Buffer.from(s + "\0", "utf16le");
+    // What a child in the container inherits.
+    setVariable = (name, value) => {
+      kernel32.SetEnvironmentVariableW(ptr(wstr(name)), value === undefined ? null : ptr(wstr(value)));
+    };
 
     // Create (or reuse) the container profile and stringify its SID.
     const sidOut = Buffer.alloc(8);
@@ -109,17 +117,19 @@ if (isWindows) {
 
     const strOut = Buffer.alloc(8);
     if (advapi32.ConvertSidToStringSidW(containerSid, ptr(strOut)) === 0) throw new Error("ConvertSidToStringSid");
-    const strPtr = strOut.readBigUInt64LE(0);
-    {
+    const { read } = require("bun:ffi");
+    const readWide = (pointer: bigint) => {
       const chars: number[] = [];
-      const { read } = require("bun:ffi");
       for (let i = 0; ; i += 2) {
-        const c = read.u16(Number(strPtr), i);
-        if (c === 0) break;
+        const c = read.u16(Number(pointer), i);
+        if (c === 0) return String.fromCharCode(...chars);
         chars.push(c);
       }
-      containerSidString = String.fromCharCode(...chars);
-    }
+    };
+    containerSidString = readWide(strOut.readBigUInt64LE(0));
+    const folderOut = Buffer.alloc(8);
+    if (userenv.GetAppContainerFolderPath(ptr(wstr(containerSidString)), ptr(folderOut)) === 0)
+      containerTemp = join(readWide(folderOut.readBigUInt64LE(0)), "Temp");
 
     // SECURITY_CAPABILITIES { PSID; PSID_AND_ATTRIBUTES; DWORD count; DWORD }
     const secCaps = Buffer.alloc(24);
@@ -246,15 +256,12 @@ const r = {};
 async function main() {
   r.tempRewritten = /\\\\AC\\\\Temp/i.test(process.env.TEMP || "");
 
-  // stdin must be inherit here: the NUL device ACL denies AppContainers
-  // ("ignore" opens NUL), and a piped fd 0 currently also fails uv_spawn
-  // inside a container.
+  // The NUL device ACL denies AppContainers ("ignore" opens NUL).
   const s = Bun.spawnSync({ cmd: [process.execPath, "-e", "console.log('SPAWN_OK')"], stdio: ["inherit", "pipe", "pipe"] });
   r.spawnPiped = s.exitCode === 0 && s.stdout.toString().includes("SPAWN_OK");
 
-  // User-facing fs.realpath stays Node-parity: the component walk lstats the
-  // drive root (denied), and uv_fs_realpath's mount-manager query is denied.
-  // Bun internals go through get_fd_path, not these.
+  // realpathSync lstats the drive root (denied). realpathSync.native falls back
+  // to the NT path when the mount manager query is denied.
   r.realpath = (() => {
     const errno = fn => { try { fn(); return "OK"; } catch (e) { return e.code || e.name; } };
     return { sync: errno(() => fs.realpathSync(".")), native: errno(() => fs.realpathSync.native(".")) };
@@ -275,6 +282,39 @@ async function main() {
     srv.listen("\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-" + process.pid, () => {
       srv.close();
       resolve("LISTENED");
+    });
+  });
+
+  // The free instance itself ends the wait: a retry would need a timer, not just turns of the loop.
+  r.pipeWake = await new Promise(async resolve => {
+    const { CreateNamedPipeW } = require("bun:ffi").dlopen("kernel32.dll", {
+      CreateNamedPipeW: { args: ["ptr", "u32", "u32", "u32", "u32", "u32", "u32", "ptr"], returns: "i64" },
+    }).symbols;
+    const name = "\\\\\\\\.\\\\pipe\\\\LOCAL\\\\bun-test-ac-wake-" + process.pid;
+    const create = () => CreateNamedPipeW(Buffer.from(name + "\\0", "utf16le"), 3, 0, 2, 0, 0, 0, null);
+    const turns = async () => {
+      for (let i = 0; i < 20; i++) await new Promise(setImmediate);
+    };
+    create();
+    fs.openSync(name, "r+");
+    net.connect(name, () => resolve("connected")).on("error", e => resolve(e.code));
+    await turns();
+    create();
+    await turns();
+    resolve("still waiting");
+  });
+
+  // More clients at once than the server has free instances. The case of the prefix does not matter.
+  r.pipeBusy = await new Promise(resolve => {
+    const name = prefix => "\\\\\\\\.\\\\pipe\\\\" + prefix + "\\\\bun-test-ac-busy-" + process.pid;
+    let connected = 0;
+    const timer = setTimeout(() => resolve(connected), 15000);
+    const onConnect = () => {
+      if (++connected === 100) { clearTimeout(timer); resolve(connected); }
+    };
+    const onError = e => resolve(e.code);
+    net.createServer(() => {}).on("error", onError).listen(name("LOCAL"), () => {
+      for (let i = 0; i < 100; i++) net.connect(name(i % 2 ? "LOCAL" : "local"), onConnect).on("error", onError);
     });
   });
 
@@ -318,7 +358,7 @@ async function main() {
   })();
 
   // In an AppContainer, any call on a closed handle kills the process (exit 0xC0000008). When a socket
-  // is closed in its own data() handler, its libuv poll has to be closed before the socket.
+  // is closed in its own data() handler, its poll has to be closed before the socket.
   r.closeInHandler = await (async () => {
     let server;
     try {
@@ -367,12 +407,12 @@ main().then(
       // AppContainer children to the package's AC\Temp.
       expect(r.tempRewritten).toBe(true);
       expect(r.spawnPiped).toBe(true);
-      expect(r.realpath).toEqual({ sync: "EPERM", native: "EPERM" });
-      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED;
-      // stock uv_pipe_bind2 maps that to EADDRINUSE. Tighten to EACCES once
-      // the disambiguation probe lands on the libuv side.
+      expect(r.realpath).toEqual({ sync: "EPERM", native: "OK" });
+      // Namespace denial vs name collision both surface as ERROR_ACCESS_DENIED,
+      // which maps to EADDRINUSE as in Node.js.
       expect(["EACCES", "EADDRINUSE"]).toContain(r.pipeNonLocal);
       expect(r.pipeLocal).toBe("LISTENED");
+      expect({ wake: r.pipeWake, busy: r.pipeBusy }).toEqual({ wake: "connected", busy: 100 });
       expect(r.forkIpc).toBe("OK");
       // No network capability + no loopback exemption: the probe records a
       // classified outcome; this guards only an unset key, an unclassified
@@ -383,5 +423,112 @@ main().then(
       expect(String(r.closeInHandler)).toMatch(/^(OK$|listen:|connect:)/);
     },
     90_000,
+  );
+
+  test.skipIf(!preconditionHolds)(
+    `an executable loads a library and starts a program that it embeds${preconditionHolds ? "" : ` (skipped: ${skipReason})`}`,
+    () => {
+      const system = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
+      copyFileSync(join(system, "version.dll"), join(workDir, "library.dll"));
+      copyFileSync(join(system, "cmd.exe"), join(workDir, "tool.exe"));
+      writeFileSync(
+        join(workDir, "embeds.ts"),
+        `
+import { dlopen } from "bun:ffi";
+import { readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import library from "./library.dll" with { type: "file" };
+import tool from "./tool.exe" with { type: "file" };
+
+const folder = process.env.TEMP!;
+const answer = (action: () => unknown) => {
+  try {
+    return action();
+  } catch (error: any) {
+    const { code, syscall, path, dest } = error;
+    return { error: String(error), code, syscall, path, dest };
+  }
+};
+const system = Buffer.from("kernel32.dll\\0", "utf16le");
+const load = () =>
+  dlopen(library, { GetFileVersionInfoSizeW: { args: ["ptr", "ptr"], returns: "u32" } }).symbols.GetFileVersionInfoSizeW(
+    system,
+    null,
+  ) > 0;
+const start = (program: string) => {
+  const { exitCode, stdout, stderr } = Bun.spawnSync([program, "/d", "/c", "echo started"], {
+    // cmd.exe also looks for switches in its own name, and that of an embedded file has slashes in it: B:/~BUN/root/.
+    argv0: "tool.exe",
+    stdio: ["inherit", "pipe", "pipe"],
+  });
+  return { exitCode, stdout: stdout.toString(), stderr: stderr.toString() };
+};
+const loaded = [answer(load), answer(load)];
+const started = [answer(() => start(tool)), answer(() => start(tool))];
+// The same file without being embedded: what cmd.exe itself does in a container isn't the subject here.
+const startedDirectly = answer(() => start(join(process.cwd(), "tool.exe")));
+const written = readdirSync(folder, { withFileTypes: true }).filter(entry => entry.name.startsWith(".bun-"));
+const own = written.filter(entry => entry.isDirectory()).map(entry => entry.name);
+writeFileSync(
+  "embeds.json",
+  JSON.stringify({
+    loaded,
+    started,
+    startedDirectly,
+    others: written.length - own.length,
+    temporary: folder,
+    names: own,
+    folders: own.map(name => readdirSync(join(folder, name)).sort()),
+  }),
+);
+`,
+      );
+      const outfile = join(workDir, "embeds.exe");
+      execSync(`"${bunExe()}" build --compile ./embeds.ts --outfile "${outfile}"`, { cwd: workDir, stdio: "pipe" });
+
+      const start = () => {
+        rmSync(join(workDir, "embeds.json"), { force: true });
+        const exitCode = launchInContainer!(`"${outfile}"`, workDir, 60_000);
+        const report = join(workDir, "embeds.json");
+        const accessList = execSync(`icacls "${containerTemp}"`, { encoding: "utf8" });
+        return { exitCode, accessList, ...(existsSync(report) && JSON.parse(readFileSync(report, "utf8"))) };
+      };
+      // The container is the same one at each run of this file.
+      expect(containerTemp).not.toBe("");
+      const namesInTemp = () => readdirSync(containerTemp).filter(name => name.startsWith(".bun-"));
+      const removeAll = () => {
+        for (const name of namesInTemp()) rmSync(join(containerTemp, name), { recursive: true, force: true });
+      };
+      const { BUN_TMPDIR } = process.env;
+      try {
+        removeAll();
+        setVariable!("BUN_TMPDIR", undefined);
+        const first = start();
+        // One folder, whose name stays the same, and which holds one file each.
+        expect(first).toMatchObject({
+          exitCode: 0,
+          loaded: [true, true],
+          started: [first.startedDirectly, first.startedDirectly],
+          startedDirectly: { exitCode: 0, stdout: expect.stringContaining("started"), stderr: "" },
+          others: 0,
+          names: [expect.stringMatching(/^\.bun-\d+$/)],
+          folders: [[expect.any(String), expect.any(String)]],
+        });
+
+        // The next process uses the same ones, also where the variable names a folder that the container can't open. That of
+        // the test runner is one.
+        setVariable!("BUN_TMPDIR", BUN_TMPDIR ?? dirname(workDir));
+        expect(start()).toEqual(first);
+
+        // A process outside the container uses another folder.
+        const env = { ...process.env, BUN_TMPDIR: containerTemp };
+        execSync(`"${outfile}"`, { cwd: workDir, stdio: "pipe", env });
+        expect(namesInTemp()).toEqual(first.names);
+        expect(readdirSync(join(containerTemp, first.names[0])).sort()).toEqual(first.folders[0]);
+      } finally {
+        setVariable!("BUN_TMPDIR", BUN_TMPDIR);
+        removeAll();
+      }
+    },
   );
 });

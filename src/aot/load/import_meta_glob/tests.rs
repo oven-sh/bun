@@ -6,7 +6,7 @@ use bun_sema::bind::Parent;
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::CodeAnswer;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::*;
 use crate::compile::testing::{
@@ -46,12 +46,13 @@ fn with_expanded<R>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: true,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
+        accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
     let mut tree = parse_for_compile(arena, &parse_options, text.as_bytes(), &atoms);
     tree.text = Cow::Borrowed(text.as_bytes());
-    let loader = match tree.is_js {
+    let loader = match tree.is_js() {
         true => Loader::Js,
         false => Loader::Ts,
     };
@@ -74,6 +75,7 @@ fn with_expanded<R>(
         &atoms,
         &mut request,
         &source,
+        None,
         &|_, _| {},
     );
     assert_eq!(change, TreeChange::Changed);

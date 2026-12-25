@@ -17,13 +17,12 @@ use bun_collections::HashMap;
 use bun_core::{MutableString, String, strings};
 use bun_js_parser::lower::defer_requires::{LOADS, has_react_compiler, is_in_known_package};
 use bun_js_printer::{BufferPrinter, BufferWriter};
-use bun_jsc::resolved_source::{Bytecode, PrintedAst, Tag};
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem, PrintedAst, Tag};
 use bun_jsc::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use bun_jsc::virtual_machine::{SharedResolution, VirtualMachine};
 use bun_jsc::{JSGlobalObject, ResolvedSource};
-use bun_options_types::Format;
 use bun_paths::fs::Path;
-use bun_removable_features::removable_body_behind_value;
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_threading::{Condition, Guarded};
 
 use crate::typescript_front;
@@ -38,12 +37,9 @@ extern "C" fn Bun__hasChangedRequireExtensions(global: &JSGlobalObject) -> bool 
     has_changed_extensions(global.bun_vm())
 }
 
-/// # Safety
-/// `path` points to `len` bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Lint__isInKnownPackage(path: *const u8, len: usize) -> bool {
-    // SAFETY: the caller's contract.
-    is_in_known_package(unsafe { bun_core::ffi::slice(path, len) })
+// HOST_EXPORT(Bun__Lint__isInKnownPackage, c)
+pub(crate) fn lint_is_in_known_package(path: &[u8]) -> bool {
+    is_in_known_package(path)
 }
 
 fn has_changed_extensions(vm: &VirtualMachine) -> bool {
@@ -107,7 +103,6 @@ enum Job {
         specifier: Box<[u8]>,
         /// See [`LOADS`]
         kind: u8,
-        is_guess: bool,
     },
     /// Many plugins list the directory with their rules and require each file.
     LoadAllIn(Arc<[u8]>),
@@ -137,17 +132,15 @@ struct State {
 }
 
 struct Template(Box<Transpiler<'static>>);
-// SAFETY: only read, by `Transpiler::for_worker`, as the bundler's threads read the one they are made from. It has
-// nothing of the VM that it's a copy of: see `new`.
+// SAFETY: only read, by `Transpiler::for_worker`. It has nothing of the VM that it's a copy of (see `new`), and
+// nothing else refers to its log.
 unsafe impl Send for Template {}
-// SAFETY: as above.
-unsafe impl Sync for Template {}
 
 impl Template {
     fn new(vm: &VirtualMachine) -> Option<Template> {
         let mut copy = copy_of(vm.transpiler.get());
         // An assignment to `process.env` can change the one of the VM.
-        let env = bun_core::handle_oom(vm.env_loader().clone_loaded());
+        let env = vm.env_loader().clone_loaded();
         let env = core::ptr::NonNull::from(Box::leak(Box::new(env)));
         (copy.env, copy.resolver.env_loader) = (env.as_ptr(), Some(env));
         copy.load_own_defines().ok()?;
@@ -156,7 +149,7 @@ impl Template {
 }
 
 struct ReadAhead {
-    template: Template,
+    template: Guarded<Template>,
     state: Guarded<State>,
     has_jobs: Condition,
     is_made: Condition,
@@ -212,7 +205,10 @@ impl Version {
 
 /// Call it with the lock of `vm`, whose options are final and those of every other VM that it is called for.
 pub(crate) fn enable(vm: &VirtualMachine, reads_configuration: bool) {
-    removable_body_behind_value!(RuntimeTranspiler, { start(vm, reads_configuration) })
+    // `lint` and `fmt` share it, and either loads its modules without it.
+    if !is_removed(Feature::LintModuleLoading) {
+        removable_body_behind_value!(LintModuleLoading, { start(vm, reads_configuration) })
+    }
 }
 
 fn start(vm: &VirtualMachine, reads_configuration: bool) {
@@ -239,7 +235,7 @@ fn start(vm: &VirtualMachine, reads_configuration: bool) {
         };
         let cores = usize::from(bun_core::get_thread_count());
         let _ = READ_AHEAD.set(ReadAhead {
-            template,
+            template: Guarded::new(template),
             state: Guarded::default(),
             has_jobs: Condition::default(),
             is_made: Condition::default(),
@@ -266,7 +262,6 @@ pub(crate) fn expect<'p>(paths: impl DoubleEndedIterator<Item = &'p [u8]>) {
         directory: b"/"[..].into(),
         specifier: path.into(),
         kind: b'i',
-        is_guess: false,
     }));
     if let Some(this) = READ_AHEAD.get() {
         let mut state = this.state.lock();
@@ -319,7 +314,7 @@ pub(crate) fn load(
         ..Default::default()
     };
     let list = module.mappings.clone();
-    let _ = (vm.source_mappings).put_mappings(&source, MutableString { list });
+    (vm.source_mappings).put_mappings(&source, MutableString { list }, module.printed.system);
     Some(ResolvedSource {
         source_url: specifier.create_if_different(path.text),
         tag,
@@ -369,10 +364,7 @@ impl Module {
 
     fn compile(&self, path: &[u8]) {
         let (code, depth) = (self.code.byte_slice(), self.announce_bytecode());
-        let format = match self.printed.is_commonjs_module {
-            true => Format::Cjs,
-            false => Format::Esm,
-        };
+        let format = self.printed.system.into();
         let url = String::clone_utf8(path);
         let bytecode = bun_jsc::cached_bytecode::generate(format, code, &url, depth);
         let _ = self.bytecode.set(Box::leak(bytecode.unwrap_or_default()));
@@ -383,7 +375,7 @@ impl ReadAhead {
     fn with_tools<R>(&self, then: impl FnOnce(&mut Tools) -> R) -> R {
         TOOLS.with_borrow_mut(|tools| {
             then(tools.get_or_insert_with(|| Tools {
-                transpiler: copy_of(&self.template.0),
+                transpiler: copy_of(&self.template.lock().0),
                 printer: BufferPrinter::init(BufferWriter::init()),
             }))
         })
@@ -437,7 +429,6 @@ impl ReadAhead {
                     directory: Arc::clone(&directory),
                     specifier: specifier.into(),
                     kind,
-                    is_guess,
                 };
                 match is_guess {
                     true => state.guesses.push_back(job),
@@ -465,7 +456,7 @@ impl ReadAhead {
         if jobs > state.idle && state.threads < self.max_threads {
             let started = std::thread::Builder::new()
                 .stack_size(bun_sema_driver::WORKER_STACK_SIZE as usize)
-                .spawn(move || removable_body_behind_value!(RuntimeTranspiler, { self.work() }));
+                .spawn(move || removable_body_behind_value!(LintModuleLoading, { self.work() }));
             state.threads += usize::from(started.is_ok());
         }
     }
@@ -475,7 +466,9 @@ impl ReadAhead {
         bun_ast::initialize_store();
         let mut state = self.state.lock();
         loop {
-            let Some(job) = state.jobs.pop().or_else(|| state.guesses.pop_front()) else {
+            let next = (state.jobs.pop().map(|job| (job, By::Foresight)))
+                .or_else(|| state.guesses.pop_front().map(|job| (job, By::Guess)));
+            let Some((job, by)) = next else {
                 state.idle += 1;
                 let has_waited = self.has_jobs.timed_wait_guarded(&mut state, 3_000_000);
                 if has_waited.is_err() {
@@ -505,9 +498,7 @@ impl ReadAhead {
                     directory,
                     specifier,
                     kind,
-                    is_guess,
                 } => {
-                    let by = if is_guess { By::Guess } else { By::Foresight };
                     self.with_tools(|it| self.load_ahead(it, &directory, &specifier, kind, by));
                 }
             }
@@ -533,7 +524,17 @@ impl ReadAhead {
         {
             return None;
         }
-        let shared = || SharedResolution::new(directory, specifier, kind == b'i');
+        let shared = || {
+            SharedResolution::new(
+                directory,
+                specifier,
+                if kind == b'i' {
+                    ModuleSystem::Esm
+                } else {
+                    ModuleSystem::CommonJs
+                },
+            )
+        };
         if shared().get().is_none() {
             // The resolver parses into these.
             bun_ast::initialize_store_or_reset();
@@ -558,8 +559,8 @@ impl ReadAhead {
         state.slots.insert(path.text.into(), Slot::InTheMaking);
         drop(state);
         let directory = tools.transpiler.resolver.read_dir_info(path.name().dir);
-        let package_json = (directory.ok().flatten())
-            .and_then(|it| it.package_json().or(it.enclosing_package_json));
+        let package_json =
+            (directory.ok().flatten()).and_then(|it| it.package_json.or(it.enclosing_package_json));
         let module_type = crate::jsc_hooks::module_type_of(&path, package_json);
         let module = self.make(tools, path.text, &path, loader, module_type, by)?;
         if self.compiles(path.text, &module) {
@@ -606,36 +607,34 @@ fn transpile(
     loader: Loader,
     module_type: ModuleType,
 ) -> Option<Module> {
-    let (arena, macro_load_states) = (Arena::new(), Default::default());
+    let arena = Arena::new();
     let mut ast_memory = ASTMemoryAllocator::borrowing(&arena);
     let _ast_scope = ast_memory.enter();
     let mut cache = RuntimeTranspilerCache::default();
     let transpiler = &mut *tools.transpiler;
-    // SAFETY: the log is this thread's (`copy_of`), and nothing borrows from it.
-    let log = unsafe { &mut *transpiler.log };
-    *log = bun_ast::Log::init();
+    let log = transpiler.log();
+    log.replace(bun_ast::Log::init());
     let mut file = None;
+    let mut data_url_body = Vec::new();
     let options = &transpiler.options;
     let parse_options = ParseOptions {
         arena: &arena,
+        log,
         path: *path,
         loader,
         dirname_fd: bun_sys::Fd::INVALID,
         file_descriptor: None,
         opened_file: Some(&mut file),
         macro_remappings: Default::default(),
-        macro_js_ctx: bun_bundler::transpiler::default_macro_js_value(),
-        macro_load_states: &macro_load_states,
+        macro_last_argument: None,
         jsx: options.jsx.clone(),
-        emit_decorator_metadata: options.emit_decorator_metadata,
-        experimental_decorators: options.experimental_decorators,
-        use_define_for_class_fields: options.use_define_for_class_fields,
+        ts_config: options.ts_config,
         virtual_source,
-        replace_exports: Default::default(),
+        data_url_body: Some(&mut data_url_body),
+        replace_exports: None,
         dont_bundle_twice: true,
         allow_commonjs: true,
-        inject_jest_globals: false,
-        is_test_entry_point: false,
+        test_role: bun_ast::runtime::TestRunRole::None,
         set_breakpoint_on_first_line: false,
         runtime_transpiler_cache: match RuntimeTranspilerCache::is_disabled() {
             true => None,
@@ -646,11 +645,8 @@ fn transpile(
         keep_json_and_toml_as_one_statement: true,
         allow_bytecode_cache: true,
     };
-    let mut parsed = transpiler
-        .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None)?;
-    // SAFETY: as above.
-    let has_errors = unsafe { (*transpiler.log).errors > 0 };
-    if has_errors
+    let mut parsed = transpiler.parse_maybe_return_file_only::<false>(parse_options, None)?;
+    if log.has_errors()
         || parsed.empty
         || parsed.loader != loader
         || !matches!(parsed.already_bundled, AlreadyBundled::None)
@@ -660,14 +656,25 @@ fn transpile(
     let (mut code, printed, mappings) = match cache.entry.take() {
         Some(mut entry) => (
             core::mem::take(&mut entry.output_code),
-            PrintedAst::cached(entry.metadata.module_type == CacheModuleType::Cjs),
+            PrintedAst::cached(if entry.metadata.module_type == CacheModuleType::Cjs {
+                ModuleSystem::CommonJs
+            } else {
+                ModuleSystem::Esm
+            }),
             core::mem::take(&mut entry.sourcemap).into_vec(),
         ),
         None => {
             let (origin, format) = (Default::default(), ImportPathFormat::AbsolutePath);
-            (transpiler.linker)
-                .link::<false, true>(&transpiler.options, path, &mut parsed, &origin, format)
-                .ok()?;
+            let options = &transpiler.options;
+            bun_bundler::Linker::link::<false, true>(
+                log,
+                options,
+                path,
+                &mut parsed,
+                &origin,
+                format,
+            )
+            .ok()?;
             let printed = PrintedAst::new(&parsed.ast);
             let chunk = Cell::new(None);
             tools.printer.ctx.reset();
@@ -675,6 +682,7 @@ fn transpile(
             transpiler
                 .print_with_source_map(&arena, parsed, &mut tools.printer, format, &chunk, None)
                 .ok()?;
+            drop(data_url_body);
             let code = tools.printer.ctx.get_written();
             let mappings = chunk.take().map_or_else(Vec::new, |it| it.buffer.list);
             cache.put(code, &mappings, None).ok()?;

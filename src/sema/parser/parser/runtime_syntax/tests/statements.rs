@@ -47,8 +47,12 @@ fn directives() {
         let is_directive = |it: &&Stmt| matches!(it.kind, StmtKind::Directive { .. });
         let found = file.stmts.iter().filter(is_directive).count();
         assert_eq!(found, directives, "{text}");
-        assert_eq!(file.fns[0].is_strict, is_strict, "{text}");
-        assert_eq!(file.fns[0].is_strict_by_syntax, is_strict, "{text}");
+        assert_eq!(file.fns[0].is_strict(), is_strict, "{text}");
+        assert_eq!(
+            file.fns[0].strictness == Strictness::BySyntax,
+            is_strict,
+            "{text}"
+        );
     }
 }
 
@@ -71,12 +75,11 @@ fn directives_of_file() {
             .map(|directive| atom_text(&atoms, directive.1))
             .collect();
         assert_eq!(found, raws, "{text}");
-        assert_eq!(file.is_strict, is_strict, "{text}");
-        assert_eq!(file.is_strict_by_syntax, is_strict, "{text}");
+        assert_eq!(file.is_strict(), is_strict, "{text}");
+        assert_eq!(file.strictness == Strictness::BySyntax, is_strict, "{text}");
     }
     let json = Options {
-        is_javascript: true,
-        is_json: true,
+        language: Language::Json,
         ..typescript()
     };
     let (file, _) = parsed(r#""use strict""#, json);
@@ -132,7 +135,7 @@ fn directives_of_compiled_file() {
             .map(|directive| atom_text(&atoms, directive.1))
             .collect();
         assert_eq!(found, values, "{text}");
-        assert_eq!(file.is_strict_by_syntax, is_strict, "{text}");
+        assert_eq!(file.strictness == Strictness::BySyntax, is_strict, "{text}");
     }
     for text in [r#""use strict" as any;"#, r#"("use strict");"#] {
         let (file, _) = parsed(text, typescript());
@@ -157,7 +160,7 @@ fn directives_of_file_under_the_mark_of_the_transpiler() {
     ] {
         let (file, _) = parsed(text, compiled_javascript());
         assert_eq!(file.directives(file.body).count(), directives, "{text}");
-        assert_eq!(file.is_strict_by_syntax, is_strict, "{text}");
+        assert_eq!(file.strictness == Strictness::BySyntax, is_strict, "{text}");
     }
 }
 
@@ -232,7 +235,7 @@ fn module_declaration_makes_file_strict() {
         ("import.meta", javascript, false),
     ] {
         let (file, _) = parsed(text, options);
-        assert_eq!(file.is_strict_by_syntax, is_strict, "{text}");
+        assert_eq!(file.strictness == Strictness::BySyntax, is_strict, "{text}");
     }
 }
 
@@ -355,7 +358,7 @@ fn diagnostic_classes() {
 #[test]
 fn type_annotation_in_javascript() {
     let javascript = Options {
-        is_javascript: true,
+        language: Language::Js,
         ..typescript()
     };
     let (file, _) = parsed("let a: number;", javascript);
@@ -380,7 +383,7 @@ fn count_of_oxc(file: &FileBuilder, code: u32) -> usize {
 
 fn ambient_statement_errors(text: &str) -> usize {
     let options = Options {
-        is_declaration_file: true,
+        language: Language::Declaration,
         ..typescript()
     };
     let (mut file, _) = parsed(text, options);
@@ -418,5 +421,25 @@ fn return_in_with_in_static_block() {
         ("class A { static { with (a) (() => { return; }); } }", 0),
     ] {
         assert_eq!(static_block_return_errors(text), errors, "{text}");
+    }
+}
+
+#[test]
+fn let_and_static_as_names_at_the_end_of_a_line() {
+    for (text, statements) in [
+        ("let\nif (a) b", 3),
+        ("let\nreturn_", 1),
+        ("let\nfunction f() {}", 2),
+        ("let\nclass A {}", 2),
+        ("let\nvar a", 2),
+        ("let\nfor (;;) a", 3),
+        ("static\nvar a", 2),
+        ("static\nlet a", 2),
+        ("static\nfunction f() {}", 2),
+        ("static\nasync function f() {}", 2),
+        ("public\nstatic\nclass A {}", 3),
+    ] {
+        let (file, _) = parsed(text, compiled_javascript());
+        assert_eq!(file.stmts.len(), statements, "{text}");
     }
 }

@@ -6,20 +6,15 @@
 //! `bun_io`**. SQL-specific helpers that `bun_jsc` doesn't expose at
 //! this tier are provided as extension traits ([`JSGlobalObjectSqlExt`],
 //! [`VirtualMachineSqlExt`]).
-//!
-//! [`RareData`] here is the **per-VM SQL state** (`mysql_context` /
-//! `postgresql_context`) that `bun_runtime::jsc_hooks::RuntimeState` owns by
-//! value — it is *not* a view of `bun_jsc::rare_data::RareData` (which holds
-//! the per-protocol `SocketGroup`s and is reached via the inherent
-//! `VirtualMachine::rare_data()`).
 
 #![warn(unused_must_use)]
 
 use core::cell::Cell;
 use core::ffi::c_void;
-use core::marker::PhantomData;
 use core::ptr::NonNull;
 
+use bun_jsc::bindgen::{Callable, JsHeap, JsLocal};
+use bun_jsc::webcore::GlobalScope;
 pub use bun_jsc::{
     ErrorBuilder, ErrorCode, ExternColumnIdentifier, GlobalRef, JSArrayIterator, JSGlobalObject,
     JSObject, JSType, JSValue, JsCell, JsError, JsRef, JsResult, MarkedArgumentBuffer, StringJsc,
@@ -74,6 +69,41 @@ pub(crate) fn create_sql_error(
     })
 }
 
+pub(crate) use bun_jsc::webcore::SqlCallback;
+
+/// The function that `init` stored for `global`, the realm of the connection or query. `init` ran
+/// when the adapter loaded there, which is before the realm could make either.
+pub(crate) fn realm_callback(global: &JSGlobalObject, callback: SqlCallback) -> JsResult<JSValue> {
+    let function = GlobalScope::sql_callback(JsHeap::from_global(global), callback);
+    debug_assert!(
+        function.is_some(),
+        "the realm's bun:sql adapter did not call init"
+    );
+    function.map(JsLocal::to_js).ok_or(JsError::Terminated)
+}
+
+/// `init` of postgres.bind.ts.
+pub(crate) fn init_postgres<'a>(
+    heap: &JsHeap<'a>,
+    on_resolve_query: JsLocal<'a, Callable>,
+    on_reject_query: JsLocal<'a, Callable>,
+    array_literal: JsLocal<'a, Callable>,
+) {
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresResolveQuery, on_resolve_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresRejectQuery, on_reject_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::PostgresArrayLiteral, array_literal);
+}
+
+/// `init` of mysql.bind.ts.
+pub(crate) fn init_mysql<'a>(
+    heap: &JsHeap<'a>,
+    on_resolve_query: JsLocal<'a, Callable>,
+    on_reject_query: JsLocal<'a, Callable>,
+) {
+    GlobalScope::set_sql_callback(heap, SqlCallback::MySQLResolveQuery, on_resolve_query);
+    GlobalScope::set_sql_callback(heap, SqlCallback::MySQLRejectQuery, on_reject_query);
+}
+
 pub use bun_jsc::system_error::verify_error_to_js;
 
 // The same as `bun_runtime::socket::uws_jsc::create_bun_socket_error_to_js`: importing that one
@@ -85,20 +115,9 @@ pub use bun_jsc::system_error::verify_error_to_js;
 fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     bun_boringssl_sys::ERR_clear_error();
 
-    const PREFIX: &[u8] = b"BoringSSL ";
-    let mut outbuf = [0u8; 128 + 1 + PREFIX.len()];
-    outbuf[..PREFIX.len()].copy_from_slice(PREFIX);
-    let message_buf = &mut outbuf[PREFIX.len()..];
-    // SAFETY: `message_buf` is a valid writable buffer of `message_buf.len()` bytes.
-    unsafe {
-        bun_boringssl_sys::ERR_error_string_n(
-            err_code,
-            message_buf.as_mut_ptr().cast::<core::ffi::c_char>(),
-            message_buf.len(),
-        );
-    }
-    let error_message: &[u8] = bun_core::slice_to_nul(&outbuf[..]);
-    if error_message.len() == PREFIX.len() {
+    let mut outbuf = [0u8; 128 + 1];
+    let error_message = bun_boringssl_sys::error_string(err_code, &mut outbuf);
+    if error_message.is_empty() {
         return global
             .err(
                 ErrorCode::BORINGSSL,
@@ -109,7 +128,7 @@ fn boringssl_err_to_js(global: &JSGlobalObject, err_code: u32) -> JSValue {
     global
         .err(
             ErrorCode::BORINGSSL,
-            format_args!("{}", bstr::BStr::new(error_message)),
+            format_args!("BoringSSL {}", bstr::BStr::new(error_message)),
         )
         .to_js()
 }
@@ -170,27 +189,19 @@ impl JSGlobalObjectSqlExt for JSGlobalObject {
 pub use bun_jsc::event_loop::EventLoop;
 pub use bun_jsc::virtual_machine::VirtualMachine;
 
-// `bun_runtime` owns the per-VM `RuntimeState` (SSLContextCache, SSLConfig parser) and
-// depends on this crate, so importing it would be a cycle. This crate defines the table of
+// `bun_runtime` owns the SSLConfig parser and depends on this crate, so importing it would be a
+// cycle. This crate defines the table of
 // function pointers, `bun_runtime::hw_exports::sql_hooks` the one instance.
 pub struct SqlRuntimeHooks {
-    /// `&runtime_state().sql_rare` — this crate's [`RareData`] storage.
-    pub sql_rare: fn(&VirtualMachine) -> &RareData,
-    /// `SSLContextCache::getOrCreateOpts` — digest-keyed weak `SSL_CTX*` cache.
-    pub ssl_ctx_get_or_create: fn(
-        opts: &bun_uws::us_bun_socket_context_options_t,
-        err: &mut bun_uws::create_bun_socket_error_t,
-    ) -> Option<OwnedSslCtx>,
-    /// `SSLConfig::fromJS` — parse a JS TLS-options object. `None` if it held no TLS config, or threw.
+    /// Parses a JS TLS-options object. `None` if it threw.
     pub ssl_config_from_js: fn(&JSGlobalObject, JSValue) -> Option<Box<bun_http::SSLConfig>>,
 }
 
-unsafe extern "Rust" {
-    /// The single `&'static` instance, defined `#[no_mangle]` in
+bun_core::declare_linked! {
+    /// The single `&'static` instance, defined in
     /// `bun_runtime::hw_exports::sql_hooks`. Link-time resolved — no
-    /// `AtomicPtr`, no init-order hazard. Immutable POD vtable, so reading it
-    /// has no preconditions beyond the link succeeding → `safe static`.
-    safe static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
+    /// `AtomicPtr`, no init-order hazard.
+    static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks;
 }
 
 #[inline]
@@ -198,55 +209,22 @@ fn hooks() -> &'static SqlRuntimeHooks {
     &__BUN_SQL_RUNTIME_HOOKS
 }
 
-/// Per-VM SQL state — the concrete crate::mysql::MySQLContext /
-/// crate::postgres::PostgresSQLContext.
-/// The bun_jsc::rare_data::RareData slots for these are opaque
-/// (cycle break: bun_jsc cannot name bun_sql_jsc types), so the storage lives
-/// in bun_runtime::jsc_hooks::RuntimeState.sql_rare and is reached via
-/// [VirtualMachineSqlExt::sql_state].
-#[repr(C)]
-#[derive(Default)]
-pub struct RareData {
-    pub mysql_context: JsCell<crate::mysql::MySQLContext>,
-    pub postgresql_context: JsCell<crate::postgres::PostgresSQLContext>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-impl RareData {
-    /// The functions that the `bun:sql` of a realm handed over are functions of that realm, and
-    /// keep it alive. The next realm that loads `bun:sql` hands over its own.
-    pub fn forget_callbacks(&self) {
-        self.mysql_context.with_mut(|c| *c = Default::default());
-        self.postgresql_context
-            .with_mut(|c| *c = Default::default());
-    }
-}
-
-/// SQL-specific accessors on [VirtualMachine] for state owned by the
-/// higher-tier bun_runtime::jsc_hooks::RuntimeState.
+/// SQL-specific accessors on [VirtualMachine].
 pub(crate) trait VirtualMachineSqlExt {
-    /// RareData.{mysql,postgresql}_context. Named sql_state to avoid
-    /// shadowing the inherent VirtualMachine::rare_data() (which returns the
-    /// bun_jsc RareData holding the per-protocol SocketGroups).
-    fn sql_state(&self) -> &RareData;
     /// bun_io::EventLoopCtx for the JS-thread VM, for KeepAlive::{ref_,unref}.
     fn vm_ctx(&self) -> bun_io::EventLoopCtx;
     /// `context`'s per-protocol uws [`bun_uws::SocketGroup`], for a new connection its script opens.
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
     /// See [`Self::postgres_socket_group`].
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup;
+    ) -> bun_uws::InitializedGroup<'a>;
 }
 impl VirtualMachineSqlExt for VirtualMachine {
-    #[inline]
-    fn sql_state(&self) -> &RareData {
-        (hooks().sql_rare)(self)
-    }
     #[inline]
     fn vm_ctx(&self) -> bun_io::EventLoopCtx {
         bun_io::js_vm_ctx()
@@ -255,7 +233,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn postgres_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .postgres_group::<SSL>(loop_)
@@ -264,7 +242,7 @@ impl VirtualMachineSqlExt for VirtualMachine {
     fn mysql_socket_group<'a, const SSL: bool>(
         &'a self,
         context: &'a bun_jsc::ScriptExecutionContext,
-    ) -> &'a bun_uws::SocketGroup {
+    ) -> bun_uws::InitializedGroup<'a> {
         let loop_ = self.uws_loop();
         self.client_socket_groups_in(context)
             .mysql_group::<SSL>(loop_)
@@ -320,7 +298,7 @@ pub mod api {
     pub mod server_config {
         use super::*;
 
-        /// `None`: no TLS options were given.
+        /// `None` is a connection without TLS.
         #[derive(Default)]
         pub struct SSLConfig(Option<Box<bun_http::SSLConfig>>);
 
@@ -354,40 +332,19 @@ pub mod api {
             }
 
             pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-                let config = (hooks().ssl_config_from_js)(global, value);
-                if global.has_exception() {
-                    debug_assert!(config.is_none());
-                    return Err(JsError::Thrown);
-                }
-                Ok(Self(config))
+                let config = (hooks().ssl_config_from_js)(global, value).ok_or(JsError::Thrown)?;
+                Ok(Self(Some(config)))
             }
 
             /// `SSLConfig.asUSocketsForClientVerification` — projects to the
             /// `#[repr(C)]` `us_bun_socket_context_options_t` for client mode
             /// (request_cert=1, reject_unauthorized=0; SQL re-verifies hostname
-            /// itself). Returns `Default` for the empty/`tls:true` config.
+            /// itself).
             pub(crate) fn as_usockets_for_client_verification(
                 &self,
-            ) -> bun_uws::us_bun_socket_context_options_t {
-                match &self.0 {
-                    None => bun_uws::us_bun_socket_context_options_t {
-                        request_cert: 1,
-                        reject_unauthorized: 0,
-                        ..Default::default()
-                    },
-                    Some(config) => config.as_usockets_for_client_verification(),
-                }
+            ) -> Option<bun_uws::us_bun_socket_context_options_t<'_>> {
+                Some(self.0.as_ref()?.as_usockets_for_client_verification())
             }
         }
     }
-}
-
-use bun_boringssl_sys::OwnedSslCtx;
-
-/// The `SSL_CTX` for `opts` from the `SSLContextCache` of this thread's VM.
-pub(crate) fn ssl_ctx_get_or_create(
-    opts: &bun_uws::us_bun_socket_context_options_t,
-    err: &mut bun_uws::create_bun_socket_error_t,
-) -> Option<OwnedSslCtx> {
-    (hooks().ssl_ctx_get_or_create)(opts, err)
 }

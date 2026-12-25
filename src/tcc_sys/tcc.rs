@@ -1,15 +1,14 @@
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-use bun_core::ZStr;
+use bun_core::{CStrRef, ZStr};
+use bun_ptr::CellExt as _;
 
 pub use State as TCCState;
 
-/// Raw C error callback signature: `void (*)(void *opaque, const char *msg)`
-pub type TCCErrorFunc = Option<unsafe extern "C" fn(opaque: *mut c_void, msg: *const c_char)>;
-
-/// Typed error callback signature for a given context type.
-pub type ErrorFunc<Ctx> = unsafe extern "C" fn(ctx: *mut Ctx, msg: *const c_char);
+type TCCErrorFunc = extern "C" fn(messages: &ErrorMessages, msg: CStrRef<'_>);
 
 // `libtcc.a` is only built where `cfg.tinycc` is true (`scripts/build/config.ts`):
 // not Android, not FreeBSD (the vendored fork doesn't support those targets).
@@ -62,23 +61,24 @@ macro_rules! tcc_externs {
 static LIBTCC_LOCK: bun_core::Mutex<()> = bun_core::Mutex::new(());
 
 tcc_externs! {
-    fn tcc_new() -> *mut TCCState;
+    fn tcc_new() -> Option<OwnedState>;
     fn tcc_delete(s: *mut TCCState);
-    fn tcc_set_error_func(s: *mut TCCState, error_opaque: *mut c_void, error_func: TCCErrorFunc);
+    #[expect(improper_ctypes, reason = "C only passes `error_opaque` back to `error_func`")]
+    fn tcc_set_error_func(s: &TCCState, error_opaque: &ErrorMessages, error_func: TCCErrorFunc);
     // NOTE: tcc_get_error_func / tcc_get_error_opaque were removed from the libtcc public API
     // (not present in vendor/tinycc/libtcc.h). Do not declare them here —
     // referencing them would fail to link.
-    fn tcc_set_options(s: *mut TCCState, str_: *const c_char) -> c_int;
-    fn tcc_add_sysinclude_path(s: *mut TCCState, pathname: *const c_char) -> c_int;
-    fn tcc_define_symbol(s: *mut TCCState, sym: *const c_char, value: *const c_char);
-    fn tcc_add_file(s: *mut TCCState, filename: *const c_char) -> c_int;
-    fn tcc_compile_string(s: *mut TCCState, buf: *const c_char) -> c_int;
-    fn tcc_set_output_type(s: *mut TCCState, output_type: c_int) -> c_int;
-    fn tcc_add_library_path(s: *mut TCCState, pathname: *const c_char) -> c_int;
-    fn tcc_add_library(s: *mut TCCState, libraryname: *const c_char) -> c_int;
-    fn tcc_add_symbol(s: *mut TCCState, name: *const c_char, val: *const c_void) -> c_int;
-    fn tcc_relocate(s1: *mut TCCState) -> c_int;
-    fn tcc_get_symbol(s: *mut TCCState, name: *const c_char) -> *mut c_void;
+    fn tcc_set_options(s: &TCCState, str_: *const c_char) -> c_int;
+    fn tcc_add_sysinclude_path(s: &TCCState, pathname: *const c_char) -> c_int;
+    fn tcc_define_symbol(s: &TCCState, sym: *const c_char, value: *const c_char);
+    fn tcc_add_file(s: &TCCState, filename: *const c_char) -> c_int;
+    fn tcc_compile_string(s: &TCCState, buf: *const c_char) -> c_int;
+    fn tcc_set_output_type(s: &TCCState, output_type: c_int) -> c_int;
+    fn tcc_add_library_path(s: &TCCState, pathname: *const c_char) -> c_int;
+    fn tcc_add_library(s: &TCCState, libraryname: *const c_char) -> c_int;
+    fn tcc_add_symbol(s: &TCCState, name: *const c_char, val: *const c_void) -> c_int;
+    fn tcc_relocate(s1: &TCCState) -> c_int;
+    fn tcc_get_symbol(s: &TCCState, name: *const c_char) -> *mut c_void;
 }
 
 const TCC_OUTPUT_MEMORY: c_int = 1;
@@ -134,62 +134,65 @@ pub enum OutputFormat {
     Preprocess = TCC_OUTPUT_PREPROCESS as _,
 }
 
-// Nominal type for some registered symbol. Used to force pointer-cast usage without
-// allowing for interop with other APIs taking `*mut c_void` pointers.
-bun_opaque::opaque_ffi! { pub struct Symbol; }
-
-bun_opaque::opaque_ffi! {
-    /// Opaque TinyCC compilation state, owned by [`OwnedState`].
+bun_opaque::opaque_handle! {
+    /// Opaque TinyCC compilation state, owned by a [`CompilationContext`], then by [`CompiledCode`].
     pub struct State;
 }
 
-pub struct ConfigErr<ErrCtx> {
-    pub ctx: Option<*mut ErrCtx>,
-    pub handler: unsafe extern "C" fn(*mut ErrCtx, *const c_char),
+/// The errors and warnings of a [`CompilationContext`], oldest first.
+pub type ErrorMessages = Cell<Vec<Box<[u8]>>>;
+
+extern "C" fn on_tcc_error(messages: &ErrorMessages, msg: CStrRef<'_>) {
+    let msg = msg.to_cstr().to_bytes();
+    // TinyCC sometimes puts garbage in front of the message.
+    let start = msg.iter().position(u8::is_ascii_graphic);
+    messages.with_taken(|messages| messages.push(msg[start.unwrap_or(msg.len())..].into()));
 }
 
-pub struct Config<'a, ErrCtx> {
+pub struct Config<'a> {
     pub options: Option<&'a ZStr>,
     pub output_type: OutputFormat,
-    pub err: ConfigErr<ErrCtx>,
 }
 
-/// Owns a compilation context and the code it relocated.
-pub struct OwnedState(NonNull<State>);
-
-impl core::ops::Deref for OwnedState {
-    type Target = State;
-    fn deref(&self) -> &State {
-        State::opaque_ref(self.0.as_ptr())
-    }
+bun_opaque::owned_handle! {
+    OwnedState(State) => tcc_delete;
 }
 
-impl core::ops::DerefMut for OwnedState {
-    fn deref_mut(&mut self) -> &mut State {
-        State::opaque_mut(self.0.as_ptr())
-    }
-}
+/// Owns the [`State`] that holds the relocated code.
+pub struct CompiledCode(OwnedState);
 
-impl Drop for OwnedState {
-    fn drop(&mut self) {
-        // SAFETY: a `tcc_new` handle, deleted once.
-        unsafe { tcc_delete(self.0.as_ptr()) }
-    }
-}
-
-impl OwnedState {
+impl CompiledCode {
     /// Keeps the compiled code mapped for the life of the process.
     pub fn leak(self) {
-        let _ = core::mem::ManuallyDrop::new(self);
+        let _ = core::mem::ManuallyDrop::new(self.0);
+    }
+}
+
+/// Reports to the `ErrorMessages` it borrows.
+pub struct CompilationContext<'a> {
+    state: OwnedState,
+    _marker: PhantomData<&'a ErrorMessages>,
+}
+
+impl core::ops::Deref for CompilationContext<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl<'a> CompilationContext<'a> {
+    pub fn into_compiled_code(self) -> CompiledCode {
+        CompiledCode(self.state)
     }
 
     /// Create and initialize a new TCC compilation context
-    pub fn init<ErrCtx, const VALIDATE_OPTIONS: bool>(
-        config: &Config<'_, ErrCtx>,
+    pub fn init<const VALIDATE_OPTIONS: bool>(
+        config: &Config<'_>,
+        messages: &'a ErrorMessages,
     ) -> Result<Self, Error> {
         // SAFETY: tcc_new has no preconditions.
-        let state = NonNull::new(unsafe { tcc_new() }).ok_or(bun_alloc::AllocError)?;
-        let mut state = Self(state);
+        let state = unsafe { tcc_new() }.ok_or(bun_alloc::AllocError)?;
 
         // setOutputType has side effects that are conditional on existing
         // options, so this must be called after setOptions
@@ -207,8 +210,9 @@ impl OwnedState {
         }
 
         // register error handler first so that other methods can stick error
-        // data in the context
-        state.set_error_func(config.err.ctx, config.err.handler);
+        // data in `messages`
+        // SAFETY: only `init` and `Self`, which borrow `messages`, call what can report. `tcc_delete` reports nothing.
+        unsafe { tcc_set_error_func(&state, messages, on_tcc_error) };
 
         if VALIDATE_OPTIONS {
             if let Some(options) = config.options {
@@ -218,37 +222,20 @@ impl OwnedState {
 
         state.set_output_type(config.output_type)?;
 
-        Ok(state)
+        Ok(Self {
+            state,
+            _marker: PhantomData,
+        })
     }
 }
 
 impl State {
-    /// Set error/warning display callback
-    pub(crate) fn set_error_func<Context>(
-        &mut self,
-        error_opaque: Option<*mut Context>,
-        error_func: ErrorFunc<Context>,
-    ) {
-        // SAFETY: ErrorFunc<Context> is ABI-identical to the untyped TCCErrorFunc inner fn
-        // (both `extern "C" fn(*mut _, *const c_char)`, differing only in the opaque
-        // pointee type).
-        let erased: TCCErrorFunc = Some(unsafe {
-            bun_ptr::cast_fn_ptr::<
-                ErrorFunc<Context>,
-                unsafe extern "C" fn(*mut c_void, *const c_char),
-            >(error_func)
-        });
-        let opaque = error_opaque.map_or(core::ptr::null_mut(), |p| p.cast::<c_void>());
-        // SAFETY: self is a valid *mut TCCState.
-        unsafe { tcc_set_error_func(self, opaque, erased) }
-    }
-
     // NOTE: get_error_func / get_error_opaque wrappers removed — the underlying
     // tcc_get_error_func / tcc_get_error_opaque symbols were dropped from the vendored
     // libtcc.h and would fail to link if referenced.
 
     /// Set options as from command line (multiple supported)
-    pub(crate) fn set_options(&mut self, str_: &ZStr) -> Result<(), Error> {
+    pub(crate) fn set_options(&self, str_: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; str_ is NUL-terminated.
         if unsafe { tcc_set_options(self, str_.as_ptr()) } != 0 {
             return Err(Error::InvalidOptions);
@@ -259,7 +246,7 @@ impl State {
     // ======================== Preprocessor ========================
 
     /// Add in system include path
-    pub fn add_sys_include_path(&mut self, pathname: &ZStr) -> Result<(), Error> {
+    pub fn add_sys_include_path(&self, pathname: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; pathname is NUL-terminated.
         if unsafe { tcc_add_sysinclude_path(self, pathname.as_ptr()) } != 0 {
             return Err(Error::InvalidIncludePath);
@@ -272,7 +259,7 @@ impl State {
     /// ```c
     /// #define sym value
     /// ```
-    pub fn define_symbol(&mut self, sym: &ZStr, value: &ZStr) {
+    pub fn define_symbol(&self, sym: &ZStr, value: &ZStr) {
         // SAFETY: self is a valid *mut TCCState; sym/value are NUL-terminated.
         unsafe { tcc_define_symbol(self, sym.as_ptr(), value.as_ptr()) }
     }
@@ -281,30 +268,13 @@ impl State {
     ///
     /// ## Example
     /// ```ignore
-    /// state.define_symbols(&[("foo", 1), ("baz", 42)]);
+    /// state.define_symbols(&[(zstr!("foo"), 1), (zstr!("baz"), 42)]);
     /// ```
-    pub fn define_symbols(&mut self, symbols: &[(&str, i64)]) {
-        let mut buf = [0u8; 256];
+    pub fn define_symbols(&self, symbols: &[(&ZStr, i64)]) {
+        let mut buf = [0u8; "-9223372036854775808\0".len()];
         for &(name, value) in symbols {
-            // Copy the name into the stack buffer to NUL-terminate it for the C ABI.
-            let name_len = name.len();
-            debug_assert!(name_len < buf.len());
-            buf[..name_len].copy_from_slice(name.as_bytes());
-            buf[name_len] = 0;
-            let sym_ptr = buf.as_ptr().cast::<c_char>();
-
-            let mut ibuf = bun_core::fmt::ItoaBuf::new();
-            let digits = bun_core::fmt::itoa(&mut ibuf, value);
-            let val_off = name_len + 1;
-            let val_end = val_off + digits.len();
-            debug_assert!(val_end < buf.len());
-            buf[val_off..val_end].copy_from_slice(digits);
-            buf[val_end] = 0;
-            let val_ptr = buf[val_off..].as_ptr().cast::<c_char>();
-
-            // SAFETY: self is a valid *mut TCCState; both buffer regions are NUL-terminated and
-            // outlive the FFI call (tcc_define_symbol copies its arguments).
-            unsafe { tcc_define_symbol(self, sym_ptr, val_ptr) }
+            let len = bun_core::fmt::print_int(&mut buf, value);
+            self.define_symbol(name, ZStr::nul_terminate(&mut buf, len));
         }
     }
 
@@ -315,7 +285,7 @@ impl State {
     /// ## Errors
     /// - File not found
     /// - Syntax/formatting error
-    pub fn add_file(&mut self, filename: &ZStr) -> Result<(), Error> {
+    pub fn add_file(&self, filename: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; filename is NUL-terminated.
         if unsafe { tcc_add_file(self, filename.as_ptr()) } != 0 {
             return Err(Error::CompileError);
@@ -324,7 +294,7 @@ impl State {
     }
 
     /// Compile a string containing a C source.
-    pub fn compile_string(&mut self, buf: &ZStr) -> Result<(), Error> {
+    pub fn compile_string(&self, buf: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; buf is NUL-terminated.
         if unsafe { tcc_compile_string(self, buf.as_ptr()) } != 0 {
             return Err(Error::CompileError);
@@ -335,7 +305,7 @@ impl State {
     // ======================== Linking Commands ========================
 
     /// Set output type. MUST BE CALLED before any compilation
-    pub(crate) fn set_output_type(&mut self, output_type: OutputFormat) -> Result<(), Error> {
+    pub(crate) fn set_output_type(&self, output_type: OutputFormat) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState.
         if unsafe { tcc_set_output_type(self, output_type as c_int) } == -1 {
             return Err(Error::InvalidOutputType);
@@ -344,7 +314,7 @@ impl State {
     }
 
     /// Add a library. Equivalent to `-Lpath` option
-    pub fn add_library_path(&mut self, pathname: &ZStr) -> Result<(), Error> {
+    pub fn add_library_path(&self, pathname: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; pathname is NUL-terminated.
         if unsafe { tcc_add_library_path(self, pathname.as_ptr()) } != 0 {
             return Err(Error::InvalidLibraryPath);
@@ -353,7 +323,7 @@ impl State {
     }
 
     /// Add a library. The library name is the same as the argument of the `-l` option
-    pub fn add_library(&mut self, libraryname: &ZStr) -> Result<(), Error> {
+    pub fn add_library(&self, libraryname: &ZStr) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; libraryname is NUL-terminated.
         if unsafe { tcc_add_library(self, libraryname.as_ptr()) } != 0 {
             return Err(Error::InvalidLibraryPath);
@@ -365,7 +335,7 @@ impl State {
     /// address and never dereferenced here; it must remain valid for any JIT'd
     /// code that calls it (same precondition as `add_symbols`).
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn add_symbol(&mut self, name: &ZStr, val: *const c_void) -> Result<(), Error> {
+    pub fn add_symbol(&self, name: &ZStr, val: *const c_void) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState; name is NUL-terminated; val is an opaque address.
         if unsafe { tcc_add_symbol(self, name.as_ptr(), val) } != 0 {
             return Err(Error::InvalidSymbol);
@@ -382,19 +352,14 @@ impl State {
     ///     ("sub", sub as *const c_void),
     /// ])?;
     /// ```
-    pub fn add_symbols(&mut self, symbols: &[(&str, *const c_void)]) -> Result<(), Error> {
+    pub fn add_symbols(&self, symbols: &[(&str, *const c_void)]) -> Result<(), Error> {
         // Copy each name into a stack buffer to NUL-terminate it for the C ABI.
         let mut buf = [0u8; 256];
         for &(name, val) in symbols {
             let len = name.len();
             debug_assert!(len < buf.len());
             buf[..len].copy_from_slice(name.as_bytes());
-            buf[len] = 0;
-            // SAFETY: self is a valid *mut TCCState; buf[..=len] is NUL-terminated and outlives
-            // the FFI call (tcc_add_symbol copies the name); val is an opaque address.
-            if unsafe { tcc_add_symbol(self, buf.as_ptr().cast::<c_char>(), val) } != 0 {
-                return Err(Error::InvalidSymbol);
-            }
+            self.add_symbol(ZStr::nul_terminate(&mut buf, len), val)?;
         }
         Ok(())
     }
@@ -402,7 +367,7 @@ impl State {
     /// Do all relocations (needed before using `get_symbol`)
     /// Memory is allocated and managed internally by TinyCC.
     /// Returns Ok on success, error on failure.
-    pub fn relocate(&mut self) -> Result<(), Error> {
+    pub fn relocate(&self) -> Result<(), Error> {
         // SAFETY: self is a valid *mut TCCState.
         let ret = unsafe { tcc_relocate(self) };
         if ret < 0 {
@@ -412,8 +377,8 @@ impl State {
     }
 
     /// Return symbol value or NULL if not found
-    pub fn get_symbol(&mut self, name: &ZStr) -> Option<NonNull<Symbol>> {
+    pub fn get_symbol(&self, name: &ZStr) -> Option<NonNull<c_void>> {
         // SAFETY: self is a valid *mut TCCState; name is NUL-terminated.
-        NonNull::new(unsafe { tcc_get_symbol(self, name.as_ptr()) }.cast::<Symbol>())
+        NonNull::new(unsafe { tcc_get_symbol(self, name.as_ptr()) })
     }
 }

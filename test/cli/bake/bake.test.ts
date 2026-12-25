@@ -1,10 +1,12 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { rmSync, symlinkSync } from "node:fs";
+import { bunEnv, bunExe, isWindows, nodeExe, normalizeBunSnapshot, tempDir, tls } from "harness";
+import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const env = { ...bunEnv, BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1", NO_COLOR: "1" };
+
+const clientFixture = join(import.meta.dir, "../../bake/client-fixture.mjs");
 
 const page = `<!doctype html><html><body></body></html>`;
 
@@ -17,7 +19,7 @@ async function getServerUrl(proc: Subprocess<"ignore", "pipe", "pipe">) {
   let text = "";
   for await (const chunk of proc.stdout) {
     text += decoder.decode(chunk, { stream: true });
-    const url = text.match(/url: (http:\/\/\S+)/)?.[1];
+    const url = text.match(/url: (https?:\/\/\S+)/)?.[1];
     if (url) return url;
   }
   throw new Error("No server URL in stdout:\n" + text + "\nstderr:\n" + (await proc.stderr.text()));
@@ -26,6 +28,13 @@ async function getServerUrl(proc: Subprocess<"ignore", "pipe", "pipe">) {
 async function get(url: string, path: string) {
   const res = await fetch(new URL(path, url));
   return `${res.status} ${await res.text()}`;
+}
+
+/** One write. `Bun.write()` writes and then truncates, and a process that starts again between the two reads half of each. */
+async function save(path: string, contents: string) {
+  const size = statSync(path, { throwIfNoEntry: false })?.size;
+  if (size === undefined) await Bun.write(path, contents);
+  else writeFileSync(path, contents.padEnd(size), { flag: "r+" });
 }
 
 function spawnBake(dir: string, args: string[]) {
@@ -76,6 +85,24 @@ test.concurrent("bun bake takes a flag's value as the next argument", async () =
 
   expect(new URL(url).hostname).toBe("localhost");
   expect(await get(url, "/")).toStartWith("200 ");
+});
+
+test.concurrent("bun bake tries the next port when the UDP port of an HTTP/3 export is taken", async () => {
+  const hostname = "127.0.0.1";
+  const udp = await Bun.udpSocket({ hostname, port: 0 });
+  try {
+    using dir = tempDir("bake-command-udp-taken", {
+      "app/server.ts": `export default { tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("x") };`,
+    });
+
+    await using proc = spawnBake(String(dir), ["bake", "--host", hostname, "--port", String(udp.port)]);
+    const url = new URL(await getServerUrl(proc));
+
+    expect(url.hostname).toBe(hostname);
+    expect(Number(url.port)).toBeWithin(udp.port + 1, udp.port + 6);
+  } finally {
+    udp.close();
+  }
 });
 
 test.concurrent("bun bake --check serves a project with no type errors", async () => {
@@ -353,7 +380,7 @@ test.concurrent.each([
       ["app/server.ts", `export default { fetch: () => new Response("fixed") };`],
     ];
     if ("bake.config.ts" in files) fixes.reverse();
-    for (const [file, contents] of fixes) await Bun.write(join(String(dir), file), contents);
+    for (const [file, contents] of fixes) await save(join(String(dir), file), contents);
     await output.waitFor(/url: /);
   } else {
     expect(await proc.exited).toBe(1);
@@ -370,9 +397,35 @@ test.concurrent("bun bake --help", async () => {
   await using proc = spawnBake(String(dir), ["bake", "--help"]);
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(stdout).toContain("bun bake [options]");
-  expect(stdout).toContain("app/pages/**/*.html");
-  expect(stdout).toContain("--check");
+  expect(stdout.trimStart()).toStartWith(`Bun v${Bun.version} (bake)`);
+  expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
+    "Bun v<bun-version>
+
+    Usage:
+      bun bake [options]
+
+    Serves the app in the working directory, with hot reloading:
+
+      app/pages/**/*.html   Pages. The path is the URL: app/pages/docs/index.html is /docs.
+      bake.config.ts        Optional. Build plugins, as Bun plugins:
+                            export default defineConfig({ plugins: [...] }), with
+                            defineConfig from "bun:bake". "bun bake" starts again when it changes.
+      app/server.ts         Optional. Its default export holds options of Bun.serve(), as
+                            for "export default" in "bun app.ts" (a Hono app works). "fetch"
+                            gets the requests that no page and no route matched.
+
+    Changes to app/server.ts and the files it imports apply without a restart.
+
+    Options:
+
+      --port <NUM>
+      --host <STR>, --hostname <STR>
+      --console # print console logs from browser
+      --no-console # don't print console logs from browser
+      --check # type check the project first, and again after each change. With errors, do not serve it
+      --runExternalCode # with --check: run the programs from node_modules that contentMappers in tsconfig.json lists
+      --no-clear-screen # do not clear the terminal on a reload"
+  `);
   expect(exitCode).toBe(0);
 });
 
@@ -444,7 +497,7 @@ test.concurrent.each([
   await output.waitFor(/TS2322/);
   expect(output.text).not.toContain("url: ");
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     `declare const Response: any;\nconst count: number = 1;\nexport default { fetch: () => new Response(String(count)) };\n`,
   );
@@ -522,7 +575,7 @@ test.concurrent("bun bake serves the new app/server.ts after a change, on the sa
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(await get(url, "/")).toBe("200 v1");
 
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   // The reload prints the URL again.
   const [, next] = await output.waitFor(/url: http:\/\/\S+[\s\S]*url: (http:\/\/\S+)/);
 
@@ -549,7 +602,7 @@ test.concurrent("bun bake keeps one server across reloads when it started on a l
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(new URL(url).port).not.toBe(String(blocker.port));
 
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   const [, next] = await output.waitFor(/url: http:\/\/\S+[\s\S]*url: (http:\/\/\S+)/);
 
   // The reload updated the server it started, instead of starting another one.
@@ -605,6 +658,27 @@ test.concurrent.each(["hostname", "host"])("bun bake uses Bun.serve options from
   expect(await get(url, "/")).toBe("500 from the error option");
 });
 
+test.concurrent("bun bake uses development.allowedHosts from the export", async () => {
+  using dir = tempDir("bake-command-allowed-hosts", {
+    "app/pages/index.html": page,
+    "app/server.ts": `
+      export default {
+        development: { allowedHosts: ["mybox.local"] },
+      };
+    `,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const allowed = await fetch(url, { headers: { Host: "mybox.local" } });
+  expect(await allowed.text()).toContain("<html>");
+  expect(allowed.status).toBe(200);
+  const blocked = await fetch(url, { headers: { Host: "rebound-host.example" } });
+  expect(await blocked.text()).toContain("development.allowedHosts");
+  expect(blocked.status).toBe(403);
+});
+
 test.concurrent("bun bake accepts a frozen export of app/server.ts", async () => {
   using dir = tempDir("bake-command-frozen", {
     "app/server.ts": `export default Object.freeze({ fetch: () => new Response("frozen") });`,
@@ -620,7 +694,7 @@ test.concurrent("bun bake accepts a frozen export of app/server.ts", async () =>
 test.concurrent.skipIf(isWindows)("bun bake keeps a unix socket from the export of app/server.ts", async () => {
   using dir = tempDir("bake-command-unix", {});
   const socket = join(String(dir), "s.sock");
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     // `host` does not stop the socket: `bun bake` sets no address for it.
     `export default { unix: ${JSON.stringify(socket)}, host: "localhost", fetch: () => new Response("via unix") };`,
@@ -676,6 +750,34 @@ test.concurrent("bun bake loads the plugins of bake.config.ts, with those of bun
   expect(css).toContain(".config-development");
   expect(css).toContain(".bunfig-plugin");
   expect(css).not.toContain(".unchanged");
+});
+
+test.concurrent("bun bake reports what is thrown while it lists the plugins, and keeps serving", async () => {
+  using dir = tempDir("bake-command-plugin-list-throws", {
+    "app/pages/index.html": page,
+    "bake.config.ts": `export default { plugins: [{ name: "a", setup() {} }] };`,
+    "app/server.ts": `
+      function set(value) {
+        if (value?.setup) throw new Error("from the setter");
+        Object.defineProperty(this, 0, { value, writable: true, enumerable: true, configurable: true });
+      }
+      export default {
+        fetch() {
+          Object.defineProperty(Array.prototype, 0, { set, configurable: true });
+          return new Response("armed");
+        },
+      };
+    `,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  expect(await get(url, "/arm")).toBe("200 armed");
+  expect(await get(url, "/")).toBe("500 Plugin Error");
+  expect(await get(url, "/arm")).toBe("200 armed");
+  proc.kill();
+  expect(await proc.stderr.text()).toContain("error: from the setter");
 });
 
 test.concurrent("bun bake listens on localhost when the export of app/server.ts has an empty hostname", async () => {
@@ -753,7 +855,7 @@ test.concurrent("bun bake starts again when bake.config.ts changes, and only the
   const [, , firstId] = (await get(url, "/missing")).split(" ");
 
   // A change to another file reloads in place, although it evaluates bake.config.ts again.
-  await Bun.write(join(String(dir), "app/server.ts"), server("v2"));
+  await save(join(String(dir), "app/server.ts"), server("v2"));
   let body = await get(url, "/missing");
   while (!body.includes("v2")) body = await get(url, "/missing");
   expect(body).toBe(`200 v2 ${firstId}`);
@@ -762,7 +864,7 @@ test.concurrent("bun bake starts again when bake.config.ts changes, and only the
   // place can print a URL after the write too, so the new process is the URL that answers with
   // another id. The URL of the old process may not answer at all.
   const before = output.text.length;
-  await Bun.write(join(String(dir), "bake.config.ts"), config("second"));
+  await save(join(String(dir), "bake.config.ts"), config("second"));
   let next: string;
   let nextBody: string;
   for (let count = 1; ; count++) {
@@ -788,7 +890,7 @@ test.concurrent("bun bake runs the SIGTERM handlers before it starts again for b
   const output = collectOutput(proc);
   await output.waitFor(/url: /);
 
-  await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+  await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
   await output.waitFor(/SIGTERM before restart/);
 });
 
@@ -836,11 +938,11 @@ test.concurrent.skipIf(isWindows)(
 
     const [, url] = await waitFor(/url: (http:\/\/\S+)/);
     // A reload in place adds the listener of v2 after the one of `bun bake`.
-    await Bun.write(join(String(dir), "app/server.ts"), server("v2"));
+    await save(join(String(dir), "app/server.ts"), server("v2"));
     let body = await get(url, "/");
     while (!body.includes("v2")) body = await get(url, "/");
 
-    await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+    await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
     await waitFor(/SIGTERM listener of v2/);
   },
 );
@@ -856,8 +958,8 @@ test.concurrent("bun bake exits when a start for a bake.config.ts change finds a
   await output.waitFor(/url: /);
 
   // No file that the new process loads could fix the page name, so it exits as at a first start.
-  await Bun.write(join(String(dir), "app/pages/[slug].html"), page);
-  await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+  await save(join(String(dir), "app/pages/[slug].html"), page);
+  await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
   await output.waitFor(/a page cannot have/);
 
   expect(await proc.exited).toBe(1);
@@ -881,9 +983,11 @@ test.concurrent.skipIf(isWindows)(
     // `--check` starts the process again after a change, which sends the signal: SIGTERM without the flag.
     await using proc = spawnBake(String(dir), ["--watch-kill-signal", "SIGUSR2", "bake", "--check", "--port=0"]);
     const output = collectOutput(proc);
-    await output.waitFor(/url: /);
+    const [, url] = await output.waitFor(/url: (http:\/\/\S+)\n/);
+    // A process that is still busy with its start after 500 ms starts again without the signal.
+    expect(await get(url, "/")).toBe("200 v1");
 
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
@@ -908,7 +1012,7 @@ test.concurrent.skipIf(isWindows)(
     const output = collectOutput(proc);
     await output.waitFor(/url: /);
 
-    await Bun.write(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
+    await save(join(String(dir), "bake.config.ts"), `export default { plugins: [] }; // changed`);
     await output.waitFor(/SIGUSR2 before restart/);
     expect(output.text).not.toContain("SIGTERM before restart");
   },
@@ -923,7 +1027,7 @@ test.concurrent("bun bake --port waits for a fix to an option of app/server.ts t
   const output = collectOutput(proc);
   await output.waitFor(/idleTimeout to be 255 or less/);
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/server.ts"),
     `export default { idleTimeout: 30, fetch: () => new Response("v2") };`,
   );
@@ -943,8 +1047,8 @@ test.concurrent("bun bake keeps serving when a reload finds a page it cannot ser
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
 
   // A page that `bun bake` rejects at the start: on a reload, it reports it instead of exiting.
-  await Bun.write(join(String(dir), "app/pages/[slug].html"), page);
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
+  await save(join(String(dir), "app/pages/[slug].html"), page);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("v2") };`);
   await output.waitFor(/a page cannot have/);
 
   expect(proc.exitCode).toBeNull();
@@ -993,15 +1097,15 @@ test.concurrent.skipIf(isWindows)(
 
     // `--check` starts the process again on a change: the error must not end the session.
     const slug = join(String(dir), "app/pages/[slug].html");
-    await Bun.write(slug, page);
-    await Bun.write(
+    await save(slug, page);
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
     await output.waitFor(/a page cannot have/);
 
     rmSync(slug);
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v3") };\n`,
     );
@@ -1045,14 +1149,14 @@ test.concurrent.skipIf(isWindows)(
     await output.waitFor(/TS2322/);
 
     // The fix restarts the process, which then finds the page it cannot serve: it must wait.
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v2") };\n`,
     );
     await output.waitFor(/a page cannot have/);
 
     rmSync(join(String(dir), "app/pages/[slug].html"));
-    await Bun.write(
+    await save(
       join(String(dir), "app/server.ts"),
       `declare const Response: any;\nexport default { fetch: () => new Response("v3") };\n`,
     );
@@ -1262,7 +1366,7 @@ test.concurrent("bun bake sends a page's new code to a page load after an edit",
   };
   expect(await bundle()).toContain("first-version");
 
-  await Bun.write(
+  await save(
     join(String(dir), "app/pages/index.tsx"),
     `export default function Home() { return <h1>{"second-version"}</h1>; }`,
   );
@@ -1284,10 +1388,10 @@ test.concurrent("bun bake starts again for the first .tsx page, at the next relo
   const [, url] = await output.waitFor(/url: (http:\/\/\S+)/);
   expect(await get(url, "/about")).toBe("200 fallback");
 
-  await Bun.write(join(String(dir), "app/pages/about.tsx"), `export default () => <h1>about</h1>;`);
+  await save(join(String(dir), "app/pages/about.tsx"), `export default () => <h1>about</h1>;`);
   // A new file in app/pages/ does not reload; an edit to app/server.ts does.
   const before = output.text.length;
-  await Bun.write(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("fallback 2") };`);
+  await save(join(String(dir), "app/server.ts"), `export default { fetch: () => new Response("fallback 2") };`);
   await output.waitFor(new RegExp(`^[\\s\\S]{${before}}[\\s\\S]*url: http`));
   const next = output.text.slice(before).match(/url: (http:\/\/\S+)/)![1];
   expect(await (await fetch(new URL("/about", next))).text()).toContain("<h1>about</h1>");
@@ -1372,6 +1476,202 @@ test.concurrent("bun bake runs the data functions of a page of the default frame
   expect(bundle).toContain("app/pages/dashboard.tsx");
   expect(bundle).not.toContain("getServerSideProps");
   expect(bundle).not.toContain("server-only-secret");
+});
+
+test.concurrent.skipIf(!nodeExe())("useId() gives the same id in the HTML of a page and in the browser", async () => {
+  const Id = (name: string) => `
+    import { useEffect, useId } from "react";
+    export default function ${name}({ children }) {
+      const id = useId();
+      useEffect(() => console.log("${name}", id === document.querySelector("[data-name=${name}]").textContent), []);
+      return <section><span data-name="${name}">{id}</span>{children}</section>;
+    }
+  `;
+  using dir = tempDir("bake-command-use-id", {
+    "app/pages/_layout.tsx": Id("Layout"),
+    "app/pages/index.tsx": Id("Page"),
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const messages: unknown[] = [];
+  const { promise, resolve } = Promise.withResolvers<void>();
+  // The page in a DOM. It exits when the page logs an error, as React does for a hydration mismatch.
+  await using client = Bun.spawn({
+    cmd: [nodeExe()!, "--no-warnings", "--experimental-websocket", clientFixture, url],
+    env: bunEnv,
+    serialization: "json",
+    ipc(message) {
+      if (message.type === "message" && messages.push(message.args) === 2) resolve();
+    },
+    stdio: ["ignore", "ignore", "inherit"],
+  });
+  await Promise.race([promise, client.exited]);
+  expect(messages).toEqual([
+    ["Page", true],
+    ["Layout", true],
+  ]);
+});
+
+test.concurrent("getStaticPaths matches a catch-all param with one segment, and with none", async () => {
+  using dir = tempDir("bake-command-static-paths", {
+    "app/pages/docs/[...slug].tsx": `
+      export const getStaticPaths = async () => ({
+        paths: [{ params: { slug: ["one"] } }, { params: { slug: ["two", "three"] } }],
+        fallback: false,
+      });
+      export const getStaticProps = async () => ({ props: {} });
+      export default () => <h1>docs</h1>;
+    `,
+    "app/pages/shop/[[...slug]].tsx": `
+      export const getStaticPaths = async () => ({ paths: [{ params: { slug: [] } }], fallback: false });
+      export const getStaticProps = async () => ({ props: {} });
+      export default () => <h1>shop</h1>;
+    `,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const status = async (path: string) => (await fetch(new URL(path, url))).status;
+  expect(await status("/docs/one")).toBe(200);
+  expect(await status("/docs/two/three")).toBe(200);
+  expect(await status("/docs/two")).toBe(404);
+  expect(await status("/docs/three/two")).toBe(404);
+  expect(await status("/shop/")).toBe(200);
+  expect(await status("/shop/one")).toBe(404);
+});
+
+test.concurrent("an edit to the data function of a page loads the page again", async () => {
+  const source = (title: string, tag: string) => `
+    export const getServerSideProps = async () => ({ props: { title: "${title}" } });
+    export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
+  `;
+  using dir = tempDir("bake-command-data-edit", { "app/pages/index.tsx": source("first", "h1") });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  expect(await (await fetch(url)).text()).toContain("<h1>first</h1>");
+
+  // A hot update starts with "u", then the routes to load again, up to -1. The new code of the browser is last.
+  const updates: string[] = [];
+  let received = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
+  socket.onopen = () => {
+    socket.send("sh");
+    socket.send("n/");
+  };
+  socket.onmessage = ({ data }) => {
+    const type = String.fromCharCode(new Uint8Array(data)[0]);
+    if (type === "n") connected.resolve();
+    if (type !== "u") return;
+    const code = new TextDecoder().decode(data).includes("app/pages/index.tsx");
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code ? ", with its code" : ""}`);
+    received.resolve();
+    received = Promise.withResolvers();
+  };
+  await Promise.race([connected.promise, closed]);
+
+  const edit = async (contents: string, expected: string) => {
+    updates.length = 0;
+    const first = received.promise;
+    await save(join(String(dir), "app/pages/index.tsx"), contents);
+    await Promise.race([first, closed]);
+    expect(updates[0]).toBe(expected);
+  };
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+
+    // An edit that the browser sees comes as code, for Fast Refresh.
+    await edit(source("second", "h2"), "route 0, with its code");
+    // So does one that changes nothing: loading the page again would lose its state.
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
+});
+
+test.concurrent("a new server-only import loads a page with a virtual module again", async () => {
+  const source = (title: string, tag: string) => `
+    import "virtual:shared";
+    import { title as data } from "../${title}.ts";
+    export const getServerSideProps = async () => ({ props: { title: data } });
+    export default function Home({ title }) { return <${tag}>{title}</${tag}>; }
+  `;
+  using dir = tempDir("bake-command-data-edit", {
+    "app/pages/index.tsx": source("first", "h1"),
+    "app/first.ts": `export const title = "first";`,
+    "app/second.ts": `export const title = "second";`,
+    // A virtual module is bundled again with the page. It is not new code for the browser.
+    "bake.config.ts": `export default {
+      plugins: [{
+        name: "virtual",
+        setup(build) {
+          build.onResolve({ filter: /^virtual:/ }, () => ({ path: "shared", namespace: "virtual" }));
+          build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: "globalThis.shared = 1;", loader: "js" }));
+        },
+      }],
+    };`,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+  expect(await (await fetch(url)).text()).toContain("<h1>first</h1>");
+
+  // A hot update starts with "u", then the routes to load again, up to -1. The new code of the browser is last.
+  const updates: string[] = [];
+  let received = Promise.withResolvers<void>();
+  const connected = Promise.withResolvers<void>();
+  const socket = new WebSocket(new URL("/_bun/hmr", url.replace("http", "ws")));
+  socket.binaryType = "arraybuffer";
+  const closed = new Promise<never>((_, reject) => {
+    socket.onclose = event => reject(new Error(`The HMR socket closed: ${event.code} ${event.reason}`));
+  });
+  closed.catch(() => {});
+  socket.onopen = () => {
+    socket.send("sh");
+    socket.send("n/");
+  };
+  socket.onmessage = ({ data }) => {
+    const type = String.fromCharCode(new Uint8Array(data)[0]);
+    if (type === "n") connected.resolve();
+    if (type !== "u") return;
+    const text = new TextDecoder().decode(data);
+    const otherCode = text.includes("bun:hmr") ? ", with other code" : "";
+    const code = text.includes("app/pages/index.tsx") ? ", with its code" : otherCode;
+    updates.push(`route ${new DataView(data).getInt32(1, true)}${code}`);
+    received.resolve();
+    received = Promise.withResolvers();
+  };
+  await Promise.race([connected.promise, closed]);
+
+  const edit = async (contents: string, expected: string) => {
+    updates.length = 0;
+    const first = received.promise;
+    await save(join(String(dir), "app/pages/index.tsx"), contents);
+    await Promise.race([first, closed]);
+    expect(updates[0]).toBe(expected);
+  };
+  try {
+    await edit(source("second", "h1"), "route 0");
+    expect(await (await fetch(url)).text()).toContain("<h1>second</h1>");
+    await edit(source("second", "h2"), "route 0, with its code");
+    await edit(source("second", "h2") + "// A comment.", "route 0, with its code");
+  } finally {
+    socket.close();
+  }
 });
 
 test.concurrent("the default framework sends the browser bundle before a slow Suspense boundary", async () => {
@@ -1467,6 +1767,64 @@ test.concurrent("bun bake leaves the server-only imports of a .jsx page out of i
   const bundle = await (await fetch(new URL(bundleUrl, url))).text();
   expect(bundle).toContain("app/pages/index.jsx");
   expect(bundle).not.toContain("server-only-secret");
+});
+
+for (const [how, page] of Object.entries({
+  "re-exports": `export { getServerSideProps } from "../data.ts";`,
+  "imports and exports": `import { getServerSideProps } from "../data.ts"; export { getServerSideProps };`,
+  "imports and exports under another name": `import { load } from "../data.ts"; export { load as getServerSideProps };`,
+  "reads through a namespace": `import * as data from "../data.ts"; export const getServerSideProps = () => data.load();`,
+})) {
+  for (const ext of ["jsx", "tsx"]) {
+    test.concurrent(`bun bake leaves data functions that a .${ext} page ${how} out of its browser bundle`, async () => {
+      using dir = tempDir("bake-command-page-data-reexport", {
+        "app/data.ts": `
+          import { secret } from "./secret.ts";
+          export const load = async () => ({ props: { length: secret.length } });
+          export { load as getServerSideProps };
+        `,
+        "app/secret.ts": `export const secret = "server-only-secret";`,
+        [`app/pages/index.${ext}`]: `
+          ${page}
+          export default function Home({ length }) {
+            return <h1>{"length " + length}</h1>;
+          }
+        `,
+      });
+      linkReact(String(dir));
+
+      await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+      const url = await getServerUrl(proc);
+
+      const html = await (await fetch(url)).text();
+      expect(html).toContain("<h1>length 18</h1>");
+      const bundleUrl = html.match(/<script type="module" src="([^"]+)"/)![1];
+      const bundle = await (await fetch(new URL(bundleUrl, url))).text();
+      expect(bundle).toContain(`app/pages/index.${ext}`);
+      expect(bundle).not.toContain("server-only-secret");
+    });
+  }
+}
+
+test.concurrent("bun bake keeps a namespace import of a page that only code for production reads", async () => {
+  using dir = tempDir("bake-command-page-namespace", {
+    "app/analytics.ts": `globalThis.analytics = "analytics"; export const init = () => {};`,
+    "app/pages/index.tsx": `
+      import * as analytics from "../analytics.ts";
+      if (process.env.NODE_ENV === "production") analytics.init();
+      export const getServerSideProps = async () => ({ props: {} });
+      export default () => <h1>Home</h1>;
+    `,
+  });
+  linkReact(String(dir));
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const html = await (await fetch(url)).text();
+  const bundleUrl = html.match(/<script type="module" src="([^"]+)"/)![1];
+  const bundle = await (await fetch(new URL(bundleUrl, url))).text();
+  expect(bundle).toContain("app/analytics.ts");
 });
 
 test.concurrent("bun bake reports a page that a route of app/server.ts hides", async () => {

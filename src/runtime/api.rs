@@ -4,8 +4,6 @@
 pub(crate) use crate::server;
 pub(crate) use crate::server::AnyRequestContext;
 pub(crate) use crate::server::AnyServer;
-pub(crate) use crate::server::DebugHTTPSServer;
-pub(crate) use crate::server::DebugHTTPServer;
 pub(crate) use crate::server::HTMLBundle;
 pub(crate) use crate::server::HTTPSServer;
 pub(crate) use crate::server::HTTPServer;
@@ -27,6 +25,8 @@ pub(crate) use bun_jsc::ResolveMessage;
 pub(crate) mod archive;
 #[path = "api/BunObject.rs"]
 pub(crate) mod bun_object;
+#[path = "api/bundler_plugin.rs"]
+pub(crate) mod bundler_plugin;
 #[path = "api/crash_handler_jsc.rs"]
 pub(crate) mod crash_handler_jsc;
 #[path = "api/cron.rs"]
@@ -81,7 +81,7 @@ pub(crate) mod yaml_object;
 // inline `mod bun { }` below is a re-export façade only — module bodies are
 // declared flat to avoid the non-mod-rs nested-path resolution rules.
 
-// Process struct + posix_spawn/uv_spawn machinery.
+// Process struct + spawn machinery.
 #[path = "api/bun/process.rs"]
 pub(crate) mod bun_process;
 
@@ -101,11 +101,11 @@ pub(crate) mod js_bun_spawn_bindings;
 #[path = "api/bun/Terminal.rs"]
 pub(crate) mod bun_terminal_body;
 
-// H2FrameParser — ~338 jsc refs (Strong, JsRef, host_fn getters, AbortSignal).
-// From-scratch node:http2 engine rewrite (will replace h2_frame_parser.rs).
+// node:http2's protocol state and receive half.
 #[path = "api/bun/h2/mod.rs"]
 pub(crate) mod h2;
 
+// node:http2's JS binding, transport and send half.
 #[path = "api/bun/h2_frame_parser.rs"]
 pub(crate) mod h2_frame_parser_body;
 
@@ -123,11 +123,6 @@ pub(crate) mod bun {
     pub(crate) use super::bun_ssl_context_cache as ssl_context_cache;
     pub(crate) use super::bun_subprocess as subprocess;
     pub(crate) use process::Rusage;
-
-    pub(crate) mod terminal {
-        pub(crate) use crate::api::bun_terminal_body::Terminal;
-    }
-    pub(crate) use terminal::Terminal;
 
     pub(crate) mod h2_frame_parser {
         pub(crate) use crate::api::h2_frame_parser_body::H2FrameParser;
@@ -167,6 +162,15 @@ fn with_text_format_source<R>(
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
 
+    check_text_format_len(global, bytes)?;
+
+    let mut log = bun_ast::Log::init();
+    let source = bun_ast::Source::init_path_string(path, bytes);
+
+    f(arena, &mut log, &source)
+}
+
+fn check_text_format_len(global: &bun_jsc::JSGlobalObject, bytes: &[u8]) -> bun_jsc::JsResult<()> {
     // Every parser reached from here records source positions as an `i32`
     // (`ast::Loc` via `usize2loc` for JSONC/TOML, JSON5's token locs, YAML's
     // `Pos`), so an input those offsets cannot represent panics inside the
@@ -181,11 +185,17 @@ fn with_text_format_source<R>(
             },
         ));
     }
+    Ok(())
+}
 
-    let mut log = bun_ast::Log::init();
-    let source = bun_ast::Source::init_path_string(path, bytes);
-
-    f(arena, &mut log, &source)
+/// The bytes to parse. A buffer that is too long is rejected before it is copied.
+fn text_format_bytes<'heap, 'a>(
+    global: &bun_jsc::JSGlobalObject,
+    heap: &'heap bun_jsc::bindgen::JsHeap<'a>,
+    input: bun_jsc::bindgen::JsBytes<'a>,
+) -> bun_jsc::JsResult<std::borrow::Cow<'heap, [u8]>> {
+    check_text_format_len(global, input.get(heap))?;
+    input.get_or_copy_if_buffer(heap)
 }
 
 // ─── shared Expr → JS conversion for the text-format parsers ─────────────────

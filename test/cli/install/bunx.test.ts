@@ -1758,6 +1758,22 @@ describe.skipIf(isWindows)("cache directory", () => {
     expect([bunxEntries(box.home), bunxEntries(box.tmp)]).toEqual([[], []]);
   });
 
+  it.concurrent.each([
+    ["target", "cli.sh\0.txt"],
+    ["name", { "tool\0x": "cli.sh" }],
+  ])("a bin with a null byte in its %s is not run", async (_, bin) => {
+    using box = sandbox(undefined, {
+      cwd: {
+        "package.json": "{}",
+        "node_modules/tool/package.json": JSON.stringify({ name: "tool", version: "1.0.0", bin }),
+        "node_modules/tool/cli.sh": "#!/bin/sh\necho ran\n",
+      },
+    });
+    chmodSync(join(box.cwd, "node_modules/tool/cli.sh"), 0o755);
+
+    expect(await box.run(["--no-install", "tool"])).toMatchObject({ stdout: "", exitCode: 1 });
+  });
+
   it.concurrent("a root that is not a private directory of this user is not used", async () => {
     using box = sandbox();
     // This is what a finished install leaves behind.
@@ -2323,12 +2339,8 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
   });
 
   describe("when the registry cannot be reached", () => {
-    /** The URL of a registry that refuses every connection. */
-    async function unreachable() {
-      const registry = await localRegistry();
-      registry[Symbol.dispose]();
-      return registry.url;
-    }
+    // Nothing listens on port 1.
+    const unreachable = "http://localhost:1";
 
     it.concurrent("a day-old tree is used, with a warning, and isn't changed", async () => {
       using registry = await localRegistry(...toolWithDep());
@@ -2337,7 +2349,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       age(box.tree("tool@latest"));
       const markers = plantMarkers(box.tree("tool@latest"), "tool", "dep");
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool"], { env })).toMatchObject({
         stdout: ran,
         stderr: expect.stringContaining("warn: registry unreachable, using cached tool"),
@@ -2353,7 +2365,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       using box = sandbox(registry);
       expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0 });
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool@latest"], { env })).toMatchObject({ stdout: "", exitCode: 1 });
       expect(await box.run(["tool"], { env })).toMatchObject({ stdout: ran, stderr: "", exitCode: 0 });
     });
@@ -2364,7 +2376,7 @@ require("child_process").execFileSync(process.env.BUN_EXE, ["install"], { cwd: p
       expect(await box.run(["tool"])).toMatchObject({ stdout: ran, exitCode: 0 });
       writeFileSync(join(box.tree("tool@latest"), "package.json"), "{}\n");
 
-      const env = { ...box.env, npm_config_registry: await unreachable() };
+      const env = { ...box.env, npm_config_registry: unreachable };
       expect(await box.run(["tool"], { env })).toMatchObject({ stdout: "", exitCode: 1 });
     });
 
@@ -3393,13 +3405,13 @@ describe("flags", () => {
 
     expect(await box.run(["--cafile", "absent.pem", "tool"])).toEqual({
       stdout: "",
-      stderr: expect.stringContaining(`could not find CA file: '${join(realpathSync(box.cwd), "absent.pem")}'`),
+      stderr: expect.stringContaining(`could not find the CA file '${join(realpathSync(box.cwd), "absent.pem")}'`),
       exitCode: 1,
       requests: [],
     });
     expect(await box.run(["--ca=invalid", "tool"])).toEqual({
       stdout: "",
-      stderr: expect.stringContaining("the CA is invalid"),
+      stderr: expect.stringContaining('the "ca" setting holds no valid certificate'),
       exitCode: 1,
       requests: [],
     });

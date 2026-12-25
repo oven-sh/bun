@@ -17,11 +17,11 @@ mod unicode_tables;
 
 use crate::css::doc;
 use crate::front_matter;
-use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth};
+use crate::options::{EmbeddedLanguageFormatting, LineEnding, LineWidth, MdxBlock, ScriptLanguage};
 use crate::range::{Offsets, write_with_line_ending};
 use crate::stack::Stack;
 use crate::text::BOM;
-use crate::{FormatError, FormatOptions};
+use crate::{FormatError, FormatOptions, css, html, json};
 
 /// True if Prettier treats the file at `path` as Markdown.
 pub fn is_markdown_path(path: &[u8]) -> bool {
@@ -59,7 +59,7 @@ pub struct Scratch {
 
 /// Fills `tree` with the syntax tree of `text`, a description in a JSDoc comment. Returns the root.
 pub(crate) fn parse_plain(text: &[u8], tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    parse::parse_content(text, tree, true)
+    parse::parse_lines(text, tree, parse::Syntax::Plain, 0)
 }
 
 /// `normalizeIdentifier(label).toLowerCase()`, with micromark's `normalizeIdentifier`. It's the `identifier` of a node
@@ -122,14 +122,11 @@ impl NormalizedText {
     const REPLACEMENT: &[u8] = "\u{FFFD}".as_bytes();
 
     fn push_replacement(&mut self, bytes: &[u8], len_in_text: usize) {
-        let at = self.bytes.len() as u32;
         if bytes.len() != len_in_text {
+            let at = self.bytes.len() as u32;
             let more = self.changes.last().map_or(0, |it| it.1);
             self.changes
                 .push((at, more + len_in_text as i32 - bytes.len() as i32));
-        }
-        if bytes == NormalizedText::REPLACEMENT {
-            self.replaced.push(at);
         }
         self.bytes.extend_from_slice(bytes);
     }
@@ -141,7 +138,10 @@ impl NormalizedText {
             this.bytes.extend_from_slice(&rest[..at]);
             let len = 1 + usize::from(rest[at..].starts_with(b"\r\n"));
             match rest[at] {
-                0 => this.push_replacement(NormalizedText::REPLACEMENT, 1),
+                0 => {
+                    this.replaced.push(this.bytes.len() as u32);
+                    this.push_replacement(NormalizedText::REPLACEMENT, 1);
+                }
                 _ => this.push_replacement(b"\n", len),
             }
             rest = &rest[at + len..];
@@ -168,12 +168,8 @@ impl NormalizedText {
 /// tree are offsets into `text`. In a string that isn't a plain range of `text`, every line break is `\n`, except in
 /// the ones that [`ast::Tree::restore_line_breaks`] handles.
 pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Option<ast::NodeId> {
-    let is_changed = bun_core::strings::index_of_any(text, b"\r\0").is_some();
-    let as_read = match is_changed {
-        true => NormalizedText::new(text),
-        false => NormalizedText::default(),
-    };
-    let read: &[u8] = if is_changed { &as_read.bytes } else { text };
+    let as_read = bun_core::strings::index_of_any(text, b"\r\0").map(|_| NormalizedText::new(text));
+    let read: &[u8] = as_read.as_ref().map_or(text, |it| &it.bytes);
 
     let front_matter = (with.front_matter).and_then(|marker| front_matter_between(read, marker));
     let syntax = parse::Syntax::CommonMark {
@@ -188,7 +184,7 @@ pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Op
         }
         tree.prepend(root, node);
     }
-    if is_changed {
+    if let Some(as_read) = &as_read {
         tree.map_offsets(
             |offset| as_read.offset_in_text(offset),
             |start, end, out| {
@@ -204,16 +200,33 @@ pub fn parse_to_mdast(text: &[u8], with: Extensions, tree: &mut ast::Tree) -> Op
     Some(root)
 }
 
+/// Prettier's `parser` for code in another language.
+#[derive(Copy, Clone)]
+pub(crate) enum EmbeddedParser {
+    /// `babel`, `typescript`
+    Script(ScriptLanguage),
+    Json(json::Parser),
+    Css(css::Parser),
+    Html(html::Parser),
+    Markdown(Parser),
+    GraphQl,
+    Handlebars,
+    Yaml,
+    Svelte,
+}
+
 /// Prettier's `inferParser(options, { language })`: the parser for code in `language`.
-pub(crate) fn infer_parser(language: &[u8]) -> Option<&'static [u8]> {
+pub(crate) fn infer_parser(language: &[u8]) -> Option<EmbeddedParser> {
     Some(match language {
         // Language names, then their aliases, then file extensions.
         b"json.stringify" | b"geojson" | b"jsonl" | b"sarif" | b"topojson" | b"importmap" => {
-            b"json-stringify"
+            EmbeddedParser::Json(json::Parser::JsonStringify)
         }
         b"json" | b"4DForm" | b"4DProject" | b"avsc" | b"gltf" | b"har" | b"ice"
         | b"JSON-tmLanguage" | b"json.example" | b"mcmeta" | b"slnlaunch" | b"tact"
-        | b"tfstate" | b"tfstate.backup" | b"webapp" | b"webmanifest" | b"yy" | b"yyp" => b"json",
+        | b"tfstate" | b"tfstate.backup" | b"webapp" | b"webmanifest" | b"yy" | b"yyp" => {
+            EmbeddedParser::Json(json::Parser::Json)
+        }
         b"jsonc"
         | b"code-snippets"
         | b"code-workspace"
@@ -230,61 +243,61 @@ pub(crate) fn infer_parser(language: &[u8]) -> Option<&'static [u8]> {
         | b"sublime-theme"
         | b"sublime-workspace"
         | b"sublime_metrics"
-        | b"sublime_session" => b"jsonc",
-        b"json5" => b"json5",
+        | b"sublime_session" => EmbeddedParser::Json(json::Parser::Jsonc),
+        b"json5" => EmbeddedParser::Json(json::Parser::Json5),
         b"javascript" | b"jsx" | b"js" | b"node" | b"_js" | b"bones" | b"cjs" | b"es" | b"es6"
         | b"gs" | b"jake" | b"jsb" | b"jscad" | b"jsfl" | b"jslib" | b"jsm" | b"jspre" | b"jss"
         | b"mjs" | b"njs" | b"pac" | b"sjs" | b"ssjs" | b"xsjs" | b"xsjslib" | b"start.frag"
-        | b"end.frag" | b"wxs" => b"babel",
+        | b"end.frag" | b"wxs" => EmbeddedParser::Script(ScriptLanguage::JavaScript),
         b"typescript" | b"tsx" | b"ts" | b"typescriptreact" | b"cts" | b"mts" | b"angular-ts" => {
-            b"typescript"
+            EmbeddedParser::Script(ScriptLanguage::TypeScript)
         }
-        b"graphql" | b"gql" | b"graphqls" => b"graphql",
-        b"handlebars" | b"hbs" | b"htmlbars" => b"glimmer",
-        b"mdx" => b"mdx",
-        b"html" | b"hta" | b"htm" | b"html.hl" | b"inc" | b"xht" => b"html",
+        b"graphql" | b"gql" | b"graphqls" => EmbeddedParser::GraphQl,
+        b"handlebars" | b"hbs" | b"htmlbars" => EmbeddedParser::Handlebars,
+        b"mdx" => EmbeddedParser::Markdown(Parser::Mdx),
+        b"html" | b"hta" | b"htm" | b"html.hl" | b"inc" | b"xht" => {
+            EmbeddedParser::Html(html::Parser::Html)
+        }
         // `xhtml` is an alias of two languages, and this is the first.
-        b"angular" | b"xhtml" | b"component.html" => b"angular",
-        b"vue" => b"vue",
-        b"lightning web components" | b"LWC" | b"lwc" => b"lwc",
-        b"mjml" | b"MJML" => b"mjml",
+        b"angular" | b"xhtml" | b"component.html" => EmbeddedParser::Html(html::Parser::Angular),
+        b"vue" => EmbeddedParser::Html(html::Parser::Vue),
+        b"lightning web components" | b"LWC" | b"lwc" => EmbeddedParser::Html(html::Parser::Lwc),
+        b"mjml" | b"MJML" => EmbeddedParser::Html(html::Parser::Mjml),
         b"markdown" | b"md" | b"pandoc" | b"livemd" | b"mdown" | b"mdwn" | b"mkd" | b"mkdn"
-        | b"mkdown" | b"ronn" | b"scd" | b"workbook" => b"markdown",
-        b"css" | b"postcss" | b"wxss" | b"pcss" => b"css",
-        b"less" | b"less-css" => b"less",
-        b"scss" => b"scss",
+        | b"mkdown" | b"ronn" | b"scd" | b"workbook" => EmbeddedParser::Markdown(Parser::Markdown),
+        b"css" | b"postcss" | b"wxss" | b"pcss" => EmbeddedParser::Css(css::Parser::Css),
+        b"less" | b"less-css" => EmbeddedParser::Css(css::Parser::Less),
+        b"scss" => EmbeddedParser::Css(css::Parser::Scss),
         b"yaml" | b"yml" | b"mir" | b"reek" | b"rviz" | b"sublime-syntax" | b"syntax"
-        | b"yaml-tmlanguage" | b"yaml.sed" | b"yml.mysql" => b"yaml",
+        | b"yaml-tmlanguage" | b"yaml.sed" | b"yml.mysql" => EmbeddedParser::Yaml,
         _ => return None,
     })
 }
 
-/// oxfmt's `route`: the parser for a code block in `language`, and for JavaScript and TypeScript a file name that
-/// identifies the dialect. The names are Shiki's. A block with any other name is left as is.
-pub(crate) fn oxfmt_parser_for(language: &[u8]) -> Option<(&'static [u8], &'static [u8])> {
+/// oxfmt's `route`: the parser for a code block in `language`. The names are Shiki's. A block with any other name is
+/// left as is.
+pub(crate) fn oxfmt_parser_for(language: &[u8]) -> Option<EmbeddedParser> {
     Some(match language {
-        b"graphql" | b"gql" => (b"graphql", b""),
-        b"css" | b"postcss" => (b"css", b""),
-        b"scss" => (b"scss", b""),
-        b"less" => (b"less", b""),
-        b"yaml" | b"yml" => (b"yaml", b""),
-        b"json" => (b"json", b""),
-        b"jsonc" => (b"jsonc", b""),
-        b"json5" => (b"json5", b""),
-        b"html" => (b"html", b""),
-        b"angular" | b"angular-html" => (b"angular", b""),
-        b"vue" => (b"vue", b""),
-        b"handlebars" | b"hbs" => (b"glimmer", b""),
-        b"mdx" => (b"mdx", b""),
-        b"markdown" | b"md" => (b"markdown", b""),
-        b"javascript" | b"js" => (b"babel", b"dummy.js"),
-        b"jsx" => (b"babel", b"dummy.jsx"),
-        b"mjs" => (b"babel", b"dummy.mjs"),
-        b"cjs" => (b"babel", b"dummy.cjs"),
-        b"typescript" | b"angular-ts" | b"ts" => (b"typescript", b"dummy.ts"),
-        b"tsx" => (b"typescript", b"dummy.tsx"),
-        b"mts" => (b"typescript", b"dummy.mts"),
-        b"cts" => (b"typescript", b"dummy.cts"),
+        b"graphql" | b"gql" => EmbeddedParser::GraphQl,
+        b"css" | b"postcss" => EmbeddedParser::Css(css::Parser::Css),
+        b"scss" => EmbeddedParser::Css(css::Parser::Scss),
+        b"less" => EmbeddedParser::Css(css::Parser::Less),
+        b"yaml" | b"yml" => EmbeddedParser::Yaml,
+        b"json" => EmbeddedParser::Json(json::Parser::Json),
+        b"jsonc" => EmbeddedParser::Json(json::Parser::Jsonc),
+        b"json5" => EmbeddedParser::Json(json::Parser::Json5),
+        b"html" => EmbeddedParser::Html(html::Parser::Html),
+        b"angular" | b"angular-html" => EmbeddedParser::Html(html::Parser::Angular),
+        b"vue" => EmbeddedParser::Html(html::Parser::Vue),
+        b"handlebars" | b"hbs" => EmbeddedParser::Handlebars,
+        b"mdx" => EmbeddedParser::Markdown(Parser::Mdx),
+        b"markdown" | b"md" => EmbeddedParser::Markdown(Parser::Markdown),
+        b"javascript" | b"js" | b"jsx" | b"mjs" | b"cjs" => {
+            EmbeddedParser::Script(ScriptLanguage::JavaScript)
+        }
+        b"typescript" | b"angular-ts" | b"ts" | b"tsx" | b"mts" | b"cts" => {
+            EmbeddedParser::Script(ScriptLanguage::TypeScript)
+        }
         _ => return None,
     })
 }
@@ -302,33 +315,37 @@ fn format_embedded(
     if language.is_empty() {
         return Some(Vec::new());
     }
-    let is_mdx_jsx = language == MDX_JSX;
-    let mut oxfmt_file_name: &[u8] = b"";
-    let parser: &[u8] = match language {
-        _ if is_mdx_jsx || language == MDX_ES_SYNTAX => b"babel",
+    let mdx = match language {
+        MDX_JSX => Some(MdxBlock::Jsx),
+        MDX_ES_SYNTAX => Some(MdxBlock::EsSyntax),
+        _ => None,
+    };
+    let is_oxfmt = options.flavor.is_oxfmt();
+    let parser = match language {
+        _ if mdx.is_some() => EmbeddedParser::Script(ScriptLanguage::JavaScript),
         // A plugin's language, which oxfmt supports too.
-        b"svelte" if options.svelte.is_on => b"svelte",
-        _ if options.flavor.is_oxfmt() => {
-            let parser;
-            (parser, oxfmt_file_name) = oxfmt_parser_for(language)?;
-            parser
-        }
-        b"angular-html" => b"angular",
+        b"svelte" if options.svelte.is_on => EmbeddedParser::Svelte,
+        _ if is_oxfmt => oxfmt_parser_for(language)?,
+        b"angular-html" => EmbeddedParser::Html(html::Parser::Angular),
         _ => infer_parser(language)?,
     };
     let in_fragment;
-    let code = match is_mdx_jsx {
-        true => {
+    let code = match mdx {
+        Some(MdxBlock::Jsx) => {
             in_fragment = [b"<$>", code, b"</$>"].concat();
             &in_fragment[..]
         }
-        false => code,
+        Some(MdxBlock::EsSyntax) | None => code,
     };
     // Prettier's parsers treat it as whitespace.
     let code = code.strip_prefix(BOM).unwrap_or(code);
     // These parsers reject empty input as a syntax error. Only an empty whole file never reaches them.
-    if matches!(parser, b"json" | b"json5" | b"json-stringify" | b"graphql")
-        && bun_core::strings::trim_js_whitespace_start(code).is_empty()
+    if matches!(
+        parser,
+        EmbeddedParser::Json(
+            json::Parser::Json | json::Parser::Json5 | json::Parser::JsonStringify
+        ) | EmbeddedParser::GraphQl
+    ) && bun_core::strings::trim_js_whitespace_start(code).is_empty()
     {
         return None;
     }
@@ -344,61 +361,59 @@ fn format_embedded(
         require_pragma: false,
         check_ignore_pragma: false,
         is_in_markdown: true,
-        is_mdx_jsx,
-        is_mdx_es_syntax: language == MDX_ES_SYNTAX,
+        mdx,
         ..options.clone()
     };
     let mut out = Vec::new();
-    let is_done = if let Some(parser) = crate::json::Parser::from_name(parser) {
-        crate::json::format(code, parser, &options, &mut Default::default(), &mut out).is_ok()
-    } else if let Some(parser) = crate::css::Parser::from_name(parser) {
-        crate::css::format(code, parser, &options, &mut Default::default(), &mut out).is_ok()
-    } else if let Some(parser) = crate::html::Parser::from_name(parser) {
-        options.embedded_html
-            && crate::html::format(
-                b"",
-                code,
+    let is_done = match parser {
+        EmbeddedParser::Json(parser) => {
+            json::format(code, parser, &options, &mut Default::default(), &mut out).is_ok()
+        }
+        EmbeddedParser::Css(parser) => {
+            css::format(code, parser, &options, &mut Default::default(), &mut out).is_ok()
+        }
+        EmbeddedParser::Html(_) if !options.embedded_html => false,
+        EmbeddedParser::Html(parser) => {
+            let scratch = &mut Default::default();
+            html::format(b"", code, parser, &options, scratch, &mut out).is_ok()
+        }
+        EmbeddedParser::GraphQl => {
+            crate::graphql::format(code, &options, &mut Default::default(), &mut out).is_ok()
+        }
+        EmbeddedParser::Handlebars => {
+            crate::handlebars::format(code, &options, &mut Default::default(), &mut out).is_ok()
+        }
+        EmbeddedParser::Yaml => {
+            crate::yaml::format(code, &options, &mut Default::default(), &mut out).is_ok()
+        }
+        EmbeddedParser::Svelte => {
+            let scratch = &mut Default::default();
+            crate::svelte::format(b"", code, &options, None, scratch, &mut out).is_ok()
+        }
+        EmbeddedParser::Markdown(parser) => {
+            let mode = Mode {
+                is_in_template,
                 parser,
-                &options,
-                &mut Default::default(),
-                &mut out,
-            )
-            .is_ok()
-    } else {
-        match parser {
-            b"graphql" => {
-                crate::graphql::format(code, &options, &mut Default::default(), &mut out).is_ok()
-            }
-            b"glimmer" => {
-                crate::handlebars::format(code, &options, &mut Default::default(), &mut out).is_ok()
-            }
-            b"yaml" => {
-                crate::yaml::format(code, &options, &mut Default::default(), &mut out).is_ok()
-            }
-            b"svelte" => {
-                let scratch = &mut Default::default();
-                crate::svelte::format(b"", code, &options, None, scratch, &mut out).is_ok()
-            }
-            b"markdown" | b"mdx" => {
-                let mode = Mode {
-                    is_in_template,
-                    is_mdx: parser == b"mdx",
-                };
-                let scratch = &mut Default::default();
-                format_in(code, &options, scratch, &mut out, mode, format_block).is_ok()
-            }
-            _ => {
-                let path: &[u8] = match parser {
-                    _ if !oxfmt_file_name.is_empty() => oxfmt_file_name,
-                    b"babel" => b"dummy.jsx",
-                    _ if language == b"tsx" => b"dummy.tsx",
-                    _ => b"dummy.ts",
-                };
-                match (format_block, options.format_javascript) {
-                    (Some(format), _) => format(path, code, &options, &mut out),
-                    (None, Some(format)) => format(path, code, &options, &mut out),
-                    (None, None) => false,
-                }
+            };
+            let scratch = &mut Default::default();
+            format_in(code, &options, scratch, &mut out, mode, format_block).is_ok()
+        }
+        EmbeddedParser::Script(script) => {
+            // The file name identifies the dialect.
+            let path: &[u8] = match (script, language) {
+                (ScriptLanguage::JavaScript, b"javascript" | b"js") if is_oxfmt => b"dummy.js",
+                (ScriptLanguage::JavaScript, b"mjs") if is_oxfmt => b"dummy.mjs",
+                (ScriptLanguage::JavaScript, b"cjs") if is_oxfmt => b"dummy.cjs",
+                (ScriptLanguage::JavaScript, _) => b"dummy.jsx",
+                (ScriptLanguage::TypeScript, b"tsx") => b"dummy.tsx",
+                (ScriptLanguage::TypeScript, b"mts") if is_oxfmt => b"dummy.mts",
+                (ScriptLanguage::TypeScript, b"cts") if is_oxfmt => b"dummy.cts",
+                (ScriptLanguage::TypeScript, _) => b"dummy.ts",
+            };
+            match (format_block, options.format_javascript) {
+                (Some(format), _) => format(path, code, &options, &mut out),
+                (None, Some(format)) => format(path, code, &options, &mut out),
+                (None, None) => false,
             }
         }
     };
@@ -489,17 +504,25 @@ pub fn format_mdx_with(
     format_block: Option<&mut FormatBlock<'_>>,
 ) -> Result<(), FormatError> {
     let mode = Mode {
-        is_mdx: true,
+        parser: Parser::Mdx,
         ..Mode::default()
     };
     format_in(text, options, scratch, out, mode, format_block)
+}
+
+/// Prettier's `parser`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Parser {
+    #[default]
+    Markdown,
+    Mdx,
 }
 
 #[derive(Copy, Clone, Default)]
 struct Mode {
     /// The document is for a JavaScript template.
     is_in_template: bool,
-    is_mdx: bool,
+    parser: Parser,
 }
 
 fn format_in(
@@ -520,14 +543,14 @@ fn format_in(
     };
     // oxfmt hands MDX to its bundled Prettier and nothing comes back to it: the code inside is also formatted by
     // Prettier, and oxfmt-only features don't apply.
-    if mode.is_mdx && options.flavor.is_oxfmt() {
+    if mode.parser == Parser::Mdx && options.flavor.is_oxfmt() {
         options.flavor = crate::options::Flavor::Prettier;
         (options.sort_imports, options.jsdoc, options.tailwind) = (None, None, None);
     }
     let is_whole = start <= first && end >= original.len();
     let mut normalized = Vec::new();
     if bun_core::strings::contains_char(text, b'\r') {
-        write_with_line_ending(text, b"\n", &mut normalized);
+        write_with_line_ending(text, LineEnding::Lf, &mut normalized);
         text = &normalized;
     }
     if (start >= end && !text.is_empty())
@@ -540,7 +563,7 @@ fn format_in(
     out.extend_from_slice(&original[..first]);
     // Nothing in Markdown can be formatted on its own.
     if !is_whole {
-        write_with_line_ending(text, options.line_ending.as_bytes(), out);
+        write_with_line_ending(text, options.line_ending, out);
         return Ok(());
     }
     let mut with_pragma = Vec::new();
@@ -581,7 +604,7 @@ fn with_document<R>(
     let blanked = parse::blank_front_matter(text);
     let original = text;
     let text = blanked.as_deref().unwrap_or(text);
-    let syntax = if mode.is_mdx {
+    let syntax = if mode.parser == Parser::Mdx {
         parse::Syntax::Mdx
     } else if options.flavor.is_oxfmt() {
         parse::Syntax::WithDirectives
@@ -593,8 +616,7 @@ fn with_document<R>(
         text,
         original,
         wraps_lines: options.prose_wrap == crate::options::ProseWrap::Always,
-        is_mdx: mode.is_mdx,
-        is_for_oxfmt: options.flavor.is_oxfmt(),
+        syntax,
         tree,
         tab_width: options.indent_width.value() as usize,
         stack_check: crate::stack::check_for_tree(),
@@ -627,7 +649,7 @@ fn with_document<R>(
         options,
         embed: &mut embed,
         is_in_template: mode.is_in_template,
-        is_mdx: mode.is_mdx,
+        parser: mode.parser,
         indentation: 0,
         is_in_label: false,
         first_of_run: Vec::new(),

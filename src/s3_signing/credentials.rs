@@ -1,10 +1,11 @@
 use core::mem::size_of;
-use std::io::Write as _;
 
 use bstr::BStr;
 
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_http_types::ETag::{Header, Headers};
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 use bun_ptr::{RefCount, RefPtr};
 
@@ -17,11 +18,9 @@ use bun_core::fmt::buf_print;
 
 /// Format into a fresh `Vec<u8>` and return it.
 macro_rules! alloc_print {
-    ($($arg:tt)*) => {{
-        let mut v: Vec<u8> = Vec::new();
-        write!(&mut v, $($arg)*).expect("write to Vec<u8> never fails");
-        v
-    }};
+    ($($arg:tt)*) => {
+        format!($($arg)*).into_bytes()
+    };
 }
 
 use bun_core::fmt::hex_lower as HexLower;
@@ -118,7 +117,7 @@ impl AWSSignatureCache {
             inner.cache.clear();
         }
         inner.date = numeric_day;
-        bun_core::handle_oom(inner.cache.put(key, value));
+        inner.cache.put(key, value);
     }
 }
 
@@ -155,9 +154,11 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     pub(crate) storage_class: Option<StorageClass>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
+    /// The environment gave an endpoint without a host. Read it through `endpoint_is_refused`.
+    endpoint_has_no_host: bool,
 }
 
 // `S3Credentials` owns its bytes via
@@ -175,8 +176,9 @@ impl Clone for S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: self.storage_class,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         }
     }
 }
@@ -192,8 +194,9 @@ impl Default for S3Credentials {
             bucket: Box::default(),
             session_token: Box::default(),
             storage_class: None,
-            insecure_http: false,
+            scheme: HttpScheme::Https,
             virtual_hosted_style: false,
+            endpoint_has_no_host: false,
         }
     }
 }
@@ -210,7 +213,8 @@ impl S3Credentials {
         endpoint: Box<[u8]>,
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
-        insecure_http: bool,
+        scheme: HttpScheme,
+        endpoint_has_no_host: bool,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -221,9 +225,15 @@ impl S3Credentials {
             bucket,
             session_token,
             storage_class: None,
-            insecure_http,
+            scheme,
             virtual_hosted_style: false,
+            endpoint_has_no_host,
         }
+    }
+
+    /// The environment gave an endpoint without a host and no `endpoint` option replaced it, so nothing can be signed.
+    pub fn endpoint_is_refused(&self) -> bool {
+        self.endpoint.is_empty() && self.endpoint_has_no_host
     }
 
     pub fn estimated_size(&self) -> usize {
@@ -245,8 +255,9 @@ impl S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: None,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
+            endpoint_has_no_host: self.endpoint_has_no_host,
         })
     }
 
@@ -254,6 +265,15 @@ impl S3Credentials {
         &self,
         sign_options: &SignOptions<'_>,
         sign_query_option: Option<SignQueryOptions>,
+    ) -> Result<SignResult, SignError> {
+        self.sign(sign_options, sign_query_option, ALLOW_EMPTY_PATH)
+    }
+
+    fn sign(
+        &self,
+        sign_options: &SignOptions<'_>,
+        sign_query_option: Option<SignQueryOptions>,
+        allow_empty_path: bool,
     ) -> Result<SignResult, SignError> {
         let method = sign_options.method;
         let request_path = sign_options.path;
@@ -313,8 +333,8 @@ impl S3Credentials {
         };
         let mut full_path = request_path;
         // handle \\ on bucket name
-        if strings::starts_with(full_path, b"/") || strings::starts_with(full_path, b"\\") {
-            full_path = &full_path[1..];
+        if let [b'/' | b'\\', rest @ ..] = full_path {
+            full_path = rest;
         }
 
         let mut path: &[u8] = full_path;
@@ -335,11 +355,12 @@ impl S3Credentials {
             }
         }
 
-        let path = normalize_name(path);
+        // A trailing `/` is part of the key: `dir/` is a folder marker. Other outer separators are not.
+        let path = strings::trim_right(strings::trim_left(path, b"/\\"), b"\\");
         let bucket = normalize_name(bucket);
 
         // if we allow path.len == 0 it will list the bucket for now we disallow
-        if !ALLOW_EMPTY_PATH && path.is_empty() {
+        if !allow_empty_path && path.is_empty() {
             return Err(SignError::InvalidPath);
         }
 
@@ -352,7 +373,7 @@ impl S3Credentials {
         let path = encode_uri_component::<false>(path, &mut path_buffer)
             .map_err(|_| SignError::InvalidPath)?;
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
-        let protocol: &str = if self.insecure_http { "http" } else { "https" };
+        let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
         let mut endpoint_owned: Option<Vec<u8>> = None;
@@ -370,6 +391,9 @@ impl S3Credentials {
                 // only the host part is needed here
                 break 'brk_host Box::<[u8]>::from(host);
             } else {
+                if self.endpoint_is_refused() {
+                    return Err(SignError::EndpointHasNoHost);
+                }
                 if !is_valid_host_component(region) {
                     return Err(SignError::InvalidEndpoint);
                 }
@@ -385,20 +409,15 @@ impl S3Credentials {
                         return Err(SignError::InvalidEndpoint);
                     }
                     // default to https://<BUCKET_NAME>.s3.<REGION>.amazonaws.com/
-                    let mut v = Vec::new();
-                    write!(
-                        &mut v,
+                    let v = alloc_print!(
                         "{}.s3.{}.amazonaws.com",
                         BStr::new(bucket),
                         BStr::new(region)
-                    )
-                    .unwrap();
+                    );
                     endpoint_owned = Some(v.clone());
                     break 'brk_host v.into_boxed_slice();
                 }
-                let mut v = Vec::new();
-                write!(&mut v, "s3.{}.amazonaws.com", BStr::new(region))
-                    .expect("infallible: in-memory write");
+                let v = alloc_print!("s3.{}.amazonaws.com", BStr::new(region));
                 endpoint_owned = Some(v.clone());
                 break 'brk_host v.into_boxed_slice();
             }
@@ -510,10 +529,7 @@ impl S3Credentials {
                 )
                 .ok_or(SignError::FailedToGenerateSignature)?;
 
-                let digest: [u8; DIGESTED_HMAC_256_LEN] = hmac_sig_service2
-                    [0..DIGESTED_HMAC_256_LEN]
-                    .try_into()
-                    .expect("infallible: size matches");
+                let digest: [u8; DIGESTED_HMAC_256_LEN] = bytes_at(&hmac_sig_service2, 0);
                 aws_cache_set(date_result.numeric_day, &cache_key, digest);
                 break 'brk_sign digest;
             };
@@ -713,7 +729,7 @@ impl S3Credentials {
             } else {
                 let canonical = CanonicalRequest::format(
                     &mut tmp_buffer,
-                    header_key,
+                    request_payer,
                     method_name.as_bytes(),
                     normalized_path,
                     search_params.map(|p| &p[1..]).unwrap_or(b""),
@@ -859,24 +875,24 @@ fn get_amz_date() -> DateResult {
 
 // Gregorian Y/M/D from Unix-epoch seconds, using Howard Hinnant's
 // `civil_from_days` algorithm (public domain).
-fn epoch_to_utc_components(secs: u64) -> (u32, u32, u32, u32, u32, u32, u64) {
+fn epoch_to_utc_components(secs: u64) -> (u64, u64, u64, u64, u64, u64, u64) {
     // returns (year, month(1-based), day(1-based), hours, minutes, seconds, seconds_into_day)
     let day_seconds = secs % 86_400;
-    let hours = u32::try_from(day_seconds / 3600).expect("int cast");
-    let minutes = u32::try_from((day_seconds % 3600) / 60).expect("int cast");
-    let seconds = u32::try_from(day_seconds % 60).expect("int cast");
+    let hours = day_seconds / 3600;
+    let minutes = (day_seconds % 3600) / 60;
+    let seconds = day_seconds % 60;
 
     // civil_from_days (days since 1970-01-01, non-negative for u64 secs)
-    let z: i64 = i64::try_from(secs / 86_400).expect("int cast") + 719_468; // shift to 0000-03-01 era origin
-    let era: i64 = z.div_euclid(146_097);
-    let doe: u64 = u64::try_from(z - era * 146_097).expect("int cast"); // [0, 146096]
+    let z: u64 = secs / 86_400 + 719_468; // shift to 0000-03-01 era origin
+    let era: u64 = z / 146_097;
+    let doe: u64 = z - era * 146_097; // [0, 146096]
     let yoe: u64 = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y: i64 = i64::try_from(yoe).expect("int cast") + era * 400;
+    let y: u64 = yoe + era * 400;
     let doy: u64 = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
     let mp: u64 = (5 * doy + 2) / 153; // [0, 11]
-    let day: u32 = u32::try_from(doy - (153 * mp + 2) / 5 + 1).expect("int cast"); // [1, 31]
-    let month: u32 = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).expect("int cast"); // [1, 12]
-    let year: u32 = u32::try_from(y + i64::from(month <= 2)).expect("int cast");
+    let day: u64 = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let month: u64 = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year: u64 = y + u64::from(month <= 2);
 
     (year, month, day, hours, minutes, seconds, day_seconds)
 }
@@ -1069,6 +1085,8 @@ pub enum SignError {
     InvalidPath,
     #[error("InvalidEndpoint")]
     InvalidEndpoint,
+    #[error("EndpointHasNoHost")]
+    EndpointHasNoHost,
     #[error("InvalidSessionToken")]
     InvalidSessionToken,
     #[error("InvalidHeaderValue")]
@@ -1169,8 +1187,7 @@ impl SignedHeaders {
         if key.storage_class {
             push!(b";x-amz-storage-class");
         }
-        // SAFETY: n <= 256 by construction.
-        unsafe { core::slice::from_raw_parts(buf.as_ptr(), n) }
+        &buf[..n]
     }
 }
 
@@ -1184,7 +1201,7 @@ impl CanonicalRequest {
     // Builds the canonical request at runtime with conditional writes; profile if hot.
     fn format<'b>(
         buf: &'b mut [u8],
-        key: SignedHeadersKey,
+        request_payer: bool,
         method: &[u8],
         path: &[u8],
         query: &[u8],
@@ -1210,44 +1227,32 @@ impl CanonicalRequest {
             BStr::new(path),
             BStr::new(query)
         );
-        if key.content_disposition {
-            w!(
-                "content-disposition:{}\n",
-                BStr::new(content_disposition.unwrap())
-            );
+        if let Some(value) = content_disposition {
+            w!("content-disposition:{}\n", BStr::new(value));
         }
-        if key.content_encoding {
-            w!(
-                "content-encoding:{}\n",
-                BStr::new(content_encoding.unwrap())
-            );
+        if let Some(value) = content_encoding {
+            w!("content-encoding:{}\n", BStr::new(value));
         }
-        if key.content_md5 {
-            w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));
+        if let Some(value) = content_md5 {
+            w!("content-md5:{}\n", BStr::new(value));
         }
         w!("host:{}\n", BStr::new(host));
-        if key.acl {
-            w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+        if let Some(value) = acl {
+            w!("x-amz-acl:{}\n", BStr::new(value));
         }
         w!(
             "x-amz-content-sha256:{}\nx-amz-date:{}\n",
             BStr::new(hash),
             BStr::new(date)
         );
-        if key.request_payer {
+        if request_payer {
             w!("x-amz-request-payer:requester\n");
         }
-        if key.session_token {
-            w!(
-                "x-amz-security-token:{}\n",
-                BStr::new(session_token.unwrap())
-            );
+        if let Some(value) = session_token {
+            w!("x-amz-security-token:{}\n", BStr::new(value));
         }
-        if key.storage_class {
-            w!(
-                "x-amz-storage-class:{}\n",
-                BStr::new(storage_class.unwrap())
-            );
+        if let Some(value) = storage_class {
+            w!("x-amz-storage-class:{}\n", BStr::new(value));
         }
         // signed_headers, hash
         w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));

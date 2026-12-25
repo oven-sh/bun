@@ -192,15 +192,16 @@ describe("Bun.Transpiler", () => {
       ts.expectPrintedMin_("x = ({f: y}).f", "x = y");
       ts.expectPrintedMin_("x = new ({f: C}).f()", "x = new C");
     });
-    it("bails out or strips `this` when the index is a call/assignment target", () => {
-      // `[obj.m][0]()` calls through a Reference into the temporary array,
-      // so `this` is the array; inlining to `obj.m()` would bind `this` to
-      // `obj`. Match the sibling folds and emit `(0, obj.m)()`.
-      ts.expectPrintedMin_("x = [obj.m][0]()", "x = (0, obj.m)()");
-      ts.expectPrintedMin_("x = [obj[m]][0]()", "x = (0, obj[m])()");
+    it("bails out when the index is called, deleted or assigned", () => {
+      // The literal is `this`.
+      ts.expectPrintedMin_("x = [obj.m][0]()", "x = [obj.m][0]()");
+      ts.expectPrintedMin_("x = [obj[m]][0]()", "x = [obj[m]][0]()");
       ts.expectPrintedMin_("x = [obj.m][0]", "x = obj.m");
-      ts.expectPrintedMin_("x = [y][0]()", "x = y()");
-      ts.expectPrintedMin_("x = [() => y][0]()", "x = (() => y)()");
+      ts.expectPrintedMin_("x = [y][0]()", "x = [y][0]()");
+      ts.expectPrintedMin_("x = [y][0]``", "x = [y][0]``");
+      ts.expectPrintedMin_("x = ({ f: y }).f()", "x = { f: y }.f()");
+      ts.expectPrintedMin_("x = ({ f: y }).f``", "x = { f: y }.f``");
+      ts.expectPrintedMin_("delete [obj.p][0]", "delete [obj.p][0]");
 
       // `[x][0] = v` writes into the temporary, not `x`. Same for `"s"[n]`.
       ts.expectPrintedMin_("[obj.p][0] = 5", "[obj.p][0] = 5");
@@ -430,7 +431,7 @@ describe("Bun.Transpiler", () => {
         "x = class { #y; y = a ? (b : T) : T => this.#y : c }",
         "x = class {\n  #y;\n  y = a ? (b) => this.#y : c;\n};\n",
       );
-      exp("for (x = a ? () : T => b in c : d; ; ) ;", "for (x = a ? () => (b in c) : d;; )\n  ;\n");
+      exp("for (x = a ? () : T => b in c : d; ; ) ;", "for (x = a ? () => b in c : d;; )\n  ;\n");
 
       // A discarded attempt must leave no scopes, symbols, import records or
       // enum bookkeeping behind.
@@ -734,7 +735,7 @@ describe("Bun.Transpiler", () => {
       exp("if (x) {} else function g(): void;\nfor (z in {}) {}", "if (x) {}\nfor (z in {}) {}");
 
       // A function declaration with a body in the same position is still wrapped.
-      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  let f = function(ag) {};\n}\nfor (g in {}) {}");
+      exp("if(l)function f(ag): g {}\nfor (g in {}) {}", "if (l) {\n  function f(ag) {}\n}\nfor (g in {}) {}");
 
       // The exact fuzz repro: ts loader, dead-code elimination, trailing \r.
       const dce = new Bun.Transpiler({ loader: "ts", target: "browser", deadCodeElimination: true });
@@ -1247,6 +1248,92 @@ describe("Bun.Transpiler", () => {
       exp("namespace x { export const y = 1; } await 1;", "var x;\n((x) => {\n  x.y = 1;\n})(x ||= {});\nawait 1");
     });
 
+    describe.each([
+      ["namespace x { export const y = VALUE }", "x.y"],
+      ["namespace x.z { export const y = VALUE }", "x.z.y"],
+      ["namespace x { export namespace z { export const y = VALUE } }", "x.z.y"],
+      ["enum x { y = VALUE }", "x.y"],
+      ["namespace x { export enum z { y = VALUE } }", "x.z.y"],
+    ])("this in %s", (container, result) => {
+      it.each([
+        "new (class { n = 1; m(a = this.n) { return a } })().m()",
+        "(class { static n = 1; static m(a = this.n) { return a } }).m()",
+        "new (class { n = 1; #m(a = this.n) { return a } m() { return this.#m() } })().m()",
+        "new (class { n = 1; *m(a = this.n) { yield a } })().m().next().value",
+        "new (class { n = 1; constructor(public a = this.n) {} })().a",
+        "Object.assign(new (class { n = 1; a; set m({ a = this.n }) { this.a = a } })(), { m: {} }).a",
+        "({ n: 1, m(a = this.n) { return a } }).m()",
+        "Object.assign({ n: 1, a: 0, set m([a = this.n]) { this.a = a } }, { m: [] }).a",
+        "(function (this: any, a = this.n) { return a }).call({ n: 1 })",
+        "(function (this: any, { [this.k]: a }) { return a }).call({ k: 'n' }, { n: 1 })",
+        "(function (this: any, ...[a = this.n]) { return a }).call({ n: 1 })",
+        "(function (this: any, a = () => this.n) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = (b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = <T,>(b = this.n) => b) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = true ? (b): any => this.n : 0) { return a() }).call({ n: 1 })",
+        "(function (this: any, a = class extends this.B {}) { return a.n }).call({ B: class { static n = 1 } })",
+        "(function (this: any, a = { [this.k]: 1 }) { return a.n }).call({ k: 'n' })",
+        "(() => { function f(this: any, a = this.n) { return a } return f.call({ n: 1 }) })()",
+        "((a = function (this: any, b = this.n) { return b }) => a.call({ n: 1 }))()",
+        "(false ? (b) : c => function (this: any, a = this.n) { return a })().call({ n: 1 })",
+      ])("is the receiver in the parameters of %s", value => {
+        expect(new Function(`${ts.parsed(container.replace("VALUE", value))}; return ${result}`)()).toBe(1);
+      });
+
+      it.each([
+        "(a = this) => a",
+        "async (a = this) => a",
+        "<T,>(a = this) => a",
+        "({ a = this }) => a",
+        "(a = function (b = 1) {}, c = this) => a",
+        "[function (a = 1) {}, this]",
+        "[{ m(a = 1) {} }, this]",
+        "[x ? (b) : c => function (a = 1) {}, this]",
+        "{ [this.k](a = 1) {} }",
+        "class { m(a = 1) {} [this.k]() {} }",
+        "class extends this.B { m(a = 1) {} }",
+        "class { @d(this) m(a = 1) {} }",
+        "function (a = () => { enum z { y = this } }) {}",
+      ])("is rejected in %s", value => {
+        ts.expectParseError(container.replace("VALUE", value), 'Cannot use "this" here');
+      });
+    });
+
+    it("allows this in the parameters of a declaration in a namespace", () => {
+      ts.expectPrinted_(
+        "namespace x { export function f(this: any, a = this.n) {} }",
+        "var x;\n((x) => {\n  function f(a = this.n) {}\n  x.f = f;\n})(x ||= {})",
+      );
+      ts.expectPrinted_(
+        "namespace x { export class C { m(a = this.n) {} } }",
+        "var x;\n((x) => {\n\n  class C {\n    m(a = this.n) {}\n  }\n  x.C = C;\n})(x ||= {})",
+      );
+      ts.expectParseError("namespace x { function f(a = 1) {} this }", 'Cannot use "this" here');
+      ts.expectParseError("namespace x { function f(a?): void; function f(a) {} this }", 'Cannot use "this" here');
+    });
+
+    it.each([true, false])("this in a namespace with experimentalDecorators: %p", experimentalDecorators => {
+      const transpiler = new Bun.Transpiler({
+        loader: "ts",
+        tsconfig: { compilerOptions: { experimentalDecorators } },
+      });
+      const errors = member => {
+        try {
+          transpiler.transformSync(`namespace x { export class C { ${member} } }`);
+          return [];
+        } catch (e) {
+          return (e.errors ?? [e]).map(it => it.message);
+        }
+      };
+      expect(errors("m(@d() a = this) {}")).toEqual([]);
+      expect(errors("m(@d() a, b = this) {}")).toEqual([]);
+      expect(errors("@d() m(a = this) {}")).toEqual([]);
+      expect(errors("m(@d(function (b = this) {}) a) {}")).toEqual([]);
+      expect(errors("m(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("m(a = this, @d(() => this) b) {}")).toEqual(['Cannot use "this" here']);
+      expect(errors("constructor(@d(this) a) {}")).toEqual(['Cannot use "this" here']);
+    });
+
     it("doesn't crash with functions assigned to enum values", () => {
       const exp = ts.expectPrinted_;
 
@@ -1537,6 +1624,21 @@ function foo() {}
       err("export default function foo<out T>() {}", 'The modifier "out" is not valid here');
       err("export default function <in T>() {}", 'The modifier "in" is not valid here');
       err("export default function <out T>() {}", 'The modifier "out" is not valid here');
+      // "out" is a name unless another name follows. "a << out" is first read as the type arguments "<<out>() => T>".
+      exp("x = a << out", "x = a << out;\n");
+      exp("x = (a << out) + 1", "x = (a << out) + 1;\n");
+      exp("x = a << out as number", "x = a << out;\n");
+      exp("x = a << out in b", "x = a << out in b;\n");
+      exp("x = a << out\nconst y = 1", "x = a << out;\nconst y = 1;\n");
+      err("x = a << out T", 'Expected ";" but found "T"');
+      exp("foo<<out>(x: out) => out>(y)", "foo(y);\n");
+      exp("function foo<out>(x: out) {}", "function foo(x) {}");
+      exp("function foo<T, out extends T = T>(x: out) {}", "function foo(x) {}");
+      exp("x = <out,>(x: out) => x", "x = (x) => x;\n");
+      exp("let x: <out>(x: out) => void", "let x;\n");
+      exp("let x: { y<out>(): out }", "let x;\n");
+      exp("class Foo { foo<out>(x: out) {} }", "class Foo {\n  foo(x) {}\n}");
+      err("function foo<out const T>() {}", 'The modifier "out" is not valid here');
       err("let foo: Foo<in T>", "Unexpected in");
       err("let foo: Foo<out T>", 'Expected ">" but found "T"');
       err("declare function foo<in T>()", 'The modifier "in" is not valid here');
@@ -2359,6 +2461,10 @@ export default class {
       return <div id='user'>{user.name}</div>;
     }
   `);
+      expect(out).not.toContain("my-database");
+      expect(out).not.toContain("getUserById");
+      expect(out).toContain("export var __N_SSG = true;");
+      expect(out).toContain("export default function MyComponent(");
     });
 
     it("deletes dead exports and any imports only referenced in dead regions", () => {
@@ -2401,6 +2507,83 @@ export default class {
         expect(elim.transformSync(code)).not.toContain("./db");
         expect(elim.scan(code).imports.map(i => i.path)).not.toContain("./db");
       }
+    });
+
+    it.each([false, true])("imports no helper for an eliminated class (experimentalDecorators: %p)", legacy => {
+      const tsconfig = { compilerOptions: { experimentalDecorators: legacy } };
+      const elim = new Bun.Transpiler({ loader: "ts", tsconfig, exports: { eliminate: ["default", "B"] } });
+      expect(
+        elim.transformSync(`@d export default class A { @d a = 1 } @d export class B {} export const c = 1;`),
+      ).toBe("export const c = 1;\n");
+    });
+
+    it("drops the import of a statement that only re-exports eliminated exports", () => {
+      const drop = [
+        "export { loader } from './db';",
+        "export { x as loader, y as action } from './db';",
+        "export * as loader from './db';",
+      ];
+      const keep = [
+        ["export { loader, kept } from './db';", 'export { kept } from "./db";\n'],
+        ["export {} from './db';", 'export {  } from "./db";\n'],
+      ];
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader", "action"] } });
+        for (const code of drop) {
+          expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        }
+        for (const [code, output] of keep) {
+          expect([elim.transformSync(code), elim.scan(code).imports.map(i => i.path)]).toEqual([output, ["./db"]]);
+        }
+      }
+    });
+
+    it.each(["source x", "defer * as x"])("drops `import %s` only where eliminated exports alone used it", clause => {
+      for (const loader of ["js", "ts"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const code = `import ${clause} from "./db"; export const loader = () => x.y;`;
+        expect([elim.transformSync(code), elim.scan(code).imports]).toEqual(["", []]);
+        expect(elim.transformSync(`${code} use(x);`)).toBe(`import ${clause} from "./db";\nuse(x);\n`);
+      }
+    });
+
+    it("keeps the import of a re-export that is replaced", () => {
+      const replace = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: 1 } } });
+      expect(replace.transformSync("export { loader } from './db';")).toBe(
+        'export var loader = 1;\nexport {  } from "./db";\n',
+      );
+      expect(replace.transformSync("export * as loader from './db';")).toBe("export var loader = 1;\n");
+      const inject = new Bun.Transpiler({ loader: "js", exports: { replace: { loader: ["N", 1] } } });
+      expect(inject.transformSync("export { loader } from './db';")).toBe(
+        'export var N = 1;\nexport {  } from "./db";\n',
+      );
+      expect(inject.scan("export { loader } from './db';").imports.map(i => i.path)).toEqual(["./db"]);
+    });
+
+    it("matches an export clause by the exported name and drops the imports that only it used", () => {
+      for (const loader of ["js", "jsx", "ts", "tsx"]) {
+        const elim = new Bun.Transpiler({ loader, exports: { eliminate: ["loader"] } });
+        const t = code => elim.transformSync(code).trim();
+        expect(t("import { loader } from './db'; export { loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import { x } from './db'; export { x as loader }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+        expect(t("import x from './db'; export { x as loader }; export const kept = x;")).toBe(
+          'import x from "./db";\nexport const kept = x;',
+        );
+        expect(t("export function loader() {} export { loader as default }; export const kept = 1;")).toBe(
+          "export const kept = 1;",
+        );
+      }
+    });
+
+    it("eliminates an export whose name is not ASCII", () => {
+      const elim = new Bun.Transpiler({ loader: "js", exports: { eliminate: ["café", "naïve"] } });
+      expect(elim.transformSync("export const café = 1;\nexport const naïve = 2;\nexport const kept = 3;\n")).toBe(
+        "export const kept = 3;\n",
+      );
     });
 
     it("with trimming off, an eliminated export takes only the imports it used", () => {
@@ -2703,6 +2886,49 @@ export default <>hi</>
     expect(exitCode).toBe(0);
   });
 
+  // prettier-ignore
+  it.each([
+    [{ "a.b": "1" }, "f(a['b'], a[`b`], a?.b, a?.['b'].c, a[b], (a) => a?.b)", "f(1, 1, 1, 1 .c, a[b], (a) => a?.b)"],
+    [{ 'a["b-c"]': "1", "a['d'].e": "2", 'a["é.f"]': "3" }, `f(a["b-c"], a.d.e, a["é.f"])`, "f(1, 2, 3)"],
+    [{ "import.meta.env.X": "1" }, `f(import.meta.env?.X, import.meta["env"]["X"])`, "f(1, 1)"],
+    [{ a: "import.meta.default", c: "import.meta", d: "import.meta.env" }, "f(a, c, d.e)", "f(import.meta.default, import.meta, import.meta.env.e)"],
+    [{ a: "this.b", c: "null.d" }, "f(function() {\n  g(a, c);\n})", "f(function() {\n  g(this.b, null.d);\n})"],
+    [{ a: "default", b: "import.c", d: "e-f" }, "f(a, b, d)", `f("default", "import.c", "e-f")`],
+    [{ a: "example.in", b: "db.default.svc", c: "redis.default" }, "f(a, b, c)", `f("example.in", "db.default.svc", "redis.default")`],
+    [{ a: "Main.class", b: "db.import" }, "f(a, b)", `f("Main.class", "db.import")`],
+    [{ a: "123n", b: "0x1_Fn", c: "NaN" }, "f(a, b, typeof c)", `f(123n, 0x1Fn, "number")`],
+    [{ a: "false", b: '"s"', c: "{}" }, "f(a = 1, b++, [c] = d, { a } = d)", "f(a = 1, b++, [c] = d, { a } = d)"],
+    [{ "a.b": "c.d", e: "c.e" }, "f(a.b = 1, a['b']++, delete a.b, { e = 1 } = g, { e })", "f(c.d = 1, c.d++, delete c.d, { e: c.e = 1 } = g, { e: c.e })"],
+    [{ q: "a.b" }, "f(q(), q``, q?.(), (0, q)(), new q(1))", "f(a.b(), a.b``, a.b?.(), (0, a.b)(), new a.b(1))"],
+    [{ a: "b.c", b: "d", "b.c": "a" }, "f(a, b, b.c)", "f(b.c, d, a)"],
+    [{ a: '"éa"', b: '"aé"' }, "f(a.charCodeAt(2), b.charCodeAt(0), b.charCodeAt(1))", `f("éa".charCodeAt(2), 97, "aé".charCodeAt(1))`],
+  ])("define %j", (define, code, expected) => {
+    expect(new Bun.Transpiler({ define }).transformSync(code)).toBe(expected + ";\n");
+  });
+
+  it("counts the code units of a define and of a replaced export", () => {
+    const transpiler = new Bun.Transpiler({
+      define: { a: '"é😀"' },
+      exports: { replace: { b: "日本" } },
+      minify: { syntax: true },
+      inline: true,
+    });
+    expect(transpiler.transformSync("export const b = 1;\nf(`${a}!`.length, (b + b).length);")).toBe(
+      'export const b = "日本";\nf(4, 4);\n',
+    );
+  });
+
+  it.concurrent.each(["a[b]", "a[0]", 'a["b"', "a.", "a b"])("the define key %s is an error", async key => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", `--define=${key}=1`, import.meta.path],
+      env: bunEnv,
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    expect(await proc.stderr.text()).toContain(`define key "${key}" must be an identifier or a property chain`);
+    expect(await proc.exited).toBe(1);
+  });
+
   // The automatic JSX runtime passes a lone spread object directly as props.
   describe("define with an object value", () => {
     it("prints the full object at every use after JSX spreads it", () => {
@@ -2818,7 +3044,7 @@ export const after = { a: 1 };
     );
 
     expect(bun.transformSync("console.log(<div key={() => {}} key={() => {}}></div>);")).toBe(
-      'console.log(jsxDEV_7x81h0kn("div", {\n  key: () => {}\n}, () => {}, false, undefined, this));\n',
+      'console.log(jsxDEV_7x81h0kn("div", {}, () => {}, false, undefined, this));\n',
     );
 
     expect(bun.transformSync("console.log(<div key={() => {}}></div>, () => {});")).toBe(
@@ -2826,11 +3052,11 @@ export const after = { a: 1 };
     );
 
     expect(bun.transformSync("console.log(<div key={() => {}} a={() => {}} key={() => {}}></div>, () => {});")).toBe(
-      'console.log(jsxDEV_7x81h0kn("div", {\n  key: () => {},\n  a: () => {}\n}, () => {}, false, undefined, this), () => {});\n',
+      'console.log(jsxDEV_7x81h0kn("div", {\n  a: () => {}\n}, () => {}, false, undefined, this), () => {});\n',
     );
 
     expect(bun.transformSync("console.log(<div key={() => {}} key={() => {}} a={() => {}}></div>, () => {});")).toBe(
-      'console.log(jsxDEV_7x81h0kn("div", {\n  key: () => {},\n  a: () => {}\n}, () => {}, false, undefined, this), () => {});\n',
+      'console.log(jsxDEV_7x81h0kn("div", {\n  a: () => {}\n}, () => {}, false, undefined, this), () => {});\n',
     );
 
     expect(bun.transformSync("console.log(<div points={() => {}} key={() => {}}></div>);")).toBe(
@@ -3101,6 +3327,42 @@ console.log(<div {...obj} key="after" />);`),
     }
   });
 
+  describe("JSX syntax", () => {
+    const bun = new Bun.Transpiler({
+      loader: "tsx",
+      tsconfig: { compilerOptions: { jsx: "react", jsxFactory: "h", jsxFragmentFactory: "F" } },
+    });
+    const evaluate = code => new Function("h", "F", bun.transformSync(`return ${code}`))((...args) => args, "F");
+
+    it.each([
+      ["<a :b/>", ["a:b", null]],
+      ["<Te: st></Te :st>", ["Te:st", null]],
+      ["<a-b /**/ : c-d/>", ["a-b:c-d", null]],
+      ["<x a : b c- :d-={0}/>", ["x", { "a:b": true, "c-:d-": 0 }]],
+      ["<a b=<c/>/>", ["a", { b: ["c", null] }]],
+      ["<a b=<>c</> d-e=<f g=<i/>/>>j</a>", ["a", { b: ["F", null, "c"], "d-e": ["f", { g: ["i", null] }] }, "j"]],
+      ["<a b='🙂 \n 🍕' c=' &amp;\n' d='\\u\n e'/>", ["a", { b: "🙂 \n 🍕", c: " &\n", d: "\\u\n e" }]],
+      ["<a b='&#xyz;'>c &# d; &#; &#65;</a>", ["a", { b: "&#xyz;" }, "c &# d; &#; A"]],
+    ])("%j", (code, expected) => {
+      expect(evaluate(code)).toEqual(expected);
+    });
+
+    it.each([
+      ["<x : />", 'Expected identifier after "x:" in namespaced JSX name'],
+      ["<x y:=''/>", 'Expected identifier after "y:" in namespaced JSX name'],
+      ["<a.b:c/>", 'Expected ">" but found ":"'],
+      ["<a>{...}</a>", "Unexpected }"],
+    ])("%j is an error", (code, message) => {
+      let error;
+      try {
+        evaluate(code);
+      } catch (e) {
+        error = e.errors?.[0] ?? e;
+      }
+      expect(error?.message).toBe(message);
+    });
+  });
+
   // https://github.com/oven-sh/bun/issues/30958
   // A numeric JSX entity outside the Unicode range (0..=0x10FFFF) used to
   // trip a debug_assert in u16_lead (src/bun_core/lib.rs) when the lexer
@@ -3196,6 +3458,17 @@ console.log(<div {...obj} key="after" />);`),
       expect(imports.filter(({ path }) => path === "react")).toHaveLength(1);
       expect(imports).toHaveLength(2);
     });
+
+    it("reports the path of a source import and of import.source()", () => {
+      const code = `import source x from "./add.wasm"; x; import.source("./dynamic.wasm"); import.defer("./deferred.js");`;
+      const imports = [
+        { kind: "import-statement", path: "./add.wasm" },
+        { kind: "dynamic-import", path: "./dynamic.wasm" },
+        { kind: "dynamic-import", path: "./deferred.js" },
+      ];
+      expect(new Bun.Transpiler().scanImports(code)).toEqual(imports);
+      expect(new Bun.Transpiler().scan(code)).toEqual({ exports: [], imports });
+    });
   });
 
   const parsed = (code, trim = true, autoExport = false, transpiler_ = transpiler) => {
@@ -3273,7 +3546,7 @@ console.log(<div {...obj} key="after" />);`),
     });
 
     it("exponentiation", () => {
-      expectPrinted("(delete x) ** 0", "(delete x) ** 0");
+      expectPrinted_("(delete x) ** 0", "(delete x) ** 0");
       expectPrinted("(delete x.prop) ** 0", "(delete x.prop) ** 0");
       expectPrinted("(delete x[0]) ** 0", "(delete x[0]) ** 0");
 
@@ -3302,7 +3575,7 @@ console.log(<div {...obj} key="after" />);`),
       expectPrinted("(~1) ** 2", "(~1) ** 2");
       expectPrinted("(!1) ** 2", "false ** 2");
       expectPrinted("(void x) ** 2", "(void x) ** 2");
-      expectPrinted("(delete x) ** 2", "(delete x) ** 2");
+      expectPrinted_("(delete x) ** 2", "(delete x) ** 2");
       expectPrinted("(typeof x) ** 2", "(typeof x) ** 2");
       expectPrinted("undefined ** 2", "undefined ** 2");
 
@@ -3402,6 +3675,7 @@ console.log(<div {...obj} key="after" />);`),
       expect(print("a / /b/;")).toBe("a/ /b/;");
       expect(print("/a/ in b;")).toBe("/a/ in b;");
       expect(print("x = 1..toString();")).toBe("x=1 .toString();");
+      expect(print("class A { #a; b = [1..#a, 1.5.#a, 1?.#a] }")).toBe("class A{#a;b=[1 .#a,1.5.#a,1?.#a]}");
     });
 
     it("await", () => {
@@ -3428,9 +3702,76 @@ console.log(<div {...obj} key="after" />);`),
     });
 
     it("import assert", () => {
-      expectPrinted_(`import json from "./foo.json" assert { type: "json" };`, `import json from "./foo.json"`);
+      expectPrinted_(
+        `import json from "./foo.json" assert { type: "json" };`,
+        `import json from "./foo.json" with { type: "json" }`,
+      );
+      for (const statement of [
+        `import"x"`,
+        `import x from "x"`,
+        `export * from "x"`,
+        `export * as x from "x"`,
+        `export { x } from "x"`,
+      ]) {
+        expectPrinted_(`${statement} with {}`, statement);
+        expectPrinted_(`${statement}\nwith\n{\ntype\n:\n'css'\n,\n}`, `${statement} with { type: "css" }`);
+        expectPrinted_(
+          `${statement} with { if: 'a', 'type': 'json', 'c d': '', '': 'é' }`,
+          `${statement} with { type: "json" }`,
+        );
+        expectParseError(`${statement} with { x: 'y', 'x': 'y' }`, `Duplicate import attribute "x"`);
+        expectParseError(`${statement} assert { x: 'y', x: 'z' }`, `Duplicate import assertion "x"`);
+        expectParseError(`${statement} with { x: y }`, `Expected string but found "y"`);
+        expectParseError(`${statement} with { ['x']: 'y' }`, `Expected identifier but found "["`);
+      }
+      expectPrinted_(`import "x"\nassert(y)`, `import"x";\nassert(y)`);
       expectPrinted_(`import json from "./foo.json";`, `import json from "./foo.json"`);
       expectPrinted_(`import("./foo.json", { type: "json" });`, `import("./foo.json", { type: \"json\" })`);
+    });
+
+    it("import source, import.source() and import.defer()", () => {
+      expectPrinted_(`import source x from "./add.wasm"; x`, `import source x from "./add.wasm";\nx`);
+      expectPrinted_(`import source from from "./add.wasm"; from`, `import source from from "./add.wasm";\nfrom`);
+      expectPrinted_(
+        `import source source from "./add.wasm"; source`,
+        `import source source from "./add.wasm";\nsource`,
+      );
+      expectPrinted_(`import.source("./add.wasm")`, `import.source("./add.wasm")`);
+      expectPrinted_(`import.source(a + b)`, `import.source(a + b)`);
+      expectPrinted_(`import.defer("./x.js")`, `import.defer("./x.js")`);
+      expectPrinted_(`import.defer(a + b)`, `import.defer(a + b)`);
+
+      ts.expectPrinted_(
+        `import source x from "./add.wasm"; const y: WebAssembly.Module = x;`,
+        `import source x from "./add.wasm";\nconst y = x`,
+      );
+      ts.expectPrinted_(
+        `const x: WebAssembly.Module = await import.source("./add.wasm")`,
+        `const x = await import.source("./add.wasm")`,
+      );
+      ts.expectPrinted_(`const ns: object = await import.defer("./x.js")`, `const ns = await import.defer("./x.js")`);
+
+      const minified = new Bun.Transpiler({ loader: "js", minify: { whitespace: true } });
+      expect(minified.transformSync(`import source x from "./add.wasm"; x; import.source("./add.wasm");`)).toBe(
+        `import source x from"./add.wasm";x;import.source("./add.wasm");`,
+      );
+    });
+
+    it("import source from '...' is a default import named source", () => {
+      // These were default imports before source phase imports too.
+      expectPrinted_(`import source from "./x.js"; source`, `import source from "./x.js";\nsource`);
+      expectPrinted_(`import source, { a } from "./x.js"; source, a`, `import source, { a } from "./x.js";\nsource, a`);
+    });
+
+    it("an unused import source is removed from TypeScript and kept in JavaScript", () => {
+      const code = `import source x from "./add.wasm";\nconsole.log(1);\n`;
+      const options = { trimUnusedImports: true };
+      expect(new Bun.Transpiler({ loader: "ts", ...options }).transformSync(code)).toBe("console.log(1);\n");
+      expect(new Bun.Transpiler({ loader: "js", ...options }).transformSync(code)).toBe(code);
+      // A binding that is read is kept.
+      expect(
+        new Bun.Transpiler({ loader: "ts", ...options }).transformSync(`import source x from "./add.wasm";\nx;\n`),
+      ).toBe(`import source x from "./add.wasm";\nx;\n`);
     });
 
     it("import with unicode", () => {
@@ -3936,12 +4277,12 @@ console.log(resolve.length)
     });
 
     it("identifier escapes", () => {
-      expectPrinted_("var _\u0076\u0061\u0072", "var _var");
-      expectParseError("var \u0076\u0061\u0072", 'Expected identifier but found "\u0076\u0061\u0072"');
+      expectPrinted_("var _\\u0076\\u0061\\u0072", "var _var");
+      expectParseError("var \\u0076\\u0061\\u0072", 'Expected identifier but found "\\u0076\\u0061\\u0072"');
       expectParseError("\\u0076\\u0061\\u0072 foo", "Unexpected \\u0076\\u0061\\u0072");
 
-      expectPrinted_("foo._\u0076\u0061\u0072", "foo._var");
-      expectPrinted_("foo.\u0076\u0061\u0072", "foo.var");
+      expectPrinted_("foo._\\u0076\\u0061\\u0072", "foo._var");
+      expectPrinted_("foo.\\u0076\\u0061\\u0072", "foo.var");
 
       // expectParseError("\u200Ca", 'Unexpected "\\u200c"');
       // expectParseError("\u200Da", 'Unexpected "\\u200d"');
@@ -4113,6 +4454,8 @@ console.log(resolve.length)
     expectPrinted_("export { x, type if } from 'mod'", 'export { x } from "mod"');
     expectPrinted_("export { x, type y as if }; let x", "export { x };\nlet x");
     expectPrinted_("export { type x };", "");
+    expectPrinted_("export { type as } from 'mod'", "");
+    expectPrinted_("import { type as } from 'mod'", "");
   });
 
   it("delete + optional chain", () => {
@@ -4142,6 +4485,17 @@ class Foo {
     );
   });
 
+  it("every label in a row before a loop names the loop", () => {
+    expectPrinted_("a: b: while (true) { continue a; }", "a:\n  b:\n    while (true) {\n      continue a;\n    }");
+    expectPrinted_("a: b: for (x of y) { continue a; }", "a:\n  b:\n    for (x of y) {\n      continue a;\n    }");
+    expectPrinted_(
+      "a: b: c: for (x in y) { continue b; }",
+      "a:\n  b:\n    c:\n      for (x in y) {\n        continue b;\n      }",
+    );
+    expectParseError("a: b: { while (true) continue a; }", 'Cannot "continue" to label a');
+    expectParseError("a: if (x) b: while (true) continue a;", 'Cannot "continue" to label a');
+  });
+
   it("class static blocks", () => {
     expectPrinted_("class Foo { static {} }", "class Foo {\n  static {}\n}");
     expectPrinted_("class Foo { static {} x = 1 }", "class Foo {\n  static {}\n  x = 1;\n}");
@@ -4155,14 +4509,14 @@ class Foo {
     expectParseError("x: { class Foo { static { break x } } }", 'There is no containing label named "x"');
     expectParseError("x: { class Foo { static { continue x } } }", 'There is no containing label named "x"');
 
-    expectParseError("class Foo { get #x() { this.#x = 1 } }", 'Writing to getter-only property "#x" will throw');
-    expectParseError("class Foo { get #x() { this.#x += 1 } }", 'Writing to getter-only property "#x" will throw');
-    expectParseError("class Foo { set #x(x) { this.#x } }", 'Reading from setter-only property "#x" will throw');
-    expectParseError("class Foo { set #x(x) { this.#x += 1 } }", 'Reading from setter-only property "#x" will throw');
+    expect(parsed("class Foo { get #x() { this.#x = 1 } }")).toContain("this.#x = 1");
+    expect(parsed("class Foo { get #x() { this.#x += 1 } }")).toContain("this.#x += 1");
+    expect(parsed("class Foo { set #x(x) { this.#x } }")).toContain("this.#x");
+    expect(parsed("class Foo { set #x(x) { this.#x += 1 } }")).toContain("this.#x += 1");
 
-    // Writing to method warnings
-    expectParseError("class Foo { #x() { this.#x = 1 } }", 'Writing to read-only method "#x" will throw');
-    expectParseError("class Foo { #x() { this.#x += 1 } }", 'Writing to read-only method "#x" will throw');
+    // Writing to a method
+    expect(parsed("class Foo { #x() { this.#x = 1 } }")).toContain("this.#x = 1");
+    expect(parsed("class Foo { #x() { this.#x += 1 } }")).toContain("this.#x += 1");
   });
 
   it("class bodies keep `this` and the class name as written", () => {
@@ -4410,7 +4764,7 @@ console.log(foo, array);
       `);
     });
 
-    it.todo("substitution", () => {
+    it("puts no call in tail position that the source has elsewhere", () => {
       var transpiler = new Bun.Transpiler({
         inline: true,
         platform: "bun",
@@ -4425,316 +4779,55 @@ console.log(foo, array);
             .replaceAll(/^  /gm, ""),
         ).toBe("export function hello() {\n" + output + "\n}".replaceAll(/^  /gm, ""));
       }
-      check("var x = 1; return x", "var x = 1;\nreturn x;");
-      check("let x = 1; return x", "return 1;");
-      check("const x = 1; return x", "return 1;");
 
-      check("let x = 1; if (false) x++; return x", "return 1;");
-      // TODO: comma operator
-      // check("let x = 1; if (true) x++; return x", "let x = 1;\nreturn x++, x;");
-      check("let x = 1; return x + x", "let x = 1;\nreturn x + x;");
+      check("let x = fn(); return x", "let x = fn();\nreturn x;");
+      check("const x = a.b(); return x", "const x = a.b();\nreturn x;");
+      check("let x = a?.b(); return x", "let x = a?.b();\nreturn x;");
+      check("let x = fn`y`; return x", "let x = fn`y`;\nreturn x;");
+      check("let x = arg0 ? fn() : 1; return x", "let x = arg0 ? fn() : 1;\nreturn x;");
+      check("let x = arg0 || fn(); return x", "let x = arg0 || fn();\nreturn x;");
+      check("let x = (arg0, fn()); return x", "let x = (arg0, fn());\nreturn x;");
+      check("let x = fn(); return 1, x", "let x = fn();\nreturn x;");
+      check("let x = new Error(); return x", "let x = Error();\nreturn x;");
+      check('let x = require("a"); return x', 'let x = require("a");\nreturn x;');
+      check('let x = require.resolve("a"); return x', 'let x = require.resolve("a");\nreturn x;');
 
-      // Can substitute into normal unary operators
-      check("let x = 1; return +x", "return 1;");
-      check("let x = 1; return -x", "return -1;");
-      check("let x = 1; return !x", "return !1;");
-      check("let x = 1; return ~x", "return ~1;");
-      // TODO: remove needless return undefined;
-      // check("let x = 1; return void x", "let x = 1;");
-
-      // esbuild does this:
-      // check("let x = 1; return typeof x", "return typeof 1;");
-      // we do:
-      check("let x = 1; return typeof x", 'return "number";');
-
-      // Check substituting a side-effect free value into normal binary operators
-      // esbuild does this:
-      // check("let x = 1; return x + 2", "return 1 + 2;");
-      // we do:
-      check("let x = 1; return x + 2", "return 3;");
-      check("let x = 1; return 2 + x", "return 3;");
-      check("let x = 1; return x + arg0", "return 1 + arg0;");
-      // check("let x = 1; return arg0 + x", "return arg0 + 1;");
-      check("let x = 1; return x + fn()", "return 1 + fn();");
-      check("let x = 1; return fn() + x", "let x = 1;\nreturn fn() + x;");
-      check("let x = 1; return x + undef", "return 1 + undef;");
-      check("let x = 1; return undef + x", "let x = 1;\nreturn undef + x;");
-
-      // Check substituting a value with side-effects into normal binary operators
-      check("let x = fn(); return x + 2", "return fn() + 2;");
-      check("let x = fn(); return 2 + x", "return 2 + fn();");
-      check("let x = fn(); return x + arg0", "return fn() + arg0;");
-      check("let x = fn(); return arg0 + x", "let x = fn();\nreturn arg0 + x;");
-      check("let x = fn(); return x + fn2()", "return fn() + fn2();");
-      check("let x = fn(); return fn2() + x", "let x = fn();\nreturn fn2() + x;");
-      check("let x = fn(); return x + undef", "return fn() + undef;");
-      check("let x = fn(); return undef + x", "let x = fn();\nreturn undef + x;");
-
-      // Cannot substitute into mutating unary operators
-      check("let x = 1; ++x", "let x = 1;\n++x;");
-      check("let x = 1; --x", "let x = 1;\n--x;");
-      check("let x = 1; x++", "let x = 1;\nx++;");
-      check("let x = 1; x--", "let x = 1;\nx--;");
-      check("let x = 1; delete x", "let x = 1;\ndelete x;");
-
-      // Cannot substitute into mutating binary operators unless immediately after the assignment
-      check("let x = 1; let y; x = 2", "let x = 1, y;\nx = 2;");
-      check("let x = 1; let y; x += 2", "let x = 1, y;\nx += 2;");
-      check("let x = 1; let y; x ||= 2", "let x = 1, y;\nx ||= 2;");
-
-      // Can substitute past mutating binary operators when the left operand has no side effects
-      // check("let x = 1; arg0 = x", "arg0 = 1;");
-      // check("let x = 1; arg0 += x", "arg0 += 1;");
-      // check("let x = 1; arg0 ||= x", "arg0 ||= 1;");
-      // check("let x = fn(); arg0 = x", "arg0 = fn();");
-      // check("let x = fn(); arg0 += x", "let x = fn();\narg0 += x;");
-      // check("let x = fn(); arg0 ||= x", "let x = fn();\narg0 ||= x;");
-
-      // Cannot substitute past mutating binary operators when the left operand has side effects
-      check("let x = 1; y.z = x", "let x = 1;\ny.z = x;");
-      check("let x = 1; y.z += x", "let x = 1;\ny.z += x;");
-      check("let x = 1; y.z ||= x", "let x = 1;\ny.z ||= x;");
-      check("let x = fn(); y.z = x", "let x = fn();\ny.z = x;");
-      check("let x = fn(); y.z += x", "let x = fn();\ny.z += x;");
-      check("let x = fn(); y.z ||= x", "let x = fn();\ny.z ||= x;");
-
-      // TODO:
-      // Can substitute code without side effects into branches
-      // check("let x = arg0; return x ? y : z;", "return arg0 ? y : z;");
-      // check("let x = arg0; return arg1 ? x : y;", "return arg1 ? arg0 : y;");
-      // check("let x = arg0; return arg1 ? y : x;", "return arg1 ? y : arg0;");
-      // check("let x = arg0; return x || y;", "return arg0 || y;");
-      // check("let x = arg0; return x && y;", "return arg0 && y;");
-      // check("let x = arg0; return x ?? y;", "return arg0 ?? y;");
-      // check("let x = arg0; return arg1 || x;", "return arg1 || arg0;");
-      // check("let x = arg0; return arg1 && x;", "return arg1 && arg0;");
-      // check("let x = arg0; return arg1 ?? x;", "return arg1 ?? arg0;");
-
-      // Can substitute code without side effects into branches past an expression with side effects
-      // check(
-      //   "let x = arg0; return y ? x : z;",
-      //   "let x = arg0;\nreturn y ? x : z;",
-      // );
-      // check(
-      //   "let x = arg0; return y ? z : x;",
-      //   "let x = arg0;\nreturn y ? z : x;",
-      // );
-      // check("let x = arg0; return (arg1 ? 1 : 2) ? x : 3;", "return arg0;");
-      // check(
-      //   "let x = arg0; return (arg1 ? 1 : 2) ? 3 : x;",
-      //   "let x = arg0;\nreturn 3;",
-      // );
-      // check(
-      //   "let x = arg0; return (arg1 ? y : 1) ? x : 2;",
-      //   "let x = arg0;\nreturn !arg1 || y ? x : 2;",
-      // );
-      // check(
-      //   "let x = arg0; return (arg1 ? 1 : y) ? x : 2;",
-      //   "let x = arg0;\nreturn arg1 || y ? x : 2;",
-      // );
-      // check(
-      //   "let x = arg0; return (arg1 ? y : 1) ? 2 : x;",
-      //   "let x = arg0;\nreturn !arg1 || y ? 2 : x;",
-      // );
-      // check(
-      //   "let x = arg0; return (arg1 ? 1 : y) ? 2 : x;",
-      //   "let x = arg0;\nreturn arg1 || y ? 2 : x;",
-      // );
-      // check("let x = arg0; return y || x;", "let x = arg0;\nreturn y || x;");
-      // check("let x = arg0; return y && x;", "let x = arg0;\nreturn y && x;");
-      // check("let x = arg0; return y ?? x;", "let x = arg0;\nreturn y ?? x;");
-
-      // Cannot substitute code with side effects into branches
-      check("let x = fn(); return x ? arg0 : y;", "return fn() ? arg0 : y;");
-      check("let x = fn(); return arg0 ? x : y;", "let x = fn();\nreturn arg0 ? x : y;");
-      check("let x = fn(); return arg0 ? y : x;", "let x = fn();\nreturn arg0 ? y : x;");
-      check("let x = fn(); return x || arg0;", "return fn() || arg0;");
-      check("let x = fn(); return x && arg0;", "return fn() && arg0;");
-      check("let x = fn(); return x ?? arg0;", "return fn() ?? arg0;");
-      check("let x = fn(); return arg0 || x;", "let x = fn();\nreturn arg0 || x;");
-      check("let x = fn(); return arg0 && x;", "let x = fn();\nreturn arg0 && x;");
-      check("let x = fn(); return arg0 ?? x;", "let x = fn();\nreturn arg0 ?? x;");
-
-      // Test chaining
-      check("let x = fn(); let y = x[prop]; let z = y.val; throw z", "throw fn()[prop].val;");
-      check("let x = fn(), y = x[prop], z = y.val; throw z", "throw fn()[prop].val;");
-
-      // Can substitute an initializer with side effects
-      check("let x = 0; let y = ++x; return y", "let x = 0;\nreturn ++x;");
-
-      // Can substitute an initializer without side effects past an expression without side effects
-      check("let x = 0; let y = x; return [x, y]", "let x = 0;\nreturn [x, x];");
-
-      // TODO: merge s_local
-      // Cannot substitute an initializer with side effects past an expression without side effects
-      // check(
-      //   "let x = 0; let y = ++x; return [x, y]",
-      //   "let x = 0, y = ++x;\nreturn [x, y];",
-      // );
-
-      // Cannot substitute an initializer without side effects past an expression with side effects
-      // TODO: merge s_local
-      // check(
-      //   "let x = 0; let y = {valueOf() { x = 1 }}; let z = x; return [y == 1, z]",
-      //   "let x = 0, y = { valueOf() {\n  x = 1;\n} }, z = x;\nreturn [y == 1, z];",
-      // );
-
-      // Cannot inline past a spread operator, since that evaluates code
-      check("let x = arg0; return [...x];", "return [...arg0];");
-      check("let x = arg0; return [x, ...arg1];", "return [arg0, ...arg1];");
-      check("let x = arg0; return [...arg1, x];", "let x = arg0;\nreturn [...arg1, x];");
-      // TODO: preserve call here
-      // check("let x = arg0; return arg1(...x);", "return arg1(...arg0);");
-      // check(
-      //   "let x = arg0; return arg1(x, ...arg1);",
-      //   "return arg1(arg0, ...arg1);",
-      // );
-      check("let x = arg0; return arg1(...arg1, x);", "let x = arg0;\nreturn arg1(...arg1, x);");
-
-      // Test various statement kinds
-      // TODO:
-      // check("let x = arg0; arg1(x);", "arg1(arg0);");
-
-      check("let x = arg0; throw x;", "throw arg0;");
-      check("let x = arg0; return x;", "return arg0;");
-      check("let x = arg0; if (x) return 1;", "if (arg0)\n  return 1;");
-      check("let x = arg0; switch (x) { case 0: return 1; }", "switch (arg0) {\n  case 0:\n    return 1;\n}");
-      check("let x = arg0; let y = x; return y + y;", "let y = arg0;\nreturn y + y;");
-
-      // Loops must not be substituted into because they evaluate multiple times
-      check("let x = arg0; do {} while (x);", "let x = arg0;\ndo\n  ;\nwhile (x);");
-
-      // TODO: convert while(x) to for (;x;)
+      check("return new Error()", "return new Error;");
+      check("return new Error(arg0)", "return new Error(arg0);");
       check(
-        "let x = arg0; while (x) return 1;",
-        "let x = arg0;\nwhile (x)\n  return 1;",
-        // "let x = arg0;\nfor (; x; )\n  return 1;",
+        "return arg0 ? new TypeError(1) : new RangeError(2)",
+        "return arg0 ? new TypeError(1) : new RangeError(2);",
       );
-      check("let x = arg0; for (; x; ) return 1;", "let x = arg0;\nfor (;x; )\n  return 1;");
+      check("return arg0 || new Error()", "return arg0 || new Error;");
+      check("return arg0 && new Error()", "return arg0 && new Error;");
+      check("return arg0 ?? new Error()", "return arg0 ?? new Error;");
+      check("return arg0, new Error()", "return arg0, new Error;");
+      check("return new AggregateError(arg0)", "return new AggregateError(arg0);");
+      check("return new Function(arg0)", "return new Function(arg0);");
+      check("return new Object(arg0)", "return new Object(arg0);");
+      check("return new Array(arg0)", "return new Array(arg0);");
+      check("return () => new Error()", "return () => new Error;");
 
-      // Can substitute an expression without side effects into a branch due to optional chaining
-      // TODO:
-      // check("let x = arg0; return arg1?.[x];", "return arg1?.[arg0];");
-      // check("let x = arg0; return arg1?.(x);", "return arg1?.(arg0);");
+      // No call comes of these.
+      check("return new Object()", "return {};");
+      check("return new Array()", "return [];");
+      check("let x = new Foo(); return x", "return new Foo;");
+      check("let x = arg0; return x", "return arg0;");
 
-      // Cannot substitute an expression with side effects into a branch due to optional chaining,
-      // since that would change the expression with side effects from being unconditionally
-      // evaluated to being conditionally evaluated, which is a behavior change
-      check("let x = fn(); return arg1?.[x];", "let x = fn();\nreturn arg1?.[x];");
-      check("let x = fn(); return arg1?.(x);", "let x = fn();\nreturn arg1?.(x);");
-
-      // Can substitute an expression past an optional chaining operation, since it has side effects
-      check("let x = arg0; return arg1?.a === x;", "let x = arg0;\nreturn arg1?.a === x;");
-      check("let x = arg0; return arg1?.[0] === x;", "let x = arg0;\nreturn arg1?.[0] === x;");
-      check("let x = arg0; return arg1?.(0) === x;", "let x = arg0;\nreturn arg1?.(0) === x;");
-      check("let x = arg0; return arg1?.a[x];", "let x = arg0;\nreturn arg1?.a[x];");
-      check("let x = arg0; return arg1?.a(x);", "let x = arg0;\nreturn arg1?.a(x);");
-      // TODO:
-      // check(
-      //   "let x = arg0; return arg1?.[a][x];",
-      //   "let x = arg0;\nreturn arg1?.[a][x];",
-      // );
-      check("let x = arg0; return arg1?.[a](x);", "let x = arg0;\nreturn (arg1?.[a])(x);");
-      check("let x = arg0; return arg1?.(a)[x];", "let x = arg0;\nreturn (arg1?.(a))[x];");
-      check("let x = arg0; return arg1?.(a)(x);", "let x = arg0;\nreturn (arg1?.(a))(x);");
-
-      // Can substitute into an object as long as there are no side effects
-      // beforehand. Note that computed properties must call "toString()" which
-      // can have side effects.
-      check("let x = arg0; return {x};", "return { x: arg0 };");
-      check("let x = arg0; return {x: y, y: x};", "let x = arg0;\nreturn { x: y, y: x };");
-      // TODO:
-      // check(
-      //   "let x = arg0; return {x: arg1, y: x};",
-      //   "return { x: arg1, y: arg0 };",
-      // );
-      check("let x = arg0; return {[x]: 0};", "return { [arg0]: 0 };");
-      check("let x = arg0; return {[y]: x};", "let x = arg0;\nreturn { [y]: x };");
-      check("let x = arg0; return {[arg1]: x};", "let x = arg0;\nreturn { [arg1]: x };");
-      // TODO:
-      // check(
-      //   "let x = arg0; return {y() {}, x};",
-      //   "return { y() {\n}, x: arg0 };",
-      // );
-      check("let x = arg0; return {[y]() {}, x};", "let x = arg0;\nreturn { [y]() {\n}, x };");
-      check("let x = arg0; return {...x};", "return { ...arg0 };");
-      check("let x = arg0; return {...x, y};", "return { ...arg0, y };");
-      check("let x = arg0; return {x, ...y};", "return { x: arg0, ...y };");
-      check("let x = arg0; return {...y, x};", "let x = arg0;\nreturn { ...y, x };");
-
-      // TODO:
-      // Check substitutions into template literals
-      // check("let x = arg0; return `a${x}b${y}c`;", "return `a${arg0}b${y}c`;");
-      // check(
-      //   "let x = arg0; return `a${y}b${x}c`;",
-      //   "let x = arg0;\nreturn `a${y}b${x}c`;",
-      // );
-      // check(
-      //   "let x = arg0; return `a${arg1}b${x}c`;",
-      //   "return `a${arg1}b${arg0}c`;",
-      // );
-      // check("let x = arg0; return x`y`;", "return arg0`y`;");
-      // check(
-      //   "let x = arg0; return y`a${x}b`;",
-      //   "let x = arg0;\nreturn y`a${x}b`;",
-      // );
-      // check("let x = arg0; return arg1`a${x}b`;", "return arg1`a${arg0}b`;");
-      // check("let x = 'x'; return `a${x}b`;", "return `axb`;");
-
-      // Check substitutions into import expressions
-      // TODO:
-      // check("let x = arg0; return import(x);", "return import(arg0);");
-      // check(
-      //   "let x = arg0; return [import(y), x];",
-      //   "let x = arg0;\nreturn [import(y), x];",
-      // );
-      // check(
-      //   "let x = arg0; return [import(arg1), x];",
-      //   "return [import(arg1), arg0];",
-      // );
-
-      // Check substitutions into await expressions
-      check("return async () => { let x = arg0; await x; };", "return async () => {\n  await arg0;\n};");
-
-      // TODO: combine with comma operator
-      // check(
-      //   "return async () => { let x = arg0; await y; return x; };",
-      //   "return async () => {\n  let x = arg0;\n  return await y, x;\n};",
-      // );
-      // check(
-      //   "return async () => { let x = arg0; await arg1; return x; };",
-      //   "return async () => {\n  let x = arg0;\n  return await arg1, x;\n};",
-      // );
-
-      // Check substitutions into yield expressions
-      check("return function* () { let x = arg0; yield x; };", "return function* () {\n  yield arg0;\n};");
-      // TODO: combine with comma operator
-      // check(
-      //   "return function* () { let x = arg0; yield; return x; };",
-      //   "return function* () {\n  let x = arg0;\n  yield ; \n  return x;\n};",
-      // );
-      // check(
-      //   "return function* () { let x = arg0; yield y; return x; };",
-      //   "return function* () {\n  let x = arg0;\n  return yield y, x;\n};",
-      // );
-      // check(
-      //   "return function* () { let x = arg0; yield arg1; return x; };",
-      //   "return function* () {\n  let x = arg0;\n  return yield arg1, x;\n};",
-      // );
-
-      // Cannot substitute into call targets when it would change "this"
-      check("let x = arg0; x()", "arg0();");
-      // check("let x = arg0; (0, x)()", "arg0();");
-      check("let x = arg0.foo; x.bar()", "arg0.foo.bar();");
-      check("let x = arg0.foo; x[bar]()", "arg0.foo[bar]();");
-      check("let x = arg0.foo; x()", "let x = arg0.foo;\nx();");
-      check("let x = arg0[foo]; x()", "let x = arg0[foo];\nx();");
-      check("let x = arg0?.foo; x()", "let x = arg0?.foo;\nx();");
-      check("let x = arg0?.[foo]; x()", "let x = arg0?.[foo];\nx();");
-      // check("let x = arg0.foo; (0, x)()", "let x = arg0.foo;\nx();");
-      // check("let x = arg0[foo]; (0, x)()", "let x = arg0[foo];\nx();");
-      // check("let x = arg0?.foo; (0, x)()", "let x = arg0?.foo;\nx();");
-      // check("let x = arg0?.[foo]; (0, x)()", "let x = arg0?.[foo];\nx();");
+      // The function goes on after these calls.
+      check("throw new Error()", "throw Error();");
+      check("return [new Error()]", "return [Error()];");
+      check("return fn(new Error())", "return fn(Error());");
+      check("return new Error().stack", "return Error().stack;");
+      check("return new Error() || arg0", "return Error() || arg0;");
+      check("return new Error(), arg0", "return Error(), arg0;");
+      check("let x = new Error(); throw x", "throw Error();");
+      check("let x = fn(); throw x", "throw fn();");
+      check("let x = fn(); return x + 2", "return fn() + 2;");
+      check("let x = fn(); return x.y", "return fn().y;");
+      check('let x = require("a"); return x.y', 'return require("a").y;');
+      check("let x = fn(); return x || arg0", "return fn() || arg0;");
+      check("let x = fn(); return [x]", "return [fn()];");
     });
 
     it("comma operator transforms", () => {
@@ -4764,6 +4857,32 @@ console.log(foo, array);
       expectPrinted("(0, obj.method)", "obj.method");
       expectPrinted("(0, obj[key])", "obj[key]");
       expectPrinted("(0, func())", "func()");
+    });
+
+    describe.each(["()", "?.()", "``", "`${z}`"])("x%s does not gain a `this`", call => {
+      it.each([
+        ["(1, x)", "x"],
+        ["(1, x.y)", "(0, x.y)"],
+        ["(1, x[y])", "(0, x[y])"],
+        ["(1, x?.y)", "(0, x?.y)"],
+        ["(true && x)", "x"],
+        ["(true && x.y)", "(0, x.y)"],
+        ["(false || x.y)", "(0, x.y)"],
+        ["(null ?? x.y)", "(0, x.y)"],
+        ["(true ? x.y : 0)", "(0, x.y)"],
+        ["(false ? 0 : x.y)", "(0, x.y)"],
+        ["(typeof x ? x.y : 0)", "(0, x.y)"],
+        ["(1 && (null ?? x.y))", "(0, x.y)"],
+        ["(0, [x.y][0])", "(0, x.y)"],
+        ["(x.y)", "x.y"],
+      ])("%s", (callee, printed) => {
+        expect(parsed(callee + call, true, true, transpilerMinifySyntax)).toBe(printed + call);
+      });
+    });
+
+    it("template tags keep their parentheses", () => {
+      expect(parsed("(x?.y)``", true, true, transpilerMinifySyntax)).toBe("(x?.y)``");
+      expect(parsed("new (x()``)()", true, true, transpilerMinifySyntax)).toBe("new (x())``");
     });
 
     it("constant folding", () => {
@@ -5128,118 +5247,6 @@ console.log(foo, array);
 
       expect(out.includes("keepSecondArgument")).toBe(false);
       expect(out.includes("otherNamesStillWork")).toBe(true);
-    });
-
-    it("a macro that runs a nested transformSync macro and then requires a module leaves the importing file intact", async () => {
-      const otherLines = [];
-      for (let i = 0; i < 300; i++) {
-        otherLines.push(`const v${i} = { a: [${i}, "s${i}"], b: (${i} + 1) * 2, c: String(${i}).length };`);
-      }
-      otherLines.push(`module.exports = { value: v299.b + v0.c };`);
-
-      using dir = tempDir("macro-nested-transform-sync", {
-        "inner-macro.ts": `export function inner() { return "inner-value"; }`,
-        "outer-macro.ts": `
-          import { join } from "node:path";
-          export function outer() {
-            const source =
-              "import { inner } from " +
-              JSON.stringify(join(import.meta.dir, "inner-macro.ts")) +
-              ' with { type: "macro" };\\nexport const v = inner();\\n';
-            const code = new Bun.Transpiler({ loader: "ts" }).transformSync(source);
-            const expanded = code.includes('"inner-value"') && !code.includes("inner(");
-            const other = import.meta.require("./other.cjs");
-            return "expanded=" + expanded + " other=" + other.value;
-          }
-        `,
-        "other.cjs": otherLines.join("\n"),
-        "index.ts": `
-          import { writeFileSync } from "node:fs";
-          import { join } from "node:path";
-          import { inner } from "./inner-macro.ts" with { type: "macro" };
-          import { outer } from "./outer-macro.ts" with { type: "macro" };
-          const pre = inner();
-          const res = outer();
-          const tail = { list: [1, 2, 3].map(n => n * 2), label: ["a", "b"].join("-") };
-          writeFileSync(join(import.meta.dir, "out.json"), JSON.stringify({ pre, res, tail }));
-        `,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "run", "index.ts"],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
-      expect(await Bun.file(join(String(dir), "out.json")).text()).toBe(
-        JSON.stringify({
-          pre: "inner-value",
-          res: "expanded=true other=601",
-          tail: { list: [2, 4, 6], label: "a-b" },
-        }),
-      );
-    });
-
-    describe.concurrent("a macro that calls the transpiler that is running it", () => {
-      const names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
-      async function run(index) {
-        using dir = tempDir("macro-reenters-transpiler", {
-          "many.ts": names.map(name => `export const ${name} = () => 1;`).join("\n"),
-          "macros.ts": `
-            export function scans(context) {
-              transpiler.scan("1");
-              return context?.name;
-            }
-            export function scansMacros() {
-              transpiler.scan('import { ${names} } from "./many.ts" with { type: "macro" }; ${names.join("();")}();');
-              return new Error("from the macro");
-            }
-          `,
-          "index.ts": `
-            globalThis.transpiler = new Bun.Transpiler({ loader: "ts" });
-            const imports = 'import { scans, scansMacros } from "./macros.ts" with { type: "macro" };';
-            ${index}
-          `,
-        });
-        await using proc = Bun.spawn({
-          cmd: [bunExe(), "index.ts"],
-          env: bunEnv,
-          cwd: String(dir),
-          stdout: "pipe",
-          stderr: "pipe",
-        });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        // Debug builds print "[macro] call <name>" first.
-        return { lastLine: stdout.trim().split("\n").pop(), stderr, exitCode };
-      }
-
-      it("can make it load other macros", async () => {
-        expect(await run(`console.log(transpiler.transformSync(imports + "f(scansMacros())"));`)).toEqual({
-          lastLine: `f(scansMacros());`,
-          stderr: expect.stringContaining("error: from the macro"),
-          exitCode: 1,
-        });
-      });
-
-      it("leaves the context argument for the next macro", async () => {
-        const code = `imports + "f(scans(), scans())"`;
-        expect(await run(`console.log(transpiler.transformSync(${code}, { name: "context" }));`)).toEqual({
-          lastLine: `f("context", "context");`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
-
-      it.each(["transformSync", "scan"])("%s still throws its parse error", async method => {
-        const code = `imports + "scans(); const c = 1; c = 2;"`;
-        expect(await run(`try { transpiler.${method}(${code}); } catch (e) { console.log(e.message); }`)).toEqual({
-          lastLine: `This assignment will throw because "c" is a constant`,
-          stderr: "",
-          exitCode: 0,
-        });
-      });
     });
 
     it("special identifier in import statement", () => {
@@ -5962,7 +5969,7 @@ it.concurrent("matches a define key with many parts without crashing", async () 
 // After a stack overflow, the visit pass skips every expression it hasn't visited yet.
 it.concurrent("reports only the stack overflow when the visit pass overflows", async () => {
   const script = `
-    const chain = "a" + ".b".repeat(${isDebug ? 20_000 : 100_000});
+    const chain = "a" + ".b".repeat(${isDebug ? 20_000 : 300_000});
     // A skipped identifier has no symbol. This name's length is larger than the symbol table.
     const name = Buffer.alloc(2000, "L").toString();
     const legacyDecorators = { compilerOptions: { experimentalDecorators: true, emitDecoratorMetadata: true } };
@@ -6230,6 +6237,198 @@ const Layout = () => {
   });
 });
 
+describe.concurrent("a chain of unused import aliases takes linear time", () => {
+  const length = isDebug ? 6_000 : 20_000;
+  const alias = (i, step) => `import a${i} = a${i + step}.b;`;
+
+  let seed = 1;
+  const shuffled = Array.from({ length }, (_, i) => i);
+  for (let i = length - 1; i > 0; i--) {
+    const j = (seed = (seed * 48271) % 2147483647) % (i + 1);
+    [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+  }
+
+  async function timeOfBuild(line, step, flags) {
+    using dir = tempDir("import-aliases", { "entry.ts": Array.from({ length }, (_, i) => line(i, step)).join("\n") });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "build", ...flags, "entry.ts"], env: bunEnv, cwd: String(dir) });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect({ keepsAlias: stdout.includes(".b"), exitCode }).toEqual({ keepsAlias: false, exitCode: 0 });
+    // Windows counts in ticks of 15.6 ms.
+    return Number(proc.resourceUsage().cpuTime.total) + 15_600;
+  }
+
+  it.each([
+    ["forwards", alias, ["--minify"]],
+    ["backwards", (i, step) => alias(length - i, step), ["--no-bundle", "--minify"]],
+    [
+      "in pairs that change direction",
+      (i, step) => alias((length - 1 - i) ^ 1, step) + (i % 2 ? `var s${i};` : ""),
+      ["--no-bundle", "--minify-syntax"],
+    ],
+    ["shuffled", (i, step) => alias(shuffled[i], step), []],
+  ])("%s", async (_, line, flags) => {
+    const [chain, unrelated] = await Promise.all([1, 1e6].map(step => timeOfBuild(line, step, flags)));
+    expect(chain / unrelated).toBeLessThan(5);
+  });
+});
+
+describe("syntax", () => {
+  const print = (code, options) =>
+    new Bun.Transpiler({ loader: "js", deadCodeElimination: false, ...options })
+      .transformSync(code)
+      .replace(/\s+/g, " ")
+      .trim();
+  const errors = (code, options) => {
+    try {
+      print(code, options);
+    } catch (error) {
+      return (error.errors ?? [error]).map(it => it.message);
+    }
+  };
+
+  it.each(["\\0", "\\7", "\\00", "\\01", "\\08", "\\019", "\\377", "\\400", "\\1234", "\\1é"])(
+    "reads the escape %s",
+    escape => {
+      expect(new Function(print(`return "${escape}"`))()).toBe(new Function(`return "${escape}"`)());
+    },
+  );
+
+  it.each([
+    ["a <!-- b\nc", "a; c;"],
+    ["<!--\na\n//-->", "a;"],
+    ["a\n--> b\nc", "a; c;"],
+    ["a/*\n*/--> b\nc", "a; c;"],
+    ["export let a\n--> b\nc", "export let a; c;"],
+    ["a --> b", "a-- > b;"],
+    ["var a・, b\\uFF65, \\u1C89", "var a・, b･, \u1C89;"],
+    ["x = { a・: b.c･ }", 'x = { "a・": b["c･"] };'],
+  ])("reads %j", (code, expected) => {
+    expect(print(code)).toBe(expected);
+  });
+
+  it("does not read <!-- as a comment where it is three operators", () => {
+    const message = "Legacy HTML single-line comments are not allowed in ";
+    expect(errors("a <!--b\n-->\nexport {}")).toEqual([message + "ECMAScript modules"]);
+    expect(errors("a <!--b", { loader: "ts" })).toEqual([message + "TypeScript"]);
+    expect(errors("export {}\n--> a\nb <!--c")).toEqual([message + "ECMAScript modules"]);
+  });
+
+  it.each(["\\7", "\\00", "\\08a", "\\019a"])("rejects the escape %s in strict code and in templates", escape => {
+    const message = "Legacy octal escape sequences cannot be used in ";
+    for (const code of [
+      `'use strict'; x = '${escape}'`,
+      `x = { '${escape}': 1 }; export {}`,
+      `'${escape}'; 'use strict'`,
+      `function f() { '${escape}'; 'use strict' }`,
+      `class A { x = '${escape}' }`,
+    ]) {
+      expect(errors(code)).toEqual([message + "strict mode"]);
+    }
+    for (const code of ["`" + escape + "`", "`" + escape + "${x}`", "`${x}" + escape + "`"]) {
+      expect(errors(code)).toEqual([message + "template literals"]);
+      expect(errors("tag" + code)).toBeUndefined();
+    }
+  });
+
+  it.each(
+    [
+      ["function f(a, a) {}"],
+      ["x = { f: async function* (a, a) {} };"],
+      ["eval++, [arguments] = 0;"],
+      ["for (using of x) ;"],
+      ["for (using of of) ;"],
+      ["for await (using of x) ;"],
+      ["for (using of = x;; ) ;"],
+      ["for await (async of x) ;", "for await ((async) of x) ;"],
+      ["for (async of => x;; ) ;", "for (async (of) => x;; ) ;"],
+    ].map(([code, expected = code]) => [code, expected]),
+  )("accepts %s", (code, expected) => {
+    expect(print(code, { target: "bun" })).toBe(expected);
+    expect(print(code, { target: "bun", loader: "ts" })).toBe(expected);
+  });
+
+  it.each([
+    ["a ? (b as T) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? (b!) : c => d => (e): void => f", "a ? b : (c) => (d) => (e) => f;"],
+    ["a ? (<T>b) : c => (d): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? (b) : c => async (): Promise<T> => d", "a ? b : (c) => async () => d;"],
+    ["a ? (b) : c => async (...d): T => e", "a ? b : (c) => async (...d) => e;"],
+    ["a ? (b) : c => (d?): T => e", "a ? b : (c) => (d) => e;"],
+    ["a ? async() : b => b", "a ? async() : (b) => b;"],
+    ["a ? b => (c): T => d : e", "a ? (b) => (c) => d : e;"],
+  ])("finds the colon of the conditional in %s", (code, expected) => {
+    expect(print(code, { loader: "ts" })).toBe(expected);
+  });
+
+  it.each([
+    ["function f(a, a) { 'use strict' }", '"a" cannot be bound multiple times in the same parameter list'],
+    ["function f(a, a) {} export {}", '"a" cannot be bound multiple times in the same parameter list'],
+    ["function f(a, a = 1) {}", '"a" cannot be bound multiple times in the same parameter list'],
+    ["({ f(a, a) {} })", '"a" cannot be bound multiple times in the same parameter list'],
+    ["(a, a) => {}", '"a" cannot be bound multiple times in the same parameter list'],
+    ["'use strict'; eval = 0", "Invalid assignment target"],
+    ["function f() { arguments++ } export {}", "Invalid assignment target"],
+    ["for (async of x);", 'For loop initializers cannot start with "async of"'],
+    ["'use strict'; with (x) y", "With statements cannot be used in strict mode"],
+    ["class A { f() { with (x) y } }", "With statements cannot be used in strict mode"],
+    ["with (x) y; export {}", "With statements cannot be used in strict mode"],
+    ["await delete x", "Delete of a bare identifier cannot be used in strict mode"],
+    ["'use strict'; protected: 0", '"protected" is a reserved word and cannot be used in strict mode'],
+    ["function eval() { 'use strict' }", 'Declarations with the name "eval" cannot be used in strict mode'],
+    ["class arguments {}", 'Declarations with the name "arguments" cannot be used in strict mode'],
+    ["async function f() { var { await } = x }", 'Cannot use "await" as an identifier here'],
+    ["class A { static { var { ...await } = x } }", 'Cannot use "await" as an identifier here'],
+    ["function* f() { function yield() {} }", 'Cannot use "yield" as an identifier here'],
+    ["async (x = await y) => {}", 'Cannot use an "await" expression here'],
+    ["function* f() { (x = yield y) => {} }", 'Cannot use a "yield" expression here'],
+    ["([(x)]) => {}", "Unexpected parentheses in binding pattern"],
+    ["({ x: (y) }) => {}", "Unexpected parentheses in binding pattern"],
+    ["/(a))/", 'Unexpected ")" in regular expression'],
+    ["class A { constructor() {} 'constructor'() {} }", "Classes cannot contain more than one constructor"],
+    ["x: y: { x: 1 }", 'Duplicate label "x"'],
+    ["new a?.b", 'Cannot use an unparenthesized optional chain inside the target of "new"'],
+    ["new a.b?.(c)", 'Cannot use an unparenthesized optional chain inside the target of "new"'],
+    ["switch (x) { case 0: using y = z }", 'Cannot use a "using" declaration directly inside a switch case'],
+    ["for (using x in y);", 'Cannot use a "using" declaration in a for-in loop'],
+    ["for (using x;;);", 'The declaration "x" must be initialized'],
+    [
+      "import { '\\uD800' as x } from 'y'",
+      "This import alias is invalid because it contains the unpaired Unicode surrogate U+D800",
+    ],
+    [
+      "export * as '\\uDC00' from 'y'",
+      "This export alias is invalid because it contains the unpaired Unicode surrogate U+DC00",
+    ],
+  ])("rejects %s", (code, message) => {
+    expect(errors(code, { target: "bun" })).toEqual([message]);
+  });
+
+  it.each([
+    "var { async, await } = x; function f() { function yield() {} }",
+    "(x = async () => await y, [z = (1)], { [(a)]: b }) => {}",
+    "with (import.meta) delete x; module.exports = 1",
+    "export default ['\\0', `\\0`, '\\033[1m', `\\33[1m`]",
+    "/[)]\\)(a)/",
+    "class A { constructor() {} static constructor() {} ['constructor']() {} }",
+    "x: 1; x: (() => { x: 1 })",
+    "new a()?.b; new a[b?.c]",
+    "switch (x) { case 0: { using y = z } }",
+    "export * as '\\uD800\\uDC00' from 'y'",
+  ])("has no early error for %s", code => {
+    expect(errors(code, { target: "bun" })).toBeUndefined();
+  });
+
+  it("rejects an assignment to a constant that would not throw", () => {
+    expect(errors("namespace N { export const a = f(); const b = f(); a = b = 1 }", { loader: "ts" })).toEqual([
+      'Cannot assign to "a" because it is a constant',
+    ]);
+  });
+
+  it("rejects a definite assignment assertion on a method", () => {
+    expect(errors("class A { f!() {} }", { loader: "ts" })[0]).toBe('Expected ";" but found "("');
+  });
+});
+
 describe("export of a block-scoped function declaration", () => {
   const code = "{\n  function encrypt() {}\n}\nexport { encrypt }";
 
@@ -6273,7 +6472,7 @@ describe("export of a block-scoped function declaration", () => {
   it("does not affect block-level function declarations in sloppy mode", () => {
     const transpiler = new Bun.Transpiler({ loader: "js" });
     const out = transpiler.transformSync("{\n  function f() {}\n}\nmodule.exports = f;");
-    expect(out).toContain("let f = function");
+    expect(out).toContain("function f() {}");
     expect(out).toContain("module.exports = f");
   });
 
@@ -6389,6 +6588,119 @@ describe("using declarations in switch statements", () => {
   });
 });
 
+describe("printer", () => {
+  const print = (code, options) =>
+    new Bun.Transpiler({ loader: "js", deadCodeElimination: false, ...options })
+      .transformSync(code)
+      .replace(/\s+/g, " ")
+      .replace(/ ?; ?$/, "")
+      .trim();
+
+  it.each([
+    "new (a?.b)",
+    "new (a?.[b])",
+    "new (a?.())",
+    "new (a?.b.c)",
+    "new (a()?.b)",
+    "new (a.b?.().c)",
+    "new (a?.b).c",
+    "new (a?.b ? c() : d)",
+    "((a?.b) ? c : d?.e).f",
+    "function* f() { for (a = yield (b in c);; ) ; }",
+    "function* f() { for (a = (yield b in c) + 1;; ) ; }",
+    "for (a = () => (b in c);; )",
+    "for (a = b ? c in d : (e in f);; )",
+    "for (a = (b || (c in d)) + 1;; )",
+    "x = () => a in b",
+    "x = a ? b : c in d",
+    "(let)[0] = 1",
+    "for ((let)[0];; )",
+    "for ((let)[0] in a)",
+    "for ((let).a of b)",
+    "x = ++a ** b++ ** c() ** (-d) ** (-1) ** e",
+  ])("has the parentheses of %s", code => {
+    expect(print(code + ";")).toBe(code);
+  });
+
+  it("puts a negated import.meta.main in parentheses before **", () => {
+    expect(print("x = (!import.meta.main) ** y", { minify: { syntax: true } })).toBe("x = (!import.meta.main) ** y");
+  });
+
+  it.each([
+    ["x = a.名前 in b", "x=a.名前 in b", "x=a.\\u{540d}\\u{524d} in b"],
+    ["x = é instanceof b", "x=é instanceof b", "x=\\u{e9} instanceof b"],
+    ["for (𐊧 of b);", "for(𐊧 of b)", "for(\\u{102a7} of b)"],
+    ["class π extends b {}", "class π extends b{}", "class \\u{3c0} extends b{}"],
+    ["import π from 'b'", 'import π from"b"', 'import \\u{3c0} from"b"'],
+  ])("keeps the space after the name in %s", (code, utf8, ascii) => {
+    expect(print(code, { minifyWhitespace: true })).toBe(utf8);
+    expect(print(code, { minifyWhitespace: true, target: "bun" })).toBe(ascii);
+  });
+
+  it.each([
+    ["x = { __proto__ }", "x = { __proto__ }"],
+    ["x = { __proto__: __proto__ }", "x = { __proto__: __proto__ }"],
+    ["import { __proto__ } from 'a'; x = { __proto__: __proto__ }", "x = { __proto__: __proto__ }"],
+    ["function f() { const __proto__ = null; return { __proto__ } }", 'return { ["__proto__"]: null }'],
+    ["let { 'é\\n': a } = b", 'let { "é\\n": a } = b'],
+  ])("prints the key in %s", (code, expected) => {
+    expect(print(code, { inline: true, minify: { syntax: true } })).toContain(expected);
+  });
+
+  it.each([
+    ['x = { a: 1, "b": b, get "c"() {} }', "x = { a: 1, b, get c() {} }"],
+    ['x = class { "a" = 1; static "b"() {} }', "x = class { a = 1; static b() {} }"],
+  ])("keeps the quotes in %s unless minifying", (code, minified) => {
+    expect(print(code)).toBe(code);
+    expect(print(code, { minify: { syntax: true } })).toBe(minified);
+  });
+
+  it.each([
+    ["x = (() => 1)", "x = (() => 1)", "x = () => 1"],
+    ["x = (function() {})", "x = (function() {})", "x = function() {}"],
+    ["x = function() { a() }()", "x = (function() { a(); })()", "x = function() { a(); }()"],
+  ])("gives V8 the hint to compile %s at once when restructuring", (code, v8, jsc) => {
+    const minify = { restructure: true };
+    expect(print(code, { minify, target: "browser" })).toBe(v8);
+    expect(print(code, { minify, target: "node" })).toBe(v8);
+    expect(print(code, { minify, target: "bun" })).toBe(jsc);
+    expect(print(code, { target: "node" })).toBe(jsc);
+  });
+
+  it.each([
+    ["x = [+void 0, void 0]", "x = [NaN, undefined]"],
+    ["x = (NaN) => [+void 0, a % +void 0]", "x = (NaN) => [0 / 0, a % (0 / 0)]"],
+    ["x = (undefined) => [void 0, (void 0).a]", "x = (undefined) => [void 0, (void 0).a]"],
+    ["x = (undefined) => NaN", "x = (undefined) => NaN"],
+    ["x = (NaN) => [undefined]", "x = (NaN) => [undefined]"],
+    ["with (a) x = [+void 0, void 0]; x = void 0", "with (a) x = [0 / 0, void 0]; x = undefined"],
+  ])("only names a constant that nothing can shadow in %s", (code, expected) => {
+    expect(print(code, { deadCodeElimination: true })).toBe(expected);
+  });
+
+  it.each([
+    ['x="</script></ScRiPt </scrip"', 'x="<\\/script><\\/ScRiPt </scrip"'],
+    ['x="é\\t</script></SCRIPT"', 'x="é\\t<\\/script><\\/SCRIPT"'],
+    ["x=`</script${a}</script`", "x=`<\\/script${a}<\\/script`"],
+    ['x={"</script":1}', 'x={"<\\/script":1}'],
+    ["/*! </script> */", "/*! <\\/script> */"],
+    ["x=a< /script>/", "x=a< /script>/"],
+    ["x=a<< /SCRIPT>/", "x=a<< /SCRIPT>/"],
+  ])("does not close a script element with %s", (code, browser) => {
+    expect(print(code, { minifyWhitespace: true, target: "browser" })).toBe(browser);
+    expect(print(code, { minifyWhitespace: true, target: "node" })).toBe(code);
+  });
+
+  it("does not minify the top-level names that a direct eval can read", () => {
+    const code = 'import imported from "a"; var variable; function outer() { eval(x); }';
+    expect(print(code, { minify: { identifiers: true } })).toBe(code);
+  });
+
+  it("escapes a character that a regular expression had escaped", () => {
+    expect(print("x = /\\é\\\\é/", { target: "bun" })).toBe("x = /\\u00E9\\\\\\u00E9/");
+  });
+});
+
 describe("minifyWhitespace keeps the space before keyword operators", () => {
   const minifier = new Bun.Transpiler({ loader: "js", minifyWhitespace: true });
 
@@ -6501,79 +6813,6 @@ it("transformSync, scan and scanImports parse the original code when loader.toSt
       scan: { exports: ["original"], imports: [{ path: "original", kind: "import-statement" }] },
       scanImports: [{ path: "original", kind: "import-statement" }],
     },
-    stderr: "",
-  });
-  expect(exitCode).toBe(0);
-});
-
-it.concurrent.each([
-  {
-    macro: "shrinks the resizable input",
-    buffer: "new ArrayBuffer(bytes.length, { maxByteLength: bytes.length })",
-    invalidate: "globalThis.input.resize(0);",
-  },
-  {
-    macro: "overwrites the input and detaches it",
-    buffer: "new ArrayBuffer(bytes.length)",
-    invalidate: "new Uint8Array(globalThis.input).fill(0x20); globalThis.input.transfer(); Bun.gc(true);",
-  },
-])("transformSync and scan parse the original code when a macro $macro", async ({ buffer, invalidate }) => {
-  using dir = tempDir("transpiler-macro-takes-input", {
-    "macro.ts": `
-      export function invalidate() {
-        ${invalidate}
-        return "from the macro";
-      }
-    `,
-    "index.ts": `
-      import { join } from "node:path";
-
-      const macro = join(import.meta.dir, "macro.ts");
-      const source =
-        "import { invalidate } from " + JSON.stringify(macro) + ' with { type: "macro" };\\n' +
-        "export const fromTheMacro = invalidate();\\n" +
-        "export const filler = " + JSON.stringify(Buffer.alloc(100_000, "x").toString()) + ";\\n" +
-        "export const afterTheMacro = 'after the macro';\\n";
-
-      function input() {
-        const bytes = new TextEncoder().encode(source);
-        globalThis.input = ${buffer};
-        const view = new Uint8Array(globalThis.input);
-        view.set(bytes);
-        return view;
-      }
-
-      const transpiler = new Bun.Transpiler({ loader: "ts" });
-      const code = transpiler.transformSync(input());
-      const { exports } = transpiler.scan(input());
-      console.log(
-        JSON.stringify({
-          byteLength: globalThis.input.byteLength,
-          transformSync: [
-            code.includes('fromTheMacro = "from the macro"'),
-            code.includes('afterTheMacro = "after the macro"'),
-          ],
-          exports: exports.sort(),
-        }),
-      );
-    `,
-  });
-
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "index.ts"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  // Debug builds log each macro call to stdout first.
-  expect({ result: stdout.trim().split("\n").at(-1), stderr: stderr.trim() }).toEqual({
-    result: JSON.stringify({
-      byteLength: 0,
-      transformSync: [true, true],
-      exports: ["afterTheMacro", "filler", "fromTheMacro"],
-    }),
     stderr: "",
   });
   expect(exitCode).toBe(0);

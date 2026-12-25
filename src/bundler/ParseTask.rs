@@ -36,10 +36,10 @@ use crate::bundle_v2::{self as bundler, BundleV2};
 use crate::cache::{Entry as CacheEntry, ExternalFreeFunction};
 use crate::html_scanner::scan_import_records;
 use crate::options::{self, Loader};
-use crate::transpiler::{MacroJSCtx, Transpiler};
+use crate::transpiler::ParserHost;
 use crate::{ContentHasher, UseDirective, perf, target_from_hashbang};
-use bun_resolver::fs::{ByteOrderMark, PathResolverExt as _};
-use bun_resolver::{self as _resolver, Resolver};
+use bun_resolver as _resolver;
+use bun_resolver::fs::PathResolverExt as _;
 
 declare_scope!(ParseTask, hidden);
 
@@ -79,6 +79,11 @@ pub struct ParseTask<'a> {
     pub(crate) external_free_function: ExternalFreeFunction,
     pub(crate) side_effects: bun_ast::SideEffects,
     pub(crate) loader: Option<Loader>,
+    /// Of the import that the file is loaded for.
+    pub(crate) import_attributes: Option<bun_ast::ImportAttributes<'a>>,
+    pub(crate) plugin_data: Option<bun_resolver::PluginData>,
+    /// The `resolveDir` that an onLoad callback returned.
+    pub(crate) resolve_dir: Option<Box<[u8]>>,
     pub(crate) jsx: options::jsx::Pragma,
     pub(crate) source_index: Index,
     pub task: ThreadPoolLib::Task,
@@ -92,9 +97,7 @@ pub struct ParseTask<'a> {
 
     pub(crate) known_target: options::Target,
     pub(crate) module_type: options::ModuleType,
-    pub(crate) emit_decorator_metadata: bool,
-    pub(crate) experimental_decorators: bool,
-    pub(crate) use_define_for_class_fields: bool,
+    pub(crate) ts_config: bun_options_types::tsconfig::TSConfig,
     // BACKREF; `None` only before enqueue (`Default`, runtime source).
     pub(crate) ctx: Option<bun_ptr::ParentRef<BundleV2<'a>, bun_ptr::Mut>>,
     // Borrows package_json (resolver arena); valid for the bundle pass.
@@ -174,22 +177,10 @@ pub(crate) struct Success<'a> {
 }
 
 /// The options of one file that its tsconfig.json decides.
+#[derive(Default)]
 pub(crate) struct TsconfigOptions {
     pub(crate) jsx: options::jsx::Pragma,
-    pub(crate) emit_decorator_metadata: bool,
-    pub(crate) experimental_decorators: bool,
-    pub(crate) use_define_for_class_fields: bool,
-}
-
-impl Default for TsconfigOptions {
-    fn default() -> Self {
-        Self {
-            jsx: Default::default(),
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
-        }
-    }
+    pub(crate) ts_config: bun_options_types::tsconfig::TSConfig,
 }
 
 pub(crate) struct ResultError {
@@ -254,9 +245,12 @@ impl<'a> ParseTask<'a> {
         ParseTask {
             ctx: Some(ctx_ref),
             path,
-            contents_or_fd: ContentsOrFd::Fd {
-                dir: resolve_result.dirname_fd,
-                file: resolve_result.file_fd,
+            contents_or_fd: match path.namespace {
+                crate::resolve_import::DISABLED_NAMESPACE => ContentsOrFd::Contents(b""),
+                _ => ContentsOrFd::Fd {
+                    dir: resolve_result.dirname_fd,
+                    file: resolve_result.file_fd,
+                },
             },
             side_effects: resolve_result.primary_side_effects_data,
             // D042: resolver-side and bundler-side `jsx::Pragma` are the SAME
@@ -265,9 +259,7 @@ impl<'a> ParseTask<'a> {
             jsx: resolve_result.jsx.clone(),
             source_index,
             module_type: resolve_result.module_type,
-            emit_decorator_metadata: resolve_result.flags.emit_decorator_metadata(),
-            experimental_decorators: resolve_result.flags.experimental_decorators(),
-            use_define_for_class_fields: resolve_result.flags.use_define_for_class_fields(),
+            ts_config: resolve_result.ts_config,
             package_version,
             package_name,
             known_target,
@@ -286,14 +278,20 @@ impl<'a> ParseTask<'a> {
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
+            plugin_data: resolve_result.plugin_data,
+            resolve_dir: None,
         }
     }
 
     /// Re-export of `parse_worker::get_runtime_source` as an associated fn so
     /// callers can spell it `ParseTask::get_runtime_source`.
     #[inline]
-    pub(crate) fn get_runtime_source(target: options::Target) -> RuntimeSource<'a> {
-        parse_worker::get_runtime_source(target)
+    pub(crate) fn get_runtime_source(
+        target: options::Target,
+        format: options::Format,
+    ) -> RuntimeSource<'a> {
+        parse_worker::get_runtime_source(target, format)
     }
 }
 
@@ -320,13 +318,14 @@ impl Default for ParseTask<'_> {
             stage: ParseTaskStage::NeedsSourceCode,
             known_target: options::Target::default(),
             module_type: options::ModuleType::Unknown,
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
+            ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
+            plugin_data: None,
+            resolve_dir: None,
         }
     }
 }
@@ -346,7 +345,7 @@ unsafe fn io_task_callback(task: *mut ThreadPoolLib::Task) {
     };
     // Teardown waits for this callback (`wait_for_io_tasks`), so the bundle is live.
     let ctx = parse_task.ctx.expect("ParseTask.ctx unset");
-    let pool: *const crate::ThreadPool = ctx.graph.pool();
+    let pool: *const crate::ThreadPool<'_> = ctx.graph.pool();
     parse_worker::run_from_thread_pool(parse_task);
     // SAFETY: `pool` scheduled this task, and this is the last access to the bundle.
     unsafe { crate::ThreadPool::finish_io_task(pool) };
@@ -454,10 +453,11 @@ const RUNTIME_USING_BUN: &str = "\
 export var __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
-    let dispose
+    let dispose, inner
     if (async) dispose = value[Symbol.asyncDispose]
-    if (dispose === void 0) dispose = value[Symbol.dispose]
+    if (dispose == null) dispose = inner = value[Symbol.dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
+    if (async && inner) dispose = async () => { inner.call(value) }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -491,10 +491,11 @@ var __asyncDispose =  Symbol.asyncDispose || /* @__PURE__ */ Symbol.for('Symbol.
 export var __using = (stack, value, async) => {
   if (value != null) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
-    var dispose
+    var dispose, inner
     if (async) dispose = value[__asyncDispose]
-    if (dispose === void 0) dispose = value[__dispose]
+    if (dispose == null) dispose = inner = value[__dispose]
     if (typeof dispose !== 'function') throw TypeError('Object not disposable')
+    if (async && inner) dispose = function() { try { inner.call(this) } catch (e) { return Promise.reject(e) } }
     stack.push([async, dispose, value])
   } else if (async) {
     stack.push([async])
@@ -527,7 +528,21 @@ export var __callDispose = (stack, error, hasError) => {
 pub mod parse_worker {
     use super::*;
 
-    fn get_runtime_source_comptime<'a>(target: options::Target) -> RuntimeSource<'a> {
+    /// "foo/index.js" is named "foo", unless "foo" is the root directory or above it: the
+    /// output must not depend on where the project is.
+    fn identifier_name<'a>(path: &Fs::Path<'a>, root_dir: &[u8]) -> &'a [u8] {
+        let name = path.name();
+        if bun_paths::strip_prefix(root_dir, name.dir).is_some() {
+            name.base
+        } else {
+            name.non_unique_name_string_base()
+        }
+    }
+
+    pub(crate) fn get_runtime_source<'a>(
+        target: options::Target,
+        format: options::Format,
+    ) -> RuntimeSource<'a> {
         // The runtime module is the shared `runtime.js` body plus a per-target
         // `__require`/`__using` tail. Concatenating at compile time would embed
         // four copies of the 13 KB body, so each variant is assembled once on
@@ -542,7 +557,8 @@ pub mod parse_worker {
         let variant = match target {
             options::Target::Bun => Variant::Bun,
             options::Target::BunMacro => Variant::BunMacro,
-            options::Target::Node => Variant::Node,
+            // An IIFE can use neither `import` nor `import.meta` to create a `require`.
+            options::Target::Node if format != options::Format::Iife => Variant::Node,
             _ => Variant::Other,
         };
         static SOURCES: [bun_core::Once<Box<[u8]>>; 4] = [
@@ -562,10 +578,18 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
-            [include_str!("../runtime.js"), require, using, preload]
-                .concat()
-                .into_bytes()
-                .into_boxed_slice()
+            // A server bundle shares its runtime with its pages.
+            let import_source = crate::source_phase_imports::runtime_helper();
+            [
+                include_str!("../runtime.js"),
+                require,
+                using,
+                preload,
+                &import_source,
+            ]
+            .concat()
+            .into_bytes()
+            .into_boxed_slice()
         });
 
         let parse_task = ParseTask {
@@ -593,13 +617,14 @@ pub mod parse_worker {
             },
             stage: ParseTaskStage::NeedsSourceCode,
             module_type: options::ModuleType::Unknown,
-            emit_decorator_metadata: false,
-            experimental_decorators: false,
-            use_define_for_class_fields: true,
+            ts_config: Default::default(),
             package_version: ast::StoreStr::EMPTY,
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            import_attributes: None,
+            plugin_data: None,
+            resolve_dir: None,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -607,6 +632,7 @@ pub mod parse_worker {
                 namespace: b"bun:runtime",
                 pretty: b"",
                 is_disabled: false,
+                ignored_suffix_len: 0,
                 is_symlink: false,
             },
             contents: std::borrow::Cow::Borrowed(runtime_code),
@@ -618,50 +644,36 @@ pub mod parse_worker {
         RuntimeSource { parse_task, source }
     }
 
-    pub(crate) fn get_runtime_source<'a>(target: options::Target) -> RuntimeSource<'a> {
-        get_runtime_source_comptime(target)
-    }
-
     // ───────────────────────────────────────────────────────────────────────────
     // getEmptyCSSAST / getEmptyAST
     // ───────────────────────────────────────────────────────────────────────────
 
-    // `transpiler: *mut Transpiler` stays raw. Callers
-    // (`get_ast`, `run_with_source_code`) may also hold a raw pointer to
-    // `(*transpiler).resolver`; materializing `&mut Transpiler` here would assert
-    // exclusive access to the whole struct and invalidate that sibling pointer.
-    // We only touch the disjoint `options.define` field.
     fn get_empty_css_ast(
-        log: &mut Log,
-        transpiler: *mut Transpiler,
-        opts: ParserOptions<'static>,
+        log: &Log,
+        define: &'static js_parser::Define,
+        opts: ParserOptions<'static, '_>,
         bump: &'static Bump,
         source: &'static Source<'static>,
         stylesheet: &mut Option<Box<bun_css::BundlerStyleSheet<'static>>>,
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         *stylesheet = Some(Box::new(bun_css::BundlerStyleSheet::empty()));
         let root = Expr::init(E::Object::default(), Loc { start: 0 });
-        // SAFETY: `transpiler` is a live worker-owned `*mut Transpiler`; `options`
-        // is disjoint from any other field the caller may hold a pointer to.
-        let define = unsafe { &mut (*transpiler).options.define };
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
 
     fn get_empty_ast<RootType: Default + bun_ast::expr::IntoExprData>(
-        log: &mut Log,
-        transpiler: *mut Transpiler,
-        opts: ParserOptions<'static>,
+        log: &Log,
+        define: &'static js_parser::Define,
+        opts: ParserOptions<'static, '_>,
         bump: &'static Bump,
         source: &'static Source<'static>,
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         let root = Expr::init(RootType::default(), Loc::EMPTY);
-        // SAFETY: see `get_empty_css_ast` — disjoint field of a live `*mut Transpiler`.
-        let define = unsafe { &mut (*transpiler).options.define };
         Ok(JSAst::init(
-            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")?
+            js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
                 .ok_or(AnyError::ParserError)?,
         ))
     }
@@ -734,10 +746,10 @@ pub mod parse_worker {
     // populated symbol table.
     // ───────────────────────────────────────────────────────────────────────────
 
-    fn css_symbols_to_parser_symbols(
-        src: &[bun_ast::Symbol],
-        bump: &'static Bump,
-    ) -> bun_ast::symbol::List<'static> {
+    fn css_symbols_to_parser_symbols<'a>(
+        src: &[bun_ast::Symbol<'a>],
+        bump: &'a Bump,
+    ) -> bun_ast::symbol::List<'a> {
         use bun_ast::symbol::{Kind as PKind, Symbol as PSym};
         let mut out = bun_ast::symbol::List::with_capacity_in(src.len(), bump);
         for s in src {
@@ -750,7 +762,7 @@ pub mod parse_worker {
             // — same nominal type, no bridge needed.
             let link: bun_ast::Ref = s.link.get();
             out.push(PSym {
-                original_name: bun_ast::StoreStr::new(s.original_name.slice()),
+                original_name: s.original_name,
                 // CSS-module locals are never ES6 namespace-aliased (the CSS parser
                 // never assigns `namespace_alias`); drop rather than bridge the
                 // distinct `NamespaceAlias` mirrors.
@@ -773,18 +785,13 @@ pub mod parse_worker {
     // getAST
     // ───────────────────────────────────────────────────────────────────────────
 
-    // `transpiler`/`resolver` are raw `*mut`. The caller may pass
-    // `resolver = &transpiler.resolver`, so
-    // the two may point into the same allocation. Taking `&mut Transpiler` +
-    // `&mut Resolver` would be aliased-`&mut` UB. We instead reborrow only the
-    // disjoint `(*transpiler).options` field, never the whole struct.
     #[allow(clippy::too_many_arguments)]
     fn get_ast(
-        log: &mut Log,
-        transpiler: *mut Transpiler,
-        mut opts: ParserOptions<'static>,
+        log: &Log,
+        define: &'static js_parser::Define,
+        opts: ParserOptions<'static, '_>,
         bump: &'static Bump,
-        resolver: *mut Resolver,
+        host: &mut ParserHost<'_, 'static>,
         source: &'static Source<'static>,
         loader: Loader,
         unique_key_prefix: u64,
@@ -794,11 +801,7 @@ pub mod parse_worker {
     ) -> core::result::Result<JSAst<'static>, AnyError> {
         use core::fmt::Write as _;
 
-        // SAFETY: `transpiler` is a live worker-owned `*mut Transpiler`.
-        // `options` and `resolver` are disjoint fields of `Transpiler`; reborrowing
-        // `options` here does not overlap any access through `resolver` below.
-        let topts = unsafe { &mut (*transpiler).options };
-
+        let topts = host.options;
         match loader {
             Loader::Jsx | Loader::Tsx | Loader::Js | Loader::Ts => {
                 let _trace = perf::trace("Bundler.ParseJS");
@@ -809,16 +812,9 @@ pub mod parse_worker {
                 // field drift is a hard error) before the move.
                 let fallback_opts = opts.clone_for_lazy_export();
                 let module_type = opts.module_type;
-                // Borrowed here: `topts` is a `&mut` that ends earlier borrows of the options.
-                opts.macro_remap = Some(&topts.macro_remap);
-                return if let Some(res) = (crate::cache::JavaScript {}).parse(
-                    bump,
-                    opts,
-                    &topts.define,
-                    log,
-                    source,
-                    None,
-                )? {
+                return if let Some(res) =
+                    (crate::cache::JavaScript {}).parse(bump, opts, define, log, source, host, None)
+                {
                     // `Cached`/`AlreadyBundled` are runtime-loader
                     // states that never reach the bundler's `getAST`, so unwrap.
                     match res {
@@ -829,9 +825,9 @@ pub mod parse_worker {
                         }
                     }
                 } else if module_type == options::ModuleType::Esm {
-                    get_empty_ast::<E::Undefined>(log, transpiler, fallback_opts, bump, source)
+                    get_empty_ast::<E::Undefined>(log, define, fallback_opts, bump, source)
                 } else {
-                    get_empty_ast::<E::Object>(log, transpiler, fallback_opts, bump, source)
+                    get_empty_ast::<E::Object>(log, define, fallback_opts, bump, source)
                 };
             }
             Loader::Json | Loader::Jsonc => {
@@ -841,44 +837,25 @@ pub mod parse_worker {
                 } else {
                     bun_resolver::tsconfig_json::JsonMode::Json
                 };
-                // SAFETY: `resolver` is a live `*mut Resolver`;
-                // `caches` is disjoint from `(*transpiler).options` reborrowed above.
-                let root: Expr = unsafe { &mut (*resolver).caches.json }
-                    .parse_json(log, source, mode)?
+                let root: Expr = (host.resolver.caches.json)
+                    .parse_json(log, source, mode)
                     .unwrap_or_else(|| Expr::init(E::Object::default(), Loc::EMPTY));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 ));
             }
             Loader::Toml => {
                 let _trace = perf::trace("Bundler.ParseTOML");
-                let mut temp_log = Log::init();
+                let temp_log = Log::init();
                 // `temp_log` must flush into `log` on the error path too.
-                // scopeguard would alias `log`/`temp_log` (both borrowed mutably
-                // below); reshape as a closure so every `?` exits through one
-                // post-amble that flushes `temp_log`.
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
                     let root: Expr =
-                        bun_parsers::toml::TOML::parse(source, &mut temp_log, bump, false)?;
+                        bun_parsers::toml::TOML::parse(source, &temp_log, bump, false)?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
-                            bump,
-                            &mut topts.define,
-                            opts,
-                            &mut temp_log,
-                            root,
-                            source,
-                            b"",
-                        )?
+                            bump, define, opts, &temp_log, root, source, b"",
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -887,24 +864,18 @@ pub mod parse_worker {
             }
             Loader::Yaml => {
                 let _trace = perf::trace("Bundler.ParseYAML");
-                let mut temp_log = Log::init();
+                let temp_log = Log::init();
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
                     let root: Expr = bun_parsers::yaml::YAML::parse(
                         source,
-                        &mut temp_log,
+                        &temp_log,
                         bump,
                         bun_parsers::yaml::CyclicAliases::Reject,
                     )?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
-                            bump,
-                            &mut topts.define,
-                            opts,
-                            &mut temp_log,
-                            root,
-                            source,
-                            b"",
-                        )?
+                            bump, define, opts, &temp_log, root, source, b"",
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -913,20 +884,14 @@ pub mod parse_worker {
             }
             Loader::Json5 => {
                 let _trace = perf::trace("Bundler.ParseJSON5");
-                let mut temp_log = Log::init();
+                let temp_log = Log::init();
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
                     let root: Expr =
-                        bun_parsers::json5::JSON5Parser::parse(source, &mut temp_log, bump)?;
+                        bun_parsers::json5::JSON5Parser::parse(source, &temp_log, bump)?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
-                            bump,
-                            &mut topts.define,
-                            opts,
-                            &mut temp_log,
-                            root,
-                            source,
-                            b"",
-                        )?
+                            bump, define, opts, &temp_log, root, source, b"",
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -935,29 +900,23 @@ pub mod parse_worker {
             }
             Loader::Xml => {
                 let _trace = perf::trace("Bundler.ParseXML");
-                let mut temp_log = Log::init();
+                let temp_log = Log::init();
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
                     bun_core::analytics::Features::xml_parse_inc();
                     let rows: Expr = bun_parsers::xml::XML::parse(
                         source,
-                        &mut temp_log,
+                        &temp_log,
                         bump,
                         bun_parsers::xml::Options {
                             compact: true,
                             encoding: bun_parsers::xml::InputEncoding::File,
                         },
                     )?;
-                    let root = bun_parsers::json::materialize(&rows, source, &mut temp_log, bump)?;
+                    let root = bun_parsers::json::materialize(&rows, source, &temp_log, bump)?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
-                            bump,
-                            &mut topts.define,
-                            opts,
-                            &mut temp_log,
-                            root,
-                            source,
-                            b"",
-                        )?
+                            bump, define, opts, &temp_log, root, source, b"",
+                        )
                         .ok_or(AnyError::ParserError)?,
                     ))
                 })();
@@ -986,16 +945,8 @@ pub mod parse_worker {
                     )
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
                     bump,
@@ -1027,16 +978,8 @@ pub mod parse_worker {
                     Loc { start: 0 },
                 );
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
                     bump,
@@ -1137,16 +1080,8 @@ pub mod parse_worker {
                 );
 
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 ));
             }
             Loader::Napi => {
@@ -1172,16 +1107,8 @@ pub mod parse_worker {
                     unique_key_for_additional_file,
                 ));
                 return Ok(JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 ));
             }
             Loader::Html => {
@@ -1190,19 +1117,17 @@ pub mod parse_worker {
                 // Reuse existing code for creating the AST
                 // because it handles the various Ref and other structs we
                 // need in order to print code later.
-                let import_records_len = import_records.len();
                 let output_format = opts.output_format;
                 let mut ast = js_parser::new_lazy_export_ast(
                     bump,
-                    &mut topts.define,
+                    define,
                     opts,
                     log,
                     Expr::init(E::Missing {}, Loc::EMPTY),
                     source,
                     b"",
-                )?
+                )
                 .ok_or(AnyError::ParserError)?;
-                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // We're banning import default of html loader files for now.
                 //
@@ -1217,20 +1142,19 @@ pub mod parse_worker {
                 // Liveness for this synthetic part is seeded in
                 // `tree_shaking_and_code_splitting` (the per-part bitset
                 // does not exist at parse time).
-                ast.parts.as_mut_slice()[1] = Part {
-                    stmts: ast::StoreSlice::EMPTY,
-                    import_record_indices: {
-                        // Generate a single part that depends on all the import records.
-                        // This is to ensure that we generate a JavaScript bundle containing all the user's code.
-                        let mut import_record_indices = ast::PartImportRecordIndices::init_capacity(
-                            import_records_len as usize,
-                        );
-                        import_record_indices
-                            .extend(0..u32::try_from(import_records_len).expect("int cast"));
-                        import_record_indices
-                    },
-                    ..Default::default()
-                };
+                // The parts depend on all the import records, so that we generate a JavaScript bundle containing all the
+                // user's code. Each script starts a part, which calls its wrapper, if it has one, ahead of the next script.
+                ast.parts.as_mut_slice()[1] = Part::default();
+                for (index, record) in import_records.iter().enumerate() {
+                    if record.kind == ast::ImportKind::Stmt {
+                        ast.parts.push(Part::default());
+                    }
+                    let last = ast.parts.len() - 1;
+                    ast.parts.as_mut_slice()[last]
+                        .import_record_indices
+                        .push(index as u32);
+                }
+                ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
 
                 // Try to avoid generating unnecessary ESM <> CJS wrapper code.
                 if output_format == js_parser::options::Format::Esm
@@ -1241,24 +1165,27 @@ pub mod parse_worker {
 
                 return Ok(JSAst::init(ast));
             }
-            Loader::Css => {
+            Loader::Css | Loader::LocalCss | Loader::GlobalCss => {
                 // make css ast
                 let mut import_records = Vec::<ImportRecord>::default();
                 let source_code = &source.contents;
-                let mut temp_log = Log::init();
-                // `temp_log` is flushed into `log` on every exit path via linear
-                // control flow (scopeguard would alias `log`/`temp_log`).
+                let temp_log = Log::init();
 
-                const CSS_MODULE_SUFFIX: &[u8] = b".module.css";
-                let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
-                    && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
-                        == CSS_MODULE_SUFFIX;
                 let parser_options = {
-                    let mut parseropts = bun_css::ParserOptions::default(Some(&mut temp_log));
-                    if enable_css_modules {
-                        parseropts.filename = source.path.pretty;
-                        parseropts.css_modules = Some(bun_css::CssModuleConfig::default());
+                    let is_node_module = source.path.is_node_module();
+                    let mut parseropts =
+                        bun_css::ParserOptions::default((!is_node_module).then_some(&temp_log));
+                    parseropts.source =
+                        bun_css::css_parser::WarningSource::new(source.path.text, source_code);
+                    parseropts.filename = source.path.pretty;
+                    // A scan for imports writes no CSS.
+                    if topts.ignore_module_resolution_errors {
+                        parseropts.error_recovery =
+                            bun_css::css_parser::ErrorRecovery::IneffectiveRules;
                     }
+                    parseropts.css_modules =
+                        bun_css::CssModuleConfig::for_file(loader, source.path.text);
+                    parseropts.keep_comments_for(topts.legal_comments());
                     parseropts
                 };
 
@@ -1272,11 +1199,14 @@ pub mod parse_worker {
                     Ok(v) => v,
                     Err(e) => {
                         // Surface the actual CSS parse diagnostic.
-                        let _ = e.add_to_logger(&mut temp_log, source);
+                        let _ = e.add_to_logger(&temp_log, source);
                         temp_log.append_to(log);
                         return Err(crate::Error::SyntaxError);
                     }
                 };
+                if topts.minify_syntax {
+                    css_ast.mangle_rules(&extra);
+                }
                 // Make sure the css modules local refs have a valid tag
                 #[cfg(debug_assertions)]
                 if css_ast.local_scope.count() > 0 {
@@ -1287,48 +1217,55 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets: topts.css_targets(topts.target),
                         unused_symbols: Default::default(),
                     },
                     &extra,
                 ) {
                     // Surface the actual minify diagnostic.
-                    let _ = e.add_to_logger(&mut temp_log, source);
+                    let _ = e.add_to_logger(&temp_log, source);
                     temp_log.append_to(log);
                     return Err(crate::Error::MinifyError);
                 }
                 if css_ast.local_scope.count() > 0 {
                     let _ = has_any_css_locals.fetch_add(1, Ordering::Relaxed);
                 }
-                // If this is a css module, the final exports object wil be set in `generateCodeForLazyExport`.
-                let root = Expr::init(E::Object::default(), Loc { start: 0 });
                 // `StylesheetExtra.symbols` is
                 // `Vec<bun_ast::Symbol>`; `new_lazy_export_ast_impl` takes
                 // `Vec<bun_ast::Symbol>`. Convert field-by-field so CSS-module local refs
                 // index a populated symbol table.
                 let symbols = css_symbols_to_parser_symbols(&extra.symbols, bump);
-                // `temp_log` flushes into `log` on EVERY exit; match explicitly
-                // so accumulated CSS-module diagnostics are
-                // not dropped on the error path.
-                let lazy = js_parser::new_lazy_export_ast_impl(
-                    bump,
-                    &mut topts.define,
-                    opts,
-                    &mut temp_log,
-                    root,
-                    source,
-                    b"",
-                    symbols,
-                );
                 temp_log.append_to(log);
-                let mut ast = JSAst::init(lazy?.ok_or(AnyError::ParserError)?);
+                // The dev server's module format has no stubs.
+                let mut ast = if topts.output_format == options::Format::InternalBakeDev {
+                    let root = Expr::init(E::Object::default(), Loc { start: 0 });
+                    let lazy = js_parser::new_lazy_export_ast_impl(
+                        bump, define, opts, log, root, source, b"", symbols,
+                    );
+                    JSAst::init(lazy.ok_or(AnyError::ParserError)?)
+                } else {
+                    crate::css_stubs::lazy_export_ast(bump, source, symbols, false)
+                };
                 *stylesheet = Some(Box::new(css_ast));
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);
             }
+            Loader::Base64 | Loader::Dataurl | Loader::Binary | Loader::Empty | Loader::Copy => {
+                if loader == Loader::Copy {
+                    register_embedded_asset(
+                        bump,
+                        source,
+                        unique_key_prefix,
+                        unique_key_for_additional_file,
+                    );
+                }
+                return crate::encoded_file::get_ast(
+                    log, topts, define, opts, bump, source, loader,
+                );
+            }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
-                return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
+            Loader::Bunsh => {
+                return get_empty_ast::<E::String>(log, define, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
                 debug_assert!(loader.should_copy_for_bundling());
@@ -1337,7 +1274,7 @@ pub mod parse_worker {
                 // of the bundle, the key is replaced with the actual URL.
                 let content_hash = ContentHasher::run(&source.contents);
 
-                let unique_key: &[u8] = if topts.has_dev_server() {
+                let unique_key: &[u8] = if topts.has_dev_server {
                     // With DevServer, the actual URL is added now, since it can be
                     // known this far ahead of time, and it means the unique key code
                     // does not have to perform an additional pass over files.
@@ -1368,9 +1305,18 @@ pub mod parse_worker {
                     .expect("unreachable");
                     buf.into_bump_str().as_bytes()
                 };
+                let suffix = match topts.target {
+                    _ if topts.compile_mode.is_standalone_html() => {
+                        crate::encoded_file::fragment(source)
+                    }
+                    options::Target::Browser => source.path.ignored_suffix(),
+                    // This is the path of a file, not a URL.
+                    _ => b"",
+                };
+                let url: &[u8] = bump.alloc_slice_copy(&[unique_key, suffix].concat());
                 let root = Expr::init(
                     E::String {
-                        data: unique_key.into(),
+                        data: url.into(),
                         ..Default::default()
                     },
                     Loc { start: 0 },
@@ -1380,16 +1326,8 @@ pub mod parse_worker {
                     content_hash,
                 };
                 let mut ast = JSAst::init(
-                    js_parser::new_lazy_export_ast(
-                        bump,
-                        &mut topts.define,
-                        opts,
-                        log,
-                        root,
-                        source,
-                        b"",
-                    )?
-                    .ok_or(AnyError::ParserError)?,
+                    js_parser::new_lazy_export_ast(bump, define, opts, log, root, source, b"")
+                        .ok_or(AnyError::ParserError)?,
                 );
                 ast.add_url_for_css(
                     bump,
@@ -1409,7 +1347,7 @@ pub mod parse_worker {
 
     fn get_code_for_parse_task_without_plugins<'bump>(
         task: &mut ParseTask<'static>,
-        log: &mut Log,
+        log: &Log,
         bump: &'bump Bump,
         file_path: &mut Fs::Path,
         loader: Loader,
@@ -1466,24 +1404,22 @@ pub mod parse_worker {
                 // has already deep-copied every additional-file body into its
                 // `OutputFile`). This avoids churning the global allocator with
                 // one `Vec<u8>` per file.
-                let byte_order_mark = match loader {
-                    Loader::File
-                    | Loader::Wasm
-                    | Loader::Napi
-                    | Loader::Base64
-                    | Loader::Dataurl
-                    | Loader::Sqlite
-                    | Loader::SqliteEmbedded => ByteOrderMark::Kept,
-                    _ => ByteOrderMark::Converted,
-                };
                 break 'brk match bun_resolver::cache::Fs::read_file_into_arena(
                     file_path.text,
                     contents_dir,
                     contents_file.unwrap_valid(),
                     bump,
-                    byte_order_mark,
+                    crate::encoded_file::byte_order_mark(loader),
                 ) {
-                    Ok(entry) => Ok(entry),
+                    Ok(mut entry) => {
+                        if loader == Loader::SqliteEmbedded
+                            && let Some(contents) =
+                                crate::aot::read_database_with_log(file_path.text, entry.contents)
+                        {
+                            entry.contents = bump.alloc_slice_copy(&contents);
+                        }
+                        Ok(entry)
+                    }
                     Err(e) => {
                         let source = Source::init_empty_file(
                             // `file_path.text`
@@ -1499,7 +1435,7 @@ pub mod parse_worker {
                                 Some(&source),
                                 Loc::EMPTY,
                                 format_args!(
-                                    "File not found {}",
+                                    "File not found: {}",
                                     bun_core::fmt::quote(file_path.text)
                                 ),
                             );
@@ -1509,9 +1445,9 @@ pub mod parse_worker {
                                 Some(&source),
                                 Loc::EMPTY,
                                 format_args!(
-                                    "{} reading file: {}",
-                                    e.name(),
-                                    bun_core::fmt::quote(file_path.text)
+                                    "Could not read {}: {}",
+                                    bun_core::fmt::quote(file_path.text),
+                                    bun_core::coreutils_error_map::Described(e.name()),
                                 ),
                             );
                         }
@@ -1532,7 +1468,7 @@ pub mod parse_worker {
 
     pub(crate) fn get_code_for_parse_task<'bump>(
         task: &mut ParseTask<'static>,
-        log: &mut Log,
+        log: &Log,
         bump: &'bump Bump,
         file_path: &mut Fs::Path,
         loader: &mut Loader,
@@ -1543,7 +1479,7 @@ pub mod parse_worker {
                 break 'brk false;
             }
             let ctx = task.ctx.expect("ParseTask.ctx unset");
-            let Some(plugin) = ctx.plugins_ref() else {
+            let Some(plugin) = ctx.plugins() else {
                 break 'brk false;
             };
             if !plugin.has_on_before_parse_plugins() {
@@ -1575,7 +1511,7 @@ pub mod parse_worker {
         };
 
         let bundle = ctx.task.ctx.expect("ParseTask.ctx unset");
-        let plugins = bundle.plugins_ref().expect("unreachable");
+        let plugins = bundle.plugins().expect("unreachable");
         ctx.run(plugins, from_plugin)
     }
 
@@ -1585,7 +1521,7 @@ pub mod parse_worker {
 
     pub struct OnBeforeParsePlugin<'a, 'b: 'a, 'bump> {
         task: &'a mut ParseTask<'static>,
-        log: &'a mut Log,
+        log: &'a Log,
         bump: &'bump Bump,
         file_path: &'a mut Fs::Path<'b>,
         loader: &'a mut Loader,
@@ -1632,15 +1568,29 @@ pub mod parse_worker {
         }
     }
 
+    /// A `*_ptr`, `*_len` pair of `bundler_plugin.h`. Only a plugin makes one.
+    #[repr(C)]
+    struct PluginString {
+        ptr: *const u8,
+        len: usize,
+    }
+
+    impl PluginString {
+        fn as_slice(&self) -> &[u8] {
+            if self.ptr.is_null() {
+                return b"";
+            }
+            // SAFETY: contract of `log_fn`, which lends it.
+            unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
     #[repr(C)]
     pub struct BunLogOptions {
         pub(crate) struct_size: usize,
-        pub(crate) message_ptr: *const u8,
-        pub(crate) message_len: usize,
-        pub(crate) path_ptr: *const u8,
-        pub(crate) path_len: usize,
-        pub(crate) source_line_text_ptr: *const u8,
-        pub(crate) source_line_text_len: usize,
+        message: PluginString,
+        path: PluginString,
+        source_line_text: PluginString,
         pub(crate) level: bun_ast::Level,
         // Field order matches `packages/bun-native-bundler-plugin-api/bundler_plugin.h`
         // `BunLogOptions` (`line, lineEnd, column, columnEnd`) — verified by the
@@ -1660,10 +1610,10 @@ pub mod parse_worker {
         struct_size @ 0, context @ 8, path_ptr @ 16, path_len @ 24,
         namespace_ptr @ 32, namespace_len @ 40, default_loader @ 48, external @ 56,
     );
+    bun_core::assert_ffi_layout!(PluginString, 16, 8; ptr @ 0, len @ 8);
     bun_core::assert_ffi_layout!(
         BunLogOptions, 80, 8;
-        struct_size @ 0, message_ptr @ 8, message_len @ 16, path_ptr @ 24,
-        path_len @ 32, source_line_text_ptr @ 40, source_line_text_len @ 48,
+        struct_size @ 0, message @ 8, path @ 24, source_line_text @ 40,
         level @ 56, line @ 60, line_end @ 64, column @ 68, column_end @ 72,
     );
     bun_core::assert_ffi_layout!(
@@ -1673,52 +1623,11 @@ pub mod parse_worker {
     );
 
     impl BunLogOptions {
-        fn source_line_text(&self) -> &[u8] {
-            if !self.source_line_text_ptr.is_null() && self.source_line_text_len > 0 {
-                // SAFETY: genuine FFI — ptr/len are populated by a third-party native
-                // plugin per `bundler_plugin.h`'s `BunLogOptions` ABI. Non-null and
-                // len > 0 are checked above; the plugin contract requires the buffer
-                // to remain valid for the duration of the `log` callback (the only
-                // caller of this accessor), and `append` dupes before that returns.
-                return unsafe {
-                    core::slice::from_raw_parts(
-                        self.source_line_text_ptr,
-                        self.source_line_text_len,
-                    )
-                };
-            }
-            b""
-        }
-
-        fn path(&self) -> &[u8] {
-            if !self.path_ptr.is_null() && self.path_len > 0 {
-                // SAFETY: genuine FFI — ptr/len are populated by a third-party native
-                // plugin per `bundler_plugin.h`'s `BunLogOptions` ABI. Non-null and
-                // len > 0 are checked above; the plugin contract requires the buffer
-                // to remain valid for the duration of the `log` callback, and
-                // `append` dupes the bytes into the `Log` arena before that returns.
-                return unsafe { core::slice::from_raw_parts(self.path_ptr, self.path_len) };
-            }
-            b""
-        }
-
-        fn message(&self) -> &[u8] {
-            if !self.message_ptr.is_null() && self.message_len > 0 {
-                // SAFETY: genuine FFI — ptr/len are populated by a third-party native
-                // plugin per `bundler_plugin.h`'s `BunLogOptions` ABI. Non-null and
-                // len > 0 are checked above; the plugin contract requires the buffer
-                // to remain valid for the duration of the `log` callback, and
-                // `append` dupes the bytes into the `Log` arena before that returns.
-                return unsafe { core::slice::from_raw_parts(self.message_ptr, self.message_len) };
-            }
-            b""
-        }
-
-        fn append(&self, log: &mut Log, namespace: &[u8]) {
-            let source_line_text = self.source_line_text();
+        fn append(&self, log: &Log, namespace: &[u8]) {
+            let source_line_text = self.source_line_text.as_slice();
             let length = (self.column_end - self.column).max(0) as usize;
             let location = Location {
-                file: Box::from(self.path()),
+                file: Box::from(self.path.as_slice()),
                 namespace: Box::from(namespace),
                 line: self.line.max(-1),
                 column: self.column.max(-1),
@@ -1729,7 +1638,7 @@ pub mod parse_worker {
             let mut msg = Msg {
                 data: bun_ast::Data {
                     location: Some(location),
-                    text: std::borrow::Cow::Owned(self.message().to_vec()),
+                    text: std::borrow::Cow::Owned(self.message.as_slice().to_vec()),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -1742,28 +1651,20 @@ pub mod parse_worker {
                 _ => {}
             }
             if msg.kind == bun_ast::Kind::Err {
-                log.errors += 1;
+                log.errors.update(|n| n + 1);
             } else if msg.kind == bun_ast::Kind::Warn {
-                log.warnings += 1;
+                log.warnings.update(|n| n + 1);
             }
             let _ = log.add_msg(msg);
         }
 
         /// # Safety
-        /// `args_` and `log_options_`, when non-null, must point at live
-        /// `OnBeforeParseArguments` / `BunLogOptions` for the duration of the
-        /// call (the native-plugin FFI contract).
+        /// `args` are those of the plugin call in progress, and the strings of `log_options` are null or readable.
         unsafe extern "C" fn log_fn(
-            args_: *mut OnBeforeParseArguments,
-            log_options_: *mut BunLogOptions,
+            args: Option<&OnBeforeParseArguments>,
+            log_options: Option<&BunLogOptions>,
         ) {
-            // SAFETY: called from C plugin with valid ptrs or null.
-            let Some(args) = (unsafe { args_.as_mut() }) else {
-                return;
-            };
-            // SAFETY: called from C plugin; when non-null, `log_options_` points
-            // to a live `BunLogOptions` for the duration of the call.
-            let Some(log_options) = (unsafe { log_options_.as_ref() }) else {
+            let (Some(args), Some(log_options)) = (args, log_options) else {
                 return;
             };
             // SAFETY: context backref valid for plugin call duration.
@@ -1797,7 +1698,8 @@ pub mod parse_worker {
         pub(crate) user_context: *mut c_void,
         pub(crate) free_user_context: Option<extern "C" fn(*mut c_void)>,
 
-        pub(crate) log: unsafe extern "C" fn(*mut OnBeforeParseArguments, *mut BunLogOptions),
+        pub(crate) log:
+            unsafe extern "C" fn(Option<&OnBeforeParseArguments>, Option<&BunLogOptions>),
     }
 
     impl OnBeforeParseResult {
@@ -1834,7 +1736,7 @@ pub mod parse_worker {
         // SAFETY: `args.context` points to the `OnBeforeParsePlugin` that owns
         // this callback invocation; disjoint from `*args` (see above).
         let this = unsafe { &mut *args.context };
-        if this.log.errors > 0
+        if this.log.has_errors()
             || this.deferred_error.is_some()
             || this.should_continue_running.get() != 1
         {
@@ -2047,12 +1949,12 @@ pub mod parse_worker {
                     // `args.context == self` — use `self` directly; materializing
                     // a second `&mut` via `&mut *args.context` while `&mut self`
                     // is live would be aliased-`&mut` UB.
-                    self.log.errors += 1;
+                    self.log.errors.update(|n| n + 1);
                     let _ = self.log.add_msg(msg); // logger OOM-only
                     return Err(crate::Error::InvalidNativePlugin);
                 }
 
-                if self.log.errors > 0 {
+                if self.log.has_errors() {
                     return Err(crate::Error::SyntaxError);
                 }
 
@@ -2093,7 +1995,7 @@ pub mod parse_worker {
     fn get_source_code(
         task: &mut ParseTask<'static>,
         this: &crate::Worker,
-        log: &mut Log,
+        log: &Log,
     ) -> core::result::Result<CacheEntry<'static>, AnyError> {
         let bump = this.arena();
 
@@ -2130,54 +2032,26 @@ pub mod parse_worker {
         log: &mut Log,
         bump: &'static Bump,
         contents: &'static [u8],
+        import_meta_glob: js_parser::ImportMetaGlobMode<'_>,
     ) -> core::result::Result<Success<'static>, AnyError> {
-        // reshaped for borrowck — `transpiler_for_target` borrows `this`
-        // mutably; we may need to call it again below (server-components branch),
-        // so hold it as a raw pointer and reborrow per use site.
-        //
-        // Stacked-Borrows: derive a single raw `*mut Worker` once and route every
-        // subsequent worker access through it. The second `transpiler_for_target`
-        // call (server-components/browser branch) must NOT autoref `&mut *this`
-        // directly — that retag of the parent `&mut` pops the SharedRW tag chain
-        // backing the first `transpiler` (and the `resolver` field-projection
-        // derived from it), making the later `(*resolver)` derefs in `get_ast` UB.
-        // `transpiler` may be rebound below while `resolver` keeps
-        // pointing into the original;
-        // both calls' `&mut self` must be children of the same raw so neither pops
-        // the other's tag chain.
-        let worker_raw: *mut crate::Worker = this;
+        let ctx = task.ctx.expect("ParseTask.ctx unset");
 
-        // SAFETY: `worker_raw` just derived from the live `this: &mut Worker`.
-        let mut transpiler: *mut Transpiler<'static> =
-            std::ptr::from_mut(unsafe { (*worker_raw).transpiler_for_target(task.known_target) });
-        // `resolver` is a field of
-        // `*transpiler`. Keep raw — never materialize `&mut Transpiler`
-        // while a `&mut` derived from `resolver` is live. `resolver` is
-        // bound *before* the possible `transpiler` reassignment below and stays
-        // pointing into the original target's transpiler.
-        // SAFETY: `transpiler` just derived from a live `&mut`.
-        let resolver: *mut Resolver = unsafe { core::ptr::addr_of_mut!((*transpiler).resolver) };
+        let topts = &this.transpiler_for_target(&ctx, task.known_target).options;
         let file_path = &mut task.path;
         let loader = task
             .loader
-            // SAFETY: `options` is a disjoint field of the live `*transpiler` (see .rs:1955).
-            .or_else(|| file_path.loader(unsafe { &(*transpiler).options.loaders }))
+            .or_else(|| file_path.loader(&topts.loaders))
             .unwrap_or(Loader::File);
-
-        // SAFETY: `worker_raw` derived from the live `this: &mut Worker` above.
-        // Read the `BackRef` field via `worker_raw` (not `this`) so no
-        // parent-`&mut` access pops the `transpiler`/`resolver` tag chain derived
-        // above. `BackRef` is `Copy`; the deref to `&BundleV2` is safe.
-        let worker_ctx = unsafe { (*worker_raw).ctx };
 
         *step = Step::Parse;
 
+        let contents = if loader == Loader::Empty {
+            b""
+        } else {
+            contents
+        };
         let is_empty = strings::is_all_whitespace(contents);
 
-        // SAFETY: `transpiler` derived from a live `&mut` above. Reborrow only the
-        // disjoint `options` field — never the whole struct — so the raw `resolver`
-        // pointer (which targets `(*transpiler).resolver`) remains valid.
-        let topts = unsafe { &(*transpiler).options };
         // A text, JSON or markdown file can start with the same bytes as a directive.
         let use_directive: UseDirective =
             if !is_empty && topts.server_components && loader.is_javascript_like() {
@@ -2186,35 +2060,36 @@ pub mod parse_worker {
                 UseDirective::None
             };
 
-        if (use_directive == UseDirective::Client
+        let transpiler_target = if (use_directive == UseDirective::Client
         && task.known_target != options::Target::ServerComponentsSsr
-        && worker_ctx.framework.is_some()
-        && worker_ctx
-            .framework
-            .as_ref()
-            .unwrap()
-            .server_components
-            .as_ref()
-            .unwrap()
-            .separate_ssr_graph)
+        && ctx.framework.as_ref().is_some_and(|framework| {
+            framework.server_components.as_ref().unwrap().separate_ssr_graph
+        }))
         ||
         // set the target to the client when bundling client-side files
-        ((topts.server_components || topts.has_dev_server())
+        ((topts.server_components || topts.has_dev_server)
             && task.known_target == options::Target::Browser)
         {
             // separate_ssr_graph makes boundaries switch to client because the server file uses that generated file as input.
             // this is not done when there is one server graph because it is easier for plugins to deal with.
-            // SAFETY: route through `worker_raw` (see top-of-function note)
-            // so this call's `&mut self` is a child of the same raw and does not
-            // pop the SharedRW tag backing `resolver` (which still points into the
-            // original target's transpiler).
-            transpiler = std::ptr::from_mut(unsafe {
-                (*worker_raw).transpiler_for_target(options::Target::Browser)
-            });
-        }
-        // SAFETY: `transpiler` is a live worker-owned `*mut Transpiler` (possibly
-        // reassigned above); reborrow only the disjoint `options` field.
-        let topts = unsafe { &(*transpiler).options };
+            options::Target::Browser
+        } else {
+            task.known_target
+        };
+        let (transpiler, main_resolver) =
+            this.transpiler_and_main_resolver(&ctx, transpiler_target);
+        // Globs use the resolver of `task.known_target`.
+        let glob_resolver = main_resolver.filter(|_| task.known_target != transpiler_target);
+        let mut host = ParserHost::new(transpiler, glob_resolver, transpiler.log(), None);
+        let topts = host.options;
+        // SAFETY: the AST borrows names from both tables. The worker owns them and does not
+        // mutate them until the bundle ends.
+        let (define, macro_remap) = unsafe {
+            (
+                bun_ptr::detach_lifetime_ref(&*topts.define),
+                bun_ptr::detach_lifetime_ref(&topts.macro_remap),
+            )
+        };
 
         // Allocated in the worker arena so `js_parser::new_lazy_export_ast`'s
         // `&'bump Source<'bump>` parameter is satisfied (`bump` is the same arena).
@@ -2222,7 +2097,10 @@ pub mod parse_worker {
             path: *file_path,
             index: bun_ast::Index(task.source_index.get()),
             contents: std::borrow::Cow::Borrowed(contents),
-            ..Default::default()
+            identifier_name: std::borrow::Cow::Borrowed(identifier_name(
+                file_path,
+                &topts.root_dir,
+            )),
         });
 
         let target = (if task.source_index.get() == 1 {
@@ -2255,23 +2133,13 @@ pub mod parse_worker {
             loader,
         );
         opts.bundle = true;
+        opts.suppress_warnings_about_weird_code = source.path.is_node_module();
         opts.warn_about_unbundled_modules = false;
-        // `AllowUnresolved` is the same nominal type on
-        // both sides (re-export in options.rs). `'static` erasure: `topts` borrows
-        // a worker-owned `Transpiler` that outlives the parse.
-        // SAFETY: ARENA — `topts` outlives `opts` (worker-owned for the bundle pass).
-        opts.allow_unresolved = unsafe { bun_collections::detach_ref(&topts.allow_unresolved) };
-        // SAFETY: the worker owns `transpiler` and the table and outlives the parse; a macro cannot reach the worker.
-        opts.macro_context = Some(unsafe {
-            Transpiler::macro_context(
-                transpiler,
-                &(*worker_raw).macro_load_states,
-                MacroJSCtx::ZERO,
-            )
-        });
+        opts.allow_unresolved = &topts.allow_unresolved;
+        opts.macro_remap = Some(macro_remap);
         opts.package_version = task.package_version.slice();
-        // SAFETY: the resolver outlives the parse, which only calls it from this thread.
-        opts.import_meta_glob = Some(unsafe { Resolver::import_meta_glob_host(resolver) });
+        opts.import_meta_glob = import_meta_glob;
+        opts.resolve_dir = (task.resolve_dir.as_deref()).map(|dir| &*bump.alloc_slice_copy(dir));
 
         opts.features.allow_runtime = !task.source_index.is_runtime();
         opts.features.unwrap_commonjs_to_esm =
@@ -2279,6 +2147,7 @@ pub mod parse_worker {
         opts.features.top_level_await = output_format == options::Format::Esm
             || output_format == options::Format::InternalBakeDev;
         opts.features.auto_import_jsx = task.jsx.parse && topts.auto_import_jsx;
+        opts.jsx.preserve = topts.jsx_preserve;
         opts.features.trim_unused_imports =
             loader.is_typescript() || topts.trim_unused_imports.unwrap_or(false);
         opts.features.inlining = topts.minify_syntax;
@@ -2291,17 +2160,12 @@ pub mod parse_worker {
             options::Format::InternalBakeDev => js_parser::options::Format::InternalBakeDev,
         };
         opts.features.minify_syntax = topts.minify_syntax;
+        opts.features.minify_restructure = topts.minify_restructure && !topts.is_library;
         opts.features.is_library = topts.is_library;
         opts.features.minify_identifiers = topts.minify_identifiers;
         opts.features.minify_keep_names = topts.keep_names;
         opts.features.minify_whitespace = topts.minify_whitespace;
-        opts.use_define_for_class_fields = task.use_define_for_class_fields;
-        opts.features.emit_decorator_metadata = task.emit_decorator_metadata;
-        // emitDecoratorMetadata implies legacy/experimental decorators, as it only
-        // makes sense with TypeScript's legacy decorator system (reflect-metadata).
-        // TC39 standard decorators have their own metadata mechanism.
-        opts.features.standard_decorators = !loader.is_typescript()
-            || !(task.experimental_decorators || task.emit_decorator_metadata);
+        opts.apply_ts_config(task.ts_config);
         opts.features.unwrap_commonjs_packages = topts.unwrap_commonjs_packages;
         opts.features.no_macros = topts.no_macros;
         // Modeled as
@@ -2312,15 +2176,17 @@ pub mod parse_worker {
         opts.features.bundler_feature_flags = topts
             .bundler_feature_flags
             .as_deref()
-            .map(|s| Box::new(bun_core::handle_oom(s.clone())));
+            .map(|s| Box::new(s.clone()));
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
+        opts.features.lower_import_source = target == options::Target::Browser;
         opts.features.ascii_only = target.is_bun();
+        opts.features.inline_script = topts.compile_mode.is_standalone_html();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();
         opts.features.auto_polyfill_require =
-            output_format == options::Format::Esm && !opts.features.hot_module_reloading;
+            matches!(output_format, options::Format::Esm | options::Format::Iife);
         opts.features.react_fast_refresh =
             topts.react_fast_refresh && loader.is_jsx() && !source.path.is_node_module();
         // Only `bun test` has a filter, and it compiles a hook in a `.ts` file too.
@@ -2374,7 +2240,7 @@ pub mod parse_worker {
             UseDirective::Client
                 if opts.features.server_components
                     == bun_ast::runtime::ServerComponentsMode::WrapExportsForClientReference
-                    && !topts.has_dev_server() =>
+                    && !topts.has_dev_server =>
             {
                 Some(
                     b"\"use client\" is not supported yet in a production build unless 'framework.serverComponents.separateSSRGraph' is true",
@@ -2421,6 +2287,7 @@ pub mod parse_worker {
 
         // The browser copy of a page of a `clientPages` router drops the exports that its router
         // says run on the server only.
+        let mut replace_exports = bun_ast::runtime::ReplaceableExportMap::default();
         if let Some(server_exports) = topts
             .framework
             .as_deref()
@@ -2429,12 +2296,9 @@ pub mod parse_worker {
             .filter(|names| !names.is_empty())
         {
             for name in server_exports {
-                bun_core::handle_oom(
-                    opts.features
-                        .replace_exports
-                        .put(name, bun_ast::runtime::ReplaceableExport::Delete),
-                );
+                replace_exports.put(name, bun_ast::runtime::ReplaceableExport::Delete);
             }
+            opts.replace_exports = Some(&replace_exports);
         }
 
         opts.ignore_dce_annotations =
@@ -2444,8 +2308,10 @@ pub mod parse_worker {
         // Entrypoints will have `import.meta.main` set as "unknown", unless we use `--compile`,
         // in which we inline `true`.
         if topts.inline_entrypoint_import_meta_main || !task.is_entry_point {
-            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server());
-        } else if target == options::Target::Node {
+            opts.import_meta_main_value = Some(task.is_entry_point && !topts.has_dev_server);
+        } else if target == options::Target::Node
+            || (output_format == options::Format::Iife && !target.is_bun())
+        {
             opts.lower_import_meta_main_for_node_js = true;
         }
 
@@ -2463,6 +2329,9 @@ pub mod parse_worker {
         }
         opts.module_type = task.module_type;
         opts.is_entry_point = task.is_entry_point;
+        if !task.source_index.is_runtime() {
+            opts.trivia = topts.trivia_options();
+        }
 
         task.jsx.parse = loader.is_jsx();
 
@@ -2471,10 +2340,7 @@ pub mod parse_worker {
             content_hash: 0,
         };
         let mut stylesheet = None;
-        let task_ctx = task.ctx.expect("ParseTask.ctx unset");
         let module_type = opts.module_type;
-        // `topts` (a `&BundleOptions`) is dead past this point; the callees take
-        // raw `*mut Transpiler` and reborrow `(*transpiler).options` mutably.
         let ast_result: core::result::Result<JSAst, AnyError> =
             if let Some(message) = unsupported_directive {
                 log.add_range_error(Some(source), UseDirective::range(contents), message);
@@ -2482,29 +2348,28 @@ pub mod parse_worker {
             } else if !is_empty || loader.handles_empty_file() {
                 get_ast(
                     log,
-                    transpiler,
+                    define,
                     opts,
                     bump,
-                    resolver,
+                    &mut host,
                     source,
                     loader,
-                    task_ctx.unique_key,
+                    ctx.unique_key,
                     &mut unique_key_for_additional_file,
-                    &task_ctx.has_any_css_locals,
+                    &ctx.has_any_css_locals,
                     &mut stylesheet,
                 )
             } else if loader.is_css() {
-                get_empty_css_ast(log, transpiler, opts, bump, source, &mut stylesheet)
+                get_empty_css_ast(log, define, opts, bump, source, &mut stylesheet)
             } else if module_type == options::ModuleType::Esm {
-                get_empty_ast::<E::Undefined>(log, transpiler, opts, bump, source)
+                get_empty_ast::<E::Undefined>(log, define, opts, bump, source)
             } else {
-                get_empty_ast::<E::Object>(log, transpiler, opts, bump, source)
+                get_empty_ast::<E::Object>(log, define, opts, bump, source)
             };
         let mut ast = match ast_result {
             Ok(a) => a,
             Err(e) => {
-                // SAFETY: `transpiler` is live; no other borrow of it is held here.
-                unsafe { (*transpiler).reset_store() };
+                transpiler.reset_store();
                 return Err(e);
             }
         };
@@ -2512,8 +2377,9 @@ pub mod parse_worker {
         ast.target = target;
         ast.module_type = task.module_type;
         if ast.parts.len() <= 1
+            && !(ast.trivia.legal_comments.iter().copied()).any(bun_ast::trivia::is_marked_comment)
             && stylesheet.is_none()
-            && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)
+            && task.loader.is_none_or(|loader| loader != Loader::Html)
         {
             task.side_effects = bun_ast::SideEffects::NoSideEffectsEmptyAst;
         }
@@ -2535,9 +2401,7 @@ pub mod parse_worker {
             client_copy_options: (use_directive == UseDirective::Client).then(|| {
                 Box::new(TsconfigOptions {
                     jsx: task.jsx.clone(),
-                    emit_decorator_metadata: task.emit_decorator_metadata,
-                    experimental_decorators: task.experimental_decorators,
-                    use_define_for_class_fields: task.use_define_for_class_fields,
+                    ts_config: task.ts_config,
                 })
             }),
 
@@ -2576,7 +2440,7 @@ pub mod parse_worker {
             let entry = match stage {
                 ParseTaskStage::NeedsParse(entry) => entry,
                 ParseTaskStage::NeedsSourceCode => {
-                    let read = match get_source_code(&mut this, &worker, &mut log) {
+                    let read = match get_source_code(&mut this, &worker, &log) {
                         Ok(_) if log.has_errors() => Err(crate::Error::SyntaxError),
                         read => read,
                     };
@@ -2606,12 +2470,19 @@ pub mod parse_worker {
             file_to_watch = entry.file.filter(|_| ctx.bun_watcher.is_some());
 
             let (bump, contents) = (worker.arena(), entry.contents);
-            match run_with_source_code(&mut this, &mut worker, &mut step, &mut log, bump, contents)
-            {
+            match run_with_source_code(
+                &mut this,
+                &mut worker,
+                &mut step,
+                &mut log,
+                bump,
+                contents,
+                js_parser::ImportMetaGlobMode::Expand,
+            ) {
                 Ok(ast) => {
                     // When using HMR, always flag asts with errors as parse failures.
                     // Not done outside of the dev server out of fear of breaking existing code.
-                    if ctx.transpiler().options.has_dev_server() && ast.log.has_errors() {
+                    if ctx.transpiler().options.has_dev_server && ast.log.has_errors() {
                         break 'value ResultValue::Err(ResultError {
                             err: crate::Error::SyntaxError,
                             step: Step::Parse,

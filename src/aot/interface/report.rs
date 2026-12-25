@@ -7,7 +7,7 @@ use bun_options_types::aot_options::{AotOptions, ExplainSet};
 use bun_trim::{Decision, UsedFeatures};
 
 pub use self::message::{
-    ReportMessage, add_messages_to_log, is_json_report, is_message_report, write_lines,
+    ReportMessage, is_json_report, is_message_report, write_lines, write_messages,
 };
 use crate::Opaque;
 use crate::engine::EngineResult;

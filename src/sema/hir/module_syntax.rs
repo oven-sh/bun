@@ -1,12 +1,12 @@
 use super::{
-    ExportId, ExprId, ExprKind, FileIn, Flags, ImportId, PropKey, PropKind, StmtId, StmtKind,
-    Storage, rare,
+    ExportId, ExprId, ExprKind, FileIn, Flags, ImportId, Items, PropKey, PropKind, StmtId,
+    StmtKind, Storage, rare,
 };
 use crate::atom::{Atom, known};
 
 impl<S: Storage> FileIn<S> {
     pub fn statement_import_attributes(&self, stmt: StmtId) -> ExprId {
-        match self.stmts.get(stmt.idx()).map(|statement| statement.kind) {
+        match self.stmts.item(stmt.idx()).map(|statement| statement.kind) {
             Some(StmtKind::Import(import)) => self[import].attributes,
             Some(StmtKind::ExportNamed(export)) => self[export].attributes,
             Some(StmtKind::ExportStar { .. }) => {
@@ -20,14 +20,14 @@ impl<S: Storage> FileIn<S> {
 
     pub fn import_attribute(&self, attributes: ExprId, key: Atom) -> Option<Atom> {
         let value = self.import_attribute_value(attributes, key)?;
-        match self.exprs.get(value.idx())?.kind {
+        match self.exprs.item(value.idx())?.kind {
             ExprKind::String(text) => Some(text),
             _ => None,
         }
     }
 
     pub fn import_attribute_value(&self, attributes: ExprId, key: Atom) -> Option<ExprId> {
-        let ExprKind::Object(props) = self.exprs.get(attributes.idx())?.kind else {
+        let ExprKind::Object(props) = self.exprs.item(attributes.idx())?.kind else {
             return None;
         };
         let mut found = None;
@@ -44,7 +44,7 @@ impl<S: Storage> FileIn<S> {
 
     /// Returns true if the attribute that `import_attribute` reads under `key` is constant: every property is `name: value`, and exactly one is named `key`, with a string.
     pub fn is_import_attribute_settled(&self, attributes: ExprId, key: Atom) -> bool {
-        let Some(ExprKind::Object(props)) = self.exprs.get(attributes.idx()).map(|it| it.kind)
+        let Some(ExprKind::Object(props)) = self.exprs.item(attributes.idx()).map(|it| it.kind)
         else {
             return false;
         };
@@ -86,7 +86,7 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn is_export_declaration(&self, stmt: StmtId) -> bool {
-        let Some(statement) = self.stmts.get(stmt.idx()) else {
+        let Some(statement) = self.stmts.item(stmt.idx()) else {
             return false;
         };
         let flags = match statement.kind {

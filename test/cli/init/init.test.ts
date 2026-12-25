@@ -1,32 +1,52 @@
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir, unprivilegedSpawnOptions } from "harness";
+import { mkfifo } from "mkfifo";
 import path from "path";
+import { installEnv, TestRegistry } from "registry";
+import reactTemplate from "../../../src/runtime/cli/init/react-shadcn/package.json";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // Whether `bun init` emits CLAUDE.md depends on a `claude` binary being on
 // PATH, which varies by CI machine — disable the detection so the directory
 // snapshots are stable everywhere.
-const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+const realInstallEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
+
+// Every `bun init` runs `bun install`. For the tests of what `bun init` itself writes, the registry has an empty package
+// for each dependency of the largest template.
+const storage = tempDir("bun-init-registry", {});
+const registry = new TestRegistry({ storage: String(storage) }).start();
+const initEnv = { ...installEnv(String(storage), realInstallEnv), BUN_CONFIG_REGISTRY: registry.url };
+
+beforeAll(async () => {
+  const { dependencies, devDependencies, peerDependencies } = reactTemplate;
+  for (const [name, range] of Object.entries({ ...dependencies, ...devDependencies, ...peerDependencies })) {
+    const [major, minor = 0, patch = 0] = range.match(/\d+/g) ?? [1];
+    const version = `${major}.${minor}.${patch}`;
+    const manifest = { name, version };
+    const tarball = `${path.posix.basename(name)}-${version}.tgz`;
+    await Bun.write(
+      path.join(String(storage), name, "package.json"),
+      JSON.stringify({
+        name,
+        "dist-tags": { latest: version },
+        "versions": { [version]: { ...manifest, dist: { tarball: `${registry.url}${name}/-/${tarball}` } } },
+      }),
+    );
+    await Bun.Archive.write(
+      path.join(String(storage), name, tarball),
+      { "package/package.json": JSON.stringify(manifest) },
+      { compress: "gzip" },
+    );
+  }
+});
+
+afterAll(() => {
+  registry.stop();
+  storage[Symbol.dispose]();
+});
 
 (isWindows ? describe : describe.concurrent)("bun init", () => {
-  // Every test's `bun init` runs a real `bun install`. bun dedupes downloads
-  // within a process but not across them, so on a cold CI cache the concurrent
-  // inits each re-fetch the same tarballs. Prime the shared install cache once,
-  // serially: `--react=shadcn`'s lockfile is a superset of the other react
-  // templates', and `-y` covers the blank template (typescript + @types/bun).
-  beforeAll(async () => {
-    for (const flag of ["-y", "--react=shadcn"]) {
-      const temp = tempDirWithFiles("bun-init-cache-prime", {});
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "init", flag],
-        cwd: temp,
-        stdio: ["ignore", "ignore", "ignore"],
-        env: initEnv,
-      });
-      await proc.exited;
-    }
-  }, 240_000);
-
   test("bun init works", async () => {
     await using temp = tempDir("bun-init-works", {});
 
@@ -141,6 +161,35 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
     expect(output).not.toContain("EndOfStream");
     expect(exitCode).toBe(0);
     expect(fs.existsSync(path.join(temp, "package.json"))).toBe(false);
+  });
+
+  test.skipIf(isWindows)("bun init marks the selection without color and confirms a pick by number", async () => {
+    await using temp = tempDir("bun-init-menu", {});
+
+    const decoder = new TextDecoder();
+    let output = "";
+    const menu = Promise.withResolvers<void>();
+    const namePrompt = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data(_, chunk: Uint8Array) {
+        output += decoder.decode(chunk, { stream: true });
+        if (output.includes("Library")) menu.resolve();
+        if (output.includes("package name")) namePrompt.resolve();
+      },
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "init"], cwd: temp, env: initEnv, terminal });
+
+    await Promise.race([menu.promise, proc.exited]);
+    terminal.write("3");
+    await Promise.race([namePrompt.promise, proc.exited]);
+
+    expect(Bun.stripANSI(output).trim().split(/\r?\n/).slice(0, -1)).toEqual([
+      "? Select a project template - Press return to submit.",
+      ">   Blank",
+      "    React",
+      "    Library",
+      "✓ Select a project template: Library",
+    ]);
   });
 
   test("bun init in folder", async () => {
@@ -444,6 +493,49 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
     30_000,
   );
 
+  test.each(["--react", "--react=tailwind", "--react=shadcn"])(
+    "bun init %s writes a server that is in development under --hot and --watch, unless NODE_ENV is production",
+    async flag => {
+      await using temp = tempDir("bun-init-server-mode", {});
+      const run = async (NODE_ENV: string | undefined, ...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          cwd: temp,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...initEnv, PORT: "0", NODE_ENV },
+          // --watch starts a process that crashed again.
+          timeout: 25_000,
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { NODE_ENV, args, stdout: stdout.replace(/🚀.*\n/, "").trim(), stderr, exitCode };
+      };
+      expect(await run(undefined, "init", flag)).toMatchObject({ exitCode: 0 });
+      expect(JSON.parse(fs.readFileSync(path.join(temp, "package.json"), "utf8")).scripts).toMatchObject({
+        dev: "bun --hot src/index.ts",
+        start: "NODE_ENV=production bun src/index.ts",
+      });
+      fs.appendFileSync(path.join(temp, "src/index.ts"), "export { server };\n");
+      const build = ["build", "--target=bun", "--production", "--external=*.html", "--outfile=src/built.js"];
+      expect(await run(undefined, ...build, "src/index.ts")).toMatchObject({ exitCode: 0 });
+      // --hot and --watch keep the process after an error.
+      const mode = `console.log(await import(process.argv[2]).then(it => it.server.development, String));`;
+      fs.writeFileSync(path.join(temp, "mode.ts"), mode + "process.exit(0);");
+
+      const rows = [
+        [undefined, ["--hot", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["--watch", "mode.ts", "./src/index.ts"], "true"],
+        [undefined, ["mode.ts", "./src/index.ts"], "false"],
+        ["development", ["mode.ts", "./src/index.ts"], "false"],
+        ["production", ["--hot", "mode.ts", "./src/index.ts"], "false"],
+        [undefined, ["--watch", "mode.ts", "./src/built.js"], "false"],
+      ] as const;
+      expect(await Promise.all(rows.map(([NODE_ENV, args]) => run(NODE_ENV, ...args)))).toMatchObject(
+        rows.map(([NODE_ENV, args, stdout]) => ({ NODE_ENV, args, stdout, exitCode: 0 })),
+      );
+    },
+    30_000,
+  );
+
   // Every template declares `typescript: "^7"`, so the `bun install` that
   // `bun init` runs installs TypeScript 7. Typecheck and build with that
   // exact install. https://github.com/oven-sh/bun/issues/33050
@@ -456,7 +548,7 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", flag],
         cwd: temp,
         stdio: ["ignore", "pipe", "pipe"],
-        env: initEnv,
+        env: { ...realInstallEnv, ...npmAtOneMoment() },
       });
       const [initStdout, initStderr, initExited] = await Promise.all([
         init.stdout.text(),
@@ -555,7 +647,12 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
         cmd: [bunExe(), "init", "-y", "app"],
         cwd: temp,
         stdio: ["ignore", "ignore", "inherit"],
-        env: { ...bunEnv, PATH: `${path.join(temp, "bin")}:${bunEnv.PATH}`, CURSOR_AGENT_RULE_DISABLED: "1" },
+        env: {
+          ...initEnv,
+          BUN_AGENT_RULE_DISABLED: undefined,
+          PATH: `${path.join(temp, "bin")}:${bunEnv.PATH}`,
+          CURSOR_AGENT_RULE_DISABLED: "1",
+        },
       });
       expect(await init.exited).toBe(0);
       expect(fs.readFileSync(path.join(temp, "app/CLAUDE.md"), "utf8")).toStartWith("Default to using Bun");
@@ -608,7 +705,8 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
       cwd: temp,
       stdio: ["ignore", "inherit", "inherit"],
       env: {
-        ...bunEnv,
+        ...initEnv,
+        BUN_AGENT_RULE_DISABLED: undefined,
         // Simulate Cursor being installed via CURSOR_TRACE_ID env var
         CURSOR_TRACE_ID: "test-trace-id",
       },
@@ -626,5 +724,185 @@ const initEnv = { ...bunEnv, BUN_AGENT_RULE_DISABLED: "1" };
     expect(fs.existsSync(path.join(temp, "README.md"))).toBe(false);
     expect(fs.existsSync(path.join(temp, "CLAUDE.md"))).toBe(false);
     expect(fs.existsSync(path.join(temp, ".cursor"))).toBe(false);
+  });
+});
+
+(isWindows ? describe : describe.concurrent)("bun init beside what is there", () => {
+  async function init(cwd: string, args: string[], options: { env?: NodeJS.Dict<string>; uid?: number } = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "init", ...args],
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: initEnv,
+      ...options,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr: normalizeBunSnapshot(stderr, cwd), exitCode };
+  }
+
+  test.each([
+    ["a missing comma", `{ "name": "mine" "scripts": {} }`, `error: Expected "," but found ""scripts""`, "1:18"],
+    ["a merge marker", `{\n<<<<<<< HEAD\n  "name": "mine"\n}\n`, `error: Expected string but found "<<<<<<<"`, "2:1"],
+    ["a brace too many", `{ "name": "mine" }, "scripts": {} }`, "error: Unexpected ,", "1:19"],
+    ["an array at the root", `["mine"]`, "error: package.json root must be an object", "1:1"],
+  ])("keeps a package.json with %s, and writes nothing", async (_, contents, message, position) => {
+    using temp = tempDir("bun-init-unparsable", { "package.json": contents });
+    const { stdout, stderr, exitCode } = await init(String(temp), ["-y"]);
+
+    expect(stderr.split("\n").slice(-2)).toEqual([message, `    at <dir>/package.json:${position}`]);
+    expect(stdout).toBe("");
+    expect(fs.readFileSync(path.join(String(temp), "package.json"), "utf8")).toBe(contents);
+    expect(readdirSync(String(temp))).toEqual(["package.json"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows).each(["200", "444"])("keeps a package.json of mode %s", async mode => {
+    using temp = tempDir("bun-init-package-json-mode", { "package.json": `{ "name": "mine" }` });
+    using unprivileged = unprivilegedSpawnOptions(String(temp));
+    fs.chmodSync(path.join(String(temp), "package.json"), parseInt(mode, 8));
+
+    expect(await init(String(temp), ["-y"], unprivileged)).toEqual({
+      stdout: "",
+      stderr: "error: could not open package.json: EACCES",
+      exitCode: 1,
+    });
+    fs.chmodSync(path.join(String(temp), "package.json"), 0o644);
+    expect(fs.readFileSync(path.join(String(temp), "package.json"), "utf8")).toBe(`{ "name": "mine" }`);
+  });
+
+  test.each([
+    ["is empty", "", {}],
+    ["has only white space", " \n", {}],
+    ["has only a byte order mark", "\uFEFF", {}],
+    ["has only the byte order mark of UTF-16", Buffer.from("\uFEFF", "utf16le"), {}],
+    ["ends with a comment", `{ "mine": 1, } // mine`, { mine: 1 }],
+    ["is UTF-16", Buffer.from(`\uFEFF{ "mine": 1 }\r\n`, "utf16le"), { mine: 1 }],
+  ])("fills in a package.json that %s", async (_, contents, kept) => {
+    using temp = tempDir("bun-init-fills-in", { "package.json": contents });
+    const { exitCode } = await init(String(temp), ["-y", "--minimal"]);
+
+    expect(JSON.parse(fs.readFileSync(path.join(String(temp), "package.json"), "utf8"))).toEqual({
+      ...kept,
+      devDependencies: { "@types/bun": "latest" },
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows).each([
+    ["package.json", [], []],
+    [".gitignore", ["package.json"], []],
+    ["index.ts", ["package.json", ".gitignore"], []],
+    ["tsconfig.json", ["package.json"], ["--minimal"]],
+    ["README.md", ["package.json", ".gitignore", "index.ts", "tsconfig.json"], []],
+    ["src/index.ts", ["package.json", ".gitignore", "tsconfig.json", "README.md"], [], `{ "main": "src/index.ts" }`],
+  ])("fails if it cannot create %s", async (file, existing, flags, contents = "{}") => {
+    using temp = tempDir("bun-init-read-only", { app: Object.fromEntries(existing.map(name => [name, contents])) });
+    using unprivileged = unprivilegedSpawnOptions(String(temp));
+    const app = path.join(String(temp), "app");
+    fs.chmodSync(app, 0o555);
+    try {
+      expect(await init(app, ["-y", ...flags], unprivileged)).toEqual({
+        stdout: "",
+        stderr: `error: could not write ${file}: EACCES`,
+        exitCode: 1,
+      });
+    } finally {
+      fs.chmodSync(app, 0o755);
+    }
+  });
+
+  // No file can grow under `ulimit -f 0`.
+  test.skipIf(isWindows)("fails if it cannot write into package.json", async () => {
+    using temp = tempDir("bun-init-write-fails", { "package.json": "{}" });
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `trap '' XFSZ; ulimit -f 0 && exec "$0" init -y`, bunExe()],
+      cwd: String(temp),
+      stdio: ["ignore", "ignore", "pipe"],
+      env: initEnv,
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+    expect(stderr).toBe("error: could not write package.json: EFBIG\n");
+    expect(readdirSync(String(temp))).toEqual(["package.json"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows).each([
+    ["is a folder", "lib/"],
+    ["is a link that leads nowhere", "link"],
+    ["is behind a link that leads nowhere", "link/index.js"],
+    ["is behind a link that leads to itself", "loop/index.js"],
+    ["is behind a file", "file/index.js"],
+    ["is too long", Buffer.alloc(300, "a") + ".js"],
+  ])('passes over a "main" that %s', async (_, main) => {
+    using temp = tempDir("bun-init-main", { "package.json": JSON.stringify({ main }), "file": "mine" });
+    fs.symlinkSync("built/later", path.join(String(temp), "link"));
+    fs.symlinkSync("loop", path.join(String(temp), "loop"));
+    const { stderr, exitCode } = await init(String(temp), ["-y"]);
+
+    expect(stderr).not.toContain("error");
+    expect(fs.existsSync(path.join(String(temp), "README.md"))).toBe(true);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows).each([
+    ["package.json", 1],
+    [".gitignore", 0],
+    ["tsconfig.json", 0],
+    ["README.md", 0],
+  ])("does not write through a %s that is a link to nowhere", async (file, expected) => {
+    using temp = tempDir("bun-init-dangling-link", { app: {} });
+    fs.symlinkSync("../outside", path.join(String(temp), "app", file));
+    const { exitCode } = await init(path.join(String(temp), "app"), ["-y"]);
+
+    expect(readdirSync(String(temp))).toEqual(["app"]);
+    expect(exitCode).toBe(expected);
+  });
+
+  test.each(["-y", "--react"])("bun init %s fails if `bun install` does", async flag => {
+    using temp = tempDir("bun-init-install-fails", {
+      "package.json": JSON.stringify({ dependencies: { missing: "file:./missing" } }),
+    });
+    const { stdout, stderr, exitCode } = await init(String(temp), [flag]);
+
+    expect(stderr.split("\n").slice(-2)).toEqual([
+      "error: bun install failed",
+      "note: the project's files were written. run bun install once the error is fixed",
+    ]);
+    expect(stdout).not.toContain("New project configured");
+    expect(fs.existsSync(path.join(String(temp), "tsconfig.json"))).toBe(true);
+    expect(exitCode).toBe(1);
+  });
+
+  test.each(["", " \n"])("bun init --react fills in a package.json of %j", async contents => {
+    using temp = tempDir("bun-init-react-blank", { "package.json": contents });
+    const { stdout, exitCode } = await init(String(temp), ["--react"]);
+
+    expect(stdout).toContain(" + package.json");
+    expect(await Bun.file(path.join(String(temp), "package.json")).json()).toHaveProperty("scripts.dev");
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("bun init --react does not wait for a package.json that is a FIFO", async () => {
+    using temp = tempDir("bun-init-react-fifo", {});
+    mkfifo(path.join(String(temp), "package.json"));
+    const { stderr, exitCode } = await init(String(temp), ["--react"]);
+
+    expect(stderr).toBe("error: package.json is not a file");
+    expect(fs.readdirSync(String(temp))).toEqual(["package.json"]);
+    expect(exitCode).toBe(1);
+  });
+
+  test("bun init --react keeps a README.md, and a package.json that it cannot write to", async () => {
+    using temp = tempDir("bun-init-react-existing", { "README.md": "mine", "package.json": "{}" });
+    using unprivileged = isWindows ? undefined : unprivilegedSpawnOptions(String(temp));
+    fs.chmodSync(path.join(String(temp), "package.json"), 0o444);
+    const env = { ...initEnv, BUN_INSTALL_CACHE_DIR: path.join(String(temp), ".cache") };
+    const { stdout, exitCode } = await init(String(temp), ["--react"], { ...unprivileged, env });
+
+    expect(stdout).toContain(" ○ README.md (already exists, skipping)");
+    expect(stdout).toContain(" ○ package.json (already exists, skipping)");
+    expect(fs.readFileSync(path.join(String(temp), "README.md"), "utf8")).toBe("mine");
+    expect(exitCode).toBe(0);
   });
 });

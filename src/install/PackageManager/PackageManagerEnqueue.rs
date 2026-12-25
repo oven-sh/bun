@@ -1,15 +1,16 @@
 use crate::lockfile::package::PackageColumns as _;
-use core::ptr::NonNull;
+use core::cell::LazyCell;
 use core::sync::atomic::Ordering;
 
 use crate::bun_fs::FileSystem;
-use bun_collections::DynamicBitSet;
+use bun_collections::IdSet;
+use bun_collections::zig_hash_map::MapEntry;
 use bun_core::{Output, UnwrapOrOom, fmt as bun_fmt};
 use bun_core::{StringOrTinyString, strings};
 use bun_paths::portable::from_portable_rooted;
 use bun_paths::{Path, from_portable};
+use bun_ptr::Unique;
 use bun_semver::{self as Semver, String as SemverString};
-use bun_sys::Fd;
 use bun_threading::thread_pool as ThreadPool;
 use std::borrow::Cow;
 
@@ -34,16 +35,19 @@ use crate::package_manager_real::{
     get_temporary_directory, is_folder_in_cache, run_tasks,
 };
 use crate::package_manager_task as Task;
+use crate::package_manifest_map::Freshness;
 use crate::patch_install::{Callback as PatchTaskCallback, EnqueueAfterState};
 use crate::resolution::{
-    NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag, TaggedValue as ResolutionTagged,
+    Kind as ResolutionKind, NpmVersionInfo as ResolutionNpmValue, Tag as ResolutionTag,
+    TaggedValue as ResolutionTagged,
 };
 use bun_install::NetworkTask;
 use bun_install::{
     self as install, Behavior, Dependency, DependencyID, ExtractTarball, Features, Integrity, Npm,
-    PackageID, PackageNameHash, PatchTask, Repository, Resolution, TaskCallbackContext,
-    invalid_package_id,
+    OptionalPackageID, PackageID, PackageNameHash, PatchTask, Repository, Resolution,
+    TaskCallbackContext,
 };
+use bun_install_types::resolver_hooks::Requirement;
 
 #[inline]
 fn verbose_install() -> bool {
@@ -57,21 +61,13 @@ fn bind_existing(
     dependency_id: DependencyID,
     package_id: PackageID,
     success_fn: SuccessFn,
-) -> crate::Result<Option<ResolvedPackageResult>> {
+) -> Option<ResolvedPackageResult> {
     success_fn(this, dependency_id, package_id);
-    Ok(Some(ResolvedPackageResult {
-        // Read this after `success_fn`, which can change the packages array.
-        package: *this.lockfile.packages.get(package_id as usize),
-        is_first_time: false,
-        task: None,
-    }))
+    Some(ResolvedPackageResult::default())
 }
 
 fn task_callback_list(this: &mut PackageManager, task_id: Task::Id) -> &mut TaskCallbackList {
-    this.task_queue
-        .get_or_put(task_id)
-        .expect("unreachable")
-        .value_ptr
+    this.task_queue.entry(task_id).or_default()
 }
 
 /// Makes a git, GitHub or tarball dependency wait for the task that fetches its package.
@@ -95,9 +91,26 @@ fn push_task_callback(
     task_id: Task::Id,
     callback: TaskCallbackContext,
 ) -> bool {
-    let entry = this.task_queue.get_or_put(task_id).expect("unreachable");
-    entry.value_ptr.push(callback);
-    !entry.found_existing
+    let entry = this.task_queue.entry(task_id);
+    let is_first = matches!(entry, MapEntry::Vacant(_));
+    entry.or_default().push(callback);
+    is_first
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskedBy {
+    PackageJson,
+    /// Auto-install: resolution errors go to the log instead of propagating.
+    RuntimeImport,
+}
+
+impl AskedBy {
+    fn success_fn(self) -> SuccessFn {
+        match self {
+            AskedBy::PackageJson => PackageManager::assign_resolution,
+            AskedBy::RuntimeImport => PackageManager::assign_root_resolution,
+        }
+    }
 }
 
 /// What `bind_row` did with a dependency.
@@ -117,7 +130,7 @@ pub fn enqueue_dependency_with_main(
     id: DependencyID,
     // This must be a *const to prevent UB
     dependency: &Dependency,
-    resolution: PackageID,
+    resolution: Option<PackageID>,
     install_peer: bool,
 ) -> crate::Result<()> {
     if !(this.lockfile.scratch.dependency_list_queue).has_commanded_rows() {
@@ -127,8 +140,7 @@ pub fn enqueue_dependency_with_main(
             dependency,
             resolution,
             install_peer,
-            PackageManager::assign_resolution,
-            false,
+            AskedBy::PackageJson,
         )?;
         if row == Row::Done {
             return Ok(());
@@ -150,7 +162,7 @@ fn queued_row(this: &PackageManager, id: DependencyID, item: Lockfile::QueuedRow
     } else {
         None
     };
-    asked_as.unwrap_or(&this.lockfile.buffers.dependencies[id as usize])
+    asked_as.unwrap_or(&this.lockfile.buffers.dependencies[id])
 }
 
 pub fn enqueue_dependency_list(
@@ -159,16 +171,14 @@ pub fn enqueue_dependency_list(
 ) {
     // Step 1. Go through main dependencies
     let end = dependencies_list.off.saturating_add(dependencies_list.len);
-    let mut i = dependencies_list.off;
 
     // we have to be very careful with pointers here
-    while i < end {
-        let dependency = this.lockfile.buffers.dependencies[i as usize].clone();
-        let resolution = this.lockfile.buffers.resolutions[i as usize];
-        if let Err(err) = enqueue_dependency_with_main(this, i, &dependency, resolution, false) {
+    for id in (dependencies_list.off..end).map(DependencyID::new) {
+        let dependency = this.lockfile.buffers.dependencies[id].clone();
+        let resolution = this.lockfile.buffers.resolutions[id].get();
+        if let Err(err) = enqueue_dependency_with_main(this, id, &dependency, resolution, false) {
             add_dependency_error(this, &dependency, err);
         }
-        i += 1;
     }
 
     this.drain_dependency_list();
@@ -189,17 +199,16 @@ pub(crate) fn advance(this: &mut PackageManager) {
 
     loop {
         while let Some(head) = this.lockfile.scratch.dependency_list_queue.head() {
-            for id in head.rows.begin()..head.rows.end() {
+            for id in head.rows.ids() {
                 let dependency = queued_row(this, id, head).clone();
-                let resolution = this.lockfile.buffers.resolutions[id as usize];
+                let resolution = this.lockfile.buffers.resolutions[id].get();
                 match bind_row(
                     this,
                     id,
                     &dependency,
                     resolution,
                     head.install_peer,
-                    PackageManager::assign_resolution,
-                    false,
+                    AskedBy::PackageJson,
                 ) {
                     Ok(Row::Done) => {}
                     Ok(Row::Waiting(task_id)) => {
@@ -214,7 +223,8 @@ pub(crate) fn advance(this: &mut PackageManager) {
                     Err(_) => {}
                 }
             }
-            (this.lockfile.scratch.dependency_list_queue).finish_rows_before(head, head.rows.end());
+            (this.lockfile.scratch.dependency_list_queue)
+                .finish_rows_before(head, DependencyID::new(head.rows.end()));
         }
 
         // The queue is empty, so it is the turn of the next git, GitHub or tarball package.
@@ -249,7 +259,7 @@ pub(crate) fn add_dependency_error(
             escape_backslashes: false,
         },
     ));
-    let log = this.log_mut();
+    let log = this.log;
     if dependency.behavior.is_optional() || dependency.behavior.is_peer() {
         log.add_warning_with_note(
             None,
@@ -273,7 +283,7 @@ pub(crate) fn enqueue_install_task(
     task_context: TaskCallbackContext,
     patch_name_and_version_hash: Option<u64>,
 ) -> Result<(), ForTarballError> {
-    match this.lockfile.packages.items_resolution()[package_id as usize].tag {
+    match this.lockfile.packages.items_resolution()[package_id].tag {
         ResolutionTag::Git => enqueue_git_for_checkout(
             this,
             dependency_id,
@@ -294,14 +304,16 @@ fn enqueue_download(
     package_id: PackageID,
     task_context: TaskCallbackContext,
 ) -> Result<(), ForTarballError> {
-    let name = this.lockfile.packages.items_name()[package_id as usize];
-    let resolution = &this.lockfile.packages.items_resolution()[package_id as usize];
-    let github_url = (resolution.tag == ResolutionTag::Github)
-        .then(|| this.alloc_github_url(resolution.github()));
-    let task_id = match (&github_url, resolution.tag) {
+    let name = this.lockfile.packages.items_name()[package_id];
+    let resolution = &this.lockfile.packages.items_resolution()[package_id];
+    let github_url = match resolution.kind() {
+        ResolutionKind::Github(github) => Some(this.alloc_github_url(github)),
+        _ => None,
+    };
+    let task_id = match (&github_url, resolution.kind()) {
         (Some(url), _) => Task::Id::for_tarball(url),
-        (None, ResolutionTag::Npm) => {
-            Task::Id::for_npm_package(this.lockfile.str(&name), resolution.npm().version)
+        (None, ResolutionKind::Npm(npm)) => {
+            Task::Id::for_npm_package(this.lockfile.str(&name), npm.version)
         }
         (None, _) => Task::Id::for_tarball(this.lockfile.str(resolution.remote_tarball())),
     };
@@ -309,27 +321,38 @@ fn enqueue_download(
         return Err(ForTarballError::AlreadyFailed);
     }
     if this.options.offline == OfflineMode::Offline {
-        let is_required = !is_asked_by_linker(&task_context)
-            && this.is_package_required(dependency_id, package_id);
-        offline_miss(this, task_id, "", name, is_required);
+        let requirement = if !is_asked_by_linker(&task_context)
+            && this.is_package_required(dependency_id, package_id)
+        {
+            Requirement::Required
+        } else {
+            Requirement::Optional
+        };
+        offline_miss(this, task_id, "", name, requirement);
         return Err(ForTarballError::Offline);
     }
     if !push_task_callback(this, task_id, task_context) {
         return Ok(());
     }
 
-    let is_required = this.is_package_required(dependency_id, package_id);
-    let package = *this.lockfile.packages.get(package_id as usize);
+    let requirement = if this.is_package_required(dependency_id, package_id) {
+        Requirement::Required
+    } else {
+        Requirement::Optional
+    };
+    let package = *this.lockfile.packages.get(package_id.index());
     if let Some(task) = run_tasks::generate_network_task_for_tarball(
         this,
         task_id,
         github_url.as_deref(),
-        is_required,
-        dependency_id,
+        requirement,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         &package,
     )? {
-        let request = task.take_request();
-        this.network_tarball_batch.push(request);
+        this.network_tarball_batch.push(task.into_request());
         let _ = run_tasks::schedule_tasks(this);
     }
     Ok(())
@@ -341,7 +364,7 @@ fn enqueue_tarball_for_reading(
     package_id: PackageID,
     task_context: TaskCallbackContext,
 ) -> Result<(), ForTarballError> {
-    let resolution = this.lockfile.packages.items_resolution()[package_id as usize];
+    let resolution = this.lockfile.packages.items_resolution()[package_id];
     let task_id = Task::Id::for_tarball(this.lockfile.str(resolution.local_tarball()));
     if has_already_failed(this, task_id, dependency_id, package_id, &task_context) {
         return Err(ForTarballError::AlreadyFailed);
@@ -350,18 +373,18 @@ fn enqueue_tarball_for_reading(
         return Ok(());
     }
 
-    let integrity = this.lockfile.packages.items_meta()[package_id as usize].integrity;
-
-    let alias = this.lockfile.buffers.dependencies[dependency_id as usize].name;
+    let alias = this.lockfile.buffers.dependencies[dependency_id].name;
     let task = enqueue_local_tarball(
         this,
         task_id,
-        dependency_id,
+        Task::Subject::Package {
+            id: package_id,
+            reached_by: dependency_id,
+        },
         alias,
         &resolution,
-        Some(&integrity),
     );
-    this.task_batch.push(ThreadPool::Batch::from(task));
+    this.task_batch.push(task.into_batch());
     Ok(())
 }
 
@@ -374,22 +397,30 @@ fn enqueue_git_for_checkout(
     task_context: TaskCallbackContext,
     patch_name_and_version_hash: Option<u64>,
 ) -> Result<(), ForTarballError> {
-    let resolution: Resolution = this.lockfile.packages.items_resolution()[package_id as usize];
+    let resolution: Resolution = this.lockfile.packages.items_resolution()[package_id];
     let repository: Repository = *resolution.git();
-    let alias = this.lockfile.buffers.dependencies[dependency_id as usize].name;
+    let alias = this.lockfile.buffers.dependencies[dependency_id].name;
     let url = this.lockfile.str(&repository.repo);
     let clone_id = Task::Id::for_git_clone(url);
     let checkout_id = Task::Id::for_git_checkout(url, this.lockfile.str(&repository.resolved));
-    let repo_fd = this.git_repositories.get(&clone_id).copied();
-    let is_required = repo_fd.is_some() || this.is_package_required(dependency_id, package_id);
+    let is_cloned = this.git_repositories.contains_key(&clone_id);
+    let requirement = if is_cloned || this.is_package_required(dependency_id, package_id) {
+        Requirement::Required
+    } else {
+        Requirement::Optional
+    };
     // --offline: decide before any queue registration, so an optional miss leaves
     // nothing behind and a later required edge still reaches the report
-    if repo_fd.is_none()
+    if !is_cloned
         && offline_git_miss(
             this,
             clone_id,
             alias,
-            is_required && !is_asked_by_linker(&task_context),
+            if is_asked_by_linker(&task_context) {
+                Requirement::Optional
+            } else {
+                requirement
+            },
         )
     {
         return Err(ForTarballError::Offline);
@@ -398,13 +429,15 @@ fn enqueue_git_for_checkout(
         return Ok(());
     }
 
-    if let Some(repo_fd) = repo_fd {
+    if is_cloned {
         let resolved = stored_string(this.lockfile.str(&repository.resolved));
         let task = enqueue_git_checkout(
             this,
             checkout_id,
-            repo_fd,
-            dependency_id,
+            Task::Subject::Package {
+                id: package_id,
+                reached_by: dependency_id,
+            },
             alias,
             &resolution,
             resolved,
@@ -417,7 +450,7 @@ fn enqueue_git_for_checkout(
             package_id,
         });
 
-        if !this.has_created_network_task(clone_id, is_required) {
+        if !this.has_created_network_task(clone_id, requirement) {
             let task = enqueue_git_clone(this, clone_id, alias, &repository);
             this.enqueue_git_task(task);
         }
@@ -466,14 +499,14 @@ fn report_failed_download_as_required(
     {
         return;
     }
-    let _ = this.has_created_network_task(task_id, true);
+    let _ = this.has_created_network_task(task_id, Requirement::Required);
     if this.options.log_level.is_silent() {
         return;
     }
     let lockfile = &*this.lockfile;
-    let package = lockfile.packages.get(package_id as usize);
+    let package = lockfile.packages.get(package_id.index());
     Output::err_generic(
-        "failed to download <b>{}@{}<r>",
+        bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>"),
         (
             bun_fmt::for_terminal(bstr::BStr::new(lockfile.str(&package.name))),
             bun_fmt::for_terminal(
@@ -493,13 +526,13 @@ pub(crate) fn offline_miss(
     task_id: Task::Id,
     what: &str,
     name: SemverString,
-    is_required: bool,
+    requirement: Requirement,
 ) {
-    if is_required && !this.network_task_has_failed(task_id) {
+    if requirement == Requirement::Required && !this.network_task_has_failed(task_id) {
         // reserve + mark failed so later dependents take the already-failed path
-        let _ = this.has_created_network_task(task_id, true);
+        let _ = this.has_created_network_task(task_id, Requirement::Required);
         this.mark_network_task_failed(task_id);
-        this.log_mut().add_error_fmt(
+        this.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
             format_args!(
@@ -516,7 +549,7 @@ fn offline_git_miss(
     this: &mut PackageManager,
     clone_id: Task::Id,
     name: SemverString,
-    is_required: bool,
+    requirement: Requirement,
 ) -> bool {
     if this.options.offline != OfflineMode::Offline {
         return false;
@@ -525,35 +558,27 @@ fn offline_git_miss(
     if is_folder_in_cache(this, &folder) {
         return false;
     }
-    if !is_required {
+    if requirement == Requirement::Optional {
         // let a later required edge on the same repository report it
         let _ = this.network_dedupe_map.remove(&clone_id);
     }
-    offline_miss(this, clone_id, "git repository for ", name, is_required);
+    offline_miss(this, clone_id, "git repository for ", name, requirement);
     true
 }
 
-/// # Safety
-/// `network_task` must point to a live, exclusively-owned `NetworkTask` pool
-/// slot for the duration of the enqueued resolve task.
-pub unsafe fn enqueue_parse_npm_package(
+pub fn enqueue_parse_npm_package(
     this: &mut PackageManager,
     task_id: Task::Id,
     name: StringOrTinyString,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
     let job = Task::Job::PackageManifest {
         name,
         network,
         temp_dir: this.manifest_cache_temporary_directory(),
         manifest: None,
     };
-    let task = Task::Task::create(this, task_id, job);
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task.as_ptr()).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 pub enum DependencyToEnqueue {
@@ -579,7 +604,7 @@ pub fn enqueue_dependency_to_root(
 
     let dep_id = 'brk: {
         let str_buf = this.lockfile.buffers.string_bytes.as_slice();
-        for (id, dep) in this.lockfile.buffers.dependencies.iter().enumerate() {
+        for (id, dep) in this.lockfile.buffers.dependencies.iter_enumerated() {
             if !strings::eql_long(dep.name.slice(str_buf), name) {
                 continue;
             }
@@ -596,11 +621,6 @@ pub fn enqueue_dependency_to_root(
             version: version.clone(),
             behavior,
         };
-        dummy.count_with_different_buffers(name, version_buf, &mut builder);
-
-        if let Err(err) = builder.allocate() {
-            return DependencyToEnqueue::Failure(err.into());
-        }
 
         // The importing file can belong to any package, so no `npm:` alias is registered for this
         // import. The project's own aliases were registered when its package.json was parsed.
@@ -612,23 +632,22 @@ pub fn enqueue_dependency_to_root(
                 &mut builder,
             )
             .expect("unreachable");
-        builder.clamp();
-        let index = lf.dependencies.len();
+        let id = lf.dependencies.next_id();
         lf.dependencies.push(dep);
-        lf.resolutions.push(invalid_package_id);
+        lf.resolutions.push(OptionalPackageID::NONE);
         debug_assert!(lf.dependencies.len() == lf.resolutions.len());
-        break 'brk index;
-    } as DependencyID;
+        break 'brk id;
+    };
 
     // If the project's package.json lists the peer's name, the peer resolves to what the project
     // asks for, whatever the peer's own range says. `bun install` does the same.
     let rows = this.lockfile.buffers.dependencies.as_slice();
     let dep_id = (this.lockfile.root_package())
-        .filter(|_| rows[dep_id as usize].behavior.is_peer())
+        .filter(|_| rows[dep_id].behavior.is_peer())
         .and_then(|root| {
-            (root.dependencies.begin()..root.dependencies.end()).find(|&id| {
-                let own = &rows[id as usize];
-                own.name_hash == rows[dep_id as usize].name_hash
+            root.dependencies.ids().find(|&id| {
+                let own = &rows[id];
+                own.name_hash == rows[dep_id].name_hash
                     && !matches!(
                         own.version.tag(),
                         dependency::version::Tag::Workspace
@@ -641,7 +660,7 @@ pub fn enqueue_dependency_to_root(
 
     // A peer would wait for the peer pass, which auto-install does not have, so it is resolved like
     // a regular dependency.
-    let row = &mut this.lockfile.buffers.dependencies[dep_id as usize];
+    let row = &mut this.lockfile.buffers.dependencies[dep_id];
     if row.behavior.is_peer() {
         row.behavior = Behavior::PROD;
     }
@@ -650,11 +669,11 @@ pub fn enqueue_dependency_to_root(
     // for as long as a manifest is cached.
     let turn = this.event_loop.iteration_number();
     let manifest_task_id = {
-        let real_name = this.lockfile.buffers.dependencies[dep_id as usize].realname();
+        let real_name = this.lockfile.buffers.dependencies[dep_id].realname();
         Task::Id::for_manifest(this.lockfile.str(&real_name))
     };
 
-    if this.lockfile.buffers.resolutions[dep_id as usize] == invalid_package_id {
+    if this.lockfile.buffers.resolutions[dep_id].is_none() {
         if (this.network_dedupe_map.get(&manifest_task_id)).is_some_and(|entry| {
             entry.missed_in.is_some_and(|missed_in| missed_in != turn)
                 && i64::from(entry.missing_until) <= bun_core::time::timestamp()
@@ -664,16 +683,15 @@ pub fn enqueue_dependency_to_root(
 
         // Copy to the stack: `bind_row` can call `Package::from_npm`, which grows
         // `buffers.dependencies` and would invalidate a pointer taken directly into it.
-        let dependency = this.lockfile.buffers.dependencies[dep_id as usize].clone();
-        let (install_peer, is_root) = (false, true);
+        let dependency = this.lockfile.buffers.dependencies[dep_id].clone();
+        let install_peer = false;
         if let Err(err) = bind_row(
             this,
             dep_id,
             &dependency,
-            invalid_package_id,
+            None,
             install_peer,
-            PackageManager::assign_root_resolution,
-            is_root,
+            AskedBy::RuntimeImport,
         ) {
             return DependencyToEnqueue::Failure(err);
         }
@@ -683,27 +701,27 @@ pub fn enqueue_dependency_to_root(
     // tarball is queued.
     this.drain_dependency_list();
 
-    let resolution_id = match this.lockfile.buffers.resolutions[dep_id as usize] {
-        id if id == invalid_package_id || this.pending_task_count() > 0 => {
+    let resolution_id = match this.lockfile.buffers.resolutions[dep_id] {
+        id if id.is_none() || this.pending_task_count() > 0 => {
             if let Err(err) = wait_for_tasks(this) {
                 return DependencyToEnqueue::Failure(err);
             }
-            this.lockfile.buffers.resolutions[dep_id as usize]
+            this.lockfile.buffers.resolutions[dep_id]
         }
         // we managed to synchronously resolve the dependency
         pkg_id => pkg_id,
     };
 
-    if resolution_id == invalid_package_id {
+    let Some(resolution_id) = resolution_id.get() else {
         if let Some(entry) = this.network_dedupe_map.get_mut(&manifest_task_id) {
             entry.missed_in = Some(turn);
         }
         let _ = this.task_queue.remove(&manifest_task_id);
         return DependencyToEnqueue::NotFound;
-    }
+    };
 
     DependencyToEnqueue::Resolution {
-        resolution: this.lockfile.packages.items_resolution()[resolution_id as usize],
+        resolution: this.lockfile.packages.items_resolution()[resolution_id],
         package_id: resolution_id,
     }
 }
@@ -714,9 +732,11 @@ pub fn download_missing_package(
     this: &mut PackageManager,
     package_id: PackageID,
 ) -> crate::Result<()> {
-    let dependency_id = (this.lockfile.buffers).legacy_package_to_dependency_id(package_id)?;
-    let name = this.lockfile.packages.items_name()[package_id as usize];
-    let resolution = &this.lockfile.packages.items_resolution()[package_id as usize];
+    let dependency_id = (this.lockfile.buffers.resolutions)
+        .find_id(|&resolution| resolution == package_id)
+        .ok_or(crate::Error::LockfileIsMissingResolutionData)?;
+    let name = this.lockfile.packages.items_name()[package_id];
+    let resolution = &this.lockfile.packages.items_resolution()[package_id];
 
     // A failed download is remembered for the rest of this turn of the event loop, like a failed
     // lookup. After that it is tried again.
@@ -732,7 +752,7 @@ pub fn download_missing_package(
         this,
         dependency_id,
         package_id,
-        TaskCallbackContext::RootRequestId(0),
+        TaskCallbackContext::RootRequestId(PackageID::ROOT),
     )?;
     wait_for_tasks(this)?;
     if this.network_task_has_failed(task_id) {
@@ -784,12 +804,12 @@ fn wait_for_tasks(this: &mut PackageManager) -> crate::Result<()> {
     result
 }
 
-pub fn enqueue_network_task(this: &mut PackageManager, task: *mut NetworkTask) {
+pub fn enqueue_network_task(this: &mut PackageManager, task: Unique<NetworkTask>) {
     if this.network_task_fifo.writable_length() == 0 {
         run_tasks::flush_network_queue(this);
     }
 
-    this.network_task_fifo.write_item_assume_capacity(task);
+    (this.network_task_fifo.write_item(task)).expect("there is room");
 }
 
 pub fn enqueue_patch_task(this: &mut PackageManager, task: Box<PatchTask>) {
@@ -812,9 +832,9 @@ fn resolve_from_appended_task(
     id: DependencyID,
 ) -> Option<PackageID> {
     let &pkg_id = this.appended_task_packages.get(&task_id)?;
-    let pkg_name = this.lockfile.packages.items_name()[pkg_id as usize];
-    let pkg_res = this.lockfile.packages.items_resolution()[pkg_id as usize];
-    let version = &mut this.lockfile.buffers.dependencies[id as usize].version;
+    let pkg_name = this.lockfile.packages.items_name()[pkg_id];
+    let pkg_res = this.lockfile.packages.items_resolution()[pkg_id];
+    let version = &mut this.lockfile.buffers.dependencies[id].version;
     name_resolved_row(version, pkg_name, &pkg_res);
     Some(pkg_id)
 }
@@ -828,8 +848,8 @@ pub(crate) fn name_resolved_row(
 ) {
     match &mut v.value {
         dependency::Value::Git(repo) => {
-            if pkg_res.tag == ResolutionTag::Git {
-                repo.resolved = pkg_res.git().resolved;
+            if let ResolutionKind::Git(git) = pkg_res.kind() {
+                repo.resolved = git.resolved;
             }
             repo.package_name = pkg_name;
         }
@@ -845,33 +865,22 @@ fn enqueue_manifest_download(
     task_id: Task::Id,
     name: &[u8],
     cached: Option<&Npm::PackageManifest>,
-    is_optional: bool,
+    requirement: Requirement,
 ) -> crate::Result<()> {
     // How an earlier request for this manifest failed no longer matters.
     let _ = this.manifest_failures.remove(&task_id);
     // A list for the task, even an empty one, tells `run_tasks` that a dependency wants it.
     task_callback_list(this, task_id);
 
-    let network_task = run_tasks::get_network_task(this);
-    // SAFETY: `network_task` is the unique handle to a
-    // freshly-vended pool slot. `write_init` resets every
-    // defaulted field (callback is uninitialized and
-    // overwritten by `for_manifest`).
-    unsafe {
-        NetworkTask::write_init(network_task, task_id, bun_ptr::ParentRef::new(this));
-    }
-
-    let scope = this.scope_for_package_name(name);
-    // SAFETY: network_task points to a valid initialized NetworkTask slot
-    let built = unsafe {
-        (*network_task).for_manifest(
-            name,
-            scope,
-            cached,
-            is_optional,
-            this.options.minimum_release_age_ms.is_some(),
-        )
-    };
+    let mut network_task = NetworkTask::create(this, task_id);
+    let built = network_task.for_manifest(
+        this,
+        name,
+        this.scope_for_package_name(name),
+        cached,
+        requirement,
+        this.options.minimum_release_age_ms.is_some(),
+    );
     if let Err(err) = built {
         // `for_manifest` has logged why. The next dependency on this package must not wait for a
         // request that was never sent.
@@ -889,14 +898,14 @@ fn enqueue_manifest_download(
 fn refetch_stale_manifest(
     this: &mut PackageManager,
     name: &[u8],
-    is_optional: bool,
+    requirement: Requirement,
 ) -> crate::Result<bool> {
     use crate::network_task::ManifestOrigin;
     if this.options.offline == OfflineMode::Offline {
         return Ok(false);
     }
     let task_id = Task::Id::for_manifest(name);
-    let entry = this.network_dedupe_map.get_or_put(task_id)?.value_ptr;
+    let entry = this.network_dedupe_map.entry(task_id).or_default();
     match entry.manifest {
         ManifestOrigin::Registry => return Ok(false),
         ManifestOrigin::Refetching => return Ok(true),
@@ -908,7 +917,7 @@ fn refetch_stale_manifest(
             bstr::BStr::new(name)
         );
     }
-    enqueue_manifest_download(this, task_id, name, None, is_optional)?;
+    enqueue_manifest_download(this, task_id, name, None, requirement)?;
     Ok(true)
 }
 
@@ -921,7 +930,7 @@ fn warn_latest_names_no_version(
     if !this.options.log_level.is_verbose() {
         return;
     }
-    this.log_mut().add_warning_fmt(
+    this.log.add_warning_fmt(
         None,
         bun_ast::Loc::EMPTY,
         format_args!(
@@ -957,8 +966,7 @@ fn may_name_local_tarball(
 ) -> bool {
     lockfile.is_local_declarer(declarer)
         || lockfile.has_equal_root_dependency(dependency)
-        || lockfile.packages.items_resolution()[declarer as usize].tag
-            == ResolutionTag::LocalTarball
+        || lockfile.packages.items_resolution()[declarer].tag == ResolutionTag::LocalTarball
 }
 
 /// Returns false for a dependency that never `refreshes_in_place`, whatever bun.lock has for it.
@@ -983,34 +991,37 @@ pub(crate) fn refreshes_in_place(
         return false;
     }
     let lockfile = &*this.lockfile;
-    let Some(locked_res) = lockfile.packages.items_resolution().get(locked as usize) else {
+    let Some(locked_res) = lockfile.packages.items_resolution().get(locked) else {
         return false;
     };
     let buf = lockfile.buffers.string_bytes.as_slice();
     // An older bun.lock binds a dependency that never resolved to any package of its name.
     let is_from_source = match &dependency.version.value {
-        dependency::Value::Github(asks) => {
-            locked_res.tag == ResolutionTag::Github
-                && locked_res.github().owner.eql(asks.owner, buf, buf)
-                && locked_res.github().repo.eql(asks.repo, buf, buf)
-        }
+        dependency::Value::Github(asks) => matches!(
+            locked_res.kind(),
+            ResolutionKind::Github(locked)
+                if locked.owner.eql(asks.owner, buf, buf) && locked.repo.eql(asks.repo, buf, buf)
+        ),
         dependency::Value::Git(git) => {
             let asks = git.repo.slice(buf);
             // bun.lock has `host:path` as a URL.
             let recorded = crate::repository_real::locked_scp_like(asks);
-            locked_res.tag == ResolutionTag::Git
-                && locked_res.git().repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+            matches!(
+                locked_res.kind(),
+                ResolutionKind::Git(locked)
+                    if locked.repo.slice(buf) == recorded.as_deref().unwrap_or(asks)
+            )
         }
         dependency::Value::Tarball(tarball) => match &tarball.uri {
-            dependency::tarball::Uri::Remote(url) => {
-                locked_res.tag == ResolutionTag::RemoteTarball
-                    && locked_res.remote_tarball().eql(*url, buf, buf)
-            }
-            dependency::tarball::Uri::Local(path) => {
-                locked_res.tag == ResolutionTag::LocalTarball
-                    && locked_res.local_tarball().eql(*path, buf, buf)
+            dependency::tarball::Uri::Remote(url) => matches!(
+                locked_res.kind(),
+                ResolutionKind::RemoteTarball(locked) if locked.eql(*url, buf, buf)
+            ),
+            dependency::tarball::Uri::Local(path) => matches!(
+                locked_res.kind(),
+                ResolutionKind::LocalTarball(locked) if locked.eql(*path, buf, buf)
                     && may_name_local_tarball(lockfile, declarer, dependency)
-            }
+            ),
         },
         _ => return false,
     };
@@ -1025,7 +1036,7 @@ pub(crate) fn refreshes_in_place(
     is_from_source
         // A rule replaces what the dependency declares, and a changed rule can replace `locked`.
         && !has_rule(dependency.name_hash)
-        && !has_rule(lockfile.packages.items_name_hash()[locked as usize])
+        && !has_rule(lockfile.packages.items_name_hash()[locked])
         && unsafe_alias(lockfile, dependency).is_none()
 }
 
@@ -1034,20 +1045,19 @@ pub(crate) fn refreshes_in_place(
 fn followed_npm_alias(
     this: &mut PackageManager,
     id: DependencyID,
-    is_root: bool,
+    asked_by: AskedBy,
     name: SemverString,
     name_hash: PackageNameHash,
 ) -> Option<dependency::Version> {
     let known = this.known_npm_aliases.get(&name_hash)?;
     let lockfile = &mut *this.lockfile;
-    // `is_root` is an import that the runtime resolves, not a row of the root package.json.
     let Some(root_dependencies) = lockfile
         .packages
         .items_dependencies()
         .first()
-        .filter(|root| !is_root && root.contains(id))
+        .filter(|root| asked_by == AskedBy::PackageJson && root.contains(id))
     else {
-        let literal = lockfile.string_buf().append(known).unwrap_or_oom();
+        let literal = lockfile.string_buf().append(known);
         let sliced = literal.sliced(lockfile.buffers.string_bytes.as_slice());
         return dependency::parse_with_tag(
             name,
@@ -1084,9 +1094,7 @@ fn takes_alias_target(
         return Ok(links_workspace(this, name_hash, declared));
     }
     if let Some(id) = lockfile.package_satisfying(name_hash, aliased, |_| true) {
-        let bound = lockfile.packages.items_resolution()[id as usize]
-            .npm()
-            .version;
+        let bound = lockfile.packages.items_resolution()[id].npm().version;
         return Ok(declared.satisfies(bound, buf, buf));
     }
     let name = name.to_vec();
@@ -1133,19 +1141,17 @@ fn prefetch_manifest(
     exact: &dyn Fn() -> Option<Semver::Version>,
 ) -> ManifestState {
     let cache_ctx = this.manifest_disk_cache_ctx();
-    let mut expired = false;
     let cached = this.manifests.by_name_hash_allow_expired(
         cache_ctx,
         this.options.scope_for_package_name(name),
         name,
         name_hash,
-        Some(&mut expired),
         this.options.minimum_release_age_ms.is_some(),
     );
     let cached: Option<Npm::PackageManifest> = match cached {
-        Some(_) if !expired => return ManifestState::Ready,
+        Some((_, Freshness::Fresh)) => return ManifestState::Ready,
         // `bind_row` takes an exact version from an expired manifest without asking the registry.
-        Some(manifest) => {
+        Some((manifest, Freshness::Expired)) => {
             if exact().is_some_and(|exact| manifest.find_by_version(exact).is_some()) {
                 return ManifestState::Unavailable;
             }
@@ -1159,7 +1165,7 @@ fn prefetch_manifest(
 
     let task_id = Task::Id::for_manifest(name);
     // Not required: only a dependency that is being resolved can say that the install needs it.
-    if this.has_created_network_task(task_id, false) {
+    if this.has_created_network_task(task_id, Requirement::Optional) {
         return if this.manifest_failures.contains_key(&task_id) {
             ManifestState::Unavailable
         } else {
@@ -1172,8 +1178,8 @@ fn prefetch_manifest(
             bstr::BStr::new(name)
         );
     }
-    let log_mark = this.log_mut().msgs.len();
-    match enqueue_manifest_download(this, task_id, name, cached.as_ref(), true) {
+    let log_mark = this.log.msgs.len();
+    match enqueue_manifest_download(this, task_id, name, cached.as_ref(), Requirement::Optional) {
         Ok(()) => ManifestState::Requested(task_id),
         // The dependency that needs the manifest makes the request again and reports the error.
         Err(_) => {
@@ -1191,7 +1197,7 @@ fn prefetch_manifest(
 #[inline(never)]
 fn request_ahead(this: &mut PackageManager) {
     while let Some(item) = (this.lockfile.scratch.dependency_list_queue).next_unrequested() {
-        for id in item.rows.begin()..item.rows.end() {
+        for id in item.rows.ids() {
             request_row_ahead(this, id, item);
         }
     }
@@ -1202,7 +1208,7 @@ fn request_ahead(this: &mut PackageManager) {
         let id = (this.peer_dependencies).peek_item(this.look_ahead.deferred_peers_seen);
         this.look_ahead.deferred_peers_seen += 1;
         let item = Lockfile::QueuedRows {
-            rows: Lockfile::DependencySlice::new(id, 1),
+            rows: Lockfile::DependencySlice::new(id.get(), 1),
             install_peer: true,
             from_command: false,
         };
@@ -1227,7 +1233,13 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
     }
     let dependency = row.clone();
     let mut replacement = None;
-    let Ok(asked) = asked_version(this, id, &dependency, false, &mut replacement) else {
+    let Ok(asked) = asked_version(
+        this,
+        id,
+        &dependency,
+        AskedBy::PackageJson,
+        &mut replacement,
+    ) else {
         return;
     };
     if unsafe_name(&this.lockfile, &dependency, &asked).is_some() {
@@ -1260,7 +1272,7 @@ fn request_row_ahead(this: &mut PackageManager, id: DependencyID, item: Lockfile
         asked.version,
         asked.version_was_replaced,
     );
-    let resolution = this.lockfile.buffers.resolutions[id as usize];
+    let resolution = this.lockfile.buffers.resolutions[id].get();
     let settled = settle_without_manifest(
         this,
         asked.name_hash,
@@ -1296,7 +1308,7 @@ fn request_remote_package_ahead(
     asked: Asked<'_>,
     install_peer: bool,
 ) {
-    let resolution = this.lockfile.buffers.resolutions[id as usize];
+    let resolution = this.lockfile.buffers.resolutions[id].get();
     if !this.lockfile.awaits_resolve(id)
         || this.options.runtime_auto_install
         // A deferred peer doesn't request anything, because the tree may provide it.
@@ -1324,8 +1336,7 @@ fn request_remote_package_ahead(
         dependency,
         resolution,
         install_peer,
-        PackageManager::assign_resolution,
-        false,
+        AskedBy::PackageJson,
         asked,
     );
     // The task is on record now, so the dependency does not run into the same error at its turn.
@@ -1341,8 +1352,7 @@ fn request_remote_package_ahead(
 fn look_ahead_from_project_folder(this: &mut PackageManager, id: DependencyID, asked: Asked<'_>) {
     // What the `file:` folder of another package depends on is not resolved. A dependency that
     // bun.lock has resolved is done when its turn comes, and its folder is not read then either.
-    if !this.lockfile.is_workspace_dependency(id)
-        || this.lockfile.buffers.resolutions[id as usize] != invalid_package_id
+    if !this.lockfile.is_workspace_dependency(id) || this.lockfile.buffers.resolutions[id].is_some()
     {
         return;
     }
@@ -1376,13 +1386,14 @@ fn names_locked_for_folder(
     }
     let resolutions = lockfile.packages.items_resolution();
     let lists = lockfile.packages.items_dependencies();
-    let locked_rows: Vec<usize> = (lockfile.packages_named(listed.package.name_hash).iter())
+    let same_name = lockfile.packages_named(listed.package.name_hash);
+    let locked_rows: Vec<(DependencyID, PackageID)> = (same_name.iter())
         .filter(|&&id| {
             id < lockfile.loaded_package_count
-                && matches!(resolutions[id as usize].tag, Tag::Workspace | Tag::Folder)
+                && matches!(resolutions[id].tag, Tag::Workspace | Tag::Folder)
         })
-        .flat_map(|&id| lists[id as usize].begin() as usize..lists[id as usize].end() as usize)
-        .filter(|&row| lockfile.buffers.resolutions[row] != invalid_package_id)
+        .flat_map(|&id| lists[id].ids())
+        .filter_map(|row| Some((row, lockfile.buffers.resolutions[row].get()?)))
         .collect();
     let buf = lockfile.buffers.string_bytes.as_slice();
     let listed_buf = listed.lockfile.buffers.string_bytes.as_slice();
@@ -1390,16 +1401,13 @@ fn names_locked_for_folder(
         .get(listed.lockfile.buffers.dependencies.as_slice())
         .iter()
         .filter(|dependency| {
-            locked_rows.iter().any(|&row| {
+            locked_rows.iter().any(|&(row, package_id)| {
                 let locked = &lockfile.buffers.dependencies[row];
                 locked.name_hash == dependency.name_hash
                     && (locked.version.literal.slice(buf)
                         == dependency.version.literal.slice(listed_buf)
                         || Diff::locked_version_satisfies(
-                            lockfile,
-                            lockfile.buffers.resolutions[row],
-                            dependency,
-                            listed_buf,
+                            lockfile, package_id, dependency, listed_buf,
                         ))
             })
         })
@@ -1477,9 +1485,10 @@ fn follow_likely_version(this: &mut PackageManager, wanted: &Wanted, stack: &mut
     let resolutions = lockfile.packages.items_resolution();
     if let dependency::Value::Npm(npm) = &version.value
         && lockfile.packages_named(name_hash).iter().any(|&id| {
-            let existing = &resolutions[id as usize];
-            existing.tag == ResolutionTag::Npm
-                && (npm.version).satisfies(existing.npm().version, &wanted.text, buf)
+            let ResolutionKind::Npm(existing) = resolutions[id].kind() else {
+                return false;
+            };
+            (npm.version).satisfies(existing.version, &wanted.text, buf)
         })
     {
         return;
@@ -1720,7 +1729,7 @@ fn asked_version<'a>(
     this: &mut PackageManager,
     id: DependencyID,
     dependency: &'a Dependency,
-    is_root: bool,
+    asked_by: AskedBy,
     replacement: &'a mut Option<dependency::Version>,
 ) -> Result<Asked<'a>, Task::Id> {
     let mut name = dependency.realname();
@@ -1742,7 +1751,7 @@ fn asked_version<'a>(
             && !npm.is_alias
             && !this.known_npm_aliases.is_empty()
         {
-            if let Some(aliased) = followed_npm_alias(this, id, is_root, name, name_hash)
+            if let Some(aliased) = followed_npm_alias(this, id, asked_by, name, name_hash)
                 && let dependency::Value::Npm(alias) = &aliased.value
             {
                 let group = &npm.version;
@@ -1886,37 +1895,36 @@ pub(crate) fn bind_row(
     id: DependencyID,
     // This must be a *const to prevent UB
     dependency: &Dependency,
-    resolution: PackageID,
+    resolution: Option<PackageID>,
     install_peer: bool,
-    success_fn: SuccessFn,
-    // Auto-install: resolution errors go to `this.log` instead of propagating.
-    is_root: bool,
+    asked_by: AskedBy,
 ) -> crate::Result<Row> {
     if dependency.behavior.is_optional_peer() {
         return Ok(Row::Done);
     }
+    let success_fn = asked_by.success_fn();
 
     // `advance` tries a queued dependency again. An import of the runtime is not queued, so it is
     // tried again when the task that it waits for finishes. The task's list is created in both
     // cases, because without one `run_tasks` takes the task for one that no dependency wants.
     let wait_for = |this: &mut PackageManager, task_id: Task::Id| {
         let waiting = task_callback_list(this, task_id);
-        if is_root {
+        if asked_by == AskedBy::RuntimeImport {
             waiting.push(TaskCallbackContext::RootDependency(id));
         }
         Row::Waiting(task_id)
     };
 
     let mut replacement = None;
-    let asked = match asked_version(this, id, dependency, is_root, &mut replacement) {
+    let asked = match asked_version(this, id, dependency, asked_by, &mut replacement) {
         Ok(asked) => asked,
         Err(task_id) => return Ok(wait_for(this, task_id)),
     };
     if let Some(invalid_name) = unsafe_name(&this.lockfile, dependency, &asked) {
         let name = bun_fmt::for_terminal(bstr::BStr::new(invalid_name));
         add_error_or_warning(
-            this.log_mut(),
-            dependency.behavior.is_required(),
+            this.log,
+            dependency.behavior.requirement(),
             format_args!("invalid dependency name \"{name}\""),
         );
         return Ok(Row::Done);
@@ -1931,7 +1939,7 @@ pub(crate) fn bind_row(
     // A rule for the name that its source has now replaces what the dependency asks for.
     let resolution = if version_was_replaced && this.lockfile.is_refreshing(id) {
         this.lockfile.unbind_refreshing(id);
-        invalid_package_id
+        None
     } else {
         resolution
     };
@@ -1960,9 +1968,9 @@ pub(crate) fn bind_row(
                     let resolve_result = match resolve_result_ {
                         Ok(v) => v,
                         Err(err) => {
-                            let log_mark = this.log_mut().msgs.len();
+                            let log_mark = this.log.msgs.len();
                             report_resolve_error(
-                                this, id, dependency, name, version, err, is_root,
+                                this, id, dependency, name, version, err, asked_by,
                             )?;
                             // The manifest is loaded and doesn't have that version.
                             if version.tag().is_npm() {
@@ -1973,11 +1981,11 @@ pub(crate) fn bind_row(
                     };
 
                     if let Some(result) = resolve_result {
-                        if result.is_first_time {
-                            on_first_resolution(this, version, &result.package)?;
-                        }
-                        if let Some(task) = result.task {
-                            enqueue_resolved_task(this, result.package.meta.id, task);
+                        if let Some(new) = result.new {
+                            on_first_resolution(this, version, &new.package)?;
+                            if let Some(task) = new.task {
+                                enqueue_resolved_task(this, new.package.meta.id, task);
+                            }
                         }
                         return Ok(Row::Done);
                     }
@@ -1997,7 +2005,7 @@ pub(crate) fn bind_row(
 
                     debug_assert!(task_id.get() != 0);
 
-                    if this.has_created_network_task(task_id, dependency.behavior.is_required()) {
+                    if this.has_created_network_task(task_id, dependency.behavior.requirement()) {
                         if this.manifest_failures.contains_key(&task_id) {
                             report_manifest_failure(this, task_id, id, dependency, &name_str);
                             return Ok(Row::Done);
@@ -2012,16 +2020,16 @@ pub(crate) fn bind_row(
 
                     let needs_extended_manifest = this.options.minimum_release_age_ms.is_some();
                     if this.options.enable.manifest_cache() {
-                        let mut expired = false;
                         let scope = this.options.scope_for_package_name(&name_str);
-                        if let Some(manifest) = this.manifests.by_name_hash_allow_expired(
-                            cache_ctx,
-                            scope,
-                            &name_str,
-                            name_hash,
-                            Some(&mut expired),
-                            needs_extended_manifest,
-                        ) {
+                        if let Some((manifest, freshness)) =
+                            this.manifests.by_name_hash_allow_expired(
+                                cache_ctx,
+                                scope,
+                                &name_str,
+                                name_hash,
+                                needs_extended_manifest,
+                            )
+                        {
                             let manifest: &Npm::PackageManifest =
                                 loaded_manifest.insert(manifest.clone());
                             let excludes = this.options.minimum_release_age_excludes;
@@ -2086,8 +2094,8 @@ pub(crate) fn bind_row(
                             }
 
                             // The offline modes treat every cached manifest as fresh. In that case
-                            // `expired` means the full manifest is needed.
-                            if !expired
+                            // `Expired` means the full manifest is needed.
+                            if freshness == Freshness::Fresh
                                 && (this.options.enable.manifest_cache_control()
                                     || this.options.offline != OfflineMode::Online)
                             {
@@ -2102,7 +2110,7 @@ pub(crate) fn bind_row(
                         // dependency that comes later still reports the error.
                         if dependency.behavior.is_required() {
                             this.mark_network_task_failed(task_id);
-                            this.log_mut().add_error_fmt(
+                            this.log.add_error_fmt(
                                 None,
                                 bun_ast::Loc::EMPTY,
                                 format_args!(
@@ -2128,7 +2136,7 @@ pub(crate) fn bind_row(
                         task_id,
                         &name_str,
                         loaded_manifest.as_ref(),
-                        dependency.behavior.is_optional(),
+                        dependency.behavior.requirement(),
                     )?;
                     return Ok(wait_for(this, task_id));
                 }
@@ -2141,8 +2149,7 @@ pub(crate) fn bind_row(
                 dependency,
                 resolution,
                 install_peer,
-                success_fn,
-                is_root,
+                asked_by,
                 asked,
             )?;
             Ok(Row::Done)
@@ -2156,10 +2163,9 @@ fn bind_row_without_manifest(
     this: &mut PackageManager,
     id: DependencyID,
     dependency: &Dependency,
-    resolution: PackageID,
+    resolution: Option<PackageID>,
     install_peer: bool,
-    success_fn: SuccessFn,
-    is_root: bool,
+    asked_by: AskedBy,
     asked: Asked<'_>,
 ) -> crate::Result<()> {
     let Asked {
@@ -2168,12 +2174,10 @@ fn bind_row_without_manifest(
         version,
         version_was_replaced,
     } = asked;
-    let waiter = || {
-        if is_root {
-            TaskCallbackContext::RootDependency(id)
-        } else {
-            TaskCallbackContext::Dependency(id)
-        }
+    let success_fn = asked_by.success_fn();
+    let waiter = || match asked_by {
+        AskedBy::RuntimeImport => TaskCallbackContext::RootDependency(id),
+        AskedBy::PackageJson => TaskCallbackContext::Dependency(id),
     };
 
     match &version.value {
@@ -2193,9 +2197,9 @@ fn bind_row_without_manifest(
             // A git child exits through the event loop, which `auto_installer::Parked` never runs.
             if this.options.runtime_auto_install {
                 // An import needs it.
-                if is_root {
+                if asked_by == AskedBy::RuntimeImport {
                     let buf = this.lockfile.buffers.string_bytes.as_slice();
-                    this.log_mut().add_error_fmt(
+                    this.log.add_error_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!(
@@ -2212,7 +2216,7 @@ fn bind_row_without_manifest(
             let url = this.lockfile.str(&dep.repo);
             let clone_id = Task::Id::for_git_clone(url);
 
-            if let Some(repo_fd) = this.git_repositories.get(&clone_id).copied() {
+            if this.git_repositories.contains_key(&clone_id) {
                 let needs_ctx = this.lockfile.awaits_resolve(id);
 
                 // Waits on a `git log` task; `run_tasks` fills `git_commits` and re-enters here.
@@ -2228,7 +2232,7 @@ fn bind_row_without_manifest(
                         }
 
                         if this
-                            .has_created_network_task(commit_id, dependency.behavior.is_required())
+                            .has_created_network_task(commit_id, dependency.behavior.requirement())
                         {
                             return Ok(());
                         }
@@ -2258,15 +2262,14 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
 
-                if this.has_created_network_task(checkout_id, dependency.behavior.is_required()) {
+                if this.has_created_network_task(checkout_id, dependency.behavior.requirement()) {
                     return Ok(());
                 }
 
                 let task = enqueue_git_checkout(
                     this,
                     checkout_id,
-                    repo_fd,
-                    id,
+                    Task::Subject::Dependency(id),
                     alias,
                     &res,
                     stored_string(&resolved),
@@ -2281,10 +2284,10 @@ fn bind_row_without_manifest(
                     return Ok(());
                 }
 
-                if this.has_created_network_task(clone_id, dependency.behavior.is_required()) {
+                if this.has_created_network_task(clone_id, dependency.behavior.requirement()) {
                     return Ok(());
                 }
-                if offline_git_miss(this, clone_id, alias, dependency.behavior.is_required()) {
+                if offline_git_miss(this, clone_id, alias, dependency.behavior.requirement()) {
                     return Ok(());
                 }
 
@@ -2325,23 +2328,26 @@ fn bind_row_without_manifest(
             };
 
             if let Some(result) = _result {
-                if result.is_first_time {
-                    on_first_resolution(this, version, &result.package)?;
+                if let Some(new) = &result.new {
+                    on_first_resolution(this, version, &new.package)?;
+                    // should not trigger a network call
+                    debug_assert!(new.task.is_none());
                 }
-
-                // should not trigger a network call
-                debug_assert!(result.task.is_none());
                 return Ok(());
             }
 
-            let is_required = requires_local_target(this, id, dependency);
-            if !is_required && !this.options.log_level.is_verbose() {
+            let requirement = if requires_local_target(this, id, dependency) {
+                Requirement::Required
+            } else {
+                Requirement::Optional
+            };
+            if requirement == Requirement::Optional && !this.options.log_level.is_verbose() {
                 return Ok(());
             }
             if is_link_path {
                 add_error_or_warning(
-                    this.log_mut(),
-                    is_required,
+                    this.log,
+                    requirement,
                     format_args!(
                         "directory \"{}\" not found for linked dependency \"{}\"",
                         bun_fmt::escape_control_chars(this.lockfile.str(target)),
@@ -2350,8 +2356,8 @@ fn bind_row_without_manifest(
                 );
             } else if dependency_tag == dependency::version::Tag::Workspace {
                 run_tasks::add_error_or_warning_pretty!(
-                    this.log_mut(),
-                    is_required,
+                    this.log,
+                    requirement,
                     "Workspace dependency \"{}\" not found\n\nSearched in <b>{}<r>\n\nWorkspace documentation: https://bun.com/docs/install/workspaces\n\n",
                     bstr::BStr::new(this.lockfile.str(&name)),
                     PackageWorkspaceSearchPathFormatter {
@@ -2366,8 +2372,8 @@ fn bind_row_without_manifest(
                 );
             } else {
                 run_tasks::add_error_or_warning_pretty!(
-                    this.log_mut(),
-                    is_required,
+                    this.log,
+                    requirement,
                     "Package \"{}\" is not linked\n\nTo install a linked package:\n   <cyan>bun link my-pkg-name-from-package-json<r>\n\nTip: the package name is from package.json, which can differ from the folder name.\n\n",
                     bstr::BStr::new(this.lockfile.str(&name)),
                 );
@@ -2404,11 +2410,13 @@ fn bind_row_without_manifest(
                 return Ok(());
             }
 
-            let github_url =
-                (res.tag == ResolutionTag::Github).then(|| this.alloc_github_url(res.github()));
-            let task_id = Task::Id::for_tarball(match (&github_url, res.tag) {
+            let github_url = match res.kind() {
+                ResolutionKind::Github(github) => Some(this.alloc_github_url(github)),
+                _ => None,
+            };
+            let task_id = Task::Id::for_tarball(match (&github_url, res.kind()) {
                 (Some(url), _) => url,
-                (None, ResolutionTag::LocalTarball) => this.lockfile.str(res.local_tarball()),
+                (None, ResolutionKind::LocalTarball(tarball)) => this.lockfile.str(tarball),
                 (None, _) => this.lockfile.str(res.remote_tarball()),
             });
 
@@ -2431,35 +2439,36 @@ fn bind_row_without_manifest(
                     this.exit_or_log(&why);
                     return Ok(());
                 }
-                if !this.has_created_network_task(task_id, dependency.behavior.is_required()) {
-                    let task =
-                        enqueue_local_tarball(this, task_id, id, dependency.name, &res, None);
-                    this.task_batch.push(ThreadPool::Batch::from(task));
+                if !this.has_created_network_task(task_id, dependency.behavior.requirement()) {
+                    let task = enqueue_local_tarball(
+                        this,
+                        task_id,
+                        Task::Subject::Dependency(id),
+                        dependency.name,
+                        &res,
+                    );
+                    this.task_batch.push(task.into_batch());
                 }
                 return Ok(());
             }
 
-            // Convert to `*mut` right away, so the borrow of `this` ends before
-            // `enqueue_network_task` reborrows it.
-            let network_task: Option<*mut NetworkTask> =
-                match run_tasks::generate_network_task_for_tarball(
-                    this,
-                    task_id,
-                    github_url.as_deref(),
-                    dependency.behavior.is_required(),
-                    id,
-                    &Package {
-                        name: dependency.name,
-                        name_hash: dependency.name_hash,
-                        resolution: res,
-                        ..Package::default()
-                    },
-                ) {
-                    // An `--offline` miss. It was already reported if required, or skipped if
-                    // optional.
-                    Err(ForTarballError::Offline) => return Ok(()),
-                    other => other?.map(std::ptr::from_mut::<NetworkTask>),
-                };
+            let network_task = match run_tasks::generate_network_task_for_tarball(
+                this,
+                task_id,
+                github_url.as_deref(),
+                dependency.behavior.requirement(),
+                Task::Subject::Dependency(id),
+                &Package {
+                    name: dependency.name,
+                    name_hash: dependency.name_hash,
+                    resolution: res,
+                    ..Package::default()
+                },
+            ) {
+                // An `--offline` miss. It was already reported if required, or skipped if optional.
+                Err(ForTarballError::Offline) => return Ok(()),
+                other => other?,
+            };
             if let Some(network_task) = network_task {
                 enqueue_network_task(this, network_task);
             }
@@ -2480,7 +2489,7 @@ fn report_manifest_failure(
     name: &[u8],
 ) {
     use bun_ast::Kind;
-    use package_manager_real::FailureReport as Report;
+    use package_manager_real::{FailureCause as Cause, FailureReport as Report};
     // `log_held` and `fail_update_requests` read this list to see who needs the manifest.
     task_callback_list(this, task_id).push(TaskCallbackContext::Dependency(id));
     let is_of_project = this.lockfile.is_workspace_dependency(id);
@@ -2489,15 +2498,15 @@ fn report_manifest_failure(
         return;
     };
     // A peer that finds the failure already reported stays unbound, which is not an error.
-    let fails_install = !failure.spares_optional
+    let fails_install = failure.cause == Cause::Unparsable
         || (dependency.behavior.is_required()
             && (!dependency.behavior.is_peer() || failure.reported == Report::NotYet));
     let kind = if fails_install { Kind::Err } else { Kind::Warn };
-    let is_unanswered = failure.is_unanswered && fails_install;
+    let is_unanswered = failure.cause == Cause::Unanswered && fails_install;
     // Dedupe may still drop a dependency of a package, but never one of the project. Only "there is
     // no such package" is held back for that. A request that got no response doesn't say anything
     // about the package.
-    let holds = failure.is_missing && can_hold && !(fails_install && is_of_project);
+    let holds = failure.cause == Cause::Missing && can_hold && !(fails_install && is_of_project);
     let before = failure.reported;
     failure.reported = match (before, kind) {
         (Report::Errored, _) | (Report::Warned | Report::Held, Kind::Warn) => before,
@@ -2537,7 +2546,7 @@ fn report_resolve_error(
     name: SemverString,
     version: &dependency::Version,
     err: crate::Error,
-    is_root: bool,
+    asked_by: AskedBy,
 ) -> crate::Result<()> {
     use crate::Error as E;
     use bun_fmt::escape_control_chars as escape;
@@ -2548,9 +2557,7 @@ fn report_resolve_error(
             }
             // `update_transitive::reresolve` passes a copy of a peer without its peer bit.
             if dependency.behavior.is_peer()
-                || this.lockfile.buffers.dependencies[id as usize]
-                    .behavior
-                    .is_peer()
+                || this.lockfile.buffers.dependencies[id].behavior.is_peer()
             {
                 warn_unmet_peer_dependency(this, name, version, err);
                 return Ok(());
@@ -2558,13 +2565,13 @@ fn report_resolve_error(
         }
         E::MissingPackageJSON if !requires_local_target(this, id, dependency) => return Ok(()),
         E::MissingPackageJSON => {}
-        _ if !is_root => return Err(err),
+        _ if asked_by == AskedBy::PackageJson => return Err(err),
         _ => {}
     }
     let buf = this.lockfile.buffers.string_bytes.as_slice();
     let name = escape(name.slice(buf));
     let age_gate_s = this.options.minimum_release_age_ms.unwrap_or(0.0) / MS_PER_S;
-    let log = this.log_mut();
+    let log = this.log;
     match err {
         E::DistTagNotFound if let dependency::Value::DistTag(dist_tag) = &version.value => log
             .add_error_fmt(
@@ -2639,7 +2646,7 @@ fn warn_unmet_peer_dependency(
     let name = bstr::BStr::new(this.lockfile.str(&name));
     if err == crate::Error::TooRecentVersion {
         bun_ast::add_warning_pretty!(
-            this.log_mut(),
+            this.log,
             None,
             bun_ast::Loc::EMPTY,
             "No version matching \"{}\" found for peer dependency \"{}\"<r> <d>(blocked by minimum-release-age: {} seconds)<r>",
@@ -2649,7 +2656,7 @@ fn warn_unmet_peer_dependency(
         );
     } else {
         bun_ast::add_warning_pretty!(
-            this.log_mut(),
+            this.log,
             None,
             bun_ast::Loc::EMPTY,
             "No version matching \"{}\" found for peer dependency \"{}\"<r> <d>(but package exists)<r>",
@@ -2671,8 +2678,7 @@ fn reject_local_tarball_of_remote_package(
     let packages = &this.lockfile.packages;
     let name = bun_fmt::escape_control_chars(dependency.name.slice(buf));
     let literal = bun_fmt::escape_control_chars(dependency.version.literal.slice(buf));
-    let declarer_name =
-        bun_fmt::escape_control_chars(packages.items_name()[declarer as usize].slice(buf));
+    let declarer_name = bun_fmt::escape_control_chars(packages.items_name()[declarer].slice(buf));
     // A bundled dependency ships inside the package that declares it, so adding it to the root
     // wouldn't help.
     let notes: Box<[bun_ast::Data]> = if dependency.behavior.is_bundled() {
@@ -2686,14 +2692,14 @@ fn reject_local_tarball_of_remote_package(
             )),
         )])
     };
-    this.log_mut().add_range_error_fmt_with_notes(
+    this.log.add_range_error_fmt_with_notes(
         None,
         bun_ast::Range::NONE,
         notes,
         format_args!(
             "refusing to resolve \"{name}@{literal}\" declared by {declarer_name}@{}: local tarballs are only allowed in this project's package.json files",
             bun_fmt::for_terminal(
-                packages.items_resolution()[declarer as usize].fmt(buf, bun_fmt::PathSep::Posix)
+                packages.items_resolution()[declarer].fmt(buf, bun_fmt::PathSep::Posix)
             ),
         ),
     );
@@ -2714,19 +2720,18 @@ fn reject_link_path_of_remote_package(
     let name = bun_fmt::escape_control_chars(dependency.name.slice(buf));
     let literal = bun_fmt::escape_control_chars(version.literal.slice(buf));
     match this.lockfile.get_parent_pkg_of_dependency(dependency_id) {
-        Some(declarer) => this.log_mut().add_error_fmt(
+        Some(declarer) => this.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
             format_args!(
                 "refusing to resolve \"{name}@{literal}\" declared by {}@{}: {REASON}",
-                bun_fmt::escape_control_chars(packages.items_name()[declarer as usize].slice(buf)),
+                bun_fmt::escape_control_chars(packages.items_name()[declarer].slice(buf)),
                 bun_fmt::for_terminal(
-                    packages.items_resolution()[declarer as usize]
-                        .fmt(buf, bun_fmt::PathSep::Posix)
+                    packages.items_resolution()[declarer].fmt(buf, bun_fmt::PathSep::Posix)
                 ),
             ),
         ),
-        None => this.log_mut().add_error_fmt(
+        None => this.log.add_error_fmt(
             None,
             bun_ast::Loc::EMPTY,
             format_args!("refusing to resolve \"{name}@{literal}\": {REASON}"),
@@ -2742,7 +2747,7 @@ fn requires_local_target(
     dependency: &Dependency,
 ) -> bool {
     let declarer = match this.lockfile.get_parent_pkg_of_dependency(id) {
-        Some(declarer) => this.lockfile.packages.items_resolution()[declarer as usize].tag,
+        Some(declarer) => this.lockfile.packages.items_resolution()[declarer].tag,
         None => ResolutionTag::Root,
     };
     let omitted = !(dependency.behavior).is_enabled(this.options.dependency_features(declarer));
@@ -2752,34 +2757,38 @@ fn requires_local_target(
     !omitted && dependency.behavior.is_required()
 }
 
+fn tarball_to_extract(this: &PackageManager, network: &NetworkTask) -> ExtractTarball {
+    let tarball = network.tarball();
+    ExtractTarball {
+        skip_verify: this.skips_verify(tarball.resolution.tag),
+        ..*tarball
+    }
+}
+
 /// Allocated up front on the main thread, because `preallocated_resolve_tasks` isn't thread-safe.
 pub(crate) fn create_extract_task_for_streaming(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut Task::Task {
-    // SAFETY: `network_task` is a live pool slot, and it is not returned to the pool
-    // before this task is done, which is what the `'static` stands for.
-    let network = unsafe { &mut *network_task };
-    let id = network.task_id;
-    let tarball = network.tarball();
+    network: &NetworkTask,
+) -> Unique<Task::Task> {
     let job = Task::Job::Extract {
-        tarball: ExtractTarball {
-            skip_verify: this.skips_verify(tarball.resolution.tag),
-            ..*tarball
-        },
-        source: Task::TarballSource::Network(network),
+        tarball: tarball_to_extract(this, network),
+        source: Task::TarballSource::Network(None),
         data: None,
     };
-    Task::Task::create(this, id, job).as_ptr()
+    Task::Task::create(this, network.task_id, job)
 }
 
 pub fn enqueue_extract_npm_package(
     this: &mut PackageManager,
-    network_task: *mut NetworkTask,
-) -> *mut ThreadPool::Task {
-    let task = create_extract_task_for_streaming(this, network_task);
-    // SAFETY: a valid, initialized pool slot
-    unsafe { &raw mut (*task).threadpool_task }
+    network: Unique<NetworkTask>,
+) -> Unique<Task::Task> {
+    let id = network.task_id;
+    let job = Task::Job::Extract {
+        tarball: tarball_to_extract(this, &network),
+        source: Task::TarballSource::Network(Some(network)),
+        data: None,
+    };
+    Task::Task::create(this, id, job)
 }
 
 fn enqueue_git_clone(
@@ -2787,13 +2796,12 @@ fn enqueue_git_clone(
     task_id: Task::Id,
     name: SemverString,
     repository: &Repository,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitClone {
         request: Task::GitCloneRequest {
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&repository.repo)),
         },
-        repo: Fd::invalid(),
     };
     Task::Task::create(this, task_id, job)
 }
@@ -2805,7 +2813,7 @@ fn enqueue_git_commit(
     clone_id: Task::Id,
     name: SemverString,
     committish: SemverString,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     let job = Task::Job::GitCommit {
         request: Task::GitCommitRequest {
             clone_id,
@@ -2820,14 +2828,13 @@ fn enqueue_git_commit(
 pub fn enqueue_git_checkout(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dir: Fd,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
     resolved: StringOrTinyString,
     // the package to patch and its name-and-version hash, if an apply step follows the checkout
     patch: Option<(PackageID, u64)>,
-) -> NonNull<Task::Task> {
+) -> Unique<Task::Task> {
     // The patched-dependency entry can be missing (or its hash not yet
     // computed) when install state went stale — e.g. the patch was removed
     // from package.json, leaving the hash only in
@@ -2845,9 +2852,8 @@ pub fn enqueue_git_checkout(
     });
     let job = Task::Job::GitCheckout {
         request: Task::GitCheckoutRequest {
-            repo_dir: dir,
             resolution: *resolution,
-            dependency_id,
+            subject,
             name: stored_string(this.lockfile.str(&name)),
             url: stored_string(this.lockfile.str(&resolution.git().repo)),
             resolved,
@@ -2865,22 +2871,24 @@ pub fn enqueue_git_checkout(
 fn enqueue_local_tarball(
     this: &mut PackageManager,
     task_id: Task::Id,
-    dependency_id: DependencyID,
+    subject: Task::Subject,
     name: SemverString,
     resolution: &Resolution,
-    // Of the package in the loaded lockfile.
-    locked_integrity: Option<&Integrity>,
-) -> *mut ThreadPool::Task {
+) -> Unique<Task::Task> {
     let temp_dir = get_temporary_directory(this);
+    let integrity = match subject {
+        Task::Subject::Dependency(_) => Integrity::default(),
+        Task::Subject::Package { id, .. } => this.lockfile.packages.items_meta()[id].integrity,
+    };
     let path = this.lockfile.str(resolution.local_tarball());
     // Resolve the on-disk tarball path here on the main thread. The task
     // callback runs on a ThreadPool worker and must not read
     // `lockfile.packages` / `lockfile.buffers.string_bytes`: those buffers
     // can be reallocated concurrently by the main thread while processing
-    // other dependencies (e.g. `appendPackage` / `StringBuilder.allocate`
+    // other dependencies (e.g. `appendPackage` / `StringBuilder.append`
     // in `Package.fromNPM`).
     let (tarball_path, normalize) =
-        match local_tarball_base_dir(&this.lockfile, dependency_id, path) {
+        match local_tarball_base_dir(&this.lockfile, subject.dependency(), path) {
             None => (stored_string(&from_portable_rooted(path)), true),
             Some(base_dir) => (
                 stored_string(&Path::resolve(&[
@@ -2898,9 +2906,9 @@ fn enqueue_local_tarball(
             name: stored_string(this.lockfile.str(&name)),
             resolution: *resolution,
             temp_dir,
-            dependency_id,
-            integrity: locked_integrity.copied().unwrap_or_default(),
-            stays_unpinned: locked_integrity.is_some() && !this.pins_tarballs(),
+            subject,
+            integrity,
+            stays_unpinned: subject.stays_unpinned(this),
             url: stored_string(path),
             skip_verify: false,
             in_trusted_dependencies: false,
@@ -2912,9 +2920,7 @@ fn enqueue_local_tarball(
         },
         data: None,
     };
-    let task = Task::Task::create(this, task_id, job).as_ptr();
-    // SAFETY: `task` points to a freshly initialized pool slot.
-    unsafe { &raw mut (*task).threadpool_task }
+    Task::Task::create(this, task_id, job)
 }
 
 /// The workspace or `file:` folder directory that `path` is relative to; `None` is the top-level dir.
@@ -2923,7 +2929,7 @@ fn local_tarball_base_dir<'a>(
     dependency_id: DependencyID,
     path: &[u8],
 ) -> Option<&'a [u8]> {
-    let declared = &lockfile.buffers.dependencies[dependency_id as usize].version;
+    let declared = &lockfile.buffers.dependencies[dependency_id].version;
     let declared_by_parent = matches!(
         &declared.value,
         dependency::Value::Tarball(dependency::TarballInfo {
@@ -2937,10 +2943,9 @@ fn local_tarball_base_dir<'a>(
     }
 
     let declarer = lockfile.get_parent_pkg_of_dependency(dependency_id)?;
-    let declarer_res = &lockfile.packages.items_resolution()[declarer as usize];
-    let base_dir = match declarer_res.tag {
-        ResolutionTag::Workspace => declarer_res.workspace(),
-        ResolutionTag::Folder => declarer_res.folder(),
+    let declarer_res = &lockfile.packages.items_resolution()[declarer];
+    let base_dir = match declarer_res.kind() {
+        ResolutionKind::Workspace(dir) | ResolutionKind::Folder(dir) => dir,
         _ => return None,
     };
     Some(lockfile.str(base_dir))
@@ -3000,7 +3005,7 @@ fn root_workspace_package_id(
         .get(lockfile.buffers.resolutions.as_slice());
     debug_assert_eq!(root_dependencies.len(), root_resolutions.len());
     for (root_dep, &workspace_package_id) in root_dependencies.iter().zip(root_resolutions) {
-        if workspace_package_id != invalid_package_id
+        if let Some(workspace_package_id) = workspace_package_id.get()
             && root_dep.version.tag() == dependency::version::Tag::Workspace
             && root_dep.name_hash == name_hash
         {
@@ -3034,12 +3039,12 @@ fn is_bare_add_request(this: &PackageManager, dependency: &Dependency, id: Depen
             &this.update_requests[request],
         )
         .iter()
-        .any(|&target| lockfile.packages.items_dependencies()[target as usize].contains(id))
+        .any(|&target| lockfile.packages.items_dependencies()[target].contains(id))
 }
 
 pub(crate) enum ResolvedPackageTask {
     /// Pending network task to schedule
-    NetworkTask(*mut NetworkTask),
+    NetworkTask(Unique<NetworkTask>),
 
     /// Apply patch task or calc patch hash task
     PatchTask(Box<PatchTask>),
@@ -3047,11 +3052,12 @@ pub(crate) enum ResolvedPackageTask {
 
 #[derive(Default)]
 pub(crate) struct ResolvedPackageResult {
+    /// `Some` the first time we see this package.
+    pub new: Option<NewPackage>,
+}
+
+pub(crate) struct NewPackage {
     pub package: Package,
-
-    /// Is this the first time we've seen this package?
-    pub is_first_time: bool,
-
     pub task: Option<ResolvedPackageTask>,
 }
 
@@ -3068,7 +3074,7 @@ fn warn_deprecated(
     {
         return;
     }
-    this.log_mut().add_warning_fmt(
+    this.log.add_warning_fmt(
         None,
         bun_ast::Loc::EMPTY,
         format_args!(
@@ -3175,8 +3181,11 @@ fn tarball_task(
         this,
         task_id,
         None,
-        behavior.is_required(),
-        dependency_id,
+        behavior.requirement(),
+        Task::Subject::Package {
+            id: package.meta.id,
+            reached_by: dependency_id,
+        },
         package,
     )?;
     Ok(Some(ResolvedPackageTask::NetworkTask(
@@ -3216,7 +3225,7 @@ fn get_or_put_resolved_package_with_find_result(
     if should_update && !latest_for_target && !behavior.is_peer() {
         if let Some(id) = this.lockfile.patched_package_satisfying(name_hash, version) {
             this.kept_patched.push(id);
-            return bind_existing(this, dependency_id, id, success_fn);
+            return Ok(bind_existing(this, dependency_id, id, success_fn));
         }
     }
     let patched = if latest_for_target || behavior.is_peer() || !has_patched_versions(this) {
@@ -3252,27 +3261,24 @@ fn get_or_put_resolved_package_with_find_result(
         // The existing entry may come from an abbreviated manifest or a pre-`libc` lockfile.
         if find_result.package.libc != Npm::Libc::NONE {
             let buf = this.lockfile.buffers.string_bytes.as_slice();
-            let same_version = this.lockfile.packages.items_resolution()[id as usize].eql(
-                &npm_resolution,
-                buf,
-                buf,
-            );
-            let meta = &mut this.lockfile.packages.items_meta_mut()[id as usize];
+            let same_version =
+                this.lockfile.packages.items_resolution()[id].eql(&npm_resolution, buf, buf);
+            let meta = &mut this.lockfile.packages.items_meta_mut()[id];
             if same_version && meta.libc == Npm::Libc::NONE {
                 meta.libc = find_result.package.libc;
             }
         }
-        return bind_existing(this, dependency_id, id, success_fn);
+        return Ok(bind_existing(this, dependency_id, id, success_fn));
     }
 
     // A damaged file in the cache is fetched again.
     if !manifest.is_in_bounds(find_result.package) {
-        if refetch_stale_manifest(this, manifest.name(), behavior.is_optional())? {
+        if refetch_stale_manifest(this, manifest.name(), behavior.requirement())? {
             return Ok(None);
         }
         return Err(crate::Error::PackageFailedToParse);
     }
-    let log = this.log_mut();
+    let log = this.log;
     let package = Package::from_npm(
         &mut this.lockfile,
         log,
@@ -3281,11 +3287,10 @@ fn get_or_put_resolved_package_with_find_result(
         find_result.version,
         find_result.package,
         Features::NPM,
-    )?;
+    );
     // appendPackage sets the PackageID on the package
     let package = this.lockfile.append_package(&package)?;
 
-    debug_assert!(package.meta.id != invalid_package_id);
     let package_id = package.meta.id;
     if version.is_exact_npm() {
         this.lockfile.mark_exact_pin(package_id);
@@ -3295,8 +3300,8 @@ fn get_or_put_resolved_package_with_find_result(
         let package = if this.lockfile.package_extensions.rules.is_empty() {
             package
         } else {
-            let log = this.log_mut();
-            this.lockfile.extend_new_package(log, package.meta.id)?
+            let log = this.log;
+            this.lockfile.extend_new_package(log, package.meta.id)
         };
 
         let unplaced = is_row_unplaced(this, &package, behavior, dependency_id, inside_bundle);
@@ -3355,9 +3360,7 @@ fn get_or_put_resolved_package_with_find_result(
         };
 
         Ok(Some(ResolvedPackageResult {
-            package,
-            is_first_time: true,
-            task,
+            new: Some(NewPackage { package, task }),
         }))
     })();
     success_fn(this, dependency_id, package_id);
@@ -3386,7 +3389,7 @@ fn settle_without_manifest(
     version: &dependency::Version,
     version_was_replaced: bool,
     dependency_id: DependencyID,
-    resolution: PackageID,
+    resolution: Option<PackageID>,
     install_peer: bool,
     latest_for_target: bool,
 ) -> Option<Settled> {
@@ -3418,7 +3421,7 @@ fn settle_without_manifest(
         }
     }
 
-    if (resolution as usize) < this.lockfile.packages.len() {
+    if resolution.is_some_and(|id| id.index() < this.lockfile.packages.len()) {
         return Some(Settled::Resolved);
     }
 
@@ -3460,7 +3463,7 @@ fn get_or_put_resolved_package(
     version_was_replaced: bool,
     behavior: Behavior,
     dependency_id: DependencyID,
-    resolution: PackageID,
+    resolution: Option<PackageID>,
     install_peer: bool,
     success_fn: SuccessFn,
 ) -> crate::Result<Option<ResolvedPackageResult>> {
@@ -3485,14 +3488,12 @@ fn get_or_put_resolved_package(
         latest_for_target,
     ) {
         // make sure verifyResolutions sees this resolution as a valid package id
-        Some(Settled::Package(id)) => return bind_existing(this, dependency_id, id, success_fn),
-        Some(Settled::Resolved) => {
-            return Ok(Some(ResolvedPackageResult {
-                package: *this.lockfile.packages.get(resolution as usize),
-                ..Default::default()
-            }));
+        Some(Settled::Package(id)) => {
+            return Ok(bind_existing(this, dependency_id, id, success_fn));
         }
-        Some(Settled::ProvidedLocally) => return Ok(Some(ResolvedPackageResult::default())),
+        Some(Settled::Resolved | Settled::ProvidedLocally) => {
+            return Ok(Some(ResolvedPackageResult::default()));
+        }
         Some(Settled::Deferred) => return Ok(None),
         None => {}
     }
@@ -3522,7 +3523,7 @@ fn get_or_put_resolved_package(
                     && this.network_task_has_failed(Task::Id::for_manifest(name_str))
                     && let Some(id) = root_workspace_package_id(&this.lockfile, name_hash)
                 {
-                    return bind_existing(this, dependency_id, id, success_fn);
+                    return Ok(bind_existing(this, dependency_id, id, success_fn));
                 }
                 return Ok(None); // manifest might still be downloading. This feels unreliable.
             };
@@ -3553,7 +3554,7 @@ fn get_or_put_resolved_package(
                         )
                     })
             {
-                return bind_existing(this, dependency_id, id, success_fn);
+                return Ok(bind_existing(this, dependency_id, id, success_fn));
             } else {
                 manifest.find_for_dependency(
                     version,
@@ -3602,7 +3603,7 @@ fn get_or_put_resolved_package(
                     if install_peer && behavior.is_peer() {
                         if let Some(id) = highest_peer_candidate(&this.lockfile, name_hash, version)
                         {
-                            return bind_existing(this, dependency_id, id, success_fn);
+                            return Ok(bind_existing(this, dependency_id, id, success_fn));
                         }
                     }
                     match err_type {
@@ -3626,7 +3627,7 @@ fn get_or_put_resolved_package(
                 None => 'instead_of_latest: {
                     // An unmet peer only warns.
                     if !behavior.is_peer()
-                        && refetch_stale_manifest(this, manifest.name(), behavior.is_optional())?
+                        && refetch_stale_manifest(this, manifest.name(), behavior.requirement())?
                     {
                         return Ok(None);
                     }
@@ -3635,7 +3636,7 @@ fn get_or_put_resolved_package(
                     if version.tag() == dependency::version::Tag::DistTag
                         && let Some(id) = root_workspace_package_id(&this.lockfile, name_hash)
                     {
-                        return bind_existing(this, dependency_id, id, success_fn);
+                        return Ok(bind_existing(this, dependency_id, id, success_fn));
                     }
 
                     // A mirror that lags behind its own dist-tags, or a registry that serves none.
@@ -3768,14 +3769,9 @@ fn get_or_put_resolved_package(
                 let mut package = Package::default();
 
                 {
-                    // Copied out of `string_bytes`, which `StringBuilder::allocate` may grow.
+                    // Copied out of `string_bytes`, which `append` may grow.
                     let name_slice: Vec<u8> = this.lockfile.str(&name).to_vec();
                     let mut builder = this.lockfile.string_builder();
-
-                    builder.count(&name_slice);
-                    builder.count(&folder_path);
-
-                    builder.allocate().unwrap_or_oom();
 
                     package.name = builder.append::<SemverString>(&name_slice);
                     package.name_hash = name_hash;
@@ -3786,8 +3782,6 @@ fn get_or_put_resolved_package(
 
                     package.scripts.filled = true;
                     package.meta.set_has_install_script(false);
-
-                    builder.clamp();
                 }
 
                 package = this.lockfile.append_package(&package).unwrap_or_oom();
@@ -3807,7 +3801,7 @@ fn get_or_put_resolved_package(
                 ) {
                     let workspace_id = root_workspace_package_id(&this.lockfile, name_hash)
                         .ok_or(crate::Error::MissingPackageJSON)?;
-                    return bind_existing(this, dependency_id, workspace_id, success_fn);
+                    return Ok(bind_existing(this, dependency_id, workspace_id, success_fn));
                 }
             }
             let folder = workspace_folder(
@@ -3851,17 +3845,22 @@ fn resolved_folder_package(
     dependency_id: DependencyID,
     success_fn: SuccessFn,
 ) -> crate::Result<Option<ResolvedPackageResult>> {
-    let (package_id, is_first_time) = match res {
-        FolderResolutionValue::Err(err) => return Err(err),
-        FolderResolutionValue::PackageId(package_id) => (package_id, false),
-        FolderResolutionValue::NewPackageId(package_id) => (package_id, true),
-    };
-    success_fn(this, dependency_id, package_id);
-    Ok(Some(ResolvedPackageResult {
-        package: *this.lockfile.packages.get(package_id as usize),
-        is_first_time,
-        task: None,
-    }))
+    match res {
+        FolderResolutionValue::Err(err) => Err(err),
+        FolderResolutionValue::PackageId(package_id) => {
+            Ok(bind_existing(this, dependency_id, package_id, success_fn))
+        }
+        FolderResolutionValue::NewPackageId(package_id) => {
+            success_fn(this, dependency_id, package_id);
+            Ok(Some(ResolvedPackageResult {
+                new: Some(NewPackage {
+                    // Read this after `success_fn`, which can change the packages array.
+                    package: *this.lockfile.packages.get(package_id.index()),
+                    task: None,
+                }),
+            }))
+        }
+    }
 }
 
 /// Reads the package.json of a `file:` or `workspace:` folder. `path` is absolute or relative to
@@ -3956,18 +3955,18 @@ fn update_target_declares(this: &mut PackageManager, dependency_id: DependencyID
         return lockfile.is_dependency_of_workspace_in(targets, dependency_id);
     }
     let in_member = this.workspace_name_hash.is_some();
-    let id = match this.root_package_id.id {
-        Some(id) if id != 0 || !in_member => id,
+    let id = match this.root_package_id.id.get() {
+        Some(id) if id != PackageID::ROOT || !in_member => id,
         _ => {
             let id = lockfile.get_workspace_package_id(this.workspace_name_hash);
-            if id == 0 && in_member {
+            if id == PackageID::ROOT && in_member {
                 return false;
             }
-            this.root_package_id.id = Some(id);
+            this.root_package_id.id = id.into();
             id
         }
     };
-    (lockfile.packages.items_dependencies().get(id as usize))
+    (lockfile.packages.items_dependencies().get(id))
         .is_some_and(|rows| rows.contains(dependency_id))
 }
 
@@ -4001,9 +4000,10 @@ fn locked_version_in_lockfile<'a>(
     let lockfile: &Lockfile::Lockfile = &this.lockfile;
     let in_lockfile = |id| id < lockfile.loaded_package_count;
     let id = lockfile.package_satisfying(name_hash, version, in_lockfile)?;
-    let res = &lockfile.packages.items_resolution()[id as usize];
-    (res.tag == ResolutionTag::Npm)
-        .then(|| (res.npm().version, lockfile.buffers.string_bytes.as_slice()))
+    match lockfile.packages.items_resolution()[id].kind() {
+        ResolutionKind::Npm(npm) => Some((npm.version, lockfile.buffers.string_bytes.as_slice())),
+        _ => None,
+    }
 }
 
 /// Picks an installed package for a peer dependency, going by its own range. Returns `None` if the
@@ -4036,10 +4036,10 @@ fn installed_version_in_ranges(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
     lockfile.package_satisfying(name_hash, version, |id| {
-        let resolution = &resolutions[id as usize];
-        resolution.tag == ResolutionTag::Npm
-            && (ranges.iter())
-                .all(|range| (range.npm.version).satisfies(resolution.npm().version, buf, buf))
+        let ResolutionKind::Npm(npm) = resolutions[id].kind() else {
+            return false;
+        };
+        (ranges.iter()).all(|range| (range.npm.version).satisfies(npm.version, buf, buf))
     })
 }
 
@@ -4066,10 +4066,10 @@ fn installed_version_in_any_range(
     let buf = lockfile.buffers.string_bytes.as_slice();
     let resolutions = lockfile.packages.items_resolution();
     (lockfile.packages_named(name_hash).iter().copied()).find(|&id| {
-        let resolution = &resolutions[id as usize];
-        resolution.tag == ResolutionTag::Npm
-            && (ranges.iter())
-                .any(|range| (range.npm.version).satisfies(resolution.npm().version, buf, buf))
+        let ResolutionKind::Npm(npm) = resolutions[id].kind() else {
+            return false;
+        };
+        (ranges.iter()).any(|range| (range.npm.version).satisfies(npm.version, buf, buf))
             && !would_revive_leftover(lockfile, row, id)
     })
 }
@@ -4090,44 +4090,45 @@ fn peer_provided_from_above(
     let lists = lockfile.packages.items_dependencies();
     let names = lockfile.packages.items_name_hash();
     let owner = lockfile.get_parent_pkg_of_dependency(row)?;
-    let named = |package: usize, is_peer: bool| {
-        (lists[package].begin() as usize..lists[package].end() as usize)
+    let named = |package: PackageID, is_peer: bool| {
+        lists[package]
+            .ids()
             .filter(|&id| {
                 deps[id].name_hash == name_hash
                     && deps[id].behavior.is_peer() == is_peer
                     && !deps[id].behavior.is_optional_peer()
             })
-            .map(|id| resolutions[id])
-            .find(|&id| names.get(id as usize) == Some(&name_hash))
+            .filter_map(|id| resolutions[id].within(names))
+            .find(|&id| names[id] == name_hash)
     };
-    if let Some(own) = named(owner as usize, false) {
+    if let Some(own) = named(owner, false) {
         return Some(own);
     }
 
     // A project's own peer dependency is resolved like one of its regular dependencies.
     let packages = lockfile.packages.items_resolution();
-    let is_project = |package: usize| {
+    let is_project = |package: PackageID| {
         matches!(
             packages[package].tag,
             ResolutionTag::Root | ResolutionTag::Workspace
         )
     };
-    let mut seen = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
-    let mut level = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
-    seen.set(owner as usize);
-    level.set(owner as usize);
+    let mut seen = IdSet::<PackageID>::init_empty(lists.len()).unwrap_or_oom();
+    let mut level = IdSet::<PackageID>::init_empty(lists.len()).unwrap_or_oom();
+    seen.set(owner);
+    level.set(owner);
     loop {
-        let mut above = DynamicBitSet::init_empty(lists.len()).unwrap_or_oom();
+        let mut above = IdSet::<PackageID>::init_empty(lists.len()).unwrap_or_oom();
         let mut any_above = false;
         // As in pnpm, a package that's only installed for a peer dependency belongs to the project.
         // The packages that have that peer dependency provide nothing to it, but the packages
         // above them do.
         for follows_peers in [false, true] {
-            for (parent, list) in lists.iter().enumerate() {
+            for parent in lists.ids() {
                 if seen.is_set(parent)
-                    || !(list.begin() as usize..list.end() as usize).any(|id| {
-                        (follows_peers || !deps[id].behavior.is_peer() || is_project(parent))
-                            && level.is_set_allow_out_of_bound(resolutions[id] as usize, false)
+                    || !(lists[parent].rows_of(resolutions)).any(|(id, &target)| {
+                        level.is_set_allow_out_of_bound(target, false)
+                            && (follows_peers || !deps[id].behavior.is_peer() || is_project(parent))
                     })
                 {
                     continue;
@@ -4135,7 +4136,7 @@ fn peer_provided_from_above(
                 // A package provides itself to everything below it. A project doesn't: a plugin in
                 // the repository of its host gets the published host.
                 if names[parent] == name_hash && !is_project(parent) {
-                    return Some(parent as PackageID);
+                    return Some(parent);
                 }
                 if !follows_peers
                     && let Some(provided) = named(parent, false).or_else(|| named(parent, true))
@@ -4182,19 +4183,17 @@ fn local_rows(
     let deps = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let packages = lockfile.packages.items_resolution();
-    let list = lockfile.packages.items_dependencies().get(owner as usize);
-    list.map_or(0..0, |list| list.begin() as usize..list.end() as usize)
+    let list = lockfile.packages.items_dependencies().get(owner);
+    (list.copied().unwrap_or_default().ids())
         .filter(move |&id| {
             !deps[id].behavior.is_peer()
                 && deps[id].behavior.is_enabled(features)
-                && packages
-                    .get(resolutions[id] as usize)
-                    .is_some_and(|package| {
-                        !matches!(
-                            package.tag,
-                            ResolutionTag::Npm | ResolutionTag::Workspace | ResolutionTag::Root
-                        )
-                    })
+                && packages.get(resolutions[id]).is_some_and(|package| {
+                    !matches!(
+                        package.tag,
+                        ResolutionTag::Npm | ResolutionTag::Workspace | ResolutionTag::Root
+                    )
+                })
         })
         .map(move |id| deps[id].name_hash)
 }
@@ -4208,7 +4207,12 @@ fn index_peer_askers(this: &mut PackageManager) {
         return;
     }
     let lockfile: &Lockfile::Lockfile = &this.lockfile;
-    this.local_in_root = local_rows(lockfile, 0, this.options.local_package_features).collect();
+    this.local_in_root = local_rows(
+        lockfile,
+        PackageID::ROOT,
+        this.options.local_package_features,
+    )
+    .collect();
     let deps = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let known = reachable::packages(
@@ -4217,45 +4221,47 @@ fn index_peer_askers(this: &mut PackageManager) {
         reachable::Options {
             peer: false,
             optional_peer: false,
-            ..reachable::Options::all(0)
+            ..reachable::Options::all(PackageID::ROOT)
         },
     );
     let mut askers = Vec::new();
     let mut aliases = Vec::new();
-    for (owner, list) in lockfile.packages.items_dependencies().iter().enumerate() {
-        for id in (list.begin()..list.end()).filter(|_| known.is_set(owner)) {
-            let dep = &deps[id as usize];
+    for (owner, list) in lockfile.packages.items_dependencies().iter_enumerated() {
+        for id in list.ids().filter(|_| known.is_set(owner)) {
+            let dep = &deps[id];
             if dep.behavior.is_peer() {
                 if !dep.behavior.is_optional_peer() {
-                    askers.push((dep.name_hash, id, owner as PackageID, false));
+                    askers.push((dep.name_hash, id, owner, false));
                 }
-            } else if dep.version.is_npm_alias() && resolutions[id as usize] != invalid_package_id {
-                aliases.push((dep.name_hash, owner as PackageID, resolutions[id as usize]));
+            } else if dep.version.is_npm_alias()
+                && let Some(target) = resolutions[id].get()
+            {
+                aliases.push((dep.name_hash, owner, target));
             }
         }
     }
-    bun_collections::index_sort::sort_vec_by(&mut askers, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_by(&mut askers, |a, b| a.0.cmp(&b.0));
     // As in pnpm, only the packages that nobody provides the peer for have to agree on a version.
     // A package that has a provider in one place and none in another uses the provider's version,
     // but the others still have to agree with its range, because they can be loaded together.
     // A project's own peer dependency is resolved like one of its regular dependencies.
     let packages = lockfile.packages.items_resolution();
+    let providers = LazyCell::new(|| reachable::PeerProviders::new(lockfile, resolutions));
     let mut unprovided = Vec::new();
     for named in askers
         .chunk_by(|a, b| a.0 == b.0)
         .filter(|named| named.len() > 1)
     {
-        let name_hash = named[0].0;
-        let nowhere = reachable::packages_without_peer_provider(lockfile, resolutions, name_hash);
-        let somewhere =
-            reachable::packages_reached_without_peer_provider(lockfile, resolutions, name_hash);
+        let reachable::PeerProvided {
+            nowhere,
+            not_everywhere: somewhere,
+        } = providers.of(named[0].0);
         unprovided.extend(
             (named.iter().copied())
                 .filter(|&(_, _, owner, _)| {
-                    packages[owner as usize].tag == ResolutionTag::Npm
-                        && somewhere.is_set(owner as usize)
+                    packages[owner].tag == ResolutionTag::Npm && somewhere.is_set(owner)
                 })
-                .map(|(name, id, owner, _)| (name, id, owner, nowhere.is_set(owner as usize))),
+                .map(|(name, id, owner, _)| (name, id, owner, nowhere.is_set(owner))),
         );
     }
     this.peer_askers = Some(unprovided);
@@ -4278,22 +4284,22 @@ fn alias_of_every_dependent(
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let package = lockfile.get_parent_pkg_of_dependency(row)?;
     let mut target = None;
-    for (dependent, list) in lockfile.packages.items_dependencies().iter().enumerate() {
-        if (list.begin() as usize..list.end() as usize)
+    for (dependent, list) in lockfile.packages.items_dependencies().iter_enumerated() {
+        if list
+            .ids()
             .any(|id| resolutions[id] == package && !deps[id].behavior.is_peer())
         {
-            let alias = named
-                .clone()
-                .find(|alias| alias.1 == dependent as PackageID)?;
+            let alias = named.clone().find(|alias| alias.1 == dependent)?;
             target = target.or(Some(alias.2));
         }
     }
     let target = target?;
     let buf = lockfile.buffers.string_bytes.as_slice();
-    let resolution = &lockfile.packages.items_resolution()[target as usize];
-    (resolution.tag == ResolutionTag::Npm
-        && (range.try_npm()?.version).satisfies(resolution.npm().version, buf, buf))
-    .then_some(target)
+    let resolution = &lockfile.packages.items_resolution()[target];
+    let ResolutionKind::Npm(npm) = resolution.kind() else {
+        return None;
+    };
+    ((range.try_npm()?.version).satisfies(npm.version, buf, buf)).then_some(target)
 }
 
 /// Returns the entries of `peer_askers` for `name_hash`, in the order of the packages that declare
@@ -4321,7 +4327,7 @@ fn ranges_of_every_asker(
     let mut ranges: Vec<NpmRange> = Vec::new();
     let mut row_counts = false;
     for &(_, id, _, has_no_provider) in peer_askers(this, peer.name_hash) {
-        let dep = &deps[id as usize];
+        let dep = &deps[id];
         let Some(range) = crate::dedupe::effective_npm_range(lockfile, id, dep) else {
             continue;
         };
@@ -4380,7 +4386,7 @@ fn highest_peer_candidate(
     version: &dependency::Version,
 ) -> Option<PackageID> {
     let &highest = lockfile.packages_named(name_hash).first()?;
-    let resolution = lockfile.packages.items_resolution().get(highest as usize)?;
+    let resolution = lockfile.packages.items_resolution().get(highest)?;
     let same_kind = matches!(
         (resolution.tag, version.tag()),
         (ResolutionTag::Npm, dependency::version::Tag::Npm)
@@ -4405,10 +4411,10 @@ fn would_revive_leftover(
     let any_holder = !lockfile.is_workspace_dependency(row);
     let deps = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
-    !(lockfile.packages.items_dependencies().iter().enumerate()).any(|(owner, list)| {
-        (list.begin() as usize..list.end() as usize).any(|row| {
+    !(lockfile.packages.items_dependencies().iter_enumerated()).any(|(owner, list)| {
+        list.ids().any(|row| {
             resolutions[row] == package_id
-                && (any_holder || owner == 0 || !deps[row].behavior.is_peer())
+                && (any_holder || owner == PackageID::ROOT || !deps[row].behavior.is_peer())
         })
     })
 }
@@ -4419,13 +4425,14 @@ impl PackageManager {
     pub(crate) fn is_package_required(
         &self,
         dependency_id: DependencyID,
-        package_id: PackageID,
+        package_id: impl Into<OptionalPackageID>,
     ) -> bool {
+        let package_id: OptionalPackageID = package_id.into();
         let lockfile = &*self.lockfile;
         let dependencies = lockfile.buffers.dependencies.as_slice();
         let resolutions = lockfile.buffers.resolutions.as_slice();
-        let is_optional = |id: usize| dependencies[id].behavior.contains(Behavior::OPTIONAL);
-        if !is_optional(dependency_id as usize) {
+        let is_optional = |id: DependencyID| dependencies[id].behavior.contains(Behavior::OPTIONAL);
+        if !is_optional(dependency_id) {
             return true;
         }
         let features = self.options.local_package_features;
@@ -4437,12 +4444,12 @@ impl PackageManager {
             .map(|(_, dependency)| dependency.name_hash)
             .collect();
         let mut served: Option<Vec<(DependencyID, PackageID)>> = None;
-        let mut lists = lockfile.packages.items_dependencies().iter().enumerate();
+        let mut lists = lockfile.packages.items_dependencies().iter_enumerated();
         lists.any(|(parent, slice)| {
             if !linked.is_set(parent) {
                 return false;
             }
-            let rows = slice.begin() as usize..slice.end() as usize;
+            let rows = slice.ids();
             rows.clone().any(|id| {
                 let behavior = dependencies[id].behavior;
                 if is_optional(id) || behavior.is_workspace() || !behavior.is_placed(features) {
@@ -4452,13 +4459,15 @@ impl PackageManager {
                     return resolutions[id] == package_id;
                 }
                 let name_hash = dependencies[id].name_hash;
-                let also_optional =
-                    |row: usize| dependencies[row].name_hash == name_hash && is_optional(row);
+                let also_optional = |row: DependencyID| {
+                    dependencies[row].name_hash == name_hash && is_optional(row)
+                };
                 names.contains(&name_hash)
                     && !rows.clone().any(also_optional)
                     && served
                         .get_or_insert_with(|| crate::lockfile::tree::served_peers(lockfile))
-                        .contains(&(id as DependencyID, package_id))
+                        .iter()
+                        .any(|&(row, copy)| row == id && package_id == copy)
             })
         })
     }
@@ -4466,13 +4475,13 @@ impl PackageManager {
     /// Removes the messages that were logged since `mark` from the log and returns them.
     #[cold]
     pub(crate) fn take_log_since(&mut self, mark: usize) -> Vec<bun_ast::Msg> {
-        let log = self.log_mut();
+        let log = self.log;
         let start = mark.min(log.msgs.len());
-        let msgs: Vec<bun_ast::Msg> = log.msgs.drain(start..).collect();
+        let msgs = log.msgs.with_taken(|all| all.split_off(start));
         for msg in &msgs {
             match msg.kind {
-                bun_ast::Kind::Err => log.errors -= 1,
-                bun_ast::Kind::Warn => log.warnings -= 1,
+                bun_ast::Kind::Err => log.errors.update(|n| n - 1),
+                bun_ast::Kind::Warn => log.warnings.update(|n| n - 1),
                 _ => {}
             }
         }
@@ -4483,29 +4492,31 @@ impl PackageManager {
     /// failure is printed once. Returns false if the log no longer has them.
     #[cold]
     fn raise_copies_to_errors(&mut self, msgs: &[bun_ast::Msg]) -> bool {
-        let log = self.log_mut();
+        let log = self.log;
         let mut raised = false;
-        for logged in &mut log.msgs {
-            if logged.kind == bun_ast::Kind::Warn
-                && msgs.iter().any(|msg| msg.data.text == logged.data.text)
-            {
-                logged.kind = bun_ast::Kind::Err;
-                log.warnings -= 1;
-                log.errors += 1;
-                raised = true;
+        log.msgs.with_taken(|all| {
+            for logged in all {
+                if logged.kind == bun_ast::Kind::Warn
+                    && msgs.iter().any(|msg| msg.data.text == logged.data.text)
+                {
+                    logged.kind = bun_ast::Kind::Err;
+                    log.warnings.update(|n| n - 1);
+                    log.errors.update(|n| n + 1);
+                    raised = true;
+                }
             }
-        }
+        });
         raised
     }
 
     /// Logs copies of `msgs`, all as errors or all as warnings.
     #[cold]
     fn log_copies(&mut self, msgs: &[bun_ast::Msg], kind: bun_ast::Kind) {
-        let log = self.log_mut();
+        let log = self.log;
         for msg in msgs {
             match kind {
-                bun_ast::Kind::Err => log.errors += 1,
-                bun_ast::Kind::Warn => log.warnings += 1,
+                bun_ast::Kind::Err => log.errors.update(|n| n + 1),
+                bun_ast::Kind::Warn => log.warnings.update(|n| n + 1),
                 _ => {}
             }
             let mut msg = msg.clone();
@@ -4554,13 +4565,12 @@ impl PackageManager {
             return;
         }
         let lockfile = &*self.lockfile;
-        let all = reachable::Options::all(0);
+        let all = reachable::Options::all(PackageID::ROOT);
         let tree = reachable::packages(lockfile, &lockfile.buffers.resolutions, all);
         let is_in_tree = |row: DependencyID| {
-            (lockfile.get_parent_pkg_of_dependency(row))
-                .is_none_or(|owner| tree.is_set(owner as usize))
+            (lockfile.get_parent_pkg_of_dependency(row)).is_none_or(|owner| tree.is_set(owner))
         };
-        let log = self.log_mut();
+        let log = self.log;
         for (about, msgs) in held {
             let is_needed = match about {
                 HeldAbout::Row(row) => is_in_tree(row),
@@ -4578,9 +4588,7 @@ impl PackageManager {
                             TaskCallbackContext::Dependency(row)
                             | TaskCallbackContext::RootDependency(row) => {
                                 is_in_tree(row)
-                                    && lockfile.buffers.dependencies[row as usize]
-                                        .behavior
-                                        .is_required()
+                                    && lockfile.buffers.dependencies[row].behavior.is_required()
                             }
                             _ => true,
                         })
@@ -4595,8 +4603,8 @@ impl PackageManager {
                     msg.kind = Kind::Warn;
                 }
                 match msg.kind {
-                    Kind::Err => log.errors += 1,
-                    Kind::Warn => log.warnings += 1,
+                    Kind::Err => log.errors.update(|n| n + 1),
+                    Kind::Warn => log.warnings.update(|n| n + 1),
                     _ => {}
                 }
                 log.msgs.push(msg);
@@ -4617,21 +4625,21 @@ impl PackageManager {
             return Ok(0);
         }
         let lockfile = &*self.lockfile;
-        let mut missing = bun_collections::DynamicBitSet::init_empty(lockfile.packages.len())?;
+        let mut missing = IdSet::<PackageID>::init_empty(lockfile.packages.len())?;
         for &package_id in &misses.missing {
-            missing.set(package_id as usize);
+            missing.set(package_id);
         }
         // A package with an installed copy isn't skipped, because that copy needs its dependencies.
         let mut left_out = missing.clone()?;
         for &package_id in &misses.in_place {
-            left_out.unset(package_id as usize);
+            left_out.unset(package_id);
         }
         // A peer needs the copy that the linker gives it. The copies it gets in other places count
         // as needed too.
         let mut resolutions = lockfile.buffers.resolutions.clone();
         for (resolved, dependency) in resolutions.iter_mut().zip(&lockfile.buffers.dependencies) {
             if dependency.behavior.is_peer() {
-                *resolved = invalid_package_id;
+                *resolved = OptionalPackageID::NONE;
             }
         }
         let mut roots = roots.to_vec();
@@ -4641,9 +4649,9 @@ impl PackageManager {
             crate::lockfile::tree::served_peers(lockfile)
         };
         for (dependency_id, package_id) in served {
-            let resolved = &mut resolutions[dependency_id as usize];
-            if *resolved == invalid_package_id {
-                *resolved = package_id;
+            let resolved = &mut resolutions[dependency_id];
+            if resolved.is_none() {
+                *resolved = package_id.into();
             } else {
                 roots.push(package_id);
             }
@@ -4658,13 +4666,13 @@ impl PackageManager {
         let mut reported = 0;
         for &package_id in &misses.missing {
             // Report each package once.
-            if !missing.is_set(package_id as usize) || !required.is_set(package_id as usize) {
+            if !missing.is_set(package_id) || !required.is_set(package_id) {
                 continue;
             }
-            missing.unset(package_id as usize);
+            missing.unset(package_id);
             reported += 1;
-            let name = lockfile.str(&lockfile.packages.items_name()[package_id as usize]);
-            self.log_mut().add_error_fmt(
+            let name = lockfile.str(&lockfile.packages.items_name()[package_id]);
+            self.log.add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
@@ -4686,7 +4694,7 @@ impl PackageManager {
         let names = lockfile.packages.items_name();
         let resolutions = lockfile.packages.items_resolution();
         for &(row, copy) in served {
-            let peer = &lockfile.buffers.dependencies[row as usize];
+            let peer = &lockfile.buffers.dependencies[row];
             if peer.behavior.is_optional_peer() {
                 continue;
             }
@@ -4702,21 +4710,18 @@ impl PackageManager {
             let Some(dependent) = lockfile.get_parent_pkg_of_dependency(row) else {
                 continue;
             };
-            let dependent_resolution = bun_fmt::for_terminal(
-                resolutions[dependent as usize].fmt(buf, bun_fmt::PathSep::Posix),
-            );
-            self.log_mut().add_warning_fmt(
+            let dependent_resolution =
+                bun_fmt::for_terminal(resolutions[dependent].fmt(buf, bun_fmt::PathSep::Posix));
+            self.log.add_warning_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
                     "incorrect peer dependency \"{}@{}\": \"{}@{}\" requires \"{}@{}\"",
-                    names[copy as usize].fmt(buf),
-                    bun_fmt::for_terminal(
-                        resolutions[copy as usize].fmt(buf, bun_fmt::PathSep::Posix)
-                    ),
-                    names[dependent as usize].fmt(buf),
+                    names[copy].fmt(buf),
+                    bun_fmt::for_terminal(resolutions[copy].fmt(buf, bun_fmt::PathSep::Posix)),
+                    names[dependent].fmt(buf),
                     // The root's resolution prints as nothing.
-                    if dependent == 0 {
+                    if dependent == PackageID::ROOT {
                         &"root" as &dyn core::fmt::Display
                     } else {
                         &dependent_resolution

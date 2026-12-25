@@ -1,5 +1,6 @@
 use crate::mal_prelude::*;
-use core::sync::atomic::Ordering;
+
+use core::cell::RefCell;
 
 use bun_alloc::{Arena, ArenaVec};
 use bun_ast::Loc;
@@ -10,9 +11,12 @@ use crate::bun_css::css_parser::{BundlerCssRule, BundlerCssRuleList};
 use crate::bun_css::css_rules::{PreviousRule, import, layer};
 use crate::bun_css::{BundlerStyleSheet, ImportInfo, PrintErr, Printer, PrinterOptions, Targets};
 
+use super::find_duplicate_css_rules::{PrintedCss, PrintedRule, RemovableRules};
 use crate::bun_fs::Path;
-use crate::chunk::{Content, CssImportOrder, CssImportOrderKind, ImportConditionsRef};
+use crate::chunk::{CssImportOrder, CssImportOrderKind, ImportConditionsRef};
 use crate::linker_context_mod::LinkerContext;
+use crate::options::SourceMapOption;
+use crate::source_map::css_source_map_chunk;
 use crate::thread_pool::Worker;
 use crate::{Chunk, CompileResult, Index};
 
@@ -20,7 +24,9 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     worker: &mut Worker,
     c: &LinkerContext,
     chunk: &Chunk,
+    order: &[CssImportOrder],
     imports_in_chunk_index: usize,
+    known_duplicates: Option<&[PrintedRule]>,
 ) -> CompileResult {
     let _trace = bun_core::perf::trace("Bundler.generateCodeForFileInChunkCss");
     // `defer trace.end()` — RAII; Drop ends the trace.
@@ -30,19 +36,18 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     let arena = worker.arena();
     let mut allocating_writer: Vec<u8> = Vec::new();
 
-    let Content::Css(css_content) = &chunk.content else {
-        unreachable!("generateCompileResultForCssChunk called on non-CSS chunk");
-    };
-    let order = &css_content.imports_in_chunk_in_order;
     let css_import = &order[imports_in_chunk_index];
     let print_error = |source_index| CompileResult::Css {
         result: Err(crate::Error::PrintError),
         source_index,
-        source_map: None,
     };
 
+    let targets = c.css_targets(match css_import.kind {
+        CssImportOrderKind::SourceIndex(source_index) => source_index.get(),
+        _ => chunk.entry_point.source_index(),
+    });
     let shared = shared_anonymous_conditions(order, imports_in_chunk_index);
-    let Ok(blocks) = shared_block_edges(c, css_import.conditions, shared, arena) else {
+    let Ok(blocks) = shared_block_edges(c, &targets, css_import.conditions, shared, arena) else {
         return print_error(Index::INVALID.get());
     };
     let conditions = &css_import.conditions[shared.before.max(shared.after)..];
@@ -57,11 +62,15 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     // TODO: make this more configurable
     let printer_options = |minify| PrinterOptions {
         minify,
-        targets: Targets::for_bundler_target(c.options.target),
+        targets,
         indent: blocks.indent,
+        legal_comments: c.options.legal_comments,
+        line_limit: c.options.line_limit,
         ..Default::default()
     };
 
+    let mut mappings = Vec::new();
+    let mut removable_rules = None;
     let source_index = match &css_import.kind {
         CssImportOrderKind::Layers(layers) => {
             let names = layers.names();
@@ -94,31 +103,45 @@ pub(crate) fn generate_compile_result_for_css_chunk(
             let sheet = c.parse_graph().css_asts[idx.get() as usize]
                 .as_deref()
                 .expect("css ast present");
-            let runs = rules_to_bundle(sheet);
+            let runs = rules_to_bundle(sheet, known_duplicates.unwrap_or_default());
             let has_rules = runs
                 .clone()
                 .flatten()
                 .any(|rule| !matches!(rule, BundlerCssRule::Ignored));
             indent_first_line(&mut allocating_writer, has_rules);
-            let parse_graph = c.parse_graph();
-            let import_info = ImportInfo {
-                import_records: &c.graph.ast.items_import_records()[idx.get() as usize],
-                ast_urls_for_css: parse_graph.ast.items_url_for_css(),
-                ast_unique_key_for_additional_file: parse_graph
-                    .input_files
-                    .items_unique_key_for_additional_file(),
-            };
-            let options = printer_options(minifies_anything(c));
+            let import_info = import_info(c, idx);
+            let mut options = printer_options(minifies_anything(c));
+            if c.options.minify_syntax && known_duplicates.is_none() {
+                removable_rules = Some(RefCell::new(Vec::with_capacity(sheet.rules.v.len())));
+                options.line_limit = 0;
+            }
             let writer = &mut allocating_writer;
             let mut printer = new_printer(c, arena, writer, &options, Some(import_info));
+            if c.options.css_source_maps != SourceMapOption::None {
+                printer.mappings = Some(&mut mappings);
+            }
             let printed = sheet.header_to_css(&mut printer, None).and_then(|()| {
                 if has_rules {
                     blocks_to_css(conditions, &mut printer, &|d| {
-                        runs.clone()
-                            .try_fold(PreviousRule::None, |previous, run| {
-                                BundlerCssRuleList::rules_to_css(run, previous, d, None)
-                            })
-                            .map(drop)
+                        let mut previous = PreviousRule::None;
+                        for rule in runs.clone().flatten() {
+                            let start = match removable_rules {
+                                Some(_) => rule.start_if_removable(d)?,
+                                None => None,
+                            };
+                            let one = core::slice::from_ref(rule);
+                            previous = BundlerCssRuleList::rules_to_css(one, previous, d, None)?;
+                            if let (Some(rules), Some(start)) = (&removable_rules, start)
+                                && let Some(index) = sheet.rules.v.element_offset(rule)
+                            {
+                                rules.borrow_mut().push(PrintedRule {
+                                    index,
+                                    text: start..d.bytes_written(),
+                                    hash: 0,
+                                });
+                            }
+                        }
+                        Ok(())
                     })
                 } else {
                     layer_order_to_css(conditions, &mut printer)
@@ -133,22 +156,41 @@ pub(crate) fn generate_compile_result_for_css_chunk(
 
     blocks.close_into(&mut allocating_writer);
     let output = allocating_writer.into_boxed_slice();
-    // Update bytesInOutput for this source in the chunk (for metafile)
-    if source_index.is_valid() && !output.is_empty() {
-        // CONCURRENCY: the key set is frozen, and other workers may update the same counter.
-        if let Some(bytes) = chunk.files_with_parts_in_chunk.get(&source_index.get()) {
-            let _ = bytes.fetch_add(output.len(), Ordering::Relaxed);
+    let removable = removable_rules.map(|rules| {
+        let mut rules = rules.into_inner();
+        for rule in &mut rules {
+            rule.hash = bun_wyhash::hash(output.get(rule.text.clone()).unwrap_or_default());
         }
-    }
+        let mappings = core::mem::take(&mut mappings);
+        Box::new(RemovableRules { rules, mappings })
+    });
     CompileResult::Css {
-        result: Ok(output),
+        result: Ok(PrintedCss {
+            removable,
+            source_map: css_source_map_chunk(
+                &output,
+                &mappings,
+                c.input_source_map(source_index.get()),
+            ),
+            code: output,
+        }),
         source_index: source_index.get(),
-        source_map: None,
     }
 }
 
 fn minifies_anything(c: &LinkerContext) -> bool {
     c.options.minify_whitespace || c.options.minify_syntax || c.options.minify_identifiers
+}
+
+fn import_info<'p>(c: &'p LinkerContext, source_index: Index) -> ImportInfo<'p> {
+    let parse_graph = c.parse_graph();
+    ImportInfo {
+        import_records: &c.graph.ast.items_import_records()[source_index.get() as usize],
+        ast_urls_for_css: c.graph.ast.items_url_for_css(),
+        ast_unique_key_for_additional_file: parse_graph
+            .input_files
+            .items_unique_key_for_additional_file(),
+    }
 }
 
 fn new_printer<'p>(
@@ -172,6 +214,7 @@ fn new_printer<'p>(
 /// The rules without the `@import`s and the `@layer` statements before the first one, which have their own `CssImportOrder` entries.
 fn rules_to_bundle<'r, 'a>(
     sheet: &'r BundlerStyleSheet<'a>,
+    duplicates: &'r [PrintedRule],
 ) -> impl Iterator<Item = &'r [BundlerCssRule<'a>]> + Clone {
     let mut rules = sheet.rules.v.as_slice();
     if !sheet.layers_pre_import.is_empty() {
@@ -183,7 +226,11 @@ fn rules_to_bundle<'r, 'a>(
             rules = rest;
         }
     }
-    rules.split(|rule| matches!(rule, BundlerCssRule::Import(_)))
+    rules.split(|rule| {
+        matches!(rule, BundlerCssRule::Import(_))
+            || (sheet.rules.v.element_offset(rule))
+                .is_some_and(|i| duplicates.binary_search_by_key(&i, |it| it.index).is_ok())
+    })
 }
 
 fn blocks_to_css<'p>(
@@ -198,6 +245,7 @@ fn blocks_to_css<'p>(
 }
 
 /// Empty blocks have no effect, but the name of a layer still sets the layer order.
+#[optimize(size)]
 fn layer_order_to_css(
     conditions: &[ImportConditionsRef],
     dest: &mut Printer,
@@ -217,9 +265,11 @@ fn layer_order_to_css(
 }
 
 /// An "@import" takes one set of conditions, so the inner ones go into nested data URL imports.
+#[optimize(size)]
 pub(crate) fn nest_external_imports<'a>(
     c: &LinkerContext<'_, 'a>,
-    log: &mut bun_ast::Log,
+    targets: &Targets,
+    log: &bun_ast::Log,
     order: &mut [CssImportOrder<'a>],
 ) {
     let arena = c.graph.arena();
@@ -229,7 +279,7 @@ pub(crate) fn nest_external_imports<'a>(
         };
         for condition in entry.conditions.iter().skip(1).rev() {
             let options = PrinterOptions {
-                targets: Targets::for_bundler_target(c.options.target),
+                targets: *targets,
                 minify: minifies_anything(c),
                 ..Default::default()
             };
@@ -309,6 +359,7 @@ impl SharedBlockEdges {
 /// and every rule printer writes a block the same way.
 fn shared_block_edges(
     c: &LinkerContext,
+    targets: &Targets,
     conditions: &[ImportConditionsRef],
     SharedAnonymousConditions { before, after }: SharedAnonymousConditions,
     arena: &Arena,
@@ -340,7 +391,7 @@ fn shared_block_edges(
     let outer_indent = indent_of(&conditions[..outer]);
     let printer_options = PrinterOptions {
         minify,
-        targets: Targets::for_bundler_target(c.options.target),
+        targets: *targets,
         indent: outer_indent,
         ..Default::default()
     };

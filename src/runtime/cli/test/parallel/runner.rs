@@ -15,6 +15,8 @@ use bun_resolver::fs::FileSystem;
 use bun_sys::Fd;
 use bun_test_schedule::{Schedule, Steal, TestFile};
 
+use bun_uws_sys::thunk::ExtSlot;
+
 use super::aggregate;
 use super::channel::Channel;
 use super::coordinator::{Coordinator, abort_handler};
@@ -45,7 +47,7 @@ const WORKER_ID_VARIABLES: [&[u8]; 4] = [
 /// Vitest sets these even without workers. JEST_WORKER_ID stays unset because libraries use it to detect Jest.
 pub(crate) fn set_ids_without_workers(env: &mut bun_dotenv::Loader) {
     for name in [b"VITEST_POOL_ID".as_slice(), b"VITEST_WORKER_ID"] {
-        let _ = env.map.put(name, b"1");
+        env.map.put(name, b"1");
     }
 }
 
@@ -68,7 +70,7 @@ pub(crate) fn run_as_coordinator(
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
         for name in WORKER_ID_VARIABLES {
-            let _ = env.map.put(name, b"1");
+            env.map.put(name, b"1");
         }
         return Ok(false);
     }
@@ -76,7 +78,7 @@ pub(crate) fn run_as_coordinator(
     // Workers' stderr is a pipe; have them format with ANSI when we will be
     // rendering to a color terminal so streamed lines match serial output.
     if Output::enable_ansi_colors_stderr() {
-        let _ = env.map.put(b"FORCE_COLOR", b"1");
+        env.map.put(b"FORCE_COLOR", b"1");
     }
     // Each worker gets a unique JEST_WORKER_ID / BUN_TEST_WORKER_ID (1-indexed,
     // matching Jest) so tests can pick distinct ports/databases. Serialize the
@@ -88,7 +90,7 @@ pub(crate) fn run_as_coordinator(
         let mut id = Vec::new();
         write!(&mut id, "{}", i + 1).unwrap();
         for name in WORKER_ID_VARIABLES {
-            let _ = env.map.put(name, &id);
+            env.map.put(name, &id);
         }
         envps.push(env.map.to_envp());
     }
@@ -165,7 +167,6 @@ pub(crate) fn run_as_coordinator(
 
     let abort_guard = abort_handler::install();
 
-    vm.event_loop().ensure_waker();
     crate::cli::run_compiled::log_step_of_test_run(format_args!("the coordinator is set up"));
     vm.run_with_api_lock(|| coord.drive(&abort_guard));
     reporter.timings.set(coord.timings.take());
@@ -370,6 +371,13 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--experimental-http3-fetch",
         runtime.experimental_http3_fetch,
     );
+    argv.option(
+        "--dns-result-order",
+        Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
+    );
+    opts.flags_for_workers
+        .iter()
+        .for_each(|flag| argv.push(flag));
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {
@@ -392,9 +400,9 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         ] {
             argv.option(name, unless_empty(value).map(BStr::new));
         }
-        argv.option("--jsx-runtime", Some(jsx_runtime_tag_name(jsx.runtime)));
-        argv.flag("--jsx-side-effects", jsx.side_effects);
+        argv.option("--jsx-runtime", jsx_runtime_tag_name(jsx.runtime));
     }
+    argv.flag("--jsx-side-effects", args.jsx_side_effects);
     argv.flag("--coverage", opts.coverage.enabled);
     argv.option("--environment", opts.environment.map(|it| it.name()));
     argv.option("--globals", opts.globals.map(|it| it.name()));
@@ -403,13 +411,12 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     Ok(argv)
 }
 
-/// Local shim for `@tagName(jsx.runtime)`.
-fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> &'static str {
+fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> Option<&'static str> {
     use bun_options_types::schema::api::JsxRuntime as J;
     match r {
-        J::Automatic => "automatic",
-        J::Classic => "classic",
-        J::_none => "_none",
+        J::Automatic => Some("automatic"),
+        J::Classic => Some("classic"),
+        J::_none => None,
     }
 }
 
@@ -419,7 +426,7 @@ fn jsx_runtime_tag_name(r: bun_options_types::schema::api::JsxRuntime) -> &'stat
 /// through, async dispose, etc.) gets to run, and on macOS — where there's no
 /// PDEATHSIG — coordinator death surfaces as channel close. Same `Channel`
 /// abstraction as the coordinator side: usockets over the socketpair on POSIX,
-/// `uv.Pipe` over the inherited duplex named-pipe on Windows.
+/// the inherited duplex pipe on Windows.
 #[derive(Default)]
 pub(crate) struct CoordinatorLink {
     channel: Channel,
@@ -536,10 +543,10 @@ impl RunningFile {
 fn run_files(
     reporter: &'static CommandLineReporter,
     vm: &VirtualMachine,
-    link: &CoordinatorLink,
+    link: &'static CoordinatorLink,
 ) -> u32 {
-    let end = bun_sys::File::from_fd(Fd::from_uv(3));
-    if !link.channel.adopt(vm, end) {
+    let end = bun_sys::File::from_fd(Fd::from_crt(3));
+    if !Channel::adopt(ExtSlot::from(&link.channel), vm, end) {
         bun_core::pretty_errorln!("<red>error<r>: test worker failed to adopt IPC fd");
         Global::exit(1);
     }
@@ -596,6 +603,7 @@ fn run_files(
                 .bun_test_root
                 .reset_preload_for_test_isolation();
             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
         } else {
             Global::mimalloc_cleanup(false);
         }
@@ -729,8 +737,6 @@ pub(crate) fn run_as_worker(
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));
     vm.auto_killer.enabled.set(ctx.test_options.isolate);
-
-    vm.event_loop().ensure_waker();
 
     let link = reporter.worker.get_or_init(CoordinatorLink::default);
     let files_run = vm.run_with_api_lock(|| run_files(reporter, vm, link));

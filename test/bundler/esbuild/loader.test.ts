@@ -1,10 +1,32 @@
-import { describe } from "bun:test";
-import { itBundled } from "../expectBundled";
+import { describe, expect } from "bun:test";
+import { type BundlerTestBundleAPI, itBundled } from "../expectBundled";
 
 // Tests ported from:
 // https://github.com/evanw/esbuild/blob/main/internal/bundler_tests/bundler_loader_test.go
 
 // For debug, all files are written to $TEMP/bun-bundle-tests/loader
+
+/** Expects exactly these files in `/out`, each containing its text. A content hash reads `HASH`. */
+function outputs(expected: Record<string, string>) {
+  const unhash = (text: string) => text.replace(/-[a-z0-9]{8}(?=\.)/g, "-HASH");
+  return {
+    outdir: "/out",
+    outputPaths: [],
+    onAfterBundle(api: BundlerTestBundleAPI) {
+      const files = [...new Bun.Glob("**").scanSync({ cwd: api.outdir, dot: true })];
+      expect(
+        Object.fromEntries(
+          files.map(file => [unhash(file.replaceAll("\\", "/")), unhash(api.readFile("/out/" + file))]),
+        ),
+      ).toEqual(
+        Object.fromEntries(Object.entries(expected).map(([file, text]) => [file, expect.stringContaining(text)])),
+      );
+    },
+  };
+}
+
+// A smaller file is inlined into CSS.
+const largeFile = Buffer.alloc(128 * 1024, "x").toString();
 
 describe("bundler", () => {
   itBundled("loader/JSONCommonJSAndES6", {
@@ -32,7 +54,6 @@ describe("bundler", () => {
   });
 
   itBundled("loader/JSONSharedWithMultipleEntriesESBuildIssue413", {
-    todo: true,
     files: {
       "/a.js": /* js */ `
         import data from './data.json'
@@ -54,11 +75,11 @@ describe("bundler", () => {
     run: [
       {
         file: "/out/a.js",
-        stdout: 'a: {"test":123} 123 true true true true {"test":123}',
+        stdout: 'a: {"test":123} 123 true true true true {"default":{"test":123},"test":123}',
       },
       {
         file: "/out/b.js",
-        stdout: 'b: {"test":123} 123 true true true true {"test":123}',
+        stdout: 'b: {"test":123} 123 true true true true {"default":{"test":123},"test":123}',
       },
     ],
   });
@@ -142,41 +163,50 @@ describe("bundler", () => {
     },
     bundling: false,
   });
-  // itBundled("loader/JSXPreserveCapitalLetter", {
-  //   // GENERATED
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import { mustStartWithUpperCaseLetter as Test } from './foo'
-  //       console.log(<Test/>)
-  //     `,
-  //     "/foo.js": `export class mustStartWithUpperCaseLetter {}`,
-  //   },
-  // });
-  // itBundled("loader/JSXPreserveCapitalLetterMinify", {
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       import { mustStartWithUpperCaseLetter as XYYYY } from './foo'
-  //       // This should be named "Y" due to frequency analysis
-  //       console.log(<XYYYY YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY />)
-  //     `,
-  //     "/foo.js": `export class mustStartWithUpperCaseLetter {}`,
-  //   },
-  //   external: ["react"],
-  //   minifyIdentifiers: true,
-  // });
-  // itBundled("loader/JSXPreserveCapitalLetterMinifyNested", {
-  //   files: {
-  //     "/entry.jsx": /* jsx */ `
-  //       x = () => {
-  //         class RENAME_ME {} // This should be named "Y" due to frequency analysis
-  //         capture(RENAME_ME)
-  //         return <RENAME_ME YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY />
-  //       }
-  //     `,
-  //   },
-  //   external: ["react"],
-  //   minifyIdentifiers: true,
-  // });
+  itBundled("loader/JSXPreserveCapitalLetter", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import { mustStartWithUpperCaseLetter as Test } from './foo'
+        console.log(<Test/>)
+      `,
+      "/foo.js": `export class mustStartWithUpperCaseLetter {}`,
+    },
+    jsx: { runtime: "preserve" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toContain("<MustStartWithUpperCaseLetter />");
+    },
+  });
+  itBundled("loader/JSXPreserveCapitalLetterMinify", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        import { mustStartWithUpperCaseLetter as XYYYY } from './foo'
+        // This should be named "Y" due to frequency analysis
+        console.log(<XYYYY YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY />)
+      `,
+      "/foo.js": `export class mustStartWithUpperCaseLetter {}`,
+    },
+    minifyIdentifiers: true,
+    jsx: { runtime: "preserve" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toMatch(/class ([A-Z_$]) .*<\1 Y+ \/>/s);
+    },
+  });
+  itBundled("loader/JSXPreserveCapitalLetterMinifyNested", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        x = () => {
+          class RENAME_ME {} // This should be named "Y" due to frequency analysis
+          capture(RENAME_ME)
+          return <RENAME_ME YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY />
+        }
+      `,
+    },
+    minifyIdentifiers: true,
+    jsx: { runtime: "preserve" },
+    onAfterBundle(api) {
+      api.expectFile("/out.js").toMatch(/class ([A-Z_$]) .*<\1 Y+ \/>/s);
+    },
+  });
   itBundled("loader/RequireCustomExtensionString", {
     files: {
       "/entry.js": `console.log(require('./test.custom'))`,
@@ -240,7 +270,6 @@ describe("bundler", () => {
     },
   });
   itBundled("loader/JSONInvalidIdentifierES6", {
-    todo: true,
     files: {
       "/entry.js": /* js */ `
         import * as ns from './test.json'
@@ -251,9 +280,56 @@ describe("bundler", () => {
       "/test2.json": `{"invalid-identifier": true}`,
     },
     run: {
-      stdout: 'true {"invalid-identifier":true}',
+      stdout: 'true {"default":{"invalid-identifier":true},"invalid-identifier":true}',
     },
   });
+  itBundled("loader/JSONArbitraryExportNames", {
+    files: {
+      "/entry.js": /* js */ `
+        import json, { "a-b" as a, "a b" as b, "" as c, "0" as d, "😀" as e } from './test.json'
+        console.log(a === json["a-b"], b, c, d, e, (await import("./lazy.json"))["a-b"])
+      `,
+      "/test.json": `{"a-b": {}, "a b": 2, "": 3, "0": 4, "😀": 5}`,
+      "/lazy.json": Buffer.from(`{"a-b": 1, "\\ud800": 2}`),
+    },
+    splitting: true,
+    outdir: "/out",
+    run: { stdout: "true 2 3 4 5 1" },
+  });
+  itBundled("loader/JSONStringKeysAreWrittenOnce", {
+    files: {
+      "/entry.js": /* js */ `
+        const modules = [await import("./lazy.json"), ...Object.values(import.meta.glob("./eager*", { eager: true }))];
+        console.log(JSON.stringify(modules.map(it => it.default)))
+      `,
+      "/lazy.json": `{"lazy.title": 1}`,
+      "/eager.json": `{"eager.title": 2}`,
+    },
+    splitting: true,
+    outdir: "/out",
+    chunkNaming: "[name].[ext]",
+    onAfterBundle(api) {
+      const code = api.readFile("/out/lazy.js") + api.readFile("/out/entry.js");
+      expect(code.match(/\w+.title/g)).toEqual(["lazy.title", "eager.title"]);
+    },
+    run: { stdout: `[{"lazy.title":1},{"eager.title":2}]` },
+  });
+  for (const target of ["browser", "node", "bun"] as const) {
+    itBundled(`loader/BytesDynamicImport-${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./a.bin" with { type: "bytes" };
+          const ns = await import("./a.bin", { with: { type: "bytes" } });
+          const { default: b } = await import("./b.bin", { with: { type: "bytes" } });
+          console.log(Object.keys(ns).join(), ns.default === a, a.join(), b.join());
+        `,
+        "/a.bin": "ab",
+        "/b.bin": "c",
+      },
+      target,
+      run: { stdout: "default true 97,98 99" },
+    });
+  }
   itBundled("loader/JSONMissingES6", {
     files: {
       "/entry.js": `import {missing} from './test.json'`,
@@ -340,21 +416,28 @@ describe("bundler", () => {
       stdout: /^..\/image-.*\.png$/,
     },
   });
-  // itBundled("loader/FileRelativePathCSS", {
-  //   // GENERATED
-  //   files: {
-  //     "/src/entries/entry.css": /* css */ `
-  //       div {
-  //         background: url(../images/image.png);
-  //       }
-  //     `,
-  //     "/src/images/image.png": `x`,
-  //   },
-  //   outbase: "/src",
-  // });
-  return;
+  itBundled("loader/DataURLBase64URLSafeAlphabet", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from "data:text/javascript;base64,ZXhwb3J0IGRlZmF1bHQgIj4_Pn5-Pz4wIjs=";
+        console.log(a);
+      `,
+    },
+    run: { stdout: ">?>~~?>0" },
+  });
+  itBundled("loader/FileRelativePathCSS", {
+    files: {
+      "/src/entries/entry.css": /* css */ `
+        div {
+          background: url(../images/image.png);
+        }
+      `,
+      "/src/images/image.png": largeFile,
+    },
+    root: "/src",
+    ...outputs({ "entries/entry.css": `url("../image-HASH.png")`, "image-HASH.png": `x` }),
+  });
   itBundled("loader/FileRelativePathAssetNamesJS", {
-    // GENERATED
     files: {
       "/src/entries/entry.js": /* js */ `
         import x from '../images/image.png'
@@ -363,7 +446,7 @@ describe("bundler", () => {
       "/src/images/image.png": `x`,
     },
     root: "/src",
-    assetNaming: "[dir]/[name]-[hash]",
+    assetNaming: "[dir]/[name]-[hash].[ext]",
     outdir: "/out",
     outputPaths: ["/out/entries/entry.js"],
     loader: {
@@ -374,7 +457,6 @@ describe("bundler", () => {
     },
   });
   itBundled("loader/FileExtPathAssetNamesJS", {
-    // GENERATED
     files: {
       "/src/entries/entry.js": /* js */ `
         import x from '../images/image.png'
@@ -385,23 +467,24 @@ describe("bundler", () => {
       "/src/uploads/file.txt": `y`,
     },
     root: "/src",
-    assetNaming: "[ext]/[name]-[hash]",
+    assetNaming: "[ext]/[name]-[hash].[ext]",
+    loader: { ".txt": "file" },
+    ...outputs({ "entries/entry.js": `"../txt/file-HASH.txt"`, "png/image-HASH.png": `x`, "txt/file-HASH.txt": `y` }),
   });
   itBundled("loader/FileRelativePathAssetNamesCSS", {
-    // GENERATED
     files: {
       "/src/entries/entry.css": /* css */ `
         div {
           background: url(../images/image.png);
         }
       `,
-      "/src/images/image.png": `x`,
+      "/src/images/image.png": largeFile,
     },
     root: "/src",
-    assetNaming: "[dir]/[name]-[hash]",
+    assetNaming: "[dir]/[name]-[hash].[ext]",
+    ...outputs({ "entries/entry.css": `url("../images/image-HASH.png")`, "images/image-HASH.png": `x` }),
   });
   itBundled("loader/FilePublicPathJS", {
-    // GENERATED
     files: {
       "/src/entries/entry.js": /* js */ `
         import x from '../images/image.png'
@@ -410,23 +493,23 @@ describe("bundler", () => {
       "/src/images/image.png": `x`,
     },
     root: "/src",
-    publicPath: "https://example.com",
+    publicPath: "https://example.com/",
+    ...outputs({ "entries/entry.js": `"https://example.com/image-HASH.png"`, "image-HASH.png": `x` }),
   });
   itBundled("loader/FilePublicPathCSS", {
-    // GENERATED
     files: {
       "/src/entries/entry.css": /* css */ `
         div {
           background: url(../images/image.png);
         }
       `,
-      "/src/images/image.png": `x`,
+      "/src/images/image.png": largeFile,
     },
     root: "/src",
-    publicPath: "https://example.com",
+    publicPath: "https://example.com/",
+    ...outputs({ "entries/entry.css": `url("https://example.com/image-HASH.png")`, "image-HASH.png": `x` }),
   });
   itBundled("loader/FilePublicPathAssetNamesJS", {
-    // GENERATED
     files: {
       "/src/entries/entry.js": /* js */ `
         import x from '../images/image.png'
@@ -435,25 +518,28 @@ describe("bundler", () => {
       "/src/images/image.png": `x`,
     },
     root: "/src",
-    publicPath: "https://example.com",
-    assetNaming: "[dir]/[name]-[hash]",
+    publicPath: "https://example.com/",
+    assetNaming: "[dir]/[name]-[hash].[ext]",
+    ...outputs({ "entries/entry.js": `"https://example.com/images/image-HASH.png"`, "images/image-HASH.png": `x` }),
   });
   itBundled("loader/FilePublicPathAssetNamesCSS", {
-    // GENERATED
     files: {
       "/src/entries/entry.css": /* css */ `
         div {
           background: url(../images/image.png);
         }
       `,
-      "/src/images/image.png": `x`,
+      "/src/images/image.png": largeFile,
     },
     root: "/src",
-    publicPath: "https://example.com",
-    assetNaming: "[dir]/[name]-[hash]",
+    publicPath: "https://example.com/",
+    assetNaming: "[dir]/[name]-[hash].[ext]",
+    ...outputs({
+      "entries/entry.css": `url("https://example.com/images/image-HASH.png")`,
+      "images/image-HASH.png": `x`,
+    }),
   });
   itBundled("loader/FileOneSourceTwoDifferentOutputPathsJS", {
-    // GENERATED
     files: {
       "/src/entries/entry.js": `import '../shared/common.js'`,
       "/src/entries/other/entry.js": `import '../../shared/common.js'`,
@@ -465,9 +551,13 @@ describe("bundler", () => {
     },
     entryPoints: ["/src/entries/entry.js", "/src/entries/other/entry.js"],
     root: "/src",
+    ...outputs({
+      "entries/entry.js": `"../common-HASH.png"`,
+      "entries/other/entry.js": `"../../common-HASH.png"`,
+      "common-HASH.png": `x`,
+    }),
   });
   itBundled("loader/FileOneSourceTwoDifferentOutputPathsCSS", {
-    // GENERATED
     files: {
       "/src/entries/entry.css": `@import "../shared/common.css";`,
       "/src/entries/other/entry.css": `@import "../../shared/common.css";`,
@@ -476,37 +566,44 @@ describe("bundler", () => {
           background: url(common.png);
         }
       `,
-      "/src/shared/common.png": `x`,
+      "/src/shared/common.png": largeFile,
     },
     entryPoints: ["/src/entries/entry.css", "/src/entries/other/entry.css"],
     root: "/src",
+    ...outputs({
+      "entries/entry.css": `"../common-HASH.png"`,
+      "entries/other/entry.css": `"../../common-HASH.png"`,
+      "common-HASH.png": `x`,
+    }),
   });
   itBundled("loader/JSONNoBundle", {
-    // GENERATED
     files: {
       "/test.json": `{"test": 123, "invalid-identifier": true}`,
     },
     bundling: false,
+    runtimeFiles: { "/run.js": `import json, { test } from "./out.js"; console.log(JSON.stringify([json, test]))` },
+    run: { file: "/run.js", stdout: `[{"test":123,"invalid-identifier":true},123]` },
   });
   itBundled("loader/JSONNoBundleES6", {
-    // GENERATED
     files: {
       "/test.json": `{"test": 123, "invalid-identifier": true}`,
     },
     format: "esm",
-    unsupportedJSFeatures: "ArbitraryModuleNamespaceNames",
+    unsupportedJSFeatures: ["arbitrary-module-namespace-names"],
     mode: "convertformat",
   });
   itBundled("loader/JSONNoBundleES6ArbitraryModuleNamespaceNames", {
-    // GENERATED
     files: {
       "/test.json": `{"test": 123, "invalid-identifier": true}`,
     },
     format: "esm",
-    mode: "convertformat",
+    bundling: false,
+    runtimeFiles: {
+      "/run.js": `import json, { test, "invalid-identifier" as other } from "./out.js"; console.log(JSON.stringify([json, test, other]))`,
+    },
+    run: { file: "/run.js", stdout: `[{"test":123,"invalid-identifier":true},123,true]` },
   });
   itBundled("loader/JSONNoBundleCommonJS", {
-    // GENERATED
     files: {
       "/test.json": `{"test": 123, "invalid-identifier": true}`,
     },
@@ -514,7 +611,6 @@ describe("bundler", () => {
     mode: "convertformat",
   });
   itBundled("loader/JSONNoBundleIIFE", {
-    // GENERATED
     files: {
       "/test.json": `{"test": 123, "invalid-identifier": true}`,
     },
@@ -522,7 +618,6 @@ describe("bundler", () => {
     mode: "convertformat",
   });
   itBundled("loader/FileWithQueryParameter", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         // Each of these should have a separate identity (i.e. end up in the output file twice)
@@ -532,9 +627,29 @@ describe("bundler", () => {
       `,
       "/file.txt": `This is some text`,
     },
+    loader: { ".txt": "file" },
+    outdir: "/out",
+    run: { stdout: /^\.\/file-\w+\.txt\?foo \.\/file-\w+\.txt\?bar$/ },
+  });
+  itBundled("loader/SuffixInURLsOnly", {
+    files: {
+      "/entry.js": /* js */ `
+        import path from './a.txt?foo'
+        import hash from './b.svg#foo'
+        import query from './b.svg?foo'
+        import copied from './c.mjs?foo'
+        console.log(path.endsWith('.txt'), hash, query, copied)
+      `,
+      "/a.txt": `a`,
+      "/b.svg": `b`,
+      "/c.mjs": `export default new URL(import.meta.url).search`,
+    },
+    target: "node",
+    loader: { ".txt": "file", ".svg": "dataurl", ".mjs": "copy" },
+    outdir: "/out",
+    run: { stdout: "true data:image/svg+xml,b#foo data:image/svg+xml,b ?foo" },
   });
   itBundled("loader/FromExtensionWithQueryParameter", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import foo from './file.abc?query.xyz'
@@ -542,9 +657,10 @@ describe("bundler", () => {
       `,
       "/file.abc": `This should not be base64 encoded`,
     },
+    loader: { ".abc": "text", ".xyz": "base64" },
+    run: { stdout: "This should not be base64 encoded" },
   });
   itBundled("loader/DataURLTextCSS", {
-    // GENERATED
     files: {
       "/entry.css": /* css */ `
         @import "data:text/css,body{color:%72%65%64}";
@@ -553,18 +669,17 @@ describe("bundler", () => {
         @import "data:text/css;charset=UTF-8;base64,Ym9keXtiYWNrZ3JvdW5kOmJsdWV9";
       `,
     },
+    minifyWhitespace: true,
+    ...outputs({ "entry.css": `body{color:red}body{background:#00f}` }),
   });
   itBundled("loader/DataURLTextCSSCannotImport", {
-    // GENERATED
+    todo: true, // Bun resolves the path from the working directory, as `bun run` does.
     files: {
       "/entry.css": `@import "data:text/css,@import './other.css';";`,
       "/other.css": `div { should-not-be-imported: true }`,
     },
-    /* TODO FIX expectedScanLog: `<data:text/css,@import './other.css';>: ERROR: Could not resolve "./other.css"
-  `, */
   });
   itBundled("loader/DataURLTextJavaScript", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import "data:text/javascript,console.log('%31%32%33')";
@@ -573,38 +688,44 @@ describe("bundler", () => {
         import "data:text/javascript;charset=UTF-8;base64,Y29uc29sZS5sb2coMjM0KQ==";
       `,
     },
+    run: { stdout: "123\n234\n123\n234" },
   });
   itBundled("loader/DataURLTextJavaScriptCannotImport", {
-    // GENERATED
+    todo: true, // Bun resolves the path from the working directory, as `bun run` does.
     files: {
       "/entry.js": `import "data:text/javascript,import './other.js'"`,
       "/other.js": `shouldNotBeImported = true`,
     },
-    /* TODO FIX expectedScanLog: `<data:text/javascript,import './other.js'>: ERROR: Could not resolve "./other.js"
-  `, */
   });
   itBundled("loader/DataURLTextJavaScriptPlusCharacter", {
-    // GENERATED
     files: {
       "/entry.js": `import "data:text/javascript,console.log(1+2)";`,
     },
+    run: { stdout: "3" },
   });
   itBundled("loader/DataURLApplicationJSON", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import a from 'data:application/json,"%31%32%33"';
         import b from 'data:application/json;base64,eyJ3b3JrcyI6dHJ1ZX0=';
         import c from 'data:application/json;charset=UTF-8,%31%32%33';
         import d from 'data:application/json;charset=UTF-8;base64,eyJ3b3JrcyI6dHJ1ZX0=';
-        console.log([
-          a, b, c, d,
-        ])
+        console.log(JSON.stringify([a, b, c, d]))
       `,
     },
+    run: { stdout: `["123",{"works":true},123,{"works":true}]` },
+  });
+  itBundled("loader/DataURLWithTypeTextOrBytes", {
+    files: {
+      "/entry.js": /* js */ `
+        import a from 'data:text/javascript,fail()' with { type: 'text' };
+        import b from 'data:application/json,1' with { type: 'bytes' };
+        console.log(a, b[0])
+      `,
+    },
+    run: { stdout: "fail() 49" },
   });
   itBundled("loader/DataURLUnknownMIME", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import a from 'data:some/thing;what,someData%31%32%33';
@@ -612,58 +733,81 @@ describe("bundler", () => {
         console.log(a, b)
       `,
     },
+    ...outputs({
+      "entry.js": `import a from "data:some/thing;what,someData%31%32%33";\nimport b from "data:other/thing;stuff;base64,c29tZURhdGEyMzQ=";`,
+    }),
+  });
+  const mimeTypes = Object.entries({
+    css: "text/css;charset=utf-8",
+    eot: "application/vnd.ms-fontobject",
+    gif: "image/gif",
+    htm: "text/html;charset=utf-8",
+    html: "text/html;charset=utf-8",
+    jpeg: "image/jpeg",
+    jpg: "image/jpeg",
+    js: "text/javascript;charset=utf-8",
+    json: "application/json;charset=utf-8",
+    md: "text/markdown;charset=utf-8",
+    mjs: "text/javascript;charset=utf-8",
+    mp3: "audio/mpeg",
+    otf: "font/otf",
+    pdf: "application/pdf",
+    png: "image/png",
+    svg: "image/svg+xml",
+    ttf: "font/ttf",
+    wasm: "application/wasm",
+    webp: "image/webp",
+    woff: "font/woff",
+    woff2: "font/woff2",
+    xml: "application/xml",
+    unknown: "text/plain;charset=utf-8",
   });
   itBundled("loader/DataURLExtensionBasedMIME", {
-    // GENERATED
     files: {
-      "/entry.foo": /* foo */ `
-        export { default as css }   from "./example.css"
-        export { default as eot }   from "./example.eot"
-        export { default as gif }   from "./example.gif"
-        export { default as htm }   from "./example.htm"
-        export { default as html }  from "./example.html"
-        export { default as jpeg }  from "./example.jpeg"
-        export { default as jpg }   from "./example.jpg"
-        export { default as js }    from "./example.js"
-        export { default as json }  from "./example.json"
-        export { default as mjs }   from "./example.mjs"
-        export { default as otf }   from "./example.otf"
-        export { default as pdf }   from "./example.pdf"
-        export { default as png }   from "./example.png"
-        export { default as sfnt }  from "./example.sfnt"
-        export { default as svg }   from "./example.svg"
-        export { default as ttf }   from "./example.ttf"
-        export { default as wasm }  from "./example.wasm"
-        export { default as webp }  from "./example.webp"
-        export { default as woff }  from "./example.woff"
-        export { default as woff2 } from "./example.woff2"
-        export { default as xml }   from "./example.xml"
-      `,
-      "/example.css": `css`,
-      "/example.eot": `eot`,
-      "/example.gif": `gif`,
-      "/example.htm": `htm`,
-      "/example.html": `html`,
-      "/example.jpeg": `jpeg`,
-      "/example.jpg": `jpg`,
-      "/example.js": `js`,
-      "/example.json": `json`,
-      "/example.mjs": `mjs`,
-      "/example.otf": `otf`,
-      "/example.pdf": `pdf`,
-      "/example.png": `png`,
-      "/example.sfnt": `sfnt`,
-      "/example.svg": `svg`,
-      "/example.ttf": `ttf`,
-      "/example.wasm": `wasm`,
-      "/example.webp": `webp`,
-      "/example.woff": `woff`,
-      "/example.woff2": `woff2`,
-      "/example.xml": `xml`,
+      "/entry.ts": mimeTypes.map(([ext]) => `console.log(require("./example.${ext}"))`).join("\n"),
+      ...Object.fromEntries(mimeTypes.map(([ext]) => [`/example.${ext}`, ext])),
     },
+    loader: Object.fromEntries(mimeTypes.map(([ext]) => [`.${ext}`, "dataurl" as const])),
+    run: { stdout: mimeTypes.map(([ext, type]) => `data:${type},${ext}`).join("\n") },
   });
+  itBundled("loader/DataURLHashSuffixIssue4370", {
+    files: {
+      "/entry.css": `a { clip-path: url(./a.svg#x) } b { background: url(./b.png) } c { background: url(./c.bin) }`,
+      "/a.svg": `<svg id='x'/>`,
+      "/b.png": `b`,
+      "/c.bin": `c`,
+    },
+    loader: { ".svg": "dataurl", ".png": "base64", ".bin": "binary" },
+    minifyWhitespace: true,
+    ...outputs({
+      "entry.css": `a{clip-path:url("data:image/svg+xml,<svg id='x'/>#x")}b{background:url(data:image/png;base64,Yg==)}c{background:url(data:application/octet-stream;base64,Yw==)}`,
+    }),
+  });
+  for (const target of ["browser", "node", "bun"] as const) {
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, i) => 255 - i));
+    itBundled(`loader/BinaryCommonJSAndES6+${target}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./a.bin";
+          import b from "./b.bin";
+          import unused from "./unused.bin";
+          var Uint8Array = x => x.constructor.name + ":" + x;
+          console.log([a, b, require("./c.bin"), require("./d.bin")].map(Uint8Array).join(" "));
+        `,
+        "/a.bin": bytes,
+        "/b.bin": "ab",
+        "/c.bin": "abc",
+        "/d.bin": "",
+        "/unused.bin": "unused",
+      },
+      target,
+      loader: { ".bin": "binary" },
+      banner: target === "node" ? "delete Uint8Array.fromBase64;" : undefined,
+      onAfterBundle: api => api.expectFile("/out.js").not.toContain(btoa("unused")),
+      run: { stdout: `Uint8Array:${[...bytes]} Uint8Array:97,98 Uint8Array:97,98,99 Uint8Array:` },
+    });
+  }
   itBundled("loader/DataURLBase64VsPercentEncoding", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import a from './shouldUsePercent_1.txt'
@@ -677,24 +821,30 @@ describe("bundler", () => {
           d,
         )
       `,
-      "/shouldUsePercent_1.txt": `\n\n\n`,
-      "/shouldUsePercent_2.txt": `\n\n\n\n`,
-      "/shouldUseBase64_1.txt": `\n\n\n\n\n`,
-      "/shouldUseBase64_2.txt": `\n\n\n\n\n\n`,
+      "/shouldUsePercent_1.txt": Buffer.alloc(3, "\n"),
+      "/shouldUsePercent_2.txt": Buffer.alloc(4, "\n"),
+      "/shouldUseBase64_1.txt": Buffer.alloc(5, "\n"),
+      "/shouldUseBase64_2.txt": Buffer.alloc(6, "\n"),
+    },
+    loader: { ".txt": "dataurl" },
+    run: {
+      stdout: [",%0A%0A%0A", ",%0A%0A%0A%0A", ";base64,CgoKCgo=", ";base64,CgoKCgoK"]
+        .map(data => "data:text/plain;charset=utf-8" + data)
+        .join(" "),
     },
   });
   itBundled("loader/DataURLBase64InvalidUTF8", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import a from './binary.txt'
         console.log(a)
       `,
-      "/binary.txt": `\xFF`,
+      "/binary.txt": Buffer.from([0xff]),
     },
+    loader: { ".txt": "dataurl" },
+    run: { stdout: "data:text/plain;charset=utf-8;base64,/w==" },
   });
   itBundled("loader/DataURLEscapePercents", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import a from './percents.txt'
@@ -706,9 +856,10 @@ describe("bundler", () => {
   %, %E, %EE, %EEE
       `,
     },
+    loader: { ".txt": "dataurl" },
+    run: { stdout: "data:text/plain;charset=utf-8,%, %3, %2533, %25333%0A%, %e, %25ee, %25eee%0A%, %E, %25EE, %25EEE" },
   });
   itBundled("loader/CopyWithBundleFromJS", {
-    // GENERATED
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import x from "../assets/some.file"
@@ -717,9 +868,53 @@ describe("bundler", () => {
       "/Users/user/project/assets/some.file": `stuff`,
     },
     root: "/Users/user/project",
+    loader: { ".file": "copy" },
+    ...outputs({ "src/entry.js": `import x from "../some-HASH.file";`, "some-HASH.file": `stuff` }),
+  });
+  for (const splitting of [false, true]) {
+    itBundled(`loader/CopyKeepsEveryKindOfImport${splitting ? "+splitting" : ""}`, {
+      files: {
+        "/entry.js": /* js */ `
+          import a from "./a.json" with { type: "json" };
+          import { b } from "./reexport.js";
+          console.log([a, b, (await import("./c.mjs")).c, require("./d.cjs")].join());
+        `,
+        "/reexport.js": `export { b } from "./b.mjs"`,
+        "/a.json": `1`,
+        "/b.mjs": `export let b = 2`,
+        "/c.mjs": `export let c = 3`,
+        "/d.cjs": `module.exports = 4`,
+      },
+      target: "node",
+      splitting,
+      entryNaming: "[name].mjs",
+      loader: { ".json": "copy", ".mjs": "copy", ".cjs": "copy" },
+      ...outputs({
+        "entry.mjs": `"./a-HASH.json" with { type: "json" }`,
+        "a-HASH.json": "1",
+        "b-HASH.mjs": "2",
+        "c-HASH.mjs": "3",
+        "d-HASH.cjs": "4",
+      }),
+      run: { file: "/out/entry.mjs", runtime: "node", stdout: "1,2,3,4" },
+    });
+  }
+  itBundled("loader/CopyWithAtImport", {
+    files: { "/entry.css": `@import "./a.copy" print; b { color: red }`, "/a.copy": `a{}` },
+    loader: { ".copy": "copy" },
+    ...outputs({ "entry.css": `@import "./a-HASH.copy" print;`, "a-HASH.copy": `a{}` }),
+  });
+  itBundled("loader/NamesOfLoadersAreNotExtensions", {
+    files: {
+      "/entry.js": `console.log(require("./a.copy"), require("./a.empty"), require("./a.binary"))`,
+      "/a.copy": "1",
+      "/a.empty": "2",
+      "/a.binary": "3",
+    },
+    outdir: "/out",
+    run: { stdout: /^\S+\.copy \S+\.empty \S+\.binary$/ },
   });
   itBundled("loader/CopyWithBundleFromCSS", {
-    // GENERATED
     files: {
       "/Users/user/project/src/entry.css": /* css */ `
         body {
@@ -729,9 +924,10 @@ describe("bundler", () => {
       "/Users/user/project/assets/some.file": `stuff`,
     },
     root: "/Users/user/project",
+    loader: { ".file": "copy" },
+    ...outputs({ "src/entry.css": `url("../some-HASH.file")`, "some-HASH.file": `stuff` }),
   });
   itBundled("loader/CopyWithBundleEntryPoint", {
-    // GENERATED
     files: {
       "/Users/user/project/src/entry.js": /* js */ `
         import x from "../assets/some.file"
@@ -750,19 +946,23 @@ describe("bundler", () => {
       "/Users/user/project/assets/some.file",
     ],
     root: "/Users/user/project",
+    loader: { ".file": "copy" },
+    ...outputs({
+      "src/entry.js": `import x from "../assets/some.file";`,
+      "src/entry.css": `url("../assets/some.file")`,
+      "assets/some.file": `stuff`,
+    }),
   });
   itBundled("loader/CopyWithTransform", {
-    // GENERATED
     files: {
-      "/Users/user/project/src/entry.js": `console.log('entry')`,
       "/Users/user/project/assets/some.file": `stuff`,
     },
-    entryPoints: ["/Users/user/project/src/entry.js", "/Users/user/project/assets/some.file"],
     root: "/Users/user/project",
-    mode: "passthrough",
+    bundling: false,
+    loader: { ".file": "copy" },
+    ...outputs({ "assets/some.file": `stuff` }),
   });
   itBundled("loader/CopyWithFormat", {
-    // GENERATED
     files: {
       "/Users/user/project/src/entry.js": `console.log('entry')`,
       "/Users/user/project/assets/some.file": `stuff`,
@@ -770,39 +970,68 @@ describe("bundler", () => {
     entryPoints: ["/Users/user/project/src/entry.js", "/Users/user/project/assets/some.file"],
     format: "iife",
     root: "/Users/user/project",
-    mode: "convertformat",
+    loader: { ".file": "copy" },
+    ...outputs({ "src/entry.js": `console.log("entry")`, "assets/some.file": `stuff` }),
   });
   itBundled("loader/JSXAutomaticNoNameCollision", {
-    // GENERATED
     files: {
       "/entry.jsx": /* jsx */ `
         import { Link } from "@remix-run/react"
-        const x = <Link {...y} key={z} />
+        console.log(<Link {...{}} key="z" />)
       `,
     },
     format: "cjs",
-    mode: "convertformat",
+    external: ["*"],
+    bundleWarnings: {
+      "/entry.jsx": [`"key" prop after a {...spread} is deprecated in JSX. Falling back to classic runtime.`],
+    },
+    runtimeFiles: {
+      "/node_modules/@remix-run/react/index.js": `exports.Link = "Link"`,
+      "/node_modules/react/index.js": `exports.createElement = (tag, props) => tag + " " + props.key`,
+    },
+    run: { stdout: "Link z" },
   });
   itBundled("loader/AssertTypeJSONWrongLoader", {
-    // GENERATED
     files: {
-      "/entry.js": `import foo from './foo.json' assert { type: 'json' }`,
+      "/entry.js": `import foo from './foo.json' assert { type: 'json' }; console.log(JSON.stringify(foo))`,
+      "/foo.json": `[1]`,
+    },
+    // esbuild reports an error. Bun takes `assert` for `with`, which overrides the loader.
+    loader: { ".json": "js" },
+    run: { stdout: "[1]" },
+  });
+  itBundled("loader/WithBadTypeOrAttribute", {
+    backend: "cli",
+    files: {
+      "/entry.js": /* js */ `
+        import './foo.json' with { type: '' }
+        import './foo.json' with { type: 'garbage' }
+        import './foo.json' with { '': 'json' }
+        import('./foo.json', { with: { garbage: 'json' } })
+        import 'external' with { garbage: 'json' }
+        import 'pkg'
+      `,
+      "/node_modules/pkg/index.js": `import '../../foo.json' with { type: 'garbage' }`,
       "/foo.json": `{}`,
     },
-    /* TODO FIX expectedScanLog: `entry.js: ERROR: The file "foo.json" was loaded with the "js" loader
-  entry.js: NOTE: This import assertion requires the loader to be "json" instead:
-  NOTE: You need to either reconfigure esbuild to ensure that the loader for this file is "json" or you need to remove this import assertion.
-  `, */
+    external: ["external"],
+    bundleWarnings: {
+      "/entry.js": [
+        `Importing with a type attribute of "" is not supported`,
+        `Importing with a type attribute of "garbage" is not supported`,
+        `Importing with the "" attribute is not supported`,
+        `Importing with the "garbage" attribute is not supported`,
+      ],
+    },
   });
   itBundled("loader/EmptyLoaderJS", {
-    // GENERATED
     files: {
       "/entry.js": /* js */ `
         import './a.empty'
         import * as ns from './b.empty'
         import def from './c.empty'
         import { named } from './d.empty'
-        console.log(ns, def, named)
+        console.log(typeof ns, def, named)
       `,
       "/a.empty": `throw 'FAIL'`,
       "/b.empty": `throw 'FAIL'`,
@@ -810,12 +1039,16 @@ describe("bundler", () => {
       "/d.empty": `throw 'FAIL'`,
     },
     sourceMap: "external",
-    metafile: true,
-    /* TODO FIX expectedCompileLog: `entry.js: WARNING: Import "named" will always be undefined because the file "d.empty" has no exports
-  `, */
+    backend: "cli",
+    loader: { ".empty": "empty" },
+    outdir: "/out",
+    bundleWarnings: {
+      "/entry.js": [`Import "named" will always be undefined because the file "d.empty" has no exports`],
+    },
+    onAfterBundle: api => api.expectFile("/out/entry.js.map").not.toContain("FAIL"),
+    run: { stdout: "object {} undefined" },
   });
   itBundled("loader/EmptyLoaderCSS", {
-    // GENERATED
     files: {
       "/entry.css": /* css */ `
         @import 'a.empty';
@@ -825,24 +1058,83 @@ describe("bundler", () => {
       "/b.empty": `fail`,
     },
     sourceMap: "external",
-    metafile: true,
+    loader: { ".empty": "empty" },
+    minifyWhitespace: true,
+    outdir: "/out",
+    onAfterBundle: api => api.expectFile("/out/entry.css").toStartWith("a{background:url(data:,)}"),
   });
   itBundled("loader/ExtensionlessLoaderJS", {
-    // GENERATED
     files: {
       "/entry.js": `import './what'`,
       "/what": `foo()`,
     },
+    backend: "cli",
+    loader: { "": "js" },
+    ...outputs({ "entry.js": `foo();` }),
+  });
+  itBundled("loader/ExtensionlessRequire", {
+    files: {
+      "/entry.js": /* js */ `
+        import license from "./LICENSE"
+        console.log(require("yargs/yargs")(5), license.startsWith("./LICENSE-"))
+      `,
+      "/LICENSE": `All rights reserved`,
+      "/node_modules/yargs/package.json": `{ "type": "module", "exports": { "./yargs": [{ "require": "./yargs" }] } }`,
+      "/node_modules/yargs/yargs": `var b = 0; module.exports = a => a<b>(1)`,
+    },
+    outdir: "/out",
+    assetNaming: "[name]-[hash]",
+    run: { stdout: "false true" },
+  });
+  itBundled("loader/ExtensionlessRequireWithoutTheWordExports", {
+    files: {
+      "/entry.js": `console.log(require("pkg/this").a, require("pkg/eval").a, require("pkg/escape").a)`,
+      "/node_modules/pkg/this": `(function (g) { g.a = 1 })(this)`,
+      "/node_modules/pkg/eval": `eval("exp" + "orts.a = 2")`,
+      "/node_modules/pkg/escape": Buffer.from("\\u0065xports.a = 3"),
+    },
+    outdir: "/out",
+    run: { stdout: "1 2 3" },
+  });
+  itBundled("loader/ExtensionlessRequireOfAsset", {
+    files: {
+      "/entry.js": `console.log(require("./CNAME"), require("tool-linux-x64/bin/tool"))`,
+      "/CNAME": `example.com`,
+      "/node_modules/tool-linux-x64/bin/tool": Buffer.from("\x7fELF\x02\x01\x01\x00"),
+    },
+    outdir: "/out",
+    assetNaming: "[name]",
+    run: { stdout: "./CNAME ./tool" },
+  });
+  itBundled("loader/ExtensionlessRequireOfText", {
+    files: {
+      "/entry.js": /* js */ `
+        console.log(require("pkg/LICENSE"), require("pkg/VERSION"), require("pkg/README"), require("pkg/sh"), require("pkg/cli"))
+        console.log(require("pkg/cjs").a, require("pkg/esm").a, require("pkg/redirect").a)
+      `,
+      "/node_modules/pkg/LICENSE": `All rights reserved`,
+      "/node_modules/pkg/VERSION": `1.0`,
+      "/node_modules/pkg/README": `module.exports = require("pkg")\nis how to use it`,
+      "/node_modules/pkg/sh": `#!/bin/sh\nexport A=1`,
+      "/node_modules/pkg/cli": `#!/usr/bin/env node\nrequire("missing")`,
+      "/node_modules/pkg/cjs": `exports.a = 1`,
+      "/node_modules/pkg/esm": `export const a = 2`,
+      "/node_modules/pkg/redirect": `module.exports = require("./cjs")`,
+    },
+    outdir: "/out",
+    assetNaming: "[name]",
+    run: { stdout: "./LICENSE ./VERSION ./README ./sh ./cli\n1 2 1" },
   });
   itBundled("loader/ExtensionlessLoaderCSS", {
-    // GENERATED
     files: {
       "/entry.css": `@import './what';`,
       "/what": `.foo { color: red }`,
     },
+    backend: "cli",
+    loader: { "": "css" },
+    ...outputs({ "entry.css": `color: red` }),
   });
   itBundled("loader/CopyEntryPointAdvanced", {
-    // GENERATED
     files: {
       "/project/entry.js": /* js */ `
         import xyz from './xyz.copy'
@@ -851,49 +1143,48 @@ describe("bundler", () => {
       "/project/TEST FAILED.copy": `some stuff`,
       "/project/xyz.copy": `more stuff`,
     },
-    /* TODO FIX entryPathsAdvanced: []bundler.EntryPoint{
-  			{
-  				InputPath:                "/project/entry.js",
-  				OutputPath:               "js/input/path",
-  				InputPathInFileNamespace: true,
-  			},
-  			{
-  				InputPath:                "/project/TEST FAILED.copy",
-  				OutputPath:               "copy/input/path",
-  				InputPathInFileNamespace: true,
-  			},
-  		}, */
+    loader: { ".copy": "copy" },
+    entryPointsAdvanced: [
+      { input: "/project/entry.js", output: "js/input/path" },
+      { input: "/project/TEST FAILED.copy", output: "copy/input/path" },
+    ],
   });
   itBundled("loader/CopyUseIndex", {
-    // GENERATED
     files: {
       "/Users/user/project/src/index.copy": `some stuff`,
     },
+    loader: { ".copy": "copy" },
+    ...outputs({ "index.copy": `some stuff` }),
   });
   itBundled("loader/CopyExplicitOutputFile", {
-    // GENERATED
     files: {
       "/project/TEST FAILED.copy": `some stuff`,
     },
     outfile: "/out/this.worked",
+    backend: "cli",
+    loader: { ".copy": "copy" },
+    onAfterBundle: api => api.expectFile("/out/this.worked").toBe("some stuff"),
   });
   itBundled("loader/CopyStartsWithDotAbsPath", {
-    // GENERATED
     files: {
       "/project/src/.htaccess": `some stuff`,
       "/project/src/entry.js": `some.stuff()`,
       "/project/src/.ts": `foo as number`,
     },
     entryPoints: ["/project/src/.htaccess", "/project/src/entry.js", "/project/src/.ts"],
+    loader: { ".htaccess": "copy" },
+    ...outputs({ ".htaccess": `some stuff`, "entry.js": `some.stuff();`, ".js": `foo;` }),
   });
   itBundled("loader/CopyStartsWithDotRelPath", {
-    // GENERATED
     files: {
-      "/project/src/.htaccess": `some stuff`,
-      "/project/src/entry.js": `some.stuff()`,
-      "/project/src/.ts": `foo as number`,
+      "/.htaccess": `some stuff`,
+      "/entry.js": `some.stuff()`,
+      "/.ts": `foo as number`,
     },
-    entryPoints: ["./.htaccess", "./entry.js", "./.ts"],
-    /* TODO FIX absWorkingDir: "/project/src", */
+    entryPoints: [],
+    backend: "cli",
+    entryPointsRaw: ["./.htaccess", "./entry.js", "./.ts"],
+    loader: { ".htaccess": "copy" },
+    ...outputs({ ".htaccess": `some stuff`, "entry.js": `some.stuff();`, ".js": `foo;` }),
   });
 });

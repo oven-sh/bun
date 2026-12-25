@@ -1,5 +1,3 @@
-use core::ptr::NonNull;
-
 use bun_alloc as allocators;
 use bun_core::Generation;
 use bun_core::feature_flags as FeatureFlags;
@@ -10,113 +8,27 @@ use crate::package_json::PackageJSON;
 use crate::tsconfig_json::TSConfigJSON;
 
 pub use allocators::IndexType;
-use allocators::{NOT_FOUND, UNASSIGNED};
 
 pub type Index = IndexType;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// DirInfoRef — arena handle into the DirInfo BSSMap singleton.
-//
-// Resolver code threads `*mut DirInfo` pervasively and
-// open-coded `unsafe { &*dir_info }` at ~50 read sites. The BSSMap backing
-// store is process-lifetime and append-only (slots are never freed), so a
-// `Copy` handle that
-// `Deref`s to `&DirInfo` is sound: the pointee outlives every holder, and no
-// `&mut DirInfo` is ever materialized concurrently with a read — writes happen
-// only inside `dir_info_uncached` while filling a freshly-`put` slot, before
-// any handle to that slot escapes. All access is additionally serialized under
-// the resolver mutex.
-//
-// `as_ptr()` exposes the raw `*mut` for the few callers that still need it
-// (the `dir_info_uncached` fill path and `MatchResult.dir_info` round-trip).
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Non-owning, `Copy` handle to a `DirInfo` slot in the BSSMap singleton.
-/// `Deref<Target = DirInfo>` so call sites read `dir.abs_path` instead of
-/// `unsafe { &*dir }.abs_path`.
-///
-/// Wraps [`bun_ptr::BackRef`] (the canonical non-owning back-reference type)
-/// rather than open-coding `NonNull` + `unsafe as_ref` here: the BSSMap
-/// singleton strictly outlives every `DirInfoRef` (slots are never freed),
-/// which is exactly the `BackRef` invariant, so the deref `unsafe` lives once
-/// in `BackRef::get` instead of being re-derived per wrapper type.
-#[repr(transparent)]
-#[derive(Copy, Clone)]
-pub struct DirInfoRef(bun_ptr::BackRef<DirInfo, bun_ptr::Mut>);
-
-impl DirInfoRef {
-    /// Wrap a raw BSSMap slot pointer.
-    ///
-    /// # Safety
-    /// `p` must be non-null and point to a `DirInfo` slot owned by the
-    /// process-lifetime BSSMap singleton (`HashMap` below) — i.e. obtained
-    /// from `BSSMapInner::put` / `at_index`. The slot must remain live for
-    /// the entire lifetime of every copy of the returned handle (always true
-    /// for BSSMap slots: they are never individually freed).
-    #[inline]
-    pub(crate) const unsafe fn from_raw(p: *mut DirInfo) -> Self {
-        // SAFETY: caller contract — `p` is a non-null BSSMap slot that
-        // outlives every copy of the handle (the `BackRef` invariant).
-        DirInfoRef(unsafe { bun_ptr::BackRef::from_raw_mut(p) })
-    }
-
-    /// Wrap a BSSMap slot reference. Safe: a `&mut DirInfo` obtained from
-    /// `BSSMapInner::at_index`/`put` is by construction a non-null slot in the
-    /// process-lifetime BSSMap singleton — exactly the [`from_raw`] contract.
-    /// Centralizes the per-site `from_raw(ptr::from_mut(d))` open-coding at
-    /// every `at_index` call.
-    #[inline]
-    pub(crate) fn from_slot(slot: &mut DirInfo) -> Self {
-        DirInfoRef(bun_ptr::BackRef::new_mut(slot))
-    }
-}
-
-impl core::ops::Deref for DirInfoRef {
-    type Target = DirInfo;
-    #[inline]
-    fn deref(&self) -> &DirInfo {
-        // ARENA — `self.0` is a slot in the process-lifetime BSSMap singleton
-        // (see type-level doc). The slot is never freed and never aliased by a
-        // live `&mut DirInfo` while a `DirInfoRef` is held: writes occur only
-        // in `dir_info_uncached` against a freshly-`put` slot before any handle
-        // escapes, under the resolver mutex. The deref `unsafe` is centralised
-        // in `BackRef::get`.
-        self.0.get()
-    }
-}
-
-impl core::fmt::Debug for DirInfoRef {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("DirInfoRef").field(&self.0.as_ptr()).finish()
-    }
-}
+/// A value in [`hash_map_instance`]: immutable and never freed.
+pub type DirInfoRef = &'static DirInfo;
 
 pub struct DirInfo {
     // These objects are immutable, so we can just point to the parent directory
     // and avoid having to lock the cache again
-    pub(crate) parent: Index,
+    pub(crate) parent: Option<DirInfoRef>,
 
     // A pointer to the enclosing dirInfo with a valid "browser" field in
     // package.json. We need this to remap paths after they have been resolved.
-    pub(crate) enclosing_browser_scope: Index,
-    // lifetime — `&'static` borrows below are ARENA-backed (the
-    // resolver-owned PackageJSON/TSConfigJSON caches outlive every DirInfo).
-    // Read-only fields (`package_json_for_browser_field`,
-    // `enclosing_tsconfig_json`) are `Option<&'static T>`.
-    // Fields with write sites are `Option<NonNull<T>>` so
-    // mut-provenance from the allocation site is preserved through to the
-    // write/drop sites (a `*const→*mut` cast there would be UB under Stacked
-    // Borrows). Read sites use the `.package_json()` / `.tsconfig_json()` /
-    // `.package_json_for_dependencies()` accessors.
-    pub(crate) package_json_for_browser_field: Option<&'static PackageJSON>,
+    pub(crate) parent_browser_scope: Option<DirInfoRef>,
+    // The `&'static` manifests below are leaked boxes.
     pub(crate) enclosing_tsconfig_json: Option<&'static TSConfigJSON>,
 
     /// package.json used for bundling
     /// it's the deepest one in the hierarchy with a "name" field
     /// or, if using `bun run`, the name field is optional
     /// https://github.com/oven-sh/bun/issues/229
-    // No write site exists in any caller — kept `Option<&'static>` for
-    // ergonomics. If a write is ever added, retype to `Option<NonNull<_>>`.
     pub enclosing_package_json: Option<&'static PackageJSON>,
 
     /// The nearest package.json in this directory or above it, with or without
@@ -127,20 +39,15 @@ pub struct DirInfo {
     /// skips a nameless package.json.
     pub package_json_for_module_type: Option<&'static PackageJSON>,
 
-    // `NonNull` (not `&'static`) so `enqueue_dependency_to_resolve` can write
-    // `package_manager_package_id` back through it without a const→mut
-    // provenance cast. Read via `.package_json_for_dependencies()`.
-    pub(crate) package_json_for_dependencies: Option<NonNull<PackageJSON>>,
+    pub(crate) package_json_for_dependencies: Option<&'static PackageJSON>,
 
     // lifetime — slice into BSS-backed path storage; never individually freed
     pub abs_path: &'static [u8],
     pub(crate) entries: Index,
     /// Is there a "package.json" file?
-    // `NonNull` (not `&'static`) preserves mut-provenance. Read via `.package_json()`.
-    pub package_json: Option<NonNull<PackageJSON>>,
+    pub package_json: Option<&'static PackageJSON>,
     /// Is there a "tsconfig.json" file in this directory or a parent directory?
-    // `NonNull` (not `&'static`) preserves mut-provenance. Read via `.tsconfig_json()`.
-    pub(crate) tsconfig_json: Option<NonNull<TSConfigJSON>>,
+    pub(crate) tsconfig_json: Option<&'static TSConfigJSON>,
     /// If non-empty, this is the real absolute path resolving any symlinks
     // lifetime — slice into BSS-backed path storage; never individually freed
     pub abs_real_path: &'static [u8],
@@ -151,9 +58,8 @@ pub struct DirInfo {
 impl Default for DirInfo {
     fn default() -> Self {
         Self {
-            parent: NOT_FOUND,
-            enclosing_browser_scope: NOT_FOUND,
-            package_json_for_browser_field: None,
+            parent: None,
+            parent_browser_scope: None,
             enclosing_tsconfig_json: None,
             enclosing_package_json: None,
             package_json_for_module_type: None,
@@ -168,18 +74,45 @@ impl Default for DirInfo {
     }
 }
 
-/// Dereference an arena-interned `NonNull<T>` to `&'static T`.
-///
-/// Single deref site for the three `Option<NonNull<_>>` read accessors on
-/// [`DirInfo`] (`package_json` / `package_json_for_dependencies` /
-/// `tsconfig_json`). The pointee is interned in the resolver's process-lifetime
-/// PackageJSON / TSConfigJSON arena (see `intern_package_json` / the tsconfig
-/// merge loop); never freed for the life of the process.
-#[inline]
-fn arena_ref<T>(p: NonNull<T>) -> &'static T {
-    // SAFETY: ARENA — see fn doc; pointee is process-lifetime, never freed
-    // while a `DirInfo` reader is live.
-    unsafe { &*p.as_ptr() }
+/// What it points to is compared by address.
+impl PartialEq for DirInfo {
+    fn eq(&self, other: &Self) -> bool {
+        fn same<T>(a: Option<&T>, b: Option<&T>) -> bool {
+            a.map(core::ptr::from_ref) == b.map(core::ptr::from_ref)
+        }
+        let Self {
+            parent,
+            parent_browser_scope,
+            enclosing_tsconfig_json,
+            enclosing_package_json,
+            package_json_for_module_type,
+            package_json_for_dependencies,
+            abs_path,
+            entries,
+            package_json,
+            tsconfig_json,
+            abs_real_path,
+            flags,
+        } = *self;
+        same(parent, other.parent)
+            && same(parent_browser_scope, other.parent_browser_scope)
+            && same(enclosing_tsconfig_json, other.enclosing_tsconfig_json)
+            && same(enclosing_package_json, other.enclosing_package_json)
+            && same(
+                package_json_for_module_type,
+                other.package_json_for_module_type,
+            )
+            && same(
+                package_json_for_dependencies,
+                other.package_json_for_dependencies,
+            )
+            && abs_path == other.abs_path
+            && entries == other.entries
+            && same(package_json, other.package_json)
+            && same(tsconfig_json, other.tsconfig_json)
+            && abs_real_path == other.abs_real_path
+            && flags == other.flags
+    }
 }
 
 impl DirInfo {
@@ -201,182 +134,60 @@ impl DirInfo {
         self.flags.contains(Flags::InsideNodeModules)
     }
 
-    /// Read-only view of `package_json`. The field stores `NonNull` to preserve
-    /// mut-provenance; callers that only read go through here.
-    #[inline]
-    pub fn package_json(&self) -> Option<&'static PackageJSON> {
-        self.package_json.map(arena_ref)
-    }
-
-    /// Read-only view of `package_json_for_dependencies`. The field stores
-    /// `NonNull` to preserve mut-provenance for the write in
-    /// `enqueue_dependency_to_resolve`;
-    /// callers that only read go through here.
-    #[inline]
-    pub(crate) fn package_json_for_dependencies(&self) -> Option<&'static PackageJSON> {
-        self.package_json_for_dependencies.map(arena_ref)
-    }
-
-    /// Read-only view of `tsconfig_json`. See `package_json()`.
-    #[inline]
-    pub fn tsconfig_json(&self) -> Option<&'static TSConfigJSON> {
-        self.tsconfig_json.map(arena_ref)
-    }
-
     pub(crate) fn get_file_descriptor(&self) -> Fd {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
-            // Scalar field read; see `get_entries_const` for the contract.
-            return self.get_entries_const().map_or(Fd::INVALID, |e| e.fd);
+            let mut entries_map = fs::FileSystem::get().fs.entries.lock();
+            return self
+                .get_cached_entries(&mut entries_map)
+                .map_or(Fd::INVALID, |e| e.fd);
         }
         Fd::INVALID
     }
 
-    /// Generation-checked listing accessor for call sites that already hold
-    /// `entries_mutex` (the mutex is non-recursive); see
-    /// [`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked). The
-    /// `DirEntry` is a slot in the BSSMap-backed `EntriesOptionMap` singleton
-    /// (ARENA — process lifetime), so a `&'static` reborrow of the
-    /// `&'static` returned by `entries_at_locked` is sound and needs no
-    /// `unsafe` here. The `.data` map must only be probed/iterated while the
-    /// lock is held; use [`get_entry`](Self::get_entry) for one-shot lookups.
-    pub fn get_entries_ref_locked(&self, generation: Generation) -> Option<&'static fs::DirEntry> {
-        fs::FileSystem::instance()
-            .fs
-            .entries_at_locked(self.entries, generation)?
+    /// Generation-checked listing; see [`EntriesMap::entries_at`](fs::EntriesMap::entries_at).
+    pub fn get_entries<'l>(
+        &self,
+        entries_map: &'l mut fs::EntriesMap,
+        generation: Generation,
+    ) -> Option<&'l fs::DirEntry> {
+        entries_map
+            .entries_at(self.entries, generation)?
             .as_entries()
     }
 
     /// Generation-checked lookup of one basename in this directory's cached
-    /// listing, performed in a single `entries_mutex` critical section. A
-    /// concurrent resolver with a newer generation rewrites the `DirEntry` in
-    /// place under that lock ([`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked)
+    /// listing, performed in a single `entries` critical section. A
+    /// concurrent resolver with another generation rewrites the `DirEntry` in
+    /// place under that lock ([`EntriesMap::entries_at`](fs::EntriesMap::entries_at)
     /// drops the old `data` map's buckets), so probing the map after the lock
-    /// is released can walk freed buckets. The returned lookup wraps a raw
-    /// pointer into the process-lifetime `EntryStore`, which stays valid after
-    /// the lock is dropped.
+    /// is released can walk freed buckets.
     pub(crate) fn get_entry(
         &self,
         generation: Generation,
         query: &[u8],
     ) -> Option<fs::EntryLookup> {
-        let rfs = &mut fs::FileSystem::instance().fs;
-        // `MutexGuard` stores the mutex by raw pointer, so holding it does not
-        // keep `rfs` borrowed.
-        let _lock = rfs.entries_mutex.lock_guard();
-        rfs.entries_at_locked(self.entries, generation)?
-            .as_entries()?
+        self.get_entries(&mut fs::FileSystem::get().fs.entries.lock(), generation)?
             .get(query)
     }
 
-    /// As-cached listing access with no generation check and no locking.
-    /// Scalar fields (`fd`, `dir`) may be read through this unlocked; the
-    /// `.data` map must only be probed/iterated while `entries_mutex` is held
-    /// (a concurrent stale-generation re-read rewrites it in place).
-    pub fn get_entries_const(&self) -> Option<&fs::DirEntry> {
-        fs::FileSystem::instance()
-            .fs
-            .entries
-            .at_index(self.entries)?
-            .as_entries()
+    /// As-cached listing access with no generation check.
+    pub fn get_cached_entries<'l>(
+        &self,
+        entries_map: &'l mut fs::EntriesMap,
+    ) -> Option<&'l fs::DirEntry> {
+        entries_map.at_index(self.entries)?.as_entries()
     }
 
-    #[inline]
-    pub(crate) fn get_parent(&self) -> Option<DirInfoRef> {
-        ref_at_index(self.parent)
-    }
-
-    /// Handle to the enclosing browser-scope `DirInfo` slot. Frequently
-    /// resolves back to *this* slot, which is why a
-    /// `Copy` arena handle (not `&mut`) is returned — overlapping shared
-    /// reads through `DirInfoRef::deref` are sound.
-    pub(crate) fn get_enclosing_browser_scope(&self) -> Option<DirInfoRef> {
-        ref_at_index(self.enclosing_browser_scope)
+    /// The enclosing browser scope, which can be this directory.
+    pub(crate) fn get_enclosing_browser_scope(&'static self) -> Option<DirInfoRef> {
+        if self.flags.contains(Flags::IsBrowserScope) {
+            return Some(self);
+        }
+        self.parent_browser_scope
     }
 }
 
-// `BSSMapInner<DirInfo, ..>` cannot host a
-// per-generic-instantiation static on stable, so the singleton pointer lives here at
-// the use site and `bun_alloc::BSSMapInner::init()` hands back the storage.
-// PORTING.md §Global mutable state: lazy singleton. `AtomicCell` over the
-// `Option<NonNull<_>>` because resolver-pool threads race on first access;
-// the load/CAS below makes the publish itself data-race-free. (The map's
-// *contents* are still guarded by the resolver mutex.)
-static DIR_INFO_MAP: bun_core::AtomicCell<Option<NonNull<HashMap>>> =
-    bun_core::AtomicCell::new(None);
-
-/// Raw pointer to the lazy DirInfo BSSMap singleton. Callers reborrow
-/// per-access under the resolver mutex — PORTING.md §Global mutable state.
-#[inline(always)]
-pub(crate) fn hash_map_instance() -> *mut HashMap {
-    if let Some(p) = DIR_INFO_MAP.load() {
-        return p.as_ptr();
-    }
-    hash_map_instance_init()
-}
-
-#[cold]
-#[inline(never)]
-fn hash_map_instance_init() -> *mut HashMap {
-    // First access: initialize and publish. Resolver init is single-threaded
-    // in practice, but use CAS so a race (if it ever happens) doesn't tear
-    // the pointer; the loser's `init()` result is leaked, which is fine for
-    // a process-lifetime BSS-backed singleton.
-    let new = HashMap::init();
-    match DIR_INFO_MAP.compare_exchange(None, Some(new)) {
-        Ok(_) => new.as_ptr(),
-        Err(existing) => existing.unwrap().as_ptr(),
-    }
-}
-
-/// Look up a `DirInfo` slot in the process-lifetime BSSMap singleton by index
-/// and wrap it as a [`DirInfoRef`]. Single `unsafe` deref site for
-/// `hash_map_instance()` index reads; `get_parent` /
-/// `get_enclosing_browser_scope` route through here so callers stay safe.
-#[inline]
-fn ref_at_index(index: Index) -> Option<DirInfoRef> {
-    // SAFETY: ARENA — `hash_map_instance()` is the never-null BSSMap singleton
-    // (process-lifetime; never freed). Resolver mutex held by caller serializes
-    // mutation. `at_index` yields a slot satisfying `DirInfoRef`'s invariant.
-    unsafe { (*hash_map_instance()).at_index(index) }.map(DirInfoRef::from_slot)
-}
-
-/// Slot pointer for `index`, derived from the raw singleton so its provenance
-/// is rooted in the `DIR_INFO_MAP` static — it survives later `&mut HashMap`
-/// retags that would pop a pointer projected through a transient borrow.
-/// Returns `None` for the `NOT_FOUND` / `UNASSIGNED` sentinels.
-///
-/// # Safety
-/// A non-sentinel `index` must have been assigned by `put` (slot initialized),
-/// and the caller must hold the resolver mutex.
-pub(crate) unsafe fn slot_ptr_at(index: Index) -> Option<*mut DirInfo> {
-    if index.index() == NOT_FOUND.index() || index.index() == UNASSIGNED.index() {
-        return None;
-    }
-    let raw = hash_map_instance();
-    if index.is_overflow() {
-        // SAFETY: assigned overflow index; resolver mutex held.
-        Some(std::ptr::from_mut::<DirInfo>(unsafe {
-            (*raw).overflow_list.at_index_mut(index)
-        }))
-    } else {
-        // SAFETY: raw place read of a `Copy` scalar.
-        let used = u32::from(unsafe { (*raw).backing_buf_used });
-        // Unconditional assert: keep the inherent `at_index` panic-on-bad-index
-        // failure mode rather than handing out an out-of-bounds pointer.
-        assert!(
-            index.index() < used,
-            "dir cache slot index {} out of bounds (used: {used})",
-            index.index(),
-        );
-        // SAFETY: in-bounds initialized slot; raw place projection keeps the
-        // static's root provenance.
-        Some(unsafe {
-            core::ptr::addr_of_mut!((*raw).backing_buf)
-                .cast::<DirInfo>()
-                .add(index.index() as usize)
-        })
-    }
-}
+bun_alloc::bss_singleton! { pub(crate) fn hash_map_instance() -> &'static HashMap }
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -386,6 +197,10 @@ bitflags::bitflags! {
         /// This directory has a node_modules subdirectory
         const HasNodeModules    = 1 << 1;
         const InsideNodeModules = 1 << 2;
+        /// The package.json of this directory has a valid "browser" field
+        const IsBrowserScope    = 1 << 3;
+        /// This directory has files that the "paths" or "baseUrl" of its installed package are for
+        const HasPackageSources = 1 << 4;
     }
 }
 impl Flags {
@@ -404,28 +219,194 @@ pub use Flags as Flag;
 // 4. Allocate onto the https://en.wikipedia.org/wiki/.bss#BSS_in_C instead of the heap, so we can avoid memory leaks
 //
 // COUNT mirrors `fs::preallocate::counts::DIR_ENTRY`.
-pub type HashMap = allocators::BSSMapInner<DirInfo, 2048, true>;
+pub type HashMap = allocators::BSSOnceMap<DirInfo, 2048>;
 
-/// Insert `value` at `result`'s slot and return a retag-durable slot pointer
-/// (see [`slot_ptr_at`]). Takes a raw map pointer, not `&mut self`: a
-/// protected `&mut` receiver would be invalidated when `slot_ptr_at` goes
-/// through the singleton's root tag.
-///
-/// # Safety
-/// `map` must be the live `hash_map_instance()` singleton and the caller must
-/// hold the resolver mutex.
-pub(crate) unsafe fn put_slot(
-    map: *mut HashMap,
-    result: &mut allocators::Result,
-    value: DirInfo,
-) -> core::result::Result<*mut DirInfo, crate::Error> {
-    debug_assert!(core::ptr::eq(
-        map.cast_const(),
-        hash_map_instance().cast_const()
-    ));
-    // SAFETY: `map` is the live singleton; resolver mutex held. The auto-ref
-    // `&mut *map` ends when `put` returns, before `slot_ptr_at` runs.
-    unsafe { (*map).put(result, value) }.map_err(crate::Error::from)?;
-    // SAFETY: `put` just assigned a non-sentinel, initialized index.
-    Ok(unsafe { slot_ptr_at(result.index) }.expect("put assigned a non-sentinel index"))
+// Tests of `bun_alloc` types: `scripts/rust-test.ts` does not run that crate.
+#[cfg(test)]
+mod tests {
+    use super::allocators::{BSSList, BSSOnceMap, BSSStringList, IndexType};
+
+    const OVERFLOWING: usize = 2 * 2048 + 8;
+
+    #[test]
+    fn list_slots_are_distinct_after_overflow() {
+        let list = BSSList::<usize, 4>::init();
+        let slots: Vec<&usize> = (0..OVERFLOWING)
+            .map(|i| &*list.append_uninit().unwrap().write(i))
+            .collect();
+        assert!(slots.into_iter().copied().eq(0..OVERFLOWING));
+    }
+
+    #[test]
+    fn string_list_moves_to_the_heap_when_the_backing_buffer_is_full() {
+        let list = BSSStringList::<4, 8>::init();
+        let too_long = list.append(&&[b'x'; 30][..]).unwrap();
+        let longest = list.append(&&[&[b'y'; 20][..], &[b'z'; 9]][..]).unwrap();
+        assert_eq!(list.as_interned(too_long), None);
+        assert_eq!(list.as_interned(&longest[19..21]), Some(&b"yz"[..]));
+        let strings: Vec<[&[u8]; 3]> = (0..OVERFLOWING)
+            .map(|i| {
+                let lower = list.append_lower_case(format!("A{i}").as_bytes());
+                let parts = list.append(&&[lower.unwrap(), b"B"][..]);
+                [lower, parts, list.append(&format_args!("C{i}"))].map(Result::unwrap)
+            })
+            .collect();
+        for (i, strings) in strings.into_iter().enumerate() {
+            let expected = [format!("a{i}"), format!("a{i}B"), format!("C{i}")];
+            assert_eq!(strings, expected.each_ref().map(String::as_bytes));
+        }
+    }
+
+    #[test]
+    fn string_list_has_no_last_block() {
+        let list = BSSStringList::<4, 8>::init();
+        assert!((0..=4 + 4096 * 2048).all(|_| list.append(&&b""[..]).is_ok()));
+    }
+
+    #[test]
+    fn dir_info_equals_only_one_that_points_to_the_same() {
+        use super::{DirInfo, Flags};
+        fn leak<T: Default>() -> Option<&'static T> {
+            Some(Box::leak(Box::default()))
+        }
+        let changes: [fn(&mut DirInfo); 12] = [
+            |it| it.parent = leak(),
+            |it| it.parent_browser_scope = leak(),
+            |it| it.enclosing_tsconfig_json = leak(),
+            |it| it.enclosing_package_json = leak(),
+            |it| it.package_json_for_module_type = leak(),
+            |it| it.package_json_for_dependencies = leak(),
+            |it| it.package_json = leak(),
+            |it| it.tsconfig_json = leak(),
+            |it| it.abs_path = Vec::leak([it.abs_path, b"a"].concat()),
+            |it| it.abs_real_path = Vec::leak([it.abs_real_path, b"a"].concat()),
+            // SAFETY: only this test thread reads the index of a key, which nothing has put.
+            |it| it.entries = unsafe { &mut *unused_map() }.get_or_put(b"a").index,
+            |it| it.flags.toggle(Flags::HasNodeModules),
+        ];
+        for (i, change) in changes.into_iter().enumerate() {
+            let (mut a, mut b) = (DirInfo::default(), DirInfo::default());
+            assert!(a == b);
+            change(&mut a);
+            assert!(a != b);
+            change(&mut b);
+            assert_eq!(a == b, i >= 8);
+        }
+    }
+
+    bun_alloc::bss_map_inner! { unused_map : usize, 4, true }
+
+    #[test]
+    fn once_map_takes_back_an_equal_value() {
+        let map = BSSOnceMap::<usize, 4>::init();
+        let first = map.put(&map.get_or_put(b"a"), 1, false).unwrap();
+        for is_missing_meanwhile in [false, true] {
+            assert!(map.remove(b"a"));
+            if is_missing_meanwhile {
+                map.mark_not_found(&map.get_or_put(b"a"));
+                assert!(map.remove(b"a"));
+            }
+            let result = map.get_or_put(b"a");
+            assert!(!result.has_checked_if_exists());
+            assert_eq!(map.removed_value(&result), Some(&1));
+            assert!(core::ptr::eq(map.put(&result, 1, false).unwrap(), first));
+            assert_eq!(map.removed_value(&result), None);
+            assert_eq!(map.get_or_put(b"a").value(), Some(&1));
+        }
+
+        assert!(map.remove(b"a"));
+        let result = map.get_or_put(b"a");
+        assert!(map.remove(b"a"));
+        let second = map.put(&result, 2, false).unwrap();
+        assert_eq!((first, second), (&1, &2));
+        let again = map.put(&map.get_or_put(b"a"), 2, false).unwrap();
+        assert!(core::ptr::eq(again, second));
+    }
+
+    #[test]
+    fn once_map_values_outlive_their_keys() {
+        let map = BSSOnceMap::<usize, 4>::init();
+        let values: Vec<&usize> = (0..OVERFLOWING)
+            .map(|i| {
+                let unknown = map.get_or_put(b"a");
+                assert!(!unknown.has_checked_if_exists());
+                let value = map.put(&unknown, i, false).unwrap();
+                assert!(core::ptr::eq(map.get_or_put(b"a").value().unwrap(), value));
+                assert!(map.remove(b"a"));
+                value
+            })
+            .collect();
+        assert!(values.into_iter().copied().eq(0..OVERFLOWING));
+        assert!(!map.remove(b"a"));
+
+        map.mark_not_found(&map.get_or_put(b"a"));
+        let not_found = map.get_or_put(b"a");
+        assert!(not_found.has_checked_if_exists() && not_found.value().is_none());
+    }
+
+    #[test]
+    fn once_map_overlapping_puts() {
+        let map = BSSOnceMap::<usize, 4>::init();
+        for (key, first, second) in [(b"a", true, false), (b"b", false, true)] {
+            let results = [map.get_or_put(key), map.get_or_put(key)];
+            map.put(&results[0], first as usize, first).unwrap();
+            assert_eq!(map.put(&results[1], second as usize, second), Ok(&1));
+            assert_eq!(map.get_or_put(key).value(), Some(&1));
+        }
+        for replace in [false, true] {
+            let result = map.get_or_put(b"c");
+            assert!(map.remove(b"c"));
+            assert_eq!(map.put(&result, 2, replace), Ok(&2));
+            assert!(!map.remove(b"c"));
+        }
+    }
+
+    #[test]
+    fn once_map_fails_after_the_last_block() {
+        let map = BSSOnceMap::<u8, 4>::init();
+        let result = map.get_or_put(b"a");
+        let count = core::iter::from_fn(|| map.put(&result, 0, true).ok()).count();
+        assert_eq!(count, 4 + 4096 * 2048);
+    }
+
+    bun_alloc::bss_map_inner! { linking_map : usize, 4, true }
+
+    #[test]
+    fn map_links_a_key_to_a_slot_that_it_has_lost() {
+        // SAFETY: no other code uses this singleton.
+        let map = unsafe { &mut *linking_map() };
+        for i in 0..8 {
+            let key = &[i as u8];
+            let mut result = map.get_or_put(key);
+            map.put(&mut result, i).unwrap();
+            let first = result.index;
+            map.put(&mut result, i + 1).unwrap();
+            assert_eq!(map.at_index(first).copied(), Some(i));
+            assert!(map.remove(key));
+            let mut result = map.get_or_put(key);
+            assert_eq!(*map.link(&mut result, first), i);
+            assert!(result.index == first);
+            assert_eq!(map.get(key).copied(), Some(i));
+        }
+    }
+
+    bun_alloc::bss_map_inner! { overflowing_map : usize, 4, true }
+
+    #[test]
+    fn map_finds_values_after_overflow() {
+        // SAFETY: no other code uses this singleton.
+        let map = unsafe { &mut *overflowing_map() };
+        let indices: Vec<IndexType> = (0..OVERFLOWING)
+            .map(|i| {
+                let mut result = map.get_or_put(i.to_string().as_bytes());
+                map.put(&mut result, i).unwrap();
+                map.put(&mut result, i + 1).unwrap();
+                result.index
+            })
+            .collect();
+        for (i, index) in indices.into_iter().enumerate() {
+            assert_eq!(map.at_index(index).copied(), Some(i + 1));
+            assert_eq!(map.get(i.to_string().as_bytes()).copied(), Some(i + 1));
+        }
+    }
 }

@@ -1,19 +1,19 @@
 use crate::diagnostics::LoadMessages;
-use crate::load::loaders::reads_raw_bytes;
 use crate::load::source_provider::{
-    Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest, SourceProvider,
+    FILE_NAMESPACE, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
+    SourceOrigin, SourceProvider,
 };
 use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
 use crate::options::EntryText;
 use bun_ast::{ImportKind, Kind, Loader, Log};
-use bun_core::fmt::hex_byte_lower;
+use bun_core::fmt::{hex_byte_lower, hex_digit_value};
 use bun_core::strings::BOM;
 use bun_sema::resolve::{
     CodeImportForm, CodeImportKind, CodeRequest, Host, parent_directory, to_path,
 };
 use bun_sema::util::SharedSort;
-use bun_sema::util::{FxHashMap, ShardedMap};
+use bun_sema::util::{FxHashMap, FxHashSet, ShardedMap};
 use bun_sema_driver::host::{Disk, from_argument, from_native, to_native};
 use bun_threading::Guarded;
 use std::borrow::Cow;
@@ -21,7 +21,6 @@ use std::cmp::Ordering;
 use std::sync::OnceLock;
 use std::sync::atomic::{self, AtomicBool};
 
-const FILE_NAMESPACE: &[u8] = b"file";
 pub(super) const ENTRY_TEXT_NAMESPACE: &[u8] = b"entrytext";
 pub(crate) const FOLDER_OF_DATABASE_NAMESPACE: &[u8] = b"folder-of-database";
 const VIRTUAL_DIRECTORY: &[u8] = b"plugin/";
@@ -55,19 +54,34 @@ enum ModuleLoad {
     Failed,
 }
 
+pub(crate) enum StoredText {
+    OnDisk,
+    OfPlugin(Cow<'static, [u8]>),
+    OfBuild(Cow<'static, [u8]>),
+}
+
 pub(crate) struct StoredModule {
     pub loader: Loader,
-    pub is_from_plugin: bool,
-    contents: Option<Cow<'static, [u8]>>,
+    /// Where its imports resolve from, if an onLoad plugin named a directory.
+    resolve_dir: Option<Box<[u8]>>,
+    pub text: StoredText,
 }
 
 impl StoredModule {
     #[allow(clippy::ptr_arg)]
-    fn new(contents: &Cow<'static, [u8]>, loader: Loader, is_from_plugin: bool) -> StoredModule {
+    fn new(
+        contents: &Cow<'static, [u8]>,
+        loader: Loader,
+        origin: SourceOrigin,
+        resolve_dir: Option<Box<[u8]>>,
+    ) -> StoredModule {
         StoredModule {
             loader,
-            is_from_plugin,
-            contents: is_from_plugin.then(|| contents.clone()),
+            resolve_dir,
+            text: match origin {
+                SourceOrigin::File => StoredText::OnDisk,
+                SourceOrigin::Plugin => StoredText::OfPlugin(contents.clone()),
+            },
         }
     }
 }
@@ -85,7 +99,16 @@ impl DeferredModule {
     }
 }
 
-type ResolutionKey = (Vec<u8>, Vec<u8>, CodeImportKind, CodeImportForm);
+type Attributes = Vec<(Vec<u8>, Vec<u8>)>;
+type StartsAtResolveDir = bool;
+type ResolutionKey = (
+    Vec<u8>,
+    Vec<u8>,
+    CodeImportKind,
+    CodeImportForm,
+    Attributes,
+    StartsAtResolveDir,
+);
 
 pub(crate) struct PluginModules<'a> {
     provider: &'a dyn SourceProvider,
@@ -96,6 +119,8 @@ pub(crate) struct PluginModules<'a> {
     modules: ShardedMap<Vec<u8>, OnceLock<ModuleLoad>>,
     virtual_modules: ShardedMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
     paths_asked_for_load_plugin: ShardedMap<Vec<u8>, bool>,
+    /// The plugins load a path once, with the first attributes that it was imported with.
+    pub(crate) import_attributes: ShardedMap<Vec<u8>, Attributes>,
     deferred: Guarded<Vec<DeferredModule>>,
     holds_failures: AtomicBool,
     failed_loads: Guarded<Vec<(Vec<u8>, Log)>>,
@@ -117,9 +142,9 @@ impl<'a> PluginModules<'a> {
         messages: &'a LoadMessages,
         in_memory_files: &'a [(Vec<u8>, Vec<u8>)],
     ) -> PluginModules<'a> {
-        let is_case_sensitive = disk.is_case_sensitive();
+        let case_sensitivity = disk.case_sensitivity();
         let in_memory_files = in_memory_files.iter().map(|(path, contents)| {
-            let path = to_path(&from_native(path), is_case_sensitive).into_owned();
+            let path = to_path(&from_native(path), case_sensitivity).into_owned();
             (path, contents.as_slice())
         });
         PluginModules {
@@ -131,6 +156,7 @@ impl<'a> PluginModules<'a> {
             modules: ShardedMap::default(),
             virtual_modules: ShardedMap::default(),
             paths_asked_for_load_plugin: ShardedMap::default(),
+            import_attributes: ShardedMap::default(),
             deferred: Guarded::new(Vec::new()),
             holds_failures: AtomicBool::new(false),
             failed_loads: Guarded::new(Vec::new()),
@@ -148,54 +174,118 @@ impl<'a> PluginModules<'a> {
         failed
     }
 
-    pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
+    /// `importer_file`: the file behind the importer, if that has a query.
+    pub(crate) fn resolve(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> PluginResolution {
         if !self.provider.has_resolve_plugins() {
             return PluginResolution::NotHandled;
         }
+        let resolve = || {
+            let mut log = Log::init();
+            let resolved =
+                (self.provider).resolve(&self.create_request(request, importer_file), &mut log);
+            self.read_answer(request, resolved, log)
+        };
+        self.resolution_of(request, importer_file)
+            .get_or_init(resolve)
+            .clone()
+    }
+
+    /// Asks plugins all of `requests` of one importer at once, for `resolve()` to find the answers.
+    pub(crate) fn resolve_all(&self, requests: &[CodeRequest<'_>], importer_file: &[u8]) {
+        if requests.len() < 2 {
+            return;
+        }
+        let mut cells = FxHashSet::default();
+        let mut asked = Vec::with_capacity(requests.len());
+        for request in requests {
+            let cell = self.resolution_of(request, importer_file);
+            if cell.get().is_none() && cells.insert(std::ptr::from_ref(cell)) {
+                asked.push((request, cell));
+            }
+        }
+        let provider_requests: Vec<ResolveRequest<'_>> = (asked.iter())
+            .map(|&(request, _)| self.create_request(request, importer_file))
+            .collect();
+        let resolved = self.provider.resolve_all(&provider_requests);
+        for ((request, cell), (resolved, log)) in asked.into_iter().zip(resolved) {
+            cell.get_or_init(|| self.read_answer(request, resolved, log));
+        }
+    }
+
+    fn starts_at_resolve_dir(&self, request: &CodeRequest<'_>, importer_file: &[u8]) -> bool {
+        (self.resolve_dir(importer_file)).is_some_and(|it| it == request.directory)
+    }
+
+    fn resolution_of(
+        &self,
+        request: &CodeRequest<'_>,
+        importer_file: &[u8],
+    ) -> &OnceLock<PluginResolution> {
         let key = (
             request.specifier.to_vec(),
             request.importer.to_vec(),
             request.kind,
             request.form,
+            request.attributes.to_vec(),
+            self.starts_at_resolve_dir(request, importer_file),
         );
-        let cell = match self.resolutions.get_ref(&key) {
+        match self.resolutions.get_ref(&key) {
             Some(cell) => cell,
             None => self.resolutions.insert_ref(key, OnceLock::new()),
-        };
-        let resolve = || {
-            let provider_request = ResolveRequest {
-                specifier: request.specifier,
-                importer: self.module_name(request.importer),
-                kind: import_kind(request.kind, request.form),
-            };
-            let provider = self.provider;
-            let is_guess = request.form == CodeImportForm::Guess;
-            let resolved = self.messages.with_log(|log| {
-                let resolved = provider.resolve(&provider_request, log);
-                if is_guess {
-                    warn_instead_of_errors(log);
-                }
-                resolved
-            });
-            match resolved {
-                Err(Failed) if is_guess => PluginResolution::External {
-                    specifier: request.specifier.to_vec(),
-                },
-                Ok(Resolution::NotHandled) | Err(Failed) => PluginResolution::NotHandled,
-                Ok(Resolution::External { specifier }) => PluginResolution::External { specifier },
-                Ok(Resolution::Module { namespace, path })
-                    if namespace.is_empty() || namespace == FILE_NAMESPACE =>
-                {
-                    PluginResolution::Path(from_native(&path))
-                }
-                Ok(Resolution::Module { namespace, path }) => {
-                    let virtual_path = create_virtual_path(&namespace, &path);
-                    (self.virtual_modules).insert_ref(virtual_path.clone(), (namespace, path));
-                    PluginResolution::Path(virtual_path)
-                }
+        }
+    }
+
+    fn create_request<'q>(
+        &'q self,
+        request: &CodeRequest<'q>,
+        importer_file: &[u8],
+    ) -> ResolveRequest<'q> {
+        let importer = self.loaded(importer_file);
+        ResolveRequest {
+            specifier: request.specifier,
+            importer: self.module_name(request.importer),
+            is_importer_from_plugin: importer
+                .is_some_and(|importer| matches!(importer.text, StoredText::OfPlugin(_))),
+            resolve_dir: importer
+                .filter(|_| self.starts_at_resolve_dir(request, importer_file))
+                .and_then(|importer| importer.resolve_dir.as_deref()),
+            kind: import_kind(request.kind, request.form),
+            attributes: request.attributes,
+        }
+    }
+
+    fn read_answer(
+        &self,
+        request: &CodeRequest<'_>,
+        resolved: Result<Resolution, Failed>,
+        mut log: Log,
+    ) -> PluginResolution {
+        let is_guess = request.form == CodeImportForm::Guess;
+        if is_guess {
+            warn_instead_of_errors(&mut log);
+        }
+        self.messages.say(&log);
+        match resolved {
+            Err(Failed) if is_guess => PluginResolution::External {
+                specifier: request.specifier.to_vec(),
+            },
+            Ok(Resolution::NotHandled) | Err(Failed) => PluginResolution::NotHandled,
+            Ok(Resolution::External { specifier }) => PluginResolution::External { specifier },
+            Ok(Resolution::Module { namespace, path })
+                if namespace.is_empty() || namespace == FILE_NAMESPACE =>
+            {
+                PluginResolution::Path(from_native(&path))
             }
-        };
-        cell.get_or_init(resolve).clone()
+            Ok(Resolution::Module { namespace, path }) => {
+                let virtual_path = create_virtual_path(&namespace, &path);
+                (self.virtual_modules).insert_ref(virtual_path.clone(), (namespace, path));
+                PluginResolution::Path(virtual_path)
+            }
+        }
     }
 
     pub(crate) fn add_database(&self, specifier: &[u8]) -> Vec<u8> {
@@ -203,8 +293,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(DATABASE_NAMESPACE, &name);
         let module = StoredModule {
             loader: Loader::Sqlite,
-            is_from_plugin: false,
-            contents: Some(Cow::Borrowed(b"")),
+            resolve_dir: None,
+            text: StoredText::OfBuild(Cow::Borrowed(b"")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -221,8 +311,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(FOLDER_OF_DATABASE_NAMESPACE, name);
         let module = StoredModule {
             loader: Loader::Js,
-            is_from_plugin: true,
-            contents: Some(Cow::Borrowed(b"module.exports = process.cwd();\n")),
+            resolve_dir: None,
+            text: StoredText::OfPlugin(Cow::Borrowed(b"module.exports = process.cwd();\n")),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -239,8 +329,8 @@ impl<'a> PluginModules<'a> {
         let virtual_path = create_virtual_path(ENTRY_TEXT_NAMESPACE, &place);
         let module = StoredModule {
             loader: text.loader,
-            is_from_plugin: false,
-            contents: Some(Cow::Owned(text.contents.clone())),
+            resolve_dir: None,
+            text: StoredText::OfBuild(Cow::Owned(text.contents.clone())),
         };
         let load = OnceLock::from(ModuleLoad::Loaded(module));
         self.modules.insert_ref(virtual_path.clone(), load);
@@ -290,23 +380,28 @@ impl<'a> PluginModules<'a> {
                 module,
                 default_loader,
                 read_file: &read_file,
+                attributes: self
+                    .import_attributes
+                    .get_ref(path)
+                    .map_or(&[], Vec::as_slice),
             };
             let mut log = Log::init();
             let loaded = self.provider.load(&request, &mut log);
             match loaded.is_err() && self.holds_failures.load(atomic::Ordering::Relaxed) {
                 true => self.failed_loads.lock().push((path.to_vec(), log)),
-                false => self.messages.say(&mut log),
+                false => self.messages.say(&log),
             }
             match loaded {
                 Ok(Loaded::Source {
                     contents,
                     loader,
-                    is_from_plugin,
+                    origin,
+                    resolve_dir,
                 }) => {
-                    if is_from_plugin {
+                    if origin == SourceOrigin::Plugin {
                         bun_sema_driver::did_read_source(contents.len());
                     }
-                    let stored = StoredModule::new(&contents, loader, is_from_plugin);
+                    let stored = StoredModule::new(&contents, loader, origin, resolve_dir);
                     first_text = Some(contents);
                     ModuleLoad::Loaded(stored)
                 }
@@ -360,9 +455,12 @@ impl<'a> PluginModules<'a> {
                 Ok(Loaded::Source {
                     contents,
                     loader,
-                    is_from_plugin,
+                    origin,
+                    resolve_dir,
                 }) => {
-                    cell.get_or_init(|| Some(StoredModule::new(&contents, loader, is_from_plugin)));
+                    cell.get_or_init(|| {
+                        Some(StoredModule::new(&contents, loader, origin, resolve_dir))
+                    });
                     reads.texts.push((host_path.clone(), contents));
                 }
                 Ok(Loaded::NotFound) => {
@@ -426,6 +524,12 @@ impl<'a> PluginModules<'a> {
         Some((namespace.as_slice(), plugin_path.as_slice()))
     }
 
+    /// The directory that an onLoad plugin gave the module at `path` to resolve its imports from.
+    pub(crate) fn resolve_dir(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let resolve_dir = self.loaded(path)?.resolve_dir.as_deref()?;
+        Some(from_native(resolve_dir))
+    }
+
     pub(crate) fn directory_of_virtual_module(
         &self,
         path: &[u8],
@@ -443,7 +547,7 @@ impl<'a> PluginModules<'a> {
         self.module_name(path).path
     }
 
-    fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
+    pub(crate) fn module_name<'p>(&'p self, path: &'p [u8]) -> ModuleName<'p> {
         match self.virtual_module(path) {
             Some((namespace, plugin_path)) => ModuleName {
                 namespace,
@@ -457,9 +561,11 @@ impl<'a> PluginModules<'a> {
     }
 
     fn read_again(&self, module: &StoredModule, path: &[u8], default_loader: Loader) -> ModuleText {
-        let text = match &module.contents {
-            Some(contents) => Some(contents.clone()),
-            None => self.read_file(path, default_loader),
+        let text = match &module.text {
+            StoredText::OfPlugin(contents) | StoredText::OfBuild(contents) => {
+                Some(contents.clone())
+            }
+            StoredText::OnDisk => self.read_file(path, default_loader),
         };
         text.map_or(ModuleText::Missing, ModuleText::Text)
     }
@@ -471,13 +577,13 @@ impl<'a> PluginModules<'a> {
         if loader.is_javascript_like() {
             return self.disk.read(path);
         }
-        let in_memory_path = to_path(path, self.disk.is_case_sensitive());
+        let in_memory_path = to_path(path, self.disk.case_sensitivity());
         let bytes = match self.in_memory_files.get(&*in_memory_path) {
             Some(contents) => contents.to_vec(),
             None => read_file_bytes(path)?,
         };
         Some(Cow::Owned(match BOM::detect(&bytes) {
-            Some(mark) if !reads_raw_bytes(loader) => {
+            Some(mark) if !loader.reads_raw_bytes() => {
                 mark.remove_and_convert_to_utf8_and_free(bytes)
             }
             _ => bytes,
@@ -493,15 +599,22 @@ impl<'a> PluginModules<'a> {
 }
 
 pub(crate) fn first_error_of(log: &Log) -> Vec<u8> {
-    let first = log.msgs.iter().find(|it| it.kind == Kind::Err);
-    first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    log.msgs.with_taken(|msgs| {
+        let first = msgs.iter().find(|it| it.kind == Kind::Err);
+        first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    })
 }
 
 pub(crate) fn warn_instead_of_errors(log: &mut Log) {
-    for message in log.msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
+    for message in log
+        .msgs
+        .get_mut()
+        .iter_mut()
+        .filter(|it| it.kind == Kind::Err)
+    {
         message.kind = Kind::Warn;
-        log.errors -= 1;
-        log.warnings += 1;
+        log.errors.update(|n| n - 1);
+        log.warnings.update(|n| n + 1);
     }
 }
 
@@ -535,6 +648,32 @@ fn create_virtual_path(namespace: &[u8], path: &[u8]) -> Vec<u8> {
         append_encoded_segment(&mut virtual_path, segment);
     }
     virtual_path
+}
+
+/// The second argument of `create_virtual_path`.
+pub(crate) fn path_given_by_plugin(virtual_path: &[u8]) -> Option<Vec<u8>> {
+    let below_root = virtual_path.strip_prefix(HOST_ROOT)?;
+    let below_plugins = below_root.strip_prefix(VIRTUAL_DIRECTORY)?;
+    let mut path = Vec::with_capacity(below_plugins.len());
+    for segment in bun_core::strings::split(below_plugins, b"/").skip(1) {
+        let mut rest = match segment {
+            ENCODED_EMPTY_SEGMENT => &[],
+            segment => segment,
+        };
+        while let [byte, behind @ ..] = rest {
+            rest = behind;
+            path.push(match (byte, behind) {
+                (b'%', &[high_digit, low_digit, ref behind @ ..]) => {
+                    rest = behind;
+                    hex_digit_value(high_digit)? << 4 | hex_digit_value(low_digit)?
+                }
+                _ => *byte,
+            });
+        }
+        path.push(b'/');
+    }
+    path.pop();
+    Some(path)
 }
 
 fn append_encoded_segment(target: &mut Vec<u8>, segment: &[u8]) {

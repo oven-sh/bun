@@ -281,20 +281,23 @@ impl CompileTarget {
                 this.baseline = true;
                 _found_baseline = true;
                 continue;
-            } else if strings::has_prefix(token, b"v1.") || strings::has_prefix(token, b"v0.") {
-                let version = Version::parse(SlicedString::init(&token[1..], &token[1..]));
-                if version.valid {
-                    if version.version.major.is_none()
-                        || version.version.minor.is_none()
-                        || version.version.patch.is_none()
-                    {
+            } else if let [b'v', number @ ..] = token
+                && let [b'1' | b'0', b'.', ..] = number
+            {
+                let version = Version::parse(SlicedString::init(number, number));
+                if version.is_valid() {
+                    let (Some(major), Some(minor), Some(patch)) = (
+                        version.version.major,
+                        version.version.minor,
+                        version.version.patch,
+                    ) else {
                         return Err(ParseError::InvalidTarget);
-                    }
+                    };
 
                     this.version = Version {
-                        major: version.version.major.unwrap(),
-                        minor: version.version.minor.unwrap(),
-                        patch: version.version.patch.unwrap(),
+                        major,
+                        minor,
+                        patch,
                         tag: Default::default(),
                         _tag_padding: Default::default(),
                     };
@@ -384,18 +387,26 @@ impl CompileTarget {
             Err(ParseError::InvalidTarget) => {
                 let input = strings::trim(input_, b" \t\r");
                 if strings::contains(input, b"musl") && !strings::contains(input, b"linux") {
-                    bun_core::err_generic!("invalid target, musl libc only exists on linux");
+                    bun_core::err_generic!(
+                        "Invalid target {}: musl only exists on Linux, as in \"bun-linux-x64-musl\"",
+                        bun_fmt::quote(input),
+                    );
                 } else if strings::contains(input, b"android")
                     && !strings::contains(input, b"linux")
                 {
                     bun_core::err_generic!(
-                        "invalid target, android only exists with linux (use bun-linux-arm64-android)"
+                        "Invalid target {}: Android is a Linux target, as in \"bun-linux-arm64-android\"",
+                        bun_fmt::quote(input),
                     );
                 } else if strings::contains(input, b"wasm") {
-                    bun_core::err_generic!("invalid target, WebAssembly is not supported. Sorry!");
+                    bun_core::err_generic!(
+                        "Invalid target {}: Bun cannot compile an executable for WebAssembly",
+                        bun_fmt::quote(input),
+                    );
                 } else if strings::contains(input, b"v") {
                     bun_core::err_generic!(
-                        "Please pass a complete version number to --target. For example, --target=bun-v{}",
+                        "Invalid target {}: give a complete version number, as in --target=bun-v{}",
+                        bun_fmt::quote(input),
                         Environment::VERSION_STRING,
                     );
                 } else {

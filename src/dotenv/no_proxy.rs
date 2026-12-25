@@ -33,9 +33,10 @@ fn split_port(entry: &[u8]) -> (&[u8], Option<&[u8]>) {
         }
         return (entry, None);
     }
-    if strings::count_char(entry, b':') == 1 {
-        let colon = strings::index_of_char_usize(entry, b':').unwrap();
-        return (&entry[..colon], Some(&entry[colon + 1..]));
+    if let Some((host, port)) = strings::split_once_char(entry, b':')
+        && !strings::contains_char(port, b':')
+    {
+        return (host, Some(port));
     }
     (entry, None)
 }
@@ -135,13 +136,9 @@ pub fn matches(list: &[u8], hostname: &[u8], port: u16) -> bool {
             if strings::eql_case_insensitive_ascii(hostname, entry_host, true) {
                 return true;
             }
-        } else if hostname.len() > entry_host.len()
-            && hostname[hostname.len() - entry_host.len() - 1] == b'.'
-            && strings::eql_case_insensitive_ascii(
-                &hostname[hostname.len() - entry_host.len()..],
-                entry_host,
-                true,
-            )
+        } else if let Some(at) = hostname.len().checked_sub(entry_host.len())
+            && let ([.., b'.'], suffix) = hostname.split_at(at)
+            && strings::eql_case_insensitive_ascii(suffix, entry_host, true)
         {
             return true;
         }

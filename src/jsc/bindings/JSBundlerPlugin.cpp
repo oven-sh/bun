@@ -11,6 +11,7 @@
 #include "helpers.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JavaScript.h>
+#include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <wtf/text/WTFString.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -47,8 +48,8 @@ extern "C" void OnBeforeParseResult__reset(OnBeforeParseResult* result);
 
 /// These are native callbacks to be run after their associated JS version is run
 extern "C" void JSBundlerPlugin__addError(void*, void*, JSC::EncodedJSValue, uint8_t);
-extern "C" void JSBundlerPlugin__onLoadAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue);
-extern "C" void JSBundlerPlugin__onResolveAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
+extern "C" void JSBundlerPlugin__onLoadAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
+extern "C" void JSBundlerPlugin__onResolveAsync(void*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue);
 extern "C" JSC::EncodedJSValue JSBundlerPlugin__onDefer(void*, JSC::JSGlobalObject*);
 
 JSC_DECLARE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter);
@@ -74,43 +75,52 @@ void BundlerPlugin::NamespaceList::append(JSC::VM& vm, JSC::RegExp* filter, Stri
     nsGroup->append(WTF::move(filter_regexp));
 }
 
-static bool anyMatchesForNamespace(JSC::VM& vm, BundlerPlugin::NamespaceList& list, Bun::OwnedString* namespaceStr, Bun::OwnedString* path)
+void BundlerPlugin::NamespaceList::appendAnyNamespace(JSC::RegExp* filter)
 {
-    auto namespaceString = namespaceStr ? namespaceStr->transferToWTFString() : String();
-    auto pathString = path->transferToWTFString();
+    anyNamespace.append(FilterRegExp(filter->pattern(), filter->flags()));
+}
 
-    if (list.fileNamespace.isEmpty() && list.namespaces.isEmpty())
-        return false;
-
-    unsigned index = 0;
-    auto* group = list.group(namespaceString, index);
-    if (group == nullptr) {
-        return false;
-    }
-
-    auto& filters = *group;
-
+static bool anyFilterMatches(JSC::VM& vm, Vector<BundlerPlugin::FilterRegExp>& filters, const String& path)
+{
     for (auto& filter : filters) {
-        if (filter.match(vm, pathString)) {
+        if (filter.match(vm, path)) {
             return true;
         }
     }
 
     return false;
 }
-bool BundlerPlugin::anyMatchesCrossThread(JSC::VM& vm, Bun::OwnedString* namespaceStr, Bun::OwnedString* path, bool isOnLoad)
+
+bool BundlerPlugin::anyLoadMatchesCrossThread(JSC::VM& vm, Bun::OwnedString* namespaceStr, Bun::OwnedString* path)
 {
-    if (isOnLoad) {
-        return anyMatchesForNamespace(vm, this->onLoad, namespaceStr, path);
-    } else {
-        return anyMatchesForNamespace(vm, this->onResolve, namespaceStr, path);
+    auto namespaceString = namespaceStr ? namespaceStr->transferToWTFString() : String();
+    auto pathString = path->transferToWTFString();
+
+    unsigned index = 0;
+    auto* group = this->onLoad.group(namespaceString, index);
+    return group != nullptr && anyFilterMatches(vm, *group, pathString);
+}
+
+bool BundlerPlugin::anyResolveMatchesCrossThread(JSC::VM& vm, StringView importerNamespace, Bun::OwnedString* path)
+{
+    auto pathString = path->transferToWTFString();
+    auto& list = this->onResolve;
+
+    Vector<FilterRegExp>* group = &list.fileNamespace;
+    if (!importerNamespace.isEmpty()) {
+        size_t index = list.namespaces.findIf([&](const String& registered) { return StringView(registered) == importerNamespace; });
+        group = index == notFound ? nullptr : &list.groups[index];
     }
+
+    if (group != nullptr && anyFilterMatches(vm, *group, pathString))
+        return true;
+    return anyFilterMatches(vm, list.anyNamespace, pathString);
 }
 
 static const HashTableValue JSBundlerPluginHashTable[] = {
     { "addFilter"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_addFilter, 3 } },
     { "addError"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_addError, 2 } },
-    { "onLoadAsync"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_onLoadAsync, 3 } },
+    { "onLoadAsync"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_onLoadAsync, 4 } },
     { "onResolveAsync"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_onResolveAsync, 4 } },
     { "onBeforeParse"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_onBeforeParse, 4 } },
     { "generateDeferPromise"_s, static_cast<unsigned>(JSC::PropertyAttribute::Function | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::NativeFunctionType, jsBundlerPluginFunction_generateDeferPromise, 0 } },
@@ -228,7 +238,8 @@ static BundlerPlugin::RequestID pluginRequestID(JSC::CallFrame* callFrame)
     return id.isAnyInt() ? id.asAnyInt() : 0;
 }
 
-/// `BundlerPlugin.prototype.addFilter(filter: RegExp, namespace: string, isOnLoad: 0 | 1): void`
+/// `BundlerPlugin.prototype.addFilter(filter: RegExp, namespace: string | undefined, isOnLoad: 0 | 1): void`
+/// An onResolve filter with the namespace `undefined` matches an importer in any namespace.
 JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSBundlerPlugin* thisObject = pluginReceiver(globalObject, callFrame);
@@ -247,7 +258,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject
         Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_ARG_TYPE, "Expected filter (1st argument) to be a RegExp"_s);
         return {};
     }
-    WTF::String namespaceStr = callFrame->argument(1).toWTFString(globalObject);
+    JSC::JSValue namespaceValue = callFrame->argument(1);
+    WTF::String namespaceStr = namespaceValue.isUndefined() ? String() : namespaceValue.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (namespaceStr == "file"_s) {
         namespaceStr = String();
@@ -263,6 +275,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_addFilter, (JSC::JSGlobalObject
     unsigned index = 0;
     if (isOnLoad) {
         thisObject->plugin.onLoad.append(vm, regExp->regExp(), namespaceStr, index);
+    } else if (namespaceValue.isUndefined()) {
+        thisObject->plugin.onResolve.appendAnyNamespace(regExp->regExp());
     } else {
         thisObject->plugin.onResolve.append(vm, regExp->regExp(), namespaceStr, index);
     }
@@ -307,6 +321,8 @@ bool BundlerPlugin::FilterRegExp::match(JSC::VM& vm, const String& path)
 {
     if (!m_bytecode || path.isNull())
         return false;
+    if (m_pattern == ".*"_s)
+        return true;
     WTF::Locker locker { lock };
     Yarr::MatchingContextHolder regExpContext(vm, nullptr, Yarr::MatchFrom::CompilerThread);
     Vector<unsigned, 32> offsets;
@@ -416,10 +432,10 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onBeforeParse, (JSC::JSGlobalOb
         return {};
     }
     void* dlopen_handle = napi_external->value();
-    UTF8CString utf8 = on_before_parse_symbol.utf8();
+    UTF8CString utf8 = makeUTF8CString(on_before_parse_symbol);
 
 #if OS(WINDOWS)
-    void* on_before_parse_symbol_ptr = GetProcAddress((HMODULE)dlopen_handle, utf8.legacyCStringPointer());
+    void* on_before_parse_symbol_ptr = reinterpret_cast<void*>(GetProcAddress((HMODULE)dlopen_handle, utf8.legacyCStringPointer()));
     const char** native_plugin_name = (const char**)GetProcAddress((HMODULE)dlopen_handle, "BUN_PLUGIN_NAME");
 #else
     void* on_before_parse_symbol_ptr = dlsym(dlopen_handle, utf8.legacyCStringPointer());
@@ -476,7 +492,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onLoadAsync, (JSC::JSGlobalObje
         thisObject->plugin.onLoadAsync(
             context,
             JSValue::encode(callFrame->argument(1)),
-            JSValue::encode(callFrame->argument(2)));
+            JSValue::encode(callFrame->argument(2)),
+            JSValue::encode(callFrame->argument(3)));
     }
 
     return JSC::JSValue::encode(JSC::jsUndefined());
@@ -492,10 +509,35 @@ JSC_DEFINE_HOST_FUNCTION(jsBundlerPluginFunction_onResolveAsync, (JSC::JSGlobalO
             context,
             JSValue::encode(callFrame->argument(1)),
             JSValue::encode(callFrame->argument(2)),
-            JSValue::encode(callFrame->argument(3)));
+            JSValue::encode(callFrame->argument(3)),
+            JSValue::encode(callFrame->argument(4)),
+            JSValue::encode(callFrame->argument(5)));
     }
 
     return JSC::JSValue::encode(JSC::jsUndefined());
+}
+
+extern "C" void* JSBundlerPlugin__heldRequest(JSC::EncodedJSValue encodedPlugin, BundlerPlugin::RequestID id, bool isLoad)
+{
+    auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin));
+    if (!pluginObject) [[unlikely]]
+        return nullptr;
+    return pluginObject->plugin.heldRequest(isLoad ? BundlerPlugin::RequestKind::Load : BundlerPlugin::RequestKind::Resolve, id);
+}
+
+extern "C" void JSBundlerPlugin__releasePluginData(JSC::EncodedJSValue encodedPlugin, uint32_t buildId)
+{
+    auto* pluginObject = dynamicDowncast<JSBundlerPlugin>(JSValue::decode(encodedPlugin));
+    if (!pluginObject)
+        return;
+    auto& vm = pluginObject->vm();
+    JSValue value = pluginObject->getDirect(vm, Identifier::fromString(vm, "pluginData"_s));
+    auto* builds = value ? dynamicDowncast<JSMap>(value) : nullptr;
+    if (!builds)
+        return;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    builds->remove(pluginObject->globalObject(), jsNumber(buildId));
+    CLEAR_IF_EXCEPTION(scope);
 }
 
 extern "C" JSC::EncodedJSValue JSBundlerPlugin__appendDeferPromise(Bun::JSBundlerPlugin* pluginObject)
@@ -561,12 +603,20 @@ void JSBundlerPlugin::finishCreation(JSC::VM& vm)
     this->putDirect(vm, Identifier::fromString(vm, String("onResolve"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("onEndCallbacks"_s)), jsUndefined(), 0);
     this->putDirect(vm, Identifier::fromString(vm, String("promises"_s)), jsUndefined(), 0);
+    for (auto name : { "startMessages"_s, "dispose"_s, "lastAttributes"_s, "pendingRequests"_s, "requestsByFile"_s, "runRequest"_s, "runOnResolveCallbacks"_s, "bindings"_s, "pluginData"_s, "dataForOnLoad"_s, "loadPluginData"_s, "storePluginData"_s })
+        this->putDirect(vm, Identifier::fromString(vm, name), jsUndefined(), 0);
     Bun::reifyStaticPropertyTable(vm, JSBundlerPlugin::info(), JSBundlerPluginHashTable, *this);
 }
 
-extern "C" bool JSBundlerPlugin__anyMatches(Bun::JSBundlerPlugin* pluginObject, Bun::OwnedString* namespaceString, Bun::OwnedString* path, bool isOnLoad)
+extern "C" bool JSBundlerPlugin__anyLoadMatches(Bun::JSBundlerPlugin* pluginObject, Bun::OwnedString* namespaceString, Bun::OwnedString* path)
 {
-    return pluginObject->plugin.anyMatchesCrossThread(pluginObject->vm(), namespaceString, path, isOnLoad);
+    return pluginObject->plugin.anyLoadMatchesCrossThread(pluginObject->vm(), namespaceString, path);
+}
+
+extern "C" bool JSBundlerPlugin__anyResolveMatches(Bun::JSBundlerPlugin* pluginObject, FfiSlice<Latin1Character> importerNamespace, Bun::OwnedString* path)
+{
+    // A namespace that a filter can have is ASCII (BundlerPlugin.ts checks it), so the UTF-8 bytes compare as Latin-1.
+    return pluginObject->plugin.anyResolveMatchesCrossThread(pluginObject->vm(), std::span { importerNamespace.ptr, importerNamespace.len }, path);
 }
 
 extern "C" void JSBundlerPlugin__answerCancelled(uint8_t kind, void* context);
@@ -608,7 +658,7 @@ static void dispatchRequest(Bun::JSBundlerPlugin* plugin, BundlerPlugin::Request
     }
 }
 
-extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, void* context, uint8_t defaultLoaderId, bool isServerSide)
+extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, void* context, uint8_t defaultLoaderId, uint8_t graph)
 {
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Load, context, plugin->onLoadFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(id);
@@ -617,11 +667,11 @@ extern "C" void JSBundlerPlugin__matchOnLoad(Bun::JSBundlerPlugin* plugin, Bun::
         arguments.append(namespaceString->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(JSC::jsNumber(defaultLoaderId));
-        arguments.append(JSC::jsBoolean(isServerSide));
+        arguments.append(JSC::jsNumber(graph));
     });
 }
 
-extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, Bun::OwnedString* importer, void* context, uint8_t kindId)
+extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bun::OwnedString* namespaceString, Bun::OwnedString* path, Bun::OwnedString* importer, Bun::OwnedString* resolveDir, void* context, uint8_t kindId, uint8_t graph)
 {
     dispatchRequest(plugin, BundlerPlugin::RequestKind::Resolve, context, plugin->onResolveFunction.get(plugin), [&](auto* globalObject, auto& scope, auto& arguments, JSValue id) {
         arguments.append(path->transferToJS(globalObject));
@@ -630,8 +680,11 @@ extern "C" void JSBundlerPlugin__matchOnResolve(Bun::JSBundlerPlugin* plugin, Bu
         RETURN_IF_EXCEPTION(scope, void());
         arguments.append(importer->transferToJS(globalObject));
         RETURN_IF_EXCEPTION(scope, void());
+        arguments.append(resolveDir->transferToJS(globalObject));
+        RETURN_IF_EXCEPTION(scope, void());
         arguments.append(id);
         arguments.append(JSC::jsNumber(kindId));
+        arguments.append(JSC::jsNumber(graph));
     });
 }
 
@@ -695,6 +748,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runSetupFunction(
     arguments.append(JSValue::decode(encodedOnstartPromisesArray));
     arguments.append(JSValue::decode(encodedIsLast));
     arguments.append(JSValue::decode(encodedIsBake));
+    arguments.append(setupFunction);
     // setup() can be any callable, and a callable Proxy isn't a JSFunction.
     auto* setupObject = JSValue::decode(encodedSetupFunction).getObject();
     auto* lexicalGlobalObject = setupObject ? setupObject->globalObject() : plugin->globalObject();
@@ -743,7 +797,7 @@ extern "C" void JSBundlerPlugin__freezeFilters(Bun::JSBundlerPlugin* plugin)
     plugin->plugin.filtersFrozen = true;
 }
 
-extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedBuildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection)
+extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundlerPlugin* plugin, JSC::EncodedJSValue encodedBuildPromise, JSC::EncodedJSValue encodedBuildResult, JSC::EncodedJSValue encodedRejection, bool throwOnError)
 {
     auto& vm = plugin->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -762,6 +816,7 @@ extern "C" JSC::EncodedJSValue JSBundlerPlugin__runOnEndCallbacks(Bun::JSBundler
     arguments.append(JSValue::decode(encodedBuildPromise));
     arguments.append(JSValue::decode(encodedBuildResult));
     arguments.append(JSValue::decode(encodedRejection));
+    arguments.append(jsBoolean(throwOnError));
 
     // TODO: use AsyncContextFrame?
     auto result

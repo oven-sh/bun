@@ -93,7 +93,7 @@ fn push_expr_children<S: Storage>(hir: &FileIn<S>, e: ExprId, stack: &mut Vec<Tr
         | ExprKind::ImportMeta
         | ExprKind::NewTarget(_) => {}
         ExprKind::Template { exprs: list }
-        | ExprKind::ImportCall { args: list }
+        | ExprKind::ImportCall { args: list, .. }
         | ExprKind::Array(list) => push_exprs(hir.ids(list), stack),
         ExprKind::TaggedTemplate(call) => {
             push_exprs([hir[call].callee, hir.template_of(call)], stack);
@@ -217,6 +217,17 @@ fn push_stmt_children<S: Storage>(hir: &FileIn<S>, stmt: StmtId, stack: &mut Vec
         }
         StmtKind::Labeled { body, .. } => push_stmts([body], stack),
         StmtKind::ImportEquals(import) => push_exprs([hir[import].expression], stack),
+    }
+}
+
+/// They are code of the class, not of `function`.
+pub(crate) fn push_parameter_decorators<S: Storage>(
+    hir: &FileIn<S>,
+    function: FnId,
+    stack: &mut Vec<TreeNode>,
+) {
+    for param in hir[function].params.iter() {
+        push_decorators(hir, hir.param_modifiers(param), stack);
     }
 }
 

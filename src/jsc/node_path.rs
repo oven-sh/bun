@@ -170,7 +170,7 @@ impl PathOrFileDescriptorSerializeTag {
 
 impl PathOrFileDescriptor<'static> {
     #[inline]
-    pub fn thread_isolated_copy(self) -> Self {
+    pub(crate) fn thread_isolated_copy(self) -> Self {
         match self {
             Self::Path(p) => Self::Path(p.thread_isolated_copy()),
             Self::Fd(fd) => Self::Fd(fd),
@@ -201,11 +201,6 @@ impl core::fmt::Display for PathOrFileDescriptor<'_> {
 
 impl<'a> PathOrFileDescriptor<'a> {
     #[inline]
-    pub fn is_path(&self) -> bool {
-        matches!(self, Self::Path(_))
-    }
-
-    #[inline]
     pub fn is_fd(&self) -> bool {
         matches!(self, Self::Fd(_))
     }
@@ -217,15 +212,6 @@ impl<'a> PathOrFileDescriptor<'a> {
         match self {
             Self::Path(path) => path,
             Self::Fd(_) => unreachable!("PathOrFileDescriptor::path() on Fd variant"),
-        }
-    }
-
-    /// Unwrap the `Fd` arm. Panics on `Path`.
-    #[inline]
-    pub fn fd(&self) -> bun_sys::Fd {
-        match self {
-            Self::Fd(fd) => *fd,
-            Self::Path(_) => unreachable!("PathOrFileDescriptor::fd() on Path variant"),
         }
     }
 }

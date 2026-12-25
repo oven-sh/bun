@@ -81,12 +81,6 @@ use bun_output_tags::{RESET, color_for};
 
 /// Rewrites `<tag>` markup plus legacy format specs
 /// (`{s}`/`{d}` → `{}`, `{any}`/`{?}` → `{:?}`).
-///
-/// Colour table lives in `bun_output_tags`; the state machine is kept duplicated
-/// vs `bun_core::output::pretty_fmt_runtime` because the two intentionally
-/// diverge in the `{` arm (this side rewrites legacy specs `{s}`→`{}` for the
-/// emitted `format_args!` template; runtime copies braces verbatim) and on
-/// unknown tags (this side `Err`→`compile_error!`; runtime emits `""`).
 fn rewrite(fmt: &str, is_enabled: bool) -> Result<String, String> {
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -228,7 +222,7 @@ pub fn comptime_string_set_impl(input: TokenStream) -> TokenStream {
 //
 // Custom destructor: `#[ref_count(destroy = Self::deinit)]` on the struct
 // routes the trait's `destroy` to that path instead of the default
-// `drop(Box::from_raw(this))`.
+// `drop(Box::from_raw(this))`. `destroy_box = path` hands `path` that box, as an `AliasableBox<Self>`.
 
 /// Locate the refcount field per the rules above.
 fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
@@ -253,8 +247,10 @@ fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
     }
     // 2. field named `ref_count`
     for f in named {
-        if f.ident.as_ref().is_some_and(|i| i == "ref_count") {
-            return Ok(f.ident.as_ref().unwrap());
+        if let Some(ident) = &f.ident
+            && ident == "ref_count"
+        {
+            return Ok(ident);
         }
     }
     Err(syn::Error::new(
@@ -263,7 +259,17 @@ fn find_ref_count_field(fields: &Fields) -> Result<&syn::Ident, syn::Error> {
     ))
 }
 
-/// Parse the optional struct-level `#[ref_count(destroy = path)]` attribute.
+/// The `destroy` that `destroy_box = path` stands for.
+fn destroy_box(path: &syn::Expr) -> syn::Expr {
+    syn::parse_quote! {
+        |this| {
+            let destroy: fn(::bun_ptr::AliasableBox<Self>) = #path;
+            destroy(::bun_ptr::AliasableBox::from_non_null(::core::ptr::NonNull::new_unchecked(this)))
+        }
+    }
+}
+
+/// Parse the optional struct-level `#[ref_count(destroy = path)]` or `destroy_box` attribute.
 fn find_destroy_path(attrs: &[syn::Attribute]) -> Result<Option<syn::Expr>, syn::Error> {
     for a in attrs {
         if !a.path().is_ident("ref_count") {
@@ -277,6 +283,9 @@ fn find_destroy_path(attrs: &[syn::Attribute]) -> Result<Option<syn::Expr>, syn:
                 if meta.path.is_ident("destroy") {
                     let value: syn::Expr = meta.value()?.parse()?;
                     out = Some(value);
+                    Ok(())
+                } else if meta.path.is_ident("destroy_box") {
+                    out = Some(destroy_box(&meta.value()?.parse()?));
                     Ok(())
                 } else {
                     Err(meta.error("unknown ref_count attribute key"))
@@ -468,7 +477,7 @@ pub fn derive_thread_safe_ref_counted(input: TokenStream) -> TokenStream {
 // Struct-level attribute:
 //   #[ref_count(destroy = <path>)]      — `unsafe fn(*mut Self)`; default is
 //                                         `drop(::bun_core::heap::take(this))`
-//   #[ref_count(debug_name = "Name")]   — overrides `RefCounted::debug_name()`
+//   #[ref_count(destroy_box = <path>)]  — `fn(AliasableBox<Self>)`
 //
 // Field selection follows the shared `find_ref_count_field` rules (a
 // `#[ref_count]`-annotated field, else a field literally named `ref_count`).
@@ -479,13 +488,9 @@ pub fn derive_thread_safe_ref_counted(input: TokenStream) -> TokenStream {
 // migrated structs keep their own bespoke `ref_`/`r#ref`/`deref` thin
 // wrappers — emitting inherent fns here would collide.
 
-/// Parse the struct-level `#[ref_count(destroy = …, debug_name = "…")]`
-/// attribute (both keys optional, either order).
-fn parse_ref_count_attrs(
-    attrs: &[syn::Attribute],
-) -> Result<(Option<syn::Expr>, Option<LitStr>), syn::Error> {
+/// Parse the struct-level `#[ref_count(destroy = …)]` attribute, or `destroy_box` for `destroy`.
+fn parse_ref_count_attrs(attrs: &[syn::Attribute]) -> Result<Option<syn::Expr>, syn::Error> {
     let mut destroy = None;
-    let mut debug_name = None;
     for a in attrs {
         if !a.path().is_ident("ref_count") {
             continue;
@@ -495,8 +500,8 @@ fn parse_ref_count_attrs(
                 if meta.path.is_ident("destroy") {
                     destroy = Some(meta.value()?.parse::<syn::Expr>()?);
                     Ok(())
-                } else if meta.path.is_ident("debug_name") {
-                    debug_name = Some(meta.value()?.parse::<LitStr>()?);
+                } else if meta.path.is_ident("destroy_box") {
+                    destroy = Some(destroy_box(&meta.value()?.parse()?));
                     Ok(())
                 } else {
                     Err(meta.error("unknown ref_count attribute key"))
@@ -504,7 +509,7 @@ fn parse_ref_count_attrs(
             })?;
         }
     }
-    Ok((destroy, debug_name))
+    Ok(destroy)
 }
 
 /// `#[derive(RefCounted)]` — see module comment above.
@@ -527,7 +532,7 @@ pub fn derive_ref_counted(input: TokenStream) -> TokenStream {
         Ok(f) => f,
         Err(e) => return e.to_compile_error().into(),
     };
-    let (destroy, debug_name) = match parse_ref_count_attrs(&input.attrs) {
+    let destroy = match parse_ref_count_attrs(&input.attrs) {
         Ok(v) => v,
         Err(e) => return e.to_compile_error().into(),
     };
@@ -545,16 +550,9 @@ pub fn derive_ref_counted(input: TokenStream) -> TokenStream {
             drop(unsafe { ::bun_core::heap::take(this) });
         },
     };
-    let debug_name_impl = debug_name.map(|lit| {
-        quote! {
-            #[inline]
-            fn debug_name() -> &'static str { #lit }
-        }
-    });
 
     quote! {
         impl #impl_g ::bun_ptr::RefCounted for #name #ty_g #where_g {
-            #debug_name_impl
             #[inline]
             unsafe fn get_ref_count(this: *mut Self) -> *mut ::bun_ptr::RefCount<Self> {
                 // SAFETY: caller contract — `this` points to a live Self.

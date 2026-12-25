@@ -1,9 +1,40 @@
 #include "wtf/SIMDUTF.h"
+#include "ConvertUTF8.h"
+#include <algorithm>
+#include <cstring>
 
 typedef struct SIMDUTFResult {
     int error;
     size_t count;
 } SIMDUTFResult;
+
+// simdutf takes no capacity, so each piece goes where there is room for a unit per byte.
+// `convert` is never a `_with_errors` variant: those read bytes again, and their count is only right if the bytes are the same.
+template<typename Unit, size_t (*convert)(const char*, size_t, Unit*)>
+static SIMDUTFProgress convertUTF8Prefix(const uint8_t* input, size_t length, Unit* output, size_t capacity)
+{
+    constexpr size_t minPieceLength = 2 * 1024;
+    // `convert` goes on to the end of a piece that is invalid.
+    constexpr size_t maxPieceLength = 16 * 1024;
+    Unit scratch[minPieceLength];
+    size_t read = 0;
+    size_t written = 0;
+    while (read < length) {
+        const char* piece = reinterpret_cast<const char*>(input + read);
+        size_t room = capacity - written;
+        size_t limit = std::clamp(room, minPieceLength, maxPieceLength);
+        size_t pieceLength = length - read <= limit ? length - read : simdutf::trim_partial_utf8(piece, limit);
+        bool isInPlace = pieceLength <= room;
+        size_t units = convert(piece, pieceLength, isInPlace ? output + written : scratch);
+        if (!units || units > room)
+            break;
+        if (!isInPlace)
+            memcpy(output + written, scratch, units * sizeof(Unit));
+        read += pieceLength;
+        written += units;
+    }
+    return { read, written };
+}
 
 extern "C" {
 
@@ -34,12 +65,14 @@ bool simdutf__validate_utf16le(const char16_t* buf, size_t len)
     return simdutf::validate_utf16le(buf, len);
 }
 
-SIMDUTFResult
-simdutf__convert_utf8_to_utf16le_with_errors(const char* buf, size_t len,
-    char16_t* utf16_output)
+SIMDUTFProgress simdutf__convert_utf8_prefix_to_utf16le(const uint8_t* input, size_t length, char16_t* output, size_t capacity)
 {
-    auto res = simdutf::convert_utf8_to_utf16le_with_errors(buf, len, utf16_output);
-    return { res.error, res.count };
+    return convertUTF8Prefix<char16_t, simdutf::convert_utf8_to_utf16le>(input, length, output, capacity);
+}
+
+SIMDUTFProgress simdutf__convert_utf8_prefix_to_latin1(const uint8_t* input, size_t length, char* output, size_t capacity)
+{
+    return convertUTF8Prefix<char, simdutf::convert_utf8_to_latin1>(input, length, output, capacity);
 }
 
 SIMDUTFResult simdutf__convert_utf16le_to_utf8_with_errors(const char16_t* buf,
@@ -88,15 +121,11 @@ size_t simdutf__base64_length_from_binary(size_t length, int is_urlsafe)
     return simdutf::base64_length_from_binary(length, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
 }
 
-SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t length, char* output, size_t outlen_, int is_urlsafe)
+static_assert(simdutf::error_code::OUTPUT_BUFFER_TOO_SMALL == 10, "Status in simdutf.rs");
+
+SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t length, char* output, size_t* outlen, int is_urlsafe)
 {
-    size_t outlen = outlen_;
-    auto res = simdutf::base64_to_binary_safe(input, length, output, outlen, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
-
-    if (res.error == simdutf::error_code::SUCCESS) {
-        return { .error = 0, .count = outlen };
-    }
-
+    auto res = simdutf::base64_to_binary_safe(input, length, output, *outlen, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
     return { .error = res.error, .count = res.count };
 }
 
@@ -105,17 +134,11 @@ SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t lengt
 // whitespace and any other non-alphabet characters are skipped, and decoding
 // stops at the first '='. This is simdutf's base64_default_or_url_accept_garbage
 // mode combined with loose handling of the final chunk.
-SIMDUTFResult simdutf__base64_decode_from_binary_lenient(const char* input, size_t length, char* output, size_t outlen_)
+SIMDUTFResult simdutf__base64_decode_from_binary_lenient(const char* input, size_t length, char* output, size_t* outlen)
 {
-    size_t outlen = outlen_;
-    auto res = simdutf::base64_to_binary_safe(input, length, output, outlen,
+    auto res = simdutf::base64_to_binary_safe(input, length, output, *outlen,
         simdutf::base64_default_or_url_accept_garbage,
         simdutf::last_chunk_handling_options::loose);
-
-    if (res.error == simdutf::error_code::SUCCESS) {
-        return { .error = 0, .count = outlen };
-    }
-
     return { .error = res.error, .count = res.count };
 }
 }

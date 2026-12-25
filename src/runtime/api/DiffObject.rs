@@ -326,10 +326,9 @@ impl ValueIds {
         array: JSValue,
         copy: &mut MarkedArgumentBuffer,
     ) -> JsResult<Vec<u32>> {
-        let Some(map) = JSMap::from_js(self.map) else {
+        let Some(map) = JSMap::from_js(&self.map) else {
             return Err(global.throw_out_of_memory());
         };
-        let map = JSMap::opaque_mut(map.as_ptr());
         let mut elements = JSArrayIterator::init(array, global)?;
         if elements.len > MAX_COPY_LENGTH {
             return Err(global.throw_out_of_memory());
@@ -341,11 +340,11 @@ impl ValueIds {
                 return Err(global.throw_out_of_memory());
             }
             // To a `Map`, NaN is the same as NaN.
-            let is_nan = element.is_number() && element.as_number().is_nan();
+            let is_nan = element.get_number().is_some_and(f64::is_nan);
             if !is_nan {
                 let known = map.get(global, element)?;
-                if known.is_number() {
-                    ids.push(known.as_number() as u32);
+                if let Some(id) = known.get_number() {
+                    ids.push(id as u32);
                     continue;
                 }
                 map.set(global, element, JSValue::js_number(self.distinct.into()))?;
@@ -578,21 +577,25 @@ pub(crate) fn parse_patch<'a>(
     let name = |name: Option<patch::Name>| name.map(|name| String::clone_utf16(&name));
     let flag = |is_set: bool| is_set.then_some(true);
     let hunk = move |hunk| hunk_with(hunk, |line| text.shared_substring(line));
-    Ok(files.into_iter().map(move |file| FilePatch {
-        index: name(file.index),
-        old_file_name: name(file.old_file_name),
-        old_header: name(file.old_header),
-        new_file_name: name(file.new_file_name),
-        new_header: name(file.new_header),
-        old_mode: name(file.old_mode),
-        new_mode: name(file.new_mode),
-        is_git: flag(file.is_git),
-        is_rename: flag(file.is_rename),
-        is_copy: flag(file.is_copy),
-        is_create: flag(file.is_create),
-        is_delete: flag(file.is_delete),
-        is_binary: flag(file.is_binary),
-        hunks: file.hunks.into_iter().map(&hunk).collect(),
+    Ok(files.into_iter().map(move |file| {
+        let is_git = file.git.is_some();
+        let git = file.git.unwrap_or_default();
+        FilePatch {
+            index: name(file.index),
+            old_file_name: name(file.old_file_name),
+            old_header: name(file.old_header),
+            new_file_name: name(file.new_file_name),
+            new_header: name(file.new_header),
+            old_mode: name(git.old_mode),
+            new_mode: name(git.new_mode),
+            is_git: flag(is_git),
+            is_rename: flag(git.is_rename),
+            is_copy: flag(git.is_copy),
+            is_create: flag(git.is_create),
+            is_delete: flag(git.is_delete),
+            is_binary: flag(git.is_binary),
+            hunks: file.hunks.into_iter().map(&hunk).collect(),
+        }
     }))
 }
 
@@ -642,7 +645,7 @@ fn apply_text<'a, T: JsUnit>(
         ));
     }
     let file = files.first();
-    if file.is_some_and(|file| file.is_binary) {
+    if file.is_some_and(patch::FilePatch::is_binary) {
         return Err(binary_patch(heap));
     }
     let hunks = file.map_or(&[][..], |file| &file.hunks);

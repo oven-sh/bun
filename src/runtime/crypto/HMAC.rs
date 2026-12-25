@@ -2,6 +2,7 @@ use core::ffi::c_uint;
 use core::mem::MaybeUninit;
 use core::ptr;
 
+use bun_alloc::ApartBox;
 use bun_boringssl_sys as boringssl;
 
 use super::evp;
@@ -22,11 +23,9 @@ impl HMAC {
         }
     }
 
-    pub(crate) fn init(algorithm: evp::Algorithm, key: &[u8]) -> Option<Box<HMAC>> {
-        // The caller reads the error queue to learn why this failed. Clearing an empty one costs six times a peek.
-        if boringssl::ERR_peek_last_error() != 0 {
-            boringssl::ERR_clear_error();
-        }
+    pub(crate) fn init(algorithm: evp::Algorithm, key: &[u8]) -> Option<ApartBox<HMAC>> {
+        // The caller reads the error queue to learn why this failed.
+        evp::clear_errors();
         let md = algorithm.md()?;
         let mut hmac = HMAC::empty(algorithm);
         // SAFETY: ctx is initialized; key.ptr/len are a valid readable region; md is non-null.
@@ -42,7 +41,7 @@ impl HMAC {
         if rc != 1 {
             return None;
         }
-        Some(Box::new(hmac))
+        Some(ApartBox::new(hmac))
     }
 
     #[must_use]
@@ -56,14 +55,14 @@ impl HMAC {
         unsafe { boringssl::HMAC_size(&raw const self.ctx) }
     }
 
-    pub(crate) fn copy(&self) -> crate::Result<Box<HMAC>> {
-        boringssl::ERR_clear_error();
+    pub(crate) fn copy(&self) -> crate::Result<ApartBox<HMAC>> {
+        evp::clear_errors();
         let mut hmac = HMAC::empty(self.algorithm);
         // SAFETY: both are initialized HMAC_CTX values.
         if unsafe { boringssl::HMAC_CTX_copy(&raw mut hmac.ctx, &raw const self.ctx) } != 1 {
             return Err(crate::Error::BoringSSLError);
         }
-        Ok(Box::new(hmac))
+        Ok(ApartBox::new(hmac))
     }
 
     pub(crate) fn r#final<'a>(&mut self, out: &'a mut [u8]) -> &'a mut [u8] {

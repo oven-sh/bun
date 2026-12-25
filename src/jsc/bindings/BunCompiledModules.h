@@ -35,6 +35,7 @@ inline bool hasCompiledModules() { return !!JSC::AOT::Image::current(); }
 std::optional<JSC::AOT::ModuleID> compiledModuleForPath(const WTF::String& path);
 std::optional<JSC::AOT::ModuleID> findMockedModule(const WTF::String& path);
 inline bool isCompiledModule(const WTF::String& path) { return compiledModuleForPath(path).has_value(); }
+bool isCompiledCommonJSModule(const WTF::String& path);
 // The file of the caller if it was loaded from disk at run time, else null. The origin of node:vm code is no file.
 WTF::String uncompiledCallerFile(JSC::VM&, JSC::CallFrame*);
 std::optional<bool> isHiddenFromRequireCache(const WTF::String& key);
@@ -94,6 +95,8 @@ void willSetMainModulePath(Zig::GlobalObject*, JSC::JSValue path);
 bool appendNewChildrenOfCompiledModule(JSC::JSGlobalObject*, JSCommonJSModule* parent);
 // A store to `children` drops what was required and not yet listed.
 void dropNewChildrenOfCompiledModule(JSCommonJSModule* parent);
+// A require() has found `required` in the require map.
+void noteRequirerOfLoadedModule(Zig::GlobalObject*, JSCommonJSModule* requirer, JSCommonJSModule* required);
 // The module object of the first requirer, or null.
 JSC::JSObject* parentOfCompiledModule(JSCommonJSModule*);
 // `module.parent` in a file with the path `id` that `parent` required.
@@ -116,7 +119,7 @@ bool isDebuggerAdmitted();
 JSC::JSValue errorIfDebuggerIsRefused(JSC::JSGlobalObject*, ASCIILiteral builtin);
 
 // jest.requireActual() and similar: the require() result of the compiled module under the key. Empty: use the host's own require().
-JSC::JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const WTF::String& key);
+JSC::JSValue requireCompiledModuleForTestRunner(Zig::GlobalObject*, const WTF::String& key, const WTF::String& from);
 void didDeleteRequireCacheEntry(Zig::GlobalObject*, const WTF::String& key);
 // Called before and after a mock ends. In `bun test` the original has a key of its own, so the end decides what the file's own key holds. `restoresOriginal`: packagesToRestore of unmockModule(). True: nothing is under the file's own key, and the file leaves the program.
 bool willUnmockCompiledFile(Zig::GlobalObject*, const WTF::String& key, bool restoresOriginal, bool isReplacedByLaterMock);

@@ -4,7 +4,7 @@
 //
 // It is off unless asked for: it was on for half an hour, and files that read the executable's sections or ask what it leaves out turned red on Buns
 // that can trim and have the engine's tools beside them, which the Bun that the files had been tried on could not. The stored programs of
-// ./parallel have it on (run-parallel.ts): all of them were run both ways.
+// ./parallel have it on (run-parallel.ts): all of them were run both ways. scripts/runner.node.ts asks for it on the lane with a sanitizer.
 //
 // The files that import ./real-executables build an executable whatever is asked for, because they ask something of the file, of how it is mapped, or of
 // what a start needs. So does a build for another target, from another Bun, with --trim, --aot-symbols or obfuscation.

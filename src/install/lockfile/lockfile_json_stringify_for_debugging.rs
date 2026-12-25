@@ -1,12 +1,13 @@
 use crate::lockfile::package::PackageColumns as _;
+use bun_collections::id::MaybeId as _;
 use bun_core::fmt as bun_fmt;
 use bun_semver::ExternalString;
 use bun_semver::string::JsonFormatterOptions;
 
-use crate::bin::Tag as BinTag;
+use crate::bin::Kind as BinKind;
 use crate::dependency::{Behavior, URI, Value};
 use crate::integrity::Tag as IntegrityTag;
-use crate::{Dependency, DependencyID, Npm, Origin, PackageID, invalid_package_id};
+use crate::{Dependency, DependencyID, Npm, Origin, PackageID};
 
 use super::package::scripts::Scripts as PackageScripts;
 use super::tree::IteratorPathStyle;
@@ -21,7 +22,7 @@ fn json_stringify_dependency<W>(
     w: &mut W,
     dep_id: DependencyID,
     dep: &Dependency,
-    res: PackageID,
+    res: Option<PackageID>,
 ) -> Result<(), crate::Error>
 where
     W: JsonWriter,
@@ -117,10 +118,9 @@ where
     }
 
     w.object_field(b"package_id")?;
-    if res == invalid_package_id {
-        w.write_null()?;
-    } else {
-        w.write(res)?;
+    match res {
+        None => w.write_null()?,
+        Some(res) => w.write(res.get())?,
     }
 
     w.object_field(b"behavior")?;
@@ -138,7 +138,7 @@ where
     }
 
     w.object_field(b"id")?;
-    w.write(dep_id)?;
+    w.write(dep_id.get())?;
 
     let _ = w.end_object();
     Ok(())
@@ -170,14 +170,14 @@ where
                 package_index::Entry::Id(id) => *id,
                 package_index::Entry::Ids(ids) => ids.as_slice()[0],
             };
-            let name = this.packages.items_name()[first_id as usize].slice(sb);
+            let name = this.packages.items_name()[first_id].slice(sb);
             w.object_field(name)?;
             match entry {
-                package_index::Entry::Id(id) => w.write(*id)?,
+                package_index::Entry::Id(id) => w.write(id.get())?,
                 package_index::Entry::Ids(ids) => {
                     w.begin_array()?;
                     for id in ids.as_slice() {
-                        w.write(*id)?;
+                        w.write(id.get())?;
                     }
                     w.end_array()?;
                 }
@@ -196,13 +196,13 @@ where
         let mut depth_buf = tree::depth_buf_uninit();
         let mut path_buf = bun_paths::Path::new();
 
-        for tree_id in 0..this.buffers.trees.len() {
+        for tree_id in this.buffers.trees.ids() {
             w.begin_object()?;
 
             let tree = this.buffers.trees.as_slice()[tree_id];
 
             w.object_field(b"id")?;
-            w.write(tree_id)?;
+            w.write(tree_id.index())?;
 
             let (relative_path, depth) =
                 tree::relative_path_and_depth::<{ IteratorPathStyle::NodeModules }>(
@@ -210,7 +210,7 @@ where
                     hoisted_deps,
                     this.buffers.dependencies.as_slice(),
                     this.buffers.string_bytes.as_slice(),
-                    u32::try_from(tree_id).expect("int cast"),
+                    tree_id,
                     &mut path_buf,
                     &mut depth_buf,
                 );
@@ -227,18 +227,18 @@ where
 
                 for tree_dep_id in tree.dependencies.get(hoisted_deps) {
                     let tree_dep_id = *tree_dep_id;
-                    let dep = &dependencies[tree_dep_id as usize];
-                    let package_id = resolutions[tree_dep_id as usize];
+                    let dep = &dependencies[tree_dep_id];
+                    let package_id = resolutions[tree_dep_id];
 
                     w.object_field(dep.name.slice(sb))?;
                     {
                         w.begin_object()?;
 
                         w.object_field(b"id")?;
-                        w.write(tree_dep_id)?;
+                        w.write(tree_dep_id.get())?;
 
                         w.object_field(b"package_id")?;
-                        w.write(package_id)?;
+                        w.write(package_id.index_or_past_end())?;
 
                         let _ = w.end_object();
                     }
@@ -260,10 +260,10 @@ where
         let dependencies = this.buffers.dependencies.as_slice();
         let resolutions = this.buffers.resolutions.as_slice();
 
-        for dep_id in 0..dependencies.len() {
+        for dep_id in dependencies.ids() {
             let dep = &dependencies[dep_id];
-            let res = resolutions[dep_id];
-            json_stringify_dependency(this, w, u32::try_from(dep_id).expect("int cast"), dep, res)?;
+            let res = resolutions[dep_id].get();
+            json_stringify_dependency(this, w, dep_id, dep, res)?;
         }
 
         let _ = w.end_array();
@@ -307,8 +307,8 @@ where
             {
                 w.begin_array()?;
 
-                for dep_id in pkg.dependencies.off..pkg.dependencies.off + pkg.dependencies.len {
-                    w.write(dep_id)?;
+                for dep_id in pkg.dependencies.ids() {
+                    w.write(dep_id.get())?;
                 }
 
                 let _ = w.end_array();
@@ -361,20 +361,19 @@ where
             w.write(origin_name(pkg.meta.origin).as_bytes())?;
 
             w.object_field(b"bin")?;
-            match pkg.bin.tag {
-                BinTag::None => w.write_null()?,
-                BinTag::File => {
+            match pkg.bin.kind() {
+                BinKind::None => w.write_null()?,
+                BinKind::File(file) => {
                     w.begin_object()?;
 
                     w.object_field(b"file")?;
-                    w.write(pkg.bin.file().slice(sb))?;
+                    w.write(file.slice(sb))?;
 
                     let _ = w.end_object();
                 }
-                BinTag::NamedFile => {
+                BinKind::NamedFile(named_file) => {
                     w.begin_object()?;
 
-                    let named_file = *pkg.bin.named_file();
                     w.object_field(b"name")?;
                     w.write(named_file[0].slice(sb))?;
 
@@ -383,16 +382,14 @@ where
 
                     let _ = w.end_object();
                 }
-                BinTag::Dir => {
+                BinKind::Dir(dir) => {
                     w.object_field(b"dir")?;
-                    w.write(pkg.bin.dir().slice(sb))?;
+                    w.write(dir.slice(sb))?;
                 }
-                BinTag::Map => {
+                BinKind::Map(map) => {
                     w.begin_object()?;
 
-                    // SAFETY: tag == Map guards the `map` union field.
-                    let data: &[ExternalString] =
-                        pkg.bin.map().get(this.buffers.extern_strings.as_slice());
+                    let data: &[ExternalString] = map.get(this.buffers.extern_strings.as_slice());
                     let mut bin_i: usize = 0;
                     while bin_i < data.len() {
                         w.object_field(data[bin_i].slice(sb))?;

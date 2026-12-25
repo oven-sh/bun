@@ -19,7 +19,7 @@ pub(crate) fn load_npmrc<'a>(
     let global = cx.global();
     let source = Source::init_path_string(b"<js>", contents);
 
-    let mut log = Log::init();
+    let log = Log::init();
 
     let envjs = env.to_js();
     // The loader is either VM-owned or built locally; keep local storage in
@@ -35,12 +35,10 @@ pub(crate) fn load_npmrc<'a>(
         let object_iter = bun_jsc::JSPropertyIterator::init(
             global,
             envobj,
-            bun_jsc::JSPropertyIteratorOptions::new(
-                /* skip_empty_name */ false, /* include_value   */ true,
-            ),
+            bun_jsc::JSPropertyIteratorOptions::with_values(),
         )?;
 
-        envmap.ensure_total_capacity(object_iter.len)?;
+        envmap.ensure_total_capacity(object_iter.len);
 
         while let Some((key, value)) = object_iter.next()? {
             let keyslice = key.to_owned_slice();
@@ -50,19 +48,14 @@ pub(crate) fn load_npmrc<'a>(
 
             let slice = value.to_bun_string(global)?.to_owned_slice();
 
-            envmap.put(
-                &keyslice,
-                dotenv::map::Entry {
-                    value: slice.into_boxed_slice(),
-                },
-            )?;
+            envmap.put(&keyslice, dotenv::map::Entry::new(slice.into_boxed_slice()));
         }
 
         env_storage.insert(dotenv::Loader::init_with_map(dotenv::Map { map: envmap }))
     };
 
     let mut install = Box::new(BunInstall::default());
-    if load_npmrc(&mut install, env, &mut log, &source).is_err() {
+    if load_npmrc(&mut install, env, &log, &source).is_err() {
         return log.to_js(global, format_args!("error"));
     }
     // The package manager applies `url_auth` in `Options::load`; the same walk reports what the default registry would get.
@@ -178,7 +171,7 @@ pub(crate) fn load_npmrc<'a>(
         save_exact: install.exact,
         hoist: install.hoist,
     };
-    Ok(bun_jsc::JSObject::create(&pojo, global)?.to_js())
+    bun_jsc::JSObject::create(&pojo, global)
 }
 
 pub(crate) fn parse(heap: &JsHeap<'_>, source: &[u8]) -> JsResult<JSValue> {
@@ -195,12 +188,17 @@ pub(crate) fn parse(heap: &JsHeap<'_>, source: &[u8]) -> JsResult<JSValue> {
     let mut parser = Parser::init(&source, env);
     parser.parse(&arena)?;
 
-    match bun_js_parser_jsc::expr_to_js(&parser.out, global) {
+    let out = bun_ast::Expr {
+        loc: bun_ast::Loc::EMPTY,
+        data: bun_ast::ExprData::EObject(parser.out),
+    };
+    match bun_js_parser_jsc::expr_to_js(&out, global) {
         Ok(v) => Ok(v),
         Err(ToJSError::OutOfMemory) => Err(JsError::OutOfMemory),
         Err(ToJSError::JSError) => Err(JsError::Thrown),
-        Err(e) => {
-            Err(global.throw_error(bun_jsc::CrateError::from(e), "failed to turn AST into JS"))
-        }
+        Err(e) => Err(global.throw_error(
+            bun_jsc::CrateError::from(e),
+            "Failed to convert the INI document to JavaScript",
+        )),
     }
 }

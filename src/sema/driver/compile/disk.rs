@@ -29,7 +29,8 @@ impl Disk {
             script_kind,
             experimental_decorators: request.options.experimental_decorators,
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,
-            reads_jsdoc: request.reads_jsdoc,
+            jsdoc: request.jsdoc,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let file = parse_for_compile(arena, &options, text, atoms);

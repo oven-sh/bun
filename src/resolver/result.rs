@@ -11,7 +11,7 @@ use bun_alloc as allocators;
 use bun_core::MutableString;
 use bun_sys::Fd as FD;
 
-use crate::dir_info::DirInfoRef;
+use crate::dir_info::DirInfo;
 use crate::options;
 use crate::package_json::PackageJSON;
 
@@ -52,6 +52,7 @@ pub struct Result<'r> {
     pub path_pair: PathPair<'r>,
 
     pub jsx: options::jsx::Pragma,
+    pub ts_config: bun_options_types::tsconfig::TSConfig,
 
     pub package_json: Option<&'static PackageJSON>,
 
@@ -69,13 +70,20 @@ pub struct Result<'r> {
     /// Pack boolean flags to reduce padding overhead.
     /// Previously 6 separate bool fields caused ~42+ bytes of padding waste.
     pub flags: ResultFlags,
+
+    pub plugin_data: Option<PluginData>,
 }
+
+/// Where BundlerPlugin.ts keeps a `pluginData` that a callback returned.
+#[derive(Clone, Copy)]
+pub struct PluginData(pub u32);
 
 impl Default for Result<'_> {
     fn default() -> Self {
         Self {
             path_pair: PathPair::default(),
             jsx: options::jsx::Pragma::default(),
+            ts_config: Default::default(),
             package_json: None,
             primary_side_effects_data: SideEffects::HasSideEffects,
             module_type: options::ModuleType::Unknown,
@@ -83,6 +91,7 @@ impl Default for Result<'_> {
             file_fd: FD::INVALID,
             import_kind: ast::ImportKind::Stmt,
             flags: ResultFlags::default(),
+            plugin_data: None,
         }
     }
 }
@@ -94,12 +103,6 @@ bitflags::bitflags! {
         const IS_EXTERNAL = 1 << 0;
         const REWRITE_IMPORT_PATH = 1 << 1;
         const IS_STANDALONE_MODULE = 1 << 2;
-        // This is true when the package was loaded from within the node_modules directory.
-        const IS_FROM_NODE_MODULES = 1 << 3;
-        const EMIT_DECORATOR_METADATA = 1 << 5;
-        const EXPERIMENTAL_DECORATORS = 1 << 6;
-        /// tsconfig `"useDefineForClassFields": false` was set explicitly.
-        const SET_SEMANTICS_FOR_CLASS_FIELDS = 1 << 7;
     }
 }
 
@@ -145,39 +148,6 @@ impl ResultFlags {
     pub(crate) fn is_standalone_module(self) -> bool {
         self.contains(Self::IS_STANDALONE_MODULE)
     }
-    #[inline]
-    pub(crate) fn is_from_node_modules(self) -> bool {
-        self.contains(Self::IS_FROM_NODE_MODULES)
-    }
-    #[inline]
-    pub(crate) fn set_is_from_node_modules(&mut self, v: bool) {
-        self.set(Self::IS_FROM_NODE_MODULES, v)
-    }
-    #[inline]
-    pub fn emit_decorator_metadata(self) -> bool {
-        self.contains(Self::EMIT_DECORATOR_METADATA)
-    }
-    #[inline]
-    pub(crate) fn set_emit_decorator_metadata(&mut self, v: bool) {
-        self.set(Self::EMIT_DECORATOR_METADATA, v)
-    }
-    #[inline]
-    pub fn experimental_decorators(self) -> bool {
-        self.contains(Self::EXPERIMENTAL_DECORATORS)
-    }
-    #[inline]
-    pub(crate) fn set_experimental_decorators(&mut self, v: bool) {
-        self.set(Self::EXPERIMENTAL_DECORATORS, v)
-    }
-    /// Effective `useDefineForClassFields`; `false` only when tsconfig set it to `false`.
-    #[inline]
-    pub fn use_define_for_class_fields(self) -> bool {
-        !self.contains(Self::SET_SEMANTICS_FOR_CLASS_FIELDS)
-    }
-    #[inline]
-    pub(crate) fn set_use_define_for_class_fields(&mut self, v: bool) {
-        self.set(Self::SET_SEMANTICS_FOR_CLASS_FIELDS, !v)
-    }
 }
 
 #[expect(clippy::large_enum_variant, reason = "`Success` is the common case")]
@@ -188,6 +158,13 @@ pub enum ResultUnion<'r> {
 }
 
 impl<'r> Result<'r> {
+    pub(crate) fn external(path: &'r [u8]) -> ResultUnion<'r> {
+        let mut result = Result::default();
+        result.path_pair.primary = crate::fs::Path::init(path);
+        result.flags = ResultFlags::IS_EXTERNAL;
+        ResultUnion::Success(result)
+    }
+
     pub fn path(&mut self) -> Option<&mut crate::fs::Path<'r>> {
         if !self.path_pair.primary.is_disabled {
             return Some(&mut self.path_pair.primary);
@@ -218,29 +195,12 @@ impl<'r> Result<'r> {
 }
 
 pub struct DirEntryResolveQueueItem {
-    pub(crate) result: allocators::Result,
-    /// A slice of the threadlocal `dir_info_uncached_path` buffer, so not `'static`.
-    pub(crate) unsafe_path: bun_ptr::RawSlice<u8>,
-    /// Empty, or a `DirEntry::dir` from the dirname store.
+    pub(crate) result: allocators::OnceResult<DirInfo>,
+    /// The directory is the first `path_len` bytes of the input path.
+    pub(crate) path_len: usize,
+    /// Empty, or a `DirEntry::dir` or `DirInfo::abs_path` from the dirname store.
     pub(crate) safe_path: &'static [u8],
     pub(crate) fd: FD,
-}
-
-// `bun_alloc::Result` doesn't derive Clone (yet); all its fields are Copy, so
-// hand-roll Clone here for the queue-item move at `dir_info_cached`.
-impl Clone for DirEntryResolveQueueItem {
-    fn clone(&self) -> Self {
-        Self {
-            result: allocators::Result {
-                hash: self.result.hash,
-                index: self.result.index,
-                status: self.result.status,
-            },
-            unsafe_path: self.unsafe_path,
-            safe_path: self.safe_path,
-            fd: self.fd,
-        }
-    }
 }
 
 pub struct DebugLogs {
@@ -256,20 +216,20 @@ pub enum FlushMode {
 }
 
 impl DebugLogs {
-    pub fn init() -> core::result::Result<DebugLogs, bun_alloc::AllocError> {
-        let mutable = MutableString::init(0)?;
-        Ok(DebugLogs {
+    pub fn init() -> DebugLogs {
+        let mutable = MutableString::init(0);
+        DebugLogs {
             what: Vec::new(),
             indent: mutable,
             notes: Vec::new(),
-        })
+        }
     }
 
     // deinit → Drop (only frees `notes`)
 
     #[cold]
     fn increase_indent(&mut self) {
-        self.indent.append(b" ").expect("unreachable");
+        self.indent.append(b" ");
     }
 
     #[cold]
@@ -345,11 +305,10 @@ pub struct MatchResult {
     pub(crate) path_pair: PathPair<'static>,
     pub(crate) dirname_fd: FD,
     pub(crate) file_fd: FD,
-    pub(crate) is_node_module: bool,
     pub(crate) package_json: Option<&'static PackageJSON>,
-    pub(crate) dir_info: Option<DirInfoRef>,
-    pub(crate) module_type: options::ModuleType,
-    pub(crate) is_external: bool,
+    pub(crate) external_kind: ExternalKind,
+    /// The "browser" map of its package led to it.
+    pub(crate) is_remapped: bool,
 }
 
 impl Default for MatchResult {
@@ -358,11 +317,9 @@ impl Default for MatchResult {
             path_pair: PathPair::default(),
             dirname_fd: FD::INVALID,
             file_fd: FD::INVALID,
-            is_node_module: false,
             package_json: None,
-            dir_info: None,
-            module_type: options::ModuleType::Unknown,
-            is_external: false,
+            external_kind: ExternalKind::NotExternal,
+            is_remapped: false,
         }
     }
 }

@@ -53,6 +53,7 @@ pub struct Ast<'a> {
     // `hashbang` is a slice into source text. `StoreStr` records it under the
     // same lifetime-erased contract as `StoreRef`.
     pub hashbang: StoreStr,
+    pub trivia: &'a crate::trivia::Trivia<'a>,
     /// The module's directive prologue: its `S::Directive` statements in source order, taken
     /// off `parts`. What prints them prints them ahead of the statements it generates. The
     /// linker prints them for the entry point of a chunk and for a wrapped file, no others.
@@ -65,7 +66,7 @@ pub struct Ast<'a> {
     pub parts: PartList<'a>,
     // This list may be mutated later, so we should store the capacity
     pub symbols: SymbolList<'a>,
-    pub module_scope: Scope,
+    pub module_scope: Scope<'a>,
     pub char_freq: Option<bun_alloc::AstBox<CharFreq>>,
     pub scope_uses: ScopeUseList,
     pub exports_ref: Ref,
@@ -96,7 +97,8 @@ pub struct Ast<'a> {
 
     /// Only populated when bundling
     pub target: Target,
-    // const_values: ConstValuesMap,
+    /// The exported constants that other files inline.
+    pub const_values: ConstValuesMap,
     pub ts_enums: TsEnumsMap,
 
     /// Not to be confused with `commonjs_named_exports`
@@ -130,6 +132,7 @@ impl<'a> Ast<'a> {
             top_level_await_keyword: Range::NONE,
             import_records: ImportRecordList::new_in(arena),
             hashbang: StoreStr::EMPTY,
+            trivia: &crate::trivia::Trivia::EMPTY,
             directives: StoreSlice::EMPTY,
             export_default_alias_of_import: Ref::NONE,
             parts: PartList::new_in(arena),
@@ -149,6 +152,7 @@ impl<'a> Ast<'a> {
             commonjs_named_exports: Default::default(),
             redirect_import_record_index: None,
             target: Target::Browser,
+            const_values: Default::default(),
             ts_enums: Default::default(),
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,
@@ -203,6 +207,7 @@ pub struct ScopeUseSpan {
     pub first: u32,
     pub last: u32,
 }
+bun_sort::number_key! { ScopeUseSpan: (u32, u32, u32), |it| (it.symbol, it.first, it.last); }
 
 impl ScopeUseSpan {
     pub const fn whole_file(symbol: u32) -> ScopeUseSpan {
@@ -269,6 +274,7 @@ pub type TsEnumsMap =
 /// `import X ...; X.name` where `X` resolved to a module namespace while
 /// linking: `X` -> `name` -> the generated import symbol bound to that export.
 /// The printer emits that symbol in place of the property access.
+/// The key of a `dotted_type` is here, with `Ref::NONE`, if it names no value.
 pub type ImportMemberBindings =
     ArrayHashMap<Ref, StringHashMap<Ref, AstAlloc>, AutoContext, AstAlloc>;
 

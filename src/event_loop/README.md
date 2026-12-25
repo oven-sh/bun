@@ -10,7 +10,7 @@ Bun's event loop is built on top of **uSockets** (a cross-platform event loop ba
 
 ### 1. Task Queue (`src/jsc/Task.rs`)
 
-A tagged pointer union containing various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
+A tag and a one-word payload, for various async task types (file I/O, network requests, timers, etc.). Tasks are queued by various subsystems and drained by the main event loop.
 
 ### 2. Immediate Tasks (`event_loop.rs:14-15`)
 
@@ -78,17 +78,12 @@ This is called when the event loop is active and needs to wait for I/O:
                │
                ▼
 ┌─────────────────────────────────────┐
-│  2. Update date header timer        │
+│  2. Process GC timer                │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  3. Process GC timer                │
-└──────────────┬──────────────────────┘
-               │
-               ▼
-┌─────────────────────────────────────┐
-│  4. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
+│  3. Poll I/O via uSockets            │ ← epoll_wait/kevent with timeout
 │     (epoll_kqueue.c:251-320)        │
 │     - Dispatch ready polls          │
 │     - Each I/O event treated as task│
@@ -96,17 +91,17 @@ This is called when the event loop is active and needs to wait for I/O:
                │
                ▼
 ┌─────────────────────────────────────┐
-│  5. Drain timers (POSIX)            │ ← setTimeout/setInterval callbacks
+│  4. Drain timers (POSIX)            │ ← setTimeout/setInterval callbacks
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  6. Call VM.onAfterEventLoop()      │
+│  5. Call VM.onAfterEventLoop()      │
 └──────────────┬──────────────────────┘
                │
                ▼
 ┌─────────────────────────────────────┐
-│  7. Handle rejected promises        │
+│  6. Handle rejected promises        │
 └─────────────────────────────────────┘
 ```
 
@@ -228,6 +223,8 @@ Runs after microtasks to batch operations:
 
 The queue maintains a map of `(pointer, task_fn)` pairs and runs each task. If a task returns `true`, it remains in the queue for the next drain; if `false`, it's removed.
 
+A task that can call JavaScript sets `vm.deferred_task_called_js` (the HTTP/2 drain of `Bun.serve` resumes a stream's `pull()`). The checkpoint then runs the nextTick callbacks and microtasks once more, so that they do not wait for the next timer or I/O event. A deferred task that is posted during the pass or by those jobs, or that the removal of another task moves, may wait for the next checkpoint. The loop does not block before it.
+
 ## I/O Polling Integration
 
 ### uSockets Event Loop (`epoll_kqueue.c:251-320`)
@@ -279,9 +276,7 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 
 ## setTimeout and setInterval Ordering
 
-Timers are handled differently based on platform:
-
-### POSIX (`event_loop.rs:396`)
+### Draining (`jsc_hooks.rs`)
 
 ```rust
 ctx.timer.drain_timers(ctx);
@@ -292,10 +287,6 @@ Timers are drained after I/O polling. Each timer callback:
 1. Is wrapped in `enter()`/`exit()`
 2. Triggers microtask draining after execution
 3. Can enqueue new tasks
-
-### Windows
-
-Uses the uv_timer_t mechanism integrated into the uSockets loop.
 
 ### Timer vs. setImmediate Ordering
 

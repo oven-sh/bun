@@ -1,7 +1,7 @@
-//! `bun_jsc::Task` — the hoisted task-dispatch tag/ptr pair.
+//! `bun_jsc::Task` — the hoisted task-dispatch tag/payload pair.
 //!
 //! Per `docs/PORTING.md` §Dispatch hot-path: this crate (low/mid tier) only
-//! stores `{ tag: u8, ptr: *mut () }` and a one-shot hook; the per-tick
+//! stores a tag, a one-word payload and a one-shot hook; the per-tick
 //! `match` over all ~96 variant types lives in `bun_runtime::dispatch`
 //! (high tier — it owns every variant type). LLVM inlines the high-tier arms;
 //! this layer never names a variant.
@@ -13,6 +13,7 @@
 //! 3. Add a match arm in `bun_runtime::dispatch::run_task` (and `__bun_release_task_unrun`).
 
 use crate::event_loop::Stopped;
+use crate::virtual_machine::ErrorOrigin;
 use crate::{JSGlobalObject, JsError};
 
 // ─── Task / TaskTag / Taskable ───────────────────────────────────────────────
@@ -40,7 +41,7 @@ pub fn report_error_or_terminate(global: &JSGlobalObject, proof: JsError) -> Res
         return Err(Stopped);
     }
     let vm = global.bun_vm();
-    let _ = vm.uncaught_exception(global, ex, false);
+    let _ = vm.uncaught_exception(global, ex, ErrorOrigin::UncaughtException);
     if vm.is_shutting_down() {
         return Ok(());
     }

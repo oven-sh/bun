@@ -1,9 +1,13 @@
 // This is close to WHATWG URL, but we don't want the validation errors
+#![feature(core_io_borrowed_buf)]
 #![warn(unused_must_use)]
 pub mod error;
+pub mod form_urlencoded;
+pub mod uri_component;
 pub use error::{Error, Result};
 
-use core::cell::RefCell;
+use core::mem::ManuallyDrop;
+use std::borrow::Cow;
 
 use bun_collections::bit_set::{ArrayBitSet, num_masks_for};
 use bun_core::{self, fmt as bun_fmt};
@@ -22,20 +26,18 @@ use bun_core::io::Write as _;
 
 // ── route_param (moved from bun_router) ───────────────────────────────────
 pub mod route_param {
-    // name/value borrow from the route template + the live request
-    // path; lifetime-generic so `bun_router` (the only producer) can fill them
-    // from non-'static buffers. Downstream that only stores literals can use
-    // `Param<'static>`.
+    use super::api::StringPointer;
+
+    /// Ranges into the route name after its `/` and the pathname after its leading slashes.
     #[derive(Clone, Copy)]
-    pub struct Param<'a> {
-        pub name: &'a [u8],
-        pub value: &'a [u8],
+    pub struct Param {
+        pub name: StringPointer,
+        pub value: StringPointer,
     }
     // SoA (`MultiArrayList`) layout would be a perf optimization only; a plain
     // Vec is semantically identical.
-    pub type List<'a> = Vec<Param<'a>>;
+    pub type List = Vec<Param>;
 }
-use route_param::List as ParamsList;
 
 // ── whatwg (WTF::URL FFI shim, MOVE_DOWN from bun_jsc) ────────────────────
 // The JS-value entry points (`hrefFromJS`, `fromJS`)
@@ -45,7 +47,7 @@ pub mod whatwg {
     use core::marker::PhantomData;
     use core::mem::MaybeUninit;
 
-    use bun_core::EncodedSlice;
+    use bun_core::{EncodedSlice, WTFStringImplStruct};
 
     use super::BunString as String;
     use super::strings;
@@ -60,6 +62,20 @@ pub mod whatwg {
     // `unsafe fn`. `URL__getHrefFromJS` lives in `bun_jsc::URLJsc`.
     unsafe extern "C" {
         fn URL__fromString(storage: *mut URL, str: &String, base: Option<&URL>) -> bool;
+        fn URL__fromStringImpl(storage: *mut URL, string: &WTFStringImplStruct, base: Option<&URL>);
+        fn URL__copy(storage: *mut URL, url: &URL);
+        safe fn URL__isValid(url: &URL) -> bool;
+        safe fn URL__string(url: &URL) -> &WTFStringImplStruct;
+        safe fn URL__hasSpecialScheme(url: &URL) -> bool;
+        safe fn URL__protocolIsInHTTPFamily(url: &URL) -> bool;
+        safe fn URL__isDefaultPort(url: &URL, port: u16) -> bool;
+        safe fn URL__fragmentIdentifierWithLeadingNumberSign(url: &URL) -> EncodedSlice<'_>;
+        safe fn URL__fileSystemPath(url: &URL) -> String;
+        safe fn URL__setHostAndPort(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__setPort(url: &mut URL, port: u16);
+        safe fn URL__removePort(url: &mut URL);
+        safe fn URL__removeQuery(url: &mut URL);
+        safe fn URL__removeFragmentIdentifier(url: &mut URL);
         safe fn URL__protocol(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__href(url: &URL) -> String;
         safe fn URL__username(url: &URL) -> String;
@@ -73,6 +89,11 @@ pub mod whatwg {
         safe fn URL__query(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fragmentIdentifier(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__hasOpaquePath(url: &URL) -> bool;
+        safe fn URL__hasFragmentIdentifier(url: &URL) -> bool;
+        safe fn URL__queryWithLeadingQuestionMark(url: &URL) -> EncodedSlice<'_>;
+        safe fn URL__protocolHostAndPort(url: &URL) -> String;
+        safe fn URL__setProtocol(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__removeCredentials(url: &mut URL);
         safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
@@ -80,20 +101,32 @@ pub mod whatwg {
         safe fn URL__setQuery(url: &mut URL, value: &EncodedSlice<'_>);
         safe fn URL__setFragmentIdentifier(url: &mut URL, value: &EncodedSlice<'_>);
         fn URL__deinit(url: *mut URL);
-        safe fn URL__getHref(input: &String) -> String;
+        safe fn URL__getHref(input: &String, exclude_fragment: bool) -> String;
         safe fn URL__getFileURLString(input: &String) -> String;
         safe fn URL__pathFromFileURL(input: &String) -> String;
-        safe fn URL__getHrefJoin(base: &String, relative: &String) -> String;
+        safe fn URL__getHrefJoin(
+            base: &String,
+            relative: &String,
+            exclude_fragment: bool,
+        ) -> String;
         fn URL__originLength(latin1_slice: *const u8, len: usize) -> usize;
     }
 
     /// Percent-encodes the URL, punycode-encodes the hostname, and returns the normalized
     /// href. If parsing fails, the returned String's tag is `Dead`.
     pub fn href_from_string(str: &String) -> String {
-        URL__getHref(str)
+        URL__getHref(str, false)
+    }
+    /// [`href_from_string`], serialized with the URL Standard's *exclude fragment* flag.
+    pub fn href_from_string_without_fragment(str: &String) -> String {
+        URL__getHref(str, true)
     }
     pub fn join(base: &String, relative: &String) -> String {
-        URL__getHrefJoin(base, relative)
+        URL__getHrefJoin(base, relative, false)
+    }
+    /// [`join`], serialized with the URL Standard's *exclude fragment* flag.
+    pub fn join_without_fragment(base: &String, relative: &String) -> String {
+        URL__getHrefJoin(base, relative, true)
     }
     pub fn file_url_from_string(str: &String) -> String {
         URL__getFileURLString(str)
@@ -120,6 +153,31 @@ pub mod whatwg {
 
     /// A part that is borrowed is ASCII, in 8-bit or in 16-bit code units.
     impl URL {
+        pub fn is_valid(&self) -> bool {
+            URL__isValid(self)
+        }
+        /// As [`href`](Self::href).
+        pub fn string(&self) -> &WTFStringImplStruct {
+            URL__string(self)
+        }
+        pub fn has_special_scheme(&self) -> bool {
+            URL__hasSpecialScheme(self)
+        }
+        pub fn is_http_or_https(&self) -> bool {
+            URL__protocolIsInHTTPFamily(self)
+        }
+        /// Of its scheme.
+        pub fn is_default_port(&self, port: u16) -> bool {
+            URL__isDefaultPort(self, port)
+        }
+        /// Empty if there is no '#'.
+        pub fn fragment_identifier_with_leading_number_sign(&self) -> EncodedSlice<'_> {
+            URL__fragmentIdentifierWithLeadingNumberSign(self)
+        }
+        /// Empty if it is no `file:` URL, or the path is no UTF-8.
+        pub fn file_system_path(&self) -> String {
+            URL__fileSystemPath(self)
+        }
         /// The URL fragment (the part after `#`), excluding the leading '#'.
         pub fn fragment_identifier(&self) -> EncodedSlice<'_> {
             URL__fragmentIdentifier(self)
@@ -128,8 +186,20 @@ pub mod whatwg {
         pub fn query(&self) -> EncodedSlice<'_> {
             URL__query(self)
         }
+        /// Also if nothing follows the '#'.
+        pub fn has_fragment_identifier(&self) -> bool {
+            URL__hasFragmentIdentifier(self)
+        }
+        /// Empty if there is no '?'.
+        pub fn query_with_leading_question_mark(&self) -> EncodedSlice<'_> {
+            URL__queryWithLeadingQuestionMark(self)
+        }
         pub fn protocol(&self) -> EncodedSlice<'_> {
             URL__protocol(self)
+        }
+        /// What comes before the path, without credentials.
+        pub fn protocol_host_and_port(&self) -> String {
+            URL__protocolHostAndPort(self)
         }
         pub fn href(&self) -> String {
             URL__href(self)
@@ -194,8 +264,34 @@ pub mod whatwg {
         }
     }
 
+    impl Parsed {
+        /// [`is_valid`](URL::is_valid) tells whether `string` has parsed. It is shared if it is in canonical form.
+        #[inline]
+        pub fn from_wtf(string: &WTFStringImplStruct, base: Option<&URL>) -> Self {
+            let mut url = URL(MaybeUninit::uninit(), PhantomData);
+            // SAFETY: as in `from_string_with_base`.
+            unsafe { URL__fromStringImpl(&raw mut url, string, base) };
+            Self(url)
+        }
+    }
+
+    impl Clone for Parsed {
+        fn clone(&self) -> Self {
+            let mut url = URL(MaybeUninit::uninit(), PhantomData);
+            // SAFETY: as in `from_string_with_base`.
+            unsafe { URL__copy(&raw mut url, self) };
+            Self(url)
+        }
+    }
+
     /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty.
     impl Parsed {
+        pub fn set_protocol(&mut self, value: EncodedSlice<'_>) {
+            URL__setProtocol(&mut self.0, &value)
+        }
+        pub fn remove_credentials(&mut self) {
+            URL__removeCredentials(&mut self.0)
+        }
         pub fn set_username(&mut self, value: EncodedSlice<'_>) {
             URL__setUsername(&mut self.0, &value)
         }
@@ -205,6 +301,21 @@ pub mod whatwg {
         /// False if `value` is no host.
         pub fn set_host(&mut self, value: EncodedSlice<'_>) -> bool {
             URL__setHost(&mut self.0, &value)
+        }
+        pub fn set_host_and_port(&mut self, value: EncodedSlice<'_>) {
+            URL__setHostAndPort(&mut self.0, &value)
+        }
+        pub fn set_port(&mut self, port: Option<u16>) {
+            match port {
+                Some(port) => URL__setPort(&mut self.0, port),
+                None => URL__removePort(&mut self.0),
+            }
+        }
+        pub fn remove_query(&mut self) {
+            URL__removeQuery(&mut self.0)
+        }
+        pub fn remove_fragment_identifier(&mut self) {
+            URL__removeFragmentIdentifier(&mut self.0)
         }
         pub fn set_pathname(&mut self, value: EncodedSlice<'_>) {
             URL__setPathname(&mut self.0, &value)
@@ -234,7 +345,8 @@ pub mod whatwg {
 // Re-export the free helpers at crate root so lower-tier callers can write
 // `bun_url::join(...)` / `bun_url::href_from_string(...)` (install, http, bake, js_parser).
 pub use whatwg::{
-    file_url_from_string, href_from_string, join, origin_from_slice, path_from_file_url,
+    file_url_from_string, href_from_string, href_from_string_without_fragment, join,
+    join_without_fragment, origin_from_slice, path_from_file_url,
 };
 
 /// Where the authority ends, which is where the search for the `@` of the userinfo stops.
@@ -250,7 +362,6 @@ pub enum AuthorityEnd {
 // literal default).
 #[derive(Clone)]
 pub struct URL<'a> {
-    pub(crate) hash: &'a [u8],
     /// hostname, but with a port — `localhost:3000`
     pub host: &'a [u8],
     /// hostname does not have a port — `localhost`
@@ -262,10 +373,7 @@ pub struct URL<'a> {
     pub path: &'a [u8],
     pub port: &'a [u8],
     pub protocol: &'a [u8],
-    pub(crate) search: &'a [u8],
-    pub(crate) search_params: Option<QueryStringMap>,
     pub username: &'a [u8],
-    pub(crate) port_was_automatically_set: bool,
     /// The rule `parse` used, so `href_without_userinfo` cuts the same bytes.
     pub(crate) authority_end: AuthorityEnd,
 }
@@ -273,7 +381,6 @@ pub struct URL<'a> {
 impl<'a> Default for URL<'a> {
     fn default() -> Self {
         Self {
-            hash: b"",
             host: b"",
             hostname: b"",
             href: b"",
@@ -283,10 +390,7 @@ impl<'a> Default for URL<'a> {
             path: b"/",
             port: b"",
             protocol: b"",
-            search: b"",
-            search_params: None,
             username: b"",
-            port_was_automatically_set: false,
             authority_end: AuthorityEnd::LikeNewURL,
         }
     }
@@ -329,59 +433,93 @@ impl OwnedURL {
     }
 }
 
+/// A `URL` that borrows its bytes for `'a` or points into the owned `buf`.
+pub struct ParsedURL<'a> {
+    /// `ManuallyDrop` allows these references to dangle while a by-value `Self` frees `buf`.
+    url: ManuallyDrop<URL<'a>>,
+    /// Not a `Box`: moving one would invalidate the references in `url`.
+    buf: Vec<u8>,
+}
+
+impl<'a> From<URL<'a>> for ParsedURL<'a> {
+    fn from(url: URL<'a>) -> Self {
+        Self {
+            url: ManuallyDrop::new(url),
+            buf: Vec::new(),
+        }
+    }
+}
+
+impl ParsedURL<'_> {
+    pub fn parse(href: Vec<u8>) -> Self {
+        let mut this = Self::unparsed(href);
+        this.parse_with(|href| URL::parse(href));
+        this
+    }
+
+    /// `get` returns the default URL until `parse_with` is called.
+    pub fn unparsed(buf: Vec<u8>) -> Self {
+        Self {
+            url: ManuallyDrop::default(),
+            buf,
+        }
+    }
+
+    pub fn parse_with(&mut self, parse: impl for<'b> FnOnce(&'b [u8]) -> URL<'b>) {
+        // SAFETY: `buf` is never mutated and is dropped with `url`, and `get` ties the borrow of `url` to `self`.
+        let buf = unsafe { &*core::ptr::from_ref(self.buf.as_slice()) };
+        self.url = ManuallyDrop::new(parse(buf));
+    }
+
+    pub fn get(&self) -> &URL<'_> {
+        &self.url
+    }
+
+    pub fn buf(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum HttpScheme {
+    #[default]
+    Https,
+    Http,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+            Self::Http => "http",
+        }
+    }
+
+    /// `https://` or `http://`.
+    pub fn url_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Https => b"https://",
+            Self::Http => b"http://",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Https => 443,
+            Self::Http => 80,
+        }
+    }
+}
+
 /// What `S3Credentials` keeps of an endpoint. See `URL::parse_s3_endpoint`.
 pub struct S3Endpoint {
     /// `host[:port][/prefix]`, the form `URL::host_with_path` returns.
     pub host_with_path: Box<[u8]>,
-    pub is_http: bool,
+    pub scheme: HttpScheme,
 }
 
 impl<'a> URL<'a> {
-    /// Detach the borrow-checker lifetime from a `URL`.
-    ///
-    /// Centralized helper for the self-referential pattern where a `URL`
-    /// borrows from a buffer that the caller is about to move into a sibling
-    /// field on the same struct (e.g. `self.url = URL::parse(&buf);
-    /// self.redirect = buf;`). All slices in `URL` are `(ptr, len)` views, so
-    /// the value is bitwise unchanged — only the borrow-checker tag widens.
-    ///
-    /// # Safety
-    /// Caller must guarantee every slice the returned `URL<'b>` references
-    /// outlives `'b`. The buffer must NOT be dropped, reallocated, or mutated
-    /// for the lifetime of the returned value.
-    #[inline(always)]
-    #[allow(unsafe_op_in_unsafe_fn)]
-    pub unsafe fn erase_lifetime<'b>(self) -> URL<'b> {
-        // Field-by-field reconstruction — every slice is `(ptr, len)`, so the
-        // value is bitwise unchanged; only the borrow-checker tag widens.
-        // `d` stays `unsafe fn` so a safe-signature wrapper does not hide the
-        // lifetime-widen; the outer fn carries `#[allow(unsafe_op_in_unsafe_fn)]`
-        // so the dozen call sites below need no per-line `unsafe { }`.
-        #[inline(always)]
-        unsafe fn d<'b>(s: &[u8]) -> &'b [u8] {
-            // SAFETY: caller contract on `erase_lifetime` — every slice the
-            // returned `URL<'b>` references outlives `'b`.
-            unsafe { &*core::ptr::from_ref::<[u8]>(s) }
-        }
-        URL {
-            hash: d(self.hash),
-            host: d(self.host),
-            hostname: d(self.hostname),
-            href: d(self.href),
-            origin: d(self.origin),
-            password: d(self.password),
-            pathname: d(self.pathname),
-            path: d(self.path),
-            port: d(self.port),
-            protocol: d(self.protocol),
-            search: d(self.search),
-            search_params: self.search_params,
-            username: d(self.username),
-            port_was_automatically_set: self.port_was_automatically_set,
-            authority_end: self.authority_end,
-        }
-    }
-
     pub fn is_file(&self) -> bool {
         strings::eql_case_insensitive_ascii(self.protocol, b"file", true)
     }
@@ -444,18 +582,30 @@ impl<'a> URL<'a> {
         let Some(url) = normalized else {
             return Some(S3Endpoint {
                 host_with_path: Box::from(as_written.host_with_path()),
-                is_http: as_written.is_http(),
+                scheme: if as_written.is_http() {
+                    HttpScheme::Http
+                } else {
+                    HttpScheme::Https
+                },
             });
         };
-        let is_http = url.protocol().eq_ascii(b"http");
+        let scheme = if url.protocol().eq_ascii(b"http") {
+            HttpScheme::Http
+        } else {
+            HttpScheme::Https
+        };
         // `whatwg::URL::hostname` is the host with its port.
         let mut host_with_path = url.hostname().to_owned_slice();
+        if host_with_path.is_empty() {
+            // `file://localhost`, `s3://<space>`: a host as written, none as `new URL()` reads it.
+            return None;
+        }
         let pathname = url.pathname();
         let path = pathname.to_utf8();
         host_with_path.extend_from_slice(strings::without_suffix_comptime(path.slice(), b"/"));
         Some(S3Endpoint {
             host_with_path: host_with_path.into_boxed_slice(),
-            is_http,
+            scheme,
         })
     }
 
@@ -549,7 +699,7 @@ impl<'a> URL<'a> {
             } else {
                 None
             },
-            is_https: self.is_https(),
+            default_port: self.get_default_port(),
         }
     }
 
@@ -573,8 +723,7 @@ impl<'a> URL<'a> {
     }
 
     /// `href` with `user:password@` cut out of its authority.
-    pub fn href_without_userinfo(&self) -> std::borrow::Cow<'a, [u8]> {
-        use std::borrow::Cow;
+    pub fn href_without_userinfo(&self) -> Cow<'a, [u8]> {
         if self.username.is_empty() && self.password.is_empty() {
             return Cow::Borrowed(self.href);
         }
@@ -611,8 +760,9 @@ impl<'a> URL<'a> {
         bun_core::ip_address::is_ip_address(self.hostname)
     }
 
+    /// A URL without a port uses its scheme's default port.
     pub fn has_valid_port(&self) -> bool {
-        self.get_port().unwrap_or(0) > 0
+        self.port.is_empty() || self.get_port().unwrap_or(0) > 0
     }
 
     pub fn is_empty(&self) -> bool {
@@ -732,11 +882,12 @@ impl<'a> URL<'a> {
             None => &base[offset as usize..],
         };
 
+        let mut search: &[u8] = b"";
         if let Some(q) = strings::index_of_char(before_hash, b'?') {
             offset += q;
             url.path = &base[path_offset as usize..][0..q as usize];
             can_update_path = false;
-            url.search = &base[offset as usize..];
+            search = &base[offset as usize..];
         }
 
         if let Some(hash) = strings::index_of_char(&base[offset as usize..], b'#') {
@@ -745,18 +896,12 @@ impl<'a> URL<'a> {
             if can_update_path {
                 url.path = &base[path_offset as usize..][0..hash as usize];
             }
-            url.hash = &base[offset as usize..];
-
-            if !url.search.is_empty() {
-                url.search = &url.search[0..url.search.len() - url.hash.len()];
-            }
         }
 
         if base.len() > path_offset as usize && base[path_offset as usize] == b'/' && offset > 0 {
-            if !url.search.is_empty() {
+            if !search.is_empty() {
                 url.pathname = &base[path_offset as usize
-                    ..((offset as usize + url.search.len()).min(base.len()))
-                        .min(hash_offset as usize)];
+                    ..((offset as usize + search.len()).min(base.len())).min(hash_offset as usize)];
             } else if hash_offset < u32::MAX {
                 url.pathname = &base[path_offset as usize..hash_offset as usize];
             }
@@ -941,60 +1086,16 @@ pub struct Param {
 pub(crate) type ParamList = Vec<Param>;
 
 /// QueryString array-backed hash table that does few allocations and preserves the original order
-pub struct QueryStringMap {
+pub struct QueryStringMap<'a> {
     // Allocator field dropped — global mimalloc per PORTING.md.
-    // `slice` is self-referential (points into `buffer`) when decoding
-    // happened, otherwise borrows the caller's query_string. Stored as raw fat ptr.
-    slice: *const [u8],
-    pub(crate) buffer: Vec<u8>,
+    /// Borrowed only when `init` found nothing to decode.
+    slice: Cow<'a, [u8]>,
     pub(crate) list: ParamList,
-    pub(crate) name_count: Option<usize>,
 }
 
-impl Clone for QueryStringMap {
-    fn clone(&self) -> Self {
-        let buffer = self.buffer.clone();
-        // Re-derive `slice` so the clone doesn't dangle into the original buffer.
-        // If the original `slice` did NOT point into our own buffer (the
-        // nothing-needs-decoding fast path borrows the caller's query_string),
-        // keep it as-is — both clones borrow the same external slice.
-        // SAFETY: `self.slice` is valid for the lifetime of `self` — it either points
-        // into `self.buffer` (decoding path) or borrows an external query_string the
-        // caller keeps alive (nothing-needs-decoding fast path).
-        let self_slice = unsafe { &*self.slice };
-        let slice =
-            if !self.buffer.is_empty() && bun_alloc::is_slice_in_buffer(self_slice, &self.buffer) {
-                let len = self_slice.len();
-                &raw const buffer[..len]
-            } else {
-                self.slice
-            };
-        Self {
-            slice,
-            buffer,
-            list: self.list.clone(),
-            name_count: self.name_count,
-        }
-    }
-}
-
-thread_local! {
-    // Unused in current code (commented-out path in get_name_count).
-    static NAME_COUNT_BUF: RefCell<[*const [u8]; 8]> = const { RefCell::new([std::ptr::from_ref::<[u8]>(&[]); 8]) };
-}
-
-impl QueryStringMap {
+impl<'a> QueryStringMap<'a> {
     pub fn get_name_count(&self) -> usize {
         self.list.len()
-        // if (this.name_count == null) {
-        //     var count: usize = 0;
-        //     var iterate = this.iter();
-        //     while (iterate.next(&_name_count) != null) {
-        //         count += 1;
-        //     }
-        //     this.name_count = count;
-        // }
-        // return this.name_count.?;
     }
 
     pub fn iter(&self) -> Iterator<'_> {
@@ -1002,15 +1103,10 @@ impl QueryStringMap {
     }
 
     pub(crate) fn str(&self, ptr: api::StringPointer) -> &[u8] {
-        // SAFETY: `slice` is valid for the lifetime of `self` (either borrows
-        // `self.buffer` or an external query_string the caller keeps alive).
-        let slice = unsafe { &*self.slice };
-        &slice[ptr.offset as usize..ptr.offset as usize + ptr.length as usize]
+        &self.slice[ptr.offset as usize..ptr.offset as usize + ptr.length as usize]
     }
 
-    pub fn init_with_scanner(
-        mut scanner: CombinedScanner<'_>,
-    ) -> Result<Option<QueryStringMap>, bun_alloc::AllocError> {
+    pub fn init_with_scanner(mut scanner: CombinedScanner<'_>) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut estimated_str_len: usize = 0;
@@ -1040,7 +1136,7 @@ impl QueryStringMap {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         list.reserve(count.min(MAX_QUERY_STRING_PARAMS));
@@ -1062,7 +1158,7 @@ impl QueryStringMap {
             name.length = u32::try_from(name_slice.len()).unwrap();
             name.offset = buf_writer_pos;
             buf.extend_from_slice(name_slice);
-            buf_writer_pos += u32::try_from(name_slice.len()).unwrap();
+            buf_writer_pos += name.length;
 
             let name_hash: u64 = wyhash(name_slice);
 
@@ -1155,18 +1251,14 @@ impl QueryStringMap {
             });
         }
 
-        // buf.expandToCapacity() — Vec doesn't expose this; not needed since we slice by buf_writer_pos
         let _ = nothing_needs_decoding;
-        let slice_ptr: *const [u8] = &raw const buf[0..buf_writer_pos as usize];
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
-            buffer: buf,
-            slice: slice_ptr,
-            name_count: None,
-        }))
+            slice: Cow::Owned(buf),
+        })
     }
 
-    pub fn init(query_string: &[u8]) -> Result<Option<QueryStringMap>, bun_alloc::AllocError> {
+    pub fn init(query_string: &'a [u8]) -> Option<Self> {
         let mut list = ParamList::default();
 
         let mut scanner = Scanner::init(query_string);
@@ -1186,7 +1278,7 @@ impl QueryStringMap {
         }
 
         if count == 0 {
-            return Ok(None);
+            return None;
         }
 
         scanner = Scanner::init(query_string);
@@ -1211,13 +1303,10 @@ impl QueryStringMap {
                 });
             }
 
-            return Ok(Some(QueryStringMap {
+            return Some(QueryStringMap {
                 list,
-                buffer: Vec::new(),
-                // `slice` borrows the caller's query_string; lifetime not tracked here
-                slice: std::ptr::from_ref::<[u8]>(query_string),
-                name_count: None,
-            }));
+                slice: Cow::Borrowed(query_string),
+            });
         }
 
         let mut buf: Vec<u8> = Vec::with_capacity(estimated_str_len);
@@ -1285,13 +1374,10 @@ impl QueryStringMap {
             });
         }
 
-        let slice_ptr: *const [u8] = &raw const buf[0..buf_writer_pos as usize];
-        Ok(Some(QueryStringMap {
+        Some(QueryStringMap {
             list,
-            buffer: buf,
-            slice: slice_ptr,
-            name_count: None,
-        }))
+            slice: Cow::Owned(buf),
+        })
     }
 }
 
@@ -1305,7 +1391,7 @@ type VisitedMap = ArrayBitSet<MAX_QUERY_STRING_PARAMS, { num_masks_for(MAX_QUERY
 
 pub struct Iterator<'a> {
     pub(crate) i: usize,
-    pub(crate) map: &'a QueryStringMap,
+    pub(crate) map: &'a QueryStringMap<'a>,
     pub(crate) visited: VisitedMap,
 }
 
@@ -1315,7 +1401,7 @@ pub struct IteratorResult<'a, 't> {
 }
 
 impl<'a> Iterator<'a> {
-    pub(crate) fn init(map: &'a QueryStringMap) -> Iterator<'a> {
+    pub(crate) fn init(map: &'a QueryStringMap<'a>) -> Iterator<'a> {
         debug_assert!(map.list.len() <= MAX_QUERY_STRING_PARAMS);
         Iterator {
             i: 0,
@@ -1568,7 +1654,7 @@ impl<'a> CombinedScanner<'a> {
         query_string: &'a [u8],
         pathname: &'a [u8],
         routename: &'a [u8],
-        url_params: &'a ParamsList<'a>,
+        url_params: &'a [route_param::Param],
     ) -> CombinedScanner<'a> {
         CombinedScanner {
             query: Scanner::init(query_string),
@@ -1582,29 +1668,8 @@ impl<'a> CombinedScanner<'a> {
     }
 }
 
-fn string_pointer_from_strings(parent: &[u8], in_: &[u8]) -> api::StringPointer {
-    if in_.is_empty() || parent.is_empty() {
-        return api::StringPointer::default();
-    }
-
-    if let Some([offset, length]) = bun_core::range_of_slice_in_buffer(in_, parent) {
-        return api::StringPointer { offset, length };
-    } else {
-        if let Some(i) = strings::index_of(parent, in_) {
-            debug_assert!(strings::eql_long(&parent[i..][..in_.len()], in_));
-
-            return api::StringPointer {
-                offset: u32::try_from(i).unwrap(),
-                length: u32::try_from(in_.len()).unwrap(),
-            };
-        }
-    }
-
-    api::StringPointer::default()
-}
-
 pub struct PathnameScanner<'a> {
-    pub(crate) params: &'a ParamsList<'a>,
+    pub(crate) params: &'a [route_param::Param],
     pub(crate) pathname: &'a [u8],
     pub(crate) routename: &'a [u8],
     pub(crate) i: usize,
@@ -1623,7 +1688,7 @@ impl<'a> PathnameScanner<'a> {
     pub(crate) fn init(
         pathname: &'a [u8],
         routename: &'a [u8],
-        params: &'a ParamsList<'a>,
+        params: &'a [route_param::Param],
     ) -> PathnameScanner<'a> {
         PathnameScanner {
             pathname,
@@ -1638,15 +1703,13 @@ impl<'a> PathnameScanner<'a> {
             return None;
         }
 
-        let param = self.params[self.i];
+        let route_param::Param { name, value } = self.params[self.i];
         self.i += 1;
 
         Some(ScannerResult {
-            // TODO: fix this technical debt
-            name: string_pointer_from_strings(self.routename, param.name),
+            name,
             name_needs_decoding: false,
-            // TODO: fix this technical debt
-            value: string_pointer_from_strings(self.pathname, param.value),
+            value,
             value_needs_decoding: false,
         })
     }
@@ -1660,7 +1723,7 @@ pub struct Scanner<'a> {
 
 impl<'a> Scanner<'a> {
     pub(crate) fn init(query_string: &'a [u8]) -> Scanner<'a> {
-        if !query_string.is_empty() && query_string[0] == b'?' {
+        if query_string.first() == Some(&b'?') {
             return Scanner {
                 query_string,
                 i: 1,
@@ -1785,7 +1848,7 @@ impl<'a> Scanner<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::URL;
+    use super::{ParsedURL, URL};
 
     const ORIGIN: &[u8] = b"http://localhost:3000";
 
@@ -1799,26 +1862,34 @@ mod tests {
     }
 
     #[test]
+    fn a_parsed_url_moves_and_drops_with_its_bytes() {
+        fn hostname_len(url: ParsedURL<'_>) -> usize {
+            url.get().hostname.len()
+        }
+        let mut url = Box::new(ParsedURL::parse(b"http://a.example/http://bb/".to_vec()));
+        let first = core::mem::replace(&mut *url, ParsedURL::from(URL::parse(ORIGIN)));
+        assert_eq!(url.get().hostname, b"localhost");
+        *url = first;
+        url.parse_with(|buf| URL::parse(&buf[17..]));
+        let url = std::thread::spawn(move || *url).join().unwrap();
+        assert_eq!(hostname_len(url), 2);
+    }
+
+    #[test]
     fn fragment_is_not_part_of_the_path_or_query() {
         let url = URL::parse(b"http://localhost:3000/path#frag?x=1");
         assert_eq!(url.pathname, b"/path");
         assert_eq!(url.path, b"/path");
-        assert_eq!(url.search, b"");
-        assert_eq!(url.hash, b"#frag?x=1");
 
         let url = URL::parse(b"http://localhost:3000/cb#access_token=abc&scope=x?y");
         assert_eq!(url.pathname, b"/cb");
-        assert_eq!(url.hash, b"#access_token=abc&scope=x?y");
 
         let url = URL::parse(b"http://localhost:3000/#?");
         assert_eq!(url.pathname, b"/");
-        assert_eq!(url.hash, b"#?");
 
         let url = URL::parse(b"http://localhost:3000/path?q=1#frag?x=2");
         assert_eq!(url.pathname, b"/path?q=1");
         assert_eq!(url.path, b"/path");
-        assert_eq!(url.search, b"?q=1");
-        assert_eq!(url.hash, b"#frag?x=2");
     }
 
     #[test]

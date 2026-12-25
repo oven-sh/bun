@@ -41,7 +41,7 @@ fn glob_ignore_fn(val: &[u8]) -> bool {
 type GlobWalker = glob::GlobWalker<bun_resolver::DirEntryAccessor, false>;
 
 fn get_candidate_package_patterns<'a>(
-    log: &mut Log,
+    log: &Log,
     out_patterns: &mut Vec<Box<[u8]>>,
     negated: &mut NegatedWorkspaces,
     workdir_: &[u8],
@@ -60,8 +60,8 @@ fn get_candidate_package_patterns<'a>(
             let json_path = Path::resolve(&[workdir, b"package.json"]);
 
             log.msgs.clear();
-            log.errors = 0;
-            log.warnings = 0;
+            log.errors.set(0);
+            log.warnings.set(0);
 
             // Note: `bun.sys.File.toSource` was MOVE_DOWN'd to `bun_ast::to_source`
             // (T1 cannot name T2 — see src/sys/File.rs:446).
@@ -158,8 +158,7 @@ pub(crate) fn select_packages(
     let mut negated = NegatedWorkspaces::default();
     let mut root_buf = bun_paths::path_buffer_pool::get();
     let root_dir: Box<[u8]> = get_candidate_package_patterns(
-        // SAFETY: `ctx.log` is the process-static `Cli::LOG_`; CLI dispatch is single-threaded and no other `&mut Log` is live.
-        unsafe { ctx.log_mut() },
+        ctx.log,
         &mut glob_patterns,
         &mut negated,
         cwd,
@@ -179,6 +178,7 @@ pub(crate) fn select_packages(
             bun_sys::Fd::invalid(),
             None,
             IncludeScripts::IncludeScripts,
+            None,
         ) else {
             bun_core::warn!(
                 "Failed to read {}, skipping this workspace package\n",
@@ -264,12 +264,12 @@ impl SelectedPackages {
     /// `... in 3 workspace packages`, then exit 1. `scripts` is already quoted.
     pub(crate) fn error_script_not_found(&self, ctx: &Command::ContextData, scripts: &[u8]) -> ! {
         let n = self.packages.len();
-        if n == 1 {
+        if let [only] = &self.packages[..] {
             Output::err_generic(
                 "Script {} not found in package \"{}\"",
                 (
                     BStr::new(scripts),
-                    BStr::new(&self.packages[0].display_name(&self.root_dir)),
+                    BStr::new(&only.display_name(&self.root_dir)),
                 ),
             );
         } else if ctx.workspaces {
@@ -302,13 +302,15 @@ fn for_each_package_json(
         let mut walker = GlobWalker::init_with_cwd(
             pattern,
             root_dir,
-            true,
-            true,
-            false,
-            true,
-            true,
+            glob::walk::Options {
+                dot: true,
+                absolute: true,
+                follow_symlinks: false,
+                error_on_broken_symlinks: true,
+                only_files: true,
+            },
             Some(glob_ignore_fn),
-        )??;
+        );
         let mut iter = glob::walk::Iterator::new(&mut walker);
         iter.init()??;
         loop {
@@ -319,7 +321,10 @@ fn for_each_package_json(
                         && negated.excludes(&Path::relative(root_dir, dirname_or_root(&path))) => {}
                 Ok(Some(path)) => found(path),
                 Ok(None) => break,
-                Err(err) => bun_core::pretty_errorln!("Error: {}", err),
+                Err(err) => bun_core::pretty_errorln!(
+                    "<r><red>error<r>: could not search for workspace packages: {}",
+                    err
+                ),
             }
         }
     }

@@ -1,6 +1,6 @@
 #![warn(unused_must_use)]
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -8,33 +8,35 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
 use bun_bundler::options::ModuleType;
-use bun_bundler::transpiler::{self as transpiler, AlreadyBundled, ParseOptions, Transpiler};
+use bun_bundler::transpiler::{AlreadyBundled, ParseOptions, Transpiler};
 use bun_collections::HiveArrayFallback;
 use bun_core::{MutableString, String, strings};
 use bun_event_loop::{TaskTag, Taskable, task_tag};
 use bun_io::JsKeepAlive;
 use bun_js_printer::{self as js_printer, BufferPrinter, BufferWriter};
 use bun_paths;
-use bun_ptr::BackRef;
+use bun_ptr::{BackRef, Unique};
 use bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
-use bun_resolver::package_json::{MacroMap as MacroRemap, PackageJSON};
+use bun_resolver::package_json::PackageJSON;
 use bun_sys::{self, Dir, Fd, File, OpenDirOptions};
-use bun_threading::Guarded;
-use bun_threading::unbounded_queue::{self, UnboundedQueue};
 use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
+use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
-use crate::event_loop::{ConcurrentTask, EventLoop};
-use crate::resolved_source::PrintedAst;
+use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
+use crate::import_order::{GraphID, Held, ImportOrder, JobNumber};
+use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use crate::saved_source_map::SavedSourceMap;
 use crate::strong::Optional as StrongOptional;
+use crate::task::report_error_or_terminate;
 use crate::virtual_machine::{RuntimeSourceMapHandler, VirtualMachine, process_fetch_log};
 use crate::{
     ErrorableResolvedSource, JSGlobalObject, JSInternalPromise, JSValue, JsError, JsResult,
@@ -95,8 +97,11 @@ fn dump_source_string_failiable(
     let dir = holder.as_ref().expect("just initialized above");
 
     if let Some(dir_path) = bun_paths::dirname(specifier) {
-        let root_len = bun_paths::root(dir_path).len();
-        let parent = dir.make_open_path(&dir_path[root_len..], OpenDirOptions::default())?;
+        let below_root: &[u8] = match &dir_path[bun_paths::root(dir_path).len()..] {
+            b"" => b".",
+            below_root => below_root,
+        };
+        let parent = dir.make_open_path(below_root, OpenDirOptions::default())?;
 
         let base = bun_paths::basename(specifier);
         let mut path = bun_paths::Path::from(base);
@@ -175,9 +180,19 @@ pub struct RuntimeTranspilerStore {
     /// JS thread only.
     pub jobs_scheduled: Cell<u64>,
     pub jobs_completed: Cell<u64>,
+    /// JS thread only.
+    import_order: RefCell<ImportOrder>,
+    /// The fetches that have begun. A plugin may begin another one.
+    fetches: RefCell<Vec<Fetch>>,
 }
 
-pub type Queue = UnboundedQueue<TranspilerJob>;
+struct Fetch {
+    graph: GraphID,
+    /// The module with the `import` statement that the job of the fetch is for.
+    importer: Option<String>,
+}
+
+pub type Queue = UnboundedQueue<Unique<TranspilerJob>>;
 
 impl Default for RuntimeTranspilerStore {
     fn default() -> Self {
@@ -188,17 +203,29 @@ impl Default for RuntimeTranspilerStore {
             queue: Queue::new(),
             jobs_scheduled: Cell::new(0),
             jobs_completed: Cell::new(0),
+            import_order: RefCell::default(),
+            fetches: RefCell::default(),
+        }
+    }
+}
+
+impl RuntimeTranspilerStore {
+    fn take_importer(&self) -> (GraphID, Option<String>) {
+        match self.fetches.borrow_mut().last_mut() {
+            Some(fetch) => (fetch.graph, fetch.importer.take()),
+            None => Default::default(),
         }
     }
 }
 
 impl Taskable for RuntimeTranspilerStore {
     const TAG: TaskTag = task_tag::RuntimeTranspilerStore;
-    /// The "drain my finished jobs" ping owns nothing (`this` is the VM's
-    /// store); the jobs themselves are released by `release_queued_jobs_for_teardown`.
-    unsafe fn release_unrun(_: *mut Self) {}
+    /// The "drain my finished jobs" ping owns nothing.
+    type Payload = ();
+    /// The jobs are released by `release_queued_jobs_for_teardown`.
+    fn release_unrun((): ()) {}
     /// A ping to the VM's own store.
-    unsafe fn context(_: *const Self) -> bun_event_loop::ContextId {
+    fn context((): &()) -> bun_event_loop::ContextId {
         bun_event_loop::ContextId::NONE
     }
 }
@@ -212,20 +239,67 @@ impl RuntimeTranspilerStore {
 
     /// VM teardown (JS thread, heap alive, script forbidden; called on every
     /// turn of the wait): jobs already handed back whose completion will not
-    /// run release their source, log and module promise here instead. Queued ⇒
-    /// the pool thread's last touch of the slot was the push (its ticket was
-    /// moved out first), so the slot is this thread's again.
+    /// run release their source, log and module promise here instead.
     pub fn release_queued_jobs_for_teardown(&self) {
-        let batch = self.queue.pop_batch();
-        let mut iter = batch.iterator();
-        loop {
-            let job = iter.next();
-            if job.is_null() {
-                break;
-            }
-            // SAFETY: a live job popped from the intrusive queue; see fn doc.
-            unsafe { self.store.put(job) };
+        for job in self.queue.pop_batch() {
+            self.put(job);
         }
+        while let Some(held) = self.take_any_held() {
+            if let Held::Job(job) = held {
+                self.put(job);
+            }
+        }
+    }
+
+    fn put(&self, job: Unique<TranspilerJob>) {
+        // SAFETY: only `transpile` makes a job, in the store of this thread's only VM.
+        unsafe { self.store.put(job.into_raw()) };
+    }
+
+    fn take_any_held(&self) -> Option<Held> {
+        self.import_order.borrow_mut().take_any()
+    }
+
+    fn take_next_held(&self) -> Option<Held> {
+        self.import_order.borrow_mut().take_next()
+    }
+
+    fn admit(&self, job: Unique<TranspilerJob>) -> Option<Unique<TranspilerJob>> {
+        self.import_order.borrow_mut().admit(job)
+    }
+
+    /// `first` and the files that come next run one right behind the other, as they do where the loader has the text of each at once.
+    fn hand_files_to_loader(
+        &self,
+        first: HeldCommonJSFile,
+        global: &JSGlobalObject,
+    ) -> JsResult<()> {
+        let mut file = first;
+        loop {
+            file.hand_to_loader(global)?;
+            let next = self.import_order.borrow_mut().take_next_file();
+            let Some(next) = next else {
+                return Ok(());
+            };
+            file = next;
+        }
+    }
+
+    fn finish_fetched(&self) {
+        self.import_order.borrow_mut().finish_fetched();
+    }
+
+    /// Has `run_from_js_thread` called once the microtasks have run.
+    fn post_run(vm: &VirtualMachine) {
+        (vm.ticket()).post(ConcurrentTask::create::<RuntimeTranspilerStore>(()));
+    }
+
+    fn has_held(&self) -> bool {
+        self.import_order.borrow().has_held()
+    }
+
+    fn may_go_on(&self) -> bool {
+        self.import_order.borrow().may_go_on()
     }
 
     /// Fulfil every completed job's module promise. This drain is a dispatcher:
@@ -237,49 +311,36 @@ impl RuntimeTranspilerStore {
         &self,
         event_loop: &EventLoop,
         global: &JSGlobalObject,
-        vm: NonNull<VirtualMachine>,
+        vm: &VirtualMachine,
     ) {
-        let batch = self.queue.pop_batch();
-        // SAFETY: `vm` is the live owning VM (caller is the JS-thread tick loop).
-        let jsc_vm = unsafe { (*vm.as_ptr()).jsc_vm() };
-        let mut iter = batch.iterator();
-        let mut job = iter.next();
-        let mut first = true;
-        while !job.is_null() {
-            if !first {
-                // if there are more, we need to drain the microtasks from the previous run
-                let drained = event_loop.drain_microtasks_with_global(global, jsc_vm);
-                if drained.is_err() {
-                    self.requeue(job, &mut iter);
-                    return;
+        let mut jobs = self.queue.pop_batch();
+        let jsc_vm = vm.jsc_vm();
+        self.finish_fetched();
+        while let Some(next) = self.take_next_held().or_else(|| jobs.next().map(Held::Job)) {
+            let fulfilled = match next {
+                Held::File(file) => self.hand_files_to_loader(file, global),
+                Held::Job(job) => {
+                    let Some(job) = self.admit(job) else {
+                        continue;
+                    };
+                    self.jobs_completed.update(|n| n + 1);
+                    job.run_from_js_thread(vm)
                 }
+            };
+            // if there are more, we need to drain the microtasks from the previous run. The last module asks for what it imports in them.
+            let drain = || event_loop.drain_microtasks_with_global(global, jsc_vm);
+            let has_more = || jobs.len() > 0 || self.has_held() || self.may_go_on();
+            if fulfilled.is_err_and(|err| report_error_or_terminate(global, err).is_err())
+                || (has_more() && drain().is_err())
+            {
+                return jobs.for_each(|job| _ = self.queue.push(job));
             }
-            first = false;
-            // SAFETY: `job` is a live job popped from the intrusive queue.
-            let fulfilled = unsafe { (*job).run_from_js_thread() };
-            self.jobs_completed.update(|n| n + 1);
-            job = iter.next();
-            if let Err(err) = fulfilled {
-                if crate::task::report_error_or_terminate(global, err).is_err() {
-                    self.requeue(job, &mut iter);
-                    return;
-                }
+            if jobs.len() > 0 || self.has_held() {
+                self.finish_fetched();
             }
         }
+        self.import_order.borrow_mut().forget_finished();
         // immediately after this is called, the microtasks will be drained again.
-    }
-
-    /// Put `job` and the rest of a popped batch back: each still has its posted
-    /// task (or the teardown release) to pick it up.
-    fn requeue(
-        &self,
-        mut job: *mut TranspilerJob,
-        iter: &mut unbounded_queue::BatchIterator<TranspilerJob>,
-    ) {
-        while let Some(unrun) = NonNull::new(job) {
-            job = iter.next();
-            self.queue.push(unrun);
-        }
     }
 
     pub fn transpile(
@@ -293,10 +354,19 @@ impl RuntimeTranspilerStore {
         package_json: Option<&PackageJSON>,
         // `Transpiler::find_aot_package_config` of `path`.
         aot_package_config: Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+        // A copy of the resolver's `extra_cjs_extensions`.
+        extra_cjs_extensions: Box<[Box<[u8]>]>,
         module_loader: JSValue,
     ) -> *mut c_void {
+        // The job reads it on another thread, which must not be the one to make it.
+        let _ = vm.transpiler.get();
+
+        let is_counted_load = vm.use_isolation_source_provider_cache()
+            && (vm.module_loader.source_files).will_load_on_thread(&input_specifier.to_utf8());
+        let (graph, importer) = self.take_importer();
+        let import = (self.import_order.borrow_mut()).add(graph, input_specifier.clone(), importer);
         let path_text = Box::<[u8]>::from(path.text);
-        let promise: *mut JSInternalPromise = JSInternalPromise::create(global_object);
+        let promise = JSInternalPromise::create(global_object);
 
         // NOTE: DirInfo should already be cached since module loading happens
         // after module resolution, so this should be cheap
@@ -330,22 +400,24 @@ impl RuntimeTranspilerStore {
                 log: bun_ast::Log::init(),
                 loader,
                 aot_package_config,
-                promise: StrongOptional::create(JSValue::from_cell(promise), global_object),
+                extra_cjs_extensions,
+                promise: StrongOptional::create(promise.to_js(), global_object),
                 module_loader: if module_loader.is_empty() {
                     StrongOptional::empty()
                 } else {
                     StrongOptional::create(module_loader, global_object)
                 },
                 _keep_alive: JsKeepAlive::active(),
+                import,
+                is_counted_load,
                 resolved_source,
                 generation_number: self.generation_number.load(Ordering::SeqCst),
-                has_plugins: global_object.has_plugins(),
                 parse_error: None,
                 work_task: WorkPoolTask {
                     node: Default::default(),
                     callback: TranspilerJob::run_from_worker_thread,
                 },
-                next: unbounded_queue::Link::new(),
+                next: Link::new(),
             })
             .as_ptr();
         if cfg!(debug_assertions) {
@@ -357,9 +429,9 @@ impl RuntimeTranspilerStore {
             );
         }
         self.jobs_scheduled.update(|n| n + 1);
-        // SAFETY: job fully initialized above
-        unsafe { (*job).schedule() };
-        promise.cast::<c_void>()
+        // SAFETY: a new slot, which stays until `put`. The VM waits for the ticket before it frees the store.
+        unsafe { Unique::from_raw(job) }.schedule(vm);
+        promise.as_mut_ptr().cast::<c_void>()
     }
 }
 
@@ -368,9 +440,6 @@ impl RuntimeTranspilerStore {
 // ──────────────────────────────────────────────────────────────────────────
 
 const TRANSPILER_JOB_HIVE_CAP: usize = 64;
-
-/// Must match the parser's error text for a macro call under `no_macros`.
-const MACROS_ARE_DISABLED: &[u8] = b"Macros are disabled";
 
 pub(crate) type TranspilerJobStore = HiveArrayFallback<TranspilerJob, TRANSPILER_JOB_HIVE_CAP>;
 
@@ -382,6 +451,8 @@ pub struct TranspilerJob {
     /// `Transpiler::find_aot_package_config`, asked on the JS thread.
     pub(crate) aot_package_config:
         Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+    /// The resolver's list, copied on the JS thread: that thread frees its own when `Module._extensions` changes.
+    pub(crate) extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub(crate) promise: StrongOptional,
     /// The `JSModuleLoader` that is fetching, when it is not the global object's (a
     /// `Bun.ModuleGraph`'s): handed back with the result. Empty otherwise.
@@ -396,26 +467,19 @@ pub struct TranspilerJob {
     pub(crate) ticket: Option<crate::Ticket>,
     pub global_this: BackRef<JSGlobalObject>,
     _keep_alive: JsKeepAlive,
+    pub(crate) import: JobNumber,
+    /// See `SourceFiles::will_load_on_thread`.
+    is_counted_load: bool,
     pub(crate) generation_number: u32,
-    /// Macros load through `Bun.plugin()` callbacks, which the pool thread's VM lacks, so the JS thread must run them.
-    has_plugins: bool,
     pub(crate) log: bun_ast::Log,
     pub(crate) parse_error: Option<crate::CrateError>,
     /// Moved out by `run_from_js_thread`; dropped with the slot otherwise.
     pub(crate) resolved_source: ResolvedSource,
-    pub(crate) work_task: WorkPoolTask,
-    /// INTRUSIVE — `UnboundedQueue<TranspilerJob>` link.
-    pub(crate) next: unbounded_queue::Link<TranspilerJob>,
+    work_task: WorkPoolTask,
+    pub(crate) next: Link<TranspilerJob>,
 }
 
-// SAFETY: `next` is the sole intrusive link for `UnboundedQueue<TranspilerJob>`.
-unsafe impl unbounded_queue::Linked for TranspilerJob {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const unbounded_queue::Link<Self> {
-        // SAFETY: `item` is valid and properly aligned per `UnboundedQueue` contract.
-        unsafe { core::ptr::addr_of!((*item).next) }
-    }
-}
+bun_core::intrusive_field!(TranspilerJob, next: Link<Self>);
 
 /// Per-worker output buffer. The printer is the **only** state
 /// retained across `run()` calls — its backing `Vec<u8>` is genuinely worth
@@ -478,43 +542,119 @@ unsafe extern "C" {
     );
 }
 
+/// ZigGlobalObject.cpp. The loader is about to fetch a module, for an `import` statement in `importer` if there is one.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__willFetch(
+    vm: &VirtualMachine,
+    graph: GraphID,
+    importer: Option<&String>,
+) {
+    let importer = importer.cloned();
+    (vm.transpiler_store.fetches.borrow_mut()).push(Fetch { graph, importer });
+}
+
+/// ZigGlobalObject.cpp. The fetch that began last is over, or goes on without the loader.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__didFetch(vm: &VirtualMachine) {
+    vm.transpiler_store.fetches.borrow_mut().pop();
+}
+
+/// ZigGlobalObject.cpp. An `import` statement in `importer` asks for the module `key`, which may be on its way already.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__willImport(
+    vm: &VirtualMachine,
+    graph: GraphID,
+    key: &String,
+    importer: &String,
+) {
+    (vm.transpiler_store.import_order.borrow_mut()).add_importer(graph, key, importer);
+}
+
+/// ZigGlobalObject.cpp. The loader has fetched the ES module `key`, without a job.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__didFetchImport(vm: &VirtualMachine, key: &String) {
+    let store = &vm.transpiler_store;
+    let (graph, Some(importer)) = store.take_importer() else {
+        return;
+    };
+    if (store.import_order.borrow_mut()).add_fetched(graph, key.clone(), importer) {
+        RuntimeTranspilerStore::post_run(vm);
+    }
+}
+
+/// ModuleLoader.cpp. The loader has fetched the CommonJS file `key`, without a job. Whether it has to wait: `Bun__holdCommonJSFile` is next.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__waitsForOtherImports(vm: &VirtualMachine, key: &String) -> bool {
+    let store = &vm.transpiler_store;
+    if vm.runs_macros() {
+        return false;
+    }
+    let (graph, Some(importer)) = store.take_importer() else {
+        return false;
+    };
+    (store.import_order.borrow_mut()).add_file(graph, key.clone(), importer)
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__holdCommonJSFile(vm: &VirtualMachine, file: NonNull<c_void>) {
+    let file = HeldCommonJSFile {
+        file,
+        _keep_alive: JsKeepAlive::active(),
+    };
+    (vm.transpiler_store.import_order.borrow_mut()).hold_file(file);
+    RuntimeTranspilerStore::post_run(vm);
+}
+
+/// A CommonJS file that the module loader waits for. ModuleLoader.cpp has what it fetched.
+pub(crate) struct HeldCommonJSFile {
+    file: NonNull<c_void>,
+    _keep_alive: JsKeepAlive,
+}
+
+impl HeldCommonJSFile {
+    fn hand_to_loader(self, global: &JSGlobalObject) -> JsResult<()> {
+        crate::from_js_host_call_generic(global, || {
+            // SAFETY: `Bun__holdCommonJSFile` got it, and only `drop` frees it.
+            unsafe { Bun__HeldCommonJSFile__handToLoader(self.file) }
+        })
+    }
+}
+
+impl Drop for HeldCommonJSFile {
+    fn drop(&mut self) {
+        // SAFETY: `Bun__holdCommonJSFile` got it.
+        unsafe { Bun__HeldCommonJSFile__destroy(self.file) };
+    }
+}
+
+unsafe extern "C" {
+    fn Bun__HeldCommonJSFile__handToLoader(file: NonNull<c_void>);
+    fn Bun__HeldCommonJSFile__destroy(file: NonNull<c_void>);
+}
+
 impl TranspilerJob {
-    /// Pool thread: hand the slot back. `ticket` was moved out of `self`
-    /// first — the JS thread may reuse the slot the moment it is queued.
-    fn dispatch_to_main_thread(&mut self, ticket: &crate::Ticket) {
-        let vm = self.vm;
-        // SAFETY: the VM outlives the ticket (it owns the store).
-        let transpiler_store = unsafe { &raw const (*vm).transpiler_store };
-        let job = NonNull::from(&mut *self);
-        // SAFETY: queue is concurrent-safe (UnboundedQueue uses atomics).
-        unsafe { (*transpiler_store).queue.push(job) };
-        ticket.post(ConcurrentTask::create_from(transpiler_store.cast_mut()));
+    pub(crate) fn is_commonjs(&self) -> bool {
+        self.parse_error.is_none() && self.resolved_source.is_commonjs_module
     }
 
-    fn run_from_js_thread(&mut self) -> JsResult<()> {
-        // SAFETY: the VM outlives the job, and this is its thread.
-        let vm = unsafe { &*self.vm };
+    /// Pool thread: hand the slot back. `ticket` was moved out of `self`
+    /// first — the JS thread may reuse the slot the moment it is queued.
+    fn dispatch_to_main_thread(self: Unique<Self>, ticket: &crate::Ticket) {
+        // SAFETY: the VM outlives the ticket. The job is not `Send`, but only the thread that made it pops.
+        unsafe { &(*self.vm).transpiler_store.queue }.push(self);
+        ticket.post(ConcurrentTask::create::<RuntimeTranspilerStore>(()));
+    }
+
+    fn run_from_js_thread(mut self: Unique<Self>, vm: &VirtualMachine) -> JsResult<()> {
         let promise = self.promise.swap();
         let module_loader = self.module_loader.swap();
-        // Copy the BackRef out (it is `Copy`) so the borrow of `*self` ends
-        // before `put` needs `&mut *self` below; deref at the
-        // `fulfill` call site instead.
         let global_this = self.global_this;
+        let key_of_counted_load =
+            (self.is_counted_load).then(|| self.non_threadsafe_input_specifier.clone());
 
         let referrer = core::mem::take(&mut self.non_threadsafe_referrer);
         let mut log = core::mem::replace(&mut self.log, bun_ast::Log::init());
-        let loader = self.loader;
-        let calls_macro = self.has_plugins
-            && !vm.transpiler.get().options.no_macros
-            && log
-                .msgs
-                .iter()
-                .any(|msg| &*msg.data.text == MACROS_ARE_DISABLED);
-        let (specifier, mut result) = match self.parse_error {
-            Some(_) if calls_macro => (
-                core::mem::take(&mut self.non_threadsafe_input_specifier),
-                Err(crate::CrateError::ParseError),
-            ),
+        let (specifier, result) = match self.parse_error {
             Some(e) => (String::clone_utf8(&self.path_text), Err(e)),
             None => {
                 let mut resolved_source = core::mem::take(&mut self.resolved_source);
@@ -531,27 +671,9 @@ impl TranspilerJob {
             }
         };
 
-        // SAFETY: `self` came from this store and is not used again.
-        unsafe {
-            vm.transpiler_store
-                .store
-                .put(std::ptr::from_mut::<TranspilerJob>(self))
-        };
+        vm.transpiler_store.put(self);
 
-        if calls_macro {
-            log = bun_ast::Log::init();
-            result = VirtualMachine::fetch_without_on_load_plugins(
-                vm,
-                &global_this,
-                &specifier,
-                &referrer,
-                Some(loader),
-                &mut log,
-                crate::module_loader::FetchFlags::Transpile,
-            );
-        }
-
-        fulfill(
+        let fulfilled = fulfill(
             &global_this,
             promise,
             module_loader,
@@ -559,38 +681,38 @@ impl TranspilerJob {
             &specifier,
             &referrer,
             &mut log,
-        )
+        );
+        if let Some(key) = key_of_counted_load {
+            (vm.module_loader.source_files).did_load_on_thread(&key.to_utf8());
+        }
+        fulfilled
     }
 
-    fn schedule(&mut self) {
-        // SAFETY: JS thread; the VM owns the store this slot lives in.
-        self.ticket = Some(unsafe { (*self.vm).ticket() });
-        WorkPool::schedule(&raw mut self.work_task);
+    fn schedule(mut self: Unique<Self>, vm: &VirtualMachine) {
+        self.ticket = Some(vm.ticket());
+        // SAFETY: a field of the job that `run_from_worker_thread` takes back.
+        unsafe { WorkPool::schedule(&raw mut (*self.into_raw()).work_task) };
     }
 
     unsafe fn run_from_worker_thread(work_task: *mut WorkPoolTask) {
-        // SAFETY: only reachable via `WorkPoolTask::callback` (unsafe-fn-ptr
-        // slot — safe-fn coerces) for the `work_task` field initialised in
-        // `transpile`; the WorkPool calls back with exactly that field, so
-        // `from_field_ptr!` recovers the live `TranspilerJob` parent.
-        let this = unsafe { bun_core::from_field_ptr!(TranspilerJob, work_task, work_task) };
-        // The slot belongs to the VM, which waits for this ticket, so it is
-        // alive throughout. Transpile only while the VM still runs script;
-        // either way hand the job back to the JS thread, which completes or
-        // releases it.
-        // SAFETY: as above; set in `schedule`.
-        let ticket =
-            unsafe { (*this).ticket.take() }.expect("scheduled transpile job holds a ticket");
+        // SAFETY: the field that `schedule` handed to the pool.
+        let mut this = unsafe {
+            Unique::from_raw(bun_core::from_field_ptr!(
+                TranspilerJob,
+                work_task,
+                work_task
+            ))
+        };
+        // Transpile only while the VM still runs script; either way hand the job back to the JS thread.
+        let ticket = (this.ticket.take()).expect("scheduled transpile job holds a ticket");
         if ticket.script_allowed() {
-            // SAFETY: live slot, exclusively ours until dispatched.
-            unsafe { (*this).run(&ticket) };
+            this.run(&ticket);
         } else {
-            // SAFETY: as above.
-            unsafe { (*this).dispatch_to_main_thread(&ticket) };
+            this.dispatch_to_main_thread(&ticket);
         }
     }
 
-    fn run(&mut self, ticket: &crate::Ticket) {
+    fn run(self: Unique<Self>, ticket: &crate::Ticket) {
         // Stack-local per call, bulk-freed on return. An earlier version hoisted
         // this to a per-worker-thread leaked `Box<MimallocArena>` (and a second
         // one inside a leaked `ASTMemoryAllocator`) and only `reset()` it at
@@ -644,10 +766,10 @@ impl TranspilerJob {
 
         let mut cache = RuntimeTranspilerCache::default();
 
-        let mut log = bun_ast::Log::init();
-        let mut log_clone_guard = scopeguard::guard((&mut this.log, &mut log), |(dst, src)| {
+        let log = bun_ast::Log::init();
+        let _log_clone_guard = scopeguard::guard(&mut this.log, |dst| {
             *dst = bun_ast::Log::init();
-            src.append_to(dst);
+            log.append_to(dst);
         });
 
         // The whole Transpiler is copied by value here.
@@ -658,37 +780,27 @@ impl TranspilerJob {
         // outlives this stack frame; `vm.transpiler` is not concurrently mutated.
         // The by-value copy must not be deinitialized; `ManuallyDrop` suppresses Drop so owned
         // fields aren't double-freed against `vm.transpiler`.
-        let mut transpiler_storage =
-            core::mem::ManuallyDrop::new(unsafe { ptr::read((*vm).transpiler.as_ptr()) });
+        // The copy borrows the JS thread's log in two fields, which are replaced before the copy is used.
+        let mut transpiler_storage = core::mem::ManuallyDrop::new(unsafe {
+            let transpiler = &(*vm).transpiler;
+            ptr::read(transpiler.as_ptr())
+        });
         let transpiler: &mut Transpiler<'_> = &mut transpiler_storage;
         transpiler.set_arena(&arena);
-        transpiler.set_log(&raw mut *log_clone_guard.1);
-        // Note: the resolver already shares opts with the parent
-        // Transpiler via raw pointer; set_arena/set_log keep them in sync.
-        // The JS thread may have been in macro mode when its options were copied, but a job is never part of a macro.
-        transpiler.options.target = bun_ast::Target::Bun;
-        if this.has_plugins {
-            transpiler.options.no_macros = true;
+        transpiler.resolver.log = &log;
+        transpiler.resolver.package_manager_log = None;
+        // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
+        unsafe {
+            ptr::write(
+                &raw mut transpiler.resolver.opts.extra_cjs_extensions,
+                ptr::read(&raw const this.extra_cjs_extensions),
+            );
         }
-        let macro_load_states = transpiler::MacroLoadStates::default();
 
         let hash = Watcher::get_hash(path.text);
 
         // this should be a cheap lookup because 24 bytes == 8 * 3 so it's read 3 machine words
         let is_node_override = strings::has_prefix_comptime(specifier, node_fallbacks::IMPORT_PATH);
-
-        // SAFETY: leaf scalar field read on `*vm`; see `vm` note above.
-        let macro_remappings =
-            if !unsafe { (*vm).has_any_macro_remappings.get() } || is_node_override {
-                MacroRemap::default()
-            } else {
-                // The inner maps have only a fallible `clone()`.
-                let mut m = MacroRemap::default();
-                for (k, v) in transpiler.options.macro_remap.iter() {
-                    m.insert(k, bun_core::handle_oom(v.clone()));
-                }
-                m
-            };
 
         // Only
         // initialised on the `is_node_override` branch and only read through
@@ -704,32 +816,40 @@ impl TranspilerJob {
         let is_main = vm_main
             .is_some_and(|vm_main| vm_main_hash == hash && strings::eql_long(vm_main, path.text));
 
+        let is_module_by_extension = path.is_file()
+            && bun_resolver::module_type_from_ext(path.name().ext) == Some(ModuleType::Esm);
         let module_type: ModuleType = match this_tag {
+            // The text of a `.mjs` file decides, not `"type": "commonjs"`.
+            ResolvedSourceTag::PackageJsonTypeCommonjs if is_module_by_extension => {
+                ModuleType::Unknown
+            }
             ResolvedSourceTag::PackageJsonTypeCommonjs => ModuleType::Cjs,
             ResolvedSourceTag::PackageJsonTypeModule => ModuleType::Esm,
             _ => ModuleType::Unknown,
         };
 
+        let mut data_url_body = Vec::new();
         let mut parse_options = ParseOptions {
             arena: &arena,
+            log: &log,
             path,
             loader,
             dirname_fd: Fd::INVALID,
             file_descriptor: None,
             opened_file: Some(&mut input_file),
-            macro_remappings,
-            macro_js_ctx: transpiler::default_macro_js_value(),
-            macro_load_states: &macro_load_states,
+            macro_remappings: Default::default(),
+            macro_last_argument: None,
             jsx: transpiler.options.jsx.clone(),
-            emit_decorator_metadata: transpiler.options.emit_decorator_metadata,
-            experimental_decorators: transpiler.options.experimental_decorators,
-            use_define_for_class_fields: transpiler.options.use_define_for_class_fields,
+            ts_config: transpiler.options.ts_config,
             virtual_source: None,
-            replace_exports: Default::default(),
+            data_url_body: Some(&mut data_url_body),
+            replace_exports: None,
             dont_bundle_twice: true,
             allow_commonjs: true,
-            inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
-            is_test_entry_point: false,
+            test_role: match transpiler.options.rewrite_jest_for_tests {
+                true => TestRunRole::Import,
+                false => TestRunRole::None,
+            },
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main
@@ -762,8 +882,7 @@ impl TranspilerJob {
         if let Some(own) = &this.aot_package_config {
             parse_options.apply_aot_package_config(own);
         }
-        let parse_result = transpiler
-            .parse_maybe_return_file_only_allow_shared_buffer::<false, false>(parse_options, None);
+        let parse_result = transpiler.parse_maybe_return_file_only::<false>(parse_options, None);
 
         if let Some(watcher) = &transpiler.resolver.watcher
             && input_file.is_some()
@@ -774,7 +893,8 @@ impl TranspilerJob {
             let _ = watcher.add_file(input_file, path.text, hash);
         }
 
-        let Some(mut parse_result) = parse_result else {
+        // The block moves the whole `Option`, so its borrow of `data_url_body` ends with the print.
+        let Some(mut parse_result) = ({ parse_result }) else {
             this.parse_error = Some(crate::CrateError::ParseError);
             return;
         };
@@ -787,11 +907,16 @@ impl TranspilerJob {
                 .unwrap_or(false);
 
         if let Some(mut entry) = cache.entry.take() {
-            let _ = source_mappings.put_mappings(
+            let system = match entry.metadata.module_type {
+                CacheModuleType::Cjs => ModuleSystem::CommonJs,
+                _ => ModuleSystem::Esm,
+            };
+            source_mappings.put_mappings(
                 &parse_result.source,
                 MutableString {
                     list: core::mem::take(&mut entry.sourcemap).into_vec(),
                 },
+                system,
             );
 
             if bun_core::env::DUMP_SOURCE {
@@ -848,7 +973,9 @@ impl TranspilerJob {
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.
-                if replacement.node_builtin && import_record.kind == bun_ast::ImportKind::Dynamic {
+                if replacement.is_node_builtin()
+                    && import_record.kind == bun_ast::ImportKind::Dynamic
+                {
                     continue;
                 }
                 import_record.path.text = replacement.path.as_bytes();
@@ -883,15 +1010,13 @@ impl TranspilerJob {
         }
 
         let printed_ast = PrintedAst::new(&parse_result.ast);
-        let is_commonjs_module = printed_ast.is_commonjs_module;
+        let system = printed_ast.system;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
-                && !is_commonjs_module
+                && system == ModuleSystem::Esm
                 && loader.is_java_script_like()
             {
-                Some(analyze_transpiled_module::ModuleInfo::create(
-                    loader.is_type_script(),
-                ))
+                Some(analyze_transpiled_module::ModuleInfo::create(loader))
             } else {
                 None
             };
@@ -910,6 +1035,7 @@ impl TranspilerJob {
                 source_mappings,
                 debugger: debugger(),
                 cache: &cache,
+                system,
             };
             transpiler.print_with_source_map(
                 // Same per-call `arena` that `transpiler.set_arena(&arena)`
@@ -922,6 +1048,7 @@ impl TranspilerJob {
                 module_info.as_deref_mut(),
             )
         };
+        drop(data_url_body);
         if let Err(err) = print_result {
             drop(module_info);
             this.parse_error = Some(err.into());

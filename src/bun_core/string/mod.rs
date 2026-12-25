@@ -7,10 +7,9 @@
 
 pub use crate::w;
 
+pub(crate) mod code_units;
 #[path = "escapeRegExp.rs"]
 pub mod escape_reg_exp;
-#[path = "HashedString.rs"]
-pub mod hashed_string;
 #[path = "StringBuilder.rs"]
 pub mod string_builder;
 #[path = "StringJoiner.rs"]
@@ -39,7 +38,7 @@ pub mod identifier;
 
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
-pub use wtf::{WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
+pub use wtf::{SharedString, WTFStringImpl, WTFStringImplExt, WTFStringImplStruct};
 
 // ──────────────────────────────────────────────────────────────────────────
 // `String` — 6-variant tagged WTFString-or-EncodedSlice, 24 bytes on 64-bit.
@@ -138,7 +137,7 @@ unsafe extern "C" {
     fn BunString__createExternalGloballyAllocatedUTF16(bytes: *mut u16, len: usize) -> String;
 }
 
-/// `ctx` is the pointer passed into `create_external`; `buffer` is the
+/// `ctx` is the reference passed into `create_external`; `buffer` is the
 /// `[*]u8`/`[*]u16` storage; `len` is the character count.
 ///
 /// C++ signature (`BunString.cpp` `BunString__createExternal`):
@@ -146,7 +145,7 @@ unsafe extern "C" {
 /// `unsigned`. A `u32` here would truncate on 64-bit and (worse) shift the
 /// stack/register layout for the callee on Win64 where `size_t` ≠ `unsigned`.
 pub(crate) type ExternalStringImplFreeFunction<Ctx> =
-    extern "C" fn(ctx: Ctx, buffer: *mut core::ffi::c_void, len: usize);
+    extern "C" fn(ctx: &Ctx, buffer: *mut core::ffi::c_void, len: usize);
 
 impl String {
     pub const EMPTY: Self = Self {
@@ -307,48 +306,21 @@ impl String {
     /// borrowed (not copied). If `bytes.len() > max_length()`, `callback` is
     /// invoked immediately and a `dead` string is returned.
     ///
-    /// `Ctx` must be a pointer-sized type (raw pointer or `&T`); enforced by
-    /// the const-assert below to keep the C-ABI cast sound.
-    ///
-    /// SAFETY: the caller keeps `bytes` valid and unchanged until `callback` runs.
+    /// SAFETY: the caller keeps `bytes` valid and unchanged until `callback` runs, and `ctx` valid until it returns.
     pub unsafe fn create_external<Ctx>(
         bytes: &[u8],
-        ctx: Ctx,
+        ctx: &Ctx,
         callback: ExternalStringImplFreeFunction<Ctx>,
     ) -> Self {
         use core::ffi::c_void;
-        // `Ctx` must be a pointer-sized, pointer-aligned handle.
-        struct AssertPtrSized<C>(core::marker::PhantomData<C>);
-        impl<C> AssertPtrSized<C> {
-            const OK: () = {
-                assert!(core::mem::size_of::<C>() == core::mem::size_of::<*mut c_void>());
-                // The bit-reinterpret below reads `*mut c_void` out of a stack
-                // slot aligned for `Ctx`; rule out a `Ctx` like `[u8; 8]`
-                // (align 1) which would make that read under-aligned.
-                assert!(core::mem::align_of::<C>() >= core::mem::align_of::<*mut c_void>());
-            };
-        }
-        let () = AssertPtrSized::<Ctx>::OK;
         debug_assert!(!bytes.is_empty());
         if bytes.len() > Self::max_length() {
             callback(ctx, bytes.as_ptr().cast_mut().cast::<c_void>(), bytes.len());
             return Self::DEAD;
         }
-        // The const-assert above only checks size/alignment, so an owning
-        // pointer-sized `Ctx` (e.g.
-        // `Box<T>`) would otherwise be dropped here and later double-freed by
-        // the WTF finalizer. Ownership transfers to the external string;
-        // suppress the local drop.
-        let ctx = core::mem::ManuallyDrop::new(ctx);
-        // SAFETY: Ctx is pointer-sized and pointer-aligned (const-asserted
-        // above); read the bits as `*mut c_void`.
-        let ctx_erased: *mut c_void = unsafe {
-            core::ptr::from_ref::<Ctx>(&*ctx)
-                .cast::<*mut c_void>()
-                .read()
-        };
+        let ctx_erased = core::ptr::from_ref(ctx).cast_mut().cast::<c_void>();
         let cb_erased: Option<extern "C" fn(*mut c_void, *mut c_void, usize)> =
-            // SAFETY: same ABI; first param erased per the const-assert above.
+            // SAFETY: same ABI: `&Ctx` is a thin pointer, and C++ calls it with `ctx_erased`.
             Some(unsafe { crate::cast_fn_ptr::<
                 ExternalStringImplFreeFunction<Ctx>,
                 extern "C" fn(*mut c_void, *mut c_void, usize),
@@ -485,13 +457,17 @@ impl String {
     }
 
     /// UTF-8 `bytes` → external WTF-backed string: adopts the allocation as
-    /// Latin-1 when all-ASCII, otherwise adopts a UTF-16 transcode of it.
+    /// Latin-1 when all-ASCII, otherwise adopts a transcode of it.
     /// `DEAD` when longer than [`Self::max_length`], `OUT_OF_MEMORY` when the
     /// transcode could not allocate.
     pub fn from_owned_utf8(bytes: Vec<u8>) -> Self {
-        match strings::to_utf16_alloc(&bytes, false, false) {
-            Ok(None) => Self::create_external_globally_allocated_latin1(bytes),
-            Ok(Some(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
+        use strings::DecodedUtf8;
+        match strings::decode_utf8_alloc(&bytes, false) {
+            Ok(DecodedUtf8::Ascii) => Self::create_external_globally_allocated_latin1(bytes),
+            Ok(DecodedUtf8::Latin1(latin1)) => {
+                Self::create_external_globally_allocated_latin1(latin1)
+            }
+            Ok(DecodedUtf8::Utf16(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
             Err(_) => Self::utf16_transcode_failure(&bytes),
         }
     }
@@ -554,6 +530,12 @@ impl String {
             core::ptr::null_mut()
         }
     }
+    pub fn from_wtf(wtf: crate::WTFString) -> Self {
+        if wtf.length() == 0 {
+            return Self::EMPTY;
+        }
+        Self::adopt_wtf_impl(wtf.into_raw())
+    }
     /// The `WTF::StringImpl` of a WTF-backed string, with this string's ref on it.
     pub fn into_wtf(self) -> Option<crate::WTFString> {
         let wtf = self.leak_wtf_impl();
@@ -574,12 +556,17 @@ impl String {
     }
     /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
     /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`.
+    /// atomized in place; hand it out with `clone()`. An addon's external string has to be copied first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)
         }
         debug_assert!(self.is_thread_shareable());
+    }
+    /// An external string, whose owner gets the characters back.
+    #[inline]
+    pub fn borrows_characters(&self) -> bool {
+        self.tag == Tag::WTFStringImpl && self.as_wtf().borrows_characters()
     }
     /// What [`thread_isolated_copy`] yields: no thread-affine state (not an
     /// atom, symbol or substring), so the value may be handed to one other
@@ -1359,26 +1346,20 @@ impl<'a> EncodedSlice<'a> {
     }
 
     /// Exact UTF-8 byte length needed to encode this string.
-    pub(crate) fn utf8_byte_length(self) -> usize {
+    pub fn utf8_byte_length(self) -> usize {
         if self.is_utf8() {
             return self.len;
         }
         if self.is_16bit() {
             return crate::strings::element_length_utf16_into_utf8(self.utf16_slice());
         }
-        let s = self.slice();
-        // SAFETY: s describes a valid byte slice.
-        unsafe { bun_simdutf_sys::simdutf::simdutf__utf8_length_from_latin1(s.as_ptr(), s.len()) }
+        bun_simdutf_sys::simdutf::length::utf8::from::latin1(self.slice())
     }
 
     /// Number of bytes the UTF-16LE encoding of this string would occupy.
     pub(crate) fn utf16_byte_length(self) -> usize {
         if self.is_utf8() {
-            let s = self.slice();
-            // SAFETY: s describes a valid byte slice.
-            return unsafe {
-                bun_simdutf_sys::simdutf::simdutf__utf16_length_from_utf8(s.as_ptr(), s.len())
-            } * 2;
+            return crate::strings::element_length_utf8_into_utf16(self.slice()) * 2;
         }
         if self.is_16bit() {
             return self.len * 2;
@@ -1496,7 +1477,7 @@ impl<'a> EncodedSlice<'a> {
     }
     /// Clamp `len`, preserving the pointer (and its tag bits) verbatim.
     #[inline]
-    pub(crate) fn trunc(self, len: usize) -> Self {
+    pub fn trunc(self, len: usize) -> Self {
         Self::from_tagged_ptr(self.tagged_ptr(), self.len.min(len))
     }
     /// Borrowed-or-owned UTF-8: borrows when UTF-8-tagged or all-ASCII 8-bit,
@@ -1697,30 +1678,8 @@ pub use crate::{WStr, ZStr};
 
 pub use crate::StringPointer;
 
-pub use hashed_string::HashedString;
 pub use mutable_string::MutableString;
 pub use string_builder::StringBuilder;
-
-// ──────────────────────────────────────────────────────────────────────────
-// `encoding` — Node.js Buffer encoding tag. Self-contained.
-// ──────────────────────────────────────────────────────────────────────────
-pub mod encoding {
-    #[repr(u8)]
-    #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
-    pub enum Encoding {
-        #[default]
-        Utf8 = 0,
-        Ucs2,
-        Utf16le,
-        Latin1,
-        Ascii,
-        Base64,
-        Base64url,
-        Hex,
-        Buffer,
-    }
-}
-pub use encoding::Encoding as NodeEncoding;
 
 // ──────────────────────────────────────────────────────────────────────────
 // `lexer` — identifier predicates. Thin `u32`-taking wrapper over the
@@ -1956,7 +1915,9 @@ pub mod lexer {
         (0x1E6F5, 0x1E6F5),
     ];
 
-    fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
+    /// `ranges` are in order, and each includes both its ends.
+    #[inline]
+    pub fn is_in_ranges(ranges: &[(u32, u32)], c: u32) -> bool {
         let after = ranges.partition_point(|range| range.0 <= c);
         after > 0 && c <= ranges[after - 1].1
     }
@@ -2040,6 +2001,26 @@ pub mod lexer_tables {
     pub fn strict_mode_reserved_word_remap(s: &[u8]) -> Option<&'static [u8]> {
         STRICT_MODE_RESERVED_WORD_REMAP.get(s).copied()
     }
+
+    /// `name in Object.prototype`, which is what `name in object` comes down to if `name` isn't an own property.
+    #[inline]
+    pub fn is_in_object_prototype(name: &[u8]) -> bool {
+        matches!(
+            name,
+            b"__defineGetter__"
+                | b"__defineSetter__"
+                | b"__lookupGetter__"
+                | b"__lookupSetter__"
+                | b"__proto__"
+                | b"constructor"
+                | b"hasOwnProperty"
+                | b"isPrototypeOf"
+                | b"propertyIsEnumerable"
+                | b"toLocaleString"
+                | b"toString"
+                | b"valueOf"
+        )
+    }
 }
 
 /// Process-wide WTF::StringImpl character-count cap, exported for C++ as
@@ -2118,18 +2099,27 @@ pub mod printer {
 
     const MALFORMED: i32 = -1;
 
-    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`, except malformed UTF-8 becomes U+FFFD.
-    /// PERF: (quote_char, ascii_only, json, encoding) are runtime params —
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum StringSyntax {
+        Json,
+        Js { quote_char: u8 },
+    }
+
+    /// Same algorithm as `bun_js_printer::write_pre_quoted_string`.
+    /// PERF: (syntax, ascii_only, encoding) are runtime params —
     /// profile if it shows up on a hot path.
     pub fn write_pre_quoted_string<W: PrinterWriter + ?Sized>(
         text_in: &[u8],
         writer: &mut W,
-        quote_char: u8,
+        syntax: StringSyntax,
         ascii_only: bool,
-        json: bool,
         encoding: StrEncoding,
     ) -> crate::CrateResult<()> {
-        debug_assert!(!json || quote_char == b'"');
+        let json = syntax == StringSyntax::Json;
+        let quote_char = match syntax {
+            StringSyntax::Json => b'"',
+            StringSyntax::Js { quote_char } => quote_char,
+        };
         // utf16 view over the same bytes (only used when encoding == Utf16).
         // Callers pass 2-byte-aligned even-length input for Utf16; `cast_slice`
         // panics (rather than UB) if that contract is violated.
@@ -2180,8 +2170,8 @@ pub mod printer {
                 } else {
                     writer.write_all("\u{FFFD}".as_bytes())?;
                 }
-                // One byte, not `width`, so the bytes after a truncated sequence survive.
-                i += 1;
+                // Not `width`, so the bytes after a truncated sequence survive.
+                i += usize::from(strings::utf8_codepoint_with_fffd(&text_in[i..]).len);
                 continue;
             }
 
@@ -2352,9 +2342,15 @@ pub mod printer {
         ascii_only: bool,
     ) -> crate::CrateResult<()> {
         // PERF: consider pre-growing via an estimated UTF-8 length — profile if it shows up on a hot path.
-        bytes.append_char(b'"')?;
-        write_pre_quoted_string(text, bytes, b'"', ascii_only, true, StrEncoding::Utf8)?;
-        bytes.append_char(b'"').expect("unreachable");
+        bytes.append_char(b'"');
+        write_pre_quoted_string(
+            text,
+            bytes,
+            StringSyntax::Json,
+            ascii_only,
+            StrEncoding::Utf8,
+        )?;
+        bytes.append_char(b'"');
         Ok(())
     }
 }

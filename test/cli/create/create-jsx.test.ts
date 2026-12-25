@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "fs";
 import { cp, readdir } from "fs/promises";
 import { bunEnv, bunExe, isCI, isWindows, normalizeBunSnapshot, tempDir, tempDirWithFiles } from "harness";
 import path from "path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 async function getServerUrl(process: Subprocess<any, "pipe", any>, all = { text: "" }) {
   // Read the port number from stdout
@@ -111,6 +112,7 @@ for (const development of [true, false]) {
       BUN_PORT: "0",
       NODE_ENV: development ? undefined : "production",
     };
+    beforeEach(() => void Object.assign(env, npmAtOneMoment()));
 
     const devServerLabel = development ? " dev server" : "";
     describe("react spa (no tailwind)", async () => {
@@ -377,7 +379,8 @@ console.log(Component);
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
   expect(stdout).toBe("");
-  expect(normalizeBunSnapshot(stderr, String(dir))).toMatchInlineSnapshot(`
+  // The progress is shown once half a second has passed.
+  expect(normalizeBunSnapshot(stderr.replace(/^Analyzing .*\n/gm, ""), String(dir))).toMatchInlineSnapshot(`
     "error: No component export found in "<dir>/Component.tsx"
 
     Please add an export to your file. For example:

@@ -23,13 +23,14 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
   const isHidden = (key: string | symbol) => hidesFiles && $isHiddenFromRequireCache(key);
   const isRequiredCompiledBuiltin = (key: string) => $requireCacheCompiledEntry(key, owner, true) === true;
   const hasKey = (key: string) =>
-    !(hidesFiles && $isHiddenFromRequireCache(key)) &&
-    (requireMap.$has(key) ||
-      (isBuiltinKey(key) ? isRequiredCompiledBuiltin(key) : $esmRegistryHasEvaluated(key, owner)));
+    hidesFiles && $isHiddenFromRequireCache(key)
+      ? key in inner
+      : requireMap.$has(key) ||
+        (isBuiltinKey(key) ? isRequiredCompiledBuiltin(key) : $esmRegistryHasEvaluated(key, owner));
   var proxy = new Proxy(inner, {
     get(_target, key: string) {
       const hidden = hidesFiles && $isHiddenFromRequireCache(key);
-      if (hidden) return undefined;
+      if (hidden) return inner[key];
       const entry = requireMap.$get(key);
       if (entry) return entry;
       if (hidden !== undefined) {
@@ -50,7 +51,9 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
     },
     set(_target, key: string, value) {
       $requireCacheWillSet(key, value, owner);
-      requireMap.$set(key, value);
+      // The program can read the entry back, and require() never sees it.
+      if (isHidden(key)) inner[key] = value;
+      else requireMap.$set(key, value);
       return true;
     },
 
@@ -59,7 +62,7 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
     },
 
     deleteProperty(_target, key: string) {
-      if (isHidden(key)) return true;
+      if (isHidden(key)) return delete inner[key];
       $requireCacheDidDelete(key, owner);
       requireMap.$delete(key);
       $esmRegistryDelete(key, owner);
@@ -78,6 +81,9 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
       var shown: string[] = [];
       for (var index = 0; index < array.length; index++) {
         if (!isHidden(array[index])) $arrayPush(shown, array[index]);
+      }
+      for (const key in inner) {
+        if (isHidden(key)) $arrayPush(shown, key);
       }
       return shown;
     },

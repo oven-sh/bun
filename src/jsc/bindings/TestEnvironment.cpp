@@ -4,7 +4,7 @@
 
 #include "BunClientData.h"
 #include "InternalModuleRegistry.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
 
@@ -49,6 +49,11 @@ static Zig::GlobalObject* lastingRealm(JSC::VM& vm)
 JSC_DEFINE_HOST_FUNCTION(jsFunctionTestEnvironmentModuleOfLastingRealm, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
     return Bun__TestEnvironment__setupFunction(lastingRealm(JSC::getVM(globalObject)));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionHasReadOnlyBuiltins, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
+{
+    return JSC::JSValue::encode(JSC::jsBoolean(JSC::getVM(globalObject).hasCompiledCode()));
 }
 
 // Whether every change to an own property of `object` changes its structure or one of its property slots.

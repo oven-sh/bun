@@ -46,7 +46,7 @@ using namespace WebViewProto;
 extern "C" int32_t Bun__WebViewHost__ensure(Zig::GlobalObject*, bool stdoutInherit, bool stderrInherit);
 // Unpublishes and kills the host without reporting its exit back here.
 extern "C" void Bun__WebViewHost__retire();
-extern "C" void* Blob__fromMmapWithType(JSC::JSGlobalObject*, uint8_t* ptr, size_t len, const char* mime);
+extern "C" void* Blob__fromMmapWithType(uint8_t* ptr, size_t len, const char* mime);
 extern "C" JSC::EncodedJSValue JSBuffer__fromMmap(Zig::GlobalObject*, void* ptr, size_t length);
 // Bracket the whole onData batch. exit() drains microtasks when outermost,
 // so all the promise reactions from this batch run before we return to usockets.
@@ -110,15 +110,13 @@ static constexpr us_socket_vtable_t s_hostVTable = {
     .on_writable = hostOnWritable,
     .on_close = hostOnClose,
     .on_timeout = nullptr,
-    .on_long_timeout = nullptr,
     .on_end = hostOnEnd,
     .on_connect_error = nullptr,
     .on_connecting_error = nullptr,
     .on_handshake = nullptr,
 };
 
-// us_socket_ref/unref are no-ops on kqueue, and us_poll_start_rc doesn't
-// touch loop.active. Track our own ref against view count. A view with
+// us_poll_start_rc doesn't touch loop.active. Track our own ref against view count. A view with
 // pending ops keeps itself alive via visitChildren → promise → reaction
 // → closure → view, so "any views" covers "any pending".
 void HostClient::updateKeepAlive()
@@ -127,7 +125,7 @@ void HostClient::updateKeepAlive()
     if (want == sockRefd || !global) return;
     sockRefd = want;
     Bun__VmHandle__refKeepAlive(
-        WebCore::clientData(global->vm())->vmHandle.get(), BunLoopKind::Regular, want ? 1 : -1);
+        WebCore::clientData(global->vm())->vmHandle.get(), want ? 1 : -1);
 }
 
 bool HostClient::ensureSpawned(Zig::GlobalObject* zig, bool stdoutInherit, bool stderrInherit)
@@ -273,7 +271,7 @@ static JSValue openShmScreenshot(JSGlobalObject* g, const char* name, uint32_t n
     case ScreenshotEncoding::Blob: {
         // Blob adopts the mapping — no copy. Its store munmap's when dropped.
         // `await blob.bytes()` reads directly from these pages.
-        void* impl = Blob__fromMmapWithType(g, map.leakSpan().data(), byteLen, mime);
+        void* impl = Blob__fromMmapWithType(map.leakSpan().data(), byteLen, mime);
         ok = true;
         return Bun::Bindgen::createWrapper<Bun::Bindgen::Generated::JSBlob>(g, impl);
     }

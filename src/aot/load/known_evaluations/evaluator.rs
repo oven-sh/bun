@@ -1,20 +1,22 @@
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::fold::Constant;
 use bun_sema::hir::{
-    BinOp, Call, CallId, Chain, ClassId, ExprId, ExprKind, File, Flags, FnBody, FnId, FnKind,
-    IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind, StmtId,
-    StmtKind, UnOp, VarKind,
+    BinOp, Call, CallId, Chain, ClassId, EvaluatingKind, ExprId, ExprKind, File, Flags, FnBody,
+    FnId, FnKind, IdList, ImportId, ImportedName, MemberKind, PatId, PatKind, PropKey, PropKind,
+    StmtId, StmtKind, UnOp, VarKind,
 };
 use bun_sema::resolve::parent_directory;
 use bun_sema_driver::host::from_argument;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::strings;
-use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, Value};
-use super::{CodeBeside, EvaluatingCall, EvaluatingKind};
+use super::values::{EnvironmentId, Global, Matcher, Object, ObjectId, ObjectKind, Value};
+use super::{CodeBeside, EvaluatingCall, FoundText};
+use crate::load::contents::entry_points::is_relative_path;
 
 const ALLOWANCE: u32 = 1 << 18;
 pub(super) const TEXT_PER_SOURCE: usize = 8;
@@ -64,12 +66,14 @@ pub(super) struct Evaluator<'a, 's> {
     beside: &'a CodeBeside<'a>,
     first_call: CallId,
     files: FxHashMap<Rc<[u8]>, Option<Rc<[u8]>>>,
+    /// What `require.resolve()` is given whole.
+    whole_paths: FxHashSet<Rc<[u8]>>,
     appended: u32,
     evals: FxHashSet<CallId>,
     calls_of_function: FxHashSet<CallId>,
     indirect_evals: FxHashSet<CallId>,
-    texts: Vec<(CallId, Vec<Rc<[u8]>>)>,
-    noted: FxHashSet<(CallId, Vec<Rc<[u8]>>)>,
+    texts: Vec<FoundText>,
+    noted: FxHashSet<FoundText>,
     text_allowance: usize,
     environments: Vec<Environment>,
     current: EnvironmentId,
@@ -113,6 +117,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             beside,
             first_call,
             files: FxHashMap::default(),
+            whole_paths: FxHashSet::default(),
             appended,
             evals: calls_of(EvaluatingKind::DirectEval),
             calls_of_function: calls_of(EvaluatingKind::Function),
@@ -241,10 +246,7 @@ impl<'a, 's> Evaluator<'a, 's> {
         self.unknown_imports.into_inner()
     }
 
-    pub(super) fn find_texts(
-        &mut self,
-        calls: &[EvaluatingCall],
-    ) -> (Vec<(CallId, Vec<Rc<[u8]>>)>, usize) {
+    pub(super) fn find_texts(&mut self, calls: &[EvaluatingCall]) -> (Vec<FoundText>, usize) {
         self.declare_module_names();
         self.declare_imported_constants();
         self.hoist(self.hir.body);
@@ -317,7 +319,7 @@ impl<'a, 's> Evaluator<'a, 's> {
         let hir = self.hir;
         let methods = self.evaluating_methods.iter();
         let mut constructors: Vec<FnId> = methods.map(|it| it.0).collect();
-        constructors.sort_unstable_by_key(|it| it.0);
+        constructors.sort_by_number(|it| it.0);
         constructors.dedup();
         if constructors.is_empty() {
             return;
@@ -479,7 +481,8 @@ impl<'a, 's> Evaluator<'a, 's> {
         match value {
             Value::Object(id) => {
                 let object = &self.objects[id.0];
-                (object.is_array && !object.is_open).then(|| object.elements.clone())
+                (object.kind == ObjectKind::Array && !object.is_open)
+                    .then(|| object.elements.clone())
             }
             Value::String(text) if text.is_ascii() => {
                 Some(text.chunks(1).map(Value::string).collect())
@@ -763,7 +766,7 @@ impl<'a, 's> Evaluator<'a, 's> {
             return Value::Unknown;
         }
         let is_instance = match &receiver {
-            Value::Object(id) => self.objects[id.0].constructor.is_some(),
+            Value::Object(id) => matches!(self.objects[id.0].kind, ObjectKind::Instance(_)),
             _ => false,
         };
         if !args.is_empty() && !is_instance && !args.iter().any(Value::is_known) {
@@ -813,8 +816,15 @@ impl<'a, 's> Evaluator<'a, 's> {
                 module.map_or(Value::Unknown, Value::Global)
             }
             Value::Global(Global::RequireResolve) => match args {
-                [Value::String(specifier)] if is_relative(specifier) => {
+                [Value::String(specifier)] if is_relative_path(specifier) => {
                     self.join_path(&parent_directory(self.beside.path).into(), specifier)
+                }
+                // What it answers has no ".." left: none of them leads out of the folder that a link leads to.
+                [Value::String(path)] if path.starts_with(b"/") => {
+                    let below_root = bun_paths::without_leading_sep(&**path);
+                    let path: Rc<[u8]> = from_argument(b"/", below_root).into();
+                    self.whole_paths.insert(Rc::clone(&path));
+                    Value::Path(path)
                 }
                 _ => Value::Unknown,
             },
@@ -874,7 +884,15 @@ impl<'a, 's> Evaluator<'a, 's> {
         let contents = match self.files.get(path) {
             Some(contents) => contents.clone(),
             None => {
-                let contents = (self.beside.read_file)(path);
+                let contents = match self.whole_paths.contains(path) {
+                    true => (self.beside.read_file_at_whole_path)(path),
+                    false => (self.beside.read_file)(path),
+                };
+                if let Some(contents) = &contents
+                    && let Some(note) = self.beside.note_file_read
+                {
+                    note(path, contents.len());
+                }
                 let contents = contents.filter(|it| std::str::from_utf8(it).is_ok());
                 let contents: Option<Rc<[u8]>> = contents.map(Rc::from);
                 let length = contents.as_ref().map_or(0, |it| it.len());
@@ -1488,7 +1506,9 @@ impl<'a, 's> Evaluator<'a, 's> {
                     (Value::Global(Global::RegExp), Some(args)) => self.create_pattern(&args),
                     (Value::Global(Global::Array), Some(args)) => self.create_array_of(args),
                     (Value::Global(Global::Url), Some(args)) => match &args[..] {
-                        [Value::String(relative), Value::Path(path)] if is_relative(relative) => {
+                        [Value::String(relative), Value::Path(path)]
+                            if is_relative_path(relative) =>
+                        {
                             self.join_path(&parent_directory(path).into(), relative)
                         }
                         _ => Value::Unknown,
@@ -1537,7 +1557,7 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn source_of(&mut self, function: FnId) -> Option<Rc<[u8]>> {
         let hir = self.hir;
         let end = *self.ends.get(&function)?;
-        let source = match hir.is_js {
+        let source = match hir.is_js() {
             true => hir
                 .text
                 .get(hir[function].text_start as usize..end as usize)?,
@@ -1574,11 +1594,11 @@ impl<'a, 's> Evaluator<'a, 's> {
         match object {
             Value::Object(id) => {
                 let object = &self.objects[id.0];
-                match (object.get(key), object.constructor, object.parent) {
-                    (Value::Undefined, Some(constructor), _) => {
+                match (object.get(key), object.kind, object.parent) {
+                    (Value::Undefined, ObjectKind::Instance(constructor), _) => {
                         self.property_of_prototype(constructor, key)
                     }
-                    (Value::Undefined, None, Some(parent)) if parent.0 < id.0 => {
+                    (Value::Undefined, _, Some(parent)) if parent.0 < id.0 => {
                         self.property(&Value::Object(parent), key)
                     }
                     (value, ..) => value,
@@ -1587,7 +1607,9 @@ impl<'a, 's> Evaluator<'a, 's> {
             Value::Global(Global::ImportMeta) => match key {
                 b"url" | b"filename" | b"path" => Value::Path(self.beside.path.into()),
                 b"dirname" | b"dir" => Value::Path(parent_directory(self.beside.path).into()),
-                _ => Value::Unknown,
+                _ => Global::ImportMeta
+                    .property(key)
+                    .map_or(Value::Unknown, Value::Global),
             },
             Value::Global(global) => {
                 let added = self.properties_of_globals.get(&(*global, key.into()));
@@ -2028,7 +2050,7 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn call_method(&mut self, receiver: &Value, name: &[u8], args: &[Value]) -> Value {
         match receiver {
             Value::String(text) => self.call_string_method(text, name, args),
-            Value::Object(id) if self.objects[id.0].is_array => {
+            Value::Object(id) if self.objects[id.0].kind == ObjectKind::Array => {
                 self.call_array_method(*id, name, args)
             }
             Value::Matcher(matcher) if name == b"test" => match args {
@@ -2073,7 +2095,9 @@ impl<'a, 's> Evaluator<'a, 's> {
             }
             Value::Global(Global::Object) => self.call_static_of_object(name, args),
             Value::Global(Global::Array) if name == b"isArray" => match args.first() {
-                Some(Value::Object(id)) => Value::Boolean(self.objects[id.0].is_array),
+                Some(Value::Object(id)) => {
+                    Value::Boolean(self.objects[id.0].kind == ObjectKind::Array)
+                }
                 Some(Value::Unknown) => Value::Unknown,
                 _ => Value::Boolean(false),
             },
@@ -2090,8 +2114,10 @@ impl<'a, 's> Evaluator<'a, 's> {
     }
 
     fn call_static_of_object(&mut self, name: &[u8], args: &[Value]) -> Value {
-        if name == b"create" && args.len() == 1 {
-            let parent = match &args[0] {
+        if name == b"create"
+            && let [prototype] = args
+        {
+            let parent = match prototype {
                 Value::Object(id) => Some(*id),
                 Value::Null => None,
                 _ => return Value::Unknown,
@@ -2130,8 +2156,8 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn call_string_method(&mut self, text: &Rc<[u8]>, name: &[u8], args: &[Value]) -> Value {
         match name {
             b"replace" | b"replaceAll" => self.replace(text, name == b"replaceAll", args),
-            b"split" if args.len() == 1 => {
-                let parts = match &args[0] {
+            b"split" if let [argument] = args => {
+                let parts = match argument {
                     Value::String(separator) => strings::split(text, separator),
                     Value::Pattern(pattern) => strings::split(text, &pattern.literal),
                     Value::Matcher(it) if **it == Matcher::Blanks => strings::split_at_blanks(text),
@@ -2247,7 +2273,9 @@ impl<'a, 's> Evaluator<'a, 's> {
                 for arg in args {
                     match (arg, self.elements_of(arg)) {
                         (Value::Object(_), Some(more)) => all.extend(more),
-                        (Value::Object(id), None) if !self.objects[id.0].is_array => {
+                        (Value::Object(id), None)
+                            if self.objects[id.0].kind != ObjectKind::Array =>
+                        {
                             all.push(arg.clone())
                         }
                         (Value::Unknown | Value::Object(_), _) => return Value::Unknown,
@@ -2306,11 +2334,11 @@ impl<'a, 's> Evaluator<'a, 's> {
                     _ => Value::Unknown,
                 }
             }
-            b"reduce" if args.len() == 2 => {
-                let Value::Function(function, around) = args[0] else {
+            b"reduce" if let [reducer, initial] = args => {
+                let Value::Function(function, around) = *reducer else {
                     return Value::Unknown;
                 };
-                let mut sum = args[1].clone();
+                let mut sum = initial.clone();
                 for (index, element) in elements.iter().enumerate() {
                     let args = [
                         sum,
@@ -2329,10 +2357,6 @@ impl<'a, 's> Evaluator<'a, 's> {
 
 fn is_nullish(value: &Value) -> bool {
     matches!(value, Value::Undefined | Value::Null)
-}
-
-fn is_relative(specifier: &[u8]) -> bool {
-    specifier.starts_with(b"./") || specifier.starts_with(b"../")
 }
 
 fn append_to_path(folder: &[u8], added: &[u8]) -> Value {

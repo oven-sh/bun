@@ -29,6 +29,7 @@ const written: [string, (file: string) => string][] = [
 ];
 const ways = written.map(([name, write], index) => [name, write(`w${index + 1}.ts`)]);
 const asWritten = ways.map(([name], index) => `SEEN ${name} | w${index + 1} 42`);
+const asWrittenOver = ways.map(([name]) => `SEEN ${name} | from disk 42`);
 
 const imports = `import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,7 +93,7 @@ test("an executable holds the file of each Worker, however its path is written",
 test("a test run compiles the file of each Worker, however its path is written", async () => {
   const files = {
     ...project,
-    // A file that was compiled answers with what it said when the build read it.
+    // A file that runs from its text trips the wire. A file that the test itself writes over is read from disk, as under plain bun test.
     "workers.test.ts": `import { test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 ${imports}test("the Workers answer", async () => {
@@ -110,7 +111,10 @@ ${say.join("")}});
   };
   const plain = await see([], {});
   expect(plain).toEqual({ seen: asWritten, taken: [], stderr: "", exitCode: 0 });
-  expect(await see(["--aot"], { WRITES_OVER_WORKERS: "1" })).toEqual(plain);
+  expect(await see(["--aot"], { BUN_JSC_crashIfInterpreterIsUsed: "1" })).toEqual(plain);
+  const writtenOver = await see([], { WRITES_OVER_WORKERS: "1" });
+  expect(writtenOver).toEqual({ ...plain, seen: asWrittenOver });
+  expect(await see(["--aot"], { WRITES_OVER_WORKERS: "1" })).toEqual(writtenOver);
 }, 240_000);
 
 // Two more starts that the build can't read. Each program is built by itself, so that none has its file compiled on account of another.
@@ -168,6 +172,47 @@ parentPort.postMessage("of the package " + workerData * 2);
   const withEntryPoint = [...command, "./node_modules/starts-its-own/lib/worker.js"];
   expect(await seenBy(String(dir), bunEnv, ...withEntryPoint)).toEqual({ ...nothingSeen, taken: [] });
   expect((await seenBy(String(dir), compiledOnly, executable)).seen).toEqual(["SEEN of the package 42"]);
+}, 240_000);
+
+// Babel's lazy imports: each module comes from a function that loads it and then replaces itself.
+test("a Worker of a package starts from a path that functions which replace themselves make", async () => {
+  using dir = tempDir("aot-file-that-may-start-a-worker", {
+    ...project,
+    "main.ts": `import { begin } from "starts-its-own";\nconsole.log("SEEN " + (await begin()));\n`,
+    "node_modules/starts-its-own/package.json": `{ "name": "starts-its-own", "version": "1.0.0", "main": "index.js" }`,
+    "node_modules/starts-its-own/index.js": `function path() {
+  const data = wildcard(require("path"));
+  path = function () { return data; };
+  return data;
+}
+function threads() {
+  const data = require("worker_threads");
+  threads = function () { return data; };
+  return data;
+}
+function wildcard(module) {
+  if (module.__esModule) return module;
+  const copy = {};
+  for (const key in module) copy[key] = module[key];
+  copy.default = module;
+  return copy;
+}
+exports.begin = () => new Promise(resolve => {
+  const worker = new (threads().Worker)(path().resolve(__dirname, "./lib/worker.js"), { workerData: 21 });
+  worker.on("message", data => { resolve(data); worker.terminate(); });
+  worker.on("error", () => resolve("error"));
+});
+`,
+    "node_modules/starts-its-own/lib/worker.js": `const { parentPort, workerData } = require("worker_threads");
+parentPort.postMessage("of the package " + workerData * 2);
+`,
+  });
+  const seen = ["SEEN of the package 42"];
+  expect((await seenBy(String(dir), bunEnv, bunExe(), "main.ts")).seen).toEqual(seen);
+  const { executable, built } = await compile(String(dir));
+  expect({ ...built, taken: [] }).toEqual({ ...nothingSeen, taken: [] });
+  renameSync(join(String(dir), "node_modules"), join(String(dir), "moved-away"));
+  expect((await seenBy(String(dir), compiledOnly, executable)).seen).toEqual(seen);
 }, 240_000);
 
 // A file hands itself to the function of the other file. Each way has a file of its own.

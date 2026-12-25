@@ -9,9 +9,8 @@ use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
-use crate::node::types::PathOrFileDescriptor;
 use crate::server::file_response_stream::{
     StartOptions as FileResponseStreamOptions, StreamFd, StreamOwner,
 };
@@ -20,6 +19,7 @@ use bun_jsc::bun_string_jsc;
 
 use crate::server::{
     AnyServer, FileResponseStream, HTTPStatusText, PendingRequest, RangeRequest, Served,
+    write_status,
 };
 use crate::webcore::blob::store::Data as StoreData;
 use crate::webcore::body::Value as BodyValue;
@@ -38,9 +38,7 @@ pub(crate) struct FileRoute {
     // event loop.
     stat_hash: Cell<StatHash>,
     has_last_modified_header: bool,
-    has_content_length_header: bool,
     has_content_range_header: bool,
-    has_date_header: bool,
 }
 
 pub(crate) struct InitOptions<'a> {
@@ -51,7 +49,6 @@ pub(crate) struct InitOptions<'a> {
 
 use crate::webcore::headers_ref::blob_content_type;
 
-#[inline]
 fn headers_from(
     global: &JSGlobalObject,
     fetch_headers: Option<&FetchHeaders>,
@@ -60,22 +57,42 @@ fn headers_from(
     bun_http_jsc::headers_jsc::from_fetch_headers(global, fetch_headers, blob_content_type(blob))
 }
 
-#[inline]
-fn sp_slice<'a>(ptr: StringPointer, buf: &'a [u8]) -> &'a [u8] {
-    &buf[ptr.offset as usize..][..ptr.length as usize]
+/// The headers of a route's `Response`, and the server's Alt-Svc.
+pub(crate) fn write_route_headers(headers: &Headers, server: Option<AnyServer>, resp: AnyResponse) {
+    use bun_http_types::ETag::HeaderEntryColumns;
+    let entries = &headers.entries;
+    let names: &[StringPointer] = entries.items_name();
+    let values: &[StringPointer] = entries.items_value();
+    let buf = headers.buf.as_slice();
+
+    debug_assert_eq!(names.len(), values.len());
+    for (name, value) in names.iter().zip(values) {
+        resp.write_header(
+            &buf[name.offset as usize..][..name.length as usize],
+            &buf[value.offset as usize..][..value.length as usize],
+        );
+    }
+    write_alt_svc(server, resp);
+}
+
+/// Advertises the server's HTTP/3 endpoint on its HTTP/1 and HTTP/2 responses (RFC 7838).
+pub(crate) fn write_alt_svc(server: Option<AnyServer>, resp: AnyResponse) {
+    if !matches!(resp, AnyResponse::H3(_))
+        && let Some(server) = server
+        && let Some(alt_svc) = server.h3_alt_svc()
+    {
+        resp.write_header(b"alt-svc", alt_svc);
+    }
 }
 
 /// What `FileRoute::serve` left for `on()` to do with the open fd.
 enum Serve {
     /// The response is finished.
     Done,
-    /// Hand the fd to a `FileResponseStream`.
-    Stream {
-        file_type: FileType,
-        pollable: bool,
-        offset: u64,
-        length: Option<u64>,
-    },
+    /// Stream these bytes of a file.
+    File { offset: u64, length: u64 },
+    /// Stream a pipe or a socket, which has no length.
+    UntilEof(FileType),
 }
 
 impl FileRoute {
@@ -120,9 +137,7 @@ impl FileRoute {
             ref_count: Cell::new(1),
             server: Cell::new(server),
             has_last_modified_header: headers.get(b"last-modified").is_some(),
-            has_content_length_header: headers.get(b"content-length").is_some(),
             has_content_range_header: headers.get(b"content-range").is_some(),
-            has_date_header: headers.get(b"date").is_some(),
             blob,
             headers,
             status_code,
@@ -153,29 +168,16 @@ impl FileRoute {
             body_value.to_blob_if_possible();
             let needs_read = matches!(body_value, BodyValue::Blob(b) if b.needs_to_read_file());
             if needs_read {
-                // `needs_to_read_file()` ⇒ `store` is Some and `data` is `File`.
-                let is_fd = matches!(
-                    body_value,
-                    BodyValue::Blob(b)
-                        if matches!(
-                            b.store.get().as_ref().unwrap().data,
-                            StoreData::File(ref f)
-                                if matches!(f.pathlike, PathOrFileDescriptor::Fd(_))
-                        )
-                );
-                if is_fd {
+                if let BodyValue::Blob(blob) = body_value
+                    && let Some(StoreData::File(file)) = blob.store().map(|store| &store.data)
+                    && file.pathlike.is_fd()
+                {
                     return Err(global.throw_todo(
                         b"Support serving files from a file descriptor. Please pass a path instead.",
                     ));
                 }
 
                 let blob = body_value.use_();
-
-                blob.global_this.set(std::ptr::from_ref(global));
-                debug_assert!(
-                    !blob.is_heap_allocated(),
-                    "expected blob not to be heap-allocated"
-                );
                 *body_value = BodyValue::Blob(blob.dupe());
                 let headers = headers_from(global, response.get_init_headers(), &blob)?;
                 let status_code = response.status_code();
@@ -191,11 +193,6 @@ impl FileRoute {
         if let Some(blob) = argument.as_class_ref::<Blob>() {
             if blob.needs_to_read_file() {
                 let b = blob.dupe();
-                b.global_this.set(std::ptr::from_ref(global));
-                debug_assert!(
-                    !b.is_heap_allocated(),
-                    "expected blob not to be heap-allocated"
-                );
                 let headers = headers_from(global, None, &b)?;
                 return Ok(Some(RefPtr::new(FileRoute::new(b, headers, None, 200))));
             }
@@ -204,23 +201,7 @@ impl FileRoute {
     }
 
     fn write_headers(&self, resp: AnyResponse) {
-        use bun_http_types::ETag::HeaderEntryColumns;
-        let entries = &self.headers.entries;
-        let names: &[StringPointer] = entries.items_name();
-        let values: &[StringPointer] = entries.items_value();
-        let buf = self.headers.buf.as_slice();
-
-        debug_assert_eq!(names.len(), values.len());
-        for (name, value) in names.iter().zip(values) {
-            resp.write_header(sp_slice(*name, buf), sp_slice(*value, buf));
-        }
-        if !matches!(resp, AnyResponse::H3(_)) {
-            if let Some(srv) = self.server.get() {
-                if let Some(alt) = srv.h3_alt_svc() {
-                    resp.write_header(b"alt-svc", alt);
-                }
-            }
-        }
+        write_route_headers(&self.headers, self.server.get(), resp);
 
         if !self.has_last_modified_header {
             // `Cell::take` then restore — `write_header` is a sync uWS buffer
@@ -230,10 +211,6 @@ impl FileRoute {
                 resp.write_header(b"last-modified", last_modified);
             }
             self.stat_hash.set(sh);
-        }
-
-        if self.has_content_length_header {
-            resp.mark_wrote_content_length_header();
         }
     }
 
@@ -246,12 +223,9 @@ impl FileRoute {
         self.on(req, resp, method);
     }
 
-    pub(crate) fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
-        if let Some(server) = route.server.get() {
-            resp.timeout(server.config().idle_timeout);
-        }
         let store = route.blob.store().unwrap().clone();
         let Some(path) = store.get_path() else {
             req.set_yield(true);
@@ -268,52 +242,47 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        match route.serve(fd.get(), path, &mut req, resp, method) {
-            Serve::Done => {}
-            Serve::Stream {
-                file_type,
-                pollable,
-                offset,
-                length,
-            } => {
-                let server = route.server.get().unwrap();
-                FileResponseStream::start(FileResponseStreamOptions {
-                    fd,
-                    resp,
-                    vm: bun_ptr::BackRef::new(server.vm()),
-                    file_type,
-                    pollable,
-                    offset,
-                    length,
-                    idle_timeout: server.config().idle_timeout,
-                    owner: StreamOwner::FileRoute(route),
-                });
-            }
-        }
+        let (file_type, offset, length) = match route.serve(fd.get(), path, &req, resp, method) {
+            Serve::Done => return,
+            Serve::File { offset, length } => (FileType::File, offset, Some(length)),
+            Serve::UntilEof(file_type) => (file_type, 0, None),
+        };
+        let server = route.server.get().unwrap();
+        FileResponseStream::start(FileResponseStreamOptions {
+            fd,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
+            vm: bun_ptr::BackRef::new(server.vm()),
+            file_type,
+            offset,
+            length,
+            owner: StreamOwner::FileRoute(route),
+        });
     }
 
     fn serve(
         &self,
         fd: Fd,
         path: &[u8],
-        req: &mut AnyRequest,
+        req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
     ) -> Serve {
-        let (can_serve_file, offset, size, file_type, pollable) = 'brk: {
+        let (can_serve_file, offset, size, file_type) = 'brk: {
             let stat = match bun_sys::fstat(fd) {
                 Ok(s) => s,
                 // file_type is never read because can_serve_file == false
-                Err(_) => break 'brk (false, 0, 0, FileType::File, false),
+                Err(_) => break 'brk (false, 0, 0, FileType::File),
             };
 
-            let stat_size: u64 = u64::try_from(stat.st_size.max(0)).expect("int cast");
-            let offset: u64 = self.blob.offset.get().min(stat_size);
-            let size: u64 = self.blob.size.get().min(stat_size - offset);
+            let stat_size = u64::try_from(stat.st_size).unwrap_or(0);
+            let (offset, size) = crate::webcore::blob::part_of_file(&self.blob);
+            let offset: u64 = offset.min(stat_size);
+            let size: u64 = size.min(stat_size - offset);
 
             let mode = stat.st_mode as bun_sys::Mode;
             if bun_sys::S::ISDIR(mode) {
-                break 'brk (false, 0, 0, FileType::File, false);
+                break 'brk (false, 0, 0, FileType::File);
             }
 
             // `Cell::take` → mutate → `set`: single-threaded event loop, no
@@ -323,14 +292,14 @@ impl FileRoute {
             self.stat_hash.set(sh);
 
             if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
-                break 'brk (true, offset, size, FileType::Pipe, true);
+                break 'brk (true, offset, size, FileType::Pipe);
             }
 
             if bun_sys::S::ISSOCK(mode) {
-                break 'brk (true, offset, size, FileType::Socket, true);
+                break 'brk (true, offset, size, FileType::Socket);
             }
 
-            break 'brk (true, offset, size, FileType::File, false);
+            break 'brk (true, offset, size, FileType::File);
         };
 
         if !can_serve_file {
@@ -366,55 +335,52 @@ impl FileRoute {
             RangeRequest::Result::None
         };
 
-        let status_code =
-            status_for_preconditions(req, method, self.status_code, etag, last_modified_ms, range);
+        let status_code = status_for_preconditions(
+            req,
+            method,
+            self.status_code,
+            etag,
+            || last_modified_ms,
+            range,
+        );
 
         req.set_yield(false);
 
-        write_any_status(resp, status_code);
-        if self.has_date_header {
-            resp.mark_wrote_date_header();
-        }
-        resp.write_mark();
+        write_status(resp, status_code);
         self.write_headers(resp);
 
-        // Bodiless statuses end before the range switch so a 304 emits no
-        // Content-Range. FileResponseStream ships via sendfile/write(), so a
-        // null-body status must never start it; 307/308 routes skip it too.
-        if HTTPStatusText::is_null_body(status_code) || matches!(status_code, 307 | 308) {
+        // 1xx, 204 and 304 end at the blank line (RFC 9112 6.3). 205 and 412 need Content-Length: 0.
+        if HTTPStatusText::is_null_body(status_code) && status_code != 205 {
             resp.end_without_body(resp.should_close_connection());
             return Serve::Done;
         }
-        if status_code == 412 {
+        if matches!(status_code, 205 | 412) {
             resp.end(b"", resp.should_close_connection());
             return Serve::Done;
         }
 
-        // `None` (read to EOF) is only for pipes and sockets; a file's body is its Content-Length.
-        let (body_offset, body_len): (u64, Option<u64>) = match range {
-            RangeRequest::Result::Satisfiable { .. } => {
-                let (start, len) = write_content_range(resp, range, size).unwrap();
-                (offset + start, Some(len))
+        let body = match range {
+            RangeRequest::Result::Satisfiable { start, end } => {
+                write_content_range(resp, range, size);
+                Serve::File {
+                    offset: offset + start,
+                    length: end - start + 1,
+                }
             }
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
                 resp.end(b"", resp.should_close_connection());
                 return Serve::Done;
             }
-            RangeRequest::Result::None => {
-                if file_type == FileType::File {
-                    (offset, Some(size))
-                } else {
-                    (0, None)
-                }
-            }
+            RangeRequest::Result::None if file_type == FileType::File => Serve::File {
+                offset,
+                length: size,
+            },
+            RangeRequest::Result::None => Serve::UntilEof(file_type),
         };
 
-        if let Some(len) = body_len {
-            if !resp.state().has_written_content_length_header() {
-                resp.write_header_int(b"content-length", len);
-                resp.mark_wrote_content_length_header();
-            }
+        if let Serve::File { length, .. } = body {
+            resp.write_header_int(b"content-length", length);
         }
 
         if method == Method::HEAD {
@@ -422,17 +388,12 @@ impl FileRoute {
             return Serve::Done;
         }
 
-        if body_len == Some(0) {
+        if let Serve::File { length: 0, .. } = body {
             resp.end(b"", resp.should_close_connection());
             return Serve::Done;
         }
 
-        Serve::Stream {
-            file_type,
-            pollable,
-            offset: body_offset,
-            length: body_len,
-        }
+        body
     }
 }
 
@@ -453,7 +414,7 @@ pub(crate) fn status_for_preconditions(
     method: Method,
     base_status: u16,
     etag: Option<&[u8]>,
-    last_modified_ms: Option<u64>,
+    last_modified_ms: impl Fn() -> Option<u64>,
     range: RangeRequest::Result,
 ) -> u16 {
     if (method == Method::HEAD || method == Method::GET) && base_status == 200 {
@@ -465,7 +426,7 @@ pub(crate) fn status_for_preconditions(
             .header(b"if-unmodified-since")
             .and_then(crate::jsc_hooks::parse_http_date)
         {
-            if let Some(lm) = last_modified_ms {
+            if let Some(lm) = last_modified_ms() {
                 if lm / 1000 > ius / 1000 {
                     return 412;
                 }
@@ -489,7 +450,7 @@ pub(crate) fn status_for_preconditions(
             // Compare at second precision: the Last-Modified we emit is
             // second-granular (HTTP-date), so a sub-second mtime would never
             // satisfy `<=` against the client's echoed value otherwise.
-            if let Some(lm) = last_modified_ms {
+            if let Some(lm) = last_modified_ms() {
                 if lm / 1000 <= ims / 1000 {
                     return 304;
                 }
@@ -504,32 +465,12 @@ pub(crate) fn status_for_preconditions(
     }
 }
 
-/// Write a 206/416 `Content-Range` header plus `Accept-Ranges: bytes`, and
-/// return the `(offset, length)` to stream for a 206, or `None` for 416.
-pub(crate) fn write_content_range(
-    resp: AnyResponse,
-    range: RangeRequest::Result,
-    size: u64,
-) -> Option<(u64, u64)> {
+/// Write a 206/416 `Content-Range` header plus `Accept-Ranges: bytes`.
+pub(crate) fn write_content_range(resp: AnyResponse, range: RangeRequest::Result, size: u64) {
     let mut crbuf = [0u8; RangeRequest::CONTENT_RANGE_BUF];
     resp.write_header(
         b"content-range",
         RangeRequest::format_content_range(&mut crbuf, range, Some(size)),
     );
     resp.write_header(b"accept-ranges", b"bytes");
-    match range {
-        RangeRequest::Result::Satisfiable { start, end } => Some((start, end - start + 1)),
-        _ => None,
-    }
-}
-
-pub(crate) fn write_any_status(resp: AnyResponse, status: u16) {
-    match resp {
-        AnyResponse::SSL(r) => crate::server::write_status::<true>(r, status),
-        AnyResponse::TCP(r) => crate::server::write_status::<false>(r, status),
-        AnyResponse::H3(_) | AnyResponse::H2(_) => {
-            let mut b = bun_core::fmt::ItoaBuf::new();
-            resp.write_status(bun_core::fmt::itoa(&mut b, status));
-        }
-    }
 }

@@ -5,10 +5,11 @@ use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering::SeqCst};
 
 use bun_collections::hashbrown::{HashMap, hash_map};
+use bun_ptr::IntrusivePtr;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_sys::linux::EPOLL;
 use bun_sys::{self as sys, E, Fd, FdExt as _};
-use bun_threading::{Guarded, Link, Linked, UnboundedQueue};
+use bun_threading::{Guarded, Link, UnboundedQueue};
 use rustc_hash::FxBuildHasher;
 #[cfg(all(test, target_os = "linux"))]
 use tests::{epoll_ctl, epoll_del};
@@ -119,12 +120,24 @@ enum Request<J> {
 // SAFETY: `request` has one user at a time. The queue, `armed` and handing the job on order them.
 unsafe impl<J: Waiter> Sync for Parking<J> {}
 
-// SAFETY: always the same field.
-unsafe impl<J: Waiter> Linked for Parking<J> {
-    #[inline]
-    unsafe fn link(item: *mut Self) -> *const Link<Self> {
-        // SAFETY: fn contract.
-        unsafe { &raw const (*item).next }
+bun_core::intrusive_field!([J: Waiter] Parking<J>, next: Link<Self>);
+
+/// From the owner of the job, or from whoever got the poller out of `armed`.
+struct Sent<J: Waiter>(*const Parking<J>);
+
+// SAFETY: as `&Parking<J>`.
+unsafe impl<J: Waiter> Send for Sent<J> {}
+
+// SAFETY: there is one at a time, and meanwhile the job is in the request or in the table.
+unsafe impl<J: Waiter> IntrusivePtr for Sent<J> {
+    type Target = Parking<J>;
+
+    fn into_raw(self) -> *mut Parking<J> {
+        self.0.cast_mut()
+    }
+
+    unsafe fn from_raw(ptr: *mut Parking<J>) -> Self {
+        Self(ptr)
     }
 }
 
@@ -204,7 +217,7 @@ pub struct Poller<J: Waiter> {
     /// The epoll or kqueue.
     watcher: Fd,
     waker: Waker,
-    queue: UnboundedQueue<Parking<J>>,
+    queue: UnboundedQueue<Sent<J>>,
 }
 
 impl<J: Waiter> Poller<J> {
@@ -217,7 +230,7 @@ impl<J: Waiter> Poller<J> {
     }
 
     fn send(&self, parking: NonNull<Parking<J>>) {
-        self.queue.push(parking);
+        self.queue.push(Sent(parking.as_ptr()));
         self.wake();
     }
 
@@ -317,12 +330,11 @@ impl<J: Waiter> IoThread<J> {
     }
 
     fn run_queue(&mut self) {
-        let mut batch = self.poller.queue.pop_batch().iterator();
-        while let Some(parking) = NonNull::new(batch.next()) {
+        for Sent(parking) in self.poller.queue.pop_batch() {
             self.last.0 += 1;
             let key = self.last;
             // SAFETY: its job is in the request or in the table, so it is live and this thread's.
-            match unsafe { parking.as_ref().request.get().replace(Request::Disarm(key)) } {
+            match unsafe { (*parking).request.get().replace(Request::Disarm(key)) } {
                 Request::Arm(mut job) => {
                     log!("arm({}, {:?})", job.wait().fd(), job.wait().interest);
                     if !job.parking().armed.put(self.poller) {
@@ -427,12 +439,25 @@ impl Kernel {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn watch_waker(waker: &Waker) -> sys::Result<Fd> {
+fn new_epoll() -> sys::Result<sys::File> {
     let raw = crate::safe_c::epoll_create1(libc::EPOLL_CLOEXEC);
-    let epoll = match sys::get_errno(raw) {
-        E::SUCCESS => sys::File::from_fd(Fd::from_native(raw)),
-        err => return Err(sys::Error::from_code(err, sys::Tag::epoll_create1)),
-    };
+    match sys::get_errno(raw) {
+        E::SUCCESS => Ok(sys::File::from_fd(Fd::from_native(raw))),
+        err => Err(sys::Error::from_code(err, sys::Tag::epoll_create1)),
+    }
+}
+
+/// `false` for what is always ready, such as /dev/urandom or a disk: epoll refuses it.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn can_be_polled(fd: Fd) -> bool {
+    let added = new_epoll()
+        .and_then(|epoll| epoll_ctl(epoll.fd(), EPOLL::CTL_ADD, fd, EPOLL::IN, Key::NO_JOB));
+    !added.is_err_and(|err| err.get_errno() == E::EPERM)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn watch_waker(waker: &Waker) -> sys::Result<Fd> {
+    let epoll = new_epoll()?;
     // Edge-triggered: no need to read its counter.
     let (events, key) = (EPOLL::IN | EPOLL::ET, Key::NO_JOB);
     epoll_ctl(epoll.fd(), EPOLL::CTL_ADD, waker.get_fd(), events, key)?;
@@ -481,11 +506,23 @@ impl<J: Waiter> IoThread<J> {
             for event in &events[..rc as usize] {
                 self.fire(Key(event.u64), |wait| match event.events & EPOLL::ERR {
                     0 => Ok(()),
+                    _ if read_reports_hangup(wait, event.events) => Ok(()),
                     _ => Err(pending_error(wait)),
                 });
             }
         }
     }
+}
+
+/// A terminal stays hung up, so read() neither blocks nor takes the error from anyone. The event
+/// can be about a file that had this number before.
+#[cfg(any(all(not(test), target_os = "linux"), target_os = "android"))]
+#[cold]
+fn read_reports_hangup(wait: &FdWait, events: u32) -> bool {
+    matches!(wait.interest, Interest::Readable)
+        && events & EPOLL::HUP != 0
+        && sys::fstat(wait.fd()).is_ok_and(|stat| sys::S::ISCHR(stat.st_mode as _))
+        && bun_core::is_readable(wait.fd()) == bun_core::Pollable::Hup
 }
 
 /// EPOLLERR carries no errno, and reading SO_ERROR would clear it on the caller's socket.
@@ -576,6 +613,16 @@ fn kevent(kqueue: Fd, changes: &[KEvent], events: &mut [KEvent]) -> sys::Result<
         E::SUCCESS => Ok(rc as usize),
         err => Err(sys::Error::from_code(err, sys::Tag::kevent)),
     }
+}
+
+/// `false` for what is always ready, such as /dev/urandom or a disk: kqueue refuses it.
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub fn can_be_polled(fd: Fd) -> bool {
+    let add = change(fd, Interest::Readable, libc::EV_ADD, Key::NO_JOB);
+    sys::kqueue().map(sys::File::from_fd).is_ok_and(|kqueue| {
+        // Without room for events, a change that fails is the error of the call.
+        kevent(kqueue.fd(), &[add], &mut []).is_ok()
+    })
 }
 
 /// The waker has a kqueue of its own, and no `udata` in it.

@@ -1,7 +1,7 @@
 //! Bun's filesystem watcher implementation for windows using kernel32
 
 use core::ptr;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::Arc;
 
 use crate::watcher_impl::{
@@ -24,7 +24,7 @@ pub struct WindowsWatcher {
     pub(crate) root: Path,
 }
 
-// SAFETY: `overlapped` points at nothing.
+// SAFETY: `overlapped` points at nothing, and a read on a handle bound to a completion port is not tied to a thread.
 unsafe impl Send for WindowsWatcher {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, thiserror::Error)]
@@ -85,7 +85,7 @@ const _: () = assert!(
 impl DirWatcher {
     /// invalidates any EventIterators. No-op if the previous read is still pending, which happens
     /// after a poll times out.
-    fn prepare(&mut self) -> bun_sys::Result<()> {
+    pub(crate) fn prepare(&mut self) -> bun_sys::Result<()> {
         if self.read_pending {
             return Ok(());
         }
@@ -184,8 +184,7 @@ impl WindowsWatcher {
         let mut root = Path::from(root);
         root.push_trailing_sep();
         Ok(Self {
-            // SAFETY: just created.
-            port: Arc::new(unsafe { OwnedHandle::from_raw_handle(port) }),
+            port: Arc::new(port),
             watcher: DirWatcher {
                 overlapped: bun_core::ffi::zeroed(),
                 buf: [0u8; 64 * 1024],
@@ -384,7 +383,7 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
                 if item_idx == 0 {
                     break;
                 }
-                process_watch_event_batch(this, thread, event_id)?;
+                process_watch_event_batch(this, thread, event_id);
                 event_id = 0;
             }
         }
@@ -392,19 +391,15 @@ pub(crate) fn watch_loop_cycle(this: &Watcher, thread: &mut WatcherThread) -> bu
 
     // Process any remaining events in the final batch
     if event_id > 0 {
-        process_watch_event_batch(this, thread, event_id)?;
+        process_watch_event_batch(this, thread, event_id);
     }
 
     Ok(())
 }
 
-fn process_watch_event_batch(
-    this: &Watcher,
-    thread: &mut WatcherThread,
-    event_count: usize,
-) -> bun_sys::Result<()> {
+fn process_watch_event_batch(this: &Watcher, thread: &mut WatcherThread, event_count: usize) {
     if event_count == 0 {
-        return Ok(());
+        return;
     }
 
     // log("event_count: {d}\n", .{event_count});
@@ -426,7 +421,7 @@ fn process_watch_event_batch(
         last_event_id = all_events[i].index;
     }
     if all_events.is_empty() {
-        return Ok(());
+        return;
     }
 
     bun_core::scoped_log!(
@@ -436,7 +431,6 @@ fn process_watch_event_batch(
     );
 
     this.dispatch_file_updates(thread, last_event_index + 1, &[]);
-    Ok(())
 }
 
 fn create_watch_event(action: Action, index: WatchItemIndex) -> WatchEvent {

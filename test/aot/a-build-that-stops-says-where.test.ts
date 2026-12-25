@@ -1,52 +1,39 @@
 // A build that does not reach its end says on stderr what it was compiling: the function, the file and line where that function starts, and the step of the compiler.
-// A compiler that crashes says it in the crash report, behind the reason. No flag makes it crash at a known place, so here somebody ends a build that takes long.
+// A compiler that crashes says it in the crash report, behind the reason. No flag makes it crash at a known place, so here somebody ends a build that waits.
 import { expect } from "bun:test";
 import { rmSync } from "fs";
 import { bunEnv, bunExe, isASAN, isWindows, tempDir } from "harness";
 import { join } from "path";
 import { spawned, withoutCoreDump, withoutCrashReport, withoutDebugInformation } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
-import { buildEnvironment } from "./harness/flags";
 import { describe, test } from "./supported";
 
 const program = `console.log(process.argv.length);\n`;
-// One thread compiles a function from start to finish, so the build is at this one for a good part of its time however many threads it has.
-const takesLong = `
-function mixes(sum: number, next: number): number {
-  return ((sum * 31 + next) % 1000003) ^ (next << 3);
-}
-function takesLong(count: number): number {
-  let sum = count;
-${Array.from({ length: 30_000 }, (_, index) => `  sum = mixes(sum, ${index});\n`).join("")}  return sum;
-}
-console.log(takesLong(process.argv.length));
-`;
-// The last line that the phase log prints before the stage that compiles function by function.
-const functionsComeNext = "| write what Facts found |";
+const waitsInWalk = "AOT: waiting in walk\n";
 
 describe("compile/aot/a build that stops says where", () => {
-  const folder = String(tempDir("aot-a-build-that-stops", { "program.ts": program, "takes-long.ts": takesLong }));
+  const folder = String(tempDir("aot-a-build-that-stops", { "program.ts": program }));
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
   const carrier = withoutDebugInformation();
-  const command = (file: string) =>
+  const command = (...flags: string[]) =>
     withoutCoreDump([
       bunExe(),
       "build",
       "--compile",
       "--aot",
       ...carrier,
-      join(folder, file),
+      ...flags,
+      join(folder, "program.ts"),
       "--outfile",
-      join(folder, file.replace(".ts", isWindows ? ".exe" : "")),
+      join(folder, isWindows ? "program.exe" : "program"),
     ]);
   const environment = { ...bunEnv, ...withoutCrashReport };
 
   async function endWhileItCompiles(signal: NodeJS.Signals) {
-    const start = performance.now();
     await using build = Bun.spawn({
-      cmd: command("takes-long.ts"),
+      cmd: command("--aot-testing=WaitInWalk"),
       cwd: folder,
-      env: { ...environment, [buildEnvironment.logsPhaseTimes]: "1" },
+      env: environment,
       stdin: "ignore",
       stdout: "ignore",
       stderr: "pipe",
@@ -58,10 +45,8 @@ describe("compile/aot/a build that stops says where", () => {
     const decoder = new TextDecoder();
     for await (const chunk of build.stderr) {
       stderr += decoder.decode(chunk, { stream: true });
-      if (isEnded || !stderr.includes(functionsComeNext)) continue;
+      if (isEnded || !stderr.includes(waitsInWalk)) continue;
       isEnded = true;
-      // The threads take their first functions a moment after that line. How long that moment and the stage last depends on this Bun and this machine, like the time so far.
-      await Bun.sleep((performance.now() - start) / 20);
       build.kill(signal);
     }
     await build.exited;
@@ -69,7 +54,7 @@ describe("compile/aot/a build that stops says where", () => {
   }
 
   test("a build that reaches its end says nothing of the kind", async () => {
-    const build = await spawned(command("program.ts"), folder, environment);
+    const build = await spawned(command(), folder, environment);
     expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({
       stderr: expect.not.stringMatching(/Stopped while|Still compiling/),
       exitCode: 0,
@@ -90,10 +75,10 @@ describe("compile/aot/a build that stops says where", () => {
 
   // On Windows a process that another one ends runs nothing more. Ctrl+C in a console does reach it, and no test has a console.
   test.skipIf(isWindows).each(["SIGINT", "SIGTERM", "SIGQUIT"] as const)(
-    "a build that takes long, ended by %s, says what it is still compiling",
+    "a build ended by %s says what it is still compiling",
     async signal => {
       expect(await endWhileItCompiles(signal)).toEqual({
-        stderr: expect.stringMatching(/^Still compiling .+ in (walk|sweep|emit|allocate|encode)\.$/m),
+        stderr: expect.stringMatching(/Still compiling .+ in walk\.$/m),
         signal,
       });
     },

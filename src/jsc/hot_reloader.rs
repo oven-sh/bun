@@ -10,9 +10,9 @@ use bun_paths::Path;
 #[cfg(not(windows))]
 use bun_ptr::BackRef;
 use bun_resolver::Resolver;
+use bun_resolver::fs::FileSystem;
 #[cfg(not(windows))]
-use bun_resolver::fs::PathName;
-use bun_resolver::fs::{self as Fs, FileSystem};
+use bun_resolver::fs::{self as Fs, PathName};
 use bun_sys::Fd;
 use bun_watcher::WatchItemColumns as _;
 use bun_watcher::{Op as WatchOp, OwnedWatcher, Watcher};
@@ -35,7 +35,7 @@ pub fn enable_hot_module_reloading(
     }
     let reloader = HotReloader {
         reload_immediately: vm.hot_reload.get() == HotReload::Watch,
-        verbose: (vm.log_ref()).is_some_and(|l| l.level.at_least(bun_ast::Level::Info)),
+        verbose: vm.log.level.get().at_least(bun_ast::Level::Info),
         main: MainFile::init(entry_path.unwrap_or(b"")),
         reload_handle: Some(vm.handle()),
         changed_paths: ChangedPaths {
@@ -68,7 +68,7 @@ struct ChangedPaths {
 impl ChangedPaths {
     fn record(&mut self, path: &[u8]) {
         if self.trigger_file.is_some() && !path.is_empty() {
-            bun_core::handle_oom(self.paths.insert(path));
+            self.paths.insert(path);
         }
     }
 
@@ -207,7 +207,7 @@ impl HotReloader {
             Output::flush();
             self.changed_paths.write_trigger_file();
             bun_removable_features::removable_body!(HotReload, Abort, {
-                bun_core::reload_process(self.clear_screen, false);
+                bun_core::reload_process(self.clear_screen, bun_core::OnReloadFailure::Exit);
             });
             unreachable!();
         }
@@ -216,7 +216,7 @@ impl HotReloader {
         PENDING_RELOADS.fetch_add(1, Ordering::Relaxed);
 
         BunDebugger__willHotReload();
-        let _ = handle.post(crate::LoopKind::Regular, Box::new(HotReloadTask));
+        let _ = handle.post::<HotReloadTask>(Box::new(HotReloadTask));
 
         // The JS thread emits kill-signal listeners then execve; if it's stuck in sync code it
         // never drains the posted task. Arm a one-shot timer that forces the reload after a
@@ -243,7 +243,7 @@ fn arm_watch_reload_grace_timer(clear_screen: bool) {
         crate::node_compile_cache::persist_now();
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(clear_screen, false);
+            bun_core::reload_process(clear_screen, bun_core::OnReloadFailure::Exit);
         });
         unreachable!();
     };
@@ -301,7 +301,7 @@ impl HotReloader {
                 .env()
                 .has_set_no_clear_terminal_on_reload(!Output::enable_ansi_colors_stdout()),
             #[cfg(not(windows))]
-            loaders: bun_core::handle_oom(transpiler.options.loaders.clone()),
+            loaders: transpiler.options.loaders.clone(),
             verbose: false,
             main: MainFile::default(),
             #[cfg(not(windows))]
@@ -338,7 +338,7 @@ impl HotReloader {
 
     #[cfg(not(windows))]
     fn put_tombstone(&mut self, key: &[u8], value: BackRef<Fs::EntriesOption>) {
-        self.tombstones.put(key, value).expect("unreachable");
+        self.tombstones.put(key, value);
     }
 
     #[cfg(not(windows))]
@@ -347,14 +347,13 @@ impl HotReloader {
     }
 
     /// Returns `key`'s cached listing, or `None` if it isn't cached or the cached result is a read error.
-    /// Resolver threads rewrite the cache under `entries_mutex`. The slot is never freed.
+    /// Resolver threads rewrite the cache under the `entries` lock. The slot is never freed.
     #[cfg(not(windows))]
     fn cached_dir_entry(
-        rfs: &mut Fs::file_system::RealFS,
+        rfs: &Fs::file_system::RealFS,
         key: &[u8],
     ) -> Option<BackRef<Fs::EntriesOption>> {
-        let _entries_lock = rfs.entries_mutex.lock_guard();
-        match rfs.entries.get(key) {
+        match rfs.entries.lock().get(key) {
             Some(existing @ Fs::EntriesOption::Entries(_)) => Some(BackRef::new(existing)),
             _ => None,
         }
@@ -383,9 +382,9 @@ impl bun_watcher::WatcherContext for HotReloader {
         let parents = watchlist.items_parent_hash();
         let files = watchlist.items_file();
         let mut changed = false;
-        let fs: &mut FileSystem = FileSystem::instance();
+        let fs = FileSystem::get();
         let top_level_dir = fs.top_level_dir();
-        let rfs: &mut Fs::file_system::RealFS = &mut fs.fs;
+        let rfs = &fs.fs;
         #[cfg(windows)]
         let _ = (changed_files, parents, files);
         #[cfg(not(windows))]
@@ -519,8 +518,6 @@ impl bun_watcher::WatcherContext for HotReloader {
                             }
                         }
 
-                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
-
                         // The watched entrypoint has a per-file inotify watch on its inode.
                         // An atomic rename (`rename(tmp, entrypoint)`) or a rm+recreate over
                         // the entrypoint replaces that inode, so the kernel drops the
@@ -557,10 +554,7 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 bun_watcher::HashType::MAX;
 
                             for &changed_name in affected {
-                                if changed_name.is_empty()
-                                    || changed_name[0] == b'~'
-                                    || changed_name[0] == b'.'
-                                {
+                                if matches!(changed_name.first(), None | Some(b'~' | b'.')) {
                                     continue;
                                 }
 
@@ -578,13 +572,13 @@ impl bun_watcher::WatcherContext for HotReloader {
                                     let path_string: bun_ptr::Interned;
                                     let file_hash: bun_watcher::HashType;
                                     let abs_path: &[u8] = 'brk: {
-                                        // Probe `.data` under `entries_mutex`; a
+                                        // Probe `.data` under the `entries` lock; a
                                         // resolver at a newer generation rewrites
                                         // the map in place under that lock. The
-                                        // entry pointer stays valid after unlock
+                                        // entry stays valid after unlock
                                         // (EntryStore-owned).
                                         let looked_up = {
-                                            let _entries_lock = rfs.entries_mutex.lock_guard();
+                                            let _entries_lock = rfs.entries.lock();
                                             (dir_ent.try_entries().ok())
                                                 .and_then(|it| it.get(changed_name))
                                         };
@@ -594,14 +588,14 @@ impl bun_watcher::WatcherContext for HotReloader {
                                             {
                                                 // Every cached-`Entry` rewrite takes
                                                 // the per-entry mutex.
-                                                let _entry_guard = ent.mutex.lock_guard();
-                                                ent.set_cache_fd(Fd::INVALID);
+                                                let _entry_guard = ent.lock();
+                                                ent.set_fd_locked(Fd::INVALID);
                                                 ent.need_stat.store(
                                                     true,
                                                     core::sync::atomic::Ordering::Release,
                                                 );
                                             }
-                                            path_string = ent.abs_path();
+                                            path_string = ent.last_abs_path();
                                             file_hash = Watcher::get_hash(path_string.as_bytes());
                                             for (entry_id, hash) in hashes.iter().enumerate() {
                                                 if *hash == file_hash {
@@ -657,6 +651,9 @@ impl bun_watcher::WatcherContext for HotReloader {
                                 }
                             }
                         }
+
+                        // Last: the next listing takes the place of the one that has the deleted names.
+                        let _ = Resolver::bust_dir_cache_in(rfs, file_path);
 
                         if self.verbose {
                             Self::debug(format_args!(

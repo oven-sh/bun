@@ -362,6 +362,9 @@ export function getFileUrl(filename: string, line?: number | string): string | u
   }
 
   const baseUrl = getRepositoryUrl(cwd);
+  if (baseUrl === undefined) {
+    return;
+  }
   const filePath = (cwd ? relative(cwd, filename) : filename).replace(/\\/g, "/");
   const commit = getCommit(cwd);
   const url = new URL(`blob/${commit}/${filePath}`, `${baseUrl}/`).toString();
@@ -547,6 +550,14 @@ export function parseJunitFileSuites(xml: string): Map<string, JunitFileSuite> {
     });
   }
   return files;
+}
+
+/** What `bun test --parallel` prints where a worker ends by a fault, on every system. */
+export function parseCrashedWorker(output: string): { status: string; file: string | undefined } | undefined {
+  const line =
+    /^error: a test worker process crashed with (.+?) (?:while running (.+)|while it was .+|during .+)\.\r?$/m;
+  const [, status, file] = line.exec(stripAnsi(output)) ?? [];
+  return status === undefined ? undefined : { status, file };
 }
 
 function getTailscale(): string {
@@ -761,6 +772,11 @@ export function printEnvironment(): void {
     if (isPosix) {
       show("Limits", ["sh", "bash"], "ulimit -a");
       show("Disk (df)", ["sh", "bash"], "df");
+    }
+    if (isMacOS) {
+      // The cache of coresymbolicationd, which only root can read and which the nightly of a bare agent empties
+      // (scripts/agent.ts). This tool of macOS says its size to any user.
+      show("Symbol cache", ["sh", "bash"], "symbolscache status");
     }
     if (isLinux) {
       show("Memory", ["sh", "bash"], "free -m -w");

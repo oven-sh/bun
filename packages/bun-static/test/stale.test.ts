@@ -113,7 +113,7 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     ],
     [
       "parts",
-      "const app = { view: new (class { at = queue.tail; read = () => this.at.id })() };",
+      "class View { at = queue.tail; read = () => this.at.id } const app = { view: new View() };",
       "[app.view.read(), (app.view = null)][0]",
     ],
   ])(
@@ -145,6 +145,33 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
       const [result, peak] = runs.sort((a, b) => +a[1] - +b[1])[0];
       expect(result).toBe("38888897");
       expect(+peak).toBeLessThan(100);
+    },
+    600_000,
+  );
+
+  const READER = `let peek = (${VIEW})(queue.head);`;
+  const MIXIN = "const mix = Base => class extends Base { n = 3; }, Mixed = mix(Node), more = () => new Mixed(1).n;";
+  test.each([
+    [
+      "a queue of closures",
+      `function newQueue() { let tail = new Node(7); return () => (tail = tail.next = new Node(tail.id)).id; }
+      let peek = newQueue(); ${MIXIN}`,
+    ],
+    ["a reader in front of a class", READER + MIXIN],
+    ["a reader in front of a prototype", READER + "const o = { __proto__: new Node(3) }, more = () => o.id;"],
+  ])(
+    "a program stays closed with %s",
+    async (_, setup) => {
+      using cwd = tempDir("bun-static-stale", {
+        "main.mjs": `class Node { next = null; constructor(id) { this.id = id; } }
+          class Queue { head = new Node(7); tail = this.head; push(id) { this.tail = this.tail.next = new Node(id); } }
+          const queue = new Queue();
+          ${setup}
+          (queue.push(process.argv.length), console.log(peek(), more()), (peek = null));`,
+      });
+      const report = await runIn(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+      expect(report[0]).toMatch(/^\d+ functions; classes/);
+      expect((await runIn(`${cwd}`, "./main"))[0]).toBe("7 3");
     },
     600_000,
   );

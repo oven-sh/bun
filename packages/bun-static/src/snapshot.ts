@@ -37,7 +37,7 @@ import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
-import { capturedLocals, Queues } from "./queues";
+import { capturedLocals, leavesLittleMore, Queues } from "./queues";
 import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
@@ -139,6 +139,8 @@ export interface SnapshotOptions {
   runsNothing?: boolean;
   /** The texts of functions that are only made at run time. See `readers` in queues.ts. */
   lateFunctions?: Set<string>;
+  /** Do not look for those. */
+  makesReaders?: boolean;
   /** The path of the engine's program at run time. */
   script?: string;
   /** All that is known of a program that is compiled in parts. `source` is then empty, and the prelude has runtime/open/parts.js. */
@@ -951,8 +953,15 @@ export class Snapshot {
     const first = new Snapshot(source, options);
     const more = declarationsOf(first.#texts, first.main.scope);
     // A strict build has nothing to fall back to, if what follows them cannot run at run time.
-    const readers = options.mixed ? new Queues(first).readers() : [];
-    if (readers.length) options = { ...options, lateFunctions: new Set(readers.map(fn => first.#textOf(fn))) };
+    const readers = options.mixed && !options.makesReaders ? new Queues(first).readers() : [];
+    if (readers.length)
+      try {
+        const lateFunctions = new Set(readers.map(fn => first.#textOf(fn)));
+        const second = new Snapshot(source + more, { ...options, lateFunctions });
+        if (leavesLittleMore(first, second)) return second;
+      } catch (error) {
+        if (!(error instanceof NeedsRunTime)) throw error;
+      }
     return more || readers.length ? new Snapshot(source + more, options) : first;
   }
   lateFunctions?: Set<string>;

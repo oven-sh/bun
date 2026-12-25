@@ -156,7 +156,7 @@ function planClosed(
   flat: string,
   signatures: string,
   options: CompileOptions,
-  learned: { sharesHashes?: boolean; sharesCopies?: boolean; leavesBytes?: boolean } = {},
+  learned: { sharesHashes?: boolean; sharesCopies?: boolean; leavesBytes?: boolean; makesReaders?: boolean } = {},
 ): Plan {
   const { sharesHashes = false, sharesCopies = false, leavesBytes = false } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
@@ -172,6 +172,7 @@ function planClosed(
     origins: options.origins,
     sharesHashes,
     leavesBytes,
+    makesReaders: learned.makesReaders,
     script: EMBEDDED + options.script,
   });
   const inference = Object.assign(new Inference(snapshot), { sharesCopies });
@@ -179,13 +180,15 @@ function planClosed(
   try {
     plan = planOf(inference, options);
   } catch (error) {
+    if (snapshot.lateFunctions) return retry({ makesReaders: true });
     if (sharesCopies || !inference.hasTooManyCopies) throw error;
     return retry({ sharesCopies: true });
   }
   if (!sharesHashes && exposesHash(plan)) return retry({ sharesHashes: true });
   if (options.strict) return plan;
   plan.errors = obstacles(plan);
-  if (plan.errors.length) return leavesBytes ? retry({ leavesBytes: false }) : plan;
+  if (plan.errors.length && leavesBytes) return retry({ leavesBytes: false });
+  if (plan.errors.length) return snapshot.lateFunctions ? retry({ makesReaders: true }) : plan;
   return !("leavesBytes" in learned) && onlyPassesFiles(plan) ? retry({ leavesBytes: true }) : plan;
 }
 const openOptions = (flat: string, options: CompileOptions) => ({

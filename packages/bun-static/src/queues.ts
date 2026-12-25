@@ -2,7 +2,8 @@
 // So what may lead to such a node does not become a constant just because it is the only object that some place ever has.
 
 import { types } from "node:util";
-import { PRIVATE, type Fn, type Node, type Var } from "./scope";
+import { within } from "./postpone";
+import { boundNames, isClass, PRIVATE, type Fn, type Node, type Var } from "./scope";
 import type { Snapshot } from "./snapshot";
 
 /** As in "head = head.rest". */
@@ -14,6 +15,8 @@ const APPENDS = [
   /\b(\w+)\.#?(\w+)(?= ?=[^=][^]{0,120}?\b\1 ?= ?(?:[\w.]{1,40}\.#?)?\1\.#?\2\b)/g,
 ];
 const CLEARS = /\.#?(\w+) ?= ?(?:null|undefined|void 0)\b|\bdelete [\w.]{1,40}\.(\w+)/g;
+const PLAIN_GLOBALS = /^(undefined|Infinity|Map|Set|Math|Promise|Symbol|\w*Error)$/;
+const COSTLY_MEMBERS = /^(prototype|__proto__|normalize|localeCompare|toLocale\w+)$/;
 const MOST_VISITS = 256;
 const nameOf = (key: unknown) =>
   typeof key !== "string" ? "" : key.startsWith(PRIVATE) ? key.replace(/^.*?\d_| \d+$/g, "") : key;
@@ -29,6 +32,26 @@ export function readsQueue({ node, scope }: Fn) {
   const isEnd = (n?: Node) => n?.type === "MemberExpression" && !n.computed && /^_?(head|tail)$/.test(n.property.name);
   const startOf = (v: Var) => v.initializer ?? node.parent.arguments[node.params.findIndex((p: Node) => p.v === v)];
   return node.end - node.start < 2048 && scope.vars.values().some(v => v.captured && isEnd(startOf(v)));
+}
+
+const isGlobal = (n: Node) =>
+  n.type === "Identifier" && !n.v && (n.parent.computed || (n.parent.property ?? n.parent.key) !== n);
+/** Whether the statements that only the second leaves to run time, and all that they name, neither take long nor need the engine. */
+export function leavesLittleMore(first: Snapshot, second: Snapshot) {
+  const left = new Set(first.rest.map(s => s.start));
+  const found = new Set(second.rest.filter(s => !left.has(s.start)));
+  const declarations = new Map<Var, Node>();
+  for (const s of second.main.node.body)
+    for (const d of s.declarations ?? (s.id ? [s] : [])) for (const id of boundNames(d.id)) declarations.set(id.v, d);
+  const isMade = (n: Node) => second.done.includes(n.parent.init === n ? n.parent.parent : n);
+  let size = 0;
+  for (const s of found)
+    for (const n of within(s, true)) {
+      if (++size > 4 * MOST_VISITS || /^For|While/.test(n.type) || n.regex || (isClass(n) && !isMade(n))) return false;
+      if (isGlobal(n) ? !PLAIN_GLOBALS.test(n.name) : COSTLY_MEMBERS.test(n.property?.name)) return false;
+      if (declarations.has(n.v)) found.add(declarations.get(n.v));
+    }
+  return second.source.startsWith(first.source);
 }
 
 export class Queues {
@@ -91,10 +114,16 @@ export class Queues {
     const { snapshot } = this;
     const appended = this.#links.size ? APPENDS.flatMap(pattern => snapshot.text.own.all(pattern)) : [];
     const links = this.#links.intersection(new Set(appended));
+    const fields = new Map<unknown, [unknown, unknown][]>();
     const fieldsOf = (o: unknown) =>
       typeof o !== "object" || !o || types.isProxy(o) || Array.isArray(o)
         ? []
-        : [...snapshot.entriesIn(o).take(MOST_VISITS)];
+        : fields.getOrInsertComputed(o, () => [...snapshot.entriesIn(o).take(MOST_VISITS)]);
+    // A queue that is dropped as a whole stops growing.
+    function isOfQueue({ kind, scope: { node } }: Var) {
+      while (kind === "this" && node.parent?.parent && !isClass(node)) node = node.parent;
+      return APPENDS.some(pattern => snapshot.source.slice(node.start, node.end).search(pattern) >= 0);
+    }
     const isNode = (o: unknown) =>
       fieldsOf(o).some(([key, x]) => links.has(nameOf(key)) && typeof (x ?? null) === "object");
     const [droppable, found] = [links.size ? this.#droppable() : new Set(), new Set<Fn>()];
@@ -103,7 +132,7 @@ export class Queues {
       for (const v of fn && !fn.prelude && !found.has(fn) ? capturedLocals(fn) : []) {
         const o = snapshot.peek(v, env);
         if (isNode(o) || (v.kind === "this" && droppable.has(o) && fieldsOf(o).some(([, x]) => isNode(x))))
-          found.add(fn!);
+          if (!isOfQueue(v)) found.add(fn!);
       }
     }
     return [...found];

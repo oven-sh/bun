@@ -12,7 +12,7 @@ function prints(title: string, expected: string, source: string) {
     const [file, exe, profile] = ["main.mjs", "main", "profile"].map(directory.file);
     await Bun.write(file, source);
     await build(file, exe, ["--sealed", "--record", profile]);
-    await run([exe]);
+    expect(await run([exe])).toMatchObject({ code: 0 });
     await Bun.file(exe).delete();
     await build(file, exe, [...flags.split(" "), "--profile", profile]);
     expect(await run([exe, "late"])).toEqual({ out: expected + "\n", errors: "", code: 0 });

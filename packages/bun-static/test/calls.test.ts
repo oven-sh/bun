@@ -19,7 +19,7 @@ for (const name of ["iteration", "walks", "arguments"])
       const [exe, profile] = ["exe", "profile"].map(directory.file);
       if (mode === "profiled") {
         await build(name, exe, ["--record", profile]);
-        await run([exe, "nothing"]);
+        expect(await run([exe, "nothing"])).toMatchObject({ code: 0 });
       }
       const flags = mode === "profiled" ? ["--profile", profile] : mode === "stressed" ? ["--check"] : [];
       await build(name, exe, flags, mode === "plain" ? {} : CHECKERS);

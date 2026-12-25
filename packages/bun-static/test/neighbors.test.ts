@@ -179,6 +179,9 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
         (await run(["./spike", String(held), String(seconds)], { BUN_STATIC_MEMORY_MB: String(size) }))[0];
       const all = await Promise.all([after(250, 600, 60), after(250, 4000, 8), after(500, 1700, 8)]);
       expect(all).toEqual(["freed", "kept", "kept"]);
+      // At some sizes, the image has just been searched when the list is dropped.
+      const sizes = [225, 300, 325, 350];
+      expect(await Promise.all(sizes.map(held => after(held, 600, 60)))).toEqual(sizes.map(() => "freed"));
     },
     300_000,
   );

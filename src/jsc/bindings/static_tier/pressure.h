@@ -23,6 +23,8 @@ NO_ROOT MemoryLevel known_level;
 NO_ROOT i64 asked_bytes;
 // The least that the process has had since it has last collected for being idle.
 NO_ROOT i64 least_own;
+// See mortal.h. An idle program allocates nothing that could pay for it.
+NO_ROOT B is_image_search_due;
 constexpr i64 PLENTY = 8l << 30;
 static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
 // About the bytes that collecting both heaps has to read.
@@ -205,7 +207,7 @@ static B is_idle_after_growth(void) {
   if (since && now < since + 1.5_s) return false;
   auto from = std::exchange(since, now);
   f64 before = std::exchange(spent, thread_time());
-  return from && spent - before < (now - from).milliseconds() / 50 && (least_own = known_level.own);
+  return from && spent - before < (now - from).milliseconds() / 50 && (least_own = known_level.own, is_image_search_due = true);
 }
 // Between two turns of the engine. The next allocation may be far off.
 RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }

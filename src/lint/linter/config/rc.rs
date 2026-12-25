@@ -796,9 +796,10 @@ impl Rc<'_, '_> {
         }
         let mut linter_options = Vec::new();
         for key in [&b"noInlineConfig"[..], b"reportUnusedDisableDirectives"] {
+            // The driver sets top-level keys for CLI flags. The merged options include extended configs.
             let value = json
                 .get(key)
-                .or_else(|| json.get(b"options").and_then(|it| it.get(key)));
+                .or_else(|| self.options.iter().find(|it| it.0 == key).map(|it| &it.1));
             if let Some(value) = value {
                 let value = if value.as_str() == Some(b"deny") {
                     Json::Number(2.0)

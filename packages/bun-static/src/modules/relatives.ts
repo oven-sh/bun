@@ -29,36 +29,51 @@ interface Value {
 export const SOURCES = /\bmodule\d*\b(?!\.exports\b)|\bmainModule\b|\.main\b|require(Value\(|\b(?!\())|\beval\(/g;
 export const SHOW_MAIN = `Object.defineProperty(process, "mainModule", { get: () => __processMain, configurable: true });`;
 const MEMBERS = /^(id|filename|paths?|loaded|parent|children|require)$/;
-/** The variable that has the main module under each name, and the function that looks for it in any object. */
+/** The variable that has the main module under each name, and the function that gives a stand-in for what should have it. */
 const WAYS_TO_MAIN: Record<string, string[]> = {
-  main: ["__mainModule", "__mainOfLoader"],
-  mainModule: ["__processMain", "__mainOfProcess"],
+  main: ["__mainModule", "__withMain"],
+  mainModule: ["__processMain", "__withMainModule"],
 };
 const IS_TEST = /^(Unary|Binary|If|While|DoWhile|For|Switch|Expression)(Expression|Statement)$/;
 const TAKES_KEY = /(\bdefineProperty|\b__defProp\d*|\.hasOwn|[hH]asOwn\w*\.call|\.getOwnPropertyDescriptor)$/;
 const PASSES_REQUIRE = /(?<!factory|function ?\w*)\((?:[^()\n]*, )?_*require(Value\d*\(\))?[,)](?! =>)/;
 /** As in AOT, code from a string only finds the main module if the program names it or an evaluator. */
-const SHOWS_MAIN = /\b(eval|Function|runIn\w+|mainModule|_*require\.main)\b/g;
+const SHOWS_MAIN = /\b(eval|(?<!instanceof )Function|runIn\w+|mainModule|_*require\.main)\b/g;
+/** Not a string that is only the name, as in a list of words. */
+const USES_MAIN =
+  /process\.mainModule\b(?<!["'`]process\.mainModule(?=["'`]))|(?<=(eval\)?|Script|runIn\w+)\(.)process\.mainModule\b/g;
 /** It prints a module object, or lists its keys. */
 export const LISTS_MEMBERS =
-  /(\bconsole\.\w+\((.*, )?|\bBun\.inspect\(|\bfor \(.* in )(module\d*(\.parent)?|_*require\.main|process\.mainModule)[,)]/;
+  /(\bconsole\.\w+\((.{0,200}, )?|\bBun\.inspect\(|\bfor \(.{0,100} in )(module\d*(\.parent)?|_*require\.main|process\.mainModule)[,)]/;
 const PROCESS = /^(global(This)?\??\.)?process$/;
 const CALLS_LOAD = /\.require(?:(?:\?\.)?\((?:"([^"\\]*)"\))?|\.(?:call|apply|bind)\(|")/g;
 /** Packages have many other methods of that name. */
 const SEEMS_MODULE = /(?:[mM]od(?:ule)?\d*|[pP]arent|[mM]ain|[cC]aller|(?<![\w$.])[\w$]{1,2})\??$/;
+const NAMES_MODULE = /(?:[mM]od(?:ule)?\d*|[cC]aller)\??\.(?!exports\b)[\w.?]+(?:\((?:"[^"\\]*"\))?)?/g;
+const DEFINES_LOAD = /^ +(static |async )*require\(.{0,200}\) \{$/m;
+/** After a dot, as a string, or in a pattern. */
+const spelling = (key: string) => RegExp(`\\.${key}\\b|"${key}"|\\b${key}\\b[^{}\n]{0,200}\\}( =|\\))`);
+const SPELLS_MEMBER = spelling(MEMBERS.source.slice(1, -1));
+const MEETS_SCRIPT = /\bfilename\)? [=!]==? process\.argv\[1\]|argv\[1\] [=!]==? [\w$.?()]*\bfilename\b/;
 /** Not what computed.ts adds to a `require` that is passed on. */
 const HAS_REAL_PATHS =
   /\b__(dir|file)name\b|[rR]equire\w*\.(resolve|cache)\b(?<!__requireValue\d*\(\) \{[^}]{0,300})|__resolveOwn/;
-const OPENS_FILES = /"(node:)?(fs(\/promises|-extra)?|child_process|module)"|\bBun\.(file|spawn|write)/;
+const SEES_PATHS = /(?<!\bmeta)\.filename\b|(\bmodule\d*|\bparent|\bmain|mainModule)\)?\??\.(id|paths?)\b/;
+const OPENS_FILES =
+  /"(node:)?(fs(\/promises)?|child_process|module)"|"(bun|bun:ffi|\w+:sqlite)"|\bBun\.(?!inspect|main|argv|env|gc|sleep)|\b(cwd|chdir|dlopen|loadEnvFile|fetch)\(/;
 /** One of the program's files that is larger is taken for a bundle of packages, whose words say little. */
-const MAX_WRITTEN = 200_000;
+export const MAX_WRITTEN = 200_000;
 const quote = JSON.stringify;
 const isOwn = (path: string) => !homeOf(path);
 const keyIn = ({ computed, property, key = property }: Node): string | undefined =>
-  key && (computed ? constantOf(key) : (key.name ?? key.value));
+  key && (computed ? constantOf(key) : key.type === "PrivateIdentifier" ? "#" : (key.name ?? key.value));
+const mayStopShort = (n?: Node): boolean =>
+  !!n && n.type !== "NewExpression" && (n.optional || mayStopShort(n.object ?? n.callee));
 const further = (route: string, step: string) =>
   route.length < 2 ? route + step : route.includes(step.toUpperCase()) ? route : route + step.toUpperCase();
 
+export const isTested = (n: Node, p: Node) =>
+  p.test === n || (p.operator === "&&" ? p.left === n : IS_TEST.test(p.type) && !/^in/.test(p.operator));
 const callOf = (n: Node, p = n.parent) =>
   p.callee === n ? p : p.object === n && keyIn(p) === "call" && p.parent.callee === p ? p.parent : undefined;
 const argumentsOf = (call: Node): Node[] => call.arguments.slice(+(keyIn(call.callee) === "call"));
@@ -81,9 +96,9 @@ export class Relatives {
   #asked: Value[] = [];
   /** A name that is missing is computed. */
   #loads: (Value & { name?: string })[] = [];
-  /** The files that may see the path of a module object. */
-  #readers = new Set<string>();
-  /** Those that use the `require` of one. */
+  /** Whether the program may see the path of a module object. */
+  #readsPaths = false;
+  /** The files that use the `require` of one. */
   #lenders = new Set<string>();
   #parents?: Map<string, string[]>;
   /** The bundler passes over a file that only exports what it requires. This leads from it to that file. */
@@ -141,30 +156,45 @@ export class Relatives {
     return reach(files, next(route.replace(/[pc]/g, "")));
   }
   #homes?: Map<string | undefined, string[]>;
-  #spellings = new Map<string | undefined, ReturnType<typeof spellingsIn>>();
-  /** Of the files that may get what that one hands out: its parents, the program's own, and the packages next to it. */
-  #spellingsNear(path: string) {
+  #spellings = new Map<string, ReturnType<typeof spellingsIn>>();
+  /**
+   * Of the files that may get what that one hands out: its parents, the program's own, and the packages next to it.
+   * Unless a package exports or returns it, the words of its users have to be clearer.
+   */
+  #spellingsNear(path: string, isHandedUp: boolean) {
     const { requests, textOf } = this.family;
     const homes = (this.#homes ??= Map.groupBy(requests.keys(), homeOf));
     const below = (from: string) => requests.get(from)?.map(({ file }) => file) ?? [];
-    const near = [path, ...below(path), ...below(path).flatMap(below)].map(homeOf);
-    return Array.from(new Set([undefined, ...near, ...this.#parentsOf(path)]), place =>
-      this.#spellings.getOrInsertComputed(place, () => spellingsIn(homes.get(place) ?? (place ? [place] : []), textOf)),
-    );
+    const near = new Set([path, ...below(path), ...below(path).flatMap(below)].map(homeOf));
+    return Array.from(new Set([undefined, ...near, ...this.#parentsOf(path)]), place => {
+      const isFar = !isOwn(path) && !isHandedUp && !near.has(place);
+      return this.#spellings.getOrInsertComputed(`${isFar} ${place}`, () =>
+        spellingsIn(homes.get(place) ?? (place ? [place] : []), textOf, isFar),
+      );
+    });
   }
+  #listing = new Map<string, boolean>();
   /** From here on, only the spelling tells what is done with it. */
-  #lose(from: string, { type, path, route }: Value) {
+  #lose(from: string, { type, path, route }: Value, isHandedUp = false) {
     if (type === "require") return;
     if (type === "load") return void this.#loads.push({ type, path, route });
-    const [names, steps] = [new Set<string | undefined>(), new Set<string>()];
-    for (const found of this.#spellingsNear(from)) {
-      if (found.readers.length) this.#readers.add(from);
+    const [names, steps, near] = [
+      new Set<string | undefined>(),
+      new Set<string>(),
+      this.#spellingsNear(from, isHandedUp),
+    ];
+    const lists = this.#listing.getOrInsertComputed(from, () => LISTS_MEMBERS.test(this.family.textOf(from)));
+    // The many forms of UMD only want the exports.
+    const isPlain = path === from && !route && !isOwn(from) && !isHandedUp && !lists;
+    if (isPlain && !near.some(found => found.asks)) return;
+    for (const found of near) {
+      this.#readsPaths ||= found.readsPaths;
       for (const key of found.keys) (this.keys.add(key), steps.add(key[0].toUpperCase()));
       for (const name of found.names) names.add(name);
     }
     route += [...steps].sort().join("");
     this.keys.add("require").add("exports");
-    this.listsMembers ||= LISTS_MEMBERS.test(this.family.textOf(from));
+    this.listsMembers ||= lists;
     this.#asked.push({ type, path, route });
     for (const name of names) this.#loads.push({ type, path, route, name });
   }
@@ -178,11 +208,18 @@ export class Relatives {
     if (key === "constructor" || (key === "exports" && (route || path !== from))) this.keys.add(key);
     if (!MEMBERS.test(key!)) return;
     (this.keys.add(key!), this.#asked.push(value));
-    if (/^(id|filename|paths?)$/.test(key!)) this.#readers.add(from);
+    if (/^(id|filename|paths?)$/.test(key!)) this.#readsPaths = true;
     if (key === "require") return (this.#lenders.add(from), { type: "load", path, route });
     if (key !== "parent" && key !== "children") return;
     const next = { type: key === "parent" ? "module" : key, path, route: further(route, key[0]) } as const;
     return (this.#asked.push(next), next);
+  }
+  /** Notes a member of the file's own `module`, and tells whether that is all: its value needs no following. */
+  glance(path: string, member: Node, parent: Node) {
+    const key = keyIn(member);
+    if (key === undefined || key === "require") return false;
+    if (/^(parent|children)$/.test(key) && !isTested(member, parent)) return false;
+    return (this.#read(path, { type: "module", path, route: "" }, key), true);
   }
   #hasSetter?: boolean;
   get #setsMain() {
@@ -196,7 +233,7 @@ export class Relatives {
   namesMain(n: Node, parent: Node, path: string) {
     const [key, { requests, textOf, hasMain }] = [n.type === "MemberExpression" && keyIn(n), this.family];
     if (key !== "main") return key === "mainModule";
-    if (/(?<!webpack_|ncc\w*)require/i.test((n.object.property ?? n.object).name)) return true;
+    if (/(?<!webpack_|ncc\w*)require(?!d$|d[A-Z_]|s$|ment)/i.test((n.object.property ?? n.object).name)) return true;
     if (!hasMain || !n.object.name || parent.object !== n || !MEMBERS.test(keyIn(parent)!)) return false;
     this.#borrowers ??= new Set(
       requests
@@ -221,18 +258,28 @@ export class Relatives {
     matters: (n: Node) => boolean,
     kindOf: (n: Node) => "module" | "require" | undefined,
     isShared: (v: Var) => boolean,
+    hidesProcess: () => boolean,
   ) {
     const { hasMain } = this.family;
     const text = (n: Node) => source.slice(n.start, n.end);
     const [seen, edits] = [new Map<unknown, Set<string>>(), new Map<Node, Edit[]>()];
     const work: [Node, Value][] = [];
-    const isNew = (at: Node | Var, value: Value) => {
+    const isNew = (at: Node | Var | boolean, value: Value) => {
       const [known, key] = [seen.getOrInsert(at, new Set()), Object.values(value).join()];
       return !known.has(key) && known.add(key);
     };
     const flow = (n: Node, value: Value | void) => void (value && isNew(n, value) && work.push([n, value]));
-    const lose = (value: Value) => void (isNew(roots[0], value) && this.#lose(path, value));
-    const isProcess = (n: Node) => PROCESS.test(text(n)) && !(n.object ?? n).v;
+    /** The one whose use is being looked at. */
+    let current: Node | undefined;
+    const isHandedUp = (n?: Node): boolean => {
+      const p = n?.parent;
+      if (!p || p.type === "ReturnStatement" || p.body === n) return !!p;
+      if (p.operator === "=") return /\b(exports|this|global)/.test(text(p.left));
+      return /^(Property|ObjectExpression|ArrayExpression)/.test(p.type) && isHandedUp(p);
+    };
+    const lose = (value: Value, isUp = isHandedUp(current)) =>
+      void (isNew(isUp, value) && this.#lose(path, value, isUp));
+    const isProcess = (n: Node) => PROCESS.test(text(n)) && !(n.object ?? n).v && !(n.name && hidesProcess());
     const isHolder = (n: Node, key: string) => (key === "main" ? kindOf(n) === "require" : isProcess(n));
     const mayBeProcess = (n: Node) => (n.name && !n.v) || /process/i.test(text(n) + text(n.v?.initializer ?? n));
     const takeMain = (n: Node) => {
@@ -251,12 +298,11 @@ export class Relatives {
       else if (!hasMain || p.callee === n || object.type === "Super" || (key === "mainModule" && !mayBeProcess(object)))
         return;
       else {
-        const [closing, isOptional] = [source.slice(object.end, n.end).replace(/[^)]/g, ""), text(n).includes("?.")];
-        // The rest of the chain is skipped as before.
-        const link = !isOptional || p.object !== n || p.optional ? "" : p.computed ? "?." : "?";
+        // The rest of a chain is skipped as before.
+        const link = n.optional || !mayStopShort(object) ? "" : n.computed ? "?." : "?";
         edits.set(n, [
-          [n.start, n.start, `(${finder}(`],
-          [object.end, n.end, `${closing}, ${isOptional}))${/^[.[]/.test(source[n.end]) ? link : ""}`],
+          [object.start, object.start, `(${finder}((`],
+          [object.end, object.end, `)))${/^[.[]/.test(source[object.end]) ? link : ""}`],
         ]);
       }
       if (hasMain) flow(n, this.#main);
@@ -266,7 +312,7 @@ export class Relatives {
       const at = hasMain && init ? id.properties.findIndex((p: Node) => keyIn(p) === key) : -1;
       if (at < 0 || (key === "mainModule" && !mayBeProcess(init))) return;
       const [p, [variable, finder]] = [id.properties[at], WAYS_TO_MAIN[key]];
-      const found = isHolder(init, key) ? variable : `${finder}(holder)`;
+      const found = isHolder(init, key) ? variable : `${finder}(holder).${key}`;
       const members = id.properties
         .map(keyIn)
         .map((name?: string) => name && `${keyOf(name)}: ${name === key ? found : `holder[${quote(name)}]`}`);
@@ -340,15 +386,37 @@ export class Relatives {
       (n.shorthand ? [n.value] : children(n)).forEach(visit);
     };
     roots.forEach(visit);
-    for (const [n, value] of work) use(n, value);
-    return [...edits.values()].flat();
+    const earlier = this.#loads.length;
+    for (const [n, value] of work) use((current = n), value);
+
+    // A package may have another way, as in `module.parent.require || require`. These edits are around the others.
+    const outer: Edit[] = [];
+    const plain = work.find(([, { type }]) => type === "require")?.[0];
+    const misses = () => !isOwn(path) && this.#loads.slice(earlier).some(load => this.#isLeftOut(load));
+    for (const n of new Set(work.flatMap(([n, { type }]) => (type === "load" ? n : [])))) {
+      const { parent: p, property } = n;
+      const isChecked = isTested(n, p) || p.type === "LogicalExpression";
+      if (isChecked && property?.name === "require" && misses()) outer.push([property.start, property.end, "__absent"]);
+      if (p.object === n && /^(resolve|cache|extensions)$/.test(keyIn(p)!) && seen.get(n)!.has(`require,${path},`))
+        outer.push(
+          [n.start, n.start, `((__load) => __load && !__load.resolve ? ${text(plain)} : __load)((`],
+          [n.end, n.end, "))"],
+        );
+    }
+    return [outer, ...edits.values()].flat();
+  }
+  /** Whether Bun would find a file for it, but the program has none. */
+  #isLeftOut({ name, ...value }: Value & { name?: string }) {
+    if (name === undefined || isOfBun(name)) return false;
+    const files = [...this.#filesOf([value])].flatMap(from => resolveName(name, from, true) ?? []);
+    return files.length > 0 && !files.some(file => this.family.requests.has(file));
   }
   /** For the text of one of the program's own files. */
   noteStrings(path: string, text: string) {
     if (!this.family.hasMain || !text.includes("process.mainModule")) return;
     if (this.family.textOf(path).length > MAX_WRITTEN) return;
     const isCode = testForCode(text);
-    if (text.matchAll(/process\.mainModule\b/g).every(({ index }) => isCode(index))) return;
+    if (text.matchAll(USES_MAIN).every(({ index }) => isCode(index))) return;
     const { requests, textOf } = this.family;
     if (!requests.keys().some(other => isOwn(other) && hasInCode(textOf(other), SHOWS_MAIN))) return;
     this.showsMain = true;
@@ -369,16 +437,11 @@ export class Relatives {
    */
   get needsRealPaths() {
     const { textOf, requests, hasAssets } = this.family;
-    const others = this.#spellings.values().flatMap(found => found.readers);
-    const readers = Array.from(this.#readers.union(new Set(others)), path => textOf(path));
-    if (readers.some(text => HAS_REAL_PATHS.test(text))) return true;
-    if (!readers.length || hasAssets || readers.some(text => /[=!]= process\.argv\[1\]|argv\[1\] [=!]=/.test(text)))
-      return false;
-    const own = [...requests.keys().filter(isOwn).map(textOf)];
-    return (
-      [...readers, ...own].some(text => OPENS_FILES.test(text)) ||
-      own.some(text => HAS_REAL_PATHS.test(text) || /\bcwd\(/.test(text))
-    );
+    if (!this.#readsPaths) return false;
+    const texts = Array.from(requests.keys(), path => textOf(path));
+    const spells = (pattern: RegExp) => texts.some(text => pattern.test(text));
+    if (!hasAssets && !spells(MEETS_SCRIPT)) return spells(HAS_REAL_PATHS) || spells(OPENS_FILES);
+    return texts.some(text => HAS_REAL_PATHS.test(text) && SEES_PATHS.test(text));
   }
   get loads() {
     return this.#loads.length > 0;
@@ -433,9 +496,14 @@ export class Relatives {
       const view = isOwn(from) ? join(here, relative(dirname(from), entry)) : from;
       if (done.has(view)) continue;
       done.add(view);
-      const askers = isOwn(from) ? own : [from];
+      // A package may fall back to its own `require`, for the same name.
+      const askers = [
+        ...(isOwn(from) ? own : [from]),
+        ...(isOwn(from) ? this.#lenders : this.#lenders.intersection(new Set(this.#childrenOf(from)))),
+      ];
       const asked = askers.flatMap(path => requests.get(path) ?? []);
-      for (const name of isOwn(from) ? own.flatMap(packagesOf) : []) add(name, find(name, entry), ofProgram);
+      for (const name of askers.flatMap(packagesOf))
+        isOwn(from) ? add(name, find(name, entry), ofProgram) : add(keyFor(name), find(name, from));
       for (const file of new Set([...askers, ...asked.map(r => r.file)]))
         for (const name of requests.has(file) ? namesOf(file) : []) {
           const place = placeOf(here, relative(dirname(from), name) + (name.endsWith("/") ? "/." : ""));
@@ -471,19 +539,21 @@ const placeOf = (directory: string, name: string) => join(directory, name.replac
 export const evaluatesModule = (n: Node, source: string) =>
   n.callee?.name === "eval" && /\bmodule\b(?!\.exports)/.test(source.slice(n.start, n.end));
 
-function spellingsIn(paths: string[], textOf: Family["textOf"]) {
-  const [readers, keys, names] = [[] as string[], new Set<string>(), new Set<string | undefined>()];
-  for (const path of paths) {
-    const text = textOf(path);
-    const isOfModule = (before: string) =>
-      isOwn(path) && text.length <= MAX_WRITTEN ? !/(meta|prototype)$/.test(before) : SEEMS_MODULE.test(before);
-    if (READS_PATHS.test(text)) readers.push(path);
-    for (const key of ["parent", "children"])
-      if (RegExp(`\\.${key}\\b|"${key}"|\\b${key}\\b[^{}\n]*\\}( =|\\))`).test(text)) keys.add(key);
+function spellingsIn(paths: string[], textOf: Family["textOf"], isFar: boolean) {
+  const [keys, names, texts] = [new Set<string>(), new Set<string | undefined>(), paths.map(path => textOf(path))];
+  const hasMethod = texts.some(text => DEFINES_LOAD.test(text));
+  let [asks, readsPaths] = [false, false];
+  for (const [n, whole] of texts.entries()) {
+    const text = isFar ? (whole.match(NAMES_MODULE) ?? []).join("\n") : whole;
+    const takesAny = isOwn(paths[n]) && text.length <= MAX_WRITTEN && !hasMethod;
+    const isOfModule = (before: string) => (takesAny ? !/(meta|prototype)$/.test(before) : SEEMS_MODULE.test(before));
+    asks ||= SPELLS_MEMBER.test(text) || /\.(keys|values|entries|ownKeys)\(module\d*\)/.test(text);
+    readsPaths ||= READS_PATHS.test(text);
+    for (const key of ["parent", "children"]) if (!keys.has(key) && spelling(key).test(text)) keys.add(key);
     for (const { 1: name, index } of text.matchAll(CALLS_LOAD))
       if (isOfModule(text.substring(index - 20, index))) names.add(name);
   }
-  return { readers, keys, names };
+  return { asks, readsPaths, keys, names };
 }
 /** Without a `require` there, lodash has another way to util.types, and React's act() to a task. */
 function hasFallback(member: Node, path: string, { textOf }: Family) {

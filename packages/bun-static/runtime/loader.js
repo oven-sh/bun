@@ -855,14 +855,12 @@ var __Module = class Module {
     if (#filename in this) this.#paths = value;
   }
 };
-function __mainOfLoader(load, isOptional = false) {
-  if (typeof load === "function" && (load === __module || (!Object.hasOwn(load, "main") && load.resolve)))
-    return __mainModule;
-  return isOptional ? load?.main : load.main;
+function __withMain(load) {
+  const isLoader = typeof load === "function" && (load === __module || (!("main" in load) && load.resolve));
+  return isLoader ? { main: __mainModule } : load;
 }
-function __mainOfProcess(holder, isOptional = false) {
-  if (holder === globalThis.process) return __processMain;
-  return isOptional ? holder?.mainModule : holder.mainModule;
+function __withMainModule(holder) {
+  return holder === globalThis.process ? { mainModule: __processMain } : holder;
 }
 /** For a program that prints a module object, or lists its keys. */
 function __showMembers() {

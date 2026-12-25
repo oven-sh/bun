@@ -1079,15 +1079,12 @@ async function combine(entry: string, options: FlattenOptions) {
       } catch (error) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
-    const finish = async (made: Bundle) =>
-      load(await withCyclesInOrder(made, entry, options, lessons), entry, false, lessons);
-    let loaded = await finish(await bundling);
+    const ordered = (made: Bundle) => withCyclesInOrder(made, entry, options, lessons);
+    let loaded = load(await ordered(await bundling), entry, false, lessons);
     for (const path of loaded.unwrapped ?? []) lessons.wrapped.add(path);
-    if (loaded.unwrapped) {
-      const again = await finish(await bundle(entry, options.assetNaming, lessons));
-      // A module object is no reason for another file to be in the executable.
-      if (filesIn(again).isSubsetOf(filesIn(loaded))) loaded = again;
-    }
+    const again = loaded.unwrapped && (await bundle(entry, options.assetNaming, lessons).then(ordered, () => {}));
+    // A module object is no reason for another file to be in the executable.
+    if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons);
     return { ...loaded, warnings: warningsIf(false) };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();

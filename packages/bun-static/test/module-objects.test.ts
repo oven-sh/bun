@@ -111,6 +111,67 @@ const PROGRAMS: Record<string, Record<string, string>> = {
   "code from a string finds the main module": {
     "main.cjs": `exports.a = 1; console.log(new Function("return process.mainModule.exports.a")());`,
   },
+  "members that only look like the main module are left alone": {
+    "main.cjs": `require("pk");`,
+    [PACKAGE]: `${ATTEMPT}
+      class A { #mainModule = 2; static read = processor => processor.#mainModule; }
+      const holder = { required: { main: { x: 1 } } }, find = () => holder, required = { v: 1, main() { return this.v; } };
+      (a => (find(a?.b).required.main.x = 2))({ b: 1 });
+      console.log(A.read(new A()), holder, required.main\`x\`, attempt((a = { required: {} }) => a?.required.main.x));`,
+  },
+  "a variable that is called process": {
+    "main.mjs": `import "./a.mjs"; const process = { mainModule: 5 }; console.log(process.mainModule);`,
+    "a.mjs": `console.log(1);`,
+  },
+  "an import that is called process": {
+    "main.mjs": `import process from "./a.mjs"; console.log(process.mainModule);`,
+    "a.mjs": `export default { mainModule: 5 };`,
+  },
+  "a package opens a file beside the main module": {
+    "main.cjs": `console.log(require("pk")(require("path").dirname(require.main.filename) + "/settings.txt"));`,
+    "settings.txt": `hello`,
+    [PACKAGE]: `module.exports = path => require("fs").existsSync(path);`,
+  },
+  "the directory of a module is scanned": {
+    "main.cjs": `console.log([...new Bun.Glob("*.txt").scanSync(module.path)]);`,
+    "settings.txt": `hello`,
+  },
+  "the path of a parent meets its __filename": {
+    "main.cjs": `console.log(require("pk"));`,
+    [PACKAGE]: `module.exports = require("./a.js")() === __filename;`,
+    "node_modules/pk/a.js": `module.exports = () => module.parent.filename;`,
+  },
+  "a file that declares module again has a parent": {
+    "main.cjs": `console.log(require("pk"));`,
+    [PACKAGE]: `var module = module || {}; module.exports = !module.parent;`,
+  },
+  "a file whose require the bundler makes an import has a parent": {
+    "main.mjs": `import "pk";`,
+    [PACKAGE]: `var R = require("react"); exports.f = () => import("react"); console.log(R.a); module.exports.z = module.exports;`,
+    "node_modules/react/index.js": `console.log(!module.parent); exports.a = 1;`,
+  },
+  "a file that is also required with a query has a parent": {
+    "main.cjs": `require("./a.js"); require("./a.js?x");`,
+    "a.js": `console.log(!module.parent); exports.a = 1;`,
+  },
+  "a package prefers the main module for one of its own packages": {
+    "main.cjs": `console.log(require("pk")("other").a);`,
+    [PACKAGE]: `module.exports = name => { const m = require.main; return m && m.require ? m.require(name) : require("other"); };`,
+    "node_modules/other/index.js": `exports.a = 1;`,
+  },
+  "a package can do without the require of a module object": {
+    "main.cjs": `console.log(require("pk")());`,
+    [PACKAGE]: `var m = typeof module == "object" && module; module.exports = () => (m.require ? m.require("./a.js").a : 1);`,
+    "node_modules/pk/a.js": `exports.a = 1;`,
+  },
+  "either require has a resolve": {
+    "main.cjs": `console.log(require("pk")());`,
+    [PACKAGE]: `module.exports = () => { const load = (require.main && require.main.require) || require; return typeof load.resolve; };`,
+  },
+  "the program has the names of globals": {
+    "main.mjs": `import a from "pk"; const WeakMap = 1, Symbol = 2, globalThis = 3; console.log(a, WeakMap, Symbol, globalThis);`,
+    [PACKAGE]: `let n = 0; for (const key in module) n++; module.exports = [n > 0, !module.parent];`,
+  },
   "the program has the names of the loader": {
     "main.cjs": `var __Module = 1, __placeOf = 2; require("pk"); console.log(__Module, __placeOf);`,
     [PACKAGE]: `console.log(module.parent.require("path").sep);`,
@@ -154,6 +215,10 @@ describe.skipIf(!hasTier).each(["linker", "bundler"])("without the %s, no module
     `Object.defineProperty(module, "exports", { get: () => 1 });`,
     `module.exports = module => ((module.paths = []), module.children || module.id);`,
     `module.exports = require.main === module;`,
+    `module.exports = requiredPackage => requiredPackage.main;`,
+    `(function (define) { define((require, exports, module) => (module.exports = 1)); })(globalThis.define || (f => f(require, exports, module)));`,
+    `((name, holder) => (holder[name] = 1))(typeof module !== "undefined" ? "exports" : "X", module);`,
+    `Object.assign(module, { exports: 1 });`,
     `module.exports = options => options.main.filename + options.mainModule;`,
   ])("%s", async text => {
     using directory = tempDir("bun-static-module-objects", {
@@ -163,4 +228,21 @@ describe.skipIf(!hasTier).each(["linker", "bundler"])("without the %s, no module
     const { source } = await flatten(join(directory, "main.cjs"), true, { without: [without] } as never, {});
     expect(source).not.toContain("__mainModule");
   });
+  test("a list of words", async () => {
+    using directory = tempDir("bun-static-module-objects", {
+      "main.cjs": `console.log(["process.mainModule"], require("node:vm").runInNewContext("1"));`,
+    });
+    const { source } = await flatten(join(directory, "main.cjs"), true, { without: [without] } as never, {});
+    expect(source).not.toContain('defineProperty(process, "mainModule"');
+  });
+});
+
+test.skipIf(!hasTier || isASAN)("a long line is searched for members in linear time", async () => {
+  using directory = tempDir("bun-static-module-objects", {
+    "main.cjs": `globalThis.log?.(module); console.log(require("./text.js").length);`,
+    "text.js": `module.exports = "${Buffer.alloc(900_000, "parent children ")}";`,
+  });
+  const before = process.cpuUsage();
+  await flatten(join(directory, "main.cjs"), true, {} as never, {});
+  expect(process.cpuUsage(before).user).toBeLessThan(10e6);
 });

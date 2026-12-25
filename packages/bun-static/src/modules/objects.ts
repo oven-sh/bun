@@ -4,11 +4,11 @@ import { relative } from "node:path";
 import { contentsOf, type Contents } from "../computed";
 import { virtualPath } from "../loader";
 import { mentions, statementsOf } from "../parse";
-import { boundNames, children, type Node } from "../scope";
+import { boundNames, children, type Node, type Var } from "../scope";
 import { resolveAlone, type Edit } from "../sloppy";
 import { importOrder } from "./order";
 import { loaderDeclarations, loaderFor } from "./output";
-import { evaluatesModule, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
+import { evaluatesModule, isTested, MAX_WRITTEN, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 import { sectionsOf, type Section } from "./sections";
 
 /** Only a file that is described has a `make`, or is given a parent. */
@@ -16,6 +16,7 @@ const helperFor = (hasChildren: boolean) => `(cb, make, mod) => (parent) => {
   if (!mod) try { cb((mod = make ? make(parent) : { exports: {} }).exports, mod, mod); } catch (error) { mod = undefined; throw error; }
   ${hasChildren ? "if (parent?.children && !parent.children.includes(mod)) parent.children.push(mod);\n  " : ""}return mod.exports;
 }`;
+const DECLARES_PROCESS = /^(var|let|const|class|(async )?function\*?) ([\w$]+, )*process(?![\w$])(?! = __require\()/m;
 const isLoader = (n: Node) => n.name === "__require" || /^__requireValue\d*$/.test(n.callee?.name);
 const declares = (n: Node, name?: string): boolean =>
   [n.params ?? [], n.type === "BlockStatement" ? n.body.flatMap((s: Node) => s.declarations ?? []) : []]
@@ -28,9 +29,11 @@ export class ModuleObjects {
   #sections?: Map<string, Section[]>;
   #matters: (n: Node) => boolean;
   #edits: Edit[] = [];
-  #wrappers = new Map<string, { name: string; params: string[]; start: number; inside: number; end: number }>();
+  /** A file has one more for each query. */
+  #wrappers: { path: string; name: string; params: string[]; start: number; inside: number; end: number }[] = [];
   #calls: { from: string; name: string; end: number; isWrapped: boolean; isImport: boolean }[] = [];
   #hasMain: boolean;
+  #hidesProcess?: boolean;
   /** The files whose exports the bundler has made variables, although a module object may show them. */
   unwrapped: string[] = [];
 
@@ -48,7 +51,7 @@ export class ModuleObjects {
         .entries()
         .map(([path, list]) => [
           path,
-          list.map(({ name, file, kind }) => ({ name, file, isRequired: kind === "require-call" })),
+          list.map(({ name, file, kind }) => ({ name, file, isRequired: this.#kindIn(path, kind) === "require-call" })),
         ]),
     );
     this.#relatives = new Relatives({
@@ -61,52 +64,70 @@ export class ModuleObjects {
     });
   }
   #isCommonJS = (path: string) => this.metafile.inputs[relative("", path)]?.format === "cjs";
+  /** The bundler makes an import of a `require` of some packages. */
+  #kindIn = (path: string, kind: string) =>
+    kind === "import-statement" && this.#isCommonJS(path) ? "require-call" : kind;
   #textOf = (path: string) => {
     this.#sections ??= Map.groupBy(sectionsOf(this.source, this.metafile), section => section.path);
     return (this.#sections.get(path) ?? []).map(({ start, end }) => this.source.slice(start, end)).join("");
   };
 
-  /** Few statements are worth resolving. */
-  #mayAsk(path: string, n: Node, p: Node, module?: string): boolean {
+  /**
+   * Few statements are worth resolving. This tells whether one needs the whole file, or which pieces of it are enough.
+   * `piece` is the outermost statement around the node that is not large.
+   */
+  #needsAll(path: string, n: Node, p: Node, pieces: Set<Node>, module?: string, piece?: Node): boolean {
     if (!this.#matters(n) || (p.operator === "typeof" && n.name)) return false;
     if (!p.computed && !p.shorthand && n === (p.property ?? p.key)) return false;
-    if (module && n.name === module)
-      return !(p.test === n || (p.operator === "&&" && p.left === n) || p.property?.value === "exports");
-    if (isLoader(n)) return this.#hasMain && p.callee !== n && p.object !== n;
-    if (this.#relatives.namesMain(n, p, path) || evaluatesModule(n, this.source) || n.key?.name === "mainModule")
-      return true;
+    if (module && n.name === module) return !isTested(n, p);
+    if (module && n.object?.name === module && this.#relatives.glance(path, n, p)) return false;
+    if (evaluatesModule(n, this.source)) return true;
+    if (p.type === "BlockStatement" && n.end - n.start < MAX_WRITTEN) piece ??= n;
+    const asks = isLoader(n)
+      ? this.#hasMain && p.callee !== n && p.object !== n && !isTested(n, p)
+      : this.#relatives.namesMain(n, p, path) || n.key?.name === "mainModule";
+    if (asks && !piece) return true;
+    if (asks) pieces.add(piece);
     if (declares(n, module)) module = undefined;
-    return children(n).some(child => this.#mayAsk(path, child, n, module));
+    const count = pieces.size;
+    if (children(n).some(child => this.#needsAll(path, child, n, pieces, module, piece))) return true;
+    return !piece && pieces.size > count && declares(n, "process");
+  }
+  #resolve({ start }: Node) {
+    const parsed = statementsOf(this.source, start).next().value;
+    return resolveAlone(parsed.declaration ?? parsed);
+  }
+  #follow(path: string, copy: Node, module?: Var) {
+    const kindOf = (n: Node) => {
+      if (n.isUse && module && n.v === module) return "module";
+      return isLoader(n) && (n.callee || (n.isUse && !n.v)) ? "require" : undefined;
+    };
+    const isShared = (v: Var) => v.scope === copy.parent.scope;
+    const hidesProcess = () => (this.#hidesProcess ??= DECLARES_PROCESS.test(this.source));
+    for (const edit of this.#relatives.follow(path, this.source, [copy], this.#matters, kindOf, isShared, hidesProcess))
+      this.#edits.push(edit);
   }
   /** A statement of the top level, and the function of a CommonJS file if it declares one. */
   add(s: Node, path: string, wrapper?: Node) {
-    const { source } = this;
     if (wrapper) {
       const [{ start, end, body }, params] = [wrapper, wrapper.params.map((param: Node) => param.name)];
-      this.#wrappers.set(path, { name: s.declarations[0].id.name, params, start, inside: body.start, end });
+      this.#wrappers.push({ path, name: s.declarations[0].id.name, params, start, inside: body.start, end });
     }
     if (!this.#matters(s)) return;
-    if (!path.includes("/node_modules/")) this.#relatives.noteStrings(path, source.slice(s.start, s.end));
-    const statements: Node[] = wrapper ? wrapper.body.body : [s];
-    if (!statements.some(n => this.#mayAsk(path, n, s, wrapper?.params[1]?.name))) return;
-    const parsed = statementsOf(source, s.start).next().value;
-    const copy = resolveAlone(parsed.declaration ?? parsed);
-    const module = wrapper && copy.declarations[0].init.arguments[0].params[1]?.v;
-    const kindOf = (n: Node) =>
-      n.isUse && module && n.v === module
-        ? "module"
-        : isLoader(n) && (n.callee || (n.isUse && !n.v))
-          ? "require"
-          : undefined;
-    const edits = this.#relatives.follow(
-      path,
-      source,
-      [copy],
-      this.#matters,
-      kindOf,
-      v => v.scope === copy.parent.scope,
-    );
-    this.#edits.push(...edits);
+    if (!path.includes("/node_modules/")) this.#relatives.noteStrings(path, this.source.slice(s.start, s.end));
+    const [pieces, statements]: [Set<Node>, Node[]] = [new Set(), wrapper ? wrapper.body.body : [s]];
+    if (!statements.some(n => this.#needsAll(path, n, wrapper?.body ?? s, pieces, wrapper?.params[1]?.name))) {
+      if (!pieces.size) return;
+      let copies: Node[] | undefined;
+      // Alone, one with `yield` or `break` is no program.
+      try {
+        if (s.end - s.start > MAX_WRITTEN && !declares(wrapper?.body ?? s, "process"))
+          copies = Array.from(pieces, piece => this.#resolve(piece));
+      } catch {}
+      if (copies) return copies.forEach(copy => this.#follow(path, copy));
+    }
+    const copy = this.#resolve(s);
+    this.#follow(path, copy, wrapper && copy.declarations[0].init.arguments[0].params[1]?.v);
   }
   /** A call of the function of a CommonJS file. */
   addCall({ callee: { name }, end }: Node, from: string, isWrapped: boolean, isImport: boolean) {
@@ -115,8 +136,10 @@ export class ModuleObjects {
 
   /** `helper` replaces `__commonJS`, and `main` is the module object of an entry that has lost its function. */
   finish(top: number, isUnwrapped: boolean): { edits: Edit[]; helper?: string; main?: string } {
-    const [{ entry, source }, relatives, wrappers, edits] = [this, this.#relatives, this.#wrappers, this.#edits];
+    const [{ entry, source }, relatives, edits] = [this, this.#relatives, this.#edits];
     if (!relatives.isAsked) return { edits };
+    const wrappers = new Map(this.#wrappers.toReversed().map(wrapper => [wrapper.path, wrapper]));
+    let converted: Set<string>;
     const { described, needsRealPaths, keys } = relatives;
     if (keys.has("exports") || keys.has("children"))
       this.unwrapped = [...described].filter(path => this.#isCommonJS(path) && !wrappers.has(path));
@@ -129,8 +152,9 @@ export class ModuleObjects {
       const [init, exports] = [/^var (init_[\w$]+) = /m, /^var (exports_[\w$]+) = \{\};/m].map(
         pattern => pattern.exec(this.#textOf(path))?.[1],
       );
-      const converted = `__toCommonJS(${exports})`;
-      if (exports && source.includes(converted)) return init ? `(${init}(), ${converted})` : converted;
+      const call = `__toCommonJS(${exports})`;
+      converted ??= new Set(source.match(/__toCommonJS\([\w$]+\)/g));
+      if (converted.has(call)) return init ? `(${init}(), ${call})` : call;
     };
     let added = keys.has("require") ? relatives.table(filenameOf, loadOf) : "";
     const forwarders = relatives.forwarders(filenameOf);
@@ -149,7 +173,7 @@ export class ModuleObjects {
         return `__thisModule${selves.size}`;
       });
     if (this.#hasMain && described.has(entry) && !wrappers.has(entry)) selfOf(entry);
-    for (const [path, { name, params, start, inside, end }] of wrappers) {
+    for (const { path, name, params, start, inside, end } of this.#wrappers) {
       if (!described.has(path) || (path === entry && isUnwrapped)) continue;
       const [exports = "__unused0", module = "__unused1"] = params;
       const parent = path === (first ?? path) ? "parent ?? null" : "parent";
@@ -158,7 +182,7 @@ export class ModuleObjects {
       added += `function __moduleOf_${name}(parent) { return ${make(path, `, ${parent}, true`)}; }\n`;
       edits.push([end, end, `, __moduleOf_${name}`]);
     }
-    const paths = new Map(wrappers.entries().map(([path, { name }]) => [name, path]));
+    const paths = new Map(this.#wrappers.map(({ path, name }) => [name, path]));
     const needsParents = keys.has("parent") || keys.has("children") || !first;
     for (const { from, name, end, isWrapped, isImport } of needsParents ? this.#calls : []) {
       const path = paths.get(name)!;
@@ -167,9 +191,10 @@ export class ModuleObjects {
         this.#contents
           .get(from)
           ?.filter(({ file }) => file === path)
-          .map(({ kind }) => kind),
+          .map(({ kind }) => this.#kindIn(from, kind)),
       );
-      const isRequired = kinds.has("require-call") ? kinds.size === 1 || !isImport : isWrapped && !kinds.size;
+      const imports = isImport && (kinds.has("import-statement") || source.endsWith(`=> __toESM(${name}()`, end));
+      const isRequired = kinds.has("require-call") ? kinds.size === 1 || !imports : isWrapped && !kinds.size;
       if (isRequired) edits.push([end - 1, end - 1, isWrapped && described.has(from) ? "__thisModule" : selfOf(from)]);
     }
     const names = new Set(`__Module ${added} ${edits.map(edit => edit[2])}`.match(/\b__\w+/g));

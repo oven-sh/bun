@@ -39,7 +39,7 @@ import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
 const GLOBALS =
-  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __loadFor __parentFor __value __loading __isGone __dirname __filename";
+  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError WeakMap globalThis console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __loadFor __parentFor __value __loading __isGone __dirname __filename";
 export const REFLECTS =
   /\b(getOwnPropertyDescriptors?|is(Sealed|Frozen|Extensible)|Reflect\.(set|de\w+Property)|__lookupGetter__)\(/;
 const HOOKS =
@@ -256,13 +256,17 @@ class ModuleLinker {
       if (isOwn && features.requiresAnything) continue;
       const kindOf = (n: Node) => {
         if (n.callee?.name === "__requireValue") return "require";
-        if (!n.isUse || n.v || imports.has(n.name)) return;
+        // `var module = module || {}` declares the parameter again.
+        const isParameter = format === "cjs" && n.name === "module" && n.v === variables.get(n.name);
+        if (!n.isUse || (n.v && !isParameter) || imports.has(n.name)) return;
         return n.name === "require" || (n.name === "module" && format === "cjs") ? n.name : undefined;
       };
       const mentionsOne = mentions(text, SOURCES);
       const matters = (n: Node) => mentionsOne(n) && !isMainTest(n);
       const isShared = (v: Var) => format === "esm" && variables.get(v.name) === v;
-      for (const edit of relatives.follow(path, text, body, matters, kindOf, isShared)) this.#out.edit(file, ...edit);
+      const hidesProcess = () => !!imports.get("process")?.request.target.loader;
+      for (const edit of relatives.follow(path, text, body, matters, kindOf, isShared, hidesProcess))
+        this.#out.edit(file, ...edit);
     }
     features.RELATIVES ||= relatives.isAsked;
     features.LENDS = features.COMPUTES

@@ -491,6 +491,7 @@ fn analyze<'s, 'r>(
 #[derive(Default)]
 struct ChangesMade {
     has_settled_evals: bool,
+    has_exported_names: bool,
     copies: CopiesMade,
 }
 
@@ -525,6 +526,22 @@ impl<'s> ChangesOfHost<'_, '_, 's, '_> {
         }
         hir.settled_evals = ArenaFew::from_iter_in(settled.into_iter(), self.arena);
         true
+    }
+
+    fn export_stored_names(
+        &mut self,
+        hir: &mut hir::File<'s>,
+        bound: &Bound<'s>,
+        decisions: &Decisions<'s>,
+    ) -> bool {
+        if self.made.has_exported_names || find_format_by_syntax(hir) != Some(ModuleFormat::Esm) {
+            return false;
+        }
+        let CodeLoadContext { host, atoms, .. } = self.context;
+        let change =
+            host.export_stored_names(self.arena, atoms, hir, bound, decisions, self.payload);
+        self.made.has_exported_names = change != TreeChange::ChangedAndUnfinished;
+        change != TreeChange::Unchanged
     }
 
     fn declare_constants(&mut self, hir: &mut hir::File<'s>, bound: &Bound<'s>) -> bool {
@@ -564,7 +581,7 @@ impl<'s> TreeChanges<'s> for ChangesOfHost<'_, '_, 's, '_> {
         bound: &Bound<'s>,
         decisions: &Decisions<'s>,
     ) -> bool {
-        if self.settle_evals(hir, bound) {
+        if self.settle_evals(hir, bound) || self.export_stored_names(hir, bound, decisions) {
             return true;
         }
         let has_declared = self.declare_constants(hir, bound);

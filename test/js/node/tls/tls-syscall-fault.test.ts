@@ -7,6 +7,7 @@ import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
+import { withoutCoreDump } from "../../../aot/harness/without-core-dump";
 import { bytesWrittenUntil, patterned, receive } from "../net/unsent-bytes-helpers";
 
 const skip = !fault.available() || isWindows;
@@ -29,13 +30,13 @@ let port: number;
 beforeAll(async () => {
   if (fault.available()) {
     const proc = Bun.spawn({
-      cmd: [
+      cmd: withoutCoreDump([
         bunExe(),
         // Skip the debug build's symbolized backtrace: it costs seconds and the
         // assertion only needs the crash reason line.
         "--debug-crash-handler-use-trace-string",
         join(import.meta.dir, "tls-loop-buffer-oom-fixture.ts"),
-      ],
+      ]),
       // BUN_CRASH_REPORT_URL="": this OOM is deliberate; uploading it to CI's
       // remap server would pin a spurious "crash reported" error on the next
       // unrelated failing test.

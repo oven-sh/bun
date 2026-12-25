@@ -8,7 +8,7 @@ use super::*;
 use crate::atom::{is_reserved_member_name, private_name_without_class};
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::check::services::SignatureKind;
-use crate::table::Handle;
+use crate::table::{Entry, Handle};
 use crate::util::{PositionSet, SharedSort};
 use bun_collections::index_sort;
 use bun_sort::SortByNumber;
@@ -50,14 +50,25 @@ pub(super) enum UntypedProperty {
 /// shape, a box for a `Builder`'s index.
 #[derive(Default)]
 struct Names<P> {
-    /// Each slot is 0 or a property's position plus one. The length is a power of two, at least
+    /// Each slot is 0, or one more than a property's position modulo `POSITIONS`. The length is a power of two, at least
     /// twice the number of properties.
     slots: P,
 }
 
+const POSITIONS: usize = u16::MAX as usize;
+
+/// Returns the first of the positions that a slot with `at + 1` stands for, that has a property named `name`.
+#[inline]
+fn position_in_slot(props: &[Prop], mut at: usize, name: Atom) -> Option<usize> {
+    while props.get(at)?.name != name {
+        at += POSITIONS;
+    }
+    Some(at)
+}
+
 const FEW: usize = 8;
 
-impl<'s> Names<ArenaBox<'s, [u32]>> {
+impl<'s> Names<ArenaBox<'s, [u16]>> {
     /// The flag is `add_all`'s result, or `true` for a list too short to have an index.
     fn of(props: &[Prop<'s>], arena: &'s Arena) -> (Self, bool) {
         if props.len() <= FEW {
@@ -72,7 +83,7 @@ impl<'s> Names<ArenaBox<'s, [u32]>> {
     }
 }
 
-impl Names<Box<[u32]>> {
+impl Names<Box<[u16]>> {
     fn with_capacity(count: usize) -> Self {
         Names {
             slots: vec![0; (count * 2).next_power_of_two()].into_boxed_slice(),
@@ -80,7 +91,7 @@ impl Names<Box<[u32]>> {
     }
 }
 
-impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
+impl<P: std::ops::DerefMut<Target = [u16]>> Names<P> {
     #[inline]
     fn first_slot(&self, name: Atom) -> usize {
         (u64::from(name.0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize
@@ -94,7 +105,7 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
         let mut slot = self.first_slot(name);
         loop {
             let at = (self.slots[slot] as usize).checked_sub(1)?;
-            if props[at].name == name {
+            if let Some(at) = position_in_slot(props, at, name) {
                 return Some(at);
             }
             slot = (slot + 1) & (self.slots.len() - 1);
@@ -107,12 +118,12 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
         let name = props[at].name;
         let mut slot = self.first_slot(name);
         while let Some(other) = (self.slots[slot] as usize).checked_sub(1) {
-            if props[other].name == name {
+            if position_in_slot(&props[..at], other, name).is_some() {
                 return false;
             }
             slot = (slot + 1) & (self.slots.len() - 1);
         }
-        self.slots[slot] = at as u32 + 1;
+        self.slots[slot] = (at % POSITIONS) as u16 + 1;
         true
     }
 
@@ -129,12 +140,14 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
 /// The fields a lookup by name reads are in the first 32 bytes, so they share a cache line.
 #[repr(C, align(32))]
 pub struct Resolved<'s> {
-    names: Names<ArenaBox<'s, [u32]>>,
+    names: Names<ArenaBox<'s, [u16]>>,
     pub shape: Listed<'s>,
     /// `isWeakType` of an object type with these members: it has properties, all of them optional, and nothing else.
     is_weak: bool,
     /// Only meaningful with more than `FEW` properties: true if all their names are distinct.
     has_distinct_names: bool,
+    /// At least this many properties at the start of the list are optional, and this many others at its end.
+    optional_ends: [u16; 2],
 }
 
 const _: () = assert!(size_of::<Resolved<'static>>() == 96);
@@ -148,6 +161,7 @@ impl crate::types::Follow for Resolved<'_> {
             names: _,
             is_weak: _,
             has_distinct_names: _,
+            optional_ends: _,
         } = self;
         shape.visit(visitor);
     }
@@ -162,16 +176,28 @@ impl<'s> Resolved<'s> {
     fn of(shape: Listed<'s>, arena: &'s Arena) -> Resolved<'s> {
         let (names, has_distinct_names) = Names::of(&shape.props, arena);
         let is_weak = Resolved::is_weak_shape(&shape);
+        let is_optional = |prop: &&Prop| prop.flags.contains(PropFlags::OPTIONAL);
+        let leading = shape.props.iter().take_while(is_optional).count();
+        let rest = shape.props[leading..].iter();
+        let trailing = rest.rev().take_while(is_optional).count();
         Resolved {
             names,
             is_weak,
             has_distinct_names,
+            optional_ends: [leading, trailing].map(|it| u16::try_from(it).unwrap_or(u16::MAX)),
             shape,
         }
     }
 
+    /// A part of the properties that has all the required ones.
+    #[inline]
+    pub(super) fn props_without_optional_ends(&self) -> &[Prop<'s>] {
+        let [leading, trailing] = self.optional_ends.map(usize::from);
+        &self.shape.props[leading..self.shape.props.len() - trailing]
+    }
+
     /// True if all property names are distinct.
-    fn has_distinct_names(&self) -> bool {
+    pub(super) fn has_distinct_names(&self) -> bool {
         let props = &self.shape.props;
         if props.len() > FEW {
             return self.has_distinct_names;
@@ -214,7 +240,7 @@ impl<'s> Resolved<'s> {
     }
 
     #[inline]
-    fn position(&self, name: Atom) -> Option<usize> {
+    pub(super) fn position(&self, name: Atom) -> Option<usize> {
         let props = &self.shape.props;
         if props.len() > FEW {
             return self.names.find(props, name);
@@ -288,6 +314,27 @@ impl<'p> Members<'p> {
     }
 }
 
+/// What the base types of a class or an interface do with its type arguments.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum UseByBaseTypes {
+    PassedOn,
+    /// `Checker::inherits_from_type_arguments`
+    Inherited,
+    /// `Checker::base_types_request_members`
+    MembersRequested,
+}
+
+/// Set in a cell of `Program::members` if the mapper is `mapper_of_type`. No shape's index gets this high.
+const WITH_MAPPER_OF_TYPE: u32 = 1 << 29;
+
+#[inline]
+fn mapper_of_type(data: &TypeData) -> MapperId {
+    match *data {
+        TypeData::Anon { mapper, .. } | TypeData::Fns { mapper, .. } => mapper,
+        _ => MapperId::IDENTITY,
+    }
+}
+
 pub(super) const RECENT_MEMBERS: usize = 512;
 
 /// A type, and its entry in `Program::members`.
@@ -323,6 +370,18 @@ impl CachedMembers {
     }
 }
 
+/// Stands for an empty list in a cell of `Program::call_signatures` or `Program::construct_signatures`.
+const NO_SIGNATURE: SigId = SigId(crate::local::LOCAL - 1);
+
+#[inline]
+fn signatures_of_entry<'p>(entry: &Entry<'p, ArenaBox<'_, [SigId]>>) -> List<'p, SigId> {
+    match *entry {
+        Entry::InCell(only) if only == NO_SIGNATURE.0 => List::default(),
+        Entry::InCell(only) => List::One(SigId(only)),
+        Entry::OutOfLine(several) => List::Permanent(several),
+    }
+}
+
 /// A shape, and its handle in the store if it's final.
 #[derive(Copy, Clone)]
 pub(super) struct Built<'p> {
@@ -332,6 +391,8 @@ pub(super) struct Built<'p> {
 
 /// The kind of result a property lookup by name produced.
 #[derive(Copy, Clone, PartialEq, Eq)]
+// Leaves no padding in `FoundProperty`, whose copies would read it in pieces that stall.
+#[repr(u32)]
 pub(super) enum Found {
     Property,
     /// There's no such property, but an index signature applies.
@@ -711,7 +772,7 @@ impl SymbolOfSpread {
 struct Builder<'s> {
     shape: Shape<'s>,
     /// Position of each property, while there are more than `FEW`. Empty otherwise.
-    names: Names<Box<[u32]>>,
+    names: Names<Box<[u16]>>,
     /// `lateBindIndexSignature`: the members whose computed name doesn't name a property, from
     /// every declaration added so far. `add_index_signatures_of_computed_names` consumes them once
     /// all the members are in place.
@@ -803,12 +864,16 @@ impl<'s> Builder<'s> {
         }
     }
     /// Adds a property whose name isn't present yet.
+    #[inline]
     fn add_new(&mut self, prop: Prop<'s>) {
         self.shape.props.push(prop);
-        let count = self.shape.props.len();
-        if count <= FEW {
-            return;
+        if self.shape.props.len() > FEW {
+            self.add_last_name();
         }
+    }
+    #[inline(never)]
+    fn add_last_name(&mut self) {
+        let count = self.shape.props.len();
         if count * 2 > self.names.slots.len() {
             cold_path();
             self.reserve_names(count * 2);
@@ -974,7 +1039,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `d.resolvedTypeArguments` of a reference or a tuple type, if they're resolved.
     #[inline(always)]
-    fn resolved_type_arguments(&mut self, ty: TypeId) -> Option<&'p [TypeId]> {
+    pub(super) fn resolved_type_arguments(&mut self, ty: TypeId) -> Option<&'p [TypeId]> {
         match self.data(ty) {
             TypeData::Ref { args, .. } | TypeData::Tuple { elems: args, .. } => match args.actual()
             {
@@ -1348,7 +1413,7 @@ impl<'p, 's> Checker<'p, 's> {
         if (self.declared_index_infos_in_progress.iter())
             .any(|it| it.0 > 0 && self.stack.get(it.0 - 1) == Some(&Query::Shape(key)))
         {
-            self.task.hold_back();
+            self.note_state_was_read();
             self.close_cycle(0);
             self.resolving_members_again = Some(key);
             let mut shape = build(self);
@@ -1628,7 +1693,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     #[inline]
-    fn recent_members_of(&self, ty: TypeId) -> Option<Members<'p>> {
+    pub(super) fn recent_members_of(&self, ty: TypeId) -> Option<Members<'p>> {
         let recent = self.recent_members[ty.0 as usize % RECENT_MEMBERS];
         match recent.resolved {
             Some(resolved) if recent.ty == ty => Some(Members {
@@ -1639,9 +1704,24 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// The entry of `ty` in `Program::members`.
+    #[inline]
+    fn cached_members(&self, ty: TypeId) -> Option<CachedMembers> {
+        Some(match self.p.members.entry(&self.task, &ty)? {
+            Entry::InCell(shape) => CachedMembers {
+                shape: Handle(shape & !WITH_MAPPER_OF_TYPE),
+                mapper: match shape & WITH_MAPPER_OF_TYPE {
+                    0 => MapperId::IDENTITY,
+                    _ => mapper_of_type(self.data(ty)),
+                },
+            },
+            Entry::OutOfLine(&members) => members,
+        })
+    }
+
     #[inline(never)]
-    fn stored_members(&mut self, ty: TypeId) -> Option<Members<'p>> {
-        let known = self.p.members.get(&self.task, &ty)?;
+    pub(super) fn stored_members(&mut self, ty: TypeId) -> Option<Members<'p>> {
+        let known = self.cached_members(ty)?;
         let resolved = self.p.shapes.at(&self.task, known.shape);
         self.recent_members[ty.0 as usize % RECENT_MEMBERS] = RecentMembers {
             resolved: Some(resolved),
@@ -1656,7 +1736,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `members` for a type that wasn't queried recently.
     fn members_not_recent(&mut self, ty: TypeId) -> Option<Members<'p>> {
-        if let Some(known) = self.p.members.get(&self.task, &ty) {
+        if let Some(known) = self.cached_members(ty) {
             let resolved = self.p.shapes.at(&self.task, known.shape);
             self.recent_members[ty.0 as usize % RECENT_MEMBERS] = RecentMembers {
                 resolved: Some(resolved),
@@ -1681,7 +1761,7 @@ impl<'p, 's> Checker<'p, 's> {
                 mapper: recent.mapper,
             });
         }
-        let known = self.p.members.get(&self.task, &ty)?;
+        let known = self.cached_members(ty)?;
         Some(Members {
             resolved: self.p.shapes.at(&self.task, known.shape),
             mapper: known.mapper,
@@ -1775,10 +1855,17 @@ impl<'p, 's> Checker<'p, 's> {
         let (built, mapper) = built?;
         if let (Some(shape), Ok(stored)) = (built.store_handle, ended)
             // What a request in the meantime has got for good: see `stands_in_for_base_type`.
-            && self.p.members.get(&self.task, &ty).is_none()
+            && self.cached_members(ty).is_none()
         {
-            let entry = CachedMembers { shape, mapper };
-            self.p.members.insert(&self.task, ty, entry, stored);
+            if mapper == MapperId::IDENTITY {
+                (self.p.members).insert_in_cell(&self.task, ty, shape, stored);
+            } else if mapper == mapper_of_type(self.data(ty)) {
+                let shape = Handle(shape.0 | WITH_MAPPER_OF_TYPE);
+                (self.p.members).insert_in_cell(&self.task, ty, shape, stored);
+            } else {
+                let entry = CachedMembers { shape, mapper };
+                (self.p.members).insert_out_of_line(&self.task, ty, entry, stored);
+            }
             self.recent_members[ty.0 as usize % RECENT_MEMBERS] = RecentMembers {
                 resolved: Some(built.resolved),
                 ty,
@@ -1836,7 +1923,7 @@ impl<'p, 's> Checker<'p, 's> {
                 for (&param, &arg) in params.iter().zip(args).take(actual) {
                     pairs.push((param, arg));
                 }
-                pairs.push((self.intern(TypeData::ThisParam(target)), this));
+                pairs.push((self.this_param(target), this));
                 let mapper = self.types().mapper_of(&pairs);
                 let binding = match self.gets_early_symbols_permanently(target, ty) {
                     true => MemberBinding::Early,
@@ -1852,9 +1939,12 @@ impl<'p, 's> Checker<'p, 's> {
                     (self.inheriting.iter()).any(|it| it.key == declared && it.resolving != ty);
                 // `baseTypes := c.getBaseTypes(source)` of `resolveObjectTypeMembers`
                 self.resolving_at_base_types.push(ty);
-                let inherits = declared != ty && self.inherits_from_type_arguments(target);
-                let may_request_members =
-                    declared != ty && !inherits && self.base_types_request_members(target);
+                let use_of_arguments = match declared == ty {
+                    true => UseByBaseTypes::PassedOn,
+                    false => self.use_of_type_arguments_by_base_types(target),
+                };
+                let inherits = use_of_arguments == UseByBaseTypes::Inherited;
+                let may_request_members = use_of_arguments == UseByBaseTypes::MembersRequested;
                 self.resolving_at_base_types.pop();
                 let inherits_from_type_arguments = inherits
                     || may_request_members
@@ -2035,15 +2125,7 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(self.instantiate_index_infos(ty, resolved, mapper))
             }
             &TypeData::Fns { ref decls, mapper } => {
-                let identity = self.identity_of(mapper);
-                let key = if identity == mapper {
-                    ty
-                } else {
-                    self.intern_key(TypeKey::Fns {
-                        decls,
-                        mapper: identity,
-                    })
-                };
+                let (key, identity) = self.uninstantiated_function_type(ty, decls, mapper);
                 let resolved = self.shape_memo(key, |c| {
                     let mut shape = Shape::new_in(self.arena);
                     for &(file, func) in decls.iter() {
@@ -2442,7 +2524,7 @@ impl<'p, 's> Checker<'p, 's> {
             // If `Symbol` has no such property, this requests the members of `Function` and `Object`, which may be what
             // the name is a member of.
             if self.symbol_names_in_progress.contains(&(file, e)) {
-                self.task.hold_back();
+                self.note_state_was_read();
                 self.close_cycle(0);
             } else {
                 self.symbol_names_in_progress.push((file, e));
@@ -2972,7 +3054,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getTypeOfSymbol(e.Symbol())` for a component of an index signature.
     pub(super) fn type_of_index_component(&mut self, component: IndexComponent) -> TypeId {
         match component {
-            IndexComponent::Property(file, p) => self.type_of_literal_prop(file, p),
+            IndexComponent::Property(file, p) => self.type_of_checked_literal_prop(file, p),
             IndexComponent::Member(file, m) => {
                 let ty = self.type_of_member_declaration(file, m);
                 // An optional member may be undefined.
@@ -3554,7 +3636,7 @@ impl<'p, 's> Checker<'p, 's> {
             let read = || (others.iter().zip(&inherited)).filter_map(|(&base, &it)| base.zip(it));
             // This layout replaces the one that a request in the meantime has made.
             if cached(self).is_some()
-                || read().any(|(_, (ty, _))| self.p.members.get(&self.task, &ty).is_none())
+                || read().any(|(_, (ty, _))| self.cached_members(ty).is_none())
             {
                 let layout = self.create_member_layout(read().map(|(base, it)| (base, it.1)));
                 (self.p.member_layouts).rewrite(&self.task, key(), layout, Stored::new());
@@ -3713,6 +3795,63 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         prop
+    }
+
+    /// Returns the type that has the declarations of the function type `ty` and `identity_of` its mapper, and that mapper.
+    fn uninstantiated_function_type(
+        &mut self,
+        ty: TypeId,
+        decls: &[(FileId, FnId)],
+        mapper: MapperId,
+    ) -> (TypeId, MapperId) {
+        let types = self.types();
+        if types.mapping(mapper).iter().all(|pair| pair.0 == pair.1) {
+            return (ty, mapper);
+        }
+        let first = decls
+            .first()
+            .map_or((0, 0), |&(file, func)| (file.0, func.0));
+        let params = |mapper| types.mapping(mapper).iter().map(|pair| pair.0);
+        if let Some(recent) = self.recent_function_types.get(first.0, first.1).map(TypeId)
+            && let TypeData::Fns {
+                decls: of_recent,
+                mapper: identity,
+            } = self.data(recent)
+            && of_recent[..] == *decls
+            && params(*identity).eq(params(mapper))
+        {
+            return (recent, *identity);
+        }
+        let identity = self.identity_of(mapper);
+        let uninstantiated = self.intern_key(TypeKey::Fns {
+            decls,
+            mapper: identity,
+        });
+        self.recent_function_types
+            .put(first.0, first.1, uninstantiated.0);
+        (uninstantiated, identity)
+    }
+
+    /// Both questions walk all the base types of `sym`, and every reference to it asks them.
+    fn use_of_type_arguments_by_base_types(&mut self, sym: Sym) -> UseByBaseTypes {
+        let is_settled =
+            self.base_types_so_far.is_empty() && self.this_types_in_progress.is_empty();
+        if let Some(&known) = self.uses_by_base_types.get(&sym) {
+            return known;
+        }
+        let (found, is_only_read) = self.only_reading(|c| {
+            if c.inherits_from_type_arguments(sym) {
+                UseByBaseTypes::Inherited
+            } else if c.base_types_request_members(sym) {
+                UseByBaseTypes::MembersRequested
+            } else {
+                UseByBaseTypes::PassedOn
+            }
+        });
+        if is_only_read && is_settled {
+            self.uses_by_base_types.insert(sym, found);
+        }
+        found
     }
 
     /// True if, for the class or interface `sym`, "the members of a base type, instantiated" can
@@ -4195,7 +4334,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut in_progress = self.declared_names.iter().rev();
         let found = in_progress.find_map(|it| it.get(file, e))?;
         if !self.declared_index_infos_in_progress.is_empty() {
-            self.task.hold_back();
+            self.note_state_was_read();
             self.close_cycle(0);
         }
         Some(found)
@@ -4208,20 +4347,21 @@ impl<'p, 's> Checker<'p, 's> {
         if props.len() < 2 {
             return;
         }
-        let atoms = &self.atoms();
-        let mut keys = Vec::with_capacity(props.len());
+        let mut keys: SmallVec<[_; 8]> = SmallVec::with_capacity(props.len());
         for prop in props.iter() {
-            let (is_undeclared, declaration_position) = self.order_of_property(prop);
-            keys.push((is_undeclared, declaration_position, atoms.bytes(prop.name)));
+            keys.push((self.order_of_property(prop), prop.name));
         }
         props.shrink_to_fit();
-        if keys.is_sorted() {
+        let atoms = &self.atoms();
+        let compare = |x: usize, y: usize| {
+            let (x, y) = (&keys[x], &keys[y]);
+            (x.0.cmp(&y.0)).then_with(|| atoms.bytes(x.1).cmp(atoms.bytes(y.1)))
+        };
+        if (1..keys.len()).all(|at| compare(at - 1, at).is_le()) {
             return;
         }
         let mut order = index_sort::identity(keys.len());
-        index_sort::sort_indices(&mut order, &mut |x, y| {
-            keys[x as usize].cmp(&keys[y as usize])
-        });
+        index_sort::sort_indices(&mut order, &mut |x, y| compare(x as usize, y as usize));
         index_sort::apply_permutation_in_place(props.as_mut_slice(), &mut order);
     }
 
@@ -4950,7 +5090,7 @@ impl<'p, 's> Checker<'p, 's> {
                         self.resolve_member_of_literal(file, p, transform);
                         continue;
                     }
-                    let member = self.type_of_literal_prop(file, p);
+                    let member = self.type_of_checked_literal_prop(file, p);
                     if !self.contains_object_or_array_literal(member) {
                         continue;
                     }
@@ -5038,7 +5178,7 @@ impl<'p, 's> Checker<'p, 's> {
         let prop = &hir[p];
         match prop.kind {
             PropKind::Init | PropKind::Shorthand if !self.has_invalid_name(file, p) => {
-                let member = self.type_of_literal_prop(file, p);
+                let member = self.type_of_checked_literal_prop(file, p);
                 self.resolve_spread_symbols_in(member, transform);
             }
             // `getTypeOfAccessors`, where the getter comes first.
@@ -5055,7 +5195,7 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 match getter {
                     Some((of, getter)) => self.return_type_of_fn(of, getter),
-                    None => self.type_of_literal_prop(file, p),
+                    None => self.type_of_checked_literal_prop(file, p),
                 };
             }
             _ => {}
@@ -5890,7 +6030,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Tuple { flags, .. } = self.data(ty) else {
             return None;
         };
-        if self.p.members.get(&self.task, &ty).is_some() || self.types().deferred(ty).is_some() {
+        if self.cached_members(ty).is_some() || self.types().deferred(ty).is_some() {
             return None;
         }
         // Types that count reach the limit where they do in TypeScript if the index infos aren't included, and earlier if they
@@ -6401,7 +6541,8 @@ impl<'p, 's> Checker<'p, 's> {
                         .remove(PropFlags::ACCESSOR | PropFlags::WRITE_ONLY);
                 }
                 self.forget_separate_key(prop);
-                prop.source = PropSource::Intersected(whole, list.into());
+                prop.source =
+                    PropSource::Intersected(whole, PackedList::new_in(list.into(), self.arena));
                 prop.mapper = MapperId::IDENTITY;
             }
         }
@@ -6987,7 +7128,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => ty,
                 }
             }
-            PropSource::Literal(file, p) => self.type_of_literal_prop(*file, *p),
+            PropSource::Literal(file, p) => self.type_of_checked_literal_prop(*file, *p),
             PropSource::Symbol(sym) => {
                 let optionality = PropFlags::OPTIONAL | PropFlags::WITHOUT_OPTIONALITY;
                 adds_undefined = prop.flags & optionality == PropFlags::OPTIONAL;
@@ -7803,10 +7944,10 @@ impl<'p, 's> Checker<'p, 's> {
                 PropSource::Mapped(of, strips, None)
             }
             PropSource::Copy(ty, _, has_value_declaration) if can_drop_parts => {
-                PropSource::Copy(ty, ArenaBox::empty(), has_value_declaration)
+                PropSource::Copy(ty, PackedList::empty(), has_value_declaration)
             }
             PropSource::ReverseMapped(of, _) if can_drop_parts => {
-                PropSource::ReverseMapped(of, ArenaBox::empty())
+                PropSource::ReverseMapped(of, PackedList::empty())
             }
             ref source => source.clone_in(self.arena),
         };
@@ -8412,7 +8553,9 @@ impl<'p, 's> Checker<'p, 's> {
         let left = hir[call].callee;
         let left = match hir.checked_kind(left) {
             ExprKind::Dot { obj, name, .. }
-                if !is_parenthesized(hir, left) && self.atoms().bytes(name) == b"for" =>
+                if matches!(hir[obj].kind, ExprKind::Ident(known::Symbol))
+                    && !is_parenthesized(hir, left)
+                    && self.atoms().bytes(name) == b"for" =>
             {
                 obj
             }
@@ -8577,6 +8720,11 @@ impl<'p, 's> Checker<'p, 's> {
         ) && self.is_own_base_constraint(ty)
         {
             return Some(ty);
+        }
+        if self.constraint_stack.is_empty() {
+            let result = self.next_base_constraint(ty);
+            self.constraint_stack.clear();
+            return result;
         }
         // A call from outside starts a new stack.
         let outer_stack = std::mem::take(&mut self.constraint_stack);
@@ -9156,7 +9304,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let has_value_declaration =
             preserves_value_declaration && Self::value_declaration(of[0]).is_some();
-        let declared = ArenaBox::from_iter_in(declared, arena);
+        let declared = PackedList::new_in(ArenaBox::from_iter_in(declared, arena), arena);
         PropSource::Copy(ty, declared, has_value_declaration)
     }
 
@@ -9944,6 +10092,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The property `name` of `apparent_type` itself, or the reduced apparent type that has none.
+    #[inline(always)]
     fn find_declared_property(
         &mut self,
         apparent_type: TypeId,
@@ -10449,7 +10598,8 @@ impl<'p, 's> Checker<'p, 's> {
         // The string index signature applies only if no other does.
         let mut string_index_info = None;
         let mut applicable: SmallVec<[&IndexInfo; 4]> = SmallVec::new();
-        for info in members.index_infos() {
+        let to_search = self.index_infos_to_search(members, key_type);
+        for info in wide_types::at_positions(members.index_infos(), to_search.as_deref()) {
             if info.key == TypeId::STRING {
                 string_index_info = Some(info);
             } else if self.is_applicable_index_type(key_type, info.key) {
@@ -10504,12 +10654,11 @@ impl<'p, 's> Checker<'p, 's> {
     /// The call or construct signatures of `ty`.
     pub fn signatures(&mut self, ty: TypeId, kind: SignatureKind) -> List<'p, SigId> {
         let stored_signatures = match kind {
-            SignatureKind::Construct => self.p.construct_signatures.get_ref(&self.task, &ty),
-            SignatureKind::Call => self.p.call_signatures.get_ref(&self.task, &ty),
+            SignatureKind::Construct => self.p.construct_signatures.entry(&self.task, &ty),
+            SignatureKind::Call => self.p.call_signatures.entry(&self.task, &ty),
         };
         if let Some(known) = stored_signatures {
-            let known: &'p [SigId] = known;
-            return List::Permanent(known);
+            return signatures_of_entry(&known);
         }
         self.signatures_on_cache_miss(ty, kind)
     }
@@ -10523,20 +10672,22 @@ impl<'p, 's> Checker<'p, 's> {
         if self.declared_index_infos_in_progress.is_empty()
             && let Ok(stored) = ended
         {
-            let signatures = signatures.into();
-            let known: &'p [SigId] = match kind {
-                SignatureKind::Construct => {
-                    (self.p.construct_signatures)
-                        .insert_ref(&self.task, ty, signatures, stored)
-                        .1
-                }
-                SignatureKind::Call => {
-                    (self.p.call_signatures)
-                        .insert_ref(&self.task, ty, signatures, stored)
-                        .1
-                }
-            };
-            return List::Permanent(known);
+            macro_rules! insert {
+                ($table:expr) => {
+                    match signatures[..] {
+                        [] => $table.insert_in_cell(&self.task, ty, NO_SIGNATURE, stored),
+                        [only] => $table.insert_in_cell(&self.task, ty, only, stored),
+                        _ => {
+                            let several = self.list(&signatures);
+                            $table.insert_out_of_line(&self.task, ty, several, stored)
+                        }
+                    }
+                };
+            }
+            return signatures_of_entry(&match kind {
+                SignatureKind::Construct => insert!(self.p.construct_signatures),
+                SignatureKind::Call => insert!(self.p.call_signatures),
+            });
         }
         List::from(signatures.to_vec())
     }
@@ -10688,11 +10839,11 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    fn signatures_uncached(&mut self, ty: TypeId, kind: SignatureKind) -> Vec<SigId, &'s Arena> {
+    fn signatures_uncached(&mut self, ty: TypeId, kind: SignatureKind) -> SmallVec<[SigId; 4]> {
         let (declared, mapper) = self.uninstantiated_signatures(ty, kind);
-        let mut instantiated = Vec::with_capacity_in(declared.len(), self.arena);
-        instantiated.extend((declared.iter()).map(|&sig| self.instantiate_sig(sig, mapper)));
-        instantiated
+        (declared.iter())
+            .map(|&sig| self.instantiate_sig(sig, mapper))
+            .collect()
     }
 
     /// The call or construct signatures of `ty`, and the mapper that `signatures` instantiates each of them with.

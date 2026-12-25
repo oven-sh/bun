@@ -337,17 +337,14 @@ impl StringOrBuffer<'static> {
         Self::from_js_maybe_async(global, value, Flavor::Sync, StringObjects::Allow)
     }
 
-    /// Like [`from_js`](Self::from_js), but copies a buffer that
-    /// [`can_change_under_borrow`](jsc::ArrayBuffer::can_change_under_borrow).
+    /// Like [`from_js`](Self::from_js), but copies a buffer.
     /// Use it for parsers that read a byte more than once.
     pub(crate) fn from_js_stable(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<Self>> {
         let parsed = Self::from_js(global, value)?;
-        if let Some(Self::Buffer(buffer)) = &parsed
-            && buffer.can_change_under_borrow()
-        {
+        if let Some(Self::Buffer(buffer)) = &parsed {
             return match buffer.try_copy_bytes() {
                 Some(copy) => Ok(Some(Self::owned(copy))),
                 None => Err(global.throw_out_of_memory()),
@@ -521,7 +518,7 @@ pub enum Encoding {
 bun_core::comptime_string_map! {
     /// Buffer encoding names → [`Encoding`]. Looked up case-insensitively
     /// ([`Encoding::from`]), so keys must stay lowercase.
-    static ENCODING_MAP: Encoding = {
+    pub(crate) static ENCODING_MAP: Encoding = {
         b"hex" => Encoding::Hex,
         b"utf8" => Encoding::Utf8,
         b"ucs2" => Encoding::Utf16le,
@@ -970,7 +967,10 @@ fn may_mean_another_path() -> bool {
 }
 
 /// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
-fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLike<'static>> {
+pub(crate) fn find_path_meant(
+    path: &[u8],
+    relative_paths: RelativePaths,
+) -> Option<PathLike<'static>> {
     let joined = match relative_paths {
         RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
         RelativePaths::StayAsWritten => None,

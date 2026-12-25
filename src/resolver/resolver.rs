@@ -9,6 +9,7 @@ use crate::{is_package_path, is_package_path_not_absolute};
 
 use core::cell::{OnceCell, UnsafeCell};
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::io::Write as _;
 use std::sync::Arc;
 
@@ -482,6 +483,8 @@ pub struct Resolver<'a> {
     /// Why "exports" or "imports" led to no file: the first time since this was last `None`.
     pub esm_failure: Option<EsmFailure>,
 }
+
+static DIR_CACHE_BUST_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Differs once an entry was added to a folder or removed from it.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -2667,6 +2670,12 @@ impl<'a> Resolver<'a> {
         self.note_folder_version(path) || has_lost_parent
     }
 
+    /// How many folders were busted, by any thread. A lookup that failed has to be repeated if this has changed since it began:
+    /// another thread can have busted the listing that it saw, and then `bust_dir_cache` finds nothing to remove.
+    pub fn dir_cache_bust_count() -> usize {
+        DIR_CACHE_BUST_COUNT.load(Ordering::Relaxed)
+    }
+
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
     pub fn bust_dir_cache_in(fs: &Fs::file_system::RealFS, path: &[u8]) -> bool {
         let path = bun_paths::without_trailing_sep(path);
@@ -2675,6 +2684,10 @@ impl<'a> Resolver<'a> {
         let mut entries_map = fs.entries.lock();
         let first_bust = entries_map.remove(path);
         let second_bust = DirInfo::hash_map_instance().remove(path);
+        if first_bust || second_bust {
+            // The locks of the caches order this with a lookup that saw what was removed.
+            DIR_CACHE_BUST_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         drop(entries_map);
         bun_core::scoped_log!(
             ResolverDev,
@@ -2828,12 +2841,23 @@ impl<'a> Resolver<'a> {
         }
         // A package's own is for its sources, which Bun runs as they are.
         if matches!(tsconfig, TSConfigRef::OfDirectory(it) if it.is_inside_node_modules()) {
-            // A key for its own name, or for a file of another package, would load a second copy.
+            // JavaScript in the top folder of the key's file is one of the sources, and shares their copy.
+            let is_among_sources = || {
+                core::iter::successors(Some(dir_info), |dir| dir.parent)
+                    .take_while(|dir| dir.package_json.is_none())
+                    .last()
+                    .is_some_and(|top| {
+                        bun_paths::strip_prefix(found.path_pair.primary.text, top.abs_path)
+                            .is_some()
+                    })
+            };
+            // A key for its own name, its "imports" or a file of another package would load a second copy.
             let is_alias_within = |dir: DirInfoRef| {
                 tsconfig.has_paths_key_for(import_path)
                     && bun_paths::strip_prefix(found.path_pair.primary.text, dir.abs_path).is_some()
                     && dir.enclosing_package_json.map(|pkg| &*pkg.name)
                         != Package::parse_name(import_path)
+                    && (!import_path.starts_with(b"#") || is_among_sources())
             };
             return !dir_info.flags.contains(DirInfo::Flag::HasPackageSources)
                 && !core::iter::successors(Some(dir_info), |dir| dir.parent)
@@ -5611,9 +5635,6 @@ impl<'a> Resolver<'a> {
             .package_json
             .or_else(|| parent.and_then(|parent_| parent_.package_json_for_module_type));
 
-        // A directory is cached even if its tsconfig.json fails to load.
-        let mut loaded = Ok(());
-
         // Record if this directory has a tsconfig.json or jsconfig.json file
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
@@ -5647,7 +5668,8 @@ impl<'a> Resolver<'a> {
                 // one that reads another in its place.
                 let is_ignored = is_of_dependency || self.opts.overrides_tsconfig();
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
-                loaded = self.load_tsconfig(tsconfigpath, fd).map(|mut tsconfig| {
+                // A cycle, or too long a chain, leaves the directory with the configuration around it.
+                if let Ok(mut tsconfig) = self.load_tsconfig(tsconfigpath, fd) {
                     if let Some(tsconfig) = tsconfig.as_deref_mut()
                         && !info.abs_real_path.is_empty()
                     {
@@ -5663,7 +5685,7 @@ impl<'a> Resolver<'a> {
                         _ => &*Box::leak(it),
                     });
                     info.enclosing_tsconfig_json = info.tsconfig_json;
-                });
+                }
             }
         }
 
@@ -5681,8 +5703,7 @@ impl<'a> Resolver<'a> {
         }
 
         // If another thread cached the directory meanwhile, the value with a package ID wins.
-        let info = self.dir_cache.put(result, info, package_id.is_some())?;
-        loaded.map(|()| info)
+        Ok(self.dir_cache.put(result, info, package_id.is_some())?)
     }
 
     /// The configuration file at `tsconfigpath`, with what it inherits from those that it extends.
@@ -5730,6 +5751,9 @@ impl<'a> Resolver<'a> {
             let mut parent_configs: BoundedArray<Box<TSConfigJSON>, 63> = BoundedArray::default();
             while !current.extends.is_empty() {
                 let extended = resolve_keeping_sep(&[&current.abs_path, b"..", &current.extends]);
+                if (parent_configs.iter().chain([&current])).any(|it| *extended == *it.abs_path) {
+                    return Err(crate::Error::UnreadableConfig);
+                }
                 let parent_config_maybe = match self.parse_tsconfig(&extended, FD::INVALID) {
                     Ok(v) => v,
                     Err(err) => {

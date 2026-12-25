@@ -186,6 +186,8 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
         'import * as whole from "@"; const other = process.argv.length ? whole : null; look(other);',
         'import * as fallback from "@"; ((given = fallback) => look(given))();',
         'import { held } from "holder"; look(held);',
+        'import * as 設定 from "設定"; look(設定);',
+        'await (async () => { const 値 = await import("@"); look(値); })();',
         'import * as onlyStar from "only-star"; look(onlyStar);',
       ];
       await agrees(
@@ -193,6 +195,7 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
         {
           ...Object.fromEntries(ways.map((_, n) => [`m${n}`, PACKAGES.esm])),
           "holder": 'import * as ns from "esm"; export const held = ns;',
+          "設定": "const 値 = { port: 1 }; export { 値 as db, 値 };",
           "only-star": 'export * from "cjs";',
           "look":
             'let n = 0; export const look = ns => console.log(n++, Object.getOwnPropertyDescriptor(ns, "db").value?.port);',

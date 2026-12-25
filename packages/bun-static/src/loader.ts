@@ -385,19 +385,18 @@ export function emulateLoader(
   const lasting = [...databases, ...exported.values()];
   const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
-  const marked = new Set<string>();
+  let hasMarks = false;
   for (const [name, { end, isFilled, isOpen }] of namespaces) {
     const rules = marks?.ofModule(name);
     if (!rules) continue;
-    marked.add(name);
+    hasMarks = true;
     edits.push([end, end, isFilled ? `${isOpen ? "" : ", false"}, ${rules}` : marking(name, rules)]);
   }
-  if (exporter) replace(exporter, restricted(marked.size ? markingExporter(EXPORT_HELPER) : EXPORT_HELPER));
+  if (exporter) replace(exporter, restricted(hasMarks ? markingExporter(EXPORT_HELPER) : EXPORT_HELPER));
   exportsNamespace &&= !!exporter;
   if (converter) {
     let helper = text(converter);
-    if (marked.size && source.matchAll(/__toCommonJS\(([\w$]+)/g).some(([, name]) => marked.has(name)))
-      helper = markingConverter(helper);
+    if (marks?.hasRequired) helper = markingConverter(helper);
     if (exporter) helper = withClosedResult(helper);
     if (exportsNamespace) helper = helper.replace("Object.isFrozen(from) ?", 'from[Symbol.toStringTag] === "Module" ?');
     if (marksNamespaces || (exportsNamespace && /\.__esModule = |\b__esModule: /.test(source)))

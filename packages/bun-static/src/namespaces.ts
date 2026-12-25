@@ -36,7 +36,8 @@ export const DESCRIBES = new RegExp(
 
 const ONLY_READS =
   /^(Object\.(keys|values|entries|hasOwn|getOwnPropertyNames)|JSON\.stringify|console\.\w+|(\w+\.)?__(export|exportStar|reExport)\d*)$/;
-const GIVES_BACK = /^(\w+\.)?(__(toCommonJS|toESM|importStar|importDefault)|_interopRequireDefault)\d*$/;
+const GIVES_BACK =
+  /^(\w+\.)?(__(toCommonJS|toESM|importStar|importDefault)|_interop(RequireDefault|Namespace[a-zA-Z]*))\d*$/;
 const spelling = ({ name, object, property }: Node) => name ?? `${object?.name}.${property?.name}`;
 
 /**

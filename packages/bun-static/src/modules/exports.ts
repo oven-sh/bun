@@ -16,9 +16,17 @@ const WRITTEN_GETTER =
 const LITERAL_GETTER = /\bget [\w$["]/;
 /** To load a member of another one may start the engine. */
 const SMALL_BUILTIN = /^(node:)?(os|path|url)$/;
-const WHOLE_NAME = /(?<![\w$]|[^.]\.)[A-Za-z_$][\w$]*(?![\w$([]|\??\.(?!(?:then|catch|finally)\())/g;
+const NAME = /(?:[\w$]|\\u\{\w+\})+/.source;
+const WHOLE_NAME = RegExp(String.raw`(?<![\w$]|[^.]\.)${NAME}(?![\w$([\\]|\??\.(?!(?:then|catch|finally)\())`, "g");
+const IMPORT = RegExp(String.raw` = __toESM\((?<=(${NAME}) = __toESM\()(${NAME})`, "g");
+/** The bundler prints only ASCII. */
+const escaped = (name: string) => name.replace(/[^\0-\x7f]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+const unescaped = (name: string) =>
+  name.includes("\\") ? name.replace(/\\u\{(\w+)\}/g, (_, code) => String.fromCodePoint(parseInt(code, 16))) : name;
 
 export class MarkedNamespaces {
+  /** Whether a module whose namespace has the mark is required. */
+  hasRequired = false;
   /** Of the statements in files. */
   #starts: number[] = [];
   #files: string[] = [];
@@ -76,14 +84,14 @@ export class MarkedNamespaces {
     if (!this.#places) {
       this.#places = new Map();
       for (const { 0: found, index } of this.source.matchAll(WHOLE_NAME))
-        if (this.#declarations.has(found)) this.#places.getOrInsert(found, []).push(index);
+        if (this.#declarations.has(unescaped(found))) this.#places.getOrInsert(unescaped(found), []).push(index);
     }
     const places =
       to === Infinity
         ? (this.#places.get(name) ?? [])
         : this.source
             .slice(from, to)
-            .matchAll(RegExp(`(?<![\\w$])${RegExp.escape(name)}(?![\\w$])`, "g"))
+            .matchAll(RegExp(`(?<![\\w$])${RegExp.escape(escaped(name))}(?![\\w$])`, "g"))
             .map(({ index }) => from + index);
     for (const at of places) {
       const n = at >= from && this.#nodeAt(at);
@@ -122,9 +130,7 @@ export class MarkedNamespaces {
   }
   #importedBy(name: string) {
     this.#imports ??= new Map(
-      this.source
-        .matchAll(/ = __toESM\((?<=([\w$]+) = __toESM\()([\w$]*)/g)
-        .map(([, name, wrapper]) => [name, wrapper]),
+      this.source.matchAll(IMPORT).map(([, name, wrapper]) => [unescaped(name), unescaped(wrapper)]),
     );
     return this.#imports.get(name);
   }
@@ -158,6 +164,7 @@ export class MarkedNamespaces {
     const isModule = this.#formats.get(file) === "esm" || (!/\.[cm]?[jt]sx?$/.test(file) && !uses.some(isRequire));
     const passed = file && isModule ? uses.filter(this.#isPassed) : [];
     if (!passed.length) return;
+    this.hasRequired ||= uses.some(isRequire);
     // In Bun it then has __esModule, so Babel's helper returns it. Here that makes a copy, which has to follow the variables.
     const mayBeCopied =
       uses.some(isRequire) && !passed.every(isRequire) && this.source.includes(".__esModule", this.#starts[0]);

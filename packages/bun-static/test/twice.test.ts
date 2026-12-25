@@ -30,6 +30,7 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
       build(here("scarcity/twice.mjs"), "server", "--without=parts"),
       build(here("scarcity/requests.mjs"), "requests", "--without=inference"),
     ]);
+    await build(here("scarcity/halves.mjs"), "halves", "--without=inference");
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -119,6 +120,20 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
       }
       return misses;
     });
+  }, 120_000);
+
+  test("is not kept by the address that freeing the first has left on the stack", async () => {
+    async function leastPeak(first: string) {
+      // In any one run, a number may look like the address.
+      let best = Infinity;
+      for (let tries = 0; tries < 20 && best >= 450; tries++) {
+        using server = await serve(512, ["./halves"]);
+        for (const path of [first, "/both", "/peak"]) best = await server.ask(path);
+      }
+      return best;
+    }
+    const [alone, second] = [await leastPeak("/size"), await leastPeak("/slow")];
+    expect(second, `measured ${[alone, second]}`).toBeLessThan(alone + 150);
   }, 120_000);
 
   test("does not meet what has been answered after a timer", async () => {

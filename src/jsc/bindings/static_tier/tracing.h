@@ -1607,6 +1607,8 @@ OUTLINE void collect(u32 reason) {
   is_descending = follow_descent(reason);
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
+  // Giving a huge cell back leaves its address in the ended frames, and the next one is likely to get the same.
+  B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
   if (program.piece_count && !has_finished) clear_dead_pieces();
@@ -1616,7 +1618,7 @@ OUTLINE void collect(u32 reason) {
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
-  if (state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
+  if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
 }

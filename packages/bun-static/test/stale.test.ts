@@ -28,14 +28,14 @@ async function runIn(cwd: string, ...cmd: string[]) {
 }
 
 describe.concurrent.skipIf(!hasTier)("stale words", () => {
-  test("a list is needed from its first store to its last call, and any other slot always", () => {
+  test("a list is needed from its first store to its last call, and any other slot from its first use", () => {
     const around = (slot: string, ...more: string[]) =>
       liveWords(
         ...["Parameters", slot, "Const i 4096", ...more, "Call v 1"],
         ...["Store 3 2 0 0", "Call v 1", "Store 3 2 8 0", "Call v 1 2", "Call v 1 2", "Call v 1", "Oops"],
       );
     expect(around("Slot 16 1")).toEqual([0, 4, 4, 4, 0]);
-    expect(around("Slot 16")).toEqual([4, 4, 4, 4, 4]);
+    expect(around("Slot 16")).toEqual([0, 4, 4, 4, 4]);
     // Its address may be in a global variable, but nowhere else.
     expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 4, 4, 4, 0]);
     expect(around("Slot 16 1", "Load i 3 0 0", "Store 2 4 0 0")).toEqual([4, 4, 4, 4, 4]);

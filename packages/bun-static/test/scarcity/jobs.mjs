@@ -23,5 +23,6 @@ function finish(sum) {
 const cases = {
   interval: () => setInterval(() => finish(job(count)), 5),
   immediate: () => setImmediate(() => (finish(job(count)), cases.immediate())),
+  calls: () => [count, count + 1, count].map(size => job(size)).forEach(finish),
 };
 cases[name]();

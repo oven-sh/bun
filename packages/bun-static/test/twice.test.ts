@@ -33,7 +33,7 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
-  test.each(["interval", "immediate"])(
+  test.each(["interval", "immediate", "calls"])(
     "does not find the first in its frame: %s",
     async name => {
       // In any one run, a number may look like the address.

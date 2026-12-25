@@ -14,6 +14,10 @@ const canJoinPages =
   parseFloat(release()) > 6 &&
   (await hugePages.exists()) &&
   !(await hugePages.text()).includes("[never]");
+const hasSmallPages =
+  hasTier &&
+  /KernelPageSize:\s+4 kB/.test(await Bun.file("/proc/self/smaps").text()) &&
+  !((await hugePages.exists()) && (await hugePages.text()).includes("[always]"));
 
 async function run(cwd: string, ...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, stderr: "pipe", env: bunEnv });
@@ -43,6 +47,26 @@ console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
       });
       await build(cwd, "--without", without);
       for (const name of ["pop", "shift"]) expect(await run(cwd, "./main", name)).toBe("400 true\n");
+    },
+    300_000,
+  );
+
+  test.skipIf(!hasSmallPages)(
+    "a page of spare room in an array takes no memory",
+    async () => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+const length = Number(process.argv[2]), lists = [], before = peak();
+while (lists.length < 4096) {
+  const list = [];
+  while (list.length < length) list.push(process.argv[0]);
+  lists.push(list);
+}
+console.log(lists.every(list => list[length - 1].length) && peak() - before);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
+      // Both have room for 4096 elements, in four pages of the system.
+      expect(+(await run(cwd, "./main", "2060")) / +(await run(cwd, "./main", "4090"))).toBeLessThan(0.87);
     },
     300_000,
   );

@@ -932,11 +932,13 @@ INLINE void wipe_first_storage(P a, P data, u32 size) {
 }
 OUTLINE void clear_sparingly(u64* from, u64* to);
 // Of storage that is new or has just grown. A search does not know how much of it is in use, and would find what earlier cells have left.
-INLINE void blank_spare_room(P from, P to) {
+INLINE void blank_spare_room(P data, u64 used, u64 bytes) {
   // These have their own patterns for what is free.
-  if (CHECKING || program.inspects || from >= to) return;
-  P end = std::min(to, (P)((u64)from | (PAGE - 1)) + 1);
-  for (memset(from, 0, end - from); end < to; end += PAGE) if (!WAS_CLEAN(*PAGE_OF(end))) clear_sparingly((u64*)end, (u64*)(end + PAGE));
+  if (CHECKING || program.inspects || used >= bytes) return;
+  // The elements bring in the system's pages up to here. The others may never have been touched.
+  u64 at = std::min(bytes, roundUpToMultipleOf<4096>(used));
+  for (memset(data + used, 0, at - used); at < bytes; at += 4096)
+    if (at < PAGE || !WAS_CLEAN(*PAGE_OF(data + at))) clear_sparingly((u64*)(data + at), (u64*)(data + std::min(bytes, at + 4096)));
 }
 template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   if (may_refuse && count > MAX_LENGTH) return false;
@@ -958,7 +960,7 @@ template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
     EXTRA(a) & OWNS_DATA ? array_free(a) : wipe_first_storage(a, DATA(a), size);
     set_data(a, data);
   }
-  if (kind_of_elements(a) != OF_NUMBERS) blank_spare_room(DATA(a) + i64_max(count, LEN(a)) * size, DATA(a) + bytes);
+  if (kind_of_elements(a) != OF_NUMBERS) blank_spare_room(DATA(a), i64_max(count, LEN(a)) * size, bytes);
   return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
 }
 OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, count, size); }

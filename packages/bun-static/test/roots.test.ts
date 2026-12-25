@@ -177,6 +177,22 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
         "texts[n].charCodeAt(n & 7)",
       ),
   ],
+  ["an array of numbers", ["closed", "open"], () => inFrame("const all = [];", "all.push(number);", "all[n]")],
+  [
+    "short typed arrays",
+    ["open"],
+    () =>
+      inFrame(
+        "const even = new Uint32Array(1200), odd = new Uint32Array(1200);",
+        "n & 1 ? (odd[n >> 1] = address) : (even[n >> 1] = address);",
+        "(even[n >> 1] >> 20) + (odd[n >> 1] >> 20)",
+      ),
+  ],
+  [
+    "numbers among strings",
+    ["open"],
+    () => inFrame("const all = [];", `all.push(number, "s" + n);`, "String(all[n]).length"),
+  ],
 ];
 
 async function run(cwd: string, ...cmd: string[]) {

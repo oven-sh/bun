@@ -385,6 +385,8 @@ public:
   u64 work = 0;
   void value(P at, V v) {
     if (work += 2; !V_is_ref(v)) return;
+    if (Page* page = is_in_pages((u64)at) ? PAGE_OF(start_of_cell(P_R(at))) : nullptr)
+      need(!has_no_references(*page) && (v < HEAP || (!page->has_only_numbers && may_refer(v, at))), "a search would miss a reference", v, P_R(at));
     if (v < HEAP) {
       need(is_in_image(v) || is_framed(v) || v - WIDE_UNITS < CODE - WIDE_UNITS || v - STATE < sizeof(State) || v < IMAGE, "a value has never been stored, or comes from a free cell", v, P_R(at));
       return need(v < (u64)NEW_SYMBOLS || !has_bit(unused, v), "a symbol in use is free", v, P_R(at));
@@ -596,7 +598,7 @@ public:
   u32 forge_storage(void) {
     u32 cell = 0, model = 0;
     end_runs();
-    if (u64 n = state.current[2 * BINS + bin_of(64 << below(4))] - state.pages; n < page_top && below(4))
+    if (u64 n = state.current[(below(2) ? OF_WORDS : OF_VALUES) + bin_of(64 << below(4))] - state.pages; n < page_top && below(4))
       each_bit(n, [&](u64 at) { return skipped[at] & ~used[at] & ~live_bits[at]; }, [&](u32 p) { if (p % PAGE < SWEPT(state.pages[n])) cell = p; });
     if (!cell) cell = P_R(take_pages(PAGE, true));
     put_bit(used, cell, true), put_bit(skipped, cell, false), put_bit(poisoned, cell, false);

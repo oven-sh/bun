@@ -328,6 +328,13 @@ static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p)
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
 }
+INLINE B is_whole_value(Address word, P at) { return (u64)at % 8 == 0 && UNTYPED(V, at) == word; }
+// Of an address that a search has read there. False if the page says that it is only part of a number.
+INLINE B may_refer(Address word, P at) {
+  if ((u64)at - HEAP >= page_top * PAGE - HEAP) return true;
+  const Page& page = PAGE_OF(at)->size ? *PAGE_OF(at) : state.pages[PAGE_OF(at)->head];
+  return page.bin < OF_VALUES || is_whole_value(word, at);
+}
 typedef u32 Words __attribute__((vector_size(16), aligned(1), may_alias));
 // Appends those that are wanted, and writes all four.
 INLINE u32* append_some(u32* out, Words words, auto wanted) {
@@ -870,12 +877,16 @@ struct Marker {
   }
   ALWAYS_INLINE void keep_cell(Address cell) {
     if (has_objects(*PAGE_OF(cell))) mark(cell);
-    else if (has_no_references(*PAGE_OF(cell)) || (PAGE_OF(cell)->bin == bin_of(VIEW_SIZE) && !(EXTRA(R_P(cell)) & VIEW))) set(cell);
+    else if (has_no_references(*PAGE_OF(cell)) || PAGE_OF(cell)->has_only_numbers || (PAGE_OF(cell)->bin == bin_of(VIEW_SIZE) && !(EXTRA(R_P(cell)) & VIEW))) set(cell);
     else if (pin(cell); is_dead(cell)) unowned.append(cell);
   }
   ALWAYS_INLINE void guess(Address word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
-  void guess_all(P from, P to) { each_word(from, to, [&, last = 0ul](Address word, P) __attribute__((always_inline)) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
+  void guess_all(P from, P to) {
+    each_word(from, to, [&, last = 0ul](Address word, P at) __attribute__((always_inline)) mutable {
+      if (word % 4 == 0 && (reason & FOR_OWNERS || (word != last && is_dead(word))) && ((HAS_PARTS && is_whole_value(word, at)) || may_refer(word, at))) guess(last = word);
+    });
+  }
   // A long list of views would be copied to "unowned". What leads nowhere need not wait there.
   [[gnu::noinline]] void keep_leaves(u64 first) {
     for (Address cell : unowned.span().subspan(first)) {
@@ -982,7 +993,7 @@ struct Marker {
       if (cell >= first_own()) note_stores(R_P(cell), PAGE_OF(cell)->size);
       if (!(reason & AMID_OBJECT) || !has_objects(*PAGE_OF(cell))) continue;
       Address data = guess_storage(R_P(cell));
-      if (data) PAGE_OF(data)->has_only_numbers && has_only_numbers(R_P(cell)) ? set(data) : keep_cell(data);
+      if (data) keep_cell(data);
       if (data >= first_own() && TAG(R_P(cell)) < I8_TAG && program.realm) note_store(R_P(data));
       if (idle_limit) hide_idle(R_P(cell));
       guess_all(R_P(cell) + 4, R_P(cell) + size_of_cell(cell));
@@ -1017,7 +1028,7 @@ struct Marker {
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
   void scan_words(P from, P to) {
-    each_word(from, to, [&](Address word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); });
+    each_word(from, to, [&](Address word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at)) && may_refer(word, at)) found.append(word); });
   }
   void scan_card(Address from) {
     work += 32;

@@ -344,7 +344,7 @@ OUTLINE V sort_numbers(SIX) {
     TAIL sort_by_function(f, self, a, b, c, d);
   }
   for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
-  u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
+  u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count, OF_NUMBERS);
   for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
   // The first run is often most of the array.
   u64* end = keys + count;
@@ -1512,7 +1512,7 @@ template<Home home, Home inner> INLINE V latest_match_list(V s) {
   B is_near = home == IN_REGION && latest_match.groups < 24;
   V out = with_latest_captures<inner>(new_list<home>(latest_match.groups + 3 * is_near), s);
   // Its slots may take the end of its room.
-  P slots = is_near ? DATA(out) + 2 * (EXTRA(out) -= 3 << 2) : alloc(24);
+  P slots = is_near ? DATA(out) + 2 * (EXTRA(out) -= 3 << 2) : alloc(24, OF_VALUES);
   with(f64_V(latest_match.registers[0]), s, 0ul)(slots);
   return note_store(V_P(out) + 24), set_body(V_P(out) + 16, shapes.match, REALM->array, P_R(slots), 3 << 1 | !is_near), out;
 }

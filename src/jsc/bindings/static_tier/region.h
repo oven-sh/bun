@@ -8,8 +8,6 @@
 // The invariant: a cell of a pile that is in use lies below the top, and below each top that was noted after it was taken.
 
 enum Pile { SMALL_OBJECTS, MEDIUM_OBJECTS, LARGE_OBJECTS, VIEWS, SHORT_TEXTS, MEDIUM_TEXTS, LONG_TEXTS, PILES };
-// The collector takes a string in a cell of any other size to hold no reference.
-constexpr u64 VIEW_SIZE = 20;
 // With 0, a cell has up to four times the size that is needed.
 constexpr u64 PILE_SIZES[PILES] = { 64, 128, 0, VIEW_SIZE, 96, 320, 0 };
 // Where each top is in the word.

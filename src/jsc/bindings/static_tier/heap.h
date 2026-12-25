@@ -135,7 +135,10 @@ static void allocate_from(u32 page) { std::ranges::fill(first_fits, page); }
 static u64 first_own_page, pages_in_gap;
 #define PAGE_OF(p) (&state.pages[(u64)(p) >> PAGE_BITS])
 INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
-INLINE B has_storage(const Page& page) { return page.bin >= 2 * BINS; }
+// The first bin of each. The collector may not see the owner of storage. Then only the page tells it which words cannot be references.
+// Numbers share the pages of text, since each bin that is in use takes a page of the allowance.
+enum StorageKind : u32 { OF_NUMBERS = 0, OF_WORDS = 2 * BINS, OF_VALUES = 3 * BINS };
+INLINE B has_storage(const Page& page) { return page.bin >= OF_WORDS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
   if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
@@ -598,8 +601,9 @@ OUTLINE P refill(u32 bin) {
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);
 }
 // This never collects.
-INLINE P take_storage(u32 bin) {
-  bin += 2 * BINS;
+INLINE P take_storage(u32 bin, StorageKind kind = OF_WORDS) {
+  // Numbers must not pass for a view, nor for a string at the end of the build.
+  bin += kind == OF_NUMBERS && UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS : kind;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
   return take_from_run(bin);
@@ -626,7 +630,13 @@ static u32 move_fence(P cell);
 INLINE u32 room_of_cell(P cell) { return FENCING ? move_fence(cell) : PAGE_OF(cell)->size; }
 INLINE u64 with_fence(u64 size) { return !FENCING ? size : size <= MAX_SMALL ? std::min(size + FENCE, MAX_SMALL) : size + FENCE; }
 INLINE P fenced(P cell, u64 asked, u64 used = 0) { return FENCING ? fence_cell(cell, used, asked) : cell; }
-INLINE P alloc(u64 size) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size))) : alloc_pages(with_fence(size), false), size); }
+INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false) {
+  P p = alloc_pages(size, zeroed);
+  if (kind == OF_NUMBERS) PAGE_OF(p)->has_only_numbers = true;
+  if (kind == OF_VALUES) PAGE_OF(p)->bin = OF_VALUES;
+  return p;
+}
+INLINE P alloc(u64 size, StorageKind kind = OF_WORDS) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size)), kind) : alloc_long_storage(with_fence(size), kind), size); }
 OUTLINE P alloc_long_text(u64 size, B is_string) {
   P p = (collect_before(size), alloc_pages(size, false));
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
@@ -636,10 +646,12 @@ INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <=
 OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
 INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
 static B has_only_numbers(P array);
+INLINE StorageKind kind_of_elements(P list);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
-  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
-  P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
+  StorageKind kind = is_typed ? OF_NUMBERS : kind_of_elements(array);
+  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
+  P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed), size, is_typed * size);
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {
@@ -668,7 +680,9 @@ struct Outline {
   u16 fields, element_steps;
   // These are 0 in a class without elements or without that side table.
   u16 element_size, tables[2];
-  B has_storage, is_typed;
+  B has_storage, is_typed : 1;
+  // Of the elements. Even without steps, they may refer to the image.
+  B are_numbers : 1, are_values : 1;
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 
@@ -938,7 +952,7 @@ OUTLINE B array_moves(P a, u64 count, u32 size) { return move_elements<true>(a, 
 INLINE B stays_short(P a, u64 count, u32 size) { return count <= 32 && (size == 4 || size == 8) && !(EXTRA(a) & SHIFTED); }
 INLINE void grow_short(P a, u64 count, u32 size) {
   u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32, bin = state.bins[capacity * size / 4];
-  P old = DATA(a), data = take_storage(bin);
+  P old = DATA(a), data = take_storage(bin, kind_of_elements(a));
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);

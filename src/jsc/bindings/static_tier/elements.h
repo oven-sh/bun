@@ -21,7 +21,7 @@ INLINE void with_bits(P view, u64 size, auto action) {
   size == 1 ? action((u8*)data) : size == 2 ? action((u16*)data) : size == 4 ? action((u32*)data) : action((u64*)data);
 }
 // For a copy of bytes while a built-in works. It does not collect.
-INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size); }
+INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size, OF_NUMBERS); }
 
 // Sorting
 

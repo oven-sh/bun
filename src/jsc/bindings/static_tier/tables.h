@@ -173,7 +173,7 @@ template<B is_long> INLINE V replace_table(V o, u32 kind, u64 wanted) {
     // It may be long until the entries reach the old index.
     if (is_long && room > room_in(old, width) && (reuses = grow_in_place(DATA(old), (8 * room << width) + 8 * room)))
       advise((u64)index_in(old), (u64)index_in(old) + 8ul * room_in(old, width), MADV_DONTNEED);
-    point_data(t, reuses ? DATA(old) : alloc((8 * room << width) + 8 * room));
+    point_data(t, reuses ? DATA(old) : alloc((8 * room << width) + 8 * room, OF_VALUES));
     EXTRA(t) = room << width << 2 | OWNS_DATA, TABLE_WIDTH(t) = width;
     memset(index_in(t), 0, 8 * room);
   }

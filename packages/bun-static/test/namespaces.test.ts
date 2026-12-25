@@ -113,6 +113,7 @@ const FORMS = [
   ["with the linker", WITH_LINKER],
 ];
 
+// The linker reads the exports of a CommonJS file once. In a bundle, what reads them later stays a getter.
 describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are data %s", (_, head) => {
   const start = `${head} import { look } from "look"; import * as ns from "esm";`;
   test(
@@ -127,7 +128,7 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
   test(
     "where a closed program makes it at run time",
     async () => {
-      const main = `${head} import { look } from "look"; const ns = await import("cjs"); console.log(look(ns, "db"), look(ns, "token"));`;
+      const main = `${head} import { look } from "look"; const ns = await import("cjs"); console.log(look(ns, "db"), ${head && 'look(ns, "token")'});`;
       expect(await agrees(main, looking([...READS, ...CHANGES]))).toMatchObject({ isClosed: true });
     },
     TIME,
@@ -155,7 +156,8 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
     async flags => {
       const main = `${start} import * as cjs from "cjs"; import * as transpiled from "transpiled"; import * as star from "star";
       import { inner } from "outer"; import * as data from "data/index.json"; import { get } from "required";
-      for (const one of [ns, cjs, transpiled, star, inner, data, get()]) console.log(process.argv.length && look(one, "db"));`;
+      for (const one of [ns, cjs, data, get(), ${head && "transpiled, star, inner"}]) console.log(process.argv.length && look(one, "db"));
+      console.log(look(star, "a"));`;
       await agrees(main, looking([...READS, ...CHANGES, ...OTHERS, ...IN_ENGINE], VM), flags);
     },
     TIME,
@@ -188,7 +190,7 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
         'import { held } from "holder"; look(held);',
         'import * as 設定 from "設定"; look(設定);',
         'await (async () => { const 値 = await import("@"); look(値); })();',
-        'import * as onlyStar from "only-star"; look(onlyStar);',
+        head && 'import * as onlyStar from "only-star"; look(onlyStar);',
       ];
       await agrees(
         `${head} import { look } from "look"; ${ways.map((way, n) => way.replace("@", `m${n}`)).join("\n")}`,
@@ -319,6 +321,9 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
         `${mark} const one = new (class { get id() { return ++n; } })(); ${define("get: function () { return one.id; }")}`,
         `${mark} Object.defineProperties(exports, Object.getOwnPropertyDescriptors({ get id() { return ++n; } }));`,
         `const all = { id: () => ++n }; for (const name in all) ${define("get: all[name]")}`,
+        define("get(_) { return ++n; }"),
+        define('["teg".split("").reverse().join("")]: () => ++n'),
+        define('...Object.fromEntries([["get", () => ++n]])'),
       ];
       const uses = ways.map((_, n) => `import * as m${n} from "m${n}"; console.log(copy(m${n}) && copy(m${n}).id);`);
       const packages = Object.fromEntries(ways.map((way, n) => [`m${n}`, `let n = 0; ${way}`]));

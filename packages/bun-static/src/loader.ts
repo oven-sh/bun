@@ -434,7 +434,7 @@ export function emulateLoader(
   const markedFiles = new Map<string, string>();
   for (const n of marks && importer ? imports : []) {
     const path = files.get(n.arguments[0].callee?.name);
-    const rules = path && !markedFiles.has(path) && isNamespace(n) && marks!.ofScript(path, n.start);
+    const rules = path && !markedFiles.has(path) && isNamespace(n) && marks!.ofScript(n.start);
     if (rules) markedFiles.set(path, rules);
   }
   if (importer) {

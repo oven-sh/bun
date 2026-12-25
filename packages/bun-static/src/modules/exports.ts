@@ -1,6 +1,6 @@
 // Which namespaces of a bundle get the mark of src/namespaces.ts, and by which rules.
+// A descriptor calls only getters that read a variable. Any code may have given a getter to the exports of a CommonJS file.
 
-import { isBuiltin } from "node:module";
 import { resolve } from "node:path";
 import { contentsOf, type Contents } from "../computed";
 import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
@@ -10,30 +10,9 @@ import { boundNames, children, isFunction, type Node } from "../scope";
 import { isTarget } from "./file";
 import { reach } from "./graph";
 
-/** Other than those with which a transpiler exports a variable or an import. */
-const WRITTEN_GETTER =
-  /\bget: (?!function(?: get)?\(\) \{\s*return [\w$]+(?:\.[\w$]+|\[k\d*\])?;\s*\}|all\d*\[name\d*\]|\(\) => from\d*\[key\d*\])|\bget\(\) \{|[{,]\s+get\s*[,}](?! = )|\.get = (?<!(?:exports\d*|prototype)\.get = )|\bProxy\b|__defineGetter__|getOwnPropertyDescriptors/;
-const LITERAL_GETTER = /\bget [\w$["]/;
-const FORWARDER = /\bget: function(?: get)?\(\) \{\s*return ([\w$]+)([.;])/g;
-const VARIABLE = /\b(?:var|let|function\*?|class) ([\w$]+)|(?<![\w$.])([\w$]+) = /g;
-const REQUIRED =
-  /(?<![\w$.])([\w$]+) = (?:\/\*.*?\*\/ |[\w$.]*(?:_import|_interop|__toESM)\w*\()*(?:_*require|\(init_|__toCommonJS)/g;
-/** Whether it may do more than read a variable of the file, or an export of another one. */
-function hasWrittenGetter(text: string) {
-  if (WRITTEN_GETTER.test(text) || (text.includes("get: all") && !text.includes("_export"))) return true;
-  const isTranspiled = text.includes('"__esModule", {') && !/\.exports = (?!__toCommonJS)/.test(text);
-  if (!isTranspiled && LITERAL_GETTER.test(text)) return true;
-  const known = new Map<RegExp, Set<string>>();
-  const namesBy = (pattern: RegExp) => new Set(text.matchAll(pattern).map(found => found[1] ?? found[2]));
-  return text
-    .matchAll(FORWARDER)
-    .some(([, name, next]) => !known.getOrInsertComputed(next === "." ? REQUIRED : VARIABLE, namesBy).has(name));
-}
-/** To load a member of another one may start the engine. */
-const SMALL_BUILTIN = /^(node:)?(os|path|url)$/;
 const NAME = /(?:[\w$]|\\u\{\w+\})+/.source;
 const WHOLE_NAME = RegExp(String.raw`(?<![\w$]|[^.]\.)${NAME}(?![\w$([\\]|\??\.(?!(?:then|catch|finally)\())`, "g");
-const IMPORT = RegExp(String.raw` = __toESM\((?<=(${NAME}) = __toESM\()(${NAME})`, "g");
+const IMPORT = RegExp(String.raw` = __toESM\((?<=(${NAME}) = __toESM\()`, "g");
 /** The bundler prints only ASCII. */
 const escaped = (name: string) => name.replace(/[^\0-\x7f]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
 const unescaped = (name: string) =>
@@ -50,14 +29,12 @@ export class MarkedNamespaces {
   #declarations = new Map<string, number>();
   /** By namespace, where it gets its names. */
   #exports = new Map<string, Node[]>();
-  #stars = new Map<string, { target: Node; from: Node }[]>();
+  #stars = new Map<string, Node[]>();
   #parsed = new Map<number, Node>();
   #places?: Map<string, number[]>;
-  /** The wrapper of the CommonJS file that a variable imports. */
-  #imports?: Map<string, string>;
-  #ownGetters = new Map<string, boolean>();
+  /** The variables that import a CommonJS file. */
+  #imports?: Set<string>;
   #targets = new Map<string, string[]>();
-  #rules = new Map<string, Rule>();
   #contents: Contents;
   #formats: Map<string, string | undefined>;
 
@@ -84,9 +61,9 @@ export class MarkedNamespaces {
   }
   /** A call of __reExport. */
   addStar({ arguments: [target, from] }: Node) {
-    if (from) this.#stars.getOrInsert(target.name, []).push({ target, from });
+    if (from) this.#stars.getOrInsert(target.name, []).push(target);
   }
-  targetsOfStars = (name: string) => this.#stars.get(name)?.map(({ target }) => target) ?? [];
+  targetsOfStars = (name: string) => this.#stars.get(name) ?? [];
 
   /** The innermost node there, with its parents. */
   #nodeAt(at: number) {
@@ -128,39 +105,15 @@ export class MarkedNamespaces {
   #requests = (path: string) => this.#contents.get(path)?.filter(({ kind }) => kind !== "dynamic-import") ?? [];
   #next = (path: string) => this.#targets.getOrInsertComputed(path, () => this.#requests(path).map(({ file }) => file));
   #isInCycle = (path: string) => reach(this.#next(path), this.#next).has(path);
-  #hasOwnGetters = (path: string) =>
-    this.#ownGetters.getOrInsertComputed(path, () => {
-      if (this.#requests(path).some(({ name }) => isBuiltin(name) && !SMALL_BUILTIN.test(name))) return true;
-      const text = (this.#spans.get(path) ?? []).map(span => this.source.slice(...span)).join("\n");
-      if (/\b(__require|__module|require)\((?!"(node:)?(os|path|url)")|\b(process|Bun|globalThis)[,;)]/.test(text))
-        return true;
-      return hasWrittenGetter(text);
-    });
-  /** For the getters of an import of a CommonJS file, which may lead to those of any file that it requires. */
-  #ruleOfScript(path?: string): Rule {
-    if (!path) return Rule.GETTER;
-    return this.#rules.getOrInsertComputed(path, () => {
-      if (reach([path], this.#next).values().some(this.#hasOwnGetters)) return Rule.GETTER;
-      return this.#isInCycle(path) ? Rule.ONCE_DEFINED : Rule.DATA;
-    });
-  }
-  #importedBy(name: string) {
-    this.#imports ??= new Map(
-      this.source.matchAll(IMPORT).map(([, name, wrapper]) => [unescaped(name), unescaped(wrapper)]),
-    );
-    return this.#imports.get(name);
-  }
-  /** For what is read from the result of an import. */
-  #ruleOfMember({ name, callee, arguments: args }: Node) {
-    const wrapper = callee?.name === "__toESM" ? args[0]?.callee?.name : this.#importedBy(name);
-    return this.#ruleOfScript(this.#fileOf(wrapper)) && Rule.ONCE_DEFINED;
+  #isImport(name: string) {
+    this.#imports ??= new Set(this.source.matchAll(IMPORT).map(found => unescaped(found[1])));
+    return this.#imports.has(name);
   }
   #ruleOf(value: Node): Rule {
-    if (value.type === "MemberExpression") return this.#ruleOfMember(value.object);
     if (value.type === "Literal") return Rule.DATA;
     const { name } = value;
     if (!this.#fileOf(name)) return Rule.GETTER;
-    const isNamespace = name.startsWith("exports_") || this.#importedBy(name) !== undefined;
+    const isNamespace = name.startsWith("exports_") || this.#isImport(name);
     return isNamespace || this.#formats.get(this.#fileOf(name)) !== "esm" ? Rule.ONCE_DEFINED : Rule.DATA;
   }
   /** Other than by one statement in the body of its module. */
@@ -185,9 +138,9 @@ export class MarkedNamespaces {
     const mayBeCopied =
       uses.some(isRequire) && !passed.every(isRequire) && this.source.includes(".__esModule", this.#starts[0]);
     const limit = this.#isInCycle(file) ? Rule.ONCE_DEFINED : Rule.DATA;
-    const usual = Math.min(limit, ...(this.#stars.get(name) ?? []).map(({ from }) => this.#ruleOfMember(from)));
+    const usual = this.#stars.has(name) ? Rule.GETTER : limit;
     return rulesOf(
-      usual as Rule,
+      usual,
       this.#exports
         .get(name)
         ?.map(({ key, value: { body } }) => [
@@ -196,8 +149,8 @@ export class MarkedNamespaces {
         ]),
     );
   }
-  /** The same for the call of __toESM that starts there. */
-  ofScript(path: string, at: number) {
-    if (this.#isPassed(this.#nodeAt(at).parent)) return rulesOf(this.#ruleOfScript(path));
+  /** The same for the call of __toESM that starts there. That makes data of all values that it can read without a getter. */
+  ofScript(at: number) {
+    if (this.#isPassed(this.#nodeAt(at).parent)) return rulesOf(Rule.GETTER);
   }
 }

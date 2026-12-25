@@ -27,4 +27,12 @@ describe.concurrent.skipIf(!hasTier || isASAN)("headroom", () => {
     await build(cwd, "fields", "parts");
     expect(await run(cwd, ["./main"], { BUN_STATIC_MEMORY_MB: "150" })).toBeLessThan(100);
   }, 600_000);
+
+  test("what announces too long an output is only decoded once", async () => {
+    using cwd = tempDir("bun-static-headroom", { "long.gz": Buffer.from(Bun.gzipSync(Buffer.alloc(1e8))) });
+    await build(cwd, "announced", "inference");
+    // It depends on when the threads get to it.
+    for (let n = 0; n < 10; n++)
+      expect(await run(cwd, ["./main", "long.gz"], { BUN_STATIC_MEMORY_MB: "140" })).toBeLessThan(140);
+  }, 600_000);
 });

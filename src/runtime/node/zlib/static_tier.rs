@@ -155,7 +155,10 @@ extern "C" fn Bun__StaticCodec__whole(
     take: Taker,
 ) {
     let (input, mut out) = (input.get(), Vec::new());
-    let result = with_context!(codec, it => it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max)));
+    let result = with_context!(codec, it => {
+        let may_fit = it.is_encoder() || it.announced_len(input) <= max;
+        (may_fit && it.can_do_all_work(input.len())).then(|| it.do_all_work(input, &mut out, max))
+    });
     if let Some(Some(Ok(left))) = result {
         take(to, out.as_mut_ptr(), out.len(), left, Box::new(Output(out)));
     }

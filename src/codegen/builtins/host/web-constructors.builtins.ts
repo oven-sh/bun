@@ -393,6 +393,7 @@ const constructionsOfClasses: Readonly<Record<string, b.ClassOptions>> = {
   },
   // DOMException.rs: the message and a name that is no object are made strings of; of options that are an object `name` is read and made a string of, and `cause` is laid on the new object as it is.
   DOMException: {
+    namesDefinedOnNewInstances: ["cause", "stack", "line", "column", "sourceURL", "originalLine", "originalColumn"],
     call: refused,
     construct: [
       {
@@ -984,7 +985,7 @@ export default b.declarations(
     throws: true,
     uses: {
       this: [
-        // Native code lays line, column, sourceURL and stack on it, which no `new DOMException()` has: it is not called fresh.
+        // The signal keeps the exception that native code makes: it is not called fresh.
         b.createdIn(b.instance("DOMException"), b.nativeCell(reasonsOfSignalsCell)),
         b.returnedFrom(reasonsOfSignalsCell),
       ],

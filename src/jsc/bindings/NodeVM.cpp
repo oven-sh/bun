@@ -13,6 +13,7 @@
 
 #include "BunClientData.h"
 #include "CallSite.h"
+#include "GeneratedDOMException.h"
 #include "NodeVM.h"
 #include "RemovableFeatures.h"
 #include "CodeGenerationFromStrings.h"
@@ -795,6 +796,7 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
         // No stack is captured for a throw that a `catch` clause further up is certain to handle. The error's own is
         // taken then, and that one is gone once the `stack` property is materialized.
         auto& e_stack = exception->stackForReporting(vm);
+        Bun::Bindgen::Generated::JSDOMException::willMaterializeErrorInfo(globalObject, errorInstance);
         errorInstance->materializeErrorInfoIfNeeded(vm, vm.propertyNames->stack);
         RETURN_IF_EXCEPTION(throwScope, {});
         JSValue stack_jsval = errorInstance->get(globalObject, vm.propertyNames->stack);

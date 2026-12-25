@@ -71,7 +71,7 @@ pub(super) fn write(writer: &mut Writer, key: &CryptoKeyProperties, parts: &KeyP
     let algorithm = tag_in(&ALGORITHMS, &key.algorithm);
     let length_at = writer.len();
     writer.u32(0);
-    writer.u32(format::VERSION);
+    writer.u32(format::BASE_VERSION);
     writer.u32(KEY_FORMAT_VERSION);
     writer.boolean(key.is_extractable);
     writer.u32(key.usages.count_ones());

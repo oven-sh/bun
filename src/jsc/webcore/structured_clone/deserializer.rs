@@ -1683,7 +1683,12 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
             }
             tag::DOM_EXCEPTION => {
                 let (message, name) = (self.string()?, self.string()?);
-                let exception = DOMException::create(heap, message, name);
+                let stack = if self.version >= format::FIRST_VERSION_WITH_DOM_EXCEPTION_STACK {
+                    self.nullable_string()?
+                } else {
+                    None
+                };
+                let exception = DOMException::from_clone(heap, message, name, stack);
                 self.pooled_since_14(exception.as_value().as_value())
             }
             tag::ERROR => {

@@ -3613,6 +3613,7 @@ export interface ConstructOptions extends Omit<SignatureOptions, "rustPath" | "r
 /** Which cells have each. */
 const cellsOfJSType = {
   "JSC::ObjectType": "any",
+  "JSC::ErrorInstanceType": "any",
   "WebCore::JSAsJSONType": "destructible",
   "WebCore::JSDOMWrapperType": "destructible",
   "WebCore::JSEventType": "ofOneClass",
@@ -4216,6 +4217,10 @@ export class ClassType extends NamedType {
     );
     assert(!options.structForCppSubclass || this.structSize !== undefined, "structForCppSubclass takes a structSize");
     this.structForCppSubclass = options.structForCppSubclass && memberRustName(options.structForCppSubclass);
+    assert(
+      options.jsType !== "JSC::ErrorInstanceType" || options.rustPath === "crate::webcore::DOMException",
+      "jsType: only DOMException has an ErrorInstance base",
+    );
     this.jsType =
       options.jsType ?? this.base?.jsType ?? (this.webIDL ? "JSC::ObjectType" : "WebCore::JSDOMWrapperType");
     assert(this.jsType in cellsOfJSType, `jsType: one of ${Object.keys(cellsOfJSType).join(", ")}`);

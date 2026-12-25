@@ -34,6 +34,7 @@ export const DOMException = b.class({
   rustPath: "crate::webcore::DOMException",
   webIDL: true,
   prototypeBase: "Error",
+  jsType: "JSC::ErrorInstanceType",
   construct: {
     args: { message: b.string.loose.local.optional, options: b.any },
     length: 0,
@@ -49,6 +50,9 @@ export const DOMException = b.class({
     ...legacyCodes,
   },
   static: legacyCodes,
+  calledFromRust: {
+    setClonedStack: { args: { stack: b.any } },
+  },
   calledFromCpp: {
     createWithCode: { static: true, args: { code: b.u8, message: b.string.local }, returns: b.any, capability: "heap" },
   },

@@ -26,6 +26,7 @@
 #include "ErrorStackTrace.h"
 #include "NodeVM.h"
 #include "ObjectBindings.h"
+#include "GeneratedDOMException.h"
 #include "headers-handwritten.h"
 
 #include <wtf/Scope.h>
@@ -38,7 +39,7 @@ using namespace WebCore;
 namespace Bun {
 
 // What `.stack` is when the frames do not fit in one string. It cannot throw: `formatStackTrace` also runs in a GC finalizer.
-static WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::String& message)
+WTF::String stackTraceHeaderOnly(const WTF::String& name, const WTF::String& message)
 {
     if (name.isEmpty())
         return message;
@@ -513,7 +514,12 @@ static String computeErrorInfoWithoutPrepareStackTrace(
     WTF::String name = "Error"_s;
     WTF::String message;
 
-    if (auto* instance = dynamicDowncast<ErrorInstance>(errorInstance)) {
+    if (auto* domException = dynamicDowncast<Bun::Bindgen::Generated::JSDOMException>(errorInstance)) {
+        name = domException->displayName(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        message = domException->displayMessage(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+    } else if (auto* instance = dynamicDowncast<ErrorInstance>(errorInstance)) {
         name = instance->sanitizedNameString(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
         message = instance->sanitizedMessageString(lexicalGlobalObject);

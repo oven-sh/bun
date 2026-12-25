@@ -479,6 +479,11 @@ export function cppHeader(file: SchemaFile): string {
       if (type instanceof UnionType || !(withoutModifiers(dependency) instanceof InstanceType))
         dependency.getHeaders(headers);
   if (file.types.some(type => type instanceof ClassType)) headers.add("Bindgen/JSWrapper.h");
+  for (const type of file.types) {
+    if (!(type instanceof ClassType)) continue;
+    const { header } = cellBase(type);
+    if (header) headers.add(header);
+  }
   headers.delete(`Generated${file.origin.namespace}.h`);
   for (const type of file.natives) cppHeadersOfNative(type, headers);
   const propertyCallbacks = [
@@ -1074,11 +1079,18 @@ const cppDeclareFunctionsOfAnyReceiver = (type: ClassType) =>
     .map(fn => `JSC_DECLARE_HOST_FUNCTION(${methodHostFunctionName(type, fn)});\n`)
     .join("");
 
-/** The cell: JSDestructibleObject or the cell of the base | the internal fields | the pointer to the struct of a refCounted class, or the struct itself. */
+// Generated static_asserts check field offsets against the JSC layout.
+const destructibleObject = { cpp: "JSC::JSDestructibleObject", size: 24, header: null };
+const domExceptionBase = { cpp: "Bun::Bindgen::DOMExceptionBase", size: 80, header: "Bindgen/DOMExceptionBase.h" };
+const cellBase = (type: ClassType) =>
+  type.jsType === "JSC::ErrorInstanceType" ? domExceptionBase : destructibleObject;
+
+/** The cell: base | the internal fields | the pointer to the struct of a refCounted class, or the struct itself. */
 function cppHeaderForClass(type: ClassType): string {
   const { name, refCounted, structSize } = type;
   const hasFields = type.internalFields.length > 0;
-  const base = type.base ? `JS${type.base.name}` : "JSC::JSDestructibleObject";
+  const base = type.base ? `JS${type.base.name}` : cellBase(type).cpp;
+  const inheritsFinishCreation = type.base || cellBase(type) === domExceptionBase;
   const ownsStruct = type.hasOwnStruct;
   const holdsRef = refCounted && ownsStruct;
   return `
@@ -1169,7 +1181,7 @@ ${type.final ? "private" : "protected"}:
         : Base(vm, structure${holdsRef ? ")\n        , m_wrapped(wrapped" : refCounted ? ", wrapped" : ""})
     {
     }
-${type.base ? "" : `\n    ${refCounted && type.estimatedSize ? "void finishCreation(JSC::VM&);" : "DECLARE_DEFAULT_FINISH_CREATION;"}\n`}${type.structForCppSubclass ? "    // What the `create` of a subclass calls before anything else can run.\n    void initializePayload(JSC::JSGlobalObject*);\n" : ""}${holdsRef ? `\n${type.final ? "" : "private:\n"}    void* const m_wrapped;\n` : ""}${structSize === undefined ? "" : `\nprivate:\n    alignas(8) std::byte m_payload[${structSize}];\n`}};
+${inheritsFinishCreation ? "" : `\n    ${refCounted && type.estimatedSize ? "void finishCreation(JSC::VM&);" : "DECLARE_DEFAULT_FINISH_CREATION;"}\n`}${type.structForCppSubclass ? "    // What the `create` of a subclass calls before anything else can run.\n    void initializePayload(JSC::JSGlobalObject*);\n" : ""}${holdsRef ? `\n${type.final ? "" : "private:\n"}    void* const m_wrapped;\n` : ""}${structSize === undefined ? "" : `\nprivate:\n    alignas(8) std::byte m_payload[${structSize}];\n`}};
 void setup${name}ClassStructure(JSC::LazyClassStructure::Initializer&);
 }
 ${cppDeclareFunctionsOfAnyReceiver(type)}${type.castTraits ? `template<> struct JSC::JSCastingHelpers::InheritsTraits<${type.cpp}> : Bun::Bindgen::${type.castTraits}<${type.cpp}, ${type.jsType}> {};\n` : ""}template<> struct Bun::Bindgen::ExternTraits<${type.cpp}*> : Bun::Bindgen::TrivialExtern<${type.cpp}*> {};
@@ -1203,6 +1215,12 @@ function cppSourceForCell(type: ClassType, guards: Guards): string {
   const [destroy, destroyed] = type.base ? [`destroy${name}AndBase`, "cell"] : [finalize, finalized];
   // Kept code names `s_info` to test a value. What the GC calls through it needs an instance, so it stays with whatever calls `create`.
   const hasMethodsOfCell = type.hasOwnStruct || type.addsFieldsOnly;
+  const finalizeCall = () =>
+    guard ? guardedCall(removableFeatures(), guard.feature, "Abort", destroy, [destroyed]) : `${destroy}(${destroyed})`;
+  const destroyBody = () =>
+    cellBase(type) === domExceptionBase
+      ? `${finalizeCall()};\n    std::destroy_at(static_cast<${cpp}*>(cell));`
+      : `STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(${cpp});\n    ${finalizeCall()};`;
   const keepWithInstances = (!guard || !hasMethodsOfCell ? [] : methodsOfCellInClassInfo(type))
     .map(
       method =>
@@ -1258,8 +1276,7 @@ static void ${destroy}(JSC::JSCell* cell)
       ? `
 void ${cpp}::destroy(JSC::JSCell* cell)
 {
-    STATIC_ASSERT_IS_TRIVIALLY_DESTRUCTIBLE(${cpp});
-    ${guard ? guardedCall(removableFeatures(), guard.feature, "Abort", destroy, [destroyed]) : `${destroy}(${destroyed})`};
+    ${destroyBody()}
 }
 `
       : ""
@@ -1987,9 +2004,8 @@ JSC::JSValue ${cpp}::getConstructor(JSC::VM& vm, const JSC::JSGlobalObject* glob
 `;
 }
 
-/** The fields follow the struct of the base or the `JSC::JSDestructibleObject`, which is 24 bytes. */
-const offsetOfInternalField = ({ base }: ClassType, index: number): number =>
-  (base ? offsetAfterStruct(base) : 24) + 8 * index;
+const offsetOfInternalField = (type: ClassType, index: number): number =>
+  (type.base ? offsetAfterStruct(type.base) : cellBase(type).size) + 8 * index;
 const offsetOfPayload = ({ structOwner }: ClassType) =>
   offsetOfInternalField(structOwner, structOwner.internalFields.length);
 /** Of what the C++ class declares: a struct without a `structSize` comes after it. */

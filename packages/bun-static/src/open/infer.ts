@@ -260,7 +260,9 @@ export class OpenInference extends Inference {
             if (this.snapshot.paths.get(part)?.length! > 1) this.compile(part, isForwardable ? key : undefined, o);
           }
       }
-      if (Array.isArray(o)) for (let n = 0; n < o.length; n++) if (Object.hasOwn(o, n)) this.expose(o[n]);
+      const indices = Array.isArray(o) && this.snapshot.fewIndices(o);
+      if (indices) for (const n of indices) this.expose(o[n]);
+      else if (Array.isArray(o)) for (let n = 0; n < o.length; n++) if (Object.hasOwn(o, n)) this.expose(o[n]);
       if (typeof o !== "function") continue;
       const path = this.snapshot.paths.get(o);
       if (!path && !this.codeOf(o).code && !Function.prototype.toString.call(o).includes("[native code]"))

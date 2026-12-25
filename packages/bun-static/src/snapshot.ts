@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { findAddressings, isHeld, shareHeld, usesFFI } from "./addresses";
 import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
+import { hasManyHoles, MOST_HOLES } from "./holes";
 import { HOME, ownFile } from "./home";
 import { idleParameter, stopAsyncFunctions, stopInsideOf, stopOf, textWithoutStops, WATCH_JOBS } from "./jobs";
 import {
@@ -123,6 +124,7 @@ export class NeedsRunTime extends Error {
     super(`unsupported: ${what}`);
   }
 }
+export class TooSparse extends NeedsRunTime {}
 export interface SnapshotOptions {
   origins?: Origins;
   assumeEnv?: boolean;
@@ -139,6 +141,8 @@ export interface SnapshotOptions {
   open?: boolean;
   /** Leave all of the initialization to run time. */
   runsNothing?: boolean;
+  /** Stop before the statement that makes too many. See holes.ts. */
+  avoidsHoles?: boolean;
   /** The texts of functions that are only made at run time. See `readers` in queues.ts. */
   lateFunctions?: Set<string>;
   /** Do not look for those. */
@@ -704,6 +708,7 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  avoidsHoles = false;
   inlinesFiles = false;
   #maxText?: number;
   /**
@@ -811,9 +816,19 @@ export class Snapshot {
     const preludeScript = new vm.Script(prelude.script(prelude.statements));
     const run = (statements: Node[], timeout?: number, known = 0) =>
       this.#run(intrinsics, preludeScript, program.script(statements), timeout, known);
+    const runAll = (fitting = 0) => {
+      let count = run(program.statements, timeLimit(source), fitting);
+      if (!this.avoidsHoles || !hasManyHoles(this, program.main)) return count;
+      while (fitting < count) {
+        const tried = (fitting + count + 1) >> 1;
+        run(program.statements.slice(0, tried));
+        hasManyHoles(this, program.main) ? (count = tried - 1) : (fitting = tried);
+      }
+      return run(program.statements.slice(0, count));
+    };
 
     // A statement that stops halfway has already changed the heap, so the prefix runs again in a new realm.
-    let count = runsNothing ? 0 : run(program.statements, timeLimit(source));
+    let count = runsNothing ? 0 : runAll();
     const first = { source, program, count };
     const rejected = new Set<string>();
     for (
@@ -834,7 +849,7 @@ export class Snapshot {
       keepFunctionsOf(prelude.main, first.program.main, before.main);
       program = load(next.source, false, open, namesForEngine(signatures));
       this.source = next.source;
-      const reached = run(program.statements, timeLimit(source), count);
+      const reached = runAll(count);
       if (this.#keepsOrder()) [source, count, running] = [next.source, reached, this.#running];
       else (rejected.add(next.statement), (program = before));
     }
@@ -1780,6 +1795,19 @@ export class Snapshot {
     const tag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(o) ?? o, Symbol.toStringTag)?.value;
     return types.isGeneratorObject(o) || (typeof tag === "string" && /Iterator|DisposableStack/.test(tag));
   }
+  #holes = 0;
+  #sparse = new Set<unknown>();
+  #noteSparse(list: unknown[], keys: Key[]) {
+    if ((this.#holes += list.length - keys.length) > MOST_HOLES)
+      throw new TooSparse("build-time arrays this sparse", this.#changedBuiltins());
+    this.#sparse.add(list);
+  }
+  /** Those of its elements, if it is long and has mostly holes. */
+  fewIndices(list: unknown[]) {
+    if ((this.properties(list), !this.#sparse.has(list))) return;
+    const keys = Reflect.ownKeys(list);
+    return keys.slice(0, keys.indexOf("length")).map(Number);
+  }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
     if (out) return out;
@@ -1829,7 +1857,9 @@ export class Snapshot {
     for (const source of [...hidden.filter(Boolean), visible]) {
       // Its elements come first, and can have no attributes.
       const elements = source === o && types.isTypedArray(o) ? Reflect.get(Uint8Array.prototype, "length", o) : 0;
-      for (const key of Reflect.ownKeys(source).slice(elements)) {
+      const keys = Reflect.ownKeys(source).slice(elements);
+      if (source === o && Array.isArray(o) && o.length > 2 * keys.length + 256) this.#noteSparse(o, keys);
+      for (const key of keys) {
         if (
           indexed &&
           typeof key === "string" &&

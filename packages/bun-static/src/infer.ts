@@ -858,7 +858,11 @@ export class Inference {
     this.#descend(() => {
       for (const key of keys) if (this.field(c, key).read) this.#includeStatic(c.fields.get(key)!, o);
     });
-    if (c.kind === "array")
+    const indices = c.kind === "array" && snapshot.fewIndices(o);
+    if (indices) {
+      this.write(c.elements, make(T.HOLE));
+      for (const n of indices) this.#fill(c.elements, o[n], `${c.id}[]`);
+    } else if (c.kind === "array")
       for (let n = 0; n < o.length; n++)
         n in o ? this.#fill(c.elements, o[n], `${c.id}[]`) : this.write(c.elements, make(T.HOLE));
     return c;
@@ -1407,7 +1411,8 @@ export class Inference {
       (t.hi >= 2 ** 31 - 1 && !isOfViews) ||
       (t.hi > 2 ** 16 && isReduced) ||
       (t.lo < 0 && mayBeFar(t));
-    const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
+    const { signatures, avoidsHoles } = this.snapshot;
+    const isAsked = signatures.sparse || avoidsHoles || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);
     this.#learn(c, "sparse", true);

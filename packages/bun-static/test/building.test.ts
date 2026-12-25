@@ -182,6 +182,37 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  describe.each(["parts", "parts,closed"])("sparse arrays --without %s", without => {
+    test("take no step for a hole", async () => {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `
+        const [small, large, fractions, texts, points, empty] = [[7], [], [], [], [], Array(999)];
+        ((small[6e6] = 1), (large[900] = 2 ** 40), (fractions[900] = 0.5), (texts[900] = "a"), (points[900] = { x: 1, y: 2.5 }));
+        texts[1] = undefined;
+        for (const n of [0, 1, 899, 900, 901, 6e6 - 1, 6e6, process.argv.length])
+          console.log(small[n], large[n], fractions[n], texts[n], n in texts, points[n]?.y, n in empty, empty.length);`,
+      });
+      const { stderr } = await build(cwd, "--without", without);
+      expect(+/ in (\d+) steps/.exec(stderr)![1]).toBeLessThan(6e6);
+      expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+    });
+
+    test("are left to run time if no image has room for them", async () => {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `
+        function Row(n) { (this.cells = [])[5e4 + n] = { n }; }
+        Row.prototype.last = function () { return this.cells.at(-1).n; };
+        var readers = new Map();
+        for (let n = 0; n < 1000; n++) { const row = new Row(n); readers.set(n, () => row); }
+        console.log(readers.get(process.argv.length)().last(), process.memoryUsage.rss() < ${isASAN ? 1e12 : 150e6});`,
+      });
+      const { stdout, stderr } = await build(cwd, "--without", without);
+      expect(stderr).toContain("ran 3 statements, 2 are left");
+      expect(stdout.includes("dynamic")).toBe(without !== "parts");
+      expect((await run(cwd, "./main")).stdout).toBe("2 true\n");
+    });
+  });
+
   test.each([[[]], [["--keep", "kept"]]])(
     "an attempt that fails after it has started on the engine %j",
     async flags => {

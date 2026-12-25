@@ -178,6 +178,15 @@ export class Image {
     for (let word = (at - IMAGE + 3) >> 2; word < (at - IMAGE + bytes) >> 2; word++)
       this.#kinds[word >> 2] |= kind << (2 * (word & 3));
   }
+  /** Makes so many elements like the first, which has whole words. */
+  #repeat(at: number, size: number, count: number) {
+    const [words, kinds] = [this.#words, this.#kinds];
+    const end = (at - IMAGE + size * count) >> 2;
+    for (let from = (at - IMAGE) >> 2, to = from + (size >> 2); to < end; from++, to++) {
+      words[to] = words[from];
+      kinds[to >> 2] |= ((kinds[from >> 2] >> (2 * (from & 3))) & 3) << (2 * (to & 3));
+    }
+  }
   /** The collector skips these bytes, so nothing may ever store a reference there. */
   holdsNumbers(at: number, bytes: number): number {
     return (this.#setKind(at, bytes, NO_REFERENCE), at);
@@ -384,8 +393,13 @@ export class Image {
       const isNumeric = /^(B|N|N32|i32|i64|f64)$/.test(rep);
       const data = isNumeric ? this.#reserveBytes(object.length * size) : this.piece(object.length * size);
       this.words(at + 4, object.length, data, object.length * 4);
-      for (let n = 0; n < object.length; n++)
-        this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
+      const indices = size && size % 4 === 0 && plan.inference.snapshot.fewIndices(object);
+      if (indices) {
+        (this.write(data, rep, HOLE), this.#repeat(data, size, object.length));
+        for (const n of indices) this.write(data + n * size, rep, object[n]);
+      } else
+        for (let n = 0; n < object.length; n++)
+          this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
     }
     this.writeLastValues();
     // Apart from the objects, so that large tables do not spread those over more pages.

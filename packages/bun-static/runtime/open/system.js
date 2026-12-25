@@ -358,6 +358,20 @@ function namespaceOf(name, isFirst = false) {
   if (id !== "process") namespace.$$exporter = module;
   return ($c_dyn_close(namespace, 0), namespace);
 }
+// For $describeExport. Its callers would put one more getter in front of an export that seems writable.
+implement(Object, {
+  getOwnPropertyDescriptor: (o, key, how = undefined) =>
+    (how === "as it is held" && typeof key === "string" && isMarked(o) && heldExport(objectOnly(o), key)) ||
+    describe(o, key),
+});
+function heldExport(o, key) {
+  "use shared";
+  const [flags, held] = [$c_dyn_flags(o, key), $c_dyn_own(o, key)];
+  if (!isExport(o, key, flags)) return;
+  return flags & ACCESSOR
+    ? { get: held[0], set: held[1], enumerable: true, configurable: false }
+    : { value: held, writable: !(flags & READ_ONLY), enumerable: true, configurable: false };
+}
 /** A member that its module has loaded costs nothing to read. This returns its new flags. */
 function settledExport(namespace, key, flags) {
   const module = namespace.$$exporter;

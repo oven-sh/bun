@@ -953,7 +953,9 @@ function bridge(roots, units, open) {
             }
           : { enumerable, configurable, value: request(Op.GET, this.proxy, keyOf(key)), writable: !(flags & 2) };
       if (configurable) return d;
-      Reflect.defineProperty(target, key, d);
+      // An export in a cycle passes for a getter while it is undefined, and the target may have it as data by then.
+      if (!Reflect.defineProperty(target, key, d) && flags & 8)
+        Reflect.defineProperty(target, key, { __proto__: null, value: undefined });
       return Reflect.getOwnPropertyDescriptor(target, key);
     }
     has(target, key) {

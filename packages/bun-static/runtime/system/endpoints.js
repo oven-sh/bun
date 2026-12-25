@@ -615,7 +615,9 @@ $provide("Bun.connect", function connect(options) {
   const fail = errno => failToConnect(socket, settlers, failure("Failed to connect", errno, "connect"));
   const succeed = ({ watch, fd }) => (watch.want(0), settlers.resolve(socket), open(socket, fd, 0));
   if (unix || $sys.dnsFamily(hostname)) {
-    const fd = $sys.socketConnect(unix ?? hostname, port ?? -1);
+    let fd;
+    do fd = $sys.socketConnect(unix ?? hostname, port ?? -1);
+    while ($prelude.mayOpenAgain(fd));
     const channel =
       fd >= 0 && new (require("./channels").Channel)(fd, { onOpen: () => succeed(channel), onClose: fail }, true);
     if (!channel) fail(unix && !require("node:fs").existsSync(unix) ? ENOENT : fd === ENAMETOOLONG ? EINVAL : fd);

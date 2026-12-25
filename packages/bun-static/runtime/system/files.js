@@ -328,6 +328,8 @@ function request(name, call, callback) {
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
   const { use, file, other, a, b, c, d } = call;
+  // A second try would come after whatever the program does next. The check takes a descriptor, which a thread could miss.
+  if (!pending && typeof file !== "number") $prelude.hooks.makeRoomFor?.(name);
   areInline ??= $sys.filesAreInline();
   const follows =
     changing.size && changing.has(file) && (!areInline || CHANGES.test(name) || /^read(File|Part)/.test(name));
@@ -424,10 +426,11 @@ for (const key in OPERATIONS) {
     if (!call || call.signal?.aborted) return realBinding()[`${key}Sync`](...args);
     const isPlainRead = key === "readFile" && !call.a && (call.other === "utf8" || call.other === "buffer");
     const content = isPlainRead && $sys.fileContent(call.file, call.other === "utf8");
-    if (typeof content === "number") return readOpened(content, call);
-    if (content) return content;
-    const reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
-    const errno = reply.pop();
+    if (typeof content !== "number" && content) return content;
+    if (typeof content === "number" && !$prelude.mayOpenAgain(content)) return readOpened(content, call);
+    let reply, errno;
+    do reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
+    while ((errno = reply.pop()) && name !== "cp" && $prelude.mayOpenAgain(errno));
     if (errno) throw errorOf(errno, reply, call, key);
     return call.convert(reply);
   };

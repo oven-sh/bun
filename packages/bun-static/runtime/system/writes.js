@@ -45,6 +45,7 @@ function writeBytes(to, data) {
   if (data.length < AT_ONCE && !range?.from && range?.store.kind !== REGULAR) {
     const reply = $sys.fileCall("writeBlob", file, bytes);
     const errno = reply.pop();
+    if ($prelude.mayOpenAgain(errno)) return writeBytes(to, data);
     if (errno && errno !== ENOENT)
       return Promise.reject(require("./errors").systemError(errno, reply[0], typeof file === "string" && file));
     if (!errno && (count = reply[0]) === bytes.length) return Promise.resolve(count);

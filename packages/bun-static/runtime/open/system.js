@@ -23,6 +23,8 @@
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
+ * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
+ * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
@@ -1875,4 +1877,7 @@ const SYSTEM = {
     const token = $any({ release, onlyFrees });
     return ($push(tokens, token), token);
   },
+  releaseUnused: isForced => void releaseUnused(!!isForced),
+  /** Whether the result is EMFILE, and there is now room for another try. It runs no code of the program. */
+  mayOpenAgain: result => result === -24 && !!SYSTEM_HOOKS.closeAbandoned?.(),
 };

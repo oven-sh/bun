@@ -170,7 +170,9 @@ class Connection {
       if (port >= 0 && this.#sendsProbes) $sys.socketKeepAlive(fd, true, 60);
       tls ? this.startTLS(tls, !!this.#sessionKey) : this.onOpen();
     };
-    const fd = $sys.socketConnect(addresses.shift(), port);
+    const fd = $sys.socketConnect(addresses[0], port);
+    if ($prelude.mayOpenAgain(fd)) return next();
+    addresses.shift();
     const channel = fd >= 0 && new Channel(fd, { onOpen, onClose }, true);
     if (!channel) return onClose(fd);
     if (this.#isOfFetch) channel.watch.expect(this.#isExpected).isOfThread = true;

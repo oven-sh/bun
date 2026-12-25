@@ -97,6 +97,7 @@ function start(plan) {
     });
   const ends = Int32Array.from(plan.slots);
   const inputFile = input?.length ? (ends[0] = $sys.inputFileOf(input)) : 0;
+  if ($prelude.mayOpenAgain(inputFile)) return start(plan);
   if (inputFile < 0) throw systemError(inputFile, "memfd_create");
   const { inherits, variables, detached, uid, gid, cgroup } = plan;
   const result = $sys.startChild(
@@ -114,6 +115,7 @@ function start(plan) {
   if (input?.length) $sys.closeDescriptor(inputFile);
   if (typeof result === "number") return [result, ends];
   const [errno, call] = result;
+  if ($prelude.mayOpenAgain(errno)) return start(plan);
   throw call ? systemError(errno, call, cgroup) : systemError(errno, "posix_spawn", words[0]);
 }
 const MAX_OUTPUT = 2 ** 32 - 2 ** 17;

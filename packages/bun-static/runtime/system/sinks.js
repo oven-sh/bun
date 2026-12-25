@@ -216,11 +216,13 @@ const FOR_WRITING = 0o2004101;
 function descriptorFor(file, flags, mode) {
   if (typeof file === "number") {
     const fd = $sys.duplicateStream(file);
+    if ($prelude.mayOpenAgain(fd)) return descriptorFor(file, flags, mode);
     if (fd < 0) throw require("./errors").systemError(fd, "fcntl", "", "", file);
     return fd;
   }
   const reply = $sys.fileCall("open", file, "", FOR_WRITING | flags, mode);
   const errno = reply.pop();
+  if ($prelude.mayOpenAgain(errno)) return descriptorFor(file, flags, mode);
   if (errno) throw failure(errno, "open", reply[1]);
   return reply[0];
 }

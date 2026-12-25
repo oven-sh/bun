@@ -933,8 +933,8 @@ INLINE void wipe_first_storage(P a, P data, u32 size) {
 OUTLINE void clear_sparingly(u64* from, u64* to);
 // Of storage that is new or has just grown. A search does not know how much of it is in use, and would find what earlier cells have left.
 INLINE void blank_spare_room(P data, u64 used, u64 bytes) {
-  // These have their own patterns for what is free.
-  if (CHECKING || program.inspects || used >= bytes) return;
+  // These have their own patterns for what is free, which show a read of the spare room. Only clearing shows that it is none.
+  if (((CHECKING || program.inspects) && collections % 2) || used >= bytes) return;
   // The elements bring in the system's pages up to here. The others may never have been touched.
   u64 at = std::min(bytes, roundUpToMultipleOf<4096>(used));
   for (memset(data + used, 0, at - used); at < bytes; at += 4096)

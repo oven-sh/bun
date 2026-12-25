@@ -256,6 +256,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   sys_pause: native("", VOID),
   sys_wipe: native("", VOID),
   sys_lull: native("", DOUBLE),
+  sys_busy_turn: native("", VOID),
   sys_hurry: native("i", VOID),
   sys_until_rest: native("d", DOUBLE),
   sys_rest: native("", VOID),

@@ -336,7 +336,8 @@ const mayLoopWait = () => (awaitsEntry ? topLevels > 0 : isLoopActive());
 /** As `auto_tick_active`. */
 function runTimers() {
   "use shared";
-  ((hasBegunImmediates = true), runImmediates(), $c_sys_wipe());
+  ((hasBegunImmediates = true), runImmediates());
+  (immediates.length || waitingTasks.length || lateFileJobs) && !engineLeads ? $c_sys_busy_turn() : $c_sys_wipe();
   if (pollFileJobs && lateFileJobs && !engineLeads) (pollFileJobs(), finishTurn());
   hasBegunImmediates = false;
   if (engineLeads) return leaveRest(Rest.POLL);

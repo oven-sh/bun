@@ -58,6 +58,21 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
     300_000,
   );
 
+  test.concurrent.if(without !== "inference")(
+    "and one that always has an immediate or a task",
+    async () => {
+      using cwd = await build("restless-job");
+      await Promise.all(
+        ["short", "long", "tasks"].map(async kind => {
+          await using job = await start(cwd, 1000, kind, import.meta.path);
+          expect(job.printed).toBe(31);
+          await expectToShrink(job.size);
+        }),
+      );
+    },
+    300_000,
+  );
+
   // In parts, it would get a rest.
   test.concurrent.if(without !== "inference")(
     "one whose data is alive is not stopped for a collection",

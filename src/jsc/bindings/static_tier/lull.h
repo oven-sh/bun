@@ -86,3 +86,8 @@ OUTLINE f64 collect_in_lull(void) {
   time_look(true);
   return scout ? 0 : (plan_next_look(), minds_looks ? 0 : until_look());
 }
+// In the place of "sys_wipe", for a turn that will not wait. There may be millions in a second, so it only asks when that has seen the clock tick.
+static void sys_busy_turn(void) {
+  NO_ROOT u64 tick;
+  if (lull.turns++, sys_wipe(); UNLIKELY(tick != tick_of_wipe || scout)) tick = tick_of_wipe, sys_lull();
+}

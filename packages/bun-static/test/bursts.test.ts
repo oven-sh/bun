@@ -41,6 +41,9 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     ["spaces", 150, 150],
     ["sort", 220, 220],
     ["sums", 300, 290],
+    ["branches", 300, 290],
+    ["prefix", 300, 200],
+    ["prefixes", 300, 290],
   ])("the peak of %s", async (name, limit, most) => expect(await peakOf(name, limit)).toBeLessThan(most), 60_000);
   test.each(["letters", "escapes", "paths", "forms"])("long %s are as in Bun", name => peakOf(name, 100), 60_000);
   test("a stale word does not keep a huge view", async () => {

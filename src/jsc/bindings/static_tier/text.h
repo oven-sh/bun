@@ -345,7 +345,8 @@ OUTLINE P concat(u64 count, P* parts) {
   B fits = sum.claims_room();
   // A huge string that grows by half at once gains nothing from a buffer.
   if (!fits && (!sum.outgrows() || (length > (STRESSING ? 4 * MAX_SMALL : 2 * HUGE_TEXT) && 2 * length >= 3ul * LEN(main)) || grows_in_pieces(main, length)))
-    if ((suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
+    if (suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) return rope_of(count, parts, longest);
+  if (!fits && is_shared_operand(main, length, sum.growing)) return rope_of(count, parts, longest);
   // It may never be read.
   if (!fits && UNLIKELY(length > HUGE_TEXT) && suits_rope(length) && !finds_room((length + length / 32) << wide)) return rope_of(count, parts, longest);
   if (!fits) sum.move(str_new);

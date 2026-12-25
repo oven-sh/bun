@@ -1577,7 +1577,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (HAS_PARTS && !STRESSING && !is_prebuilding && !has_finished && !(reason & TIGHTLY)) note_time(start, reason, reason & TOURED ? tour.time : 0_s);
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
-  is_collecting = false, was_full = !m.is_young(), collected_at = start, loop_turns = 0;
+  is_collecting = false, full_collections += was_full = !m.is_young(), collected_at = start, loop_turns = 0;
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
   if (HAS_PARTS && !is_prebuilding && !has_finished) purge_surplus(used_before, reason);

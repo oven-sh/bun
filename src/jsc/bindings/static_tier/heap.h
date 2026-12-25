@@ -224,7 +224,7 @@ static Vector cards_of_build;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
 // The first frame only links to the engine's stack.
 INLINE B has_own_caller(const u64* fp) { return (u64)fp >= STACK_BOTTOM && (u64)fp < state.stack_top - 16; }
-static u64 collections, finished_tours;
+static u64 collections, full_collections, finished_tours;
 INLINE void make_permanent(P p) { vector_push(permanent_cells, P_R(p)); }
 INLINE i64 most_dirty_bytes(void) { return ((HAS_PARTS ? 16 : 64) << 20) + 2 * headroom; }
 INLINE B has_many_dirty_pages(void) { return dirty_pages > most_dirty_bytes() / PAGE; }

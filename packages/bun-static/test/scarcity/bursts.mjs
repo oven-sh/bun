@@ -53,6 +53,17 @@ const cases = {
     for (let n = 0; n < scaled(2e6); n++) all.push(text + n + (n % 9 ? n >> 8 : "€"));
     return [9, 10, 11].map(n => summary(all.at(-n))).join();
   },
+  branches(parentOf = n => ((n * 2654435761) >>> 0) % (n + 1), first = filled(3000, "a").toString()) {
+    const all = [first];
+    for (let n = 0; n < scaled(3e5); n++) all.push(all[parentOf(n)] + (n % 9));
+    return [1, 777, 99999].map(n => summary(all.at(-n))).join();
+  },
+  prefix: () => cases.branches(() => 0, filled(3000, "a").toString() + "/" + scaled(1)),
+  prefixes() {
+    const starts = Array.from({ length: 5000 }, (_, n) => filled(2700 / String(n).length, String(n)).toString());
+    const all = Array.from({ length: scaled(3e5) }, (_, n) => starts[n % 5000] + n);
+    return [1, 777, 99999].map(n => summary(all.at(-n))).join();
+  },
   inflated() {
     const kept = filled(2e8, "a");
     const packed = Bun.gzipSync(filled(1e6, "abc"));

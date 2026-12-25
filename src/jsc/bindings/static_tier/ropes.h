@@ -180,35 +180,53 @@ INLINE B is_most_of_text(P s) { return !(EXTRA(s) & VIEW) || is_rope(s) || LEN(s
 // Many sums with the same operand would fill the heap with its copies. So they are ropes while a large heap grows with them, unless ropes have been read lately.
 PROCESS_VARIABLES
 static struct { u32 key, copied; } recent_operands[1024];
-// What sums with a long operand have taken since that collection.
-static struct { i64 collection, marked_then, taken; B seem_kept; } long_sums;
+// For when there are more of those: what has been copied from each megabyte of the heap in an era of 16 full collections.
+static struct { u64 era; u32 copied[1024]; } operand_areas;
+// What sums with a long operand have taken since that collection, and apart from them those that outgrow its buffer.
+static struct { i64 collection, marked_then, taken; B seem_kept; } long_sums, growing_sums;
 KEPT_VARIABLES
 static B is_marked_cell(Address);
-OUTLINE B has_many_copies(P s, u64 length) {
-  if (long_sums.collection != collections) long_sums = { collections, marked_bytes, 0, long_sums.taken && 2 * ((i64)marked_bytes - long_sums.marked_then) > long_sums.taken };
-  // The next collection may only come when they have filled the heap.
-  long_sums.seem_kept |= (long_sums.taken += length) > room_in_heap();
-  if (!long_sums.seem_kept && !STRESSING) return false;
-  // The address of a new string is soon that of another.
-  if (length > 2ul * LEN(s) || is_rope(s) || !is_marked_cell(P_R(s)) || !program.has_ropes || is_prebuilding) return false;
-  if (STRESSING) return stress.below(2);
-  u32 key = P_V(s) * 0x9e3779b97f4a7c15 >> 32, whole = LEN(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s);
+// Whether more than so much of that has been copied. Otherwise it counts another copy.
+static B exceeds_copies(u64 id, u64 most, u32 length) {
+  u32 key = id * 0x9e3779b97f4a7c15 >> 32;
   auto& entry = recent_operands[key % std::size(recent_operands)];
   if (entry.key != key) entry = { key, 0 };
-  if (entry.copied <= std::max(whole, 8 * std::min<u32>(LEN(s), 1 << 23))) return entry.copied += LEN(s), false;
-  return copying_credit < 0 ? (long_sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
+  return entry.copied > most || (entry.copied += length, false);
 }
+OUTLINE B is_frequent_operand(P s) {
+  // The address of a new string is soon that of another.
+  if (!is_marked_cell(P_R(s))) return false;
+  if (STRESSING || exceeds_copies(P_V(s), std::max<u32>(LEN(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s), 8 * std::min<u32>(LEN(s), 1 << 23)), LEN(s))) return true;
+  if (LEN(s) > MAX_SMALL || !is_most_of_text(s)) return false;
+  if (u64 era = full_collections / 16; std::exchange(operand_areas.era, era) != era) std::ranges::fill(operand_areas.copied, 0);
+  u32& copied = operand_areas.copied[((u64)DATA(s) >> 20) % std::size(operand_areas.copied)];
+  return copied > 4 << 20 || (copied += LEN(s), false);
+}
+// Of an operand that cannot grow: whether that is since its buffer goes on in another way.
+static B is_branching(P s, u64 length) {
+  if (!(EXTRA(s) & VIEW && EXTRA(R_P(OWNER(s))) & BUFFER) || length - LEN(s) > length / 8 || !is_most_of_text(s)) return false;
+  // Once is no sign in a new one, as in "text.slice(0, -1) + end".
+  return is_marked_cell(P_R(s)) || exceeds_copies(P_V(R_P(OWNER(s))) + 2 + (collections << 36), 0, 1);
+}
+INLINE B is_worth_sharing(auto& sums, P s, u64 length, auto is_common) {
+  if (sums.collection != collections) sums = { collections, marked_bytes, 0, sums.taken && 2 * ((i64)marked_bytes - sums.marked_then) > sums.taken };
+  // The next collection may only come when they have filled the heap.
+  sums.seem_kept |= (sums.taken += length) > room_in_heap();
+  if (!sums.seem_kept && !STRESSING) return false;
+  if (length > 2ul * LEN(s) || is_rope(s) || !program.has_ropes || is_prebuilding || !is_common()) return false;
+  if (STRESSING) return stress.below(2);
+  return copying_credit < 0 ? (sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
+}
+OUTLINE B has_many_copies(P s, u64 length) { return is_worth_sharing(long_sums, s, length, [&] { return is_branching(s, length) || is_frequent_operand(s); }); }
+// Only a long buffer counts that by itself.
+OUTLINE B is_often_outgrown(P s, u64 length) { return LEN(s) < MAX_SMALL && is_frequent_operand(s) && is_worth_sharing(growing_sums, s, length, [] { return true; }); }
 INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (marked_bytes > 16 << 20 && has_little_memory) || (STRESSING && stress.seed > 1); }
 INLINE B are_sums_kept(void) { return long_sums.seem_kept && may_share_operands(); }
-INLINE B is_shared_operand(P s, u64 length) { return UNLIKELY(may_share_operands()) && LEN(s) > MAX_COPIED && has_many_copies(s, length); }
-// Keeping a text costs less than many copies of its long parts, such as those around each of its edits.
-OUTLINE B is_part_often_copied(P s) {
-  if (!is_marked_cell(OWNER(s))) return false;
-  u32 key = (OWNER(s) + 1ul) * 0x9e3779b97f4a7c15 >> 32;
-  auto& entry = recent_operands[key % std::size(recent_operands)];
-  if (entry.key != key) entry = { key, 0 };
-  return entry.copied > 4ul * LEN(R_P(OWNER(s))) || (entry.copied += LEN(s), false);
+INLINE B is_shared_operand(P s, u64 length, B is_growing = false) {
+  return UNLIKELY(may_share_operands()) && LEN(s) > MAX_COPIED && (is_growing ? is_often_outgrown(s, length) : has_many_copies(s, length));
 }
+// Keeping a text costs less than many copies of its long parts, such as those around each of its edits.
+OUTLINE B is_part_often_copied(P s) { return is_marked_cell(OWNER(s)) && exceeds_copies(OWNER(s) + 1ul, 4ul * LEN(R_P(OWNER(s))), LEN(s)); }
 INLINE B suits_piece(P s) { return is_most_of_text(s) || (UNLIKELY(may_share_operands()) && LEN(s) > MAX_SMALL && is_part_often_copied(s)); }
 // Sums with one part of a text after another may never be read. Once their copies have cost far more than all of it, they keep it instead.
 OUTLINE B is_often_copied(P part) {
@@ -228,13 +246,14 @@ static P as_piece(P s) {
 static B is_ripe(P rope) {
   NO_ROOT u64 random;
   if (is_draft(rope)) return is_compressed(rope) && (!suits_rope(LEN(rope)) || is_at_hand(rope));
-  // A short one shares an operand with many others, which a few more sums should not undo. See "has_many_copies".
+  // "kind" counts those sums.
+  ROPE(rope)->kind += ROPE(rope)->kind < 2;
+  // A short one shares an operand with many others, which a few more sums should not undo, nor any that go on branching. See "has_many_copies".
   if (P piece = rope; UNLIKELY(LEN(rope) <= MAX_SMALL))
     for (u32 sums = std::min<u32>(LEN(rope) / 64, 24); sums; sums--)
-      if (!is_sum(piece = R_P(is_sum(R_P(ROPE(piece)->left)) ? ROPE(piece)->left : ROPE(piece)->right))) return false;
-  // "kind" counts those sums. Without a second one, a buffer is worth more, since nothing else would take its room.
+      if (!is_sum(piece = R_P(is_sum(R_P(ROPE(piece)->left)) ? ROPE(piece)->left : ROPE(piece)->right)) || (ROPE(piece)->kind == 2 && are_sums_kept())) return false;
+  // Without a second sum, a buffer is worth more, since nothing else would take its room.
   P earlier = R_P(is_sum(R_P(ROPE(rope)->left)) ? ROPE(rope)->left : ROPE(rope)->right);
-  ROPE(rope)->kind += ROPE(rope)->kind < 2;
   return is_sum(earlier) && ((random = random * 6364136223846793005 + 1442695040888963407) >> 32) * LEN(rope) >> 32 < (ROPE(earlier)->kind < 2 ? 1024 : 128);
 }
 // Whether a sum is a rope although its operand keeps growing. To move to a larger buffer takes twice the memory, which there may not be.

@@ -357,7 +357,8 @@ INLINE B may_refer(Address word, P at) {
 typedef u32 Words __attribute__((vector_size(16), aligned(1), may_alias));
 // Appends those that are wanted, and writes all four.
 INLINE u32* append_some(u32* out, Words words, auto wanted) {
-  static constexpr auto orders = [] {
+  // A row across the end of a page would take many times as long to load.
+  alignas(16) static constexpr auto orders = [] {
     std::array<std::array<u32, 4>, 16> orders {};
     for (u32 set = 0; set < 16; set++) for (u32 n = 0, at = 0; n < 4; n++) if (set >> n & 1) orders[set][at++] = 0x03020100 + 0x04040404 * n;
     return orders;

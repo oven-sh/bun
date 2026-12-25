@@ -123,6 +123,26 @@ const CASES = {
       log(await record(socket.resume(), "end", "error"), seen);
     }
   },
+  async bodiesBehindResponsesThatWait() {
+    const page = Buffer.alloc(2e6);
+    const server = http.createServer((request, response) => {
+      if (request.url === "/paused") request.pause();
+      response.end(page);
+    });
+    const path = await listenLocally(server);
+    for (const url of ["/unread", "/unread", "/paused"]) {
+      const [sockets, requests] = [[], []];
+      while (sockets.length < 20) {
+        const socket = net.connect(path).on("error", nothing);
+        socket.write(`PUT ${url} HTTP/1.0\r\nContent-Length: 100000\r\n\r\n${Buffer.alloc(1e5, "x")}`);
+        (sockets.push(socket), requests.push((await once(server, "request"))[0]));
+      }
+      await turn();
+      const whole = requests.filter(request => request.readableLength === 1e5).length;
+      log(whole === (Bun.isStandaloneExecutable && url === "/unread" ? 8 : 20));
+      await Promise.all([...requests.map(request => request.socket), ...sockets].map(each => closing(each.destroy())));
+    }
+  },
   async inputForAnotherProcess() {
     const { promise, resolve } = Promise.withResolvers();
     const server = net.createServer(socket =>

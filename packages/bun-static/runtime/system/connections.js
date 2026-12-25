@@ -12,6 +12,9 @@ const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
 /** With these, a read is as long as one of Bun. */
 const MORE_READS = 7;
+/** Of connections that have made those for a body that nothing reads yet. It stays for as long as the response waits. */
+const MAX_STORING = 8;
+let storing = 0;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
 /** Of requests that wait. Closing makes an error for each at once, and those have to fit into the heap. That always has room for some. */
 const areTooMany = count => count > 2 ** 17 && !$prelude.hasFreeKilobytes(2 * count);
@@ -46,6 +49,7 @@ class NodeHTTPServerSocket {
   #isParsing = false;
   /** A listener that sends the last response at once still gets the body that has come with the head. */
   #readsLeft = 0;
+  #isStoring = false;
   #isStopped = false;
   #isDetached = false;
   #isTunnel = false;
@@ -183,8 +187,10 @@ class NodeHTTPServerSocket {
   }
   #readOn() {
     const isWanted = this.#hasPartialBody && this.#readsBehindShutdown && !this.#isStopped && !this.#passesReads;
-    const bytes = isWanted ? this.#channel?.readOn() : undefined;
+    const stores = !this.#isStoring && this.unsent && this.#duplex?._httpMessage?.req?.readableFlowing === null;
+    const bytes = isWanted && !(stores && storing >= MAX_STORING) ? this.#channel?.readOn() : undefined;
     if (bytes) (this.#readsLeft--, (this.#handle.bytesRead += bytes.length));
+    if (bytes && stores) ((this.#isStoring = true), storing++);
     return bytes;
   }
   #reportParseError(bytes) {
@@ -393,6 +399,7 @@ class NodeHTTPServerSocket {
     const responses = [...(this.#current ? [this.#current] : []), ...this.#waiting];
     [this.#channel, this.#waiting, this.#corked, this.#lost] = [undefined, [], "", 0];
     ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), corkable.delete(this));
+    if (this.#isStoring) storing--;
     for (const response of responses) response.onClosed();
     return (this.updateHold(), this.#server.forget(this), responses);
   }

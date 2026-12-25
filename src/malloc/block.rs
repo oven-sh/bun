@@ -439,7 +439,7 @@ unsafe fn relocate_and_purge(
             while let count @ 1.. = (end - from).min(STEP - from % STEP) {
                 ptr::copy_nonoverlapping(at::<u8>(from), to, count);
                 if count == STEP {
-                    os::discard(from, STEP);
+                    arena::discard(from, STEP);
                 }
                 (from, to) = (from + count, to.add(count));
             }

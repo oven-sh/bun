@@ -328,11 +328,26 @@ static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p)
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
 }
+// Whether the marker would read this address there, if it came from the owner. An array may use any part of its storage.
+OUTLINE B is_in_row(Address word, P at) {
+  P cell = PAGE_START(PAGE_OF(at)->head);
+  if (u32 tag = PAGE_OF(cell)[1].tag) {
+    const Outline& o = ((const Outline*)R_P(program.outlines))[tag];
+    if (o.element_size == sizeof(R)) return true;
+    u64 offset = (u64)(at - cell) % o.element_size;
+    return std::ranges::any_of(std::span((Outline::Step*)R_P(o.steps) + o.fields, o.element_steps), [&](auto step) { return step.offset == offset && follow(at - offset, step) == word; });
+  }
+  Table* t = (Table*)cell;
+  u64 offset = at - (P)t->entries;
+  if (offset >= t->length * sizeof(Entry)) return at == (P)&t->index;
+  return offset % sizeof(Entry) == offsetof(Entry, key) || t->entries[offset / sizeof(Entry)].value == word;
+}
 INLINE B is_whole_value(Address word, P at) { return (u64)at % 8 == 0 && UNTYPED(V, at) == word; }
 // Of an address that a search has read there. False if the page says that it is only part of a number.
 INLINE B may_refer(Address word, P at) {
   if ((u64)at - HEAP >= page_top * PAGE - HEAP) return true;
   const Page& page = PAGE_OF(at)->size ? *PAGE_OF(at) : state.pages[PAGE_OF(at)->head];
+  if (page.bin == OF_WORDS) return is_in_row(word, at);
   return page.bin < OF_VALUES || is_whole_value(word, at);
 }
 typedef u32 Words __attribute__((vector_size(16), aligned(1), may_alias));

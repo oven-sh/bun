@@ -645,6 +645,8 @@ INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <=
 // The same for a cell that need not start a page, however long it is.
 OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
 INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
+// For large storage in which numbers may lie between the references: the elements of an array with that tag, or a Table if it is 0.
+INLINE void note_rows(P p, u32 tag) { PAGE_OF(p)->bin = OF_WORDS, PAGE_OF(p)[1].tag = tag; }
 static B has_only_numbers(P array);
 INLINE StorageKind kind_of_elements(P list);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
@@ -652,6 +654,7 @@ INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   StorageKind kind = is_typed ? OF_NUMBERS : kind_of_elements(array);
   if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
   P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed), size, is_typed * size);
+  if (kind == OF_WORDS) note_rows(p, TAG(array));
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {

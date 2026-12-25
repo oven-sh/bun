@@ -419,7 +419,7 @@ struct Program {
 template<typename T> struct VectorOf { T* items; u64 length, capacity; };
 typedef VectorOf<u32> Vector;
 typedef struct Page {
-  // In a large cell 0, or OF_VALUES in its head.
+  // In a large cell 0, but its head may have OF_VALUES, or OF_WORDS if it has rows. No small cell has one of those.
   u8 bin;
   // In a string of at least HUGE_TEXT characters.
   B starts_view : 1;
@@ -437,8 +437,8 @@ typedef struct Page {
   // Marked cells.
   i16 used;
   union { u32 carved, head; };
-  // The second page of a string has "copied". See "name_without_owner".
-  union { u32 next, count, copied; };
+  // The second page of a string has "copied". See "name_without_owner". For "tag", see "note_rows".
+  union { u32 next, count, copied, tag; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
 constexpr u64 CARD = 128, CARDED = std::bit_ceil(std::max(UPPER, UPPER_END)), CARDS = STATE - CARDED / CARD;

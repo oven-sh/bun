@@ -193,6 +193,12 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
     ["open"],
     () => inFrame("const all = [];", `all.push(number, "s" + n);`, "String(all[n]).length"),
   ],
+  [
+    "numbers in the rows of an array",
+    ["closed", "open"],
+    () => inFrame("const rows = [];", `rows.push({ name: "s" + n, number });`, "rows[n].name.length + rows[n].number"),
+  ],
+  ["numbers in a dictionary", ["closed"], () => inFrame("const all = {};", `all["s" + n] = number;`, `all["s" + n]`)],
 ];
 
 async function run(cwd: string, ...cmd: string[]) {

@@ -202,7 +202,9 @@ template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key ke
 // A table of the heap with room for MANY_KEYS has a word behind its entries: how many of them are known to ascend.
 #define ASCENDING_ENTRIES(t) UNTYPED(u32, (P)((t)->entries + (t)->capacity))
 INLINE Table* table_alloc(u64 capacity, u64 seen) {
-  Table* t = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry) + 4 * (capacity >= MANY_KEYS));
+  u64 size = sizeof(Table) + capacity * sizeof(Entry) + 4 * (capacity >= MANY_KEYS);
+  Table* t = (Table*)alloc(size);
+  if (size > MAX_SMALL) note_rows((P)t, 0);
   *t = Table { 0, capacity, 0, seen };
   if (capacity >= MANY_KEYS) ASCENDING_ENTRIES(t) = 0;
   return t;

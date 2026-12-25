@@ -2742,6 +2742,31 @@ describe.concurrent("an .oxlintrc.json", () => {
     expect(problems).toEqual(["a.js:1:1 no-var"]);
   });
 
+  test("reportUnusedDisableDirectives follows extends, local options, and CLI flags", async () => {
+    const files = {
+      "a.js": "// oxlint-disable-next-line no-var\nexport const a = 1;\n",
+      "base.json": JSON.stringify({ options: { reportUnusedDisableDirectives: "error" } }),
+      "shared.json": JSON.stringify({ extends: ["./base.json"] }),
+      "off.json": JSON.stringify({ options: { reportUnusedDisableDirectives: "off" } }),
+    };
+    const config = { extends: ["./off.json", "./shared.json"] };
+    const inherited = await lint({ ...files, ".oxlintrc.json": JSON.stringify(config) }, ["a.js"]);
+    expect(inherited.problems).toEqual(["a.js:1:1 -"]);
+    expect(inherited.exitCode).toBe(1);
+
+    const local = {
+      ...files,
+      ".oxlintrc.json": JSON.stringify({ ...config, options: { reportUnusedDisableDirectives: "off" } }),
+    };
+    const disabled = await lint(local, ["a.js"]);
+    expect(disabled.problems).toEqual([]);
+    expect(disabled.exitCode).toBe(0);
+
+    const cli = await lint(local, ["--report-unused-disable-directives-severity=warn", "a.js"]);
+    expect(cli.problems).toEqual(["a.js:1:1 -"]);
+    expect(cli.exitCode).toBe(0);
+  });
+
   test("`options` are rejected in a nested config, and apply from an extended config", async () => {
     const warns = { categories: { correctness: "off" }, rules: { "no-var": "warn" } };
     const nested = await lint({

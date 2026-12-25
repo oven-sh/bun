@@ -1,6 +1,7 @@
 ARGUMENTS library.js open/arrays.js
 AsyncGenerator open/parts.js prelude.js
 EntrySteps open/parts.js prelude.js
+FinalizationRegistry open/targets.js open/weak.js
 Generator open/generators.js prelude.js
 Global open/webassembly.js wasm.js
 HostSteps host.js open/library.js
@@ -16,6 +17,7 @@ Segments open/node.js text.js
 SetSteps open/iterators.js prelude.js
 TYPE_NAMES open/parts.js open/webassembly.js
 WeakMap library.js open/parts.js
+WeakRef open/targets.js open/weak.js
 WeakSet library.js open/parts.js
 abortSignal open/events.js open/signals.js
 acceptClasses open/host.js open/system.js
@@ -34,7 +36,7 @@ awaitingPositions open/parts.js open/traces.js
 beforeHandOver loop.js open/system.js
 beforeNewDelay loop.js open/system.js
 beforeQuestion host.js open/system.js
-beforeServing host.js open/system.js
+beforeServing host.js open/system.js open/targets.js
 beforeSwitch host.js open/system.js
 bind open/objects.js prelude.js spelled/resources.js
 builtinAt host.js open/host.js open/signals.js
@@ -42,12 +44,14 @@ callInEngine open/host.js open/system.js
 callTimer loop.js open/system.js
 callerOf open/webassembly.js prelude.js
 callers open/webassembly.js prelude.js
+callsOf open/targets.js open/weak.js
 changeMirrored open/host.js open/system.js
 checkAttached library.js open/arrays.js
 cloneLeaf open/node.js open/utilities.js
 clonePlainly open/node.js open/parts.js
 closeSteps open/iterators.js prelude.js
 closeUpstream collections.js open/parts.js
+collectTargets open/targets.js open/weak.js
 contextOfTimer loop.js open/system.js
 controllerInEngine open/events.js open/signals.js
 converted open/webassembly.js spelled/data.js spelled/zlib.js
@@ -70,9 +74,10 @@ evaluateText evaluator/entry.js open/host.js
 fieldsOfDescriptor open/objects.js open/system.js
 filled open/arrays.js prelude.js
 filteredSteps collections.js open/parts.js
+finalize open/targets.js open/weak.js
 findLeads open/parts.js prelude.js
 finishPattern open/parts.js open/utilities.js
-finishTurn loop.js open/system.js
+finishTurn loop.js open/system.js open/targets.js
 firstNames open/objects.js prelude.js
 firstSteps collections.js open/parts.js
 flagsToSend host.js open/host.js
@@ -80,6 +85,7 @@ flattenedSteps collections.js open/parts.js
 flavorOf host.js open/host.js
 followsProtocol open/parts.js open/patterns.js regexp.js
 forgetContexts host.js open/system.js
+forgetEntry open/targets.js open/weak.js
 formerExports open/host.js open/system.js
 framesOf open/parts.js open/traces.js prelude.js
 functionOfText evaluator/entry.js open/host.js
@@ -160,6 +166,7 @@ leastSweep host.js open/parts.js
 lengthOfAny open/arrays.js prelude.js
 lifted open/parts.js prelude.js
 link open/webassembly.js prelude.js
+linkTo open/targets.js open/weak.js
 listOf open/arrays.js prelude.js
 listedBy host.js open/parts.js
 listenersChanged open/events.js open/signals.js
@@ -168,6 +175,7 @@ local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
 mayInheritOptions files.js open/host.js
+mayLoopWait loop.js open/targets.js
 memberForCaller open/replaced.js prelude.js
 memberForEngine open/host.js open/system.js
 monitorError node.js open/events.js
@@ -222,6 +230,7 @@ refuseIfSealed open/host.js open/parts.js
 registeredSymbol host.js open/parts.js
 rejectModule open/system.js prelude.js
 rejectionOf open/parts.js prelude.js
+releaseLinks open/targets.js open/weak.js
 removeAbortAlgorithm open/events.js open/signals.js
 removeTimeout loop.js open/system.js
 reparentVersion open/objects.js open/system.js
@@ -232,6 +241,7 @@ reportFromListener open/events.js open/signals.js
 reportRejections loop.js open/system.js
 resolvePromise open/library.js prelude.js
 restOf host.js open/parts.js
+reviewTargets open/targets.js open/weak.js
 reviveAll library.js open/json.js
 runAnnouncedTick loop.js open/system.js
 runInOwnContext loop.js open/system.js
@@ -250,8 +260,10 @@ serveOwnTask host.js open/system.js
 serveTick host.js open/system.js
 setLastIndex open/patterns.js regexp.js
 setRejection open/parts.js prelude.js
+setWatchLimits open/targets.js open/weak.js
 settle open/parts.js prelude.js
 settleMember open/objects.js open/system.js
+settledExport open/objects.js open/system.js
 sharedArguments library.js open/host.js
 show host.js open/host.js
 showTo host.js open/host.js
@@ -292,6 +304,7 @@ valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js
 warnOfLeak node.js open/events.js open/system.js
 watchLeads open/parts.js prelude.js
+watchOf open/targets.js open/weak.js
 watchedEnvironment library.js open/host.js open/parts.js
 weakTargetOf host.js open/system.js
 wrap open/objects.js prelude.js

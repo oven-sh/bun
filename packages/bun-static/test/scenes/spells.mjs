@@ -5,8 +5,6 @@ import { existsSync, readFileSync } from "node:fs";
 import { connect, createServer } from "node:net";
 
 const [kind, owner, port, directory] = process.argv.slice(2);
-const ofEngine = owner !== "none" && new Function("/* bun:jsc */ return (f, time) => void setTimeout(f, time)")();
-const later = owner === "engine" ? ofEngine : setTimeout;
 const end = result => (console.log(result), process.exit());
 const url = `http://127.0.0.1:${port}`;
 // The server makes this file when it has sent the answer.
@@ -37,14 +35,32 @@ async function chain(step) {
     (Bun.sleepSync(50), await next);
   }
 }
+/** One for which the kernel keeps most of that unread. Its buffer does not always grow, least of all once the engine has started. */
+async function connectedWithRoomFor(size) {
+  for (let n = 0; n < 20; n++) {
+    const socket = await connected();
+    await ask(socket, 2e7);
+    const answer = ask(socket, size, mark + n);
+    do Bun.sleepSync(100);
+    while (!existsSync(mark + n));
+    const [from, to] = [socket.localPort, +port].map(port => port.toString(16).padStart(4, "0"));
+    const row = new RegExp(`:${from} \\w+:${to} 01 \\w+:(\\w+)`, "i");
+    const queued = parseInt(row.exec(readFileSync("/proc/net/tcp", "utf8"))?.[1], 16);
+    await answer;
+    if (queued >= size / 2) return socket;
+    socket.destroy();
+  }
+  throw Error("the buffer does not grow");
+}
+
+const roomy = kind === "a large answer" && (await connectedWithRoomFor(7e5));
+const ofEngine = owner !== "none" && new Function("/* bun:jsc */ return (f, time) => void setTimeout(f, time)")();
+const later = owner === "engine" ? ofEngine : setTimeout;
 
 await {
   async "a large answer"() {
-    const socket = await connected();
-    // The buffers of the kernel grow.
-    await ask(socket, 2e7);
     await Bun.sleep(1);
-    busyUntil(() => existsSync(mark), ask(socket, 7e5, mark));
+    busyUntil(() => existsSync(mark), ask(roomy, 7e5, mark));
   },
   async "many answers"() {
     const sockets = [];

@@ -2,6 +2,7 @@ import { once } from "node:events";
 import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import net from "node:net";
+import { Readable } from "node:stream";
 import tls from "node:tls";
 import zlib from "node:zlib";
 import { peak } from "./peak.mjs";
@@ -51,6 +52,7 @@ async function readForClient(count, stall) {
 }
 
 const [SIZED, CHUNKED] = ["Content-Length: 9000000\r\n\r\n", "Transfer-Encoding: chunked\r\n\r\nfffff\r\n"];
+const readers = [];
 /** How many of 300 requests are sent while no body ends. */
 async function downloads(rest, least, use) {
   const [accepted, kept] = [[], []];
@@ -61,7 +63,7 @@ async function downloads(rest, least, use) {
   const send = () =>
     fetch(url)
       .then(
-        response => (kept.push(response), use(response)),
+        response => (kept.push(name === "abandoned" || response), use(response)),
         error => kept.push(error),
       )
       .catch(nothing);
@@ -70,11 +72,13 @@ async function downloads(rest, least, use) {
   for (let turns = 0; turns < 100; turns++) await new Promise(setImmediate);
   const count = accepted.length;
   for (const socket of accepted) socket.destroy();
+  for (const reader of readers) reader.cancel().catch(nothing);
   while (kept.length < 300) await new Promise(setImmediate);
   for (const socket of accepted) socket.destroy();
   return count;
 }
 const drain = response => response.body.pipeTo(new WritableStream());
+const peek = response => response.body.getReader().read();
 
 const cases = {
   whole: () => downloads(SIZED + "x", 256, response => response.bytes()),
@@ -90,8 +94,28 @@ const cases = {
     downloads(SIZED + "x", 300, async response => {
       for await (const _ of response.body) break;
     }),
-  abandoned: () => downloads(SIZED + bytes, 300, response => response.body.getReader().read()),
-  events: () => downloads(CHUNKED + "x", 300, drain),
+  abandoned: () => downloads(SIZED + bytes, 300, peek),
+  lagging: () =>
+    downloads("Connection: close\r\nContent-Length: 900000\r\n\r\n" + bytes.subarray(0, 900000), 300, peek),
+  wrapped: () => downloads(SIZED + "x", 300, response => Readable.fromWeb(response.body).on("error", nothing)),
+  stalled: () =>
+    downloads(SIZED + bytes + bytes, 256, ({ body }) => (readers.push(body.getReader()), readers.at(-1).read())),
+  events: () => downloads(CHUNKED + "x", 256, drain),
+  /** How many of 300 loops get one of the first 900 responses. */
+  async fair() {
+    const answer = socket =>
+      socket.on("error", nothing).once("data", () => socket.write("HTTP/1.1 200 OK\r\n" + SIZED));
+    const url = `http://${host}:${(await listen(net.createServer(answer))).port}`;
+    const served = [];
+    await times(300, async n => {
+      for (let next = fetch(url); next;) {
+        const { body } = await next;
+        next = served.push(n) < 900 && fetch(url);
+        body.cancel();
+      }
+    });
+    return new Set(served.slice(0, 900)).size;
+  },
   servers: () => mostInTurn(true),
   clients: () => mostInTurn(false),
   /** How many events a busy connection has during 600 steps of handshakes, while a timer is always due. */

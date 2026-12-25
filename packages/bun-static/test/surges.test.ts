@@ -31,20 +31,23 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     test("connections that leave during their handshakes hold up no other", async () => {
       expect(await run(["./surges", "leaving", tier])).toBe(100);
     }, 60_000);
-    test.each(["whole", "chunked", "piped"])(
+    test.each(["whole", "chunked", "piped", "stalled", "events"])(
       "a download counts as a request while it is read: %s",
       async name => {
         expect(await run(["./surges", name, tier])).toBe(256);
       },
       60_000,
     );
-    test.each(["unread", "released", "cancelled", "abandoned", "events"])(
-      "no request waits for a body that may never end: %s",
+    test.each(["unread", "released", "cancelled", "abandoned", "lagging", "wrapped"])(
+      "no request waits for a body that has no reader, or is short: %s",
       async name => {
         expect(await run(["./surges", name, tier])).toBe(300);
       },
       60_000,
     );
+    test("a new request does not pass those that wait", async () => {
+      expect(await run(["./surges", "fair", tier])).toBe(300);
+    }, 60_000);
     test.each(["files", "zlib", "crypto"])(
       "the results of %s are not all in the heap at once",
       async name => {

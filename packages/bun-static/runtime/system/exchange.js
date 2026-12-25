@@ -151,6 +151,9 @@ class Link {
   dozer;
   /** How many sweeps there have been since the body was last read. */
   sweeps = 0;
+  hasTurn = false;
+  /** A WeakRef of the exchange, if that could free the turn by reading ahead. */
+  laggard;
   /** When its request or its rest ends, and when the timer looks at that. Most requests leave the timer as it is. */
   #until = Infinity;
   #alarm = Infinity;
@@ -189,8 +192,8 @@ class Link {
   }
   rest(pool, lifetime) {
     if (this.socket.isClosed || this.#deferred.length) return this.close();
-    [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
-    this.socket.expect(false);
+    [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
+    (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
@@ -206,7 +209,7 @@ class Link {
     return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
-    (this.#leave(), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
+    (this.#leave(), offerTurn(this), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
     if (!links.size) sweeper = clearTimeout(sweeper);
   }
 }
@@ -332,15 +335,43 @@ function sweep() {
   const neglected = [...links].filter(link => link.missed || link.user?.isNeglected);
   const start = $prelude.clock(1);
   if (neglected.map(link => ++link.sweeps).some(n => n > 1 && !(n & (n - 1)))) $prelude.collect();
+  // Bun may have read those to their ends, or collected their readers.
+  for (const link of neglected) if (link.sweeps > 2) offerTurn(link);
   const time = Math.max(SWEEP_TIME, 200 * ($prelude.clock(1) - start));
   sweeper = neglected.length ? inBackground(sweep, time) : undefined;
 }
 
-/** Those whose response or body is awaited, and those that wait for their turn. */
+/** As in Bun, a request has a turn until its response, and then its link has one from a read of the body until the reader lets go. */
 let waiting = 0;
 const queued = [];
 function startQueued() {
-  while (queued.length && waiting < MAX_WAITING) queued.shift().hear("turn");
+  while (queued.length && waiting < MAX_WAITING) queued.shift().hear("start");
+}
+function takeTurn(holder) {
+  if (holder && !holder.hasTurn) (waiting++, (holder.hasTurn = true));
+}
+/** If the program reads at once, no other starts. */
+function offerTurn(holder) {
+  if (!holder?.hasTurn) return;
+  (waiting--, (holder.hasTurn = false));
+  if (queued.length) $prelude.soon(startQueued);
+}
+const [LEAST_STALL, MAX_AHEAD] = [100, 2 ** 20];
+let [leastStall, queueTimer] = [LEAST_STALL];
+/** If the queue stands still, the readers that have the turns may be garbage. Or Bun, which pauses later, has all of their bodies. */
+function watchQueue(time = leastStall) {
+  if (queueTimer || !queued.length) return;
+  const first = queued[0];
+  queueTimer = inBackground(() => {
+    queueTimer = undefined;
+    if (![...links].some(link => link.hasTurn && link.missed)) return;
+    if (queued[0] !== first) return watchQueue();
+    const start = $prelude.clock(1);
+    $prelude.collect();
+    leastStall = Math.max(LEAST_STALL, 20 * ($prelude.clock(1) - start));
+    if (time < SWEEP_TIME) watchQueue(2 * Math.max(time, leastStall));
+    links.forEach(link => link.hasTurn && link.laggard?.deref()?.readAhead());
+  }, time);
 }
 
 const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3, 4, 5, 6];
@@ -385,6 +416,7 @@ class Exchange {
   /** Of the body, as it was sent. */
   unread = [];
   unreadSize = 0;
+  maxUnread = MAX_UNREAD;
   received = 0;
   source;
   decoder;
@@ -412,6 +444,7 @@ class Exchange {
   isCutShort;
   hasBody;
   hasTurn;
+  isQueued;
   /** Whether the handshake calls a function of the program. */
   callsCheck;
   proxy;
@@ -528,21 +561,19 @@ class Exchange {
     return !this.isSent && !this.streams && !this.source && !this.callsCheck;
   }
   turn() {
-    if (waiting >= MAX_WAITING) return queued.push(this);
-    (this.takeTurn(), this.connect(true));
+    if (waiting < MAX_WAITING && !queued.length) return this.start();
+    // Those that have the turns may not keep the process alive.
+    (queued.push(this), (this.isQueued = true), $prelude.hold(1), watchQueue());
   }
-  takeTurn() {
-    if (!this.hasTurn) (waiting++, (this.hasTurn = true));
+  leaveQueue() {
+    if (this.isQueued) ((this.isQueued = false), $prelude.hold(-1));
+  }
+  start() {
+    (this.leaveQueue(), takeTurn(this), this.connect(true));
   }
   endTurn() {
     if (this.hasTurn) (waiting--, (this.hasTurn = false));
-    startQueued();
-  }
-  /** Only the program can move this on. If it reads at once, no other starts. */
-  offerTurn() {
-    if (!this.hasTurn) return;
-    (waiting--, (this.hasTurn = false));
-    if (queued.length) $prelude.soon(startQueued);
+    (this.leaveQueue(), startQueued());
   }
   connect(mayReuse) {
     const [{ url, unix, proxies, pool }, { keepsAlive }] = [this.plan, this];
@@ -658,7 +689,7 @@ class Exchange {
     // The body could not be decoded.
     if (this.failure && link.pool) link.close();
     if (this.upload && this.coding && this.unreadSize && !this.decoder) this.decodeFirstPiece();
-    if (this.link?.user && (this.unreadSize > MAX_UNREAD || (this.upload && this.decoder?.hasMore))) this.pause();
+    if (this.link?.user && (this.unreadSize > this.maxUnread || (this.upload && this.decoder?.hasMore))) this.pause();
   }
   /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
   pause() {
@@ -690,7 +721,18 @@ class Exchange {
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
-    (link.allow(0), this.offerTurn());
+    link.allow(0);
+    if (link.hasTurn) this.noteReader();
+  }
+  noteReader() {
+    const { link, left } = this;
+    takeTurn(link);
+    if (!link?.missed || 2 * waiting < MAX_WAITING) return;
+    if (left === Infinity || this.unreadSize + left <= MAX_AHEAD) link.laggard ??= new WeakRef(this);
+    watchQueue();
+  }
+  readAhead() {
+    if (this.isPaused && this.link?.missed && this.unreadSize <= MAX_AHEAD) ((this.maxUnread = MAX_AHEAD), this.wake());
   }
   /** Whether nothing waits for the body. */
   get isNeglected() {
@@ -819,7 +861,7 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => (this.hold(false), this.offerTurn());
+    this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
     this.source.onWaitForEnd = () => {
       if (this.failure) this.endSoon();
       if (this.link?.dozer) this.wake();
@@ -836,7 +878,7 @@ class Exchange {
         !!this.firstURL,
       ),
     );
-    if (this.stage !== DONE) this.offerTurn();
+    if (this.stage !== DONE) offerTurn(this);
     if (status === 101 && this.streams) this.startUpload();
   }
   follow(status, location, isClean) {
@@ -969,10 +1011,6 @@ class Exchange {
     if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
     return this.coding ? this.decode(bytes) : bytes;
   }
-  /** Any other body may be a stream of events, which no request should wait for. */
-  get shouldEnd() {
-    return this.source.isConsumed || (!this.isChunked && this.left < Infinity);
-  }
   get hasDecoded() {
     return !!(this.firstPiece || this.decoder?.hasMore);
   }
@@ -994,7 +1032,7 @@ class Exchange {
       return this.fail(this.decodingError(), true);
     }
     if (link) sweeper ??= inBackground(sweep, SWEEP_TIME);
-    if (link && isAsked) link.sweeps = 0;
+    if (link && isAsked) ((link.sweeps = 0), (this.maxUnread = MAX_UNREAD), source.lock && this.noteReader());
     if (link?.user === this) this.hold(!!source.lock);
     if (this.unreadSize || this.hasDecoded || !source.accepts()) return;
     if (this.stage === DONE) {
@@ -1005,7 +1043,6 @@ class Exchange {
     }
     if (link?.missed) this.wake();
     else if (this.link && this.isPaused) this.resume();
-    if (this.link?.user === this && source.lock && this.shouldEnd) this.takeTurn();
   }
   endSoon() {
     react(SETTLED, () => this.deliver());

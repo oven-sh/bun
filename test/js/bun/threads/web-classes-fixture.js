@@ -158,6 +158,21 @@ const cases = {
     );
   },
 
+  async "URL does not bring back the last of its searchParams"() {
+    const url = new URL("https://example.com/");
+    const params = url.searchParams;
+    await whileChanging(
+      step => (url.hash = "#" + step),
+      async () => {
+        for (let step = 0; step < STEPS; step++) {
+          params.set("a", "1");
+          params.delete("a");
+          same([params.size, url.search], [0, ""]);
+        }
+      },
+    );
+  },
+
   async "URL has one searchParams"() {
     const href = "a:?" + times(50, it => `k${it}=v`).join("&");
     await isMadeOnce(

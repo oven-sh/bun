@@ -228,6 +228,21 @@ describe.skipIf(!hasTier).each(["linker", "bundler"])("without the %s, no module
     const { source } = await flatten(join(directory, "main.cjs"), true, { without: [without] } as never, {});
     expect(source).not.toContain("__mainModule");
   });
+  test.each([
+    [PACKAGE, `require("path"); Object.assign(module, { exports: 1 });`],
+    [
+      "own.js",
+      `(define => define((require, exports, module) => (module.exports = 1)))(f => f(require, exports, module));`,
+    ],
+  ])("%s with %s, where a tree has members of the same names", async (path, text) => {
+    using directory = tempDir("bun-static-module-objects", {
+      "main.cjs": `console.log(require("./${path}"), tree => [tree.parent, tree.children]);`,
+      [path]: text,
+    });
+    const { source } = await flatten(join(directory, "main.cjs"), true, { without: [without] } as never, {});
+    // The linker makes them for any use of `module` in the program's own files.
+    expect(source.includes("__mainModule")).toBe(without === "bundler" && path !== PACKAGE);
+  });
   test("a list of words", async () => {
     using directory = tempDir("bun-static-module-objects", {
       "main.cjs": `console.log(["process.mainModule"], require("node:vm").runInNewContext("1"));`,
@@ -235,6 +250,17 @@ describe.skipIf(!hasTier).each(["linker", "bundler"])("without the %s, no module
     const { source } = await flatten(join(directory, "main.cjs"), true, { without: [without] } as never, {});
     expect(source).not.toContain('defineProperty(process, "mainModule"');
   });
+});
+
+test.skipIf(!hasTier)("a repeated require does not search the children again", async () => {
+  using directory = tempDir("bun-static-module-objects", {
+    "main.cjs": `let searches = 0;
+      for (const key of ["indexOf", "includes"]) module.children[key] = function (m) { return (searches++, [][key].call(this, m)); };
+      for (let n = 0; n < 100; n++) require("pk");
+      console.log(searches < 2, module.children.length);`,
+    [PACKAGE]: `module.exports = 1;`,
+  });
+  expect(await buildAndRun(`${directory}`, "main.cjs", "--without linker")).toMatchObject({ stdout: "true 1\n" });
 });
 
 test.skipIf(!hasTier || isASAN)("a long line is searched for members in linear time", async () => {

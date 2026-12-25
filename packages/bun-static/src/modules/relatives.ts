@@ -38,7 +38,7 @@ const IS_TEST = /^(Unary|Binary|If|While|DoWhile|For|Switch|Expression)(Expressi
 const TAKES_KEY = /(\bdefineProperty|\b__defProp\d*|\.hasOwn|[hH]asOwn\w*\.call|\.getOwnPropertyDescriptor)$/;
 const PASSES_REQUIRE = /(?<!factory|function ?\w*)\((?:[^()\n]*, )?_*require(Value\d*\(\))?[,)](?! =>)/;
 /** As in AOT, code from a string only finds the main module if the program names it or an evaluator. */
-const SHOWS_MAIN = /\b(eval|(?<!instanceof )Function|runIn\w+|mainModule|_*require\.main)\b/g;
+const SHOWS_MAIN = /\b(eval|Function|runIn\w+|mainModule|_*require\.main)\b/g;
 /** Not a string that is only the name, as in a list of words. */
 const USES_MAIN =
   /process\.mainModule\b(?<!["'`]process\.mainModule(?=["'`]))|(?<=(eval\)?|Script|runIn\w+)\(.)process\.mainModule\b/g;
@@ -52,7 +52,8 @@ const SEEMS_MODULE = /(?:[mM]od(?:ule)?\d*|[pP]arent|[mM]ain|[cC]aller|(?<![\w$.
 const NAMES_MODULE = /(?:[mM]od(?:ule)?\d*|[cC]aller)\??\.(?!exports\b)[\w.?]+(?:\((?:"[^"\\]*"\))?)?/g;
 const DEFINES_LOAD = /^ +(static |async )*require\(.{0,200}\) \{$/m;
 /** After a dot, as a string, or in a pattern. */
-const spelling = (key: string) => RegExp(`\\.${key}\\b|"${key}"|\\b${key}\\b[^{}\n]{0,200}\\}( =|\\))`);
+const spelling = (key: string) =>
+  RegExp(`\\.${key}\\b|(?<!require\\(|from )"${key}"|\\b${key}\\b[^{}\n]{0,200}\\}( =|\\))`);
 const SPELLS_MEMBER = spelling(MEMBERS.source.slice(1, -1));
 const MEETS_SCRIPT = /\bfilename\)? [=!]==? process\.argv\[1\]|argv\[1\] [=!]==? [\w$.?()]*\bfilename\b/;
 /** Not what computed.ts adds to a `require` that is passed on. */
@@ -164,7 +165,8 @@ export class Relatives {
   #spellingsNear(path: string, isHandedUp: boolean) {
     const { requests, textOf } = this.family;
     const homes = (this.#homes ??= Map.groupBy(requests.keys(), homeOf));
-    const below = (from: string) => requests.get(from)?.map(({ file }) => file) ?? [];
+    const isReal = (file: string) => requests.has(file) && (isOwn(path) || !isOwn(file));
+    const below = (from: string) => requests.get(from)?.flatMap(({ file }) => (isReal(file) ? file : [])) ?? [];
     const near = new Set([path, ...below(path), ...below(path).flatMap(below)].map(homeOf));
     return Array.from(new Set([undefined, ...near, ...this.#parentsOf(path)]), place => {
       const isFar = !isOwn(path) && !isHandedUp && !near.has(place);
@@ -264,6 +266,8 @@ export class Relatives {
     const text = (n: Node) => source.slice(n.start, n.end);
     const [seen, edits] = [new Map<unknown, Set<string>>(), new Map<Node, Edit[]>()];
     const work: [Node, Value][] = [];
+    /** Those that are called `module`. */
+    const parameters: { param: Node; at: number }[] = [];
     const isNew = (at: Node | Var | boolean, value: Value) => {
       const [known, key] = [seen.getOrInsert(at, new Set()), Object.values(value).join()];
       return !known.has(key) && known.add(key);
@@ -351,6 +355,10 @@ export class Relatives {
       if (/^__withRequire\d*$/.test(callee.name)) return;
       const [fn, given] = [functionOf(keyIn(callee) === "call" ? callee.object : callee), argumentsOf(call)];
       const [at, vars] = [given.indexOf(n), fn && [...fn.fn.scope.vars.values()]];
+      // Among the forms of UMD, `factory(require, exports, module)` calls a function of the same file.
+      const isFactory = !fn && callee.v?.kind === "param" && /^exports\d*$/.test(given[at - 1]?.name);
+      const takers = isFactory ? parameters.filter(found => found.at === at) : [];
+      if (takers.length) return takers.forEach(({ param }) => bind(param, value));
       if (!fn || at < 0 || [...given, ...fn.params].some(other => /^(Spread|Rest)/.test(other.type))) lose(value);
       else if (vars.some((v: Var) => v.kind === "arguments" && v.refs.length)) lose(value);
       if (fn?.params[at]) bind(fn.params[at], value);
@@ -378,6 +386,7 @@ export class Relatives {
     };
     const visit = (n: Node) => {
       if (!matters(n)) return;
+      n.params?.forEach((param: Node, at: number) => /^module\d*$/.test(param.name) && parameters.push({ param, at }));
       const type = n.written ? undefined : kindOf(n);
       if (type) flow(n, { type, path, route: "" });
       else if (this.namesMain(n, n.parent, path)) takeMain(n);

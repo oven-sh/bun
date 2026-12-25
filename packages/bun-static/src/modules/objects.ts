@@ -11,10 +11,14 @@ import { loaderDeclarations, loaderFor } from "./output";
 import { evaluatesModule, isTested, MAX_WRITTEN, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 import { sectionsOf, type Section } from "./sections";
 
+/** A `require` in a function runs often, so this remembers where it has found the child. */
+const ADOPT = `var list = parent?.children;
+  if (list && list[at] !== mod && (at = list.indexOf(mod)) < 0) at = list.push(mod) - 1;
+  `;
 /** Only a file that is described has a `make`, or is given a parent. */
-const helperFor = (hasChildren: boolean) => `(cb, make, mod) => (parent) => {
+const helperFor = (hasChildren: boolean) => `(cb, make, mod${hasChildren ? ", at = 0" : ""}) => (parent) => {
   if (!mod) try { cb((mod = make ? make(parent) : { exports: {} }).exports, mod, mod); } catch (error) { mod = undefined; throw error; }
-  ${hasChildren ? "if (parent?.children && !parent.children.includes(mod)) parent.children.push(mod);\n  " : ""}return mod.exports;
+  ${hasChildren ? ADOPT : ""}return mod.exports;
 }`;
 const DECLARES_PROCESS = /^(var|let|const|class|(async )?function\*?) ([\w$]+, )*process(?![\w$])(?! = __require\()/m;
 const isLoader = (n: Node) => n.name === "__require" || /^__requireValue\d*$/.test(n.callee?.name);

@@ -22,6 +22,12 @@ describe.concurrent.skipIf(!hasTier || isASAN)("headroom", () => {
       expect(await run(cwd, ["./main", name], { BUN_STATIC_MEMORY_MB: "195" }), name).toBeLessThan(195);
   }, 600_000);
 
+  test("a move is not cut short while its list fits", async () => {
+    using cwd = tempDir("bun-static-headroom", {});
+    await build(cwd, "thinned", "inference");
+    expect(await run(cwd, ["./main"], { BUN_STATIC_MEMORY_MB: "145" })).toBeLessThan(45);
+  }, 600_000);
+
   test("a field does not keep its line of JSON", async () => {
     using cwd = tempDir("bun-static-headroom", {});
     await build(cwd, "fields", "parts");

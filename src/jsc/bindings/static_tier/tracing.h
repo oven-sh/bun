@@ -401,7 +401,8 @@ struct Marker {
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
   u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? memory_to_spare() : PLENTY;
-  u64 max_places = upper_size ? 1 : std::min(state.used_pages * PAGE / 16, room_for_lists / 8 + 1);
+  // Without all places, few pages can be emptied. So those may take three quarters of what is left.
+  u64 max_places = upper_size ? 1 : std::min(state.used_pages * PAGE / 16, room_for_lists * 3 / 8 + 1);
   u32 *places = reason & MOVING ? (u32*)Scratch::malloc(max_places * sizeof(u32)) : 0, *end_of_places = places;
   u64* pin_bits = reason & MOVING ? new_bits() : 0;
   List<u32> hashed_tables, views;

@@ -132,6 +132,16 @@ const CASES = {
     await sleepAgain();
     [globalThis.unread, rows] = [rows, []];
   },
+  async "falls asleep again soon after a timer"() {
+    await sleep();
+    const before = asleep();
+    // This is too little work to pay for a rest, which would only come after 30 seconds.
+    for (let n = 0; n < rows.length * 0.75; n++) assert(rows[n].tags[0] + rows[n].place.line + rows[n].name.length);
+    assert(asleep() < before * 0.6);
+    const end = performance.now() + 20_000;
+    for (; asleep() < before * 0.9; await pause()) assert(performance.now() < end);
+    while (drowsy() > before * 0.2) await pause();
+  },
   async "keeps what dormant owners have open"() {
     const streams = Array.from({ length: 50 }, () => createGzip());
     await Promise.all(streams.map(stream => new Promise(done => stream.write("abc", done))));

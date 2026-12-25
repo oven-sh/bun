@@ -51,6 +51,10 @@ class Dormancy {
   // Where compressing goes on.
   u64 next_page = 0, next_bunk = 0, last_split = 0;
   f64 next_slice = 0;
+  // See "until_nap". The pages that the last rest has left asleep, or 0 if no nap is left, and those that it has left in use. Then the last look: its time, that of the thread, and the pages that slept.
+  u64 sleepers_at_rest = 0, used_at_rest = 0;
+  struct { f64 time, work; u64 sleepers; } last_look {};
+  B is_napping = false;
   // In terms of "earned": when all waking is paid for, since when some page has been dormant, and when the last rest was.
   f64 paid_at = -INFINITY, dormant_since = 0, last_rest = 0;
   // The pages that fell asleep at the second of those, and the most that have been dormant since.
@@ -274,7 +278,7 @@ class Dormancy {
     for (u64 n = from, first; (first = n) < to; n++) {
       while (n < to && stages[n] == DORMANT) n++;
       if (n > first && !hide(first, n)) wake(first, n);
-      if (n < to && stages[n]) wake(n, n + 1), paid_at += PAGE_COST;
+      if (n < to && stages[n]) wake(n, n + 1), paid_at += PAGE_COST, sleepers_at_rest -= !!sleepers_at_rest;
     }
   }
   void compress(u64 count) {
@@ -300,10 +304,11 @@ class Dormancy {
     // The program or the runtime may look at what these have found. What a rest would release can wait.
     if (reason & (COMPLETELY | SHELVING) || (reason & (FOR_OWNERS | ON_REQUEST) && !is_resting) || question || symbol_search || is_pressed || is_crowded()) return true;
     if (STRESSING) return !stress.below(16);
+    if (is_napping && !was_doubtful) return false;
     // The program has been at work among them, so the others may well have died. Taking those for alive would let the heap grow by as much again.
     if (most_dormant - dormant > most_dormant / (is_resting ? 2 : 4)) return true;
     // Work among warm pages wakes few others. Unless a review adds little to this pause, and no key waits for it, it is left to the next rest.
-    if (!is_resting && typed_at != faded_at) {
+    if (!is_resting && has_had_keys()) {
       if (dormant < std::min<u64>(pages_in_use() / 2, MOST_REVIEWED_FOR_KEYS) && !is_answering()) return true;
       owes_review = true;
     }
@@ -346,9 +351,10 @@ public:
   }
   void wake_all(void) { wake_drowsy(), each_run(DORMANT, [&](u64 from, u64 to) { wake(from, to); }); }
   void free(u64 from, u64 to) {
-    for (u64 n = from; n < to; n++) if (is_exposed[n] = false; stages[n]) wake(n, n + 1, n);
+    for (u64 n = from; n < to; n++) if (is_exposed[n] = false; stages[n]) wake(n, n + 1, n), sleepers_at_rest -= !!sleepers_at_rest;
   }
 
+  B has_had_keys(void) { return typed_at != faded_at; }
   static B takes_keys(void) { return typed_at || (STRESSING && stress.seed % 2); }
   // Before the collections of a rest, which leave no ages or cards.
   void note_recent(void) {
@@ -388,6 +394,20 @@ public:
     next_page = first, next_bunk = last_split = 0, next_slice = sys_clock(1) + delay;
     if (STRESSING) stress_credit -= 16 + 3 * count, compress(stress.below(4) ? count : stress.below(count + 1));
   }
+  void allow_nap(B is_allowed) { sleepers_at_rest = is_allowed * sleeping_pages, used_at_rest = pages_in_use(), last_look = {}; }
+  // A late timer may wake much of the heap, long before another rest is paid for. Once that has settled, a nap puts it back to sleep.
+  // That is a single collection that moves nothing. The same may happen again and again, so there is only one after each rest that follows some work.
+  f64 until_nap(f64 now) {
+    constexpr f64 period = 2000;
+    if (sleepers_at_rest * 7 / 8 < sleeping_pages + LEAST_PAGES || has_had_keys() || pages_in_use() > used_at_rest * 5 / 4 + 4 * LEAST_PAGES || !is_possible()) return 1 << 30;
+    if (now < last_look.time + period) return last_look.time + period - now;
+    if (f64 unpaid = paid_at - earned(); unpaid > 0) return 1000 * unpaid + 1000;
+    auto [time, work, sleepers] = std::exchange(last_look, { now, thread_time(), sleeping_pages });
+    if (!time || last_look.work - work > (now - time) / 50 || sleepers > sleeping_pages + sleepers_at_rest / 64) return period;
+    is_napping = true, collect(FULLY | TIGHTLY), is_napping = is_rest_wanted = false;
+    if (purge(), rest_tracing(), end_rest(), allow_nap(false); are_ages_forgotten && is_possible()) doze();
+    return 1;
+  }
   // While the loop has nothing else to do. Returns the milliseconds until it should ask again.
   f64 go_on(f64 now) {
     if (sleeping_pages > dormant) {
@@ -397,6 +417,10 @@ public:
       if (compress(24); sleeping_pages > dormant) return 1;
       Bun__StaticCodec__freeSpare(), mi_on_thread_idle(), mi_collect(true);
     }
+    f64 delay = until_nap(now);
+    return std::min(delay, until_rest_is_wanted());
+  }
+  f64 until_rest_is_wanted(void) {
     // These call for another rest, even if the heap does not grow.
     B has_lost = lost > LEAST_PAGES + dormant / 16, wants_review = dormant && may_have_garbage;
     if (is_rest_wanted || !(has_lost || wants_review) || !is_possible()) return 1 << 30;
@@ -479,10 +503,11 @@ RARE B start_dormancy(void) {
 }
 RARE void note_recent_cells(void) { if (Dormancy::takes_keys() && start_dormancy()) dormancy->note_recent(); }
 RARE void doze(void) {
-  if (is_rest_wanted = false; dormancy) dormancy->end_rest();
+  B follows_work = !std::exchange(is_rest_wanted, false) || dormancy->has_had_keys() || pages_in_use() > pages_at_rest + (2 << 20) / PAGE;
+  if (dormancy) dormancy->end_rest(), dormancy->allow_nap(false);
   // Another rest follows.
   if (has_more_to_compress && has_more_to_merge) return;
-  if (are_ages_forgotten && start_dormancy() && (!STRESSING || dormancy->has_stress_credit())) dormancy->doze();
+  if (are_ages_forgotten && start_dormancy() && (!STRESSING || dormancy->has_stress_credit())) dormancy->doze(), dormancy->allow_nap(follows_work);
 }
 // It has its own credit, so that other stress gets no less.
 RARE void provoke_sleep(void) {

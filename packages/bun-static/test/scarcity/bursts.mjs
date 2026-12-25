@@ -53,5 +53,10 @@ const cases = {
     for (let n = 0; n < scaled(2e6); n++) all.push(text + n + (n % 9 ? n >> 8 : "€"));
     return [9, 10, 11].map(n => summary(all.at(-n))).join();
   },
+  inflated() {
+    const kept = filled(2e8, "a");
+    const packed = Bun.gzipSync(filled(1e6, "abc"));
+    return Bun.hash(Bun.gunzipSync(Buffer.concat(Array(20).fill(packed)))) + " " + kept.length;
+  },
 };
 console.log(await cases[process.argv[2]](), peak());

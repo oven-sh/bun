@@ -32,6 +32,7 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
   }
   test.each([
     ["gunzip", 300, 300],
+    ["inflated", 300, 280],
     ["urls", 300, 135],
     ["upper", 400, 258],
     ["escape", 1000, 240],

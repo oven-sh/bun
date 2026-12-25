@@ -83,6 +83,15 @@ static void copy_result(P to, std::span<const u8> given) {
     if (memcpy(to + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
   }
 }
+// For a smaller result: whether its bytes are about to be freed, and there may be no memory for a copy beside them.
+INLINE B crowds_memory(const Natives::Value& value, u64 size) {
+  auto* block = std::get_if<Natives::Block>(&value.held);
+  return UNLIKELY(size >= 2 * HUGE_PAGE) && size < 64 * MB && (!block || (block->kind == Natives::Block::Foreign && block->start.use_count() == 1)) && is_much(size);
+}
+RARE V buffer_for_good(std::span<const u8> given) {
+  V bytes = new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
+  return copy_for_good(BYTES_OF(bytes), (P)given.data(), given.size()), bytes;
+}
 static V buffer_with(std::span<const u8> given, B is_plain = false) {
   V bytes = is_plain ? new_bytes(U8_TAG, parts.bytes_prototype, given.size()) : new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
   return copy_result(BYTES_OF(bytes), given), bytes;
@@ -132,7 +141,7 @@ static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
   if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
   if (auto* x = room_in(value)) return value_of_room(*x);
-  if (auto x = value.bytes()) return buffer_with(*x);
+  if (auto x = value.bytes()) return crowds_memory(value, x->size()) ? buffer_for_good(*x) : buffer_with(*x);
   if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());
   auto* items = std::get_if<Natives::List>(&value.held);
   if (!items) return 0;

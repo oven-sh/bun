@@ -1788,12 +1788,6 @@ fn update_package_json_after_migration(
     // root-level fields.
     if let Some(pnpm_obj) = json.get_object(b"pnpm") {
         if let Some(overrides) = pnpm_obj.get(b"overrides").filter(is_non_empty_object) {
-            // pnpm applies both. Bun does not read `resolutions` once `overrides` exists.
-            if json.get(b"overrides").is_none()
-                && let Some(resolutions) = json.get_object(b"resolutions")
-            {
-                let _ = copy_into_root(&mut json, &bump, b"overrides", &resolutions, None);
-            }
             if copy_into_root(&mut json, &bump, b"overrides", &overrides, None) {
                 copied.push("copied pnpm.overrides to overrides");
             }

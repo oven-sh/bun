@@ -36,25 +36,6 @@ pub struct Command<'c> {
 impl Command<'_> {
     /// Set on top of this process's environment. Stops a partial clone from fetching the objects it's missing.
     pub const VARIABLES: [(&'static [u8], &'static [u8]); 1] = [(b"GIT_NO_LAZY_FETCH", b"1")];
-
-    /// True if the nearest `.git` is a file above `cwd` that names `git_dir`. There, as in a linked work tree, a
-    /// hook gets `GIT_DIR` alone, with which git takes the working directory for the root. Without it git finds both.
-    pub fn finds_by_itself(&self, git_dir: &[u8]) -> bool {
-        let Some(cwd) = fs::real_path(self.cwd) else {
-            return false;
-        };
-        let nearest =
-            paths::ancestors(&cwd).find_map(|it| Some((it, fs::kind(&paths::join(it, b".git"))?)));
-        let Some((root, fs::Kind::File)) = nearest.filter(|it| *it.0 != *cwd) else {
-            return false;
-        };
-        let text = fs::read(&paths::join(root, b".git")).unwrap_or_default();
-        let Some(named) = text.trim_ascii_end().strip_prefix(b"gitdir: ") else {
-            return false;
-        };
-        let real = |base, path| fs::real_path(&paths::resolve(base, &paths::from_native(path)));
-        real(root, named).is_some_and(|it| Some(it) == real(&cwd[..], git_dir))
-    }
 }
 
 /// Result of a git invocation that ran.

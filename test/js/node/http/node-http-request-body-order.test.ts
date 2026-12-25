@@ -1,11 +1,9 @@
 import { expect, test } from "bun:test";
 import asyncHooks from "node:async_hooks";
-import { once } from "node:events";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
 import { Readable } from "node:stream";
-import { pipeline } from "node:stream/promises";
 
 const kState = Object.getOwnPropertySymbols(new Readable()._readableState).find(s => s.description === "kState")!;
 
@@ -301,28 +299,5 @@ test("the order in which a request's body arrives does not depend on whether any
   } finally {
     server.close();
     server.closeAllConnections();
-  }
-});
-
-test("a piped upload goes on after the whole response has arrived", async () => {
-  const chunk = Buffer.alloc(256 * 1024);
-  const received = Promise.withResolvers<number>();
-  await using server = http.createServer((req, res) => {
-    let bytes = 0;
-    req.on("data", data => (bytes += data.length)).on("end", () => received.resolve(bytes));
-    res.end("accepted");
-  });
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const agent = new http.Agent({ keepAlive: true });
-  try {
-    const { port } = server.address() as AddressInfo;
-    const req = http.request({ host: "127.0.0.1", port, method: "POST", agent });
-    req.flushHeaders();
-    const [res] = await once(req, "response");
-    await once(res.resume(), "end");
-    await pipeline(Readable.from([chunk, chunk, chunk, chunk]), req);
-    expect(await received.promise).toBe(4 * chunk.length);
-  } finally {
-    agent.destroy();
   }
 });

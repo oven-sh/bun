@@ -1330,35 +1330,6 @@ describe("a response body that isn't read yet", () => {
   });
 });
 
-test("a request that waits for a stream moves to a new connection at the server's GOAWAY", async () => {
-  const { promise: queuedArrived, resolve } = Promise.withResolvers<void>();
-  const origin = await listen(
-    (session: any) => {
-      session.onstream = (stream: any) => stream.closed.catch(() => {});
-      session.closed.catch(() => {});
-    },
-    {
-      sni: { "*": { keys: [createPrivateKey(tls.key)], certs: [Buffer.from(tls.cert)] } },
-      transportParams: { initialMaxStreamsBidi: 1n },
-      async onheaders(this: any, headers: Record<string, string>) {
-        this.sendHeaders({ ":status": "200" });
-        if (headers[":path"] === "/long") {
-          this.session.close();
-          await queuedArrived;
-        } else resolve();
-        this.writer.writeSync(Buffer.from(headers[":path"]));
-        this.writer.endSync();
-      },
-    },
-  );
-  try {
-    const get = (path: string) => fetch(`https://127.0.0.1:${origin.address!.port}${path}`, h3).then(r => r.text());
-    expect(await Promise.all([get("/long"), get("/queued")])).toEqual(["/long", "/queued"]);
-  } finally {
-    await origin.destroy();
-  }
-});
-
 // Only a FIN completes an HTTP/3 message. A response stream that goes away
 // without one after the headers carries a truncated body.
 describe("a response stream that ends without a FIN", () => {

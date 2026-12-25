@@ -1062,13 +1062,6 @@ struct VariableRead {
     read: usize,
 }
 
-/// `reader` is the variable that is being expanded.
-#[derive(Default)]
-struct VariableReads {
-    reader: usize,
-    list: Vec<VariableRead>,
-}
-
 struct Parser<'a> {
     pos: usize,
     src: &'a [u8],
@@ -1245,7 +1238,7 @@ impl<'a> Parser<'a> {
     }
 
     /// `read` gets the places of the variables whose values are taken.
-    fn expand_value(&mut self, map: &Map, value: &[u8], read: &mut VariableReads) -> Option<&[u8]> {
+    fn expand_value(&mut self, map: &Map, value: &[u8], read: &mut Vec<usize>) -> Option<&[u8]> {
         if value.len() < 2 {
             return None;
         }
@@ -1256,14 +1249,9 @@ impl<'a> Parser<'a> {
         Some(self.value_buffer.as_slice())
     }
 
-    fn read_variable<'m>(map: &'m Map, key: &[u8], read: &mut VariableReads) -> Option<&'m [u8]> {
-        let reader = read.reader;
-        // A variable is not set while its own value is expanded: `PORT=${PORT:-3000}`.
-        let place = map.map.get_index(key).filter(|place| *place != reader)?;
-        read.list.push(VariableRead {
-            reader,
-            read: place,
-        });
+    fn read_variable<'m>(map: &'m Map, key: &[u8], read: &mut Vec<usize>) -> Option<&'m [u8]> {
+        let place = map.map.get_index(key)?;
+        read.push(place);
         Some(&map.map.values()[place].value)
     }
 
@@ -1275,7 +1263,7 @@ impl<'a> Parser<'a> {
         map: &Map,
         value: &[u8],
         out: &mut Vec<u8>,
-        read: &mut VariableReads,
+        read: &mut Vec<usize>,
         depth: u8,
     ) -> bool {
         #[inline]
@@ -1379,7 +1367,7 @@ impl<'a> Parser<'a> {
         &mut self,
         map: &mut Map,
     ) -> Vec<VariableRead> {
-        let mut reads = VariableReads::default();
+        let mut reads = Vec::new();
         let mut count = map.map.count();
         while self.pos < self.src.len() {
             let Some(key) = self.parse_key::<true>() else {
@@ -1409,18 +1397,22 @@ impl<'a> Parser<'a> {
             // is bounded by file size.
             let total = map.map.count();
             let mut idx = count;
+            let mut read = Vec::new();
             while idx < total {
-                reads.reader = idx;
                 let current: Box<[u8]> = Box::from(&*map.map.values()[idx].value);
-                if let Some(expanded) = self.expand_value(map, &current, &mut reads) {
+                if let Some(expanded) = self.expand_value(map, &current, &mut read) {
                     map.map.values_mut()[idx] = HashTableValue::new(Box::from(expanded));
                 }
+                reads.extend(
+                    read.drain(..)
+                        .map(|read| VariableRead { reader: idx, read }),
+                );
                 idx += 1;
             }
             count = 0;
         }
         let _ = count;
-        reads.list
+        reads
     }
 
     /// Builds a [`Parser`] over `src` (minus any UTF-8 BOM) and runs [`Parser::parse`] into `map`.

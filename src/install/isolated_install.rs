@@ -1236,20 +1236,6 @@ fn build_store(
                     entry_parents[info.entry_id].push(entry_parent_id);
                     if !curr_dep.behavior.is_workspace() {
                         entry_dependencies[entry_parent_id].insert(item, &dependencies_ctx);
-
-                        // The pattern may only match the second name.
-                        let dep_name = curr_dep.name.slice(string_buf);
-                        if entry_parent_id == store::entry::Id::ROOT {
-                            public_hoisted.put(dep_name, ());
-                        } else if curr_dep.name_hash != existing_dep.name_hash
-                            && !nested_folders.is_set(pkg_id)
-                            && (manager.options.public_hoist_pattern.as_ref())
-                                .is_some_and(|pattern| pattern.is_match(dep_name))
-                            && public_hoisted.insert(dep_name, ()).is_none()
-                        {
-                            entry_dependencies[store::entry::Id::ROOT]
-                                .insert(item, &dependencies_ctx);
-                        }
                     }
                     continue 'next_entry;
                 }

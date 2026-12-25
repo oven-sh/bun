@@ -1581,12 +1581,16 @@ it.skipIf(!isLinux)("Bun.write() of a stream rejects when a write fails right af
   const fds = new Int32Array(2);
   expect(socketpair(1, 5 | 2048, 0, fds)).toBe(0);
   const untilEAGAIN = (io: (fd: number, buffer: Buffer) => number, fd: number) => {
+    let packets = 0;
     try {
-      for (const buffer = Buffer.alloc(50000); ;) io(fd, buffer);
-    } catch {}
+      for (const buffer = Buffer.alloc(50000); ; packets++) io(fd, buffer);
+    } catch (error: any) {
+      if (error.code !== "EAGAIN") throw error;
+    }
+    return packets;
   };
   try {
-    untilEAGAIN(fs.writeSync, fds[1]);
+    expect(untilEAGAIN(fs.writeSync, fds[1])).toBeGreaterThan(0);
     const cancelled = Promise.withResolvers<string>();
     const stream = new ReadableStream({
       start(controller) {
@@ -1595,9 +1599,10 @@ it.skipIf(!isLinux)("Bun.write() of a stream rejects when a write fails right af
       },
       cancel: reason => cancelled.resolve(reason.code),
     });
-    const written = Bun.write(Bun.file(fds[1]), stream);
-    setImmediate(untilEAGAIN, fs.readSync, fds[0]);
-    expect(await written.catch(e => e.code)).toBe("EMSGSIZE");
+    const written = Bun.write(Bun.file(fds[1]), stream).catch(e => e.code);
+    await new Promise(setImmediate);
+    untilEAGAIN(fs.readSync, fds[0]);
+    expect(await written).toBe("EMSGSIZE");
     expect(await cancelled.promise).toBe("EMSGSIZE");
   } finally {
     fs.closeSync(fds[0]);
@@ -1641,7 +1646,10 @@ describe.skipIf(!isLinux)("when the flush at the end of a tick fails", () => {
       const stream = new tty.WriteStream(fd);
       stream.write("x");
       await new Promise(setImmediate);
-      expect(await new Promise(resolve => stream.on("error", resolve).destroy(reason))).toHaveProperty("code", code);
+      const { promise, resolve, reject } = Promise.withResolvers();
+      stream.on("error", resolve).on("close", () => reject(new Error("closed without an error")));
+      stream.destroy(reason);
+      expect(await promise).toHaveProperty("code", code);
       expect(stream).toHaveProperty("fd", null);
     } finally {
       fs.closeSync(fd);

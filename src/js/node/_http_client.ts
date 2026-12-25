@@ -782,8 +782,7 @@ function processClientData(socket, d, parser) {
     ) {
       socket.removeListener("data", socketOnData);
       socket.removeListener("end", socketOnEnd);
-      // A request that is still writing its body needs the socket's 'drain'; responseKeepAlive() removes it then.
-      if (req.finished) socket.removeListener("drain", ondrain);
+      socket.removeListener("drain", ondrain);
       freeParser(parser, req, socket);
     }
   }
@@ -928,7 +927,6 @@ function responseKeepAlive(req) {
   socket.removeListener("error", socketErrorListener);
   socket.removeListener("data", socketOnData);
   socket.removeListener("end", socketOnEnd);
-  socket.removeListener("drain", ondrain);
 
   // TODO(ronag): Between here and emitFreeNT the socket
   // has no 'error' handler.

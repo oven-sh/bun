@@ -2931,14 +2931,6 @@ describe.concurrent("bun fmt", () => {
       ],
       ["  a: |1\n    x\n   y\n", "a: |1\n  x\n y\n", "a: |1\n    x\n   y\n"],
       ["-   - |1\n       x\n      y\n", "- - |1\n     x\n    y\n", "- - |1\n       x\n      y\n"],
-      // A comment can't go in the column of a block scalar's text.
-      ["- |\n    a\n  # b\n- c\n", "- |\n  a\n# b\n- c\n", "- |\n  a\n  # b\n- c\n"],
-      [
-        "k:\n- |+\n    a\n\n  # b\nc: 1\n",
-        "k:\n  - |+\n    a\n\n  # b\nc: 1\n",
-        "k:\n  - |+\n    a\n\n\n    # b\nc: 1\n",
-      ],
-      ["k:\n  - |+\n      a\n    # b\n", "k:\n  - |+\n    a\n# b", "k:\n  - |+\n    a\n\n    # b"],
     ])("%j", async (before, after, byPrettier) => {
       expect(after).not.toBe(byPrettier);
       expect(Bun.YAML.parse(after)).toEqual(Bun.YAML.parse(before));

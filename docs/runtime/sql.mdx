@@ -1208,8 +1208,6 @@ await sql.begin(async tx => {
 await late; // rejects, and inserts nothing
 ```
 
-On MySQL, a deadlock (`errno` 1213) rolls the whole transaction back. Later queries on `tx` and `sql.begin` reject with it, even if the callback catches it. Bun cannot hold back a query that it has already sent: that one runs outside the transaction. Await each query to avoid this.
-
 `tx.close()` rolls the transaction back. `sql.begin` then rejects with `ERR_POSTGRES_CONNECTION_CLOSED`, or the same code with `MYSQL` or `SQLITE`.
 
 ### Savepoints

@@ -3001,20 +3001,6 @@ it("input that a handler writes or closes is not processed inside the outer writ
   expect(order).toEqual(["write returned 8", "transform returned", "b", "end"]);
 });
 
-it("many rewrites with async handlers that start in one microtask checkpoint", async () => {
-  const template = Promise.resolve("<p>x</p>");
-  const rewriter = new HTMLRewriter().on("p", {
-    async element(el) {
-      await setImmediatePromise();
-      el.setAttribute("a", "1");
-    },
-  });
-  const bodies = await Promise.all(
-    Array.from({ length: 3000 }, async () => rewriter.transform(new Response(await template)).text()),
-  );
-  expect(new Set(bodies)).toEqual(new Set(['<p a="1">x</p>']));
-});
-
 describe("input that a handler writes waits for a late reader", () => {
   async function unread(b) {
     const { input, controller } = directInput();

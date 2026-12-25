@@ -2714,26 +2714,6 @@ test.concurrent("a package that's installed for a peer dependency uses the versi
   expect(layout(dir)).toEqual(["client@1.0.0", "compiler@7.0.2", "server@1.0.0"]);
 });
 
-test.concurrent("a devDependency added for the project's optional peer is shared with its plugins", async () => {
-  using server = await serveGraph({
-    host: { "1.1.0": {}, "1.2.0": {} },
-    plugin: { "1.0.0": { peerDependencies: { host: "^1.0.0" } } },
-  });
-  using tmp = tempDir("hoist-optional-peer-dev-add", {
-    "bunfig.toml": `[install]\nregistry = "${server.url}"\nlinker = "hoisted"\n`,
-    "package.json": JSON.stringify({
-      name: "root",
-      dependencies: { plugin: "1.0.0" },
-      peerDependencies: { host: "^1.0.0" },
-      peerDependenciesMeta: { host: { optional: true } },
-    }),
-  });
-  const dir = String(tmp);
-  await run(dir, "install");
-  await run(dir, "add", "-d", "host@1.1.0");
-  expect(layout(dir)).toEqual(["host@1.1.0", "plugin@1.0.0"]);
-});
-
 // host@2 is only installed for app's peer dependency. Its own plugin@2 needs host@1, and host@1 depends on plugin@1,
 // which uses host@2. Installing host@1 for plugin@2 would make a cycle that can't be laid out in node_modules.
 test.concurrent("a package provides itself to a dependency that has a peer dependency on it", async () => {

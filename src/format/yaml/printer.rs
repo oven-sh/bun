@@ -425,22 +425,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.start_align(2);
             }
             let tree = self.tree;
-            let last = self.last_descendant(node);
-            let keeps_line_breaks = matches!(last.kind, Kind::BlockFolded | Kind::BlockLiteral)
-                && last.chomping == Chomping::Keep
-                && strings::split_once_char(self.source(last), b'\n')
-                    .is_some_and(|(_, content)| strings::contains_char(content, b'\n'));
-            let is_at_end = is_last_descendant && self.is_last_document && self.key_depth == 0;
             for comment in tree.items(node.end_comments) {
-                let start = self.node(comment).position.start.offset as usize;
-                // A `|+` scalar has printed its own line breaks. Prettier adds more, which changes the string.
-                let follows_kept_lines = keeps_line_breaks
-                    && (self.text.get(last.position.end.offset as usize..start))
-                        .is_some_and(|between| between.iter().all(u8::is_ascii_whitespace));
-                if !(follows_kept_lines && is_at_end) {
-                    self.out.hard_line();
-                }
-                if !follows_kept_lines && is_previous_line_empty(self.text, start) {
+                self.out.hard_line();
+                if is_previous_line_empty(
+                    self.text,
+                    self.node(comment).position.start.offset as usize,
+                ) {
                     self.out.hard_line();
                 }
                 self.print(comment, false);

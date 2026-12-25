@@ -3961,22 +3961,6 @@ importers:
       expect(install.exitCode).toBe(0);
     });
 
-    test.concurrent("resolutions stay in effect next to the copied pnpm.overrides", async () => {
-      using dir = tempDir("pnpm-v9-overrides-and-resolutions", {
-        "package.json": JSON.stringify({
-          name: "overrides-and-resolutions",
-          resolutions: { a: "2.0.0", b: "1.0.0" },
-          pnpm: { overrides: { b: "3.0.0" } },
-        }),
-        "pnpm-lock.yaml": overridesLockfile("  a: 2.0.0\n  b: 3.0.0"),
-      });
-
-      expect((await migrate(String(dir))).exitCode).toBe(0);
-
-      const { overrides } = await Bun.file(join(String(dir), "package.json")).json();
-      expect(overrides).toEqual({ a: "2.0.0", b: "3.0.0" });
-    });
-
     // pnpm reads `pnpm.overrides` and `pnpm.patchedDependencies` from package.json and ignores the root-level
     // fields, so removing them from the `pnpm` block breaks `pnpm install --frozen-lockfile` for everyone still on
     // pnpm (ERR_PNPM_LOCKFILE_CONFIG_MISMATCH). The block has to survive the migration as it was.

@@ -257,23 +257,8 @@ function settleIfIdle(scope: Scope) {
   }
 }
 
-/// MySQL's ER_LOCK_DEADLOCK: the server has rolled the whole transaction back, with its savepoints.
-function isDeadlock(error: unknown) {
-  return error instanceof MySQLError && (error as { errno?: unknown }).errno === 1213;
-}
-
 function forget(this: Scope, query: Query) {
   this.running.delete(query);
-  if (this.kind !== Kind.reservation && $peekPromiseStatus(query) === 2) {
-    const error = $peekPromiseSettledValue(query);
-    // What follows would run in autocommit.
-    if (isDeadlock(error)) {
-      const transaction = transactionOf(this);
-      shut(transaction);
-      transaction.error ??= error;
-      transaction.failure ??= { error };
-    }
-  }
   settleIfIdle(this);
 }
 
@@ -516,7 +501,7 @@ async function end(scope: Scope, commit: boolean, grace: number | undefined) {
       }
       cancelRunning(scope);
     }
-    if (scope.connection === null || (scope.kind === Kind.savepoint && isDeadlock(transactionOf(scope).error))) {
+    if (scope.connection === null) {
       throw nothingToEnd;
     }
     // SQLite rolled it back by itself.
@@ -607,10 +592,8 @@ async function run(scope: Scope, callback: TransactionCallback) {
     }
     return settle(scope, scope.reject, err === nothingToEnd ? failure.error : withCause(err, failure.error));
   }
-  // `scope.failure`: a statement that the callback did not await deadlocked ahead of COMMIT.
-  const failed = failure ?? scope.failure;
-  if (failed !== null) {
-    return settle(scope, scope.reject, failed.error);
+  if (failure !== null) {
+    return settle(scope, scope.reject, failure.error);
   }
   // PostgreSQL answers the COMMIT of an aborted transaction with the tag ROLLBACK.
   if (scope.kind === Kind.transaction && answer?.command === "ROLLBACK") {

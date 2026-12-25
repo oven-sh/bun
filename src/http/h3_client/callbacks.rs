@@ -97,15 +97,6 @@ extern "C" fn on_goaway(qs: &mut quic::Socket) {
         session.port,
     );
     session.mark_closed();
-    // lsquic opens no stream after a GOAWAY, so a request that still waits for one moves on now.
-    while let Some(stream) = session
-        .pending
-        .iter()
-        .map(|st| st.as_ptr())
-        .find(|&st| stream_ref(st).qstream.is_none())
-    {
-        session.retry_or_fail(stream, crate::Error::ConnectionClosed);
-    }
 }
 
 extern "C" fn on_conn_close(qs: &mut quic::Socket) {

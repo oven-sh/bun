@@ -902,7 +902,9 @@ struct Marker {
   // In a large heap, most text looks like addresses.
   void guess_all(P from, P to) {
     each_word(from, to, [&, last = 0ul](Address word, P at) __attribute__((always_inline)) mutable {
-      if (word % 4 == 0 && (reason & FOR_OWNERS || (word != last && is_dead(word))) && ((HAS_PARTS && is_whole_value(word, at)) || may_refer(word, at))) guess(last = word);
+      if (word % 4 || (word == last && !(reason & FOR_OWNERS))) return;
+      if (!(reason & FOR_OWNERS) && !is_dead(word)) last = word;
+      else if ((HAS_PARTS && is_whole_value(word, at)) || may_refer(word, at)) guess(last = word);
     });
   }
   // A long list of views would be copied to "unowned". What leads nowhere need not wait there.

@@ -68,6 +68,10 @@ const PATIENCE = 5;
 let leftOutAfter = 0;
 $prelude.hooks.hasLeftOutAfter = time => leftOutAfter === time;
 let nextWatch;
+/** Changes when a busy descriptor has another event. That would be the next turn in Bun, while a round has several. */
+let pass = 0;
+/** See afterWholeTurn. */
+let [firstPass, awaitsSignal, turnTask] = [0, false];
 
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
@@ -77,6 +81,8 @@ class Watch {
   context = $sys.context();
   round = lastRound;
   turns = lastTurns;
+  /** It counts its first events from here. Otherwise the connections of a burst would make room for more of their kind. */
+  pass = -64;
   /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
   takesStaleInput = false;
   /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
@@ -249,6 +255,8 @@ function serve(event, round) {
   if (round === watch.round) lappedRound = round;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   [lastRound, lastTurns] = [round, watch.turns];
+  if (watch.pass < 0) watch.pass++;
+  else if (turnTask && watch !== jobWatch) watch.pass = watch.pass === pass ? ++pass : pass;
   noteRecent(watch);
   if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
   else if (dueBy && lastLook > dueBy + PATIENCE && watch.areNewerThan(dueBy, event % 65536)) leftOutAfter = dueBy;
@@ -292,7 +300,7 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
 });
 
 const jobs = $prelude.newPrivateMap();
-let [jobCount, jobWatch, turnTask] = [0];
+let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number)[1]);
 /** Returns whether any had finished. */
 function takeJobs(isOfPoll) {
@@ -315,7 +323,7 @@ function takeJobs(isOfPoll) {
     throw ($prelude.soon(takeJobs), error);
   }
   $sys.setContext(undefined);
-  if (turnTask) ($prelude.afterPoll(turnTask), (turnTask = undefined));
+  if (awaitsSignal) ($prelude.afterPoll(endWholeTurn), (awaitsSignal = false));
   return jobs.size < before;
 }
 $prelude.hooks.takeJobs = takeJobs;
@@ -333,9 +341,18 @@ function watchJobs() {
   const watch = new Watch(fd, takeJobs).inBackground();
   return fd >= 0 && !watch.want(READABLE) && (((jobWatch = watch).context = undefined), true);
 }
-/** Calls back after what is one turn in Bun: an event of each descriptor that is ready, and the results of the threads. Only one may wait. Returns whether it will. */
+/**
+ * Calls back after what is one turn in Bun: an event of each descriptor that is ready, and the results of the threads.
+ * The task gets how many such turns it has been. Only one may wait. Returns whether it will.
+ */
 function afterWholeTurn(task) {
-  return (!!jobWatch || watchJobs()) && ((turnTask = task), $sys.setJobSignal(), true);
+  if (!jobWatch && !watchJobs()) return false;
+  [firstPass, awaitsSignal, turnTask] = [++pass, true, task];
+  return ($sys.setJobSignal(), true);
+}
+function endWholeTurn() {
+  const task = turnTask;
+  ((turnTask = undefined), task(Math.min(pass - firstPass + 1, MAX_TURNS + 2)));
 }
 /** Returns its id, unless it has failed. */
 function addJob(callback, args) {

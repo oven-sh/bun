@@ -94,6 +94,19 @@ const cases = {
   events: () => downloads(CHUNKED + "x", 300, drain),
   servers: () => mostInTurn(true),
   clients: () => mostInTurn(false),
+  /** How many events a busy connection has during 600 steps of handshakes, while a timer is always due. */
+  async beside() {
+    const plain = net.createServer();
+    const writer = net.connect({ ...(await listen(plain)), noDelay: true });
+    const [reader] = await once(plain, "connection");
+    let [events, left] = [0, 200];
+    reader.on("data", () => (left ? (events++, Bun.sleepSync(1), writer.write("x")) : writer.end()));
+    const place = await listen(tls.createServer(keys, socket => (socket.unref(), left--)));
+    (writer.write("x"), setInterval(nothing, 1).unref());
+    await times(left, () => tls.connect(place).unref());
+    await closed(reader);
+    return events;
+  },
   async leaving() {
     const server = tls.createServer(keys, socket => socket.on("error", nothing).pipe(socket));
     const place = await listen(server);

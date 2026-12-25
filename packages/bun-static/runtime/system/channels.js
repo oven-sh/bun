@@ -78,9 +78,10 @@ function admitsHandshake() {
   if (!arePaced && turn !== turnOfHandshakes) [handshakes, turnOfHandshakes] = [0, turn];
   return handshakes++ < MAX_HANDSHAKES || !(arePaced ||= afterWholeTurn(resumeHandshakes));
 }
-function resumeHandshakes() {
-  for (let n = 0; n < MAX_HANDSHAKES && lastParked; n++) lastParked.channel.unpark();
-  [handshakes, arePaced] = [0, !!lastParked && afterWholeTurn(resumeHandshakes)];
+function resumeHandshakes(turns) {
+  const hadAny = !!lastParked;
+  for (let n = 0; n < turns * MAX_HANDSHAKES && lastParked; n++) lastParked.channel.unpark();
+  [handshakes, arePaced] = [(1 - turns) * MAX_HANDSHAKES, hadAny && afterWholeTurn(resumeHandshakes)];
 }
 
 class Channel {

@@ -25,6 +25,9 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     test.each(["servers", "clients"])("the handshakes of %s take turns", async name => {
       expect(await run(["./surges", name, tier])).toBeLessThan(50);
     });
+    test("handshakes keep up with a busy connection when timers are due", async () => {
+      expect(await run(["./surges", "beside", tier])).toBeLessThan(250);
+    }, 60_000);
     test("connections that leave during their handshakes hold up no other", async () => {
       expect(await run(["./surges", "leaving", tier])).toBe(100);
     }, 60_000);

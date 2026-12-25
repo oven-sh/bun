@@ -158,8 +158,8 @@ SHORTCUT(is_enumerable) {
   i64 flags = own_flags(V_P(self), own_key(a));
   return keep(self), boolean(!(flags & UNLISTED));
 }
-static V descriptor_of(P o, V name, u32 flags) {
-  V value = dyn_own(o, name), listed = boolean(!(flags & UNLISTED)), removable = boolean(!(flags & PERMANENT));
+static V descriptor_of(V value, u32 flags) {
+  V listed = boolean(!(flags & UNLISTED)), removable = boolean(!(flags & PERMANENT));
   if (flags & ACCESSOR) return new_object(parts.accessor_descriptor, 4, with((V)ELEMENT(value, 0), (V)ELEMENT(value, 1), listed, removable));
   return new_object(parts.data_descriptor, 4, with(value, boolean(!(flags & READ_ONLY)), listed, removable));
 }
@@ -167,10 +167,15 @@ SHORTCUT(describe) {
   NEED(is_ordinary(a) && is_key(b));
   Key key = own_key(b);
   NEED(!may_be_unseen(key));
-  i64 flags = own_flags(V_P(a), key);
+  P o = V_P(a);
+  // A helper that copies a module asks for each of hundreds of keys, so one search has to do.
+  B has_only_slots = TAG(o) < ARRAY_TAG && !is_packed(o);
+  i64 n = has_only_slots ? shape_find(shape_of(o), key) : -1;
+  i64 flags = !has_only_slots ? own_flags(o, key) : n < 0 ? n : PROPERTIES(shape_of(o))[n].flags;
+  if (flags < 0) return keep(a), 0;
   // The callers of $describeExport would put one more getter in front of an export that seems writable.
   NEED(c == parts.as_held_text || !may_be_export(a, flags));
-  V found = flags < 0 ? 0 : descriptor_of(V_P(a), key & 1 ? b : +key, flags);
+  V found = descriptor_of(n < 0 || flags & LAZY ? dyn_own(o, key & 1 ? b : +key) : +SLOT(body_of(o), n), flags);
   return keep(a), found;
 }
 constexpr auto part_reflect_describe = part_describe;
@@ -179,7 +184,9 @@ SHORTCUT(describe_all) {
   P keys = dyn_keys(V_P(a), WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS);
   V all = new_object(REALM->empty_shape, std::clamp<u32>(LEN(keys), 4, MAX_SHARED_KEYS), with());
   for (u32 n = 0; n < LEN(keys); n++) {
-    V key = ELEMENT(keys, n), found = descriptor_of(V_P(a), key, own_flags(V_P(a), key));
+    V key = ELEMENT(keys, n);
+    u32 flags = own_flags(V_P(a), key);
+    V found = descriptor_of(dyn_own(V_P(a), key), flags);
     add_property(BODY(all), key, found, 0);
   }
   return keep(a), all;

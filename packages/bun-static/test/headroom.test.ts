@@ -21,4 +21,10 @@ describe.concurrent.skipIf(!hasTier || isASAN)("headroom", () => {
     for (const name of ["slices", "references"])
       expect(await run(cwd, ["./main", name], { BUN_STATIC_MEMORY_MB: "195" }), name).toBeLessThan(195);
   }, 600_000);
+
+  test("a field does not keep its line of JSON", async () => {
+    using cwd = tempDir("bun-static-headroom", {});
+    await build(cwd, "fields", "parts");
+    expect(await run(cwd, ["./main"], { BUN_STATIC_MEMORY_MB: "150" })).toBeLessThan(100);
+  }, 600_000);
 });

@@ -258,7 +258,7 @@ static P str_excerpt(P s, u64 from, u64 to) {
   if (HAS_PARTS || length <= 24 || from > to || to > LEN(s)) return str_slice(s, from, to);
   flatten(s);
   P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
-  if ((u64)owner < HEAP || LEN(owner) <= 2 * length + MAX_COPIED) return str_slice(s, from, to);
+  if ((u64)owner < HEAP || LEN(owner) <= 2 * length + !is_frugal * MAX_COPIED) return str_slice(s, from, to);
   P piece = str_new(length, IS_WIDE(s));
   return copy_bytes(DATA(piece), DATA(s) + (from << IS_WIDE(s)), length << IS_WIDE(s)), piece;
 }

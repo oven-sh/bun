@@ -199,6 +199,16 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
     () => inFrame("const rows = [];", `rows.push({ name: "s" + n, number });`, "rows[n].name.length + rows[n].number"),
   ],
   ["numbers in a dictionary", ["closed"], () => inFrame("const all = {};", `all["s" + n] = number;`, `all["s" + n]`)],
+  [
+    "the spare room of an array that has grown",
+    ["open"],
+    () =>
+      inFrame(
+        "const names = []; litter(queue), (sum += pass(queue, 1000)), litter(queue);",
+        `names.push("s" + n, "t" + n);`,
+        "names[n].length",
+      ),
+  ],
 ];
 
 async function run(cwd: string, ...cmd: string[]) {

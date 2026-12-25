@@ -389,6 +389,8 @@ static void note_room(void) {
   i64 room = (sure_page_limit() - page_top) * PAGE;
   state.sure_elements = std::clamp<i64>(room / 64, MAX_SMALL / 8 + 1, 1 << 28);
 }
+// When its large cell got it. A head has IS_BULK there.
+#define WAS_CLEAN(page) (page).free
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
   if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
@@ -400,8 +402,8 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
       if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
     if (small_pages.to && n < LOWER_PAGES) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
+    state.pages[n] = Page { .head = head }, WAS_CLEAN(state.pages[n]) = n != head && page_state[n] == CLEAN;
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
-    state.pages[n] = Page { .head = head };
   }
   state.pages[head].count = to - head;
   state.used_pages += to - from, pages_since_rest += to - from;
@@ -928,6 +930,14 @@ INLINE void wipe_first_storage(P a, P data, u32 size) {
   if (LIKELY(LEN(a) * size < 64) || (u64)a < STACK_BOTTOM) return;
   if (HAS_PARTS ? data == a + 32 : (u64)a < HEAP && u64(data - a) < 160) memset(data, 0, LEN(a) * size);
 }
+OUTLINE void clear_sparingly(u64* from, u64* to);
+// Of storage that is new or has just grown. A search does not know how much of it is in use, and would find what earlier cells have left.
+INLINE void blank_spare_room(P from, P to) {
+  // These have their own patterns for what is free.
+  if (CHECKING || program.inspects || from >= to) return;
+  P end = std::min(to, (P)((u64)from | (PAGE - 1)) + 1);
+  for (memset(from, 0, end - from); end < to; end += PAGE) if (!WAS_CLEAN(*PAGE_OF(end))) clear_sparingly((u64*)end, (u64*)(end + PAGE));
+}
 template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
@@ -948,6 +958,7 @@ template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
     EXTRA(a) & OWNS_DATA ? array_free(a) : wipe_first_storage(a, DATA(a), size);
     set_data(a, data);
   }
+  if (kind_of_elements(a) != OF_NUMBERS) blank_spare_room(DATA(a) + i64_max(count, LEN(a)) * size, DATA(a) + bytes);
   return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
 }
 OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, count, size); }

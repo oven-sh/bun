@@ -1247,13 +1247,15 @@ function runTimers() {
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
   ((hasBegunTask = false), (dueBy = 0), (startOfPoll = now));
-  if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
+  let hasSkippedPoll = false;
+  if (!SYSTEM_HOOKS.poll) timeout ? $c_sys_sleep(timeout) : (hasSkippedPoll = true);
   else if (timeout || now >= quietUntil || isLast || rejections.length) {
     quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
     while (!quietUntil && needsWholeBatch() && pollOnce(0, 0, true));
-  }
+  } else hasSkippedPoll = true;
   // In Bun, the immediates and a poll come between a task and the timeouts that become due while it runs.
-  if (!engineLeads) dueUntil = hasBegunTask && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
+  if (!engineLeads)
+    dueUntil = (hasBegunTask || hasSkippedPoll) && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
   if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
   // A task begins another turn.
   if (engineLeads && openTaskBegan >= 0) (leaveTasks(), leaveRest(Rest.TASKS));

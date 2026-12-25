@@ -660,6 +660,25 @@ pub(crate) const RUN_PARAMS: &[ParamType] = concat_params!(
     BASE_PARAMS_
 );
 
+const fn run_param(name: &[u8]) -> ParamType {
+    RUN_PARAMS[startup_options::index_of_long(RUN_PARAMS, name)]
+}
+
+pub(crate) const REPL_HELP_PARAMS: &[ParamType] = &[
+    run_param(b"eval"),
+    run_param(b"print"),
+    run_param(b"smol"),
+    run_param(b"inspect"),
+    run_param(b"inspect-wait"),
+    run_param(b"inspect-brk"),
+    run_param(b"dns-result-order"),
+    run_param(b"env-file"),
+    run_param(b"no-env-file"),
+    run_param(b"cwd"),
+    run_param(b"config"),
+    run_param(b"help"),
+];
+
 const BAKE_DEBUG_PARAMS: &[ParamType] = &[
     parse_param!(
         "--debug-dump-server-files        When --app is set, dump all server files to disk even when building statically"
@@ -1126,7 +1145,7 @@ static BASE_RUNTIME_TRANSPILER_TABLE: &clap::ConvertedTable =
 fn tag_table(cmd: CommandTag) -> &'static clap::ConvertedTable {
     match cmd {
         CommandTag::AutoCommand => AUTO_TABLE,
-        CommandTag::RunCommand | CommandTag::RunAsNodeCommand => RUN_TABLE,
+        CommandTag::RunCommand | CommandTag::RunAsNodeCommand | CommandTag::ReplCommand => RUN_TABLE,
         CommandTag::BuildCommand => BUILD_TABLE,
         CommandTag::CompileCommand => COMPILE_TABLE,
         CommandTag::TestCommand => TEST_TABLE,
@@ -1240,7 +1259,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         clap::ParseOptions {
             diagnostic: Some(&mut diag),
             stop_after_positional_at: match cmd {
-                CommandTag::RunCommand => 2,
+                CommandTag::RunCommand | CommandTag::ReplCommand => 2,
                 CommandTag::AutoCommand | CommandTag::RunAsNodeCommand => 1,
                 _ => 0,
             },
@@ -1273,6 +1292,12 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         Output::flush();
         Global::exit(0);
     }
+
+    // After help dispatch, the REPL uses run's runtime and config handling.
+    let cmd = match cmd {
+        CommandTag::ReplCommand => CommandTag::RunCommand,
+        _ => cmd,
+    };
 
     if !unknown_long_flags.is_empty() {
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);

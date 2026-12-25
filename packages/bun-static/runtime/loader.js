@@ -727,6 +727,11 @@ function __namespace(members) {
     return Object.seal(Object.defineProperty(members, Symbol.toStringTag, { value: "Module", writable: true }));
   return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
 }
+/** See src/namespaces.ts. A statement of its own would keep all that follows from being prebuilt. */
+function __withRules(rules, namespace) {
+  __later.markNamespace?.(namespace, rules);
+  return namespace;
+}
 /** For a built-in module that may have more members than the build knows of. */
 function __grownNamespace(known, module) {
   const added = Object.create(null);

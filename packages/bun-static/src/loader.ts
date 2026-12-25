@@ -131,16 +131,16 @@ const IMPORT_HELPER_FOR_NAMESPACES = IMPORT_HELPER.replace(
 );
 /** For a program with a namespace that needs the mark of namespaces.ts. The helpers of any other stay as they are. */
 const markingExporter = (helper: string) =>
-  helper.replace("isOpen)", "isOpen, rules)").replace("isOpen ||", `if (rules) ${marking("target", "rules")} $&`);
+  helper.replace("isOpen)", "isOpen, rules)").replace("isOpen ||", `if (rules) ${marking("target", "rules")}; $&`);
 const markingImporter = (helper: string) =>
   helper
     .replace("isClosed)", "isClosed, rules)")
-    .replace("if (isObject) cache.set", `if (rules) ${marking("to", "rules")} $&`);
+    .replace("if (isObject) cache.set", `if (rules) ${marking("to", "rules")}; $&`);
 const markingConverter = (helper: string) =>
   helper
     // To describe an export would read it.
     .replace(/enumerable: !\(.*/, "enumerable: Object.prototype.propertyIsEnumerable.call(from, key)")
-    .replace("__moduleCache.set(", `${marking("entry", "from")} $&`);
+    .replace("__moduleCache.set(", `${marking("entry", "from")}; $&`);
 export const SERVE = `if (__default && typeof __default.fetch === "function" && typeof __default.stop !== "function") {
   const { development, protocol, hostname, port } = Bun.serve(__default);
   console.debug("Started " + (development ? "development " : "") + "server: " + protocol + "://" + hostname + ":" + port);
@@ -322,8 +322,8 @@ export function emulateLoader(
   const marksNamespaces = SETS_MARK.test(source);
   const restricted = source.includes("isFrozen") && ASKS_IF_FROZEN.test(source) ? withoutFrost : String;
   let [exporter, converter, importer, requirer]: (Node | undefined)[] = [];
-  /** Where the arguments of its call of __export end, or else its declaration. */
-  const namespaces = new Map<string, { end: number; isFilled: boolean; isOpen?: boolean }>();
+  /** Where the arguments of its call of __export end, if it has one. */
+  const namespaces = new Map<string, { end?: number; isOpen?: boolean }>();
   /** Whether the exports of a CommonJS file may be the result of that converter. */
   let exportsNamespace = false;
 
@@ -359,9 +359,9 @@ export function emulateLoader(
       const [{ name }, { end }] = s.expression.arguments;
       const isOpen = marksNamespaces || extended.has(name) || !modules.has(file);
       if (isOpen) edits.push([end, end, ", true"]);
-      namespaces.set(name, { end, isFilled: true, isOpen });
+      namespaces.set(name, { end, isOpen });
     } else if (helpers.has("__reExport") && extended.has(id?.name) && init?.properties?.length === 0)
-      namespaces.set(id.name, { end, isFilled: false });
+      namespaces.set(id.name, {});
     // The bundler does not rename a variable that hides a helper which is not needed there.
     if (imports.length > earlierImports && hasInCode(text(s), /\b__toESM = |\bfunction __toESM\(/g))
       imports.length = earlierImports;
@@ -386,11 +386,15 @@ export function emulateLoader(
   const keeper = lasting.length && /"(bun|node):sqlite"/.test(source) ? `\n;() => [${lasting}];` : "";
 
   let hasMarks = false;
-  for (const [name, { end, isFilled, isOpen }] of namespaces) {
+  for (const [name, { end, isOpen }] of namespaces) {
     const rules = marks?.ofModule(name);
     if (!rules) continue;
-    hasMarks = true;
-    edits.push([end, end, isFilled ? `${isOpen ? "" : ", false"}, ${rules}` : marking(name, rules)]);
+    hasMarks ||= !!end;
+    if (end) edits.push([end, end, `${isOpen ? "" : ", false"}, ${rules}`]);
+    // A statement next to its declaration would keep all that follows from being prebuilt.
+    else
+      for (const target of marks!.targetsOfStars(name))
+        replace(target, `(${marking(text(target), rules)}, ${text(target)})`);
   }
   if (exporter) replace(exporter, restricted(hasMarks ? markingExporter(EXPORT_HELPER) : EXPORT_HELPER));
   exportsNamespace &&= !!exporter;

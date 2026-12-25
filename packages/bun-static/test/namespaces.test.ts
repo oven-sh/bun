@@ -308,6 +308,29 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
     );
   });
   test.each(FORMS)(
+    "leaves no more to the start of a sealed program %s",
+    async (_, head) => {
+      async function leftWith(look: string) {
+        using dir = directoryFor(
+          `${head} import { loads } from "loads"; import { table } from "table"; import * as cjs from "cjs"; import { copy } from "look";
+          Promise.all(loads.map(load => load())).then(all => console.log(table.size, [cjs, ...all].map(ns => copy(ns).db)));`,
+          {
+            look,
+            "loads": 'export const loads = [() => import("esm"), () => import("star"), () => import("only-star")];',
+            "only-star": 'export * from "cjs";',
+            "table": "export const table = new Map([1, 2].map(n => [n, { n }]));",
+          },
+        );
+        const flags = ["-o", "program", "--keep", "kept", ...SEALED];
+        const build = await run(dir, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags);
+        expect(build).toMatchObject({ exitCode: 0 });
+        return await Bun.file(join(`${dir}`, "kept/left.txt")).text();
+      }
+      expect(await leftWith(COPY)).toBe(await leftWith("export const copy = o => ({ ...o });"));
+    },
+    TIME,
+  );
+  test.each(FORMS)(
     "is only for one that is passed on in a program that could tell, %s",
     async (_, head) => {
       async function isMarked(use: string, look = COPY) {

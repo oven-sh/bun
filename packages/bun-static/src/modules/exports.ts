@@ -35,7 +35,7 @@ export class MarkedNamespaces {
   #declarations = new Map<string, number>();
   /** By namespace, where it gets its names. */
   #exports = new Map<string, Node[]>();
-  #stars = new Map<string, Node[]>();
+  #stars = new Map<string, { target: Node; from: Node }[]>();
   #parsed = new Map<number, Node>();
   #places?: Map<string, number[]>;
   /** The wrapper of the CommonJS file that a variable imports. */
@@ -69,8 +69,9 @@ export class MarkedNamespaces {
   }
   /** A call of __reExport. */
   addStar({ arguments: [target, from] }: Node) {
-    if (from) this.#stars.getOrInsert(target.name, []).push(from);
+    if (from) this.#stars.getOrInsert(target.name, []).push({ target, from });
   }
+  targetsOfStars = (name: string) => this.#stars.get(name)?.map(({ target }) => target) ?? [];
 
   /** The innermost node there, with its parents. */
   #nodeAt(at: number) {
@@ -169,7 +170,7 @@ export class MarkedNamespaces {
     const mayBeCopied =
       uses.some(isRequire) && !passed.every(isRequire) && this.source.includes(".__esModule", this.#starts[0]);
     const limit = this.#isInCycle(file) ? Rule.ONCE_DEFINED : Rule.DATA;
-    const usual = Math.min(limit, ...(this.#stars.get(name) ?? []).map(from => this.#ruleOfMember(from)));
+    const usual = Math.min(limit, ...(this.#stars.get(name) ?? []).map(({ from }) => this.#ruleOfMember(from)));
     return rulesOf(
       usual as Rule,
       this.#exports

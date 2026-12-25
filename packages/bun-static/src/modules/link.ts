@@ -12,7 +12,7 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
-import { DESCRIBES, isPassed, marking, Rule, rulesOf } from "../namespaces";
+import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { mentions } from "../parse";
@@ -180,7 +180,7 @@ class ModuleLinker {
   #usedNamespaces = new Set<File>();
   /** Those that code may get hold of as a whole, and the rules for the mark of each that is made. */
   #passed = new Set<File>();
-  #exportRules = new Map<File, { rules: [string, Rule][]; isMerged: boolean }>();
+  #exportRules = new Map<File, [string, Rule][]>();
   /** The CommonJS files all of whose names are needed. */
   #copied = new Set<File>();
   #declarations = new Set<string>();
@@ -628,9 +628,8 @@ class ModuleLinker {
       .filter(f => f.format === "cjs")
       .map(f => (this.#live.add(f), this.#copied.add(f), this.#names.nameFor(f, "copy")));
     if (file.format === "cjs") return this.#declare(name);
-    const isMerged = copies.length > 0 || members.some(m => typeof m.which === "string");
-    this.#exportRules.set(file, { rules, isMerged });
-    if (isMerged) {
+    this.#exportRules.set(file, rules);
+    if (copies.length || members.some(m => typeof m.which === "string")) {
       const known = members.map(m => `${m.key}: [${m.which} > 0, () => ${m.value}]`);
       return this.#atLink(
         file,
@@ -655,12 +654,18 @@ class ModuleLinker {
     if (live.some(file => file.computedImports.some(n => isPassedIn(file, n, true))))
       for (const file of this.#imported) passed.add(file);
     if (COMPUTES) for (const file of this.#required) if (isModule(file)) passed.add(file);
-    for (const [file, { rules, isMerged }] of this.#exportRules) {
+    const marks = new Map<string, string>();
+    for (const [file, rules] of this.#exportRules) {
       if (!passed.has(file)) continue;
       const usual = !file.isOwn && this.graph.isCyclic(file) ? Rule.ONCE_DEFINED : Rule.DATA;
-      const statement = marking(this.#names.namespace(file).name, rulesOf(usual, rules));
-      isMerged ? this.#atLink(file, statement) : this.#declarations.add(statement + "\n");
+      marks.set(this.#names.namespace(file).name, rulesOf(usual, rules));
     }
+    const withMark = (statement: string) =>
+      statement.replace(/^((?:var )?(\S+) = )(__(?:namespace|mergedNamespace)\(.*\));/s, (all, start, name, value) =>
+        marks.has(name) ? `${start}__withRules(${marks.get(name)}, ${value});` : all,
+      );
+    this.#declarations = new Set(this.#declarations.values().map(withMark));
+    for (const [file, statements] of this.#links) this.#links.set(file, new Set(statements.values().map(withMark)));
   }
   #tables() {
     const { graph } = this;
@@ -838,10 +843,11 @@ class ModuleLinker {
             : "__value";
       text += `\n${flag ? `if (${this.#declare(flag)} = ${has}) ` : ""}${this.#declare(name)} = ${isData && key === "__esModule" ? true : value};`;
     }
-    if (copy && this.#usedNamespaces.has(file))
-      text += `${this.#names.namespace(file).name} = __copiedNamespace(${copy});`;
-    if (copy && this.#usedNamespaces.has(file) && this.#passed.has(file))
-      text += marking(this.#names.namespace(file).name, rulesOf(Rule.DATA));
+    if (copy && this.#usedNamespaces.has(file)) {
+      const made = `__copiedNamespace(${copy})`;
+      const value = this.#passed.has(file) ? `__withRules(${rulesOf(Rule.DATA)}, ${made})` : made;
+      text += `${this.#names.namespace(file).name} = ${value};`;
+    }
     return text;
   }
   /** The members of data that nothing reads stay out of the executable. */

@@ -18,7 +18,7 @@ export type Rule = (typeof Rule)[keyof typeof Rule];
 export const rulesOf = (usual: Rule, all: [string, Rule][] = []) =>
   JSON.stringify(usual + all.map(([key, rule]) => (rule === usual ? "" : `${rule}<${key}>`)).join(""));
 /** It does nothing where the engine runs it. "rules" may also be another namespace. */
-export const marking = (namespace: string, rules: string) => `__later.markNamespace?.(${namespace}, ${rules});`;
+export const marking = (namespace: string, rules: string) => `__later.markNamespace?.(${namespace}, ${rules})`;
 export const MARKS_NAMESPACES = /\b__later\.(?=markNamespace\?\.\()/;
 
 /** What follows it in those helpers of TypeScript, Rollup, esbuild and Rolldown that copy a module. The last two have it in a variable. */

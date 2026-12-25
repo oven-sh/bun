@@ -12,7 +12,9 @@ import {
   COMPUTES_MODULES,
   ERROR_CALL,
   isProvided,
+  mayEvaluate,
   NAMES_MODULE,
+  NAMES_VM,
   replaceInCode,
   SUPPORT,
   TESTS_FOR_WORKER,
@@ -250,7 +252,11 @@ function filesFor({ spelled, providers, allModules, allMembers, top, files }: Ca
     const pattern = spelled.get(id);
     if (pattern === undefined || (pattern && (program?.has(new RegExp(pattern)) ?? true))) needed.add(id);
   }
-  for (const id of needed) for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
+  for (const id of needed) {
+    for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
+    // Evaluated text may subscribe to the channels of the network.
+    if (id === "node:net" && program && (mayEvaluate(program) || program.has(NAMES_VM))) needed.add("./followers");
+  }
   return new Map([...needed].sort().map(id => [id, found.get(id)!]));
 }
 const END_OF_OWN_FILES = `function ${SYSTEM_PREFIX}endOfOwnFiles() {}\n`;
@@ -353,9 +359,9 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   let head = functions.map(code => code.padEnd(ROOM_OF_VARYING - 2) + "}\n").join("");
   if (head.length > ROOM_OF_VARYING * functions.length) throw new Error("ROOM_OF_VARYING is too small");
   head += `function ${SYSTEM_PREFIX}supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`;
-  // The engine keeps the modules that the library names.
+  // The engine keeps the modules that the library names. None of those in engines.ts has the deprecated one.
   if (program?.has(COMPUTES_MODULES) || program?.has(/\bFunction\((?!"[^"]*"\))|"(node:)?vm"/))
-    head += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id)))} */\n`;
+    head += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id) && id !== "node:_tls_wrap"))} */\n`;
 
   const library: SystemLibrary = {
     source: "",

@@ -1643,7 +1643,7 @@ static void expect_elements(void) { if (BRIDGE.changes) CHANGES.switches_with_el
 static void note_source(const String& text) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
   KeepLastMatch kept { BRIDGE.realm };
-  if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty() || CHANGES.wants_texts || text.contains("ze(Object.prototype)"_s)) && !scope.exception())
+  if (expect_ties(); (!BRIDGE.changes || CHANGES.followed.isEmpty() || CHANGES.wants_texts || text.contains("ze(Object.prototype)"_s) || has_part(text, "LSSocket"_s)) && !scope.exception())
     call_part(PART(ExpectChanges), { JSC::jsString(BRIDGE.realm->vm(), text) }), scope.clearExceptionExceptTermination();
   expect_elements();
 }

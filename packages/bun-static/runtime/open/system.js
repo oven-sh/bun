@@ -1686,6 +1686,7 @@ const SYSTEM = {
   /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
+  isOfLibrary: o => isOfLibrary(o),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */

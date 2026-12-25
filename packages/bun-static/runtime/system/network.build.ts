@@ -1,13 +1,20 @@
-import { STATUS_CODES } from "node:http";
+import { ClientRequest, STATUS_CODES } from "node:http";
+import { Readable } from "node:stream";
+import { TLSSocket } from "node:tls";
 import { MIRRORED } from "../../src/library";
 import type { Area } from "../../src/system";
 
 // The servers of a worker of node:cluster are the engine's. So is node:_http_common, as the program sees it.
-export const compiles = ["node:net", "node:tls", "node:http", "node:https", "node:dns", "node:dns/promises"];
+export const compiles = ["net", "tls", "_tls_wrap", "http", "https", "dns", "dns/promises"].map(name => `node:${name}`);
 export const unshared = ["node:http2", "node:ws", "node:dgram"];
 
 const { HTTPParser, methods, allMethods } = (process as any).binding("http_parser");
+const keysOfChain = (o: object): string[] =>
+  o === Object.prototype ? [] : [...Object.getOwnPropertyNames(o), ...keysOfChain(Object.getPrototypeOf(o))];
+// node:stream adds the operators.
+const methodsOfClients = new Set([TLSSocket, ClientRequest, Readable].flatMap(C => keysOfChain(C.prototype)).sort());
 export const data = {
+  methodsOfClients: ` ${[...methodsOfClients].join(" ")} `,
   parserConstants: { ...HTTPParser },
   parserMethods: { methods, allMethods },
   statusTexts: STATUS_CODES,
@@ -32,6 +39,11 @@ const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** The other direction. See acceptInstances in engine.js. */
 const accepted = (module: string, name: string) => atEnd(`$accept("${module}", ${name}.prototype);`);
+/** Otherwise a subclass that calls the constructor as a function would lose its options. */
+const fillsOtherAgents = (module: string): Patch => [
+  "!(this instanceof Agent)",
+  `$& && !$$extendsOtherVersion(this, "node:${module}.Agent")`,
+];
 /** Bun's own ws and IPC are the engine's, and look for these. */
 const forEngine = (name: string, key: string, value: string) =>
   atEnd(
@@ -50,7 +62,9 @@ const mirrors = (module: string) =>
       .filter(([path]) => path.split(".")[0] === module)
       .map(([path, keys]) => {
         const o = path.replace(module, "module.exports");
-        const first = path.includes("globalAgent") ? `...o` : keys.map(key => `${key}: o.${key}`);
+        // $mirror adds that one. A read of an inherited method here would change the predictions for the whole module.
+        const own = keys.filter(key => key !== "emit");
+        const first = path.includes("globalAgent") ? `...o` : own.map(key => `${key}: o.${key}`);
         return `{ const o = ${o}; $mirror("${path}", o, "${keys}", { ${first} }, () => require("./mirrors")); }`;
       })
       .join(""),
@@ -97,8 +111,14 @@ export const patches: Area["patches"] = {
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),
+    // The constructor does not know yet whether a socket is a client.
+    ['const isTLS = typeof this[bunTlsSymbol] === "function";', "$& if (isTLS) $mirrors?.checkClient();"],
     accepted("net", "Socket"),
     mirrors("net"),
+  ],
+  // An import is put off until its first use, when the program may have replaced that function.
+  "node:_tls_wrap": [
+    [/^  connect\b/m, '$&: $prelude.isImported("_tls_wrap") ? $firstMembers("tls").connect : connect'],
   ],
   "node:tls": [
     // Bun's process.env has this as its own even when it is not set.
@@ -119,7 +139,7 @@ export const patches: Area["patches"] = {
     // Only the engine can use a context that it has made.
     [
       /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
-      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $&`,
+      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkClient(); $&`,
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
@@ -149,6 +169,7 @@ export const patches: Area["patches"] = {
   "node:https": [
     ownParts,
     agentForAll,
+    fillsOtherAgents("https"),
     serverOfEngine("https", `require("./servers").needsEngine(options)`),
     // A client does not load the servers.
     [
@@ -168,6 +189,7 @@ export const patches: Area["patches"] = {
   "node/_http_agent": [
     [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
     agentForAll,
+    fillsOtherAgents("http"),
     acceptsOthers("_http_agent.Agent.prototype"),
     accepted("_http_agent", "Agent"),
     mirrors("_http_agent"),
@@ -209,6 +231,7 @@ export const patches: Area["patches"] = {
     ownParts,
     // The engine counts up, and an agent shares a connection between requests with the same number.
     [/\+\+(?=perRequestCheckServerIdentityIndex)/g, "--"],
+    acceptsOthers("http.ClientRequest.prototype"),
   ],
   "node/_http_common": [
     ownParts,

@@ -680,6 +680,7 @@ export class Snapshot {
   #pending = new Set<Var>();
   /** The undeclared variables that the build has assigned. */
   #declared = new Set<number>();
+  readonly #loadedModules = new Set<string>();
   /** The module-level statements and `try` blocks that were running when the outside world was touched, from the outermost. */
   #running: number[] = [];
   #buildTime?: number;
@@ -1180,6 +1181,7 @@ export class Snapshot {
     this.postponed.clear();
     this.#pending.clear();
     this.#declared.clear();
+    this.#loadedModules.clear();
     const outside = () => {
       if (!stopped) this.#running = [...running];
       stopped = true;
@@ -1456,8 +1458,9 @@ export class Snapshot {
       __arch: process.arch,
       __versions: process.versions,
       __environment: () => (this.assumeEnv ? environment : outside()),
+      __hasLoaded: (name: string) => this.#loadedModules.has(name.replace("node:", "")),
       __module: (name: string) =>
-        isBuiltin(name)
+        isBuiltin(name) && this.#loadedModules.add(name.replace("node:", ""))
           ? locate([
               mirror(require(name), name.replace(/^(node:)?/, "node:")),
               [name === "bun" ? "Bun" : name.includes(":") ? name : `node:${name}`],

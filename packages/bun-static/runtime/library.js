@@ -897,7 +897,9 @@ for (const key of ["resolve", "cache", "main", "extensions"])
   });
 /** For a name that is no constant. */
 const spelledModule = name => undefined;
-const builtinModule = name => (__isBuiltin(name) ? __module(name) : undefined);
+/** It copies "connect" of node:tls, which the program may have replaced by then. */
+const isLoadedLate = name => __open && (name === "_tls_wrap" || name === "node:_tls_wrap") && !__hasLoaded(name);
+const builtinModule = name => (__isBuiltin(name) && !isLoadedLate(name) ? __module(name) : undefined);
 __native(__module, name => $fold(builtinModule, name) ?? $unsupported("this require"));
 // Strings have these methods too. Their results stay typed, so that "a string or a buffer" does not come to mean anything.
 const bufferSearch = (step, convert) =>

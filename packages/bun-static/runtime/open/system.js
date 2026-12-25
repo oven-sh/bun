@@ -1199,6 +1199,8 @@ function restInEngine(isTimer) {
 let restTimer;
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** A chain of immediates has millions of turns in a second. Few of them need to ask lull.h. */
+let nextLull = 0;
 /** Counts the calls on files that have ended. Bun looks for input after nine at most. */
 let fileTasks = 0;
 let hasPosted = false;
@@ -1232,13 +1234,15 @@ function runTimers() {
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   ($c_sys_wipe(), $c_sys_pause());
   const isLast = !isBusy();
-  const untilLull = isLast ? 0 : $c_sys_lull();
+  let untilLull = 0;
+  if (!(immediates.length && startOfPoll < nextLull) && !isLast)
+    ((nextLull = startOfPoll + 0.1), (untilLull = $c_sys_lull()));
   const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
-  timeout = $min(timeout, untilLull);
+  if (timeout) timeout = $min(timeout, untilLull);
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;

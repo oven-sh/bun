@@ -49,14 +49,15 @@ OUTLINE void time_look(B has_ended) { lull.cost += has_ended ? thread_time() : -
 // False while the scout has more to do. Without one, anything may be dead.
 OUTLINE B is_much_dead(void) {
   if (!scout) return (lean.is_on || FENCING || program.inspects || Natives::Memory::measure(0).room() < lull.size / 32 || !(scout = Scout::start())) && !lull.is_busy;
-  if (!scout->run_slice(STRESSING ? 0_us : 250_us)) return false;
-  i64 live = scout->live, dead = marked_bytes + marked_bulk - live, least = all_memory() / 16;
+  if (!scout->run_slice()) return false;
+  i64 live = scout->live, held = scout->held, dead = marked_bytes + marked_bulk - live, least = all_memory() / 16;
   std::exchange(scout, nullptr)->stop();
   // The usual garbage is left to the usual collections.
   if (lull.is_busy) return dead > i64_max(least, live / 2);
   dead = i64_max(dead + young_bulk + allowance - until_collection, 0);
-  // As much of the engine's objects may go with their handles, and any of its long texts and buffers.
-  if (is_connected()) dead += (f64)BRIDGE.realm->vm().heap.objectSpace().capacity() * dead / (live + dead + 1) + BRIDGE.realm->vm().heap.extraMemorySize();
+  // As much of the engine's objects may go with their handles, and any of its long texts and buffers that no live one stands for.
+  if (auto* heap = is_connected() ? &BRIDGE.realm->vm().heap : nullptr)
+    dead += (f64)heap->objectSpace().capacity() * dead / (live + dead + 1) + i64_max(heap->extraMemorySize(), BRIDGE.held_bytes) - held;
   if (dead > i64_max(least, live / 8)) return true;
   if ((i64)(dirty_pages * PAGE) > least) give_back(0);
   return false;
@@ -72,7 +73,7 @@ OUTLINE f64 collect_in_lull(void) {
   if (collects && quiet_for_rest()) is_touring ? void() : begin_tour();
   else if (collects) {
     // What was dropped may hang on a dead object of the image or the build.
-    is_image_search_due = true, complete_at = 0;
+    if (is_image_search_due = true; is_build_worth_reading()) complete_at = 0;
     if (sys_wipe(), relieve_for_clients(); has_cleared_pieces) relieve_for_clients();
   }
   time_look(true);

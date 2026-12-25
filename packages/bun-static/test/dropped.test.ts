@@ -73,6 +73,65 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
     300_000,
   );
 
+  test.concurrent(
+    "weak maps and objects of the engine only cause a collection once they are dropped",
+    async () => {
+      using cwd = await build("holding-job");
+      await Promise.all(
+        ["weak", "blobs", "weak entries", "weak map", "blobs entries"].map(async args => {
+          await using job = await start(cwd, 2000, ...args.split(" "));
+          expect(job.printed).toBe(50);
+          if (args.includes(" ")) return await expectToShrink(job.size);
+          const before = job.size();
+          await Bun.sleep(14_000);
+          expect(job.size(), args).toBeGreaterThan(before - 35);
+        }),
+      );
+    },
+    300_000,
+  );
+
+  test.concurrent(
+    "a look does not make a table of the build resident",
+    async () => {
+      using cwd = await build("table-job", without === "inference" ? ["--sealed"] : []);
+      await using job = await start(cwd, 300);
+      expect(job.printed).toBe(44);
+      const mapped = () => job.size("VmRSS:") - job.size();
+      await Bun.sleep(6_000);
+      const before = mapped();
+      await Bun.sleep(8_000);
+      expect(mapped()).toBeLessThan(before + 4);
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without === "inference")(
+    "nor does it bring back what a rest has dropped",
+    async () => {
+      using cwd = await build("keeping-job");
+      await using job = await start(cwd, 1600);
+      await Bun.sleep(9_000);
+      const before = job.size();
+      await Bun.sleep(5_000);
+      for (let tries = 30; job.size() > before + 2 && tries--;) await Bun.sleep(300);
+      expect(job.size()).toBeLessThanOrEqual(before + 2);
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without === "parts")(
+    "long turns do not hold up the look",
+    async () => {
+      using cwd = await build("toiling-job");
+      await using job = await start(cwd, 2000);
+      expect(job.printed).toBe(200);
+      const kept = job.size() - 200;
+      await expectToShrink(() => job.size() - kept);
+    },
+    300_000,
+  );
+
   test.concurrent.if(without !== "inference")(
     "what is replaced may lead to an object with methods",
     async () => {

@@ -518,7 +518,7 @@ function sweepTables() {
   "use shared";
   for (let id; (id = $c_host_collected());) (exposedIds.delete(exposed.get(id)), exposed.delete(id));
   if (handleCount < sweepAt) return;
-  $c_host_tidy();
+  ($c_host_tidy(), $c_weak_note_handles(handles));
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
   forgetContexts();
   const isYoung = !__inParts && sweepAt > 0 && sweepAt < fullSweepAt;

@@ -1,16 +1,27 @@
 // clang-format off
 // Estimates how much of the heap is alive, in short slices between turns. For lull.h, which would otherwise stop a program for a collection in vain.
 //
-// It changes nothing and needs no barrier, since only that decision depends on it. What it misses passes for dead: all that only the stack,
-// the runtime's variables or a weak table lead to. Anything may be freed between two slices, so each address is only a guess when its turn comes.
+// It changes nothing and needs no barrier, since only that decision depends on it. What it misses passes for dead: all that only the stack
+// or the runtime's variables lead to. Anything may be freed between two slices, so each address is only a guess when its turn comes.
+
+// That of the bridge. It is from the build, so it neither moves nor dies.
+NO_ROOT P list_of_handles;
+static void weak_note_handles(P list) { if (P_V(list) < first_own() && !is_prebuilding) list_of_handles = list; }
+// Otherwise all its objects pass for alive, as in a collection that is not complete. To read them makes them resident.
+static B is_build_worth_reading(void) { return STRESSING ? collections % 2 : marked_bytes + marked_bulk > i64_min(4l * program.heap_size, 64 << 20); }
+
 struct Scout {
   static constexpr u64 MAX_OBJECTS = 1 << 22, MAX_LISTS = 1 << 16, BATCH = 32;
   // Of "Outline::Step".
   static constexpr u16 VALUE = 0, WORD = 32;
   struct Places { Address at; u32 count; u16 stride, shift; };
 
-  u64 end, object_count, list_count;
-  i64 live;
+  u64 low, end, object_count, list_count;
+  // The second is what the engine has behind the handles that have been reached.
+  i64 live, held;
+  struct { u64 passes, table, entry; i64 live_before; } weak;
+  u64 next_handle;
+  MonotonicTime paused_at;
   R objects[MAX_OBJECTS];
   Places lists[MAX_LISTS];
   u64 seen[];
@@ -21,7 +32,8 @@ struct Scout {
     auto* made = (Scout*)mmap(0, size_for(end), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (made == MAP_FAILED) return nullptr;
     madvise(made, size_for(end), MADV_NOHUGEPAGE);
-    return made->end = end, made->add_roots(), made;
+    made->low = is_build_worth_reading() ? HEAP : HEAP + program.heap_size, made->end = end;
+    return made->add_roots(), made->paused_at = MonotonicTime::now(), made;
   }
   void stop(void) { munmap(this, size_for(end)); }
 
@@ -30,10 +42,10 @@ struct Scout {
     if (!is_in_use(p) || start_of_cell(p) != p) return false;
     // As in "cell_at". What is in a span is never read.
     Page& page = *PAGE_OF(p);
-    return !page.size || is_span(page) || p % PAGE < SWEPT(page) || (p % PAGE < page.carved && (HAS_PARTS ? has_bit(older_bits, p) || has_bit(ripe_bits, p) : has_bit(live_bits, p)));
+    return !page.size || is_span(page) || p % PAGE < SWEPT(page) || (p % PAGE < page.carved && (HAS_PARTS && !are_ages_forgotten ? has_bit(older_bits, p) || has_bit(ripe_bits, p) : has_bit(live_bits, p)));
   }
   ALWAYS_INLINE B count(V p) {
-    if (p % 4 || !is_in_use(p) || has_bit(seen, p)) return false;
+    if (p % 4 || p < low || !is_in_use(p) || has_bit(seen, p)) return false;
     return put_bit(seen, p, true), live += p < first_own() ? 0 : size_of_cell(p), true;
   }
   void push(Address p) { if (object_count < MAX_OBJECTS) objects[object_count++] = p; }
@@ -60,6 +72,8 @@ struct Scout {
     if (is_tray(t)) count(P_V((P)t)), add_all(((Tray*)t)->values, keys->length);
     else add_all(&t->entries->value, t->length, sizeof(*t->entries));
   }
+  // Outside parts, an array has room for a second bit.
+  B is_weak(P list) { return list == list_of_handles || (HAS_PARTS ? is_weak_table(list) : has_bit(seen, P_V(list) + GRANULE)); }
   // See "drain_as" in tracing.h.
   void visit(P p) {
     u32 tag = TAG(p);
@@ -71,7 +85,7 @@ struct Scout {
       for (auto step : std::span(steps, o.fields)) add(follow(p, step));
       if (!o.has_storage) return;
       if (o.element_size) add_storage(p);
-      for (auto step : std::span(steps + o.fields, o.element_steps)) add_all(DATA(p) + step.offset, LEN(p), o.element_size, step.shift);
+      for (auto step : std::span(steps + o.fields, o.element_steps)) if (!is_weak(p)) add_all(DATA(p) + step.offset, LEN(p), o.element_size, step.shift);
       for (u32 offset : o.tables) if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) add_table(t);
     } else if (tag - OBJECT_TAG < 2) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));
@@ -82,36 +96,65 @@ struct Scout {
     else if (tag == CELL_TAG) add_all(p + 8, LEN(p));
     else if (tag - ARRAY_TAG <= BYTES_TAG - ARRAY_TAG) {
       add_storage(p), add_body((Body*)(p + 16));
-      if (tag < I8_TAG && !is_weak_table(p)) add_all(DATA(p), LEN(p));
+      if (tag < I8_TAG && !is_weak(p)) add_all(DATA(p), LEN(p));
     }
   }
 
+  // These two come when all else has been read, and return false once they are done. Only the lists of the collector are sure to be up to date.
+  B is_reached(V p) { return p < low || !is_in_use(p) || has_bit(seen, p); }
+  [[gnu::noinline]] B add_weak_values(void) {
+    constexpr u64 MAX_PASSES = 4;
+    if (weak.passes == MAX_PASSES) return false;
+    auto item = [](VectorOf<R>& v, u64 n) { return n < v.length ? R_P(v.items[n]) : nullptr; };
+    auto& [young, old] = weak_tables_made;
+    P keys = HAS_PARTS ? item(old, weak.table) ?: item(young, weak.table - old.length) : item(weak_lists, 2 * weak.table);
+    // A value may lead to another key.
+    if (!keys) return weak = { live - weak.live_before > live / 64 ? weak.passes + 1 : MAX_PASSES, 0, 0, live }, true;
+    P values = HAS_PARTS ? keys : item(weak_lists, 2 * weak.table + 1);
+    u64 length = is_reached(P_V(keys)) ? std::min(LEN(keys), LEN(values)) : 0;
+    for (u64 &n = weak.entry, stop = std::min(n + 4 * BATCH, length); n < stop; n += 1 + HAS_PARTS)
+      if (is_reached(Elements(keys).key(n))) Elements(values).each(n + HAS_PARTS, [&](V value) { add(value); });
+    if (weak.entry >= length) weak.table++, weak.entry = 0;
+    return true;
+  }
+  [[gnu::noinline]] B weigh_handles(void) {
+    u64 length = list_of_handles ? std::min<u64>(LEN(list_of_handles), BRIDGE.sizes.size()) : 0;
+    for (u64 &id = next_handle, stop = std::min(id + 4 * BATCH, length); id < stop; id++)
+      if (V handle = Elements(list_of_handles).first(id); is_in_use(handle) && has_bit(seen, handle)) held += BRIDGE.sizes[id];
+    return next_handle < length;
+  }
+
   [[gnu::noinline]] void add_roots(void) {
-    end_runs(), recall_ages();
-    for (Address list : std::span(weak_lists.items, weak_lists.length)) put_bit(seen, list, true);
+    end_runs();
+    for (Address list : std::span(weak_lists.items, weak_lists.length)) put_bit(seen, list + GRANULE, true);
     {
       std::optional<ImageSearch> image;
       if (program.piece_count) image.emplace().run_without_heap();
       auto is_dead = [&](Address p) { return image && image->is_unreached(p); };
       // These come first, since a guess does not look into storage.
       for (u32* o = (u32*)R_P(program.objects); *o; o++)
-        if ((was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !is_dead(*o) && !has_bit(seen, *o)) visit(R_P(*o));
+        if ((was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !is_dead(*o)) visit(R_P(*o));
       auto guess = [&](Address p) { if (is_cell(p)) add(p); };
       auto add_card = [&](Address card) {
         for (P at = R_P(card); at < R_P(card) + CARD; at += 4)
           if (!is_dead(P_V(at)) && !is_number(at)) if (guess(UNTYPED(u32, at)); upper_size) each_upper_reading(at, guess);
       };
       for (Address card = IMAGE; card < IMAGE + program.data_size; card += CARD) if (was_written(card)) add_card(card);
-      for (Address card : std::span(cards_of_build.items, cards_of_build.length)) add_card(card);
+      if (low == HEAP) for (Address card : std::span(cards_of_build.items, cards_of_build.length)) add_card(card);
+      for (Address card = HEAP; card < low; card += CARD) {
+        if (!was_written(card) || !is_in_use(card)) continue;
+        if (!has_objects(*PAGE_OF(card))) add_card(card);
+        else for (Address cell = start_of_cell(card); cell < card + CARD; cell += PAGE_OF(card)->size) push(cell);
+      }
     }
     Scratch::release();
   }
-  // Returns whether it has finished.
-  [[gnu::noinline]] B run_slice(Seconds length) {
-    end_runs(), recall_ages();
-    auto deadline = MonotonicTime::now() + length;
-    for (u64 round = 1; object_count || list_count; round++) {
-      if (round % 16 == 0 && MonotonicTime::now() >= deadline) return false;
+  // Returns whether it has finished. The loop does not wait meanwhile, so a long pause has been a long turn.
+  [[gnu::noinline]] B run_slice(void) {
+    end_runs();
+    auto start = MonotonicTime::now(), deadline = start + (STRESSING ? 0_us : std::clamp((start - paused_at) / 32, 250_us, 30_ms));
+    for (u64 round = 1; object_count || list_count || add_weak_values() || weigh_handles(); round++) {
+      if (round % 16 == 0 && (paused_at = MonotonicTime::now()) >= deadline) return false;
       if (list_count && (object_count < BATCH || list_count > MAX_LISTS / 64)) {
         Places &rest = lists[list_count - 1], part = rest;
         part.count = std::min<u32>(rest.count, 4 * BATCH), rest.at += part.count * part.stride, list_count -= !(rest.count -= part.count);

@@ -46,7 +46,7 @@ struct ImageSearch {
   R* top = (R*)mark_stack;
 
   void flip(const ImagePiece& piece) {
-    for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n++) unreached[n / 8] ^= 1 << n % 8;
+    for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n = (n | 7) + 1) unreached[n / 8] ^= ((1 << std::min(end - n, 8u)) - 1) << n % 8;
   }
   [[gnu::noinline]] void reach_piece(u32 p) {
     const ImagePiece* piece = &std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at)[-1];
@@ -71,6 +71,11 @@ struct ImageSearch {
   void guess(Address p) { reach(p); }
   void mark(V v) { if (V_is_ref(v)) reach(v); }
 
+  B find_suspects(B suspects_all) {
+    for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
+    if (suspects) for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
+    return suspects;
+  }
   void scan_between_pieces(void) {
     u32 from = IMAGE;
     for (auto& piece : pieces) scan(R_P(std::exchange(from, piece.at + piece.size)), R_P(piece.at));
@@ -79,11 +84,21 @@ struct ImageSearch {
   }
   // For scout.h.
   B is_unreached(Address p) { u64 n = (p - IMAGE) / 4; return n < program.data_size / 4 && unreached[n / 8] >> n % 8 & 1; }
+  // It gives up on what is far from the variables, or it would stop the program to make all of a large table resident.
   void run_without_heap(void) {
-    size = 0;
-    for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
-    for (scan_between_pieces(); pending.size() || long_pending.size();) {
-      const ImagePiece* piece = (pending.size() ? pending : long_pending).takeLast();
+    // The system maps a block at a time.
+    constexpr u64 BLOCK = 64 << 10, MAX_BLOCKS = 32;
+    if (size = 0; !find_suspects(false)) return;
+    scan_between_pieces();
+    B* is_read = (B*)Scratch::calloc(program.data_size / BLOCK + 1);
+    for (u64 next = 0, blocks = 0; suspects && (next < pending.size() || long_pending.size());) {
+      const ImagePiece* piece = next < pending.size() ? pending[next++] : long_pending.takeLast();
+      if (!was_written(piece->at)) {
+        B& is_known = is_read[(piece->at - IMAGE) / BLOCK];
+        u64 more = !is_known + piece->size / BLOCK;
+        if (blocks + more > MAX_BLOCKS) continue;
+        blocks += more, is_known = true;
+      }
       scan(R_P(piece->at), R_P(piece->at) + piece->size);
     }
   }
@@ -109,9 +124,7 @@ struct ImageSearch {
   }
   // Returns whether it has cleared any.
   B run(P frame, B suspects_all) {
-    for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
-    if (!suspects) return false;
-    for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
+    if (!find_suspects(suspects_all)) return false;
     for (scan_roots(frame); suspects && (pending.size() || long_pending.size() || top > (R*)mark_stack);) {
       // Mostly, the image leads to all of them without the heap.
       if (auto& list = pending.size() ? pending : long_pending; list.size()) {

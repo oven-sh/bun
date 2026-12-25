@@ -11,6 +11,7 @@ import { targets, type Plan } from "./plan";
 import { locate } from "./report";
 import { children, HIDDEN, isClass, isFunction, type Fn, type Node, type Var } from "./scope";
 import { BrokenRule } from "./signatures";
+import { testForCode } from "./skim";
 import { isHidden, type Key, type Snapshot } from "./snapshot";
 import { base, type Instr } from "./ssa";
 import type { ProgramText } from "./text";
@@ -853,6 +854,18 @@ const mayOperateOnPipes = (program: ProgramText) =>
   program.has(
     /\.stdio\b|[."](toArray|drop|take)\b|\bstd(out|err)\d*\??\.(map|filter|flatMap|forEach|reduce|every|some|find)\b/,
   );
+/** Whether it may ask `Bun.build` for more than a bundle: it has the name of such an option, or options that are not spelled out. */
+function mayCompile(program: ProgramText) {
+  const places = [
+    /(\bBun|\("bun"\))\??\.build\b/g,
+    /\} = (globalThis\.)?Bun\b(?<=\bbuild\b[^{};]*\} = [\w.]+)/g,
+    /\bbuild\d*\(\{[^;]{0,2000}?\bentrypoints\b/g,
+  ].flatMap(pattern => Array.from(program.source.matchAll(pattern), match => match.index));
+  if (!places.length || !places.some(testForCode(program.source))) return false;
+  return program.has(
+    /[{,]\s*"?(compile|check|dts)"?\s*[:,}]|\.(compile|check|dts) = |["`]bun-(linux|darwin|windows|\$)|\bbuild\d*\((?!\{)|\bbuild\d*\(\{[^;]{0,2000}?\.\.\./,
+  );
+}
 /** "names" are the globals and modules that the paths of built-ins start from. */
 export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: Builtins) {
   const units = [...snapshot.units.values()].map(unit => unit.text);
@@ -863,7 +876,7 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
         /"(node:[\w/]+)(?=")(?<!(?:__module|require)\(".{0,40})|(?:__module|require|import)\("(\w*[-@][\w/-]+)"\)/g,
       );
   const hasPlugins =
-    program.has(/(\bBun|"bun"\))\.plugin\b|\bplugin\b[^{};]*\} = (globalThis\.)?Bun\b/) ||
+    program.has(/(\bBun|"bun"\))\.plugin\b|\} = (globalThis\.)?Bun\b(?<=\bplugin\b[^{};]*\} = [\w.]+)/) ||
     (program.has(/\bplugin\b/) && program.has(/\("bun"\)/));
   const required = [...new Set(words)].filter(isProvided);
   // The system library may leave it to the engine.
@@ -881,8 +894,9 @@ export function engineProgram(snapshot: Snapshot, names: Set<string>, builtins: 
   const getsStreams =
     !snapshot.parts?.hasSystem || (program.has("worker_threads") && program.has(/\bstd(out|err): ?(true|!0)/));
   const usesOperators = !getsStreams || !mayUseOperators(program) ? 0 : mayOperateOnPipes(program) ? 2 : 1;
-  const roots = [...names];
-  return JSON.stringify({ roots, required, hasPlugins, usesOperators, units, givers, readers, open } satisfies Bridge);
+  const [roots, needsCompilers] = [[...names], mayCompile(program)];
+  const bridge: Bridge = { roots, required, hasPlugins, needsCompilers, usesOperators, units, givers, readers, open };
+  return JSON.stringify(bridge);
 }
 
 /** An index of an array may come as text, from a match for one. The name of a method is mostly spelled. */

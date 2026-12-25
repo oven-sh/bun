@@ -137,10 +137,20 @@ function forgetPlace(at) {
   "use shared";
   ($c_dyn_unregister_target(at), $put(registrations, 2 * at, undefined), $put(registrations, 2 * at + 1, undefined));
 }
+/** It belongs to no asynchronous context. */
+function inNextTurn(f) {
+  "use shared";
+  const restoreContext = contextOfTimer();
+  try {
+    (restoreContext && $c_host_enter(0), setImmediate(f));
+  } finally {
+    restoreContext?.();
+  }
+}
 let expectsCallbacks = false;
 function expectCallbacks() {
   "use shared";
-  if (!expectsCallbacks && $c_dyn_gone_targets()) (setImmediate(finalizeAll), (expectsCallbacks = true));
+  if (!expectsCallbacks && $c_dyn_gone_targets()) (inNextTurn(finalizeAll), (expectsCallbacks = true));
 }
 /** The collector counts what the callbacks will let go of, and would let more of that pile up each time. */
 function reviewRegistries() {
@@ -168,11 +178,13 @@ function finalize(at) {
   const [callback, held] = [registrations[2 * at], registrations[2 * at + 1]];
   if (!callback) return;
   forgetPlace(at);
-  if (typeof callback === "function") return void $call(callback, undefined, held);
+  // As in Bun, it is called on itself.
+  if (typeof callback === "function") return void $call(callback, callback, held);
   const { cleanup, entries } = callback.registry;
   const call = entries && callsOf(callback.registry)?.get(callback);
   forgetEntry(callback);
-  if (cleanup || call) $call(cleanup ?? call.cleanup, undefined, call ? call.held : held);
+  const f = cleanup ?? call?.cleanup;
+  if (f) $call(f, f, call ? call.held : held);
 }
 const callsOf = standIn => (standIn.at < 0 ? undefined : $c_dyn_registered_target(standIn.at | 0));
 /** Only a registration with a token has an entry, or one in a registry that may die. */
@@ -210,7 +222,7 @@ class FinalizationRegistry {
     ($runtimeOnly(), (hasTargets = true), expectCallbacks());
     // Only a collection counts the pages, and the next one may be far off.
     if (++newRegistrations > idleLimit) ((idleLimit *= 2), $c_settle());
-    if ($c_dyn_used_pages() > watchedPages) (setImmediate(reviewRegistries), (watchedPages = Infinity));
+    if ($c_dyn_used_pages() > watchedPages) (inNextTurn(reviewRegistries), (watchedPages = Infinity));
     const registry = (this.#standIn ??= $any(
       lastingRegistries-- > 0
         ? { cleanup, entries: undefined, at: -1 }

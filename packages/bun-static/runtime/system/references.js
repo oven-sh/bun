@@ -52,8 +52,10 @@ function finalize(entry) {
   const calls = entry.cleanup ? undefined : targetIn(entry.held);
   const { cleanup, held } = calls?.get(entry) ?? entry;
   calls?.delete(entry);
-  cleanup?.(held);
+  if (cleanup) callBack(cleanup, held);
 }
+/** As in Bun, it is called on itself, and in no asynchronous context. */
+const callBack = (cleanup, held) => ($sys.setContext(undefined), cleanup.call(cleanup, held));
 /** Callbacks and their arguments, which take far less memory than entries while a long turn lasts. */
 let dueCalls = [];
 let [madeCalls, limitInTurn] = [0, 0];
@@ -67,7 +69,7 @@ function shrinkEntries() {
 }
 function makeDueCalls() {
   try {
-    for (const end = dueCalls.length; madeCalls < end;) (0, dueCalls[madeCalls++])(dueCalls[madeCalls++]);
+    for (const end = dueCalls.length; madeCalls < end;) callBack(dueCalls[madeCalls++], dueCalls[madeCalls++]);
   } finally {
     if (2 * madeCalls >= dueCalls.length) [dueCalls, madeCalls] = [dueCalls.slice(madeCalls), 0];
     if (dueCalls.length) $prelude.post(makeDueCalls);

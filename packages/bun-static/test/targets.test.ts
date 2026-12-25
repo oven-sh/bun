@@ -166,6 +166,21 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
     expect(await program.$`./main`.text()).toBe("true\n".repeat(4));
   }, 600_000);
 
+  test("a callback has the receiver and the context that it has in Bun", async () => {
+    using program = await build(`import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage(), seen = new Set();
+      let count = 0;
+      const registry = new FinalizationRegistry(function cleanup() {
+        (count++, seen.add([this === cleanup, storage.getStore()].join()));
+      });
+      storage.run("request", async () => {
+        for (let n = 0; n < 3e5; n++) registry.register({ n }, n, n % 100 ? undefined : {});
+        while (count < 299e3) (Bun.gc(true), await new Promise(done => setImmediate(done)));
+        console.log(...seen, storage.getStore(), typeof registry);
+      });`);
+    expect(await program.$`./main`.text()).toBe(await program.$`${bunExe()} main.mjs`.text());
+  }, 600_000);
+
   test("a buffer that comes and goes is no reason to look for dead targets each time", async () => {
     using dir = tempDir("bun-static-tides", {
       "main.mjs": `const refer = o => (process.argv[2] === "weak" ? new WeakRef(o) : { deref: () => o });

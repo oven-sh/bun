@@ -99,8 +99,8 @@ function runsCode(i: Instruction, by: Definitions) {
   if (i.callee?.includes("leave_step")) return false;
   // That only borrows the engine's stack for its collector, under which no JavaScript may run.
   if (i.callee?.includes("collect_engine_too")) return false;
-  // It would only run code to complain that the bridge's table of ids is no Map.
-  if (i.callee?.includes("sync_date")) return false;
+  // They would only run code to complain that the bridge's table of ids is no Map.
+  if (i.callee?.includes("sync_date") || i.callee?.includes("note_and_append_reaction")) return false;
   if (!i.callee || i.callee[0] === "@") return reenters.has(i.callee!) || !!i.callee?.includes("switchStack");
   // The header of the image has the code that visits and frees objects, a matcher only reads, and "url_part" calls C++.
   const load = by.get(origin(i.callee, by));

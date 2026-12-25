@@ -50,8 +50,18 @@ function $startMirrors(wanted) {
   for (let it = $mirrored; it; it = it.earlier)
     if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
 }
+/** The last of the prototypes that acceptInstances in engine.js asks about. Each has the one before. */
+var $accepted;
+function $accept(module, prototype) {
+  $accepted = { module, prototype, earlier: $accepted };
+}
+function $isAccepted(module, prototype) {
+  for (let it = $accepted; it; it = it.earlier) if (it.module === module) return it.prototype === prototype;
+  return false;
+}
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
+  if (d && "prototype" in d) return $isAccepted(path, d.prototype);
   if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
   // A program may only have "fetch".
   if (d && "setting" in d) {

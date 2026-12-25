@@ -1730,6 +1730,16 @@ BINDING(watchSources) {
   return noteSource = note_source, JSC::jsUndefined();
 }
 BINDING(observe) { return JSC::gcProtect(observer = JSC::asObject(ARGUMENT(0))), Bun__showLoadedModulesToStaticTier(realm), JSC::jsUndefined(); }
+extern "C" JSC::EncodedJSValue Bun__networkSymbolForStaticTier(JSC::JSGlobalObject*, const String& name);
+BINDING(networkSymbol) { return JSValue::decode(Bun__networkSymbolForStaticTier(realm, ARGUMENT(0).getString(realm))); }
+// Whether one of Bun's modules has called the function that asks.
+BINDING(isCalledByModule) {
+  u32 count = 0;
+  return JSC::jsBoolean(has_engine_frame(4, [&](auto& caller) {
+    String file = Zig::hasSourcePosition(caller) ? Zig::displayPath(realm->vm(), caller) : emptyString();
+    return !file.isEmpty() && ++count == 2 && (file.startsWith("node:"_s) || file.startsWith("internal:"_s));
+  }));
+}
 extern "C" bool Bun__StaticTier__hasResolver();
 BINDING(hasResolver) { return JSC::jsBoolean(Bun__StaticTier__hasResolver()); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
@@ -1872,7 +1882,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
+  X(observe) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)

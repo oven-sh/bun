@@ -75,7 +75,14 @@ function bridge(roots, units, open) {
     ));
   const promisifySymbol = () =>
     (privateSymbols.promisify ??= Object.getOwnPropertySymbols(firstAt(require("node:fs"), "read") ?? 0))[0];
+  /**
+   * By these, requests, agents and sockets tell each other what is safe. Each of the three may be of either tier.
+   * AOT only hands them out if the executable may load code. Otherwise see findNetworkSymbols.
+   */
+  const NETWORK_SYMBOLS = ["kDestroyOnRead", "kPerRequestCheckServerIdentity", "kProxyConfig", "kWaitForProxyTunnel"];
+  const networkSymbol = name => binding.networkSymbol(name) ?? (privateSymbols[name] ??= Symbol(name));
   function symbolOf(key, description) {
+    if (key.startsWith("%network ")) return networkSymbol(description);
     if (key === PROMISIFY_KEY) return promisifySymbol() ?? Symbol(description);
     if (key[0] === "%")
       return symbolsOf(key.slice(1, key.indexOf(" "))).find(x => x.description === description) ?? Symbol(description);
@@ -83,6 +90,8 @@ function bridge(roots, units, open) {
   }
   function keyOfSymbol(x) {
     if (x.description === "customPromisifyArgs" && x === promisifySymbol()) return PROMISIFY_KEY;
+    if (NETWORK_SYMBOLS.includes(x.description) && x === networkSymbol(x.description))
+      return `%network ${x.description}`;
     if (PRIVATE_NAMES.test(x.description))
       for (const module in SAMPLES) if (symbolsOf(module).includes(x)) return `%${module} ${x.description}`;
     const name = x.description?.slice("Symbol.".length);
@@ -226,16 +235,6 @@ function bridge(roots, units, open) {
     if (open) binding.allowScripts(ALLOWANCE);
     binding.expectRealms();
   }
-  /** A session waits for the handshake only of a TLSSocket, and the system library has a class of its own. */
-  function acceptSecureSockets(C) {
-    Reflect.defineProperty(C, Symbol.hasInstance, {
-      value(o) {
-        if (Function.prototype[Symbol.hasInstance].call(this, o)) return true;
-        return this === C && isWrapper(o) && o.encrypted === true && "getPeerFinished" in o;
-      },
-      configurable: true,
-    });
-  }
   let markAsUncloneable;
   /** What static code has marked so. The serializer only sees their copies. */
   const uncloneables = new WeakSet();
@@ -255,7 +254,9 @@ function bridge(roots, units, open) {
     if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
     if (/^(node:)?(util|v8)$/.test(name)) findReaders(name.replace("node:", ""), module);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
-    if (open && /^(node:)?http2$/.test(name)) acceptSecureSockets(getBuiltinModule("tls").TLSSocket);
+    // Nothing tells "observe" of a module that this file loads by its name. These two connect, and need the program's changes.
+    if (open && /^(node:)?http2$/.test(name)) getBuiltinModule("tls");
+    if (open && /^(node:)?ws$/.test(name)) observer("ws", module);
     // Their streams get the operators from node:stream, which the program's import of that has not loaded here.
     if (__usesOperators && /^(node:)?(crypto|net|tls|worker_threads)$/.test(name)) streams();
     if (__usesOperators === 2 && /^(node:)?child_process$/.test(name)) streams();
@@ -2974,7 +2975,67 @@ function bridge(roots, units, open) {
         (first.set(key, value), takeChange(path, key, { __proto__: null, value }));
       }
     }
+    const hasInstance = Function.prototype[Symbol.hasInstance];
+    /**
+     * Makes "instanceof" true for the objects of the system library's version of a class too.
+     * Code goes by that to choose between TLS and plain text, and to keep the settings of an agent.
+     */
+    function acceptInstances(C, name) {
+      const [{ prototype }, known] = [C, new WeakMap()];
+      const isVersion = o => request(Op.MIRROR, name, "", "prototype", o);
+      // Bun's modules would take over the handle of a net.Socket, and cannot use a static one.
+      // Their constructors may only fill in a static agent if that will find its proxy.
+      const isForModules = () => name === "tls" || (name !== "net" && sharesProxies);
+      const { value } = {
+        value(o) {
+          // A proxy of the class has its prototype too.
+          if (this?.prototype !== prototype || !Object.hasOwn(this, "prototype"))
+            return Reflect.apply(hasInstance, this, [o]);
+          if (Object(o) !== o) return false;
+          while ((o = Reflect.getPrototypeOf(o))) {
+            if (o === prototype) return true;
+            if (isWrapper(o) && known.getOrInsertComputed(o, isVersion))
+              return isForModules() || !binding.isCalledByModule();
+          }
+          return false;
+        },
+      };
+      if (Object.hasOwn(C, Symbol.hasInstance)) return;
+      putMember(C, Symbol.hasInstance, { value, configurable: true });
+    }
+    /** Whether the tiers share the symbol under which an agent has its proxy. */
+    let sharesProxies = false;
+    /** Calls the original methods of agents, and stops each at its first use of a symbol. One that has crossed already stays as it is. */
+    function findNetworkSymbols({ path, first }) {
+      const nothing = () => {};
+      function trap(_, key) {
+        if (typeof key === "symbol") throw key;
+        return nothing;
+      }
+      const spy = new Proxy({}, { __proto__: null, get: trap, set: trap });
+      function find(method, self, ...args) {
+        try {
+          Reflect.apply(first.get(method), self, args);
+        } catch (x) {
+          if (typeof x === "symbol" && NETWORK_SYMBOLS.includes(x.description))
+            return (privateSymbols[x.description] ??= x) === x;
+        }
+      }
+      if (path.startsWith("https"))
+        return (find("createConnection", spy, spy), (sharesProxies = find("createConnection", spy, {})));
+      find(
+        "createSocket",
+        { options: {}, getName: nothing, createConnection: () => spy },
+        {},
+        { servername: "" },
+        nothing,
+      );
+      find("reuseSocket", spy, spy);
+    }
     function joinCopies(module, name) {
+      const classes = { net: "Socket", tls: "TLSSocket", http: "ClientRequest", https: "Agent", _http_agent: "Agent" };
+      const C = Object.hasOwn(classes, name) && firstAt(module, classes[name]);
+      if (isOwnFunction(C)) acceptInstances(C, name);
       if (name === "tls") {
         followSetting(name, module, "setDefaultCACertificates", module.getCACertificates);
         followSetting(name, module, "DEFAULT_CIPHERS", () => nativeAt("rare_data.bind.ts:getTLSDefaultCiphers")());
@@ -2990,6 +3051,10 @@ function bridge(roots, units, open) {
       }
       if (name.startsWith("dns")) followSetting(name, module, "setDefaultResultOrder");
       for (const it of mirrored.filter(({ path }) => path.split(".")[0] === name)) {
+        if (it.path.endsWith("Agent.prototype")) {
+          if (binding.networkSymbol("kProxyConfig")) sharesProxies = true;
+          else findNetworkSymbols(it);
+        }
         if (it.path.endsWith(".prototype")) acceptStaticObjects(it);
         waitingChanges.get(it.path)?.forEach((d, key) => takeChange(it.path, key, d));
         waitingChanges.delete(it.path);
@@ -3012,7 +3077,10 @@ function bridge(roots, units, open) {
       if (name === "http" || name === "https") loadHolder("_http_agent");
       if (name === "dns") loadHolder("dns/promises");
       // Otherwise another module asks for this one, and must not be loaded twice.
-      if (!isNested) askForChanges();
+      if (isNested) return;
+      if (name === "https" || name === "_http_client") loadHolder("http");
+      if (name === "http2" || name === "_tls_wrap") loadHolder("tls");
+      askForChanges();
     }
     function askForChanges() {
       if (!hasCopies || !loadedModules.size) return;

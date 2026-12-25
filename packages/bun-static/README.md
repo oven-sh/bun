@@ -75,7 +75,7 @@ Where the tiers meet:
 - A built-in module of which nothing is used may not be loaded. It then prints no deprecation warning, and `import "node:name"` does not fail if there is no such module. `bun:fs` may not stand for `node:fs`.
 - If code in the engine has kept a static promise, it learns that it has settled in the promise's own job, or when it is given it again. A reaction that it adds in between runs with the earlier ones. In a closed program, `Promise.resolve` wraps a promise of the engine, and the text of a refusal does not name a function or the class of an object.
 - A host API has the keys that it has in `bun run` once everything is loaded, in another order. Without the system library, `import * as` gives the module itself.
-- A stack trace may lack the engine's frames between static ones.
+- A stack trace may lack the engine's frames between static ones. The package `agent-base` tells the scheme of a request by looking for `node:https:` in one. So during a call of that module, a function with that text gets a last frame `request (node:https:1:1)` if its trace has no such frame.
 
 ## Programs in parts
 
@@ -169,6 +169,8 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
   A `reload` that needs the engine gives that the listening socket. An earlier connection closes with the first response that has no request behind it. Until then, a request is redirected to itself with a 307 if only the engine can send its new route, or if the body of that does not fit into 1 MB for all routes.
 - Code that the engine evaluates has its own modules of the network. Their defaults, the servers of `dns`, and the global agents with their settings hold for both tiers, whichever sets them. So does a change to `fetch`, to the methods of agents, or to another function that connects, listens or looks up a name. `MIRRORED` in `runtime/protocol.js` lists them.
   **No other change that static code makes to those modules reaches the engine**, such as to `net.Socket.prototype.write` or `http.Server.prototype`.
+  The engine's `instanceof` knows the program's objects as a `net.Socket`, a `tls.TLSSocket`, an `http.Agent`, an `https.Agent` or an `http.ClientRequest`. It does not know them as a `net.Server`, a `ChildProcess`, or as instances of the classes of `fs` and `zlib`.
+  A request, its agent and its socket may be of different tiers, and share Bun's private symbols for that. An executable that cannot load code from the disk does not share one that the engine has seen before it loaded `node:https`.
 - The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. A long queue of a web stream, a `FormData` and a `URLSearchParams` throw one too.
 - **Near the memory limit of its container, a server [lets clients wait](DESIGN.md#little-memory).** If it would still run out, it resets the heaviest of them, also those of the engine, and prints a warning. `BUN_STATIC_MEMORY_MB` in the environment of the executable sets a limit where none can be found.

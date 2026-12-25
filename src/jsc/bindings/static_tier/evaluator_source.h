@@ -42,6 +42,11 @@ static P evaluated_source(P f) {
   V unit = CAPTURE(f, ITS_UNIT);
   return str_slice(source_of(unit), routine_of(unit)->from, routine_of(unit)->to);
 }
+static StringView running_text(const Evaluation& e) {
+  using namespace Evaluator;
+  V unit = CAPTURE(e.function, ITS_UNIT);
+  return view_of(source_of(unit)).substring(routine_of(unit)->from, routine_of(unit)->to - routine_of(unit)->from);
+}
 static Quote quote_of(const Evaluation& e) { return Evaluator::quoted_at(e.function, Evaluator::position_of(e)).quote; }
 
 static B is_evaluated_frame(V f) { return INFO(f) == &Evaluator::descriptions[Evaluator::FRAME].info && LEN(CAPTURE(f, Evaluator::FRAME_SAVED)); }

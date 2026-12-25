@@ -3,7 +3,7 @@
 
 enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
 enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
-  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, OF_TEXT = 1 << 30 };
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, SEEKS_HTTPS = 524288, OF_TEXT = 1 << 30 };
 struct [[gnu::packed, gnu::may_alias]] Frame {
   const u8 *name, *file;
   u32 flags, end, line, column, action;
@@ -298,7 +298,10 @@ template<typename Action> static void each_shown(P trace, P list, Action action)
     return frames;
   }, action);
 }
+// Those of all frames in the latest text.
+static u32 flags_in_text;
 static P text_of_frames(P trace, P list, B is_report) {
+  flags_in_text = 0;
   P out = EMPTY;
   // In UTF-8, as the table has it.
   char pending[1024];
@@ -318,6 +321,7 @@ static P text_of_frames(P trace, P list, B is_report) {
   };
   each_shown(trace, list, [&](const Frame& f) {
     if (is_report && !f.line) return;
+    flags_in_text |= f.flags;
     say(is_report ? "\n      at " : "\n    at ");
     if (!(f.flags & OF_MODULE)) {
       P name = name_of(f);
@@ -332,9 +336,67 @@ static P text_of_frames(P trace, P list, B is_report) {
   return flush(), out;
 }
 static P frames_text(P trace, u64 is_report) { return text_of_frames(trace, 0, is_report); }
+
+// The package "agent-base", which most agents for proxies extend, tells the scheme of a request by looking for "node:https:" in a stack trace.
+// Where the tiers call each other, a trace may lose that frame. So a function with that text gets one more while such a call is in progress.
+
+enum class Scheme { None, Http, Https };
+INLINE Scheme scheme_of(StringView file) { return file == "node:https"_s ? Scheme::Https : file == "node:http"_s ? Scheme::Http : Scheme::None; }
+// That of the innermost frame of either module.
+static Scheme static_scheme(void* from = nullptr) {
+  Scheme found {};
+  each_return(256, [&](u32 pc, u64) {
+    static u32 of_neither[128];
+    u32& known = of_neither[key_hash(pc) % std::size(of_neither)];
+    if (found != Scheme::None || known == pc) return;
+    each_frame(pc, [&](const Frame& f) {
+      const u8* file = f.file;
+      u32 length = next_number(file);
+      if (Scheme own = scheme_of(std::span { (const Latin1Character*)file, length }); own != Scheme::None) found = own;
+    });
+    if (found == Scheme::None) known = pc;
+  }, from);
+  return found;
+}
+template<typename Test> static B has_engine_frame(u32 depth, Test test) {
+  auto& vm = engine_realm()->vm();
+  JSC::DeferGCForAWhile defer(vm);
+  WTF::Vector<JSC::StackFrame> frames;
+  return vm.interpreter.getStackTrace(engine_realm(), frames, 0, depth), frames.containsIf(test);
+}
+static Scheme engine_scheme(void) {
+  Scheme found {};
+  has_engine_frame(64, [&](auto& frame) { return Zig::hasSourcePosition(frame) && (found = scheme_of(Zig::displayPath(engine_realm()->vm(), frame))) != Scheme::None; });
+  return found;
+}
+// If each tier has a call of another module, nothing tells which is the inner one.
+INLINE B is_https(Scheme a, Scheme b) { return a != Scheme::Http && b != Scheme::Http && (a == Scheme::Https || b == Scheme::Https); }
+// StringView::contains is slow, and with memmem the whole program is.
+INLINE B has_part(StringView text, ASCIILiteral part) { return text.is8Bit() ? std::string_view((const char*)text.span8().data(), text.length()).contains(part.characters()) : text.contains(part); }
+INLINE B seeks_https(StringView function) { return function.length() < 2048 && has_part(function, "node:https:"_s); }
+static StringView running_text(const Evaluation&);
+INLINE B text_seeks_https(void) { return UNLIKELY(innermost_evaluation) && seeks_https(running_text(*innermost_evaluation)); }
+INLINE B shows_scheme(StringView trace) { return has_part(trace, "node:http:"_s) || has_part(trace, "node:https:"_s); }
+OUTLINE B static_is_in_https(void) {
+  Scheme own = static_scheme(), other {};
+  if (own != Scheme::Http && requests_in_progress()) Natives::onThreadStack([&] { other = engine_scheme(); });
+  return is_https(own, other);
+}
+static B engine_needs_https(StringView trace = {}) {
+  B seeks = has_engine_frame(1, [](auto& frame) -> bool {
+    auto* code = frame.codeBlock();
+    if (code) return !code->unlinkedCodeBlock()->isBuiltinFunction() && seeks_https(code->source().view());
+    // It may be a function of the program that AOT has compiled. The frame of the key 0 has the flag if any of those does.
+    bool may_seek = false;
+    return each_frame(0, [&](const Frame& f) { may_seek = f.flags & SEEKS_HTTPS; }), may_seek;
+  });
+  return seeks && !shows_scheme(trace) && is_https(static_scheme((u64*)programStack + SAVED_FRAME), engine_scheme());
+}
+constexpr auto HTTPS_FRAME = "\n    at request (node:https:1:1)"_s;
+
 // Errors are mostly made at the same few places, by functions of the same names.
-static P dyn_frames_text(P list, u64 is_report) {
-  static struct { R trace, text; u32 facts[32]; } recent[4];
+INLINE P recent_frames_text(P list, u64 is_report) {
+  static struct { R trace, text; u32 flags, facts[32]; } recent[4];
   static u32 turn;
   P trace = V_P(ELEMENT(list, 0));
   u32 facts[32] {}, count = 0;
@@ -347,23 +409,34 @@ static P dyn_frames_text(P list, u64 is_report) {
     facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = word_for(P_R(name)), facts[count++] = INFO(f)->to;
   }
   for (auto& known : recent)
-    if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);
+    if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return flags_in_text = known.flags, V_P(known.text);
   has_named_constant = false;
   P text = text_of_frames(trace, list, is_report);
   if (!is_fixed || has_named_constant) return text;
   auto& known = recent[turn++ % std::size(recent)];
-  known.trace = P_V(trace), known.text = P_V(text);
+  known.trace = P_V(trace), known.text = P_V(text), known.flags = flags_in_text;
   return memcpy(known.facts, facts, sizeof facts), text;
+}
+INLINE StringView view_of(P);
+static P dyn_frames_text(P list, u64 is_report) {
+  P text = recent_frames_text(list, is_report);
+  if (LIKELY(!(flags_in_text & SEEKS_HTTPS) && !text_seeks_https()) || is_report) return text;
+  return shows_scheme(view_of(text)) || !static_is_in_https() ? text : str_add(text, str_latin1((P)HTTPS_FRAME.characters(), HTTPS_FRAME.length()));
 }
 // For each frame, a list of its name, file, line, column and flags.
 static P dyn_sites(P list) {
+  const Frame https { (const u8*)"\7request", (const u8*)"\12node:https", 0, 0, 1, 1, DOES_CALL, 0 };
   P out = dyn_array(0);
-  each_shown(V_P(ELEMENT(list, 0)), list, [&](const Frame& f) {
+  B has_https = false, seeks = text_seeks_https();
+  auto add = [&](const Frame& f) {
+    seeks |= !!(f.flags & SEEKS_HTTPS), has_https |= *f.file == *https.file && !memcmp(f.file, https.file, 1 + *https.file);
     V facts[] = { P_V(name_of(f)), P_V(frame_text(f.file)), i64_V(f.line), i64_V(f.column), i64_V(f.flags) };
     P site = dyn_list(std::size(facts), facts);
     array_reserve(out, LEN(out) + 1, 8);
     ELEMENT(out, LEN(out)++) = P_V(site);
-  });
+  };
+  each_shown(V_P(ELEMENT(list, 0)), list, add);
+  if (UNLIKELY(seeks) && !has_https && static_is_in_https()) add(https);
   return out;
 }
 
@@ -428,7 +501,12 @@ static String with_frames_of(const String& keys, u32 limit, const String& stack,
   });
   return out.hasOverflowed() ? stack : out.toString();
 }
-static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) { return with_frames_of(returns_of(error), engine_trace_limit(), stack, count); }
+static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
+  String all = with_frames_of(returns_of(error), engine_trace_limit(), stack, count);
+  if (!error || LIKELY(!engine_needs_https(all))) return all;
+  String longer = tryMakeString(all, HTTPS_FRAME);
+  return longer.isNull() ? all : longer;
+}
 // The same for Error.prepareStackTrace.
 static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& sites) {
   using enum Zig::CallSite::Flags;
@@ -452,6 +530,12 @@ static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& si
     if (f.line) site->setLineNumber(OrdinalNumber::fromOneBasedInt(f.line)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(f.column));
     sites.appendWithCrashOnOverflow(site);
   });
+  if (LIKELY(!engine_needs_https())) return;
+  for (u32 n = 0; n < sites.size(); n++)
+    if (text(uncheckedDowncast<Zig::CallSite>(sites.at(n))->sourceURL()) == "node:https"_s) return;
+  auto* site = Zig::CallSite::create(error->globalObject(), "request"_s, "node:https"_s, { IsStrict, IsFunction });
+  site->setLineNumber(OrdinalNumber::fromOneBasedInt(1)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(1));
+  sites.appendWithCrashOnOverflow(site);
 }
 // If one of an error's functions dies, the engine's collector turns its frames into text, by a hook that is not told whose they are. So the static ones follow later.
 struct EarlyFrames final : JSC::HeapObserver {

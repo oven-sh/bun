@@ -333,6 +333,35 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       `((net.Socket.prototype.connect = function () { return this.destroy(new Error("replaced")); }), await engine())`,
       `return new Promise(done => new (load("_http_client").ClientRequest)("http://127.0.0.1:1").on("error", error => done(error.message)))`,
     ],
+    ...Object.fromEntries(
+      ["net.Socket", "tls.TLSSocket", "http.Agent", "https.Agent", "http.ClientRequest"].map(path => [
+        `the instances of ${path}`,
+        [
+          `[new tls.TLSSocket(), new (class extends tls.TLSSocket {})(), new net.Socket(), new http.Agent(), new https.Agent(),
+            new (class extends https.Agent {})(), http.request({ agent: { addRequest() {} } }), ${path}.prototype,
+            Object.create(${path}.prototype), { encrypted: true, getPeerFinished() {} }, null, 1].map(o => engine(o)).join("\\n")`,
+          `const C = ${path.replace(/\w+/, `load("$&")`)};
+          const objects = [given, new Proxy(Object(given), {}), Object.create(Object(given)), Object.create(C.prototype)];
+          return [C, new Proxy(C, {}), C.bind(), class extends C {}].map(C => objects.map(o => +(o instanceof C))).join(" ")`,
+        ],
+      ]),
+    ),
+    "a class with a new prototype": [
+      `(new https.Agent(), engine())`,
+      `const { Agent } = load("https");
+      Agent.prototype = Object.create(Object.getPrototypeOf(Agent.prototype), Object.getOwnPropertyDescriptors(Agent.prototype));
+      return new Agent().protocol`,
+    ],
+    "the class of requests without node:http": [
+      `engine(http.request({ agent: { addRequest() {} } }))`,
+      `return given instanceof load("https").request({ agent: { addRequest() {} } }).constructor`,
+    ],
+    "a private symbol that crosses before node:https is loaded": [
+      `(new https.Agent(), engine({}))`,
+      `const agent = new (load("http").Agent)({ proxyEnv: { http_proxy: "http://127.0.0.1:1" } });
+      const key = Reflect.ownKeys(agent).find(key => key.description === "kProxyConfig");
+      return given[key] = 7, load("https"), given[key]`,
+    ],
     "a frozen prototype": [
       `(Object.freeze(http.Agent.prototype), engine())`,
       `return load("http"), typeof load("https").get`,
@@ -343,6 +372,109 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       const engine = new Function("given", "/* bun:jsc */ const load = process.getBuiltinModule;" + process.argv[2]);
       console.log(${CASES[name][0]});`);
     await program.compare([CASES[name][1]]);
+  });
+
+  test.each(["", "--without inference", "--sealed"])(
+    "an interceptor tells a TLSSocket from a Socket %s",
+    async flags => {
+      const source = `import https from "node:https"; import net from "node:net";
+      require(process.cwd() + process.argv[2]);
+      const server = net.createServer(socket => socket.on("data", bytes => (console.log(bytes[0] === 22 ? "encrypted" : "plain"), process.exit())));
+      server.listen(0, "127.0.0.1", () => https.get({ host: "127.0.0.1", port: server.address().port }));`;
+      // As @mswjs/interceptors passes a connection through.
+      const interceptor = `const [net, tls] = [require("node:net"), require("node:tls")];
+      const { connect } = net.Socket.prototype;
+      net.Socket.prototype.connect = function (...args) {
+        const [{ host, port }] = args.flat();
+        net.Socket.prototype.connect = connect;
+        const real = (this instanceof tls.TLSSocket ? tls : net).connect({ host, port });
+        return Object.assign(this, { write: data => real.write(data) });
+      };`;
+      const all = `--allow-code-from-disk ${flags}`.trim().split(" ");
+      using program = await built(source, all, { "interceptor.cjs": interceptor });
+      expect(await program.compare(["/interceptor.cjs"])).toBe("encrypted\n");
+    },
+  );
+
+  describe("a request, its agent and its socket may be of different tiers", () => {
+    const tier = `if (process.env.FIRST === "https") require("node:https");
+      const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];
+      const get = (url, options, module = https) => new Promise(done =>
+        module.get(url, options, answer => answer.resume().on("end", () => setImmediate(done, answer.statusCode)))
+          .on("error", error => done(error.code ?? error.message)));
+      const nested = (depth, f) => [depth ? nested(depth - 1, f) : f()][0];
+      module.exports = {
+        http, https, net, get, nested,
+        secure: (socket, ca) => socket instanceof net.Socket ? require("node:tls").connect({ socket, ca }) : socket,
+        later: (f, ...args) => new Promise(done => setImmediate(() => done(f(...args)))),
+        // As the package "agent-base" decides whether to encrypt.
+        seeker: { addRequest(request) { process.nextTick(request.emit.bind(request), "error", new Error(/[( ]node.https:/.test(this.trace()))); },
+          trace: () => new Error().stack.split("\\n").find(line => line.includes("node:https:")) },
+      };`;
+    const CASES = {
+      "an agent sees the options of a request": `const agent = new a.https.Agent({ ca, keepAlive: true });
+        return [await b.get(url, { agent }), await b.get(url, { agent, checkServerIdentity: refuse })];`,
+      "an agent tells two requests apart": `const agent = new a.https.Agent({ ca, keepAlive: true, maxSockets: 1 });
+        return Promise.all([a.get(url, { agent, checkServerIdentity() {} }), b.get(url, { agent, checkServerIdentity: refuse })]);`,
+      "a request waits for the tunnel": `const [agent, inner] = [new a.https.Agent({ ca }), new b.https.Agent({ proxyEnv })];
+        agent.createConnection = (...args) => inner.createConnection(...args);
+        return a.get(url, { agent });`,
+      "an agent has the proxy that its constructor got": `const agent = Object.create(tiers[0].https.Agent.prototype);
+        a.https.Agent.call(agent, { ca, proxyEnv });
+        return b.get(url, { agent });`,
+      "a socket is upgraded": `let socket = a.net.connect(new URL(url).port, "127.0.0.1");
+        await new Promise(done => socket.on("connect", done));
+        return b.get(url, { createConnection: () => b.secure(socket, ca) });`,
+      "a socket knows that it is idle": `const agent = new a.http.Agent({ keepAlive: true });
+        const [socket, { promise, resolve }] = [b.net.connect(proxy.address().port, "127.0.0.1"), Promise.withResolvers()];
+        proxy.removeAllListeners("connection").on("connection", resolve);
+        const other = (await promise).once("data", () => other.write(${JSON.stringify(ok(""))}));
+        agent.createConnection = () => socket;
+        await a.get("http://localhost/", { agent }, a.http);
+        other.write("more");
+        return new Promise(done => socket.on("data", () => done("data")).on("close", () => done("close")));`,
+      "an agent finds node:https in its stack trace": `return b.later(b.get, url, { agent: a.seeker });`,
+      "an agent does not find node:https for a plain request": `return b.later(b.get, "http://localhost/", { agent: a.seeker }, b.http);`,
+      "an agent finds node:https behind a replaced class": `tiers[0].http.ClientRequest = class extends tiers[0].http.ClientRequest {};
+        return b.get(url, { agent: a.seeker });`,
+      "an agent finds node:https among the call sites": `Error.prepareStackTrace = (error, sites) => ["Error", ...sites].join("\\n    at ");
+        return a.later(a.nested, 20, b.get.bind(b, url, { agent: a.seeker }));`,
+      "an agent finds node:https behind the frames of another tier": `return a.later(a.nested, 20, b.get.bind(b, url, { agent: a.seeker }));`,
+    };
+    const required = "require(process.cwd() + process.argv[2])";
+    const evaluated = `new Function("module", "/* bun:jsc */ const require = process.getBuiltinModule;" + await Bun.file("loaded.cjs").text() + "return module.exports")({})`;
+    test.each([
+      ["--without=inference --allow-code-from-disk", required],
+      ["--without=parts --allow-code-from-disk", required],
+      ["--without=inference", evaluated],
+    ])("%s", async (flags, other) => {
+      using server = secureServer();
+      const source = `const tiers = [require("./compiled.cjs"), ${other}];
+        const [url, name, ...indices] = process.argv.slice(3);
+        const [[a, b], ca, refuse] = [indices.map(n => tiers[n]), await Bun.file("ca.pem").text(), () => new Error("refused")];
+        const proxy = tiers[0].net.createServer(socket => socket.on("data", bytes => {
+          if (bytes[0] === 22 || bytes.includes("GET /")) (console.log("the proxy gets", bytes[0] === 22 ? "TLS" : "plain text"), process.exit());
+          socket.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
+        }));
+        await new Promise(done => proxy.listen(0, "127.0.0.1", done));
+        const proxyEnv = { https_proxy: "http://127.0.0.1:" + proxy.address().port };
+        console.log(await { ${Object.entries(CASES).map(([name, code]) => `async "${name}"() { ${code} }`)} }[name]());
+        process.exit();`;
+      const files = { "compiled.cjs": tier, "loaded.cjs": tier };
+      using program = await built(source, flags.split(" "), files);
+      for (const name in CASES)
+        for (const indices of ["00", "01", "10", "11"])
+          for (const FIRST of ["http", "https"])
+            await program.compare(["/loaded.cjs", server.url.href, name, ...indices], { FIRST });
+    });
+  });
+
+  test("the engine's ws calls what has replaced https.request", async () => {
+    const source = `import https from "node:https"; import WebSocket from "ws";
+      https.request = () => (console.log("replaced"), process.exit());
+      new WebSocket("wss://127.0.0.1:1", { finishRequest: request => request.end() }).on("error", error => console.log(error.code));`;
+    using program = await built(source, ["--allow-code-from-disk"]);
+    expect(await program.compare([])).toBe("replaced\n");
   });
 
   test("a module that the engine loads as it starts", async () => {

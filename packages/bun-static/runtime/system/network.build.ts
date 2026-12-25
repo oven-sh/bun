@@ -30,6 +30,8 @@ const ownWaits: Patch[] = [
 ];
 const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
+/** The other direction. See acceptInstances in engine.js. */
+const accepted = (module: string, name: string) => atEnd(`$accept("${module}", ${name}.prototype);`);
 /** Bun's own ws and IPC are the engine's, and look for these. */
 const forEngine = (name: string, key: string, value: string) =>
   atEnd(
@@ -61,6 +63,9 @@ const acceptsOthers = (path: string): Patch => [
   ),
   `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.apply(this, arguments);`,
 ];
+/** See NETWORK_SYMBOLS in engine.js. */
+const sharedSymbols = (names: string) =>
+  names.split(" ").map((name): Patch => [`Symbol("${name}")`, `__annotations.symbol("network", "${name}")`]);
 const agentForAll: Patch = ["globalAgent: new Agent(", "globalAgent: $newForAll(Agent, "];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
@@ -92,6 +97,7 @@ export const patches: Area["patches"] = {
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),
+    accepted("net", "Socket"),
     mirrors("net"),
   ],
   "node:tls": [
@@ -117,6 +123,7 @@ export const patches: Area["patches"] = {
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
+    accepted("tls", "TLSSocket"),
     mirrors("tls"),
   ],
   "node:http": [
@@ -136,6 +143,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    accepted("http", "ClientRequest"),
     mirrors("http"),
   ],
   "node:https": [
@@ -154,12 +162,14 @@ export const patches: Area["patches"] = {
       $lazyMembers(https, ["Server"], serverClass);`,
     ),
     acceptsOthers("https.Agent.prototype"),
+    accepted("https", "Agent"),
     mirrors("https"),
   ],
   "node/_http_agent": [
     [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
     agentForAll,
     acceptsOthers("_http_agent.Agent.prototype"),
+    accepted("_http_agent", "Agent"),
     mirrors("_http_agent"),
   ],
   "node/_http_server": [
@@ -194,7 +204,12 @@ export const patches: Area["patches"] = {
     ["fd instanceof FileHandle", "false"],
     mirrors("http2"),
   ],
-  "node/_http_client": [noTracing, ownParts],
+  "node/_http_client": [
+    noTracing,
+    ownParts,
+    // The engine counts up, and an agent shares a connection between requests with the same number.
+    [/\+\+(?=perRequestCheckServerIdentityIndex)/g, "--"],
+  ],
   "node/_http_common": [
     ownParts,
     // The build may load this module.
@@ -203,9 +218,11 @@ export const patches: Area["patches"] = {
     [`process.binding("http_parser")`, `require("./http")`],
   ],
   "node/_http_outgoing": [ownParts],
+  "internal/net/symbols": sharedSymbols("kDestroyOnRead"),
   // Bun's build inlines the enums.
   "internal/http": [
     ownParts,
+    ...sharedSymbols("kPerRequestCheckServerIdentity kProxyConfig kWaitForProxyTunnel"),
     [/^export \{/m, "$& NodeHTTPResponseAbortEvent, NodeHTTPBodyReadState, NodeHTTPResponseFlags,"],
   ],
   "internal/dns": [

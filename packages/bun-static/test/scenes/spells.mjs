@@ -1,7 +1,7 @@
 // What arrives while the program is busy comes before an overdue timeout, and what arrives later does not hold that up.
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
 
 const [kind, owner, port, directory] = process.argv.slice(2);
@@ -26,14 +26,34 @@ function busyUntil(hasArrived, promise) {
   while (!hasArrived());
 }
 const hasEnded = pid => readFileSync(`/proc/${pid}/stat`, "utf8").includes(") Z ");
-async function chain(step) {
+async function chain(step, work = 50, most = 3) {
   let count = 0;
   await step();
-  later(() => end(count <= 3 ? "in time" : `after ${count} steps`), 5);
+  later(() => end(count <= most ? "in time" : `after ${count} steps`), 5);
   for (; ; count++) {
     const next = step();
-    (Bun.sleepSync(50), await next);
+    (Bun.sleepSync(work), await next);
   }
+}
+/** Whether all come before a timeout. Each takes a full read and a short one. */
+async function takesPortions(path) {
+  const server = createServer().listen(path);
+  await once(server, "listening");
+  const socket = connect(path);
+  const [[peer]] = await Promise.all([once(server, "connection"), once(socket, "connect")]);
+  (server.close(), await Bun.sleep(1));
+  const portion = Buffer.alloc(8e4);
+  // Past its socket, as another process would.
+  const send = () => writeSync(peer._handle.fd, portion);
+  const { promise, resolve } = Promise.withResolvers();
+  let size = 0;
+  socket.on("data", ({ length }) => {
+    if ((size += length) === 3 * portion.length) return resolve(true);
+    if (size % portion.length === 0) send();
+    if (size === portion.length) Bun.sleepSync(10);
+  });
+  (send(), later(() => resolve(false), 1), Bun.sleepSync(3));
+  return promise;
 }
 /** One for which the kernel keeps most of that unread. Its buffer does not always grow, least of all once the engine has started. */
 async function connectedWithRoomFor(size) {
@@ -94,6 +114,14 @@ await {
     const socket = (await connected()).setMaxListeners(0);
     await chain(() => ask(socket, 1));
   },
+  async "a chain of large answers"() {
+    const socket = (await connected()).setMaxListeners(0);
+    // The window grows, so that each answer takes a full read and a short one.
+    await ask(socket, 2e7);
+    await ask(socket, 1);
+    await Bun.sleep(1);
+    await chain(() => ask(socket, 8e4), 10, 2);
+  },
   async "a trickle behind a large answer"() {
     const socket = await connected();
     await ask(socket, 2e7);
@@ -104,6 +132,12 @@ await {
     later(() => end(count <= 6 ? "in time" : `after ${count} events`), 5);
     do Bun.sleepSync(100);
     while (!existsSync(mark));
+  },
+  async "a peer that waits for room"() {
+    // Not as in Bun, which has larger reads instead: this pins that a turn has several.
+    // A turn only has so long, and the machine may be busy.
+    for (let n = 0; n < 20; n++) if (await takesPortions(mark + n)) end("in time");
+    end("timeout");
   },
   async "an upload"() {
     const server = createServer().listen(0, "127.0.0.1");

@@ -153,7 +153,9 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
       "the output of a child in an event",
       "a chain of children",
       "a chain of answers",
+      "a chain of large answers",
       "an upload",
+      "a peer that waits for room",
       "a trickle behind a large answer",
     ];
     const where = [(server.address() as AddressInfo).port, directory];

@@ -99,6 +99,10 @@ class Watch {
   #newAt = 0;
   /** When a read has last filled the room. */
   #filledAt = 0;
+  /** How many have not done so since, up to two. */
+  #shortReads = 2;
+  /** Only for a socket, since the requests for a pipe's answers may not be counted. */
+  #sendsWhenFilled = -1;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
@@ -136,9 +140,12 @@ class Watch {
   /** Returns bytes, which are empty at the end, or an errno. */
   read(isSocket) {
     const result = $sys.readSome(this.fd, isSocket);
-    return (this.#noteRead(typeof result !== "number" && result.length === READ_SIZE), result);
+    const isFull = typeof result !== "number" && result.length === READ_SIZE;
+    if (isFull && isSocket) this.#sendsWhenFilled = sends;
+    return (this.#noteRead(isFull), result);
   }
   #noteRead(mayHaveMore) {
+    this.#shortReads = mayHaveMore ? 0 : this.#shortReads ? 2 : 1;
     if (!mayHaveMore)
       return void ([this.#dryAt, this.#caughtUp, this.#backlog, filled] = [lastLook, timeOfSpells, undefined, -1]);
     (noteLook(false), ([filled, this.#filledAt] = [this.fd, lastLook]));
@@ -185,9 +192,13 @@ class Watch {
     if (this.isOfThread || this.#events & EPOLLONESHOT) return false;
     // Input that never runs dry has had its share by now.
     if (this.#caughtUp === Infinity && this.#filledAt >= time && lastLook > time + MAX_REPEAT_TIME) return true;
-    return (
-      this.#newAt >= time || (this.#dryAt >= time && events === READABLE && !$sys.socketEvents(this.fd, POLLRDHUP))
-    );
+    if (this.#newAt >= time) return true;
+    if (this.#mayWaitForRoom() && lastLook < startOfTurn + MAX_REPEAT_TIME) return false;
+    return this.#dryAt >= time && events === READABLE && !$sys.socketEvents(this.fd, POLLRDHUP);
+  }
+  /** One short read after a full one may only mean that the peer does. Once something has been sent, more input may be a new answer. */
+  #mayWaitForRoom() {
+    return this.#shortReads < 2 && this.#sendsWhenFilled === sends && !$sys.isAccepted(this.fd);
   }
   callInTask(events) {
     if (this.#arrived) this.turns = Infinity;

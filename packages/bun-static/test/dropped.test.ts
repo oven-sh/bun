@@ -27,9 +27,9 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
       parseInt(readFileSync(`/proc/${proc.pid}/status`, "utf8").split(label)[1]) >> 10;
     return Object.assign(proc, { printed, get, size });
   }
-  async function expectToShrink(size: () => number, meanwhile = async () => {}) {
-    for (const end = Date.now() + 60_000; size() >= 120 && Date.now() < end; await Bun.sleep(700)) await meanwhile();
-    expect(size()).toBeLessThan(120);
+  async function expectToShrink(size: () => number, meanwhile = async () => {}, goal = 120) {
+    for (const end = Date.now() + 60_000; size() >= goal && Date.now() < end; await Bun.sleep(700)) await meanwhile();
+    expect(size()).toBeLessThan(goal);
   }
 
   test.concurrent(
@@ -116,6 +116,17 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
       await Bun.sleep(5_000);
       for (let tries = 30; job.size() > before + 2 && tries--;) await Bun.sleep(300);
       expect(job.size()).toBeLessThanOrEqual(before + 2);
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without === "inference")(
+    "fractions in a list of the build do not hide what has been dropped",
+    async () => {
+      using cwd = await build("sampling-job", ["--sealed"]);
+      await using job = await start(cwd, 150);
+      expect(job.printed).toBe(29);
+      await expectToShrink(job.size, undefined, job.size() - 12);
     },
     300_000,
   );

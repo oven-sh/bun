@@ -135,15 +135,17 @@ struct Scout {
       // These come first, since a guess does not look into storage.
       for (u32* o = (u32*)R_P(program.objects); *o; o++)
         if ((was_written(*o) || was_written(*o + 28)) && HEADER(R_P(*o)) && !is_dead(*o)) visit(R_P(*o));
-      auto guess = [&](Address p) { if (is_cell(p)) add(p); };
+      // See "scan_words" in tracing.h.
       auto add_card = [&](Address card) {
-        for (P at = R_P(card); at < R_P(card) + CARD; at += 4)
+        P at = R_P(card);
+        auto guess = [&](Address p) { if (is_cell(p) && may_refer(p, at)) add(p); };
+        for (; at < R_P(card) + CARD; at += 4)
           if (!is_dead(P_V(at)) && !is_number(at)) if (guess(UNTYPED(u32, at)); upper_size) each_upper_reading(at, guess);
       };
       for (Address card = IMAGE; card < IMAGE + program.data_size; card += CARD) if (was_written(card)) add_card(card);
       if (low == HEAP) for (Address card : std::span(cards_of_build.items, cards_of_build.length)) add_card(card);
       for (Address card = HEAP; card < low; card += CARD) {
-        if (!was_written(card) || !is_in_use(card)) continue;
+        if (!was_written(card) || !is_in_use(card) || has_no_references(*PAGE_OF(card))) continue;
         if (!has_objects(*PAGE_OF(card))) add_card(card);
         else for (Address cell = start_of_cell(card); cell < card + CARD; cell += PAGE_OF(card)->size) push(cell);
       }

@@ -35,4 +35,13 @@ describe.concurrent.skipIf(!hasTier || isASAN)("headroom", () => {
     for (let n = 0; n < 10; n++)
       expect(await run(cwd, ["./main", "long.gz"], { BUN_STATIC_MEMORY_MB: "140" })).toBeLessThan(140);
   }, 600_000);
+
+  test("bytes behind a gzip stream do not start the engine", async () => {
+    using cwd = tempDir("bun-static-headroom", {});
+    await build(cwd, "signed", "inference");
+    const env = { ...bunEnv, BUN_STATIC_STATS: "1" };
+    await using proc = Bun.spawn(["./main"], { cwd: String(cwd), stderr: "pipe", env });
+    expect(await proc.stderr.text()).not.toContain("starting the engine");
+    expect([await proc.stdout.text(), await proc.exited]).toEqual(["2000000\n", 0]);
+  }, 600_000);
 });

@@ -32,7 +32,7 @@ static B has_one_owner(P p) { return has_bit(lone_bits, P_R(p)); }
 // What the build has allocated lies below.
 INLINE Address first_own(void) { return i64_max(first_own_page, FIRST_PAGE) << PAGE_BITS; }
 // Of the strings, only views lead anywhere.
-INLINE B has_no_references(const Page& page) { return page.size ? HAS_PARTS ? page.bin < BINS && page.bin != bin_of(VIEW_SIZE) : is_span(page) : page.is_string || page.is_bytes; }
+INLINE B has_no_references(const Page& page) { return page.size ? (page.bin < BINS && page.bin != bin_of(VIEW_SIZE)) || page.bin >= NUMBERS_APART : page.is_string || page.is_bytes; }
 INLINE u8* card_of(u64 p) { return (u8*)CARDS + p / CARD; }
 // In the image or the build.
 static B was_written(u64 p) { return *card_of(p) | earlier_cards[p / CARD]; }
@@ -88,6 +88,7 @@ static Page* new_page(u32 bin) {
   P start = take_pages(PAGE, false);
   if (UNLIKELY(is_shunned(P_R(start) / PAGE))) start = skip_shunned_pages(start);
   new_cells += PAGE / size;
+  if (HAS_PARTS) pages_in_bin[bin]++;
   if (UNLIKELY(P_R(start) >= UPPER)) size = upper_cell_size(bin);
   // Nothing else writes the padding, and guesses read it.
   if (UNLIKELY(size != cell_size(bin)) && !CHECKING) memset(start, 0, PAGE);
@@ -159,7 +160,7 @@ OUTLINE void search_run(u32 bin) {
     __builtin_prefetch(R_P(first), 1), SWEPT(*page) += count * size;
     u64 marked = page->used ? marks_of_run(first, size, count) : 0;
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
-    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
+    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bin < NUMBERS_APART && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
     if (HAS_PARTS) continue;
     count_bytes(std::popcount(state.runs[bin].free) * size);
     u64 end = (first & -PAGE) + page->carved, at = page->used ? (first + count * size) / 512 : end;
@@ -168,6 +169,9 @@ OUTLINE void search_run(u32 bin) {
   }
   if (UNLIKELY(is_prebuilding)) if (wipe_run(state.runs[bin]); zones) zones->after_cell(state.runs[bin].first);
   if (census) count_allocation(R_P(state.runs[bin].first), state.runs[bin].size);
+  // A rare call leaves registers on the stack. If each collection starts from a frame with a hole there, none can wipe those.
+  NO_ROOT u8 searches;
+  if (UNLIKELY(++searches == 61)) searches = 0, scrub_stack();
 }
 // Its frame is small, since the stale words in it would be roots of every collection.
 static B is_marked_cell(Address cell) { return cell < first_own() || has_bit(live_bits, cell); }
@@ -327,6 +331,28 @@ INLINE void each_upper_reading(P at, auto visit, u64 size = upper_size) {
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
+}
+// Whether the marker would read this address there, if it came from the owner. An array may use any part of its storage.
+OUTLINE B is_in_row(Address word, P at) {
+  P cell = PAGE_START(PAGE_OF(at)->head);
+  if (u32 tag = PAGE_OF(cell)[1].tag) {
+    const Outline& o = ((const Outline*)R_P(program.outlines))[tag];
+    if (o.element_size == sizeof(R)) return true;
+    u64 offset = (u64)(at - cell) % o.element_size;
+    return std::ranges::any_of(std::span((Outline::Step*)R_P(o.steps) + o.fields, o.element_steps), [&](auto step) { return step.offset == offset && follow(at - offset, step) == word; });
+  }
+  Table* t = (Table*)cell;
+  u64 offset = at - (P)t->entries;
+  if (offset >= t->length * sizeof(Entry)) return at == (P)&t->index;
+  return offset % sizeof(Entry) == offsetof(Entry, key) || t->entries[offset / sizeof(Entry)].value == word;
+}
+INLINE B is_whole_value(Address word, P at) { return (u64)at % 8 == 0 && UNTYPED(V, at) == word; }
+// Of an address that a search has read there. False if the page says that it is only part of a number.
+INLINE B may_refer(Address word, P at) {
+  if ((u64)at - HEAP >= page_top * PAGE - HEAP) return true;
+  const Page& page = PAGE_OF(at)->size ? *PAGE_OF(at) : state.pages[PAGE_OF(at)->head];
+  if (page.bin == OF_WORDS) return is_in_row(word, at);
+  return page.bin < OF_VALUES || is_whole_value(word, at);
 }
 typedef u32 Words __attribute__((vector_size(16), aligned(1), may_alias));
 // Appends those that are wanted, and writes all four.
@@ -870,13 +896,19 @@ struct Marker {
   }
   ALWAYS_INLINE void keep_cell(Address cell) {
     if (has_objects(*PAGE_OF(cell))) mark(cell);
-    else if (has_no_references(*PAGE_OF(cell)) || (HAS_PARTS && PAGE_OF(cell)->bin == bin_of(VIEW_SIZE) && !(EXTRA(R_P(cell)) & VIEW))) set(cell);
+    else if (has_no_references(*PAGE_OF(cell)) || PAGE_OF(cell)->has_only_numbers || (PAGE_OF(cell)->bin == bin_of(VIEW_SIZE) && !(EXTRA(R_P(cell)) & VIEW))) set(cell);
     else if (pin(cell); is_dead(cell)) unowned.append(cell);
   }
   ALWAYS_INLINE void guess(Address word) { if (pin(word); (reason & FOR_OWNERS ? word : is_dead(word)) && cell_at(word) == word) work += 24 * HAS_PARTS, keep_cell(word); }
   // In a large heap, most text looks like addresses.
-  void guess_all(P from, P to) { each_word(from, to, [&, last = 0ul](Address word, P) __attribute__((always_inline)) mutable { if (word % 4 == 0 && (std::exchange(last, word) != word || reason & FOR_OWNERS)) guess(word); }); }
-  // Outside parts, a short string may be storage, so a long list of them would be copied to "unowned". What leads nowhere need not wait there.
+  void guess_all(P from, P to) {
+    each_word(from, to, [&, last = 0ul](Address word, P at) __attribute__((always_inline)) mutable {
+      if (word % 4 || (word == last && !(reason & FOR_OWNERS))) return;
+      if (!(reason & FOR_OWNERS) && !is_dead(word)) last = word;
+      else if ((HAS_PARTS && is_whole_value(word, at)) || may_refer(word, at)) guess(last = word);
+    });
+  }
+  // A long list of views would be copied to "unowned". What leads nowhere need not wait there.
   [[gnu::noinline]] void keep_leaves(u64 first) {
     for (Address cell : unowned.span().subspan(first)) {
       if (!is_dead(cell)) continue;
@@ -982,7 +1014,7 @@ struct Marker {
       if (cell >= first_own()) note_stores(R_P(cell), PAGE_OF(cell)->size);
       if (!(reason & AMID_OBJECT) || !has_objects(*PAGE_OF(cell))) continue;
       Address data = guess_storage(R_P(cell));
-      if (data) PAGE_OF(data)->has_only_numbers && has_only_numbers(R_P(cell)) ? set(data) : keep_cell(data);
+      if (data) keep_cell(data);
       if (data >= first_own() && TAG(R_P(cell)) < I8_TAG && program.realm) note_store(R_P(data));
       if (idle_limit) hide_idle(R_P(cell));
       guess_all(R_P(cell) + 4, R_P(cell) + size_of_cell(cell));
@@ -1017,11 +1049,12 @@ struct Marker {
     return entry == P_R(a) ? (void)(*top++ = entry) : found.append(cell), entry == P_R(a);
   }
   void scan_words(P from, P to) {
-    each_word(from, to, [&](Address word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at))) found.append(word); });
+    each_word(from, to, [&](Address word, P at) { if (!((u64)at < HEAP && (u64)at >= IMAGE + 8 && scan_elements(at - 8)) && is_dead(word) && !(is_thorough() && is_number(at)) && may_refer(word, at)) found.append(word); });
   }
   void scan_card(Address from) {
     work += 32;
     if (from < HEAP) return scan_words(R_P(from), R_P(from) + CARD);
+    if (has_no_references(*PAGE_OF(from))) return;
     if (!PAGE_OF(from)->size) return found_in_large.size() && found_in_large.last().to == from ? (void)(found_in_large.last().to += CARD) : found_in_large.append({ from, from + CARD });
     Page& page = *PAGE_OF(from);
     for (Address cell = start_of_cell(from), to = std::min(from + CARD, (from & -PAGE) + page.carved); cell < to; cell += page.size)
@@ -1088,7 +1121,7 @@ struct Marker {
       u64* earlier = (u64*)earlier_cards + n * CARD_WORDS;
       for (u32 k = 0; k < CARD_WORDS * HAS_PARTS; k++) any |= written[k], written[k] |= (ages ? std::exchange(earlier[k], +written[k]) : earlier[k]) & wanted;
       if (any && ages) card_ages[n] = RECENT_CARD;
-      if (!is_young() || (!page.size && is_dead(page.head * PAGE))) return;
+      if (!is_young() || (page.size ? has_no_references(page) : is_dead(page.head * PAGE))) return;
       if (HAS_PARTS && page.size - 1u < (has_objects(page) ? 768 : CARD)) return scan_short_cells(n, written);
       for (u64 at = n * PAGE; at < (n + 1) * PAGE; at += 16 * CARD) {
         Chunk cards = CHUNK((P)written + at % PAGE / CARD);
@@ -1188,7 +1221,7 @@ static void mark_regions(Marker& m) {
   for (u64 n = 0; n < outer_arenas.length; n += 4) note_stores(R_P(outer_arenas.items[n]), outer_arenas.items[n + 1] - outer_arenas.items[n]);
   note_stores(state.arena.next, state.arena.end - state.arena.next);
 }
-// Their storage and their strings would be guessed, with what earlier cells have left in the spare room. In parts, strings have pages of their own.
+// Their storage would be guessed, with what earlier cells have left in the spare room.
 static void mark_fixed_objects(Marker& m) {
   // That is left to its own cards, since a run may have no other use for its pages.
   auto has_much_in_image = [](P o) {
@@ -1378,6 +1411,7 @@ static Usage sweep_pages(Marker& m) {
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
+  if (HAS_PARTS) std::ranges::fill(pages_in_bin, 0);
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
@@ -1411,6 +1445,7 @@ static Usage sweep_pages(Marker& m) {
     }
     if (!page.used && n != home_pages[page.bin]) { free_pages(n, 1); continue; }
     usage.live += page.used * page.size, usage.used += PAGE;
+    if (HAS_PARTS) pages_in_bin[page.bin]++;
     // What is made together should be close together.
     if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }
@@ -1461,10 +1496,13 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "tour.h"
 #include "upper.h"
 #include "recursion.h"
+// The bytes up to the last collection.
+NO_ROOT i64 earlier_allocated;
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = plan_room(m);
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;
   i64 allocated = young + i64_max(filled_holes, 0);
+  earlier_allocated += young;
   // It only pays for what stays. A full collection may hide the growth, and an early one says nothing.
   NO_ROOT u8 frugal_rounds;
   frugal_rounds = usage.live > (has_little_memory ? 8 : 48) << 20 && 8 * (usage.live - before) > allocated ? 2 : frugal_rounds - (frugal_rounds && allocated > usage.live / 16);

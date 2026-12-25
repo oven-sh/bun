@@ -23,6 +23,8 @@ struct ImagePiece {
     Body* body = kind == OBJECT && program.realm && is_object(at) ? body_of(R_P(at)) : nullptr;
     R shape = body ? body->shape : R(0);
     if (memset(R_P(at), 0, size); body) body->shape = shape;
+    // Its keys would stay with that.
+    if (Shape* s = (Shape*)R_P(shape); (u64)s >= HEAP && s->flags & UNIQUE) forget_tally(s), s->count = 0, s->properties = s->index = 0;
   }
 };
 
@@ -44,7 +46,7 @@ struct ImageSearch {
   R* top = (R*)mark_stack;
 
   void flip(const ImagePiece& piece) {
-    for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n++) unreached[n / 8] ^= 1 << n % 8;
+    for (u32 n = (piece.at - IMAGE) / 4, end = n + piece.size / 4; n < end; n = (n | 7) + 1) unreached[n / 8] ^= ((1 << std::min(end - n, 8u)) - 1) << n % 8;
   }
   [[gnu::noinline]] void reach_piece(u32 p) {
     const ImagePiece* piece = &std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at)[-1];
@@ -69,14 +71,42 @@ struct ImageSearch {
   void guess(Address p) { reach(p); }
   void mark(V v) { if (V_is_ref(v)) reach(v); }
 
+  B find_suspects(B suspects_all) {
+    for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
+    if (suspects) for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
+    return suspects;
+  }
+  void scan_between_pieces(void) {
+    u32 from = IMAGE;
+    for (auto& piece : pieces) scan(R_P(std::exchange(from, piece.at + piece.size)), R_P(piece.at));
+    // The lists of all objects and of the pieces come last.
+    scan(R_P(from), R_P(program.objects));
+  }
+  // For scout.h.
+  B is_unreached(Address p) { u64 n = (p - IMAGE) / 4; return n < program.data_size / 4 && unreached[n / 8] >> n % 8 & 1; }
+  // It gives up on what is far from the variables, or it would stop the program to make all of a large table resident.
+  void run_without_heap(void) {
+    // The system maps a block at a time.
+    constexpr u64 BLOCK = 64 << 10, MAX_BLOCKS = 32;
+    if (size = 0; !find_suspects(false)) return;
+    scan_between_pieces();
+    B* is_read = (B*)Scratch::calloc(program.data_size / BLOCK + 1);
+    for (u64 next = 0, blocks = 0; suspects && (next < pending.size() || long_pending.size());) {
+      const ImagePiece* piece = next < pending.size() ? pending[next++] : long_pending.takeLast();
+      if (!was_written(piece->at)) {
+        B& is_known = is_read[(piece->at - IMAGE) / BLOCK];
+        u64 more = !is_known + piece->size / BLOCK;
+        if (blocks + more > MAX_BLOCKS) continue;
+        blocks += more, is_known = true;
+      }
+      scan(R_P(piece->at), R_P(piece->at) + piece->size);
+    }
+  }
   void scan_roots(P frame) {
     SkippedWords skipped { frame };
     each_stale_word([&](P at) { if (skipped.covers(at)) skipped.add(at); });
     skipped.each_range_between([&](P start, P end) { scan(start, end); });
-    u32 from = IMAGE;
-    for (auto& piece : pieces) scan(R_P(std::exchange(from, piece.at + piece.size)), R_P(piece.at));
-    // The lists of all objects and of the pieces come last.
-    scan(R_P(from), R_P(program.objects)), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
+    scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
     scan(KEPT(start, bss), KEPT(stop, bss)), scan(KEPT(start, data), KEPT(stop, data)), scan(state.pair, &state.region);
     scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(weak_lists), scan_vector(remains);
     if (the_bridge) mark_bridge(*this);
@@ -94,9 +124,7 @@ struct ImageSearch {
   }
   // Returns whether it has cleared any.
   B run(P frame, B suspects_all) {
-    for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
-    if (!suspects) return false;
-    for (auto& piece : pieces) if (piece.kind != ImagePiece::BYTES) flip(piece);
+    if (!find_suspects(suspects_all)) return false;
     for (scan_roots(frame); suspects && (pending.size() || long_pending.size() || top > (R*)mark_stack);) {
       // Mostly, the image leads to all of them without the heap.
       if (auto& list = pending.size() ? pending : long_pending; list.size()) {
@@ -122,7 +150,7 @@ OUTLINE void clear_dead_pieces(void) {
   // In pages, since a number of bytes could pass for an address.
   static u32 due;
   // A cache that is replaced leaves the heap about twice as large, and no more. So allocation pays for a search too, more slowly while those are in vain.
-  // If memory is short, there may be no room for that much.
+  // If memory is short, there may be no room for that much. A search that is short for the size of the heap then waits for none.
   static i64 paid_at, barely_paid_at, fruitless;
   u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (last_page_limit() - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
@@ -132,14 +160,14 @@ OUTLINE void clear_dead_pieces(void) {
   // A check then notices the use of any piece that the search has missed.
   B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
-  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
+  if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed || is_relieving_both ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
   if (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8)) return;
   {
     ImageSearch search;
     has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test);
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
     paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
-    barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE;
+    barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE - live / 8;
   }
   if (is_test || live > due) due = next;
   Scratch::release();

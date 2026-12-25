@@ -7,3 +7,4 @@ const make = n => () => n; | return delete Object.freeze(make(zero))["xprototype
 class A { handle = this.handle.bind(this); handle() {} } const early = new A(); | console.log(early, new A(), zero);
 async function walk(source) { for await (const x of source); } | walk(zero).catch(e => console.log(e.message));
 const other = []; | const [a, b, c] = [0, 1, 2].map(() => Array(zero)); [a[1], a[0]] = a; [b[1] = 5, other[0]] = b; [other[1], other[c.push(7, 8)]] = c; return JSON.stringify([a, b, c, other]);
+let error; function down() { try { down(); } catch (e) { error = e; } } down(); | return [error instanceof RangeError, error.message.slice(zero)];

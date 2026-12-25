@@ -253,10 +253,13 @@ inline const struct Runtime {
     void (*checkAndCollect)();
     void (*collectIfPressed)();
     void (*runParser)(size_t length, const std::function<void()>&);
+    double (*collectInLull)();
 }* runtime;
 }
 namespace Loop {
 void start();
+// In milliseconds.
+uint64_t coarseTime();
 // See StaticAdmission.h. The second is for each turn of the loop, and may collect.
 bool admitsClient(int listener);
 void reviewAdmission();

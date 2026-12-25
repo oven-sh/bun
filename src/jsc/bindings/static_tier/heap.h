@@ -135,7 +135,15 @@ static void allocate_from(u32 page) { std::ranges::fill(first_fits, page); }
 static u64 first_own_page, pages_in_gap;
 #define PAGE_OF(p) (&state.pages[(u64)(p) >> PAGE_BITS])
 INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
-INLINE B has_storage(const Page& page) { return page.bin >= 2 * BINS; }
+// The first bin of each. The collector may not see the owner of storage. Then only the page tells it which words cannot be references.
+// Numbers share the pages of text, since each bin that is in use takes a page of the allowance.
+enum StorageKind : u32 { OF_NUMBERS = 0, OF_WORDS = 2 * BINS, OF_VALUES = 3 * BINS };
+// The mover cannot take numbers along, so a few of them would keep all the pages that text has left. Once a size has many of those, they go apart.
+constexpr u32 NUMBERS_APART = 4 * BINS, MAX_MIXED_PAGES = 32;
+// Only in parts, and without those of the build.
+NO_ROOT u32 pages_in_bin[ALL_BINS];
+static_assert(ALL_BINS <= 1 << 8 * sizeof(Page::bin));
+INLINE B has_storage(const Page& page) { return page.bin >= OF_WORDS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
   if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
@@ -386,6 +394,8 @@ static void note_room(void) {
   i64 room = (sure_page_limit() - page_top) * PAGE;
   state.sure_elements = std::clamp<i64>(room / 64, MAX_SMALL / 8 + 1, 1 << 28);
 }
+// When its large cell got it. A head has IS_BULK there.
+#define WAS_CLEAN(page) (page).free
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
   if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
@@ -397,8 +407,8 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
       if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
     if (small_pages.to && n < LOWER_PAGES) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
+    state.pages[n] = Page { .head = head }, WAS_CLEAN(state.pages[n]) = n != head && page_state[n] == CLEAN;
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
-    state.pages[n] = Page { .head = head };
   }
   state.pages[head].count = to - head;
   state.used_pages += to - from, pages_since_rest += to - from;
@@ -597,9 +607,14 @@ OUTLINE P refill(u32 bin) {
   u64 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);
 }
+INLINE u32 bin_of_numbers(u32 bin) {
+  if (HAS_PARTS && (pages_in_bin[bin] > MAX_MIXED_PAGES || ((STRESSING || program.inspects) && collections % 2)) && !is_prebuilding) return NUMBERS_APART + bin;
+  // They must not pass for a view, nor for a string at the end of the build.
+  return UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS + bin : bin;
+}
 // This never collects.
-INLINE P take_storage(u32 bin) {
-  bin += HAS_PARTS * 2 * BINS;
+INLINE P take_storage(u32 bin, StorageKind kind = OF_WORDS) {
+  bin = kind == OF_NUMBERS ? bin_of_numbers(bin) : kind + bin;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
   return take_from_run(bin);
@@ -626,7 +641,13 @@ static u32 move_fence(P cell);
 INLINE u32 room_of_cell(P cell) { return FENCING ? move_fence(cell) : PAGE_OF(cell)->size; }
 INLINE u64 with_fence(u64 size) { return !FENCING ? size : size <= MAX_SMALL ? std::min(size + FENCE, MAX_SMALL) : size + FENCE; }
 INLINE P fenced(P cell, u64 asked, u64 used = 0) { return FENCING ? fence_cell(cell, used, asked) : cell; }
-INLINE P alloc(u64 size) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size))) : alloc_pages(with_fence(size), false), size); }
+INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false) {
+  P p = alloc_pages(size, zeroed);
+  if (kind == OF_NUMBERS) PAGE_OF(p)->has_only_numbers = true;
+  if (kind == OF_VALUES) PAGE_OF(p)->bin = OF_VALUES;
+  return p;
+}
+INLINE P alloc(u64 size, StorageKind kind = OF_WORDS) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size)), kind) : alloc_long_storage(with_fence(size), kind), size); }
 OUTLINE P alloc_long_text(u64 size, B is_string) {
   P p = (collect_before(size), alloc_pages(size, false));
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
@@ -635,11 +656,16 @@ INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <=
 // The same for a cell that need not start a page, however long it is.
 OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
 INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
+// For large storage in which numbers may lie between the references: the elements of an array with that tag, or a Table if it is 0.
+INLINE void note_rows(P p, u32 tag) { PAGE_OF(p)->bin = OF_WORDS, PAGE_OF(p)[1].tag = tag; }
 static B has_only_numbers(P array);
+INLINE StorageKind kind_of_elements(P list);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
-  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
-  P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
+  StorageKind kind = is_typed ? OF_NUMBERS : kind_of_elements(array);
+  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
+  P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed), size, is_typed * size);
+  if (kind == OF_WORDS) note_rows(p, TAG(array));
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {
@@ -668,7 +694,9 @@ struct Outline {
   u16 fields, element_steps;
   // These are 0 in a class without elements or without that side table.
   u16 element_size, tables[2];
-  B has_storage, is_typed;
+  B has_storage, is_typed : 1;
+  // Of the elements. Even without steps, they may refer to the image.
+  B are_numbers : 1, are_values : 1;
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 
@@ -911,6 +939,16 @@ INLINE void wipe_first_storage(P a, P data, u32 size) {
   if (LIKELY(LEN(a) * size < 64) || (u64)a < STACK_BOTTOM) return;
   if (HAS_PARTS ? data == a + 32 : (u64)a < HEAP && u64(data - a) < 160) memset(data, 0, LEN(a) * size);
 }
+OUTLINE void clear_sparingly(u64* from, u64* to);
+// Of storage that is new or has just grown. A search does not know how much of it is in use, and would find what earlier cells have left.
+INLINE void blank_spare_room(P data, u64 used, u64 bytes) {
+  // These have their own patterns for what is free, which show a read of the spare room. Only clearing shows that it is none.
+  if (((CHECKING || program.inspects) && collections % 2) || used >= bytes) return;
+  // The elements bring in the system's pages up to here. The others may never have been touched.
+  u64 at = std::min(bytes, roundUpToMultipleOf<4096>(used));
+  for (memset(data + used, 0, at - used); at < bytes; at += 4096)
+    if (at < PAGE || !WAS_CLEAN(*PAGE_OF(data + at))) clear_sparingly((u64*)(data + at), (u64*)(data + std::min(bytes, at + 4096)));
+}
 template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
@@ -931,6 +969,7 @@ template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
     EXTRA(a) & OWNS_DATA ? array_free(a) : wipe_first_storage(a, DATA(a), size);
     set_data(a, data);
   }
+  if (kind_of_elements(a) != OF_NUMBERS) blank_spare_room(DATA(a), i64_max(count, LEN(a)) * size, bytes);
   return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
 }
 OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, count, size); }
@@ -938,7 +977,7 @@ OUTLINE B array_moves(P a, u64 count, u32 size) { return move_elements<true>(a, 
 INLINE B stays_short(P a, u64 count, u32 size) { return count <= 32 && (size == 4 || size == 8) && !(EXTRA(a) & SHIFTED); }
 INLINE void grow_short(P a, u64 count, u32 size) {
   u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32, bin = state.bins[capacity * size / 4];
-  P old = DATA(a), data = take_storage(bin);
+  P old = DATA(a), data = take_storage(bin, kind_of_elements(a));
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);

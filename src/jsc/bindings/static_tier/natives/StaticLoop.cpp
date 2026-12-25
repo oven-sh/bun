@@ -431,6 +431,28 @@ static void watchMemory(us_loop_t* loop)
     if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
+uint64_t coarseTime() { return us_internal_coarse_ms(); }
+// Like those of the engine's collector, its timer does not keep the loop alive.
+NEVER_INLINE static void wakeEngineWithin(us_loop_t* loop, uint64_t milliseconds)
+{
+    static uint64_t due;
+    static auto* timer = new RunLoop::Timer(RunLoop::currentSingleton(), "lull"_s, [] { due = 0; });
+    // The coarse clock lags behind.
+    constexpr uint64_t slack = 20;
+    if (uint64_t time = coarseTime() + milliseconds; !due || time + slack < due) {
+        due = time, timer->startOneShot(1_ms * (milliseconds + slack));
+        // The timeout of this turn has been chosen already.
+        us_wakeup_loop(loop);
+    }
+}
+// See lull.h.
+static void watchLull(us_loop_t* loop)
+{
+    if (Admission::pausedAt)
+        return;
+    if (double wait = Memory::runtime->collectInLull(); wait < 1 << 30) [[unlikely]]
+        wait ? wakeEngineWithin(loop, wait) : us_wakeup_loop(loop);
+}
 // Whether the next poll of the engine may wait, when the present one has begun, and how long those have taken since the program has asked.
 static bool engineMayWait;
 static MonotonicTime startOfWait;
@@ -466,7 +488,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), engineHasTurns = isNewTurn = true;
+            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop), beginWait();

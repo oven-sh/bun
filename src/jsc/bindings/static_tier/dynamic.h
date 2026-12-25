@@ -496,10 +496,10 @@ INLINE void dealloc_unless_image(Address p) {
   if (p >= HEAP) dealloc(R_P(p));
 }
 // For storage that the image or a cache may point at. The collector does not know how much of it is in use.
-OUTLINE P alloc_blank(u64 size) {
-  if (LIKELY(size < 16 << 20) || FENCING) return (P)memset(alloc(size), 0, FENCING ? size : usable_size(size));
+OUTLINE P alloc_blank(u64 size, StorageKind kind = OF_WORDS) {
+  if (LIKELY(size < 16 << 20) || FENCING) return (P)memset(alloc(size, kind), 0, FENCING ? size : usable_size(size));
   // Fresh pages take no memory until they are written to.
-  P pages = alloc_pages(size, true);
+  P pages = alloc_long_storage(size, kind, true);
   return advise_size((u64)pages, size, MADV_HUGEPAGE), pages;
 }
 static R copy_properties(const Shape* s, u64 capacity) {
@@ -694,7 +694,7 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
     if (p->key) forget_key(s, p->key), p->flags = change(*p);
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
-INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
+INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity, OF_VALUES) : alloc(8 * capacity, OF_VALUES); }
 // While a heap fills much of the memory, a place that makes empty objects gives them more room if nearly all have outgrown theirs. Each collection starts that anew.
 constexpr u32 MAX_FITTED_ROOM = 16;
 NO_ROOT B fits_objects;
@@ -899,7 +899,7 @@ static void dyn_stamp(P o, P model) {
   Body *b = body_of(o), *from = body_of(model);
   u32 count = SHAPE(from)->count;
   if (b->shape != REALM->empty_shape || b->room & 1) dead_code();
-  if (b->room >> 1 < count) set_slots(b, alloc(8 * count), count), shape_of(R_P(b->proto))->expected = count + 1;
+  if (b->room >> 1 < count) set_slots(b, alloc(8 * count, OF_VALUES), count), shape_of(R_P(b->proto))->expected = count + 1;
   copy_bytes(R_P(b->slots), R_P(from->slots), 8 * count), note_stores(R_P(b->slots), 8 * count), set_shape(b, from->shape);
 }
 static P dyn_function(const FunctionInfo* info) {
@@ -934,6 +934,7 @@ INLINE P list_from(u64 count, auto item) {
 }
 static P dyn_list(u64 count, const V* values) { return list_from(count, [=](u64 n) { return UNTYPED(V, values + n); }); }
 INLINE B is_dynamic(P p) { return program.realm && TAG(p) <= BYTES_TAG; }
+INLINE StorageKind kind_of_elements(P list) { return is_dynamic(list) ? OF_VALUES : OUTLINE_OF(list).are_numbers ? OF_NUMBERS : OUTLINE_OF(list).are_values ? OF_VALUES : OF_WORDS; }
 INLINE B is_typed(P p) { return is_dynamic(p) ? TAG(p) >= I8_TAG : TAG(p) < program.tags && OUTLINE_OF(p).is_typed; }
 OUTLINE void destroy_shape(Shape* s) {
   forget_tally(s);

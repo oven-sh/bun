@@ -385,6 +385,8 @@ public:
   u64 work = 0;
   void value(P at, V v) {
     if (work += 2; !V_is_ref(v)) return;
+    if (Page* page = is_in_pages((u64)at) ? PAGE_OF(start_of_cell(P_R(at))) : nullptr)
+      need(!has_no_references(*page) && (v < HEAP || (!page->has_only_numbers && may_refer(v, at))), "a search would miss a reference", v, P_R(at));
     if (v < HEAP) {
       need(is_in_image(v) || is_framed(v) || v - WIDE_UNITS < CODE - WIDE_UNITS || v - STATE < sizeof(State) || v < IMAGE, "a value has never been stored, or comes from a free cell", v, P_R(at));
       return need(v < (u64)NEW_SYMBOLS || !has_bit(unused, v), "a symbol in use is free", v, P_R(at));
@@ -502,7 +504,7 @@ public:
     each_page([&](u64 n, Page& page) {
       // What the build has made is never freed, so it may have been left behind.
       if (n * PAGE < first_own()) return;
-      if (page.size ? has_storage(page) : !page.has_only_numbers && !has_no_references(page) && page.used != FOREVER) each_bit(n, [&](u64 at) { return kept[at] & ~claimed[at] & ~gone[at]; }, [&](u32 cell) {
+      if (!has_no_references(page) && (page.size ? has_storage(page) : !page.has_only_numbers && page.used != FOREVER)) each_bit(n, [&](u64 at) { return kept[at] & ~claimed[at] & ~gone[at]; }, [&](u32 cell) {
         for (u32 at = cell, end = cell + (page.size ?: std::min(page.count, pages_then[n]) * PAGE); at + 8 <= end; at += 8, work++)
           if (V v = UNTYPED(V, R_P(at)); v != UNTYPED(V, shadow + at) && V_is_ref(v) && is_value(v) && (holder = R_P(cell), lack_of_card(at, v)) && ++suspicions > 2) check_card(at, v);
       });
@@ -562,7 +564,7 @@ public:
     for (P at = frame; outside && at + 8 <= first_frame; at += 4)
       if (u32 cell = is_outside(UNTYPED(P, at)) && !is_in_canary(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
-      if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && HAS_PARTS && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
+      if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
       if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))
         for (u32 at = o + 4; at < o + PAGE_OF(o)->size; at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
     }
@@ -596,7 +598,7 @@ public:
   u32 forge_storage(void) {
     u32 cell = 0, model = 0;
     end_runs();
-    if (u64 n = state.current[2 * BINS + bin_of(64 << below(4))] - state.pages; n < page_top && below(4))
+    if (u64 n = state.current[(below(2) ? OF_WORDS : OF_VALUES) + bin_of(64 << below(4))] - state.pages; n < page_top && below(4))
       each_bit(n, [&](u64 at) { return skipped[at] & ~used[at] & ~live_bits[at]; }, [&](u32 p) { if (p % PAGE < SWEPT(state.pages[n])) cell = p; });
     if (!cell) cell = P_R(take_pages(PAGE, true));
     put_bit(used, cell, true), put_bit(skipped, cell, false), put_bit(poisoned, cell, false);

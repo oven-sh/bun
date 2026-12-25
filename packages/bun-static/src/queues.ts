@@ -18,6 +18,7 @@ const CLEARS = /\.#?(\w+) ?= ?(?:null|undefined|void 0)\b|\bdelete [\w.]{1,40}\.
 const PLAIN_GLOBALS = /^(undefined|Infinity|Map|Set|Math|Promise|Symbol|\w*Error)$/;
 const COSTLY_MEMBERS = /^(prototype|__proto__|normalize|localeCompare|toLocale\w+)$/;
 const MOST_VISITS = 256;
+const MOST_DEPTH = 8;
 const nameOf = (key: unknown) =>
   typeof key !== "string" ? "" : key.startsWith(PRIVATE) ? key.replace(/^.*?\d_| \d+$/g, "") : key;
 /** What it captures from scopes other than the top level of a module. */
@@ -90,6 +91,22 @@ export class Queues {
   }
   mayStartAt(o: unknown) {
     return this.#links.size > 0 && this.#mayDie(o) && this.#answers.getOrInsertComputed(o, () => this.#search(o));
+  }
+
+  /** The arrays that could die with these objects, such as those of a map, and the objects on the way there. */
+  containersIn(starts: unknown[], used: ReadonlyMap<unknown, unknown>) {
+    const { snapshot } = this;
+    const [seen, found] = [new Set<unknown>(), new Set<unknown>()];
+    const visit = (o: any, depth: number) => {
+      if (seen.has(o) || !used.has(o) || depth > MOST_DEPTH || !this.#mayDie(o) || types.isRegExp(o)) return;
+      seen.add(o);
+      if (Array.isArray(o) && Object.isExtensible(o)) found.add(o);
+      const properties = snapshot.properties(o).values().take(MOST_VISITS);
+      for (const value of [...properties.map(d => d.value), Object.getOwnPropertyDescriptor(o, 0)?.value])
+        if ((visit(value, depth + 1), found.has(value))) found.add(o);
+    };
+    if (!snapshot.parts && !snapshot.text.has(SEES_DEATHS)) for (const o of starts) visit(o, 0);
+    return found;
   }
 
   /** What the top level only has through a variable that changes, a collection, or a property that gets cleared. */

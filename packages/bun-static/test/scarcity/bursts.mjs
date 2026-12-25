@@ -6,10 +6,11 @@ const filled = (count, text) => Buffer.alloc(scaled(count) * Buffer.byteLength(t
 const summary = text => [text.length, text.charCodeAt(text.length >> 1), text.slice(-12)].join();
 const cases = {
   async urls() {
-    const parse = () => summary(new URL("http://a/" + "€".repeat(scaled(8e6))).href);
-    const first = parse();
+    const parse = () => new URL("http://a/" + "€".repeat(scaled(8e6))).href;
+    const first = (() => summary(parse()))();
     await Bun.sleep(1);
-    return first + parse();
+    // Its pages are shared, and "peak" only leaves those out while they are still there.
+    return first + summary((globalThis.lastURL = parse()));
   },
   upper: () => summary("ΐ".repeat(scaled(3e7)).toUpperCase()),
   letters() {

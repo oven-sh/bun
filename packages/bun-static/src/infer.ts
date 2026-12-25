@@ -477,7 +477,7 @@ export class Inference {
     this.roots.uncaught.params[2] = this.thrown;
     if (this.roots.main.params[1]) this.roots.main.params[1].type = UNDEFINED;
     do this.solve();
-    while (this.#findShrunkWalks() || this.#findEndlessRings());
+    while (this.#findShrunkWalks() || this.#findEndlessRings() || this.#findReplaced());
     return this;
   }
   /** A ring of tail calls may only end by a throw or an exit. Its functions still need a way to return, to the loop of tails.ts. */
@@ -715,6 +715,24 @@ export class Inference {
     const hides =
       type.cls.length && !T.hasRef(slot.type) && (this.#queues ??= new Queues(this.snapshot)).mayStartAt(value);
     this.write(slot, hides ? instanceOf(type.cls[0]) : type);
+    if (type.cls.length && !type.cls[0].singleton && slot.type.only === value) this.#constants.add(slot);
+  }
+  /** The places that may only ever have one object of the build, unless its class alone says which. */
+  #constants = new Set<Slot>();
+  /** A cache that the program replaces has to be able to die. So neither it nor its lists may be constants. */
+  #findReplaced() {
+    const { snapshot } = this;
+    const replaced: unknown[] = [];
+    for (const [global, slot] of this.globals)
+      if (!global.v.fn.prelude && !T.constantOf(slot.type)) replaced.push(global.value);
+    for (const c of this.classes.values())
+      for (const f of c.shared || c.statics.length > 16 ? [] : c.fields.values())
+        if (f.assigned && !isHidden(f.key))
+          for (const o of c.statics) replaced.push(snapshot.properties(o).get(f.key)?.value);
+    const containers = this.#queues?.containersIn(replaced, this.objects);
+    const slots = [...this.#constants].filter(slot => containers?.has(slot.type.only));
+    for (const slot of slots) (this.#constants.delete(slot), this.write(slot, instanceOf(slot.type.cls[0])));
+    return slots.length > 0;
   }
   #includeStatic(f: Field, o: unknown) {
     const d = this.snapshot.properties(o).get(f.key);

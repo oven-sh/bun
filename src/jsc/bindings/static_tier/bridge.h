@@ -1908,21 +1908,27 @@ RARE void make_room_for_engine(u64 bytes = 192 << 20) {
 static UNSANITIZED void scrub_engine_stack(void) {
   for (auto& word : std::span((volatile u64*)engineStack - 512, 512)) word = 0;
 }
+RARE void make_wanted_room(void) {
+  while (BRIDGE.wanted_room) {
+    if (STRESSING && (provoke(), until_collection < 0)) collect(AMID_OBJECT);
+    has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
+  }
+}
+OUTLINE void forget_released_bytes(void) {
+  Locker locker(BRIDGE.lock);
+  BRIDGE.has_released_bytes = false;
+  for (P bytes : std::exchange(BRIDGE.released_bytes, {})) BRIDGE.shared.remove(bytes);
+}
+// Its frame must have no variables. The previous string of the engine would show through them while room is made for the next.
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(!BRIDGE.realm) && lean.is_on) make_room_for_engine();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++;
   if (UNLIKELY(careful_switches)) scrub_engine_stack();
   switchStack(&programStack, engineStack, serve);
-  while (UNLIKELY(BRIDGE.wanted_room)) {
-    if (STRESSING && (provoke(), until_collection < 0)) collect(AMID_OBJECT);
-    has_room(std::exchange(BRIDGE.wanted_room, 0)), switchStack(&programStack, nullptr, [] { return engineStack; });
-  }
+  if (UNLIKELY(BRIDGE.wanted_room)) scrub_stack(), make_wanted_room();
   if (UNLIKELY(careful_switches)) careful_switches--, scrub_stack();
   if (UNLIKELY(Natives::Loop::isNewTurn)) Natives::Loop::isNewTurn = false, sys_wipe();
-  if (LIKELY(!BRIDGE.has_released_bytes.load(std::memory_order_relaxed))) return;
-  Locker locker(BRIDGE.lock);
-  BRIDGE.has_released_bytes = false;
-  for (P bytes : std::exchange(BRIDGE.released_bytes, {})) BRIDGE.shared.remove(bytes);
+  if (UNLIKELY(BRIDGE.has_released_bytes.load(std::memory_order_relaxed))) forget_released_bytes();
 }
 INLINE Bridge::Item take_item(void) { return state.is_in_message = true, BRIDGE.incoming[BRIDGE.taken++]; }
 // Not at the last item, since that has yet to be looked up. An overflow there would leave a request without its reply.

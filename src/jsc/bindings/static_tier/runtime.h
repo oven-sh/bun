@@ -270,7 +270,7 @@ static void bytes_hash(P context, u64 size, u64 step, P bytes) {
 // Adds the first block of an HMAC.
 static void bytes_hash_key(P context, u64 size, P key, u64 mask) {
   u32 length = size > 32 ? 128 : 64, count = std::min<u32>(LEN(key), length);
-  P room = alloc(length), from = BYTES_OF(key);
+  P room = alloc(length, OF_NUMBERS), from = BYTES_OF(key);
   memset(room, mask, length);
   for (u32 n = 0; n < count; n++) room[n] ^= from[n];
   Typed block { {}, length, room };
@@ -282,7 +282,7 @@ static void bytes_hash_text(P context, u64 size, P s) {
   if (stays_rope(s)) return hash_rope(context, size, s);
   if (Typed bytes { {}, LEN(s), DATA(s) }; !IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return bytes_hash(context, size, 1, (P)&bytes);
   constexpr u64 STEP = 2048;
-  P room = alloc(3 * i64_min(LEN(s), STEP) + 1);
+  P room = alloc(3 * i64_min(LEN(s), STEP) + 1, OF_NUMBERS);
   for (u64 from = 0, to; from < LEN(s); from = to) {
     to = LEN(s) - from <= STEP ? LEN(s) : from + STEP - is_pair(s, from + STEP - 1);
     Sequence piece { {}, to - from, P_R(DATA(s) + (from << IS_WIDE(s))), IS_WIDE(s) };
@@ -556,6 +556,8 @@ BEGIN_UNSANITIZED
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "scout.h"
+#include "lull.h"
 #include "census.h"
 #include "doubts.h"
 #include "fences.h"

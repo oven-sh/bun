@@ -1139,14 +1139,11 @@ function bridge(roots, units, open) {
   }
   /** The contents of these cannot be filled in afterwards. */
   const REMAKES = {
-    Arguments: o =>
-      Reflect.apply(
-        function () {
-          return arguments;
-        },
-        null,
-        o,
-      ),
+    // Except for its elements, which may be too many for a call.
+    Arguments: () =>
+      (function () {
+        return arguments;
+      })(),
     WeakRef: o => new WeakRef(contentsOf(o)[0] ?? {}),
     "Map keys": o => new Map(contentsOf(o).map(key => [key, key])).keys(),
     "Map values": o => new Map(contentsOf(o).entries()).values(),
@@ -1235,7 +1232,10 @@ function bridge(roots, units, open) {
       for (let n = 0; n < items.length;) set ? set.call(copy, items[n++], items[n++]) : add.call(copy, items[n++]);
     }
     let keys = Reflect.ownKeys(o);
-    if (!areSame(keys, Reflect.ownKeys(copy)))
+    if (kind === "Arguments") {
+      // It is new, and its keys are in order.
+      for (const key of Reflect.ownKeys(copy)) if (!keys.includes(key)) Reflect.deleteProperty(copy, key);
+    } else if (!areSame(keys, Reflect.ownKeys(copy)))
       for (const key of Reflect.ownKeys(copy))
         if (!(kind >= 0 && /^(name|length)$/.test(String(key)))) Reflect.deleteProperty(copy, key);
     // The printer lists symbols among the names.

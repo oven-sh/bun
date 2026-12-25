@@ -1199,6 +1199,8 @@ function restInEngine(isTimer) {
 let restTimer;
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** A chain of immediates has millions of turns in a second. Few of them need to ask lull.h. */
+let nextLull = 0;
 /** Counts the calls on files that have ended. Bun looks for input after nine at most. */
 let fileTasks = 0;
 let hasPosted = false;
@@ -1231,23 +1233,29 @@ function runTimers() {
   hasPosted = tasks.length > 0;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
   ($c_sys_wipe(), $c_sys_pause());
-  const now = $c_sys_clock(1);
   const isLast = !isBusy();
+  let untilLull = 0;
+  if (!(immediates.length && startOfPoll < nextLull) && !isLast)
+    ((nextLull = startOfPoll + 0.1), (untilLull = $c_sys_lull()));
+  const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
+  if (timeout) timeout = $min(timeout, untilLull);
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
   ((hasBegunTask = false), (dueBy = 0), (startOfPoll = now));
-  if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
+  let hasSkippedPoll = false;
+  if (!SYSTEM_HOOKS.poll) timeout ? $c_sys_sleep(timeout) : (hasSkippedPoll = true);
   else if (timeout || now >= quietUntil || isLast || rejections.length) {
     quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
     while (!quietUntil && needsWholeBatch() && pollOnce(0, 0, true));
-  }
+  } else hasSkippedPoll = true;
   // In Bun, the immediates and a poll come between a task and the timeouts that become due while it runs.
-  if (!engineLeads) dueUntil = hasBegunTask && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
+  if (!engineLeads)
+    dueUntil = (hasBegunTask || hasSkippedPoll) && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
   if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
   // A task begins another turn.
   if (engineLeads && openTaskBegan >= 0) (leaveTasks(), leaveRest(Rest.TASKS));

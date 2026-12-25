@@ -54,7 +54,7 @@ OUTLINE void unpack(P o) {
   const Declaration& d = declaration_for(o);
   if (shape_of(o)->flags != DECLARED || shape_of(o)->count != d.count || body_of(o)->room) die("the body of a packed object has changed");
   R shape = undeclared((Shape*)R_P(d.plain)), proto = body_of(o)->proto;
-  P slots = alloc(8 * d.count + 8);
+  P slots = alloc(8 * d.count + 8, OF_VALUES);
   for (u32 n = 0; n < d.count; n++) UNTYPED(V, slots + 8 * n) = value_in(o, d.fields[n]);
   HEADER(o) &= ~(struct_bits(o) | IS_BODILESS), memset(o + 4, 0, d.size - 4);
   *body_of(o) = { shape, proto }, set_slots(body_of(o), slots, d.count + 1);

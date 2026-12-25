@@ -73,8 +73,10 @@ extern "C" uintptr_t __stack_chk_guard;
 #endif
 constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
-// Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.
-constexpr u64 ALL_BINS = 3 * BINS;
+// Each size has pages for text and numbers, for objects, for storage with any words, for storage with values, and for numbers alone.
+constexpr u64 ALL_BINS = 5 * BINS;
+// The collector takes a string in a cell of any other size to hold no reference.
+constexpr u64 VIEW_SIZE = 20;
 constexpr u64 MAX_ARGUMENTS = 1 << 20;
 // No index up to the first, and no length up to the second, makes an array sparse.
 constexpr u64 MIN_FAR = 1 << 10, FREELY_PADDED = 1 << 17, MAX_PADDED = 1 << 27;
@@ -346,8 +348,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(str_compare, reads) X(str_find, reads) X(array_find, reads) X(stray_at, reads) X(str_join, writes) X(spells_number, writes) X(far_set, writes) X(far_resize, writes) X(far_thin, writes) X(stray_get, writes) X(stray_set, writes) X(inherited_get, writes) \
   X(at_boundary, reads) X(step_back, reads) X(match_point, reads) X(has_one_owner, reads) X(str_offset, reads) X(bytes_offset, reads) X(bytes_get, reads) \
   X(bytes_get_float, reads) X(round_counter, writes) X(check_alive, writes) X(refill, writes) X(begin_turns, writes) X(end_turn, writes) X(scrub_stack, writes) X(spoil, writes) \
-  X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_watch, writes) X(weak_is_dead, reads) X(weak_next_dead, writes) X(weak_link, writes) X(weak_trace, writes) \
-  X(collect_all, writes) X(collect_released, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_wipe, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(has_room_for_bytes, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(should_leave_heap, writes) X(count_copy, writes) X(str_fits, writes) X(str_can_be_flat, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
+  X(begin_setup, writes) X(end_setup, writes) X(weak_note_tables, writes) X(weak_note_handles, writes) X(weak_watch, writes) X(weak_is_dead, reads) X(weak_next_dead, writes) X(weak_link, writes) X(weak_trace, writes) \
+  X(collect_all, writes) X(collect_released, writes) X(settle_all, writes) X(sys_pause, writes) X(sys_wipe, writes) X(sys_lull, writes) X(sys_hurry, writes) X(sys_note_keys, writes) X(has_room, writes) X(has_room_for_bytes, writes) X(is_nearly_full, writes) X(shed_load, writes) X(has_free_kilobytes, writes) X(should_leave_heap, writes) X(count_copy, writes) X(str_fits, writes) X(str_can_be_flat, writes) X(str_utf8_fits, writes) X(bytes_text_fits, writes) \
   X(arena_refill, writes) X(arena_own, writes) X(lists_fill_heap, writes) X(note_overflow, writes) X(arena_enter, writes) X(arena_leave, writes) X(array_free, writes) X(bytes_free, writes) X(bytes_lengthen, writes) \
   X(array_grow, writes) X(array_grows, writes) X(far_stores, writes) X(array_trim, writes) X(array_zeroed, writes) X(bytes_adopt, writes) X(bytes_view, writes) X(bytes_copy, writes) X(bytes_set, writes) \
   X(bytes_set_float, writes) X(str_wide_unit, writes) X(str_slice, writes) X(str_excerpt, writes) X(str_concat, writes) X(str_add, writes) \
@@ -417,6 +419,7 @@ struct Program {
 template<typename T> struct VectorOf { T* items; u64 length, capacity; };
 typedef VectorOf<u32> Vector;
 typedef struct Page {
+  // In a large cell 0, but its head may have OF_VALUES, or OF_WORDS if it has rows. No small cell has one of those.
   u8 bin;
   // In a string of at least HUGE_TEXT characters.
   B starts_view : 1;
@@ -434,8 +437,8 @@ typedef struct Page {
   // Marked cells.
   i16 used;
   union { u32 carved, head; };
-  // The second page of a string has "copied". See "name_without_owner".
-  union { u32 next, count, copied; };
+  // The second page of a string has "copied". See "name_without_owner". For "tag", see "note_rows".
+  union { u32 next, count, copied, tag; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
 constexpr u64 CARD = 128, CARDED = std::bit_ceil(std::max(UPPER, UPPER_END)), CARDS = STATE - CARDED / CARD;

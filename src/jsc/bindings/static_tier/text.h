@@ -1185,7 +1185,7 @@ static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WID
 static void str_utf8_into(P s, P bytes) { stays_rope(s) ? encode_rope(BYTES_OF(bytes), LEN(bytes), s) : (void)encode_to(BYTES_OF(bytes), s); }
 // Returns NUL-terminated UTF-8 for `dealloc`.
 static char* str_encode(P s, u64* length = nullptr) {
-  char *bytes = alloc(3ul * LEN(s) + 1), *out = encode_to(bytes, s);
+  char *bytes = alloc(3ul * LEN(s) + 1, OF_NUMBERS), *out = encode_to(bytes, s);
   *out = 0;
   if (length) *length = out - bytes;
   return bytes;
@@ -1266,7 +1266,7 @@ template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
     if (!str_fits(size, 0)) return EMPTY;
     whole = str_new(size, 0);
   } else if (!is_short && !has_room(9 * length)) return EMPTY;
-  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length), *out = start;
+  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length, OF_NUMBERS), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
     u32 c = code_at(n);
@@ -1336,7 +1336,7 @@ static P str_unescape(P s) {
 static P str_decode_form(P s) {
   u64 size = (flatten(s), encoded_size(s));
   if (size > HUGE_TEXT && !has_room(size + 64)) return 0;
-  char few[1024], *start = size + 64 <= sizeof few ? few : alloc(size + 64), *out = start;
+  char few[1024], *start = size + 64 <= sizeof few ? few : alloc(size + 64, OF_NUMBERS), *out = start;
   for (P at = start, end = encode_to(start, s); at < end; at++)
     if (*at == '%' && at + 2 < end && isASCIIHexDigit(at[1]) && isASCIIHexDigit(at[2])) *out++ = toASCIIHexValue(at[1], at[2]), at += 2;
     else *out++ = *at == '+' ? ' ' : *at;
@@ -1494,7 +1494,7 @@ static f64 parse_number(P s, B whole) {
   // A scanner may pass all of the text that it has left.
   for (u64 n = from; n < to; n++)
     if (u16 c = str_code(s, n); !isASCIIHexDigit(c) && (c > 127 || c != '.' && (c == '+' || c == '-' ? n > from && (str_code(s, n - 1) | 32) != 'e' : !strchr("xXoOInity", c)))) to = n + 1;
-  char *ascii = alloc(to - from + 1), *end = ascii + (to - from), *at = ascii;
+  char *ascii = alloc(to - from + 1, OF_NUMBERS), *end = ascii + (to - from), *at = ascii;
   for (u64 n = from; n < to; n++) ascii[n - from] = i64_min(str_code(s, n), 127);
   *end = 0;
   f64 value = 0;

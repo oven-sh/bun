@@ -2421,13 +2421,20 @@ export class Emitter {
         : STRUCTS.has(rep)
           ? ofFields(plan.classOfRep(rep)!, at)
           : [at | (rep === "V" ? 0 : 32 << 16)];
+    const isNumeric = (type: Type, rep: Rep): boolean =>
+      STRUCTS.has(rep)
+        ? plan.inlineFields(plan.classOfRep(rep)!).every(f => isNumeric(f.type, plan.fieldRep(f)))
+        : !T.hasRef(type);
+    const areNumbers = c.kind === "array" && isNumeric(c.elements.type, plan.elementRep(c));
+    const areValues = c.kind === "array" && plan.elementRep(c) === "V";
+    const flags = +(c.kind === "typed") | (+areNumbers << 1) | (+areValues << 2);
     const fields = ofFields(c, 0);
     const element = c.kind === "array" ? steps(c.elements.type, plan.elementRep(c), 0) : [];
     return [
       this.image.array([...fields, ...element]),
       fields.length | (element.length << 16),
       (c.indexed ? this.#elementSize(c) : 0) | (table << 16),
-      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (c.kind === "typed" ? 1 << 24 : 0),
+      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (flags << 24),
     ];
   }
   /** The start of a `Description`. */

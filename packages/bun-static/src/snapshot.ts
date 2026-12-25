@@ -1484,6 +1484,8 @@ export class Snapshot {
       __build_caught: (e: unknown) => {
         const message = types.isNativeError(e) ? Object.getOwnPropertyDescriptor(e, "message")?.value : "";
         if (typeof message !== "string") return;
+        // The stack has ended in a function of the compiler, such as this one, so the error is of another realm.
+        if (message && Object.getPrototypeOf(e) === RangeError.prototype) outside();
         if (message.includes("__build_") || (!this.open && / a constructor/.test(message) && this.words.has("bind")))
           outside();
       },

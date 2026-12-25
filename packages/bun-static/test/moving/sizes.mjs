@@ -24,6 +24,14 @@ const cases = {
     kept = kept.filter(o => o.n % 40 === 0);
     return atRest(30);
   },
+  async "a few buffers among strings of their size"() {
+    kept = Array.from({ length: 8e5 }, (_, n) =>
+      n % 50 ? String(n).padEnd(112, "x").toUpperCase() : new Uint8Array(128),
+    );
+    await Bun.sleep(1);
+    kept = kept.filter((_, n) => n % 50 === 0);
+    return atRest(30);
+  },
   "equal strings"() {
     kept = Array.from({ length: 2e4 }, (_, n) => String(n % 10).repeat(n % 8 ? 2000 : 20000));
     return atRest(20);

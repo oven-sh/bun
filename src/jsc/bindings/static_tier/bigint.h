@@ -340,7 +340,7 @@ static P big_text(P a, u64 radix) {
     if (WORD_COUNT(a) > MAX_WORDS) return 0;
   }
   u64 room = (WORD_COUNT(a) + 1) * (radix == 16 ? 16 : 64) + 64;
-  P text = alloc(room), end = text + room, at = end;
+  P text = alloc(room, OF_NUMBERS), end = text + room, at = end;
   auto emit = [&](u64 word, int digits, auto radix) { for (; digits--; word /= radix) *--at = "0123456789abcdefghijklmnopqrstuvwxyz"[word % radix]; };
   if (radix == 16) for (u64 n = 0, carry = big_is_negative(a), flip = -carry; n < WORD_COUNT(a); n++) emit(add_words(big_word(a, n) ^ flip, 0, &carry), 16, 16u);
   else {

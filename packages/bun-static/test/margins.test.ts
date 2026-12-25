@@ -9,6 +9,7 @@ const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: 
 const LIMITS = {
   margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220 },
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
+  aliases: { anchors: 500, results: 100 },
   chunks: { chunks: 280, others: 0 },
   crossings: { repeated: 750 },
   documents: { returns: 0, controls: 0, wide: 0, scalars: 0, encodings: 0, attribute: 0, atoms: 0, gaps: 0 },
@@ -22,7 +23,7 @@ const LIMITS = {
 };
 /** Where only some kinds of programs have one. */
 const OWN_LIMITS: Record<string, Record<string, number>> = {
-  inference: { cookies: 145, json5: 300, copy: 210, returns: 230, controls: 180, wide: 700 },
+  inference: { anchors: 0, cookies: 145, json5: 300, copy: 210, returns: 230, controls: 180, wide: 700 },
   parts: { text: 195, matches: 155, records: 370, copy: 340 },
   "parts,closed": { text: 195 },
 };

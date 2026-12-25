@@ -954,11 +954,35 @@ INLINE P original_of_long(StringImpl* text) {
   for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
   return nullptr;
 }
-OUTLINE P long_without_copy(const String& text) { return original_of_long(text.impl()) ?: is_much(text.sizeInBytes()) ? twin_of(text) : nullptr; }
+// The same text may cross any number of times, and be kept each time. See "shared_text" in json.h.
+static P shared_long_text(const String& text) {
+  // While it finds none, it only looks now and then.
+  NO_ROOT u64 misses;
+  if (++misses > 256 && misses % 31) return nullptr;
+  u32 hash = hash_of_samples(characters_of(text), text.sizeInBytes());
+  // Two that take turns must not evict each other.
+  auto pair = [&] { return std::span(recent_texts + (hash % std::size(recent_texts) & -2), 2); };
+  auto find = [&]() -> P {
+    for (auto& recent : pair())
+      if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == text.length() && IS_WIDE(s) != text.is8Bit() && !is_rope(s) && !memcmp(DATA(s), characters_of(text), text.sizeInBytes())) return s;
+    return nullptr;
+  };
+  P s = find();
+  // Many have the same samples.
+  if (!s && pair()[0].hash == hash && pair()[1].hash == hash && text.length() <= HUGE_TEXT) hash = text.impl()->hash(), s = find();
+  if (s) return misses = 0, s;
+  s = str_of(text);
+  return pair()[1] = pair()[0], pair()[0] = { P_R(s), hash }, has_recent_texts = true, s;
+}
+// Or null. The collections of a small heap are too short to look at the recent texts.
+OUTLINE P long_without_copy(const String& text) {
+  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: is_much(text.sizeInBytes()) ? twin_of(text) : nullptr;
+  return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
+}
 static void put_text(const String& text, B may_recur = is_frugal) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
-  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() >= 1024 ? long_without_copy(text) : nullptr;
+  P s = is_key ? R_P(BRIDGE.atoms.get(text.impl())) : text.length() > MAX_COPIED ? long_without_copy(text) : nullptr;
   if (!s && (s = may_recur && text.length() - 2 < 15 && text.is8Bit() && text.impl()->isAtom() ? shared_short_text((P)memcpy(std::array<char, 16>().data(), text.span8().data(), text.length()), text.length()) : str_of(text), is_key))
     if (P atom = interned(s); atom != s) constant(s = atom);
   BRIDGE.incoming.append(Bridge::Item { 0, s });

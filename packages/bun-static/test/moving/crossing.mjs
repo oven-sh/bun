@@ -17,6 +17,8 @@ const engine = vm.runInThisContext(`length => {
     text,
     list: [text],
     result: () => text,
+    // Equal ones would be copied only once.
+    numbered: n => String(n).padEnd(length, "a"),
     rope: () => text.slice(1) + "字",
     now: async () => text,
     later: () => new Promise(resolve => setImmediate(resolve, text)),
@@ -62,10 +64,10 @@ function fillGap() {
   const kept = [];
   leave(960);
   assert.throws(() => {
-    for (;;) kept.push(engine.result());
+    for (;;) kept.push(engine.numbered(kept.length));
   }, /Out of memory/);
   kept[2] = kept[4] = kept[6] = "";
-  assert.equal(engine.result().length, LENGTH);
+  assert.equal(engine.numbered(kept.length).length, LENGTH);
   assert.equal(kept.filter(text => text.endsWith("a")).length, kept.length - 3);
   console.log("done");
 }

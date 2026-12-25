@@ -693,6 +693,20 @@ extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
   return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
 }
 
+// Whether it is of HTTP/1, or not yet of any protocol, and owes its client nothing.
+extern "C" bool uws_socket_awaits_request(us_socket_t *socket, bool onlyFirst)
+{
+  auto check = [&](auto *response) { return response->hasResponded() && response->hasFullyDrained() && !(onlyFirst && response->getHttpResponseData()->isIdle); };
+  if (us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP_TLS)
+    return check((uWS::HttpResponse<true> *)socket);
+  return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check((uWS::HttpResponse<false> *)socket);
+}
+
+extern "C" bool uws_h2_is_used()
+{
+  return uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
+}
+
 extern "C" bool uws_socket_is_h2(us_socket_t *socket)
 {
   return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);

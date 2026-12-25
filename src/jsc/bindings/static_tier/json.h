@@ -651,7 +651,7 @@ SHORTCUT(parse) {
 SHORTCUT(parse_bytes) {
   NEED((is_tagged(a, BUFFER_TAG, BUFFER_TAG) || is_tagged(a, U8_TAG, U8_TAG)) && V_is_number(b) && V_is_number(c));
   i64 from = clamped(b, LEN(a), 0), length = clamped(c, LEN(a), 0) - from;
-  NEED(length > 0 && length < MAX_LENGTH / 2);
+  NEED(length > 0 && (LIKELY(length < MAX_LENGTH / 2) || (d == boolean(true) && length < i64_min(TOO_LONG, 2 * MAX_LENGTH))));
   Typed range { {}, length, BYTES_OF(a) + from };
   V result = JSONReader<u8, true>::read((V)&range);
   return keep(a), result == HOLE ? 0 : result;

@@ -201,6 +201,9 @@ static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), en
 // Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
 static u8 careful_switches;
 OUTLINE UNSANITIZED void scrub_stack(void);
+static void sys_wipe(void);
+// While a native calls back, where its frames and those of its callers begin.
+NO_ROOT P frames_of_callers;
 static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
@@ -356,7 +359,7 @@ constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(void), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
+RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
 RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
 RARE u64 lasting_room(u64 length, u64 wide, u64 room);
 // Whether it is worth some time not to have so many bytes twice.
@@ -398,7 +401,7 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; last >= page_top * PAGE)
     if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && !has_lent_rooms && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
-  for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
+  for (u64 first = std::max((std::max<u64>(page_top, from) + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
   // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.
   if (u64 batch = (to - 1) & -16; !zeroed && batch >= page_top && batch < small_pages.to && (has_large_build() || batch >= small_pages.from) && (ahead.needed_to = (batch + 16) * PAGE) > ahead.filled_to)
@@ -473,11 +476,20 @@ RARE u64 avoid_pairs(u64 start, u64 count) {
   if (end > page_top && may_be_unmapped(end * PAGE)) extend_heap((end - page_top) * PAGE);
   return may_be_unmapped(end * PAGE) ? start : other;
 }
+// Likewise, a sign bit with a few flags reads as an address near 2 GB. The heap may start there by chance, so going there takes no room that is certain.
+RARE u64 avoid_sign(u64 start, u64 count) {
+  // On ARM64, the collector's own table of eight bits gets into frames, and half of that is 0x80402010.
+  constexpr u64 SIGN = (1ul << 31) / PAGE, BEHIND = SIGN + ((JSC::isX86_64() ? 1 : 5) << 20) / PAGE;
+  if (start >= BEHIND || start + count < SIGN || lean.is_on || is_prebuilding) return start;
+  u64 other = search_pages(BEHIND, count), end = other + count + 1;
+  return end >= LOWER_PAGES || may_be_unmapped(end * PAGE) ? start : other;
+}
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();
   if (UNLIKELY(lacks_pages_for(bytes))) extend_heap(bytes);
   u64 count = (bytes + PAGE - 1) >> PAGE_BITS, start = find_pages(count);
   if (past_pairs(start, start + count)) start = avoid_pairs(start, count);
+  else if (UNLIKELY(bytes >= 16 << 20)) start = avoid_sign(start, count);
   claim_pages(start, start, start + count, zeroed);
   return PAGE_START(start);
 }

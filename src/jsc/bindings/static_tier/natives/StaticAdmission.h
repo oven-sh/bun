@@ -102,10 +102,11 @@ static bool isServer, hasHadEvent;
 // Its buffer must not be in a frame that collects: old words would show through it.
 NEVER_INLINE static bool hasBeenLarge() { return Memory::Report("/proc/self/status").number("\nVmHWM:\t") << 10 > Memory::limit.bytes / 2; }
 // One call of a parser may take most of the memory, and nothing is collected meanwhile. So what such a turn has left must be gone before the next.
-static void reviewTurn()
+// If timers have yet to run in this turn, it is too soon to try again.
+static void reviewTurn(bool hasEnded)
 {
     static uint64_t endedAt, relievedAt, retries, looks;
-    static int64_t usedBefore, goal, retryAbove;
+    static int64_t usedBefore, lowest, goal, retryAbove;
     uint64_t now = us_internal_coarse_ms();
     bool wasLong = now - std::exchange(endedAt, now) >= 24;
     if (looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale())
@@ -113,18 +114,20 @@ static void reviewTurn()
     auto& level = Memory::level;
     auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };
     int64_t grown = used() - std::exchange(usedBefore, used());
-    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.left > 0 && (grown > level.left / 3 || hasBeenLarge());
+    bool isBurst = wasLong && grown > Memory::limit.bytes / 16 && level.room() > 0 && (grown > level.room() / 3 || (level.left > 0 && hasBeenLarge()));
+    lowest = std::min(lowest, used());
     if (used() < goal)
         retries = looks = 0;
-    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && now >= relievedAt + 8)) [[likely]]
+    if (!isBurst && !(retries && used() > retryAbove) && !(retries > 2 && hasEnded && now >= relievedAt + 8)) [[likely]]
         return;
     Memory::runtime->relieve();
     endedAt = relievedAt = us_internal_coarse_ms();
     // It may still be in use for the answer. To fill a megabyte takes about a millisecond.
+    // The turn has begun with its input, so that level is no measure of what has gone.
     if (isBurst)
-        goal = usedBefore - grown / 2, retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
+        goal = lowest + (usedBefore - lowest) / 4, lowest = used(), retries = static_cast<int64_t>(endedAt - now) < 64 + (grown >> 23) ? 4 : 1;
     else
-        retries--;
+        retries--, lowest = std::min(lowest, used());
     usedBefore = used(), retryAbove = used() + Memory::limit.bytes / 128, looks = retries ? 1000 : 0;
 }
 
@@ -307,7 +310,7 @@ NEVER_INLINE static void reviewPause()
         bool areLight = (charge(level), credit > 0);
         // Where the buffers of sockets count, waiting may be what fills the memory.
         bool doesHarm = level.queued - lastPause.queued > std::max<int64_t>(level.left / 2, 1 << 20);
-        if (!areLight && !doesHarm && (isNew || now < pausedAt + patience))
+        if (!areLight && !doesHarm && (isNew || now < pausedAt + patience) && (level.left < lastResort(level) || !Loop::waitsInVain()))
             return void(reliefIsDue = std::min(now + std::max(2 * (now - start), 10_ms), pausedAt + patience));
         threshold = lower;
         if (int64_t veryLast = lastResort(level) / 4; level.left < (areLight ? veryLast : lastResort(level))) {

@@ -188,6 +188,8 @@ OUTLINE void index_table(Table* t) {
 constexpr i64 NEEDS_INDEX = -2;
 // From the first number of keys on, it is worth finding out that they are integers in ascending order. From the second, that beats an index even with gaps.
 constexpr u32 MANY_KEYS = 1 << 12, MOST_INDEXED_IN_ORDER = 1 << 24;
+// Behind so many of them, a few names are no reason for an index either.
+constexpr u32 MIN_BEFORE_NAMES = 1 << 18, MAX_LAST_NAMES = 8;
 // The position among such keys, or -1. Those at both ends are there, and this one is between them.
 template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key key) {
   for (u64 low = 0, high = count - 1, round = 0;; round++) {
@@ -220,7 +222,10 @@ OUTLINE Entry* table_search(Table* t, Key key) {
 // As "search_ascending".
 INLINE i64 search_ascending_entries(Table* t, Key key, u32 most_indexed = MOST_INDEXED_IN_ORDER) {
   const Entry* all = t->entries;
-  u32 count = t->length, first = all->key.word, last = all[count - 1].key.word;
+  u32 count = t->length, first = all->key.word;
+  while (UNLIKELY(count > MIN_BEFORE_NAMES) && first & 1 && !(all[count - 1].key & 1) && t->length - count < MAX_LAST_NAMES)
+    if (same_key(key, all[--count].key)) return count;
+  u32 last = all[count - 1].key.word;
   if (count < MANY_KEYS || (u64)t < HEAP || !(first & last & 1)) return NEEDS_INDEX;
   for (u32 n = ASCENDING_ENTRIES(t) ?: 1; n < count; n++)
     if (!(all[n - 1].key & 1) || all[n].key.word <= all[n - 1].key.word) return NEEDS_INDEX;

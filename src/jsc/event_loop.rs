@@ -176,6 +176,9 @@ unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub safe fn Bun__StaticTier__isRunning() -> bool;
+    pub safe fn Bun__StaticTier__isNearLimit() -> bool;
+    /// May collect garbage, so it is only for where a script could run.
+    pub safe fn Bun__StaticTier__beforeWrite();
     safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
     safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
 }

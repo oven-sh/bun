@@ -218,8 +218,19 @@ struct Level {
     int64_t left, reserve;
     // Whether this process ends if nothing is left.
     bool isFatal;
-    // Of what is used: the part that is not this process's, and the part of that in the buffers of sockets.
-    int64_t others { 0 }, queued { 0 };
+    // Of what is used: the part that is not this process's, the part of that in the buffers of sockets, and this process's.
+    int64_t others { 0 }, queued { 0 }, own { 0 };
+    // How much more it gets once nothing is left, but slowly, as from swap.
+    int64_t beyond { 0 };
+    // How much more would be left if nothing ran outside of its group.
+    int64_t crowding { 0 };
+    bool isScarce() const { return left < std::clamp<int64_t>(own, 1ll << 30, 4ll << 30); }
+    // For precautions long before the limit. It is normal for a machine to be mostly in use.
+    bool hasMoreThan(int64_t bytes) const { return left + crowding > bytes && !isScarce(); }
+    // What is left until the next limit. It is negative beyond all that are known.
+    int64_t room() const { return left < 0 ? left + beyond : left; }
+    // To the nearest limit, on either side.
+    int64_t distance() const { return std::min(std::abs(left), std::abs(room())); }
 };
 // Takes the bytes that are about to be used.
 Level measure(int64_t coming = 0);
@@ -229,6 +240,8 @@ inline int64_t sharedBytes;
 inline bool isLimited;
 // Whether it is time to measure again.
 bool isStale();
+// Far beyond the limit, that is evidently none.
+inline bool isNearLimit(const Level& level) { return level.left < 2 * level.reserve && level.left > -level.reserve; }
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();
@@ -236,6 +249,8 @@ inline const struct Runtime {
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
     void (*checkAndCollect)();
+    void (*collectIfPressed)();
+    void (*runParser)(size_t length, const std::function<void()>&);
 }* runtime;
 }
 namespace Loop {
@@ -265,6 +280,8 @@ bool sendBehind(int fd, std::span<const uint8_t>);
 void awaitOutbox(int fd);
 // Since the runtime has last cleared it.
 inline bool hasHadEvents;
+// Whether the engine's loop has begun a turn since static code last ran.
+inline bool isNewTurn;
 // Only a job has the characters of a string beyond the call that gets them. They must not move.
 void eachTextOfJobs(const std::function<void(const void*)>&);
 // Also if there are more jobs than those bytes are worth searching.

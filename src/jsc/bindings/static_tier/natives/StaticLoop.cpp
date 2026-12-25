@@ -4,6 +4,8 @@
 #ifdef HAS_STATIC_TIER
 
 #include "BunProcess.h"
+#include "BunSignalActions.h"
+#include "BunStaticTierLikeness.h"
 #include "GeneratedDomContext.h"
 #include "StaticTierSources.h"
 #include "ZeroStack.h"
@@ -18,6 +20,7 @@
 #include <list>
 #include <map>
 #include <poll.h>
+#include <semaphore.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -37,6 +40,7 @@
 
 extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
+extern "C" void mi_option_set(int option, long value) noexcept;
 extern std::atomic<bool (*)()> Bun__giveUpThread;
 extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
@@ -107,6 +111,8 @@ void describe()
 
 namespace Loop {
 static int64_t connectionCount();
+static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20);
+static bool waitsInVain();
 }
 
 #include "StaticMemory.h"
@@ -287,6 +293,28 @@ static bool goesOnAnyway(us_socket_t* socket)
 {
     return uws_socket_is_h2(socket) && socket != lastHolder && (Admission::isShort() || (Admission::pacedFrom && Admission::isPaced(MonotonicTime::now()))) && !uws_h2_fills_memory(socket, largeInput);
 }
+extern "C" bool uws_h2_is_used();
+extern "C" bool uws_socket_awaits_request(us_socket_t*, bool onlyFirst);
+// Whether only new clients wait, and no other has anything under way. Their sessions would pile up requests meanwhile, and then go on anyway.
+static bool waitsInVain()
+{
+    // Work may outlast its request. If that is what fills the memory, one pause soon follows another.
+    static MonotonicTime askedAt;
+    auto now = MonotonicTime::now();
+    if (now < std::exchange(askedAt, now) + 2_s || !uws_h2_is_used() || (clients && !clients->isEmpty()))
+        return false;
+    double length = (now - Admission::pausedAt).milliseconds();
+    auto isUnderWay = [&](us_socket_t* socket) {
+        bool waits = Admission::wasKeptWaiting(socket->p.state.fd, length);
+        return uws_socket_is_h2(socket) ? waits || holds(socket) || Network::openStreams(socket) : !uws_socket_awaits_request(socket, waits);
+    };
+    for (auto* loop : { Network::servingInEngine, loopOfLodger })
+        for (auto* group = loop ? loop->data.head : nullptr; group; group = group->next)
+            for (auto* socket = group->head_sockets; socket; socket = socket->next)
+                if (Network::isClient(socket) && isUnderWay(socket))
+                    return false;
+    return true;
+}
 
 static int admitsPoll(us_poll_t* poll, int isBroken)
 {
@@ -331,7 +359,7 @@ static bool holdsFrames(int fd, int streams, bool hasOpened)
 {
     return clients && clients->get(fd) && (noteStreams(fd, streams, hasOpened), Admission::framesWait(hasOpened)) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
 }
-static bool hasMuchMemory() { return Memory::level.left > 4l << 30; }
+static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
 // Returns those of the events that are to be served now.
 static uint32_t admitted(int fd, uint32_t events)
 {
@@ -347,11 +375,11 @@ static uint32_t admitted(int fd, uint32_t events)
 }
 using Admission::wasKeptWaiting;
 bool admitsClient(int listener) { return Admission::admits(listener, true); }
-void reviewAdmission()
+static void reviewAdmission(bool hasEnded)
 {
     // The engine's calls get here too, in the middle of its turn.
     if (static uint32_t reviewed; Admission::isServer && std::exchange(reviewed, turns) != turns && !Admission::pausedAt)
-        Admission::reviewTurn();
+        Admission::reviewTurn(hasEnded);
     Admission::beforeWait();
 }
 
@@ -396,7 +424,11 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
 static void watchMemory(us_loop_t* loop)
 {
     // A process that has never used much of its memory has little to free.
-    if ((Memory::level.reserve > Memory::limit.bytes / 64 || loop->data.quic_head) && !Admission::pausedAt && Memory::isStale())
+    if ((Memory::level.reserve <= std::min(Memory::limit.bytes, Memory::limit.around.first) / 64 && !loop->data.quic_head) || Admission::pausedAt)
+        return;
+    // Each turn may just have had a look that does not collect.
+    static uint64_t lastSecond;
+    if (uint64_t second = us_internal_coarse_ms() >> 10; std::exchange(lastSecond, second) != second || Memory::isStale())
         Memory::runtime->checkAndCollect();
 }
 // Whether the next poll of the engine may wait, when the present one has begun, and how long those have taken since the program has asked.
@@ -414,6 +446,19 @@ static void beginWait()
     if (std::exchange(engineMayWait, false))
         startOfWait = MonotonicTime::now();
 }
+// Of node:http2. It may copy what the program has written to all streams in one turn, while no static code runs that could free that.
+extern "C" void Bun__StaticTier__beforeWrite()
+{
+    if (!Bun__StaticTier__isRunning() || !isMainThread() || !Network::servingInEngine)
+        return;
+    if (Memory::isStale())
+        Memory::runtime->check();
+    Memory::runtime->collectIfPressed();
+}
+extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunning() && isMainThread() && Memory::isNearLimit(Memory::level); }
+// An engine that has only answered questions leaves the turns to static code.
+static bool engineHasTurns;
+void reviewAdmission() { reviewAdmission(!engineHasTurns); }
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
@@ -421,7 +466,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(), watchMemory(loop);
+            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), engineHasTurns = isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop), beginWait();
@@ -534,7 +579,7 @@ static thread_local bool isStartingThread;
 static std::atomic<bool> areThreadsShort;
 static bool giveUpThread(), makeRoomForChild(bool);
 // The stack is as in Bun's pool. It would be whatever "ulimit -s" says.
-static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20)
+static bool startThread(void* (*run)(void*), void* argument, size_t stackSize)
 {
     SetForScope scope(isStartingThread, true);
     Bun__giveUpThread = giveUpThread, Bun__makeRoomForChild = makeRoomForChild;

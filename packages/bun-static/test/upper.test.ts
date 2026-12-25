@@ -21,14 +21,14 @@ const build = (cwd: string, source: string, without: string, variables = {}) =>
   run(cwd, [bunExe(), CLI, source, "-o", "main", `--without=${without}`], variables);
 
 describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
-  async function bytesFor(expression: string, count: number) {
+  async function bytesFor(expression: string, count: number, variables = {}) {
     using cwd = tempDir("bun-static-upper", {
       "main.js": `
         const [all, filler] = [[], "abcdefghi".repeat(1000)];
         for (let n = 0; n < +process.argv[2]; n++) all.push(${expression});
         console.log(all.filter(x => (x.length ?? x.get("b")) > 1).length);`,
     });
-    await build(cwd, "main.js", without);
+    await build(cwd, "main.js", without, variables);
     await using proc = Bun.spawn({ cmd: ["./main", `${count}`], cwd: `${cwd}`, env: bunEnv });
     expect([await proc.stdout.text(), await proc.exited]).toEqual([`${count}\n`, 0]);
     return proc.resourceUsage()!.maxRSS / count;
@@ -36,6 +36,14 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
   test.concurrent.skipIf(isASAN || targetsASAN)(
     "has little padding behind strings",
     async () => expect(await bytesFor("(n + filler).toUpperCase()", 2.5e4)).toBeWithin(1000, 11500),
+    600_000,
+  );
+  test.concurrent.skipIf(isASAN || targetsASAN)(
+    "has no more of it just before it is extended",
+    async () => {
+      const bytes = await bytesFor("(n + filler).toUpperCase()", 4e4, { BUN_STATIC_LOWER_HEAP: "500" });
+      expect(bytes).toBeWithin(1000, 11000);
+    },
     600_000,
   );
   test.concurrent.skipIf(isASAN || targetsASAN)(

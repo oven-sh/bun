@@ -9,7 +9,7 @@ NO_ROOT i64 ceiling_bytes;
 // Whether the pressure leaves no time to wait for anything.
 NO_ROOT B is_pressed_hard;
 // Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
-INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(std::abs(level.left) / 2, level.reserve / 16); }
+INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(level.distance() / 2, level.reserve / 16); }
 static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
 // Neither this heap nor malloc can use what the other has freed.
 static MemoryLevel give_back(i64 coming) {
@@ -21,19 +21,40 @@ static MemoryLevel give_back(i64 coming) {
 // The latest one, and how many bytes have been asked about since.
 NO_ROOT MemoryLevel known_level;
 NO_ROOT i64 asked_bytes;
+// The least that the process has had since it has last collected for being idle.
+NO_ROOT i64 least_own;
 constexpr i64 PLENTY = 8l << 30;
+static B is_near_limit(void) { return STRESSING && stress.seed ? stress.seed & 1 : Natives::Memory::isNearLimit(known_level); }
+// About the bytes that collecting both heaps has to read.
+static int64_t work_of_both(void) { return marking_work() + (is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0); }
+// The most that this process has had left since both heaps were last collected together.
+NO_ROOT i64 most_left;
+// If malloc has kept what that freed, only the engine's own count shows its growth. This is the least since then, or else 0.
+NO_ROOT i64 least_engine_size;
+// Whether nothing but the growth asks for the next time.
+NO_ROOT B is_precaution;
+// That cannot be done amid an allocation, and what has been gathered may be joined into a copy at once. So the garbage that they hold for each other
+// has to go while twice the growth still fits. For text and bytes, that takes less time than the growth has.
+static void review_growth(MemoryLevel level) {
+  i64 left = level.left + level.others, growth = (most_left = i64_max(most_left, left)) - left;
+  if (least_engine_size && is_connected()) least_engine_size = i64_min(least_engine_size, engine_size()), growth = i64_max(growth, engine_size() - least_engine_size);
+  if (level.left > level.reserve && 2 * growth > level.left && is_connected() && growth > 4 * work_of_both())
+    is_precaution |= !is_engine_pressed, is_engine_pressed = true, most_left = left, least_engine_size = 0;
+}
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
+  least_own = i64_min(least_own, level.own);
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
-  memory_ends_first = level.reserve && level.left > 0 && !is_short_of(level.left);
+  memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
-  if (level.reserve && level.left < PLENTY && is_connected()) consider_scavenger();
+  if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
+  if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
-    is_pressed = true, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
+    is_pressed = true, is_precaution = false, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
     if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
@@ -46,25 +67,26 @@ RARE void expect_memory(i64 coming) { if (check_memory(coming); is_pressed) coll
 RARE B has_memory_for(i64 bytes) {
   if (is_prebuilding || has_finished) return true;
   auto level = Natives::Memory::measure(bytes);
-  return !level.reserve || level.left - bytes > level.reserve || level.left < 0;
+  return !level.reserve || level.room() - bytes > level.reserve || level.room() < 0;
 }
 // Bun's event loop would have started the thread that gives back what malloc has freed. One call of the engine can free gigabytes, however small its input.
-RARE void consider_scavenger(void) {
+RARE void consider_scavenger(B takes_much) {
   NO_ROOT B has_it;
   if (has_it || !program.has_system || is_launching) return;
-  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && level.left < PLENTY) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
+  if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && (takes_much ? level.left < PLENTY : !level.hasMoreThan(PLENTY))) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
 }
 RARE B is_much_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;
   if (STRESSING && stress.seed) return stress.below(2);
   if (INSPECTOR_WANTS(TO_SHARE)) return true;
   if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
-  return known_level.reserve && known_level.left > -known_level.reserve && known_level.left < i64_max(16 * bytes, 2 * known_level.reserve);
+  auto is_near = [&](i64 left) { return left > -known_level.reserve && left < i64_max(16 * bytes, 2 * known_level.reserve); };
+  return known_level.reserve && (is_near(known_level.left) || is_near(known_level.room()));
 }
 // For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
-  u64 most = std::min<u64>(i64_max(known_level.left + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
+  u64 most = std::min<u64>(i64_max(known_level.left + i64_min(known_level.beyond, 16 * length << wide) + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
   if (length < MAX_LENGTH && lacks_pages_for(3 * (length + most) << wide)) most = std::min(most, MAX_LENGTH - 1 - length);
   return most > room && !lacks_pages_for(3 * (length + most) << wide) ? (has_lasting_room = true, most) : room;
 }
@@ -101,6 +123,7 @@ RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
   rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
+  least_own = i64_min(least_own, level.own);
   is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
@@ -139,13 +162,23 @@ RARE void park_newcomers(void) {
 RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
   u64 limit = std::exchange(BRIDGE.limit, UINT64_MAX);
+  B was_precaution = std::exchange(is_precaution, false) && is_engine_pressed;
+  i64 engine_before = engine_size(), pages_before = pages_in_use();
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
+  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   park_hosts(), call_part(PART(Relieve), {});
-  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false;
+  BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = least_engine_size = 0;
   if (twins) free_spent_texts();
+  // The garbage was the engine's, which has gathered too little to need more than is left. It would only fault the same memory in again.
+  // But the holes may not suit another kind of load. So this has to repeat itself, and a server takes no such risk.
+  NO_ROOT u64 repeats;
+  i64 size = engine_size();
+  repeats = was_precaution && !is_pressed && engine_before - size > 8 * (i64)PAGE * std::abs(pages_before - (i64)pages_in_use()) ? repeats + 1 : 0;
+  if (repeats > 1 && !Natives::Loop::isServing() && has_memory_for(2 * size)) return (void)(least_engine_size = size);
   end_pressure();
 }
 
+RARE void run_parser(size_t length, const std::function<void()>&);
 RARE MemoryLevel level_under_limit(void);
 // In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
@@ -162,6 +195,20 @@ RARE void relieve_for_clients(void) {
   if (lean.is_on) makes_room_beside_heap(2 * level_under_limit().reserve);
   if (auto heap = level_of_heap(); heap.left < heap.reserve) evict_strings();
 }
+// Without rest.h, garbage stays for as long as a program waits. Another process could take the memory, or the limit be lowered, faster than it would notice.
+// So where memory is scarce, it collects once if it has taken a quarter of what was left, and then mostly waits.
+static B is_idle_after_growth(void) {
+  NO_ROOT f64 spent;
+  NO_ROOT MonotonicTime since;
+  if (program.has_system || !known_level.reserve || !known_level.isScarce() || known_level.left < 0 || known_level.own - least_own < i64_max(known_level.left / 3, known_level.reserve)) return since = {}, false;
+  auto now = MonotonicTime::now();
+  if (since && now < since + 1.5_s) return false;
+  auto from = std::exchange(since, now);
+  f64 before = std::exchange(spent, thread_time());
+  return from && spent - before < (now - from).milliseconds() / 50 && (least_own = known_level.own);
+}
 // Between two turns of the engine. The next allocation may be far off.
-RARE void check_and_collect(void) { if (check_memory(0); is_pressed && !has_finished) relieve_for_clients(); }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect };
+RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
+// Amid a turn, where the engine could have called the program.
+RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser };

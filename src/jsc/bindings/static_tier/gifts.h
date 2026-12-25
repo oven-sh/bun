@@ -75,10 +75,20 @@ struct GiftWriter {
     });
     return scope.clearExceptionExceptTermination(), is_plain;
   }
-  ALWAYS_INLINE B add_members(JSObject* o, u64& room) {
+  NEVER_INLINE B add_indexed_members(JSObject* o, u64& room) {
+    if (count_of_elements(o) >= GIFT_PORTION && is_much(engine_size())) return false;
+    // The engine would make an atom of each index.
+    if (as_compiled(o) || (JSC::hasAnyArrayStorage(o->indexingType()) && o->butterfly()->arrayStorage()->m_sparseMap)) return add_members_slowly(o, room);
+    // Most may be holes.
+    auto* words = JSC::hasAnyArrayStorage(o->indexingType()) ? (const u64*)o->butterfly()->arrayStorage()->m_vector : (const u64*)o->butterfly();
+    u64 hole = JSC::hasDouble(o->indexingType()) ? std::bit_cast<u64>(JSC::PNaN) : 0;
+    for (u32 n = 0, end = std::min(o->getArrayLength(), o->getVectorLength()); (n = std::find_if(words + n, words + end, [=](u64 word) { return word != hole; }) - words) < end; n++)
+      if (JSValue x = o->tryGetIndexQuickly(n); x && !add_member(nullptr, x, n, room)) return false;
+    return add_named_members(o, room);
+  }
+  ALWAYS_INLINE B add_members(JSObject* o, u64& room) { return JSC::hasIndexedProperties(o->indexingType()) ? add_indexed_members(o, room) : add_named_members(o, room); }
+  ALWAYS_INLINE B add_named_members(JSObject* o, u64& room) {
     B is_plain = true;
-    // Each index becomes a string.
-    if (JSC::hasIndexedProperties(o->indexingType())) return (count_of_elements(o) < GIFT_PORTION || !is_much(engine_size())) && add_members_slowly(o, room);
     if (auto* compiled = as_compiled(o)) {
       auto add_field = [&](UniquedStringImpl& key, JSValue x) -> bool { return is_plain = add_member(&key, x, 0, room); };
       return !compiled->hasFlagsInOrderWord() && compiled->forEachFieldAsProperty(add_field, JSC::AOT::Object::SymbolKeys::Include) ? is_plain : add_members_slowly(o, room);
@@ -91,7 +101,7 @@ struct GiftWriter {
     auto& vm = o->vm();
     u64 count = 0, room = 0, bytes = 16ul * o->structure()->outOfLineSize();
     if (gifts_may_come_back || as_compiled(o) || JSC::hasIndexedProperties(o->indexingType()) || !is_much_memory(4 * bytes)) return false;
-    auto lacks_room = [&] { i64 left = Natives::Memory::measure(bytes).left; return left > 0 && left < (i64)bytes * 5 / 4; };
+    auto lacks_room = [&] { i64 left = Natives::Memory::measure(bytes).room(); return left > 0 && left < (i64)bytes * 5 / 4; };
     // The parser has just dropped its smaller tables.
     if ((STRESSING || lacks_room()) && !std::exchange(has_collected, true)) collect_engine();
     if (lacks_room()) return false;
@@ -109,6 +119,13 @@ struct GiftWriter {
     for (n = 0; n < empty->inlineCapacity(); n++) o->locationForOffset(n)->clear();
     o->nukeStructureAndSetButterfly(vm, o->structureID(), nullptr), o->setStructure(vm, empty), o->putDirect(vm, vm.propertyNames->value, values);
     return start_holder(Gift::Record, values, count), has_new_garbage = holders.last().has_keys = true;
+  }
+  // After a collection. If most atoms are keys that only wait here, one pass over their table is much quicker than a search as each is freed.
+  NEVER_INLINE void unlist_keys(void) {
+    auto& atoms = BRIDGE.realm->vm().atomStringTable()->table();
+    if (!STRESSING && 2 * keys.size() < atoms.size()) return;
+    for (String& key : keys) if (StringImpl* text = key.impl(); text->hasOneRef() && !text->isStatic()) text->setIsAtom(false);
+    atoms.removeIf([](auto& atom) { return !atom->isAtom() && !atom->isStatic(); });
   }
   NEVER_INLINE void add_next_key(void) { put_text(keys.takeLast(), false), budget.spent += 80; }
   ALWAYS_INLINE B start_record(JSObject* o) {
@@ -233,10 +250,12 @@ static void host_take_more(u64 may_come_back) {
   rest_of_gift->writer.may_come_back = may_come_back;
   switchStack(&programStack, engineStack, [] {
     start_message(), rest_of_gift->writer.clear_sent();
-    if (UNLIKELY(std::exchange(rest_of_gift->writer.has_new_garbage, false)) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
+    B has_new_keys = std::exchange(rest_of_gift->writer.has_new_garbage, false);
+    if (UNLIKELY(has_new_keys) && 2048 * rest_of_gift->writer.keys.size() > engine_size()) is_engine_pressed = true;
     if (UNLIKELY(is_engine_pressed) || (STRESSING && stress.seed > 1 && !stress.below(4 + (BRIDGE.turns + rest_of_gift->writer.sent) / 256))) {
       auto level = (collect_engine(), Natives::Memory::measure(0));
-      is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.left > 0 && level.left < level.reserve / 2;
+      is_engine_pressed = false, rest_of_gift->writer.is_stuck = level.room() > 0 && level.room() < level.reserve / 2;
+      if (has_new_keys) rest_of_gift->writer.unlist_keys();
     }
     if (!(rest_of_gift->next = rest_of_gift->writer.add_portion(rest_of_gift->next))) drop_rest_of_gift();
     return programStack;

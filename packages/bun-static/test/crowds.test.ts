@@ -235,6 +235,31 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       expect(await waits(() => Promise.all(clients.map(client => client.ask("/keep/2"))))).toBe(true);
     }, 60_000);
   });
+  test.each([
+    ["nothing", false],
+    ["a request of a session", true],
+    ["an answer that is not read", true],
+    ["a request of HTTP/1", true],
+  ])(
+    "with %s under way, a new client of Bun.serve waits: %p",
+    async (what, expected) => {
+      using server = await start("serve");
+      const [session, socket] = [sessionOn(server.connect(), 1000), server.connect()];
+      const next = what.includes("HTTP/1") ? "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n" : "";
+      await (socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n" + next), once(socket, "data"));
+      await session.ask(what.includes("session") ? "/whole/post" : what.includes("answer") ? "/bytes/1" : "/", "/");
+      await server.fill(370);
+      expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(expected);
+    },
+    60_000,
+  );
+  test("it also waits if the one before it has left much behind", async () => {
+    using server = await start("serve");
+    await server.fill(360);
+    await sessionOn(server.connect(), 1000).ask("/fill/380");
+    expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(true);
+  }, 60_000);
+
   test("node:http2 frees what it has sent of an answer", async () => {
     using server = await start("http2", { BUN_STATIC_MEMORY_MB: "200" });
     const client = sessionOn(server.connect(), 1000);

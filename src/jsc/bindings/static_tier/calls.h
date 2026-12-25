@@ -255,8 +255,13 @@ static double call_from_native(std::span<const Natives::Value> values, Natives::
   for (auto& value : values) args[count++] = value_or_number(value);
   for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0) : f64_V(purify(number));
   allow_callback(nullptr);
+  P outer = std::exchange(frames_of_callers, (P)args);
+#if CPU(ARM64)
+  // This frame then has the callers' numbers, such as the timeout of the poll. Otherwise a collection would save them in its own.
+  asm volatile(".irp n, 8, 9, 10, 11, 12, 13, 14, 15\n movi d\\n, 0\n .endr" ::: "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15");
+#endif
   V result = call_on(own->f, 0, count, args, 0);
-  allow_callback(own);
+  allow_callback(own), frames_of_callers = outer;
   *link = caller;
   if (wipe(count, (V)args); !*throwing) return V_is_number(result) ? V_f64(result) : result == boolean(true);
   if (!own->goes_on) return NAN;

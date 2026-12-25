@@ -77,8 +77,8 @@ RARE void purge_spans(u64 pages) {
 INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, FIRST_PAGE) + state.used_pages + state.used_pages / 16; }
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
-  // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3))) return 0;
+  // Only a large cell can go to the shelf. That is not worth half of its pages if the heap can be extended.
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3) && sure_page_limit() == page_limit())) return 0;
   // Purging gives no addresses back.
   if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
   // Ordinary cells fit between the remnants, and their survivors keep less.

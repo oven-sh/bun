@@ -176,6 +176,10 @@ static B is_full_overdue(Marker& m, i64 young) {
   fruitless = 8 * std::abs(marked_bytes - live) > live ? 0 : i64_min(fruitless + is_due, 3);
   return allocated = 0, live = marked_bytes, false;
 }
+// The garbage that so many live bytes allow for, whatever it takes to mark them. A server of the engine has its output outside of this heap, and needs most of the last memory for that.
+static i64 slack_for(i64 live) {
+  return (UNLIKELY(Natives::Memory::isNearLimit(known_level)) && Natives::Network::servingInEngine && Natives::Loop::isServing() ? std::clamp<i64>(known_level.left, live / 8, live) : live) / 8;
+}
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, young_work, patience, last_old, least_room;
@@ -192,7 +196,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   newcomers = usage.newcomers, is_growing = trust && 4 * newcomers > 3 * young && 2 * (usage.live - before) > young && 4 * usage.live > 3 * usage.used;
   if (!m.is_young()) {
     // Strings and buffers take no time to mark, so they need less room to grow.
-    headroom = i64_min(3 * m.work / 2, (4 << 20) + m.work / 3) + usage.live / 8 + i64_min(std::exchange(largest_allocation, 0), 16 << 20);
+    headroom = i64_min(3 * m.work / 2, (4 << 20) + m.work / 3) + slack_for(usage.live) + i64_min(std::exchange(largest_allocation, 0), 16 << 20);
     headroom -= i64_min(headroom, 8 << 20) * 7 / 16 * thrift / 256;
     headroom = i64_min(i64_max(headroom, least_heap() - usage.live), room / 2);
     // While a large heap only grows, each full collection that finds next to nothing puts off the next one further.

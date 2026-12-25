@@ -65,6 +65,18 @@ const amongObjects = (value: (address: number) => string) =>
        if (typeof x === "object") (x.note = note.note), (all[n] = note), note.note.length > 9 && console.log(x.note);
      }`,
   );
+/** The variables are local, so the collector may find their storage without its owner. The addresses are those above. */
+const inFrame = (declarations: string, withAddress: string, use: string) =>
+  program(
+    `let sum = 0;
+     const result = () => sum;`,
+    `${declarations}
+     for (let n = 0; n < 2400; n++) {
+       const address = ${RUNTIME.HEAP} + n * 31 * 8192, number = 2 + address * 2 ** -51;
+       ${withAddress}
+     }
+     for (let n = 0; n < 2400; n++) sum += pass(queue, 1000) + ${use};`,
+  );
 
 const MODES = { closed: [], open: ["--without=closed"], parts: ["--without=inference"] };
 const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string][] = [
@@ -153,6 +165,16 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
          // Only now do the caches get cards, from their neighbors.
          const other = Object.create({ name: 1 });
          for (const read of readers) for (let round = 0; round < 500; round++) sum += read(other, other);`,
+      ),
+  ],
+  [
+    "the characters of short strings",
+    ["closed", "open"],
+    () =>
+      inFrame(
+        "const texts = [];",
+        "texts.push(String.fromCharCode(0, (address >> 8) & 255, (address >> 16) & 255, address >> 24).repeat(3));",
+        "texts[n].charCodeAt(n & 7)",
       ),
   ],
 ];

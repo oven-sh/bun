@@ -599,7 +599,7 @@ OUTLINE P refill(u32 bin) {
 }
 // This never collects.
 INLINE P take_storage(u32 bin) {
-  bin += HAS_PARTS * 2 * BINS;
+  bin += 2 * BINS;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
   return take_from_run(bin);

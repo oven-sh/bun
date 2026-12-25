@@ -300,7 +300,7 @@ struct __attribute__((packed)) Turn {
 };
 // When a loop first starts. The frames around it may still point at the cells that were dropped last, and would keep whatever got those.
 OUTLINE void begin_turns(void) {
-  for (R& list : std::span(state.free, 2 * BINS)) for (u32 n = 0; list && n < 8; n++) list = ((FreeCell*)R_P(list))->next;
+  for (R& list : state.free) for (u32 n = 0; list && n < 8; n++) list = ((FreeCell*)R_P(list))->next;
 }
 OUTLINE void end_turn(P site) {
   Turn& t = *(Turn*)site;

@@ -343,7 +343,7 @@ OUTLINE u32 table_set_any(TableRef* ref, Key key, u32 hint, V value) {
 }
 INLINE u32 table_set(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
-  if (u32 bin = bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t) {
+  if (u32 bin = 2 * BINS + bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t) {
     if (UNLIKELY(!has_cell(bin))) return table_set_any(ref, key, hint, value);
     u64 bit = key_bit(key);
     *(t = (Table*)take_from_run(bin)) = Table { 1, 5, 0, bit };

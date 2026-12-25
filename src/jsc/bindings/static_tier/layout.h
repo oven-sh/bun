@@ -73,7 +73,7 @@ extern "C" uintptr_t __stack_chk_guard;
 #endif
 constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
-// Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.
+// Each size has pages for text, for objects and for storage.
 constexpr u64 ALL_BINS = 3 * BINS;
 constexpr u64 MAX_ARGUMENTS = 1 << 20;
 // No index up to the first, and no length up to the second, makes an array sparse.

@@ -110,7 +110,12 @@ static B clears_targets, is_review_overdue;
 static Vector loose_places;
 // One number for a place, its list, and whether the WeakRef keeps the target.
 INLINE u32 code_of_place(u32 list, u32 at, B is_kept) { return at << 2 | list << 1 | is_kept; }
-INLINE Target& target_of_code(u32 code) { return target_lists[code >> 1 & 1].all.items[code >> 2]; }
+// The list gets shorter at the end of a collection.
+INLINE B has_place(u32 code) { return code >> 2 < target_lists[code >> 1 & 1].all.length; }
+INLINE Target& target_of_code(u32 code) {
+  RELEASE_ASSERT(has_place(code));
+  return target_lists[code >> 1 & 1].all.items[code >> 2];
+}
 static void clear_target(u32 code) {
   if (!target_of_code(code).object.word) return;
   if (code & 2) target_of_code(code).object = 0, vector_push(&gone_targets, code >> 2);

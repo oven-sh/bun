@@ -131,6 +131,27 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
   for (const [name, body] of Object.entries(PROMISES))
     test(name, async () => expect((await outcomeOf(body)).count).toBe(100), 600_000);
 
+  async function build(source: string) {
+    const dir = tempDir("bun-static-targets", { "main.mjs": source });
+    const $ = new Bun.$.Shell().cwd(`${dir}`).env(bunEnv);
+    await $`${bunExe()} ${join(import.meta.dir, "../cli.ts")} main.mjs -o main ${flag}`.quiet();
+    return { $, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  }
+
+  test("many WeakRefs may die together with targets that a script has seen", async () => {
+    using program = await build(`import vm from "node:vm";
+      const wrap = vm.runInNewContext("inner => ({ inner })");
+      for (let round = 0; round < 4; round++) {
+        const targets = Array.from({ length: 100 }, (_, n) => ({ n, next: null }));
+        targets.forEach(o => (o.next = wrap(o)));
+        const made = Array.from({ length: 6e5 }, (_, n) => new WeakRef(targets[n % 100]));
+        await new Promise(done => setImmediate(done));
+        console.log(made.every((ref, n) => ref.deref() === targets[n % 100]));
+        (made.fill(null), targets.fill(null), Bun.gc(true));
+      }`);
+    expect(await program.$`./main`.text()).toBe("true\n".repeat(4));
+  }, 600_000);
+
   test("a buffer that comes and goes is no reason to look for dead targets each time", async () => {
     using dir = tempDir("bun-static-tides", {
       "main.mjs": `const refer = o => (process.argv[2] === "weak" ? new WeakRef(o) : { deref: () => o });

@@ -70,7 +70,8 @@ static VectorOf<R> loose_targets;
 static void drop_loose_targets(std::span<const u8> is_alive) {
   for (u64 n = 0, end = std::exchange(loose_targets.length, 0); n < end; n += 2)
     if (V t = loose_targets.items[n]; t && !is_alive[loose_targets.items[n + 1]] && ELEMENT(t, 0) != HOLE) remove_entry(t, DATA(t), 1);
-  for (u64 n = 0, end = std::exchange(loose_places.length, 0); n < end; n += 2) if (!is_alive[loose_places.items[n + 1]]) clear_target(loose_places.items[n]);
+  for (u64 n = 0, end = std::exchange(loose_places.length, 0); n < end; n += 2)
+    if (u32 code = loose_places.items[n]; has_place(code) && !is_alive[loose_places.items[n + 1]]) clear_target(code);
 }
 
 // The marker does not see symbols. So it sets aside the entries of those that are not known to be in use, and notes what only their values lead to.
@@ -210,7 +211,6 @@ static void settle_weakly(Marker& m) {
     i64 before = !clears_targets && !m.is_young() && waiting.size() > others ? most_marked_bytes() : INT64_MAX;
     if (keeps_shown || waiting.size() > others) settle_entries();
     if (before < INT64_MAX && most_marked_bytes() > before + (1 << 20)) clears_targets = is_review_overdue = true;
-    if (question) loose_places.length = 0;
   }
   if (m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); });
   if (search) {
@@ -415,7 +415,7 @@ static void trace_listed(std::span<V> listed, P held, Vector& words) {
     u64 first = words.length;
     for (u64 n = 0; n < listed.size(); n++) vector_push(&words, 0);
     graph.write_edges(words);
-    loose_targets.length = 0;
+    loose_targets.length = loose_places.length = 0;
     for (Waiting w : waiting) graph.note_target(w);
     for (u64 n = 0; n < listed.size(); n++) words.items[first + n] = graph.node_of(listed[n]);
   } });

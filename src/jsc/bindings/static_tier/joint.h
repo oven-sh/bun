@@ -77,7 +77,7 @@ static i64 dyn_trace_tables(u64 extent) {
   };
   auto answer = [&](Marker& m, std::span<Waiting> waiting) {
     if (extent == EXACT) held_bytes = count_marked_bytes();
-    loose_targets.length = 0, was_full = !m.is_young();
+    loose_targets.length = loose_places.length = 0, was_full = !m.is_young();
     // A callback that the engine holds may lead to all the state of the program. To take that for alive is several times as fast.
     for (u32 tries = 0; V large = find_paths(m, waiting, extent == EXACT || !was_full || ++tries > 3);) m.mark(large), waiting = question->go_on();
     for (auto& [list, taken] : tables)

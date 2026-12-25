@@ -43,10 +43,13 @@ test.concurrent.each([
   ["{a,src/x/*}.?(c)js", "a.cjs a.js src/x/d.js"],
   ["lib/!(deep)*.js", "lib/f.js"],
   ["**/+(a|d).js", "a.js src/a.js src/x/d.js"],
+  ["**.{ts,tsx}", "a.ts src/b.ts src/x/e.tsx"],
+  ["src/**.js", "src/a.js"],
   // Prettier also treats parentheses without a prefix as a group.
   ["(src|lib)/*.js", "lib/f.js src/a.js"],
-  // `a/**` also matches `a` itself.
-  ["lib/*/**", "lib/deep/g.js lib/deep/h.min.js lib/f.js"],
+  // `a/**` also matches `a` itself, but not after a `*`.
+  ["lib/*/**", "lib/deep/g.js lib/deep/h.min.js"],
+  ["lib/*.js/**", "lib/f.js"],
 ])("the command line pattern %s lists the same files as Prettier", async (pattern, expected) => {
   const { stdout, exitCode } = await format(project, ["-l", pattern]);
   expect(stdout.trim().split("\n").sort().join(" ")).toBe(expected);

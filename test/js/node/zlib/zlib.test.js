@@ -1,6 +1,16 @@
 import { deflateSync, gunzipSync, gzipSync, inflateSync } from "bun";
 import { describe, expect, it, spyOn } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tmpdirSync } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isWindows,
+  runCommandMaxRSS,
+  tempDir,
+  tmpdirSync,
+  withoutAsanQuarantine,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import * as buffer from "node:buffer";
 import { randomFillSync, randomUUID } from "node:crypto";
@@ -2395,4 +2405,24 @@ describe.concurrent("the callback of a convenience method", () => {
     });
     expect(await promise).toBe(true);
   });
+});
+
+it("calls that wait for their callback do not keep their encoder", async () => {
+  const script = `
+    const zlib = require("node:zlib");
+    const input = require("node:crypto").randomBytes(6000).toString("hex");
+    const options = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 9 } };
+    const before = process.resourceUsage().maxRSS;
+    for (let i = 0; i < 400; i++) zlib.brotliCompress(input, options, () => {});
+    // The jobs end while this thread is busy. Only their callbacks could tell when.
+    Bun.sleepSync(300);
+    process.on("exit", () => console.log(process.resourceUsage().maxRSS - before));
+  `;
+  const { stdout, exitCode } = await runCommandMaxRSS({
+    cmd: [bunExe(), "-e", script],
+    env: withoutAsanQuarantine({ ...bunEnv, UV_THREADPOOL_SIZE: "4" }),
+  });
+  // About 200 MB if each call keeps its encoder.
+  expect(parseInt(stdout) / 1024).toBeLessThan(isASAN || isDebug ? 130 : 100);
+  expect(exitCode).toBe(0);
 });

@@ -511,6 +511,20 @@ describe("bundler", () => {
     minifySyntax: true,
     run: { stdout: "Controller Model" },
   });
+  itBundled("minify/ParameterDeclaredAgainInBody", {
+    files: {
+      "/entry.js": /* js */ `
+        function withVar(a, read = other => a) { var a = 3; return [a, read(9)]; }
+        function withFunction(a, read = other => a) { function a() {} return [typeof a, read(9)]; }
+        function withTwoVars(a, read = () => { let other = [9]; return other.length && a; }) { var a, a; return read(); }
+        function underIf(a, read = other => a) { if (read) var a = 3; return [a, read(9)]; }
+        const arrow = ({ a }, read = other => a) => { var a = 3; return [a, read(9)]; };
+        console.log(JSON.stringify([withVar(7), withFunction(7), withTwoVars(7), underIf(7), arrow({ a: 7 })]));
+      `,
+    },
+    minifyIdentifiers: true,
+    run: { stdout: '[[3,7],["function",7],7,[3,7],[3,7]]' },
+  });
   itBundled("minify/TemplateStringFolding", {
     files: {
       "/entry.js": /* js */ `
@@ -3934,3 +3948,36 @@ test.each(["transformSync", "transform"] as const)(
     expect(output).toBe("export var t = 1;\nvar t = 2;\nexport function read() {\n  return t;\n}\n");
   },
 );
+
+describe.each(["bun", "node", "browser"] as const)("minify.whitespace, target %s", target => {
+  test.concurrent.each(["é", "café", "中文", "a\u{1d49c}", "a\u200d"])(
+    "keeps the space between the name %j and a keyword",
+    async name => {
+      using dir = tempDir("minify-name-keyword", {
+        "entry.js": `
+          import lib from "./lib.cjs";
+          const o = { ${name}: "k" }, d = { ${name}: new Date(0) }, out = [];
+          class A { #${name}; static has(x) { return #${name} in x } }
+          out.push(o.${name} in { k: 1 }, d.${name} instanceof Date, A.has(new A()), lib.has);
+          for (o.${name} in { a: 1 }) out.push(o.${name});
+          for (o.${name} of [2]) out.push(o.${name});
+          for (const ${name} of [3]) out.push(${name});
+          console.log(JSON.stringify(out));
+        `,
+        "lib.cjs": `exports.${name} = "k"; exports.has = exports.${name} in { k: 1 }; module.exports = module.exports;`,
+      });
+      for (const minify of [false, { whitespace: true }, true]) {
+        const { outputs } = await Bun.build({ entrypoints: [`${dir}/entry.js`], target, minify });
+        await Bun.write(`${dir}/out.mjs`, outputs[0]);
+        await using proc = Bun.spawn({ cmd: [bunExe(), "out.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ minify, stdout, stderr, exitCode }).toEqual({
+          minify,
+          stdout: '[true,true,true,true,"a",2,3]\n',
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+    },
+  );
+});

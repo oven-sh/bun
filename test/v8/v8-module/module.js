@@ -89,6 +89,10 @@ module.exports = debugMode => {
       console.log(JSON.stringify({ deltaMiB: (after - before) / 1024 / 1024 }));
     },
 
+    test_v8_string_empty() {
+      console.log(JSON.stringify(nativeModule.return_empty_string()));
+    },
+
     test_v8_global() {
       console.log("global initial value =", nativeModule.global_get());
 

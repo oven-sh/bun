@@ -645,6 +645,7 @@ pub(crate) fn migrate_pnpm_lockfile(
             log,
             importer_versions,
         )?;
+        parse_manifest_bin(lockfile, &mut root_pkg, &root_manifest)?;
 
         root_pkg.meta.id = PackageID::ROOT;
         root_pkg.resolution = Resolution::init_root();
@@ -750,6 +751,11 @@ pub(crate) fn migrate_pnpm_lockfile(
                 // A link that does not fit a path buffer names no workspace.
                 let link_path_buf = join_top_level_dir(&[workspace_path, link_path])
                     .ok_or(MigratePnpmLockfileError::NonExistentWorkspaceDependency)?;
+
+                // The root has no entry in `workspace_paths`.
+                if pkg_map.get(link_path_buf.as_bytes()) == Some(&PackageID::ROOT) {
+                    continue;
+                }
 
                 for existing_workspace_path in lockfile.workspace_paths.values() {
                     if join_top_level_dir(&[existing_workspace_path.slice(string_bytes!(lockfile))])

@@ -926,6 +926,70 @@ mod elf {
         bun_core::Global::exit(1);
     }
 
+    /// Whether the pages of `[start, end)` are known to be mapped from a file. A packer such as UPX
+    /// unpacks the executable into anonymous memory, which reads as zeros after `MADV_DONTNEED`.
+    /// Tries the first page, the last page and one page in every 2 MiB.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn is_mapped_from_file(start: usize, end: usize) -> bool {
+        let page_size = bun_alloc::page_size();
+        // Linux 4.14 and later accept `MADV_WIPEONFORK` for private anonymous memory and answer `EINVAL`
+        // for a mapped file. Any other error tells nothing.
+        let answers_einval = |page: usize| {
+            let page = page as *mut core::ffi::c_void;
+            // SAFETY: sets a mark on the mapping, and neither reads nor writes through it.
+            if unsafe { libc::madvise(page, page_size, libc::MADV_WIPEONFORK) } != 0 {
+                return bun_sys::last_errno() == libc::EINVAL;
+            }
+            // SAFETY: clears the mark again.
+            unsafe { libc::madvise(page, page_size, libc::MADV_KEEPONFORK) };
+            false
+        };
+        let Ok(anonymous) = bun_sys::Mmap::new(
+            page_size,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            bun_sys::Fd::from_native(-1),
+            0,
+        ) else {
+            return false;
+        };
+        // An older kernel and gVisor answer `EINVAL` for anonymous memory too.
+        if answers_einval(anonymous.as_ptr().addr()) {
+            return every_mapping_has_an_inode(start, end).unwrap_or(false);
+        }
+        (start..end)
+            .step_by(2 << 20)
+            .chain([end - page_size])
+            .all(answers_einval)
+    }
+
+    /// Whether a file is behind every mapping in `[start, end)`. `None` if the list can't be read.
+    /// Not `/proc/self/maps`, which can crash QEMU 8.2:
+    /// <https://gitlab.com/qemu-project/qemu/-/issues/2170>
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cold]
+    fn every_mapping_has_an_inode(mut start: usize, end: usize) -> Option<bool> {
+        let maps = bun_sys::File::read_from(bun_sys::Fd::cwd(), b"/proc/thread-self/maps").ok()?;
+        for line in bun_core::strings::split(&maps, b"\n") {
+            // low-high protection offset device inode path
+            let mut fields = bun_core::strings::tokenize(line, b" ");
+            let mut range = bun_core::strings::split(fields.next()?, b"-")
+                .map(|hex| usize::from_str_radix(core::str::from_utf8(hex).ok()?, 16).ok());
+            let (low, high) = (range.next()??, range.next()??);
+            if high <= start {
+                continue;
+            }
+            if low > start || fields.nth(3)? == b"0" {
+                return Some(false);
+            }
+            if high >= end {
+                return Some(true);
+            }
+            start = high;
+        }
+        None
+    }
+
     /// `MADV_WILLNEED` over `[lo, hi)`: queues page-cache readahead for the
     /// file bytes backing the mapping and returns once the I/O is submitted.
     /// Issued in 128 KiB pieces because one call reads at most
@@ -3566,10 +3630,11 @@ impl StandaloneModuleGraph {
     }
 
     /// Hint to the kernel that the embedded source text is unlikely to be
-    /// accessed again after the entrypoint has been evaluated. The pages are
-    /// clean file-backed COW, so any later read (lazy require, stack-trace
-    /// source lookup, `Bun.embeddedFiles`) faults back in transparently from
-    /// the executable on disk. Only the contiguous source-text run written by
+    /// accessed again after the entrypoint has been evaluated. Bun does not write
+    /// to these pages, so any later read (lazy require, stack-trace source
+    /// lookup, `Bun.embeddedFiles`) faults back in transparently from the
+    /// executable on disk. On Linux and Android the hint is left out unless they
+    /// are mapped from a file. Only the contiguous source-text run written by
     /// `to_bytes` is dropped: JSC keeps decoding function bodies out of the
     /// bytecode regions for the life of the process, and dropping those turns
     /// every first call into a page fault. Only applies when running as a
@@ -3592,6 +3657,14 @@ impl StandaloneModuleGraph {
             );
             return;
         };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if !elf::is_mapped_from_file(start, end) {
+            bun_core::scoped_log!(
+                StandaloneModuleGraph,
+                "hintSourcePagesDontNeed: the source text is not known to be mapped from a file"
+            );
+            return;
+        }
 
         // This is a best-effort hint, so call libc madvise directly and
         // just log on failure rather than treating errors as fatal.

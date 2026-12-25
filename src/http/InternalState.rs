@@ -1,6 +1,5 @@
 use crate::Error;
 use bun_core::MutableString;
-use bun_core::Output;
 use bun_http1::{ChunkedDecoder, ResponseParser};
 use bun_zlib::inflate;
 
@@ -355,11 +354,7 @@ impl<'a> InternalState<'a> {
             Ok(n) => consumed = n,
             Err(err) => {
                 if err != crate::Error::ShortRead {
-                    bun_core::pretty_errorln!(
-                        "<r><red>Decompression error: {}<r>",
-                        bstr::BStr::new(err.name()),
-                    );
-                    Output::flush();
+                    log!("Decompression error: {}\n", err.name());
                     return Err(err);
                 }
             }

@@ -2868,15 +2868,13 @@ impl ThreadSafeFunction {
     }
 
     fn dequeue(&self, shared: &mut TsfnShared) -> Option<DispatchStep> {
-        let was_blocked = self.is_blocked(shared);
         let item = shared.queue.read_item()?;
 
         if shared.queue.readable_length() == 0 && shared.thread_count == 0 {
             shared.closing = ClosingState::Closing;
-            if self.max_queue_size > 0 {
-                self.blocking_condvar.signal();
-            }
-        } else if was_blocked && !self.is_blocked(shared) {
+        }
+        // Each free slot is for one waiter, also when the queue was not full.
+        if self.max_queue_size > 0 {
             self.blocking_condvar.signal();
         }
 

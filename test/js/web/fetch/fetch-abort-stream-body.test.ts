@@ -517,6 +517,35 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
     expect((await settled)?.name).toBe("AbortError");
   });
 
+  test("Readable.fromWeb(res.body) does not end short if aborted with the tail of the last chunk buffered", async () => {
+    const { promise: release, resolve } = Promise.withResolvers<void>();
+    const wire = Bun.gzipSync(Buffer.alloc(200_000, "a"));
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        async data(socket) {
+          socket.write(`HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${wire.length}\r\n\r\n`);
+          await release;
+          socket.write(wire);
+        },
+      },
+    });
+    const controller = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${server.port}/`, { signal: controller.signal });
+    const readable = Readable.fromWeb(res.body as any);
+    const settled = new Promise<any>(resolve => readable.on("error", resolve).on("end", () => resolve("ended")));
+    readable.read();
+    resolve();
+    await once(readable, "readable");
+    controller.abort();
+    let bytes = 0;
+    readable.on("data", chunk => (bytes += chunk.length)).resume();
+    // One read may have taken the whole body already. A part of it never ends cleanly.
+    const result = await settled;
+    expect(result === "ended" ? bytes : result.name).toBeOneOf([200_000, "AbortError"]);
+  });
+
   // The reason is not kept natively: a Strong there would root reason -> Response -> stream.
   test.concurrent("an abort reason that references its Response is collected after the body is read", async () => {
     const script = `

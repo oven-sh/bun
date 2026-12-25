@@ -114,6 +114,8 @@ enum ToC {
     Infallible(&'static str),
     /// `f(JS_GLOBAL_OBJECT, <ABIType>, &threw, arg)`. Can throw from `JSVALUE_TO_SLOT_SLOW`.
     Fallible(&'static str),
+    /// The low bits of `arg`, once the wrapper has converted a value that is not an int32.
+    SmallInt,
 }
 
 struct AbiRow {
@@ -133,13 +135,13 @@ static ABI_TABLE: [AbiRow; 22] = {
         AbiRow { c_type, to_c, to_js }
     }
     [
-    /* Char      */ r(b"char",       Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int8T     */ r(b"int8_t",     Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint8T    */ r(b"uint8_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int16T    */ r(b"int16_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint16T   */ r(b"uint16_t",   Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Int32T    */ r(b"int32_t",    Infallible("JSVALUE_TO_INT32"),   Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
-    /* Uint32T   */ r(b"uint32_t",   Infallible("JSVALUE_TO_INT32"),   Some(("UINT32_TO_JSVALUE(", ")"))),
+    /* Char      */ r(b"char",       SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int8T     */ r(b"int8_t",     SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint8T    */ r(b"uint8_t",    SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int16T    */ r(b"int16_t",    SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint16T   */ r(b"uint16_t",   SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Int32T    */ r(b"int32_t",    SmallInt,                         Some(("INT32_TO_JSVALUE((int32_t)", ")"))),
+    /* Uint32T   */ r(b"uint32_t",   SmallInt,                         Some(("UINT32_TO_JSVALUE(", ")"))),
     /* Int64T    */ r(b"int64_t",    Fallible("JSVALUE_TO_INT64"),     Some(("INT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, ", ")"))),
     /* Uint64T   */ r(b"uint64_t",   Fallible("JSVALUE_TO_UINT64"),    Some(("UINT64_TO_JSVALUE_SLOW(JS_GLOBAL_OBJECT, ", ")"))),
     /* Double    */ r(b"double",     Infallible("JSVALUE_TO_DOUBLE"),  Some(("DOUBLE_TO_JSVALUE(", ")"))),
@@ -201,20 +203,6 @@ impl ABIType {
         })
     }
 
-    /// Types that we can directly pass through as an `int64_t`
-    pub(crate) fn needs_a_cast_in_c(self) -> bool {
-        !matches!(
-            self,
-            ABIType::Char
-                | ABIType::Int8T
-                | ABIType::Uint8T
-                | ABIType::Int16T
-                | ABIType::Uint16T
-                | ABIType::Int32T
-                | ABIType::Uint32T
-        )
-    }
-
     pub(crate) fn is_floating_point(self) -> bool {
         matches!(self, ABIType::Double | ABIType::Float)
     }
@@ -222,6 +210,11 @@ impl ABIType {
     /// True if converting an argument of this type can throw. See [`ToC::Fallible`].
     pub(crate) fn arg_conversion_can_throw(self) -> bool {
         matches!(self.row().to_c, ToC::Fallible(_))
+    }
+
+    /// See [`ToC::SmallInt`].
+    pub(crate) fn is_small_int(self) -> bool {
+        matches!(self.row().to_c, ToC::SmallInt)
     }
 
     pub(crate) fn to_c(self, symbol: &[u8]) -> ToCFormatter<'_> {
@@ -257,6 +250,7 @@ impl fmt::Display for ToCFormatter<'_> {
                 "{function}(JS_GLOBAL_OBJECT, {}, &threw, {symbol})",
                 self.tag as i32
             ),
+            ToC::SmallInt => write!(writer, "{symbol}.asInt64"),
             ToC::Special => match self.tag {
                 ABIType::Void => Ok(()),
                 ABIType::NapiEnv => writer.write_str("((napi_env)&Bun__thisFFIModuleNapiEnv)"),

@@ -288,6 +288,23 @@ test("b test", () => {
     expect(result.exitCode).toBe(0);
   });
 
+  test("a pattern for what is inside directories does not ignore a file with a matching name", () => {
+    const code = (name: string) => `import { test } from "bun:test"; test("${name}", () => {});`;
+    using dir = tempDir("path-ignore-file-slash", {
+      "e2e-helpers.test.ts": code("helpers"),
+      "e2e-slow/a.test.ts": code("slow"),
+    });
+    const result = Bun.spawnSync([bunExe(), "test", "--path-ignore-patterns", "e2e*/**"], {
+      cwd: String(dir),
+      env: bunEnv,
+      stdio: [null, null, "pipe"],
+    });
+    const stderr = result.stderr.toString("utf-8");
+    expect(stderr).toContain("(pass) helpers");
+    expect(stderr).not.toContain("slow");
+    expect(result.exitCode).toBe(0);
+  });
+
   test("bare directory name pattern prunes entire subtree", () => {
     using dir = tempDir("path-ignore", {
       "root.test.ts": `

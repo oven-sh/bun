@@ -893,6 +893,38 @@ describe.concurrent("bun test --isolate", () => {
     },
   );
 
+  test("with --isolate, a leaked RedisClient does not reconnect in the next file", async () => {
+    using dir = tempDir("isolate-redis-retry", {
+      "a-leak.test.ts": `
+        import { test } from "bun:test";
+        test("leak a connected client", async () => {
+          await new Bun.RedisClient("redis://127.0.0.1:" + process.env.PORT).connect();
+        });
+      `,
+      "b-wait.test.ts": `
+        import { test } from "bun:test";
+        // Armed after the leaked client's first retry (50 ms), so it fires later.
+        test("outlast the retry", () => new Promise(resolve => setTimeout(resolve, 200)));
+      `,
+    });
+    let dials = 0;
+    const server = net.createServer(sock => {
+      dials++;
+      sock.on("error", () => {});
+      sock.once("data", () => sock.write("+OK\r\n"));
+    });
+    await new Promise<void>(r => server.listen(0, "127.0.0.1", () => r()));
+    try {
+      const { exitCode } = await runTests(String(dir), ["--isolate"], ["./a-leak.test.ts", "./b-wait.test.ts"], {
+        ...bunEnv,
+        PORT: String((server.address() as net.AddressInfo).port),
+      });
+      expect({ dials, exitCode }).toEqual({ dials: 1, exitCode: 0 });
+    } finally {
+      server.close();
+    }
+  });
+
   test("with --isolate, the default DNS resolver answers in every file, not only the first", async () => {
     // The resolver is the VM's, and each file's queries open its channel anew.
     using dir = tempDir("isolate-dns", {

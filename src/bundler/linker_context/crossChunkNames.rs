@@ -39,6 +39,8 @@ fn cross_chunk_refs(chunks: &[Chunk]) -> Vec<Ref> {
 fn reserved_names(c: &LinkerContext, chunks: &[Chunk]) -> StringHashMap<u32> {
     let mut reserved =
         renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names);
+    // The chunk of an `import()` target can export these bindings, and `import()` calls an export named `then`.
+    reserved.put(b"then", 1);
     let scopes = c.graph.ast.items_module_scope();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
     for chunk in chunks {

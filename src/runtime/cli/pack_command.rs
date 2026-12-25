@@ -2367,11 +2367,11 @@ impl<'a> Substitution<'a> {
     pub(crate) fn for_spec(spec: &'a [u8]) -> Option<Substitution<'a>> {
         let spec = bun_install::dependency::trim_literal(spec);
         if let Some(range) = strings::without_prefix_if_possible_comptime(spec, b"workspace:") {
-            return Some(match range {
+            return Some(match strings::trim(range, &strings::WHITESPACE_CHARS) {
                 b"^" => Substitution::WorkspaceVersion("^"),
                 b"~" => Substitution::WorkspaceVersion("~"),
                 b"*" => Substitution::WorkspaceVersion(""),
-                _ => Substitution::WorkspaceRangeOrDirectory(range),
+                range => Substitution::WorkspaceRangeOrDirectory(range),
             });
         }
         let catalog_name = strings::without_prefix_if_possible_comptime(spec, b"catalog:")?;
@@ -2515,6 +2515,12 @@ fn publish_spec_for_workspace_range_or_directory(
         return Ok(publish_workspace(dependency_name, workspace_name, version));
     }
     if alias.is_none() && manifests.has_workspace(dependency_name) {
+        // The installer links the workspace of that name, wherever a path leads.
+        if (matches!(spec, [] | [b'.', ..]) || strings::contains_char(spec, b'/'))
+            && let Some(version) = manifests.workspace_version(dependency_name)
+        {
+            return Ok(version.to_string().into_bytes());
+        }
         return Ok(spec.to_vec());
     }
     Err(format!(

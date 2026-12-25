@@ -1154,7 +1154,11 @@ impl<'a> Printer<'a, '_> {
                     self.sink.text(&adjust_strings(params, self.quote_style));
                 }
                 Params::Text(params) | Params::Unknown(params) => {
-                    let is_sorted = node.name == b"apply" && !node.has_block;
+                    // Sorting joins the lines, which would comment out what follows a `//` comment.
+                    let is_sorted = node.name == b"apply"
+                        && !node.has_block
+                        && (self.syntax() == Syntax::Css
+                            || super::misc::next_line_comment(params, 0).is_none());
                     // The plugin sorts the words of a comment as if they were classes. oxfmt doesn't sort a list with a
                     // comment.
                     let has_comment = bun_core::strings::contains(params, b"/*");
@@ -1566,13 +1570,16 @@ impl<'a> Printer<'a, '_> {
                 if value.iter().all(u8::is_ascii_whitespace) {
                     // The first space of `.\31  .b` ends the escape and the second is the combinator. Prettier prints
                     // `.\31 .b`, which is a compound selector.
-                    if value.len() > 1
-                        && previous.is_some_and(|it| {
-                            let name = (selectors.node(it).value.0, node.value.0);
-                            ends_with_hex_escape(selectors.text(name))
-                        })
-                    {
+                    if previous.is_some_and(|it| {
+                        let name = (selectors.node(it).value.0, node.value.0);
+                        ends_with_hex_escape(selectors.text(name))
+                    }) {
                         self.sink.token(" ");
+                        // The only space of `.\32 xl` is no combinator. Prettier breaks the line there, and the
+                        // indentation becomes one.
+                        if value.len() == 1 {
+                            return;
+                        }
                     }
                     return self.sink.line();
                 }
@@ -1745,7 +1752,14 @@ impl<'a> Printer<'a, '_> {
                     Some(number) => self.sink.text(number),
                     None => {
                         self.scratch.clear();
-                        print_css_number(value, &mut self.scratch);
+                        // Not a unit: a substitution of the HTML template around the style sheet, which can have the
+                        // other digits of the number.
+                        match (values.text(node.unit))
+                            .starts_with(crate::html::in_js::PLACEHOLDER_START)
+                        {
+                            true => self.scratch.extend_from_slice(value),
+                            false => print_css_number(value, &mut self.scratch),
+                        }
                         self.sink.text(&self.scratch);
                         self.sink.text(print_unit(values.text(node.unit)));
                     }

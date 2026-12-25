@@ -90,7 +90,11 @@ fn short_range_keeps_ceiling(op: u8, tail: &[u8]) -> bool {
     {
         return true;
     }
-    op == b'~' || !(is_all_zeros(major) && is_all_zeros(minor))
+    if op == b'~' {
+        // `~1.2.x` has no pin style to carry over.
+        return rest.is_empty();
+    }
+    !(is_all_zeros(major) && is_all_zeros(minor))
 }
 
 /// A plain `bun update` only rewrites `^x…`, `~x…` and exact versions; every other range is kept as written.

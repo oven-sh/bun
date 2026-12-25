@@ -1258,6 +1258,30 @@ describe("Valkey: Recovering After fail()", () => {
     });
   });
 
+  test.skipIf(isWindows)("refuses a null byte in the path of a unix socket", () => {
+    expect(() => new RedisClient("redis+unix:///tmp/a%00b.sock")).toThrow(
+      "The unix socket path must not contain null bytes",
+    );
+  });
+
+  test.skipIf(isWindows).each([
+    ["a b.sock", "a b.sock"],
+    ["a b.sock", "a%20b.sock"],
+    ["é.sock", "é.sock"],
+    ["a%20b.sock", "a%2520b.sock"],
+  ])("reaches the unix socket %j written as %j in the URL", async (name, written) => {
+    using dir = tempDir("valkey-unix", {});
+    const stub = helloServer();
+    await stub.listenUnix(path.join(String(dir), name));
+    const client = new RedisClient(`redis+unix://${dir}/${written}`, { autoReconnect: false });
+    try {
+      expect(await client.ping()).toBe("PONG");
+    } finally {
+      client.close();
+      await stub.close();
+    }
+  });
+
   // The close for a dial that failed before a socket existed runs from the
   // event loop; until then the client must look like it is dialling, so that
   // whatever JS runs first neither dials on top of it nor is ignored.

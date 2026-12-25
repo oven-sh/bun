@@ -2705,6 +2705,30 @@ catalogs:
     await expectFrozenInstall(dir);
   });
 
+  test.concurrent("a catalog whose name is a number", async () => {
+    const { packageDir: dir } = await testRegistry.createTestDir({
+      bunfigOpts: { linker: "hoisted" },
+      files: {
+        "package.json": JSON.stringify({ name: "berry-catalog-17", dependencies: { "no-deps": "catalog:17" } }),
+        ".yarnrc.yml": `catalogs:\n  17:\n    no-deps: ^1.0.0\n`,
+        "yarn.lock": yarnLock({
+          "berry-catalog-17@workspace:.": [
+            `resolution: "berry-catalog-17@workspace:."`,
+            `dependencies:`,
+            `  no-deps: "catalog:17"`,
+          ],
+          "no-deps@npm:^1.0.0": [`version: 1.0.1`, `resolution: "no-deps@npm:1.0.1"`],
+        }),
+      },
+    });
+
+    const { stderr, exitCode } = await run(dir, "pm", "migrate");
+    expect(stderr).not.toContain("error:");
+    expect(lockedVersions(await bunLockOf(dir))).toEqual(["no-deps@1.0.1"]);
+    expect(exitCode).toBe(0);
+    await expectFrozenInstall(dir);
+  });
+
   test.concurrent("a resolution keyed on catalog: is kept as an override", async () => {
     const patch = await Bun.file(
       join(import.meta.dir, "yarn-berry", "patch", ".yarn", "patches", "no-deps-npm-1.0.1-aa11bb22cc.patch"),

@@ -71,6 +71,14 @@ HandleScopeBuffer* GlobalInternals::globalHandles()
     return &m_globalHandles.getInitializedOnMainThread(this)->ensureV8Handles(&m_isolate);
 }
 
+TaggedPointer* GlobalInternals::createGlobalSlot(TaggedPointer value)
+{
+    if (value.tag() != TaggedPointer::Tag::Smi)
+        value = *globalHandles()->createHandleFromExistingObject(value);
+    m_globalNodes.append(GlobalNode { value });
+    return &m_globalNodes.last().m_slot;
+}
+
 HandleScopeBuffer* GlobalInternals::currentHandleScope()
 {
     auto* scope = m_globalObject->m_currentHandleScopeImpl.get();

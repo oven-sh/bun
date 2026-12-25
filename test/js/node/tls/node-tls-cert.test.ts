@@ -1,7 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { once } from "events";
 import { readFileSync } from "fs";
-import { bunEnv, bunExe, tls as harnessCert, invalidTls, tmpdirSync } from "harness";
+import { bunEnv, bunExe, tls as harnessCert, invalidTls, tempDir, tmpdirSync } from "harness";
 import { X509Certificate } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Server, TLSSocket } from "node:tls";
@@ -779,6 +779,48 @@ it("tls.connect should use NODE_EXTRA_CA_CERTS even if the used CA is not first 
   expect(await proc.exited).toBe(0);
 });
 
+it.each([
+  ["first", `\uFEFF${serverTls.ca}\n${clientTls.cert}`],
+  ["second", `\uFEFF${clientTls.cert.trim()}\n\uFEFF${serverTls.ca}`],
+])("a UTF-8 byte order mark before the %s PEM block is skipped", async (_, bundle) => {
+  using dir = tempDir("pem-bom", { "bom.pem": bundle });
+  const bundlePath = join(String(dir), "bom.pem");
+
+  await using server = await createTLSServer({
+    key: `\uFEFF${serverTls.key}`,
+    cert: `\uFEFF${serverTls.cert}`,
+    passphrase: "123123123",
+  });
+
+  for (const name of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]) {
+    await using proc = Bun.spawn({
+      env: { ...bunEnv, SERVER_PORT: server.address.port.toString(), [name]: bundlePath },
+      stderr: "pipe",
+      stdout: "ignore",
+      cmd: [bunExe(), join(import.meta.dir, "node-tls-cert-extra-ca.fixture.js")],
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect({ name, stderr, exitCode }).toEqual({ name, stderr: "", exitCode: 0 });
+  }
+
+  await using defaults = Bun.spawn({
+    env: bunEnv,
+    stderr: "inherit",
+    cmd: [
+      bunExe(),
+      "-p",
+      "tls.setDefaultCACertificates([fs.readFileSync(process.argv.at(-1))]), tls.getCACertificates().length",
+      bundlePath,
+    ],
+  });
+  expect(await defaults.stdout.text()).toBe("3\n");
+
+  const socket = tls.connect({ host: "127.0.0.1", port: server.address.port, ca: bundle, checkServerIdentity });
+  await once(socket, "secureConnect");
+  expect(socket.authorized).toBe(true);
+  socket.destroy();
+});
+
 it("tls.connect should ignore invalid NODE_EXTRA_CA_CERTS", async () => {
   await using server = await createTLSServer({
     key: serverTls.key,
@@ -1024,6 +1066,49 @@ describe("expired or not-yet-valid CA in the trust set", () => {
       ).toBe(expected);
     });
   }
+
+  describe.each(["server", "client"])("a %s with a lone leaf completes its chain from its own CAs", sender => {
+    // `ca` is stored in DER order, where int-expired comes before int-valid. addCACert() keeps the order of the calls.
+    it.each([
+      [["int-valid", "int-expired"], [], "int-valid"],
+      [[], ["int-expired", "int-valid"], "int-valid"],
+      [[], ["int-future", "int-valid"], "int-valid"],
+      [["int-expired"], [], "int-expired"],
+      [["int-future"], [], "int-future"],
+    ])("ca %j and addCACert %j send %s", async (ca, added, expected) => {
+      const secureContext = tls.createSecureContext({ key: leafKey, cert: F.leaf, ca: ["root", ...ca].map(n => F[n]) });
+      for (const name of added) secureContext.context.addCACert(F[name]);
+      const receiver = { key: leafKey, cert: F.leaf + F["int-valid"], ca: F.root };
+
+      await using server = tls.createServer({
+        ...(sender === "server" ? { SNICallback: (_, done) => done(null, secureContext) } : receiver),
+        requestCert: true,
+        rejectUnauthorized: false,
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const client = tls.connect({
+        ...(sender === "client" ? { secureContext } : receiver),
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+        servername: "localhost",
+        rejectUnauthorized: false,
+      });
+      const [[accepted]] = await Promise.all([once(server, "secureConnection"), once(client, "secureConnect")]);
+      try {
+        const peer = sender === "server" ? client : accepted;
+        expect({
+          issuer: peer.getPeerCertificate(true).issuerCertificate.fingerprint256,
+          authorized: peer.authorized,
+        }).toEqual({
+          issuer: new X509Certificate(F[expected]).fingerprint256,
+          authorized: expected === "int-valid",
+        });
+      } finally {
+        client.destroy();
+        accepted.destroy();
+      }
+    });
+  });
 
   it("a CA with a malformed validity field is rejected when the context is created, not ignored", () => {
     const der = Buffer.from(F["int-valid"].replace(/-----[^\n]+-----|\s/g, ""), "base64");

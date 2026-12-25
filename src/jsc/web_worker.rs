@@ -929,7 +929,6 @@ impl WebWorker {
         // timers and I/O keep flowing meanwhile. Rooted for the loop's duration.
         let entry_promise = crate::Strong::create(promise.to_js(), vm.global());
 
-        self.flush_logs(vm);
         log!("[{}] event loop start", self.execution_context_id);
         // Messages and requests queued while the entry loaded are delivered. The loop below sees a stop.
         let _ = self.mailbox.global_scope_started(vm);
@@ -989,8 +988,6 @@ impl WebWorker {
             }
         }
         drop(entry_promise);
-
-        self.flush_logs(vm);
     }
 
     /// Phase 3: unpublish the VM's handle (a racing `request_termination` now finds

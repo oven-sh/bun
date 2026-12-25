@@ -742,8 +742,9 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
             let first_non_ascii = first_non_ascii[idx];
             if original_column >= first_non_ascii as i32 {
                 let cols = self.line_offset_tables.columns_for_non_ascii(idx);
-                if !cols.is_empty() {
-                    original_column = cols[(original_column as u32 - first_non_ascii) as usize];
+                let at = (original_column as u32 - first_non_ascii) as usize;
+                if let Some(&column) = cols.get(at).or_else(|| cols.last()) {
+                    original_column = column;
                 }
             }
         }

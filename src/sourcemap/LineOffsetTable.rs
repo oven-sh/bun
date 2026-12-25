@@ -139,13 +139,18 @@ impl LineOffsetTable {
             // `len_` is the lead byte's *declared* width; a source whose final bytes are
             // a truncated multibyte sequence declares more bytes than remain, so every
             // slice below (decode, SIMD-skip offset, advance) must use the clamped width.
-            let cp_len = (len_ as usize).min(remaining.len());
+            let mut cp_len = (len_ as usize).min(remaining.len());
             let c: i32 = if len_ == 1 {
                 b0 as i32
             } else {
                 let mut cp_bytes = [0u8; 4];
                 cp_bytes[..cp_len].copy_from_slice(&remaining[..cp_len]);
-                strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0)
+                let c = strings::decode_wtf8_rune_t::<i32>(cp_bytes, len_, 0);
+                // Malformed. As in the lexer, it takes one byte, and what follows is read on its own.
+                if c == 0 {
+                    cp_len = 1;
+                }
+                c
             };
 
             let offset = (remaining.as_ptr() as usize - base) as u32;

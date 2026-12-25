@@ -316,7 +316,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 p.skip_type_script_type_with_metadata(Level::Lowest)
                             })?;
                         } else {
-                            p.skip_type_script_type(Level::Lowest)?;
+                            p.skip_parameter_type(arg.loc)?;
                         }
                     } else {
                         // rest parameter is always object, leave metadata as m_none

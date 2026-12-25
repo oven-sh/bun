@@ -717,6 +717,10 @@ impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
     fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
         if done.ticket().script_allowed() && write.result.is_none() {
             write.work(write.max);
+            // The JS thread may be busy for a long time. Lent memory has to go back on that thread.
+            if write.result.is_some() && !matches!(write.stream.phase, Phase::Begun(Some(_))) {
+                write.stream.context.free_state();
+            }
         }
         Some(done)
     }

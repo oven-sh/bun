@@ -155,6 +155,19 @@ describe.skipIf(!isLinux)("tls.getCACertificates('system')", () => {
     );
   });
 
+  test("a UTF-8 byte order mark before a block is skipped", async () => {
+    const [ca1, ca2, ca3, ca4] = ["ca1", "ca2", "ca3", "ca4"].map(fixtureCert);
+    using dir = tempDir("system-ca-mark", {
+      "bundle.pem": "\uFEFF" + ca1 + "\uFEFF" + ca2,
+      certs: { "a.pem": ca3 + "\uFEFF" + ca4 },
+    });
+    const fingerprints = await systemFingerprints({
+      SSL_CERT_FILE: join(String(dir), "bundle.pem"),
+      SSL_CERT_DIR: join(String(dir), "certs"),
+    });
+    expect(fingerprints).toEqual([ca1, ca2, ca3, ca4].map(fingerprint));
+  });
+
   test("SSL_CERT_FILE can be a pipe", async () => {
     const ca1 = fixtureCert("ca1");
     const fingerprints = await systemFingerprints({ SSL_CERT_FILE: "/dev/stdin", SSL_CERT_DIR: "" }, new Blob([ca1]));

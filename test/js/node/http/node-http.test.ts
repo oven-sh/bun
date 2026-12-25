@@ -10327,6 +10327,28 @@ it("addTrailers() and end() don't crash on the response of a request that was up
   expect(exitCode).toBe(0);
 });
 
+it("https does not use what a program has put in place of http.ClientRequest and http.Agent", () => {
+  const { ClientRequest, Agent } = http;
+  const constructed = mock();
+  Object.assign(http, {
+    ClientRequest: class extends ClientRequest {
+      constructor(...args: ConstructorParameters<typeof ClientRequest>) {
+        constructed();
+        super(...args);
+      }
+    },
+    Agent: class extends Agent {},
+  });
+  try {
+    const req = https.request({ host: "127.0.0.1", createConnection: () => duplexPair()[0] });
+    req.on("error", () => {}).destroy();
+    expect(constructed).not.toHaveBeenCalled();
+    expect(new https.Agent()).toBeInstanceOf(Agent);
+  } finally {
+    Object.assign(http, { ClientRequest, Agent });
+  }
+});
+
 it("a request that finished releases its end() callback", async () => {
   const server = createServer((req, res) => void req.resume().on("end", () => res.end()));
   await once(server.listen(0, "127.0.0.1"), "listening");

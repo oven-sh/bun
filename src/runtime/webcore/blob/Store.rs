@@ -103,7 +103,11 @@ impl StoreExt for Store {
         mime_type: Option<MimeType>,
         credentials: S3Credentials,
     ) -> Result<Box<Store>, crate::Error> {
-        let path = pathlike.thread_isolated_copy();
+        // A key is not a file path: the working directory does not apply to it.
+        let path = match pathlike {
+            PathLike::Joined(path) => PathLike::owned(path.written),
+            pathlike => pathlike.thread_isolated_copy(),
+        };
 
         // Compute the extension-derived fallback before moving `path` into the
         // Store so we don't need to clone the owned PathLike.

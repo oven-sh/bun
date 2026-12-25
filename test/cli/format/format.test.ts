@@ -942,6 +942,18 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test("--no-semi puts no `;` before an expression in markup", async () => {
+    const files = {
+      "a.vue":
+        '<template>\n  <a\n    :b="\n      (\n        cccccccccc &&\n        dddddddddd\n      ) ?\n        e\n      : f\n    "\n  ></a>\n</template>\n',
+    };
+    const result = await format(files, ["--no-semi", "--experimental-ternaries", "--print-width=24"], {
+      reads: Object.keys(files),
+    });
+    expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(0);
+  });
+
   test("in TypeScript, never ends a line with something that looks like type arguments", async () => {
     // Prettier 3.9.9 prints `a <\n  b >\n  c;`, which parses as `a<b>; c;`.
     const files = { "a.ts": "a < b > c;\n", "b.js": "a < b > c;\n" };
@@ -2796,6 +2808,32 @@ describe.concurrent("bun fmt", () => {
     expect(result).toMatchObject({ files: { "a.css": written, "b.css": written }, stderr: "", exitCode: 0 });
   });
 
+  test("keeps the digits before a ${} in a style sheet of an HTML template", async () => {
+    const result = await formatChecked(
+      { "a.js": "a = html`<style>a { b: 0.${n}s; c: 1.0${n}; d: 1.0px }</style>`;\n" },
+      [],
+      { reads: ["a.js"] },
+    );
+    expect(result.files).toEqual({
+      "a.js": "a = html`<style>\n  a {\n    b: 0.${n}s;\n    c: 1.0${n};\n    d: 1px;\n  }\n</style>`;\n",
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("a long selector doesn't break at the space that ends a hexadecimal escape", async () => {
+    // Prettier 3.9.9 prints `xl` on a line of its own, where it's a descendant.
+    const files = {
+      "a.css":
+        ".a-very-long-class-name-that-fills-the-line .a-very-long-class-name-that-fills-the-line .\\32 xl{a:b}\n",
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({
+      "a.css":
+        ".a-very-long-class-name-that-fills-the-line\n  .a-very-long-class-name-that-fills-the-line\n  .\\32 xl {\n  a: b;\n}\n",
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   describe("a selector without a namespace", () => {
     // Each row is the selector, Bun's output and Prettier 3.9.9's output.
     test.each([
@@ -2853,6 +2891,8 @@ describe.concurrent("bun fmt", () => {
       ["---   ... x\n", "--- ... x\n", "---\n... x\n"],
       ["? \ufeffa\n:   m\n", "? \ufeffa\n: m\n", "\ufeffa: m\n"],
       ["? {a\n  b: c}\n:   m\n", "? { ? a\n      b\n    : c }\n: m\n", "{ ? a\n      b\n    : c }: m\n"],
+      // The empty line after a header comment is content.
+      ["a:   | # b\n\n  c\nd: 1\n", "a: | # b\n\n  c\nd: 1\n", "a: | # b\n\n\n  c\nd: 1\n"],
       // Spaces and tabs at the end of a block scalar's last line are part of the string. Prettier drops them.
       [
         "prompt:   |-\n  Question: {q}\n  Answer: \n",
@@ -2878,6 +2918,9 @@ describe.concurrent("bun fmt", () => {
       ["a:   |\n  x\n      \n", "a: |\n  x\n      \n", "a: |\n  x\n"],
       ["a:   |\n  x\n      \nb: 1\n", "a: |\n  x\n      \nb: 1\n", "a: |\n  x\n\nb: 1\n"],
       ["--- >-\n ab\n \n  \n...\n", "---\n>-\n  ab\n\n   \n...\n", "---\n>-\n  ab\n...\n"],
+      // Only spaces and tabs are whitespace.
+      ["a:   x\u00a0\n  \u3000y\n", "a: x\u00a0\n  \u3000y\n", "a: x\n  y\n"],
+      ['a:   "x\u00a0\n  y"\n', 'a: "x\u00a0\n  y"\n', 'a: "x\n  y"\n'],
       // An indentation indicator counts from the key or the `-`. Prettier leaves the lines where they are when that moves.
       ["a:\n- |2\n    x\n  yz\n", "a:\n  - |2\n      x\n    yz\n", "a:\n  - |2\n    x\n   z\n"],
       ["a:\n- b: >1-\n    x\n   yz\n", "a:\n  - b: >1-\n      x\n     yz\n", "a:\n  - b: >1-\n    x\n   yz\n"],
@@ -3141,6 +3184,14 @@ describe.concurrent("bun fmt", () => {
     });
   });
 
+  test("keeps the quotes of a key that isn't a name in Angular", async () => {
+    // Prettier 3.9.9 prints `{ größe: x, a: y }`.
+    const files = { "a.component.html": `<a [b]="{'größe': x, 'a': y}"></a>\n` };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({ "a.component.html": `<a [b]="{ 'größe': x, a: y }"></a>\n` });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("reports a syntax error in HTML", async () => {
     const result = await format({ "a.html": "<div></span>\n", "b.html": "<p   >a</p>\n" }, [], {
       reads: ["a.html", "b.html"],
@@ -3170,6 +3221,18 @@ describe.concurrent("bun fmt", () => {
       expect(checked.stderr).toBe("");
       expect(checked.exitCode).toBe(0);
     });
+  });
+
+  test("a character reference in the code of an attribute isn't read as code", async () => {
+    // Prettier 3.9.9 prints `return n & gt; 0;` and drops a `;` of `allow`.
+    const files = {
+      "a.html":
+        '<form onsubmit="return n &gt; 0"></form>\n<iframe allow="geolocation &#39;self&#39;; camera"></iframe>\n<a onclick="a(\'&lt;\', 1)"></a>\n',
+      "b.vue": '<template>\n  <a @click="n &gt; 0 ? a() : b()"></a>\n</template>\n',
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(0);
   });
 
   describe("an unquoted attribute value", () => {
@@ -3343,6 +3406,18 @@ describe.concurrent("bun fmt", () => {
       expect(result.files).toEqual({ "a.html": after });
       expect(result.exitCode).toBe(0);
     });
+  });
+
+  test('keeps the spaces of an SVG <text> under xml:space="preserve"', async () => {
+    // Prettier 3.9.9 prints `a b`.
+    const files = {
+      "a.html": '<svg xml:space="preserve"><text> a   b</text><text xml:space="default">c   d</text></svg>\n',
+    };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual({
+      "a.html": '<svg xml:space="preserve">\n  <text> a   b</text>\n  <text xml:space="default">c d</text>\n</svg>\n',
+    });
+    expect(result.exitCode).toBe(0);
   });
 
   describe("an element that takes up no space in its line", () => {
@@ -4475,6 +4550,19 @@ describe.concurrent("bun fmt", () => {
       "a.js":
         'const a = html`<div class="b"><p>${c}</p></div>`;\nconst d = /* HTML */ `<ul>\n  <li>${e}</li>\n  <li>f</li>\n</ul>`;\n',
       "b.ts": '@Component({ selector: "a", template: `<b [c]="d + e">{{ f | g }}</b>` })\nclass A {}\n',
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("keeps the quotes around a ${} in a script or a style sheet of an HTML template", async () => {
+    const result = await formatChecked(
+      { "a.js": "a = html`<script>b('${c}', 'd', { '${e}': 1 })</script><style>f { content: '${g}' }</style>`;\n" },
+      [],
+      { reads: ["a.js"] },
+    );
+    expect(result.files).toEqual({
+      "a.js":
+        "a = html`<script>\n    b('${c}', \"d\", { '${e}': 1 });\n  </script>\n  <style>\n    f {\n      content: '${g}';\n    }\n  </style>`;\n",
     });
     expect(result.exitCode).toBe(0);
   });
@@ -5915,6 +6003,13 @@ exports.format = async text => "by Prettier";
     });
   });
 
+  test("with an .oxfmtrc.json, extensionKind in package.json keeps its order", async () => {
+    const files = { ".oxfmtrc.json": "{}\n", "package.json": '{ "extensionKind": ["workspace", "ui", "ui"] }\n' };
+    const result = await format(files, ["package.json"], { reads: ["package.json"] });
+    expect(JSON.parse(result.files["package.json"]!)).toEqual({ extensionKind: ["workspace", "ui"] });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("with an .oxfmtrc.json, formats TOML, and Svelte if the config has `svelte`", async () => {
     const files = {
       "a.svelte": "<p   >a</p>\n",
@@ -6282,6 +6377,14 @@ exports.format = async text => "by Prettier";
       "c.start.frag",
       "f.4DForm",
     ]);
+  });
+
+  test("leaves a .wxs file that is XML unchanged", async () => {
+    // Prettier 3.9.9 prints `</Wix>;` and rejects the second.
+    const files = { "a.wxs": "<Wix>\n  <Package />\n</Wix>\n", "b.wxs": '<?xml version="1.0"?>\n<Wix />\n' };
+    const result = await format(files, [], { reads: Object.keys(files) });
+    expect(result.files).toEqual(files);
+    expect(result.exitCode).toBe(0);
   });
 
   test("formats files under an .oxfmtrc.json like oxfmt, even if the run starts above it", async () => {
@@ -7376,6 +7479,22 @@ const b = (x: mixed): implies x is { a: () => void } => true;
     expect(result.exitCode).toBe(0);
   });
 
+  test("--jsdoc keeps the star of a namespace @import and doesn't merge it with named imports", async () => {
+    const result = await formatChecked(
+      {
+        "a.js":
+          '/**\n * @import * as a from "./z"\n * @import {B} from "./z"\n * @import D, * as c from "./y"\n * @import {E} from "./y"\n */\n',
+      },
+      ["--jsdoc"],
+      { reads: ["a.js"] },
+    );
+    expect(result.files).toEqual({
+      "a.js":
+        '/**\n * @import D, * as c from "./y"\n * @import {E} from "./y"\n * @import * as a from "./z"\n * @import {B} from "./z"\n */\n',
+    });
+    expect(result.exitCode).toBe(0);
+  });
+
   test("accepts JavaScript's modifiers wherever they're valid", async () => {
     const code = `class A {
   static async *a() {}
@@ -7531,6 +7650,22 @@ try {
     expect(result.files["a.js"]).toBe(code);
     // Wall-clock time is meaningless on a busy machine. It took over a second in a release build when it was quadratic.
     expect(result.cpu).toBeLessThan(isDebug || isASAN ? 30 : 0.6);
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("--jsdoc keeps what the elements of an Array<> are", async () => {
+    const result = await formatChecked(
+      {
+        "a.js":
+          "/**\n * @param {Array<keyof T>} a\n * @param {Array<A & B>} b\n * @param {ns.Array<T>} c\n * @param {[...Array<T>]} d\n * @param {Array<module:a>} e\n */\nfunction f(a, b, c, d, e) {}\n",
+      },
+      ["--jsdoc"],
+      { reads: ["a.js"] },
+    );
+    expect(result.files).toEqual({
+      "a.js":
+        "/**\n * @param {(keyof T)[]} a\n * @param {(A & B)[]} b\n * @param {ns.Array<T>} c\n * @param {[...T[]]} d\n * @param {module:a[]} e\n */\nfunction f(a, b, c, d, e) {}\n",
+    });
     expect(result.exitCode).toBe(0);
   });
 

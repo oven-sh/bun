@@ -163,7 +163,10 @@ function read(this: NativeReadable, maxToRead: number) {
     }
   }
   const chunk = getRemainingChunk(this, maxToRead);
+  // pull() can run script that reaches read() again. A second pull would fill the same chunk.
+  this[kPendingRead] = true;
   var result = ptr.pull(chunk, this[kCloseState]);
+  this[kPendingRead] = false;
   $assert(result !== undefined);
   $debug(
     `[${this.debugId}] pull ${chunk?.byteLength} bytes, result: ${$isPromise(result) ? "<pending>" : $isTypedArrayView(result) ? `<${result.byteLength} bytes>` : result}, closeState: ${this[kCloseState][0]}`,

@@ -1,0 +1,28 @@
+Skip a UTF-8 byte order mark where a PEM read starts, as OpenSSL does
+(sanitize_line in crypto/pem/pem_lib.c).
+
+Some Windows tools write one. BoringSSL does not take the line for a BEGIN line
+then, and passes over the whole block.
+
+--- a/crypto/pem/pem_lib.cc
++++ b/crypto/pem/pem_lib.cc
+@@ -571,13 +571,18 @@
+   char buf[256];  // 254 characters + newline + \0.
+   buf[254] = '\0';
+   // Invariant: buf[254] < ' '. It may get overwritten by '\n' or '\0' only.
+-  for (;;) {
++  for (bool first_line = true;; first_line = false) {
+     int i = BIO_gets(bp, buf, 254);
+     if (i <= 0) {
+       OPENSSL_PUT_ERROR(PEM, PEM_R_NO_START_LINE);
+       return 0;
+     }
+ 
++    if (first_line && strncmp(buf, "\xef\xbb\xbf", 3) == 0) {
++      i -= 3;
++      OPENSSL_memmove(buf, buf + 3, i + 1);
++    }
++
+     while ((i >= 0) && (buf[i] <= ' ')) {
+       i--;
+     }

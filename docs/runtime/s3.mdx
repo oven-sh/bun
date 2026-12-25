@@ -179,6 +179,8 @@ for (let i = 0; i < 10; i++) {
 await writer.end();
 ```
 
+If the upload fails, the pending `flush()` and `end()` calls reject. If none is pending, the next one rejects. The error is reported once: a later `end()` returns 0.
+
 ---
 
 ## Presigning URLs

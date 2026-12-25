@@ -3621,3 +3621,25 @@ describe.concurrent("usage text keeps its indent", () => {
     });
   });
 });
+
+test("bun pm ls --all lists a package that has node_modules in its name", async () => {
+  using dir = tempDir("pm-ls-name", {
+    "package.json": JSON.stringify({ name: "root", dependencies: { xnode_modules: "file:./a", c: "file:./c" } }),
+    "a/package.json": JSON.stringify({ name: "xnode_modules", version: "1.0.0", dependencies: { c: "file:../b" } }),
+    "b/package.json": JSON.stringify({ name: "c", version: "2.0.0" }),
+    "c/package.json": JSON.stringify({ name: "c", version: "1.0.0" }),
+  });
+  await using install = spawn({
+    cmd: [bunExe(), "install"],
+    cwd: String(dir),
+    env,
+    stdout: "ignore",
+    stderr: "ignore",
+  });
+  expect(await install.exited).toBe(0);
+
+  await using ls = spawn({ cmd: [bunExe(), "pm", "ls", "--all"], cwd: String(dir), env, stderr: "inherit" });
+  const [stdout, exitCode] = await Promise.all([ls.stdout.text(), ls.exited]);
+  expect(stdout.split("\n").slice(1)).toEqual(["├── c@c", "└── xnode_modules@a", "    └── c@b", ""]);
+  expect(exitCode).toBe(0);
+});

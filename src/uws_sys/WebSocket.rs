@@ -306,6 +306,8 @@ impl WebSockets {
                 .filter(|&&subscriber| Some(subscriber) != sender)
                 .map(|&subscriber| topics.receiver(subscriber))
                 .filter(|ws| ws.get_buffered_amount() != 0)
+                // The queued message can empty the buffer before the socket is reported writable.
+                .inspect(|ws| ws.state().needs_drain_event.set(true))
                 .fold(SendStatus::Success, |worst, ws| worst.max(ws.send_status()));
         }
         let mut worst = None;

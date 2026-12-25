@@ -152,3 +152,12 @@ test("match() supports a param whose name is an array index", () => {
   expect(params).toEqual({ 0: "a", 1: "b" });
   expect([params[0], params[1]]).toEqual(["a", "b"]);
 });
+
+test("match() supports a static segment after a param", () => {
+  using dir = tempDir("fsr-param-then-text", { "users/[id]/edit.tsx": "1" });
+  const router = new FrameworkRouter({ root: String(dir), style: "nextjs-pages" });
+  expect(router.match("/users/7/edit")).toMatchObject({ params: { id: "7" } });
+  expect(router.match("/users/7/edit/")).toMatchObject({ params: { id: "7" } });
+  expect(router.match("/users/7/edit/x")).toBeNull();
+  expect(router.match("/users/7/edi")).toBeNull();
+});

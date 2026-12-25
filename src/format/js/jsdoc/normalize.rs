@@ -375,7 +375,9 @@ fn replace_one_array_pattern(type_str: &[u8], stack: &Stack) -> Option<Vec<u8>> 
         search_start = pos + 5;
         if pos > 0 {
             let prev = type_str[pos - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' || prev > 0x7F {
+            // `Types.Array<T>` is another type.
+            let is_member = prev == b'.' && !type_str[..pos].ends_with(b"...");
+            if is_member || prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'$' | 0x80..) {
                 continue;
             }
         }
@@ -474,11 +476,24 @@ pub(super) fn strip_optional_type_suffix(type_str: &[u8]) -> (&[u8], bool) {
     (trimmed, false)
 }
 
+/// True if the type has an operator, or the space after a keyword like `keyof`, outside of brackets.
 fn needs_parens_for_array(type_str: &[u8]) -> bool {
-    if type_str.starts_with(b"(") && type_str.ends_with(b")") {
-        return false;
+    let mut depth = 0i32;
+    let mut prev = 0u8;
+    for &byte in type_str {
+        match byte {
+            b'(' | b'<' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'>' if prev != b'=' => depth -= 1,
+            b'|' | b'&' if depth == 0 => return true,
+            // `function(A):B`, not `module:a`
+            b':' if depth == 0 && prev == b')' => return true,
+            _ if depth == 0 && byte.is_ascii_whitespace() => return true,
+            _ => {}
+        }
+        prev = byte;
     }
-    needs_parens_for_union(type_str) || contains_top_level_arrow(type_str)
+    contains_top_level_arrow(type_str)
 }
 
 fn contains_top_level_arrow(type_str: &[u8]) -> bool {

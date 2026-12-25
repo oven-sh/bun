@@ -459,7 +459,12 @@ describe.concurrent("native binlink optimization", () => {
   // differently-versioned esbuild nested under a transitive dependent would
   // still run `node install.js`.
   describe("nested nativeDependencies", () => {
-    async function setup(opts: { linker: "hoisted" | "isolated"; deps: Record<string, string>; extraEnv?: object }) {
+    async function setup(opts: {
+      linker: "hoisted" | "isolated";
+      deps: Record<string, string>;
+      workspaces?: string[];
+      extraEnv?: object;
+    }) {
       let env: NodeJS.Dict<string> = { ...bunEnv, ...(opts.extraEnv ?? {}) };
       const { packageDir, packageJson } = await verdaccio.createTestDir();
       env.BUN_INSTALL_CACHE_DIR = join(packageDir, ".bun-cache");
@@ -481,6 +486,7 @@ describe.concurrent("native binlink optimization", () => {
         JSON.stringify({
           name: "test-app",
           version: "1.0.0",
+          workspaces: opts.workspaces,
           dependencies: opts.deps,
           nativeDependencies: ["test-postinstall-skip"],
           trustedDependencies: ["test-postinstall-skip"],
@@ -655,6 +661,28 @@ describe.concurrent("native binlink optimization", () => {
         );
       }
       expect(await runBin(nestedBinDir, "skip-test-cmd")).toEqual({ out: "native v1.0.0", err: "", code: 0 });
+    });
+
+    test.skipIf(isWindows)("in a workspace (hoisted, platform dep in the root)", async () => {
+      const { packageDir, install, runBin } = await setup({
+        linker: "hoisted",
+        workspaces: ["packages/*"],
+        deps: { "test-postinstall-skip": "2.0.0", "test-postinstall-skip-native": "1.0.0" },
+      });
+      const app = join(packageDir, "packages", "app");
+      await mkdir(app, { recursive: true });
+      await writeFile(
+        join(app, "package.json"),
+        JSON.stringify({ name: "app", dependencies: { "test-postinstall-skip": "1.0.0" } }),
+      );
+      await install();
+
+      expect(existsSync(join(app, "node_modules", "test-postinstall-skip-native"))).toBeFalse();
+      expect(await runBin(join(app, "node_modules", ".bin"), "skip-test-cmd")).toEqual({
+        out: "native v1.0.0",
+        err: "",
+        code: 0,
+      });
     });
 
     test("BUN_FEATURE_FLAG_DISABLE_IGNORE_SCRIPTS runs nested postinstall", async () => {

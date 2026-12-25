@@ -786,9 +786,10 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
         for (index, line) in raw_lines.iter_mut().enumerate() {
             *line = match (index == 0, index + 1 == count) {
                 (true, true) => line,
-                (false, false) => strings::trim_js_whitespace(line),
-                (true, false) => strings::trim_js_whitespace_end(line),
-                (false, true) => strings::trim_js_whitespace_start(line),
+                // Only spaces and tabs are white space in YAML. Prettier also trims U+00A0 and U+3000.
+                (false, false) => line.trim_ascii(),
+                (true, false) => line.trim_ascii_end(),
+                (false, true) => line.trim_ascii_start(),
             };
         }
         if self.prose_wrap == ProseWrap::Preserve {
@@ -981,7 +982,12 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             Chomping::Keep => self.out.token("+"),
             Chomping::Strip => self.out.token("-"),
         }
+        let lines = self.block_value_line_contents(node, item_column, is_last_descendant);
         if let Some(comment) = node.indicator_comment {
+            // The empty line after it is content. Prettier prints it twice.
+            if !lines.is_empty() {
+                self.suppress_next_empty_line(comment);
+            }
             // oxfmt doesn't count it when it checks whether the `|` fits after the key.
             if self.flavor == Flavor::Oxfmt {
                 self.out.start_line_suffix();
@@ -992,7 +998,6 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
                 self.out.end_line_suffix();
             }
         }
-        let lines = self.block_value_line_contents(node, item_column, is_last_descendant);
         match node.indent {
             None => {
                 self.out.start_indent(IndentCommand::Dedent);

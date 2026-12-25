@@ -272,6 +272,30 @@ describe("bundler files option", () => {
     expect(output).toContain("hello from arraybuffer");
   });
 
+  test("CSS from files or from onLoad can start with a byte order mark", async () => {
+    const result = await Bun.build({
+      entrypoints: ["/entry.css"],
+      minify: true,
+      files: {
+        "/entry.css": `@import "./a.css"; @import "./b.scss";`,
+        "/a.css": "\ufeff:root { --a: 1 }",
+        "/b.scss": "",
+      },
+      plugins: [
+        {
+          name: "scss",
+          setup(build) {
+            build.onLoad({ filter: /\.scss$/ }, () => ({
+              contents: "\ufeff@font-face { font-family: b }",
+              loader: "css",
+            }));
+          },
+        },
+      ],
+    });
+    expect(await result.outputs[0].text()).toBe(":root{--a:1}@font-face{font-family:b}\n");
+  });
+
   test("in-memory file with re-exports", async () => {
     const result = await Bun.build({
       entrypoints: ["/entry.js"],

@@ -100,6 +100,24 @@ describe.each(implementations)("ws server events ($name)", ({ ws: implementation
     });
   });
 
+  test.each(["receives", "sends"])("req.socket doesn't time out while the WebSocket %s messages", async direction => {
+    await using busy = await openServer(implementation);
+    await using idle = await openServer(implementation);
+    const timeouts: string[] = [];
+    busy.req.socket.setTimeout(300, () => timeouts.push("busy"));
+    idle.req.socket.setTimeout(300, () => timeouts.push("idle"));
+    while (timeouts.length === 0) {
+      if (direction === "sends") {
+        busy.ws.send("x");
+        await busy.client.next();
+      } else {
+        busy.client.text("x");
+        await nextEvent(busy.ws, "message");
+      }
+    }
+    expect(timeouts).toEqual(["idle"]);
+  });
+
   test("req.socket is still usable after the upgrade, and destroying it closes the WebSocket with 1006", async () => {
     await using server = await openServer(implementation);
     const { remoteAddress, destroyed, readable, writable } = server.req.socket;

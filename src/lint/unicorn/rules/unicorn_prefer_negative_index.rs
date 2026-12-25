@@ -2,7 +2,7 @@ use bun_lint_oxlint::ast_util::{as_member_expression, get_inner_expression, stat
 use bun_lint_oxlint::same_expression::is_same_expression;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 /// Prefer using a negative index over `.length - index` when possible.
 pub struct PreferNegativeIndex;
@@ -104,31 +104,32 @@ fn check<'a>(_: &PreferNegativeIndex, e: Expr<'a>, cx: &mut Cx<'a, PreferNegativ
     });
 }
 
+/// Iterative, because `a[0][0] ..` can be arbitrarily long.
 fn is_same_node<'a>(left: Expr<'a>, right: Expr<'a>) -> bool {
-    let (mut left, mut right) = (left, right);
-    loop {
+    if !left.is_parenthesized() && !right.is_parenthesized() && is_same_expression(left, right) {
+        return true;
+    }
+    let mut pending: SmallVec<[(Expr<'a>, Expr<'a>); 4]> = smallvec![(left, right)];
+    while let Some((left, right)) = pending.pop() {
         if left.is_parenthesized() || right.is_parenthesized() {
             return false;
         }
-        if is_same_expression(left, right) {
-            return true;
-        }
-        if left.is_chain_root() || right.is_chain_root() {
-            return false;
-        }
-        return match (left.kind(), right.kind()) {
-            // Only the indexes are compared, not the objects.
-            (ExprKind::Index { index: left_index, .. }, ExprKind::Index { index: right_index, .. }) => {
-                (left, right) = (left_index, right_index);
-                continue;
+        let is_same = match (left.kind(), right.kind()) {
+            (ExprKind::Index { obj: a, index: i, .. }, ExprKind::Index { obj: b, index: j, .. })
+                if !left.is_chain_root() && !right.is_chain_root() =>
+            {
+                pending.extend([(a, b), (i, j)]);
+                true
             }
             (ExprKind::String(string), ExprKind::Number(_)) => string.bytes() == right.text(),
             (ExprKind::Number(_), ExprKind::String(string)) => left.text() == string.bytes(),
-            (ExprKind::Template(template), ExprKind::String(string))
-            | (ExprKind::String(string), ExprKind::Template(template)) => template.as_static() == Some(string),
-            _ => false,
+            _ => is_same_expression(left, right),
         };
+        if !is_same {
+            return false;
+        }
     }
+    true
 }
 
 fn get_prototype_callee_type(expression: Expr) -> TypeOptions {

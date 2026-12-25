@@ -168,6 +168,7 @@ fn to_js_string<'a>(heap: &JsHeap<'a>, args: &[impl Arg<'a>], output: Output<'_>
         }),
         Output::DotDots(dotdots) => heap
             .try_create_latin1_string_with(dotdots.len(), |to| dotdots.write(to))
+            .map(|string| heap.did_decode_string_of_size(string, dotdots.len()))
             .map_err(|error| creation_error(heap, dotdots.len(), error)),
     }
 }

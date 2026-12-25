@@ -20,6 +20,7 @@
 #include <JavaScriptCore/Structure.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include "ZigGlobalObject.h"
+#include "DecodedString.h"
 
 namespace Bun {
 
@@ -344,7 +345,7 @@ extern "C" JSC::EncodedJSValue Bun__Dirent__toJS(Zig::GlobalObject* globalObject
     }
 
     auto nameString = name.transferToWTFString();
-    auto nameValue = jsString(vm, WTF::move(nameString));
+    auto nameValue = jsDecodedString(vm, WTF::move(nameString));
     auto typeValue = jsNumber(type);
     object->putDirectOffset(vm, 0, nameValue);
     object->putDirectOffset(vm, 1, pathValue);

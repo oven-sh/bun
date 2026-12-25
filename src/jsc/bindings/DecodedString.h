@@ -8,6 +8,7 @@ namespace Bun {
 // Counting smaller strings, or all of the bytes, costs CPU for little memory.
 constexpr size_t largestUncountedString = 64;
 constexpr size_t stringBytesPerCountedByte = 4;
+static_assert(largestUncountedString == 64, "mirrored in src/jsc/bindgen.rs");
 
 // JSC does not count the characters of a new string of up to 256 bytes towards the next collection.
 ALWAYS_INLINE JSC::JSString* didDecodeString(JSC::VM& vm, JSC::JSString* string)

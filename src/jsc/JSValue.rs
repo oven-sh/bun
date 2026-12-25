@@ -1791,11 +1791,6 @@ impl FromAny for &[u8] {
         bun_string_jsc::create_utf8_for_js(global, self)
     }
 }
-impl FromAny for Box<[bun_core::String]> {
-    fn into_js_value(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        JSValue::create_array_from_iter(global, self.into_iter(), |text| text.into_js(global))
-    }
-}
 
 /// Dispatch trait for [`JSValue::put`]'s key parameter: routes
 /// `EncodedSlice`/`String`/byte-slice keys to the matching FFI.

@@ -11023,11 +11023,16 @@ describe("the share of a short result's bytes that counts towards the next colle
       const canonical = fs.realpathSync.native(name);
       const loop = Buffer.alloc(240, "b").toString();
       if (process.platform !== "win32") for (const link of ["link", loop]) fs.symlinkSync(loop, link);
+      fs.mkdirSync("d");
+      for (let i = 0; i < 32; i++) fs.writeFileSync("d/" + String(i).padEnd(100, "a"), "");
       const read = () => fs.${call};
       await read();
       const before = process.memoryUsage().external;
       let size = 0;
-      while (size < 1024 * 1024) size += (await read()).length;
+      while (size < 1024 * 1024) {
+        const result = await read();
+        size += Array.isArray(result) ? result.length * 100 : result.length;
+      }
       console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
     `;
     // A collection resets the count.
@@ -11041,6 +11046,10 @@ describe("the share of a short result's bytes that counts towards the next colle
     [`readFileSync(name, "utf8")`, 0.25],
     [`readFileSync(name, { encoding: "utf8", buffer })`, 0.25],
     [`promises.readFile(name, "utf8")`, 0.25],
+    [`readdirSync("d")`, 0.25],
+    [`readdirSync("d", { recursive: true })`, 0.25],
+    [`readdirSync("d", { withFileTypes: true })`, 0.25],
+    [`promises.readdir("d")`, 0.25],
   ])("%s", expectShare);
 
   // A path that is not ASCII becomes a 16-bit string of more than 256 bytes, which counts in full.

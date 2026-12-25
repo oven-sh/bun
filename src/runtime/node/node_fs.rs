@@ -5059,7 +5059,13 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Files(items) => JSValue::from_any(global_object, items),
+                Readdir::Files(items) => {
+                    JSValue::create_array_from_iter(global_object, items.into_iter(), |name| {
+                        let name = name.into_js(global_object)?;
+                        bun_jsc::JSString::did_decode(name, global_object);
+                        Ok(name)
+                    })
+                }
             }
         }
     }

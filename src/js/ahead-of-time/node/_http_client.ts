@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_client.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 e8e5781f2703c8509bbb7d1d4964fa1c6624fc9915e678dd0ad837b861885ff9.
+// Written against that file with the SHA-256 64bce835e4663da8fa33fc18ebdd21112f4efe8da2af456b7af98d6709a73018.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_client"
@@ -362,7 +362,9 @@ function ClientRequest(
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   // The same mark keeps what this request's key established out of the Agent's pools and sessions.
@@ -372,7 +374,9 @@ function ClientRequest(
     protocol === "https:" &&
     !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
@@ -661,6 +665,7 @@ ClientRequest.prototype.abort = function abort(this: $Node.ClientRequest) {
 };
 
 ClientRequest.prototype.destroy = function destroy(this: $Node.ClientRequest, err?: Error | null) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -719,7 +724,13 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("aborted");
+        const threads = require("internal/threads");
+        if (!threads.excuseIfQuiet(socket, error) && threads.wasCutOff(socket) && threads.wasCutOff(socket.errored))
+          threads.reportCutOffResponse(req, res, error);
+        res.destroy(error);
+      } else res.destroy(new ConnResetException("aborted"));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -731,7 +742,12 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
       // receive a response. The error needs to
       // fire on the request.
       req.socket!._hadError = true;
-      emitErrorEvent(req, new ConnResetException("socket hang up"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("socket hang up");
+        // A throw would skip the rest.
+        if (require("internal/threads").excuseIfQuiet(socket, error)) req.once("error", () => {});
+        emitErrorEvent(req, error);
+      } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
     closeRequest(req);
   }
@@ -743,7 +759,8 @@ function socketCloseListenerInner(this: $Node.HttpClientSocket) {
   if (outputData) outputData.length = 0;
 
   if (parser) {
-    parser.finish();
+    // It completes a response that has no length.
+    if (!USES_THREADS || !require("internal/threads").wasCutOff(socket)) parser.finish();
     freeParser(parser, req, socket);
   }
 }
@@ -766,7 +783,8 @@ function socketErrorListenerInner(this: $Node.HttpClientSocket, err: Error) {
 
   const parser = socket.parser;
   if (parser) {
-    parser.finish();
+    if (!USES_THREADS || !(require("internal/threads").wasCutOff(socket) || require("internal/threads").wasCutOff(err)))
+      parser.finish();
     freeParser(parser, req, socket);
   }
 

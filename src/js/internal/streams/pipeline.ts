@@ -76,6 +76,7 @@ async function pumpToNode(iterable, writable, finish, { end }) {
   let onresolve: (() => void) | null = null;
 
   const resume = err => {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(resume, err)) return;
     if (err) {
       error = err;
     }
@@ -86,6 +87,7 @@ async function pumpToNode(iterable, writable, finish, { end }) {
       callback();
     }
   };
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(resume);
 
   const wait = () =>
     new Promise<void>((resolve, reject) => {
@@ -111,12 +113,16 @@ async function pumpToNode(iterable, writable, finish, { end }) {
     }
 
     for await (const chunk of iterable) {
+      if (USES_THREADS && require("internal/threads").refusesThisThread(writable))
+        await require("internal/threads").returnToThreadOf(resume);
       if (!writable.write(chunk)) {
         await wait();
       }
     }
 
     if (end) {
+      if (USES_THREADS && require("internal/threads").refusesThisThread(writable))
+        await require("internal/threads").returnToThreadOf(resume);
       writable.end();
       await wait();
     }
@@ -138,10 +144,14 @@ async function pumpToWeb(readable, writable, finish, { end }) {
   const writer = writable.getWriter();
   try {
     for await (const chunk of readable) {
+      if (USES_THREADS && require("internal/threads").isOfAnotherThread(finish))
+        await require("internal/threads").returnToThreadOf(finish);
       await writer.ready;
       writer.write(chunk).catch(() => {});
     }
 
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(finish))
+      await require("internal/threads").returnToThreadOf(finish);
     await writer.ready;
 
     if (end) {
@@ -150,6 +160,8 @@ async function pumpToWeb(readable, writable, finish, { end }) {
 
     finish();
   } catch (err) {
+    if (USES_THREADS && require("internal/threads").isOfAnotherThread(finish))
+      await require("internal/threads").returnToThreadOf(finish);
     try {
       await writer.abort(err);
       finish(err);
@@ -171,6 +183,7 @@ function pipelineImpl(streams, callback, opts?) {
   if (streams.length < 2) {
     throw $ERR_MISSING_ARGS("streams");
   }
+  if (USES_THREADS) require("internal/threads").checkPipeline(streams);
 
   const ac = new AbortController();
   const signal = ac.signal;
@@ -199,12 +212,16 @@ function pipelineImpl(streams, callback, opts?) {
   let finishCount = 0;
 
   function finish(err) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
     finishImpl(err, --finishCount === 0);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
   function finishOnlyHandleError(err) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finishOnlyHandleError, err)) return;
     finishImpl(err, false);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finishOnlyHandleError);
 
   function finishImpl(err, final?) {
     if (err && (!error || error.code === "ERR_STREAM_PREMATURE_CLOSE" || error.name === "AbortError")) {
@@ -307,7 +324,7 @@ function pipelineImpl(streams, callback, opts?) {
         const then = ret?.then;
         if (typeof then === "function") {
           finishCount++;
-          then.$call(
+          (USES_THREADS ? require("internal/threads").withHandlersOnThisThread(then) : then).$call(
             ret,
             val => {
               value = val;

@@ -219,7 +219,7 @@ impl StringDecoder {
         offset: usize,
         incomplete: Incomplete,
     ) -> Result<'a, Text<'a>> {
-        if view.is_shared() {
+        if view.is_shared() || bun_core::js_threads::enabled() {
             return self.decode_shared_view(heap, view, offset, incomplete);
         }
         view.upcast::<BufferSource>().with_bytes(heap, |bytes| {

@@ -211,6 +211,7 @@ fn run_bun(argv: &mut [&[u8]], failure: &str) -> Result<(), crate::Error> {
     Ok(())
 }
 
+#[optimize(size)]
 fn generate_files(
     entry_point: &[u8],
     dependencies: &[Box<[u8]>],

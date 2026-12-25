@@ -51,7 +51,9 @@ pub(crate) fn load_npmrc<'a>(
             envmap.put(&keyslice, dotenv::map::Entry::new(slice.into_boxed_slice()));
         }
 
-        env_storage.insert(dotenv::Loader::init_with_map(dotenv::Map { map: envmap }))
+        env_storage.insert(dotenv::Loader::init_with_map(dotenv::Map {
+            map: envmap.into(),
+        }))
     };
 
     let mut install = Box::new(BunInstall::default());

@@ -163,6 +163,7 @@ void JSHashPrototype::finishCreation(JSC::VM& vm)
 
 JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     JSC::VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -236,6 +237,7 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncUpdate, (JSC::JSGlobalObject * globalObj
 
 JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
+    JSC::CellLocker locker { JSC::objectToLock(callFrame->thisValue()) };
     JSC::VM& vm = lexicalGlobalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -456,6 +458,7 @@ JSC_DEFINE_HOST_FUNCTION(constructHash, (JSC::JSGlobalObject * globalObject, JSC
     JSHash* original = nullptr;
     const EVP_MD* md = nullptr;
     ExternZigHash::HasherPointer zigHasher;
+    JSC::CellLocker locker { JSC::objectToLock(algorithmOrHashInstanceValue) };
     if ((original = dynamicDowncast<JSHash>(algorithmOrHashInstanceValue))) {
         // Not finalized, and no live state to copy: _flush took the digest (Node returns an unusable copy).
         if (original->m_finalized || (!original->m_zigHasher && !original->m_ctx)) {

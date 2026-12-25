@@ -3,6 +3,7 @@
 #include "headers.h"
 
 #include "ImportMetaObject.h"
+#include "BunJSThreads.h"
 #include "ZigGlobalObject.h"
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
@@ -149,7 +150,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSync(JSC::JSGlobalObje
             auto pathsObject = fromValue.getObject()->getIfPropertyExists(globalObject, builtinNames(vm).pathsPublicName());
             RETURN_IF_EXCEPTION(scope, {});
             if (pathsObject) {
-                if (pathsObject.isCell() && pathsObject.asCell()->type() == JSC::JSType::ArrayType) {
+                if (Bun::isJSArrayEvenIfRestricted(pathsObject)) {
                     auto pathsArray = uncheckedDowncast<JSC::JSArray>(pathsObject);
                     if (pathsArray->length() > 0) {
                         fromValue = pathsArray->getIndex(globalObject, 0);
@@ -338,8 +339,7 @@ extern "C" JSC::EncodedJSValue functionImportMeta__resolveSyncPrivate(JSC::JSGlo
 
     if (!isESM) {
         if (globalObject) [[likely]] {
-            if (globalObject->hasOverriddenModuleResolveFilenameFunction) [[unlikely]] {
-                JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get();
+            if (JSValue overrideHandler = globalObject->m_moduleResolveFilenameOverride.get()) [[unlikely]] {
                 JSC::CallData overrideCallData = JSC::getCallData(overrideHandler);
                 if (overrideCallData.type == JSC::CallData::Type::None) [[unlikely]] {
                     return JSC::throwVMTypeError(lexicalGlobalObject, scope, "Module._resolveFilename is not a function"_s);
@@ -486,7 +486,7 @@ JSC_DEFINE_HOST_FUNCTION(functionImportMeta__resolve,
             auto pathsObject = fromValue.getObject()->getIfPropertyExists(globalObject, builtinNames(vm).pathsPublicName());
             RETURN_IF_EXCEPTION(scope, {});
             if (pathsObject) {
-                if (pathsObject.isCell() && pathsObject.asCell()->type() == JSC::JSType::ArrayType) {
+                if (Bun::isJSArrayEvenIfRestricted(pathsObject)) {
                     auto* pathsArray = uncheckedDowncast<JSC::JSArray>(pathsObject);
                     if (pathsArray->length() > 0) {
                         fromValue = pathsArray->getIndex(globalObject, 0);

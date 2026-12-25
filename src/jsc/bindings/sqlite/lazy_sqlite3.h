@@ -68,6 +68,8 @@ typedef int (*lazy_sqlite3_db_config_type)(sqlite3*, int op, ...);
 typedef const char* (*lazy_sqlite3_db_filename_type)(sqlite3*, const char* zDbName);
 typedef sqlite3* (*lazy_sqlite3_db_handle_type)(sqlite3_stmt*);
 typedef int (*lazy_sqlite3_busy_timeout_type)(sqlite3*, int ms);
+typedef void (*lazy_sqlite3_progress_handler_type)(sqlite3*, int, int (*)(void*), void*);
+typedef sqlite3_vfs* (*lazy_sqlite3_vfs_find_type)(const char*);
 typedef int (*lazy_sqlite3_wal_checkpoint_v2_type)(sqlite3*, const char* zDb, int eMode, int* pnLog, int* pnCkpt);
 typedef const char* (*lazy_sqlite3_bind_parameter_name_type)(sqlite3_stmt*, int);
 typedef int (*lazy_sqlite3_exec_type)(sqlite3*, const char* sql, int (*callback)(void*, int, char**, char**), void*, char** errmsg);
@@ -83,6 +85,7 @@ typedef int (*lazy_sqlite3_stmt_readonly_type)(sqlite3_stmt* pStmt);
 typedef int (*lazy_sqlite3_stmt_busy_type)(sqlite3_stmt* pStmt);
 typedef int (*lazy_sqlite3_compileoption_used_type)(const char* zOptName);
 typedef int64_t (*lazy_sqlite3_last_insert_rowid_type)(sqlite3* db);
+typedef void (*lazy_sqlite3_set_last_insert_rowid_type)(sqlite3* db, int64_t rowid);
 typedef int (*lazy_sqlite3_trace_v2_type)(sqlite3*, unsigned uMask, int (*xCallback)(unsigned, void*, void*, void*), void* pCtx);
 typedef int (*lazy_sqlite3_set_authorizer_type)(sqlite3*, int (*xAuth)(void*, int, const char*, const char*, const char*, const char*), void* pUserData);
 typedef void* (*lazy_sqlite3_update_hook_type)(sqlite3*, void (*)(void*, int, const char*, const char*, sqlite3_int64), void*);
@@ -106,6 +109,7 @@ typedef void (*lazy_sqlite3_result_error_type)(sqlite3_context*, const char*, in
 typedef void (*lazy_sqlite3_result_int64_type)(sqlite3_context*, sqlite3_int64);
 typedef void (*lazy_sqlite3_result_null_type)(sqlite3_context*);
 typedef void (*lazy_sqlite3_result_text64_type)(sqlite3_context*, const char*, sqlite3_uint64, void (*)(void*), unsigned char encoding);
+typedef void (*lazy_sqlite3_result_value_type)(sqlite3_context*, sqlite3_value*);
 typedef sqlite3_backup* (*lazy_sqlite3_backup_init_type)(sqlite3* pDest, const char* zDestName, sqlite3* pSource, const char* zSourceName);
 typedef int (*lazy_sqlite3_backup_step_type)(sqlite3_backup*, int nPage);
 typedef int (*lazy_sqlite3_backup_finish_type)(sqlite3_backup*);
@@ -138,6 +142,8 @@ inline lazy_sqlite3_changes64_type lazy_sqlite3_changes64;
 inline lazy_sqlite3_clear_bindings_type lazy_sqlite3_clear_bindings;
 inline lazy_sqlite3_close_v2_type lazy_sqlite3_close_v2;
 inline lazy_sqlite3_busy_timeout_type lazy_sqlite3_busy_timeout;
+inline lazy_sqlite3_progress_handler_type lazy_sqlite3_progress_handler;
+inline lazy_sqlite3_vfs_find_type lazy_sqlite3_vfs_find;
 inline lazy_sqlite3_wal_checkpoint_v2_type lazy_sqlite3_wal_checkpoint_v2;
 inline lazy_sqlite3_file_control_type lazy_sqlite3_file_control;
 inline lazy_sqlite3_column_blob_type lazy_sqlite3_column_blob;
@@ -184,6 +190,7 @@ inline lazy_sqlite3_bind_parameter_name_type lazy_sqlite3_bind_parameter_name;
 inline lazy_sqlite3_total_changes_type lazy_sqlite3_total_changes;
 inline lazy_sqlite3_total_changes64_type lazy_sqlite3_total_changes64;
 inline lazy_sqlite3_last_insert_rowid_type lazy_sqlite3_last_insert_rowid;
+inline lazy_sqlite3_set_last_insert_rowid_type lazy_sqlite3_set_last_insert_rowid;
 inline lazy_sqlite3_exec_type lazy_sqlite3_exec;
 inline lazy_sqlite3_limit_type lazy_sqlite3_limit;
 inline lazy_sqlite3_sleep_type lazy_sqlite3_sleep;
@@ -207,6 +214,7 @@ inline lazy_sqlite3_result_error_type lazy_sqlite3_result_error;
 inline lazy_sqlite3_result_int64_type lazy_sqlite3_result_int64;
 inline lazy_sqlite3_result_null_type lazy_sqlite3_result_null;
 inline lazy_sqlite3_result_text64_type lazy_sqlite3_result_text64;
+inline lazy_sqlite3_result_value_type lazy_sqlite3_result_value;
 inline lazy_sqlite3_backup_init_type lazy_sqlite3_backup_init;
 inline lazy_sqlite3_backup_step_type lazy_sqlite3_backup_step;
 inline lazy_sqlite3_backup_finish_type lazy_sqlite3_backup_finish;
@@ -234,6 +242,8 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_clear_bindings lazy_sqlite3_clear_bindings
 #define sqlite3_close_v2 lazy_sqlite3_close_v2
 #define sqlite3_busy_timeout lazy_sqlite3_busy_timeout
+#define sqlite3_progress_handler lazy_sqlite3_progress_handler
+#define sqlite3_vfs_find lazy_sqlite3_vfs_find
 #define sqlite3_wal_checkpoint_v2 lazy_sqlite3_wal_checkpoint_v2
 #define sqlite3_file_control lazy_sqlite3_file_control
 #define sqlite3_column_blob lazy_sqlite3_column_blob
@@ -280,6 +290,7 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_total_changes lazy_sqlite3_total_changes
 #define sqlite3_total_changes64 lazy_sqlite3_total_changes64
 #define sqlite3_last_insert_rowid lazy_sqlite3_last_insert_rowid
+#define sqlite3_set_last_insert_rowid lazy_sqlite3_set_last_insert_rowid
 #define sqlite3_exec lazy_sqlite3_exec
 #define sqlite3_limit lazy_sqlite3_limit
 #define sqlite3_sleep lazy_sqlite3_sleep
@@ -303,6 +314,7 @@ inline lazy_sqlite3changeset_apply_type lazy_sqlite3changeset_apply;
 #define sqlite3_result_int64 lazy_sqlite3_result_int64
 #define sqlite3_result_null lazy_sqlite3_result_null
 #define sqlite3_result_text64 lazy_sqlite3_result_text64
+#define sqlite3_result_value lazy_sqlite3_result_value
 #define sqlite3_backup_init lazy_sqlite3_backup_init
 #define sqlite3_backup_step lazy_sqlite3_backup_step
 #define sqlite3_backup_finish lazy_sqlite3_backup_finish
@@ -387,6 +399,8 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_clear_bindings = (lazy_sqlite3_clear_bindings_type)dlsym(sqlite3_handle, "sqlite3_clear_bindings");
     lazy_sqlite3_close_v2 = (lazy_sqlite3_close_v2_type)dlsym(sqlite3_handle, "sqlite3_close_v2");
     lazy_sqlite3_busy_timeout = (lazy_sqlite3_busy_timeout_type)dlsym(sqlite3_handle, "sqlite3_busy_timeout");
+    lazy_sqlite3_progress_handler = (lazy_sqlite3_progress_handler_type)dlsym(sqlite3_handle, "sqlite3_progress_handler");
+    lazy_sqlite3_vfs_find = (lazy_sqlite3_vfs_find_type)dlsym(sqlite3_handle, "sqlite3_vfs_find");
     lazy_sqlite3_wal_checkpoint_v2 = (lazy_sqlite3_wal_checkpoint_v2_type)dlsym(sqlite3_handle, "sqlite3_wal_checkpoint_v2");
     lazy_sqlite3_file_control = (lazy_sqlite3_file_control_type)dlsym(sqlite3_handle, "sqlite3_file_control");
     lazy_sqlite3_column_blob = (lazy_sqlite3_column_blob_type)dlsym(sqlite3_handle, "sqlite3_column_blob");
@@ -432,6 +446,7 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_total_changes = (lazy_sqlite3_total_changes_type)dlsym(sqlite3_handle, "sqlite3_total_changes");
     lazy_sqlite3_total_changes64 = (lazy_sqlite3_total_changes64_type)dlsym(sqlite3_handle, "sqlite3_total_changes64");
     lazy_sqlite3_last_insert_rowid = (lazy_sqlite3_last_insert_rowid_type)dlsym(sqlite3_handle, "sqlite3_last_insert_rowid");
+    lazy_sqlite3_set_last_insert_rowid = (lazy_sqlite3_set_last_insert_rowid_type)dlsym(sqlite3_handle, "sqlite3_set_last_insert_rowid");
     lazy_sqlite3_exec = (lazy_sqlite3_exec_type)dlsym(sqlite3_handle, "sqlite3_exec");
     lazy_sqlite3_limit = (lazy_sqlite3_limit_type)dlsym(sqlite3_handle, "sqlite3_limit");
     lazy_sqlite3_sleep = (lazy_sqlite3_sleep_type)dlsym(sqlite3_handle, "sqlite3_sleep");
@@ -455,6 +470,7 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_result_int64 = (lazy_sqlite3_result_int64_type)dlsym(sqlite3_handle, "sqlite3_result_int64");
     lazy_sqlite3_result_null = (lazy_sqlite3_result_null_type)dlsym(sqlite3_handle, "sqlite3_result_null");
     lazy_sqlite3_result_text64 = (lazy_sqlite3_result_text64_type)dlsym(sqlite3_handle, "sqlite3_result_text64");
+    lazy_sqlite3_result_value = (lazy_sqlite3_result_value_type)dlsym(sqlite3_handle, "sqlite3_result_value");
     lazy_sqlite3_backup_init = (lazy_sqlite3_backup_init_type)dlsym(sqlite3_handle, "sqlite3_backup_init");
     lazy_sqlite3_backup_step = (lazy_sqlite3_backup_step_type)dlsym(sqlite3_handle, "sqlite3_backup_step");
     lazy_sqlite3_backup_finish = (lazy_sqlite3_backup_finish_type)dlsym(sqlite3_handle, "sqlite3_backup_finish");

@@ -8,6 +8,8 @@
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
 #include "FormatStackTraceForJS.h"
+#include "SharedNative.h"
+#include <JavaScriptCore/ConsoleClient.h>
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
@@ -85,6 +87,8 @@
 
 namespace Bun {
 using namespace WebCore;
+
+void noteImportCallForLint(Zig::GlobalObject*); // LintNodes.cpp
 
 static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase);
 
@@ -407,11 +411,6 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     }
 
     auto* fetcher = static_cast<NodeVMScriptFetcher*>(sourceOrigin.fetcher());
-
-    if (fetcher->isUsingDefaultLoader()) {
-        return nullptr;
-    }
-
     JSValue dynamicImportCallback = fetcher->dynamicImportCallback();
 
     // The default loader evaluates in the main realm, and a ShadowRealm does not share its modules.
@@ -419,9 +418,9 @@ JSPromise* importModule(JSGlobalObject* globalObject, JSString* moduleName, RefP
     bool canUseDefaultLoader = !context || !context->isShadowRealm();
 
     if (canUseDefaultLoader && isUseMainContextDefaultLoaderConstant(globalObject, dynamicImportCallback)) {
-        auto defer = fetcher->temporarilyUseDefaultLoader();
         Zig::GlobalObject* zigGlobalObject = defaultGlobalObject(globalObject);
-        RELEASE_AND_RETURN(scope, zigGlobalObject->moduleLoaderImportModule(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
+        noteImportCallForLint(zigGlobalObject);
+        RELEASE_AND_RETURN(scope, Zig::GlobalObject::importModuleWithoutNodeVM(zigGlobalObject, zigGlobalObject->moduleLoader(), moduleName, WTF::move(parameters), sourceOrigin, phase));
     } else if (!dynamicImportCallback || !dynamicImportCallback.isCallable()) {
         throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
         return nullptr;
@@ -454,6 +453,7 @@ static bool isVMModule(JSGlobalObject* globalObject, JSObject* object)
     }
 #endif
     bool found = false;
+    JSC::SharedCellLocker locker { object };
     object->structure()->forEachProperty(vm, [&](const auto& entry) {
         auto* native = entry.key()->isSymbol() ? dynamicDowncast<NodeVMModule>(object->getDirect(entry.offset())) : nullptr;
         found = native && native->moduleWrapper() == object;
@@ -548,7 +548,8 @@ static JSPromise* finishImportInAfterEvaluateContext(NodeVMGlobalObject* context
     auto finishOnce = [promise, importPromise, isSourcePhase, nonModuleResult, didRun = false](JSGlobalObject* context, CallFrame*) mutable -> JSC::EncodedJSValue {
         VM& vm = context->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        if (std::exchange(didRun, true))
+        // Different threads can drain the two queues.
+        if (WTF::atomicExchange(&didRun, true))
             return JSValue::encode(jsUndefined());
         if (promise->status() == JSPromise::Status::Rejected) {
             scope.release();
@@ -571,6 +572,12 @@ static JSPromise* finishImportInAfterEvaluateContext(NodeVMGlobalObject* context
         promise->performPromiseThenExported(vm, context, finish, finish, jsUndefined());
         promise->performPromiseThenExported(vm, mainRealm, finish, finish, jsUndefined());
         return importPromise;
+    }
+
+    // Another thread can reject `promise` and report it as unhandled before `subscribe` has run.
+    if (threadsEnabled()) [[unlikely]] {
+        JSObject* doNothing = mainRealm->functionPrototype();
+        promise->performPromiseThenExported(vm, mainRealm, doNothing, doNothing, jsUndefined());
     }
 
     // The context's queue runs between the modules of a graph, before an importer has run. The main queue runs after them.
@@ -1155,6 +1162,11 @@ NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, NodeVMContextOptions
     cell->finishCreation(vm);
     // Must be set after finishCreation(), which reads and deletes the bare global's properties.
     cell->m_sandbox.setMayBeNull(vm, cell, contextifiedObject);
+#if ENABLE(AOT)
+    // For Atomics. Without threads this would make the interpreter bypass put() and getOwnPropertySlot().
+    if (threadsEnabled()) [[unlikely]]
+        cell->setContextifiedObject(contextifiedObject);
+#endif
     defaultGlobalObject(vm)->addDerivedRealm(cell);
     return cell;
 }
@@ -1316,6 +1328,10 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     Base::finishCreation(vm);
     RETURN_IF_EXCEPTION(scope, );
 
+    // It is the inspector's, which is for one thread, and no inspector connects to a context.
+    if (JSC::threadsEnabled())
+        setConsoleClient(nullptr);
+
     replaceCallerGetter(vm, functionPrototype());
 
     m_callSiteStructure.initLater([](LazyClassStructure::Initializer& init) {
@@ -1435,6 +1451,8 @@ void NodeVMGlobalObject::drainOwnMicrotasks()
         return;
 
     VM& vm = this->vm();
+    if (Bun::belongsToAnotherThread(this)) [[unlikely]]
+        return;
     // Same drain mode as VM::drainMicrotasks so process.nextTick interop
     // (the microtask tick callback) keeps working inside the checkpoint.
     microtaskQueue().performMicrotaskCheckpoint</* useCallOnEachMicrotask */ true>(vm, [](JSGlobalObject*, JSGlobalObject*) {});
@@ -1447,6 +1465,38 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
         return true;
     throwStackOverflowError(globalObject, scope);
     return false;
+}
+
+// A store to a field of a compiled object can stop the other threads, and they go on before this one has its lock again.
+// So the global's copy gets what the field holds by then. Empty unless a store to the sandbox goes straight to such a property.
+static NEVER_INLINE JSValue valueInCompiledSandboxWithThreads(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName)
+{
+    VM& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    while (object && object->type() != CompiledObjectType) {
+        if (auto* proxy = dynamicDowncast<ProxyObject>(object)) {
+            for (JSObject* handler = proxy->handler().getObject(); handler; handler = handler->getPrototypeDirect().getObject()) {
+                for (auto* trap : { &vm.propertyNames->set, &vm.propertyNames->defineProperty }) {
+                    PropertySlot slot(handler, PropertySlot::InternalMethodType::VMInquiry, &vm);
+                    bool mayHaveTrap = handler->methodTable()->getOwnPropertySlot(handler, globalObject, *trap, slot) || slot.isTaintedByOpaqueObject();
+                    RETURN_IF_EXCEPTION(scope, {});
+                    if (mayHaveTrap)
+                        return {};
+                }
+            }
+            object = proxy->target();
+        } else {
+            auto* global = dynamicDowncast<JSGlobalProxy>(object);
+            auto* context = global ? dynamicDowncast<NodeVMGlobalObject>(global->target()) : nullptr;
+            object = context ? context->contextifiedObject() : nullptr;
+        }
+    }
+    if (!object)
+        return {};
+    PropertySlot slot(object, PropertySlot::InternalMethodType::GetOwnProperty);
+    bool exists = object->methodTable()->getOwnPropertySlot(object, globalObject, propertyName, slot);
+    RETURN_IF_EXCEPTION(scope, {});
+    RELEASE_AND_RETURN(scope, exists && slot.isValue() ? slot.getValue(globalObject, propertyName) : JSValue());
 }
 
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
@@ -1462,6 +1512,8 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
     }
 
     auto* sandbox = thisObject->m_sandbox.get();
+    // Makes one step of the changes to the sandbox and to the global, as in defineOwnProperty() and deleteProperty().
+    JSC::CellLocker locker { cell };
 
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1491,9 +1543,21 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
 
     slot.setThisValue(sandbox);
 
+    bool mayLoseLock = false;
+    if (threadsEnabled()) [[unlikely]] {
+        mayLoseLock = !!valueInCompiledSandboxWithThreads(globalObject, sandbox, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     bool result = sandbox->methodTable()->put(sandbox, globalObject, propertyName, value, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!result) return false;
+
+    if (mayLoseLock) [[unlikely]] {
+        value = valueInCompiledSandboxWithThreads(globalObject, sandbox, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!value) return true;
+    }
 
     if (isDeclaredOnSandbox && getter.isAccessor() and (getter.attributes() & PropertyAttribute::DontEnum) == 0) {
         return true;
@@ -1518,9 +1582,9 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
-        if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
+        auto* proxy = dynamicDowncast<ProxyObject>(object);
+        if (JSObject* handler = proxy ? proxy->handler().getObject() : nullptr; handler && !propertyName.isPrivateName()) {
             JSObject* target = proxy->target();
-            JSObject* handler = asObject(proxy->handler());
             CallData callData;
             JSObject* getTrap = proxy->getHandlerTrap(globalObject, handler, callData, vm.propertyNames->get, ProxyObject::HandlerTrap::Get);
             RETURN_IF_EXCEPTION(scope, false);
@@ -1623,6 +1687,7 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
     }
 
     auto* contextifiedObject = thisObject->m_sandbox.get();
+    JSC::CellLocker locker { cell };
     if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
         return false;
 
@@ -1656,9 +1721,22 @@ bool NodeVMGlobalObject::defineOwnProperty(JSObject* cell, JSGlobalObject* globa
         RELEASE_AND_RETURN(scope, contextifiedObject->methodTable()->defineOwnProperty(contextifiedObject, globalObject, propertyName, descriptor, shouldThrow));
     }
 
+    bool mayLoseLock = false;
+    if (threadsEnabled() && descriptor.value()) [[unlikely]] {
+        mayLoseLock = !!valueInCompiledSandboxWithThreads(globalObject, contextifiedObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     auto did = contextifiedObject->methodTable()->defineOwnProperty(contextifiedObject, globalObject, propertyName, descriptor, shouldThrow);
     RETURN_IF_EXCEPTION(scope, false);
     if (!did) return false;
+
+    if (mayLoseLock) [[unlikely]] {
+        PropertyDescriptor current = descriptor;
+        current.setValue(valueInCompiledSandboxWithThreads(globalObject, contextifiedObject, propertyName));
+        RETURN_IF_EXCEPTION(scope, false);
+        RELEASE_AND_RETURN(scope, !current.value() || Base::defineOwnProperty(cell, globalObject, propertyName, current, shouldThrow));
+    }
 
     RELEASE_AND_RETURN(scope, Base::defineOwnProperty(cell, globalObject, propertyName, descriptor, shouldThrow));
 }
@@ -1861,9 +1939,10 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     auto* sandbox = thisObject->m_sandbox.get();
+    JSC::CellLocker locker { cell };
     // Objects and functions of compiled code have properties that only their own method table finds. All other objects, including Proxies, take the same path as in bun run.
     bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType;
-    bool deleted = isCompiled ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
+    bool deleted = isCompiled || JSC::isRestrictedToThread(sandbox) ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!deleted) {
         return false;
@@ -1874,6 +1953,10 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
 
 bool NodeVMGlobalObject::setPrototype(JSObject* object, JSGlobalObject* globalObject, JSValue prototype, bool shouldThrowIfCantSet)
 {
+    // Base makes the same check and the same two stores, as one step.
+    if (threadsEnabled()) [[unlikely]]
+        return Base::setPrototype(object, globalObject, prototype, shouldThrowIfCantSet);
+
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* globalThis = uncheckedDowncast<NodeVMGlobalObject>(object)->globalThis();

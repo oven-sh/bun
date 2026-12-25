@@ -12,6 +12,9 @@ use crate::{bits, cpu, os};
 
 const ALL_UNITS: u64 = bits::below(SLICE / UNIT);
 
+/// In a shared slab, another thread can reuse a freed block at any time, which hides a double free.
+pub(crate) const CAN_BE_SHARED: bool = !cfg!(any(bun_hardened, bun_hardened_malloc));
+
 pub(crate) static ORDER_KEY: AtomicU64 = AtomicU64::new(0);
 
 /// Where a shard allocates the blocks of one class.
@@ -39,6 +42,8 @@ pub(crate) struct Cursor {
     next_word: AtomicU8,
     /// New pages since the cursor last had none.
     pub(crate) pages_added: AtomicU8,
+    /// How many more blocks come from shared slabs. Until then the cursor has no page.
+    pub(crate) shared_left: AtomicU8,
 }
 const _: () = assert!(size_of::<Cursor>() == 64);
 
@@ -277,6 +282,9 @@ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
 #[inline(never)]
 fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
+    if CAN_BE_SHARED && cursor.shared_left.get() != 0 {
+        return None;
+    }
     cursor.size.set(slab.size() as u32);
     cursor.next_word.set(0);
     cursor.untouched.set(u16::MAX);

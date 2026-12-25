@@ -174,7 +174,7 @@ pub fn set_break_point_on_first_line() -> bool {
 pub struct RuntimeTranspilerStore {
     pub(crate) generation_number: AtomicU32,
     /// Boxed: 22 KB that `VirtualMachine::init` would otherwise copy.
-    pub(crate) store: Box<TranspilerJobStore>,
+    pub store: Box<TranspilerJobStore>,
     pub enabled: Cell<bool>,
     pub(crate) queue: Queue,
     /// JS thread only.
@@ -183,10 +183,10 @@ pub struct RuntimeTranspilerStore {
     /// JS thread only.
     import_order: RefCell<ImportOrder>,
     /// The fetches that have begun. A plugin may begin another one.
-    fetches: RefCell<Vec<Fetch>>,
+    pub(crate) fetches: RefCell<Vec<Fetch>>,
 }
 
-struct Fetch {
+pub(crate) struct Fetch {
     graph: GraphID,
     /// The module with the `import` statement that the job of the fetch is for.
     importer: Option<String>,
@@ -441,7 +441,7 @@ impl RuntimeTranspilerStore {
 
 const TRANSPILER_JOB_HIVE_CAP: usize = 64;
 
-pub(crate) type TranspilerJobStore = HiveArrayFallback<TranspilerJob, TRANSPILER_JOB_HIVE_CAP>;
+pub type TranspilerJobStore = HiveArrayFallback<TranspilerJob, TRANSPILER_JOB_HIVE_CAP>;
 
 pub struct TranspilerJob {
     pub(crate) path_text: Box<[u8]>,

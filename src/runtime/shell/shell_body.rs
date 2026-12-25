@@ -374,6 +374,7 @@ pub(crate) fn handle_template_value(
             )));
         }
 
+        crate::webcore::body::refuse_if_of_another_thread(global, template_value)?;
         if template_value.is::<crate::webcore::Response>() {
             let idx = out_jsobjs.size();
             out_jsobjs.append(template_value);

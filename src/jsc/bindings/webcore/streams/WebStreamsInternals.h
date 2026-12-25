@@ -20,9 +20,10 @@
 #include "AsyncContextFrame.h"
 #include "BunStreamConsumers.h"
 
-// These three are used by name below (`JSC::JSUint8Array*` is a typedef and cannot be
+// These are used by name below (`JSC::JSUint8Array*` is a typedef and cannot be
 // forward-declared; `const JSC::Identifier&`; `WTF::String`) — do not rely on transitive
 // includes from root.h for them. MarkedVector.h supplies JSC::MarkedArgumentBuffer.
+#include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/Identifier.h>
 #include <JavaScriptCore/JSCJSValue.h>
 #include <JavaScriptCore/JSTypedArrays.h>
@@ -120,6 +121,9 @@ bool isNonNegativeNumber(JSC::JSValue); // userJS: no — WebStreamsMisc.cpp
 // (Runs no JS, but DETACHES `buffer`, or copies it if it is pinned: callers must re-read any cached view length/vector()
 // of the SOURCE buffer afterward.)
 RefPtr<JSC::ArrayBuffer> transferArrayBufferImpl(JSC::JSGlobalObject*, JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
+// For a buffer that has to be copied. Other threads can resize it until they are stopped, so `measureView`
+// then reads the caller's bounds again. If it returns false, this throws and the buffer stays attached.
+RefPtr<JSC::ArrayBuffer> transferWithOtherThreadsStopped(JSC::JSGlobalObject*, JSC::ArrayBuffer&, const WTF::ScopedLambda<bool()>& measureView); // userJS: no — WebStreamsMisc.cpp
 bool canTransferArrayBuffer(JSC::ArrayBuffer&); // userJS: no — WebStreamsMisc.cpp
 // spec CanTransferArrayBuffer(O) — pure.
 // spec CloneAsUint8Array(O) — allocation-throws only.
@@ -153,7 +157,7 @@ JSC::JSPromise* invokeCallbackReturningPromise(JSC::JSGlobalObject*, JSC::JSObje
 // Same conversion, minus wrappers the internal reaction machinery does not need: nullptr with
 // nothing pending for a synchronous non-thenable result (the caller runs its fulfilment step
 // inline), and a vanilla JSPromise returned unwrapped. userJS: yes — WebStreamsMisc.cpp
-JSC::JSPromise* invokeCallbackReturningPromiseFast(JSC::JSGlobalObject*, JSC::JSObject* callback, JSC::JSValue thisValue, const JSC::MarkedArgumentBuffer&);
+JSC::JSPromise* invokeCallbackReturningPromiseFast(JSC::JSGlobalObject*, JSC::JSObject* callback, JSC::JSValue thisValue, const JSC::ArgList&);
 JSC::JSPromise* promiseResolvedWith(JSC::JSGlobalObject*, JSC::JSValue); // userJS: yes — WebStreamsMisc.cpp
 // promiseResolvedWith for internal reactions: nullptr for a non-object, a vanilla JSPromise unwrapped.
 JSC::JSPromise* promiseResolvedWithFast(JSC::JSGlobalObject*, JSC::JSValue); // userJS: yes — WebStreamsMisc.cpp

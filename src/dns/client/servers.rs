@@ -99,6 +99,11 @@ impl Servers {
         self.list.iter()
     }
 
+    pub(crate) fn as_configured(&self) -> Vec<SocketAddr> {
+        let at = |position| Some(self.iter().find(|it| it.position == position)?.address);
+        (0..self.len()).filter_map(at).collect()
+    }
+
     pub(crate) fn get(&mut self, id: ServerId) -> Option<&mut Server> {
         self.list.iter_mut().find(|server| server.id == id)
     }

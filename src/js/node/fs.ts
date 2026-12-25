@@ -392,6 +392,7 @@ var access = function access(path, mode, callback?) {
     callback = ensureCallback(callback);
 
     const signal = options?.signal;
+    if (USES_THREADS && signal) require("internal/threads").followSignal(signal);
     if (signal?.aborted) {
       nextTick(callback, $makeAbortError(undefined, { cause: signal.reason }));
       return;

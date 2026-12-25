@@ -1,0 +1,9 @@
+# f1 = sum
+# -- source: main.js
+# function sum(text) { let h = 0; for (let i = 0; i < text.length; i++) h = (h + text.charCodeAt(i)) | 0; return h; }
+# const queue = JSON.parse(process.argv[2]);
+# for (let text; (text = queue.pop()) !== undefined; ) console.log(sum(text));
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1:Body
+# CHECK: = GetStringCodeUnit

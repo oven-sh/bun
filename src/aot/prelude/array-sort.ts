@@ -2,6 +2,7 @@ declare function $call<R>(f: unknown, thisArg: unknown, ...args: unknown[]): R;
 declare function $callNoInline<R>(f: unknown, thisArg: unknown, ...args: unknown[]): R;
 declare var $visibility: "Public" | "Private" | "PrivateRecursive";
 declare var $overriddenName: string;
+declare const USES_THREADS: boolean;
 declare function $typedArrayLength(view: unknown): number;
 declare function $isTypedArrayOutOfBounds(view: unknown): boolean;
 declare function $throwTypeError(message: string): never;
@@ -457,7 +458,9 @@ function takeValuesOrSort<T>(array: T[], comparator: unknown): T[] | undefined {
   }
   const length = array.length;
   if (length < 2) return undefined;
-  if (isContiguousArray(array) || isDoubleArray(array)) {
+  // A list that threads share never tells its kind. $tryCopyFilledElements() and $tryPutElements() find it out under the lock.
+  // A $getOwn*Index() here or in copySortedNumbers() would make $hasContiguousIndex() false for such a list (AOTWalkSharing.cpp).
+  if (isContiguousArray(array) || isDoubleArray(array) || (USES_THREADS && $hasContiguousIndex(array, length - 1))) {
     const from: T[] = $newContiguousArray<T>(length);
     const isCopied: boolean = $tryCopyFilledElements(from, array, length);
     if (isCopied) return from;
@@ -539,6 +542,8 @@ function copyTypedArrayElements(view: any, count: number): number[] | undefined 
   for (let index = 0; index < count; index = (index + 1) | 0) {
     const value = view[index];
     if (value !== value) return undefined;
+    // Another thread has detached or shrunk the buffer. The comparator is compiled for numbers alone.
+    if (USES_THREADS && value === undefined) return undefined;
     $putOwnContiguousIndex(from, index, value);
   }
   return from;
@@ -607,8 +612,11 @@ function manyPositionsInOrder(source: any, length: number, comparator: unknown):
 function sortedCopyByPositions(view: any, comparator: unknown): any {
   // Behind the values, the scratch array of a merge holds 73 more.
   const mostValuesInArray = 0x10000000 - 73;
-  const length = $typedArrayLength(view);
+  const lengthOfView = $typedArrayLength(view);
   const source = $call<any>(Int32Array.prototype.toReversed, view);
+  // Another thread may have resized the buffer in between.
+  const length = USES_THREADS ? $typedArrayLength(source) : lengthOfView;
+  if (USES_THREADS && length < 2) return source;
   $call<void>(Int32Array.prototype.reverse, source);
   const positions: any =
     length > mostValuesInArray
@@ -664,9 +672,10 @@ export function toSortedTypedArray(this: any, comparator: unknown): any {
   const mostValuesInArray = 0x10000000 - 73;
   if (typeof comparator !== "function" && comparator !== undefined)
     $throwTypeError("TypedArray.prototype.toSorted requires the comparator argument to be a function or undefined");
-  const length = $typedArrayLength(this);
+  const lengthOfView = $typedArrayLength(this);
   if (comparator === undefined) return $call<any>(Int32Array.prototype.toSorted, this);
   const sorted = $call<any>(Int32Array.prototype.toReversed, this);
+  const length = USES_THREADS ? $typedArrayLength(sorted) : lengthOfView;
   if (length < 2) return sorted;
   const from =
     length > mostValuesInArray
@@ -844,19 +853,35 @@ function trySortNumbersInPlace<T>(array: T[], isDescending: boolean): boolean {
 $visibility = "Private";
 export function sortByDifference<T>(array: T[], comparator: unknown): T[] {
   if (array.length < 2 || trySortNumbersInPlace<T>(array, false)) return array;
+  if (USES_THREADS) {
+    const sorted = copySortedNumbers<T>(array, 1);
+    if (sorted !== undefined) {
+      putSortedValues<T>(array, sorted.length | 0, sorted, sorted.length | 0, 0);
+      return array;
+    }
+  }
   return $call<T[]>(sort, array, comparator);
 }
 
 $visibility = "Private";
 export function sortByReversedDifference<T>(array: T[], comparator: unknown): T[] {
   if (array.length < 2 || trySortNumbersInPlace<T>(array, true)) return array;
+  if (USES_THREADS) {
+    const sorted = copySortedNumbers<T>(array, -1);
+    if (sorted !== undefined) {
+      putSortedValues<T>(array, sorted.length | 0, sorted, sorted.length | 0, 0);
+      return array;
+    }
+  }
   return $call<T[]>(sort, array, comparator);
 }
 
 // A sorted copy of a list of numbers, downward where `direction` is negative. Undefined where the list holds anything else, NaN or -0.
 function copySortedNumbers<T>(array: T[], direction: number): T[] | undefined {
   const length = array.length;
-  if (length < 2 || (!isContiguousArray(array) && !isDoubleArray(array))) return undefined;
+  if (length < 2) return undefined;
+  if (!isContiguousArray(array) && !isDoubleArray(array) && !(USES_THREADS && $hasContiguousIndex(array, length - 1)))
+    return undefined;
   const from: T[] = $newContiguousArray<T>(length);
   const isCopied: boolean = $tryCopyFilledElements(from, array, length);
   if (!isCopied) return undefined;

@@ -1,11 +1,13 @@
 #include "root.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "FFIPointerRoots.h"
 #include "WebCoreJSBuiltins.h"
 
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
+#include "BindingsOfThread.h"
 #include <JavaScriptCore/FastMallocAlignedMemoryAllocator.h>
 #include <JavaScriptCore/HeapInlines.h>
 #include <JavaScriptCore/JSDestructibleObjectHeapCellType.h>
@@ -15,6 +17,7 @@
 #include <JavaScriptCore/CachedTypes.h>
 #include <JavaScriptCore/PrelinkedModuleGraph.h>
 #include <wtf/MainThread.h>
+#include <wtf/StringPrintStream.h>
 
 #include "JSDOMConstructorBase.h"
 
@@ -24,6 +27,7 @@
 
 #include "JSDOMWrapper.h"
 #include <JavaScriptCore/DeferredWorkTimer.h>
+#include "Bindgen/OwningThread.h"
 #include "ConsoleObject.h"
 #include "StrongRootBlock.h"
 #include "IsolatedModuleCache.h"
@@ -185,7 +189,12 @@ void JSVMClientData::create(VM* vm, void* bunVM, WorkerKind workerKind)
         JSC::ConstraintVolatility::GreyedByExecution));
 
     vm->m_typedArrayController = adoptRef(new WebCoreTypedArrayController(true));
+    if (vm->isThreadVM())
+        return;
+
     clientData->builtinFunctions().exportNames();
+    if (JSC::threadsEnabled())
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, Bun::hostThreadsOf>(*vm);
 }
 
 JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForInit& init, SubspaceSlots slots, const JSC::HeapCellType& (*getCustomHeapCellType)())
@@ -213,13 +222,25 @@ JSC::GCClient::IsoSubspace* subspaceForImplSlow(JSC::VM& vm, const SubspaceForIn
             break;
         }
         // What `ISO_SUBSPACE_INIT(heap, ..., T)` stringified to inside the old template: the token `T`.
-        space = serverSlot = makeUnique<JSC::IsoSubspace>("T"_s, heap, *cellType, init.cellSize, init.numberOfLowerTierPreciseCells).release();
+        ASCIICString name = "T"_s;
+#if BUSE(HARDENED_MALLOC)
+        // Threads share empty blocks between subspaces of one name (JSC::RetiredMemoryOfGroup).
+        if (JSC::threadsEnabled())
+            name = toASCIICString("T"_s, slots.serverOffset);
+#endif
+        space = serverSlot = makeUnique<JSC::IsoSubspace>(WTF::move(name), heap, *cellType, init.cellSize + (vm.isThreadVM() ? JSC::IsoSubspace::roomForStamp : 0), init.numberOfLowerTierPreciseCells).release();
 
         if (init.hasOutputConstraints)
             heapData.outputConstraintSpaces().append(space);
     }
 
     clientSlot = makeUnique<JSC::GCClient::IsoSubspace>(*space).release();
+    if (vm.isThreadVM()) {
+        if (init.owner == SubspaceForInit::Owner::MayMove)
+            clientSlot->stampCells(Bun::Bindgen::becomeOwnerThatMayMove);
+        else
+            clientSlot->stampCells(init.owner == SubspaceForInit::Owner::TakesTasks ? Bun::Bindgen::becomeOwnerThatTakesTasks : Bun::Bindgen::becomeOwner);
+    }
     return clientSlot;
 }
 

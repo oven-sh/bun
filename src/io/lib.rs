@@ -219,16 +219,6 @@ impl EventLoopCtx {
     pub(crate) fn loop_unref(&self) {
         self.loop_().unref();
     }
-    #[inline]
-    #[cfg(not(windows))]
-    pub(crate) fn loop_add_active(&self, n: u32) {
-        self.loop_().add_active(n);
-    }
-    #[inline]
-    #[cfg(not(windows))]
-    pub(crate) fn loop_sub_active(&self, n: u32) {
-        self.loop_().sub_active(n);
-    }
 }
 #[cfg(not(windows))]
 pub use posix_event_loop::Store;

@@ -6,6 +6,9 @@ const HEADER: &[u8] = b"bun-builtins-manifest\t6";
 
 pub const VIRTUAL_ROOT: &[u8] = b"/$bun/js/";
 
+/// In front of the name of a file that has a second text for the compiler: the source of what `bun run` evaluates.
+pub const FIRST_TEXTS: &[u8] = b"first-texts/";
+
 pub struct Module {
     pub id: u32,
     pub path: Option<Box<[u8]>>,
@@ -328,6 +331,9 @@ impl Archive {
         let archive = archive();
         let files = &archive[4 + u32_at(archive)..];
         let frame = &files[u32_at(numbers)..][..u32_at(&numbers[4..])];
+        if let Some(second) = name.strip_prefix(FIRST_TEXTS) {
+            return bun_zstd::decompress_alloc_with_prefix(frame, &Archive::read(second)?).ok();
+        }
         // One more than the id of the module whose evaluated text the file follows on.
         match u32_at(&numbers[8..]).checked_sub(1) {
             None => bun_zstd::decompress_alloc(frame).ok(),
@@ -568,6 +574,15 @@ mod tests {
             wrap.and_then(|id| archive.path(id)),
             Some(&b"/$bun/js/runtime.out.js"[..])
         );
+    }
+
+    #[test]
+    fn embedded_first_texts_are_the_sources() {
+        for name in Archive::names_that_begin_with(FIRST_TEXTS) {
+            assert!(Archive::read(name).is_some(), "{}", name.escape_ascii());
+        }
+        let text = Archive::read(b"first-texts/node/net.ts").unwrap();
+        assert!(text == include_bytes!("../js/node/net.ts"));
     }
 
     #[test]

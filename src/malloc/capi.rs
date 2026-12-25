@@ -12,7 +12,7 @@ use crate::options::{Opt, Source};
 use crate::page::Page;
 use crate::report::{Misuse, Text, misuse};
 use crate::thread;
-use crate::{os, scavenger, stats};
+use crate::{os, scavenger, slab, stats};
 
 pub use crate::arena::Arena;
 pub use crate::heap::Heap;
@@ -464,6 +464,24 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
     let adopt = || unsafe { Arena::adopt(start.expose_provenance(), size, traits) };
     *out = adopt().or_else(|| os::outlast_refusal(0, adopt));
     out.is_some()
+}
+
+/// For one of many threads that may allocate little. Its first blocks of each size go in slabs that are no thread's,
+/// which is slower, but a slab of its own takes a system page for even one block. Does nothing in hardened builds.
+#[unsafe(no_mangle)]
+pub extern "C" fn mi_thread_share_slabs() {
+    if slab::CAN_BE_SHARED {
+        thread::Thread::current().inspect(|it| it.main.share_slabs());
+    }
+}
+
+/// For a thread that will keep writing to its next blocks. A core prefetches the lines next to those that it uses, which
+/// takes them from the thread whose they are. It takes no lock.
+pub fn mi_thread_stop_sharing_slabs() {
+    let me = os::tls::get();
+    if me.is_started() {
+        me.main.stop_sharing_slabs();
+    }
 }
 
 /// Gives the system the free memory in the calling thread's pages.

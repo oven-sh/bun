@@ -231,6 +231,7 @@ impl Options<'_, '_> {
                 minify_syntax: f.minify_syntax,
                 minify_restructure: f.minify_restructure,
                 is_library: f.is_library,
+                keeps_read_order: f.keeps_read_order,
                 minify_identifiers: f.minify_identifiers,
                 minify_keep_names: f.minify_keep_names,
                 minify_whitespace: f.minify_whitespace,

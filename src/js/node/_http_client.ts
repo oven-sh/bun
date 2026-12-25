@@ -244,7 +244,9 @@ function ClientRequest(input?, options?, cb?): void {
     checkServerIdentity !== require("node:tls").checkServerIdentity &&
     this.agent?.options?.checkServerIdentity === undefined
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   // The same mark keeps what this request's key established out of the Agent's pools and sessions.
@@ -254,7 +256,9 @@ function ClientRequest(input?, options?, cb?): void {
     protocol === "https:" &&
     !ObjectPrototypePropertyIsEnumerable.$call(this.agent?.options ?? kEmptyObject, "pskCallback")
   ) {
-    options[kPerRequestCheckServerIdentity] = ++perRequestCheckServerIdentityIndex;
+    options[kPerRequestCheckServerIdentity] = USES_THREADS
+      ? require("internal/threads").exclusively(() => ++perRequestCheckServerIdentityIndex)
+      : ++perRequestCheckServerIdentityIndex;
   }
 
   const defaultPort = options.defaultPort || this.agent?.defaultPort;
@@ -543,6 +547,7 @@ ClientRequest.prototype.abort = function abort() {
 };
 
 ClientRequest.prototype.destroy = function destroy(err) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP message");
   if (this.destroyed) {
     return this;
   }
@@ -601,7 +606,13 @@ function socketCloseListenerInner() {
   if (res) {
     // Socket closed before we emitted 'end' below.
     if (!res.complete) {
-      res.destroy(new ConnResetException("aborted"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("aborted");
+        const threads = require("internal/threads");
+        if (!threads.excuseIfQuiet(socket, error) && threads.wasCutOff(socket) && threads.wasCutOff(socket.errored))
+          threads.reportCutOffResponse(req, res, error);
+        res.destroy(error);
+      } else res.destroy(new ConnResetException("aborted"));
     }
     closeRequest(req);
     if (!res.aborted && res.readable) {
@@ -613,7 +624,12 @@ function socketCloseListenerInner() {
       // receive a response. The error needs to
       // fire on the request.
       req.socket._hadError = true;
-      emitErrorEvent(req, new ConnResetException("socket hang up"));
+      if (USES_THREADS) {
+        const error = new ConnResetException("socket hang up");
+        // A throw would skip the rest.
+        if (require("internal/threads").excuseIfQuiet(socket, error)) req.once("error", () => {});
+        emitErrorEvent(req, error);
+      } else emitErrorEvent(req, new ConnResetException("socket hang up"));
     }
     closeRequest(req);
   }
@@ -625,7 +641,8 @@ function socketCloseListenerInner() {
   if (outputData) outputData.length = 0;
 
   if (parser) {
-    parser.finish();
+    // It completes a response that has no length.
+    if (!USES_THREADS || !require("internal/threads").wasCutOff(socket)) parser.finish();
     freeParser(parser, req, socket);
   }
 }
@@ -648,7 +665,8 @@ function socketErrorListenerInner(err) {
 
   const parser = socket.parser;
   if (parser) {
-    parser.finish();
+    if (!USES_THREADS || !(require("internal/threads").wasCutOff(socket) || require("internal/threads").wasCutOff(err)))
+      parser.finish();
     freeParser(parser, req, socket);
   }
 

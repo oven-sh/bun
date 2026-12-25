@@ -21,16 +21,6 @@
 namespace Bake {
 
   
-extern "C" void* BakeSourceProvider__getBunVM(SourceProvider* provider)
-{
-    return provider->bunVM();
-}
-
-extern "C" BunString BakeSourceProvider__getSourceSlice(SourceProvider* provider)
-{
-    return Bun::toStringView(provider->source());
-}
-
 // Rust calls the EncodedJSValue functions below through `from_js_host_call`,
 // so they must only return empty when an exception is pending.
 

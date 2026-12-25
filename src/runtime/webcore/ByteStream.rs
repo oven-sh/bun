@@ -610,6 +610,7 @@ impl ByteStream {
         debug_assert!(
             !self.has_received_last_chunk.get() || matches!(stream, streams::Result::Err(_))
         );
+        debug_assert!(!(self.this_jsvalue.get_or_undefined()).belongs_to_another_thread());
         self.has_received_last_chunk.set(stream.is_done());
 
         // Snapshot `sink`: write/end may re-enter ByteStream.

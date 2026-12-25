@@ -20,6 +20,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
@@ -109,14 +110,9 @@ static JSC::JSPromise* performByteControllerPullAlgorithm(JSC::VM& vm, JSC::JSGl
         JSC::JSObject* pullMethod = controller->m_algorithms.method1.get();
         if (!pullMethod)
             return nullptr;
-        JSC::MarkedArgumentBuffer args;
-        args.append(controller);
-        if (args.hasOverflowed()) [[unlikely]] {
-            JSC::throwOutOfMemoryError(globalObject, scope);
-            return nullptr;
-        }
+        JSC::EncodedJSValue args[] = { JSC::JSValue::encode(controller) };
         StreamAsyncContextScope asyncContextScope(globalObject, controller->m_stream.get());
-        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, pullMethod, controller->m_algorithms.underlyingObject.get(), args));
+        RELEASE_AND_RETURN(scope, invokeCallbackReturningPromiseFast(globalObject, pullMethod, controller->m_algorithms.underlyingObject.get(), JSC::ArgList(args, std::size(args))));
     }
     case SourceKind::Nothing:
         return nullptr;
@@ -202,7 +198,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototype_inspectCustom, 
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(thisValue);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || Bun::belongsToAnotherThread(thisObject)) [[unlikely]]
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     (void)thisObject;
@@ -451,6 +447,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onRSByteControllerPullRejected, (JS
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobRequest, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(JSValue::decode(thisValue));
@@ -465,6 +463,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_byobReque
 
 JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSize, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(JSValue::decode(thisValue));
@@ -478,6 +478,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsReadableByteStreamControllerPrototypeGetter_desiredSi
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());
@@ -495,6 +497,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_close, 
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());
@@ -524,6 +528,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_enqueue
 
 JSC_DEFINE_HOST_FUNCTION(jsReadableByteStreamControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* thisObject = dynamicDowncast<JSReadableByteStreamController>(callFrame->thisValue());
@@ -660,6 +666,13 @@ JSArrayBufferView* readableByteStreamControllerConvertPullIntoDescriptor(JSGloba
     RELEASE_AND_RETURN(scope, constructViewOfType(globalObject, pullIntoDescriptor->m_viewConstructor, WTF::move(buffer), pullIntoDescriptor->m_byteOffset, bytesFilled / elementSize));
 }
 
+static ALWAYS_INLINE RefPtr<JSC::ArrayBuffer> transferViewedBuffer(JSGlobalObject* globalObject, JSC::ArrayBuffer& buffer, const auto& measureView)
+{
+    if (threadsEnabled() && buffer.isResizableNonShared()) [[unlikely]]
+        return transferWithOtherThreadsStopped(globalObject, buffer, measureView);
+    return transferArrayBufferImpl(globalObject, buffer);
+}
+
 void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadableByteStreamController* controller, JSArrayBufferView* chunk)
 {
     auto& vm = getVM(globalObject);
@@ -674,7 +687,10 @@ void readableByteStreamControllerEnqueue(JSGlobalObject* globalObject, JSReadabl
         Bun::throwError(globalObject, scope, Bun::ErrorCode::ERR_INVALID_STATE_TypeError, "Invalid state: chunk ArrayBuffer is zero-length or detached"_s);
         return;
     }
-    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferArrayBufferImpl(globalObject, *buffer);
+    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferViewedBuffer(globalObject, *buffer, [&] {
+        byteLength = chunk->byteLength();
+        return byteLength > 0;
+    });
     RETURN_IF_EXCEPTION(scope, void());
     if (!controller->m_pendingPullIntos.isEmpty()) {
         JSPullIntoDescriptor* firstPendingPullInto = controller->m_pendingPullIntos.first().get();
@@ -977,7 +993,10 @@ void readableByteStreamControllerPullInto(JSGlobalObject* globalObject, JSReadab
         return;
     }
     RefPtr<JSC::ArrayBuffer> viewedBuffer = view->possiblySharedBuffer();
-    RefPtr<JSC::ArrayBuffer> buffer = transferArrayBufferImpl(globalObject, *viewedBuffer);
+    RefPtr<JSC::ArrayBuffer> buffer = transferViewedBuffer(globalObject, *viewedBuffer, [&] {
+        byteLength = view->byteLength();
+        return byteLength >= minimumFill;
+    });
     if (JSC::Exception* exception = scope.exception()) [[unlikely]] {
         // Spec step 10: "If bufferResult is an abrupt completion, perform readIntoRequest's error
         // steps given bufferResult.[[Value]] and return."
@@ -1185,7 +1204,9 @@ void readableByteStreamControllerRespondWithNewView(JSGlobalObject* globalObject
         Bun::ERR::INVALID_ARG_VALUE_RangeError(scope, globalObject, "view"_s, view, "must not exceed the remaining length of the BYOB request"_s);
         return;
     }
-    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferArrayBufferImpl(globalObject, *viewedBuffer);
+    RefPtr<JSC::ArrayBuffer> transferredBuffer = transferViewedBuffer(globalObject, *viewedBuffer, [&] {
+        return viewedBuffer->byteLength() == firstDescriptor->m_bufferByteLength;
+    });
     RETURN_IF_EXCEPTION(scope, void());
     firstDescriptor->m_buffer = WTF::move(transferredBuffer);
     RELEASE_AND_RETURN(scope, readableByteStreamControllerRespondInternal(globalObject, controller, viewByteLength));

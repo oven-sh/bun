@@ -156,6 +156,14 @@ function pruneTrackedContexts() {
   return alive;
 }
 
+function trackContext(context: object) {
+  if (trackedContexts.length >= trackedContextsPruneAt) {
+    const alive = pruneTrackedContexts();
+    trackedContextsPruneAt = alive * 2 < 64 ? 64 : alive * 2;
+  }
+  trackedContexts.push(new WeakRef(context));
+}
+
 function createContext(contextObject?: object | symbol, options?: ContextOptions) {
   if (typeof options === "object" && options !== null) {
     validateOneOf(options.microtaskMode, "options.microtaskMode", ["afterEvaluate", undefined]);
@@ -163,11 +171,8 @@ function createContext(contextObject?: object | symbol, options?: ContextOptions
   const alreadyContextified = $isObject(contextObject) && isContext(contextObject);
   const context = createContextNative(contextObject, options);
   if (!alreadyContextified) {
-    if (trackedContexts.length >= trackedContextsPruneAt) {
-      const alive = pruneTrackedContexts();
-      trackedContextsPruneAt = alive * 2 < 64 ? 64 : alive * 2;
-    }
-    trackedContexts.push(new WeakRef(context));
+    if (USES_THREADS) require("internal/threads").exclusively(() => trackContext(context));
+    else trackContext(context);
   }
   return context;
 }
@@ -260,15 +265,8 @@ function measureMemory(options: { mode?: string; execution?: string } = kEmptyOb
   if (mode === "detailed") {
     result.current = measurement();
     const other: object[] = [];
-    let aliveCount = 0;
-    for (let i = 0; i < trackedContexts.length; i++) {
-      const ref = trackedContexts[i];
-      if (ref.deref() !== undefined) {
-        trackedContexts[aliveCount++] = ref;
-        other.push(measurement());
-      }
-    }
-    trackedContexts.length = aliveCount;
+    const alive = USES_THREADS ? require("internal/threads").exclusively(pruneTrackedContexts) : pruneTrackedContexts();
+    for (let i = 0; i < alive; i++) other.push(measurement());
     result.other = other;
   }
 
@@ -319,6 +317,9 @@ class Module {
     let { identifier } = options;
     if (identifier !== undefined) {
       validateString(identifier, "options.identifier");
+    } else if (USES_THREADS && context === undefined) {
+      const id = require("internal/threads").exclusively(() => globalModuleId++);
+      identifier = `${defaultModuleName}(${id})`;
     } else if (context === undefined) {
       identifier = `${defaultModuleName}(${globalModuleId++})`;
     } else if (context[kPerContextModuleId] !== undefined) {
@@ -561,24 +562,29 @@ class SourceTextModule extends Module {
         assert: attributes,
       });
 
-      const modulePromise = PromisePrototypeThen.$call(PromiseResolve(linkerResult), async (mod: unknown) => {
-        if (!isModule(mod)) {
-          throw $ERR_VM_MODULE_NOT_MODULE();
-        }
-        if (mod.context !== this.context) {
-          throw $ERR_VM_MODULE_DIFFERENT_CONTEXT();
-        }
-        if (mod.status === "errored") {
-          throw $ERR_VM_MODULE_LINK_FAILURE(
-            `request for '${specifier}' resolved to an errored mod`,
-            mod.error as Error,
-          );
-        }
-        if (mod.status === "unlinked") {
-          await mod[kLink](linker);
-        }
-        return mod[kNative];
-      });
+      const modulePromise = PromisePrototypeThen.$call(
+        PromiseResolve(
+          USES_THREADS ? require("internal/threads").here(linkerResult, (_, isFulfilled) => isFulfilled) : linkerResult,
+        ),
+        async (mod: unknown) => {
+          if (!isModule(mod)) {
+            throw $ERR_VM_MODULE_NOT_MODULE();
+          }
+          if (mod.context !== this.context) {
+            throw $ERR_VM_MODULE_DIFFERENT_CONTEXT();
+          }
+          if (mod.status === "errored") {
+            throw $ERR_VM_MODULE_LINK_FAILURE(
+              `request for '${specifier}' resolved to an errored mod`,
+              mod.error as Error,
+            );
+          }
+          if (mod.status === "unlinked") {
+            await mod[kLink](linker);
+          }
+          return mod[kNative];
+        },
+      );
       modulePromises[idx] = modulePromise;
       specifiers[idx] = specifier;
     }

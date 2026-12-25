@@ -1,6 +1,30 @@
 import { expect } from "bun:test";
 import { isASAN } from "harness";
-import { devTest } from "../bake-harness";
+import { devTest, minimalFramework } from "../bake-harness";
+
+const failsAtLine = (line: number) => `type Unused = string;
+export default function () {
+  let error: Error | null = null;
+${"\n".repeat(line - 5)}  const isSet: boolean = error !== null;
+  error = new Error("at line ${line} " + isSet);
+  return Response.json({ stack: error.stack, source: Bun.inspect(error) });
+}
+`;
+
+devTest("server-side source maps follow an update", {
+  framework: minimalFramework,
+  files: { "routes/index.ts": failsAtLine(5) },
+  async test(dev) {
+    const lineOfError = async () => {
+      const { stack, source } = await dev.fetch("/").json();
+      expect(source).toContain(" |   const isSet: boolean = ");
+      return Number(/index\.ts:(\d+):\d+/.exec(stack)?.[1]);
+    };
+    const before = await lineOfError();
+    await dev.write("routes/index.ts", failsAtLine(105));
+    expect((await lineOfError()) - before).toBe(100);
+  },
+});
 
 devTest("server-side source maps show correct error lines", {
   files: {

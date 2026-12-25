@@ -11,6 +11,10 @@ use crate::ir::ModuleId;
 use crate::ir::generated::{DiagnosticSeverity, UserDiagnosticKind, Witness};
 use crate::report::{ModuleLocator, ModuleOrigin, SourceTexts};
 
+fn is_about_locked_builtin(record: &UserDiagnosticRecord) -> bool {
+    record.kind.code() == UserDiagnosticKind::LockedBuiltinWriteMayRun.code()
+}
+
 fn is_about_load_by_unknown_name(record: &UserDiagnosticRecord) -> bool {
     matches!(
         record.kind,
@@ -134,11 +138,17 @@ impl Diagnostics {
             }
             Effect::StopsBuild | Effect::Warns | Effect::WithdrawsTrust => {}
         }
+        let (text, note) = match bun_core::strings::split_once_char(text, b'\n') {
+            Some((text, note)) if is_about_locked_builtin(record) => (text, Some(note)),
+            _ => (text, None),
+        };
         let reported = new_driver_diagnostic(kind.code(), severity.category(), text.to_vec(), &[]);
-        let reported = match position {
+        let mut reported = match position {
             Some(position) => locator.locate(position, reported),
             None => reported,
         };
+        let note = note.map(|it| new_driver_diagnostic(0, severity.category(), it.to_vec(), &[]));
+        reported.related.extend(note);
         self.add_message(kind.code(), to_log_message(&reported, severity));
     }
 }

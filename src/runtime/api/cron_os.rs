@@ -274,7 +274,7 @@ impl OsJob {
             let found = bun_which::which(path, b"", b"schtasks");
             (
                 found.ok_or("Could not find 'schtasks' in PATH")?,
-                vm.env_loader().map.to_envp(),
+                vm.latest_env_loader().map.to_envp(),
             )
         };
         let options = SpawnOptions {

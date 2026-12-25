@@ -1,0 +1,23 @@
+[package]
+name = "versus"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+crossbeam-channel = "0.5"
+foldhash = "0.2"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+memchr = "2"
+mimalloc = "0.1"
+papaya = "0.2"
+rayon = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"

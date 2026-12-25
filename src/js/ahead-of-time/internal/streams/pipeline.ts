@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/pipeline.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 666cd503a1ca0d3ec0e2acfd00c8861aa4d026d815da69e6a265da31e79b1b49.
+// Written against that file with the SHA-256 378374feff04c57a0a51b5c111042226f8a68b2015e3088c7cd0782b3b88da77.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Ported from https://github.com/mafintosh/pump with
@@ -28,6 +28,8 @@ const { isReadableState } = require("internal/streams/state");
 
 const SymbolAsyncIterator: typeof Symbol.asyncIterator = Symbol.asyncIterator;
 const ArrayIsArray = Array.isArray;
+const isOfAnotherThread = USES_THREADS ? require("internal/threads").isOfAnotherThread : (undefined as never);
+const refusesThisThread = USES_THREADS ? require("internal/threads").refusesThisThread : (undefined as never);
 const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const SymbolDispose: typeof Symbol.dispose = Symbol.dispose;
 
@@ -86,7 +88,7 @@ function areControllersAsBuilt(): boolean {
     isAbortedOfSignalsAsBuilt()
   ))
     return false;
-  if (Controller === undefined) {
+  if (Controller === undefined || (USES_THREADS && (!signalOfController || !abortController))) {
     Controller = AbortController;
     signalOfController = ObjectGetOwnPropertyDescriptor(Controller.prototype, "signal")!.get;
     abortController = Controller.prototype.abort;
@@ -153,6 +155,7 @@ async function pumpToNode(
   let onresolve: (() => void) | null = null;
 
   const resume = (err?: Error | null) => {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(resume, err)) return;
     if (err) {
       error = err;
     }
@@ -163,6 +166,7 @@ async function pumpToNode(
       callback();
     }
   };
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(resume);
 
   const wait = () =>
     new Promise<void>((resolve, reject) => {
@@ -188,12 +192,14 @@ async function pumpToNode(
     }
 
     for await (const chunk of iterable) {
+      if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
       if (!writable.write!(chunk)) {
         await wait();
       }
     }
 
     if (end) {
+      if (USES_THREADS && refusesThisThread(writable)) await require("internal/threads").returnToThreadOf(resume);
       writable.end!();
       await wait();
     }
@@ -220,10 +226,12 @@ async function pumpToWeb(
   const writer = writable.getWriter();
   try {
     for await (const chunk of readable) {
+      if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
       await writer.ready;
       writer.write(chunk).catch(() => {});
     }
 
+    if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
     await writer.ready;
 
     if (end) {
@@ -232,6 +240,7 @@ async function pumpToWeb(
 
     finish();
   } catch (err) {
+    if (USES_THREADS && isOfAnotherThread(finish)) await require("internal/threads").returnToThreadOf(finish);
     try {
       await writer.abort(err);
       finish(err as Error);
@@ -253,6 +262,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
   if (streams.length < 2) {
     throw $ERR_MISSING_ARGS("streams");
   }
+  if (USES_THREADS) require("internal/threads").checkPipeline(streams);
 
   let ac: AbortController | undefined;
   let signal: AbortSignal | undefined;
@@ -293,12 +303,16 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
   let finishCount = 0;
 
   function finish(err?: Error | null) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
     finishImpl(err, --finishCount === 0);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finish);
 
   function finishOnlyHandleError(err?: Error | null) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finishOnlyHandleError, err)) return;
     finishImpl(err, false);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(finishOnlyHandleError);
 
   function finishImpl(err?: Error | null, final?: boolean) {
     if (err && (!error || error.code === "ERR_STREAM_PREMATURE_CLOSE" || error.name === "AbortError")) {
@@ -407,7 +421,7 @@ function pipelineImpl(streams, callback: PipelineCallback, opts?: PipelineOption
         const then: Then = ret?.then;
         if (typeof then === "function") {
           finishCount++;
-          then.$call(
+          (USES_THREADS ? require("internal/threads").withHandlersOnThisThread(then) : then).$call(
             ret,
             val => {
               value = val;

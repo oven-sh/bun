@@ -375,6 +375,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
     );
+    argv.flag("--useJSThreads", bun_core::js_threads::is_requested());
     opts.flags_for_workers
         .iter()
         .for_each(|flag| argv.push(flag));
@@ -591,13 +592,13 @@ fn run_files(
         let first_last = FirstLast {
             first: true,
             last: true,
+            may_end_run: true,
         };
         if let Err(err) = TestCommand::run(reporter, vm, path, first_last) {
             test_command::handle_top_level_test_error_before_javascript_start(&err);
         }
         if vm.test_isolation_enabled.get() {
-            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
-            vm.swap_global_for_test_isolation();
+            TestCommand::swap_global(reporter, vm);
             reporter
                 .jest
                 .bun_test_root
@@ -733,6 +734,7 @@ pub(crate) fn run_as_worker(
     ctx: Command::Context,
 ) -> ! {
     vm.test_isolation_enabled.set(ctx.test_options.isolate);
+    vm.may_have_retired_realms.set(ctx.test_options.isolate);
     vm.test_isolation_state
         .shares_global
         .set(crate::cli::run_compiled::test_files_share_global(ctx));

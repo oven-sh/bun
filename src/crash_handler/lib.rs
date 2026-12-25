@@ -796,6 +796,8 @@ mod draft {
     /// This function is invoked when a crash happens. A crash is classified in `CrashReason`.
     #[cold]
     pub fn crash_handler(reason: CrashReason<'_>, seed: TraceSeed<'_>) -> ! {
+        // Shared slabs have a lock, whose holder may be waiting for one that this thread crashed with.
+        bun_alloc::mimalloc::mi_thread_stop_sharing_slabs();
         if cfg!(debug_assertions) {
             Output::disable_scoped_debug_writer();
         }
@@ -1894,6 +1896,7 @@ mod draft {
     #[cold]
     #[inline(never)]
     fn rust_panic_hook(info: &std::panic::PanicHookInfo<'_>) {
+        bun_alloc::mimalloc::mi_thread_stop_sharing_slabs();
         // Re-entry guard: if the hook itself panics (formatter, write, …), the
         // recursive entry sees stage>0, prints a one-liner, and returns so the
         // inner unwind tears the process down rather than looping.

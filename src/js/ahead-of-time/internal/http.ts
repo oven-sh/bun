@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c4f873b1a7f9049bdd75c6dce36d6d8d2afa9c7e4d469da4535e4580135809ff.
+// Written against that file with the SHA-256 2eff818c91d995cb1e2bb8de6aae71869327798e3140c7f49c86f119083af9e2.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -520,6 +520,7 @@ declare global {
 let utcCache: string | undefined;
 let utcCacheSecond = -1;
 function utcDate() {
+  if (USES_THREADS && require("internal/threads").onSpawnedThread()) return new Date(Date.now()).toUTCString();
   const now = Date.now();
   const second = Math.floor(now / 1000);
   if (second !== utcCacheSecond) {

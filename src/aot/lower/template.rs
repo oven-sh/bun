@@ -4,10 +4,10 @@ use smallvec::SmallVec;
 
 use super::call::Arguments;
 use super::expression::Tail;
-use super::scope::ScopeSlot;
+use super::scope::{BindingRef, ScopeSlot};
 use super::{FunctionLowering, module};
-use crate::ir::ValueId;
 use crate::ir::generated::TemplateString;
+use crate::ir::{TypeTable, ValueId};
 
 pub(in crate::lower) fn lower_template_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
@@ -69,9 +69,13 @@ fn get_template_object_of_run(
     lowering.builder.write_variable(result, held);
     lowering.jump(join);
     lowering.continue_in(first_use);
-    let made = emit_template_object(lowering, expression);
-    lowering.set_slot(scope, slot, made);
-    lowering.builder.write_variable(result, made);
+    let mut object = emit_template_object(lowering, expression);
+    lowering.set_slot(scope, slot, object);
+    if (lowering.file).keeps_first_object(BindingRef::Slot(scope, slot)) {
+        let kept = lowering.get_slot(scope, slot);
+        object = lowering.emit_first_object(kept, TypeTable::UNDEFINED, object);
+    }
+    lowering.builder.write_variable(result, object);
     lowering.jump(join);
     lowering.continue_in(join);
     lowering.builder.read_variable(result)

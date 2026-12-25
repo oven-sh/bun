@@ -229,9 +229,9 @@ enum class CommonStringsForRust : uint8_t {
     fetchBasic = 33,
 };
 
-static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust commonString)
+static JSC::JSValue toJS(JSC::VM& vm, CommonStringsForRust commonString)
 {
-    auto& commonStrings = Bun::commonStrings(globalObject->vm());
+    auto& commonStrings = Bun::commonStrings(vm);
     switch (commonString) {
     case CommonStringsForRust::IPv4:
         return commonStrings.IPv4String();
@@ -246,7 +246,7 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
     case CommonStringsForRust::ipv6Lower:
         return commonStrings.ipv6LowerString();
     case CommonStringsForRust::fetchDefault:
-        return globalObject->vm().smallStrings.defaultString();
+        return vm.smallStrings.defaultString();
     case CommonStringsForRust::fetchError:
         return commonStrings.fetchErrorString();
     case CommonStringsForRust::fetchInclude:
@@ -310,7 +310,7 @@ static JSC::JSValue toJS(Zig::GlobalObject* globalObject, CommonStringsForRust c
 
 extern "C" JSC::EncodedJSValue Bun__CommonStringsForRust__toJS(CommonStringsForRust commonString, Zig::GlobalObject* globalObject)
 {
-    return JSValue::encode(toJS(globalObject, commonString));
+    return JSValue::encode(toJS(globalObject->vm(), commonString));
 }
 
 // `object[commonString]`, without a StringImpl and an atom-table probe per call:
@@ -323,7 +323,7 @@ extern "C" JSC::EncodedJSValue Bun__CommonStringsForRust__getProperty(JSC::Encod
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSObject* object = JSValue::decode(encodedObject).getObject();
     ASSERT(object);
-    auto identifier = JSC::asString(toJS(globalObject, commonString))->toIdentifier(globalObject);
+    auto identifier = JSC::asString(toJS(vm, commonString))->toIdentifier(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, JSC::PropertyName(identifier))));
 }

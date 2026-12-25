@@ -1,5 +1,7 @@
 use core::cell::Cell;
 
+use bun_core::js_threads::SeatId;
+
 use crate::EventLoopCtx;
 use crate::js_vm_ctx;
 
@@ -10,24 +12,25 @@ pub struct KeepAlive {
     status: Cell<Status>,
 }
 
+/// Any other value is the [`SeatId`] of the loop that is being kept alive.
 #[derive(Copy, Clone, PartialEq, Eq, Default)]
-enum Status {
-    Active,
-    #[default]
-    Inactive,
-    Done,
+struct Status(u32);
+
+impl Status {
+    const INACTIVE: Self = Self(0);
+    const DONE: Self = Self(1);
 }
 
 impl KeepAlive {
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.status.get() == Status::Active
+        self.status.get().0 > Status::DONE.0
     }
 
     /// Make calling ref() on this poll into a no-op.
     pub fn disable(&self) {
         self.unref(js_vm_ctx());
-        self.status.set(Status::Done);
+        self.status.set(Status::DONE);
     }
 
     pub fn init() -> KeepAlive {
@@ -36,29 +39,29 @@ impl KeepAlive {
 
     /// Prevent a poll from keeping the process alive.
     pub fn unref(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Active {
+        if !self.is_active() {
             return;
         }
-        self.status.set(Status::Inactive);
-        event_loop_ctx.loop_unref();
+        let seat = SeatId(self.status.replace(Status::INACTIVE).0);
+        seat.visit(move || event_loop_ctx.loop_unref());
     }
 
     /// Prevent a poll from keeping the process alive on the next tick.
     pub fn unref_on_next_tick(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Active {
+        if !self.is_active() {
             return;
         }
-        self.status.set(Status::Inactive);
+        let seat = SeatId(self.status.replace(Status::INACTIVE).0);
         // vm.pending_unref_counter +|= 1;
-        event_loop_ctx.increment_pending_unref_counter();
+        seat.visit(move || event_loop_ctx.increment_pending_unref_counter());
     }
 
     /// Allow a poll to keep the process alive.
     pub fn ref_(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Inactive {
+        if self.status.get() != Status::INACTIVE {
             return;
         }
-        self.status.set(Status::Active);
+        self.status.set(Status(SeatId::current().0));
         event_loop_ctx.loop_ref();
     }
 

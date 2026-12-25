@@ -688,6 +688,7 @@ JSString* JSX509Certificate::fingerprint512(JSGlobalObject* globalObject)
 }
 JSUint8Array* JSX509Certificate::raw(JSGlobalObject* globalObject)
 {
+    CellLocker locker { this };
     if (auto* cached = m_raw.get())
         return cached;
     VM& vm = globalObject->vm();
@@ -711,6 +712,7 @@ JSValue JSX509Certificate::subjectAltName(JSGlobalObject* globalObject)
 }
 JSObject* JSX509Certificate::publicKey(JSGlobalObject* globalObject)
 {
+    CellLocker locker { this };
     if (auto* cached = m_publicKey.get())
         return cached;
     VM& vm = globalObject->vm();

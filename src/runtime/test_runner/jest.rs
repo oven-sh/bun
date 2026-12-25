@@ -1,4 +1,5 @@
 use core::cell::{Cell, RefCell};
+use core::sync::atomic::Ordering;
 use bun_core::fmt::PushFmt as _;
 
 use crate::cli::test_command::ReportersConfig;
@@ -566,6 +567,12 @@ pub(crate) fn return_undefined() {}
 /// Reached only from `node:test`, through `$bindgen` rather than the
 /// public `bun:test` module object, whenever a node:test API registers something. Returns 0 outside `bun test`.
 pub(crate) fn file_generation() -> u32 {
+    if jsc::js_threads::enabled() {
+        let vm = VirtualMachine::get();
+        if vm.is_js_thread() && vm.js_thread_group().is_some_and(|group| group.root_is_main_thread()) {
+            return bun_test::FILE_GENERATION_FOR_THREADS.load(Ordering::Acquire);
+        }
+    }
     Jest::runner().map_or(0, |runner| {
         runner.node_test_used.set(true);
         runner.bun_test_root.file_generation.get()
@@ -591,6 +598,7 @@ pub(crate) fn node_test_mark_result(todo: bool, done: JsLocal<'_>) {
         return;
     }
     if let Some(sequence) = dcb.running_sequence(&buntest) {
+        sequence.will_excuse_errors();
         sequence.set_result_if_pending(if todo { ExecResult::Todo } else { ExecResult::Skip });
     }
 }
@@ -616,6 +624,9 @@ pub(crate) mod on_unhandled_rejection {
                     if sequence.test_entry != Some(entry)
                         // An expected failure has to come from the test's own callback, not from a stray rejection.
                         || matches!(mode, ScopeMode::Failing | ScopeMode::Fails)
+                        || (sequence.may_hide_earlier_error.get()
+                            && jsc_vm.may_be_reporting_for_js_thread()
+                            && rejection.to_error().unwrap_or(rejection).encoded() != sequence.error_of_skip.get())
                     {
                         // mark errors in hooks as 'unhandled error between tests'
                         current_state_data = RefDataValue::Start;

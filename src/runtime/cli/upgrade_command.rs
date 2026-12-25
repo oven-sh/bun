@@ -153,6 +153,7 @@ pub(crate) struct UpgradeCommand;
 impl UpgradeCommand {
     const DEFAULT_GITHUB_HEADERS: &'static [u8] = b"Acceptapplication/vnd.github.v3+json";
 
+    #[optimize(size)]
     pub(crate) fn get_latest_version<const SILENT: bool>(
         env_loader: &mut DotEnv::Loader,
         refresher: &mut Progress::Progress,
@@ -496,6 +497,7 @@ impl UpgradeCommand {
     }
 
     /// Returns the exit code.
+    #[optimize(size)]
     fn _exec(ctx: Command::Context) -> crate::Result<u32> {
         HTTP::http_thread::init(&Default::default());
 

@@ -615,6 +615,7 @@ let statusConnectionHeaderWarned = false;
 let statusMessageWarned = false;
 function statusMessageWarn() {
   if (statusMessageWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("statusMessage")) return;
     process.emitWarning("Status message is not supported by HTTP/2 (RFC7540 8.1.2.4)", "UnsupportedWarning");
     statusMessageWarned = true;
   }
@@ -622,6 +623,7 @@ function statusMessageWarn() {
 
 function connectionHeaderMessageWarn() {
   if (statusConnectionHeaderWarned === false) {
+    if (USES_THREADS && require("internal/threads").hasWarned("connection")) return;
     process.emitWarning(
       "The provided connection header is not valid, " +
         "the value will be dropped from the header and " +
@@ -812,6 +814,7 @@ class Http2ServerResponse extends Stream {
     this[kTrailers] = Object.create(null);
     this[kStream] = stream;
     stream[kResponse] = this;
+    if (USES_THREADS) (this as any).$owningThread = require("internal/threads").becomeOwner();
     this.writable = true;
     this.req = stream[kRequest];
     stream.on("drain", onStreamDrain);
@@ -1276,6 +1279,7 @@ class Http2ServerResponse extends Stream {
     return this.writeInformation(HTTP_STATUS_EARLY_HINTS, headers);
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2ServerResponse.prototype.write);
 
 function onServerStream(Http2ServerRequest, Http2ServerResponse, stream, headers, flags, rawHeaders) {
   const server = this;
@@ -1950,6 +1954,7 @@ function makeHttp2Ping(callback) {
 function cancelPendingPings(callbacks): void {
   if (!callbacks) return;
   const err = $ERR_HTTP2_PING_CANCEL();
+  if (USES_THREADS) require("internal/threads").excuseIfThreadIsEnding(err);
   for (let i = 0; i < callbacks.length; i++) {
     process.nextTick(callbacks[i][0], err);
   }
@@ -3120,6 +3125,7 @@ class Http2Stream extends (Duplex as Http2StreamBase) {
     }
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Http2Stream.prototype.write);
 class ClientHttp2Stream extends Http2Stream {
   declare authority: string | undefined;
   headersSent = true;
@@ -4530,6 +4536,8 @@ class ServerHttp2Session extends Http2Session {
   }
   #onError(error: Error) {
     this.#parser?.readHeldInput();
+    if (USES_THREADS && require("internal/threads").wasCutOff(this[bunHTTP2Socket]))
+      return onCutOff(this, this.#parser, error);
     // Node's socketOnError reads `const session = this[kSession]` and does
     // nothing when it is undefined: destroying the session detaches it from the
     // socket, so a transport error that lands afterwards (the peer's RST racing
@@ -4986,6 +4994,11 @@ let sessionHasPendingWrite = false;
 function checkStreamWritePending(stream: Http2Stream) {
   if (stream.writableLength > 0) sessionHasPendingWrite = true;
 }
+function hasPendingWrite(parser: { forEachStream(callback: (stream: Http2Stream) => void): void }) {
+  let found = false;
+  parser.forEachStream(stream => void (found ||= stream.writableLength > 0));
+  return found;
+}
 // node setStreamTimeout (lib/internal/stream_base_commons.js): a session or stream owns an unref'd idle
 // timer stored under kTimeout; activity (inbound frames, writes) refreshes it.
 function setIdleTimeout(this: any, msecs, callback, session, onExpired) {
@@ -5064,13 +5077,19 @@ function sessionTimerExpired(session: Http2Session) {
       session[kTimeout]?.refresh();
       return;
     }
-    sessionHasPendingWrite = false;
-    parser.forEachStream(checkStreamWritePending);
+    if (!USES_THREADS) {
+      sessionHasPendingWrite = false;
+      parser.forEachStream(checkStreamWritePending);
+    }
     // Bytes still queued natively (flow-control or socket backpressure). A change since the
     // previous expiry means the pending writes are draining (or growing) — not an idle session.
     const nativeBuffered = parser.bufferSize();
     const previousBuffered = session[kTimeoutBytesSnapshot] ?? 0;
-    if (sessionHasPendingWrite || nativeBuffered > 0 || previousBuffered > 0) {
+    if (
+      (USES_THREADS ? hasPendingWrite(parser) : sessionHasPendingWrite) ||
+      nativeBuffered > 0 ||
+      previousBuffered > 0
+    ) {
       if (nativeBuffered !== previousBuffered) {
         session[kTimeoutBytesSnapshot] = nativeBuffered;
         session[kTimeout]?.refresh();
@@ -5157,7 +5176,24 @@ function settleUnreadClosedStreams(
     stream.destroy(error != null && stream.listenerCount("error") > 0 ? error : undefined);
   }
 }
+function onCutOff(session: Http2Session, parser: any, error: Error) {
+  if (session.destroyed || session.listenerCount("error") === 0) return;
+  // First, or a destroy() by the listener would end them as if they were whole.
+  parser?.forEachStream(streamCancel);
+  session.emit("error", error);
+}
 function streamCancel(stream: Http2Stream) {
+  if (USES_THREADS) {
+    // close() would end the readable side as if it were whole.
+    const socket = stream[bunHTTP2Session]?.[bunHTTP2Socket];
+    if (!stream.closed && require("internal/threads").wasCutOff(socket)) {
+      const error = streamErrorFromCode(NGHTTP2_CANCEL);
+      if (require("internal/threads").excuseIfQuiet(socket, error)) stream.once("error", () => {});
+      const request = stream[kRequest];
+      if (request && !request._readableState.ended) request._readableState.errored ??= error;
+      return void stream.destroy(error);
+    }
+  }
   stream.close(NGHTTP2_CANCEL);
 }
 function writeToClosedTransport(session: Http2Session, socket: TLSSocket | Socket | null | undefined) {
@@ -5615,6 +5651,7 @@ class ClientHttp2Session extends Http2Session {
     this.#parser?.readHeldInput();
     const parser = this.#parser;
     const err = this.connecting ? $ERR_SOCKET_CLOSED() : null;
+    if (USES_THREADS && err) require("internal/threads").excuseIfQuiet(this[bunHTTP2Socket], err);
     // Read before streamCancel, which can close the last open stream.
     const closedAndIdle = this.#isClosedAndIdle();
     const unread = unreadClosedStreams(parser);
@@ -5634,6 +5671,8 @@ class ClientHttp2Session extends Http2Session {
   }
   #onError(error: Error) {
     this.#parser?.readHeldInput();
+    if (USES_THREADS && require("internal/threads").wasCutOff(this[bunHTTP2Socket]))
+      return onCutOff(this, this.#parser, error);
     // See the client session's #onError: Node's socketOnError is a no-op once
     // the session has been detached from the socket, so a transport error that
     // races our own teardown is not re-reported.
@@ -5785,6 +5824,7 @@ class ClientHttp2Session extends Http2Session {
 
   constructor(url: string | URL, options?: Http2ConnectOptions, listener?: (...args: any[]) => void) {
     super();
+    if (USES_THREADS) require("internal/threads").takeOwnership(this);
 
     if (typeof options === "function") {
       listener = options;
@@ -6015,6 +6055,7 @@ class ClientHttp2Session extends Http2Session {
     this.#pendingRequests = null;
     if (pendingRequests === null || pendingRequests.size === 0) return;
     const cancelError = createPendingStreamCancelError(error);
+    if (USES_THREADS) require("internal/threads").excuseIfQuiet(this[bunHTTP2Socket], cancelError);
     const sessionCode = this[kGoawayCode] || code;
     for (const req of pendingRequests) {
       if (!req.destroyed) {
@@ -6146,6 +6187,7 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "An HTTP/2 session");
     // Set once a stream id was allocated.
     let allocated = false;
     try {

@@ -1055,6 +1055,7 @@ impl<'a> Repl<'a> {
     fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: &jsc::JSPromise) -> bool {
         use core::sync::atomic::Ordering;
         SIGINT_DURING_WAIT.store(false, Ordering::Release);
+        vm.wake_when_settled(promise);
         while promise.status() == PromiseStatus::Pending {
             if SIGINT_DURING_WAIT.swap(false, Ordering::AcqRel) {
                 return true;
@@ -2133,6 +2134,7 @@ impl<'a> Repl<'a> {
     // Main Loop
     // ========================================================================
 
+    #[optimize(size)]
     pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
         self.vm = vm;
         if let Some(v) = vm {

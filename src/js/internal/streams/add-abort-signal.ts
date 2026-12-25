@@ -44,6 +44,7 @@ function addAbortSignalNoValidate(signal: AbortSignal, stream) {
           $webStreamControllerError(stream, error);
         }
       };
+  if (USES_THREADS) require("internal/threads").followSignal(signal);
   if (signal.aborted) {
     onAbort();
   } else {

@@ -206,6 +206,24 @@ fn what_a_late_site_may_run_is_exposed() {
 }
 
 #[test]
+fn an_import_call_on_a_thread_may_find_a_commonjs_file_half_done() {
+    let files = [
+        ("main.cjs", "import('./a.cjs');"),
+        ("a.cjs", "exports.x = console.log();"),
+    ];
+    with_graph(&files, |_, input| {
+        let input = &BindInput {
+            may_use_threads: true,
+            ..*input
+        };
+        let scans = scan_files(input);
+        let modules = collect_modules(input, &scans);
+        let (order, _) = compute_order(input, &scans, &modules);
+        assert!(order.half(ModuleRef::File(file_named(input, "a.cjs"))));
+    });
+}
+
+#[test]
 fn an_import_call_never_finds_a_commonjs_file_half_done() {
     let a = ("a.cjs", "require('./b.cjs');");
     let b = ("b.cjs", "exports.x = console.log();");

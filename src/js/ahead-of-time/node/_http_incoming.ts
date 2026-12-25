@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_incoming.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 0601ed46ce3973ebec520c64eadd595b04843541b17771c1f1978fe95759caac.
+// Written against that file with the SHA-256 2ad024c093cf85a072cd3a26462ac960941c051e1358db30b6b96f853c8eec03.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_incoming"
@@ -29,6 +29,10 @@ const {
   asyncContext,
   ticksAreUnseen,
 } = require("internal/process/next_tick_queue");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
+const currentThread = USES_THREADS ? require("internal/threads").currentThread : (undefined as never);
+const noTickWaits = USES_THREADS ? require("internal/threads").noTickWaits : (undefined as never);
 
 const http = require("internal/http");
 const {
@@ -247,6 +251,7 @@ function IncomingMessage(
   nativeSocket: $Node.HttpServerSocket | undefined = undefined,
   nativeHighWaterMark: number | undefined = undefined,
 ) {
+  if (USES_THREADS) this.$owningThread = becomeOwner();
   const isFromNativeServer = socket === kMadeOverHandle;
   const isUnreadFromNativeServer =
     isFromNativeServer &&
@@ -631,6 +636,7 @@ const incomingMessageRead = function _read(this: $Node.IncomingMessage, _n: numb
   }
 
   // Native server path.
+  if (USES_THREADS) checkOwner(this, "A stream");
   resumeConnection(this);
 
   if (this[eofInProgress]) {
@@ -950,6 +956,37 @@ function matchKnownFields(field: string, lowercased?: boolean): string {
   return matchKnownFields(field.toLowerCase(), true);
 }
 
+// What matchKnownFields() leaves in `matchedFieldFlag` when it answers `field`, which another thread may have overwritten.
+function flagOfField(field: string) {
+  switch (field) {
+    case "age":
+    case "host":
+    case "from":
+    case "etag":
+    case "server":
+    case "referer":
+    case "expires":
+    case "location":
+    case "user-agent":
+    case "retry-after":
+    case "content-type":
+    case "max-forwards":
+    case "authorization":
+    case "last-modified":
+    case "content-length":
+    case "if-modified-since":
+    case "proxy-authorization":
+    case "if-unmodified-since":
+      return kFieldUnique;
+    case "cookie":
+      return kFieldCookie;
+    case "set-cookie":
+      return kFieldSetCookie;
+    default:
+      return kFieldList;
+  }
+}
+
 // Add the given (field, value) pair to the message
 //
 // Per RFC2616, section 4.2 it is acceptable to join multiple instances of the
@@ -966,7 +1003,7 @@ function matchKnownFields(field: string, lowercased?: boolean): string {
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;
 function _addHeaderLine(this: $Node.IncomingMessage, field: string, value: string, dest: $Node.IncomingHttpHeaders) {
   field = matchKnownFields(field);
-  const flag = matchedFieldFlag;
+  const flag = USES_THREADS ? flagOfField(field) : matchedFieldFlag;
   if (flag === kFieldList || flag === kFieldCookie) {
     // Make a delimited list
     if (typeof dest[field] === "string") {
@@ -1024,6 +1061,7 @@ const dump = function _dump(this: $Node.IncomingMessage) {
     // If there is buffered data, it may trigger 'data' events.
     // Remove 'data' event listeners explicitly.
     this.removeAllListeners("data");
+    if (USES_THREADS) checkOwner(this, "A stream");
     if (endsUnwatched(this)) return;
     // ondata stays armed: it drops the chunks and still delivers the last one, which completes the request.
     if (this._readableState.ended && !this.destroyed && this.readableLength === 0) this.read(0);
@@ -1158,7 +1196,7 @@ function resumeUnwatched(req: $Node.IncomingMessage, state: $Node.ReadableState)
     return finishResume(req, state);
   }
   state[kState] = kFlagsReading | 0;
-  if (ring.read === ring.write) endUnwatched(req);
+  if (USES_THREADS ? noTickWaits() : ring.read === ring.write) endUnwatched(req);
   else enqueueTick1(endUnwatched, req);
 }
 
@@ -1194,7 +1232,7 @@ function endUnwatched(req: $Node.IncomingMessage) {
     queueTick3(destroyUnwatched, req, state, undefined);
     throw error;
   }
-  if (ring.read === ring.write && ticksAreUnseen()) destroyUnwatched(req, state, held);
+  if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnseen()) destroyUnwatched(req, state, held);
   else queueTick3(destroyUnwatched, req, state, held);
 }
 
@@ -1349,7 +1387,8 @@ function closeUnwatched(self: $Node.IncomingMessage) {
   if (ProcessNextTick !== originalNextTick) {
     ("unlikely");
     ProcessNextTick(emitCloseUnwatched, self);
-  } else if (ring.read === ring.write && ticksAreUnhooked()) emitCloseAsked(self, state);
+  } else if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnhooked())
+    emitCloseAsked(self, state);
   else enqueueTick1(emitCloseUnwatched, self);
 }
 
@@ -1373,10 +1412,11 @@ function emitCloseAsked(req: $Node.IncomingMessage, state: $Node.ReadableState) 
 }
 
 function takeCloseTick(req: $Node.IncomingMessage): boolean {
-  const tick = ring.read!;
+  const ticks = USES_THREADS ? currentThread().ring : ring;
+  const tick = ticks.read!;
   if (
-    tick === ring.write ||
-    tick.next !== ring.write ||
+    tick === ticks.write ||
+    tick.next !== ticks.write ||
     tick.callback !== closeUnwatched ||
     tick.first !== req ||
     ProcessNextTick !== originalNextTick ||
@@ -1394,7 +1434,7 @@ function takeCloseTick(req: $Node.IncomingMessage): boolean {
   if (!(IS_COMPILED_AHEAD_OF_TIME && isPlainReadableState(state))) return false;
   if (!isCloseUnheard(req)) return false;
   state[kState] |= kClosed | kCloseEmitted;
-  ring.read = tick.next;
+  ticks.read = tick.next;
   tick.callback = undefined;
   tick.frame = undefined;
   tick.first = undefined;
@@ -1697,7 +1737,7 @@ function endBody(req: $Node.IncomingMessage, state: $Node.ReadableState) {
     return releaseParserOnNextTick(req);
   }
   state[kState] = (flags & kDecoding) | kBodyEnded;
-  if (ring.read === ring.write && ticksAreUnseen()) {
+  if ((USES_THREADS ? noTickWaits() : ring.read === ring.write) && ticksAreUnseen()) {
     try {
       releaseParserOnNextTick(req);
     } catch (error) {
@@ -1763,13 +1803,14 @@ function destroyEndedRequest(state: $Node.ReadableState, stream: $Node.Readable)
     closeAsDestroyDoes(req, state);
     return true;
   }
-  const tick = ring.read!;
+  const ticks = USES_THREADS ? currentThread().ring : ring;
+  const tick = ticks.read!;
   if (
-    tick !== ring.write &&
-    tick.next === ring.write &&
+    tick !== ticks.write &&
+    tick.next === ticks.write &&
     tick.callback === clearServerParserIncoming &&
     tick.second === req &&
-    tick.frame === $getInternalField(asyncContext, 0)
+    tick.frame === $getInternalField(USES_THREADS ? $asyncContext : asyncContext, 0)
   ) {
     tick.callback = releaseParserThenClose;
   } else {

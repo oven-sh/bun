@@ -146,6 +146,7 @@ function validateStringArray(value: string[], name: string) {
 
 // Internal reference to the MockTimers class inside MockDate
 let kMock: symbol;
+if (USES_THREADS) kMock = Symbol("MockTimers");
 // Initial epoch to which #now should be set to
 const kInitialEpoch = 0;
 

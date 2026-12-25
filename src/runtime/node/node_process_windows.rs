@@ -53,7 +53,11 @@ extern "C" fn Bun__Process__getParentId() -> i32 {
     windows::parent_process_id().map_or(-1, |id| id as i32)
 }
 
+/// Zero, or the libuv number of the error, which `createSystemError` takes on Windows.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: bun_core::ffi::FfiSlice<'_>) -> bool {
-    bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes.as_slice()).is_ok()
+extern "C" fn Bun__Process__writeAllToStdio(fd: i32, bytes: bun_core::ffi::FfiSlice<'_>) -> i32 {
+    match bun_sys::write_all_to_stdio(bun_sys::Fd::from_crt(fd), bytes.as_slice()) {
+        Ok(()) => 0,
+        Err(err) => err.js_errno(),
+    }
 }

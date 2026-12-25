@@ -12,8 +12,9 @@
 use core::cell::{Cell, OnceCell, UnsafeCell};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering, fence};
 
+use bun_core::js_threads::SeatId;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_io as Async;
 use bun_ptr::VecCellExt as _;
@@ -94,10 +95,11 @@ pub struct EventLoop {
     pub(crate) holds_forever_poll: Cell<bool>,
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
-    /// embedded loop, a private one for a spawnSync loop.
-    uws_loop: &'static uws::Loop,
+    /// embedded loop, a private one for a spawnSync loop. It changes when the VM
+    /// changes its poller. `wakeup` loads it on any thread.
+    uws_loop: AtomicPtr<uws::Loop>,
 
-    entered_event_loop_count: Cell<isize>,
+    pub(crate) entered_event_loop_count: Cell<isize>,
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
     /// `fetch` can start and finish within one iteration. Atomic because a Worker may read it.
     task_drains: AtomicU64,
@@ -137,7 +139,7 @@ impl EventLoop {
             virtual_machine: vm,
             holds_forever_poll: Cell::new(false),
             deferred_tasks: DeferredTaskQueue::DeferredTaskQueue::default(),
-            uws_loop,
+            uws_loop: AtomicPtr::new(core::ptr::from_ref(uws_loop).cast_mut()),
             entered_event_loop_count: Cell::new(0),
             task_drains: AtomicU64::new(0),
             concurrent_ref: AtomicI32::new(0),
@@ -224,22 +226,28 @@ impl Stopped {
 
 /// Keeps the event loop of this thread's VM alive while it is active.
 #[derive(Default)]
-pub struct EventLoopKeepAlive(Cell<bool>, PhantomData<*const ()>);
+pub struct EventLoopKeepAlive(Cell<Option<SeatId>>, PhantomData<*const ()>);
 
 impl EventLoopKeepAlive {
     pub fn is_active(&self) -> bool {
-        self.0.get()
+        self.0.get().is_some()
     }
 
     pub fn set_active(&self, is_active: bool) {
-        if self.0.replace(is_active) == is_active {
+        if self.is_active() == is_active {
             return;
         }
         let event_loop = VirtualMachine::get().event_loop();
-        if is_active {
-            event_loop.ref_keep_alive();
-        } else {
-            event_loop.unref_keep_alive();
+        match self.0.replace(is_active.then(SeatId::current)) {
+            None => event_loop.ref_keep_alive(),
+            Some(seat) => seat.visit(move || event_loop.unref_keep_alive()),
+        }
+    }
+
+    /// Unless it is active already. The ref stays on its event loop, which need not be that of the current Thread.
+    pub(crate) fn take_over(&self, other: &Self) {
+        if !self.is_active() {
+            self.0.swap(&other.0);
         }
     }
 }
@@ -452,7 +460,7 @@ impl EventLoop {
     ) -> Result<(), Stopped> {
         // Hoist the VM backref once. LLVM can't CSE the field
         // load across the FFI calls below (`release_weak_refs`, `JSC__JSGlobalObject__drainMicrotasks`,
-        // `deferred_tasks.run`), so each `self.vm_ref()` re-loaded
+        // `deferred_tasks.run_pass`), so each `self.vm_ref()` re-loaded
         // `self.virtual_machine` from memory (5× per call, ~2×/request).
         let vm = self.vm_ref();
 
@@ -493,9 +501,9 @@ impl EventLoop {
             _ => unreachable!(),
         }
 
-        {
+        if self.deferred_tasks.begin_pass() {
             let _inside = vm.is_inside_deferred_task_queue.raise_for_scope();
-            self.deferred_tasks.run();
+            self.deferred_tasks.run_pass();
         }
 
         // Drain again, or the microtasks that JS queued wait for the next event and are lost if the loop exits first.
@@ -678,6 +686,10 @@ impl EventLoop {
     }
 
     pub fn tick_concurrent_with_count(&self) -> usize {
+        if crate::js_threads::enabled() && !crate::js_threads::runner::will_run_tasks(self.vm_ref())
+        {
+            return 0;
+        }
         self.apply_concurrent_ref_delta();
 
         if let Some(signal_handler) = self.signal_handler.get() {
@@ -717,7 +729,15 @@ impl EventLoop {
 
     /// The uws loop this `EventLoop` runs on.
     pub fn uws_loop(&self) -> &'static uws::Loop {
-        self.uws_loop
+        // SAFETY: always from a `&'static`.
+        unsafe { &*self.uws_loop.load(Ordering::Acquire) }
+    }
+
+    pub(crate) fn set_uws_loop(&self, loop_: &'static uws::Loop) {
+        // Another thread can use a new loop as soon as it finds it here.
+        (self.uws_loop).store(core::ptr::from_ref(loop_).cast_mut(), Ordering::Release);
+        // Either `wakeup` finds this loop, or the VM finds what it was called for.
+        fence(Ordering::SeqCst);
     }
 
     #[inline]
@@ -742,7 +762,7 @@ impl EventLoop {
             || self.has_concurrent_tasks()
     }
 
-    fn queued_task_count(&self) -> usize {
+    pub(crate) fn queued_task_count(&self) -> usize {
         // SAFETY: a read of the length.
         unsafe { &*self.tasks.get() }.readable_length()
     }
@@ -965,7 +985,7 @@ impl EventLoop {
 
     /// Cancel (never run) every queued ImmediateObject; each cancel drops the
     /// immediate's keep-alive on this loop, so the loop must still exist.
-    fn release_pending_immediates(&self) {
+    pub(crate) fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
         for task in self.immediate_tasks.take() {
             __bun_cancel_pending_immediate(task);
@@ -1078,6 +1098,7 @@ impl EventLoop {
     pub fn wait_for_promise(&self, promise: jsc::AnyPromise) -> Result<(), jsc::Stopped> {
         let jsc_vm = self.vm_ref().jsc_vm();
         debug_assert!(self.is_at_top_level());
+        self.vm_ref().wake_when_settled(promise.0);
         while promise.status() == PromiseStatus::Pending {
             if jsc_vm.execution_forbidden() || !self.vm_ref().script_allowed() {
                 return Err(jsc::Stopped);
@@ -1154,7 +1175,11 @@ impl EventLoop {
     }
 
     pub fn wakeup(&self) {
-        self.uws_loop.wakeup();
+        // Only with threads does a VM change its loop.
+        if bun_core::js_threads::enabled() {
+            fence(Ordering::SeqCst);
+        }
+        self.uws_loop().wakeup();
     }
 
     /// The ctx whose loop is the one this `EventLoop` runs on.
@@ -1174,6 +1199,17 @@ impl EventLoop {
             Some(p) => std::sync::Arc::<crate::vm_handle::IsolatedPoster>::clone(p),
             None => self.vm_ref().js_poster(),
         }
+    }
+
+    /// As [`js_poster`](Self::js_poster), for a task that can come after the current Thread has ended. Its heir runs it.
+    fn poster_to_owner(&self) -> bun_event_loop::JsPoster {
+        if crate::js_threads::enabled()
+            && self.isolated_poster.get().is_none()
+            && let Some(owner) = crate::js_threads::Owner::of_current_thread(self.vm_ref())
+        {
+            return std::sync::Arc::new(owner);
+        }
+        self.js_poster()
     }
 
     /// JS thread (or with it stopped): count one more thing keeping this loop alive (the same
@@ -1402,6 +1438,7 @@ bun_event_loop::link_impl_JsEventLoop! {
         enqueue_task(task) => this.enqueue_task(task),
         enqueue_task_after_yield(task) => this.enqueue_task_after_yield(task),
         js_poster() => this.js_poster(),
+        poster_to_owner() => this.poster_to_owner(),
         add_awaited_exits(delta) => this.awaited_exits.update(|count| count + delta),
     }
 }
@@ -1421,4 +1458,54 @@ bun_io::link_impl_EventLoopCtx! {
 #[bun_core::define_linked(bun_event_loop)]
 pub(crate) fn __bun_js_event_loop_current() -> *mut () {
     VirtualMachine::get().event_loop_ptr()
+}
+
+/// Those of an [`EventLoop`] while another Thread has it.
+pub(crate) struct QueuesOfThread {
+    tasks: Cell<Queue>,
+    immediate_tasks: Cell<Vec<QueuedImmediate>>,
+    yield_tasks: Cell<Vec<Task>>,
+    owes_checkpoint: Cell<bool>,
+    pub(crate) deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
+}
+
+impl QueuesOfThread {
+    pub(crate) fn enqueue_task(&self, task: Task) {
+        let mut tasks = self.tasks.replace(Queue::init());
+        let _ = tasks.write_item(task);
+        self.tasks.set(tasks);
+    }
+}
+
+impl Default for QueuesOfThread {
+    fn default() -> Self {
+        Self {
+            tasks: Cell::new(Queue::init()),
+            immediate_tasks: Cell::default(),
+            yield_tasks: Cell::default(),
+            owes_checkpoint: Cell::default(),
+            deferred_tasks: Default::default(),
+        }
+    }
+}
+
+impl EventLoop {
+    pub(crate) fn swap_queues(&self, other: &QueuesOfThread) {
+        // SAFETY: no borrow of either lasts across a call.
+        unsafe { core::ptr::swap(self.tasks.get(), other.tasks.as_ptr()) };
+        self.immediate_tasks.swap(&other.immediate_tasks);
+        self.yield_tasks.swap(&other.yield_tasks);
+        self.owes_checkpoint.swap(&other.owes_checkpoint);
+        self.deferred_tasks.swap(&other.deferred_tasks);
+    }
+
+    pub(crate) fn take_queues(&self, other: &QueuesOfThread) {
+        let mut tasks = other.tasks.replace(Queue::init());
+        for task in core::iter::from_fn(|| tasks.read_item()).chain(other.yield_tasks.take()) {
+            self.enqueue_task(task);
+        }
+        let mut immediates = self.immediate_tasks.take();
+        immediates.append(&mut other.immediate_tasks.take());
+        self.immediate_tasks.set(immediates);
+    }
 }

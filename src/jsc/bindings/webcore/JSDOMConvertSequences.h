@@ -250,6 +250,7 @@ struct SequenceConverter {
     {
         auto& vm = lexicalGlobalObject.vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
+        JSC::SharedCellLocker locker { array };
         unsigned length = array->length();
 
         ReturnType result;
@@ -300,6 +301,7 @@ struct SequenceConverter {
     {
         auto& vm = lexicalGlobalObject.vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
+        JSC::SharedCellLocker locker { array };
         unsigned length = array->length();
 
         ReturnType result;

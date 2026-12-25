@@ -3,7 +3,7 @@
 use bun_core::{self, declare_scope, scoped_log};
 use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
 use bun_http::MimeType;
-use bun_jsc::bindgen::{self, JsBytes, JsHeap};
+use bun_jsc::bindgen::{self, JsBytes, JsHeap, JsLocal};
 use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsError, JsResult};
 use bun_semver::{self, SlicedString};
 use bun_url::form_urlencoded;
@@ -106,10 +106,14 @@ fn parse(heap: &JsHeap<'_>, input: &[u8], boundary: Option<&[u8]>) -> JsResult<J
 
 pub(crate) fn from_blob(
     heap: &JsHeap<'_>,
-    input: BlobOrBuildArtifact<'_>,
+    (input, wrapper): (BlobOrBuildArtifact<'_>, JsLocal<'_>),
     boundary: Option<&[u8]>,
 ) -> JsResult<JSValue> {
-    parse(heap, input.blob().shared_view(), boundary)
+    input.with_blob(wrapper, |blob| {
+        // Empty for a file, and no other store is replaced.
+        let bytes = blob.shared_view();
+        bindgen::threads::without_locks(|| parse(heap, bytes, boundary))
+    })
 }
 
 fn essence(mime_type: &[u8]) -> &[u8] {

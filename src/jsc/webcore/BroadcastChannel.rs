@@ -194,6 +194,10 @@ fn did_change_listeners<'a>(target: Target<'a>, heap: &JsHeap<'a>, _: Change<'a>
 }
 
 impl BroadcastChannel {
+    pub(crate) fn is_any_open() -> bool {
+        !GROUPS.lock().by_name.is_empty()
+    }
+
     fn dispatch_message(
         &self,
         cx: &mut JsScope<'_>,
@@ -237,7 +241,7 @@ impl Drop for BroadcastChannel {
     fn drop(&mut self) {
         // As in Node, whether or not script can reach the channel.
         if self.keep_alive.is_active() {
-            self.context.keep_event_loop_alive_until_stopped();
+            (self.context).keep_event_loop_alive_until_stopped(&self.keep_alive);
         }
         self.do_close();
     }

@@ -33,13 +33,16 @@ enum class Listing : uint8_t {
     OfObject,
 };
 
-extern "C" Listing JSC__JSFinalObject__listing(JSFinalObject* object)
+static Listing listingOf(JSFinalObject* object)
 {
     Structure* structure = object->structure();
     if (structure->typeInfo().overridesGetOwnPropertySlot() || structure->typeInfo().overridesAnyFormOfGetOwnPropertyNames() || structure->hasNonReifiedStaticProperties())
         return Listing::None;
     return structure->isDictionary() ? Listing::OfObject : Listing::OfStructure;
 }
+
+// The caller reads the names and then the slots, and another thread could change the object in between.
+extern "C" Listing JSC__JSFinalObject__listing(JSFinalObject* object) { return threadsEnabled() ? Listing::None : listingOf(object); }
 
 extern "C" bool JSC__JSFinalObject__hasOnlyEnumerableSlots(JSFinalObject* object)
 {
@@ -194,6 +197,9 @@ extern "C" void JSC__Structure__rememberForRequestHeaders(JSGlobalObject* global
         for (auto& entry : known.entries)
             entry.structure = nullptr;
         known.ofObjectPrototype = structureOfPrototype;
+        // Another thread may have added one of the names since the caller looked for it.
+        if (threadsEnabled()) [[unlikely]]
+            return;
     }
     known.entries[known.next++ % known.entries.size()] = { Vector<uint8_t>(names.span()), structureOfObject };
 }
@@ -312,8 +318,9 @@ extern "C" UniquedStringImpl* JSC__Identifier__createUnlessIndex(JSGlobalObject*
     return parseIndex(identifier) ? nullptr : identifier.releaseImpl().leakRef();
 }
 
-extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
+static ALWAYS_INLINE EncodedJSValue shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
 {
+    SharedCellLocker locker { source };
     Structure* structure = source->structure();
     if (!structure->canPerformFastPropertyEnumerationCommon() || structure->realm() != globalObject || !checkStructureForClone(structure) || structure->mayHaveImmutableProperties() || structure->storedPrototype() != globalObject->objectPrototype())
         return {};
@@ -323,14 +330,20 @@ extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source
     return structure->didTransition() || structure == globalObject->objectStructureForObjectConstructor() ? JSValue::encode(structure) : EncodedJSValue {};
 }
 
+extern "C" EncodedJSValue JSC__JSFinalObject__shapeForCopy(JSFinalObject* source, JSGlobalObject* globalObject)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(shapeForCopy, source, globalObject);
+}
+
 static NEVER_INLINE JSFinalObject* copyObjectWithButterfly(VM& vm, JSFinalObject* source, Structure* shape)
 {
     Butterfly* butterfly = createOutOfLineStorage(vm, shape, [&](size_t i) { return source->getDirect(offsetForPropertyNumber(i, shape->inlineCapacity())); });
     return JSFinalObject::createWithButterflyCopyingInlineStorage(vm, shape, butterfly, source->inlineStorageUnsafe());
 }
 
-extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
+static ALWAYS_INLINE EncodedJSValue tryCopyFinalObject(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
 {
+    SharedCellLocker locker { source };
     if (source->structure() != shape)
         return {};
     if (isInlineOffset(shape->maxOffset())) [[likely]]
@@ -338,8 +351,14 @@ extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSG
     return JSValue::encode(copyObjectWithButterfly(globalObject->vm(), source, shape));
 }
 
+extern "C" EncodedJSValue JSC__JSFinalObject__tryCopy(JSFinalObject* source, JSGlobalObject* globalObject, Structure* shape)
+{
+    return JSC_CALL_WITH_COPY_FOR_THREADS(tryCopyFinalObject, source, globalObject, shape);
+}
+
 extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* source, JSGlobalObject* globalObject)
 {
+    SharedCellLocker locker { source };
     VM& vm = globalObject->vm();
     Vector<UniquedStringImpl*, 16> names;
     MarkedArgumentBufferWithSize<16> values;
@@ -349,7 +368,7 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
     };
     Structure* structure = source->structure();
     if (source->type() == FinalObjectType) {
-        if (JSC__JSFinalObject__listing(uncheckedDowncast<JSFinalObject>(source)) == Listing::None || structure->hasAnyKindOfGetterSetterProperties() || hasElements(source))
+        if (listingOf(uncheckedDowncast<JSFinalObject>(source)) == Listing::None || structure->hasAnyKindOfGetterSetterProperties() || hasElements(source))
             return {};
         structure->forEachProperty(vm, [&](const PropertyTableEntry& entry) {
             if (isEnumerableString(entry))

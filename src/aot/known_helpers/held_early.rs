@@ -11,9 +11,9 @@ enum Load {
     NotInTime,
 }
 
-fn classify(kind: ImportSiteKind, bodies_may_drain_jobs: bool) -> Load {
+fn classify(kind: ImportSiteKind, imports_end_during_bodies: bool) -> Load {
     match kind {
-        ImportSiteKind::ImportCall(_) if bodies_may_drain_jobs => Load::AtACall,
+        ImportSiteKind::ImportCall(_) if imports_end_during_bodies => Load::AtACall,
         ImportSiteKind::ImportEquals(_)
         | ImportSiteKind::Require(_)
         | ImportSiteKind::ImportMetaRequire(_)
@@ -61,9 +61,9 @@ impl LoadOrder {
     }
 }
 
-pub(super) fn find_load_order(files: &Files<'_>) -> LoadOrder {
+pub(super) fn find_load_order(files: &Files<'_>, may_use_threads: bool) -> LoadOrder {
     let file_count = files.modules.len();
-    let bodies_may_drain_jobs = imports_drain_microtasks(files);
+    let imports_end_during_bodies = may_use_threads || imports_drain_microtasks(files);
     let mut all: Vec<Vec<u32>> = vec![Vec::new(); file_count];
     let mut ahead_of_the_body: Vec<Vec<u32>> = vec![Vec::new(); file_count];
     let mut is_held_early = vec![false; file_count];
@@ -77,7 +77,7 @@ pub(super) fn find_load_order(files: &Files<'_>) -> LoadOrder {
             .iter()
             .zip(compiled.code_answers)
         {
-            let load = classify(site.kind, bodies_may_drain_jobs);
+            let load = classify(site.kind, imports_end_during_bodies);
             let loaded = match answer {
                 _ if load == Load::NotInTime => &[][..],
                 CodeAnswer::File(ref loaded) => core::slice::from_ref(loaded),

@@ -10,6 +10,7 @@ use bun_core::ffi::FfiSlice;
 use bun_core::strings;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsError, JsResult};
 
+use crate::generated_bindgen::response::js_Response;
 use crate::webcore::blob::{self, Any as AnyBlob, BlobExt};
 use crate::webcore::body::{BodyMixin as _, Unusable, Value as BodyValue};
 use crate::webcore::{ReadableStream, Response};
@@ -36,6 +37,9 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
     let response = match response_value.as_class_ref::<Response>() {
         Some(r) => r,
         None => {
+            if js_Response::is_instance(response_value) {
+                crate::webcore::body::refuse_if_of_another_thread(this, response_value)?;
+            }
             return Err(this.throw_invalid_argument_type_value2(
                 b"source",
                 // "an Promise" is byte-for-byte what Node's ERR_INVALID_ARG_TYPE

@@ -101,7 +101,7 @@ public:
 
     bool isShuttingDown() const
     {
-        return Bun__VirtualMachine__isShuttingDown(m_bunVM);
+        return Bun__VirtualMachine__isShuttingDown(bunVM());
     }
 
     static const JSC::ClassInfo s_info;
@@ -156,7 +156,11 @@ public:
     }
     JSC::Structure* setDOMStructure(WebCore::DOMStructureSlot slot, JSC::Structure* structure)
     {
+        // The prototype is immutable before another thread finds it. The second call does what needs the slot.
+        if (JSC::threadsEnabled()) [[unlikely]]
+            didCreateDOMStructure(structure);
         ASSERT(!m_domStructures[static_cast<size_t>(slot)]);
+        JSC::publicationFence();
         m_domStructures[static_cast<size_t>(slot)].set(vm(), this, structure);
         didCreateDOMStructure(structure);
         return structure;
@@ -191,6 +195,7 @@ public:
     static JSGlobalObject* deriveShadowRealmGlobalObject(JSGlobalObject* globalObject);
 #endif
     static JSC::JSPromise* moduleLoaderImportModule(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters>, const JSC::SourceOrigin&, JSC::ModulePhase);
+    static JSC::JSPromise* importModuleWithoutNodeVM(GlobalObject*, JSC::JSModuleLoader*, JSC::JSString* moduleNameValue, RefPtr<JSC::ScriptFetchParameters>&&, const JSC::SourceOrigin&, JSC::ModulePhase);
     static JSC::Identifier moduleLoaderResolve(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSValue key, JSC::JSValue referrer, RefPtr<JSC::ScriptFetcher>, bool useImportMap);
     static JSC::JSPromise* moduleLoaderFetch(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSValue key, const WTF::String& referrer, RefPtr<JSC::ScriptFetchParameters>, RefPtr<JSC::ScriptFetcher>);
     static JSC::JSObject* moduleLoaderCreateImportMetaProperties(JSGlobalObject*, JSC::JSModuleLoader*, JSC::JSValue key, JSC::JSModuleRecord*, RefPtr<JSC::ScriptFetcher>);
@@ -302,14 +307,22 @@ public:
     JSC::JSObject* bunObject() const { return m_bunObject.getInitializedOnMainThread(this); }
 
     uint8_t drainMicrotasks();
+    uint8_t drainMicrotasksImpl();
     // With no script on the stack: what AsyncLocalStorage's enterWith() left is not for the event loop's next callback.
     void dropAsyncContextAtEventLoop();
 
     void handleRejectedPromises();
-    bool hasRejectedPromisesToReport() const { return !m_aboutToBeNotifiedRejectedPromises.isEmpty(); }
-    size_t holdRejectedPromises() { return m_aboutToBeNotifiedRejectedPromises.hold(this); }
-    void releaseRejectedPromises(size_t mark) { m_aboutToBeNotifiedRejectedPromises.release(this, mark); }
-    ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
+    void handleRejectedPromisesSlow();
+    bool hasRejectedPromisesToReport();
+    size_t holdRejectedPromises();
+    void releaseRejectedPromises(size_t mark);
+    ALWAYS_INLINE void* bunVM() const
+    {
+        if (JSC::threadsEnabled()) [[unlikely]]
+            return bunVMOfCurrentThread();
+        return m_bunVM;
+    }
+    JSC_THREADS_CALL void* bunVMOfCurrentThread() const;
     bool isThreadLocalDefaultGlobalObject = false;
 
     JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }

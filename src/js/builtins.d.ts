@@ -58,6 +58,8 @@ declare const WARNINGS_LOAD_NODE_EVENTS: boolean;
 declare const CAN_LOAD_NODE_PATH: boolean;
 /** True in an executable that was compiled ahead of time, false in `bun run`. Only for a choice between two ways that a program cannot tell apart. */
 declare const IS_COMPILED_AHEAD_OF_TIME: boolean;
+/** Whether `new Thread()` exists, so that several threads may be running this code on the same module. A constant in what was compiled ahead of time. See `internal/threads`. */
+declare const USES_THREADS: boolean;
 /** Calls `callee`. A compiled executable never inlines the call. Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`. */
 declare function $callNoInline<This, Arguments extends unknown[], Result>(
   callee: (this: This, ...args: Arguments) => Result,
@@ -73,6 +75,9 @@ declare function $callNoInline<This, Arguments extends unknown[], Result>(
  * Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`.
  */
 declare function $findsDeclaredMember(object: object, name: string, Class?: Function): boolean;
+/** `lock` and `unlock` of internal/threads. Only behind `IS_COMPILED_AHEAD_OF_TIME`. */
+declare function $lockForLibrary(object: unknown): void;
+declare function $unlockForLibrary(object: unknown): void;
 
 /**
  * True only if looking up `name` on `object` finds nothing, on the object or on its prototype chain.
@@ -392,7 +397,8 @@ declare function $fatal(): TODO;
 declare function $format(): TODO;
 // `requirer`: a CommonJS module; the registry is its Bun.ModuleGraph's loader's. Omitted: the global object's.
 declare function $esmNamespaceForCjs(key: string, requirer?: JSCommonJSModule): any | undefined;
-declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule): boolean;
+/** With threads it deletes the key from `requireMap` too, in the same step. */
+declare function $esmRegistryDelete(key: string, requirer?: JSCommonJSModule, requireMap?: RequireMap): boolean;
 declare function $esmRegistryEvaluatedKeys(requirer?: JSCommonJSModule): string[];
 declare function $esmRegistryHasEvaluated(key: string, requirer?: JSCommonJSModule): boolean;
 declare function $requireCacheCompiledEntry(key: string, requirer?: JSCommonJSModule, onlyAsks?: boolean): any;
@@ -433,6 +439,8 @@ declare function $requireCommonJS(
   userArgumentCount: number,
   userOptions: unknown,
 ): JSCommonJSModule | -1;
+/** Only with threads: waits for the thread that is loading this entry of the require map. `undefined` if it has yet to be loaded. */
+declare function $requireCommonJS(id: string, entry: JSCommonJSModule | undefined): JSCommonJSModule | undefined;
 declare function $requireESM(path: string, requirer?: JSCommonJSModule): any;
 declare function $requireNativeModule(id: string): any;
 declare const $requireMap: Map<string, JSCommonJSModule> & {

@@ -27,6 +27,7 @@ mod summary;
 pub mod testing;
 #[cfg(test)]
 mod tests;
+mod thread_use;
 
 #[cfg(test)]
 pub(crate) use self::lower_stage::collect_file_inputs;
@@ -39,6 +40,7 @@ use self::load_stage::AssetReads;
 use self::module_list::ListedModules;
 use self::program_reach::LeftOutCode;
 use self::runtime_reach::KnownRegions;
+use self::thread_use::ThreadUse;
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, table};
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{Diagnostic, Diagnostics, InternalError, LoadMessages, ProgramView};
@@ -187,6 +189,7 @@ pub(crate) struct Build<'a> {
     pub(crate) started_workers: StartedWorkers,
     importers: Vec<(Vec<u8>, Vec<u8>)>,
     pub(crate) stays_in_compiled_files: bool,
+    thread_use: ThreadUse,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
 }
@@ -433,6 +436,9 @@ pub fn compile(
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
+    if engine_options.admits_js_threads() || provider.has_threads() {
+        build.thread_use = ThreadUse::AskedFor;
+    }
     let output = match build.run_front_end() {
         Ok(output) => output,
         Err(stage) => return Err(build.fail_at(stage, log)),
@@ -448,6 +454,9 @@ pub fn compile(
     }
     if build.stays_in_compiled_files {
         engine_options.refuse_code_outside_image();
+    }
+    if build.uses_js_threads() {
+        engine_options.admit_js_threads();
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
@@ -547,8 +556,25 @@ impl<'a> Build<'a> {
             started_workers: StartedWorkers::default(),
             importers: Vec::new(),
             stays_in_compiled_files: false,
+            thread_use: ThreadUse::None,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
+        }
+    }
+
+    fn uses_js_threads(&self) -> bool {
+        self.thread_use != ThreadUse::None
+    }
+
+    fn stop_for_threads_condition(&self) -> Result<(), Stage> {
+        // A program that is only checked runs from source, where a use of `Thread` does not turn threads on.
+        if !self.uses_js_threads() || self.options.aot.checks_only {
+            return Ok(());
+        }
+        self.provider.note_threads();
+        match self.provider.lacks_threads_condition() {
+            true => Err(Stage::BindModules),
+            false => Ok(()),
         }
     }
 
@@ -570,6 +596,7 @@ impl<'a> Build<'a> {
                     loaded.holds_it_for_uses_of_files_alone = true;
                 }
                 build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
+                build.stop_for_threads_condition()?;
                 build.stop_if_errors(Stage::BindModules)?;
                 let units = build.check_and_lower(&loaded, &bound);
                 build.report_files_read_differently(&loaded);
@@ -583,6 +610,9 @@ impl<'a> Build<'a> {
         drop_thread_caches(self.caches);
         if let Some(steps) = &mut steps_behind_link {
             steps.end("what the load drops behind the link");
+        }
+        if matches!(output, Err(Stage::Load)) && self.uses_js_threads() {
+            self.provider.note_threads();
         }
         output
     }

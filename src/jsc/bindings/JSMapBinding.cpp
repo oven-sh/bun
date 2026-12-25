@@ -72,7 +72,8 @@ template<typename Collection>
 static EncodedJSValue tryCopy(JSGlobalObject* globalObject, Collection* source, Structure* structure)
 {
 #if ENABLE(AOT)
-    if (!source->hasCompactStorage())
+    // Another thread could store an object between the test and the copy.
+    if (threadsEnabled() || !source->hasCompactStorage())
         return {};
     VM& vm = globalObject->vm();
     for (auto entry = AOT::CompactStorage::transitAndNext(vm, source->storage(), 0); entry.storage; entry = AOT::CompactStorage::transitAndNext(vm, entry.storage, entry.entry + 1)) {
@@ -138,6 +139,9 @@ template<typename Traits, typename Iterator>
 static void findUpcoming(VM& vm, Iterator* iterator, Upcoming& upcoming)
 {
     using Helper = JSOrderedHashTableHelper<Traits>;
+    // The entries may be read only under the lock of their table.
+    if (threadsEnabled())
+        return;
     JSCell* cell = iterator->tryGetStorage();
     if (!cell || Helper::isCompact(*cell) || cell == vm.orderedHashTableSentinel() || Helper::isObsolete(Helper::ordinary(*cell)))
         return;

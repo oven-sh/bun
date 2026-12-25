@@ -17,6 +17,8 @@ use crate::generated_bindgen::bundler_plugin::{
 };
 
 unsafe extern "C" {
+    safe fn JSBundlerPlugin__lockRequests(plugin: JSValue);
+    safe fn JSBundlerPlugin__unlockRequests(plugin: JSValue);
     /// Null once the request is answered or cancelled.
     safe fn JSBundlerPlugin__heldRequest(plugin: JSValue, id: u64, is_load: bool) -> *mut c_void;
     safe fn JSBundlerPlugin__releasePluginData(plugin: JSValue, build_id: u32);
@@ -36,10 +38,13 @@ impl Request<'_> {
     }
 }
 
-/// `f` must not run JavaScript, which can answer the request.
+/// `f` must not run JavaScript, which can answer the request, or allocate a cell: a Thread that waits for the lock holds up the collector.
 fn with_request<R>(plugin: JsLocal<'_>, id: u64, f: impl FnOnce(Request<'_>) -> R) -> Option<R> {
+    JSBundlerPlugin__lockRequests(plugin.to_js());
+    scopeguard::defer! { JSBundlerPlugin__unlockRequests(plugin.to_js()); }
     let held = |is_load| JSBundlerPlugin__heldRequest(plugin.to_js(), id, is_load);
-    // SAFETY: a held request is the box that `dispatch` handed to this thread, and only its answer takes it back.
+    // SAFETY: a held request is the box that `dispatch` handed to the plugin. Only its answer takes it back, which waits for the lock.
+    // `defer()` does not wait, and writes only fields that no `f` uses.
     let request = unsafe {
         match held(false).cast::<Resolve>().as_mut() {
             Some(resolve) => Request::Resolve(resolve),
@@ -237,8 +242,9 @@ pub(crate) fn resolve(
             Request::Load(load) => (load.bv2, load.owner.target()),
         };
         bv2_ref(bundle).resolve_for_plugin(target, resolve_dir, path, kind, &log)
-    })
-    .flatten();
+    });
+    let was_answered = resolved.is_none();
+    let resolved = resolved.flatten();
     if resolved.is_none() && !log.has_errors() {
         let path = bun_core::fmt::quote(path);
         log.add_error_fmt(
@@ -264,5 +270,6 @@ pub(crate) fn resolve(
         }),
         errors: texts(Kind::Err),
         warnings: texts(Kind::Warn),
+        was_answered,
     }
 }

@@ -118,6 +118,7 @@ class BodyReadable extends ReadableFromWeb {
       throw new InvalidArgumentError("signal must be an AbortSignal");
     }
     const limit = Number.isFinite(opts?.limit) ? opts!.limit! : 128 * 1024;
+    if (USES_THREADS) require("internal/threads").followSignal(signal);
     signal?.throwIfAborted();
     this.#bodyUsed = true;
     if (this._readableState.closeEmitted) return null;
@@ -587,6 +588,7 @@ function serializeAMimeType() {
 }
 
 let globalDispatcher: Dispatcher | undefined;
+if (USES_THREADS) globalDispatcher = new Dispatcher();
 
 // Add missing dispatcher functions
 function setGlobalDispatcher(dispatcher: Dispatcher) {

@@ -5,6 +5,22 @@
 
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/Heap.h>
+#include <JavaScriptCore/VMGroup.h>
+
+// bun_core::Timespec
+struct TimeoutOfLoop {
+    int64_t sec;
+    int64_t nsec;
+};
+extern "C" bool Bun__JSThreads__tryWaitForLoop(void* _Nonnull loop, const TimeoutOfLoop* _Nullable timeout);
+
+static NEVER_INLINE bool tryWaitForLoopOfThread(void* _Nonnull loop, long long waitNs)
+{
+    if (waitNs < 0)
+        return Bun__JSThreads__tryWaitForLoop(loop, nullptr);
+    TimeoutOfLoop wide { waitNs / 1000000000, waitNs % 1000000000 };
+    return Bun__JSThreads__tryWaitForLoop(loop, &wide);
+}
 
 // Rust-side `AtomicI32` static (src/jsc/VirtualMachine.rs). Same layout as a plain
 // int32_t, but Rust writes it (env parsing) while this thread reads it, so read
@@ -12,6 +28,11 @@
 extern "C" std::atomic<int32_t> Bun__defaultRemainingRunsUntilSkipReleaseAccess;
 
 extern "C" size_t Bun__EventLoop__queuedTaskCount();
+
+extern "C" void JSC__VM__sanitizeStack(JSC::VM* _Nonnull vm)
+{
+    JSC::sanitizeStackForVM(*vm);
+}
 
 extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 {
@@ -26,10 +47,18 @@ extern "C" void Bun__JSC_acquireHeapAccessAfterWait(JSC::VM* _Nonnull vm)
 // which finishes the collection while this one sleeps.
 //
 // Returns whether a finalizer queued a task, in which case the wait must not block.
-extern "C" bool Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess)
+// `hasWaited` is set when this has done the waiting, for a Thread that shares its VM.
+extern "C" bool Bun__JSC_onBeforeWait(JSC::VM* _Nonnull vm, int* _Nonnull releasedHeapAccess, void* _Nonnull loop, long long waitNs, bool* _Nonnull hasWaited)
 {
     ASSERT(vm);
     const size_t queuedTasks = Bun__EventLoop__queuedTaskCount();
+    // Any other thread can need a collection while this one sleeps.
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        *hasWaited = tryWaitForLoopOfThread(loop, waitNs);
+        if (!*hasWaited)
+            *releasedHeapAccess = JSC::BlockingScope::enter() != nullptr;
+        return Bun__EventLoop__queuedTaskCount() > queuedTasks;
+    }
     const bool previouslyHadAccess = vm->heap.hasAccess();
     // sanity check for debug builds to ensure we're not doing a
     // use-after-free here

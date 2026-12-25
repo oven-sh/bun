@@ -564,3 +564,62 @@ child.on("exit", code => console.log("exit", code));
     );
   });
 });
+
+describe.skipIf(!without("hardened build")).concurrent("a program file and threads", () => {
+  const dir = tempDir("program-file-threads", {
+    "count.js": `let total = 0;
+export function count() {
+  const [lock, state] = [new Lock(), { started: 0, mayGo: 0 }];
+  const add = () => {
+    for (Atomics.add(state, "started", 1); !Atomics.load(state, "mayGo"); );
+    for (let i = 0; i < 1000; i++) lock.hold(() => total++);
+  };
+  const threads = [new Thread(add), new Thread(add)];
+  while (Atomics.load(state, "started") < 2) Bun.sleepSync(1);
+  // Stops them in the code of the file.
+  Bun.gc(true);
+  Atomics.store(state, "mayGo", 1);
+  for (const thread of threads) thread.join();
+  return "total " + total;
+}
+`,
+    "threads.js": `import { fork } from "node:child_process";
+import { count } from "./count.js";
+const where = process.argv[2];
+if (where === "child") process.send(count(), () => process.disconnect());
+else if (where === "fork") new Thread(() => void fork(process.argv[1], ["child"]).on("message", reply => console.log(reply)));
+else if (where === "worker") new Worker("./worker.js").onmessage = event => console.log(event.data);
+else console.log(count());
+`,
+    "worker.js": `import { count } from "./count.js";\npostMessage(count());\n`,
+    "plain.js": `console.log(typeof globalThis[process.argv[2]]);\n`,
+  });
+  afterAll(() => dir[Symbol.dispose]());
+  const folder = String(dir);
+  const start = (args: string[], more = {}, bun = bunExe()) =>
+    spawned([bun, "--aot-program-file", ...args], folder, { ...env, ...more });
+
+  beforeAll(async () => {
+    const compile = async (...args: string[]) => built(await build(folder, "compile", "--no-compile-runtime", ...args));
+    await Promise.all([compile("./threads.js", "./worker.js"), compile("./plain.js")]);
+  });
+
+  test.each(["main", "worker", "fork"])("its Threads share the variables of a module: %s", async where => {
+    expect(await start(["threads.aot", where])).toEqual(ran("total 2000\n"));
+  });
+
+  test("the file decides whether there are any", async () => {
+    expect(await start(["threads.aot"], { BUN_JSC_useJSThreads: "0" })).toEqual(ran("total 2000\n"));
+    expect(await start(["plain.aot", "Thread"], { BUN_OPTIONS: "--useJSThreads" })).toEqual(ran("undefined\n"));
+  });
+
+  test.skipIf(!!without("--trim support"))("an executable that has left them out refuses the file", async () => {
+    const host = join(folder, isWindows ? "host.exe" : "host");
+    built(await build(folder, "compile", "./plain.js", "--outfile", host));
+    expect(await start(["threads.aot"], { BUN_BE_BUN: "1" }, host)).toMatchObject({
+      stdout: "",
+      stderr: expect.stringContaining("this executable doesn't include the Bun command line"),
+      exitCode: 70,
+    });
+  });
+});

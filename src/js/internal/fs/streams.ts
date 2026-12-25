@@ -73,7 +73,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.read === fileHandlePrototypeRead
       ? read
       : function (fd, buf, offset, length, pos, cb) {
-          return fh.read(buf, offset, length, pos).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.read(buf, offset, length, pos))
+              : fh.read(buf, offset, length, pos)
+          ).then(
             ({ bytesRead, buffer }) => cb(null, bytesRead, buffer),
             err => cb(err, 0, buf),
           );
@@ -82,7 +86,11 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.write === fileHandlePrototypeWrite
       ? write
       : function (fd, buffer, offset, length, position, cb) {
-          return fh.write(buffer, offset, length, position).then(
+          return (
+            USES_THREADS
+              ? require("internal/threads").here(fh.write(buffer, offset, length, position))
+              : fh.write(buffer, offset, length, position)
+          ).then(
             ({ bytesWritten, buffer }) => cb(null, bytesWritten, buffer),
             err => cb(err, 0, buffer),
           );
@@ -92,7 +100,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
     fh.sync === fileHandlePrototypeFsync
       ? fsync
       : function (fd, cb) {
-          return fh.sync().then(() => cb(), cb);
+          return (USES_THREADS ? require("internal/threads").here(fh.sync()) : fh.sync()).then(() => cb(), cb);
         },
   close: streamFileHandleClose.bind(fh),
 });
@@ -100,6 +108,7 @@ const fileHandleStreamFs = (fh: FileHandle) => ({
 function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void) {
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
+  if (USES_THREADS) cb = require("internal/threads").onThisThread(cb);
   this.close().then(() => cb(), cb);
 }
 
@@ -207,8 +216,11 @@ function ReadStream(this: FSStream, path, options): void {
     }
     this[kFs] = fileHandleStreamFs(fd);
     this.fd = fd[kFd];
-    fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd[kRef]("createReadStream");
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
   }
@@ -247,6 +259,9 @@ function ReadStream(this: FSStream, path, options): void {
   // HANDLE on those errors. The base constructor below still validates options
   // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
   if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
+
+  // That would take a tick of this thread, and another may be the one that reads process.stdin.
+  if (USES_THREADS && this.fd === 0 && this._construct === streamConstruct) this._construct = undefined;
 
   Readable.$call(this, options);
   return this as unknown as void;
@@ -460,8 +475,11 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
     }
     this[kFs] = customFs = fileHandleStreamFs(fd);
-    fd[kRef]();
-    fd.on("close", this.close.bind(this));
+    fd[kRef]("createWriteStream");
+    fd.on(
+      "close",
+      USES_THREADS ? require("internal/threads").onThisThread(this.close.bind(this)) : this.close.bind(this),
+    );
     this.fd = fd = fd[kFd];
   } else {
     throw $ERR_INVALID_ARG_TYPE("options.fd", "number or FileHandle", fd);
@@ -510,7 +528,10 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
   let fastWriter;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd).writer();
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? require("internal/process/shared_stdio").createSink(fd)
+          : Bun.file(fd).writer();
     } catch {
       fastPath = false;
     }
@@ -788,6 +809,7 @@ function writeFast(this: FSStream, data: any, encoding: any, cb: any) {
     return result;
   }
 }
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(writeFast);
 
 // One way, so that no later chunk overtakes those that Writable holds. https://github.com/oven-sh/bun/issues/46172
 function handWritesToWritable(stream: FSStream, state: FSStream["_writableState"]) {

@@ -181,6 +181,8 @@ fn emit<T: WebSocketHandler>(ws: &AnyWebSocket, event: Event<'_>) {
 
 /// What an app has for its WebSockets.
 pub struct WebSockets {
+    /// The app's. The current one can be that of another Thread of the VM.
+    loop_: &'static Loop,
     /// An upgrade in flight points to one, so none goes before the app.
     contexts: RefCell<Vec<Rc<WebSocketUpgradeContext>>>,
     topics: RefCell<Topics<&'static AnyWebSocket>>,
@@ -192,7 +194,7 @@ pub struct WebSockets {
 impl Drop for WebSockets {
     fn drop(&mut self) {
         if !self.contexts.get_mut().is_empty() {
-            c::uws_loop_remove_tick_handler(ptr::from_mut(self).cast());
+            c::uws_loop_remove_tick_handler(self.loop_, ptr::from_mut(self).cast());
         }
     }
 }
@@ -200,6 +202,7 @@ impl Drop for WebSockets {
 impl WebSockets {
     pub(crate) fn new() -> Pin<Box<Self>> {
         Box::pin(Self {
+            loop_: Loop::get(),
             contexts: RefCell::default(),
             topics: RefCell::default(),
             shared: OnceCell::new(),
@@ -230,7 +233,7 @@ impl WebSockets {
 
         let mut contexts = self.contexts.borrow_mut();
         if contexts.is_empty() {
-            c::uws_loop_add_tick_handler(ptr::from_ref(self).cast(), drain);
+            c::uws_loop_add_tick_handler(self.loop_, ptr::from_ref(self).cast(), drain);
         }
         let index = contexts.iter().position(|context| {
             context.key == key && (!key.is_null() || context.behavior.get() == behavior)
@@ -249,7 +252,7 @@ impl WebSockets {
             let vtable = unsafe { &*ptr::from_ref(&VTABLE).cast() };
             // SAFETY: `contexts` keeps `context` alive for as long as the app has sockets. Only an upgrade adds
             // sockets to the group, so the handlers only receive `AnyWebSocket`s.
-            unsafe { context.group.init(Loop::get(), Some(vtable), owner) };
+            unsafe { context.group.init(self.loop_, Some(vtable), owner) };
             contexts.push(context);
             contexts.len() - 1
         });
@@ -490,7 +493,7 @@ impl WebSocketUpgradeContext {
         };
         // Until the socket is closed, which can be long after the close event.
         #[cfg(windows)]
-        Loop::get().ref_();
+        self.app.loop_.ref_();
         ws.set_timeout(self.timeouts.get().idle);
         ws
     }
@@ -1161,7 +1164,7 @@ extern "C" fn on_close(ws: &AnyWebSocket, _: c_int, reason: *mut c_void) -> *mut
     let socket = ws.us_socket();
     let state = ws.state();
     #[cfg(windows)]
-    Loop::get().unref();
+    ws.context().app.loop_.unref();
     // SAFETY: uSockets calls `on_close` once per socket.
     unsafe { c::uws_socket_on_upgraded_close(ws) };
     if !state.is_shutting_down.replace(true) {
@@ -1217,10 +1220,11 @@ mod c {
 
     unsafe extern "C" {
         pub(super) safe fn uws_loop_add_tick_handler(
+            loop_: &Loop,
             key: *const c_void,
             handler: extern "C" fn(*const c_void),
         );
-        pub(super) safe fn uws_loop_remove_tick_handler(key: *const c_void);
+        pub(super) safe fn uws_loop_remove_tick_handler(loop_: &Loop, key: *const c_void);
         pub(super) safe fn uws_loop_shared_deflate() -> *const c_void;
         pub(super) fn uws_res_destroy_for_upgrade(ssl: c_int, socket: &us_socket_t);
         pub(super) safe fn uws_res_end_upgrade_headers(res: &Http1Response);

@@ -11,6 +11,8 @@
 #include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
 
+extern "C" bool Bun__isMainThreadVM();
+
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(EventEmitter);
@@ -22,6 +24,7 @@ Ref<EventEmitter> EventEmitter::create(ScriptExecutionContext& context)
 
 void EventEmitter::addListener(const Identifier& eventType, Ref<EventListener>&& listener, bool once, bool prepend)
 {
+    Bun::NativeLocker locker { *this };
     if (prepend)
         ensureEventEmitterData().eventListenerMap.prepend(eventType, WTF::move(listener), once);
     else
@@ -50,6 +53,7 @@ void EventEmitter::removeListenerForBindings(const Identifier& eventType, RefPtr
 
 bool EventEmitter::removeListener(const Identifier& eventType, EventListener& listener)
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return false;
@@ -66,6 +70,7 @@ bool EventEmitter::removeListener(const Identifier& eventType, EventListener& li
 
 bool EventEmitter::removeListener(const Identifier& eventType, SimpleRegisteredEventListener& registration)
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return false;
@@ -87,6 +92,7 @@ void EventEmitter::removeAllListenersForBindings(const Identifier& eventType)
 
 bool EventEmitter::removeAllListeners()
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return false;
@@ -110,6 +116,7 @@ bool EventEmitter::removeAllListeners()
 
 bool EventEmitter::removeAllListeners(const Identifier& eventType)
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return false;
@@ -125,6 +132,7 @@ bool EventEmitter::removeAllListeners(const Identifier& eventType)
 
 bool EventEmitter::hasActiveEventListeners(const Identifier& eventType) const
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     return data && data->eventListenerMap.containsActive(eventType);
 }
@@ -144,6 +152,7 @@ bool EventEmitter::emit(const Identifier& eventType, const MarkedArgumentBuffer&
 
 Vector<Identifier> EventEmitter::getEventNames()
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return {};
@@ -152,6 +161,7 @@ Vector<Identifier> EventEmitter::getEventNames()
 
 int EventEmitter::listenerCount(const Identifier& eventType)
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return 0;
@@ -171,6 +181,7 @@ int EventEmitter::listenerCount(const Identifier& eventType)
 
 Vector<JSObject*> EventEmitter::getListeners(const Identifier& eventType)
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     if (!data)
         return {};
@@ -191,6 +202,7 @@ Vector<JSObject*> EventEmitter::getListeners(const Identifier& eventType)
 // https://dom.spec.whatwg.org/#concept-event-listener-invoke
 bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedArgumentBuffer& arguments)
 {
+    Bun::NativeLocker locker { *this };
 
     auto* data = eventTargetData();
     if (!data)
@@ -212,6 +224,12 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
 
     SetForScope firingEventListenersScope(data->isFiringEventListeners, true);
     return innerInvokeEventListeners(eventType, *listenersVector, arguments);
+}
+
+// The main thread may have a fatal error left to report, and a Thread's exit does not wait for it for long.
+bool EventEmitter::passesTerminationOn(VM& vm)
+{
+    return vm.isThreadVM() || !Bun__isMainThreadVM();
 }
 
 // Intentionally creates a copy of the listeners vector to avoid event listeners added after this point from being run.
@@ -245,8 +263,11 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         JSC::EnsureStillAliveScope jsFunctionProtector(jsFunction);
 
         // Do this before invocation to avoid reentrancy issues.
-        if (registeredListener->isOnce())
+        if (registeredListener->isOnce()) {
+            if (JSC::threadsEnabled() && registeredListener->testAndSetDidFire()) [[unlikely]]
+                continue;
             removeListener(eventType, *registeredListener);
+        }
 
         if (!jsFunction) [[unlikely]]
             continue;
@@ -264,6 +285,11 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         auto* exception = exceptionPtr.get();
 
         if (exception) [[unlikely]] {
+            // call() has cleared the termination, which the script that emits has yet to unwind with.
+            if (JSC::threadsEnabled() && passesTerminationOn(vm) && vm.entryScope && vm.isTerminationException(exception) && WebCore::clientData(vm)->isStoppingOrStopped(vm)) {
+                vm.notifyNeedTermination();
+                break;
+            }
             auto errorIdentifier = vm.propertyNames->error;
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {

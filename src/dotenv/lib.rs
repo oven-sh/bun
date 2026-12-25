@@ -1,4 +1,5 @@
 #![warn(unused_must_use)]
+pub mod copy_on_write;
 pub mod env_loader;
 pub mod error;
 pub mod no_proxy;

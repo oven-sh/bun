@@ -137,6 +137,14 @@ impl BuildCommand {
             ctx.args.clone(),
             None,
         )?);
+        if ctx.bundler_options.compile
+            && !(user_requested_browser_target
+                && has_only_html_entry_points(&ctx.args.entry_points))
+            && (ctx.bundler_options.compile_exec_argv.as_deref())
+                .is_some_and(super::compile_options::asks_for_js_threads)
+        {
+            this_transpiler.options.add_threads_condition();
+        }
         this_transpiler.options.entry_points = bun_bundler::entry_point_globs::expand(
             &this_transpiler.options.entry_points,
             None,

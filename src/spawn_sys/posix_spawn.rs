@@ -116,6 +116,9 @@ pub mod bun_spawn {
         pub(crate) paths: Vec<CString>,
     }
 
+    // SAFETY: the pointers are to `paths`, which `&self` only reads.
+    unsafe impl Sync for Actions {}
+
     impl Actions {
         pub(crate) fn init() -> Actions {
             Actions::default()

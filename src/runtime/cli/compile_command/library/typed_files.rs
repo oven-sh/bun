@@ -22,6 +22,7 @@ pub(crate) struct TypedOutputs<'a> {
     pub(crate) writes_package_json: bool,
 }
 
+#[optimize(size)]
 pub(crate) fn add_typed_files(
     request: &TypedOutputs<'_>,
     log: &Log,

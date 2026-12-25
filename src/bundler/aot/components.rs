@@ -62,6 +62,7 @@ fn parse(
         // Load fails the build on a macro import, so nothing is lost by disabling macros here.
         worker.transpiler.options.no_macros = true;
         set_main_inlining(&mut worker, false);
+        (context.threads).before_use_of(&mut worker.transpiler.resolver);
         let mut task = create_task(context, file);
         let mut step = Step::Pending;
         let parsed = run_with_source_code(
@@ -73,6 +74,7 @@ fn parse(
             contents,
             import_meta_glob,
         );
+        context.threads.after_use_of(&worker.transpiler.resolver);
         parsed.is_ok_and(|success| !success.log.has_errors())
     })
 }

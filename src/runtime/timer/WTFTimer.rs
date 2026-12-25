@@ -33,6 +33,7 @@ impl RunLoopTimer {
 pub(crate) struct WTFTimer {
     // The timers of the VM of the thread that created this timer.
     timers: NonNull<All>,
+    vm: NonNull<VirtualMachine>,
     // FFI handle into WebKit's RunLoop::TimerBase; owned by C++.
     run_loop_timer: NonNull<RunLoopTimer>,
     pub(crate) event_loop_timer: EventLoopTimer,
@@ -130,6 +131,11 @@ impl WTFTimer {
                 .as_ref()
                 .wtf_arm(&raw const (*this).event_loop_timer, &interval)
         };
+        // The collector starts the sweeper of a thread that may have nothing else to wake it.
+        if bun_jsc::js_threads::enabled() {
+            // SAFETY: WTF arms a timer only while its VM is live.
+            unsafe { bun_jsc::js_threads::runner::wake_if_elsewhere(self.vm) };
+        }
     }
 
     #[bun_uws::uws_callback(export = "WTFTimer__cancel", no_catch)]
@@ -188,6 +194,7 @@ unsafe extern "C" fn WTFTimer__create(
     let vm = VirtualMachine::get_or_null()?;
     Some(AliasableBox::new(WTFTimer {
         timers: NonNull::from(crate::jsc_hooks::try_timer_all()?),
+        vm: NonNull::from(vm),
         imminent: bun_ptr::BackRef::new(&vm.event_loop().imminent_gc_timer),
         event_loop_timer: EventLoopTimer::init_paused(EventLoopTimerTag::WTFTimer),
         run_loop_timer,

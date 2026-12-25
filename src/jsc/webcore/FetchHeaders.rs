@@ -7,7 +7,7 @@ use bun_collections::smallvec::SmallVec;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::{EncodedSlice, String, Utf8Bytes, WTFString, WTFStringImplExt as _};
 use bun_http_types::{RELAXED_CONTENT, TOKEN};
-use bun_ptr::{CellRefCounted, RefPtr};
+use bun_ptr::{RefPtr, SharedRefCount, SharedRefCounted};
 use bun_sort::{SharedSort as _, SortByText as _, TextPart};
 use bun_uws::{AnyRequest, AnyResponse};
 
@@ -18,6 +18,7 @@ use crate::bindgen::{
 };
 use crate::generated_bindgen::fetch_headers::{js_Headers, js_HeadersIterator};
 use crate::js_object::Identifier;
+use crate::js_threads::{Locker, SharedStateLock};
 use crate::webcore_types::BodyFacts;
 use crate::{JSArray, JSGlobalObject, JSObject, JSString, JSValue, JsResult, PreparedString};
 
@@ -449,9 +450,11 @@ impl HeadersInit {
 }
 
 /// To release a string can run the finalizer of an addon, so none is while `list` is borrowed.
-#[derive(CellRefCounted)]
+#[derive(SharedRefCounted)]
 pub struct FetchHeaders {
-    ref_count: Cell<u32>,
+    ref_count: SharedRefCount,
+    /// Of the cells below. Each public method takes it, and a member of `Headers` is called with it.
+    lock: SharedStateLock,
     list: RefCell<List>,
     changes: Cell<u64>,
     /// How many of the changes were not asked for by JavaScript.
@@ -477,7 +480,8 @@ impl HeadersRef {
     #[inline]
     pub fn create_empty() -> Self {
         Self(RefPtr::new(FetchHeaders {
-            ref_count: Cell::new(1),
+            ref_count: SharedRefCount::init(),
+            lock: SharedStateLock::new(),
             list: RefCell::default(),
             changes: Cell::new(0),
             native_removals: Cell::new(0),
@@ -489,6 +493,15 @@ impl HeadersRef {
     fn of_message<'f>(fields: impl Iterator<Item = (&'f [u8], &'f [u8])> + Clone) -> Self {
         let this = Self::create_empty();
         this.list.borrow_mut().append_message(fields);
+        this
+    }
+
+    /// Only `Content-Type`, with the value of `MimeType::JSON`.
+    pub fn create_for_json() -> Self {
+        let json = WTFString::try_from_latin1(&bun_http_types::MimeType::JSON.value);
+        let name = Name::Known(HTTPHeaderName::ContentType);
+        let this = Self::create_empty();
+        (this.list.borrow_mut()).push(name, bun_core::handle_oom(json));
         this
     }
 
@@ -525,8 +538,10 @@ impl HeadersRef {
 
     /// A new object, which shares the list.
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
-        let is_shared = self.ref_count.get() > 1;
+        let locker = self.lock();
+        let is_shared = !self.ref_count.has_one_ref();
         let reported_size = if is_shared { 0 } else { self.memory_cost() };
+        drop(locker);
         let list = self.clone();
         (Headers {
             list,
@@ -538,6 +553,12 @@ impl HeadersRef {
 }
 
 impl FetchHeaders {
+    /// Keeps other threads from changing the headers between two calls.
+    #[inline]
+    pub fn lock(&self) -> Locker<'_> {
+        self.lock.lock()
+    }
+
     #[inline]
     fn change(&self) -> RefMut<'_, List> {
         self.changes.update(|it| it + 1);
@@ -614,6 +635,7 @@ impl FetchHeaders {
             let error = Refused::new(name, reason).into_error(heap);
             return Err(error.into_js_error(global));
         }
+        let _locker = self.lock();
         heap.unless_thrown(|| self.set_valid(name, value))
     }
 
@@ -623,22 +645,26 @@ impl FetchHeaders {
         value: &String,
         global: &JSGlobalObject,
     ) -> JsResult<()> {
-        if self.fast_has(name) {
+        let _locker = self.lock();
+        if self.list.borrow().has_known(name) {
             return Ok(());
         }
         self.put(name, value, global)
     }
 
     pub fn is_empty(&self) -> bool {
+        let _locker = self.lock();
         self.list.borrow().len() == 0
     }
 
     pub fn fast_has(&self, name: HTTPHeaderName) -> bool {
+        let _locker = self.lock();
         self.list.borrow().has_known(name)
     }
 
     /// `None` if it is empty. Not for `Set-Cookie`.
     pub fn fast_get_string(&self, name: HTTPHeaderName) -> Option<WTFString> {
+        let _locker = self.lock();
         let list = self.list.borrow();
         list.known(name).filter(|it| it.length() > 0).cloned()
     }
@@ -650,6 +676,7 @@ impl FetchHeaders {
 
     /// As [`fast_get_string`](Self::fast_get_string), for a name that is no [`HTTPHeaderName`].
     pub fn get_other(&self, name: &[u8]) -> Option<WTFString> {
+        let _locker = self.lock();
         let list = self.list.borrow();
         (list
             .other(EncodedSlice::latin1(name))
@@ -658,22 +685,26 @@ impl FetchHeaders {
     }
 
     pub fn fast_remove(&self, name: HTTPHeaderName) {
+        let _locker = self.lock();
         self.native_removals.update(|it| it.wrapping_add(1));
         let _removed = self.change().remove_known(name);
     }
 
     pub fn body_facts(&self) -> BodyFacts {
+        let _locker = self.lock();
         self.body_facts.get()
     }
 
     pub fn set_body_facts(&self, facts: BodyFacts) {
+        let _locker = self.lock();
         self.body_facts.set(facts);
     }
 
     pub fn clone_this(&self) -> HeadersRef {
+        let _locker = self.lock();
         let clone = HeadersRef::create_empty();
         clone.list.borrow_mut().copy_from(&self.list.borrow());
-        clone.set_body_facts(self.body_facts());
+        clone.body_facts.set(self.body_facts.get());
         clone
     }
 
@@ -682,6 +713,7 @@ impl FetchHeaders {
     }
 
     fn write_to(&self, response: AnyResponse, is_allowed: impl Fn(HTTPHeaderName) -> bool) {
+        let _locker = self.lock();
         let write = |name: &[u8], value: &WTFString| {
             with_bytes(value.to_encoded_slice(), |it| {
                 response.write_header(name, it)
@@ -722,6 +754,7 @@ impl FetchHeaders {
 
     /// How many fields there are, and how many bytes their names and values have.
     pub fn count(&self) -> (usize, usize) {
+        let _locker = self.lock();
         let list = self.list.borrow();
         let length = |it: &WTFString| it.length() as usize;
         let known = (list.known.iter()).map(|(name, it)| name.lowercase().len() + length(it));
@@ -732,6 +765,7 @@ impl FetchHeaders {
 
     /// Sorted by their names as they are sent.
     pub fn append_to(&self, headers: &mut bun_http_types::ETag::Headers) {
+        let _locker = self.lock();
         let list = self.list.borrow();
         let known =
             (list.known.iter()).map(|(name, it)| (EncodedSlice::latin1(name.in_request()), it));
@@ -923,6 +957,10 @@ impl Headers {
         &self.list
     }
 
+    pub(crate) fn own_lock(&self) -> &SharedStateLock {
+        &self.list.lock
+    }
+
     pub(crate) fn estimated_size(&self) -> usize {
         self.reported_size
     }
@@ -1040,7 +1078,7 @@ impl Headers {
         let name = name.view(heap)?;
         let name = name.to_encoded_slice();
         if let Some(name) = HTTPHeaderName::find(name) {
-            return Ok(self.list.fast_has(name));
+            return Ok(self.list.list.borrow().has_known(name));
         }
         let has = self.list.list.borrow().index_of_other(name).is_some();
         if !has && !is_token(name) {

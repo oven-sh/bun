@@ -41,6 +41,7 @@ using namespace JSC;
     macro(arrayBuffer) \
     macro(asUint8Array) \
     macro(asymmetricMatch) \
+    macro(asyncContextOfThisThread) \
     macro(atimeMs) \
     macro(attributes) \
     macro(autoAllocateChunkSize) \
@@ -144,10 +145,12 @@ using namespace JSC;
     macro(onClose) \
     macro(onDrain) \
     macro(onEndCallbacks) \
+    macro(opensUnrefed) \
     macro(originalColumn) \
     macro(originalLine) \
     macro(overridableRequire) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(parse) \
     macro(path) \
     macro(paths) \
@@ -196,6 +199,7 @@ using namespace JSC;
     macro(text) \
     macro(textDecoderStreamDecoder) \
     macro(textEncoderStreamEncoder) \
+    macro(threadBehindStandIn) \
     macro(toClass) \
     macro(toNamespacedPath) \
     macro(traceRequire) \
@@ -203,6 +207,7 @@ using namespace JSC;
     macro(type) \
     macro(updateRef) \
     macro(url) \
+    macro(usesThreads) \
     macro(vmErrorDecorated) \
     macro(warning) \
     macro(webStreamClosedPromise) \
@@ -223,6 +228,7 @@ using namespace JSC;
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \
+    macro(owningThread) \
     macro(requestListener) \
     macro(resumeUnlessFlowing)
 

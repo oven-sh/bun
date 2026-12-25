@@ -8,6 +8,7 @@
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/ThrowScope.h"
+#include "SharedNative.h"
 
 using JSC::JSValue;
 using JSC::Structure;
@@ -143,6 +144,8 @@ Function* FunctionTemplate::makeFunction(JSC::VM& vm, Zig::GlobalObject* globalO
 
 JSC::EncodedJSValue FunctionTemplate::functionCall(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "A native addon"_s)) [[unlikely]]
+        return {};
     auto* callee = dynamicDowncast<Function>(callFrame->jsCallee());
 
     // V8 function calls always run in "sloppy mode," even if the JS side is in strict mode.
@@ -154,6 +157,8 @@ JSC::EncodedJSValue FunctionTemplate::functionCall(JSC::JSGlobalObject* globalOb
 
 JSC::EncodedJSValue FunctionTemplate::functionConstruct(JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "A native addon"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 

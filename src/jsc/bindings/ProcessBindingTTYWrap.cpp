@@ -175,6 +175,7 @@ JSC_DEFINE_HOST_FUNCTION(jsTTYSetMode, (JSC::JSGlobalObject * globalObject, Call
     if (mode_)
         mode_ = UV_TTY_MODE_RAW_VT;
 #endif
+    JSC::CellLocker locker { state };
     int err = Bun__ttySetMode(fdToUse, mode_, state->typedVector(), 1);
     return JSValue::encode(jsNumber(err));
 }
@@ -204,6 +205,7 @@ JSC_DEFINE_HOST_FUNCTION(TTYWrap_functionSetMode,
     }
 
     int modeInt = JSC::toInt32(mode.asNumber());
+    JSC::CellLocker locker { ttyWrap };
     // Nodejs does not throw when ttySetMode fails. An Error event is emitted instead.
     int err = Bun__ttySetMode(fd, modeInt, &ttyWrap->ttyState, 1);
     return JSValue::encode(jsNumber(err));

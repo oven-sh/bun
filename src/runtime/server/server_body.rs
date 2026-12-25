@@ -7,6 +7,7 @@ use crate::api::{SocketAddress, js_bundler as JSBundler};
 use crate::bake::router as FrameworkRouter;
 use crate::bake::{self as bake};
 use crate::generated_bindgen::html_bundle::js_HTMLBundle;
+use crate::generated_bindgen::response::js_Request;
 use crate::generated_bindgen::server::ServerProtocol;
 use crate::generated_bindgen::server_body::{
     BunServe__onRejectPlugins, BunServe__onResolvePlugins,
@@ -350,6 +351,7 @@ impl AnyRoute {
         init_ctx: &mut ServerInitContext,
     ) -> JsResult<Option<AnyRoute>> {
         use bun_collections::zig_hash_map::MapEntry as StdEntry;
+        argument.refuse_if_of_another_thread(init_ctx.global, js_HTMLBundle::is_instance)?;
         if let Some(html_bundle) = js_HTMLBundle::ref_from_js(argument) {
             return Ok(Some(removable_body_behind_value!(Bundler, {
                 let entry = init_ctx
@@ -467,6 +469,12 @@ impl AnyRoute {
                 return Ok(Some(AnyRoute::FrameworkRouter));
             }
         }
+
+        // Other threads may serve the same `Response`.
+        bindgen::threads::if_shared(argument, |it| StaticRoute::prepare_to_copy(global, it))
+            .transpose()?;
+        let argument = crate::webcore::body::copy_if_shared(global, argument);
+        crate::webcore::body::refuse_if_of_another_thread(global, argument)?;
 
         if let Some(file_route) = FileRoute::from_js(global, argument)? {
             return Ok(Some(AnyRoute::File(file_route)));
@@ -1047,7 +1055,17 @@ fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) ->
     )
 }
 
+/// For a value that could not be cast to a `Request`.
+#[cold]
+fn refuse_request_of_another_thread(global: &JSGlobalObject, value: JSValue) -> JsResult<()> {
+    if !js_Request::is_instance(value) {
+        return Ok(());
+    }
+    crate::webcore::body::refuse_if_of_another_thread(global, value)
+}
+
 fn set_request_timeout<'a>(
+    global: &JSGlobalObject,
     heap: &JsHeap<'a>,
     request: JsLocal<'a>,
     seconds: JsLocal<'a>,
@@ -1071,6 +1089,7 @@ fn set_request_timeout<'a>(
     } else if let Some(response) = request.as_class_ref::<NodeHTTPResponse>() {
         response.set_timeout((value % 255) as u8);
     } else {
+        refuse_request_of_another_thread(global, request)?;
         return Err(heap.invalid_arguments(format_args!("timeout() requires a Request object")));
     }
 
@@ -1174,7 +1193,7 @@ impl<const SSL: bool> NewServer<SSL> {
         request: JsLocal<'a>,
         seconds: JsLocal<'a>,
     ) -> bindgen::Result<'a, ()> {
-        set_request_timeout(heap, request, seconds)
+        set_request_timeout(&self.global(), heap, request, seconds)
     }
 
     pub(crate) fn upgrade(
@@ -1200,6 +1219,7 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         let Some(request) = <Request as bun_jsc::JsClass>::from_js(&request) else {
+            refuse_request_of_another_thread(global, request)?;
             return Err(
                 global.throw_invalid_arguments(format_args!("upgrade requires a Request object"))
             );
@@ -1286,7 +1306,7 @@ impl<const SSL: bool> NewServer<SSL> {
             return Ok(false);
         }
 
-        let cookies_to_write = upgrader.cookies.replace(None);
+        let cookies_to_write = upgrader.take_cookies();
 
         let mut upgraded: JsResult<bool> = Ok(false);
         // Cork once for the whole 101 response. `upgrade()` releases the cork.
@@ -1313,7 +1333,7 @@ impl<const SSL: bool> NewServer<SSL> {
             // Snapshot the lazy url before detaching (mirrors to_async_without_abort_handler).
             request.ensure_url();
 
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             upgrader.request_weakref.set(request::WeakRef::EMPTY);
 
             options.data.ensure_still_alive();
@@ -1686,6 +1706,9 @@ impl<const SSL: bool> NewServer<SSL> {
         } else if let Some(request_) = request_arg {
             request_.clone(&global.js_thread_of_caller())?
         } else {
+            if let Err(error) = refuse_request_of_another_thread(global, input) {
+                return Ok(JSPromise::rejected_promise(global, global.take_error(error)).to_js());
+            }
             let fetch_error = Fetch::fetch_type_error_string(input);
             let err = jsc::ErrorCode::INVALID_ARG_TYPE.fmt(global, format_args!("{}", fetch_error));
             return Ok(JSPromise::rejected_promise(global, err).to_js());
@@ -1763,7 +1786,36 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 
+    /// Lets every thread read `url`, `hostname` and `port`.
+    pub(crate) fn share_location(&self) {
+        let _ = self.shared_location.set(Box::new(Location {
+            url: self.get_url_as_string().to_owned_slice(),
+            hostname: self.hostname(),
+            port: self.get_port(),
+            turn: self.current_turn(),
+        }));
+    }
+
+    /// Script can run both after a checkpoint and before the polls of an iteration.
+    fn current_turn(&self) -> (u32, u64) {
+        let checkpoints = self.vm().event_loop().deferred_tasks.passes();
+        (checkpoints, self.vm().uws_loop().iteration_number())
+    }
+
+    pub(super) fn may_have_called_back(&self) -> bool {
+        (self.shared_location.get()).is_some_and(|it| it.turn != self.current_turn())
+    }
+
+    fn location_if_of_another_thread(&self) -> Option<&Location> {
+        let location = self.shared_location.get()?;
+        (!core::ptr::eq(self.vm(), bun_jsc::virtual_machine::VirtualMachine::get()))
+            .then_some(location)
+    }
+
     pub(crate) fn get_port(&self) -> Option<u16> {
+        if let Some(location) = self.location_if_of_another_thread() {
+            return location.port;
+        }
         let config_port = match &self.config.get().address {
             server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { port, .. } => *port,
@@ -1841,29 +1893,41 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let url = DOMURL::create(&cx.heap, self.get_url_as_string());
+        let url = match self.location_if_of_another_thread() {
+            Some(location) => BunString::clone_utf8(&location.url),
+            None => self.get_url_as_string(),
+        };
+        let url = DOMURL::create(&cx.heap, url);
         (url.map(JsWrapper::to_js)).map_err(|error| error.into_js_error(cx.global()))
     }
 
     pub(crate) fn get_hostname(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
+        let hostname = match self.location_if_of_another_thread() {
+            Some(location) => location.hostname.clone(),
+            None => self.hostname(),
+        };
+        hostname.map_or(Ok(JSValue::UNDEFINED), |hostname| {
+            bun_string_jsc::create_utf8_for_js(cx.global(), &hostname)
+        })
+    }
+
+    fn hostname(&self) -> Option<Vec<u8>> {
         let hostname = match &self.config.get().address {
-            server_config::Address::Unix(_) => return Ok(JSValue::UNDEFINED),
+            server_config::Address::Unix(_) => return None,
             server_config::Address::Tcp { hostname, .. } => hostname,
         };
         if let Some(listener) = self.listener() {
             let mut buf = [0u8; 1024];
             if let Some(addr) = listener.remote_address(&mut buf[..1024]) {
                 if !addr.is_empty() {
-                    return bun_string_jsc::create_utf8_for_js(global, addr);
+                    return Some(addr.to_vec());
                 }
             }
         }
-        if let Some(hostname) = hostname {
-            bun_string_jsc::create_utf8_for_js(global, hostname.as_bytes())
-        } else {
-            BunString::static_("localhost").to_js(global)
-        }
+        Some(match hostname {
+            Some(hostname) => hostname.as_bytes().to_vec(),
+            None => b"localhost".to_vec(),
+        })
     }
 
     pub(crate) fn get_protocol(&self) -> ServerProtocol {
@@ -2149,9 +2213,14 @@ impl<const SSL: bool> NewServer<SSL> {
                 .set(UpgradeState::Pending(bun_ptr::BackRef::new(upgrade_ctx)));
         }
 
-        self.vm()
-            .jsc_vm()
-            .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
+        let size = core::mem::size_of::<ServerRequestContext<SSL, MUX>>();
+        let jsc_vm = self.vm().jsc_vm();
+        if bun_jsc::js_threads::enabled() {
+            // The other counts as old until a full collection, so it causes those, and they pause every thread.
+            jsc_vm.report_extra_memory_allocated(JSValue::UNDEFINED, size);
+        } else {
+            jsc_vm.deprecated_report_extra_memory(size);
+        }
 
         let global = self.global_this();
         // HTTP/2 and HTTP/3 frame the body by END_STREAM or QUIC FIN, not Content-Length.
@@ -2353,4 +2422,12 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         socket_handlers: *const c_void,
     ) -> JSValue;
+}
+
+/// Where and when a server began to listen.
+pub(super) struct Location {
+    url: Vec<u8>,
+    hostname: Option<Vec<u8>>,
+    port: Option<u16>,
+    turn: (u32, u64),
 }

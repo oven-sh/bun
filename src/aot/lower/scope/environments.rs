@@ -17,6 +17,7 @@ use crate::ir::{
     ClassSlot, DeclaredType, LayoutId, LayoutKey, Mapped, OpaqueKind, PositionFlags, Primitives,
     PropertyKey, StringId, Type, TypeId, TypeTable,
 };
+use crate::lower::decorators::legacy_decorators_may_replace;
 use crate::lower::{FileLowering, class};
 use crate::modules::{ModuleKind, ModuleRef, ReexportPath};
 
@@ -165,7 +166,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let layout = instance_layout(self);
         let types = &mut self.fragment.types;
         let ty = types.union(TypeTable::ANYTHING, TypeTable::ABSENT);
-        let field = self.create_hidden_field(self.count_instance_fields(), ty);
+        let mut field = self.create_hidden_field(self.count_instance_fields(), ty);
+        if self.inputs.options.uses_threads {
+            field.flags |= FieldFlags::KEEPS_FIRST_OBJECT;
+        }
         let field = self.fragment.add_layout_field(layout, field);
         self.resolved_fields.import_meta = Some(field);
         field
@@ -295,18 +299,38 @@ impl FileLowering<'_, '_, '_, '_> {
         has_simple_parameter_list(self.hir, function)
     }
 
+    /// Two threads may find the place of a declared function or a template object empty, and make one each.
+    pub(in crate::lower) fn keeps_first_object(&self, binding: BindingRef) -> bool {
+        self.inputs.options.uses_threads
+            && match binding {
+                BindingRef::Symbol(it) => self.scopes.function_made_at_first_read(it).is_some(),
+                BindingRef::Slot(_, slot) => matches!(slot, ScopeSlot::TemplateObject(_)),
+            }
+            && (self.scopes.placement(binding)).is_some_and(|it| it.storage != Storage::Local)
+    }
+
+    /// A class is stored again behind its legacy decorators, and another thread may have read it in between.
+    pub(super) fn is_stored_once(&self, binding: BindingRef) -> bool {
+        let may_be_replaced = |decl: &Decl| matches!(*decl, Decl::Class(class) if legacy_decorators_may_replace(self.hir, class));
+        (self.scopes.placement(binding)).is_some_and(|it| it.is_immutable)
+            && !(self.inputs.options.uses_threads
+                && matches!(binding, BindingRef::Symbol(it) if self.bound.symbol(it).decls.iter().any(may_be_replaced)))
+    }
+
     fn create_environment_field(&mut self, binding: BindingRef, index: usize) -> Field {
         let label = format!("{index}");
         let label = self.intern_bytes(label.as_bytes());
         let key = PropertyKey::from_engine_private_name(label);
         let key = self.fragment.property_keys.intern(key);
-        let placement = self.scopes.placement(binding);
         let mut flags = FieldFlags::default();
         if self.is_listed_at_allocation(binding) {
             flags |= FieldFlags::IS_REQUIRED;
         }
-        if placement.is_some_and(|placement| placement.is_immutable) {
+        if self.is_stored_once(binding) {
             flags |= FieldFlags::IS_IMMUTABLE;
+        }
+        if self.keeps_first_object(binding) {
+            flags |= FieldFlags::KEEPS_FIRST_OBJECT;
         }
         let declared = self.location_position(binding);
         Field {

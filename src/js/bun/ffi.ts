@@ -218,7 +218,7 @@ function cc(options) {
   if (!path) {
     throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
-  if ($isJSArray(path)) {
+  if (USES_THREADS ? !$isProxyObject(path) && $isArray(path) : $isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {
       path[i] = normalizePath(path[i]);
     }

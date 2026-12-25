@@ -209,6 +209,34 @@ describe.skipIf(!canTrim)("bun build --compile --aot", () => {
       600_000,
     );
 
+    test.skipIf(!isGlibc || process.arch !== "x64" || flags.length === 0)(
+      "structured clone stays for the output of a Worker's threads, and not for hello world",
+      async () => {
+        using dir = tempDirForAotBuilds("compile-aot-size", {
+          "hello.ts": `console.log("hello world");`,
+          "main.ts": `import { Worker } from "node:worker_threads"; new Worker(new URL("./worker.ts", import.meta.url));`,
+          "worker.ts": `const { stdout } = process; stdout.write("a"); new Thread(() => stdout.write("b")).join();`,
+        });
+        const [hello, main] = [await build(String(dir), "hello"), await build(String(dir), "main")];
+        expect(await spawned([main], String(dir), bunEnv)).toMatchObject({ stdout: "ab", exitCode: 0 });
+        const text = "Cannot transfer object marked as untransferable";
+        expect([hello, main].map(each => readFileSync(each).includes(text))).toEqual([false, true]);
+      },
+      600_000,
+    );
+
+    test("a Thread loads the modules of a program that resolves no files", async () => {
+      using dir = tempDirForAotBuilds("compile-aot-size", {
+        "main.ts": `
+          const load = async () => (await import("./waits.mjs")).value + require("./common.cjs").value;
+          console.log(await new Thread(load).asyncJoin());`,
+        "waits.mjs": `export const value = await 3;`,
+        "common.cjs": `exports.value = 4;`,
+      });
+      const main = await build(String(dir), "main");
+      expect(await spawned([main], String(dir), bunEnv)).toMatchObject({ stdout: "7\n", exitCode: 0 });
+    }, 600_000);
+
     test.skipIf(!isGlibc || process.arch !== "x64")(
       "hello world contains no strings from the mocks",
       async () => {

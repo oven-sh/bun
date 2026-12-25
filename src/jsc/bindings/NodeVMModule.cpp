@@ -12,6 +12,7 @@
 #include "JavaScriptCore/JSPromise.h"
 
 #include "../vm/NodeVMRunTermination.h"
+#include "SharedNative.h"
 
 namespace Bun {
 
@@ -57,19 +58,23 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     return array;
 }
 
-void NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
+NodeVMModule::Status NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
 {
     if (m_status != Status::Evaluating)
-        return;
+        return m_status;
 
     auto* sourceTextThis = dynamicDowncast<NodeVMSourceTextModule>(this);
     if (!sourceTextThis)
-        return;
+        return m_status;
 
     // JSModuleRecord is a CyclicModuleRecord; no downcast machinery needed.
     JSC::JSModuleRecord* cyclic = sourceTextThis->moduleRecordIfExists();
     if (!cyclic || cyclic->status() != JSC::CyclicModuleRecord::Status::Evaluated)
-        return;
+        return m_status;
+
+    subscriptionFence();
+    if (belongsToAnotherThread(this)) [[unlikely]]
+        return cyclic->evaluationError() ? Status::Errored : Status::Evaluated;
 
     if (JSValue error = cyclic->evaluationError(); error && !error.isEmpty()) {
         status(Status::Errored);
@@ -77,6 +82,7 @@ void NodeVMModule::reconcileEvaluationState(JSC::VM& vm)
     } else {
         status(Status::Evaluated);
     }
+    return m_status;
 }
 
 JSValue NodeVMModule::evaluate(JSGlobalObject* globalObject, uint32_t timeout, bool breakOnSigint)
@@ -448,6 +454,8 @@ void NodeVMModulePrototype::finishCreation(JSC::VM& vm)
 
 JSC_DEFINE_CUSTOM_GETTER(jsNodeVmModuleGetterIdentifier, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, PropertyName propertyName))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, JSC::JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -465,8 +473,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatusCode, (JSC::JSGlobalObject * glo
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (auto* thisObject = dynamicDowncast<NodeVMModule>(callFrame->thisValue())) {
-        thisObject->reconcileEvaluationState(vm);
-        return JSValue::encode(JSC::jsNumber(static_cast<uint32_t>(thisObject->status())));
+        return JSValue::encode(JSC::jsNumber(static_cast<uint32_t>(thisObject->reconcileEvaluationState(vm))));
     }
 
     throwTypeError(globalObject, scope, "This function must be called on a SourceTextModule or SyntheticModule"_s);
@@ -484,10 +491,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatus, (JSC::JSGlobalObject * globalO
         return {};
     }
 
-    thisObject->reconcileEvaluationState(vm);
-
     using enum NodeVMModule::Status;
-    switch (thisObject->status()) {
+    switch (thisObject->reconcileEvaluationState(vm)) {
     case Unlinked:
         return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s)));
     case Linking:
@@ -507,6 +512,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatus, (JSC::JSGlobalObject * globalO
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetNamespace, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -520,6 +527,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetNamespace, (JSC::JSGlobalObject * glob
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetError, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -538,6 +547,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetError, (JSC::JSGlobalObject * globalOb
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetModuleRequests, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -570,6 +581,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetModuleRequests, (JSC::JSGlobalObject *
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleEvaluate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -597,6 +610,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleEvaluate, (JSC::JSGlobalObject * globalOb
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleLink, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -621,6 +636,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleLink, (JSC::JSGlobalObject * globalObject
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleInstantiate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -638,6 +655,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleInstantiate, (JSC::JSGlobalObject * globa
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleSetExport, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -662,6 +681,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleSetExport, (JSC::JSGlobalObject * globalO
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleCreateCachedData, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -736,6 +757,8 @@ void NodeVMModule::propagateLinked()
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleHasTopLevelAwait, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -749,6 +772,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleHasTopLevelAwait, (JSC::JSGlobalObject * 
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleHasAsyncGraph, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -762,6 +787,8 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleHasAsyncGraph, (JSC::JSGlobalObject * glo
 
 JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleCreateModuleRecord, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfOfAnotherThread(globalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

@@ -50,6 +50,10 @@ pub struct Loop {
     /// Other threads write it, so Rust never reads it.
     pending_wakeups: Cell<u32>,
 
+    /// Registered or not. Only counted with threads.
+    #[cfg(not(windows))]
+    pub num_file_polls: Cell<i32>,
+
     /// A `Box<Rc<Port>>`.
     #[cfg(windows)]
     pub(crate) port: Cell<*mut c_void>,
@@ -87,9 +91,10 @@ const _: () = {
     assert!(offset_of!(Loop, fd) == offset_of!(Loop, num_polls) + 12);
     assert!(offset_of!(Loop, active) == offset_of!(Loop, num_polls) + 16);
     assert!(offset_of!(Loop, pending_wakeups) == offset_of!(Loop, num_polls) + 20);
+    assert!(offset_of!(Loop, num_file_polls) == offset_of!(Loop, num_polls) + 24);
     assert!(
         offset_of!(Loop, ready_polls)
-            == (offset_of!(Loop, pending_wakeups) + 4).next_multiple_of(16)
+            == (offset_of!(Loop, num_file_polls) + 4).next_multiple_of(16)
     );
     assert!(
         size_of::<Loop>()
@@ -122,6 +127,30 @@ impl Loop {
     #[inline]
     pub fn fd(&self) -> i32 {
         self.fd.get()
+    }
+
+    /// The loop of a Thread has no descriptors until it needs them.
+    #[cfg(not(windows))]
+    pub fn try_open(&self) -> bool {
+        c::us_loop_try_open(self) != 0
+    }
+
+    /// Undoes `try_open`. A loop that was open from the start stays so.
+    #[cfg(not(windows))]
+    pub fn close_descriptors(&self) {
+        c::us_loop_close_descriptors(self);
+    }
+
+    #[cfg(not(windows))]
+    pub fn is_dispatching(&self) -> bool {
+        self.current_ready_poll.get() < self.num_ready_polls.get()
+    }
+
+    /// For whoever waits without a tick.
+    pub fn take_wakeups(&self) -> bool {
+        use core::sync::atomic::{AtomicU32, Ordering};
+        // SAFETY: C only accesses it atomically.
+        unsafe { AtomicU32::from_ptr(self.pending_wakeups.as_ptr()) }.swap(0, Ordering::Acquire) > 0
     }
 
     pub fn iteration_number(&self) -> u64 {
@@ -372,6 +401,10 @@ mod c {
     // whose callbacks reach the same loop via `Loop::get()`, because every field is a `Cell`.
     // `safe fn` only where a live loop on its own thread is all that C asks for.
     unsafe extern "C" {
+        #[cfg(not(windows))]
+        pub(super) safe fn us_loop_try_open(loop_: &Loop) -> core::ffi::c_int;
+        #[cfg(not(windows))]
+        pub(super) safe fn us_loop_close_descriptors(loop_: &Loop);
         pub(super) fn us_create_loop(
             pre_cb: Option<LoopCb>,
             post_cb: Option<LoopCb>,

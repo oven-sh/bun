@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/streams/readable.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 187149b53a9f2817dfa45fdb83095da5cf50ca1a44dfe0a8bc21c06681f11625.
+// Written against that file with the SHA-256 581a4123bfe83b551335ea98da313d084a2a0050a454cef999c66f6e03f2f564.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 "use strict";
@@ -22,6 +22,8 @@ type WritableState = $Node.WritableState;
 const { aggregateTwoErrors } = require("internal/errors");
 const { validateAbortSignal, validateObject } = require("internal/validators");
 const { queueTick1, queueTick2 } = require("internal/process/next_tick_queue");
+const becomeOwner = USES_THREADS ? require("internal/threads").becomeOwner : (undefined as never);
+const checkOwner = USES_THREADS ? require("internal/threads").checkOwner : (undefined as never);
 const { StringDecoder } = require("node:string_decoder");
 const from = require("internal/streams/from");
 const { SafeSet } = require("internal/primordials");
@@ -263,6 +265,7 @@ function Readable(this: $Node.Readable, options?: $Node.ReadableOptions): void {
 
   this._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) this.$owningThread = becomeOwner();
   this._readableState = new ReadableState(options, this, false);
 
   if (options) {
@@ -332,6 +335,7 @@ Readable.ReadableState = ReadableState;
 function constructReadable(stream: $Node.Readable, highWaterMark: unknown): void {
   stream._events ??= preallocatedEvents() as unknown as $Node.Events;
 
+  if (USES_THREADS) stream.$owningThread = becomeOwner();
   stream._readableState = createByteReadableState(highWaterMark);
 
   Stream.$call(stream, undefined);
@@ -366,6 +370,7 @@ Readable.prototype[SymbolAsyncDispose] = function (this: $Node.Readable) {
 // similar to how Writable.write() returns true if you should
 // write() some more.
 const pushingMethod = (Readable.prototype.push = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   $debug("push", chunk);
 
   const state: ReadableState =
@@ -386,6 +391,7 @@ internals.pushingMethod = pushingMethod;
 
 // Unshift should *always* be something directly out of read().
 Readable.prototype.unshift = function (this: $Node.Readable, chunk: unknown, encoding?: string) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   $debug("unshift", chunk);
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
@@ -687,6 +693,7 @@ Readable.prototype.isPaused = function (this: $Node.Readable) {
 
 // Backwards compatibility.
 Readable.prototype.setEncoding = function (this: $Node.Readable, enc: string) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
 
@@ -775,6 +782,7 @@ function howManyBytesToRead(n: number, state: ReadableState): number {
 
 // You can override either this method, or the async _read(n) below.
 const readingMethod = (Readable.prototype.read = function (this: $Node.Readable, n?: number) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   $debug("read", n);
   // Same as parseInt(undefined, 10), however V8 7.3 performance regressed
   // in this scenario, so we are doing it manually.
@@ -1159,6 +1167,8 @@ Readable.prototype._read = function (this: $Node.Readable, _n: number) {
 };
 
 Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Stream, pipeOpts?: $Node.PipeOptions) {
+  if (USES_THREADS) checkOwner(this, "A stream");
+  if (USES_THREADS) require("internal/threads").checkDestination(destination);
   const dest: $Node.AnyStream = destination;
   const src = this;
   const state: ReadableState =
@@ -1251,6 +1261,7 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
       // handler in flow(), but adding and removing repeatedly is
       // too slow.
       ondrain = pipeOnDrain(src, dest);
+      if (USES_THREADS) require("internal/threads").markAsOfThisThread(ondrain);
       dest.on("drain", ondrain);
     }
   }
@@ -1322,9 +1333,11 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
   dest.once("finish", onfinish);
 
   function unpipe() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(unpipe)) return;
     $debug("unpipe");
     src.unpipe(dest);
   }
+  if (USES_THREADS) require("internal/threads").markAsOfThisThread(unpipe);
 
   // Tell the dest that it's being piped to.
   dest.emit("pipe", src);
@@ -1340,9 +1353,11 @@ Readable.prototype.pipe = function (this: $Node.Readable, destination: $Node.Str
 
   return dest;
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype.pipe);
 
 function pipeOnDrain(src: $Node.Readable, dest: $Node.AnyStream) {
   return function pipeOnDrainFunctionResult() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(pipeOnDrainFunctionResult)) return;
     const state: ReadableState = src._readableState;
 
     // `ondrain` will call directly,
@@ -1366,6 +1381,7 @@ function pipeOnDrain(src: $Node.Readable, dest: $Node.AnyStream) {
 }
 
 Readable.prototype.unpipe = function (this: $Node.Readable, dest?: $Node.AnyStream) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
   const unpipeInfo = { hasUnpiped: false };
@@ -1398,6 +1414,7 @@ Readable.prototype.unpipe = function (this: $Node.Readable, dest?: $Node.AnyStre
 // Set up data events if they are asked for
 // Ensure readable listeners eventually get something.
 Readable.prototype.on = function (this: $Node.Readable, ev: $Node.EventName, fn: $Node.Listener) {
+  if (USES_THREADS && (ev === "data" || ev === "readable")) checkOwner(this, "A stream");
   const res = Stream.prototype.on.$call(this, ev, fn);
   if (
     IS_COMPILED_AHEAD_OF_TIME &&
@@ -1438,6 +1455,7 @@ Readable.prototype.on = function (this: $Node.Readable, ev: $Node.EventName, fn:
 Readable.prototype.addListener = Readable.prototype.on;
 
 Readable.prototype.removeListener = function (this: $Node.Readable, ev: $Node.EventName, fn: $Node.Listener) {
+  if (USES_THREADS && (ev === "data" || ev === "readable")) checkOwner(this, "A stream");
   if (
     IS_COMPILED_AHEAD_OF_TIME &&
     (typeof ev !== "string" || (ev.length !== 4 && ev.length !== 8)) &&
@@ -1518,6 +1536,7 @@ function nReadingNextTick(self: $Node.Readable) {
 // pause() and resume() are remnants of the legacy readable stream API
 // If the user uses them, then switch into old mode.
 const resumingMethod = (Readable.prototype.resume = function (this: $Node.Readable) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
   // Node 26 (nodejs/node#62557) early-returns on Flag.Destroyed. We narrow it to Flag.Destroyed && Flag.EndEmitted: fd-slicer-style readables set `destroyed` right
@@ -1592,6 +1611,7 @@ internals.readMoreOnNextTick = maybeReadMore_;
 internals.emitReadableNow = emitReadable_;
 
 Readable.prototype.pause = function (this: $Node.Readable) {
+  if (USES_THREADS) checkOwner(this, "A stream");
   const state: ReadableState =
     IS_COMPILED_AHEAD_OF_TIME && $isPlainHeirOf(this, Readable) ? this._readableState : this._readableState;
   if ((state[kState] & Flag.Destroyed) !== 0) {
@@ -1677,6 +1697,7 @@ Readable.prototype.wrap = function (this: $Node.Readable, stream: $Node.LegacyRe
 Readable.prototype[SymbolAsyncIterator] = function (this: $Node.Readable) {
   return streamToAsyncIterator(this);
 };
+if (USES_THREADS) require("internal/threads").markAsCheckingOwner(Readable.prototype[SymbolAsyncIterator]);
 
 Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.ReadableIteratorOptions) {
   if (options !== undefined) {
@@ -1701,7 +1722,7 @@ Readable.prototype.iterator = function (this: $Node.Readable, options?: $Node.Re
   let kValidatedSource: typeof import("internal/streams/iter/types").default.kValidatedSource | undefined;
 
   Readable.prototype[toAsyncStreamable] = function (this: $Node.Readable) {
-    if (createBatchedAsyncIterator === undefined) {
+    if (createBatchedAsyncIterator === undefined || USES_THREADS) {
       // Write-once CLI bit set during argument parsing - unlike
       // process.execArgv this cannot be mutated by user code.
       if (!$cpp("NodeModuleModule.cpp", "createStreamIterEnabledFlag")) {
@@ -1763,6 +1784,7 @@ function destroysItself(stream: $Node.Readable) {
 function readUnlessDestroyed(stream: $Node.Readable) {
   if (stream._readableState ? isStateDestroyed(stream._readableState) : false) return null;
   const reading = stream.read;
+  if (USES_THREADS && reading === readingMethod) checkOwner(stream, "A stream");
   if (reading === readingMethod) return read.$call(stream, stream._readableState, NaN);
   return typeof reading === "function" ? reading.$call(stream) : readOfNoFunction({ read: reading });
 }
@@ -1788,9 +1810,14 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
   function next(this: unknown, resolve: (value?: unknown) => void) {
     if (this === stream) {
       callback();
-      callback = nop;
+      if (!USES_THREADS) callback = nop;
     } else {
       callback = resolve;
+      // Any thread can wait for the end of a destroyed stream, so it looks again. A stale `callback` does nothing.
+      if (USES_THREADS) {
+        require("internal/threads").synchronize(stream);
+        if (error !== undefined) resolve();
+      }
     }
   }
 
@@ -1802,6 +1829,7 @@ async function* createAsyncIterator(stream: $Node.Readable, options?: $Node.Read
     IS_COMPILED_AHEAD_OF_TIME && !CAN_REPLACE_BUILT_INS ? optionsForReadableSide(stream) : { writable: false },
     err => {
       error = err ? aggregateTwoErrors(error, err) : null;
+      if (USES_THREADS) require("internal/threads").synchronize(stream);
       callback();
       callback = nop;
     },

@@ -3,6 +3,8 @@ import { bunEnv, bunExe, isLinux, libcPathForDlopen, tempDir } from "harness";
 import { chmodSync, copyFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { refusesExecuteOnlyStart } from "./execute-only-start";
+import "./hardened";
+import { without } from "./harness/capabilities";
 import { afterAll } from "./harness/default-timeout";
 import { beforeAll, describe, test } from "./supported";
 
@@ -54,6 +56,37 @@ libc.symbols.execv(ptr(words[0]), ptr(argv));
 throw new Error("execv failed");
 `;
 
+const failsWithEPERM = "0x50001";
+const launcherWithoutRemap = launcher.replace("killProcess]", `${failsWithEPERM}]`);
+const memfdCreate = process.arch === "arm64" ? 279 : 319;
+const launcherWithNeither = launcherWithoutRemap.replace("[jumpIfEqual,", `[jumpIfEqual, 1, 0, ${memfdCreate}], $&`);
+
+const threads = `import { closeSync, ftruncateSync, openSync, readdirSync, readFileSync, readlinkSync, writeFileSync, writeSync } from "node:fs";
+writeFileSync(process.argv[2], "");
+if (process.argv[3] === "reuses the descriptor") {
+  const target = (fd: string) => { try { return readlinkSync("/proc/self/fd/" + fd); } catch { return ""; } };
+  const fd = Number(readdirSync("/proc/self/fd").find(fd => target(fd).includes("JSC instance")));
+  for (const change of [() => writeSync(fd, "x"), () => writeSync(fd, "x", 0), () => ftruncateSync(fd, 0)]) {
+    try { change(); } catch (error) { if ((error as { code?: string }).code === "EPERM") continue; throw error; }
+    throw new Error("the instance can be changed through its descriptor");
+  }
+  closeSync(fd);
+  while (openSync(process.argv[2], "r+") < fd);
+}
+const mappings = () => readFileSync("/proc/self/maps", "utf8").split("\\n").length;
+const before = mappings();
+let shared = 0, refusals = 0;
+while (shared + refusals < 500) {
+  try {
+    new Thread(() => shared++).join();
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+    refusals++;
+  }
+}
+console.log(shared, refusals, mappings() - before < 400);
+`;
+
 let directory: ReturnType<typeof tempDir>;
 let executable: string;
 let runs = 0;
@@ -95,6 +128,9 @@ describe.skipIf(!isLinux)("an executable", () => {
       "worker.ts": worker,
       "callbacks.ts": callbacks,
       "launcher.ts": launcher,
+      "threads.ts": threads,
+      "without-remap.ts": launcherWithoutRemap,
+      "neither.ts": launcherWithNeither,
     });
     executable = join(String(directory), "program");
     const sources = ["program.ts", "worker.ts"].map(name => join(String(directory), name));
@@ -141,6 +177,29 @@ describe.skipIf(!isLinux)("an executable", () => {
       called,
     );
   }, 120_000);
+
+  test("starts a Thread where mremap() fails, and throws if it has no file in memory either", async () => {
+    const inDirectory = (name: string) => join(String(directory), name);
+    const withThreads = inDirectory("threads");
+    const build = [bunExe(), "build", "--compile", "--aot", inDirectory("threads.ts"), "--outfile", withThreads];
+    expect(await start(() => build)).toMatchObject({ exitCode: 0 });
+    const under = (name: string, ...rest: string[]) =>
+      start(mark => [bunExe(), inDirectory(name), withThreads, mark, ...rest]);
+    expect(await under("without-remap.ts")).toEqual({ ...started, stdout: "500 0 true\n" });
+    expect(await under("without-remap.ts", "reuses the descriptor")).toEqual({ ...started, stdout: "0 500 true\n" });
+    expect(await under("neither.ts")).toEqual({ ...started, stdout: "0 500 true\n" });
+  });
+
+  test.skipIf(!without("hardened build"))("and so does a program file", async () => {
+    const inDirectory = (name: string) => join(String(directory), name);
+    const file = inDirectory("threads.aot");
+    const build = [bunExe(), "build", "--compile", "--aot", "--no-compile-runtime", inDirectory("threads.ts")];
+    expect(await start(() => [...build, "--outfile", file])).toMatchObject({ exitCode: 0 });
+    const under = (name: string) =>
+      start(mark => [bunExe(), inDirectory(name), bunExe(), "--aot-program-file", file, mark]);
+    expect(await under("without-remap.ts")).toEqual({ ...started, stdout: "500 0 true\n" });
+    expect(await under("neither.ts")).toEqual({ ...started, stdout: "0 500 true\n" });
+  });
 
   describe.skipIf(!refusesExecuteOnlyStart || readsEveryFile)("of a build with --execute-only-start=off", () => {
     test("that may be run but not read exits before its first statement", async () => {

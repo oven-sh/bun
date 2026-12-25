@@ -2,8 +2,10 @@
 #include "RemovableFeatures.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
+#include <JavaScriptCore/ThreadScheduler.h>
 #include "ZigGlobalObject.h"
 #include "JavaScriptCore/ArgList.h"
 #include "GeneratedDOMURL.h"
@@ -516,6 +518,16 @@ static JSC::StreamingJSONParseResult parseJSONLBytes(JSGlobalObject* globalObjec
         return {};
     }
 
+    // Another thread could detach or shrink the buffer while a batch is parsed.
+    Vector<uint8_t> copy;
+    if (JSC::threadsEnabled() && Bun::hasSpawnedThreadsSlow()) [[unlikely]] {
+        if (!copy.tryAppend(bytes)) {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
+        bytes = copy.span();
+    }
+
     constexpr size_t minBatchLength = 16 * KB;
     // The start of a value that spans lines is parsed again with the next batch, so that batch grows with it.
     constexpr size_t growthFactor = 8;
@@ -831,6 +843,10 @@ extern "C" SYSV_ABI double AOT__nanoseconds(JSC::JSGlobalObject* globalObject)
 JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
+    auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::ThreadScheduler::prepareForHeapSnapshot(globalObject);
+    RETURN_IF_EXCEPTION(throwScope, {});
+
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();
     heapProfiler.clearSnapshots();
@@ -838,7 +854,6 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
     Bun__Feature__heap_snapshot += 1;
 
     JSValue arg0 = callFrame->argument(0);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
     bool useV8 = false;
     bool useArrayBuffer = false;
     if (!arg0.isUndefined()) {

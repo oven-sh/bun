@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 86a6fe21060c1ef1770437dfaf872060318fff1e7d0486f8de4a913ffc9d2eae.
+// Written against that file with the SHA-256 1c5827f2f48c4b88b2baf95f14f7cb987950069584366665271cec97d6ee8f95.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,
@@ -216,7 +216,7 @@ function cc(options) {
   if (!path) {
     throw new Error("cc() expects options.source to be the path of a C file, or an array of paths");
   }
-  if ($isJSArray(path)) {
+  if (USES_THREADS ? !$isProxyObject(path) && $isArray(path) : $isJSArray(path)) {
     for (let i = 0; i < path.length; i++) {
       path[i] = normalizePath(path[i]);
     }

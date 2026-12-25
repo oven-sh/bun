@@ -3,6 +3,8 @@
 
 use bun_core::{EncodedSlice, WTFStringImplExt as _};
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
+use bun_jsc::js_threads;
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::{GlobalScope, Headers};
 use bun_jsc::{
     BuiltinName, HTTPHeaderName, JSGlobalObject, JSObject, JSValue, MarkedValues, WrapperGuard,
@@ -48,7 +50,13 @@ pub(crate) fn params_of(global: &JSGlobalObject, value: JSValue) -> Option<JSVal
 impl Request {
     fn into_bun_request<'a>(self: RefPtr<Self>, heap: &JsHeap<'a>) -> Object<'a> {
         self.calculate_estimated_byte_size();
-        js::create(heap, self)
+        let object = js::create(heap, self);
+        if js_threads::enabled() {
+            let this = js::guard(object);
+            this.set_js_ref_weak();
+            this.prepare_for_threads(object.to_js(), VirtualMachine::get().global());
+        }
+        object
     }
 
     pub(super) fn wrap_for_route<'a>(
@@ -95,10 +103,19 @@ impl Request {
             return Ok(JsLocal::UNDEFINED);
         };
         let header = headers.list().fast_get_string(HTTPHeaderName::Cookie);
+        drop(headers);
         let header = (header.as_ref()).map_or(EncodedSlice::EMPTY, |it| it.to_encoded_slice());
         let cookies = CookieMap::from_header(header)?.into_js(&cx.heap);
+        let shared = cookies.payload_guard().share();
+        let _locker = self.head_lock.lock();
+        if js_threads::enabled()
+            && let Some(earlier) = js::cookies(this, &cx.heap)
+        {
+            return Ok(earlier.as_value().as_value());
+        }
+        // First, so that what another thread sets is sent.
+        self.request_context.get().set_cookies(shared);
         js::set_cookies(this, &cx.heap, cookies);
-        (self.request_context.get()).set_cookies(cookies.payload_guard().share());
         Ok(cookies.as_value().as_value())
     }
 

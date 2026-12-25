@@ -34,6 +34,11 @@ impl ListenSocket {
         us_listen_socket_set_shared(self)
     }
 
+    /// Call before a graceful close, which would reset the connections that other listeners have handed to this one.
+    pub fn stop_taking_turns(&self) {
+        us_listen_socket_stop_taking_turns(self)
+    }
+
     /// `ssl_ctx` is `SSL_CTX_up_ref`'d for the SNI node; the listener drops
     /// that ref on close, or when `hostname` is registered again.
     /// A connection that names `hostname` keeps the listener's verify mode.
@@ -50,6 +55,7 @@ impl ListenSocket {
 unsafe extern "C" {
     fn us_listen_socket_close(ls: *mut ListenSocket);
     safe fn us_listen_socket_set_shared(ls: &ListenSocket);
+    safe fn us_listen_socket_stop_taking_turns(ls: &ListenSocket);
     safe fn us_listen_socket_add_server_name(
         ls: &ListenSocket,
         hostname: CStrRef<'_>,

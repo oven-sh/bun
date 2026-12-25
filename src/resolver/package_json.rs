@@ -1257,6 +1257,7 @@ pub type ConditionsMap = StringArrayHashMap<()>;
 pub(crate) struct ESModule<'a> {
     pub(crate) debug_logs: Option<&'a mut resolver::DebugLogs>,
     pub(crate) conditions: &'a ConditionsMap,
+    pub(crate) has_seen_threads_condition: Option<&'a mut bool>,
     /// `resolve_target` uses bigger stack frames than the JSON parser, so it can overflow on a target that parsed.
     pub(crate) stack_check: StackCheck,
 }
@@ -2063,6 +2064,9 @@ impl<'a> ESModule<'a> {
                         return result;
                     }
 
+                    if let Some(has_seen) = self.has_seen_threads_condition.as_deref_mut() {
+                        *has_seen |= key == bun_core::js_threads::CONDITION;
+                    }
                     if let Some(log) = self.debug_logs.as_deref_mut() {
                         log.add_note_fmt(format_args!(
                             "The key \"{}\" did not match",

@@ -19,6 +19,8 @@ public:
     // handler is installed while at least one receiver is registered.
     void registerReceiver(NodeVMRunTermination*);
     void unregisterReceiver(NodeVMRunTermination*);
+    // Without its VM, a SIGINT is only recorded.
+    void setHasVM(NodeVMRunTermination*, bool);
 
     static SigintWatcher& get();
 

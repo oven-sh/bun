@@ -1,0 +1,412 @@
+{
+  "Bun.inspect({ [Symbol(\"data\")]: [1] }).length > 0": {
+    "needless": [
+      "import path from \"node:path\"; path.kept = {}; console.log(new Thread(() => Bun.inspect({ [Symbol(\"data\")]: [1] }).length > 0).join());"
+    ],
+    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:1:80"]
+  },
+  "Bun.inspect({ toJSON: () => 1 }).length > 0": {
+    "needless": [
+      "import path from \"node:path\"; path.kept = {}; console.log(new Thread(() => Bun.inspect({ toJSON: () => 1 }).length > 0).join());"
+    ],
+    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:1:80"]
+  },
+  "a class whose instances the main thread hands to the library": {
+    "needless": [
+      "class Counter {",
+      "counts = {};",
+      "add(word) { this.last = word; this.counts[word.length] = 1; }",
+      "*[Symbol.iterator]() { yield (strings => strings[0])`a`; }",
+      "new EventEmitter().on(\"event\", counter => counter.add(\"a\")).emit(\"event\", new Counter());",
+      "console.log(new Thread(() => {",
+      "for (const word of counter) counter.add.call(counter, word);",
+      "return counter.last;"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:3:13",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:20"
+    ]
+  },
+  "apart: Bun.file, the console and the process": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "own.push(await Bun.file(name).text(), structuredClone({ own }), import.meta.dirname);",
+      "process.stdout.write(\"\");",
+      "if (!own.length) console.log(own);",
+      "return own[0].includes(\"Thread\") && process.env.PATH?.length === path?.length;",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:9:71",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:43"
+    ]
+  },
+  "apart: a listener for warnings": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "process.emitWarning(\"w\"); await new Promise(done => setImmediate(done));",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:11:15",
+      "aot: sharing: a thread may run untracked code at main.mjs:11:39"
+    ]
+  },
+  "apart: a patched export": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "fs.readFileSync(\"none\");",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:11:7",
+      "aot: sharing: a thread may run untracked code at main.mjs:11:10",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "apart: a patched method": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "new EventEmitter().eventNames();",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:11:11",
+      "aot: sharing: a thread may run untracked code at main.mjs:11:24",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "apart: a subscriber of a channel": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "net.connect({ path: \"none\" }).on(\"error\", () => {});",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:12:7",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:11",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:35"
+    ]
+  },
+  "apart: an export that is patched under another name": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "promises.stat(\"none\");",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:11:7"]
+  },
+  "apart: an option of all calls": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "inspect({ a: 1, b: 2 });",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:11:7",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "apart: built-ins that have no model": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "own.push(...[1].values().map(n => ({ n })), JSON.parse(\"{}\", (key, value) => value), await { then: done => done({}) });",
+      "return new Proxy(own, {}).length === 3 && new Intl.NumberFormat(\"en\").format(1) === \"1\";",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:9:56",
+      "aot: sharing: a thread may run untracked code at main.mjs:9:98",
+      "aot: sharing: a thread may run untracked code at main.mjs:10:18"
+    ]
+  },
+  "apart: fetch and Bun.serve": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "using server = Bun.serve({ port: 0, fetch: async request => Response.json([own.push(await request.json())]) });",
+      "const response = await fetch(server.url, { method: \"POST\", body: \"{}\", headers: { a: \"b\" }, signal: new AbortController().signal });",
+      "return (await response.json())[0] === own.length && response.headers.has(\"content-type\");",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:9:26",
+      "aot: sharing: a thread may run untracked code at main.mjs:10:30"
+    ]
+  },
+  "apart: node:crypto, node:zlib and node:os": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "own.push(createHash(\"md5\").update(gunzipSync(gzipSync(id + os.EOL + os.tmpdir()))).digest(\"hex\"));",
+      "if (cpus.length && !(\"value\" in Object.getOwnPropertyDescriptor(cpus[0], \"model\"))) return false;",
+      "return own[0].length === 32 && cores > 0 && crypto.randomUUID() !== id;",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:12:66",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:75",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:78"
+    ]
+  },
+  "apart: node:events and node:stream": {
+    "needless": [
+      "class Wrap extends Transform { _transform(item, encoding, done) { done(null, { item }); } }",
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "const mine = new EventEmitter().on(\"item\", item => own.push(item));",
+      "const sink = new Writable({ objectMode: true, write: (item, encoding, done) => done(void mine.emit(\"item\", item)) });",
+      "await pipeline(Readable.from([1, 2]), new Wrap({ objectMode: true }), sink);",
+      "return own[1].item === 2;",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:11:24",
+      "aot: sharing: a thread may run untracked code at main.mjs:12:24",
+      "aot: sharing: a thread may run untracked code at main.mjs:13:13"
+    ]
+  },
+  "apart: node:fs and node:path": {
+    "needless": [
+      "const names = fs.readdirSync(\".\").filter(name => name.endsWith(\".mjs\")), options = { encoding: \"utf8\" };",
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "for (const name of names) {",
+      "own.push(readFileSync(path.join(\".\", name), options), await readFile(name, options), await fs.promises.readFile(name, \"utf8\"));",
+      "own.push(await new Promise(done => fs.readFile(path.parse(name).base, \"utf8\", (error, text) => done(text))));",
+      "try { require(\"node:fs\").statSync(name + path.sep + \"none\"); } catch (error) { if (!error.code) return false; }",
+      "return own.length === 4 && own.every(text => text.length === fs.statSync(\"main.mjs\").size);",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:13:31",
+      "aot: sharing: a thread may run untracked code at main.mjs:15:15",
+      "aot: sharing: a thread may run untracked code at main.mjs:15:32"
+    ]
+  },
+  "apart: the name and the length of a callback": {
+    "needless": [
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "const mine = new EventEmitter().on(\"job\", job => own.push(job.name, job.length));",
+      "mine.emit(\"job\", work);",
+      "mine.emit(\"job\", renamed);",
+      "return own.join() === \"work,2,other,0\";",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:10:24",
+      "aot: sharing: a thread may run untracked code at main.mjs:10:37",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "apart: timers and ticks": {
+    "needless": [
+      "function note(list, done) { done(list.push({})); }",
+      "emitter.on(\"change\", it => it.list.push(1));",
+      "await new Promise(done => setTimeout(note, 1, own, done));",
+      "await new Promise(done => process.nextTick(note, own, done));",
+      "await new Promise(done => { const timer = setInterval(() => (clearInterval(timer), note(own, done)), 1); });",
+      "return (await sleep(1, own)).length === 3;",
+      "emitter.emit(\"change\", config);",
+      "config.list.push(2);",
+      "console.log((await Promise.all(threads)).every(result => result === true) && config.list.length === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:13:21",
+      "aot: sharing: a thread may run untracked code at main.mjs:13:33"
+    ]
+  },
+  "fetch": {
+    "needless": [
+      "const later = (callback, value) => void fetch(\"data:,a\").then(response => response.text()).then(() => callback(value));",
+      "return await new Promise(done => later(list => done(list.push({}) === 1), own));",
+      "process.nextTick(() => config.list.push(1));",
+      "console.log((await Promise.all(threads)).every(result => result === true));"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:2:43",
+      "aot: sharing: a thread may run untracked code at main.mjs:2:86",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: a join": {
+    "needless": [
+      "const later = (callback, value) => void fetch(\"data:,a\").then(response => response.text()).then(() => callback(value));",
+      "later(given => given.push(1), list);",
+      "console.log(list.push(0) === 2);"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:1:41",
+      "aot: sharing: a thread may run untracked code at main.mjs:1:84",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: a request": {
+    "needless": [
+      "const server = Bun.serve({ port: 0, fetch: async request => new Response(await request.text()) });",
+      "const response = await fetch(url, { method: \"POST\", headers: { a: \"b\" }, body: '{\"list\":[]}' });",
+      "own.push(response.status, response.url, response.headers.get(\"date\"));",
+      "return (await response.json()).list.push(own) === 1;",
+      "process.nextTick(() => config.list.push(1));",
+      "console.log((await Promise.all(threads)).every(result => result === true));"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:8:28",
+      "aot: sharing: a thread may run untracked code at main.mjs:10:13",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: a slow body": {
+    "needless": [
+      "async function* slowly() { yield \"a\"; await Bun.sleep(50); yield \"b\"; }",
+      "using server = Bun.serve({ port: 0, fetch: () => new Response(slowly()) });",
+      "fetch(url).then(response => void response.text().then(text => list.push(text)));",
+      "console.log(list[0] === \"ab\");"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:6:9",
+      "aot: sharing: a thread may run untracked code at main.mjs:6:51",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: a thread that it starts": {
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:4:45",
+      "aot: sharing: a thread may run untracked code at main.mjs:4:88",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: its argument": {
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:4:45",
+      "aot: sharing: a thread may run untracked code at main.mjs:4:88",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "fetch: the callback": {
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:4:45",
+      "aot: sharing: a thread may run untracked code at main.mjs:4:88",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "process.nextTick: many": {
+    "needless": [
+      "for (let i = 0; i < 10000; i++) process.nextTick((a, b, c, d, list) => list.push(i), 1, 2, 3, 4, own);",
+      "await new Promise(done => process.nextTick(done));",
+      "try { process.nextTick(1); } catch { return own.length === 10000; }",
+      "process.nextTick(() => config.list.push(1));",
+      "console.log((await Promise.all(threads)).every(result => result === true));"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:6:76",
+      "aot: sharing: a thread may run untracked code at main.mjs:6:81",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "promises, timers and generators inside a thread": {
+    "needless": [
+      "await Promise.reject(new RangeError(\"4\"));",
+      "list.push(+error.message);",
+      "console.log((await thread.asyncJoin()).join() === \"0,1,2,3,4\");"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:16:21",
+      "aot: sharing: a thread may run untracked code at main.mjs:16:22",
+      "aot: sharing: a thread may run untracked code"
+    ]
+  },
+  "reads that fill caches, by many threads at once": {
+    "needless": [
+      "class Point {",
+      "#hidden = [1];",
+      "constructor(x) { this.x = x; this.y = x + 0.5; }",
+      "get sum() { return this.x + this.y + this.#hidden[0]; }",
+      "ints.push(i);",
+      "doubles.push(i / 2);",
+      "holes[3] = n;",
+      "return { ints, doubles, holes, byName, byNumber, byText, byObject, key, set: new Set(ints), empty: new Map(), emptySet: new Set(), weak: new WeakMap([[key, n]]),",
+      "literal: [1, 2, 3], tree: { list: [{ a: 1 }], b: \"b\" }, parsed: JSON.parse('{\"p\":[1,{\"q\":2}]}'), date: new Date(n * 1e9), bytes: new Uint8Array(ints), add: x => x + n };",
+      "for (let i = 0; i < list.length; i++) sum += list[i] * 1.5;",
+      "let sum = scale(it.ints) + scale(it.doubles) + scale(it.literal) + it.add(1) + it.key.sum + Point.origin.x;",
+      "for (const set of [it.set, it.emptySet]) for (const value of set.union(set)) sum += value + set.has(value) + Array.from(set).length;",
+      "sum += list.slice().push({}) + [...list].push(0.5) + list.concat(list).length + list.toSorted().indexOf(2) + list.join().length + list.map(x => x).length + (Math.max(...list) || 0);",
+      "for (const name in object) sum += name.length + Object.hasOwn(object, name);",
+      "sum += Object.keys({ ...object }).length + Object.entries(object).length + JSON.stringify(object).length;",
+      "return sum + it.byName[\"k\" + 2] + it.weak.get(it.key) + it.date.getUTCMonth() + it.date.getDay() + it.bytes.subarray(1).buffer.byteLength + new WeakSet([it]).has(it);",
+      "Atomics.add(arrived, n, 1);",
+      "for (let spins = 0; spins < 20000 && Atomics.load(arrived, n) < 3; spins++);",
+      "console.log(threads.every(thread => thread.join() === expected) && !expected.includes(\"NaN\"));"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:31:91",
+      "aot: sharing: a thread may run untracked code at main.mjs:31:101",
+      "aot: sharing: a thread may run untracked code at main.mjs:31:107"
+    ]
+  },
+  "the statics of a printed instance": {
+    "needless": [
+      "class Job { static cache = new Map(); run() {} }",
+      "const thread = new Thread(() => { if (Date.now() < 0) throw new Error(\"failed\", { cause: new Job() }); });",
+      "Job.cache.set(0, 0);",
+      "console.log(Job.cache.size === 1);"
+    ],
+    "untracked": ["aot: sharing: a thread may run untracked code at main.mjs:1:7"]
+  },
+  "typed arrays, dictionaries and the host": {
+    "needless": [
+      "const start = performance.now() + Date.now() + Math.random();",
+      "const text = JSON.stringify(counts).replace(/\\d/g, digit => digit.repeat(2));",
+      "part[0] = bytes.length + Buffer.from(text).toString(\"hex\").length;",
+      "if (start < 0) console.log(\"never\", counts, Bun.hash(bytes));",
+      "[0, 2].map(i => new Thread(work, sums.subarray(i))).forEach(thread => thread.join());",
+      "console.log(sums.join() === \"45,0,45,0\");"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:8:27",
+      "aot: sharing: a thread may run untracked code at main.mjs:11:32"
+    ]
+  },
+  "what is built for a thread and what it hands back": {
+    "needless": [
+      "for (const text of words) for (const word of text.split(/ /)) counts.set(word, (counts.get(word) ?? 0) + 1);",
+      "return [...counts].sort((a, b) => b[1] - a[1]);",
+      "const lists = await Promise.all(threads.map(thread => thread.asyncJoin()));",
+      "console.log(lists.every(list => list.shift()[1] === 100));"
+    ],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:9:46",
+      "aot: sharing: a thread may run untracked code at main.mjs:9:54",
+      "aot: sharing: a thread may run untracked code at main.mjs:9:59"
+    ]
+  },
+  "what is loaded before the first thread": {
+    "needless": ["console.log(await new Thread(() => index.get(2).id).asyncJoin() === 2);"],
+    "untracked": [
+      "aot: sharing: a thread may run untracked code at main.mjs:7:31",
+      "aot: sharing: a thread may run untracked code at main.mjs:7:55"
+    ]
+  }
+}

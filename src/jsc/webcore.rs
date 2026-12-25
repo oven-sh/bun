@@ -8,8 +8,15 @@ mod abort_controller;
 pub use abort_controller::AbortController;
 #[path = "webcore/AbortSignal.rs"]
 mod abort_signal;
-pub use abort_signal::{AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal};
-pub(crate) use abort_signal::{WeakAbortSignal, create_common_reason};
+pub use abort_signal::{
+    AbortSignal, AbortSignalRef, AbortStepsTask, PendingAbortSignal,
+    across_threads::AbortCatchUpTask,
+};
+pub(crate) use abort_signal::{
+    WeakAbortSignal,
+    across_threads::{AbortBacklogs, FollowedSignals},
+    create_common_reason,
+};
 #[path = "webcore/active_object.rs"]
 mod active_object;
 pub use active_object::{ActiveObject, OwnerContext};
@@ -101,4 +108,4 @@ pub use worker_mailbox::{ToParentTask, ToWorkerTask};
 #[path = "webcore/worker_options.rs"]
 mod worker_options;
 #[path = "webcore/worker_threads.rs"]
-pub(crate) mod worker_threads;
+pub mod worker_threads;

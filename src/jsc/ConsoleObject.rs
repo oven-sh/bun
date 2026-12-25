@@ -4,12 +4,13 @@
 //! calls into.
 
 use crate::ComptimeStringMapExt as _;
-use core::cell::{Cell, RefCell};
+use core::cell::Cell;
 use core::mem::ManuallyDrop;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate as jsc;
 use crate::virtual_machine::VirtualMachine;
-use crate::{EventType, JSGlobalObject, JSValue, JsCell, JsResult, StringJsc as _};
+use crate::{EventType, JSGlobalObject, JSValue, JsResult, StringJsc as _, js_threads};
 use bun_collections::HashMap;
 use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
@@ -78,7 +79,30 @@ macro_rules! pfmt {
 // ConsoleObject
 // ───────────────────────────────────────────────────────────────────────────
 
-type Counter = HashMap<u64, u32>;
+/// Counters and timers are keyed by the hash of their label.
+#[derive(Default)]
+pub(crate) struct ConsoleState {
+    open_groups: AtomicU16,
+    counts: Guarded<HashMap<u64, u32>>,
+    timers: Guarded<HashMap<u64, Option<bun_core::time::Timer>>>,
+}
+
+impl ConsoleState {
+    fn get() -> &'static Self {
+        &VirtualMachine::get().realm_state().console
+    }
+
+    fn indent(&self) -> u16 {
+        self.open_groups.load(Ordering::Relaxed)
+    }
+
+    fn add_indent(&self, by: i16) {
+        self.open_groups
+            .update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                open.saturating_add_signed(by)
+            });
+    }
+}
 
 const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
 
@@ -86,10 +110,7 @@ pub struct ConsoleObject {
     error_writer: WriterStorage<4096>,
     writer: WriterStorage<4096>,
 
-    default_indent: Cell<u16>,
     max_depth: u16,
-
-    counts: JsCell<Counter>,
 }
 
 impl core::fmt::Display for ConsoleObject {
@@ -110,30 +131,53 @@ impl ConsoleObject {
             ConsoleObject {
                 error_writer: WriterStorage::new(error_writer.0),
                 writer: WriterStorage::new(writer.0),
-                default_indent: Cell::new(0),
                 max_depth: max_depth.unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH),
-                counts: JsCell::default(),
             },
         )
     }
 
-    /// Returns the buffered stderr writer interface.
-    #[inline]
-    fn error_writer(&self) -> &bun_core::io::Writer {
-        &self.error_writer
+    fn begin_message(&self, destination: Destination) -> Message<'_> {
+        Message {
+            stream: match destination {
+                Destination::Stderr => &self.error_writer,
+                Destination::Stdout => &self.writer,
+            },
+            destination,
+            lock: (!js_threads::enabled()).then(|| ConsoleStreamLock::acquire(destination)),
+            collected: Vec::new(),
+        }
     }
+}
 
-    /// Returns the buffered stdout writer interface.
-    #[inline]
-    fn writer(&self) -> &bun_core::io::Writer {
-        &self.writer
+/// What one call prints. No other thread's message gets in between.
+struct Message<'a> {
+    stream: &'a bun_core::io::Writer,
+    destination: Destination,
+    /// `None` with `Thread`s, where formatting can wait for a thread that prints, if only for a collection.
+    lock: Option<ConsoleStreamLock>,
+    /// The text so far, if there is no `lock`.
+    collected: Vec<u8>,
+}
+
+impl Message<'_> {
+    fn writer(&mut self) -> &mut dyn bun_io::Write {
+        match self.lock {
+            Some(_) => &mut self.stream,
+            None => &mut self.collected,
+        }
     }
+}
 
-    #[inline]
-    fn writer_for(&self, stream: Destination) -> &bun_core::io::Writer {
-        match stream {
-            Destination::Stderr => self.error_writer(),
-            Destination::Stdout => self.writer(),
+impl Drop for Message<'_> {
+    fn drop(&mut self) {
+        if !self.collected.is_empty() {
+            // SAFETY: `stream` is only used under the lock of its descriptor.
+            unsafe {
+                js_threads::with_standard_stream(self.destination, &mut || {
+                    let _ = self.stream.write_all(&self.collected);
+                    let _ = self.stream.flush();
+                });
+            }
         }
     }
 }
@@ -218,7 +262,7 @@ impl MessageType {
 // Bun__ConsoleObject__* shims.
 // ───────────────────────────────────────────────────────────────────────────
 
-use bun_threading::Mutex;
+use bun_threading::{Guarded, Mutex};
 
 #[inline]
 fn vm_console(global: &JSGlobalObject) -> &ConsoleObject {
@@ -278,6 +322,27 @@ impl Drop for ConsoleStreamLock {
             }),
         }
     }
+}
+
+fn destination_of(use_stderr: bool) -> Destination {
+    if use_stderr {
+        Destination::Stderr
+    } else {
+        Destination::Stdout
+    }
+}
+
+/// Keeps the messages of other threads out of a write to `process.stdout` or `process.stderr`.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ConsoleObject__lockStream(use_stderr: bool) {
+    let _ = ManuallyDrop::new(ConsoleStreamLock::acquire(destination_of(use_stderr)));
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn Bun__ConsoleObject__unlockStream(use_stderr: bool) {
+    drop(ConsoleStreamLock {
+        stream: destination_of(use_stderr),
+    });
 }
 
 /// RAII flush of a borrowed `bun_io::Write` at scope exit when `enabled`.
@@ -423,32 +488,31 @@ fn stream_for(level: MessageLevel) -> Destination {
 /// string is the indent of the open groups, its characters and a line break.
 fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -> JsResult<()> {
     let stream = stream_for(level);
-    let _stream_lock = ConsoleStreamLock::acquire(stream);
+    let mut message = vm_console(global).begin_message(stream);
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
-    let console = vm_console(global);
-    let default_indent = console.default_indent.get();
-    let mut writer = console.writer_for(stream);
+    let default_indent = ConsoleState::get().indent();
+    let writer = message.writer();
     (crate::virtual_machine::runtime_hooks().console_on_before_print)();
-    if formatter::write_indent_n(u32::from(default_indent), &mut writer).is_err() {
+    if formatter::write_indent_n(u32::from(default_indent), writer).is_err() {
         return Ok(());
     }
     if is_red {
-        writer.write_all(pfmt!("<r><red>", true).as_bytes());
+        let _ = writer.write_all(pfmt!("<r><red>", true).as_bytes());
     }
     let characters = text.to_js_string_view(global)?;
     if characters.is_utf16() {
-        writer.write_fmt(format_args!("{characters}"));
+        let _ = writer.write_fmt(format_args!("{characters}"));
     } else if let Some(slice) = characters.as_utf8() {
-        writer.write_all(slice);
+        let _ = writer.write_all(slice);
     } else if !characters.is_empty() {
         let buf = strings::allocate_latin1_into_utf8(characters.latin1());
-        writer.write_all(&buf);
+        let _ = writer.write_all(&buf);
     }
     if is_red {
-        writer.write_all(pfmt!("<r>", true).as_bytes());
+        let _ = writer.write_all(pfmt!("<r>", true).as_bytes());
     }
-    writer.write_all(b"\n");
-    writer.flush();
+    let _ = writer.write_all(b"\n");
+    let _ = writer.flush();
     Ok(())
 }
 
@@ -464,9 +528,9 @@ fn print_message(
         message_type,
         MessageType::StartGroup | MessageType::StartGroupCollapsed
     );
-    let _indent_guard = scopeguard::guard(&console.default_indent, move |indent| {
-        indent.update(|indent| indent.saturating_add(is_start_group as u16));
-    });
+    let state = ConsoleState::get();
+    let _indent_guard =
+        is_start_group.then(|| scopeguard::guard(state, |state| state.add_indent(1)));
 
     if is_start_group && vals.is_empty() {
         // No label prints nothing, so return before the before-print hook of
@@ -475,23 +539,24 @@ fn print_message(
     }
 
     if message_type == MessageType::EndGroup {
-        console
-            .default_indent
-            .update(|indent| indent.saturating_sub(1));
+        state.add_indent(-1);
         return Ok(());
     }
 
-    // Lock/unlock a mutex incase two JS threads are console.log'ing at the same
-    // time. We do this the slightly annoying way to avoid assigning a pointer.
-    let locked = if message_type == MessageType::Assert {
-        Destination::Stderr
-    } else {
-        stream
-    };
-    let stream_lock = ConsoleStreamLock::acquire(locked);
-
     if message_type == MessageType::Clear {
-        Output::reset_terminal();
+        if js_threads::shares_vm() {
+            let is_stderr = Output::enable_ansi_colors_stderr();
+            if is_stderr || Output::enable_ansi_colors_stdout() {
+                let stream = destination_of(is_stderr);
+                // SAFETY: each native thread has its own unbuffered writers.
+                unsafe { js_threads::with_standard_stream(stream, &mut Output::reset_terminal) };
+            }
+            return Ok(());
+        }
+        js_threads::blocking(|| {
+            let _lock = ConsoleStreamLock::acquire(stream);
+            Output::reset_terminal();
+        });
         return Ok(());
     }
 
@@ -501,9 +566,10 @@ fn print_message(
         } else {
             "Assertion failed\n"
         };
-        let ew = console.error_writer();
-        ew.write_all(text.as_bytes());
-        ew.flush();
+        let mut message = console.begin_message(Destination::Stderr);
+        let ew = message.writer();
+        let _ = ew.write_all(text.as_bytes());
+        let _ = ew.flush();
         return Ok(());
     }
 
@@ -512,10 +578,10 @@ fn print_message(
         Destination::Stdout => Output::enable_ansi_colors_stdout(),
     };
 
-    let default_indent = console.default_indent.get();
+    let default_indent = state.indent();
 
-    let mut raw_writer = console.writer_for(stream);
-    let writer: &mut dyn bun_io::Write = &mut raw_writer;
+    let mut message = console.begin_message(stream);
+    let writer = message.writer();
 
     // LAYERING: `Jest::runner()` lives in `bun_runtime::test_runner` (forward
     // dep on the high tier). Dispatch through `RuntimeHooks` instead — the
@@ -565,9 +631,10 @@ fn print_message(
             };
             if let (Some(hook), Ok(())) = (hook, printed) {
                 // A subscriber can wait for a thread that prints.
-                drop(stream_lock);
+                drop(message);
                 if !publish_table(global, hook, &text)? {
-                    let _stream_lock = ConsoleStreamLock::acquire(locked);
+                    let mut message = console.begin_message(stream);
+                    let writer = message.writer();
                     let _ = writer.write_all(&text);
                     let _ = writer.flush();
                 }
@@ -605,9 +672,12 @@ fn print_message(
     if print_length > 0 {
         format2(level, global, &vals[..print_length], writer, print_options)?;
     } else if message_type == MessageType::Log {
-        let w = console.writer();
-        w.write_all(b"\n");
-        w.flush();
+        drop(message);
+        let mut message = console.begin_message(Destination::Stdout);
+        let w = message.writer();
+        let _ = w.write_all(b"\n");
+        let _ = w.flush();
+        return Ok(());
     }
 
     if message_type == MessageType::Trace {
@@ -5456,7 +5526,8 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
     let slice: &[u8] = &utf8;
     let hash = bun_wyhash::hash(slice);
     // we don't want to store these strings, it will take too much memory
-    let current = this.counts.with_mut(|counts| {
+    let current = {
+        let mut counts = ConsoleState::get().counts.lock();
         let counter = counts.get_or_put(hash);
         let current: u32 = if counter.found_existing {
             *counter.value_ptr
@@ -5465,7 +5536,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
         } + 1;
         *counter.value_ptr = current;
         current
-    });
+    };
 
     if let Some(hook) = log_hook(global_this)
         && publish_labelled(
@@ -5481,9 +5552,10 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
         return;
     }
 
-    let writer = this.writer();
+    let mut message = this.begin_message(Destination::Stdout);
+    let writer = message.writer();
     if Output::enable_ansi_colors_stdout() {
-        writeln!(
+        let _ = writeln!(
             writer,
             "{}{}{}: {}{}{}",
             pfmt!("<r>", true),
@@ -5494,61 +5566,56 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
             pfmt!("<r>", true),
         );
     } else {
-        writeln!(writer, "{}: {}", bstr::BStr::new(slice), current);
+        let _ = writeln!(writer, "{}: {}", bstr::BStr::new(slice), current);
     }
-    writer.flush();
+    let _ = writer.flush();
 }
 
 #[unsafe(no_mangle)]
 #[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__countReset(
-    global_this: &JSGlobalObject,
-    label: &BunString,
-) {
+pub(crate) extern "C" fn Bun__ConsoleObject__countReset(_: &JSGlobalObject, label: &BunString) {
     let hash = bun_wyhash::hash(&label.to_utf8());
     // we don't delete it because deleting is implemented via tombstoning
-    vm_console(global_this).counts.with_mut(|counts| {
-        if let Some(v) = counts.get_mut(&hash) {
-            *v = 0;
-        }
-    });
-}
-
-type PendingTimers = bun_collections::HashMap<u64, Option<bun_core::time::Timer>>;
-thread_local! {
-    static PENDING_TIME_LOGS: RefCell<PendingTimers> = RefCell::new(PendingTimers::default());
-    static PENDING_TIME_LOGS_LOADED: Cell<bool> = const { Cell::new(false) };
+    if let Some(v) = ConsoleState::get().counts.lock().get_mut(&hash) {
+        *v = 0;
+    }
 }
 
 #[unsafe(no_mangle)]
 #[crate::host_call]
 pub(crate) extern "C" fn Bun__ConsoleObject__time(label: &BunString) {
     let id = bun_wyhash::hash(&label.to_utf8());
-    if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
-        PENDING_TIME_LOGS.with_borrow_mut(|m| *m = PendingTimers::default());
-        PENDING_TIME_LOGS_LOADED.with(|c| c.set(true));
+    let mut timers = ConsoleState::get().timers.lock();
+    let result = timers.get_or_put(id);
+    if !result.found_existing || result.value_ptr.is_none() {
+        *result.value_ptr = Some(bun_core::time::Timer::start());
     }
+}
 
-    PENDING_TIME_LOGS.with_borrow_mut(|map| {
-        let result = map.get_or_put(id);
-        if !result.found_existing || result.value_ptr.is_none() {
-            *result.value_ptr = Some(bun_core::time::Timer::start());
-        }
-    });
+/// Starts the line of `console.timeEnd()` or `console.timeLog()`.
+fn begin_time_message<'a>(console: &'a ConsoleObject, ms: f64, label: &[u8]) -> Message<'a> {
+    Output::flush();
+    let mut message = console.begin_message(Destination::Stderr);
+    let colors = Output::enable_ansi_colors_stderr();
+    let _ = write!(message.writer(), "{}", Output::Elapsed { colors, ms });
+    if !label.is_empty() {
+        let _ = write!(message.writer(), " {}", bstr::BStr::new(label));
+    }
+    message
 }
 
 #[unsafe(no_mangle)]
 #[crate::host_call]
 pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, label: &BunString) {
-    if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
-        return;
-    }
-
     let utf8 = label.to_utf8();
     let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
     // Replace the slot with `None`, returning the previous value.
-    let Some(prev) = PENDING_TIME_LOGS.with_borrow_mut(|m| m.get_mut(&id).map(|slot| slot.take()))
+    let Some(prev) = ConsoleState::get()
+        .timers
+        .lock()
+        .get_mut(&id)
+        .map(Option::take)
     else {
         return;
     };
@@ -5569,25 +5636,17 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, la
     {
         return;
     }
-    Output::print_elapsed(elapsed);
-    match slice.len() {
-        0 => Output::print_errorln(format_args!("")),
-        _ => Output::print_errorln(format_args!(" {}", bstr::BStr::new(slice))),
-    }
-
-    Output::flush();
+    let mut message = begin_time_message(vm_console(global), elapsed, slice);
+    let _ = message.writer().write_all(b"\n");
+    let _ = message.writer().flush();
 }
 
 // HOST_EXPORT(Bun__ConsoleObject__timeLog, jsc)
 pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
-    if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
-        return;
-    }
-
     let utf8 = label.to_utf8();
     let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
-    let Some(Some(value)) = PENDING_TIME_LOGS.with_borrow(|m| m.get(&id).copied()) else {
+    let Some(Some(value)) = ConsoleState::get().timers.lock().get(&id).copied() else {
         return;
     };
     // get the duration in microseconds, then display it in milliseconds
@@ -5606,34 +5665,30 @@ pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     {
         return;
     }
-    Output::print_elapsed(elapsed);
-    match slice.len() {
-        0 => {}
-        _ => Output::print_error(format_args!(" {}", bstr::BStr::new(slice))),
-    }
-    Output::flush();
+    let console = vm_console(global);
+    let mut message = begin_time_message(console, elapsed, slice);
+    let writer = message.writer();
+    let _ = writer.flush();
 
     // print the arguments
     // `Formatter` has a `Drop` impl, so struct-update from a
     // temporary is rejected (E0509). Construct via `new()` then mutate.
     let mut fmt = Formatter::new(global);
-    let console = vm_console(global);
     fmt.max_depth = console.max_depth;
     fmt.can_throw_stack_overflow = true;
-    let mut writer = console.error_writer();
     for &arg in args {
         let Ok(tag) = formatter::Tag::get(arg, global) else {
             return;
         };
-        writer.write_all(b" ");
+        let _ = writer.write_all(b" ");
         if Output::enable_ansi_colors_stderr() {
-            let _ = fmt.format::<true>(tag, &mut writer, arg, global);
+            let _ = fmt.format::<true>(tag, writer, arg, global);
         } else {
-            let _ = fmt.format::<false>(tag, &mut writer, arg, global);
+            let _ = fmt.format::<false>(tag, writer, arg, global);
         }
     }
-    writer.write_all(b"\n");
-    writer.flush();
+    let _ = writer.write_all(b"\n");
+    let _ = writer.flush();
 }
 
 #[unsafe(no_mangle)]

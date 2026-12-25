@@ -15,6 +15,6 @@ let nextAsyncId = 1;
 export default {
   tickInitHooks,
   newAsyncId() {
-    return ++nextAsyncId;
+    return USES_THREADS ? require("internal/threads").exclusively(() => ++nextAsyncId) : ++nextAsyncId;
   },
 };

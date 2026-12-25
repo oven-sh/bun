@@ -7,7 +7,9 @@ use bun_sema::util::{FxHashSet, SharedSort};
 
 use crate::builtins::resolve::{ModuleObjectOwner, ModuleObjectUse};
 use crate::builtins::runtime_uses::{Mentions, RoadsToNamespaces};
-use crate::builtins::table::{ModuleFlags, module_by_specifier, module_data, runtime_function};
+use crate::builtins::table::{
+    ModuleFlags, entry, module_by_specifier, module_data, runtime_function,
+};
 use crate::builtins::{
     AsksOfText, BuiltinId, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses, SourceDialect,
 };
@@ -96,6 +98,8 @@ pub(crate) struct FurtherLibraryCode<'a> {
     pub serves_unseen_code: bool,
     pub loads_code_from_disk: bool,
     pub has_file_that_asks_for_it: bool,
+    /// `Atomics` then reads properties under any key, which was not known when the files were resolved.
+    pub may_use_threads: bool,
 }
 
 #[derive(Default)]
@@ -180,7 +184,8 @@ pub(crate) fn collect_runtime_roots(
     let mut asks_module_of_host = used_at_start.has_module_of_host();
     let mut named: Vec<RuntimeModule> = Vec::new();
     let mut lets_in_what_nobody_names = further.has_file_that_asks_for_it;
-    let mut lets_it_in_beside_uses_of_files = used_at_start.lets_in_what_nobody_names;
+    let mut lets_it_in_beside_uses_of_files =
+        used_at_start.lets_in_what_nobody_names || further.may_use_threads;
     let (mut may_go_to_loader_of_host, mut known_name_may_go_to_loader_of_host) = (false, false);
     let mut holds_data_file = false;
     let mut asks_of_texts = used_at_start.asks;
@@ -283,6 +288,11 @@ pub(crate) fn collect_runtime_roots(
         false => collect_asks(application, &named, &host_loaded, &answered),
     };
     functions.retain(|&function| exists_on(function, platform));
+    if !further.may_use_threads {
+        for function in entry(BuiltinId::LockPrototypeHold).implemented_by() {
+            functions.remove(function);
+        }
+    }
     let handed_out = RuntimeUses::of_native_modules_handed_out(&named, platform);
     host_loaded.extend(&handed_out.modules);
     host_loaded.extend(&handed_out.modules_read_whole);
@@ -463,6 +473,7 @@ mod tests {
         serves_unseen_code: false,
         loads_code_from_disk: false,
         has_file_that_asks_for_it: false,
+        may_use_threads: false,
     };
 
     fn collect_roots_of(source: &str, runtime_modules: &RuntimeModules) -> RuntimeRoots {
@@ -581,6 +592,21 @@ mod tests {
         let of_a_printed_value = collect_roots_of("console.log(f);", &runtime);
         assert!(!of_a_printed_value.holds_what_unseen_code_finds);
         assert!(of_a_printed_value.paths.len() > of_nothing.paths.len());
+    }
+
+    #[test]
+    fn prelude_of_threads_is_a_root_only_with_threads() {
+        let runtime = runtime_modules();
+        let path = b"/$bun/js/prelude/threads.ts".to_vec();
+        for may_use_threads in [false, true] {
+            let further = FurtherLibraryCode {
+                serves_unseen_code: true,
+                may_use_threads,
+                ..NOTHING_FURTHER
+            };
+            let roots = collect_roots_beside("export {};", &runtime, further);
+            assert_eq!(roots.paths.contains(&path), may_use_threads);
+        }
     }
 
     #[test]

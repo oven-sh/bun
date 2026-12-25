@@ -71,6 +71,7 @@ function warnOnDeactivatedColors(env: Record<string, string | undefined>) {
   }
 
   if (name !== "") {
+    if (USES_THREADS && require("internal/threads").hasWarned("FORCE_COLOR")) return;
     process.emitWarning(`The '${name}' env is ignored due to the 'FORCE_COLOR' env being set.`, "Warning");
     warned = true;
   }

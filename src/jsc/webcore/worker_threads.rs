@@ -14,7 +14,10 @@ use crate::generated_bindgen::message_port::{
 use crate::generated_bindgen::worker::{self as generated, MessageFromPort, js_Worker};
 use crate::virtual_machine::VirtualMachine;
 use crate::web_worker::WorkerKind;
-use crate::{JSFunction, JSHostFn, JSMap, JSObject, JsResult, MarkedList, WeakDomContext};
+use crate::{
+    JSFunction, JSGlobalObject, JSHostFn, JSMap, JSObject, JSValue, JsResult, MarkedList,
+    WeakDomContext,
+};
 
 pub(crate) fn post_message<'a>(
     cx: &mut JsScope<'a>,
@@ -182,4 +185,30 @@ pub(crate) fn set_stdio_ports<'a>(heap: &JsHeap<'a>, ports: Option<JsLocal<'a, J
     if let Some(ports) = ports {
         GlobalScope::set_stdio_ports(heap, ports);
     }
+}
+
+// HOST_EXPORT(Bun__WorkerThreads__shareOutput, c)
+pub fn share_output(global: &JSGlobalObject, is_stderr: bool, port: JSValue) {
+    if let Some(worker) = VirtualMachine::get().worker_ref()
+        && let Some(port) =
+            JsLocal::new(JsHeap::from_global(global), port).as_wrapper::<MessagePortRef>()
+    {
+        let _ = worker.mailbox.output[usize::from(is_stderr)].set(port.payload_guard().end.clone());
+    }
+}
+
+// HOST_EXPORT(Bun__WorkerThreads__sendOutput, c)
+pub fn send_output(global: &JSGlobalObject, is_stderr: bool, chunks: JSValue) -> JSValue {
+    JsScope::of(global, |cx| {
+        if let Some(worker) = VirtualMachine::get().worker_ref()
+            && let Some(end) = worker.mailbox.output[usize::from(is_stderr)].get()
+        {
+            let chunks = JsLocal::new(&cx.heap, chunks);
+            match Envelope::new(cx, chunks, None) {
+                Ok(envelope) => end.send(envelope),
+                Err(failure) => return failure.into_error(&cx.heap).into_host_fn_return(cx),
+            }
+        }
+        JSValue::UNDEFINED
+    })
 }

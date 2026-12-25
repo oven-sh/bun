@@ -39,6 +39,7 @@ const closeNodeInspector = $newCppFunction("BunDebugger.cpp", "jsFunction_closeN
 let activeInspectorUrl: string | undefined;
 
 function open(port?: number, host?: string, wait?: boolean) {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl !== undefined) {
     throw $ERR_INSPECTOR_ALREADY_ACTIVATED();
   }
@@ -114,6 +115,7 @@ function open(port?: number, host?: string, wait?: boolean) {
 }
 
 function close() {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl === undefined) {
     return;
   }
@@ -129,6 +131,7 @@ function url() {
 }
 
 function waitForDebugger() {
+  if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
   if (activeInspectorUrl === undefined) {
     throw $ERR_INSPECTOR_NOT_ACTIVE();
   }
@@ -203,11 +206,13 @@ function toRemoteObject(arg: unknown): object {
 // that logs cannot re-enter the console hook. We emit synchronously, so a
 // guard is needed: console calls made from inside a listener run the
 // original method but are not re-emitted.
-let emittingConsoleAPI = false;
+const newConsoleAPIState = () => ({ isEmitting: false });
+const consoleAPIState = newConsoleAPIState();
 
 function emitConsoleAPICalled(type: string, args: unknown[]) {
-  if (emittingConsoleAPI) return;
-  emittingConsoleAPI = true;
+  const consoleAPI = USES_THREADS ? require("internal/threads").ofThread(newConsoleAPIState) : consoleAPIState;
+  if (consoleAPI.isEmitting) return;
+  consoleAPI.isEmitting = true;
   try {
     const timestamp = DateNow();
     for (const session of runtimeEnabledSessions) {
@@ -245,7 +250,7 @@ function emitConsoleAPICalled(type: string, args: unknown[]) {
       }
     }
   } finally {
-    emittingConsoleAPI = false;
+    consoleAPI.isEmitting = false;
   }
 }
 
@@ -474,6 +479,7 @@ class Session extends EventEmitter {
   }
 
   disconnect() {
+    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
     if (!this.#connected) return;
     if (isCPUProfilerRunning()) stopCPUProfiler();
     if (this.#preciseCoverageEnabled) {
@@ -499,6 +505,7 @@ class Session extends EventEmitter {
     params?: Record<string, unknown> | ((err: Error | null, result?: any) => void),
     callback?: (err: Error | null, result?: any) => void,
   ) {
+    if (USES_THREADS) require("internal/threads").checkNotSpawned("node:inspector");
     validateString(method, "method");
     // Handle overloaded signature: post(method, callback)
     if (callback === undefined && typeof params === "function") {

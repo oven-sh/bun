@@ -1,0 +1,9 @@
+# f1 = endOfWord, f2 = words
+# -- source: main.js
+# function endOfWord(text, i) { while (i < text.length && text.charCodeAt(i) > 32 && text.charCodeAt(i) !== 44) i++; return i; }
+# function words(json) { const text = JSON.parse(json); const all = []; for (let i = 0; i < text.length; i++) { const end = endOfWord(text, i); if (end > i) all.push(text.slice(i, end)); i = end; } return all; }
+# console.log(words(String(process.argv[2])), words("1"));
+# -- end of source
+# RUN: walk f2 mechanisms=all
+# CHECK-LABEL: code f2:Body
+# CHECK: = Substring

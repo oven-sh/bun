@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::MaybeUninit;
 
 use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope};
 use crate::webcore::structured_clone;
@@ -877,12 +877,14 @@ impl JSValue {
     /// Whether [`as_class_ref`](Self::as_class_ref) is `Some`. Does not keep the value alive.
     #[inline]
     pub fn is<T: JsClass>(self) -> bool {
-        ManuallyDrop::new(T::from_js(&self)).is_some()
+        T::from_js(&self).map(WrapperGuard::into_ptr).is_some()
     }
     /// Whether [`as_direct`](Self::as_direct) is `Some`. Does not keep the value alive.
     #[inline]
     pub fn is_direct<T: JsClass>(self) -> bool {
-        ManuallyDrop::new(T::from_js_direct(&self)).is_some()
+        T::from_js_direct(&self)
+            .map(WrapperGuard::into_ptr)
+            .is_some()
     }
     /// Dispatches via [`JsClass::from_js_direct`], so subclasses are *not* matched.
     #[inline]
@@ -1625,7 +1627,7 @@ impl JSValue {
     fn has_nobody_to_call(self, global: &JSGlobalObject) -> bool {
         let vm = global.bun_vm();
         vm.calls_nobody()
-            || (vm.test_isolation_enabled.get() && self.is_from_retired_test_isolation_realm())
+            || (vm.may_have_retired_realms.get() && self.is_from_retired_test_isolation_realm())
     }
 
     /// Whether the `undefined` that [`call`](Self::call) just returned may be its silent no-op, for a caller that reads it as consent.

@@ -387,6 +387,7 @@ fn importer_package_json(
     }
 }
 
+#[optimize(size)]
 pub(crate) fn migrate_pnpm_lockfile(
     manager: &mut PackageManager,
     log: &bun_ast::Log,

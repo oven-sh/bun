@@ -6,6 +6,7 @@
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSFunctionInlines.h>
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include "ZigGlobalObject.h"
@@ -73,6 +74,7 @@
   Zig::GlobalObject *globalObject =                                            \
       static_cast<Zig::GlobalObject *>(lexicalGlobalObject);                   \
   JSC::VM &vm = globalObject->vm();                                            \
+  JSC::ModuleLocker moduleLocker;                                              \
   /* Node guarantees require(id), import(id).default and                       \
      process.getBuiltinModule(id) are the same object; the generator runs      \
      once per registry, so reuse one default object per module key. */         \

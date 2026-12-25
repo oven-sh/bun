@@ -214,6 +214,7 @@ Interface.prototype.question[kCustomPromisifiedSymbol] = function question(
     options = kEmptyObject as QuestionOptions;
   }
 
+  if (USES_THREADS) require("internal/threads").followSignal(options.signal);
   if (options.signal?.aborted) {
     return PromiseReject(new AbortError(undefined, { cause: options.signal.reason }));
   }

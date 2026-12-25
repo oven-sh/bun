@@ -204,6 +204,17 @@ describe.concurrent.skipIf(!hasTier).each(FORMS)("the exports of a namespace are
   );
 });
 
+test.concurrent.skipIf(!hasTier).each([[PARTS], [SEALED]])(
+  "a loaded member of a built-in module is data with %p",
+  async flags => {
+    const main = `import * as fs from "node:fs"; import * as path from "node:path"; import { look } from "look";
+    console.log(look(path, "join"), look(fs, "existsSync"), look(await import("node:fs/promises"), "stat"));`;
+    const wrapped = "new Proxy(ns, { get: (target, key) => typeof target[key] })[key]";
+    expect(await agrees(main, looking([...READS, wrapped, ...CHANGES]), flags)).toMatchObject({ hasEngine: false });
+  },
+  TIME,
+);
+
 describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
   test.each(FORMS)(
     "starts no engine for the members of built-in modules %s",

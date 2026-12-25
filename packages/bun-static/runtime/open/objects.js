@@ -186,7 +186,7 @@ function describe(subject, name) {
   }
   if (flags < 0) return;
   if (hasMarks && isExport(o, key, flags)) {
-    const own = describeExport(o, key, flags);
+    const own = describeExport(o, key, settledExport(o, key, flags));
     if (own) return own;
   }
   const [enumerable, configurable] = [!(flags & UNLISTED), !(flags & PERMANENT)];
@@ -194,6 +194,7 @@ function describe(subject, name) {
     ? { get: value[0], set: value[1], enumerable, configurable }
     : { value, writable: !(flags & READ_ONLY), enumerable, configurable };
 }
+const settledExport = (o, key, flags) => flags;
 function describeExport(o, key, flags) {
   "use shared";
   return exportOf(objectOnly(o), propertyKey(key), !!(flags & ACCESSOR));

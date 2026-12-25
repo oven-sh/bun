@@ -37,7 +37,8 @@ struct Scout {
   }
   void stop(void) { munmap(this, size_for(end)); }
 
-  B is_in_use(V p) { return p - HEAP < end - HEAP && page_state[p / PAGE] == USED; }
+  // See "enclose_shapes". Not all of that can be read, and each shape would pass for the whole of it.
+  B is_in_use(V p) { return p - HEAP < end - HEAP && page_state[p / PAGE] == USED && (p < HEAP_END || p >= FIRST_UPPER); }
   B is_cell(Address p) {
     if (!is_in_use(p) || start_of_cell(p) != p) return false;
     // As in "cell_at". What is in a span is never read.
@@ -45,7 +46,7 @@ struct Scout {
     return !page.size || is_span(page) || p % PAGE < SWEPT(page) || (p % PAGE < page.carved && (HAS_PARTS && !are_ages_forgotten ? has_bit(older_bits, p) || has_bit(ripe_bits, p) : has_bit(live_bits, p)));
   }
   ALWAYS_INLINE B count(V p) {
-    if (p % 4 || p < low || !is_in_use(p) || has_bit(seen, p)) return false;
+    if (p % (p < UPPER ? 4 : 16) || p < low || !is_in_use(p) || has_bit(seen, p)) return false;
     return put_bit(seen, p, true), live += p < first_own() ? 0 : size_of_cell(p), true;
   }
   void push(Address p) { if (object_count < MAX_OBJECTS) objects[object_count++] = p; }
@@ -149,9 +150,15 @@ struct Scout {
     }
     Scratch::release();
   }
+  // What waits may have become any other cell, or a part of one.
+  void invent_stale_addresses(void) {
+    for (u64 tries = 64; tries--;)
+      if (Address p = page_top * PAGE - 1 - stress.below(std::min<u64>(2 * state.used_pages * PAGE + 1, 1 << 24)); is_in_use(p))
+        push(start_of_cell(p)), add(p), read({ p & -8, 4, 8, tries % 2 ? VALUE : WORD });
+  }
   // Returns whether it has finished. The loop does not wait meanwhile, so a long pause has been a long turn.
   [[gnu::noinline]] B run_slice(void) {
-    end_runs();
+    if (end_runs(); tests_scouts()) invent_stale_addresses();
     auto start = MonotonicTime::now(), deadline = start + (STRESSING ? 0_us : std::clamp((start - paused_at) / 32, 250_us, 30_ms));
     for (u64 round = 1; object_count || list_count || add_weak_values() || weigh_handles(); round++) {
       if (round % 16 == 0 && (paused_at = MonotonicTime::now()) >= deadline) return false;

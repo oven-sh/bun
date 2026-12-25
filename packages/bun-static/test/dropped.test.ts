@@ -132,6 +132,32 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
     300_000,
   );
 
+  test.concurrent(
+    "a look survives stale addresses, also in the upper heap",
+    async () => {
+      using cwd = await build("churning-job", ["--check"], { ...bunEnv, BUN_STATIC_UPPER_HEAP: "soon" });
+      for (let seed = 0; seed < 8; seed++) {
+        const env = { ...bunEnv, BUN_STATIC_UPPER_SEED: String(seed), BUN_STATIC_STRESS: String(4 * seed + 3) };
+        await using job = Bun.spawn({ cmd: ["./main"], cwd: String(cwd), env, stderr: "ignore" });
+        expect([seed, await job.stdout.text(), await job.exited]).toEqual([seed, "97000\n", 0]);
+      }
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without === "inference")(
+    "and numbers where a list has been",
+    async () => {
+      using cwd = await build("reusing-job", ["--check"], { ...bunEnv, BUN_STATIC_UPPER_HEAP: "always" });
+      for (const seed of ["7", "11", "15", "19"]) {
+        const env = { ...bunEnv, BUN_STATIC_UPPER_SEED: String(2 ** 32 + (64 << 20)), BUN_STATIC_STRESS: seed };
+        await using job = Bun.spawn({ cmd: ["./main"], cwd: String(cwd), env, stderr: "ignore" });
+        expect([await job.stdout.text(), await job.exited]).toEqual(["6000\n", 0]);
+      }
+    },
+    300_000,
+  );
+
   test.concurrent.if(without !== "inference")(
     "what is replaced may lead to an object with methods",
     async () => {

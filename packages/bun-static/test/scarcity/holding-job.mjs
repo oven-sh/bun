@@ -21,7 +21,7 @@ function step() {
   console.log(sum);
   // Too much for a program that mostly waits.
   setInterval(() => {
-    for (const end = Date.now() + 40; Date.now() < end;);
+    for (const end = Date.now() + (dropped ? 40 : 150); Date.now() < end;);
   }, 200);
 }
 setTimeout(step, 1);

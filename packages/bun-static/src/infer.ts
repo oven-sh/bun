@@ -715,9 +715,9 @@ export class Inference {
     const hides =
       type.cls.length && !T.hasRef(slot.type) && (this.#queues ??= new Queues(this.snapshot)).mayStartAt(value);
     this.write(slot, hides ? instanceOf(type.cls[0]) : type);
-    if (typeof value === "object" && value && slot.type.only === value) this.#constants.add(slot);
+    if (type.cls.length && !type.cls[0].singleton && slot.type.only === value) this.#constants.add(slot);
   }
-  /** The places that may only ever have one object of the build. */
+  /** The places that may only ever have one object of the build, unless its class alone says which. */
   #constants = new Set<Slot>();
   /** A cache that the program replaces has to be able to die. So neither it nor its lists may be constants. */
   #findReplaced() {
@@ -731,7 +731,7 @@ export class Inference {
           for (const o of c.statics) replaced.push(snapshot.properties(o).get(f.key)?.value);
     const containers = this.#queues?.containersIn(replaced, this.objects);
     const slots = [...this.#constants].filter(slot => containers?.has(slot.type.only));
-    for (const slot of slots) this.write(slot, instanceOf(slot.type.cls[0]));
+    for (const slot of slots) (this.#constants.delete(slot), this.write(slot, instanceOf(slot.type.cls[0])));
     return slots.length > 0;
   }
   #includeStatic(f: Field, o: unknown) {

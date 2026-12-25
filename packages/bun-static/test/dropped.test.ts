@@ -7,11 +7,11 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
 describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])("--without %s", without => {
-  async function build(name: string) {
+  async function build(name: string, flags: string[] = [], env = bunEnv) {
     const directory = tempDir("bun-static-dropped", {});
     const [cli, source] = ["../cli.ts", "scarcity/" + name + ".mjs"].map(path => join(import.meta.dir, path));
-    const cmd = [bunExe(), cli, source, "-o", "main", "--without", without];
-    await using proc = Bun.spawn({ cmd, cwd: String(directory), env: bunEnv, stdout: "ignore", stderr: "pipe" });
+    const cmd = [bunExe(), cli, source, "-o", "main", "--without", without, ...flags];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), env, stdout: "ignore", stderr: "pipe" });
     expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
     return directory;
   }
@@ -69,6 +69,16 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
       // Nothing else shows that it has looked.
       await Bun.sleep(14_000);
       expect(job.size()).toBeGreaterThan(before - 35);
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without !== "inference")(
+    "what is replaced may lead to an object with methods",
+    async () => {
+      using cwd = await build("first-logger");
+      await using job = await start(cwd, 1000);
+      expect([job.printed, await job.exited]).toEqual([1, 0]);
     },
     300_000,
   );

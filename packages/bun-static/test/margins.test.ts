@@ -7,7 +7,7 @@ const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: 
 /** The megabytes that each case has to do with. With 0, only its result counts. */
 // prettier-ignore
 const LIMITS = {
-  margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220 },
+  margins: { text: 0, texts: 0, decoding: 245, pieces: 200, letters: 160, normal: 0, numbers: 0, nested: 330, chain: 260, rows: 320, matches: 0, query: 220, capitals: 700 },
   copies: { spread: 130, assign: 140, clone: 140, inspect: 250, variables: 250, cookies: 0, json5: 0, lengths: 200, form: 170, odd: 0 },
   aliases: { anchors: 500, results: 100 },
   chunks: { chunks: 280, others: 0 },
@@ -29,6 +29,7 @@ const OWN_LIMITS: Record<string, Record<string, number>> = {
 };
 /** Where a program is to stay within its limit although it could have this much. */
 const MEMORY: Record<string, number> = {
+  capitals: 850,
   pairs: 1000,
   entries: 3000,
   ligatures: 1000,

@@ -90,7 +90,9 @@ RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;
   u64 most = std::min<u64>(i64_max(known_level.left + i64_min(known_level.beyond, 16 * length << wide) + known_level.reserve, 0) >> wide, TOO_LONG - 1 - length);
   if (length < MAX_LENGTH && lacks_pages_for(3 * (length + most) << wide)) most = std::min(most, MAX_LENGTH - 1 - length);
-  return most > room && !lacks_pages_for(3 * (length + most) << wide) ? (has_lasting_room = true, most) : room;
+  // The more memory is left, the likelier the addresses run out first.
+  while (most > room && lacks_pages_for(3 * (length + most) << wide)) most = most / 4 * 3;
+  return most > room ? (has_lasting_room = true, most) : room;
 }
 // From storage that is about to be freed. If memory is short, the bytes are never there twice.
 RARE void copy_for_good(P to, P from, u64 bytes) {

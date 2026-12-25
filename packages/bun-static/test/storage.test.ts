@@ -262,6 +262,44 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await run([output], { INDEX: "2" })).toMatchObject({ stderr: "", exitCode: 0 });
   });
 
+  test("a pipe's bytes move only once if there is no descriptor to wait with", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        const { WAY } = process.env;
+        const { O_RDWR, O_WRONLY, O_NONBLOCK } = fs.constants;
+        const isRead = WAY !== "many";
+        Bun.spawnSync(["mkfifo", "pipe"]);
+        const script = "(for n in 1 2 3 4 5; do sleep 0.1; head -c 4096; done; cat) < pipe | wc -c";
+        const child = isRead && Bun.spawn(["/bin/sh", "-c", script], { stdout: "inherit" });
+        await Bun.write("/dev/null", Buffer.alloc(3e6));
+        const mode = isRead ? O_WRONLY : O_RDWR;
+        const all = [fs.openSync("pipe", mode), fs.openSync("pipe", mode | O_NONBLOCK)];
+        const write = () => Bun.write(Bun.file(all[1]), Buffer.alloc(1e6));
+        const first = WAY === "second" && write();
+        if (first) await Bun.sleep(50);
+        try {
+          for (;;) all.push(fs.openSync("/dev/null"));
+        } catch {}
+        if (!isRead) {
+          for (let n = 0; n < 40; n++) write();
+          await Bun.sleep(200);
+          // There is still a thread for this.
+          await new Promise(resolve => fs.fsync(all[2], resolve));
+          console.log("synced"), process.exit();
+        }
+        console.log(await write());
+        await first;
+        all.forEach(fd => fs.closeSync(fd));
+        await child.exited;`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const cmd = ["/bin/sh", "-c", 'ulimit -n 160; exec "$0"', output];
+    expect(await Promise.all(["many", "write", "second"].map(WAY => run(cmd, { WAY })))).toMatchObject(
+      ["synced\n", "1000000\n1000000\n", "1000000\n2000000\n"].map(stdout => ({ stdout, stderr: "", exitCode: 0 })),
+    );
+  });
+
   test("both tiers remember the same size of a Bun.file", async () => {
     await expectOutput(
       `import fs from "node:fs";

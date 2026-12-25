@@ -138,6 +138,11 @@ INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
 // The first bin of each. The collector may not see the owner of storage. Then only the page tells it which words cannot be references.
 // Numbers share the pages of text, since each bin that is in use takes a page of the allowance.
 enum StorageKind : u32 { OF_NUMBERS = 0, OF_WORDS = 2 * BINS, OF_VALUES = 3 * BINS };
+// The mover cannot take numbers along, so a few of them would keep all the pages that text has left. Once a size has many of those, they go apart.
+constexpr u32 NUMBERS_APART = 4 * BINS, MAX_MIXED_PAGES = 32;
+// Only in parts, and without those of the build.
+NO_ROOT u32 pages_in_bin[ALL_BINS];
+static_assert(ALL_BINS <= 1 << 8 * sizeof(Page::bin));
 INLINE B has_storage(const Page& page) { return page.bin >= OF_WORDS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
@@ -602,10 +607,14 @@ OUTLINE P refill(u32 bin) {
   u64 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);
 }
+INLINE u32 bin_of_numbers(u32 bin) {
+  if (HAS_PARTS && (pages_in_bin[bin] > MAX_MIXED_PAGES || ((STRESSING || program.inspects) && collections % 2)) && !is_prebuilding) return NUMBERS_APART + bin;
+  // They must not pass for a view, nor for a string at the end of the build.
+  return UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS + bin : bin;
+}
 // This never collects.
 INLINE P take_storage(u32 bin, StorageKind kind = OF_WORDS) {
-  // Numbers must not pass for a view, nor for a string at the end of the build.
-  bin += kind == OF_NUMBERS && UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS : kind;
+  bin = kind == OF_NUMBERS ? bin_of_numbers(bin) : kind + bin;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
   return take_from_run(bin);

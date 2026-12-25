@@ -32,7 +32,7 @@ static B has_one_owner(P p) { return has_bit(lone_bits, P_R(p)); }
 // What the build has allocated lies below.
 INLINE Address first_own(void) { return i64_max(first_own_page, FIRST_PAGE) << PAGE_BITS; }
 // Of the strings, only views lead anywhere.
-INLINE B has_no_references(const Page& page) { return page.size ? page.bin < BINS && page.bin != bin_of(VIEW_SIZE) : page.is_string || page.is_bytes; }
+INLINE B has_no_references(const Page& page) { return page.size ? (page.bin < BINS && page.bin != bin_of(VIEW_SIZE)) || page.bin >= NUMBERS_APART : page.is_string || page.is_bytes; }
 INLINE u8* card_of(u64 p) { return (u8*)CARDS + p / CARD; }
 // In the image or the build.
 static B was_written(u64 p) { return *card_of(p) | earlier_cards[p / CARD]; }
@@ -88,6 +88,7 @@ static Page* new_page(u32 bin) {
   P start = take_pages(PAGE, false);
   if (UNLIKELY(is_shunned(P_R(start) / PAGE))) start = skip_shunned_pages(start);
   new_cells += PAGE / size;
+  if (HAS_PARTS) pages_in_bin[bin]++;
   if (UNLIKELY(P_R(start) >= UPPER)) size = upper_cell_size(bin);
   // Nothing else writes the padding, and guesses read it.
   if (UNLIKELY(size != cell_size(bin)) && !CHECKING) memset(start, 0, PAGE);
@@ -159,7 +160,7 @@ OUTLINE void search_run(u32 bin) {
     __builtin_prefetch(R_P(first), 1), SWEPT(*page) += count * size;
     u64 marked = page->used ? marks_of_run(first, size, count) : 0;
     state.runs[bin] = { ~marked & ~0ul >> (64 - count), first, size };
-    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
+    if (UNLIKELY(state.used_pages > (64 << 20) / PAGE) && HAS_PARTS && bin >= BINS && bin < NUMBERS_APART && bytes_to_wipe > 0) wipe_run(state.runs[bin]);
     if (HAS_PARTS) continue;
     count_bytes(std::popcount(state.runs[bin].free) * size);
     u64 end = (first & -PAGE) + page->carved, at = page->used ? (first + count * size) / 512 : end;
@@ -1410,6 +1411,7 @@ static Usage sweep_pages(Marker& m) {
   allocate_from(first_own() / PAGE), young_bulk = marked_bulk = 0;
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
+  if (HAS_PARTS) std::ranges::fill(pages_in_bin, 0);
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
@@ -1443,6 +1445,7 @@ static Usage sweep_pages(Marker& m) {
     }
     if (!page.used && n != home_pages[page.bin]) { free_pages(n, 1); continue; }
     usage.live += page.used * page.size, usage.used += PAGE;
+    if (HAS_PARTS) pages_in_bin[page.bin]++;
     // What is made together should be close together.
     if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }

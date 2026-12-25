@@ -73,8 +73,8 @@ extern "C" uintptr_t __stack_chk_guard;
 #endif
 constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
-// Each size has pages for text and numbers, for objects, for storage with any words, and for storage with values.
-constexpr u64 ALL_BINS = 4 * BINS;
+// Each size has pages for text and numbers, for objects, for storage with any words, for storage with values, and for numbers alone.
+constexpr u64 ALL_BINS = 5 * BINS;
 // The collector takes a string in a cell of any other size to hold no reference.
 constexpr u64 VIEW_SIZE = 20;
 constexpr u64 MAX_ARGUMENTS = 1 << 20;

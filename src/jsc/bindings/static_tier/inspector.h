@@ -504,7 +504,7 @@ public:
     each_page([&](u64 n, Page& page) {
       // What the build has made is never freed, so it may have been left behind.
       if (n * PAGE < first_own()) return;
-      if (page.size ? has_storage(page) : !page.has_only_numbers && !has_no_references(page) && page.used != FOREVER) each_bit(n, [&](u64 at) { return kept[at] & ~claimed[at] & ~gone[at]; }, [&](u32 cell) {
+      if (!has_no_references(page) && (page.size ? has_storage(page) : !page.has_only_numbers && page.used != FOREVER)) each_bit(n, [&](u64 at) { return kept[at] & ~claimed[at] & ~gone[at]; }, [&](u32 cell) {
         for (u32 at = cell, end = cell + (page.size ?: std::min(page.count, pages_then[n]) * PAGE); at + 8 <= end; at += 8, work++)
           if (V v = UNTYPED(V, R_P(at)); v != UNTYPED(V, shadow + at) && V_is_ref(v) && is_value(v) && (holder = R_P(cell), lack_of_card(at, v)) && ++suspicions > 2) check_card(at, v);
       });

@@ -103,6 +103,26 @@ const CASES = {
           );
         }
   },
+  async bodiesBehindAResponseThatCloses() {
+    for (const [server, client] of [
+      [http, net],
+      [https, tls],
+    ]) {
+      const seen = [0];
+      const listener = (request, response) => {
+        seen.push(request.method);
+        request.on("data", chunk => (seen[0] += chunk.length)).on("end", () => seen.push("end"));
+        response.writeHead(202, { Connection: "close" }).end();
+      };
+      const path = await listenLocally(server.createServer(client === tls ? identity : {}, listener));
+      const socket = client.connect({ ...lax, path });
+      await once(socket, client === tls ? "secureConnect" : "connect");
+      socket.write(
+        `PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n${Buffer.alloc(1e5, "x")}GET / HTTP/1.1\r\nHost: a\r\n\r\n`,
+      );
+      log(await record(socket.resume(), "end", "error"), seen);
+    }
+  },
   async inputForAnotherProcess() {
     const { promise, resolve } = Promise.withResolvers();
     const server = net.createServer(socket =>

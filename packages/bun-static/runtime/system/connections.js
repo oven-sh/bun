@@ -255,7 +255,7 @@ class NodeHTTPServerSocket {
       onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
     );
     if (!this.closed) this.#hasPartialBody = hasBody;
-    if (hasBody && this.#isDrainingBeforeClose) this.#readsLeft = MORE_READS;
+    if (hasBody && (this.#isDrainingBeforeClose || this.#closesAfterMessage)) this.#readsLeft = MORE_READS;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #onBody(from, to, isLast, input) {

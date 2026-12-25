@@ -149,7 +149,8 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
         await new Promise(done => setImmediate(done));
       }
       console.log(collections(), log.length);`);
-    expect(await program.$`./main`.text()).toBe("0 400000\n");
+    // In a slow run, Bun's timer would collect.
+    expect(await program.$`BUN_GC_TIMER_DISABLE=1 ./main`.text()).toBe("0 400000\n");
   }, 600_000);
 
   test("many WeakRefs may die together with targets that a script has seen", async () => {

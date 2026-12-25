@@ -91,6 +91,35 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
     300_000,
   );
 
+  test.concurrent.if(without !== "parts")(
+    "a program that only waits loses the targets of its WeakRefs, and its registries call back",
+    async () => {
+      using cwd = await build("weak-job");
+      await Promise.all(
+        ["references own", "references engine", "registry own", "registry engine"].map(async args => {
+          await using job = await start(cwd, 1000, without === "inference" ? "400" : "1e6", ...args.split(" "));
+          expect(job.printed).toBe(10);
+          if (args.startsWith("references")) return await expectToShrink(job.size);
+          for (const end = Date.now() + 60_000; job.exitCode === null && Date.now() < end;) await Bun.sleep(200);
+          expect(job.exitCode, args).toBe(7);
+        }),
+      );
+    },
+    300_000,
+  );
+
+  test.concurrent.if(without !== "parts")(
+    "the targets of a few WeakRefs make room for one long job",
+    async () => {
+      using cwd = await build("swapping-job");
+      for (const home of ["own", "engine"]) {
+        await using job = await start(cwd, 520, home);
+        expect(job.printed, home).toBeLessThan(520);
+      }
+    },
+    300_000,
+  );
+
   test.concurrent(
     "a look does not make a table of the build resident",
     async () => {

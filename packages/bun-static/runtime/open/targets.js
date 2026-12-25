@@ -23,8 +23,13 @@ function finishTurn() {
   } while (ticks.length);
   if (failedStream) reportFailedWrite();
 }
+/** As in loop.js. A collection may have come since the last callback. */
+const mayLoopWait = () =>
+  !(hasTargets && (expectCallbacks(), expectsCallbacks)) && (awaitsEntry ? topLevels > 0 : isLoopActive());
 function beforeServing(request) {
   if (!hasTargets) return;
+  if ((request === Op.SWEEP || request === Op.TIMER) && (latestLink || hostTokens))
+    letGoIfPressed(request === Op.SWEEP);
   if (request === Op.CALL || request === Op.SETTLED || request === Op.TICK || request === Op.TIMER) attendToTargets(0);
 }
 function reviewTargets(isOfBoth) {
@@ -71,10 +76,29 @@ function releaseLinks(isAmidJob) {
   "use shared";
   const turn = isAmidJob ? $c_dyn_note_showing() : -1;
   // A request may overflow the stack, so a link is listed until it has let go.
-  for (newLinks = 0; heldLinks.length; $pop(heldLinks).target = undefined) {
+  for (newLinks = 0; heldLinks.length;) {
     const link = $at(heldLinks, heldLinks.length - 1);
     if (link.turn === turn) $call(link.ask, undefined);
+    // It may also shorten the list.
+    if (heldLinks.length && $at(heldLinks, heldLinks.length - 1) === link) $pop(heldLinks).target = undefined;
   }
+}
+let hasEngineCollected = false;
+/** Also before and after a look for dropped data. It makes no request. */
+function letGoIfPressed(isEngineCollecting) {
+  "use shared";
+  const turn = $c_dyn_turn_if_pressed();
+  if (turn < 0) return;
+  // A shadow goes one collection later than its handle.
+  if (hostTokens && hasEngineCollected && !isEngineCollecting) $c_collect_all();
+  hasEngineCollected = isEngineCollecting;
+  releaseFirstLinks();
+  let count = 0;
+  for (let n = 0; n < heldLinks.length; n++) {
+    const link = $at(heldLinks, n);
+    link.turn === turn ? $put(heldLinks, count++, link) : (link.target = undefined);
+  }
+  $truncate(heldLinks, count);
 }
 function targetOfLink(link) {
   "use shared";

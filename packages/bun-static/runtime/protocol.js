@@ -80,6 +80,7 @@ const Op = {
   TRACE: 29,
   SWEEP: 30,
   TICK: 31,
+  /** With -2, it only tells of a look for dropped data. See tell_of_look in static_tier/targets.h. */
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,

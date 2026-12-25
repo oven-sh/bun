@@ -633,7 +633,9 @@ function countMask(context) {
 function serveOwnTask(request, values) {
   const outer = frameOfEngine();
   try {
-    return (leaveContexts(undefined), serve(request, values));
+    leaveContexts(undefined);
+    if (request === Op.TIMER && values[0] === -2) SYSTEM_HOOKS.eachTurn?.($c_sys_clock(1));
+    return serve(request, values);
   } finally {
     leaveContexts(outer);
   }

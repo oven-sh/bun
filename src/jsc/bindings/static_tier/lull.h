@@ -10,6 +10,8 @@ NO_ROOT struct Lull {
   i64 soon, late, stage, turns;
   // Whether the first is still to come after this look.
   B is_busy;
+  // Until then, many turns alone bring no collection for the sake of a registry.
+  i64 targets_paid_at;
   // All this gets one percent of the time.
   i64 paid_at;
   f64 cost;
@@ -49,9 +51,12 @@ OUTLINE void time_look(B has_ended) { lull.cost += has_ended ? thread_time() : -
 // False while the scout has more to do. Without one, anything may be dead.
 OUTLINE B is_much_dead(void) {
   if (!scout) return (lean.is_on || FENCING || program.inspects || Natives::Memory::measure(0).room() < lull.size / 32 || !(scout = Scout::start())) && !lull.is_busy;
+  scout->minds_targets = minds_looks && !lull.is_busy && (lull.turns < Lull::MANY_TURNS || (i64)Natives::Loop::coarseTime() > lull.targets_paid_at);
   if (!scout->run_slice()) return false;
+  B has_lost_target = scout->has_lost_target;
   i64 live = scout->live, held = scout->held, dead = marked_bytes + marked_bulk - live, least = all_memory() / 16;
   std::exchange(scout, nullptr)->stop();
+  if (has_lost_target) return lull.targets_paid_at = Natives::Loop::coarseTime() + Lull::LATER_WAITS[0], true;
   // The usual garbage is left to the usual collections.
   if (lull.is_busy) return dead > i64_max(least, live / 2);
   dead = i64_max(dead + young_bulk + allowance - until_collection, 0);
@@ -67,6 +72,7 @@ OUTLINE f64 collect_in_lull(void) {
   if (has_finished || is_prebuilding) return NO_LULL;
   if (!scout && !tests_scouts()) if (i64 wait = until_look()) return wait;
   time_look(false);
+  if (minds_looks && !scout && !HAS_PARTS) tell_of_look();
   B collects = is_much_dead();
   if ((u64)__builtin_frame_address(0) < HEAP) scrub_stack();
   if (tests_scouts()) return NO_LULL;
@@ -76,6 +82,7 @@ OUTLINE f64 collect_in_lull(void) {
     if (is_image_search_due = true; is_build_worth_reading()) complete_at = 0;
     if (sys_wipe(), relieve_for_clients(); has_cleared_pieces) relieve_for_clients();
   }
+  if (minds_looks && !scout) tell_of_look();
   time_look(true);
-  return scout ? 0 : (plan_next_look(), until_look());
+  return scout ? 0 : (plan_next_look(), minds_looks ? 0 : until_look());
 }

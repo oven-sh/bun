@@ -87,6 +87,7 @@ let nextLook = 0;
 const { eachTurn, afterDemandedCollection } = $prelude.hooks;
 $prelude.hooks.eachTurn = now => {
   eachTurn?.(now);
+  if (entries.size && $sys.hasLooked()) nextLook = now;
   if (now < nextLook) return;
   if (nextLook && entries.size) $prelude.soon(look);
   nextLook = now + 1000 + entries.size / 20;
@@ -135,6 +136,8 @@ class FinalizationRegistry {
     if (token !== undefined && !isWeakKey(token))
       throw new TypeError("register requires an object or a non-registered symbol as the unregistration token");
     if (++newEntries >= 32) afterManyEntries();
+    // Nothing tells of a look until somebody has asked.
+    else if (newEntries === 1) $sys.hasLooked() && (nextLook = 1);
     if (token && !this.#groups.has(token)) this.#groups.set(token, new Set());
     const entry = { cell: cellFor(target), held, cleanup: this.#cleanup, group: this.#groups.get(token) };
     if ((this.#calls ??= lastingRegistries-- <= 0 && new Map())) {

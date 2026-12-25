@@ -93,6 +93,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_refer_weakly: pure("oo", PLACE),
   dyn_show_target: pure("oi", ANY),
   dyn_note_showing: pure("", PLACE),
+  dyn_turn_if_pressed: pure("", () => T.int(-1, 2 ** 30)),
   dyn_register_target: pure("o", PLACE),
   dyn_registered_target: pure("i", ANY),
   dyn_unregister_target: pure("i", VOID),

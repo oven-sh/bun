@@ -127,6 +127,7 @@ const OF_RUNTIME: Record<string, string> = {
   countNative: "count_native",
   targetNews: "target_news",
   registryNews: "registry_news",
+  hasLooked: "has_looked",
   showTarget: "show_target",
   endShowings: "end_showings",
   reviewTargets: "review_targets",

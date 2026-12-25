@@ -198,6 +198,15 @@ static B review_targets_if_due(void) {
   }
   return false;
 }
+// Only the program can let go of what waits for a callback, or of the engine's targets. If it has any such, lull.h gives it a turn for that.
+NO_ROOT B minds_looks, has_looked;
+OUTLINE void tell_of_look(void) {
+  // As in runtime/protocol.js.
+  constexpr i32 TIMER_OP = 32, TIMER_OF_LULL = -2;
+  if (has_looked = true; (u64)__builtin_frame_address(0) < HEAP || BRIDGE.start) return;
+  auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+  if (!scope.exception()) call_part(PART(Request), { JSC::jsNumber(TIMER_OP), JSC::jsNumber(TIMER_OF_LULL) }), scope.clearExceptionExceptTermination();
+}
 // As in runtime/open/targets.js and runtime/system/references.js.
 enum { NEEDS_REVIEW = 1, HAS_GONE_TARGETS = 2, NEEDS_JOB = 4 };
 
@@ -222,6 +231,8 @@ static V part_registry_news(void) {
   i64 size = firm_bytes_of_both();
   return i64_V(has_outgrown(size, least) ? (least = size, is_connected() ? NEEDS_REVIEW : HAS_GONE_TARGETS) : 0);
 }
+// Since the last call.
+static V part_has_looked(void) { return minds_looks = true, boolean(std::exchange(has_looked, false)); }
 static V part_end_showings(void) { return end_showings(), 0; }
 static V part_review_targets(void) { return dyn_review_targets(), 0; }
 
@@ -230,7 +241,7 @@ static V part_review_targets(void) { return dyn_review_targets(), 0; }
 static void dyn_clear_targets(void) { end_showings(), clears_targets = true; }
 // Before a target is added.
 static B dyn_clears_targets(void) {
-  return clears_targets || (clears_targets = listed_targets() > 4096 || marked_bytes + marked_bulk + firm_bytes_of_engine() / 2 > 8 << 20);
+  return minds_looks = true, clears_targets || (clears_targets = listed_targets() > 4096 || marked_bytes + marked_bulk + firm_bytes_of_engine() / 2 > 8 << 20);
 }
 // These return the place.
 static i64 dyn_refer_weakly(P holder, P object) {
@@ -244,7 +255,9 @@ static V dyn_show_target(P holder, u64 at) {
   return at < all.length && R_P(all.items[at].holder) == holder ? (note_showing(all.items[at].stamp), +all.items[at].object) : 0;
 }
 // For a target that is in no list. Returns a number for the turn.
-static i64 dyn_note_showing(void) { return follow_turns_of_engine(), has_shown_targets = true, showings.turn; }
+static i64 dyn_note_showing(void) { return follow_turns_of_engine(), has_shown_targets = minds_looks = true, showings.turn; }
+// That number, or -1 unless those of earlier turns should go now.
+static i64 dyn_turn_if_pressed(void) { return std::exchange(has_looked, false) || is_relieving_both ? (follow_turns_of_engine(), showings.turn) : -1l; }
 static V dyn_registered_target(u64 at) { return at < target_lists[OF_REGISTRIES].all.length ? +target_lists[OF_REGISTRIES].all.items[at].object : 0; }
 // One that has gone keeps its place until that is taken.
 static void dyn_unregister_target(u64 at) { if (dyn_registered_target(at)) target_lists[OF_REGISTRIES].remove(at); }

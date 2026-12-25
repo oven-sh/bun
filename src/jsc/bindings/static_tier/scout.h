@@ -20,7 +20,9 @@ struct Scout {
   // The second is what the engine has behind the handles that have been reached.
   i64 live, held;
   struct { u64 passes, table, entry; i64 live_before; } weak;
-  u64 next_handle;
+  u64 next_handle, next_target;
+  // Whether to look for a registered target that has died, and whether there is one. Its callback may let go of any amount.
+  B minds_targets, has_lost_target;
   MonotonicTime paused_at;
   R objects[MAX_OBJECTS];
   Places lists[MAX_LISTS];
@@ -101,7 +103,7 @@ struct Scout {
     }
   }
 
-  // These two come when all else has been read, and return false once they are done. Only the lists of the collector are sure to be up to date.
+  // These three come when all else has been read, and return false once they are done. Only the lists of the collector are sure to be up to date.
   B is_reached(V p) { return p < low || !is_in_use(p) || has_bit(seen, p); }
   [[gnu::noinline]] B add_weak_values(void) {
     constexpr u64 MAX_PASSES = 4;
@@ -123,6 +125,15 @@ struct Scout {
     for (u64 &id = next_handle, stop = std::min(id + 4 * BATCH, length); id < stop; id++)
       if (V handle = Elements(list_of_handles).first(id); is_in_use(handle) && has_bit(seen, handle)) held += BRIDGE.sizes[id];
     return next_handle < length;
+  }
+  [[gnu::noinline]] B find_lost_target(void) {
+    auto& [young, old] = weak_tables_made;
+    auto& registered = target_lists[OF_REGISTRIES].all;
+    u64 length = !minds_targets || has_lost_target ? 0 : HAS_PARTS ? old.length + young.length : registered.length;
+    for (u64 &n = next_target, stop = std::min(n + 4 * BATCH, length); n < stop; n++)
+      if (!HAS_PARTS) has_lost_target |= !is_reached(registered.items[n].object);
+      else if (V t = n < old.length ? old.items[n] : young.items[n - old.length]; is_reached(t) && LEN(t) == 2 && !STAMP_OF(t)) has_lost_target |= !is_reached(ELEMENT(t, 0));
+    return next_target < length;
   }
 
   [[gnu::noinline]] void add_roots(void) {
@@ -162,7 +173,7 @@ struct Scout {
   [[gnu::noinline]] B run_slice(void) {
     if (end_runs(); tests_scouts()) invent_stale_addresses();
     auto start = MonotonicTime::now(), deadline = start + (STRESSING ? 0_us : std::clamp((start - paused_at) / 32, 250_us, 30_ms));
-    for (u64 round = 1; object_count || list_count || add_weak_values() || weigh_handles(); round++) {
+    for (u64 round = 1; object_count || list_count || add_weak_values() || weigh_handles() || find_lost_target(); round++) {
       if (round % 16 == 0 && (paused_at = MonotonicTime::now()) >= deadline) return false;
       if (list_count && (object_count < BATCH || list_count > MAX_LISTS / 64)) {
         Places &rest = lists[list_count - 1], part = rest;

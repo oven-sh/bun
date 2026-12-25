@@ -207,6 +207,8 @@ static void settle_weakly(Marker& m) {
   B has_targets = UNLIKELY(has_shown_targets || listed_targets()) && !m.verifies;
   if (has_targets) {
     u64 others = waiting.size();
+    // There may be no room to wait for a review.
+    clears_targets |= is_pressed || is_relieving_both || marked_bytes + marked_bulk > 1 << 30;
     list_targets(m, shown, waiting), keeps_shown = has_shown_targets && HAS_PARTS;
     i64 before = !clears_targets && !m.is_young() && waiting.size() > others ? most_marked_bytes() : INT64_MAX;
     if (keeps_shown || waiting.size() > others) settle_entries();

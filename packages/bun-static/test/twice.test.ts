@@ -80,7 +80,7 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
   async function expectAllButOneBelow(bound: number, runs: number, measure: () => Promise<number>) {
     const all = [];
     while (all.length < runs - +(Math.max(...all) < bound)) all.push(await measure());
-    expect(all.sort((a, b) => a - b)[runs - 2]).toBeLessThan(bound);
+    expect(all.sort((a, b) => a - b)[runs - 2], `measured ${all}`).toBeLessThan(bound);
   }
 
   test("can be joined although both heaps have held the first", async () => {

@@ -972,6 +972,7 @@ enum KnownHeader {
     Connection,
     ContentEncoding,
     ContentLength,
+    ContentType,
     Host,
     IfModifiedSince,
     KeepAlive,
@@ -990,6 +991,7 @@ bun_core::comptime_string_map! {
         b"connection" => KnownHeader::Connection,
         b"content-encoding" => KnownHeader::ContentEncoding,
         b"content-length" => KnownHeader::ContentLength,
+        b"content-type" => KnownHeader::ContentType,
         b"host" => KnownHeader::Host,
         b"if-modified-since" => KnownHeader::IfModifiedSince,
         b"keep-alive" => KnownHeader::KeepAlive,
@@ -2006,11 +2008,15 @@ impl<'a> HTTPClient<'a> {
     }
 
     /// False while only the program can move the request on: nothing reads the body, or all of it has arrived and a reader pulls it.
+    /// Also false for an event stream under the default limit: the server may keep it open for as long as it likes.
     pub(crate) fn needs_slot(&self) -> bool {
         let is_pulled = self.left_transport()
             && self.state.flags.is_consumer_known
             && !self.signals.wants_whole_body();
-        !is_pulled && !self.signals.get(signals::Field::BodyUnread)
+        !is_pulled
+            && !self.signals.get(signals::Field::BodyUnread)
+            && (!self.state.flags.is_event_stream
+                || async_http::IS_LIMIT_CHOSEN.load(Ordering::Relaxed))
     }
 
     fn left_transport(&self) -> bool {
@@ -4377,6 +4383,13 @@ impl<'a> HTTPClient<'a> {
                             has_content_coding = true;
                         }
                     }
+                }
+                Some(KnownHeader::ContentType) => {
+                    let value = header.value();
+                    let essence = strings::split_once(value, b";").map_or(value, |it| it.0);
+                    self.state.flags.is_event_stream = essence
+                        .trim_ascii()
+                        .eq_ignore_ascii_case(b"text/event-stream");
                 }
                 Some(KnownHeader::TransferEncoding) => {
                     fold_transfer_encoding(header.value(), &mut self.state.transfer_encoding)?;

@@ -1,7 +1,7 @@
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bun_ast::{Loc, Log};
 use bun_core::FeatureFlags;
@@ -61,6 +61,14 @@ unsafe impl Send for AsyncHTTP<'static> {}
 
 pub(crate) static ACTIVE_REQUESTS_COUNT: AtomicUsize = AtomicUsize::new(0);
 pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
+/// Set by [`limit_simultaneous_requests`]. Event streams count toward such a limit, but not toward the default.
+pub(crate) static IS_LIMIT_CHOSEN: AtomicBool = AtomicBool::new(false);
+
+/// For a limit that comes from the user or from `bun install`.
+pub fn limit_simultaneous_requests(max: usize) {
+    IS_LIMIT_CHOSEN.store(true, Ordering::Relaxed);
+    MAX_SIMULTANEOUS_REQUESTS.store(max, Ordering::Relaxed);
+}
 
 // ──────────────────────────────────────────────────────────────────────────
 // helpers
@@ -197,7 +205,7 @@ pub fn load_env(logger: &Log, env: &DotEnvLoader) {
             );
             return;
         }
-        MAX_SIMULTANEOUS_REQUESTS.store(usize::from(max), Ordering::Relaxed);
+        limit_simultaneous_requests(usize::from(max));
     }
 }
 

@@ -377,10 +377,12 @@ function watchQueue(time = leastStall) {
     if (time < SWEEP_TIME) watchQueue(2 * Math.max(time, leastStall));
     const laggards = [...links].filter(link => link.laggard && link.missed);
     let excused = laggards.filter(link => !link.hasTurn).length;
+    // Bun would be done with their connections, and the program may open a file for each new one.
+    const most = $sys.hasFreeDescriptors(2 * MAX_EXCUSED) ? MAX_EXCUSED : 0;
     for (const link of laggards) {
       const exchange = link.hasTurn && link.laggard.deref();
       if (!exchange) continue;
-      if (excused < (exchange.hasLength ? MAX_EXCUSED : MAX_EXCUSED / 4)) (excused++, offerTurn(link));
+      if (excused < (exchange.hasLength ? most : most / 4)) (excused++, offerTurn(link));
       else exchange.readAhead();
     }
   }, time);

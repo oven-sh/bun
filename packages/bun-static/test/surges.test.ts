@@ -52,6 +52,9 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
+    test("stalled readers do not use up the descriptors", async () => {
+      expect(await run(["sh", "-c", 'ulimit -n 600 && exec ./surges "stalling short" ' + tier])).toBeLessThan(10_000);
+    }, 60_000);
     test("a new request does not pass those that wait", async () => {
       expect(await run(["./surges", "fair", tier])).toBe(300);
     }, 60_000);

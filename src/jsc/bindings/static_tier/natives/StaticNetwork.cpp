@@ -21,6 +21,7 @@
 #include <openssl/rand.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/sendfile.h>
 #include <wtf/CryptographicallyRandomNumber.h>
 #include <wtf/Deque.h>
@@ -176,6 +177,15 @@ static void socketUnlink(std::string path) { unlink(path.c_str()); }
 static int socketShutDown(int fd) { return Loop::awaitOutbox(fd), shutdown(fd, SHUT_WR) ? -errno : 0; }
 static void socketShutDownInput(int fd) { shutdown(fd, SHUT_RD); }
 static int socketDuplicate(int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 3); }
+// The highest numbers are the last to be given out.
+static bool hasFreeDescriptors(int count)
+{
+    rlimit limit;
+    int fd = getrlimit(RLIMIT_NOFILE, &limit) ? 0 : std::min<rlim_t>(limit.rlim_cur, INT_MAX);
+    while (count && fd-- && fcntl(fd, F_GETFD) < 0)
+        count--;
+    return !count;
+}
 // As us_socket_close_would_drop_output.
 static bool socketWouldDropOutput(int fd) { return bsd_has_undelivered_output(fd) && bsd_queued_input(fd) == LIBUS_QUEUED_INPUT_DATA; }
 // Sets it, unless the value is negative.
@@ -658,6 +668,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketShutDown),
         STATIC_NATIVE(socketShutDownInput),
         STATIC_NATIVE(socketDuplicate),
+        STATIC_NATIVE(hasFreeDescriptors),
         STATIC_NATIVE(socketWouldDropOutput),
         STATIC_NATIVE(socketOption),
         STATIC_NATIVE(socketKeepAlive),

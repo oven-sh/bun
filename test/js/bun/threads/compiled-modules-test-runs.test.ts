@@ -394,3 +394,60 @@ test.serial(
   },
   120_000,
 );
+
+test.serial.each([
+  ["an object", `JSON.parse("{}")`, "change()"],
+  ["Object.prototype", "Object.prototype", "new Thread(change).join()"],
+])(
+  "%s of an earlier test file changes while a thread sleeps that has not run that file's code",
+  async (_, prototype, runChange) => {
+    const look = `prototype => {
+      const object = (globalThis.kept = { __proto__: prototype, a: 1 });
+      try {
+        if (Date.now()) object.added = "own";
+      } catch (error) {
+        return error.name + " " + object.deleted;
+      }
+      return object.added + " " + object.deleted;
+    }`;
+    using tests = tempDir("threads-compiled-earlier-prototype", {
+      "a.test.js": `
+        import { test } from "bun:test";
+        test("leaves a prototype", () => {
+          const prototype = Object.defineProperty(${prototype}, "deleted", { value: "there", configurable: true });
+          Bun.s3.kept = { prototype, lookInEarlierFile: ${look} };
+        });`,
+      "b.test.js": `
+        import { expect, test } from "bun:test";
+        test("changes it", () => {
+          const { prototype, lookInEarlierFile } = Bun.s3.kept, look = ${look};
+          const often = look => [...new Set(Array.from({ length: 100 }, () => look(prototype)))].join();
+          const lock = new Lock(), condition = new Condition();
+          let state = "starting";
+          const thread = new Thread(() => {
+            const before = often(look);
+            lock.hold(() => {
+              state = "asleep";
+              condition.notify();
+              while (state !== "awake") condition.wait(lock);
+            });
+            return [before, often(look), often(lookInEarlierFile)];
+          });
+          const change = () => lock.hold(() => {
+            while (state !== "asleep") condition.wait(lock);
+            Object.defineProperty(prototype, "added", { value: "read-only" });
+            // Empties the thread's free lists. A release build notices an allocation in its heap only then.
+            Bun.gc(true);
+            delete prototype.deleted;
+            state = "awake";
+            condition.notify();
+          });
+          ${runChange};
+          expect(thread.join()).toEqual(["own there", "TypeError undefined", "TypeError undefined"]);
+        });`,
+    });
+    const args = ["--aot", "--useJSThreads", "--isolate", "./a.test.js", "./b.test.js"];
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, ...args)).toMatchObject(endOfCompiledTestRun(2));
+  },
+  120_000,
+);

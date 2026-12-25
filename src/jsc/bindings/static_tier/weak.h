@@ -161,6 +161,7 @@ OUTLINE void list_targets(Marker& m, ShownTargets& shown, List<Waiting>& waiting
       waiting.append({ is_kept ? t.holder : t.object, 0, 0, code_of_place(n, at, is_kept) });
     });
 }
+OUTLINE void mark_target(Marker& m, Waiting w) { m.mark(w.key), w.each_value([&](V v) { m.mark(v); }); }
 static void settle_weakly(Marker& m) {
   ShownTargets shown { m };
   B keeps_shown = false;
@@ -169,11 +170,18 @@ static void settle_weakly(Marker& m) {
   for (u64 n = 0; n < hidden_lists.size(); n += 2) unreached.append(&hidden_lists[n]);
   auto mark = [&](V v) { m.mark(v); };
   SymbolSearch* search = m.verifies ? nullptr : symbol_search;
-  auto mark_entry = [&](Waiting w) __attribute__((always_inline)) { w.values || !w.keys ? (m.mark(w.key), w.each_value(mark)) : (m.mark_at(w.place()), m.mark_at(w.place() + 8)); };
-  auto try_entry = [&](Waiting w) {
+  auto mark_entry = [&](Waiting w) __attribute__((always_inline)) {
+    if (w.values) m.mark(w.key), Elements(R_P(w.values)).each(w.at, mark);
+    else if (LIKELY(w.keys.word)) m.mark_at(w.place()), m.mark_at(w.place() + 8);
+    else mark_target(m, w);
+  };
+  auto take_entry = [&](Waiting w) __attribute__((noinline)) {
+    if (UNLIKELY(search) && is_new_symbol(w.key) && !shown.keeps(w.stamp(), w.key)) search->entries.append(w);
+    else mark_entry(w);
+  };
+  auto try_entry = [&](Waiting w) __attribute__((always_inline)) {
     if (m.work += 8; m.is_dead(w.key) && !(UNLIKELY(keeps_shown) && shown.keeps(w.stamp(), w.key))) return false;
-    if (UNLIKELY(search) && is_new_symbol(w.key) && !shown.keeps(w.stamp(), w.key)) return search->entries.append(w), true;
-    return mark_entry(w), true;
+    return take_entry(w), true;
   };
   auto try_lists = [&](Hidden* h) {
     if (m.is_dead(h[0].list) && m.is_dead(h[1].list)) return false;
@@ -245,7 +253,9 @@ static void settle_weakly(Marker& m) {
     m.finish(), settle_entries();
   }
   m.weak_edges.shrink(0);
-  for (Waiting w : waiting) if (w.keys) showings.cleared += !!w.stamp(), clear_entry(w);
+  // Only a review asks for that.
+  if (HAS_PARTS && !m.is_young()) for (Waiting w : waiting) showings.cleared += !!w.stamp();
+  for (Waiting w : waiting) if (w.keys) clear_entry(w);
   if (shown.is_suspect) showings.is_suspect = true, showings.suspects_engine |= !!question;
   if (has_targets && has_shown_targets) shown.note_orphans();
   if (has_targets) sweep_targets(m);

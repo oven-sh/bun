@@ -174,3 +174,30 @@ describe.concurrent.skipIf(!hasTier)("in line", () => {
     expect(words("Load8S MulHigh FMin").filter(op => !code!.includes(op))).toEqual([]);
   }, 900_000);
 });
+
+describe.concurrent.skipIf(!hasTier)("a loop that also makes calls", () => {
+  test("reads the byte of a lookup in line", async () => {
+    using directory = scratch();
+    const [source, exe, kept] = ["main.mjs", "exe", "kept"].map(directory.file);
+    await Bun.write(
+      source,
+      `const table = Int32Array.from({ length: 256 }, (_, n) => n * n);
+      function* cuts(bytes) {
+        for (let n = 0, hash = 0; n < bytes.length; n++) {
+          hash = ((hash << 1) + table[bytes[n]]) | 0;
+          if (hash !== 1000000007) yield [String(hash), String(n).padStart(2)].join();
+        }
+      }
+      for (const text of ['"12a"', '[1, 0.5, -1, "2", "length", null]', "0"]) {
+        const unforeseen = globalThis[process.argv[9] ?? "Buffer"].from(text);
+        console.log(...cuts(JSON.parse(text) || unforeseen));
+      }`,
+    );
+    expect(await build(source, exe, ["--keep", kept, "--without", "inference,system"])).toBe("");
+    expect(await run([exe])).toMatchObject({ out: (await run([process.execPath, source])).out, code: 0 });
+    const parts = readdirSync(kept).filter(name => /^part.*\.ir$/.test(name));
+    const code = parts.map(name => readFileSync(join(kept, name), "utf8")).find(text => text.includes("1000000007"));
+    // The load of a tag ends in another number.
+    expect(/^Load8Z \d+ 0 0$/m.test(code!)).toBe(true);
+  }, 900_000);
+});

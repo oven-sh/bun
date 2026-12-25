@@ -558,9 +558,9 @@ public:
     for (u32 cell : pins) put_bit(pinned, cell, false);
     pins.clear(), roots.clear();
     for (P at = frame; at < first_frame; at += 4, credit--)
-      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
+      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !is_in_canary(at) && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
     for (P at = frame; outside && at + 8 <= first_frame; at += 4)
-      if (u32 cell = is_outside(UNTYPED(P, at)) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
+      if (u32 cell = is_outside(UNTYPED(P, at)) && !is_in_canary(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && HAS_PARTS && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
       if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))

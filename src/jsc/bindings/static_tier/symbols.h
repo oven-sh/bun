@@ -33,7 +33,7 @@ INLINE B is_far_symbol(u64 n) { return n / 32 < far_bits.length && far_bits.item
 INLINE B is_new_symbol(V v) { return v - (u64)NEW_SYMBOLS < symbol_bytes || is_far_symbol(symbol_number(v)); }
 // Those that a word of an unknown kind may stand for, or be half of.
 UNSANITIZED INLINE void each_symbol_at(P at, P end, auto visit) {
-  auto consider = [&](Address p) { if (is_new_symbol(p)) visit(p); };
+  auto consider = [&](Address p) { if (is_new_symbol(p) && !is_in_canary(at)) visit(p); };
   u32 word = UNTYPED(u32, at);
   if (UNLIKELY(upper_size) && at + 8 <= end && is_upper(UNTYPED(u64, at))) consider(UNTYPED(u64, at));
   if (UNLIKELY(upper_size) && word & 2 && is_upper(upper_address(word))) consider(upper_address(word));
@@ -54,7 +54,7 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(Address),
     for (; UNLIKELY(has_upper) && at < end; at += 4) each_symbol_at(at, end, [&](Address symbol) { is_used[symbol_number(symbol)] = true; });
     while (at < end) {
       at = skip(at, end);
-      for (P stop = at + i64_min(end - at, 4 * sizeof(Words)); at < stop; at += 4) if (u32 offset = UNTYPED(u32, at) - first; UNLIKELY(offset < size)) is_used[offset / 16] = true;
+      for (P stop = at + i64_min(end - at, 4 * sizeof(Words)); at < stop; at += 4) if (u32 offset = UNTYPED(u32, at) - first; UNLIKELY(offset < size) && !is_in_canary(at)) is_used[offset / 16] = true;
     }
   };
   scan(frame, (P)state.stack_top);

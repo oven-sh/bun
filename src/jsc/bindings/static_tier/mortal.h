@@ -51,10 +51,10 @@ struct ImageSearch {
     flip(*piece), (piece->size > PAGE ? long_pending : pending).append(piece), suspects -= std::exchange(is_suspect[piece - pieces.data()], false);
   }
   ALWAYS_INLINE void reach(Address p, P at = nullptr) {
-    if (u64 n = (p - IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && !is_number(at) ? reach_piece(p) : void();
+    if (u64 n = (p - IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && !is_number(at) && !is_in_canary(at) ? reach_piece(p) : void();
     if (p - low >= size || page_state[p / PAGE] != USED) return;
     Address cell = start_of_cell(p);
-    if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && !is_number(at)) put_bit(seen, cell, true), *top++ = cell;
+    if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && !is_number(at) && !is_in_canary(at)) put_bit(seen, cell, true), *top++ = cell;
   }
   [[gnu::noinline]] UNSANITIZED void scan(const void* from, const void* to) {
     work += 64 + ((P)to - (P)from);

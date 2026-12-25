@@ -788,6 +788,9 @@ static void describe(void* const* checked)
 #define X(name) printf("constant %s %lu\n", #name, (u64)(name));
     SHARED_CONSTANTS(X)
 #undef X
+#ifdef STACK_CANARY
+    puts("constant HAS_CANARIES 1");
+#endif
     Natives::describe();
 }
 

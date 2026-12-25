@@ -222,6 +222,14 @@ static VectorOf<Address> unique_bodies[2];
 static struct Survivors { u64 bodies, permanent, symbols; } survived_once, survived_twice;
 static Vector cards_of_build;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
+// Whether this place is in a whole canary on the stack. That never changes, so a cell that half of it spells would stay for good.
+UNSANITIZED INLINE B is_in_canary([[maybe_unused]] P at) {
+#ifdef STACK_CANARY
+  // With no more than 48 bits, it may be an address.
+  if (u64 word = is_framed((V)at) ? UNTYPED(u64, (u64)at & -8) : 0; word >> 48) return word == STACK_CANARY;
+#endif
+  return false;
+}
 // The first frame only links to the engine's stack.
 INLINE B has_own_caller(const u64* fp) { return (u64)fp >= STACK_BOTTOM && (u64)fp < state.stack_top - 16; }
 static u64 collections, full_collections, finished_tours;

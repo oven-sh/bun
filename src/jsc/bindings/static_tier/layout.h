@@ -62,6 +62,15 @@ constexpr u64 SHADOW = !ASAN_ENABLED ? 0 : JSC::isX86_64() ? 0x7fff8000 : 1ul <<
 #define STATIC_TIER_STRESS ASAN_ENABLED
 #endif
 constexpr B CAN_STRESS = STATIC_TIER_STRESS;
+// Where the stack protector reads it from, if this is compiled with one. It is volatile so that no copy is kept.
+#if defined(__SSP__) || defined(__SSP_STRONG__) || defined(__SSP_ALL__)
+#if CPU(X86_64)
+#define STACK_CANARY (*(volatile __seg_fs u64*)0x28)
+#else
+extern "C" uintptr_t __stack_chk_guard;
+#define STACK_CANARY (*(volatile uintptr_t*)&__stack_chk_guard)
+#endif
+#endif
 constexpr u64 PAGE_BITS = 13, PAGE = 1 << PAGE_BITS, FIRST_PAGE = HEAP >> PAGE_BITS, PAGE_LIMIT = UPPER_END >> PAGE_BITS, LOWER_PAGES = HEAP_END >> PAGE_BITS;
 constexpr u64 STACK_GUARD = 8 << 20, MAX_SMALL = 8192, MAX_TABULATED = 1024, FIRST_STORAGE = 256 << 10, BINS = 48, RE_REGISTERS = 4096, COLD_BLOCK = 32 << 10;
 // Each size has pages for text, for objects and for storage. To touch fewer of them, only a program in parts keeps the first and the last apart.

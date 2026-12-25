@@ -834,7 +834,7 @@ struct Marker {
     return (u64)at - IMAGE < program.data_size || (u64)at - HEAP < HEAP_END - HEAP || is_stray(page.head * PAGE, UNTYPED(u32, at), at);
   }
   template<typename Visit> [[gnu::noinline]] void each_upper_word(P at, P end, Visit& visit) {
-    auto consider = [&](Address address) { if (is_inside(address)) work += 8, pin(address), visit(address, at); };
+    auto consider = [&](Address address) { if (is_inside(address) && !is_in_canary(at)) work += 8, pin(address), visit(address, at); };
     for (work += end - at; at < end; at += 4) consider(UNTYPED(u32, at)), each_upper_reading(at, consider);
   }
   // The next place with an address of outside.h, or else the end. The last one may reach past that.
@@ -843,7 +843,7 @@ struct Marker {
     auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)(at + 4))[n] - first, ((Words*)(at + 4))[n + 1] - first); };
     while (at < end) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < count)) at += 64;
-      for (P stop = std::min(at + 64, end); at < stop; at += 4) if (outside->has(UNTYPED(P, at))) return at;
+      for (P stop = std::min(at + 64, end); at < stop; at += 4) if (outside->has(UNTYPED(P, at)) && !is_in_canary(at)) return at;
     }
     return end;
   }
@@ -858,7 +858,7 @@ struct Marker {
     auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)at)[n] - low, ((Words*)at)[n + 1] - low); };
     for (work += (end - at) / 8; at < end;) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < size)) at += 64;
-      for (P stop = std::min(at + 64, end); at < stop; at += 4) if (is_inside(UNTYPED(u32, at)) && !is_spelled(at)) work += 8, pin(UNTYPED(u32, at)), visit(UNTYPED(u32, at), at);
+      for (P stop = std::min(at + 64, end); at < stop; at += 4) if (is_inside(UNTYPED(u32, at)) && !is_spelled(at) && !is_in_canary(at)) work += 8, pin(UNTYPED(u32, at)), visit(UNTYPED(u32, at), at);
     }
   }
   // That has this address and may be in use, or else 0. It may be garbage, but nothing that it holds has been used again.
@@ -950,7 +950,7 @@ struct Marker {
     while (at < end) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < range)) at += 64;
       for (P stop = std::min(at + 64, end); at < stop; at += 8)
-        if (Address f = UNTYPED(u64, at) >> TARGET_SHIFT; is_inside(f) && cell_at(f) == f && has_objects(*PAGE_OF(f)) && (u32)SHORT_TAG(f) - FUNCTION_TAG <= HOST_FUNCTION_TAG - FUNCTION_TAG) pin(f), visit(f);
+        if (Address f = UNTYPED(u64, at) >> TARGET_SHIFT; is_inside(f) && !is_in_canary(at) && cell_at(f) == f && has_objects(*PAGE_OF(f)) && (u32)SHORT_TAG(f) - FUNCTION_TAG <= HOST_FUNCTION_TAG - FUNCTION_TAG) pin(f), visit(f);
     }
   }
   void search_stack(P from) {
@@ -1232,7 +1232,7 @@ RARE void shun_pages(Marker& m, P frame) {
       if (n < FIRST_PAGE || n >= std::min(page_top + 4 * state.used_pages, PAGE_LIMIT) || (page_state[n] == USED && state.pages[n].size)) return;
       // Only the stack may point into the middle of a cell.
       if (!is_framed((V)at) && (p % (p < UPPER ? 4 : 16) || is_number(at))) return;
-      if (!is_shunned(n) && shunned_count < state.used_pages / 256) shunned_pages[n / 8] |= 1 << n % 8, shunned_count++;
+      if (!is_in_canary(at) && !is_shunned(n) && shunned_count < state.used_pages / 256) shunned_pages[n / 8] |= 1 << n % 8, shunned_count++;
     };
     for (; at < end; at += 4) shun(UNTYPED(u32, at)), each_upper_reading(at, shun, std::max(UPPER_END, UPPER) - UPPER);
   };

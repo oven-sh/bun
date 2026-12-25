@@ -86,8 +86,14 @@ OUTLINE f64 collect_in_lull(void) {
   time_look(true);
   return scout ? 0 : (plan_next_look(), minds_looks ? 0 : until_look());
 }
+OUTLINE void look_in_busy_turn(void) {
+  auto before = collections;
+  forgets_peak = true, sys_lull(), forgets_peak = false;
+  // Such a loop always has many turns. If its data swells and dies in waves, or the scout cannot see it, it would be stopped again and again.
+  if (collections != before) lull.turns = INT64_MIN;
+}
 // In the place of "sys_wipe", for a turn that will not wait. There may be millions in a second, so it only asks when that has seen the clock tick.
 static void sys_busy_turn(void) {
   NO_ROOT u64 tick;
-  if (lull.turns++, sys_wipe(); UNLIKELY(tick != tick_of_wipe || scout)) tick = tick_of_wipe, sys_lull();
+  if (lull.turns++, sys_wipe(); UNLIKELY(tick != tick_of_wipe || scout)) tick = tick_of_wipe, look_in_busy_turn();
 }

@@ -5,6 +5,8 @@
 
 // The most bytes that have lately been in use, and the most that a full collection has found alive.
 static i64 peak_bytes, peak_live;
+// For a collection whose pages go back to the system, while the program goes on allocating.
+static B forgets_peak;
 // Out of 256 young bytes, amid a turn and between two.
 static i64 survivors[2];
 // The heap is nearly full, and has lost half of its room since the last full collection. It may not get to its next peak.
@@ -27,6 +29,7 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (has_many_dirty_pages()) held = 0;
   peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - ((held -= young) < 0) * young / 64;
   peak_live -= young / 256;
+  if (forgets_peak) peak_bytes = peak_live = top_live = held = 0;
   if (m.is_young()) rate = 256 * (live - before) / i64_max(young, step);
   else {
     // The upper heap is only mapped a little ahead.

@@ -67,6 +67,8 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
           await using job = await start(cwd, 1000, kind, import.meta.path);
           expect(job.printed).toBe(31);
           await expectToShrink(job.size);
+          // The garbage of its turns does not take that memory again.
+          for (let n = 0; n < 50; n++, await Bun.sleep(100)) expect(job.size(), kind).toBeLessThan(120);
         }),
       );
     },

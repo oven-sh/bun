@@ -256,6 +256,8 @@ interface State {
 
 class Track {
   #ramp: Line[] = [];
+  /** Lines of the ramp that say nothing about its cost: they rarely run, or all its tests of addresses share them. */
+  #uncounted = new Set<Line>();
   #track: Line[] = [];
   #head: Block;
   /** The new number of the original head. The ramp takes its old one. */
@@ -316,9 +318,10 @@ class Track {
     if (!isForced && (phis.filter(count => count > MAX_PHIS).length > 5 || !this.#counts())) return;
     this.#states.set(this.#head, { variables: new Map(), share: 1, canRestart: true });
     for (const b of this.round) if (this.#states.has(b)) this.#copyBlock(b, this.#states.get(b)!);
-    const saved = this.#saved - this.#detours * this.#ramp.length;
+    const usual = this.#ramp.filter(line => !this.#uncounted.has(line));
+    const saved = this.#saved - this.#detours * usual.length;
     // A loop with several ends is a search, which may be over after a round or two.
-    const start = this.#ends > 1 || this.#isRagged ? this.#ramp.filter(line => !isFree(line)).length : 0;
+    const start = this.#ends > 1 || this.#isRagged ? usual.filter(line => !isFree(line)).length : 0;
     if (!isForced && saved < Math.max(8, 0.6 * start, LEAST_SAVING * (this.#saved + this.#left))) return;
     for (const [line, variable] of this.#homeless) this.graph.homeless.set(line, variable);
     return this.#assemble();
@@ -398,6 +401,7 @@ class Track {
     const aside: Line[] = [];
     const add = (...line: Line) => (aside.push(line), line);
     let elsewhere = isWithin(RUNTIME.IMAGE, constant(this.imageEnd - RUNTIME.IMAGE - REACH - 8), add);
+    const forImage = aside.length;
     const shapesEnd = add("Load", kind, add("Const", "i", RUNTIME["&state.shapes_end"]), 0, 0);
     const shapesSize = add("Sub", shapesEnd, constant(RUNTIME.SHAPES + REACH + 8));
     elsewhere = add("BitOr", elsewhere, isWithin(RUNTIME.SHAPES, shapesSize, add));
@@ -406,6 +410,7 @@ class Track {
       const isUpper = add("Below", add("Sub", whole, add("Const", "i", 2 ** 32 - REACH - 8 - start)), size);
       elsewhere = add("BitOr", elsewhere, isUpper);
     }
+    for (const line of [heapEnd, heapSize, ...aside.slice(forImage)]) this.#uncounted.add(line);
     const [other, next] = [this.graph.nextBlock++, this.graph.nextBlock++];
     this.#ramp.push(["Branch", inHeap, next, -other], ["Block", other], ...aside);
     this.#ramp.push(["Branch", elsewhere, next, -this.#original], ["Block", next]);

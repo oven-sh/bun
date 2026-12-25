@@ -139,10 +139,9 @@ withTier("a loop gets a track unless it only follows links", async () => {
       function f(t) { ${loop} t += o.rows[o.n & 1][0] * o.rows[1][o.n & 1]; return t; } console.log(f(0));`;
     return (await compare(text, [])).code.length > (await compare(text, ["--without", "hoisting"])).code.length;
   };
-  expect(await Promise.all(["for (let i = 0; i < o.n; i++)", "for (let p = o; p; p = p.next)"].map(hasTrack))).toEqual([
-    !sanitized,
-    false,
-  ]);
+  const counting = "for (let i = 0; i < o.n; i++)";
+  const loops = [counting, counting + " if (t > 99) break; else", "for (let p = o; p; p = p.next)"];
+  expect(await Promise.all(loops.map(hasTrack))).toEqual([!sanitized, !sanitized, false]);
 });
 
 withTier("a loop over a string has no iterator", async () => {

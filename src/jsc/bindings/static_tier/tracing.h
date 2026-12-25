@@ -168,6 +168,9 @@ OUTLINE void search_run(u32 bin) {
   }
   if (UNLIKELY(is_prebuilding)) if (wipe_run(state.runs[bin]); zones) zones->after_cell(state.runs[bin].first);
   if (census) count_allocation(R_P(state.runs[bin].first), state.runs[bin].size);
+  // A rare call leaves registers on the stack. If each collection starts from a frame with a hole there, none can wipe those.
+  NO_ROOT u8 searches;
+  if (UNLIKELY(++searches == 61)) searches = 0, scrub_stack();
 }
 // Its frame is small, since the stale words in it would be roots of every collection.
 static B is_marked_cell(Address cell) { return cell < first_own() || has_bit(live_bits, cell); }

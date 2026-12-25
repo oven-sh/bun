@@ -209,6 +209,21 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
         "names[n].length",
       ),
   ],
+  [
+    "what the allocator has left where a later frame has a hole",
+    ["closed", "open"],
+    () =>
+      program(
+        `let sum = 0;
+         const result = () => sum;
+         const first = () => ({ id: 0, name: "", next: null });`,
+        `let head = first(), tail = head;
+         for (let id = 0; id < 20_000_000; id++) {
+           tail = tail.next = { id, name: "n" + (id & 1023), next: null };
+           if (id >= 30_000) (sum += head.name.length + (head.id & 1)), (head = head.next);
+         }`,
+      ),
+  ],
 ];
 
 async function run(cwd: string, ...cmd: string[]) {

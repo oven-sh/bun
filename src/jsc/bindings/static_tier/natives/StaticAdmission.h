@@ -108,8 +108,10 @@ static void reviewTurn(bool hasEnded)
     static uint64_t endedAt, relievedAt, retries, looks;
     static int64_t usedBefore, lowest, goal, retryAbove;
     uint64_t now = us_internal_coarse_ms();
-    bool wasLong = now - std::exchange(endedAt, now) >= 24;
-    if (looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale())
+    // A huge cell may be filled before the level is stale. The next request would collect below the frames of the server, where any number may point into it.
+    bool tookHalf = std::exchange(Memory::hasTakenHalf, false);
+    bool wasLong = now - std::exchange(endedAt, now) >= 24 || tookHalf;
+    if ((looks ? looks-- : wasLong && std::exchange(hasHadEvent, false) && Memory::isStale()) || tookHalf)
         Memory::runtime->check();
     auto& level = Memory::level;
     auto used = [&] { return level.reserve ? Memory::limit.bytes - level.left - level.others : 0; };

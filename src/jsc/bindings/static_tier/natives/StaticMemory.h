@@ -200,6 +200,8 @@ static void adviseMalloc()
         mi_option_set(purgeMovedMinSize, kilobytes);
 }
 
+// Whether so much has been asked for at once that it would not fit a second time. See "reviewTurn".
+static bool hasTakenHalf;
 NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
@@ -223,6 +225,7 @@ NEVER_INLINE Level measure(int64_t coming)
     level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, queued, own };
     level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
+    hasTakenHalf |= coming > limit.bytes / 16 && 2 * coming > level.room() - reserve;
     adviseMalloc();
     constexpr double bytesPerSecond = 4e9;
     trustFor(std::clamp(Seconds(std::max(level.left - limit.bytes / 8, level.distance() / 8) / bytesPerSecond), 250_us, 2_s));

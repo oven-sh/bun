@@ -136,6 +136,15 @@ describe.skipIf(!hasTier || isASAN)("a second load", () => {
     expect(second, `measured ${[alone, second]}`).toBeLessThan(alone + 150);
   }, 120_000);
 
+  test("does not meet a huge cell that the first has filled quickly", async () => {
+    await expectAllButOneBelow(80, 5, async () => {
+      using server = await serve(512, ["./halves"]);
+      // The first turn of a server counts as long.
+      for (const path of ["/size", "/quick"]) await server.ask(path);
+      return await server.ask("/size");
+    });
+  }, 60_000);
+
   test("does not meet what has been answered after a timer", async () => {
     // On a busy machine, the question may come before the next attempt.
     let best = Infinity;

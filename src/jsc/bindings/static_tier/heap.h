@@ -205,6 +205,8 @@ enum {
   // See returns.h. The first takes no detour. The second only collects there if the result is the new cell.
   // With the third, the operation gets no cell and returns the bin, and the detour takes one in its place.
   AT_ONCE = 16384, IF_NEW = 32768, BEFORE_CELL = 65536,
+  // See "suspects_build".
+  ON_SUSPICION = 131072,
 };
 // For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
 NO_ROOT u64 awaited_cell;

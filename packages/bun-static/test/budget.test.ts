@@ -30,6 +30,8 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
   test.each([
     ["a script", 'inEngine("const all = []; while (all.length < 1000) all.push(new Uint8Array(65536).fill(1))")'],
     ["a library", '() => scryptSync("a", "b", 32, { N: 2 ** 16, r: 8, maxmem: 2 ** 30 })'],
+    ["one buffer", "() => state.held.push(Buffer.alloc(64e6, 1))"],
+    ["the program", "() => { while (state.held.length < 64_000) state.held.push(new Uint8Array(900).fill(1)); }"],
   ])(
     "what has been dropped goes while %s takes as much",
     async (_, take) => {

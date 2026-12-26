@@ -1751,8 +1751,10 @@ OUTLINE void collect(u32 reason) {
     if (!may_repeat || !has_cleared_pieces) break;
   }
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
-  if (UNLIKELY(is_pressed)) end_pressure();
-  else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
+  if (UNLIKELY(is_pressed)) {
+    end_pressure();
+    if (suspects_build(!!(reason & ON_SUSPICION))) is_pressed = true, collect(AMID_OBJECT | FULLY | ON_SUSPICION);
+  } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();

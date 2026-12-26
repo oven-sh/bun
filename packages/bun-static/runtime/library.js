@@ -92,7 +92,9 @@ function bufferOf(view) {
   if (known) return known;
   const buffer = new ArrayBuffer(0);
   $c_bytes_adopt(buffer.$$bytes, view, view.$$size);
-  return (view.$$buffer = buffer);
+  view.$$buffer = buffer;
+  if (__inParts && exposesObjects) $c_dyn_note_buffer(view);
+  return buffer;
 }
 function attach(view, buffer, offset, count) {
   if (!$is(view, "typed") || view.length || view.$$buffer)

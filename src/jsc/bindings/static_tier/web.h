@@ -67,7 +67,7 @@ static V part_join_spent(V list) {
   u64 size = size_of_pieces(list, false);
   // A single one that has had no view only needs to be no Buffer.
   V only = size && LEN(list) == 1 ? +ELEMENT(list, 0) : 0;
-  if (Body* b = (Body*)(only + 16); only && owns_bytes(V_P(only)) && b->shape == REALM->empty_shape && part_are_usual_bytes(only) == boolean(true))
+  if (Body* b = (Body*)(only + 16); only && owns_bytes(V_P(only)) && b->shape == REALM->empty_shape && part_are_usual_bytes(only) == boolean(true) && !may_have_borrower(only))
     return SHORT_TAG(only) = U8_TAG, b->proto = parts.bytes_prototype, only;
   if (!size || size >= MAX_LENGTH / 2 || is_prebuilding || !has_room_for_bytes(size)) return 0;
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);

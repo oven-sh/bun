@@ -6,7 +6,7 @@
 using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
-enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes };
+enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower };
 enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, PASS_TIMER_OP = 86 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
@@ -33,6 +33,22 @@ extern "C" bool mi_on_thread_idle_start() noexcept;
 extern "C" void mi_on_thread_idle_end() noexcept;
 
 #include "hosts.h"
+#include "wrappers.h"
+
+// The borrowers that are heirs, or have been. See borrowers.h.
+struct Heirs {
+  WTF::Vector<JSC::JSArrayBufferView*> all;
+  // The bytes of the first so many are old in the static heap.
+  u64 old = 0;
+  // Of those that are heirs now.
+  u64 count = 0, bytes = 0;
+  B has_gaps = false;
+  void forget_unmarked(JSC::Heap&), close_gaps(void);
+};
+OUTLINE JSObject* borrower_of(P view, i32 id);
+OUTLINE i32 pair_heir(JSC::JSArrayBufferView*);
+OUTLINE void share_new_buffers(void);
+OUTLINE B may_have_borrower(V view);
 
 // The engine may have a wrapper as a weak key, so one that was sent stays until the turn ends, or until a joint collection finds that nothing is tied to it.
 // Once there is other code than Bun's own, only the latter takes any. See joint.h.
@@ -53,8 +69,6 @@ struct Bridge {
   // A number, or a string or buffer.
   struct Item { f64 number; P pointer; };
   struct Constant { JSC::Strong<JSC::JSString> string; Word word; JSC::Strong<JSC::Unknown> builtin; };
-  // It is new until it has been looked up. Only joint.h sets the last, for a moment.
-  struct Wrapper { JSC::Weak<JSObject> object; u64 weight, round : 62, is_new : 1, is_tied : 1; };
 
   // Where objects of one structure have a key, in themselves or in their prototype. For a method, also what the program has in its place.
   struct Member { JSC::Strong<JSC::Structure> structure, above; Key key; JSC::PropertyOffset offset; JSC::Strong<JSObject> method; V handle; u32 id; };
@@ -62,7 +76,7 @@ struct Bridge {
 
   JSC::JSGlobalObject* realm { nullptr };
   JSObject* parts[(int)Part::Count];
-  JSC::Structure *handler_structure, *array_structure, *error_structure, *function_structure = nullptr;
+  JSC::Structure *handler_structure, *target_structure, *array_structure, *error_structure, *function_structure = nullptr;
   const JSC::ClassInfo* function_info;
   // The second is how many copies may have been changed by the requests that are running.
   u64 turns { 0 }, lent { 0 };
@@ -156,12 +170,14 @@ struct Bridge {
   // Likewise for what its full collections have left.
   u64 surviving_bytes { 0 };
 
-  HashMap<u64, Wrapper> wrappers;
-  WTF::Vector<u64> collected;
+  Wrappers wrappers;
+  WTF::Vector<i32> collected;
   Held held;
-  // The ids of those that may be young, and how many of them a collection has looked at.
-  WTF::Vector<i32> young_wrappers;
-  u64 tried_wrappers { 0 };
+  Heirs heirs;
+  // See dyn_note_buffer.
+  WTF::Vector<i32> views_with_buffers;
+  u32 last_view_id { 0 };
+  B reuses_view_ids { false };
   // See joint.h. The one that is under way, and the one that the engine's stack has asked for.
   struct Joint* joint { nullptr };
   struct { u32 extent, reason; } wanted_joint {};
@@ -326,21 +342,42 @@ static JSObject* handler_of(JSObject* o) {
   return handler.isObject() && JSC::asObject(handler)->getPrototypeDirect() == PART(Traps) ? JSC::asObject(handler) : nullptr;
 }
 static B has_likeness(JSObject* o) { return handler_of(o) || o == BRIDGE.environment; }
-// Undefined for an object of the engine.
+// The view for an exposed object has the id in itself.
+INLINE i32 id_in_view(JSC::JSCell* o) { return JSC::isTypedArrayTypeIncludingDataView(o->type()) ? uncheckedDowncast<JSC::JSArrayBufferView>(o)->embedderID() : 0; }
+INLINE B is_heir(JSC::JSCell* o) { return id_in_view(o) < 0; }
+// Undefined for an object of the engine. For an heir, this allocates in the static heap.
 static JSValue static_id(JSObject* o) {
+  if (i32 id = id_in_view(o)) return JSC::jsNumber(id > 0 ? id : pair_heir(uncheckedDowncast<JSC::JSArrayBufferView>(o)));
   JSObject* handler = handler_of(o);
   return handler ? handler->getDirect(0) : uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->get(o);
 }
-static JSObject* hold_wrapper(Bridge::Wrapper& entry) {
-  JSObject* o = entry.object.get();
+static JSObject* hold_wrapper(Wrapper& entry) {
+  JSObject* o = entry.object;
   if (o && entry.round != BRIDGE.round) entry.round = BRIDGE.round, BRIDGE.held.all.append(o);
   return entry.is_new = false, o;
 }
+static JSObject* wrapper_at(i32 id) {
+  Wrapper* entry = BRIDGE.wrappers.find(id);
+  return entry ? hold_wrapper(*entry) : nullptr;
+}
+// For a look at it, which does not keep it.
+static JSObject* peek_at_wrapper(i32 id) {
+  Wrapper* entry = BRIDGE.wrappers.find(id);
+  return entry ? entry->object : nullptr;
+}
+INLINE void set_weight(Wrapper& entry, u64 weight) { BRIDGE.weight -= entry.weight, BRIDGE.weight += entry.weight = std::min<u64>(weight, UINT32_MAX); }
+static JSObject* add_wrapper(i32 id, JSObject* o, u64 weight) {
+  if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o); view && id > 0 && (view->hasArrayBuffer() || view->borrowsVector())) view->setEmbedderID(id);
+  else if (!handler_of(o)) uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->set(o->vm(), o, JSC::jsNumber(id));
+  Wrapper& entry = BRIDGE.wrappers.ensure(id);
+  entry.was_heir &= entry.object == o, entry.object = o, entry.round = 0, set_weight(entry, weight), BRIDGE.wrappers.young.append(id);
+  return hold_wrapper(entry), entry.is_new = true, o;
+}
+static void remove_wrapper(Wrapper& entry) { set_weight(entry, 0), BRIDGE.static_reactions.remove(table_key(entry.id)), BRIDGE.wrappers.remove(entry); }
 // An addon has tied something to it, and would free that with it. So it stays until a joint collection finds that its object has no other owner.
 static void anchor_wrapper(JSObject* o) {
   JSValue id = static_id(o);
-  if (!id.isNumber()) return;
-  if (auto found = BRIDGE.wrappers.find(table_key(id.asNumber())); found != BRIDGE.wrappers.end() && found->value.object.get() == o) BRIDGE.anchored.set(found->key, JSC::Strong<JSObject>(o->vm(), o));
+  if (id.isNumber() && peek_at_wrapper(id.asNumber()) == o) BRIDGE.anchored.set(table_key(id.asNumber()), JSC::Strong<JSObject>(o->vm(), o));
 }
 static u64 engine_size(void) {
   auto& heap = BRIDGE.realm->vm().heap;
@@ -367,8 +404,11 @@ static B is_sweep_due(void) {
   if (!is_cheap && BRIDGE.sent_bytes <= 16 << 20 && bytes <= BRIDGE.engine_bytes + BRIDGE.engine_bytes / 8 + (16 << 20) + 16 * BRIDGE.hosts.size()) return false;
   return BRIDGE.sent_bytes = BRIDGE.sent_objects = 0, BRIDGE.swept_at = collections, BRIDGE.engine_bytes = bytes, true;
 }
-static void end_round(void) { BRIDGE.round++, BRIDGE.held.all.shrink(BRIDGE.held.old = 0); }
-static void hold_all(void) { for (auto& entry : BRIDGE.wrappers.values()) hold_wrapper(entry); }
+static void end_round(void) {
+  BRIDGE.held.all.shrink(BRIDGE.held.old = 0);
+  if (UNLIKELY(++BRIDGE.round == Wrapper::ROUNDS)) for (BRIDGE.round = 1; Wrapper& entry : BRIDGE.wrappers.all) entry.round = 0;
+}
+static void hold_all(void) { for (Wrapper& entry : BRIDGE.wrappers.all) hold_wrapper(entry); }
 // `deref` would keep the target for the rest of the turn. Only an explicit instantiation may name the private member.
 JSC::JSCell* target_of(JSC::JSWeakObjectRef*);
 template<auto member> struct WeakTarget { friend JSC::JSCell* target_of(JSC::JSWeakObjectRef* ref) { return (ref->*member).get(); } };
@@ -409,15 +449,6 @@ static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
 static JSObject* url_of_query(JSObject* query) { return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->get(query).getObject(); }
 // A private field changes the structure. That of an error has changed once from the start.
 INLINE B has_changed(JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; }
-static JSObject* wrapper_at(i32 id) {
-  auto found = BRIDGE.wrappers.find(table_key(id));
-  return found == BRIDGE.wrappers.end() ? nullptr : hold_wrapper(found->value);
-}
-// For a look at it, which does not keep it.
-static JSObject* peek_at_wrapper(i32 id) {
-  auto found = BRIDGE.wrappers.find(table_key(id));
-  return found == BRIDGE.wrappers.end() ? nullptr : found->value.object.get();
-}
 static JSC::JSPromise* pending_promise(JSObject* o) {
   auto* promise = o ? dynamicDowncast<JSC::JSPromise>(o) : nullptr;
   return promise && promise->status() == JSC::JSPromise::Status::Pending ? promise : nullptr;
@@ -454,16 +485,18 @@ static JSObject* new_wrapper(JSObject* target, i32 id, B is_error = false) {
 // A wrapper keeps its likeness, and as much in the static heap.
 OUTLINE void weigh_copy(i32 id) {
   u64 weight = WRAPPER_BYTES + std::exchange(BRIDGE.copied_bytes, 0);
-  if (auto found = BRIDGE.wrappers.find(table_key(id)); found != BRIDGE.wrappers.end()) BRIDGE.weight += weight - std::exchange(found->value.weight, weight);
+  if (Wrapper* entry = BRIDGE.wrappers.find(id)) set_weight(*entry, weight);
 }
 RARE void release_waitable(void);
 RARE void find_collected(void) {
   if (BRIDGE.waitable.size()) release_waitable();
-  auto note = [](auto& entry) { if (!entry.value.object) BRIDGE.weight -= std::exchange(entry.value.weight, 0), BRIDGE.collected.append(entry.key); };
-  u64 tried = std::exchange(BRIDGE.tried_wrappers, 0);
-  if (BRIDGE.held.has_collected = false; std::exchange(BRIDGE.held.has_collected_fully, false)) for (BRIDGE.collected.shrink(0); auto& entry : BRIDGE.wrappers) note(entry);
-  else for (i32 id : BRIDGE.young_wrappers.subspan(0, tried)) if (auto found = BRIDGE.wrappers.find(table_key(id)); found != BRIDGE.wrappers.end()) note(*found);
-  BRIDGE.young_wrappers.removeAt(0, tried);
+  auto note = [](Wrapper& entry) { if (!entry.object) set_weight(entry, 0), BRIDGE.collected.append(entry.id); };
+  Wrappers& wrappers = BRIDGE.wrappers;
+  u64 tried = std::exchange(wrappers.tried, 0);
+  if (BRIDGE.held.has_collected = false; std::exchange(BRIDGE.held.has_collected_fully, false)) for (BRIDGE.collected.shrink(0); Wrapper& entry : wrappers.all) note(entry);
+  else for (i32 id : wrappers.young.subspan(0, tried)) if (Wrapper* entry = wrappers.find(id)) note(*entry);
+  wrappers.young.removeAt(0, tried);
+  if (BRIDGE.heirs.has_gaps) BRIDGE.heirs.close_gaps();
 }
 // Otherwise dead objects keep what they own until others of their kind are made, which may be never.
 static void sweep_engine(void) {
@@ -603,9 +636,16 @@ static B dyn_transfer(P to, P bytes, u64 epoch) {
 
 INLINE B is_job_of_pause(void) { return !BRIDGE.depth && Natives::Guest::isPaused(); }
 OUTLINE void note_kept_buffer(i32 id) {
-  if (BRIDGE.kept_by_jobs.size() > 2 * BRIDGE.wrappers.size()) BRIDGE.kept_by_jobs.removeIf([](u64 key) { return !BRIDGE.wrappers.contains(key); });
+  if (auto& kept = BRIDGE.kept_by_jobs; kept.size() > 4 * (BRIDGE.wrappers.size() + BRIDGE.heirs.all.size())) {
+    auto all = std::exchange(kept, {});
+    // A borrower or an heir may yet get its buffer, which then has the next id.
+    for (u64 key : all) if (BRIDGE.wrappers.find(key - 1) || BRIDGE.wrappers.find(key - 2)) kept.add(key);
+    for (auto* view : BRIDGE.heirs.all) if (u64 key = view && is_heir(view) ? table_key(-view->embedderID() | 1) : 0; key && all.contains(key)) kept.add(key);
+  }
   BRIDGE.kept_by_jobs.add(table_key(id));
 }
+INLINE void note_loan(i32 id) { if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id); }
+INLINE void note_buffer_loan(i32 id) { if (note_loan(id); UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id); }
 // JSWrapperObject has no ClassInfo of its own, so `inherits` would take any object for one.
 extern "C" bool JSC__JSWrapperObject__isInstance(JSC::EncodedJSValue);
 // Whether it is a copy whose properties a script may have changed. A twin and a likeness have an id too, but the engine has made their members.
@@ -614,7 +654,7 @@ static B may_have_properties(JSObject* o) {
   auto type = o->type();
   B is_copied = JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSPromiseType || type == JSC::JSDateType || type == JSC::RegExpObjectType
     || type > JSC::LastJSCObjectType || o->inherits<Bun::Bindgen::Generated::JSTextEncoder>() || JSC__JSWrapperObject__isInstance(JSValue::encode(o));
-  JSValue id = is_copied ? uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->get(o) : JSC::jsUndefined();
+  JSValue id = is_copied ? static_id(o) : JSC::jsUndefined();
   return id.isNumber() && id.asNumber() > 0;
 }
 // Static code gets what has changed in the copies since those marks.
@@ -729,11 +769,11 @@ static void note_changed_text(const void* payload, u32 id, u32 kind, StringImpl*
 }
 // A change may replace as much as it adds, so the copy is measured each time that its weight seems to have doubled.
 static void weigh_text(JSObject* copy, u32 id, u64 added) {
-  auto found = BRIDGE.wrappers.find(table_key(id));
-  if (found == BRIDGE.wrappers.end() || found->value.object.get() != copy) return;
-  u64 weight = found->value.weight + added;
-  if (std::bit_width(weight) > std::bit_width(found->value.weight)) weight = WRAPPER_BYTES + std::apply(Bun__StaticTier__sizeOfURL, payloads_of_text(copy));
-  BRIDGE.weight += weight - std::exchange(found->value.weight, weight);
+  Wrapper* entry = BRIDGE.wrappers.find(id);
+  if (!entry || entry->object != copy) return;
+  u64 weight = entry->weight + added;
+  if (std::bit_width(weight) > std::bit_width(entry->weight)) weight = WRAPPER_BYTES + std::apply(Bun__StaticTier__sizeOfURL, payloads_of_text(copy));
+  set_weight(*entry, weight);
 }
 INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
 static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
@@ -928,6 +968,10 @@ struct Message {
   }
   JSValue other(Tag tag) {
     if (tag == Tag::Record || tag == Tag::List) return at--, literal();
+    if (tag == Tag::Borrower) {
+      i32 id = number();
+      return borrower_of(pointer(), id);
+    }
     auto* realm = BRIDGE.realm;
     auto scope = DECLARE_THROW_SCOPE(realm->vm());
     if (tag == Tag::Bytes) {
@@ -972,8 +1016,7 @@ struct Message {
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();
       if (!o) o = share_bytes(bytes, word == Word::Shared), weight += LEN(bytes);
-      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
-      if (UNLIKELY(BRIDGE.runs_code) && is_job_of_pause()) note_kept_buffer(id);
+      note_buffer_loan(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
       JSC::MarkedArgumentBuffer args;
@@ -983,8 +1026,7 @@ struct Message {
         RETURN_IF_EXCEPTION(scope, {});
         args.append(operand);
       }
-      at++;
-      if (UNLIKELY(BRIDGE.may_tie) && BRIDGE.loans.size() < 1 << 16) BRIDGE.loans.append(id);
+      at++, note_loan(id);
       if (known && word != Word::Other && !(word == Word::Promise && args.at(3).isTrue() && pending_promise(known))) return known;
       JSValue copy = call_part(PART(Copy), args);
       RETURN_IF_EXCEPTION(scope, {});
@@ -992,7 +1034,7 @@ struct Message {
       BRIDGE.has_promises |= word == Word::Promise;
       if (UNLIKELY(BRIDGE.has_realms) && word == Word::Other) shares_dates |= o->type() == JSC::JSDateType;
     } else if (!o) {
-      JSValue target = word <= Word::Error ? JSC::constructEmptyObject(realm) : word <= Word::Array ? JSC::constructEmptyArray(realm, nullptr) : call_part(PART(Target), { JSC::jsBoolean(word == Word::Function) });
+      JSValue target = word <= Word::Error ? JSC::constructEmptyObject(realm->vm(), BRIDGE.target_structure) : word <= Word::Array ? JSC::constructEmptyArray(realm, nullptr) : call_part(PART(Target), { JSC::jsBoolean(word == Word::Function) });
       RETURN_IF_EXCEPTION(scope, {});
       o = new_wrapper(JSC::asObject(target), id, word == Word::Error);
       RETURN_IF_EXCEPTION(scope, {});
@@ -1000,12 +1042,7 @@ struct Message {
       if (BRIDGE.has_realms && (word == Word::UsualObject || word == Word::UsualArray)) handler_of(o)->putDirectOffset(realm->vm(), 2, JSC::asObject(target)->getPrototypeDirect());
     }
     if (word == Word::UsualArray || word == Word::Array) downcast<StaticTierArray>(o)->setKnownLength(number());
-    if (o == known) return o;
-    if (!handler_of(o)) uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->set(realm->vm(), o, JSC::jsNumber(id));
-    JSC::Weak<JSObject> weak(o);
-    auto& entry = BRIDGE.wrappers.add(table_key(id), Bridge::Wrapper {}).iterator->value;
-    BRIDGE.weight += weight - entry.weight, BRIDGE.young_wrappers.append(id);
-    return hold_wrapper(entry = { WTF::move(weak), weight, 0, false, false }), entry.is_new = true, o;
+    return o == known ? o : add_wrapper(id, o, weight);
   }
 };
 // The first value is the name of the operation.
@@ -1024,6 +1061,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   u64 flags = BRIDGE.flags, jobs = BRIDGE.jobs, ticks = BRIDGE.ticks;
   {
     Message message;
+    if (UNLIKELY(BRIDGE.views_with_buffers.size())) share_new_buffers();
     if (UNLIKELY(BRIDGE.text_changes.size())) repeat_changes();
     if (jobs | ticks | (flags & HAS_REJECTIONS)) {
       call_part(PART(Owe), { JSC::jsNumber(jobs), JSC::jsNumber(ticks), JSC::jsBoolean(flags & HAS_REJECTIONS) });
@@ -1052,7 +1090,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
   B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
   // A collection that the engine began by itself would take the new pairs for roots, and make all that is behind them old.
-  if (UNLIKELY(BRIDGE.keeps_wrappers) && BRIDGE.turns % 16 == 0 && BRIDGE.young_wrappers.size() > 16 && BRIDGE.limit != UINT64_MAX)
+  if (UNLIKELY(BRIDGE.keeps_wrappers) && BRIDGE.turns % 16 == 0 && BRIDGE.wrappers.young.size() > 16 && BRIDGE.limit != UINT64_MAX)
     if (auto& heap = BRIDGE.realm->vm().heap; heap.totalBytesAllocated() > BRIDGE.script_limit + heap.sizeAfterLastCollection() / 4) BRIDGE.limit = 0;
   if (UNLIKELY(STRESSING || program.inspects) && BRIDGE.limit != UINT64_MAX && provokes_joint()) BRIDGE.limit = 0;
   if (LIKELY(BRIDGE.weight <= BRIDGE.limit && !has_grown && !has_survivors) || flags & IS_QUESTION || BRIDGE.start) return;
@@ -1408,6 +1446,8 @@ BINDING(connect) {
   for (auto name : { "id"_s, "proxy"_s, "prototype"_s, "reparentings"_s }) structure = JSC::Structure::addPropertyTransition(vm, structure, JSC::Identifier::fromString(vm, name), 0, offset);
   RELEASE_ASSERT(!structure->isDictionary());
   JSC::gcProtect(BRIDGE.handler_structure = structure);
+  // It hardly ever gets a property.
+  JSC::gcProtect(BRIDGE.target_structure = realm->structureCache().emptyObjectStructureForPrototype(realm, realm->objectPrototype(), 0));
   JSC::gcProtect(BRIDGE.array_structure = StaticTierArray::createStructure(vm, realm));
   JSC::gcProtect(BRIDGE.error_structure = StaticTierError::createStructure(vm, realm));
   likenessOf = [](JSObject* o) -> JSValue {
@@ -1721,27 +1761,26 @@ extern "C" void Bun__handleHandledPromise(Zig::GlobalObject*, JSC::JSPromise*);
 BINDING(reportHandler) { return Bun__handleHandledPromise(uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm), downcast<JSC::JSPromise>(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(reportRejections) { return uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->handleRejectedPromises(), JSC::jsUndefined(); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
-// Of a wrapper that has crossed only once. Otherwise 0.
-static u64 key_if_new(JSObject* o) {
+// Of a wrapper that has crossed only once. Otherwise null.
+static Wrapper* entry_if_new(JSObject* o) {
   JSValue id = static_id(o);
-  auto found = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(table_key(id.asNumber())) : BRIDGE.wrappers.end();
-  return found == BRIDGE.wrappers.end() || !found->value.is_new || found->value.object.get() != o || BRIDGE.anchored.contains(found->key) ? 0 : found->key;
+  Wrapper* entry = id.isNumber() && id.asNumber() > 0 ? BRIDGE.wrappers.find(id.asNumber()) : nullptr;
+  return !entry || !entry->is_new || entry->object != o || BRIDGE.anchored.contains(table_key(entry->id)) ? nullptr : entry;
 }
 // Unless a collection or many others have come since it has arrived. Returns whether it did.
-static B take_for_collected(u64 key) {
-  auto& entry = BRIDGE.wrappers.find(key)->value;
+static B take_for_collected(Wrapper& entry) {
   auto& held = BRIDGE.held.all;
   for (u64 n = held.size(), left = 256; n-- && left--;) {
-    if (held[n] != entry.object.get()) continue;
+    if (held[n] != entry.object) continue;
     held[n] = held.last(), held.removeLast(), BRIDGE.held.old = std::min(BRIDGE.held.old, n);
-    return entry.object.clear(), BRIDGE.weight -= std::exchange(entry.weight, 0), BRIDGE.collected.append(key), true;
+    return entry.object = nullptr, set_weight(entry, 0), BRIDGE.collected.append(entry.id), true;
   }
   return false;
 }
 // Takes a value that has just arrived, and that no code has seen. If its wrapper was made for that, it counts as collected.
 BINDING(release) {
   JSObject* o = ARGUMENT(0).getObject();
-  if (u64 key = o && handler_of(o) ? key_if_new(o) : 0) take_for_collected(key);
+  if (Wrapper* entry = o && handler_of(o) ? entry_if_new(o) : nullptr) take_for_collected(*entry);
   return JSC::jsUndefined();
 }
 // Changes whenever static code has run.
@@ -1760,8 +1799,8 @@ BINDING(releaseBytes) {
   NO_ROOT u16 recent[64];
   u32 hash = WTF::intHash((u64)buffer->data() ^ (u64)collections << 48);
   if ((view && view->byteLength() < buffer->byteLength() / 2) || std::exchange(recent[hash % 64], hash >> 16) == hash >> 16) return JSC::jsUndefined();
-  u64 outer = key_if_new(o), inner = key_if_new(wrapper);
-  if (outer && inner && take_for_collected(outer) && (!view || take_for_collected(inner))) buffer->detach(realm->vm());
+  Wrapper *outer = entry_if_new(o), *inner = entry_if_new(wrapper);
+  if (outer && inner && take_for_collected(*outer) && (!view || take_for_collected(*inner))) buffer->detach(realm->vm());
   return JSC::jsUndefined();
 }
 BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
@@ -2064,10 +2103,9 @@ static i64 host_collected(void) {
   if (UNLIKELY(BRIDGE.is_untidy)) return BRIDGE.is_untidy = false, -1;
   while (UNLIKELY(BRIDGE.collected.size()) && !BRIDGE.start) {
     if (BRIDGE.releases_left-- <= 0) return BRIDGE.releases_left = 16, 0;
-    u64 key = BRIDGE.collected.takeLast();
+    i32 id = BRIDGE.collected.takeLast();
     if (BRIDGE.collected.isEmpty()) BRIDGE.releases_left = INT64_MAX;
-    if (auto found = BRIDGE.wrappers.find(key); found != BRIDGE.wrappers.end() && !found->value.object)
-      return BRIDGE.weight -= found->value.weight, BRIDGE.wrappers.remove(found), BRIDGE.static_reactions.remove(key), (i32)(key - 1);
+    if (Wrapper* entry = BRIDGE.wrappers.find(id); entry && !entry->object) return remove_wrapper(*entry), id;
   }
   return 0;
 }
@@ -2165,8 +2203,7 @@ static B host_change_text(u64 id, u64 kind, P name, P text) {
 }
 // Takes the time of an exposed date. Returns the one that it and its copy have from now on. Nothing is allocated, since the entry is there.
 static f64 host_sync_time(u64 id, f64 time, B has_changed) {
-  auto found = BRIDGE.wrappers.find(table_key(id));
-  JSObject* o = found == BRIDGE.wrappers.end() ? nullptr : found->value.object.get();
+  JSObject* o = peek_at_wrapper(id);
   if (!o || o->type() != JSC::JSDateType) return time;
   auto* copy = uncheckedDowncast<JSC::DateInstance>(o);
   if (!has_changed && copy->internalNumber() == time) return time;

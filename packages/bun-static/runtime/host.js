@@ -25,15 +25,17 @@ const shown = new Map();
 const shownIds = new Map();
 const environments = new Map();
 const takeInteger = () => $c_host_take_number() | 0;
+/** Those above are for static_tier/borrowers.h. */
+const MAX_OBJECT_ID = MAX_ID & 0x3fffffff;
 /** No id between the latest and this one has been used. A busy program runs out of them within hours. */
-let freshIds = MAX_ID;
+let freshIds = MAX_OBJECT_ID;
 const newId = () => (nextId = nextId < freshIds ? (nextId + 1) & 0x7fffffff : idToReuse());
 function idToReuse() {
   "use reserve";
   "use shared";
   "use rare";
   let id = nextId;
-  do id = (id + 1) & MAX_ID;
+  do id = (id + 1) & MAX_OBJECT_ID;
   while (!id || exposed.has(id) || shown.has(~id) || environments.has(id));
   return ((freshIds = 0), id);
 }

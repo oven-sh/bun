@@ -122,7 +122,7 @@ RARE void drop_symbol_entries(void) {
 }
 
 // See joint.h. The second takes what sifts, and what goes on marking. That takes whether a key should mark its value at once from then on, which needs a table.
-OUTLINE void begin_joint(Marker&), end_joint(Marker&, const WTF::ScopedLambda<void()>&, const WTF::ScopedLambda<void(B)>&);
+OUTLINE void begin_joint(Marker&), end_joint(Marker&, const List<Waiting>&, const WTF::ScopedLambda<void()>&, const WTF::ScopedLambda<void(B)>&);
 static void hide_weak_lists(Marker& m) {
   if (question || symbol_search) m.idle_limit = 0;
   if (UNLIKELY(is_connected())) begin_joint(m);
@@ -217,7 +217,7 @@ static void settle_weakly(Marker& m) {
   }
   auto sift_idle = [&] { if (m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); }); };
   u64 joints = joint_collections;
-  if (UNLIKELY(is_joint)) end_joint(m, [&] { sift_idle(); }, [&](B links) { m.finish(), settle_entries(), links ? link_entries() : (void)0; });
+  if (UNLIKELY(is_joint)) end_joint(m, waiting, [&] { sift_idle(); }, [&](B links) { m.finish(), settle_entries(), links ? link_entries() : (void)0; });
   sift_idle();
   if (search) {
     std::span bits(live_bits + first_own() / GRANULE / 64, live_bits + page_top * PAGE / GRANULE / 64);
@@ -260,6 +260,7 @@ static void dyn_drop_unheld(P list) {
 // The bridge
 
 // See "weak_note_tables" in joint.h.
+enum { EXPOSED, EXPOSED_IDS, HANDLES, IDS };
 static R bridge_tables[4];
 // Of a typed array.
 static void clear_references(P o) {

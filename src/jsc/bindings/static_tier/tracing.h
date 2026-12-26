@@ -1256,6 +1256,7 @@ static B is_joint;
 NO_ROOT u64 joint_collections;
 // The least allowance that pays for the share of the engine in this collection.
 NO_ROOT i64 joint_allowance;
+OUTLINE void mark_heirs(Marker&);
 static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
@@ -1333,6 +1334,7 @@ static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (detour_frame && detour_frame->result == (V)state.pair) m.guess_all((P)state.pair, (P)std::end(state.pair));
   if (has_lent_rooms) for (drop_unused_rooms(); auto& room : *lent_rooms) m.guess(is_outside(room.cell) ? outside->keeper_at(room.cell) : P_R(room.cell));
   if (the_bridge) mark_bridge(m);
+  if (the_bridge && !is_joint) mark_heirs(m);
   if (HAS_WASM) mark_running_wasm(m);
   if (prebuild && !has_finished) mark_prebuild(m);
   // Before anything drains, which would mark most owners. The rest is the program's own data, which has no address of characters.

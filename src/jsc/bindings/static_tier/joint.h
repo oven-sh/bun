@@ -5,7 +5,7 @@
 // an exposed object and its wrapper, or a handle and its object. The engine then collects, with the static marker as one of its constraints:
 // - A marked object of the engine marks the static half of its pair.
 // - A marked static object marks the other half if that is "tied". A wrapper is not if a new one could take its place.
-// A pair of which neither half is marked is gone when the collection returns.
+// A pair of which neither half is marked is gone when the collection returns. The first rule has one exception: see borrowers.h.
 // Either collector may only look at young objects. The old ones have their marks then, and the rules are the same.
 //
 // An ordinary collection begins the same way. It asks the engine if the pairs lead to enough memory to pay for that, and otherwise takes them for alive.
@@ -16,7 +16,6 @@ NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
 
 struct Joint final : JSC::HeapAnalyzer {
-  enum { EXPOSED, EXPOSED_IDS, HANDLES, IDS };
   // An element of a table.
   struct Taken { R object; u32 at; };
   struct Pair { JSObject* theirs; R ours; u32 id : 31, is_tied : 1; };
@@ -24,11 +23,15 @@ struct Joint final : JSC::HeapAnalyzer {
   B is_asked_for;
   const WTF::ScopedLambda<void(B)>* go_on = nullptr;
   Marker* marker = nullptr;
+  const List<Waiting>* waiting = nullptr;
   JSC::VM& vm = BRIDGE.realm->vm();
   struct { P list; std::span<Taken> taken; } tables[3] {};
   // In each, the first so many are undecided.
   struct Pairs { List<Pair> all; u64 open; } *pairs = nullptr;
   enum { WRAPPERS, HOSTS };
+  // The pairs that need no marking in either direction, unless the static view is a weak key or a target.
+  List<Pair>* views = nullptr;
+  B has_weak_views = false;
   // The tied wrappers of the objects that static code holds itself.
   WTF::Vector<JSObject*> firm;
   WTF::Vector<u64> unanchored;
@@ -48,10 +51,7 @@ struct Joint final : JSC::HeapAnalyzer {
     Elements ids(list_of(IDS));
     return BRIDGE.bits_of_one == 1 ? UNTYPED(i32, ids.at(at)) : std::bit_cast<f64>(UNTYPED(u64, ids.at(at)) - BRIDGE.bits_of_one + std::bit_cast<u64>(1.0));
   }
-  static Bridge::Wrapper* entry_of(i32 id) {
-    auto found = BRIDGE.wrappers.find(table_key(id));
-    return found == BRIDGE.wrappers.end() ? nullptr : &found->value;
-  }
+  static Wrapper* entry_of(i32 id) { return BRIDGE.wrappers.find(id); }
 
   // On the program's stack
 
@@ -149,11 +149,12 @@ struct Joint final : JSC::HeapAnalyzer {
       // This also pins one that is marked already.
       m.mark(P_V(owner));
     }
-    is_joint = false;
+    mark_heirs(m), is_joint = false;
   }
   UNSANITIZED void answer(Marker& m) {
     Pairs both[2] {};
-    pairs = both;
+    List<Pair> more;
+    pairs = both, views = &more;
     if (!(extent & WITHOUT_ENGINE)) both[WRAPPERS].all.reserveCapacity(tables[EXPOSED].taken.size()), both[HOSTS].all.reserveCapacity(tables[HANDLES].taken.size());
     mark_under_way(m);
     if (!(extent & WITHOUT_ENGINE)) joint_collections++, switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
@@ -161,7 +162,7 @@ struct Joint final : JSC::HeapAnalyzer {
     if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) weight_after_full = BRIDGE.weight, owes_full = false;
   }
   UNSANITIZED void keep_all(Marker& m) {
-    put_back(m, true), is_joint = false;
+    put_back(m, true), mark_heirs(m), is_joint = false;
     for (P owner : BRIDGE.shared.values()) m.mark(P_V(owner));
   }
 
@@ -178,11 +179,11 @@ struct Joint final : JSC::HeapAnalyzer {
   }
   std::span<JSObject*> candidates(void) { return BRIDGE.held.all.mutableSubspan(extent & OLD_IN_ENGINE ? 0 : BRIDGE.held.old); }
   // Sets "is_tied" of their entries.
-  WTF::Vector<Bridge::Wrapper*> find_tied(void) {
-    WTF::Vector<Bridge::Wrapper*> tied;
+  WTF::Vector<Wrapper*> find_tied(void) {
+    WTF::Vector<Wrapper*> tied;
     // It may be a likeness.
     auto tie = [&](JSC::JSCell* o) {
-      if (JSValue id = o->isObject() ? static_id(JSC::asObject(o)) : JSC::jsUndefined(); id.isNumber())
+      if (JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined(); id.isNumber())
         if (auto* entry = entry_of(id.asNumber()); entry && entry->object && !entry->is_tied) entry->is_tied = true, tied.append(entry);
     };
     auto all = candidates();
@@ -195,19 +196,37 @@ struct Joint final : JSC::HeapAnalyzer {
   NEVER_INLINE void let_go(void) {
     JSC::DeferGCForAWhile deferred(vm);
     auto tied = find_tied();
+    if (HAS_PARTS) views->reserveCapacity(pairs[WRAPPERS].all.size());
     pairs[WRAPPERS].all.removeAllMatching([&](Pair& pair) {
       // Until here, a collection that was under way could have taken the wrapper.
-      auto* entry = (Bridge::Wrapper*)pair.theirs;
-      pair.theirs = entry->object.get(), pair.is_tied = entry->is_tied, entry->is_tied = false;
+      auto* entry = (Wrapper*)pair.theirs;
+      pair.theirs = entry->object, pair.is_tied = entry->is_tied, entry->is_tied = false;
       if (BRIDGE.anchored.size() && BRIDGE.anchored.remove(table_key(pair.id))) pair.is_tied = true, unanchored.append(table_key(pair.id));
-      return !pair.theirs;
+      B may_inherit = HAS_PARTS && pair.theirs && !pair.is_tied && can_inherit(pair.theirs, pair.ours);
+      if (may_inherit) views->append(pair);
+      return !pair.theirs || may_inherit;
     });
-    for (auto* entry : tied) if (entry->is_tied) entry->is_tied = false, firm.append(entry->object.get());
+    for (auto* entry : tied) if (entry->is_tied) entry->is_tied = false, firm.append(entry->object);
     // The index is not used until they are back.
     for (auto [o, id] : tables[HANDLES].taken)
       if (auto& slot = BRIDGE.hosts.slots[id]; marker->is_dead(o) && slot.has_object()) pairs[HOSTS].all.append({ std::exchange(slot.object, nullptr), o, id, true });
     for (Pairs& some : std::span(pairs, 2)) some.open = some.all.size();
     is_marking = true;
+  }
+  NEVER_INLINE void end_pairs(void) {
+    for (Pair pair : pairs[WRAPPERS].all.subspan(0, pairs[WRAPPERS].open)) remove_wrapper(*entry_of(pair.id));
+    auto& held = BRIDGE.held.all;
+    u64 held_heirs = 0, from = held.size();
+    for (Pair pair : *views)
+      if (Wrapper* entry = marker->is_dead(pair.ours) ? entry_of(pair.id) : nullptr) {
+        if (entry->object) held_heirs += entry->round == BRIDGE.round, make_heir(*entry, pair.ours);
+        remove_wrapper(*entry);
+      }
+    // From now on, any collection of the engine may take them. Young ones are near the end.
+    while (held_heirs) held_heirs -= is_heir(held[--from]);
+    u64 to = from;
+    for (u64 old = BRIDGE.held.old; from < held.size(); from++) is_heir(held[from]) ? void(BRIDGE.held.old -= from < old) : void(held[to++] = held[from]);
+    held.shrink(to);
   }
   void collect_engine(void) {
     // One that is under way has taken the tables for roots.
@@ -215,6 +234,7 @@ struct Joint final : JSC::HeapAnalyzer {
     let_go(), scrub_stack();
     vm.heap.collectSync(extent & OLD_IN_ENGINE ? JSC::CollectionScope::Full : JSC::CollectionScope::Eden);
     RELEASE_ASSERT(!is_marking);
+    end_pairs();
     // A native object or a string lets go of what it holds when it is swept.
     if (extent & SWEEPING) sweep_engine();
     for (u64 key : unanchored) if (JSObject* o = peek_at_wrapper(key - 1)) BRIDGE.anchored.set(key, JSC::Strong<JSObject>(vm, o));
@@ -239,6 +259,20 @@ struct Joint final : JSC::HeapAnalyzer {
         }
         std::swap(pair, all[--open]);
       }
+    return has_marked || mark_weak_views();
+  }
+  // An entry of a weak table, or a WeakRef, would notice that its view has been replaced.
+  UNSANITIZED B mark_weak_views(void) {
+    if (views->isEmpty()) return false;
+    WTF::Vector<u32> keys;
+    for (Waiting w : *waiting) if (marker->is_dead(w.key) && is_tagged(w.key, I8_TAG, BUFFER_TAG)) keys.append(w.key.word);
+    if (keys.isEmpty()) return false;
+    std::ranges::sort(keys);
+    B has_marked = false;
+    for (Pair pair : *views)
+      if (std::ranges::binary_search(keys, pair.ours.word) && vm.heap.isMarked(pair.theirs)) has_marked = true, marker->mark(pair.ours);
+    // Then a chain may go through views, so they need links too.
+    if (has_marked && !std::exchange(has_weak_views, true)) heads.clear(), links.clear();
     return has_marked;
   }
   // The engine goes on calling this until it adds nothing.
@@ -271,11 +305,12 @@ struct Joint final : JSC::HeapAnalyzer {
   void each_link(u64 from, auto visit) { for (u32 at = head_of(from); at--; at = links[at].next) if (links[at].from == from) visit(links[at].to); }
   [[gnu::noinline, gnu::cold]] void follow_chains(JSC::SlotVisitor& visitor) {
     if (heads.isEmpty()) {
-      u64 count = 2 * (pairs[WRAPPERS].open + pairs[HOSTS].open);
+      u64 count = 2 * (pairs[WRAPPERS].open + pairs[HOSTS].open) + has_weak_views * views->size();
       heads.fill(0, std::bit_ceil(count + 1)), links.reserveCapacity(count);
       auto link = [&](u64 from, u64 to) { links.append({ from, to, std::exchange(head_of(from), links.size() + 1) }); };
       for (auto& [all, open] : std::span(pairs, 2))
         for (Pair pair : all.subspan(0, open)) if (link((u64)pair.theirs, +pair.ours); pair.is_tied) link(+pair.ours, (u64)pair.theirs);
+      if (has_weak_views) for (Pair pair : *views) link((u64)pair.theirs, +pair.ours);
     }
     JSC::ParallelModeEnabler drains(visitor);
     SetForScope tells(is_analyzing(visitor), true);
@@ -303,8 +338,8 @@ struct Joint final : JSC::HeapAnalyzer {
     HashSet<u64> exposed;
     if (P list = list_of(EXPOSED))
       for (u32 at = HAS_PARTS; at < LEN(list); at += 1 + HAS_PARTS) if (Elements(list).key(at)) exposed.add(table_key(id_at(at)));
-    for (auto& [key, entry] : BRIDGE.wrappers)
-      if (entry.object && (i32)(key - 1) > 0 && bridge_tables[EXPOSED] && !exposed.contains(key)) die("a wrapper has lost its object");
+    for (Wrapper entry : BRIDGE.wrappers.all)
+      if (entry.object && entry.id > 0 && bridge_tables[EXPOSED] && !exposed.contains(table_key(entry.id))) die("a wrapper has lost its object");
     stress.credit -= 100000 + 16 * (BRIDGE.wrappers.size() + BRIDGE.hosts.size());
   }
 };
@@ -326,11 +361,14 @@ void Held::connect(JSC::VM& vm) {
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
 }
 void Held::didGarbageCollect(JSC::CollectionScope scope) {
+  B is_full = scope == JSC::CollectionScope::Full;
+  BRIDGE.wrappers.forget_unmarked(*heap, is_full);
+  if (is_full) BRIDGE.heirs.forget_unmarked(*heap);
   if (BRIDGE.joint && BRIDGE.joint->is_marking) BRIDGE.joint->take_back();
   // In Bun, this one would have taken the wrappers.
-  else if (scope == JSC::CollectionScope::Full && (BRIDGE.may_tie || BRIDGE.keeps_wrappers) && BRIDGE.limit != UINT64_MAX)
+  else if (is_full && (BRIDGE.may_tie || BRIDGE.keeps_wrappers) && BRIDGE.limit != UINT64_MAX)
     if (BRIDGE.weight > 2 * weight_after_full + (256 << 10) + heap->sizeAfterLastFullCollection() / 16) owes_full = true, BRIDGE.limit = 0;
-  old = all.size(), has_collected = true, has_collected_fully |= scope == JSC::CollectionScope::Full, BRIDGE.tried_wrappers = BRIDGE.young_wrappers.size();
+  old = all.size(), has_collected = true, has_collected_fully |= is_full;
 }
 
 // Whether the next collection that the engine begins would be full. It never begins one while joint ones keep coming first.
@@ -353,7 +391,7 @@ OUTLINE void begin_joint(Marker& m) {
   }
   BRIDGE.joint->take_out(m);
 }
-OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const WTF::ScopedLambda<void(B)>& go_on) {
+OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::ScopedLambda<void()>& sift, const WTF::ScopedLambda<void(B)>& go_on) {
   // The nanoseconds of the last two young ones. A single slow one must not raise the peak.
   NO_ROOT i64 times[2];
   Joint& joint = *BRIDGE.joint;
@@ -361,8 +399,8 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + i64_min(times[0], times[1]), i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
-  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20))) joint.extent = OLD_IN_ENGINE;
-  if (joint.go_on = &go_on; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
+  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
+  if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
     // Later, it could mark a handle whose object has gone.
@@ -429,18 +467,18 @@ static void weak_note_tables(P objects, P ids_by_object, P handles, P ids) {
   RELEASE_ASSERT(all.size == 4 || all.size == 8);
   memcpy(&BRIDGE.bits_of_one, all.at(LEN(ids) - 1), all.size);
 }
-static B weak_knows_tables(void) { return bridge_tables[Joint::HANDLES].word; }
+static B weak_knows_tables(void) { return bridge_tables[HANDLES].word; }
 static i64 weak_take_dead_handles(void) { return std::exchange(BRIDGE.dead_handles, 0); }
 // The last one before this position, or -1.
 static i64 weak_take_dead_key(u64 end) {
-  while (BRIDGE.dead_keys && end--) if (Elements(Joint::list_of(Joint::EXPOSED_IDS)).key(end) == DEAD_KEY) return BRIDGE.dead_keys--, end;
+  while (BRIDGE.dead_keys && end--) if (Elements(Joint::list_of(EXPOSED_IDS)).key(end) == DEAD_KEY) return BRIDGE.dead_keys--, end;
   return -1;
 }
 
 // When to collect. The engine's collector does not know what wrappers and handles keep alive, so this goes by their weight.
 
 static i64 marking_work(void) { return full_work; }
-OUTLINE B is_list_of_pairs(P o) { return the_bridge && (o == Joint::list_of(Joint::EXPOSED) || o == Joint::list_of(Joint::EXPOSED_IDS) || o == Joint::list_of(Joint::HANDLES)); }
+OUTLINE B is_list_of_pairs(P o) { return the_bridge && (o == Joint::list_of(EXPOSED) || o == Joint::list_of(EXPOSED_IDS) || o == Joint::list_of(HANDLES)); }
 OUTLINE B provokes_joint(void) {
   // At ever fewer messages.
   return ((STRESSING && stress.seed) || program.inspects) && !(WTF::intHash((uint64_t)(BRIDGE.turns + (collections << 32))) % (16 + BRIDGE.turns / 256));

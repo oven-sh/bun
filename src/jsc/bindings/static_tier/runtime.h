@@ -568,6 +568,7 @@ BEGIN_UNSANITIZED
 #include "fences.h"
 #include "dangling.h"
 END_UNSANITIZED
+#include "borrowers.h"
 #include "joint.h"
 #include "webassembly.h"
 

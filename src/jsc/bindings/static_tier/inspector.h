@@ -564,6 +564,7 @@ public:
   static void each_loan(auto visit) {
     for (auto& member : BRIDGE.members) visit((V)member.handle);
     for (P p : BRIDGE.shared.values()) visit((V)p);
+    for (auto* view : BRIDGE.heirs.all) visit((V)borrowed_cell(view));
   }
   void find_roots(P frame) {
     for (u32 cell : pins) put_bit(pinned, cell, false);

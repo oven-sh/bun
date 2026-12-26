@@ -105,6 +105,8 @@ const kindOfBuffer = o => "buffer";
 function sendObject(o) {
   "use reserve";
   exposesObjects = true;
+  // See static_tier/borrowers.h. Once `staysAttached` has returned, a view that a native call has also has its buffer.
+  if (__inParts && $is(o, "typed") && (staysAttached(o), $c_dyn_send_view(o))) return;
   let id = exposedIds.get(o);
   if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);

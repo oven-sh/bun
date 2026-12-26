@@ -180,6 +180,8 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_plan_copy: runs("vf", ANY),
   dyn_offer_plan: pure("vv", ANY),
   dyn_show_tables: pure("oo", VOID),
+  dyn_send_view: pure("v", BOOLEAN),
+  dyn_note_buffer: pure("v", VOID),
   dyn_copy_pattern: pure("v", ANY),
   dyn_note_instance_test: pure("o", VOID),
   dyn_note_replaced: pure("oov", VOID),

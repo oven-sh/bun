@@ -28,6 +28,8 @@ const Tag = {
   LIST: 41,
   /** A copy of a small chunk. See static_tier/stepping.h. */
   BYTES: 42,
+  /** Only static_tier/borrowers.h writes this. */
+  BORROWER: 43,
 };
 const Gift = {
   LIST: 0,

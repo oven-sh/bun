@@ -225,7 +225,7 @@ void noteComing(int64_t bytes)
 NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
-    static int64_t others, swapped;
+    static int64_t others, swapped, mostConnections;
     static uint64_t limitFoundAt, othersAreDue;
     SetForScope error(errno, errno);
     int64_t own = ownBytes();
@@ -236,8 +236,11 @@ NEVER_INLINE Level measure(int64_t coming)
     // A container may be resized.
     if (!limit.bytes || now >= limitFoundAt + (level.left < 2 * level.reserve ? 100 : 1000))
         findLimit(own), limitFoundAt = now;
-    if (now >= othersAreDue)
+    // Thousands of clients can connect before the time is up.
+    if (int64_t connections = Loop::connectionCount(); now >= othersAreDue || connections > mostConnections) {
         others = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
+        mostConnections = connections + connections / 8 + 128;
+    }
     own += swapped;
     auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
     // A small process can do little about a group that others have filled. And an eighth of a busy machine may be all that it ever has.

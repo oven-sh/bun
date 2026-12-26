@@ -95,7 +95,17 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     async function fill(size: number) {
       for (const step of [100, 200, 280, 335, size]) await ask("/fill/" + step);
     }
-    return { proc, connect, wrap, ask, askByQuic, fill, [Symbol.dispose]: () => proc.kill(9) };
+    const idle: net.Socket[] = [];
+    async function crowd(count: number) {
+      while (idle.length < count)
+        (await times(300, () => once((idle[idle.length] = connect()), "connect")), await ask("/"));
+    }
+    function stop() {
+      // Without a reset, a firewall remembers them for minutes, and lets nobody connect once its table is full.
+      for (const socket of idle) socket.resetAndDestroy();
+      proc.kill(9);
+    }
+    return { proc, connect, wrap, ask, askByQuic, fill, crowd, [Symbol.dispose]: stop };
   }
 
   describe.each(["http2", "serve"])("HTTP/2 of %s", kind => {
@@ -417,8 +427,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       async (count, expected) => {
         using root = tempDir("bun-static-group", groups[name]);
         using server = await start("http", { LD_PRELOAD: "./group.so", ROOT: String(root) });
-        for (let n = 0; n < count; n += 300)
-          (await times(300, () => once(server.connect(), "connect")), await server.ask("/"));
+        await server.crowd(count);
         await server.fill(380);
         // The group is read at most every 50 ms.
         await Bun.sleep(70);
@@ -428,5 +437,16 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       },
       60_000,
     );
+    test("it does so however fast they come", async () => {
+      using root = tempDir("bun-static-group", groups[name]);
+      await run("cc", "-shared", "-fPIC", join(import.meta.dir, "scarcity/instant.c"), "-o", "instant.so");
+      using server = await start("http", { LD_PRELOAD: "./group.so ./instant.so", ROOT: String(root) });
+      await server.ask("/fill/100");
+      await server.crowd(15000);
+      await server.fill(380);
+      await server.ask("/fill/414");
+      await server.ask("/");
+      expect(server.proc.shortages()).toBeGreaterThan(0);
+    }, 60_000);
   });
 });

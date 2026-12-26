@@ -12,12 +12,12 @@ async function run(cwd: string, cmd: string[], variables = {}) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr: exitCode ? stderr : "", exitCode };
 }
-async function built(source: string, flags = ["--without", "inference"], files = {}) {
+async function built(source: string, flags = ["--without", "inference"], files = {}, ofBuild = {}) {
   const head = `const outcome = f => Promise.try(f).then(x => x.text?.() ?? "done", error => error.code ?? "failed");\n`;
   const directory = tempDir("bun-static-clients", { "main.js": head + source, "ca.pem": tls.cert, ...files });
   const cwd = `${directory}`;
   const cli = join(import.meta.dir, "../cli.ts");
-  expect(await run(cwd, [bunExe(), cli, "main.js", "-o", "main", ...flags])).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, [bunExe(), cli, "main.js", "-o", "main", ...flags], ofBuild)).toMatchObject({ exitCode: 0 });
   async function compare(args: string[], variables = {}) {
     const expected = await run(cwd, [bunExe(), "main.js", ...args], variables);
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
@@ -660,6 +660,260 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       });`;
     using program = await built(source, undefined, { "loaded.cjs": loaded });
     for (const name of ["http", "https"]) expect(await program.compare([name])).toBe("proxy\n");
+  });
+
+  test.each(TWO_TIERS)("a change to a URL outlasts the engine's copy, %s", async (flags, other) => {
+    const loaded = `module.exports = async url => {
+      await new Promise(setImmediate);
+      url.protocol = "https:";
+      url.searchParams.append("b", "2");
+    };`;
+    const source = `const change = ${other};
+      const urls = Array.from({ length: 50 }, () => new URL("http://localhost/?a=1"));
+      await Promise.all(urls.map(url => change(url)));
+      for (let n = 0; n < 3; n++) (await new Promise(setImmediate), Bun.gc(true));
+      console.log(...new Set(urls.map(String)));`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https://localhost/?a=1&b=2\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that a getter, a trap or an iterator reads, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, objects) => objects.map((o, n) => (url.searchParams.append("n", n), o.search));`;
+    const source = `const url = new URL("http://localhost/" + process.argv[2]);
+      const [getter, steps] = [{ get search() { return url.search; } }, url.searchParams.keys()];
+      const objects = [{ search: "data" }, getter, { __proto__: getter }, new Proxy({}, { get: () => url.search }), url];
+      console.log(steps.next().done, ${other}(url, objects).join(), steps.next().done);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toMatch(/^true data,\?n=0&n=1,.*n=4 true\n$/);
+  });
+
+  test.each(TWO_TIERS)("a URL and its query that both tiers change in turn, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, query) => n => {
+      const seen = url + " " + query;
+      url.pathname = n;
+      query.append("engine", n);
+      return seen;
+    };`;
+    const source = `const url = new URL("http://localhost/?b=1&a=1");
+      const query = url.searchParams;
+      const turn = ${other}(url, query);
+      const steps = [
+        () => query.append("a", "\\ud800 &"),
+        () => query.delete("a", "1"),
+        () => query.sort(),
+        () => query.delete("b"),
+        () => Array.from({ length: 1000 }, (_, n) => query.set("a", n)),
+        () => (query.append("c", "1"), (url.protocol = "https:"), query.append("c", "2")),
+      ];
+      steps.forEach((step, n) => (step(), console.log(turn(n))));
+      query.delete("engine");
+      console.log(url.href);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toEndWith("\nhttps://localhost/5?a=999&c=1&c=2\n");
+  });
+
+  test.each(TWO_TIERS)("a URL whose query the engine makes long, %s", async (flags, other) => {
+    const loaded = `module.exports = async (o, f) => { await 0; for (let n = 0; n < 2000; n++) (o.searchParams ?? o).append("n", f(n)); };`;
+    const source = `const [fill, url, query] = [${other}, new URL("http://localhost/"), new URLSearchParams()];
+      for (const o of [url, query]) await fill(o, n => n === 1900 && (url.hash = "h"));
+      console.log(url.searchParams.size, query.size);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("2000 2000\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that a script changes until it times out, %s", async (flags, other) => {
+    const loaded = `module.exports = url => n => void (url.hash = n);`;
+    const source = `const [keep, { runInNewContext }] = [${other}, require("node:vm")];
+      let lost = 0;
+      for (let n = 0; n < 400; n++) {
+        const url = new URL("http://localhost/");
+        const change = keep(url);
+        try {
+          runInNewContext("for (let n = 0; ; f()) url.pathname = n++;", { url, f() {} }, { timeout: 2 });
+        } catch {}
+        change(n);
+        lost += url.hash !== "#" + n;
+      }
+      console.log(lost);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("0\n");
+  });
+
+  test.each(TWO_TIERS)("a query that outlives its URL changes no other, %s", async (flags, other) => {
+    const loaded = `const queries = [];
+      module.exports = url => void queries.push(Object.assign(url.searchParams, { own: 1 }));
+      module.exports.change = () => queries.forEach(query => query.set("a", "1"));`;
+    const source = `const keep = ${other};
+      Array.from({ length: 20 }, () => keep(new URL("http://localhost/old")));
+      let changed = 0;
+      for (let n = 0; n < 12000; n++) {
+        if (n % 200 === 0) (await new Promise(resolve => setImmediate(resolve)), Bun.gc(true));
+        const url = new URL("http://localhost/new");
+        (keep.change(url), keep.change());
+        changed += url.searchParams.size;
+      }
+      console.log(changed);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded }, { BUN_STATIC_ID_BITS: "12" });
+    expect(await program.compare(["/loaded.cjs"])).toBe("0\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that the engine has before it has other code, %s", async (flags, other) => {
+    const loaded = `module.exports = ({ url }) => () => ((url.hash = "h"), url.href);`;
+    const source = `const [url, holder] = [new URL("http://localhost/"), require("bun:jsc").memoryUsage()];
+      holder.url = url;
+      url.protocol = "https:";
+      const change = ${other}(holder);
+      url.searchParams.set("a", "1");
+      console.log(change(), url.href);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https://localhost/?a=1#h https://localhost/?a=1#h\n");
+  });
+
+  test("a URL keeps its scheme if the build does not see the code that has a copy", async () => {
+    using program =
+      await built(`const text = "/* bun:jsc */ return url => [() => url.searchParams.append('a', 1), () => void (url.hash = 'h')]";
+      const url = new URL("http://localhost/");
+      const [append, change] = globalThis[process.argv[2]](text)()(url);
+      url.protocol = "https:";
+      (append(), append(), change());
+      console.log(url.protocol);`);
+    expect(await program.compare(["Function"])).toBe("https:\n");
+  });
+
+  test.each(TWO_TIERS)("a URL and a query with members of their own, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, query) => {
+      url.protocol = "https:";
+      for (let n = 0; n < 20; n++) query.append("n", n);
+    };`;
+    const source = `const [url, query] = [new URL("http://localhost/"), new URLSearchParams("a=1 2")];
+      Object.defineProperty(url, "href", { value: "own" });
+      query.toString = () => URLSearchParams.prototype.toString.call(query).replaceAll("+", "%20");
+      ${other}(url, query);
+      console.log(url.protocol, query.size);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https: 21\n");
+  });
+
+  test.skipIf(isASAN).each(TWO_TIERS)("a query whose text would not fit in memory, %s", async (flags, other) => {
+    const loaded = `module.exports = (query, long, url) => n => [n, query.size, long.searchParams.size, url.protocol].join(" ");`;
+    const source = `const [query, long, url] = [new URLSearchParams(), new URL("http://localhost/?a"), new URL("http://localhost/")];
+      const [describe, text] = [${other}(query, long, url), "\\u20ac".repeat(1024)];
+      for (let n = 0; n < 40000; n++) query.append("n", text);
+      for (let n = 0; n < 100; n++) long.searchParams.append("n", text);
+      url.protocol = "https:";
+      console.log(describe(1));
+      (query.delete("n"), long.searchParams.delete("n"));
+      console.log(describe(2));`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    const stdout = await program.compare(["/loaded.cjs"]);
+    expect(stdout).toBe("1 40000 101 https:\n2 0 1 https:\n");
+    const limited = await run(program.cwd, ["sh", "-c", "ulimit -d 400000; exec ./main /loaded.cjs"]);
+    expect(limited).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN)("queries that the engine makes large are collected", async () => {
+    const loaded = `module.exports = query => query.append("a", "x".repeat(1e5).toUpperCase());`;
+    const source = `require("node:vm").runInNewContext("f()", { f() {} });
+      const fill = ${required};
+      for (let n = 0; n < 10000; n++) fill(new URLSearchParams());
+      console.log(parseInt((await Bun.file("/proc/self/status").text()).split("VmHWM:")[1]) >> 10);`;
+    using program = await built(source, TWO_TIERS[0][0].split(" "), { "loaded.cjs": loaded });
+    const { stdout, exitCode } = await run(program.cwd, ["./main", "/loaded.cjs"]);
+    expect(parseInt(stdout)).toBeLessThan(500);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(TWO_TIERS)("a setter keeps what was done to the query before it, %s", async (flags, other) => {
+    const loaded = `module.exports = [
+      (url, query) => (query.delete("a"), (url.href = url.href.replace("http:", "https:"))),
+      (url, query) => (query.set("a", "2"), (url.href += "#h")),
+      (url, query) => (query.set("a", "2"), (url.host = "other")),
+    ];`;
+    const source = `for (const change of ${other}) {
+        const url = new URL("http://localhost/?a=1");
+        change(url, url.searchParams);
+        console.log(url.href);
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe(
+      "https://localhost/\nhttp://localhost/?a=2#h\nhttp://other/?a=2\n",
+    );
+  });
+
+  test.each(TWO_TIERS)("a URL and its query belong together in both tiers, %s", async (flags, other) => {
+    const loaded = `const changes = [
+        (query, url) => (query.set("a", "1"), (url.href = "http://other/?b=%20")),
+        (query, url) => ((url.search = "c"), query.set("a", "1")),
+        (query, url) => (query.append("a", "1"), url.searchParams.append("a", "2"), query.append("a", url.search)),
+        (query, url) => void (url.hash = query === url.searchParams),
+      ];
+      module.exports = { changes, take() {}, queryOf: url => url.searchParams, listOf: url => [url.searchParams] };`;
+    const source = `const { changes, take, queryOf, listOf } = ${other};
+      for (const change of changes)
+        for (const first of [url => url.searchParams, url => (take(url), url.searchParams), queryOf, url => listOf(url)[0]]) {
+          const url = new URL("http://localhost/?b=%20");
+          const query = first(url);
+          change(query, url);
+          console.log(url.href, query.size, String(query) === String(url.searchParams), (take(url.searchParams), url.searchParams === queryOf(url)));
+        }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toStartWith("http://other/?b=%20 1 true true\n".repeat(4));
+  });
+
+  test.each(TWO_TIERS)("the properties of a URL's query, %s", async (flags, other) => {
+    const loaded = `module.exports = {
+        take() {},
+        queryOf: url => Object.assign(url.searchParams, { a: 1, toString: () => "own" }),
+        read: url => url.searchParams.b,
+        write: url => void (url.searchParams.c = 3),
+      };`;
+    const source = `const { take, queryOf, read, write } = ${other};
+      for (const hasCrossed of [false, true]) {
+        const url = new URL("http://localhost/?x");
+        if (hasCrossed) take(url.searchParams);
+        const query = queryOf(url);
+        Object.assign(query, { b: 2, url });
+        console.log(query.a, String(query), read(url), (write(url), query.c));
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("1 own 2 3\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)("a URL that changes and crosses again on a full stack, %s", async (flags, other) => {
+    const loaded = `module.exports = (query, get) => {
+        let [count, left] = [0, 600];
+        query = query.searchParams ?? query;
+        (function deeper() {
+          try { deeper(); } catch {}
+          if (left-- > 0) try { query.append("a", "1"), count++, get(); } catch {}
+        })();
+        return count;
+      };`;
+    const source = `const fill = ${other};
+      for (const x of [new URL("http://localhost/"), new URLSearchParams()]) {
+        const count = fill(x, () => x);
+        console.log(count > 0, count - (x.searchParams ?? x).size);
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("true 0\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)("a URL that the engine's code keeps, %s", async (flags, other) => {
+    const loaded = `let url;
+      module.exports = { keep(given) { url = given; }, set(key, value) { url[key] = value; }, get: key => url[key] };`;
+    const source = `const other = ${other};
+      for (const length of [1, 5000]) {
+        const url = new URL("http://localhost/?" + Buffer.alloc(length, "a"));
+        other.keep(url);
+        other.set("protocol", "https:");
+        console.log(new Request(url).url.slice(0, 20));
+        url.host = "other.test";
+        console.log(other.get("origin"));
+        other.set("search", "b=1");
+        console.log(url.searchParams.get("b"));
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toStartWith("https://localhost/?a\nhttps://other.test\n1\n");
   });
 
   test.each(["inference", "parts", "inference,system"])("_tls_wrap without %s", async mode => {

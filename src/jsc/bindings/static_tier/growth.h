@@ -130,6 +130,14 @@ RARE B could_map_pages(u64 from, u64 to) {
   u64 wanted = (missing - growth.share) / 14 * 15;
   return wanted <= idle_bytes() && vacate(wanted, true, true, from, to) >= wanted;
 }
+RARE B is_beyond_limit(u64 bytes, u64 margin) {
+  u64 count = (bytes + PAGE - 1) / PAGE, from = lean.is_on ? find_pages(count) : 0, to = from + count + 1;
+  u64 missing = may_grow_to(to) ? missing_for(from, to) : 0;
+  if (!missing) return false;
+  // Free pieces can make way, but not those that the cell takes itself.
+  u64 wanted = missing + margin, gained = vacate(wanted, true, true, from, to);
+  return wanted > gained && wanted - gained > still_allowed().least();
+}
 RARE B map_pages(u64 from, u64 to) {
   if (!may_grow_to(to)) return false;
   u64 missing = missing_for(from, to);

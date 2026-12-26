@@ -3,6 +3,8 @@
 
 // As in protocol.js.
 enum { FLAGS_OP = 15, GET_OP = 16, LOOKUP_OP = 27, OWN_OP = 58 };
+// For these, `catchUpFor` of open/host.js asks for the changed URLs if it needs them.
+static B is_about_key(i32 op) { return op == FLAGS_OP || op == GET_OP || op == LOOKUP_OP || op == OWN_OP; }
 
 // Takes `exposed` and `exposedIds` of host.js.
 static void dyn_show_tables(P objects, P ids) {

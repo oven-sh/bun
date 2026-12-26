@@ -600,6 +600,7 @@ function awaitEngine() {
   "use shared";
   if (__mentions.writesInEngine) $c_host_expect_returns();
   for (;;) {
+    if (__open && __mentions.otherCode && changedTexts) sendChangedTexts(changedTexts);
     beforeSwitch();
     $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
     announcedJobs = jobs.length;

@@ -389,7 +389,11 @@ function methodFrom(given) {
   return /^(delete|get|head|options|post|put)$/i.test(text) ? text.toUpperCase() : nameOf(text) ? text : "GET";
 }
 /** Undefined if it is not valid. */
-const hrefOf = text => $prelude.hrefFor(text);
+function hrefOf(text) {
+  const href = $prelude.hrefFor(text);
+  if (href === "") throw new RangeError("Out of memory");
+  return href;
+}
 
 class Query extends Message {
   #url;
@@ -527,7 +531,7 @@ function makeRealRequest() {
     const make = (...args) => newInEngine("Request", ...args);
     const options = { __proto__: null, method, redirect, signal, cache, mode, body, headers };
     // A server may have got no host. An address is not checked if all else is from another request.
-    return state.shareHeaders(make(url, hrefOf(url) === url ? options : make("http://localhost/", options)));
+    return state.shareHeaders(make(url, $prelude.hrefFor(url) === url ? options : make("http://localhost/", options)));
   });
   return (arrival?.afterCrossing?.(real, this), real);
 }

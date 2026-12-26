@@ -34,21 +34,31 @@ pub(crate) struct Field<'a> {
 impl Field<'_> {
     /// The type of a file, and whether that counts as set by the sender.
     pub(crate) fn type_of_file(&self, filename: &[u8], buf: &[u8]) -> (BlobContentType, bool) {
-        let mut declared = self.content_type.slice(buf).to_ascii_lowercase();
+        let declared = self.content_type.slice(buf).to_ascii_lowercase();
+        self.other_type_of_file(filename, &declared)
+            .unwrap_or_else(|| (BlobContentType::owned(declared), true))
+    }
+
+    /// The same, unless it is `declared`, which is the `Content-Type` in lower case.
+    pub(crate) fn other_type_of_file(
+        &self,
+        filename: &[u8],
+        mut declared: &[u8],
+    ) -> Option<(BlobContentType, bool)> {
         // A browser takes the last type of `image/png;, text/html`. `codecs=vp8,opus` is one type.
-        if strings::index_of_char_usize(&declared, b',')
+        if strings::index_of_char_usize(declared, b',')
             .is_some_and(|comma| strings::contains_char(&declared[comma..], b'/'))
         {
-            declared.clear();
+            declared = b"";
         }
-        if let Some(mime) = type_over_declared(filename, &declared, self.value) {
+        if let Some(mime) = type_over_declared(filename, declared, self.value) {
             let was_set =
-                essence(&mime.value) == b"text/javascript" && is_utf8_javascript(&declared);
-            (BlobContentType::from(mime), was_set)
+                essence(&mime.value) == b"text/javascript" && is_utf8_javascript(declared);
+            Some((BlobContentType::from(mime), was_set))
         } else if declared.is_empty() {
-            (BlobContentType::default(), false)
+            Some((BlobContentType::default(), false))
         } else {
-            (BlobContentType::owned(declared), true)
+            None
         }
     }
 }
@@ -159,6 +169,8 @@ fn executable_type(filename: &[u8]) -> Option<MimeType::MimeType> {
     let len = extension
         .iter()
         .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'~'))
+        // One more than the longest below.
+        .take(6)
         .count();
     let extension = extension[..len].to_ascii_lowercase();
     match &extension[..] {

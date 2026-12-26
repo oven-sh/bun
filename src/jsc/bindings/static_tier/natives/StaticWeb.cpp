@@ -52,7 +52,7 @@ struct Lent {
         , length(text.size())
     {
     }
-    Lent(Bytes bytes)
+    template<typename Byte> Lent(std::span<Byte> bytes)
         : data(bytes.empty() ? "" : byteCast<char>(bytes.data()))
         , length(bytes.size())
     {
@@ -60,6 +60,21 @@ struct Lent {
     const char* data;
     size_t length;
 };
+// Calls "use" with the text as UTF-8. It gives undefined for a lack of memory.
+static Value withUTF8(StringView text, auto use)
+{
+    if (text.is8Bit() && charactersAreAllASCII(text.span8()))
+        return use(byteCast<uint8_t>(text.span8()));
+    size_t size = 0, at = 0;
+    for (char32_t c : text.codePoints())
+        size += U_IS_SURROGATE(c) ? 3 : U8_LENGTH(c);
+    Buffer room;
+    if (!room.tryGrow(size))
+        return {};
+    for (char32_t c : text.codePoints())
+        U8_APPEND_UNSAFE(room, at, U_IS_SURROGATE(c) ? 0xfffd : c);
+    return use(room.span());
+}
 struct Results {
     List* list;
     void (*number)(List*, size_t) = [](List* list, size_t x) { list->emplace_back(x); };
@@ -67,8 +82,8 @@ struct Results {
     void (*bytes)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(tryBytes({ byteCast<uint8_t>(data), length })); };
     void (*units)(List*, const char16_t*, size_t) = [](List* list, const char16_t* data, size_t length) { list->emplace_back(tryUnits({ data, length })); };
 };
-// A text in it may be as long as the body.
-static Results resultsOfForm(List& list)
+// For a list in which a text may be as long as the input.
+static Results longResults(List& list)
 {
     return { .list = &list, .text = [](List* list, const char* data, size_t length) { list->emplace_back(tryDecode({ data, length })); } };
 }
@@ -86,7 +101,7 @@ bool Bun__StaticWeb__decoderStep(void*, const Lent& input, bool isFatal, bool is
 void* Bun__StaticWeb__coderOpen(uint8_t format, bool decompresses, size_t highWaterMark, int level);
 void Bun__StaticWeb__coderClose(void*);
 bool Bun__StaticWeb__coderStep(void*, const Lent& input, bool isLast, const Results&);
-void Bun__StaticWeb__contentOfDataURL(const Lent&, const Results&);
+bool Bun__StaticWeb__contentOfDataURL(const Lent&, const Results&);
 }
 
 // How a program sees it, how a header has it, and whether it is none of Bun's own.
@@ -96,6 +111,17 @@ static List typeOfText(std::string text, bool isHeader)
     Bun__StaticWeb__typeOfText(text, isHeader, { &list });
     return list;
 }
+// Of a text in ASCII. Undefined is a lack of memory.
+static Value typeInLowerCase(StringView text)
+{
+    std::span<Latin1Character> copy;
+    String lower = StringImpl::tryCreateUninitialized(text.length(), copy);
+    if (lower.isNull())
+        return {};
+    auto fill = [&](auto units) { std::ranges::transform(units, copy.data(), [](auto c) { return static_cast<Latin1Character>(toASCIILower(static_cast<char16_t>(c))); }); };
+    text.is8Bit() ? fill(text.span8()) : fill(text.span16());
+    return lower;
+}
 static String typeOfPath(std::string path)
 {
     List list;
@@ -103,11 +129,13 @@ static String typeOfPath(std::string path)
     return std::get<String>(list[0].held);
 }
 // The boundary, or else whether it is the type of a form.
-static Value formEncoding(std::string type)
+static Value formEncoding(StringView type)
 {
-    List list;
-    bool isOfForm = Bun__StaticWeb__formEncoding(type, { &list });
-    return list.empty() ? Value(isOfForm) : list[0];
+    return withUTF8(type, [](Lent text) {
+        List list;
+        bool isOfForm = Bun__StaticWeb__formEncoding(text, { &list });
+        return list.empty() ? Value(isOfForm) : list[0];
+    });
 }
 constexpr size_t usualForm = 48;
 // Undefined is a lack of memory.
@@ -115,21 +143,22 @@ static Value formPairs(Bytes input)
 {
     List list;
     list.reserve(usualForm);
-    return Bun__StaticWeb__formPairs(input, resultsOfForm(list)) ? ifComplete(std::move(list)) : Value();
+    return Bun__StaticWeb__formPairs(input, longResults(list)) ? ifComplete(std::move(list)) : Value();
 }
 // The same, or what is wrong.
 static Value formParts(Bytes input, std::string boundary)
 {
     List list;
     list.reserve(usualForm);
-    return Bun__StaticWeb__formParts(input, boundary, resultsOfForm(list)) ? ifComplete(std::move(list)) : list.back();
+    return Bun__StaticWeb__formParts(input, boundary, longResults(list)) ? ifComplete(std::move(list)) : list.back();
 }
 // Its type and its bytes, or nothing.
-static List contentOfDataURL(std::string href)
+static Value contentOfDataURL(StringView href)
 {
-    List list;
-    Bun__StaticWeb__contentOfDataURL(href, { &list });
-    return list;
+    return withUTF8(href, [](Lent text) {
+        List list;
+        return Bun__StaticWeb__contentOfDataURL(text, longResults(list)) ? ifComplete(std::move(list)) : Value();
+    });
 }
 
 // The name, or nothing.
@@ -208,7 +237,7 @@ static String formBoundary()
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(typeOfText), STATIC_NATIVE(typeOfPath), STATIC_NATIVE(formEncoding),
+    static constexpr Native natives[] = { STATIC_NATIVE(typeOfText), STATIC_NATIVE(typeInLowerCase), STATIC_NATIVE(typeOfPath), STATIC_NATIVE(formEncoding),
         STATIC_NATIVE(formPairs), STATIC_NATIVE(formParts), STATIC_NATIVE(formBoundary), STATIC_NATIVE(contentOfDataURL),
         STATIC_NATIVE(encodingOfLabel), STATIC_NATIVE(decoderOpen), STATIC_NATIVE(decoderClose), STATIC_NATIVE(decoderStep), STATIC_NATIVE(decoderUndo),
         STATIC_NATIVE(coderOpen), STATIC_NATIVE(coderClose), STATIC_NATIVE(coderStep) };

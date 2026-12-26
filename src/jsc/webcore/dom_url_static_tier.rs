@@ -83,3 +83,28 @@ pub fn change(part: u64, value: &WTFStringImplStruct) -> Option<NonNull<WTFStrin
         Some(current.string().into())
     })
 }
+
+pub fn id_of_query(query: &super::URLSearchParams) -> u32 {
+    query.static_id.0.get()
+}
+
+/// For a query that is given to a URL whose text already has it.
+pub fn forget_change(query: &super::URLSearchParams) {
+    query.has_changed.set(false);
+}
+
+/// About how many bytes a copy has.
+pub fn size_of_copy(url: Option<&super::DOMURL>, query: Option<&super::URLSearchParams>) -> usize {
+    url.map_or(0, |it| it.memory_cost())
+        + query.map_or(0, |it| it.memory_cost() + 64 * it.get_size() as usize)
+}
+
+/// For `followText` of `static_tier/bridge.h`.
+pub fn mark_copy(url: Option<&super::DOMURL>, query: Option<&super::URLSearchParams>, id: u32) {
+    if let Some(url) = url {
+        url.static_id.0.set(id);
+    }
+    if let Some(query) = query {
+        query.static_id.0.set(id);
+    }
+}

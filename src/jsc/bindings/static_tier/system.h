@@ -370,11 +370,14 @@ INLINE P last_href(void) {
   StringView text = *last_url;
   return LIKELY(text.is8Bit()) ? str_of_kept(*last_url) : str_narrowed(text.span16().data(), text.length());
 }
+static void forget_url(void) {
+  String other = "a:"_s;
+  last_url = Bun__StaticTier__parseURL(other.impl(), other.impl()), Bun__StaticTier__partOfURL(0);
+}
 // Passes on the result. The parser would keep a long URL until the next one has been parsed.
 INLINE P done_with_url(P result, u64 length_of_base = 0) {
-  if (!is_much((last_url ? last_url->length() : 0) + length_of_base)) return result;
-  String other = "a:"_s;
-  return last_url = Bun__StaticTier__parseURL(other.impl(), other.impl()), Bun__StaticTier__partOfURL(0), result;
+  if (is_much((last_url ? last_url->length() : 0) + length_of_base)) forget_url();
+  return result;
 }
 // Most URLs of the web are spelled as the parser would write them, but for the slash of an empty path. Null if that is not certain.
 static P url_as_given(P s) {
@@ -419,12 +422,18 @@ RARE void run_parser(size_t length, const std::function<void()>& parse) {
   EagerPurging eagerly(length);
   parse();
 }
-static P url_parse_fully(P text, P base, B has_base) {
+// This needs no copy.
+RARE B is_valid_url(P text, P base, B has_base) {
+  B is_valid = Bun__StaticTier__parseURL(view_of(text).toStringWithoutCopying().impl(), has_base ? text_of(base).impl() : 0);
+  return forget_url(), keep(P_V(text)), is_valid;
+}
+static P url_parse_fully(P text, P base, B has_base, B may_refuse = false) {
   // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
   B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
   if (is_lent) expect_memory(24ul * LEN(text));
   EagerPurging eagerly(LEN(text));
-  String given = is_lent ? view_of(text).toStringWithoutCopying() : text_of(text);
+  String given = is_lent ? view_of(text).toStringWithoutCopying() : UNLIKELY(LEN(text) > HUGE_TEXT) && may_refuse ? try_text_of(text) : text_of(text);
+  if (UNLIKELY(given.isNull())) return is_valid_url(text, base, has_base) ? EMPTY : 0;
   StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
   if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
   keep(P_V(text));
@@ -433,7 +442,7 @@ static P url_parse_fully(P text, P base, B has_base) {
   // No URL is empty, so that stands for one without room.
   return str_fits(last_url->length(), 0) ? last_href() : EMPTY;
 }
-static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base), LEN(base)); }
+static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base, lean.is_on), LEN(base)); }
 // Cuts a part out of the text, which the parser has written. Null for an origin that is not in it.
 static P url_cut(P href, u64 part) {
   enum { PROTOCOL, USERNAME, PASSWORD, HOST, HOSTNAME, PORT, PATHNAME, HASH, SEARCH };

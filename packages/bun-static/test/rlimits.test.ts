@@ -348,3 +348,90 @@ test.skipIf(!hasTier || isASAN)("without memory, decoders and forms throw, and a
     exitCode: 0,
   });
 });
+
+describe.skipIf(!hasTier || isASAN)("a long data: URL or MIME type throws until there is memory for it", () => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  const source = `import ${JSON.stringify(join(import.meta.dir, "scarcity/types-and-data-urls.mjs"))};`;
+  beforeAll(async () => void (cwd = await build(source, "--without=inference")), 600_000);
+  afterAll(() => cwd[Symbol.dispose]());
+  const SIZE = 2 ** 26;
+  test.each([
+    ["plain", SIZE],
+    ["base64", SIZE * 0.75],
+    ["sum", SIZE * 0.75],
+    ["escaped", SIZE / 2],
+    ["fragment", SIZE],
+    ["parameter", 1],
+    ["parameter-name", 1],
+    ["redirect", SIZE + 6],
+    ["blob", SIZE + 2],
+    ["header", SIZE + 2],
+    ["form", "b"],
+    ["file", SIZE + 2],
+    ["extension", SIZE + 2],
+  ])("%s", async (name, result) => {
+    expect(await run(cwd, "sh", "-c", 'ulimit -v 4194304 && exec ./main "$0"', name)).toEqual({
+      stdout: result + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+// The text would take the free end of the heap, and more. Each length is a little closer to the limit.
+test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that just does not fit", async () => {
+  using cwd = await build(
+    `const piece = Buffer.alloc(2 ** 18, "a").toString("latin1");
+    function sumOf(n) {
+      let text = "?";
+      while (n--) text += piece;
+      return text;
+    }
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    held.pop().transfer(0), Bun.gc(true);
+    let n = 800;
+    for (; n; n--)
+      try {
+        console.log(String(URL.canParse(sumOf(n))));
+        break;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    console.log(String([n > 128, n < 800, held.length > 0]));`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+    stdout: "false\ntrue,true,true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that it was cut from", async () => {
+  using cwd = await build(
+    `function pageWith(start) {
+      const bytes = Buffer.alloc(2 ** 25, "a");
+      return bytes.write(start), bytes.toString("latin1");
+    }
+    const held = [];
+    for (let n = 0; n < 40; n++)
+      held.push(
+        new URL(pageWith("data:,").slice(0, 22e5)),
+        await fetch(pageWith("data:," + "b".repeat(2000) + "#")),
+        await new Response("", { headers: { "content-type": pageWith("a/").slice(0, 2000) } }).blob(),
+      );
+    console.log(String([held.length, held[0].href.length, held[1].url.length, held[2].type.length]));
+    /(q)/.test("q");
+    await fetch("data:,a#b");
+    console.log(RegExp.$1);`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+    stdout: "120,2200000,2006,2000\nq\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

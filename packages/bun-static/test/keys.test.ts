@@ -102,3 +102,22 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
     300_000,
   );
 });
+
+// Two that are closer have the same first memo for every fourth layout, like Symbol.iterator and Symbol.toStringTag in util.inspect.
+test.skipIf(!hasTier)(
+  "the symbols of the image are a whole memo apart",
+  async () => {
+    using directory = tempDir("bun-static-keys", {});
+    await build("memos", `${directory}/main`, MODES.parts);
+    const file = Buffer.from(await Bun.file(`${directory}/main`).arrayBuffer());
+    // The header of an immortal symbol. The address of its description follows.
+    const header = Buffer.from([0x21, 0, 0, 0x80]);
+    const places: number[] = [];
+    for (let at = -1; (at = file.indexOf(header, at + 1)) >= 0;)
+      if (file[at + 7] === (isASAN ? 0x50 : 0x30)) places.push(at);
+    const distances = places.slice(1).map((at, n) => at - places[n]);
+    expect(distances.filter(bytes => bytes < 16)).toEqual([]);
+    expect(distances.filter(bytes => bytes === 16).length).toBeGreaterThan(5);
+  },
+  300_000,
+);

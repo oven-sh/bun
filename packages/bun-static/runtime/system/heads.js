@@ -120,12 +120,16 @@ class Address {
     return $prelude.withoutPart($prelude.withoutPart(this.href, 2), 1);
   }
   dropHash() {
-    this.href = $prelude.withoutPart(this.href, 7);
+    const { href } = this;
+    // A data: URL may be very long. If nearly all of it stays, this needs no copy.
+    const at = href.length > 1024 && href.startsWith("data:") && href[5] !== "/" ? href.indexOf("#") : -1;
+    this.href = at > 0.99 * href.length ? href.slice(0, at) : $prelude.withoutPart(href, 7);
   }
 }
+/** Null if it is not valid, and empty if there is no room for it. */
 function parseURL(text, base) {
   const href = $prelude.hrefFor(text, base);
-  return href ? new Address(href) : null;
+  return href ? new Address(href) : (href ?? null);
 }
 
 module.exports = {

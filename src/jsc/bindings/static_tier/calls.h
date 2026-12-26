@@ -194,6 +194,7 @@ OUTLINE B refuses_result(u32 number, Natives::Value& value) {
   // These may run as jobs, which cannot throw. A decoder has to be closed first.
   if (name == "fileJob" || name == "awaitJob" || name == "codecWhole" || name == "decoderStep") value = -ENOMEM;
   if (name == "subtleUse") value = String("OperationError:Out of memory"_s);
+  if (name == "contentOfDataURL" || name == "typeInLowerCase") return !fits_if_needed(size);
   return std::ranges::find(throwers, name) != std::end(throwers);
 }
 // A view that is too long for static code is the engine's. Only natives that send bytes of any length, and keep none, are lent those.

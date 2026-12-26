@@ -159,7 +159,12 @@ export class OpenImage extends ShapedImage {
     for (const o of this.inference.dynamic.array.statics)
       if (!this.#isOdd(o)) for (let p = o; (p = snapshot.prototypeOf(p));) this.#guarded.add(p);
     // The first call of Symbol.for looks at each of them.
-    for (const [o, c] of this.inference.objects) if (c.kind === "symbol") this.address(o);
+    for (const [o, c] of this.inference.objects) {
+      if (c.kind !== "symbol") continue;
+      this.address(o);
+      // Keys that are less than 16 bytes apart would push each other out of their first memo. See `first_memo` in dynamic.h.
+      this.reserve(16 - plan.layout(c).size);
+    }
   }
   /** As `put_element` and `dyn_set_prototype` would have found. */
   #isOdd(list: object) {

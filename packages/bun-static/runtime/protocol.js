@@ -165,6 +165,8 @@ const COMPARES_TLS_SOCKET =
   "\\bTLSSocket\\b((?<=\\bconstructor\\s*[!=]==?\\s*([^\\s;,]{1,60}\\.)?TLSSocket)|\\s*[!=]==?\\s*[\\w$.?]*\\.constructor\\b|\\.prototype(\\.isPrototypeOf\\b|\\s*[!=]=|(?![\\w.[])(?<=([!=]=\\s*|isPrototypeOf\\.call\\()([^\\s;,]{1,60}\\.)?TLSSocket\\.prototype)))";
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };
+/** What a URL or a query and its copy tell each other of. As in DOMURL.rs. The last two replace a long query. */
+const TextChange = { WHOLE: 0, APPEND: 1, DELETE: 2, DELETE_PAIR: 3, SET: 4, SORT: 5, NO_PAIRS: 6, PAIR: 7 };
 /** The key of the private symbol under which a function has the names of its results. */
 const PROMISIFY_KEY = "%promisify customPromisifyArgs";
 /** What a closed program answers to Op.FLAGS for an export: permanent data that seems writable, and yet takes no change. */

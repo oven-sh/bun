@@ -1685,7 +1685,8 @@ const SYSTEM = {
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
   namesZone: () => void $c_dyn_names_zone(),
   /** Bun's native code does not go by the members of URL, which a program may replace. */
-  hrefFor: (text, base) => parseURL(wellFormed(text), optionalText(base)),
+  hrefFor: (text, base) => parseURL(textOfURL(text), optionalText(base)),
+  withoutOwner: text => $c_str_excerpt(textOnly(text), 0, textOnly(text).length),
   partOfURL: (href, part) => partOfURL(textOnly(href), numberOnly(part) | 0),
   withoutPart: (href, part) => $c_url_part(textOnly(href), numberOnly(part) | 0, 1, ""),
   isPolluted: () => isPolluted(),

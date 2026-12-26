@@ -149,6 +149,11 @@ extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" WTF::StringImpl* Bun__StaticTier__parseURL(WTF::StringImpl* input, WTF::StringImpl* base);
 extern "C" WTF::StringImpl* Bun__StaticTier__partOfURL(uint64_t part);
 extern "C" WTF::StringImpl* Bun__StaticTier__changeURL(uint64_t part, WTF::StringImpl* value);
+extern "C" void Bun__StaticTier__markURL(void* url, void* query, uint32_t id);
+extern "C" size_t Bun__StaticTier__sizeOfURL(void* url, void* query);
+extern "C" uint32_t Bun__StaticTier__idOfQuery(void* query);
+extern "C" void Bun__StaticTier__forgetChangeOfQuery(void* query);
+JSC_DECLARE_CUSTOM_GETTER(jsURLPrototypeGetter_searchParams);
 extern "C" void Bun__StaticWasm__image(std::pair<const uint8_t*, size_t>* found);
 extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::pair<const uint8_t*, size_t>* found);
 extern "C" void mi_on_thread_idle() noexcept;
@@ -232,6 +237,7 @@ static bool (*isNamespace)(JSC::JSObject*);
 // Only an open program has this.
 static void (*noteSource)(const WTF::String&);
 static void (*noteDisposal)();
+static void (*noteChangedText)(const void* payload, uint32_t id, uint32_t kind, WTF::StringImpl* name, WTF::StringImpl* value, uint32_t pairs);
 static bool hasGraphs;
 static bool (*passTimer)(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*);
 // For a call of engine.js in the middle of other code, which may be about to read RegExp.$1.
@@ -716,6 +722,12 @@ extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame* frame, WTF::ASCIILite
     return likenessOf && passTimer && passTimer(frame, name, result);
 }
 
+extern "C" void Bun__StaticTier__noteChangedText(const void* payload, uint32_t id, uint32_t kind, WTF::StringImpl* name, WTF::StringImpl* value, uint32_t pairs)
+{
+    if (likenessOf && noteChangedText)
+        noteChangedText(payload, id, kind, name, value, pairs);
+}
+
 extern "C" void Bun__StaticTier__noteDisposal()
 {
     if (likenessOf && noteDisposal)
@@ -1021,6 +1033,7 @@ extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false;
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
+extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}
 extern "C" bool Bun__StaticTier__isNearLimit() { return false; }
 extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
 extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }

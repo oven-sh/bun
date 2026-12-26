@@ -1,6 +1,9 @@
 use std::borrow::Cow;
 
-use bun_collections::CaseInsensitiveAsciiStringArrayHashMap;
+use bun_alloc::AllocError;
+use bun_collections::CaseInsensitiveAsciiStringContext;
+use bun_collections::array_hash_map::ArrayHashContext as _;
+use bun_collections::hashbrown::HashTable;
 use bun_core::strings;
 
 use crate::is_token;
@@ -1644,34 +1647,50 @@ fn is_http_quoted_string_token(c: u8) -> bool {
 }
 
 /// https://fetch.spec.whatwg.org/#collect-an-http-quoted-string with extract-value, after the opening `"`.
-fn collect_quoted_string_value(input: &[u8], pos: &mut usize) -> Vec<u8> {
+fn collect_quoted_string_value(input: &[u8], pos: &mut usize) -> Result<Vec<u8>, AllocError> {
     let mut value = Vec::new();
     while *pos < input.len() {
-        let c = input[*pos];
+        let mut c = input[*pos];
         *pos += 1;
-        match c {
-            b'"' => return value,
-            b'\\' => {
-                if *pos < input.len() {
-                    value.push(input[*pos]);
-                    *pos += 1;
-                } else {
-                    value.push(b'\\');
-                }
-            }
-            _ => value.push(c),
+        if c == b'"' {
+            break;
         }
+        if c == b'\\' && *pos < input.len() {
+            c = input[*pos];
+            *pos += 1;
+        }
+        value.try_reserve(1).map_err(|_| AllocError)?;
+        value.push(c);
     }
-    value
+    Ok(value)
+}
+
+/// Whether `name` is new. Case does not count.
+fn add_name<'a>(seen: &mut HashTable<&'a [u8]>, name: &'a [u8]) -> Result<bool, AllocError> {
+    // The table uses both the lowest and the highest bits.
+    let hash_of =
+        |name: &&[u8]| u64::from(CaseInsensitiveAsciiStringContext.hash(name)) * 0x1_0000_0001;
+    let hash = hash_of(&name);
+    if seen
+        .find(hash, |it| it.eq_ignore_ascii_case(name))
+        .is_some()
+    {
+        return Ok(false);
+    }
+    seen.try_reserve(1, hash_of).map_err(|_| AllocError)?;
+    seen.insert_unique(hash, name, hash_of);
+    Ok(true)
 }
 
 /// https://mimesniff.spec.whatwg.org/#parse-a-mime-type then serialize; `None` for an invalid `type/subtype`.
-pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
+pub fn serialize_mime_type(input: &[u8]) -> Result<Option<Vec<u8>>, AllocError> {
     let input = strings::trim(input, HTTP_WHITESPACE);
-    let slash = strings::index_of_char_usize(input, b'/')?;
+    let Some(slash) = strings::index_of_char_usize(input, b'/') else {
+        return Ok(None);
+    };
     let type_ = &input[..slash];
     if !is_token(type_) {
-        return None;
+        return Ok(None);
     }
 
     let mut pos = slash + 1;
@@ -1681,15 +1700,16 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
     }
     let subtype = strings::trim_right(&input[subtype_start..pos], HTTP_WHITESPACE);
     if !is_token(subtype) {
-        return None;
+        return Ok(None);
     }
 
-    let mut out = Vec::with_capacity(input.len());
+    let mut out = Vec::new();
+    out.try_reserve_exact(input.len()).map_err(|_| AllocError)?;
     out.extend(type_.iter().map(u8::to_ascii_lowercase));
     out.push(b'/');
     out.extend(subtype.iter().map(u8::to_ascii_lowercase));
 
-    let mut seen = CaseInsensitiveAsciiStringArrayHashMap::<()>::new();
+    let mut seen = HashTable::new();
     while pos < input.len() {
         pos += 1; // consume ';'
         while pos < input.len() && HTTP_WHITESPACE.contains(&input[pos]) {
@@ -1708,7 +1728,7 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
         let value: Cow<'_, [u8]> = if pos < input.len() && input[pos] == b'"' {
             pos += 1;
-            let v = collect_quoted_string_value(input, &mut pos);
+            let v = collect_quoted_string_value(input, &mut pos)?;
             while pos < input.len() && input[pos] != b';' {
                 pos += 1;
             }
@@ -1727,15 +1747,21 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
 
         if !is_token(name)
             || !value.iter().all(|&c| is_http_quoted_string_token(c))
-            || seen.get_or_put(name).found_existing
+            || !add_name(&mut seen, name)?
         {
             continue;
         }
 
+        let quoting = match is_token(&value) {
+            true => 0,
+            false => 2 + strings::count_char(&value, b'"') + strings::count_char(&value, b'\\'),
+        };
+        out.try_reserve(";=".len() + name.len() + value.len() + quoting)
+            .map_err(|_| AllocError)?;
         out.push(b';');
         out.extend(name.iter().map(u8::to_ascii_lowercase));
         out.push(b'=');
-        if is_token(&value) {
+        if quoting == 0 {
             out.extend_from_slice(&value);
         } else {
             out.push(b'"');
@@ -1749,5 +1775,5 @@ pub fn serialize_mime_type(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    Some(out)
+    Ok(Some(out))
 }

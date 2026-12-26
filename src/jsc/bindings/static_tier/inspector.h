@@ -361,8 +361,9 @@ public:
     if (has_bit(gone, P_R(holder)) && b->shape < first_own()) return true;
     if (!(s->flags & UNIQUE)) return storage((P)&s->properties, 8ul * s->count, 8ul * s->count, false) && (keys(s), true);
     need(!has_bit(claimed, b->shape) || b->shape < HEAP, "a unique shape has two objects", b->shape), put_bit(claimed, b->shape, true);
-    if (s->index) storage((P)&s->index, 4, 4 * (shape_mask(s) + 1ul), s->index >= HEAP);
-    if (!storage((P)&s->properties, 8ul * s->count, 8ul * s->capacity, s->properties >= HEAP)) return false;
+    need(!s->shares_list || (s->index && s->count == s->capacity), "a shared list has spare room or no index", b->shape);
+    if (s->index) storage((P)&s->index, 4, 4 * (shape_mask(s) + 1ul), s->index >= HEAP && !s->shares_list);
+    if (!storage((P)&s->properties, 8ul * s->count, 8ul * s->capacity, s->properties >= HEAP && !s->shares_list)) return false;
     for (u32 n = 0; s->ascends && n < s->count; n++) need(goes_on_ascending(s, n, PROPERTIES(s)[n].key), "keys do not ascend");
     for (Property& p : std::span(PROPERTIES(s), s->count)) value((P)&p, p.key & 1 ? Key(0) : p.key);
     return keys(s), true;

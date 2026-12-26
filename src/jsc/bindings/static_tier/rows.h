@@ -25,50 +25,51 @@ INLINE Key key_at(V names, u64 n) {
   if (!(key & 1) && key != ELEMENT(names, n)) ELEMENT(names, n) = key;
   return key;
 }
-// The values get a cell of their own if that saves much of the rounding.
+// The values get a cell of their own if that saves much of the rounding. So do many, whose room would be lost if the row got another key.
 static V blank_row(R shape, u64 count, R prototype) {
-  if (LIKELY(10 * (usable_size(20) + usable_size(8 * count + !count)) > 9 * usable_size(20 + 8 * count))) return new_object(shape, count, with_all(0, 0, count), prototype);
-  P slots = alloc_blank(8 * count);
+  if (count < 8 && 10 * (usable_size(20) + usable_size(8 * count + !count)) > 9 * usable_size(20 + 8 * count)) return new_object(shape, count, with_all(0, 0, count), prototype);
+  u64 room = usable_size(8 * count) / 8;
+  P slots = alloc_blank(8 * room);
   V o = new_object(shape, 0, with(), prototype);
-  return set_slots(BODY(o), slots, count), o;
+  return set_slots(BODY(o), slots, room), o;
 }
 // Rows are many, so they share a shape even with more than MAX_LATE_KEYS. They earn all of its steps at once.
-RARE void vote_for_wide_row(V o) {
+RARE B earns_row_shape(V o) {
   std::span all(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count);
   Shape* s = (Shape*)R_P(REALM->empty_shape);
   u32 hash = 0;
   for (auto [key, _] : all) {
-    if (key & 1 || LEN(R_P(key)) > MAX_LASTING_LENGTH) return;
+    if (key & 1 || LEN(R_P(key)) > MAX_LASTING_LENGTH) return false;
     hash = std::rotl(hash, 9) ^ entry_hash(key);
   }
-  if (!earns_shape(s, all[0].key, hash)) return;
+  if (!earns_shape(s, all[0].key, hash)) return false;
   grants_steps = true;
   for (auto [key, _] : all) {
     if (key_on_heap(key) && !lasting_key(key)) add_lasting_key(R_P(key));
     if (!(s = transition(s, key, 0))) break;
   }
-  grants_steps = false, keep(o);
+  return grants_steps = false, keep(o), s;
 }
-// Whether the rows after this one can have its shape.
+// Whether the rows after this one can have its shape. If not, they have the same list.
 static B shares_shape(V o, u64 count) {
   Shape* s = SHAPE(BODY(o));
-  if (UNLIKELY(s->flags == UNIQUE) && s->count > MAX_LATE_KEYS && s->count <= MAX_SHARED_KEYS) vote_for_wide_row(o);
-  return !s->flags && s->count == count;
+  if (LIKELY(s->flags != UNIQUE)) return !s->flags && s->count == count;
+  if (s->count > MAX_UNINDEXED_KEYS && s->count <= MAX_SHARED_KEYS) earns_row_shape(o);
+  return share_list(BODY(o)), false;
 }
-// One that is too wide for that starts as a copy of the one before, which takes no spare room. Otherwise undefined.
+// A blank one with the list of the row before, if that is shared. Otherwise undefined.
 static V copy_of_last_row(V rows, u64 count) {
-  if (LIKELY(count <= MAX_SHARED_KEYS) || !rows || !LEN(rows)) return 0;
+  if (!rows || !LEN(rows)) return 0;
   V last = ELEMENT(rows, LEN(rows) - 1);
-  if (!is_record(last) || SHAPE(BODY(last))->count != count) return 0;
-  // A search makes it anew.
-  dealloc_unless_image(std::exchange(SHAPE(BODY(last))->index, 0));
-  V o = new_object(REALM->empty_shape, 0, with(), BODY(last)->proto);
-  return spread_dictionary(o, last, 0, 0) && SHAPE(BODY(o))->count == count ? o : 0;
+  if (!is_record(last) || !SHAPE(BODY(last))->shares_list || SHAPE(BODY(last))->count != count) return 0;
+  if (count <= MAX_SHARED_KEYS && earns_row_shape(last)) return 0;
+  P o = blank_dictionary(BODY(last)->proto, count);
+  return take_list(shape_of(o), SHAPE(BODY(last))), P_V(o);
 }
 // The first row shows whether the others can have its shape.
 OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
   u64 count = row.columns.size();
-  V o = new_object(REALM->empty_shape, room_for_record(count), with(), prototype);
+  V o = blank_row(REALM->empty_shape, count, prototype);
   for (u64 n = 0; n < count; n++) {
     V x = value_of_column(row.columns[n], how);
     if (!x) return 0;
@@ -227,7 +228,7 @@ struct SQLRows {
     u64 count = shape ? ((Shape*)R_P(shape))->count : cells.size(), at = 0;
     V o = shape ? blank_row(shape, count, object_prototype) : copy_of_last_row(rows, count);
     B has_keys = o;
-    if (!o) o = new_object(REALM->empty_shape, room_for_record(count), with(), object_prototype);
+    if (!o) o = blank_row(REALM->empty_shape, count, object_prototype);
     for (u64 n = 0; n < cells.size(); n++) {
       if (!ELEMENT(names, n)) continue;
       V x = value_of(cells[n]);

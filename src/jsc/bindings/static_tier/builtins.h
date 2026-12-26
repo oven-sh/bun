@@ -982,6 +982,7 @@ static void copy_dictionary(Body* to, const Body* from, u32 spare) {
     return begin_copy(to, P_R((P)shared), 0, count, 0), store_all(R_P(to->slots), R_P(from->slots), count);
   begin_copy(to, to->shape, 0, count, spare);
   Shape* s = make_unique(to);
+  if (UNLIKELY(source->shares_list)) return store_all(R_P(to->slots), R_P(from->slots), count), take_list(s, source);
   // Each capacity up to the next power of two has the same index.
   s->capacity = std::max(count + spare + 4, source->capacity <= 2 * count + 4 ? std::bit_floor<u32>(source->capacity) : 0);
   dealloc(R_P(std::exchange(s->properties, copy_properties(source, s->capacity)))), note_store(&s->properties), note_stores(PROPERTIES(s), 8 * count);
@@ -1051,7 +1052,7 @@ ONLY_COUNTED(spread, V to, V from, V except, V spare) {
 }
 OUTLINE V spread_again(V to, V from, V except, V spare) { return spread_counted(to, from, except, spare); }
 COUNTED(clone, V from, V spare) {
-  V to = new_object(REALM->empty_shape, spare + (is_record(from) ? i64_min(SHAPE(BODY(from))->count, MAX_SHARED_KEYS) : 0) ?: 4, with());
+  V to = new_object(REALM->empty_shape, spare + (is_record(from) && SHAPE(BODY(from))->count <= MAX_SHARED_KEYS ? SHAPE(BODY(from))->count : 0) ?: 4, with());
   return spread_counted(to, from, 0, spare), to;
 }
 OUTLINE V clone_instance(V from, V spare) {

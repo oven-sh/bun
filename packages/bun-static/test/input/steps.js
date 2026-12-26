@@ -117,10 +117,10 @@ const steps = {
   endAtChunk: () => process.stdin.once("data", steps.end),
   ignore: () => process.stdin.removeAllListeners("data"),
   async weighChunk() {
-    const weigh = () => (Bun.gc(true), process.memoryUsage().heapUsed);
-    const before = (weigh(), weigh());
     await (steps.feed(), steps.first());
-    log(Math.max(weigh() - before, 0) >> 10, "KB");
+    Bun.gc(true);
+    // "heapUsed" would count pages that are nearly empty, and their number depends on the layout.
+    log(process.memoryUsage().arrayBuffers >> 10, "KB");
   },
   endBeforeExit: () => process.once("beforeExit", steps.end),
   finishBeforeExit: () => process.once("beforeExit", () => (steps.feedBulk(), steps.end(), steps.wait())),

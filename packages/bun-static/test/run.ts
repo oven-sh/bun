@@ -21,7 +21,7 @@ const all = positionals.length
 const MINUTES: Record<string, number> = {
   parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3.5, system: 6, serve: 2, static: 2.5, peaks: 2.5, scarcity: 2, modules: 2,
   "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, calls: 1.5, pages: 1.5, prebuilt: 1.5, choice: 2,
-  full: 1.5,
+  full: 1.5, margins: 6, "found-system": 2, storage: 1.5, utilities: 1.5, dropped: 1.5,
 };
 const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
 // The longest that is left goes to the shard that has the least.
@@ -82,8 +82,22 @@ if (obstacle !== undefined) {
   process.exit(1);
 }
 
+// A job that Buildkite ends for its time reports nothing.
+let running = { file: files[0], since: performance.now() };
+function reportDelay() {
+  const seconds = Math.round((performance.now() - running.since) / 1000);
+  const left = files.length - files.indexOf(running.file) - 1;
+  report(
+    `test/${running.file}`,
+    `error: the job is almost out of time, ${seconds} s into this file, with ${left} more`,
+  );
+}
+const minutesOfJob = Number(process.env.BUILDKITE_TIMEOUT);
+if (minutesOfJob) setTimeout(reportDelay, (minutesOfJob - 3) * 60_000 - performance.now()).unref();
+
 const failed: string[] = [];
 for (const file of files) {
+  running = { file, since: performance.now() };
   const output = await failureOf(`test/${file}`, "test", "--timeout=900000", `--max-concurrency=${concurrency}`);
   if (output === undefined) continue;
   failed.push(file);

@@ -114,11 +114,11 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
 static void purge_surplus(u64 used, u32 reason) {
   static u64 trough, surplus;
   constexpr u64 most = (48 << 20) / PAGE;
-  // After that, the faults would take under 5% of the time.
+  // After that, the faults would take under 5% of the time. More pages do not wait any longer than so many.
   auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * i64_min(surplus, most); };
   if (surplus && (reason & (ON_REQUEST | TIGHTLY) || MonotonicTime::now() > refill_deadline)) surplus = 0, stop_refilling();
-  if (surplus && used > trough + surplus * 3 / 4) refilled_pages = i64_min(surplus, most), wait();
-  if (is_purge_due()) trough = state.used_pages, surplus = dirty_pages, refilled_pages = 0, wait(), purge();
+  if (surplus && used > trough + surplus * 3 / 4) refilled_pages = surplus, wait();
+  if (is_purge_due()) trough = pages_in_use(), surplus = dirty_pages + dirty_pages_outside(), refilled_pages = 0, wait(), purge_all();
 }
 // See "grace".
 static void sys_hurry(B is_awaited) {

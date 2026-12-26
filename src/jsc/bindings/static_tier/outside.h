@@ -127,7 +127,7 @@ struct Outside {
       errno = error;
     }
   }
-  void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes()) purge(); }
+  void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes() + (i64)(refilled_pages * PAGE)) purge(); }
   // As "purge_unneeded" does for pages, before a collection frees more.
   u64 least_dirty = 0, rounds = 0;
   MonotonicTime since;
@@ -189,6 +189,7 @@ struct Outside {
 NO_ROOT Outside* outside;
 INLINE B is_outside(const void* p) { return UNLIKELY(outside) && outside->has(p); }
 INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty_bytes() / PAGE : 0; }
+static void purge_all(void) { if (purge(); outside) outside->purge(); }
 
 // A cell is quicker to get than a block, so short ones wait until the heap is larger still.
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;

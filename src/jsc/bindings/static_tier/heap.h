@@ -261,7 +261,8 @@ PROCESS_VARIABLES
 static u64 refilled_pages;
 static MonotonicTime refill_deadline;
 KEPT_VARIABLES
-INLINE B is_purge_due(void) { return dirty_pages > most_dirty_bytes() / PAGE + refilled_pages; }
+INLINE u64 dirty_pages_outside(void);
+INLINE B is_purge_due(void) { return dirty_pages + HAS_PARTS * dirty_pages_outside() > most_dirty_bytes() / PAGE + refilled_pages; }
 INLINE void collect_before(u64 bytes) {
   if (bytes > MAX_SMALL) collect_for(bytes);
 }
@@ -295,7 +296,8 @@ RARE void purge(u64 count = dirty_pages) {
   dirty_pages = left;
   if (UNLIKELY(lean.is_on) && !is_collecting) vacate_surplus();
 }
-static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge(); }
+static void purge_all(void);
+static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge_all(); }
 // A large cell that fits no hole takes fresh pages, and so do bytes outside. The holes are given back before that makes a new peak.
 static void limit_peak(void) {
   static u64 peak;
@@ -600,7 +602,7 @@ OUTLINE void free_pages(u64 start, u64 count) {
   if (STRESSING) return close_pages(start, count);
   memset(page_state + start, DIRTY, count);
   if (!is_collecting) for (u32 n = 0; n < std::size(first_fits); n++) first_fits[n] = std::min(first_fits[n], std::max<u32>(start - n, first_own_page));
-  if (dirty_pages += count; !is_collecting && is_purge_due()) purge();
+  if (dirty_pages += count; !is_collecting && is_purge_due()) purge_all();
 }
 
 // Cells. Sizes go in steps of 4 up to 64, then in four steps per doubling.

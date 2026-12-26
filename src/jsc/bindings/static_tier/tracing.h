@@ -1699,7 +1699,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_prebuilding || has_finished) frames_of_build.length -= std::ranges::remove_if(frames, [&](Address frame) { return m.is_dead(frame); }).size();
   else for (Address frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
-  u64 used_before = state.used_pages;
+  u64 used_before = pages_in_use();
   Usage usage = sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
   if (outside) count_outside(usage, new_outside);

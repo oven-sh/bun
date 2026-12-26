@@ -649,6 +649,13 @@ impl String {
             _ => &[],
         }
     }
+    #[inline]
+    fn ref_count(&self) -> Option<u32> {
+        match self.tag {
+            Tag::WTFStringImpl => Some(self.as_wtf().ref_count()),
+            _ => None,
+        }
+    }
     pub fn ensure_hash(&self) {
         if self.tag == Tag::WTFStringImpl {
             self.as_wtf().ensure_hash()
@@ -1622,7 +1629,7 @@ impl Utf8WithString {
     /// Whether `string` is WTF-backed and nothing else holds a ref to it.
     #[inline]
     pub fn has_one_ref(&self) -> bool {
-        self.string.tag == Tag::WTFStringImpl && self.string.as_wtf().ref_count() == 1
+        self.string.ref_count() == Some(1)
     }
 
     /// `(transcoded copy, string)`.

@@ -22,6 +22,15 @@ static JSValue known_value(V x) {
   if (is_array) downcast<StaticTierArray>(wrapper)->setKnownLength(LEN(x));
   return wrapper;
 }
+// Native code looks for each option that it knows. The program gives few of them, and has no key for those that it never mentions.
+static B surely_lacks(P o, const StringImpl& text) {
+  Shape* s = shape_of(o);
+  if (s->count > 32 || s->flags & (WATCHED | UNIQUE) || !isASCIIAlpha(text[0]) || equal(&text, "exports"_s)) return false;
+  return std::ranges::none_of(std::span(PROPERTIES(s), s->count), [&](Property p) {
+    P name = p.key & 1 ? nullptr : R_P(p.key);
+    return name && TAG(name) == STRING_TAG && LEN(name) == text.length() && std::ranges::all_of(std::views::iota(0u, text.length()), [&](u32 n) { return str_code(name, n) == text[n]; });
+  });
+}
 // Empty if it takes a request.
 static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
   InHeap in_heap;
@@ -37,8 +46,10 @@ static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
     return op == FLAGS_OP ? JSC::jsNumber(0) : known_value(ELEMENT(o, *n));
   }
   if (!is_array && (!is_record(o) || is_packed(V_P(o)) || is_declared(V_P(o)))) return {};
+  if (equal(text, "stack"_s) || equal(text, "lastIndex"_s)) return {};
+  if (op == LOOKUP_OP && !is_array && body_of(V_P(o))->proto == REALM->object && surely_lacks(V_P(o), *text)) return PART(Inherited)->putDirectIndex(BRIDGE.realm, 0, BRIDGE.realm->objectPrototype()), PART(Inherited);
   Key key = BRIDGE.atoms.get(text);
-  if (!key || own_key(key) != key || equal(text, "stack"_s) || equal(text, "lastIndex"_s)) return {};
+  if (!key || own_key(key) != key) return {};
   if (is_array && key == REALM->length_key) return op == FLAGS_OP ? JSValue() : JSC::jsNumber(LEN(o));
   Body* b = body_of(V_P(o));
   i64 n = shape_find(SHAPE(b), key);

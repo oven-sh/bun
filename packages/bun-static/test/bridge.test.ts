@@ -31,6 +31,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["realms", "open"],
     ["realms", "parts"],
     ["namespaces", "parts"],
+    ["missing", "parts"],
     ["network", "parts"],
     ["spelled", "open"],
     ["patches", "open"],

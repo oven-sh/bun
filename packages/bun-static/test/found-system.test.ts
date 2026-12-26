@@ -36,6 +36,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["promise-order-closed.js", ["--without", "system"]],
     ["slow-peers.js", ["--without", "inference"]],
     ["added-names.js", ["--without", "inference"]],
+    ["established.js", ["--without", "inference"]],
     ["descriptors.js", ["--without", "inference"]],
     ["native-environment.js", ["--without", "inference"]],
     ["native-environment.js", ["--without", "parts"]],

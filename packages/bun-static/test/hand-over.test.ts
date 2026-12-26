@@ -328,6 +328,22 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(await run([output, `${directory}/agent.cjs`])).toMatchObject({ lines: ["7", "7", "7", "7", "7"] });
   });
 
+  test("static code can exit although the engine has to allocate for that", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        process.on("exit", () => (console.log(process._exiting), (process.exitCode = 0)));
+        process.on(process.argv[2], () => {
+          require("node:vm").runInThisContext("delete process._exiting; Bun.gc(true)");
+          if (process.argv[2] === "uncaughtException") throw "again";
+        });
+        throw "first";`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference"]);
+    for (const event of ["uncaughtExceptionMonitor", "uncaughtException"])
+      expect(await run([output, event])).toMatchObject({ lines: ["true"] });
+  });
+
   test.each(["inference", "closed"])("the built-ins that it sends keep their identity without %s", async mode => {
     using directory = tempDir("bun-static-identities", {});
     const [source, output] = await build("identities.js", `${directory}`, `--without=${mode}`);

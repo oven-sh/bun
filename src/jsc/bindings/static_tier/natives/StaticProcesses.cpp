@@ -549,10 +549,13 @@ static void removeKeptListener(int index)
 // Static code emits "exit", so the engine must not.
 static void noteExiting()
 {
-    auto* process = defaultGlobalObject()->processObject();
-    auto& vm = process->vm();
-    process->m_isExiting = true;
-    process->putDirect(vm, JSC::Identifier::fromString(vm, "_exiting"_s), JSC::jsBoolean(true));
+    // The engine may allocate, which it cannot do on the program's stack.
+    onThreadStack([] {
+        auto* process = defaultGlobalObject()->processObject();
+        auto& vm = process->vm();
+        process->m_isExiting = true;
+        process->putDirect(vm, JSC::Identifier::fromString(vm, "_exiting"_s), JSC::jsBoolean(true));
+    });
 }
 extern "C" void Bun__setIsHandlingUncaughtException(void*, bool);
 static void noteHandling(bool isHandling) { Bun__setIsHandlingUncaughtException(defaultGlobalObject()->bunVM(), isHandling); }

@@ -138,6 +138,8 @@ function contextFor(options, isPrivate, mayServe, inUse) {
 function snapshotOf({ settings }, { ciphers, minVersion }) {
   const options = { __proto__: null };
   NAMES.forEach((name, n) => (options[name] = settings[n]));
+  for (const name of FILES)
+    if (options[name] && options[name][0] !== "/") options[name] = `${process.cwd()}/${options[name]}`;
   return { __proto__: null, ...options, ca: settings.at(-1) ? undefined : options.ca, ciphers, minVersion };
 }
 /** Whether the defaults that it has taken still hold. */

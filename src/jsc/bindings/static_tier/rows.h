@@ -16,6 +16,7 @@ static V value_of_column(const Databases::Column& c, u64 how) {
   }
   if (c.type == Type::Integer) return how & WITH_BIGINTS ? new_bigint(c.integer) : UNLIKELY(fabs((f64)c.integer) >= 0x1p53) && how & ONLY_EXACT ? 0 : i64_V(c.integer);
   if (c.type == Type::Float) return f64_V(purify(c.real));
+  if (c.size == 1 && isASCII(*c.bytes)) return P_V(str_unit(*c.bytes));
   return !c.size ? P_V(EMPTY) : str_fits(c.size, WIDE) ? P_V(str_decode(c.bytes, c.size)) : 0;
 }
 // A name that is its own key is found much faster the next time.
@@ -23,6 +24,46 @@ INLINE Key key_at(V names, u64 n) {
   Key key = key_of(ELEMENT(names, n));
   if (!(key & 1) && key != ELEMENT(names, n)) ELEMENT(names, n) = key;
   return key;
+}
+// The values get a cell of their own if that saves much of the rounding.
+static V blank_row(R shape, u64 count, R prototype) {
+  if (LIKELY(10 * (usable_size(20) + usable_size(8 * count + !count)) > 9 * usable_size(20 + 8 * count))) return new_object(shape, count, with_all(0, 0, count), prototype);
+  P slots = alloc_blank(8 * count);
+  V o = new_object(shape, 0, with(), prototype);
+  return set_slots(BODY(o), slots, count), o;
+}
+// Rows are many, so they share a shape even with more than MAX_LATE_KEYS. They earn all of its steps at once.
+RARE void vote_for_wide_row(V o) {
+  std::span all(PROPERTIES(SHAPE(BODY(o))), SHAPE(BODY(o))->count);
+  Shape* s = (Shape*)R_P(REALM->empty_shape);
+  u32 hash = 0;
+  for (auto [key, _] : all) {
+    if (key & 1 || LEN(R_P(key)) > MAX_LASTING_LENGTH) return;
+    hash = std::rotl(hash, 9) ^ entry_hash(key);
+  }
+  if (!earns_shape(s, all[0].key, hash)) return;
+  grants_steps = true;
+  for (auto [key, _] : all) {
+    if (key_on_heap(key) && !lasting_key(key)) add_lasting_key(R_P(key));
+    if (!(s = transition(s, key, 0))) break;
+  }
+  grants_steps = false, keep(o);
+}
+// Whether the rows after this one can have its shape.
+static B shares_shape(V o, u64 count) {
+  Shape* s = SHAPE(BODY(o));
+  if (UNLIKELY(s->flags == UNIQUE) && s->count > MAX_LATE_KEYS && s->count <= MAX_SHARED_KEYS) vote_for_wide_row(o);
+  return !s->flags && s->count == count;
+}
+// One that is too wide for that starts as a copy of the one before, which takes no spare room. Otherwise undefined.
+static V copy_of_last_row(V rows, u64 count) {
+  if (LIKELY(count <= MAX_SHARED_KEYS) || !rows || !LEN(rows)) return 0;
+  V last = ELEMENT(rows, LEN(rows) - 1);
+  if (!is_record(last) || SHAPE(BODY(last))->count != count) return 0;
+  // A search makes it anew.
+  dealloc_unless_image(std::exchange(SHAPE(BODY(last))->index, 0));
+  V o = new_object(REALM->empty_shape, count, with(), BODY(last)->proto);
+  return spread_dictionary(o, last, 0, 0) && SHAPE(BODY(o))->count == count ? o : 0;
 }
 // The first row shows whether the others can have its shape.
 OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
@@ -33,12 +74,13 @@ OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
     if (!x) return 0;
     put_member(o, (key_at(names, n), ELEMENT(names, n)), x);
   }
-  if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == count && count <= MAX_LATE_KEYS) row.shape = word_for(P_R((P)s));
+  if (shares_shape(o, count)) row.shape = word_for(P_R((P)SHAPE(BODY(o))));
   return o;
 }
 // Unless it is a list, it has the prototype of the model. "names" is an array in which this keeps those of the columns.
 // If a column is too large, that is undefined WITHOUT_HUGE, and otherwise the row is.
-static V make_row(i64 statement, u64 how, V names, V model) {
+// The last of "earlier" is one that this has just made.
+static V make_row(i64 statement, u64 how, V names, V model, V earlier = 0) {
   Databases::Row* row = Databases::rowOf(statement);
   RELEASE_ASSERT(row);
   u64 count = row->columns.size();
@@ -49,9 +91,9 @@ static V make_row(i64 statement, u64 how, V names, V model) {
   }
   if (!is_record(model)) return 0;
   for (; LEN(names) < count; row->shape = 0) part_push(names, P_V(str_of(Databases::nameOfColumn(statement, LEN(names)))));
-  if (!row->shape) return record_by_names(*row, how, names, BODY(model)->proto);
-  RELEASE_ASSERT(((Shape*)R_P(address_for(row->shape)))->count == count);
-  V o = new_object(address_for(row->shape), count, with_all(0, 0, count), BODY(model)->proto);
+  RELEASE_ASSERT(!row->shape || ((Shape*)R_P(address_for(row->shape)))->count == count);
+  V o = row->shape ? blank_row(address_for(row->shape), count, BODY(model)->proto) : copy_of_last_row(earlier, count);
+  if (!o) return record_by_names(*row, how, names, BODY(model)->proto);
   for (u64 n = 0; n < count; n++) if (V x = value_of_column(row->columns[n], how); set_field(o, n, x), !x) return 0;
   return o;
 }
@@ -62,17 +104,18 @@ ONLY_COUNTED(sqlite_rows, V f, V id, V flags, V names, V model, V rows) {
   using Databases::Step;
   RELEASE_ASSERT(is_tagged(names, ARRAY_TAG, ARRAY_TAG) && (!rows || is_tagged(rows, ARRAY_TAG, ARRAY_TAG)));
   Callback scope(f);
+  V earlier = 0;
   for (i64 statement = V_i64(id), how = V_i64(flags);;) {
     Step step = Databases::takeStep(statement);
     if (step <= Step::End) return step == Step::End ? 1 : boolean(false);
-    if (step == Step::RowWithOtherNames) LEN(names) = 0;
+    if (step == Step::RowWithOtherNames) LEN(names) = 0, earlier = 0;
     // No handler will run, and a write that stayed on its row would keep the database locked.
     if (UNLIKELY(is_stopping())) return Databases::reset(statement), *throwing ? 0 : overflow_counted(0);
-    V row = *throwing ? 0 : make_row(statement, how, names, model);
+    V row = *throwing ? 0 : make_row(statement, how, names, model, earlier);
     if (!row) return 0;
     // For INSERT ... RETURNING, the reset is the commit.
     if (!rows) return how & ONE_ROW && !Databases::reset(statement) ? boolean(false) : row;
-    part_push(rows, row);
+    part_push(rows, row), earlier = rows;
   }
 }
 
@@ -136,6 +179,7 @@ struct SQLRows {
   }
   // Nothing reads a cell twice.
   static V text_of(StringImpl& text) {
+    if (text.length() == 1) return P_V(str_unit(text[0]));
     StringView view(text);
     if (!str_fits(text.length(), !text.is8Bit())) return 0;
     if (LIKELY(text.length() <= HUGE_TEXT) || !text.hasOneRef()) return P_V(str_of(view));
@@ -181,16 +225,18 @@ struct SQLRows {
   V record_of(std::span<const Cell> cells) {
     RELEASE_ASSERT(cells.size() == LEN(names));
     u64 count = shape ? ((Shape*)R_P(shape))->count : cells.size(), at = 0;
-    V o = shape ? new_object(shape, count, with_all(0, 0, count), object_prototype) : new_object(REALM->empty_shape, room_for_record(count), with(), object_prototype);
+    V o = shape ? blank_row(shape, count, object_prototype) : copy_of_last_row(rows, count);
+    B has_keys = o;
+    if (!o) o = new_object(REALM->empty_shape, room_for_record(count), with(), object_prototype);
     for (u64 n = 0; n < cells.size(); n++) {
       if (!ELEMENT(names, n)) continue;
       V x = value_of(cells[n]);
       if (!x) return 0;
-      if (shape) set_field(o, at, x);
+      if (has_keys) set_field(o, at, x);
       else put_member(o, (key_at(names, n), ELEMENT(names, n)), x);
       note(o, ELEMENT(names, n), cells[n]), at++;
     }
-    if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == at && at <= MAX_LATE_KEYS) shape = P_R((P)s);
+    if (!has_keys && shares_shape(o, at)) shape = P_R((P)SHAPE(BODY(o)));
     return o;
   }
   static bool add(void* context, const Cell* cells, size_t count) {

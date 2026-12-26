@@ -329,7 +329,7 @@ function reasonForSystem(source: string, plan: Plan, options: CompileOptions) {
   let use = trips.certainUse() ?? trips.certainServer();
   const library = () => wholeLibrary(options);
   if (!use || (trips.leaveRoomToCompute() && !trips.onlyQueries(library))) use = trips.lightServer(library);
-  if (!options.without?.includes("clients")) use ??= trips.busyClient();
+  use ??= trips.busyClient(() => systemLibrary(source, { without: options.without }));
   if (!use) return;
   return `a host API that would start the engine\n  in ${locate(plan, plan.inference.snapshot.source, use)}`;
 }

@@ -27,7 +27,7 @@ $&`,
   ],
   "internal/sql/pool": [
     ['$bindgen("Timer.bind.ts", "monotonicNowMs")', "() => $$prelude.clock(1)"],
-    ['$bindgen("jsc_hooks.bind.ts", "hotReloadGeneration")', "() => 0"],
+    ['$bindgen("jsc_hooks.bind.ts", "hotReloadGeneration")', "() => -1"],
   ],
   "internal/sql/postgres": [...PROMISES, [/\$bindgen\("postgres.bind.ts", "binding"\)/, 'require("./sql-postgres")']],
   "internal/sql/mysql": [[/\$bindgen\("mysql.bind.ts", "binding"\)/, 'require("./sql-mysql")']],

@@ -1,6 +1,6 @@
 // Bun.RedisClient: its URL and its options as in js_valkey.rs, over redis-clients.js and redis-commands.js.
 // A Bun.ModuleGraph closes the connections that belong to it, and only knows those of the engine.
-// Spelled: ^(?=[^]*?([bB]un\d*"?\)*\.(RedisClient|redis)\b|\} = (?<=\b(RedisClient|redis)\b.{4,200})(await [\w.]+\()?(globalThis\.)?Bun\b))(?![^]*?\b(ModuleGraph|__withoutClients)\b)
+// Spelled: ^(?=[^]*?([bB]un\d*"?\)*\??\.(RedisClient|redis)\b|(?:\.Bun;|"bun"\))(?<=(?<alias>\w+) ?= ?(?:globalThis\.Bun;|__module\("bun"\)))[^]*?\b\k<alias>\??\.(RedisClient|redis)\b|\} = (?<=\b(RedisClient|redis)\b.{4,200})(await [\w.]+\()?(globalThis\.)?Bun\b))(?![^]*?\b(ModuleGraph|__withoutClients)\b)
 const { invalidArgument, tlsOf } = require("./databases");
 const { codedError } = require("./errors");
 const { Client } = require("./redis-clients");
@@ -60,7 +60,7 @@ function tlsOption(given) {
     USUAL_FOR_TLS.some(name => options[name] && (name === "ca" || !Array.isArray(options[name])));
   if (!tls?.context || !isUsual) new ($inEngine("Bun.RedisClient"))("redis://localhost", { tls: given });
   if (tls?.context) given = require("./contexts").snapshotOf(tls.context, options);
-  return tls ? { ...tls, given } : { context: undefined, given: undefined };
+  return { ...tls, context: undefined, given: tls && given };
 }
 function settingsOf(address, given) {
   const { 0: text, 1: note } = address == null ? defaultURL() : [`${address}`, ""];

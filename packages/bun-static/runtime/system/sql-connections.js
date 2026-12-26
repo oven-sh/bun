@@ -3,6 +3,7 @@
 const { SecureChannel, codedError } = require("./channels");
 const {
   DISCONNECTED,
+  MAX_REPEATS,
   askAboutIdentity,
   callBack,
   define,
@@ -108,6 +109,7 @@ class Connection {
     const { host, port, path } = this.settings;
     const open = () => {
       (this.channel = this.#socket.channel).owner = this;
+      this.channel.repeats = MAX_REPEATS;
       this.open();
     };
     const close = () => this.failAs("CONNECTION_REFUSED", "Failed to connect");
@@ -156,13 +158,16 @@ class Connection {
     if (error && this.settings.tls.verifies) this.onHandshake(false, error);
   }
   onEvent() {}
-  onFailure() {}
+  onFailure(error) {
+    this.onHandshake(false, error);
+  }
   onEnd() {
     this.onClose();
   }
-  onClose() {
+  onClose(errno) {
     if (this.phase === READY) this.failAs("CONNECTION_CLOSED", "Connection closed");
-    else if (this.secure && !this.secure.hasOutcome) this.onHandshake(false, codedError("ECONNRESET", DISCONNECTED));
+    else if (this.secure && !this.secure.hasOutcome && !errno)
+      this.onHandshake(false, codedError("ECONNRESET", DISCONNECTED));
     else this.failAs("CONNECTION_FAILED", "Connection closed before the connection was established");
   }
   onDrain(errno) {

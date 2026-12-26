@@ -108,13 +108,14 @@ OUTLINE V with_items(V list, std::span<const u64> words) {
     u64 kind = (u8)*item, size = *item >> 8;
     V value;
     if (kind == Natives::Items::Number) value = f64_V(purify(std::bit_cast<f64>(item[1]))), size = sizeof *item;
+    else if (size == 1 && (kind == Natives::Items::Latin1 || kind == Natives::Items::UTF8) && isASCII((u8)item[1])) value = P_V(str_unit((u8)item[1]));
     else if (kind == Natives::Items::Latin1) value = P_V(str_of(std::span((const Latin1Character*)(item + 1), size)));
     else if (kind == Natives::Items::UTF8) value = P_V(size ? str_decode((const u8*)(item + 1), size) : EMPTY);
     else if (kind == Natives::Items::Null) value = 1;
     else if (kind == Natives::Items::Boolean) value = boolean(std::exchange(size, 0));
     else if (kind >= Natives::Items::LentBytes) value = value_of_lent((P)item[1], std::exchange(size, sizeof *item), kind == Natives::Items::LentUTF8);
     else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(BYTES_OF(value), item + 1, size);
-    else if (size == LEN(list) && size >= 4096) value = list, list = new_list(2), size = 0;
+    else if (size == LEN(list) && size >= 1 << 18) value = list, list = new_list(2), size = 0;
     else {
       RELEASE_ASSERT(size <= LEN(list));
       for (value = new_list(size); size; size--) part_push(value, ELEMENT(list, LEN(list) - size));

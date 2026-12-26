@@ -87,6 +87,7 @@ const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
 const CERTIFICATE = /\bcert(File)? *[:,}\n]/;
 const LOADS_SQLITE = /"(bun|node):sqlite"/;
 const IS_CLIENT = /^Bun\.(SQL|sql|postgres|RedisClient|redis)$/;
+const TAKES_CLIENT = /\b(SQL|sql|postgres|RedisClient|redis)\b.{0,200}\} = (globalThis\.)?Bun\b/;
 const READS_ROWS = /^(all|iterate)$/;
 const KEEPS_ROWS = /^(map|filter|slice|sort|toSorted|reverse|entries)$/;
 const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
@@ -239,8 +240,10 @@ export class Trips {
   }
 
   /** A use of Bun.SQL or Bun.redis in a program that may make many queries. In the engine, each takes several times AOT's time and memory. */
-  busyClient() {
-    const use = writtenIn(this.plan).find(i => i.node && this.#apisUsedIn(i).some(([, path]) => IS_CLIENT.test(path)));
+  busyClient(library: () => SystemLibrary) {
+    const namesClient = (i: Instr) =>
+      this.#apisUsedIn(i).some(([root, path]) => IS_CLIENT.test(path) || (root === "Bun" && TAKES_CLIENT.test(this.#source)));
+    const use = writtenIn(this.plan).find(i => i.node && namesClient(i));
     if (!use) return;
     const { inference, owner } = this.plan;
     const straightIn = (f: Instance) => f.instrs().filter(i => !loopsAround(i) || this.#entersOwnBody(i));
@@ -249,7 +252,31 @@ export class Trips {
     const repeated = this.#below(turns.flatMap(this.#callees));
     const mayRepeat = (i: Instr) => loopsAround(i) || repeated.has(owner.get(i)!) || !direct.has(owner.get(i)!);
     const mayAsk = (i: Instr) => i.op === "call" && this.#mayBeTrip(i);
-    if (this.#own.some(i => mayAsk(i) && mayRepeat(i))) return use;
+    if (!this.#own.some(i => mayAsk(i) && mayRepeat(i)) || this.#computesBesideQueries()) return;
+    if (library().members.some(path => IS_CLIENT.test(path))) return use;
+  }
+  /** Whether it repeats something that neither makes a query nor reads a row, even in a package or during the build. */
+  #computesBesideQueries() {
+    const written = writtenIn(this.plan).filter(i => i.node && !this.#entersOwnBody(i));
+    const withCalled = (instrs: Instr[]) => [
+      ...instrs,
+      ...[...this.#below(instrs.flatMap(this.#callees))].flatMap(f => (f.fn.prelude ? [] : f.instrs())),
+    ];
+    const staysHere = (instrs: Instr[]) => !withCalled(instrs).some(this.#mayBeTrip);
+    const loops = new Map<number, Instr[]>();
+    for (const i of written) for (const n of outward(i.node).filter(isLoop)) loops.getOrInsert(n.start, []).push(i);
+    for (const n of workIn(parse(this.#source)).filter(isLoop)) {
+      if (READS_ARGUMENTS.test(this.#source.slice(n.start, n.body.start))) continue;
+      const inside = loops.get(n.start) ?? [];
+      if (staysHere(inside)) return true;
+      // It may go over the same rows many times.
+      const nests = inside.some(i => isArithmetic(i) && outward(i.node).find(isLoop)!.start > n.start);
+      if (nests && !withCalled(inside).some(i => i.op === "call" && this.#mayBeTrip(i))) return true;
+    }
+    if (written.some(i => this.#recurs(i) && staysHere([i]))) return true;
+    const builtins = this.plan.instances.filter(f => f.fn.prelude);
+    const callbacks = builtins.flatMap(f => f.instrs().filter(loopsAround).flatMap(this.#writtenCallees));
+    return callbacks.some(f => staysHere(f.instrs()) && withCalled(f.instrs()).some(isArithmetic));
   }
   /** As an asynchronous function does. That call has the position of its last statement. */
   #entersOwnBody = (i: Instr) =>

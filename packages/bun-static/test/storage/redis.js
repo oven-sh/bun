@@ -113,6 +113,15 @@ for (const list of [["a", 1], ["b", first], ["a", first], ["a", second], [[1]], 
 await log("no subscriber", () => subscriber.get("a"));
 subscriber.close();
 
+await log("errors in a list", () => client.send("REPLY", ["*5\r\n-ERR a\r\n+b\r\n-ERR c\r\n-\r\n$1\r\n7\r\n"]));
+const most = await Promise.all(
+  Array.from({ length: 2 ** 14 + 9 }, (_, n) => (n === 2 ** 14 - 9 ? client.info("" + n) : client.get("" + n))),
+);
+console.log(
+  "most",
+  most.every((words, n) => +words[1] === n),
+);
+
 client.onconnect = (self, hello) => console.log("onconnect", self === client, shown(hello));
 client.onclose = function (error) {
   console.log("onclose", this === client, shown(error));

@@ -49,6 +49,12 @@ for (const url of URLS) {
     "many",
     async () => (await Promise.all(Array.from({ length: 200 }, (_, n) => sql`select ${n}`))).flat().length,
   );
+  {
+    await using one = new SQL(url, { max: 1 });
+    const many = Array.from({ length: 40 }, (_, n) => (n % 2 ? n : 0.5));
+    const both = () => Promise.all([0, 1].map(async () => (await one.unsafe("select ?", many)).statement));
+    await log("many parameters", () => both().then(([a, b]) => [a === b, a.string, a.types]));
+  }
   // A result that is cut off or has a wrong byte.
   for (let at = 0; at < 800; at += +process.argv[2] || 13) {
     settings.spoil = bytes =>

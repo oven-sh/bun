@@ -95,6 +95,14 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await promise).toMatch(/first[^]*second/);
   });
 
+  test("a pool that has never connected is collected", () =>
+    expectOutput(
+      `const pools = Array.from({ length: 100 }, () => new WeakRef(new Bun.SQL("postgres://localhost/a").options));
+      await Bun.sleep(1), Bun.gc(true);
+      console.log(pools.filter(pool => pool.deref()).length < 50);`,
+      "true\n",
+    ));
+
   test.each(['new Bun.SQL(":memory:")', "new Bun.RedisClient()"])("%s is the engine's on request", async source => {
     using directory = tempDir("bun-static-storage", { "main.mjs": source + ".close();" });
     const output = `${directory}/main`;

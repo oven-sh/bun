@@ -144,6 +144,14 @@ function startsWithCopy(text) {
   return false;
 }
 
+const MAX_LISTED_TYPES = 32;
+const compact = types =>
+  types.length <= MAX_LISTED_TYPES
+    ? types
+    : types.some(type => type >= 2 ** 16)
+      ? new Uint32Array(types)
+      : new Uint16Array(types);
+
 class Statement {
   described = [];
   /** The name, the type, the table and the number of each column. */
@@ -151,6 +159,7 @@ class Statement {
   #keys;
   description = undefined;
   /** A list of what the program has thrown at the name of a column. */
+  late = undefined;
   thrown = undefined;
 
   /** "declared" is as postgresEnqueue takes it. */
@@ -159,6 +168,7 @@ class Statement {
     this.declared = declared;
   }
   setFields(fields) {
+    this.late = undefined;
     this.fields = fields;
     this.#keys = this.description = undefined;
   }
@@ -171,6 +181,18 @@ class Statement {
     if (described.length) return n < described.length ? described[n] : TEXT_TYPE;
     const type = 2 * n < declared.length ? declared[2 * n] | (declared[2 * n + 1] << 8) : TEXT_TYPE;
     return type === ANY_TYPE ? UNSPECIFIED : type;
+  }
+}
+/** A description is rarely read. Until then, the text of the query only lasts as long as a result does. */
+class LateDescription {
+  #description;
+  #describer;
+
+  describer(string, types, fields) {
+    let describe = this.#describer?.deref();
+    if (!describe)
+      this.#describer = new WeakRef((describe = () => (this.#description ??= descriptionOf(string, types, fields))));
+    return describe;
   }
 }
 function descriptionOf(string, types, fields) {
@@ -418,7 +440,7 @@ class PostgresSQLConnection extends Connection {
       case NOTIFICATION:
         return event[2] && this.onnotification && callBack(this.onnotification, undefined, first, event[1]);
       case PARAMETERS:
-        return void (this.#requests[first].statement.described = event[1]);
+        return void (this.#requests[first].statement.described = compact(event[1]));
       case COLUMNS:
         return this.#onColumns(this.#requests[first], event[1]);
       case UNDECODABLE:
@@ -603,6 +625,9 @@ class PostgresSQLQuery extends Request {
   #describe() {
     const { query, statement } = this;
     const { described, fields } = statement;
+    // With many parameters, it would be the largest part of the statement.
+    if (statement.isNamed && described.length > MAX_LISTED_TYPES)
+      return this.describeLater((statement.late ??= new LateDescription()).describer(query, described, fields));
     if (statement.isNamed) return (statement.description ??= descriptionOf(query, described, fields));
     // A command without rows describes none.
     ((statement.described = []), statement.setFields([]));
@@ -618,7 +643,7 @@ class PostgresSQLQuery extends Request {
     const { target, rows } = this;
     this.target = this.rows = undefined;
     if (target) callBack(onResolve, this, target, rows, "", 0, true, null);
-    ((this.rows = undefined), (this.values = []));
+    ((this.rows = undefined), (this.values = []), (this.query = ""));
   }
   reject(error) {
     const { target } = this;

@@ -3,12 +3,21 @@ const { codedError } = require("./errors");
 const { noteSent } = require("./loop");
 const { contextFor } = require("./sockets");
 
+const MAX_REPEATS = 10;
 const DISCONNECTED = "Client network socket disconnected before secure TLS connection was established";
 
 const define = (o, key, value, enumerable = true) =>
   Object.defineProperty(o, key, { __proto__: null, value, writable: true, enumerable, configurable: true });
 const invalidArgument = message => codedError(TypeError, "ERR_INVALID_ARG_TYPE", message);
 const outOfMemory = () => new RangeError("Out of memory");
+
+/** Of a view or a buffer. */
+function bytesOf(x) {
+  const isDetached = $prelude.isHost(x) && (ArrayBuffer.isView(x) ? x.buffer : x)?.detached;
+  const bytes = isDetached ? "" : $readableBytes(x);
+  if (bytes === undefined) throw outOfMemory();
+  return bytes;
+}
 
 /** A connection outlives the request that made it, and its events belong to none. */
 function withoutContext(f, a, b) {
@@ -39,7 +48,7 @@ function inScope(f, self, args) {
   try {
     return Reflect.apply(f, self, args);
   } finally {
-    if (isOutermost) $prelude.runJobs();
+    if (isOutermost) ($sys.setContext(undefined), $prelude.runJobs());
     runsJobs = isOutermost;
   }
 }
@@ -64,6 +73,8 @@ function noteDial() {
   if (!hooks.hasDatabase) ((hooks.hasDatabase = true), hooks.mayCork?.());
 }
 
+const verifiesByDefault = () =>
+  $firstEnv.NODE_TLS_REJECT_UNAUTHORIZED !== "0" || !Object.hasOwn($firstEnv, "NODE_TLS_REJECT_UNAUTHORIZED");
 const isAbsentOr = (x, type) => x == null || typeof x === type;
 /** It has no context if an option is wrong, and may then be undefined. */
 function tlsOf(given, mayVerify) {
@@ -73,7 +84,8 @@ function tlsOf(given, mayVerify) {
   if (!isAbsentOr(serverName, "string") || serverName?.includes("\0")) return;
   if (!isAbsentOr(rejectUnauthorized, "boolean") || !isAbsentOr(checkServerIdentity, "function")) return;
   if (!isAbsentOr(ALPNProtocols, "string") && !$readableBytes(ALPNProtocols)) return;
-  const verifies = mayVerify && (rejectUnauthorized ?? $optionsIn(process.env).NODE_TLS_REJECT_UNAUTHORIZED !== "0");
+  if (options.requestCert !== undefined && typeof options.requestCert !== "boolean") return;
+  const verifies = mayVerify && (rejectUnauthorized ?? verifiesByDefault());
   return {
     context: contextFor(given),
     given: undefined,
@@ -104,7 +116,9 @@ function askAboutIdentity(check, name, secure) {
 
 module.exports = {
   DISCONNECTED,
+  MAX_REPEATS,
   askAboutIdentity,
+  bytesOf,
   callBack,
   define,
   inScope,

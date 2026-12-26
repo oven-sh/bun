@@ -1517,6 +1517,13 @@ const SYSTEM = {
     if (!x.length) return new Uint8Array(0);
     return attach(new Uint8Array(0), bufferOf(x), $c_bytes_offset(x, bufferOf(x).$$bytes), x.length * x.$$size);
   },
+  /** With the prototype and the frames of one that has just been made. */
+  errorLike(model, message) {
+    const error = $create($prototypeOf(model));
+    error.$$error = true;
+    error.$$frames = model.$$frames;
+    return ($c_dyn_put(error, "message", message, UNLISTED), error);
+  },
   copyOfRange(bytes, from, to) {
     // The range may end behind the bytes.
     const copy = allocZeroed(to - from);

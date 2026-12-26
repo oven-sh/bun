@@ -1,6 +1,6 @@
 // The methods of Bun.RedisClient, as in js_valkey_functions.rs. The checks come in the same order.
 // Each takes the client, its own "name" and the "wire" name of its command, and the arguments.
-const { invalidArgument, outOfMemory } = require("./databases");
+const { bytesOf, invalidArgument, outOfMemory } = require("./databases");
 const { codedError } = require("./errors");
 const { fulfilled, redisError } = require("./redis-clients");
 
@@ -44,9 +44,7 @@ function argumentOf(x) {
   if ($prelude.tellsItsLength(x)) return x;
   if (isText(x)) return `${x}`;
   if (!isBytes(x)) return $inheritsBlob(x) ? bytesOfBlob(x) : undefined;
-  const bytes = (ArrayBuffer.isView(x) ? x.buffer : x).detached ? "" : $readableBytes(x);
-  if (bytes === undefined) throw outOfMemory();
-  return bytes;
+  return bytesOf(x);
 }
 function add(client, x, method, field, expected) {
   const argument = argumentOf(x);
@@ -217,9 +215,7 @@ function textOf(bytes) {
 function channelOf(x, method) {
   const channel = argumentOf(x);
   if (channel === undefined) throw wrongType(method, "channel", "string");
-  return typeof channel === "string"
-    ? channel.toWellFormed()
-    : textOf(Buffer.concat([new Uint8Array(channel.buffer, channel.byteOffset, channel.byteLength)]));
+  return typeof channel === "string" ? channel.toWellFormed() : textOf(Buffer.from(new Uint8Array(channel).buffer));
 }
 function channelsOf(x, method) {
   if (!isList(x)) return [channelOf(x, method)];
@@ -267,7 +263,10 @@ function unsubscribe(client, { name, wire }, values) {
 const connect = client => client.connect(false);
 const close = client => void client.close();
 function duplicate(client) {
-  const other = require("./redis").clientWith(client.settings);
+  const settings = { ...client.settings };
+  // It reads the files anew.
+  if ($isObject(settings.tls)) settings.tls = { ...settings.tls, context: undefined };
+  const other = require("./redis").clientWith(settings);
   return client.isConnected ? other.connect(true) : fulfilled(other.wrapper);
 }
 

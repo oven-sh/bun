@@ -221,15 +221,24 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
     ]),
     ...Object.entries({
       "queries in a loop": "for (let k = 0; k < n; k++) await Bun.sql`select ${k}`;",
-      "queries in a callback": `import { SQL } from "bun"; const sql = n > 9 ? new SQL() : new SQL(":memory:");
+      "queries in a callback": `const { SQL } = Bun; const sql = n > 9 ? new SQL() : new SQL(":memory:");
         await Promise.all([n, 1].map(k => sql\`select \${k}\`));`,
-      "commands in a function": `import { redis } from "bun"; const get = key => redis.get(key);
+      "commands in a function": `const { redis } = Bun; const get = key => redis.get(key);
         for (let k = 0; k < n; k++) await get("a" + k);`,
       "commands in a handler": `const client = new Bun.RedisClient();
         Bun.serve({ fetch: async () => new Response(await client.get("a")) });`,
-    }).map(([what, source]): [string, string, string[], RegExp] => [
-      `that computes and has ${what} has it too`,
-      `${rolling(2)} console.log(rolls); if (n < 99) process.exit(); ${source}`,
+    }).flatMap(([what, source]): [string, string, string[], RegExp][] => [
+      [`with ${what} has it too`, `if (n < 99) process.exit(); ${source}`, [], /in parts.*would start the engine/],
+      [
+        `that computes and has ${what} stays closed`,
+        `${rolling(5)} console.log(rolls); if (n < 99) process.exit(); ${source}`,
+        [],
+        CLOSED,
+      ],
+    ]),
+    ...Object.entries({ "{ sql }": "sql", "* as all": "all.sql" }).map(([names, tag]): [string, string, string[], RegExp] => [
+      `with queries by ${names} has it too`,
+      `import ${names} from "bun"; if (n < 99) process.exit(); for (let k = 0; k < n; k++) await ${tag}.unsafe("select 1");`,
       [],
       /in parts.*would start the engine/,
     ]),

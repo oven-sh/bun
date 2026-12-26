@@ -3,6 +3,7 @@
 const { SecureChannel, codedError: tlsError } = require("./channels");
 const {
   DISCONNECTED,
+  MAX_REPEATS,
   askAboutIdentity,
   callBack,
   define,
@@ -33,7 +34,6 @@ const [LIST, RECORD, SERVER_ERROR, BIGINT, ERROR] = [0, 1, 2, 3, 4];
 /** Sent and Reason of client.rs. */
 const [BUFFERED, BATCHED] = [0, 1];
 const [REQUESTED, RETRIES_USED_UP] = [0, 2];
-const MAX_REPEATS = 10;
 /** About what the natives have for a client. */
 const SESSION_SIZE = 512;
 
@@ -47,6 +47,7 @@ const CODES = {
   InvalidResponseType: "INVALID_RESPONSE_TYPE",
   ServerError: "SERVER_ERROR",
 };
+const MAX_UNBATCHED = 2 ** 14;
 const BINARY_KEY =
   "The reply has a key that is not UTF-8 text, which an object cannot hold. error.reply has it as [key, value] pairs";
 const redisError = (code, message) => codedError(Error, "ERR_REDIS_" + code, message, "RedisError");
@@ -58,7 +59,12 @@ const valueOf = x => (Array.isArray(x) ? valueOfList(x) : x);
 function valueOfList(items) {
   switch (items.pop()) {
     case LIST:
-      for (let n = 0; n < items.length; n++) if (Array.isArray(items[n])) items[n] = valueOfList(items[n]);
+      for (let n = 0, error; n < items.length; n++) {
+        const item = items[n];
+        if (!Array.isArray(item)) continue;
+        if (item[item.length - 1] !== SERVER_ERROR) items[n] = valueOfList(item);
+        else items[n] = error = error ? $prelude.errorLike(error, item[0]) : valueOfList(item);
+      }
       return items;
     case RECORD: {
       const record = { __proto__: null };
@@ -170,10 +176,10 @@ class Dial {
   onEnd() {
     this.onClose();
   }
-  onClose() {
+  onClose(errno) {
     const { client, secure } = this;
     if (client.dial !== this) return;
-    if (!secure || secure.hasOutcome) return withJobs(() => client.closeSocket(false));
+    if (!secure || secure.hasOutcome || errno) return withJobs(() => client.closeSocket(false));
     // That is how a full server looks.
     const error = $withoutStack(define(tlsError("ECONNRESET", DISCONNECTED), "errno", 0));
     withJobs(() => inScope(client.failForNow, client, [error]));
@@ -385,8 +391,7 @@ class Client {
   /** Takes a string or bytes. */
   addArgument(x) {
     // The code of a later one could detach it.
-    if (typeof x !== "string" && !areInert(this.given))
-      x = Buffer.concat([new Uint8Array(x.buffer, x.byteOffset, x.byteLength)]);
+    if (typeof x !== "string" && x.length && !areInert(this.given)) x = new Uint8Array(x);
     $arrayPush((this.gathered ??= []), x);
   }
   #enqueue(name, reply) {
@@ -411,6 +416,8 @@ class Client {
     if (!promise) {
       const sent = this.#enqueue(name, reply);
       $arrayPush(this.#promises, (promise = $sys.pendingPromise()));
+      // In the output, a command takes a third of the room.
+      if (sent === BATCHED && (this.#promises.length - this.#first) % MAX_UNBATCHED === 0) $sys.redisBatch(this.id);
       if (sent === BATCHED) flushLater(this);
       else if (sent === BUFFERED) this.#flush();
     }

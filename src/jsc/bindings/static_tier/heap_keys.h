@@ -115,7 +115,10 @@ static struct { u32 step, count; } votes_for_steps[256];
 KEPT_VARIABLES
 // A heap that fills up gets some for free.
 static void charge_for_shape(u64 bytes) { (is_frugal && bytes_of_free_shapes < i64_min(state.used_pages * PAGE / 256, 2 << 20) ? bytes_of_free_shapes : bytes_of_late_shapes) += bytes; }
+// While steps are made that have been earned together.
+static B grants_steps;
 INLINE B earns_shape(Shape* from, Key key, u32 flags) {
+  if (UNLIKELY(grants_steps)) return true;
   if (from->count >= MAX_LATE_KEYS && flags != GAP && (from->has_heap_keys || key_on_heap(key))) return false;
   u32 step = (((u32)P_R((P)from) + flags) * 0x85ebca6b + entry_hash(key)) * 0x9e3779b1 >> 4, doublings = bytes_of_late_shapes / BYTES_PER_DOUBLING;
   auto &first = votes_for_steps[step >> 20], &second = votes_for_steps[step >> 12 & 255], &votes = first.step == step || (second.step != step && !first.count) ? first : second;

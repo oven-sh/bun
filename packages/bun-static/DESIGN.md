@@ -312,27 +312,6 @@ The input or the output of a program is often the largest thing in its memory, s
 
 A stored reference is 32 bits, and the image needs no relocation (`static_tier/layout.h`). Only [a heap that outgrows them](#the-upper-heap) leaves the low 4 GB.
 
-<<<<<<< HEAD
-| Address      | Contents                                                            |
-| ------------ | ------------------------------------------------------------------- |
-| `0x2f8b0000` | The runtime's large tables                                          |
-| `0x30000000` | The snapshot's heap, copied on write                                |
-| `0x38000000` | Machine code, and somewhere behind it the desk                      |
-| `0x45800000` | The cards of a program that traces                                  |
-| `0x47800000` | Allocator state, and the table of runtime functions                 |
-| `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
-| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
-||||||| d37daaf72e
-| Address      | Contents                                                            |
-| ------------ | ------------------------------------------------------------------- |
-| `0x2f8e0000` | The runtime's large tables                                          |
-| `0x30000000` | The snapshot's heap, copied on write                                |
-| `0x38000000` | Machine code, and somewhere behind it the desk                      |
-| `0x45800000` | The cards of a program that traces                                  |
-| `0x47800000` | Allocator state, and the table of runtime functions                 |
-| `0x49000000` | The program's stack, 64 MB. Objects on it need 32-bit addresses too |
-| `0x4d000000` | The heap, 2.8 GB. About 400 MB under AddressSanitizer               |
-=======
 | Address       | Contents                                                            |
 | ------------- | ------------------------------------------------------------------- |
 | `0x2e460000`  | The runtime's large tables                                          |
@@ -344,7 +323,6 @@ A stored reference is 32 bits, and the image needs no relocation (`static_tier/l
 | `0x5d800000`  | The heap, 2.5 GB. About 400 MB under AddressSanitizer               |
 | `0xfe000000`  | [Shared shapes](#long-strings), 32 MB                               |
 | `0x100000000` | The upper heap, up to 20 GB. It is not reserved                     |
->>>>>>> pr
 
 The executable and its embedded files have to end below these. They are reserved before any initializer runs, since the heap of libc may start among them.
 Under AddressSanitizer all of them lie between `0x4f000000` and 2 GB, and there is no upper heap. On ARM64, a call that cannot reach its callee goes through a jump in the middle (`src/parts/island.ts`).
@@ -1462,13 +1440,7 @@ loads and stores (`src/parts/audit.ts`) and one for its owners (`drops.ts`), and
 13. **An instruction that may reach a hook, an accessor or an entry is marked `"runs"`.** It ends every loan that a store could end, and may throw.
 14. **A cache keeps its prototype alive, and a watched shape is not reused** until every cache has been cleared.
 15. **No JavaScript of the engine runs while a message to the program is being written**, and nothing allocates in its heap on the program's stack.
-<<<<<<< HEAD
-16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped, and only `PROT_NONE` if a read wakes it (see "Dormant pages"). So there are no unreadable guard pages.
-||||||| d37daaf72e
-16. **Everything from `STACK_BOTTOM` to `HEAP_END` can be read.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
-=======
 16. **Everything from `STACK_BOTTOM` to `mapped_end()` can be read, and that never falls.** Hoisted loads rest on it. A page there may be read-only or given back with `madvise`, but never unmapped or `PROT_NONE`, so there are no unreadable guard pages.
->>>>>>> pr
 
 ## 12. Decisions, and what was rejected
 

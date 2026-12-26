@@ -667,11 +667,14 @@ OUTLINE Shape* make_unique(Body* b) {
 }
 // Whether it is likely to be of many wide objects that all get the same changes. See "Shared lists".
 INLINE B is_of_rows(const Shape* s) { return UNLIKELY(s->flags & UNIQUE ? s->shares_list : s->count >= MAX_LATE_KEYS && s->has_heap_keys); }
-// Before a change to the list of such a shape.
+// Before a change to a list that is shared.
 RARE void own_list(Body* b) {
-  if (Shape* s = make_unique(b); s->shares_list) s->properties = copy_properties(s, s->capacity += 4), s->index = 0, s->shares_list = false, note_store(&s->properties);
+  R copy = copy_properties(SHAPE(b), SHAPE(b)->count + 4);
+  Shape* s = SHAPE(b);
+  s->properties = copy, s->capacity = s->count + 4, s->index = 0, s->shares_list = false, note_store(&s->properties);
 }
-RARE void share_list_again(Body*);
+OUTLINE P share_list(Body*);
+OUTLINE B change_row(Body*, u32 n, Property), add_to_row(Body*, Property, V value);
 INLINE void watch(Body* b) {
   if (!(SHAPE(b)->flags & WATCHED)) make_unique(b)->flags |= WATCHED;
 }
@@ -700,11 +703,12 @@ template<typename Change> static void reconfigure(Body* b, u32 from, u32 to, Cha
     return (void)(b->shape = P_R((P)next));
   }
   B is_row = is_of_rows(s);
-  if (is_row) own_list(b);
+  if (is_row && to == from + 1 && PROPERTIES(s)[from].key && change_row(b, from, { PROPERTIES(s)[from].key, change(PROPERTIES(s)[from]) })) return;
   forget_tally(s = make_unique(b)), s->has_plain_names = false;
+  if (UNLIKELY(s->shares_list)) own_list(b);
   for (Property* p = PROPERTIES(s) + from; p < PROPERTIES(s) + to; p++)
     if (p->key) forget_key(s, p->key), p->flags = change(*p);
-  if (is_row) share_list_again(b);
+  if (is_row && to - from == s->count) share_list(b);
 }
 INLINE void set_slots(Body* b, P slots, u64 capacity) { b->slots = P_R(slots), b->room = capacity << 1 | 1, note_store(&b->slots); }
 INLINE P alloc_slots(Body* b, u64 capacity) { return UNLIKELY((u64)b < STACK_BOTTOM) ? alloc_blank(8 * capacity) : alloc(8 * capacity); }
@@ -799,11 +803,10 @@ OUTLINE P name_without_owner(P s) {
   return str_copy(copy, 0, s), EXTRA(copy) = EXTRA(s) & ~VIEW, copy;
 }
 INLINE B ascends(Key before, Key key) { return before && (!(before & 1) || (key & 1 && key > before)); }
-RARE void add_to_row(Body*, Key, V value, u32 flags);
 static void add_property(Body* b, Key key, V value, u32 flags) {
   Shape* s = SHAPE(b);
   Shape* next = !(s->flags & UNIQUE) && (is_atom(key) || key < 2 * 16 || ((HAS_PARTS || is_frugal) && !(key & 1))) && s->count < MAX_SHARED_KEYS ? transition(s, key, flags) : 0;
-  if (!next && is_of_rows(s) && is_atom(key)) return add_to_row(b, key, value, flags);
+  if (!next && is_of_rows(s) && is_atom(key) && add_to_row(b, { key, flags }, value)) return;
   if (!next && (s = make_unique(b), s->count == s->capacity)) grow_properties(b);
   if (b->room >> 1 <= s->count) grow_slots(b);
   SLOT(b, s->count) = value;
@@ -871,13 +874,12 @@ static void remove_property(Body* b, u32 n) {
     return finish_removal(b, n, next);
   }
   if (Shape* next = shape_with_gap(SHAPE(b), n)) return finish_removal(b, n, next);
-  B is_row = is_of_rows(SHAPE(b));
-  if (is_row) own_list(b);
+  if (is_of_rows(SHAPE(b)) && change_row(b, n, {})) return;
   Shape* s = make_unique(b);
+  if (UNLIKELY(s->shares_list)) own_list(b);
   forget_key(s, PROPERTIES(s)[n].key);
   if (tally.of == s && n < tally.walked) tally.listed -= is_listed_name(PROPERTIES(s)[n]);
   PROPERTIES(s)[n] = {}, s->ascends = s->has_plain_names = false;
-  if (is_row) share_list_again(b);
 }
 
 // Objects
@@ -975,57 +977,108 @@ OUTLINE void destroy_shape(Shape* s) {
 // Their unique shapes then have the same list of properties and the same index, which only the collector frees.
 // Such a list has no spare room, so "grow_properties" comes before any new key. A key may be replaced in place by one with the same text.
 
+// Of a unique shape.
 static void take_list(Shape* s, const Shape* from) {
-  dealloc_unless_image(std::exchange(s->properties, from->properties)), note_store(&s->properties);
-  dealloc_unless_image(std::exchange(s->index, from->index)), note_store(&s->index);
+  if (!s->shares_list) dealloc_unless_image(s->properties), dealloc_unless_image(s->index);
+  s->properties = from->properties, s->index = from->index, note_store(&s->properties), note_store(&s->index);
   s->capacity = s->count = from->count, s->has_heap_keys = from->has_heap_keys, s->ascends = false, s->shares_list = true;
 }
 // It has a unique shape with no keys yet, and so many slots that are undefined.
 static P blank_dictionary(R proto, u32 count) {
   P o = dyn_object(REALM->empty_shape, proto, 0);
-  return make_unique(body_of(o)), set_slots(body_of(o), alloc_blank(8ul * count), count), o;
+  u64 room = usable_size(8ul * count) / 8;
+  return make_unique(body_of(o)), set_slots(body_of(o), alloc_blank(8 * room), room), o;
 }
-// An object that the program never sees. It keeps a copy of the list and its keys for the next rows.
-static P new_list_holder(const Shape* from) {
-  P o = blank_dictionary(0, from->count);
-  R list = copy_properties(from, from->count);
+
+// The holder is an object that the program never sees. It keeps a list and its keys for the next rows.
+// That is the one of `from`, a shared shape or list, with another property at the position. With no `from`, it is found by its contents.
+// The table keeps `from` too, so that the address is not reused. The hash is too small to look like one.
+struct HeldList { R holder, from; u32 position, hash; };
+constexpr u32 MAX_HELD_LISTS = 256, MAX_HELD_BYTES = 2 << 20;
+// When it is full, it starts anew. `latest` is for rows.h.
+static struct { R table, latest; u32 count, bytes; } held_lists;
+// Where it is, or would go.
+INLINE HeldList& place_of_list(u32 hash, auto is_it) {
+  if (UNLIKELY(!held_lists.table)) held_lists.table = P_R(alloc_blank(2 * MAX_HELD_LISTS * sizeof(HeldList)));
+  for (u32 at = hash >> 16;; at++)
+    if (HeldList& held = ((HeldList*)R_P(held_lists.table))[at % (2 * MAX_HELD_LISTS)]; !held.holder || (held.hash == hash && is_it(held))) return held;
+}
+// As "earns_shape". An object that does not get the list has its own from then on, so it only votes once.
+NO_ROOT struct { u32 hash, count; } votes_for_lists[256];
+static B earns_list(u32 hash, u32 price) {
+  auto &first = votes_for_lists[hash >> 20], &second = votes_for_lists[hash >> 12 & 255], &votes = first.hash == hash || (second.hash != hash && !first.count) ? first : second;
+  if (votes.hash != hash && votes.count) return votes.count--, false;
+  if (votes.hash = hash; ++votes.count < (STRESSING ? 1 + !(hash % 4) : price)) return false;
+  return votes.count = 0, true;
+}
+// A holder for a copy of the list, with that property at a position that may be the next. Null if it is too large.
+RARE P hold_list(const Body* b, HeldList held, Property changed) {
+  u32 count = std::max(SHAPE(b)->count, held.position + 1);
+  u64 bytes = 48ul * count;
+  for (auto [key, _] : std::span(PROPERTIES(SHAPE(b)), SHAPE(b)->count))
+    if (P text = R_P(key); key_on_heap(key) && TAG(text) == STRING_TAG)
+      bytes += (u64)LEN(EXTRA(text) & VIEW && !is_rope(text) && OWNER(text) >= HEAP ? R_P(OWNER(text)) : text) << IS_WIDE(text);
+  if (bytes > MAX_HELD_BYTES) return 0;
+  P o = blank_dictionary(0, count);
+  R list = copy_properties(SHAPE(b), count);
   Shape* s = shape_of(o);
-  dealloc(R_P(std::exchange(s->properties, list))), note_store(&s->properties), note_stores(PROPERTIES(s), 8ul * from->count);
-  s->capacity = s->count = from->count, s->has_heap_keys = from->has_heap_keys, s->ascends = false;
-  return search_shape_fully(s, REALM->length_key), shape_of(o)->shares_list = true, o;
+  dealloc(R_P(std::exchange(s->properties, list))), PROPERTIES(s)[held.position] = changed, note_store(&s->properties), note_stores(PROPERTIES(s), 8ul * count);
+  s->capacity = s->count = count, s->has_heap_keys = SHAPE(b)->has_heap_keys, s->ascends = false;
+  search_shape_fully(s, REALM->length_key), s->shares_list = true;
+  if (held_lists.count == MAX_HELD_LISTS || held_lists.bytes + bytes > MAX_HELD_BYTES) held_lists = {};
+  held_lists.count++, held_lists.bytes += bytes, held.holder = P_R(o);
+  return note_stores(&(place_of_list(held.hash, [](HeldList&) { return false; }) = held), sizeof held), o;
 }
-constexpr u32 MAX_HELD_KEYS = 1 << 14;
-static R list_holders[256];
-NO_ROOT struct { u32 count, keys, hashes[std::size(list_holders)]; } held_lists;
-// Of a unique shape with a list of its own.
-OUTLINE void share_list(Body* b) {
+INLINE B may_share_list(const Shape* s) { return s->count > MAX_UNINDEXED_KEYS && !(s->flags & (+IRREGULAR | EXOTIC | BUILTIN | DECLARED)) && !is_prebuilding; }
+INLINE B same_property(Property p, Property q) { return p.flags == q.flags && same_key(p.key, q.key); }
+// Of a unique shape. Returns the holder, or null if the list stays as it is.
+OUTLINE P share_list(Body* b) {
+  if (!may_share_list(SHAPE(b))) return 0;
   std::span all(PROPERTIES(SHAPE(b)), SHAPE(b)->count);
-  if (all.size() <= MAX_UNINDEXED_KEYS || SHAPE(b)->flags & (+IRREGULAR | EXOTIC | BUILTIN | DECLARED) || is_prebuilding) return;
   u32 hash = 0;
-  for (auto [key, flags] : all) hash = (std::rotl(hash, 9) + (key ? entry_hash(key) : 0) + flags) * 0x9e3779b1;
-  u32 n = std::find(held_lists.hashes, held_lists.hashes + held_lists.count, hash) - held_lists.hashes;
-  Shape* held = n < held_lists.count ? shape_of(R_P(list_holders[n])) : 0;
-  if (!held || !std::ranges::equal(all, std::span(PROPERTIES(held), held->count), [](Property p, Property q) { return p.flags == q.flags && same_key(p.key, q.key); })) {
-    if (n == std::size(list_holders) || held_lists.keys > MAX_HELD_KEYS) std::ranges::fill(list_holders, R(0)), n = held_lists.count = held_lists.keys = 0;
-    list_holders[n] = P_R(new_list_holder(SHAPE(b)));
-    held_lists.hashes[n] = hash, held_lists.count += n == held_lists.count, held_lists.keys += all.size();
-  }
-  take_list(SHAPE(b), shape_of(R_P(list_holders[n])));
+  for (auto [key, flags] : all) hash = std::rotl(hash, 9) + (key ? entry_hash(key) : 0) + flags;
+  hash = hash * 0x9e3779b1 >> 4;
+  auto is_it = [&](HeldList& held) {
+    Shape* s = shape_of(R_P(held.holder));
+    return !held.from && std::ranges::equal(all, std::span(PROPERTIES(s), s->count), same_property);
+  };
+  P holder = R_P(place_of_list(hash, is_it).holder) ?: earns_list(hash, 3) ? hold_list(b, { .hash = hash }, all[0]) : 0;
+  if (holder) take_list(SHAPE(b), shape_of(holder));
+  return holder;
 }
-// The other rows are likely to get the same change. But each takes a copy, so a row counts them in its `credit`.
-constexpr u32 MAX_SHARED_CHANGES = 16;
-RARE void share_list_again(Body* b) {
-  if (Shape* s = SHAPE(b); s->credit < MAX_SHARED_CHANGES) s->credit++, share_list(b);
+// The holder of the same list with that property at the position, or null. Its key is the one that is there, none, or an atom at the end.
+static P next_list(const Body* b, u32 n, Property p) {
+  Shape* s = SHAPE(b);
+  if (!may_share_list(s)) return 0;
+  R from = s->flags & UNIQUE ? s->properties : b->shape;
+  u32 hash = (((from.word + p.flags) * 0x85ebca6b + n) * 0x85ebca6b + p.key.word) * 0x9e3779b1 >> 4;
+  auto is_it = [&](HeldList& held) { return held.from == from && held.position == n && same_property(p, PROPERTIES(shape_of(R_P(held.holder)))[n]); };
+  return R_P(place_of_list(hash, is_it).holder) ?: earns_list(hash, 8) ? hold_list(b, { 0, from, n, hash }, p) : 0;
 }
-RARE void add_to_row(Body* b, Key key, V value, u32 flags) {
-  own_list(b);
-  if (u32 count = SHAPE(b)->count; b->room >> 1 <= count) {
-    P slots = alloc_slots(b, count + 3);
+// Gives a property other flags, or removes it. After false, the caller has to do that.
+OUTLINE B change_row(Body* b, u32 n, Property p) {
+  P holder = next_list(b, n, p);
+  if (!holder) return false;
+  Shape* s = make_unique(b);
+  forget_key(s, PROPERTIES(s)[n].key), forget_tally(s), s->has_plain_names = false;
+  return take_list(s, shape_of(holder)), true;
+}
+// The same for a new atom.
+OUTLINE B add_to_row(Body* b, Property p, V value) {
+  u32 count = SHAPE(b)->count;
+  P holder = next_list(b, count, p);
+  if (!holder) return false;
+  Shape* s = make_unique(b);
+  if (b->room >> 1 <= count) {
+    u64 room = usable_size(8ul * count + 8) / 8;
+    P slots = alloc_slots(b, room);
     copy_bytes(slots, R_P(b->slots), 8ul * count);
     if (b->room & 1) dealloc(R_P(b->slots));
-    set_slots(b, slots, count + 3), forget_keys(SHAPE(b));
+    set_slots(b, slots, room), forget_keys(s);
   }
-  add_property(b, key, value, flags), share_list_again(b);
+  SLOT(b, count) = value, take_list(s, shape_of(holder)), s->has_plain_names = false;
+  if (s->name == ASCENDING) s->name = 0;
+  return check_guard(b, p.key), forget_key(s, p.key), true;
 }
 
 OUTLINE void make_lazy(P f, u32 n) {

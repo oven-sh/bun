@@ -44,6 +44,19 @@ const shown = (row, key) => [
 ];
 
 const db = new Database();
+// Columns that the program mentions, behind those of a shared shape. Such a row already has a shared list while it is made.
+for (const width of [128, 150, 240]) {
+  const columns = Array.from({ length: width }, (_, n) => `i as c${n}`);
+  const table = `(with t(i) as (select 1 union all select i + 1 from t where i < 500) select ${columns} from t)`;
+  db.query(`select * from ${table}`).all();
+  for (const tail of [["total"], ["total", "added"], ["total", `d${width}`, "more"], [..."abcdefghijklmnopqrst"]]) {
+    const rows = db.query(`select *, ${tail.map(name => `c1 as ${name}`)} from ${table} limit 5`).all();
+    delete rows[1].c1;
+    rows[2].most = db.query(`select *, 1 from ${table}`).values().length;
+    console.log(width, Bun.hash(JSON.stringify(rows.map(row => shown(row, "total")))));
+  }
+}
+
 for (const width of [9, 30, 128, 150, 240, 300])
   // No shared shape has a name as long as that.
   for (const first of ["c0", "c".repeat(100), 1000]) {
@@ -51,7 +64,8 @@ for (const width of [9, 30, 128, 150, 240, 300])
     const query = db.query(
       `with t(i) as (select 1 union all select i + 1 from t where i < 50) select ${names.map(name => `'row ' || i as "${name}"`)} from t`,
     );
-    const rows = query.all().slice(-6);
+    const all = query.all();
+    const rows = all.slice(-6);
     let hash = 0n;
     for (let step = 1; step <= 60; step++) {
       const key = names[below(2) ? below(3) : width - 1 - below(3)];
@@ -60,5 +74,12 @@ for (const width of [9, 30, 128, 150, 240, 300])
       if (step % 6 === 0) hash = Bun.hash(JSON.stringify(rows.map(row => shown(row, key))), hash);
       if (step % 20 === 0) (await Bun.sleep(0), Bun.gc(true));
     }
+    // Once enough rows have had the same changes, they share the result.
+    let many = all.slice(0, -6);
+    for (let step = 0; step < 4; step++) {
+      const [change, key, start] = [CHANGES[[0, 3, 4, 5, 5, 8][below(6)]], names[below(width)], seed];
+      for (const row of (many = many.slice(0, -1))) ((seed = start), change(row, key));
+    }
+    hash = Bun.hash(JSON.stringify(all.slice(-14, -6).map(row => shown(row, "more"))), hash);
     console.log(width, hash);
   }

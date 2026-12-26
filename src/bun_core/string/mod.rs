@@ -1632,6 +1632,12 @@ impl Utf8WithString {
         self.string.ref_count() == Some(1)
     }
 
+    /// The size of `string` in its own encoding.
+    #[inline]
+    pub fn string_byte_len(&self) -> usize {
+        self.string.byte_slice().len()
+    }
+
     /// `(transcoded copy, string)`.
     pub fn into_parts(self) -> (Option<Vec<u8>>, String) {
         (self.utf8, self.string)

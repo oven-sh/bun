@@ -11064,3 +11064,41 @@ describe("the share of a short result's bytes that counts towards the next colle
     [`readlinkSync(loop)`, 0],
   ])("%s", expectShare);
 });
+
+it.concurrent.each([
+  `readFile("file", done)`,
+  `readFile("file", "utf8", done)`,
+  `readFile("file", { encoding: "utf8", buffer }, done)`,
+])("a large result does not outlive the next one: %s", async call => {
+  const size = 4 * 1024 * 1024;
+  using dir = tempDir("fs-large-result", { file: Buffer.alloc(size, "a") });
+  const script = `
+    const fs = require("fs");
+    globalThis.buffer = Buffer.alloc(${size});
+    const survivors = [];
+    const read = () => fs.${call};
+    function done(error) {
+      if (error) throw error;
+      survivors.push(Math.floor((process.memoryUsage().heapUsed - buffer.length) / ${size}));
+      if (survivors.length < 24) read();
+      else console.log(survivors.sort()[12]);
+    }
+    read();
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", script],
+    // `heapUsed` is then what survived a full collection that a result started.
+    env: {
+      ...bunEnv,
+      BUN_GC_TIMER_DISABLE: "1",
+      BUN_JSC_percentCPUPerMBForEdenTimer: "0",
+      BUN_JSC_percentCPUPerMBForFullTimer: "0",
+      BUN_JSC_useConcurrentGC: "0",
+      BUN_JSC_useGenerationalGC: "0",
+    },
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+});

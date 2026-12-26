@@ -152,7 +152,10 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
         map_over(from, size);
     }
     // Each page would fault once more, and not count towards the footprint until then.
-    super::populate(to, size);
+    if crate::Opt::ProbeMove.get() == 1 {
+        super::populate(to, size);
+    }
+    crate::report::warn(format_args!("moved"));
     true
 }
 

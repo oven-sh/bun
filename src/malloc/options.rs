@@ -70,6 +70,7 @@ options! {
     PurgeHolesMinInterval = 58, "purge_holes_min_interval", Number, 100;
     PurgeHolesLargeFloor = 60, "purge_holes_large_floor", KiB, 4096;
     PurgeHolesLargeFloorEpochs = 61, "purge_holes_large_floor_epochs", Number, 256;
+    ProbeMove = 62, "probe_move", Number, 1;
 }
 
 const OTHER_NAMES: [(&str, Opt); 6] = [

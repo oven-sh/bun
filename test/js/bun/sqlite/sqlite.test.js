@@ -597,6 +597,46 @@ describe("Database open mode from an options object", () => {
   );
 });
 
+describe("Database createPath", () => {
+  it.each([
+    ["new Database", (file, options) => new Database(file, options)],
+    ["Database.open", Database.open],
+  ])("%s creates missing parent directories on request", (_, open) => {
+    using dir = tempDir("sqlite-create-path", {});
+    const parent = path.join(String(dir), "nested", "data");
+    const file = path.join(parent, "test.sqlite");
+    expect(() => open(file, { createPath: false })).toThrow(expect.objectContaining({ code: "SQLITE_CANTOPEN" }));
+    expect(existsSync(parent)).toBe(false);
+
+    {
+      using db = open(path.relative(process.cwd(), file), { createPath: true });
+      db.run("CREATE TABLE t (value TEXT)");
+      db.run("INSERT INTO t VALUES ('persisted')");
+    }
+    using reopened = open(file, { readonly: true });
+    expect(reopened.query("SELECT value FROM t").get()).toEqual({ value: "persisted" });
+  });
+
+  it("validates createPath before creating anything", () => {
+    using dir = tempDir("sqlite-create-path", {});
+    const file = path.join(String(dir), "missing", "test.sqlite");
+    expect(() => new Database(file, { createPath: "true" })).toThrow(
+      'Expected the "createPath" option to be a boolean',
+    );
+    expect(readdirSync(String(dir))).toEqual([]);
+  });
+
+  it.each([{ readonly: true }, { readwrite: false }, { readwrite: true }, { create: false }])(
+    "rejects createPath without permission to create a database: %p",
+    options => {
+      using dir = tempDir("sqlite-create-path", {});
+      const file = path.join(String(dir), "missing", "test.sqlite");
+      expect(() => new Database(file, { ...options, createPath: true })).toThrow(TypeError);
+      expect(readdirSync(String(dir))).toEqual([]);
+    },
+  );
+});
+
 it("Database.open", () => {
   // in a folder which doesn't exist
   try {

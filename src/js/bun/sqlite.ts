@@ -28,6 +28,7 @@ interface Changes {
 interface DatabaseOptions {
   readonly?: boolean;
   create?: boolean;
+  createPath?: boolean;
   readwrite?: boolean;
   safeIntegers?: boolean;
   strict?: boolean;
@@ -387,6 +388,7 @@ class Database implements SqliteTypes.Database {
 
     var filename = typeof filenameGiven === "string" ? filenameGiven.trim() : ":memory:";
     var flags = constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE;
+    let createPath = false;
     if (typeof options === "object" && options) {
       if ("readOnly" in options) throw new TypeError('Misspelled option "readOnly" should be "readonly"');
 
@@ -401,6 +403,11 @@ class Database implements SqliteTypes.Database {
         flags = constants.SQLITE_OPEN_READONLY;
       } else if (!create && (create !== undefined || readwrite)) {
         flags = constants.SQLITE_OPEN_READWRITE;
+      }
+
+      createPath = Object.hasOwn(options, "createPath") && booleanOption(options, "createPath");
+      if (createPath && !(flags & constants.SQLITE_OPEN_CREATE)) {
+        throw new TypeError('"createPath: true" requires a mode that allows creating the database');
       }
 
       if (options.safeIntegers) {
@@ -422,12 +429,25 @@ class Database implements SqliteTypes.Database {
     try {
       this.#handle = SQL.open(anonymous ? ":memory:" : filename, flags);
     } catch (error) {
-      const isReadOnly = (flags & constants.SQLITE_OPEN_READONLY) !== 0;
-      // SQLite opens paths of the disk alone.
-      const file = isReadOnly ? findEmbeddedFile(filename) : undefined;
-      if (file === undefined) throw error;
-      this.#handle =
-        typeof file === "string" ? SQL.open(file, flags) : SQL.deserialize(file, constants.SQLITE_DESERIALIZE_READONLY);
+      if (flags & constants.SQLITE_OPEN_READONLY) {
+        const file = findEmbeddedFile(filename);
+        if (file === undefined) throw error;
+        this.#handle =
+          typeof file === "string"
+            ? SQL.open(file, flags)
+            : SQL.deserialize(file, constants.SQLITE_DESERIALIZE_READONLY);
+      } else if (
+        createPath &&
+        (error as SqliteTypes.SQLiteError).code === "SQLITE_CANTOPEN" &&
+        // SQLite can interpret file: URIs differently from filesystem paths.
+        !filename.startsWith("file:")
+      ) {
+        const parent = require("node:path").dirname(filename);
+        require("node:fs").mkdirSync(parent, { recursive: true });
+        this.#handle = SQL.open(filename, flags);
+      } else {
+        throw error;
+      }
     }
     this.filename = filename;
   }

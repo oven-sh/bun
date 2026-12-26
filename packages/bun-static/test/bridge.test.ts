@@ -78,6 +78,27 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.skipIf(isASAN).each(["closed", "open"] as const)("a small server gathers little old garbage, %s", async mode => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "joint/small-server.js"), `${directory}/main`];
+    const flags = ["--without", mode === "open" ? "closed,parts" : "parts"];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(MODES[mode].note), exitCode: 0 });
+    async function growth() {
+      await using server = Bun.spawn({ cmd: [exe], env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" } });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      const ask = async (path: string) => (await fetch(`http://127.0.0.1:${port}${path}`)).text();
+      const kilobytes: number[] = [];
+      while (kilobytes.length < 200) {
+        for (let n = 0; n < 100; n++) await ask("/?n=" + n);
+        kilobytes.push(+(await ask("/size")));
+      }
+      return Math.max(...kilobytes) - kilobytes[0];
+    }
+    // One collection that comes late makes the peak.
+    expect(Math.min(await growth(), await growth(), await growth())).toBeLessThan(8000);
+  });
+
   test.each(["open", "parts"] as const)("cycles are freed early while the heaps are small, %s", async mode => {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, "bridge/cycles.js"), `${directory}/main`];

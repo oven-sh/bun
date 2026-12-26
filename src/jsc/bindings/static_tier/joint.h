@@ -463,7 +463,9 @@ RARE u64 pace_joint(B has_grown) {
   B takes_whole = wholes_left > 0 || after_full + 8 * (after_full - after_whole) > full_work;
   // The engine's own collections make wrappers old.
   B has_old_wrappers = lasting_weight > 6 * after_full + full_work / 4;
-  B is_full = has_grown || has_old_wrappers || owes_full || before > after_full + after_full / 2 + ALLOWANCE + (takes_whole ? full_work / 16 : 0);
+  // Without parts, each request leaves old garbage in the engine. That would be most of what a small server has, which is marked in no time.
+  i64 growth = after_full / 2 + (HAS_PARTS ? ALLOWANCE : std::clamp<i64>(full_work, ALLOWANCE / 4, ALLOWANCE)) + (takes_whole ? full_work / 16 : 0);
+  B is_full = has_grown || has_old_wrappers || owes_full || before > after_full + growth;
   B is_whole = has_grown || (is_full && takes_whole);
   collect_jointly(is_full * OLD_IN_ENGINE | is_whole * OLD_IN_PROGRAM | has_grown * SWEEPING, has_grown * ON_REQUEST);
   lasting_weight = BRIDGE.weight, is_sweep_next = is_full && !has_grown, BRIDGE.releases_left = has_grown ? INT64_MAX : 8192;

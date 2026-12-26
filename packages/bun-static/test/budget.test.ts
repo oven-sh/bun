@@ -1,6 +1,7 @@
 // Garbage in the static heap must not stand in the way of memory that is taken elsewhere. See static_tier/budget.h.
 
 import { describe, expect, test } from "bun:test";
+import { release } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier } from "./tier";
@@ -17,11 +18,11 @@ const START = String.raw`import { readFileSync } from "node:fs";
   const inEngine = text => new Function("/* bun:jsc " + process.pid + " */" + text);
   // The build makes the first list, so that is a root until it is found to be dead.
   const state = { table: Array.from({ length: 5000 }, (_, n) => ({ n })), held: [] };`;
-async function outputOf(source: string, flags: string, env = {}) {
+async function outputOf(source: string, flags: string, env = {}, prefix: string[] = []) {
   using directory = tempDir("bun-static-budget", { "main.mjs": START + source });
   const exe = `${directory}/main`;
   await run([bunExe(), join(import.meta.dir, "../cli.ts"), exe + ".mjs", "-o", exe, ...flags.split(" ")]);
-  return Number(await run([exe], env));
+  return Number(await run([...prefix, exe], env));
 }
 
 const MODES = ["--without=parts", "--without=inference", "--without=inference --sealed"];
@@ -48,6 +49,58 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
         }
         setImmediate(fill);`;
       expect(await outputOf(source, flags, { BUN_STATIC_MEMORY_MB: "110" })).toBeLessThan(110);
+    },
+    300_000,
+  );
+
+  const hasCloseRange = release().localeCompare("5.9", "en", { numeric: true }) >= 0;
+  test.if(hasCloseRange && !!Bun.which("cc"))(
+    "threads take memory while no descriptor is free",
+    async () => {
+      // Only a thread with a table of its own gets descriptor 0. The path is on the stack of the thread that has to wait for it.
+      using directory = tempDir("bun-static-budget", {
+        "slow.c": `#include <fcntl.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        int slow_open(const char* path, int flags, int mode) __asm__("open");
+        int slow_open(const char* path, int flags, int mode) {
+          static _Atomic int count, inside;
+          int fd = syscall(SYS_openat, AT_FDCWD, path, flags, mode);
+          if (fd || strcmp(path, "/proc/self/statm")) return fd;
+          if (inside++) unlink(getenv("ALONE"));
+          usleep(count++ % 2 * 5000), inside--;
+          if (strcmp(path, "/proc/self/statm")) _exit(9);
+          return fd;
+        }`,
+        "alone": "",
+      });
+      await run(["cc", "-shared", "-fPIC", `${directory}/slow.c`, "-o", `${directory}/slow.so`]);
+      const source = `import { openSync } from "node:fs";
+      import { scrypt } from "node:crypto";
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      const derive = () => new Promise(resolve => scrypt("a", "b", 8, { N: 4096 }, (_, key) => resolve(key.length)));
+      await derive(), await fetch(server.url), await Bun.sleep(1100), await Bun.sleep(10);
+      try {
+        for (;;) openSync("/dev/null");
+      } catch {}
+      let sum = 0;
+      for (let n = 0; n < 5; n++) {
+        const all = Array.from({ length: 64 }, derive);
+        Bun.sleepSync(50);
+        for (const length of await Promise.all(all)) sum += length;
+      }
+      console.log(sum);
+      process.exit();`;
+      const env = {
+        BUN_STATIC_MEMORY_MB: "40",
+        UV_THREADPOOL_SIZE: "8",
+        LD_PRELOAD: `${directory}/slow.so`,
+        ALONE: `${directory}/alone`,
+      };
+      expect(await outputOf(source, flags, env, ["sh", "-c", 'ulimit -n 100 && exec "$0"'])).toBe(5 * 64 * 8);
+      expect(await Bun.file(env.ALONE).exists()).toBe(false);
     },
     300_000,
   );

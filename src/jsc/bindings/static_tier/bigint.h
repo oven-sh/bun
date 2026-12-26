@@ -332,7 +332,12 @@ RARE P big_text_by_bits(P a, u64 bits) {
     *--to = "0123456789abcdefghijklmnopqrstuv"[((u128)(at / 64 + 1 < count ? words[at / 64 + 1] : 0) << 64 | words[at / 64]) >> at % 64 & ((1 << bits) - 1)];
   return s;
 }
-// The bridge uses base 16, in which both directions work for any size.
+// As the engine has it.
+OUTLINE P big_of_magnitude(std::span<const uintptr_t> words, B is_negative) {
+  u64 carry = is_negative;
+  return big_new(words.size() + 1, [&](u64 n) { return add_words((n < words.size() ? words[n] : 0) ^ -(u64)is_negative, 0, &carry); });
+}
+// The way to the engine is through base 16, which works for any size.
 static P big_text(P a, u64 radix) {
   if (radix - 2 > 34) return 0;
   if (radix != 16 && UNLIKELY(WORD_COUNT(a) > 64)) {

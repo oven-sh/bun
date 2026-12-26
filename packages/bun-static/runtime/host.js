@@ -102,7 +102,8 @@ function answer() {
   "use shared";
   if (__open && engineLeads)
     try {
-      return textOnly(awaitEngine());
+      const reply = awaitEngine();
+      return textOnly(typeof reply === "bigint" ? reply.$$value : reply);
     } catch (reply) {
       if (typeof reply !== "string") throw reply;
       throwAnswer(reply);
@@ -275,7 +276,7 @@ function receive() {
   const tag = takeInteger();
   if (tag === Tag.NUMBER) return $c_host_take_number();
   if (tag === Tag.STRING) return $c_host_take_text();
-  if (tag === Tag.BIGINT) return bigintOfHex($c_host_take_text());
+  if (tag === Tag.BIGINT) return bigint($c_host_take_text());
   if (tag < Tag.NUMBER) return tag === Tag.UNDEFINED ? undefined : tag === Tag.NULL ? null : tag === Tag.TRUE;
   const id = takeInteger();
   if (tag === Tag.STATIC) return exposed.get(id) ?? $c_sys_trap("the engine keeping an object that it was only shown");

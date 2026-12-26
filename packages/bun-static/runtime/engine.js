@@ -2318,7 +2318,7 @@ function bridge(roots, units, open) {
   const QUESTIONS = {
     "this use of Intl": (setup, kind, name, x) =>
       callOriginal(kind === "Date" ? new Date(x) : x, name, fromSetup(setup)),
-    "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b).toString(16),
+    "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b),
     "encoding text": (text, from, to) => Buffer.from(text, from).toString(to),
     "this input to a host API": (module, name, ...args) => callOriginal(MODULES[module](), name, args),
     "this access to a Buffer": (length, name, ...args) => Buffer.allocUnsafe(length)[name](...args),
@@ -2327,7 +2327,7 @@ function bridge(roots, units, open) {
     "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : callOriginal(Date, how, args)),
     "this method of a date": (time, name, ...args) =>
       callOriginal(new Date(time), name, name.startsWith("toLocale") && isInLaterZone(name) ? [[]] : args),
-    "converting to a BigInt": x => BigInt(x).toString(16),
+    "converting to a BigInt": x => BigInt(x),
     "this method of a primitive": (x, name, ...args) => x[name](...args),
     "a format string in console.log": (fd, ...items) => callOriginal(console, fd === 1 ? "log" : "error", items),
     "this pattern"(source, flags, text, lastIndex) {
@@ -3586,7 +3586,11 @@ function bridge(roots, units, open) {
   function answer(name, ...values) {
     if (isTracing) trace(name, values);
     try {
-      return `${QUESTIONS[name](...values)}`;
+      const reply = QUESTIONS[name](...values);
+      // That arrives as the string of its words.
+      return typeof reply === "bigint" && (name === "arithmetic on a BigInt" || name === "converting to a BigInt")
+        ? reply
+        : `${reply}`;
     } catch (error) {
       throw `${error.name}${Object.hasOwn(error, "code") ? "!" : ""} ${error.code ?? ""} ${error.message}`;
     }

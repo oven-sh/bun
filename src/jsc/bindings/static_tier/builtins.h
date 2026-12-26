@@ -1399,7 +1399,20 @@ static V encode_hopefully(P s) {
   }
   return buffer_with(data, size);
 }
+static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding);
+// The prelude goes through a string of the bytes. 0 for any other encoding, or if much of the text is not digits.
+OUTLINE V buffer_of_digits(P s, P name) {
+  StringView known = view_of(name);
+  u64 encoding = known == "base64"_s ? 5 : known == "base64url"_s ? 6 : known == "hex"_s ? 7 : 0, room = encoding == 7 ? LEN(s) / 2 : (LEN(s) + 3ul) / 4 * 3;
+  if (keep(P_V(name)); !encoding || room >= MAX_BYTES || (flatten(s), !has_room_for_bytes(room))) return 0;
+  P data = try_outside(room, false) ?: alloc_text(room, false);
+  Typed all { {}, (u32)room, data };
+  u64 size = bytes_encode((P)&all, 0, room, s, encoding);
+  return size < room - room / 8 ? dealloc_bytes(data), 0 : buffer_with(data, size);
+}
 SHORTCUT(buffer_from) {
+  if (is_text(b) && is_text(a) && UNLIKELY(LEN(a) > 4 * MAX_SMALL))
+    if (V bytes = buffer_of_digits(V_P(a), V_P(b))) return bytes;
   if (is_text(a) && IS_WIDE(a) && !is_rope(a) && LEN(a) >= 128 << 10 && LEN(a) < MAX_LENGTH / 2 && (!b || b == parts.utf8_text))
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);

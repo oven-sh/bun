@@ -1107,6 +1107,7 @@ OUTLINE P long_without_copy(const String& text) {
   P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: str_without_copy(*text.impl());
   return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
 }
+OUTLINE P big_of_magnitude(std::span<const uintptr_t>, B is_negative);
 static void put_text(const String& text, B may_recur = is_frugal) {
   // Keys are atoms on both sides.
   B is_key = text.length() - 1 < 64 && text.impl()->isAtom();
@@ -1198,15 +1199,19 @@ static void put_value(JSValue x) {
     if (id < 0) return put(Tag::Builtin), put(~id);
     return put(o->isCallable() ? Tag::HostFunction : is_sweep_due() ? Tag::HostLarge : Tag::Host), put_id(Tag::Host, id);
   }
+  if (const auto* big = dynamicDowncast<JSC::JSBigInt>(x)) {
+    P words = big_of_magnitude(big->digits(), big->sign());
+    return put(Tag::BigInt), BRIDGE.incoming.append(Bridge::Item { 0, words });
+  }
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
-  if (!x.isSymbol()) {
-    String text = x.isString() ? x.toWTFString(BRIDGE.realm) : downcast<JSC::JSBigInt>(x)->toString(BRIDGE.realm, 16);
+  if (x.isString()) {
+    String text = x.toWTFString(BRIDGE.realm);
     if (UNLIKELY(scope.exception())) {
       // Nothing gets to see it after a timeout.
       if (!BRIDGE.realm->vm().hasPendingTerminationException()) die("out of memory: a string from the engine");
       if (text.isEmpty()) text = "0"_s;
     }
-    return put(x.isString() ? Tag::String : Tag::BigInt), put_text(text);
+    return put(Tag::String), put_text(text);
   }
   auto* symbol = JSC::asSymbol(x);
   B is_new = !BRIDGE.symbol_ids.contains(symbol);

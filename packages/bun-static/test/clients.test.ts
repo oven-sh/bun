@@ -879,6 +879,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe("1 own 2 3\n".repeat(2));
   });
 
+  test.each(TWO_TIERS)("a URL that changes and crosses again on a full stack, %s", async (flags, other) => {
+    const loaded = `module.exports = (query, get) => {
+        let [count, left] = [0, 600];
+        query = query.searchParams ?? query;
+        (function deeper() {
+          try { deeper(); } catch {}
+          if (left-- > 0) try { query.append("a", "1"), count++, get(); } catch {}
+        })();
+        return count;
+      };`;
+    const source = `const fill = ${other};
+      for (const x of [new URL("http://localhost/"), new URLSearchParams()]) {
+        const count = fill(x, () => x);
+        console.log(count > 0, count - (x.searchParams ?? x).size);
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("true 0\n".repeat(2));
+  });
+
   test.each(TWO_TIERS)("a URL that the engine's code keeps, %s", async (flags, other) => {
     const loaded = `let url;
       module.exports = { keep(given) { url = given; }, set(key, value) { url[key] = value; }, get: key => url[key] };`;

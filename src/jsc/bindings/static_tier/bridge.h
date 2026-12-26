@@ -1779,6 +1779,16 @@ BINDING(queryOfCopy) {
   weigh_text(url, id, UINT32_MAX);
   return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, JSC::asObject(query), url), query;
 }
+// Whether the copy of a URL or a query has a change that a full stack has kept from being told.
+BINDING(isUntold) {
+  auto waits = [](JSObject* o) {
+    JSValue id = static_id(o);
+    return id.isNumber() && id.asNumber() > 0 && BRIDGE.changed_texts.contains(table_key(id.asNumber()));
+  };
+  if (BRIDGE.changed_texts.isEmpty()) return JSC::jsBoolean(false);
+  auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(ARGUMENT(0));
+  return JSC::jsBoolean(waits(JSC::asObject(ARGUMENT(0))) || (url && url->m_searchParams && waits(url->m_searchParams.get())));
+}
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
 // One with no frames of its own. Takes its ErrorType.
 BINDING(blankError) { return JSC::ErrorInstance::create(realm, String(), static_cast<JSC::ErrorType>(ARGUMENT(0).asNumber()), {}, String(), String()); }
@@ -2040,7 +2050,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
+  X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)

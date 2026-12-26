@@ -1,6 +1,7 @@
-// The socket of a server of TLS frees its settings after the handshake. It still answers as in Bun, which keeps them.
+// The socket of a server of TLS only has its settings during the handshake. It still answers as in Bun, where it always has them.
 
 import { once } from "node:events";
+import net from "node:net";
 import tls from "node:tls";
 import firstCert from "../../../../../test/js/node/test/fixtures/keys/agent1-cert.pem" with { type: "text" };
 import firstKey from "../../../../../test/js/node/test/fixtures/keys/agent1-key.pem" with { type: "text" };
@@ -64,12 +65,66 @@ async function exchange(ofServer, ofClient, versions = ["TLSv1.2", "TLSv1.3"]) {
     }
   server.close();
 }
+/** Before the client has sent anything. */
+async function changeEarly(wraps, change, ofServer) {
+  const options = { ...first, isServer: true, ...ofServer };
+  const server = wraps ? net.createServer() : tls.createServer(options, socket => socket.end("text"));
+  await once(server.listen(0, host), "listening");
+  const plain = net.connect(server.address().port, host);
+  const [accepted] = await once(server, "connection");
+  const socket = wraps ? new tls.TLSSocket(accepted, options).on("secure", () => socket.end("text")) : accepted;
+  await new Promise(setImmediate);
+  console.log(JSON.stringify([attempt(() => change(socket))]));
+  socket.on("error", ({ code }) => console.log(code));
+  server.on("tlsClientError", ({ code }) => console.log(code));
+  const client = tls.connect({ socket: plain, rejectUnauthorized: false }).on("error", () => {});
+  client.on("data", bytes => console.log(String(bytes), client.getPeerCertificate().serialNumber));
+  await Promise.all([client, socket.resume()].map(each => new Promise(resolve => each.on("close", resolve))));
+  server.close();
+}
+/** A client that has been accepted keeps the sessions of that time, whatever changes before it sends something. */
+async function resumeAfter(change) {
+  const server = tls.createServer(first, socket => socket.end("text"));
+  await once(server.listen(0, host), "listening");
+  async function accept() {
+    const plain = net.connect(server.address().port, host);
+    return (await Promise.all([once(server, "connection"), once(plain, "connect")]), plain);
+  }
+  async function shakeHands(socket, session) {
+    const client = tls.connect({ socket, session, rejectUnauthorized: false }).on("session", made => (session = made));
+    await once(client.resume(), "secureConnect");
+    console.log(client.isSessionReused(), client.getPeerCertificate().serialNumber);
+    return (await once(client, "close"), session);
+  }
+  const before = await shakeHands(await accept());
+  const waiting = [await accept(), await accept(), await accept()];
+  change(server);
+  const after = await shakeHands(await accept());
+  await shakeHands(waiting[0], before);
+  await shakeHands(waiting[1], after);
+  await shakeHands(await accept(), await shakeHands(waiting[2]));
+  server.close();
+}
 function ALPNCallback({ protocols }) {
   return (this.setKeyCert(second), protocols[0]);
 }
 
 const CASES = {
   plain: () => exchange(first),
+  async early() {
+    const ask = socket => [socket.getCertificate()?.serialNumber, socket.getProtocol(), socket.isSessionReused()];
+    // A socket that wraps another has its settings from the start.
+    for (const wraps of [false, true]) {
+      for (const change of [...CHANGES, ask]) await changeEarly(wraps, change);
+      await changeEarly(wraps, () => {}, { requestCert: true, rejectUnauthorized: true, ca: secondCert });
+    }
+  },
+  async resumed() {
+    await resumeAfter(server => server._sharedCreds.context.setSessionIdContext("other"));
+    await resumeAfter(server => server._sharedCreds.context.addCACert(secondCert));
+    await resumeAfter(server => server.setTicketKeys(Buffer.alloc(48, 1)));
+    await resumeAfter(server => (server.setSecureContext(second), Bun.gc(true)));
+  },
   several: () => exchange(several),
   byName: () =>
     exchange({ ...first, SNICallback: (_, answer) => setImmediate(answer, null, tls.createSecureContext(second)) }),

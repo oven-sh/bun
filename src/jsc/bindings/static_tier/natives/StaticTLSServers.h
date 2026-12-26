@@ -75,21 +75,29 @@ static constexpr us_ssl_dispatch_t questions { askServerName, askProtocol, selec
 
 // A server has no second handshake, so it then frees its copy of the context's settings, which is a quarter of its size.
 static bool hasSettings(const SSL* ssl) { return !SSL_is_server(ssl) || SSL_in_init(ssl); }
+static void beginToServe(Session& session)
+{
+    SSL* ssl = us_ssl_new(session.servedContext.get(), false);
+    setSSL(session, ssl);
+    Buffer name = std::exchange(session.sessionIdContext, {});
+    RELEASE_ASSERT(SSL_set_session_id_context(ssl, name.span().data(), name.size()));
+    SSL_set_shed_handshake_config(ssl, true);
+    us_ssl_set_dispatch(ssl, &questions);
+    us_ssl_on_server_name(ssl);
+    if (session.asksProtocol)
+        us_ssl_on_alpn_offer(ssl);
+}
 static uint64_t tlsAccept(uint64_t context, std::string protocols, bool asksProtocol)
 {
     ncrypto::ClearErrorOnReturn clears;
     SSL_CTX* found = contextToServe(context);
     if (!found)
         return 0;
-    SSL* ssl = us_ssl_new(found, false);
-    SSL_set_shed_handshake_config(ssl, true);
-    uint64_t id = addSession(ssl, {}, true);
-    sessionOf(ssl)->protocols = std::move(protocols);
-    us_ssl_set_dispatch(ssl, &questions);
-    us_ssl_on_server_name(ssl);
-    if (asksProtocol)
-        us_ssl_on_alpn_offer(ssl);
-    return id;
+    std::unique_ptr<Session> session(new Session { {}, {}, true });
+    session->servedContext = bssl::UpRef(found), session->protocols = std::move(protocols), session->asksProtocol = asksProtocol;
+    auto name = sessionIdContext(*Handles<Context>::get(context));
+    session->sessionIdContext = copyOf(name.data(), name.size());
+    return Handles<Session>::add(std::move(session));
 }
 // As set_verify_mode of tls_socket_functions.rs.
 static void tlsSetVerification(uint64_t id, bool requests, bool rejects)

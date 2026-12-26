@@ -231,7 +231,11 @@ struct Session {
     // Each is whether it is a session and not a line of the key log, then its bytes.
     List events;
     bool hasEvents;
-    bssl::UniquePtr<SSL> ssl;
+    // A server only makes it when it is needed, which is usually when the client has sent something.
+    bssl::UniquePtr<SSL> ssl {};
+    bssl::UniquePtr<SSL_CTX> servedContext {};
+    // Until then, the one that the context had when it accepted the client. It decides which sessions can be resumed.
+    Buffer sessionIdContext {};
     // The records that wait. Neither keeps any memory when it is empty, since a connection may be idle for long.
     Buffer input {}, output {};
     // How much of the input has been read.
@@ -243,7 +247,7 @@ struct Session {
     std::optional<std::string> protocols {};
     // JavaScript may be asked during a handshake, and may then neither drive nor free the session.
     bool mayAsk { false }, isAsking { false }, isFreed { false };
-    bool isRenegotiating { false };
+    bool isRenegotiating { false }, asksProtocol { false };
     // Where its answer about a pre-shared key goes.
     Bytes key {}, identity {};
 };
@@ -254,9 +258,12 @@ static int sessionIndex()
 }
 // Null if uSockets drives it.
 static Session* sessionOf(const SSL* ssl) { return static_cast<Session*>(SSL_get_ex_data(ssl, sessionIndex())); }
+static void beginToServe(Session&);
 static SSL* sslOf(uint64_t id)
 {
     auto* session = Handles<Session>::get(id);
+    if (session && !session->ssl)
+        beginToServe(*session);
     if (ERR_peek_error())
         ERR_clear_error();
     return session && !session->isFreed ? session->ssl.get() : nullptr;
@@ -373,13 +380,12 @@ static BIO* bioFor(Session& session)
     RELEASE_ASSERT(bio);
     return BIO_set_data(bio, &session), BIO_set_init(bio, true), bio;
 }
-static uint64_t addSession(SSL* ssl, std::string name, bool hasEvents)
+static void setSSL(Session& session, SSL* ssl)
 {
-    std::unique_ptr<Session> session(new Session { std::move(name), {}, hasEvents, bssl::UniquePtr<SSL>(ssl) });
-    RELEASE_ASSERT(SSL_set_ex_data(ssl, sessionIndex(), session.get()));
-    BIO* bio = bioFor(*session);
+    session.ssl.reset(ssl);
+    RELEASE_ASSERT(SSL_set_ex_data(ssl, sessionIndex(), &session));
+    BIO* bio = bioFor(session);
     SSL_set_bio(ssl, bio, bio);
-    return Handles<Session>::add(std::move(session));
 }
 // With "rejects", a bad chain ends the handshake before the client says who it is, and so does a server that is not "name".
 static uint64_t tlsOpen(uint64_t context, std::string serverName, std::string protocols, Bytes session, bool rejects, std::string name, bool isForNode)
@@ -401,7 +407,9 @@ static uint64_t tlsOpen(uint64_t context, std::string serverName, std::string pr
         us_ssl_set_inline_reject(ssl);
     if (rejects && !name.empty())
         us_ssl_set_identity_check(ssl, [](void*, SSL* ssl) -> int { return hasName(ssl, sessionOf(ssl)->name); }, nullptr);
-    return addSession(ssl, std::move(name), isForNode);
+    std::unique_ptr<Session> made(new Session { std::move(name), {}, isForNode });
+    setSSL(*made, ssl);
+    return Handles<Session>::add(std::move(made));
 }
 static void tlsFree(uint64_t id)
 {
@@ -412,8 +420,8 @@ static void tlsFree(uint64_t id)
 }
 static void tlsFeed(uint64_t id, Bytes bytes)
 {
-    SSL* ssl = sslOf(id);
-    if (!ssl || bytes.empty())
+    SSL* ssl = bytes.empty() ? nullptr : sslOf(id);
+    if (!ssl)
         return;
     auto& session = *sessionOf(ssl);
     if (session.taken)
@@ -423,10 +431,10 @@ static void tlsFeed(uint64_t id, Bytes bytes)
 // Writes it to the descriptor, unless that is negative. Returns the bytes that are left, or else as "write" does.
 static Value tlsOutput(uint64_t id, int fd, bool posts)
 {
-    SSL* ssl = sslOf(id);
-    if (!ssl || sessionOf(ssl)->output.isEmpty())
+    auto* session = Handles<Session>::get(id);
+    if (!session || session->isFreed || session->output.isEmpty())
         return {};
-    Buffer output = std::exchange(sessionOf(ssl)->output, {});
+    Buffer output = std::exchange(session->output, {});
     const uint8_t* data = output.span().data();
     size_t size = output.size();
     int64_t sent = fd < 0 ? 0 : size;
@@ -446,6 +454,8 @@ static List outcome(bool isComplete, us_bun_verify_error_t error) { return List 
 // Undefined while it goes on. Then whether it was completed, and the code and the reason of what is wrong.
 static Value tlsHandshake(uint64_t id, bool mayAsk)
 {
+    if (auto* session = Handles<Session>::get(id); session && !session->ssl)
+        return {};
     SSL* ssl = sslToDrive(id);
     int error = SSL_ERROR_ZERO_RETURN;
     if (ssl) {
@@ -557,6 +567,8 @@ static List tlsChain(uint64_t id, bool isWhole)
 extern "C" const char* Bun__StaticHTTP__nameOfCertificateError(int error, size_t* length);
 static Value tlsAsk(uint64_t id, std::string what, int number, std::string label, Argument extra)
 {
+    if (auto* session = what == "needs certificate" ? Handles<Session>::get(id) : nullptr)
+        return session->servedContext && (SSL_CTX_get_verify_mode(session->servedContext.get()) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
     ncrypto::ClearErrorOnReturn clears;
     SSL* ssl = sslOf(id);
     const uint8_t* data;
@@ -592,8 +604,6 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
         return encoded(i2d_X509, own);
     if (what == "name")
         return textOrNothing(SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name));
-    if (what == "needs certificate")
-        return !!(SSL_get_verify_mode(ssl) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
     if (uint8_t message[EVP_MAX_MD_SIZE]; what == "finished") {
         size_t size = (number ? SSL_get_peer_finished : SSL_get_finished)(ssl, message, sizeof message);
         return size ? Value(copyOf(message, std::min(size, sizeof message))) : Value();

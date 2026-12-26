@@ -59,6 +59,7 @@ describe.skipIf(!hasTier)("a server", () => {
     ["huge", 1150, 1500],
     ["http", 3700, 5000],
     ["https", 4900, 9200],
+    ["silent", 4000, 6000],
   ])(
     "needs little for what is idle: %s",
     async (name, mostInHeap, mostInAll) => {

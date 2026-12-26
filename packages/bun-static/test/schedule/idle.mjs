@@ -9,12 +9,14 @@ import { leaf as cert, key } from "../system/peers/network.json";
 const [name, bun] = process.argv.slice(2);
 const COUNT = 4000;
 const CLIENT = `
-  const [module, port] = process.argv.slice(1), sockets = [];
+  const [module, port, name] = process.argv.slice(1), sockets = [];
+  const { once } = require("node:events");
   async function connect() {
     const socket = require(module).connect({ port: +port, host: "127.0.0.1", rejectUnauthorized: false });
-    socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nCookie: " + "a".repeat(850) + "\\r\\n\\r\\n");
     sockets.push(socket.on("error", () => {}).on("close", () => process.exit()));
-    await require("node:events").once(socket, "data");
+    if (name === "silent") return once(socket, "connect");
+    socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nCookie: " + "a".repeat(850) + "\\r\\n\\r\\n");
+    await once(socket, "data");
   }
   for await (const count of console) {
     while (sockets.length < count) await Promise.all(Array.from({ length: 4 }, connect));
@@ -39,10 +41,15 @@ async function serve({ createServer }, module, identity) {
   const server = createServer({ ...identity, keepAliveTimeout: 600_000 }, answer);
   await once(server.listen(0, "127.0.0.1"), "listening");
   const stdio = ["pipe", "pipe", "inherit"];
-  const { stdin, stdout } = spawn(bun, ["-e", CLIENT, module, server.address().port], { stdio }).on("exit", () =>
+  const { stdin, stdout } = spawn(bun, ["-e", CLIENT, module, server.address().port, name], { stdio }).on("exit", () =>
     process.exit(1),
   );
-  return costOf(count => (stdin.write(count + "\n"), once(stdout, "data")));
+  let accepted = 0;
+  server.on("connection", () => accepted++);
+  return costOf(async count => {
+    (stdin.write(count + "\n"), await once(stdout, "data"));
+    while (accepted < count) await once(server, "connection");
+  });
 }
 
 /** As a socket, it has many fields, and gets more later. */
@@ -67,6 +74,7 @@ function addInstances(count) {
 const CASES = {
   http: () => serve(http, "node:net"),
   https: () => serve(https, "node:tls", { key, cert }),
+  silent: () => serve(https, "node:net", { key, cert }),
   instance: () => costOf(addInstances),
   outlier() {
     const first = kept[kept.push(new Large()) - 1];

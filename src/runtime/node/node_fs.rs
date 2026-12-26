@@ -1521,11 +1521,14 @@ mod _async_tasks {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             match self {
                 Self::String(string) => {
+                    // `readlink` and `realpath` can return their argument, which is not new memory.
+                    let is_new = string.has_one_ref();
                     let string = bun_jsc::Utf8WithStringJsc::into_js(string, global)?;
-                    bun_jsc::JSString::did_decode(string, global);
+                    if is_new {
+                        bun_jsc::JSString::did_decode(string, global);
+                    }
                     Ok(string)
                 }
-                Self::Argument(string) => bun_jsc::Utf8WithStringJsc::into_js(string, global),
                 Self::Bytes(OwnedBytes::Heap(bytes)) => {
                     JSValue::create_buffer_from_box(global, bytes)
                 }
@@ -4900,15 +4903,13 @@ pub(crate) enum OwnedBytes {
 
 pub(crate) enum StringOrBytes {
     String(Utf8WithString),
-    /// Shares the characters of the caller's string, so it is not new memory.
-    Argument(Utf8WithString),
     Bytes(OwnedBytes),
 }
 
 impl StringOrBytes {
     pub(crate) fn slice(&self) -> &[u8] {
         match self {
-            Self::String(string) | Self::Argument(string) => string.slice(),
+            Self::String(string) => string.slice(),
             Self::Bytes(OwnedBytes::Heap(bytes)) => bytes,
             Self::Bytes(OwnedBytes::Mapped(copy)) => copy.as_slice(),
         }
@@ -7763,7 +7764,7 @@ impl NodeFS {
         if args.encoding == Encoding::Utf8 {
             if let PathLike::String(s) = &args.path {
                 if strings::eql_long(s.slice(), link_path) {
-                    return Ok(StringOrBytes::Argument(s.clone()));
+                    return Ok(StringOrBytes::String(s.clone()));
                 }
             }
         }
@@ -7826,7 +7827,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBytes::Argument(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }
@@ -7895,7 +7896,7 @@ impl NodeFS {
             if args.encoding == Encoding::Utf8 {
                 if let PathLike::String(s) = &args.path {
                     if strings::eql_long(s.slice(), buf) {
-                        return Ok(StringOrBytes::Argument(s.clone()));
+                        return Ok(StringOrBytes::String(s.clone()));
                     }
                 }
             }

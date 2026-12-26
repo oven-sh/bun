@@ -1619,6 +1619,12 @@ impl Utf8WithString {
         }
     }
 
+    /// Whether `string` is WTF-backed and nothing else holds a ref to it.
+    #[inline]
+    pub fn has_one_ref(&self) -> bool {
+        self.string.tag == Tag::WTFStringImpl && self.string.as_wtf().ref_count() == 1
+    }
+
     /// `(transcoded copy, string)`.
     pub fn into_parts(self) -> (Option<Vec<u8>>, String) {
         (self.utf8, self.string)

@@ -578,7 +578,7 @@ public:
       if (u32 cell = is_outside(UNTYPED(P, at)) && !is_skipped(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
-      if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))
+      if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)) && !is_list_of_pairs(R_P(o)))
         each_possible_reference(R_P(o), R_P(o) + PAGE_OF(o)->size, [&](P from, P to) {
           for (u32 at = P_R(from); at < P_R(to); at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
         });
@@ -714,7 +714,8 @@ public:
     phase = AFTER;
     check_pages(), close_books();
     for (auto [place, cell] : roots) need(has_bit(used, cell), "what a root points at has been freed or moved", cell, place);
-    if (HAS_PARTS) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
+    // The caller of malloc may have their lock.
+    if (!is_in_malloc) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
     if (the_bridge) each_loan([&](V v) { need(v < HEAP || !V_is_ref(v) || cell_with(v), "the runtime has a free cell", v); });
     if (looks_after) check_objects(), check_caches();
     if (compares) picture.take();
@@ -798,6 +799,7 @@ OUTLINE void inspect_block(P start, u64 size, B zeroed) {
 }
 OUTLINE B inspect_freeing(P p) { return inspector->frees(P_R(p)); }
 OUTLINE void inspect_eviction(P cell) { inspector->frees(P_R(cell)), inspector->count(Inspector::TEXTS_EVICTED), shelf.has_been_full = inspector->below(2); }
+OUTLINE void inspect_copy(P cell) { put_bit(inspector->used, P_R(cell), true), put_bit(inspector->skipped, P_R(cell), false), put_bit(inspector->poisoned, P_R(cell), false); }
 OUTLINE void inspect_collection(u32 reason) {
   volatile u32 stale_words[512] {};
   poison_stale_words();

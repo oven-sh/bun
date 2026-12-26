@@ -431,6 +431,7 @@ static i64 weak_take_dead_key(u64 end) {
 // When to collect. The engine's collector does not know what wrappers and handles keep alive, so this goes by their weight.
 
 static i64 marking_work(void) { return full_work; }
+OUTLINE B is_list_of_pairs(P o) { return the_bridge && (o == Joint::list_of(Joint::EXPOSED) || o == Joint::list_of(Joint::EXPOSED_IDS) || o == Joint::list_of(Joint::HANDLES)); }
 OUTLINE B provokes_joint(void) {
   // At ever fewer messages.
   return ((STRESSING && stress.seed) || program.inspects) && !(WTF::intHash((uint64_t)(BRIDGE.turns + (collections << 32))) % (16 + BRIDGE.turns / 256));

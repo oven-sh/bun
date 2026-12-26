@@ -2,7 +2,7 @@
 // A view only keeps its owner if that takes about as little as copies would. So whatever makes a string need not know how long it will be kept.
 //
 // A full collection leaves the owners of views unmarked at first. Then the views of each owner that nothing else has reached get their own characters,
-// unless those would take most of its room. No cell moves. Whatever has the address of the characters has marked their owner, or is a root that has the view.
+// unless those would take most of its room. No cell moves. Whatever has the address of the characters has marked their owner, is a root that has the view, or is seen by "keep_borrowed".
 
 class Owners {
   Marker& m;
@@ -21,7 +21,7 @@ class Owners {
           if (P view = R_P(at); has_bit(live_bits, at) && EXTRA(view) & VIEW && m.is_dead(OWNER(view))) visit(view);
   }
   // An owned text is freed by its frame, and a shelved one takes no memory.
-  B is_plain(Address owner) { return PAGE_OF(owner)->bin < BINS && (PAGE_OF(owner)->size || PAGE_OF(owner)->used != EVICTABLE) && !(HEADER(R_P(owner)) & IS_PILED); }
+  B is_plain(Address owner) { return PAGE_OF(owner)->bin < BINS && has_no_references(*PAGE_OF(owner)) && (PAGE_OF(owner)->size || PAGE_OF(owner)->used != EVICTABLE) && !(HEADER(R_P(owner)) & IS_PILED); }
   static B is_plain(P view, Address owner) {
     Address data = ((Sequence*)view)->data();
     return TAG(view) == STRING_TAG && !(HEADER(view) & IS_PILED) && data >= owner + 16 && data + bytes_of_text(view) <= owner + size_of_cell(owner);
@@ -42,6 +42,7 @@ class Owners {
   }
   void give_characters(P view, P owner) {
     P copy = take(size_when_flat(view));
+    if (INSPECTS(THE_REST)) Fast::inspect_copy(copy);
     // A text that has been growing may go on.
     B grows = EXTRA(owner) & BUFFER && ends_buffer(view, owner, IS_WIDE(view));
     set_sequence(copy, STRING_TAG, LEN(view), P_R(copy + 16), IS_WIDE(view) | grows * as_buffer(LEN(view)));
@@ -49,6 +50,11 @@ class Owners {
     // As an old cell, it needs no card.
     if (put_bit(live_bits, P_R(copy), true); HAS_PARTS) put_bit(older_bits, P_R(copy), true), put_bit(ripe_bits, P_R(copy), true);
     OWNER(view) = P_R(copy), point_data(view, copy + 16), m.work += 64 + bytes_of_text(view) / 8;
+  }
+  void keep_borrowed(void) {
+    auto keep_if_owner = [&](Address cell) { if (cell && std::ranges::binary_search(stretches, word_for(cell), {}, &Stretch::owner)) m.keep_cell(cell); };
+    for (Address cell : m.texts_before_words) keep_if_owner(cell);
+    if (stretches.size()) Natives::Loop::eachTextOfJobs([&](const void* text) { keep_if_owner(m.cell_at((Address)text)); });
   }
 
 public:
@@ -65,7 +71,7 @@ public:
       last = { OWNER(view).word, std::min<u64>(last.bytes + (size_when_flat(view) * 9 / 8 + 15) / 16 * 16, UINT32_MAX) };
     });
     if (last.bytes) add(last);
-    std::ranges::sort(stretches, {}, &Stretch::owner), m.work += 64 * stretches.size();
+    std::ranges::sort(stretches, {}, &Stretch::owner), m.work += 64 * stretches.size(), keep_borrowed();
     // Nothing is freed before the sweep, so each copy adds to the peak. What does not fit is left to the next collection.
     u64 most = stretches.isEmpty() ? 0 : std::min<u64>(state.used_pages * PAGE / 8, memory_to_spare()), total = 0;
     for (auto at = stretches.begin(); at != stretches.end();) {
@@ -77,7 +83,7 @@ public:
     }
     if (total) each_lonely_view([&](P view) {
       Address owner = OWNER(view);
-      if (m.cell_at(owner) == owner) is_plain(view, owner) ? give_characters(view, R_P(owner)) : m.keep_cell(owner);
+      if (m.cell_at(owner) == owner) is_plain(owner) && is_plain(view, owner) ? give_characters(view, R_P(owner)) : m.keep_cell(owner);
     });
     settled_bytes = total ? 0 : marked_bytes;
     m.defers_owners = false, m.finish();

@@ -991,10 +991,13 @@ struct Marker {
     // A site loads all 64 bits of the data, so no compiler can keep less. That leaves an array in a frame that has been shifted, of whichever class.
     return RUNTIME_HAS_SITES && HAS_PARTS && frames_of_callers && at >= frames_of_callers && at < first_frame && !(UNTYPED(u32, at + 4) & SHIFTED && is_indexed(at - 8));
   }
+  // Code that has a view by way of the heap may keep nothing but the end of its characters. See owners.h.
+  List<Address> texts_before_words;
   // An owned array that "shift" has emptied may point at the end of its storage. The high half of an address may look like its flags.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
     each_word(from, to, [&](Address word, P at) {
       if (Address cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
+      if (Address cell = reason & FULLY && word % 4 == 0 && has_no_references(*PAGE_OF(word - 1)) ? cell_at(word - 1) : 0; cell && cell + size_of_cell(cell) == word && (UNTYPED(u64, at) == word || !is_stray(cell, word - 1, at)) && is_dead(cell)) texts_before_words.append(cell);
       if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) && UNTYPED(u64, at) != word ? cell_at(word - 1) : 0) visit(cell);
     });
   }
@@ -1607,8 +1610,8 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
 
   frame = std::max(frame, end_of_native);
   hide_weak_lists(m), mark_roots(m, frame);
-  // The mover has its own way.
-  if ((reason & (FULLY | MOVING | TOURED)) == FULLY && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING)
+  // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
+  if ((reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING)
     if (Owners::is_due() || STRESSING || program.inspects) m.defer_owners();
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);

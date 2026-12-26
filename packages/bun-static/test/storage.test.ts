@@ -747,6 +747,24 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     },
   );
 
+  // It collects in malloc, which the loop may call with the lock of the pool.
+  testOfLimit("and so they do under the inspector", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+      const names = Array.from({ length: 100 }, (_, n) => "fifo" + n);
+      Bun.spawnSync(["mkfifo", ...names]);
+      const fds = names.map(name => fs.openSync(name, "r+"));
+      Bun.spawnSync(["prlimit", "--nproc=1", "--pid=" + process.pid]);
+      const reads = fds.map(fd => Bun.file(fd).slice(0, 2).text());
+      for (let n = 0; n < 20; n++) await fs.promises.readdir(".", { recursive: true }), await Bun.sleep(1);
+      for (const fd of fds) fs.writeSync(fd, "cd");
+      console.log(...new Set(await Promise.all(reads)));`,
+    });
+    const [cli, exe, env] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`, { BUN_STATIC_INSPECT: "2" }];
+    await run([bunExe(), cli, exe + ".mjs", "-o", exe, "--without", "inference"], env);
+    expect(await run(["timeout", "30", exe], env)).toMatchObject({ stdout: "cd\n", stderr: "", exitCode: 0 });
+  });
+
   test("several writes wait for one descriptor", () =>
     expectOutput(
       `import fs from "node:fs";

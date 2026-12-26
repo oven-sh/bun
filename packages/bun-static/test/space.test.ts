@@ -75,4 +75,45 @@ describe.concurrent.skipIf(!hasTier)("space", () => {
         expect(await run([exe, seed], { BUN_STATIC_STRESS: seed })).toEqual(await run([bunExe(), entry, seed]));
     }, 300_000);
   }
+
+  test.skipIf(isASAN).each([
+    [
+      "in a program that has made a symbol",
+      `const size = Number(process.argv[2]), symbol = Symbol(process.argv[2]), kept = new Map();
+      for (let n = 0; n < size; n++) kept.set(n, { part: partOfText(n), symbol });
+      console.log(kept.get(5).part, kept.get(5).symbol.description);`,
+    ],
+    [
+      "in a list that the build has made",
+      `const kept = new Array(100_000).fill("");
+      for (let n = 0; n < Number(process.argv[2]); n++) kept[n] = partOfText(n);
+      console.log(kept[5]);`,
+    ],
+  ])(
+    "a part lets go of its owner %s",
+    async (_, source) => {
+      const start = `const partOfText = n => (n + "-abcdefghij").repeat(160).slice(5, 65).toLowerCase();`;
+      using directory = tempDir("bun-static-space", { "main.mjs": start + source + PRINT_PEAK });
+      const exe = `${directory}/main`;
+      await build(exe + ".mjs", exe, MODES.inferred);
+      expect(await peakOf(exe, "100000")).toBeLessThan(1.5 * (await peakOf(bunExe(), exe + ".mjs", "100000")));
+    },
+    300_000,
+  );
+
+  test("a part keeps its owner while another thread has it", async () => {
+    using directory = tempDir("bun-static-space", {
+      "main.mjs": `import { pbkdf2 } from "node:crypto";
+        import { stat } from "node:fs/promises";
+        const name = process.execPath, ballast = Array.from({ length: 200_000 }, (_, id) => ({ id, name }));
+        const partOfText = n => (name + "\\n" + n + "x".repeat(5000)).split("\\n")[0];
+        for (let n = 0; n < 4 * navigator.hardwareConcurrency; n++) pbkdf2("a", "b", 200_000, 32, "sha512", () => {});
+        const calls = Promise.allSettled(Array.from({ length: 3000 }, (_, n) => stat(partOfText(n))));
+        Bun.gc(true);
+        for (let n = 0; n < 6000; n++) ballast[n].name = "y".repeat(5000 + name.length + (n % 8));
+        console.log((await calls).filter(call => call.reason).length, ballast.length);`,
+    });
+    await build(`${directory}/main.mjs`, `${directory}/main`, MODES.parts);
+    expect(await run([`${directory}/main`])).toEqual({ stdout: "0 200000\n", stderr: "", exitCode: 0 });
+  }, 300_000);
 });

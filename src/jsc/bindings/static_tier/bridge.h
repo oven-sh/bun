@@ -474,7 +474,7 @@ static void sweep_engine(void) {
 static i64 marking_work(void);
 RARE u64 pace_joint(B has_grown);
 RARE void take_census(B is_on_engine);
-OUTLINE B provokes_joint(void);
+OUTLINE B provokes_joint(void), is_list_of_pairs(P);
 // See webassembly.h.
 struct Marker;
 namespace WebAssembly {

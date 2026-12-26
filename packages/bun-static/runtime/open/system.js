@@ -1135,9 +1135,13 @@ function pollOnce(timeout, round, onlyOfBatch) {
 /** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
 let isAlone = false;
 let isUndisturbed = false;
+/** Whether static code has found itself alone again after a request. */
+let owesCheckpoint = false;
 /** As finishTurn, for as long as the order is the same without the engine. That reports the rejections, and knows whether a tick is the first. */
 function finishAlone() {
   "use shared";
+  // Most requests leave nothing behind, and a pause costs more than they do.
+  if (!isAlone && isInLoop && !announcedJobs && !announcedTicks && $c_host_is_quiet()) isAlone = owesCheckpoint = true;
   const wasDraining = isDraining;
   try {
     while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
@@ -1154,12 +1158,15 @@ function finishAlone() {
 const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
 function finishEngineTurn(isAmongJobs = finishAlone()) {
   "use shared";
-  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
+  // The engine takes those in the pause. Otherwise they would come behind its own of the next event.
+  const owesRejections = owesCheckpoint && rejections.length > 0;
+  if (ticks.length || jobs.length || owesRejections || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
     const context = $c_dyn_context();
     $c_dyn_enter(undefined);
     noteIdle(!!(isInLoop && $c_host_may_pause() ? pauseTurn(isAmongJobs) : engine("finishTurn", isAmongJobs)));
     $c_dyn_enter(context);
-  }
+  } else if (owesCheckpoint && isAlone) $c_host_pass_checkpoint();
+  owesCheckpoint = false;
 }
 /** Returns to the engine's loop for the ticks and the jobs, so that they have no request below them. */
 function pauseTurn(isAmongJobs) {

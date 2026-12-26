@@ -49,6 +49,8 @@ extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" void Bun__StaticTier__runJobs();
+extern "C" bool Bun__StaticTier__hasDeferredWork();
+extern "C" void Bun__StaticTier__passCheckpoint();
 extern "C" void Bun__StaticTier__queueSignals();
 extern "C" void Bun__StaticTier__noteEnding(bool hasFailed, bool hasPrintedError, bool hasDrained, bool isCommonJS);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
@@ -1762,6 +1764,8 @@ static double firstDue;
 static bool isHeld, hasSources, isWatched, firesTimeouts, hasFailed, hasDueImmediates, isAmongJobs, hasAskedToCollect;
 
 bool isIdle() { return !Bun__hasJobsForCheckpoint(realm) && !Bun__isNextTickQueueNew(); }
+bool isQuiet() { return isIdle() && realm->m_asyncContextData->getInternalField(0).isUndefined() && !Bun__StaticTier__hasDeferredWork(); }
+void passCheckpoint() { Bun__StaticTier__passCheckpoint(); }
 
 static bool drains;
 bool isDraining() { return drains; }

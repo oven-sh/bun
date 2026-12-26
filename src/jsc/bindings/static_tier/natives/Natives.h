@@ -472,6 +472,9 @@ void finishJobs();
 bool isDraining();
 // Whether the engine has nothing that could come between the ticks and jobs of the program.
 bool isIdle();
+// Whether it also has nothing to do at the end of a turn, except for "passCheckpoint". Neither runs any script.
+bool isQuiet();
+void passCheckpoint();
 }
 
 } // namespace Bun::StaticTier::Natives

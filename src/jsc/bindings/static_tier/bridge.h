@@ -1395,18 +1395,20 @@ static void* serve(void) {
   put(throws ? THROW_OP : RETURN_OP), put_value(result);
   return programStack;
 }
+INLINE void let_go_of_wrappers(void) { if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round(); }
+INLINE B has_shared_much_text(void) { return BRIDGE.shared_text_bytes > 4 << 20; }
 static JSValue await_reply(void* (*start)()) {
   auto* realm = BRIDGE.realm;
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
   BRIDGE.depth++, BRIDGE.late_turns = 0;
   switchStack(&engineStack, start == serve ? nullptr : programStack, start);
   if (!--BRIDGE.depth && realm->microtaskQueue().isEmpty()) {
-    if (!BRIDGE.keeps_wrappers && !BRIDGE.may_tie) end_round();
+    let_go_of_wrappers();
     BRIDGE.addressed_by_modules.shrink(0);
     if (UNLIKELY(twins)) free_spent_texts();
     if (UNLIKELY(BRIDGE.recent_size)) drop_recent_bytes();
     // If the engine knew of those bytes, it would collect during the call that takes them, and keep all of its arguments for long.
-    if (UNLIKELY(BRIDGE.shared_text_bytes > 4 << 20)) {
+    if (UNLIKELY(has_shared_much_text())) {
       BRIDGE.shared_text_bytes = 0;
       for (auto& entry : BRIDGE.long_strings) forget_long(entry);
       realm->vm().heap.collectNow(JSC::Sync);
@@ -2143,6 +2145,9 @@ static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->m
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }
+// These two take the place of a pause, in which "await_reply" also lets go of what the event has sent.
+static B host_is_quiet(void) { return host_may_pause() && !hasGraphs && !has_shared_much_text() && Natives::Guest::isQuiet(); }
+static void host_pass_checkpoint(void) { let_go_of_wrappers(), Natives::Guest::passCheckpoint(); }
 INLINE Bun::JSNextTickQueue* tick_queue(void) { return is_connected() ? uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->m_nextTickQueue.get() : nullptr; }
 static B host_has_ticks(void) { return tick_queue() && !tick_queue()->isEmpty(); }
 static B host_runs_ticks(void) { return tick_queue() && tick_queue()->isRunning(); }

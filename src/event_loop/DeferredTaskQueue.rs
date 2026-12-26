@@ -97,8 +97,12 @@ impl DeferredTaskQueue {
 
     /// Whether the last pass may have left a task unrun. A task that only kept its entry did run.
     pub fn may_have_unrun_tasks(&self) -> bool {
+        self.posted_since_run.get() && !self.is_empty()
+    }
+
+    pub fn is_empty(&self) -> bool {
         // SAFETY: a read of the length.
-        self.posted_since_run.get() && !unsafe { &*self.map.get() }.is_empty()
+        unsafe { &*self.map.get() }.is_empty()
     }
 
     /// How often `run` was called. It changes once the script that is running has returned.

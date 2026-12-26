@@ -46,6 +46,16 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     const { stdout } = await inParts("forecasts/trained.js", {}, [], [file, place, counting]);
     expect(stdout).toBe("hits\n");
   });
+  test("hold where a profile has only seen the constructor", async () => {
+    using directory = tempDir("bun-static-forecasts", {});
+    const [file, exe, profile] = ["forecasts/unseen.js", `${directory}/main`, `${directory}/profile`];
+    const [cli, source] = ["../cli.ts", file].map(path => join(import.meta.dir, path));
+    await run({}, bunExe(), cli, source, "-o", exe, "--record", profile);
+    expect(await run({}, exe)).toMatchObject({ exitCode: 0 });
+    const mistakes = [COUNTING[0], counting(/^get/)];
+    const result = await inParts(file, { BUN_STATIC_STRESS: "" }, ["--profile", profile], ...mistakes);
+    expect(result).toEqual(await inBun(file));
+  });
   test("can be turned off", async () => {
     const { stdout } = await inParts("forecasts/right.js", {}, ["--without", "inference,predictions"], ...COUNTING);
     expect(stdout).toBe((await inBun("forecasts/right.js")).stdout.replaceAll("hits", "misses"));

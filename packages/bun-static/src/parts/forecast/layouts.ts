@@ -6,7 +6,7 @@ import { emptyStruct, Instance, isName, Stage, type Odds } from "./instances";
 
 /** The objects of one origin. */
 interface Family {
-  /** The name that those of its shapes are made from. */
+  /** The name that those of its shapes are made from, or 0 if that is not known. */
   root: number;
   /** So many slots are inside. */
   room: number;
@@ -54,7 +54,7 @@ function familyOf(n: number): Family | undefined {
   const origin = originOf(n);
   if (origin.kind === "instance") {
     const instance = instanceOf(origin.fn);
-    if (!instance.struct) return;
+    if (!instance.struct && !instance.isProfiled) return;
     const { struct: root, room, finished, isReshaped } = instance;
     return { root, room, finished, instance, keepsStruct: !isReshaped && !origin.hasComputedKeys };
   }

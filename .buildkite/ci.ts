@@ -2048,7 +2048,18 @@ async function main() {
   }
 
   startGroup("Generating pipeline...");
-  const pipeline = await getPipeline(options);
+  const pipeline = getCommitMessage()?.includes("[malloc probe]")
+    ? {
+        steps: testPlatforms
+          .filter(({ os, profile = "release" }) => (os === "darwin" || os === "windows") && profile === "release")
+          .map(platform => ({
+            label: `${getPlatformLabel(platform)} - malloc-probe`,
+            agents: getTestAgent(platform),
+            timeout_in_minutes: 15,
+            command: `${platform.os === "windows" ? "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 " : ""}bun bench/malloc/probe/run.ts`,
+          })),
+      }
+    : await getPipeline(options);
   if (!pipeline) {
     console.log("Generated pipeline is empty, skipping...");
     return;

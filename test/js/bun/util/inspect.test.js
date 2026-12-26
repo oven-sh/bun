@@ -1809,3 +1809,32 @@ it("prints an object that lost many keys in the order in which it got the others
   expect(texts[0]).toBe("{\n  first: 0,\n  [Symbol(s)]: 1,\n  after: 2,\n}");
   expect(texts[1]).toBe(texts[0]);
 });
+
+describe("generator objects", () => {
+  it.each([
+    [
+      "Generator",
+      function* () {
+        yield 42;
+      },
+    ],
+    [
+      "AsyncGenerator",
+      async function* () {
+        yield 42;
+      },
+    ],
+  ])("identifies %s without consuming it", async (name, create) => {
+    const iterator = create();
+    expect(Bun.inspect(iterator)).toBe(`Object [${name}] {}`);
+    iterator.extra = 1;
+    expect(Bun.inspect(iterator, { compact: true })).toBe(`Object [${name}] { extra: 1 }`);
+    iterator.extra = iterator;
+    expect(Bun.inspect(iterator, { compact: true })).toBe(`Object [${name}] { extra: [Circular] }`);
+    iterator.toJSON = () => {
+      throw new Error("inspection should not call toJSON");
+    };
+    expect(Bun.inspect(iterator)).toContain("toJSON: [Function");
+    expect(await iterator.next()).toEqual({ value: 42, done: false });
+  });
+});

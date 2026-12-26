@@ -144,6 +144,8 @@
 #include "JavaScriptCore/TimeZoneICUBridge.h"
 
 #include "JavaScriptCore/FunctionPrototype.h"
+#include "JavaScriptCore/GeneratorPrototype.h"
+#include "JavaScriptCore/AsyncGeneratorPrototype.h"
 #include "BunCompiledObjectEquality.h"
 #include "JavaScriptCore/AOTHost.h"
 #include "JavaScriptCore/AOTMembersLeftOut.h"
@@ -5452,8 +5454,13 @@ extern "C" void JSGlobalObject__throwStackOverflow(JSC::JSGlobalObject* globalOb
 static bool endsPrototypeWalk(JSC::JSGlobalObject* globalObject, JSC::JSObject* prototype)
 {
     auto* realm = prototype->realmMayBeNull();
-    return (realm && (prototype == realm->objectPrototype() || prototype == realm->functionPrototype()))
-        || (prototype->inherits<JSGlobalProxy>() && uncheckedDowncast<JSGlobalProxy>(prototype)->target() != globalObject);
+    if (realm) {
+        if (prototype == realm->objectPrototype() || prototype == realm->functionPrototype())
+            return true;
+        if (prototype == realm->generatorPrototype() || prototype == realm->asyncGeneratorPrototype())
+            return true;
+    }
+    return prototype->inherits<JSGlobalProxy>() && uncheckedDowncast<JSGlobalProxy>(prototype)->target() != globalObject;
 }
 
 template<bool nonIndexedOnly>

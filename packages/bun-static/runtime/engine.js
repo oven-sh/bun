@@ -2720,6 +2720,7 @@ function bridge(roots, units, open) {
     },
     adoptEvent: binding.adoptEvent,
     followDispatch: binding.followDispatch,
+    adoptPort: binding.adoptPort,
     followPort: binding.followPort,
     isDeep: binding.isDeep,
     finishDispatch: binding.finishDispatch,

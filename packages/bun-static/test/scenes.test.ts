@@ -210,7 +210,21 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     compare(
       "lazy-targets.mjs",
       PARTS,
-      product(["frequent", "overflow", "collection", "context", "printing", "closing", "closedThere"]),
+      product([
+        "frequent",
+        "overflow",
+        "collection",
+        "context",
+        "printing",
+        "closing",
+        "closedThere",
+        "closedLongAgo",
+        "contexts",
+        "timeoutInMove",
+        "timeoutInListener",
+        "timeoutAfterStop",
+        "timeoutInClose",
+      ]),
     ));
 
   test("a few events that cross without their target do not slow the others", async () => {

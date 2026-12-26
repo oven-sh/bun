@@ -158,8 +158,10 @@ impl Event {
             return Ok(stand_in);
         };
         let target = hand_over.call(cx, JsLocal::UNDEFINED, &[])?;
-        // The call may have dispatched the event elsewhere.
-        if js::target(this, &cx.heap).is_some_and(|it| it.to_js() == stand_in.to_js()) {
+        // The call gives `undefined` once the VM is stopping. It may also have dispatched the event elsewhere.
+        if target.to_js().is_object()
+            && js::target(this, &cx.heap).is_some_and(|it| it.to_js() == stand_in.to_js())
+        {
             js::set_target(this, &cx.heap, target);
             if this.payload_guard().is_being_dispatched() {
                 js::set_current_target(this, &cx.heap, target);

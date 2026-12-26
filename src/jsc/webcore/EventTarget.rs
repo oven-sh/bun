@@ -11,7 +11,7 @@ use super::abort_signal::{AbortSignalRef, ListenerRemoval};
 use super::event::{Event, EventType};
 use super::global_scope::GlobalScope;
 use super::message_event::MessageEvent;
-use super::message_port::MessagePortRef;
+use super::message_port::{MessagePort, MessagePortRef};
 use super::ordered::{Cursor, Ordered};
 use crate::bindgen::{
     Error, JsHeap, JsHidden, JsLocal, JsScope, JsStructure, JsWrapper, PropertyKey, Result, Slots,
@@ -693,7 +693,7 @@ impl EventTarget {
     }
 
     /// Tells such an event how far the static program has got with its dispatch. The result has 1 if the other listeners are not to be called,
-    /// and 2 if it is canceled. It is -1 if the target is no longer that program's.
+    /// and 2 if it is canceled. It is 4 if the target is no longer that program's.
     #[cold]
     pub(crate) fn follow_dispatch<'a>(
         heap: &JsHeap<'a>,
@@ -704,7 +704,7 @@ impl EventTarget {
         let Some(event) =
             (event.as_wrapper::<Event>()).filter(|&it| Event::has_static_target(it, heap))
         else {
-            return JsLocal::number(-1.0);
+            return JsLocal::number(4.0);
         };
         let state = event.payload_guard();
         state.set_in_passive_listener(is_passive);
@@ -714,6 +714,18 @@ impl EventTarget {
         let flags = u8::from(state.is_immediate_propagation_stopped())
             | (u8::from(state.get_default_prevented()) << 1);
         JsLocal::number(flags.into())
+    }
+
+    #[cold]
+    pub(crate) fn adopt_port<'a>(
+        heap: &JsHeap<'a>,
+        port: JsLocal<'a>,
+        has_told_of_close: bool,
+        is_over: bool,
+    ) {
+        if let Some(port) = port.as_wrapper() {
+            MessagePort::adopt_static_port(port, heap, has_told_of_close, is_over);
+        }
     }
 
     #[cold]

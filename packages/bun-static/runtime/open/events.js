@@ -178,10 +178,10 @@ const Phase = { TO_COME: -1, OVER: 0, UNDER_WAY: 1 };
 const realTarget = target => (isProxy(target) ? undefined : realOf(target));
 /**
  * A target that has crossed is far slower, but a stand-in costs more if most of its events cross, or if it has only a few.
- * So each stand-in, and each event that gets one, is a debt that dispatches pay off. With too much, the target crosses too.
+ * So each stand-in, each event that gets one, and each listener that is left then, is a debt that dispatches pay off. With too much, the target crosses too.
  * A trusted event counts for more: the engine would have made it itself, with less memory.
  */
-const Debt = { OF_EVENT: 4, OF_TRUSTED_EVENT: 256, OF_STAND_IN: 256, MOST_IN_A_ROW: 64 };
+const Debt = { OF_LISTENER: 1, OF_EVENT: 4, OF_TRUSTED_EVENT: 256, OF_STAND_IN: 256, MOST_IN_A_ROW: 64 };
 /** By their targets. Each has "debt" and "handOver". */
 let standInsOfTargets;
 let hasStandIns = false;
@@ -220,18 +220,21 @@ function standInForTarget(target, isTrusted) {
   largestDebtOfTarget = $max(largestDebtOfTarget, debt * Debt.MOST_IN_A_ROW * 2);
   if (standIn.debt <= debt * Debt.MOST_IN_A_ROW) return standIn.handOver;
 }
-const Followed = { IS_STOPPED: 1, IS_CANCELED: 2, HAS_OTHER_TARGET: -1 };
+const Followed = { IS_STOPPED: 1, IS_CANCELED: 2, HAS_OTHER_TARGET: 4 };
 /** Tells the engine how far the dispatch of an event has got that has crossed without its target. */
 function followDispatch(event, isPassive) {
   "use shared";
   "use rare";
-  if (__mentions.vm && $c_host_is_stopping()) return 0;
-  return numberOnly(engine("followDispatch", event.$$real, !!event.$$event.currentTarget, isPassive));
+  const ask = () => engine("followDispatch", event.$$real, !!event.$$event.currentTarget, isPassive);
+  return numberOnly(uninterrupted(ask, undefined));
 }
 /** Once an event has crossed, "isStopped" only means that it may be. */
 function isStoppedFor(event, entry) {
   "use shared";
-  return (!event.$$real || !!(followDispatch(event, entry.passive) & Followed.IS_STOPPED)) && !entry.resists;
+  if (!event.$$real) return !entry.resists;
+  const standIn = standInsOfTargets?.get(event.$$event.target);
+  if (standIn) standIn.debt += Debt.OF_LISTENER;
+  return !!(followDispatch(event, entry.passive) & Followed.IS_STOPPED) && !entry.resists;
 }
 const hasGraphs = () => __mentions.moduleGraphs && engineLeads && $c_host_has_graphs();
 // Only the system library knows about Bun.ModuleGraph.
@@ -364,7 +367,7 @@ function stateOfCrossedEvent(event) {
   "use rare";
   const state = $is(event, "object") && $hasOwn(event, "$$event") ? event.$$event : undefined;
   if (!state || !isStaticTarget(state.target)) return;
-  if (state.currentTarget || followDispatch(event, false) !== Followed.HAS_OTHER_TARGET) return state;
+  if (state.currentTarget || !(followDispatch(event, false) & Followed.HAS_OTHER_TARGET)) return state;
   state.target = null;
 }
 function makeRealEvent() {

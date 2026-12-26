@@ -32,7 +32,7 @@ const construct = (options: ReturnType<typeof init>, expected?: string | string[
 });
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
 /** Only in a static program does it run code. See `real_target`. */
-const target = { getter: b.any, capability: "js", throws: true, passThis: true } as const;
+const target = { getter: b.any, capability: "js", throws: true, passThis: true, fieldUnlessProxy: "target" } as const;
 const phases = {
   NONE: { constant: 0 },
   CAPTURING_PHASE: { constant: 1 },
@@ -54,7 +54,7 @@ export const Event = b.class({
   proto: {
     type: { internalField: "type" },
     target,
-    currentTarget: target,
+    currentTarget: { ...target, fieldUnlessProxy: "currentTarget" },
     eventPhase: { getter: b.u16, pure: true },
     cancelBubble: { getter: b.bool.loose, setter: true },
     bubbles: { getter: b.bool, pure: true },

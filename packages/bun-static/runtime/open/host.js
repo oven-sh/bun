@@ -503,7 +503,20 @@ function realOf(o) {
   "use shared";
   if ($is(o, "host")) return o;
   if (!$is(o, "object") || !$hasOwn(o, "$$makeReal")) return badReceiver();
-  return o.$$real ?? linkReal(o, o.$$makeReal());
+  return o.$$real ?? (__open && engineLeads && movesInSteps(o) ? uninterrupted(newRealOf, o) : newRealOf(o));
+}
+const newRealOf = o => linkReal(o, o.$$makeReal());
+/** A target, an event or a controller is the engine's before all of its state has arrived. */
+const movesInSteps = o => $hasOwn(o, "$$listeners") || $hasOwn(o, "$$event") || $hasOwn(o, "$$signal");
+/** A timeout of node:vm fails none of the function's requests, even one that has already passed. */
+function uninterrupted(f, given) {
+  "use shared";
+  const hasBegun = $c_begin_setup();
+  try {
+    return f(given);
+  } finally {
+    if (hasBegun) $c_end_setup();
+  }
 }
 function linkReal(o, real) {
   "use shared";

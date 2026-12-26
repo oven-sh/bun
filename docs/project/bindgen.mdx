@@ -826,6 +826,9 @@ crate of the class.
 
 An `internalField` that is empty reads as `undefined`, as `null` with `ifEmpty: null`, and as `""` if its type is a string.
 
+With `fieldUnlessProxy: "target"`, a getter returns the object in that internal field, or `null` if it is empty, without calling
+Rust. Rust is only called if the object is a proxy. The field must hold nothing but objects.
+
 A key that starts with `@@` is a well-known symbol: `"@@dispose"` defines `prototype[Symbol.dispose]`. The function is
 writable, configurable and not enumerable, like the built-in ones, whatever the class says. Its `name` is
 `[Symbol.dispose]` and its Rust function is `dispose`. `name` overrides the function's `name`: Node's

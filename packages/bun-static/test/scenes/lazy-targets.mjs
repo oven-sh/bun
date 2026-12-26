@@ -1,5 +1,8 @@
 // The engine gets an event, and its target later or never.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { getEventListeners } from "node:events";
 import { runInNewContext } from "node:vm";
+import { receiveMessageOnPort } from "node:worker_threads";
 
 const inEngine = body => new Function("event", `/* bun:jsc */ ${body}`);
 const show = inEngine("return event.type");
@@ -12,7 +15,74 @@ function showSome(event) {
     [event.target, event.currentTarget, event.srcElement, ...event.composedPath()].map(x => x === this).join(),
   );
 }
+const next = (port, type) => new Promise(resolve => port.addEventListener(type, resolve, { once: true }));
+function limited(timeout, f) {
+  try {
+    runInNewContext("/* bun:jsc */ f()", { f }, { timeout });
+  } catch (error) {
+    console.log(error.code);
+  }
+}
+function spin() {
+  for (;;);
+}
 const cases = {
+  timeoutInMove() {
+    for (let n = 0; n < 3000; n++) target.addEventListener("b", () => void count++);
+    target.dispatchEvent(event);
+    limited(1e6, inEngine(""));
+    limited(3, inEngine("return () => { for (event.target; ; ); }")(event));
+    console.log(target.dispatchEvent(new Event("b")), count);
+  },
+  timeoutInListener() {
+    target.addEventListener("a", () => spin(show(event)), { once: true });
+    limited(1000, () => target.dispatchEvent(event));
+    console.log(event.eventPhase, target.dispatchEvent(event));
+  },
+  timeoutAfterStop() {
+    const controller = new AbortController();
+    controller.signal.addEventListener("abort", event => spin(show(event), event.stopImmediatePropagation()));
+    controller.signal.addEventListener("abort", () => console.log("stopped"));
+    limited(1000, () => controller.abort());
+  },
+  async timeoutInClose() {
+    const { port1, port2 } = new MessageChannel();
+    const ask = inEngine("return event.target");
+    port1.onmessage = event => (event.data ? spin(ask(event)) : limited(1000, () => port1.close()));
+    for (let n = 0; n < 3; n++) port2.postMessage(n);
+    port2.addEventListener("close", () => console.log("closed"));
+  },
+  async contexts() {
+    const storage = new AsyncLocalStorage();
+    for (const isTaken of [false, true]) {
+      const carrier = new MessageChannel();
+      const { port1, port2 } = storage.run("made", () => new MessageChannel());
+      storage.run("sent", () => carrier.port1.postMessage(port2, [port2]));
+      const received = isTaken
+        ? storage.run("taken", receiveMessageOnPort, carrier.port2).message
+        : (await next(carrier.port2, "message")).data;
+      received.onmessage = port1.onmessage = () => console.log(storage.getStore());
+      for (const [from, to] of [
+        [port1, received],
+        [port1, received],
+        [received, port1],
+      ]) {
+        from.postMessage(0);
+        inEngine("return event.target")(await next(to, "message"));
+      }
+      port1.close();
+    }
+  },
+  async closedLongAgo() {
+    const { port1, port2 } = new MessageChannel();
+    port1.close();
+    const [event] = await Promise.all([next(port1, "close"), next(port2, "close")]);
+    await new Promise(setImmediate);
+    (show(event), port1.addEventListener("close", () => console.log("heard")));
+    inEngine("return event.target")(event);
+    await new Promise(setImmediate);
+    console.log(getEventListeners(port1, "close").length, port1.dispatchEvent(new Event("close")));
+  },
   events() {
     target.addEventListener("a", showSome);
     while (count < 2000) target.dispatchEvent(new Event("a"));

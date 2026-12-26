@@ -1654,6 +1654,7 @@ const SYSTEM = {
     }
     return second();
   },
+  uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */

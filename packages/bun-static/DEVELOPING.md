@@ -35,6 +35,9 @@ These add a test to a path that such programs take, and are not meant to change 
 | Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects; deep equality; sending a handle by IPC, which then reads a registered symbol of it                                                                               |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
 
+The tier's `Bun.serve` (`src/runtime/server/static_tier`) calls some of Bun's server while there is no VM: `StaticRoute`, `write_head` of `FileRoute` and `DirectoryRoute`, `range_request` and `DevErrorPage`. So those must not come to need one, and `jsc_hooks::parse_date` tests for it. `uws_exchange_loop` gives uWS the tier's loop during a call.
+`exchange.rs`, `file.rs` and `serve.js` have to follow changes to `RequestContext`, `FileResponseStream` and `ServerConfig`.
+
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
 The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
@@ -98,6 +101,8 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test --timeout 900000 ./test/training.test.ts`                    | What a program gets of the system library, and whether its profile fits         | 1 minute               |
 | `bun test --timeout 900000 ./test/hand-over.test.ts`                   | The order of turns and the identity of built-ins, with the engine               | 1 minute               |
 | `bun test --timeout 900000 ./test/system.test.ts`                      | The system library, without the engine and with it starting midway              | 2 minutes              |
+| `bun test --timeout 900000 ./test/serve.test.ts`                       | `Bun.serve`, without the engine and with it starting midway                     | 2 minutes              |
+| `bun test --timeout 900000 ./test/storage.test.ts`                     | `bun:sqlite`, files, globs and data formats                                     | 2 minutes              |
 | `bun test --timeout 900000 ./test/utilities.test.ts`                   | Replaced built-ins, changed prototypes, processes and utilities                 | 1 minute               |
 | `bun test --timeout 900000 ./test/engine.test.ts`                      | `node:vm`, workers and addons in parts                                          | Under a minute         |
 | `bun test --timeout 300000 ./test/traces.test.ts`                      | Stack traces, names and tail calls                                              | A minute               |
@@ -106,6 +111,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test/fuzzers/modules/run.ts 0 200`                                | Random scopes, module graphs, evaluated texts, spellings and sizes              | Ten minutes            |
 | `bun test/fuzzers/evaluator/run.ts 0 100`                              | Code from strings, valid and damaged                                            | A minute               |
 | `bun test/fuzzers/system/run.ts 0 20`                                  | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine      | Fifteen minutes        |
+| `bun test/fuzzers/crypto/run.ts 0 20`                                  | Random calls of cryptography in parts. `crypto.test.ts` runs one seed           | Under a minute         |
 | `bun test/fuzzers/parts/run.ts 0 29`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
 | `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
 | `bun test/fuzzers/builtins/meddle.ts 0 150`                            | Callbacks and conversions that change what a built-in works on                  | 4 minutes              |

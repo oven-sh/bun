@@ -129,7 +129,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - With `--sealed`, a dead object in the frame of a running call keeps what it refers to.
 - The limits are 128 MB of data and 216 MB of machine code. A build that records has more code.
 
-With [the system library](DESIGN.md#the-system-library), files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `ws`, `fetch`, web streams, compression, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
+With [the system library](DESIGN.md#the-system-library), files, child processes, signals, terminals, TCP, UDP, DNS, TLS, `node:http`, `node:http2`, `Bun.serve`, `ws`, `fetch`, web streams, compression, `bun:sqlite`, `Bun.Glob`, most uses of Bun's parsers of data, `Bun.Image`, `Bun.Terminal`, the usual signatures and `AsyncLocalStorage` need no engine.
 `--without system` leaves it out.
 
 The build compiles each WebAssembly module that it finds in the program's literals, its assets and the files that it names, also a variant that a package never loads. That can add tens of megabytes to the executable. `--without wasm` leaves them to the engine.

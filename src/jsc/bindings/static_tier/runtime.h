@@ -569,7 +569,7 @@ END_UNSANITIZED
 
 // Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.
 OUTLINE u32 prepare_start(void) {
-  started = sys_clock(true);
+  startOfClock = started = sys_clock(true);
   state.memos = memos;
   void** function = state.functions;
 #define X(name, effects) *function++ = (void*)name;

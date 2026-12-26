@@ -504,6 +504,7 @@ unsafe extern "C" {
     safe fn Bun__closeAllNodeSqliteDatabasesForTermination(global: &JSGlobalObject);
     safe fn Bun__hasSQLiteTransaction(global: &JSGlobalObject) -> bool;
     safe fn Bun__StaticTier__hooks() -> JSValue;
+    safe fn Bun__StaticTier__nanoseconds() -> u64;
     safe fn Bun__WebView__closeAllForTermination();
     safe fn Zig__GlobalObject__prepareForDestruction(global: &JSGlobalObject);
     safe fn Zig__GlobalObject__forbidExecution(global: &JSGlobalObject);
@@ -2759,6 +2760,21 @@ fn get_origin_timestamp() -> u64 {
     (now - ORIGIN_RELATIVE_EPOCH).max(0) as u64
 }
 
+/// The engine of a static program may start at any time, and continues the program's clock.
+#[cold]
+fn origin_of_static_tier() -> (std::time::Instant, u64) {
+    use std::time::{Duration, Instant};
+    // A reading is early by the time between its two calls, so the latest is the best.
+    let read = || {
+        let now = Instant::now();
+        now.checked_sub(Duration::from_nanos(Bun__StaticTier__nanoseconds()))
+            .unwrap_or(now)
+    };
+    let timer = read().max(read()).max(read());
+    let timestamp = get_origin_timestamp().saturating_sub(Bun__StaticTier__nanoseconds());
+    (timer, timestamp)
+}
+
 impl VirtualMachine {
     /// `VirtualMachine.init(opts)` — allocate + wire the per-thread VM.
     ///
@@ -2772,8 +2788,13 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
-        let origin_timer = std::time::Instant::now();
-        let origin_timestamp = get_origin_timestamp();
+        let is_main_thread = matches!(opts.thread, VmThread::Main);
+        let (origin_timer, origin_timestamp) =
+            if is_main_thread && crate::event_loop::Bun__StaticTier__isRunning() {
+                origin_of_static_tier()
+            } else {
+                (std::time::Instant::now(), get_origin_timestamp())
+            };
 
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),
@@ -2781,7 +2802,6 @@ impl VirtualMachine {
             (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
-        let is_main_thread = matches!(opts.thread, VmThread::Main);
         let (context_id, worker_kind) = match opts.thread {
             VmThread::Main => (1, 0),
             VmThread::Worker { kind, context_id } => (context_id, kind as u8),

@@ -214,6 +214,8 @@ static void *engineStack, *programStack;
 static int argumentCount;
 static bool isBeforeMain;
 static char** arguments;
+// In milliseconds of CLOCK_MONOTONIC, from whichever runtime runs.
+static double startOfClock;
 static const u8* notes;
 extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
@@ -655,6 +657,14 @@ extern "C" bool Bun__StaticTier__isRunning()
     return arguments;
 }
 
+// Since the program has started, or 0 before that.
+extern "C" uint64_t Bun__StaticTier__nanoseconds()
+{
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return startOfClock ? now.tv_sec * 1'000'000'000ull + now.tv_nsec - static_cast<uint64_t>(startOfClock * 1e6) : 0;
+}
+
 // The engine fits what it reserves to a limit on addresses, but not to one on what is writable. This is what the latter leaves, or 0 if it does not matter.
 extern "C" size_t Bun__StaticTier__writableBytesLeft()
 {
@@ -1031,6 +1041,7 @@ extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; 
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
+extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
 extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}

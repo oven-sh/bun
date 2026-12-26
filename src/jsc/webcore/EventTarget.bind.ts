@@ -88,7 +88,11 @@ export const EventTarget = b.class({
       capability: "heap",
     },
     adoptPort: { static: true, args: { port: b.any, hasToldOfClose: b.bool, isOver: b.bool }, capability: "heap" },
-    followPort: { static: true, args: { port: b.any, isDispatching: b.bool, isClosing: b.bool }, capability: "heap" },
+    followPort: {
+      static: true,
+      args: { port: b.any, isDispatching: b.bool, hasBegunToClose: b.bool },
+      capability: "heap",
+    },
     /** What `dispatchEvent()` returns. */
     finishDispatch: {
       static: true,

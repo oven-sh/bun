@@ -467,10 +467,10 @@ impl MessagePort {
     }
 
     /// For a port that a static program has handed over while it was dispatching a message.
-    pub(super) fn follow_static_port(&self, is_dispatching: bool, is_closing: bool) {
+    pub(super) fn follow_static_port(&self, is_dispatching: bool, has_begun_to_close: bool) {
         self.set(Flags::DISPATCHING, is_dispatching);
         if !self.has(Flags::DETACHED) {
-            self.set(Flags::CLOSING, is_closing);
+            self.set(Flags::CLOSING, has_begun_to_close);
         }
     }
 

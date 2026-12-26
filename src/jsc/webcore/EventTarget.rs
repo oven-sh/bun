@@ -733,10 +733,10 @@ impl EventTarget {
         _: &JsHeap<'a>,
         port: JsLocal<'a>,
         is_dispatching: bool,
-        is_closing: bool,
+        has_begun_to_close: bool,
     ) {
         if let Some(port) = port.as_wrapper::<MessagePortRef>() {
-            (port.payload_guard()).follow_static_port(is_dispatching, is_closing);
+            (port.payload_guard()).follow_static_port(is_dispatching, has_begun_to_close);
         }
     }
 

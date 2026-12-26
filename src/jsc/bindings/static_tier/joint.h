@@ -390,6 +390,7 @@ OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_full = extent & OLD_IN_PROGRAM || (STRESSING || program.inspects ? !(collections % 5) : full_work < 2 << 20 && state.used_pages < (8 << 20) / PAGE);
   NO_ROOT i64 credit;
   credit = settling_work, BRIDGE.joint = new Joint(extent, true), collect(reason | (is_full ? FULLY : 0));
+  if (has_cleared_pieces && extent & SWEEPING) BRIDGE.joint = new Joint(extent, true), collect(reason | FULLY);
   // The next "settle" need not be full because of this one.
   settling_work = was_full ? i64_max(credit - full_work / 4, 1) : credit;
   return wipe_ended_frames(), is_complete;

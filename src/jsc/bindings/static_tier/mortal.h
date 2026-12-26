@@ -149,13 +149,16 @@ struct ImageSearch {
   }
 };
 
+static B awaits_marks(void) { return question || symbol_search || doubts || census; }
+// A few handles may keep most of the engine's memory.
+static i64 kept_bytes(void) { return marked_bytes + marked_bulk + (is_connected() ? engine_size() : 0); }
 OUTLINE void clear_dead_pieces(void) {
   // In pages, since a number of bytes could pass for an address.
   static u32 due;
   // A cache that is replaced leaves the heap about twice as large, and no more. So allocation pays for a search too, more slowly while those are in vain.
   // If memory is short, there may be no room for that much. A search that is short for the size of the heap then waits for none.
   static i64 paid_at, barely_paid_at, fruitless;
-  u32 live = (marked_bytes + marked_bulk) / PAGE, next = live + i64_min(3 * live, (last_page_limit() - FIRST_PAGE - state.used_pages) / 3);
+  u32 live = kept_bytes() / PAGE, next = live + i64_min(3 * live, (last_page_limit() - FIRST_PAGE - state.used_pages) / 3);
   if (std::exchange(has_cleared_pieces, false)) due = std::min(due, next);
   if (std::exchange(is_image_search_due, false)) paid_at = barely_paid_at = 0;
   // The build does not see an addon whose path is computed.

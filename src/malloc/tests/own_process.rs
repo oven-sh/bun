@@ -566,3 +566,36 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
         assert!((0..64).map(block).any(|it| it == blocks[0]));
     });
 }
+
+#[test]
+fn the_keeper_of_the_gate_is_called_before_the_credit_is_exceeded() {
+    use core::sync::atomic::AtomicUsize;
+
+    unsafe extern "C" {
+        safe fn mi_grant_credit(bytes: usize);
+        safe fn mi_set_gate(keeper: &'static extern "C" fn(usize));
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LARGEST: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn keep(size: usize) {
+        CALLS.fetch_add(1, Relaxed);
+        LARGEST.fetch_max(size, Relaxed);
+        mi_grant_credit(8 * MIB);
+        free(&allocate(4, 16 * KIB));
+    }
+    static KEEP: extern "C" fn(usize) = keep;
+    in_own_process(|| {
+        mi_grant_credit(8 * MIB);
+        mi_set_gate(&KEEP);
+        allocate(64, 16 * KIB);
+        assert_eq!(CALLS.load(Relaxed), 0);
+        allocate(1, 64 * MIB);
+        assert!(LARGEST.load(Relaxed) >= 64 * MIB - TRAILER);
+        for size in [KIB, 16 * KIB, MIB] {
+            CALLS.store(0, Relaxed);
+            allocate(64 * MIB / size, size);
+            let calls = CALLS.load(Relaxed);
+            assert!((4..=16).contains(&calls), "{calls} for {size} bytes");
+        }
+    });
+}

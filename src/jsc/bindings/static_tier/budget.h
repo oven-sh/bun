@@ -20,6 +20,7 @@ RARE void collect_for_foreign_code(void) {
   });
 }
 RARE B may_relieve_later(void);
+OUTLINE B doubt_build(void);
 // Called by malloc, on any thread.
 RARE void renew_credit(size_t coming) {
   SetForScope error(errno, errno);
@@ -33,7 +34,11 @@ RARE void renew_credit(size_t coming) {
   }
   if (NO_ROOT u64 calls; program.inspects && waiting_frame && !HAS_WASM && !(calls++, WTF::intHash((uint64_t)calls) % (4 + calls / 256))) return collect_for_foreign_code();
   check_memory(coming);
-  if (is_pressed && waiting_frame && !HAS_WASM && !may_relieve_later()) collect_for_foreign_code(), plan_credit(known_level, coming);
+  if (!is_pressed || !waiting_frame || HAS_WASM || may_relieve_later()) return;
+  collect_for_foreign_code();
+  // The last resort.
+  if (known_level.left >= 0 && known_level.left - (i64)coming < known_level.reserve / 4 && doubt_build()) is_pressed = true, collect_for_foreign_code();
+  plan_credit(known_level, coming);
 }
 static void start_budget(void) {
   static constexpr void (*keeper)(size_t) = renew_credit;

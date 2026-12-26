@@ -464,6 +464,8 @@ INLINE void read_frame_in_slice(Marker&, P);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
+// Whether the caller of "collect" has asked the marker something, which a second one would answer again.
+static B awaits_marks(void);
 struct Marker {
   // What is collected. All else counts as marked.
   u64 low, size;
@@ -1741,9 +1743,13 @@ OUTLINE void collect(u32 reason) {
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   // Giving a huge cell back leaves its address in the ended frames, and the next one is likely to get the same.
   B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
-  INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
-  if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
-  if (program.piece_count && !has_finished) clear_dead_pieces();
+  // If memory is short, what dead pieces have kept cannot wait for the next allocation.
+  for (B may_repeat = is_pressed && !awaits_marks();; may_repeat = false, reason |= FULLY) {
+    INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
+    if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
+    if (program.piece_count && !has_finished) clear_dead_pieces();
+    if (!may_repeat || !has_cleared_pieces) break;
+  }
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
   if (UNLIKELY(is_pressed)) end_pressure();
   else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);

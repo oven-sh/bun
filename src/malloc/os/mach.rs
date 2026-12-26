@@ -75,7 +75,7 @@ fn entry(mut address: usize) -> Option<Range<usize>> {
 
 /// Under a limit, `map_over` fails while another thread's mapping is being refused, and that can leave the range unmapped.
 pub(crate) fn may_map_over() -> bool {
-    limits() == [None; 2]
+    limits() == [Some(libc::RLIM_INFINITY); 2]
 }
 
 /// Only after `may_map_over`.
@@ -86,11 +86,11 @@ unsafe fn map_over(start: usize, size: usize) {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
     // SAFETY: the caller can do without the contents.
     let mapped = unsafe { libc::mmap(start, size, protection, flags, tag(), 0) };
-    assert!(
-        mapped == start,
-        "malloc: cannot map over part of an arena (errno {})",
-        errno().get()
-    );
+    if mapped != start {
+        // A panic with arguments allocates, and a purge holds its lock here.
+        crate::report::print(format_args!("mmap of {start:p}: errno {}", errno().get()));
+        panic!("malloc: cannot map over part of an arena");
+    }
 }
 
 /// Frees the VM object of a range that was given to `separate`. If this returns true, the range holds zeros.
@@ -160,7 +160,7 @@ mod tests {
         let (thread, mut status) = (Thread::current().unwrap(), -1);
         let is_stale = || thread.lock_number.get() != crate::os::thread_id() >> 2;
         // SAFETY: the pointer outlives the call, and the child exits without unwinding.
-        let has_own_port = |_| unsafe {
+        let mut has_own_port = |_| unsafe {
             match libc::fork() {
                 0 => libc::_exit(is_stale().into()),
                 child => libc::waitpid(child, &raw mut status, 0),
@@ -168,6 +168,7 @@ mod tests {
             status == 0
         };
         // Another test's thread may not have registered the fork handlers yet.
-        assert!((0..1000).any(has_own_port));
+        assert!((0..1000).any(&mut has_own_port));
+        assert!((0..4).all(has_own_port));
     }
 }

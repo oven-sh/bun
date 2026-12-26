@@ -1,5 +1,5 @@
 diff --git b/src/malloc/arena.rs a/src/malloc/arena.rs
-index 51925a9bb..8aa152272 100644
+index 23ab4fb1e..8aa152272 100644
 --- b/src/malloc/arena.rs
 +++ a/src/malloc/arena.rs
 @@ -24,9 +24,6 @@ const FALLBACK_SIZE: usize = 128 << 20;
@@ -84,7 +84,7 @@ index 51925a9bb..8aa152272 100644
 -        }
 -    }
 -
--    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, which is as good as a purge.
+-    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, so that it is clean and zero.
 -    #[inline]
 -    fn take_emptied(&self, group: usize) -> bool {
 -        let (emptied, bit) = (&self.summaries[group / 64].emptied, 1 << (group % 64));
@@ -227,7 +227,7 @@ index 51925a9bb..8aa152272 100644
          };
          let start = os::reserve(0, 16 * GROUP, false).unwrap();
 diff --git b/src/malloc/block.rs a/src/malloc/block.rs
-index 3a66f40c9..c28d94669 100644
+index dabd35426..c28d94669 100644
 --- b/src/malloc/block.rs
 +++ a/src/malloc/block.rs
 @@ -110,16 +110,9 @@ fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
@@ -250,7 +250,7 @@ index 3a66f40c9..c28d94669 100644
  }
  
  /// `align` is a power of two.
-@@ -417,46 +410,12 @@ unsafe fn reallocate_slowly(
+@@ -417,47 +410,12 @@ unsafe fn reallocate_slowly(
                  .is_some_and(|shard| resize(shard, address, found, size));
          if stays {
              at(address)
@@ -280,7 +280,8 @@ index 3a66f40c9..c28d94669 100644
 -    let shard = shard_of_started_thread(heap.unwrap_or(&MAIN))?;
 -    let new = huge::allocate_to_move(shard, size.checked_add(TRAILER)?, address)?;
 -    let new = new.address.get();
--    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one.
+-    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one. The new one is from
+-    // `claim_to_move`, as `move_bytes` requires.
 -    unsafe {
 -        if IS_CHECKED {
 -            Trailer::write(new, Page::find_block(new).size, size);
@@ -474,7 +475,7 @@ index 7cd48690f..76aadbe80 100644
      /// Faults until it is committed, and is zero then.
      #[cfg(windows)]
 diff --git b/src/malloc/os/unix.rs a/src/malloc/os/unix.rs
-index 5c3736c74..8d2d9b56a 100644
+index 061124df5..8d2d9b56a 100644
 --- b/src/malloc/os/unix.rs
 +++ a/src/malloc/os/unix.rs
 @@ -18,7 +18,7 @@ static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
@@ -507,32 +508,32 @@ index 5c3736c74..8d2d9b56a 100644
      match Opt::OsTag.get() {
          _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
          tag @ 100..=255 => (tag as c_int) << 24,
-@@ -265,20 +265,6 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
+@@ -265,19 +265,6 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
      }
  }
  
--/// `RLIMIT_AS` and `RLIMIT_DATA`.
+-/// `RLIMIT_AS` and `RLIMIT_DATA`, or `None` for one that cannot be read.
 -#[cfg(any(target_os = "linux", all(target_os = "macos", not(miri))))]
--pub(super) fn limits() -> [Option<usize>; 2] {
+-pub(super) fn limits() -> [Option<libc::rlim_t>; 2] {
 -    [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
 -        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
 -        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
--        let limit = unsafe {
+-        unsafe {
 -            (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
 -                .then(|| limit.assume_init().rlim_cur)
--        }?;
--        (limit != libc::RLIM_INFINITY).then_some(limit as usize)
+-        }
 -    })
 -}
 -
  /// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
  /// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
  #[cfg(target_os = "linux")]
-@@ -286,9 +272,17 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
+@@ -285,10 +272,17 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
      const USUAL: usize = 128 << 20;
      /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
      static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
--    let [all, data] = limits();
+-    let finite = |limit| (limit != libc::RLIM_INFINITY).then_some(limit as usize);
+-    let [all, data] = limits().map(|it| it.and_then(finite));
 +    let limit = |resource| {
 +        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
 +        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
@@ -591,7 +592,7 @@ index 5c3736c74..8d2d9b56a 100644
  #[cfg(target_os = "macos")]
  const UL_COMPARE_AND_WAIT: u32 = 1;
 diff --git b/src/malloc/os/windows.rs a/src/malloc/os/windows.rs
-index e26fbe1b1..2511c0567 100644
+index 81929463a..2511c0567 100644
 --- b/src/malloc/os/windows.rs
 +++ a/src/malloc/os/windows.rs
 @@ -17,8 +17,6 @@ const MEM_DECOMMIT: u32 = 0x4000;
@@ -625,7 +626,7 @@ index e26fbe1b1..2511c0567 100644
      allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
  }
  
-@@ -541,35 +525,3 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
+@@ -541,42 +525,3 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
          page_faults: counters.page_faults as usize,
      };
  }
@@ -648,17 +649,24 @@ index e26fbe1b1..2511c0567 100644
 -            assert!(protect(start, SIZE));
 -            is_any_whole
 -        };
--        let reserve = |pages| reserve_preferring(pages, 0, SIZE, false).unwrap();
--        assert!(!faults_whole_slices(reserve(0)));
--        // The flag is only a hint.
+-        let check_and_release = |start: usize| {
+-            let is_any_whole = faults_whole_slices(start);
+-            // SAFETY: as above, and it is not used again.
+-            unsafe { release(start, SIZE) };
+-            is_any_whole
+-        };
+-        // As for an arena, with the default options.
+-        assert!(!check_and_release(reserve(1 << 40, SIZE, false).unwrap()));
+-        // The flag has to be accepted, but it is only a hint.
+-        check_and_release(allocate(0, SIZE, MEM_RESERVE | MEM_64K_PAGES).unwrap());
 -        let is_granted = || {
 -            allocate(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_64K_PAGES)
--                .is_some_and(faults_whole_slices)
+-                .is_some_and(check_and_release)
 -        };
--        let start = reserve(MEM_64K_PAGES);
--        for _before_and_after_a_purge in 0..2 {
--            assert!(faults_whole_slices(start) || !is_granted());
--        }
+-        let start = reserve_preferring(MEM_64K_PAGES, 0, SIZE, false).unwrap();
+-        assert!(faults_whole_slices(start) || !is_granted());
+-        // Also after it was decommitted.
+-        assert!(check_and_release(start) || !is_granted());
 -    }
 -}
 diff --git b/src/malloc/page.rs a/src/malloc/page.rs

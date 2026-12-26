@@ -265,17 +265,16 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     }
 }
 
-/// `RLIMIT_AS` and `RLIMIT_DATA`.
+/// `RLIMIT_AS` and `RLIMIT_DATA`, or `None` for one that cannot be read.
 #[cfg(any(target_os = "linux", all(target_os = "macos", not(miri))))]
-pub(super) fn limits() -> [Option<usize>; 2] {
+pub(super) fn limits() -> [Option<libc::rlim_t>; 2] {
     [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
         let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
         // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
-        let limit = unsafe {
+        unsafe {
             (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
                 .then(|| limit.assume_init().rlim_cur)
-        }?;
-        (limit != libc::RLIM_INFINITY).then_some(limit as usize)
+        }
     })
 }
 
@@ -286,7 +285,8 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
     const USUAL: usize = 128 << 20;
     /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
     static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
-    let [all, data] = limits();
+    let finite = |limit| (limit != libc::RLIM_INFINITY).then_some(limit as usize);
+    let [all, data] = limits().map(|it| it.and_then(finite));
     // With the fields of `/proc/self/statm` that count towards them.
     let limits = [(all, 0), (data, 5)];
     if limits.iter().all(|(limit, _)| limit.is_none()) {

@@ -443,7 +443,8 @@ unsafe fn relocate_groups(
     let shard = shard_of_started_thread(heap.unwrap_or(&MAIN))?;
     let new = huge::allocate_to_move(shard, size.checked_add(TRAILER)?, address)?;
     let new = new.address.get();
-    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one.
+    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one. The new one is from
+    // `claim_to_move`, as `move_bytes` requires.
     unsafe {
         if IS_CHECKED {
             Trailer::write(new, Page::find_block(new).size, size);

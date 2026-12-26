@@ -875,7 +875,7 @@ impl Arena {
         }
     }
 
-    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, which is as good as a purge.
+    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, so that it is clean and zero.
     #[inline]
     fn take_emptied(&self, group: usize) -> bool {
         let (emptied, bit) = (&self.summaries[group / 64].emptied, 1 << (group % 64));

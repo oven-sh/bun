@@ -560,16 +560,23 @@ mod tests {
             assert!(protect(start, SIZE));
             is_any_whole
         };
-        let reserve = |pages| reserve_preferring(pages, 0, SIZE, false).unwrap();
-        assert!(!faults_whole_slices(reserve(0)));
-        // The flag is only a hint.
+        let check_and_release = |start: usize| {
+            let is_any_whole = faults_whole_slices(start);
+            // SAFETY: as above, and it is not used again.
+            unsafe { release(start, SIZE) };
+            is_any_whole
+        };
+        // As for an arena, with the default options.
+        assert!(!check_and_release(reserve(1 << 40, SIZE, false).unwrap()));
+        // The flag has to be accepted, but it is only a hint.
+        check_and_release(allocate(0, SIZE, MEM_RESERVE | MEM_64K_PAGES).unwrap());
         let is_granted = || {
             allocate(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_64K_PAGES)
-                .is_some_and(faults_whole_slices)
+                .is_some_and(check_and_release)
         };
-        let start = reserve(MEM_64K_PAGES);
-        for _before_and_after_a_purge in 0..2 {
-            assert!(faults_whole_slices(start) || !is_granted());
-        }
+        let start = reserve_preferring(MEM_64K_PAGES, 0, SIZE, false).unwrap();
+        assert!(faults_whole_slices(start) || !is_granted());
+        // Also after it was decommitted.
+        assert!(check_and_release(start) || !is_granted());
     }
 }

@@ -679,13 +679,14 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
         const chunk = Buffer.alloc(2 ** 20);
         for (let i = 0; i < 80; i++) sinks.forEach((sink, which) => sink.write(chunk.fill(2 * i + which + 1)));
         const megabytes = (process.memoryUsage.rss() - start) / 2 ** 20;
+        // These go where the pages moved from.
+        const hasOldBytes = Array.from({ length: 8 }, () => Buffer.alloc(8 * 2 ** 20)).some(it => !it.equals(Buffer.allocUnsafe(it.length).fill(0)));
         const intact = sinks.map((sink, which) => {
           const bytes = sink.end();
           let count = 0;
           for (let i = 0; i < 80; i++) count += chunk.fill(2 * i + which + 1).equals(Buffer.from(bytes, i * 2 ** 20, 2 ** 20));
           return count;
         });
-        const hasOldBytes = Array.from({ length: 8 }, () => Buffer.alloc(8 * 2 ** 20)).some(it => !it.equals(Buffer.allocUnsafe(it.length).fill(0)));
         console.log(JSON.stringify({ megabytes, intact, hasOldBytes }));
         `,
       ],
@@ -695,7 +696,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     });
     const [{ megabytes, ...contents }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
     expect(contents).toEqual({ intact: [80, 80], hasOldBytes: false });
-    expect(megabytes).toBeLessThan(230);
+    expect(megabytes).toBeWithin(150, 230);
     expect(exitCode).toBe(0);
   });
 

@@ -77,8 +77,8 @@ On Apple silicon, a purge of a whole group maps over it, which frees the object,
 Mapping over part of an object is no substitute: the old pages stay in it, and before macOS 26 `MADV_FREE_REUSABLE` silently
 does nothing for an object that two map entries share.
 
-`realloc` of 8 MiB or more puts the new block as far into a group as the old one. Without those limits, it moves the objects of
-its whole groups with `mach_vm_remap`.
+Unless there is an `RLIMIT_AS` or `RLIMIT_DATA`, `realloc` of 8 MiB or more puts the new block as far into a group as the old
+one, and moves the objects of its whole groups with `mach_vm_remap`.
 
 ## Running out of address space
 

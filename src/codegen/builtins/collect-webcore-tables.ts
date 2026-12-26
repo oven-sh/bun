@@ -1,6 +1,6 @@
 // The classes that src/jsc/bindings keeps in the form of WebKit's CodeGeneratorJS: `static const HashTableValue JS<X>PrototypeTableValues[]` lists the members,
 // and the body of each member states the IDL type of what it makes: `toJS<IDLBoolean>(..)`. The C++ says which members there are and proves what they answer.
-// A global leads to its C++ class by ZigGlobalObject.lut.txt (`CryptoKey CryptoKeyConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey): JSCryptoKey.
+// A global leads to its C++ class by ZigGlobalObject.lut.txt (`ReadableStream ReadableStreamConstructorCallback`) and WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream): JSReadableStream.
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative, sep } from "node:path";
 import { isHidden } from "../helpers.ts";
@@ -125,18 +125,18 @@ function bodyOf(text: string, name: string): string | null {
 
 interface Answers {
   idlTypes: string[];
-  /** IDLOperation<JSX>::call and IDLAttribute<JSX>::get throw on a receiver that is no JSX. */
+  /** IDLOperation<JSX>::call throws on a receiver that is no JSX. */
   testsReceiver: boolean;
   /** Every body takes its operands through conversions that hand native code nothing of the operand to write to. */
   changesNoOperand: boolean;
 }
 
-// convert<> of these reads the operand and runs its code. What native code gets is a copy, a wrapped object of its own kind, or a function to keep and call.
-// Not among them: IDLAny and IDLObject (the value itself), buffers and views (their memory), a dictionary (its members may be any of those).
+// convert<> of these reads the operand and runs its code. What native code gets is a copy, or a function to keep and call.
+// Not among them: a dictionary (a member may be the value itself, or the memory of a buffer).
 const conversionsThatOnlyRead = new Set(
   `IDLDOMString IDLUSVString IDLByteString IDLBoolean IDLEnumeration IDLByte IDLOctet IDLShort IDLUnsignedShort IDLLong IDLUnsignedLong IDLLongLong
    IDLUnsignedLongLong IDLFloat IDLUnrestrictedFloat IDLDouble IDLUnrestrictedDouble IDLAtomStringAdaptor IDLRequiresExistingAtomStringAdaptor
-   IDLLegacyNullToEmptyStringAdaptor IDLEnforceRangeAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLUnion IDLSequence IDLInterface
+   IDLLegacyNullToEmptyStringAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLSequence
    IDLCallbackFunction IDLCallbackInterface IDLEventListener`.split(/\s+/),
 );
 
@@ -152,7 +152,7 @@ const waysToLookAtOperand = [
   /\bUNUSED_PARAM\(callFrame\);/g,
   // The bodies behind these are read in their turn.
   /\b\w+(?:Body|Dispatcher|Caller)\(lexicalGlobalObject, callFrame\b/g,
-  /::call\w*<\w+(?:, [\w:]+)?>\(\*lexicalGlobalObject, \*callFrame\b/g,
+  /::call\w*<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
 ];
 
 function changesNoOperand(body: string): boolean {
@@ -188,7 +188,7 @@ const emptyValue = /^return (?:\{\s*\}|encodedJSValue\(\)|(?:JSC::)?JSValue::enc
 const valueMadeDirectly = /^return (?:(?:JSC::)?JSValue::encode\()?(?:JSC::)?js(\w+)\(/;
 const throwsOnly = /\bthrow\w*\(|\bBun::ERR::\w+\(|\brejectPromiseWith\w*\(/;
 const entersBody =
-  /\b(?:IDLOperation|IDLAttribute)<(\w+)>::(?:call|get)<(\w+)[,>]|\b(?:IDLOperation|IDLAttribute)<\w+>::(?:callStatic|getStatic)<(\w+)[,>]|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
+  /\bIDLOperation<(\w+)>::call<(\w+)>|\bIDLOperation<\w+>::callStatic<(\w+)>|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
 
 // Null unless every `return` of the body, and of the bodies that it hands the call to, is one that this reads.
 function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<string>): Answers | null {
@@ -202,9 +202,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
     if (!line.endsWith(";")) return null;
     // One of two values: only where both throw is it plain what the line answers.
     if (line.includes(" ? ") && /\btoJS|\bencode\(|\bjs[A-Z]\w*\(/.test(line)) return null;
-    // A receiver of another class is answered with something else than a throw.
-    if (line.includes("CastedThisErrorBehavior::") && !/CastedThisErrorBehavior::(?:Assert|Throw)\b/.test(line))
-      return null;
     const conversions = Array.from(line.matchAll(/\btoJS(?:NewlyCreated)?</g));
     if (conversions.length > 0) {
       for (const conversion of conversions) {
@@ -212,11 +209,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
         if (type === null) return null;
         answers.idlTypes.push(type);
       }
-      continue;
-    }
-    // JSDOMOperationReturningPromise.h: the promise is made ahead of the body and answered whatever the body does. A receiver of another class rejects it.
-    if (/\bIDLOperationReturningPromise<\w+>::call\w*</.test(line)) {
-      answers.idlTypes.push("IDLPromise<IDLAny>");
       continue;
     }
     const entered = Array.from(line.matchAll(entersBody));
@@ -266,7 +258,7 @@ interface TypeContext {
   classOfInterface: ReadonlyMap<string, string>;
 }
 
-// Null for what is left undescribed: IDLAny, IDLObject, a dictionary (an object whose keys depend on the values), a callback, a frozen array, a buffer, an interface that no class of the table stands for.
+// Null for what is left undescribed: a type that is not named here, an interface that no class of the table stands for.
 function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null {
   const open = idlType.indexOf("<");
   const name = open === -1 ? idlType : idlType.slice(0, open);
@@ -276,23 +268,13 @@ function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null
   if (name === "IDLNull") return b.strictNull;
   if (name === "IDLBoolean") return b.bool;
   if (numberTypes.has(name)) return b.f64;
-  // JSDOMConvertEnumeration.h: the text of the enumerator.
-  if (stringTypes.has(name) || name === "IDLEnumeration") return b.string;
+  if (stringTypes.has(name)) return b.string;
   if (name === "IDLAtomStringAdaptor" || name === "IDLRequiresExistingAtomStringAdaptor") return proven[0];
   if (name === "IDLNullable") return proven[0] === null ? null : b.union(proven[0], b.strictNull);
-  if (name === "IDLUnion") {
-    const [first, ...others] = proven;
-    return first === null || others.includes(null) ? null : b.union(first, ...(others as b.TableType[]));
-  }
   if (name === "IDLInterface") {
     const builtinClass = context.classOfInterface.get(typeArguments[0]);
     return builtinClass === undefined ? null : b.instance(builtinClass);
   }
-  // JSDOMConvertSequences.h: constructArray() over the converted values, at each call.
-  if (name === "IDLSequence")
-    return proven[0] === null ? null : b.instance("Array").holding({ element: proven[0] }).fresh;
-  // The promise is there. What it is settled with is made later, elsewhere.
-  if (name === "IDLPromise") return b.instance("Promise").holding({ value: b.any, reason: b.any });
   return null;
 }
 

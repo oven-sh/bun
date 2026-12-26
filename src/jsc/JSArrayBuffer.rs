@@ -1,4 +1,5 @@
-use core::mem::MaybeUninit;
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::ptr::NonNull;
 
 use bun_core::RacyBytes;
 use bun_core::ffi::FfiSlice;
@@ -130,6 +131,13 @@ unsafe extern "C" {
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
     fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
+    safe fn JSC__ArrayBuffer__tryAllocateData(length: usize) -> Option<NonNull<u8>>;
+    fn JSC__ArrayBuffer__freeData(data: NonNull<u8>);
+    fn JSC__JSArrayBuffer__tryAdoptData<'a>(
+        heap: &JsHeap<'a>,
+        data: NonNull<u8>,
+        length: usize,
+    ) -> Maybe<'a, JSArrayBuffer>;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
         default_realm: &JsHeap<'a>,
         bytes: &FfiSlice<'_, u8>,
@@ -286,6 +294,15 @@ impl<'a> JsLocal<'a, FreshIfFillable<'_>> {
 
 /// For bytes that another thread can write meanwhile.
 impl<'a> JsLocal<'a, BufferSource> {
+    /// Zero if it is detached or out of bounds.
+    #[inline]
+    pub(crate) fn current_byte_length(self) -> usize {
+        let mut bytes = RacyBytes::from(&[][..]);
+        // SAFETY: the bytes are not read.
+        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
+        bytes.len()
+    }
+
     #[inline]
     pub fn with_racy_bytes<R>(self, _: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
         let mut bytes = RacyBytes::from(&[][..]);
@@ -317,6 +334,58 @@ impl<'a> JsLocal<'a, BufferSource> {
 
     pub fn try_copy_contents(self) -> Option<ArrayBufferContents> {
         JSC__BufferSource__tryCopyContents(self)
+    }
+}
+
+/// The memory of an `ArrayBuffer` that does not exist yet, for any thread to fill. What does not become a part of one is zeroed.
+pub(crate) struct UnexposedBuffer(NonNull<[u8]>);
+
+// SAFETY: it belongs to no VM, nothing else points to it, and any thread can free it.
+unsafe impl Send for UnexposedBuffer {}
+
+impl UnexposedBuffer {
+    /// `length` bytes: `start`, and then zeros.
+    pub(crate) fn try_padded(start: &[u8], length: usize) -> Option<Self> {
+        let padding = length.checked_sub(start.len())?;
+        let data = JSC__ArrayBuffer__tryAllocateData(length)?;
+        // SAFETY: together, all of the new allocation.
+        unsafe {
+            data.as_ptr()
+                .copy_from_nonoverlapping(start.as_ptr(), start.len());
+            data.add(start.len()).write_bytes(0, padding);
+        }
+        Some(Self(NonNull::slice_from_raw_parts(data, length)))
+    }
+
+    pub(crate) fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: `self` owns them, and they are initialized.
+        unsafe { self.0.as_mut() }
+    }
+
+    /// Of the first `length` bytes.
+    pub(crate) fn try_into_js<'a>(
+        mut self,
+        heap: &JsHeap<'a>,
+        length: usize,
+    ) -> Option<Buffer<'a>> {
+        /// The padding or the tag of a cipher. The garbage collector counts only `length` bytes.
+        const MAX_UNUSED_LENGTH: usize = 16;
+        let (used, unused) = self.bytes().split_at_mut_checked(length)?;
+        if unused.len() > MAX_UNUSED_LENGTH {
+            return heap.try_create_array_buffer((&*used).into());
+        }
+        bun_alloc::secure_zero(unused);
+        // SAFETY: it has that many, and C++ takes over the allocation whether or not it fails.
+        unsafe { JSC__JSArrayBuffer__tryAdoptData(heap, ManuallyDrop::new(self).0.cast(), length) }
+            .get()
+    }
+}
+
+impl Drop for UnexposedBuffer {
+    fn drop(&mut self) {
+        bun_alloc::secure_zero(self.bytes());
+        // SAFETY: `self` owns it.
+        unsafe { JSC__ArrayBuffer__freeData(self.0.cast()) }
     }
 }
 

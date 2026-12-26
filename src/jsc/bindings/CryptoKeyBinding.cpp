@@ -1,97 +1,67 @@
 #include "root.h"
 
-#include "CryptoAlgorithmChaCha20Poly1305.h"
-#include "CryptoKeyAES.h"
-#include "CryptoKeyAKP.h"
-#include "CryptoKeyEC.h"
-#include "CryptoKeyHMAC.h"
-#include "CryptoKeyOKP.h"
-#include "CryptoKeyRSA.h"
-#include "CryptoKeyRSAComponents.h"
-#include "CryptoKeyRaw.h"
-#include "JSCryptoKey.h"
+#include "CryptoUtil.h"
 #include "JSKeyObject.h"
 #include "JSPrivateKeyObject.h"
 #include "JSPublicKeyObject.h"
 #include "JSSecretKeyObject.h"
 #include "JSX509Certificate.h"
-#include "OpenSSLUtilities.h"
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "ncrypto.h"
 #include <JavaScriptCore/JSCInlines.h>
+#include <JavaScriptCore/JSONObject.h>
+#include <openssl/aes.h>
+#include <openssl/bytestring.h>
 
 namespace Bun {
 
 using namespace JSC;
 using namespace WebCore;
 
-template<typename Enum>
-static constexpr bool countUpFromZero(std::initializer_list<Enum> values)
-{
-    return std::ranges::all_of(values, [next = 0](Enum value) mutable { return static_cast<int>(value) == next++; });
-}
+// As in src/webcrypto/algorithm.rs.
+static_assert(std::to_underlying(CryptoKeyType::Public) == 0 && std::to_underlying(CryptoKeyType::Private) == 1 && std::to_underlying(CryptoKeyType::Secret) == 2);
 
-// As in CryptoKey.rs.
-static_assert([] { using enum CryptoKeyType; return countUpFromZero({ Public, Private, Secret }) && static_cast<int>(Secret) == cryptoKeyTypeMaximumValue; }());
-static_assert([] { using enum CryptoKeyClass; return countUpFromZero({ AES, AKP, EC, HMAC, OKP, RSA, Raw }); }());
-static_assert([] {
-    using enum CryptoAlgorithmIdentifier;
-    return countUpFromZero({ None, RSAES_PKCS1_v1_5, RSASSA_PKCS1_v1_5, RSA_PSS, RSA_OAEP, ECDSA, ECDH, AES_CTR, AES_CBC, AES_GCM, AES_CFB, AES_KW, HMAC, SHA_1, SHA_224, SHA_256, SHA_384, SHA_512,
-        SHA3_256, SHA3_384, SHA3_512, HKDF, PBKDF2, Ed25519, X25519, ChaCha20_Poly1305, ML_DSA_44, ML_DSA_65, ML_DSA_87, ML_KEM_768, ML_KEM_1024 });
-}());
+// As in src/boringssl.
+static_assert(sizeof(AES_KEY) == 244 && alignof(AES_KEY) == 4);
+static_assert(sizeof(CBB) == 6 * sizeof(size_t) && alignof(CBB) == alignof(size_t));
+static_assert(sizeof(CBS) == 2 * sizeof(size_t) && offsetof(CBS, len) == sizeof(size_t));
+static_assert(sizeof(ASN1_TYPE) == 2 * sizeof(size_t) && offsetof(ASN1_TYPE, value) == sizeof(size_t));
+static_assert(NID_ML_DSA_44 == 967 && NID_ML_DSA_65 == 968 && NID_ML_DSA_87 == 969 && NID_ML_KEM_768 == 970 && NID_ML_KEM_1024 == 966);
+static_assert(OPENSSL_RSA_MAX_MODULUS_BITS == 16384);
 
-class KeyParts {
-    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(KeyParts);
+class ExportedKey {
+    WTF_DEPRECATED_MAKE_FAST_ALLOCATED(ExportedKey);
 
 public:
-    ~KeyParts()
+    static ExportedKey* tryCreate(std::span<const uint8_t> bytes)
     {
-        for (auto& part : m_parts)
-            OPENSSL_cleanse(part.mutableSpan().data(), part.size());
+        auto key = makeUnique<ExportedKey>();
+        return key->m_bytes.tryAppend(bytes) ? key.release() : nullptr;
     }
 
-    void add(std::span<const uint8_t> part)
-    {
-        m_parts.constructAndAppend();
-        m_isComplete &= m_parts.last().tryAppend(part);
-    }
+    ~ExportedKey() { OPENSSL_cleanse(m_bytes.mutableSpan().data(), m_bytes.size()); }
 
-    const Vector<Vector<uint8_t>>& all() const { return m_parts; }
-    static KeyParts* releaseIfComplete(std::unique_ptr<KeyParts>&& parts) { return parts->m_isComplete ? parts.release() : nullptr; }
+    std::span<const uint8_t> bytes() const { return m_bytes.span(); }
 
 private:
-    Vector<Vector<uint8_t>> m_parts;
-    bool m_isComplete { true };
+    Vector<uint8_t> m_bytes;
 };
 
-static KeyParts* onePart(std::span<const uint8_t> part)
-{
-    auto parts = makeUnique<KeyParts>();
-    parts->add(part);
-    return KeyParts::releaseIfComplete(WTF::move(parts));
-}
-
-extern "C" void Bun__KeyParts__delete(KeyParts* parts) { delete parts; }
-extern "C" size_t Bun__KeyParts__count(const KeyParts& parts) { return parts.all().size(); }
-
-extern "C" FfiSlice<uint8_t> Bun__KeyParts__at(const KeyParts& parts, size_t index)
-{
-    auto part = parts.all()[index].span();
-    return { part.data(), part.size() };
-}
+extern "C" void Bun__ExportedKey__delete(ExportedKey* key) { delete key; }
+extern "C" FfiSlice<uint8_t> Bun__ExportedKey__bytes(const ExportedKey& key) { return { key.bytes().data(), key.bytes().size() }; }
 
 extern "C" bool Bun__JSX509Certificate__isInstance(EncodedJSValue value) { return !!dynamicDowncast<JSX509Certificate>(JSValue::decode(value)); }
 
-extern "C" KeyParts* Bun__JSX509Certificate__export(JSX509Certificate* certificate)
+extern "C" ExportedKey* Bun__JSX509Certificate__export(JSX509Certificate* certificate)
 {
     uint8_t* der = nullptr;
     int size = i2d_X509(certificate->m_x509.get(), &der);
     if (size <= 0)
         return nullptr;
-    KeyParts* parts = onePart({ der, static_cast<size_t>(size) });
+    ExportedKey* exported = ExportedKey::tryCreate({ der, static_cast<size_t>(size) });
     OPENSSL_free(der);
-    return parts;
+    return exported;
 }
 
 extern "C" EncodedJSValue Bun__JSX509Certificate__tryImport(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& der)
@@ -109,11 +79,11 @@ extern "C" EncodedJSValue Bun__JSX509Certificate__tryImport(JSGlobalObject* glob
 extern "C" bool Bun__JSKeyObject__isInstance(EncodedJSValue value) { return !!dynamicDowncast<JSKeyObject>(JSValue::decode(value)); }
 extern "C" CryptoKeyType Bun__JSKeyObject__type(JSKeyObject* keyObject) { return keyObject->handle().type(); }
 
-extern "C" KeyParts* Bun__JSKeyObject__export(JSKeyObject* keyObject)
+extern "C" ExportedKey* Bun__JSKeyObject__export(JSKeyObject* keyObject)
 {
     auto& handle = keyObject->handle();
     if (handle.type() == CryptoKeyType::Secret)
-        return onePart(handle.symmetricKey().span());
+        return ExportedKey::tryCreate(handle.symmetricKey().span());
     ncrypto::ClearErrorOnReturn clearErrorOnReturn;
     auto* key = handle.asymmetricKey().get();
     auto bio = ncrypto::BIOPointer::NewMem();
@@ -122,7 +92,7 @@ extern "C" KeyParts* Bun__JSKeyObject__export(JSKeyObject* keyObject)
     const uint8_t* pem = nullptr;
     size_t size = 0;
     BIO_mem_contents(bio.get(), &pem, &size);
-    return onePart({ pem, size });
+    return ExportedKey::tryCreate({ pem, size });
 }
 
 extern "C" EncodedJSValue Bun__JSKeyObject__tryImport(JSGlobalObject* globalObject, CryptoKeyType type, const FfiSlice<uint8_t>& key)
@@ -144,143 +114,23 @@ extern "C" EncodedJSValue Bun__JSKeyObject__tryImport(JSGlobalObject* globalObje
     return JSValue::encode(JSPrivateKeyObject::create(vm, zigGlobalObject->m_JSPrivateKeyObjectClassStructure.get(zigGlobalObject), globalObject, WTF::move(keyObject)));
 }
 
-struct CryptoKeyProperties {
-    CryptoKeyUsageBitmap usages;
-    CryptoKeyClass keyClass;
-    CryptoAlgorithmIdentifier algorithm;
-    CryptoAlgorithmIdentifier hash; // `None` unless the class is HMAC or RSA.
-    bool isPrivate;
-    bool isExtractable;
-};
-
-extern "C" bool WebCore__JSCryptoKey__isInstance(EncodedJSValue value) { return !!dynamicDowncast<JSCryptoKey>(JSValue::decode(value)); }
-extern "C" bool WebCore__JSCryptoKey__isExtractable(JSCryptoKey* key) { return key->wrapped().extractable(); }
-
-static bool exportCryptoKey(const CryptoKey& key, CryptoKeyProperties& properties, KeyParts& parts)
+extern "C" EVP_PKEY* Bun__JSKeyObject__asymmetricKey(JSKeyObject* keyObject)
 {
-    RELEASE_ASSERT(key.algorithmIdentifier() <= CryptoAlgorithmIdentifier::ML_KEM_1024);
-    properties = { key.usagesBitmap(), key.keyClass(), key.algorithmIdentifier(), CryptoAlgorithmIdentifier::None, key.type() == CryptoKeyType::Private, key.extractable() };
-    auto addExported = [&](ExceptionOr<Vector<uint8_t>>&& exported) {
-        if (exported.hasException())
-            return false;
-        parts.add(exported.returnValue().span());
-        return true;
-    };
-    switch (key.keyClass()) {
-    case CryptoKeyClass::HMAC:
-        properties.hash = downcast<CryptoKeyHMAC>(key).hashAlgorithmIdentifier();
-        parts.add(downcast<CryptoKeyHMAC>(key).key().span());
-        return true;
-    case CryptoKeyClass::AES:
-        parts.add(downcast<CryptoKeyAES>(key).key().span());
-        return true;
-    case CryptoKeyClass::Raw:
-        parts.add(downcast<CryptoKeyRaw>(key).key().span());
-        return true;
-    case CryptoKeyClass::OKP:
-        parts.add(downcast<CryptoKeyOKP>(key).platformKey().span());
-        return true;
-    case CryptoKeyClass::EC:
-        parts.add(byteCast<uint8_t>(downcast<CryptoKeyEC>(key).namedCurveString().span8()));
-        return addExported(properties.isPrivate ? downcast<CryptoKeyEC>(key).exportPkcs8() : downcast<CryptoKeyEC>(key).exportRaw());
-    case CryptoKeyClass::AKP:
-        // PKCS#8 embeds the FIPS 203/204 seed when the key has one, so the clone can export it too.
-        return addExported(properties.isPrivate ? downcast<CryptoKeyAKP>(key).exportPkcs8() : downcast<CryptoKeyAKP>(key).exportRawPublic());
-    case CryptoKeyClass::RSA: {
-        if (!downcast<CryptoKeyRSA>(key).isRestrictedToHash(properties.hash))
-            properties.hash = CryptoAlgorithmIdentifier::None;
-        auto components = downcast<CryptoKeyRSA>(key).exportData();
-        if (!components)
-            return false;
-        properties.isPrivate = components->type() == CryptoKeyRSAComponents::Type::Private;
-        parts.add(components->modulus().span());
-        parts.add(components->exponent().span());
-        if (!properties.isPrivate)
-            return true;
-        parts.add(components->privateExponent().span());
-        if (!components->hasAdditionalPrivateKeyParameters())
-            return true;
-        parts.add(components->firstPrimeInfo().primeFactor.span());
-        parts.add(components->firstPrimeInfo().factorCRTExponent.span());
-        auto addPrime = [&](const CryptoKeyRSAComponents::PrimeInfo& prime) {
-            parts.add(prime.primeFactor.span());
-            parts.add(prime.factorCRTExponent.span());
-            parts.add(prime.factorCRTCoefficient.span());
-        };
-        addPrime(components->secondPrimeInfo());
-        for (auto& prime : components->otherPrimeInfos())
-            addPrime(prime);
-        return true;
-    }
-    }
-    RELEASE_ASSERT_NOT_REACHED();
+    auto* key = keyObject->handle().asymmetricKey().get();
+    return key ? EVP_PKEY_dup_ref(key) : nullptr;
 }
 
-extern "C" KeyParts* WebCore__JSCryptoKey__export(JSCryptoKey* key, CryptoKeyProperties& properties)
+extern "C" EncodedJSValue Bun__createCryptoError(JSGlobalObject* globalObject, uint32_t code)
 {
-    auto parts = makeUnique<KeyParts>();
-    return exportCryptoKey(key->wrapped(), properties, *parts) ? KeyParts::releaseIfComplete(WTF::move(parts)) : nullptr;
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue error = createCryptoError(globalObject, scope, code, nullptr);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(error);
 }
 
-static std::unique_ptr<CryptoKeyRSAComponents> rsaComponents(bool isPrivate, Vector<Vector<uint8_t>>& parts)
+extern "C" EncodedJSValue Bun__tryParseSecretJSON(JSGlobalObject* globalObject, const FfiSlice<uint8_t>& latin1)
 {
-    if (!isPrivate)
-        return parts.size() == 2 ? CryptoKeyRSAComponents::createPublic(parts[0], parts[1]) : nullptr;
-    if (parts.size() == 3)
-        return CryptoKeyRSAComponents::createPrivate(parts[0], parts[1], parts[2]);
-    if (parts.size() < 8)
-        return nullptr;
-    Vector<CryptoKeyRSAComponents::PrimeInfo> otherPrimes;
-    for (size_t i = 8; i + 3 <= parts.size(); i += 3)
-        otherPrimes.append({ parts[i], parts[i + 1], parts[i + 2] });
-    return CryptoKeyRSAComponents::createPrivateWithAdditionalData(parts[0], parts[1], parts[2], { parts[3], parts[4], {} }, { parts[5], parts[6], parts[7] }, otherPrimes);
-}
-
-static RefPtr<CryptoKey> importCryptoKey(const CryptoKeyProperties& properties, const String& curve, Vector<Vector<uint8_t>>&& parts)
-{
-    auto [usages, keyClass, algorithm, hash, isPrivate, isExtractable] = properties;
-    if (parts.isEmpty())
-        return nullptr;
-    auto&& key = WTF::move(parts[0]);
-    switch (keyClass) {
-    case CryptoKeyClass::HMAC:
-        return digestAlgorithm(hash) ? CryptoKeyHMAC::importRaw(0, hash, WTF::move(key), isExtractable, usages) : nullptr;
-    case CryptoKeyClass::AES:
-        return CryptoKeyAES::isValidAESAlgorithm(algorithm) ? CryptoKeyAES::importRaw(algorithm, WTF::move(key), isExtractable, usages) : nullptr;
-    case CryptoKeyClass::Raw:
-        if (!CryptoKeyRaw::isValidRawAlgorithm(algorithm) || (algorithm == CryptoAlgorithmIdentifier::ChaCha20_Poly1305 && key.size() * 8 != CryptoAlgorithmChaCha20Poly1305::s_keyLengthBits))
-            return nullptr;
-        return CryptoKeyRaw::create(algorithm, WTF::move(key), usages, isExtractable);
-    case CryptoKeyClass::OKP:
-        if (algorithm == CryptoAlgorithmIdentifier::X25519)
-            return CryptoKeyOKP::create(algorithm, CryptoKeyOKP::NamedCurve::X25519, isPrivate ? CryptoKeyType::Private : CryptoKeyType::Public, WTF::move(key), isExtractable, usages);
-        return algorithm == CryptoAlgorithmIdentifier::Ed25519 ? CryptoKeyOKP::importRaw(algorithm, CryptoKeyOKP::NamedCurve::Ed25519, WTF::move(key), isExtractable, usages) : nullptr;
-    case CryptoKeyClass::EC:
-        if (!CryptoKeyEC::isValidECAlgorithm(algorithm))
-            return nullptr;
-        return isPrivate ? CryptoKeyEC::importPkcs8(algorithm, curve, WTF::move(key), isExtractable, usages) : CryptoKeyEC::importRaw(algorithm, curve, WTF::move(key), isExtractable, usages);
-    case CryptoKeyClass::AKP:
-        if (!CryptoKeyAKP::isMlDsa(algorithm) && !CryptoKeyAKP::isMlKem(algorithm))
-            return nullptr;
-        return isPrivate ? CryptoKeyAKP::importPkcs8(algorithm, WTF::move(key), isExtractable, usages, nullptr) : CryptoKeyAKP::importRawPublic(algorithm, WTF::move(key), isExtractable, usages);
-    case CryptoKeyClass::RSA: {
-        auto components = CryptoKeyRSA::isValidRSAAlgorithm(algorithm) && digestAlgorithm(hash) ? rsaComponents(isPrivate, parts) : nullptr;
-        return components ? CryptoKeyRSA::create(algorithm, hash, true, *components, isExtractable, usages) : nullptr;
-    }
-    }
-    RELEASE_ASSERT_NOT_REACHED();
-}
-
-extern "C" EncodedJSValue WebCore__JSCryptoKey__tryImport(JSGlobalObject* globalObject, const CryptoKeyProperties& properties, JSString* curve, const FfiSlice<FfiSlice<uint8_t>>& parts)
-{
-    ncrypto::ClearErrorOnReturn clearErrorOnReturn;
-    auto key = importCryptoKey(properties, curve ? curve->tryGetValue().data : String(), WTF::map(parts.span(), [](const FfiSlice<uint8_t>& part) { return Vector<uint8_t>(part.span()); }));
-    if (!key)
-        return {};
-    // A JSCryptoKey reports no memory when it is marked.
-    for (auto& part : parts.span())
-        globalObject->vm().heap.deprecatedReportExtraMemory(part.len);
-    return JSValue::encode(toJS(globalObject, defaultGlobalObject(globalObject), *key));
+    return JSValue::encode(JSONParse(globalObject, StringView(byteCast<Latin1Character>(latin1.span()))));
 }
 
 }

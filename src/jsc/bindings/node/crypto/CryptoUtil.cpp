@@ -6,12 +6,9 @@
 #include "JSBuffer.h"
 #include "JSDOMConvertEnumeration.h"
 #include "JSBufferEncodingType.h"
-#include "JSCryptoKey.h"
-#include "CryptoKeyRSA.h"
 #include "JSVerify.h"
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/MathCommon.h>
-#include "CryptoKeyRaw.h"
 #include "JSKeyObject.h"
 
 namespace Bun {

@@ -24,7 +24,6 @@ export const DomContext = b.native({
     isMainThread: { returns: b.bool },
     isForModuleGraph: { returns: b.bool },
     isStopped: { returns: b.bool },
-    isJSExecutionForbidden: { returns: b.bool, rustName: "is_js_execution_forbidden" },
 
     createForRealm: { static: true, args: { identifier: b.u32 }, returns: b.self, ...heap },
     giveUpIdentifier: { returns: b.u32 },

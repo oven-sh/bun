@@ -6,11 +6,13 @@
 #include "CryptoKeyType.h"
 #include "KeyObjectData.h"
 
-namespace WebCore {
-class CryptoKey;
+namespace Bun::Bindgen::Generated {
+class JSCryptoKey;
 }
 
 namespace Bun {
+
+using Bindgen::Generated::JSCryptoKey;
 
 class KeyObject {
     WTF_MAKE_TZONE_ALLOCATED(KeyObject);
@@ -25,7 +27,7 @@ public:
     KeyObject() = default;
     ~KeyObject() = default;
 
-    static WebCore::ExceptionOr<KeyObject> create(WebCore::CryptoKey&);
+    static WebCore::ExceptionOr<KeyObject> create(JSCryptoKey&);
     static KeyObject create(WTF::Vector<uint8_t>&& symmetricKey);
     static KeyObject create(WebCore::CryptoKeyType type, ncrypto::EVPKeyPointer&& asymmetricKey);
     static KeyObject create(WebCore::CryptoKeyType type, RefPtr<KeyObjectData>&& data);
@@ -110,9 +112,7 @@ public:
     JSC::JSObject* asymmetricKeyDetails(JSC::JSGlobalObject*, JSC::ThrowScope&);
 
     std::optional<bool> equals(const KeyObject& other) const;
-    static bool cryptoKeysEqual(WebCore::CryptoKey&, WebCore::CryptoKey&);
-    JSC::JSValue toCryptoKey(JSC::JSGlobalObject*, JSC::ThrowScope&,
-        JSC::JSValue algorithmValue, JSC::JSValue extractableValue, JSC::JSValue keyUsagesValue);
+    static bool cryptoKeysEqual(JSCryptoKey&, JSCryptoKey&);
 
     inline WebCore::CryptoKeyType type() const { return m_type; }
     inline WebCore::CryptoKeyType& type() { return m_type; }

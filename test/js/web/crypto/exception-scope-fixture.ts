@@ -81,8 +81,7 @@ const cases: Record<string, () => Promise<unknown>> = {
   "wrapKey bogus": () => crypto.subtle.wrapKey("raw", hm, kw, bad),
   "wrapKey thrower": () => crypto.subtle.wrapKey("raw", hm, kw, thrower),
   // wrapKey("jwk", ...) serializes the exported JWK with JSON.stringify, which invokes an
-  // inherited Object.prototype.toJSON. That throw lands between the synchronous export
-  // callback's toJS<IDLDictionary<JsonWebKey>> and the AES-KW wrap.
+  // inherited Object.prototype.toJSON. That throw lands between the export and the AES-KW wrap.
   "wrapKey jwk with throwing Object.prototype.toJSON": async () => {
     (Object.prototype as any).toJSON = () => {
       throw new Error("poisoned toJSON");

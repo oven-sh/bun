@@ -297,15 +297,6 @@ impl Drop for Ticket {
     }
 }
 
-/// A [`Ticket`] that also keeps its loop alive.
-pub(crate) struct KeepAliveTicket(Ticket);
-
-impl Drop for KeepAliveTicket {
-    fn drop(&mut self) {
-        self.0.shared.add_keep_alive(-1);
-    }
-}
-
 // ── VmHandle (uncounted) ──────────────────────────────────────────────────
 
 /// See the module documentation. `repr(transparent)` over the `Arc` so a
@@ -543,12 +534,6 @@ impl VirtualMachine {
         Ticket::issue(&h.0)
     }
 
-    #[track_caller]
-    pub(crate) fn keep_alive_ticket(&self) -> KeepAliveTicket {
-        self.event_loop().ref_keep_alive();
-        KeepAliveTicket(self.ticket())
-    }
-
     /// See [`VmHandle::closed`].
     #[inline]
     pub fn closed(&self) -> bool {
@@ -712,9 +697,7 @@ mod test_gate {
 //
 // `*const Shared` (`BunVmHandleRef`) is one strong count on the Arc behind a
 // [`VmHandle`] — what a long-lived C++ holder (JSVMClientData, NapiEnv) keeps
-// and posts through. C++ work bound for another thread (WebCrypto's
-// `EventLoopTaskNoContext`) is carried by a Rust task that holds the ticket
-// (`ConcurrentCppTask`), so no ticket crosses the FFI.
+// and posts through. No ticket crosses the FFI.
 
 impl VmHandle {
     /// Hand C++ one strong count on this handle.

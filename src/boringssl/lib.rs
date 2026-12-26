@@ -18,6 +18,19 @@ use bun_core::{CStrRef, strings};
 pub use boring as c;
 pub use boring::rand_bytes;
 
+pub mod asn1;
+pub mod cipher;
+pub mod curve25519;
+pub mod digest;
+pub mod pkey;
+mod secret;
+pub use secret::Secret;
+
+/// For a function that returns 1 on success.
+fn succeeded(result: c_int) -> Option<()> {
+    (result == 1).then_some(())
+}
+
 pub fn load() {
     // Callers are expected to invoke this on a single thread during startup
     // before any concurrent BoringSSL use.

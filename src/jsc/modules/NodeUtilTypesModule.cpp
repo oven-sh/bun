@@ -19,8 +19,7 @@
 #include "_NativeModule.h"
 
 #include "napi_external.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/JSJsonWebKey.h"
+#include "GeneratedSubtleCrypto.h"
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AggregateError.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
@@ -746,13 +745,13 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<WebCore::JSCryptoKey>();
-    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<WebCore::JSCryptoKey>();
+    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<Bun::JSCryptoKey>();
+    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<Bun::JSCryptoKey>();
     if (actualIsCryptoKey || expectedIsCryptoKey) {
         if (!actualIsCryptoKey || !expectedIsCryptoKey)
             return false;
-        auto& actualKey = uncheckedDowncast<WebCore::JSCryptoKey>(actual.asCell())->wrapped();
-        auto& expectedKey = uncheckedDowncast<WebCore::JSCryptoKey>(expected.asCell())->wrapped();
+        auto& actualKey = *uncheckedDowncast<Bun::JSCryptoKey>(actual.asCell());
+        auto& expectedKey = *uncheckedDowncast<Bun::JSCryptoKey>(expected.asCell());
         if (!Bun::KeyObject::cryptoKeysEqual(actualKey, expectedKey))
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
@@ -1261,7 +1260,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsCryptoKey,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSCryptoKey>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::JSCryptoKey>()));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
     (JSC::JSGlobalObject * globalObject,

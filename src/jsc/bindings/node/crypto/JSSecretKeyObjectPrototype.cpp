@@ -2,6 +2,7 @@
 #include "JSSecretKeyObject.h"
 #include "JSKeyObject.h"
 #include "ErrorCode.h"
+#include "GeneratedSubtleCrypto.h"
 #include "CryptoUtil.h"
 #include "BunProcess.h"
 #include "NodeValidator.h"
@@ -80,10 +81,9 @@ JSC_DEFINE_HOST_FUNCTION(jsSecretKeyObjectToCryptoKey, (JSGlobalObject * globalO
         return {};
     }
 
-    KeyObject& handle = secretKeyObject->handle();
     JSValue algorithmValue = callFrame->argument(0);
     JSValue extractableValue = callFrame->argument(1);
     JSValue keyUsagesValue = callFrame->argument(2);
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(handle.toCryptoKey(globalObject, scope, algorithmValue, extractableValue, keyUsagesValue)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSCryptoKey::fromKeyObject(globalObject, secretKeyObject, algorithmValue, extractableValue, keyUsagesValue)));
 }

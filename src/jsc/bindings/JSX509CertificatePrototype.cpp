@@ -14,11 +14,6 @@
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "BunString.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/CryptoKeyEC.h"
-#include "webcrypto/CryptoKeyRSA.h"
-#include "webcrypto/CryptoKeyOKP.h"
-#include "webcrypto/CryptoKeyAES.h"
 #include <JavaScriptCore/DateInstance.h>
 #include "JSKeyObject.h"
 

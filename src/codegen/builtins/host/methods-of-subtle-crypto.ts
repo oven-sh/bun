@@ -1,4 +1,4 @@
-// JSSubtleCryptoPrototypeTableValues in webcrypto/JSSubtleCrypto.cpp.
+// Of src/jsc/webcore/SubtleCrypto.bind.ts.
 export const methodsOfSubtleCrypto = [
   "decapsulateBits",
   "decapsulateKey",

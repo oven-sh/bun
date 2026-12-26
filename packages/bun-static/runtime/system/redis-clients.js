@@ -47,7 +47,7 @@ const CODES = {
   InvalidResponseType: "INVALID_RESPONSE_TYPE",
   ServerError: "SERVER_ERROR",
 };
-const MAX_UNBATCHED = 2 ** 14;
+const [MAX_UNBATCHED, MAX_UNCOUNTED] = [2 ** 14, 2 ** 23];
 const BINARY_KEY =
   "The reply has a key that is not UTF-8 text, which an object cannot hold. error.reply has it as [key, value] pairs";
 const redisError = (code, message) => codedError(Error, "ERR_REDIS_" + code, message, "RedisError");
@@ -402,6 +402,8 @@ class Client {
       if (n !== at && $sys.redisArgument(id, count++, gathered[n]) === undefined) throw outOfMemory();
     const sent = $sys.redisSend(id, name, reply, gathered.length, at, gathered[at]);
     if (sent === undefined) throw outOfMemory();
+    // It has been copied, and will be once more.
+    if (gathered[at]?.length > MAX_UNCOUNTED) $sys.countNative(2 * gathered[at].length);
     return sent;
   }
   /** A rejected promise, if a command can neither be sent nor wait. */

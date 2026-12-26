@@ -108,7 +108,9 @@ struct ImageSearch {
     skipped.each_range_between([&](P start, P end) { scan(start, end); });
     scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
     scan(KEPT(start, bss), KEPT(stop, bss)), scan(KEPT(start, data), KEPT(stop, data)), scan(state.pair, &state.region);
-    scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(weak_lists), scan_vector(remains);
+    scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(remains);
+    // The "weak_lists" are no roots: one that has been cleared stays listed, and is empty. But "drop_symbol_entries" has yet to read these entries.
+    if (symbol_search) for (Waiting w : symbol_search->entries) work += 8, reach(w.keys), reach(w.values);
     for (auto& list : target_lists) for (Target t : std::span(list.all.items, list.all.length)) work += 4, reach(t.object);
     if (the_bridge) mark_bridge(*this);
   }

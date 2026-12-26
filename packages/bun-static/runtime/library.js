@@ -731,7 +731,7 @@ function weakKey(key, what) {
 let isWeakMap, isWeakSet;
 class WeakMap {
   #entries = new Map();
-  #limit = 8;
+  #limit = 0;
   static {
     isWeakMap = o => #limit in o;
   }

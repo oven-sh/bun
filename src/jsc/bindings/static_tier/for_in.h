@@ -28,9 +28,9 @@ static B is_listed_often(P proto) {
   return !(row.loops = (row.loops + 1) % LOOPS_UNTIL_LISTED);
 }
 // What an empty object with this prototype would list. Undefined if that is left to the prelude.
-static V inherited_names(P proto) {
+static V inherited_names(P proto, B is_worth_it = false) {
   if (Listing* known = find_listing(REALM->empty_shape, proto)) return known->names;
-  if (!is_listed_often(proto)) return 0;
+  if (!is_worth_it && !is_listed_often(proto)) return 0;
   limit_retired_shapes();
   u64 count = 0, depth = 0;
   for (P o = proto; o; o = R_P(BODY(o)->proto)) {
@@ -69,6 +69,29 @@ OUTLINE V list_with_inherited(SIX) {
 OUTLINE V names_with_inherited(SIX) {
   if (Listing* known = is_packed(V_P(a)) ? 0 : find_listing(BODY(a)->shape, R_P(BODY(a)->proto))) return known->names;
   TAIL list_with_inherited(f, self, a, b, c, d);
+}
+// As in the engine, indices from 0 on only become strings when the loop gets to them. Undefined if there are few, or a gap, or many other keys.
+#define MAX_LISTED_POSITIONS (STRESSING ? 64u : 1024u)
+OUTLINE V positions_and_names(P o) {
+  Shape* s = shape_of(o);
+  u64 count = TAG(o) >= ARRAY_TAG ? LEN(o) : 0, others = 0;
+  if (s->flags & (EXOTIC | BUILTIN) || count >= 1 << 29 || (is_list(o) && std::ranges::count((V*)DATA(o), (V*)DATA(o) + count, HOLE))) return 0;
+  for (Property p : std::span(PROPERTIES(s), s->count))
+    if (p.key == 2 * count + 1 && is_listed_name(p)) count++;
+    else if (++others > MAX_LISTED_POSITIONS || (is_listed_name(p) && key_position(p.key) < UINT32_MAX)) return 0;
+  if (count <= MAX_LISTED_POSITIONS) return 0;
+  release_region();
+  V inherited = dyn_inherits_keys(o) ? inherited_names(R_P(body_of(o)->proto), true) : new_list(0), names = new_list(others);
+  if (!inherited) return 0;
+  for (Property p : std::span(PROPERTIES(s), others ? s->count : 0))
+    if (is_listed_name(p) && key_position(p.key) == UINT32_MAX) part_push(names, key_value(p.key));
+  for (u32 n = 0; n < LEN(inherited); n++) {
+    V name = ELEMENT(inherited, n);
+    // A typed array hides the names of all numbers.
+    if (is_typed(o) && LEN(name) && strchr("-0123456789IN", str_code(V_P(name), 0))) return 0;
+    if (own_flags(o, name) < 0) part_push(names, name);
+  }
+  return keep(P_V(o)), keep(inherited), positions_before(count, names);
 }
 // Whether a record is sure to inherit a listed key that is this very string. A loop asks for them in order, but passes those that are shadowed.
 constexpr u32 MAX_PASSED_NAMES = 16;

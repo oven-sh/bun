@@ -714,11 +714,21 @@ SHORTCUT(lend_keys) {
   return known = { BODY(a)->shape, list }, list;
 }
 #include "for_in.h"
-SHORTCUT(names_of) {
+INLINE V list_names(SIX) {
   if (b == 3 && UNLIKELY(is_plain_list(a)) && !dyn_inherits_keys(V_P(a))) TAIL list_positions<IN_HEAP>(f, self, a, b, c, d);
   NEED(b == 3 && is_record(with_same_keys(a)));
   if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
   TAIL part_lend_keys(f, self, a, b, c, d);
+}
+OUTLINE V list_many_names(SIX) {
+  if (V names = b == 3 ? positions_and_names(V_P(a)) : 0) return names;
+  TAIL list_names(f, self, a, b, c, d);
+}
+SHORTCUT(names_of) {
+  B is_long = is_tagged(a, OBJECT_TAG, OBJECT_TAG) ? !is_packed(V_P(a)) && SHAPE(BODY(a))->count > MAX_LISTED_POSITIONS
+    : (is_tagged(a, ARRAY_TAG, ARRAY_TAG) || is_tagged(a, I8_TAG, BUFFER_TAG)) && LEN(a) > MAX_LISTED_POSITIONS;
+  if (UNLIKELY(is_long)) TAIL list_many_names(f, self, a, b, c, d);
+  TAIL list_names(f, self, a, b, c, d);
 }
 // The search may make an index, and a pointer to the shape does not keep its object.
 INLINE B has_key(V o, Key key) {

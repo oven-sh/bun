@@ -317,6 +317,10 @@ OUTLINE V call_next(V steps, V) {
 OUTLINE V step_stage(V stage);
 // A hole at the end, which the helper tells by returning its second argument.
 COUNTED(next, V steps, V n) {
+  if (V names = SHORT_TAG(steps) == ARRAY_TAG ? names_behind_positions(V_P(steps)) : 0) {
+    u64 count = dyn_length(V_P(steps));
+    return n < count ? P_V(str_integer(n)) : n - count < LEN(names) ? +ELEMENT(names, n - count) : HOLE;
+  }
   if (SHORT_TAG(steps) == ARRAY_TAG) return n < LEN(steps) && ELEMENT(steps, n) != HOLE ? +ELEMENT(steps, n) : (i64)n < dyn_length(V_P(steps)) ? dyn_get(steps, f64_V(n)) : HOLE;
   if (has_shape(steps, shapes.cursor)) return step_cursor(steps);
   if (can_resume(steps)) return step_generator(steps, n);

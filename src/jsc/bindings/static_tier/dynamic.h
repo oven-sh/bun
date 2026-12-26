@@ -1012,6 +1012,13 @@ RARE void spill(P a) {
   else add_property(b, REALM->length_key, f64_V(LEN(a)), length_flags(a));
   add_shape_flags(b, IRREGULAR | SPILLED);
 }
+// For a loop over the keys "0", "1" and so on, and then some names. It is a sparse array, which no program gets hold of.
+static V positions_before(u64 count, V names) {
+  P a = dyn_array(0);
+  return spill(a), SLOT(body_of(a), 0) = i64_V(count), add_property(body_of(a), REALM->bound_key, names, 0), P_V(a);
+}
+// Undefined for any other array.
+INLINE V names_behind_positions(P a) { return is_sparse(a) && shape_of(a)->count == 2 && PROPERTIES(shape_of(a))[1].key == REALM->bound_key ? +SLOT(body_of(a), 1) : 0; }
 // For one that has no property left. The shortest ways of parts are only for an array with that shape. The collector frees the other.
 RARE void restore_empty_shape(Body* b) {
   auto& all = unique_bodies[0];

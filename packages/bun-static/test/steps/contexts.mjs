@@ -58,6 +58,7 @@ const consumers = {
     for await (const _ of source) note();
   },
   evaluated: evaluate("async source => { for await (const _ of source) note(); }"),
+  collected: source => Array.fromAsync(relay(source), note),
   async first(source) {
     for await (const _ of source) return note();
   },

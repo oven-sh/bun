@@ -1012,13 +1012,17 @@ static B earns_list(u32 hash, u32 price) {
   return votes.count = 0, true;
 }
 // A holder for a copy of the list, with that property at a position that may be the next. Null if it is too large.
+// This does not collect, as no change to a key does.
 RARE P hold_list(const Body* b, HeldList held, Property changed) {
   u32 count = std::max(SHAPE(b)->count, held.position + 1);
+  // Only a list of its own is ever rid of its gaps.
+  if (count > SHAPE(b)->count && std::ranges::count_if(std::span(PROPERTIES(SHAPE(b)), count - 1), [](Property p) { return !p.key; }) > 4 + count / 8) return 0;
   u64 bytes = 48ul * count;
   for (auto [key, _] : std::span(PROPERTIES(SHAPE(b)), SHAPE(b)->count))
     if (P text = R_P(key); key_on_heap(key) && TAG(text) == STRING_TAG)
       bytes += (u64)LEN(EXTRA(text) & VIEW && !is_rope(text) && OWNER(text) >= HEAP ? R_P(OWNER(text)) : text) << IS_WIDE(text);
   if (bytes > MAX_HELD_BYTES) return 0;
+  if (u32 bin = BINS + bin_of(20); !has_cell(bin)) next_run(bin, NEVER);
   P o = blank_dictionary(0, count);
   R list = copy_properties(SHAPE(b), count);
   Shape* s = shape_of(o);

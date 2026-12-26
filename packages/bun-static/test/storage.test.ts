@@ -119,6 +119,13 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
         query.all();
       }
       if (used() - before > 1e7) console.log("long names are kept");
+      const rows = db.query("with t(i) as (select 1 union all select i + 1 from t where i < 5000) select 91, 92, 93, 94, 95, 96, 97, 98, i from t").all();
+      const withRows = used();
+      for (let n = 0; n < 400; n++) {
+        for (const row of rows) row.seen = true;
+        for (const row of rows) delete row.seen;
+      }
+      if (used() - withRows > 1000 * rows.length) console.log("gaps are kept");
       console.log(kept.length);`,
     });
     const output = `${directory}/main`;

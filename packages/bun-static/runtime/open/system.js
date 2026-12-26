@@ -18,7 +18,6 @@
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
  * - urgeArrivals() tells that a timeout is due. It returns whether events wait for their tasks, and no other descriptor needs a poll.
- * - hasDatagrams is true once there is a UDP socket. As with a server, anyone can keep that busy.
  * - hasLeftOutAfter(time) tells whether an event has been left for later, since it came after timeouts were due by that time.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
@@ -1416,8 +1415,7 @@ function putsArrivalsFirst(time, needsPoll) {
 }
 let dueInEngineBy = 0;
 /** Before a timeout of the engine's own. */
-function takeArrivalsForEngine(step, hasPolled, isForFetch) {
-  if (!isForFetch && SYSTEM_HOOKS.hasDatagrams) return;
+function takeArrivalsForEngine(step, hasPolled) {
   // As in Bun, it need not wait for what has come during the poll.
   if (!step) dueInEngineBy = hasPolled ? startOfPoll : $c_sys_clock(1);
   if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = dueBy = 0;
@@ -1522,7 +1520,7 @@ function takeTurn(turn, detail) {
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
-  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1, detail & 2);
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
@@ -1628,6 +1626,7 @@ const SYSTEM = {
   noteError,
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
+  timeoutsWait: () => dueBy > 0,
   /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
   isSureToPoll: jobCount =>
     hasHadImmediates || immediates.length > 0 || heldTimers + holds > numberOnly(jobCount) || hasTasks(),

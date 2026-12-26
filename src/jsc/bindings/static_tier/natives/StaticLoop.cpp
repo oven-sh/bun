@@ -330,21 +330,6 @@ static void watchLull(us_loop_t* loop)
     if (double wait = Memory::runtime->collectInLull(); wait < 1 << 30) [[unlikely]]
         wait ? wakeEngineWithin(loop, wait) : us_wakeup_loop(loop);
 }
-// Whether the next poll of the engine may wait, when the present one has begun, and how long those have taken since the program has asked.
-static bool engineMayWait;
-static MonotonicTime startOfWait;
-static Seconds timeOfWaits;
-static void endWait()
-{
-    if (startOfWait)
-        timeOfWaits += MonotonicTime::now() - std::exchange(startOfWait, {});
-}
-static double takeTimeOfWaits() { return std::exchange(timeOfWaits, {}).milliseconds(); }
-static void beginWait()
-{
-    if (std::exchange(engineMayWait, false))
-        startOfWait = MonotonicTime::now();
-}
 // Of node:http2. It may copy what the program has written to all streams in one turn, while no static code runs that could free that.
 extern "C" void Bun__StaticTier__beforeWrite()
 {
@@ -380,7 +365,7 @@ void followEngine()
     if (!std::exchange(loopOfEngine, uws_get_loop()))
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             lookAtEngine(loop), endTurn(), reviewTurn(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
-            beginTick(loop), beginWait();
+            beginTick(loop);
         });
 }
 
@@ -1706,7 +1691,6 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static bool batchHasClients() { return turnHasTraffic; }
 static int closeDescriptor(int fd)
 {
     if (clients && fd >= 0)
@@ -1719,9 +1703,9 @@ static void expectPlainJob();
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(batchHasClients), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
+    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(takeTimeOfWaits), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }
 
@@ -1879,8 +1863,6 @@ extern "C" bool Bun__StaticTier__postTasks()
 extern "C" void Bun__StaticTier__afterPoll()
 {
     hasRunTasks = timeoutsWait = false, tasksOfPoll = newTasks;
-    if (isHere)
-        Loop::endWait();
 }
 extern "C" void Bun__StaticTier__afterTimers()
 {
@@ -1968,7 +1950,7 @@ static void onReadable()
 {
     auto* loop = Loop::loopOfEngine;
     Loop::pollOfGuest = loop->ready_polls[loop->current_ready_poll].data.ptr;
-    hasPolled = true, Loop::endWait();
+    hasPolled = true;
     give(Turn::Events, timeoutsWait);
 }
 
@@ -1985,7 +1967,7 @@ void join(JSC::JSGlobalObject* global, JSC::JSValue takeTurn, JSC::JSValue runTi
 extern "C" void Bun__StaticTier__expectTimeouts(bool hasUncaughtError)
 {
     if (isHere)
-        firesTimeouts = true, hasFailed = hasUncaughtError, Loop::engineMayWait = isWatched;
+        firesTimeouts = true, hasFailed = hasUncaughtError;
 }
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return isHere && !std::isinf(firstDue) ? static_cast<uint64_t>(firstDue * 1e6) : 0; }
 // Referenced or not, it may still settle a top-level await.
@@ -2013,8 +1995,8 @@ extern "C" bool Bun__StaticTier__hasArrivals(uint64_t due)
 {
     if (!isHere || (!stepsOfArrivals && due <= arrivalsUntil))
         return false;
-    // What is one event in Bun may be several here, or end in a task. But each step would give the clients of a server another turn.
-    return hasArrivals || ((wasCatchingUp || hasPolled || newTasks || postedBatches) && !Loop::hasServer());
+    // What is one event in Bun may be several here, or end in a task. But each step would give the clients of the engine's servers another turn.
+    return hasArrivals || ((wasCatchingUp || hasPolled || newTasks || postedBatches) && !Loop::listens(Loop::loopOfEngine));
 }
 // The same before a timeout of the engine.
 extern "C" bool Bun__StaticTier__takeArrivals(uint64_t due, uint64_t until)

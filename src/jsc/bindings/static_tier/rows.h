@@ -26,12 +26,14 @@ INLINE Key key_at(V names, u64 n) {
   return key;
 }
 // The values get a cell of their own if that saves much of the rounding. So do many, whose room would be lost if the row got another key.
-static V blank_row(R shape, u64 count, R prototype) {
+INLINE V blank_row(R shape, u64 count, R prototype) {
   if (count < 8 && 10 * (usable_size(20) + usable_size(8 * count + !count)) > 9 * usable_size(20 + 8 * count)) return new_object(shape, count, with_all(0, 0, count), prototype);
   u64 room = usable_size(8 * count) / 8;
-  P slots = alloc_blank(8 * room);
+  P slots = alloc(8 * room);
+  with_all(0, 0, count)(slots);
+  // It is the newer one, so this needs no barrier.
   V o = new_object(shape, 0, with(), prototype);
-  return set_slots(BODY(o), slots, room), o;
+  return BODY(o)->slots = P_R(slots), BODY(o)->room = room << 1 | 1, o;
 }
 // Rows are many, so they share a shape even with more than MAX_LATE_KEYS. They earn all of its steps at once.
 RARE B earns_row_shape(V o) {
@@ -54,17 +56,26 @@ RARE B earns_row_shape(V o) {
 static B shares_shape(V o, u64 count) {
   Shape* s = SHAPE(BODY(o));
   if (LIKELY(s->flags != UNIQUE)) return !s->flags && s->count == count;
-  if (s->count > MAX_UNINDEXED_KEYS && s->count <= MAX_SHARED_KEYS) earns_row_shape(o);
-  return share_list(BODY(o)), false;
+  P holder = s->count > MAX_UNINDEXED_KEYS && s->count <= MAX_SHARED_KEYS && earns_row_shape(o) ? 0 : share_list(BODY(o));
+  return held_lists.latest = P_R(holder), false;
 }
-// A blank one with the list of the row before, if that is shared. Otherwise undefined.
-static V copy_of_last_row(V rows, u64 count) {
-  if (!rows || !LEN(rows)) return 0;
-  V last = ELEMENT(rows, LEN(rows) - 1);
-  if (!is_record(last) || !SHAPE(BODY(last))->shares_list || SHAPE(BODY(last))->count != count) return 0;
-  if (count <= MAX_SHARED_KEYS && earns_row_shape(last)) return 0;
-  P o = blank_dictionary(BODY(last)->proto, count);
-  return take_list(shape_of(o), SHAPE(BODY(last))), P_V(o);
+// A blank row with the list of the latest one that has shared its list, if that has the same names. Otherwise undefined.
+OUTLINE V row_like_latest(V names, u64 count, R prototype) {
+  P holder = R_P(held_lists.latest);
+  Shape* s = shape_of(holder);
+  u32 at = 0;
+  for (u64 n = 0; n < count; n++) {
+    if (!ELEMENT(names, n)) continue;
+    if (at == s->count) return 0;
+    if (Key key = PROPERTIES(s)[at++].key; key & 1 || key != ELEMENT(names, n)) {
+      if (!same_key(key, key_at(names, n))) return 0;
+      if (!(key & 1)) ELEMENT(names, n) = key;
+    }
+  }
+  if (at < s->count) return 0;
+  if (at <= MAX_SHARED_KEYS && earns_row_shape(P_V(holder))) return held_lists.latest = 0, 0;
+  P o = blank_dictionary(prototype, at);
+  return take_list(shape_of(o), shape_of(holder)), P_V(o);
 }
 // The first row shows whether the others can have its shape.
 OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
@@ -80,8 +91,7 @@ OUTLINE V record_by_names(Databases::Row& row, u64 how, V names, R prototype) {
 }
 // Unless it is a list, it has the prototype of the model. "names" is an array in which this keeps those of the columns.
 // If a column is too large, that is undefined WITHOUT_HUGE, and otherwise the row is.
-// The last of "earlier" is one that this has just made.
-static V make_row(i64 statement, u64 how, V names, V model, V earlier = 0) {
+static V make_row(i64 statement, u64 how, V names, V model) {
   Databases::Row* row = Databases::rowOf(statement);
   RELEASE_ASSERT(row);
   u64 count = row->columns.size();
@@ -93,7 +103,7 @@ static V make_row(i64 statement, u64 how, V names, V model, V earlier = 0) {
   if (!is_record(model)) return 0;
   for (; LEN(names) < count; row->shape = 0) part_push(names, P_V(str_of(Databases::nameOfColumn(statement, LEN(names)))));
   RELEASE_ASSERT(!row->shape || ((Shape*)R_P(address_for(row->shape)))->count == count);
-  V o = row->shape ? blank_row(address_for(row->shape), count, BODY(model)->proto) : copy_of_last_row(earlier, count);
+  V o = row->shape ? blank_row(address_for(row->shape), count, BODY(model)->proto) : held_lists.latest ? row_like_latest(names, count, BODY(model)->proto) : 0;
   if (!o) return record_by_names(*row, how, names, BODY(model)->proto);
   for (u64 n = 0; n < count; n++) if (V x = value_of_column(row->columns[n], how); set_field(o, n, x), !x) return 0;
   return o;
@@ -105,18 +115,17 @@ ONLY_COUNTED(sqlite_rows, V f, V id, V flags, V names, V model, V rows) {
   using Databases::Step;
   RELEASE_ASSERT(is_tagged(names, ARRAY_TAG, ARRAY_TAG) && (!rows || is_tagged(rows, ARRAY_TAG, ARRAY_TAG)));
   Callback scope(f);
-  V earlier = 0;
   for (i64 statement = V_i64(id), how = V_i64(flags);;) {
     Step step = Databases::takeStep(statement);
     if (step <= Step::End) return step == Step::End ? 1 : boolean(false);
-    if (step == Step::RowWithOtherNames) LEN(names) = 0, earlier = 0;
+    if (step == Step::RowWithOtherNames) LEN(names) = 0;
     // No handler will run, and a write that stayed on its row would keep the database locked.
     if (UNLIKELY(is_stopping())) return Databases::reset(statement), *throwing ? 0 : overflow_counted(0);
-    V row = *throwing ? 0 : make_row(statement, how, names, model, earlier);
+    V row = *throwing ? 0 : make_row(statement, how, names, model);
     if (!row) return 0;
     // For INSERT ... RETURNING, the reset is the commit.
     if (!rows) return how & ONE_ROW && !Databases::reset(statement) ? boolean(false) : row;
-    part_push(rows, row), earlier = rows;
+    part_push(rows, row);
   }
 }
 
@@ -226,7 +235,7 @@ struct SQLRows {
   V record_of(std::span<const Cell> cells) {
     RELEASE_ASSERT(cells.size() == LEN(names));
     u64 count = shape ? ((Shape*)R_P(shape))->count : cells.size(), at = 0;
-    V o = shape ? blank_row(shape, count, object_prototype) : copy_of_last_row(rows, count);
+    V o = shape ? blank_row(shape, count, object_prototype) : held_lists.latest ? row_like_latest(names, count, object_prototype) : 0;
     B has_keys = o;
     if (!o) o = blank_row(REALM->empty_shape, count, object_prototype);
     for (u64 n = 0; n < cells.size(); n++) {

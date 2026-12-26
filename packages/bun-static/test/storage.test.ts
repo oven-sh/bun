@@ -113,6 +113,12 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
             if (ratio > 1.6) console.log(width, changes.indexOf(change), method, ratio);
           }
       }
+      const before = used();
+      for (let n = 0; n < 100; n++) {
+        using query = db.prepare("select 1, 2, 3, 4, 5, 6, 7, 8, 0 * '" + n + "x".repeat(3e5) + "' from (values (1), (2), (3), (4), (5), (6))");
+        query.all();
+      }
+      if (used() - before > 1e7) console.log("long names are kept");
       console.log(kept.length);`,
     });
     const output = `${directory}/main`;

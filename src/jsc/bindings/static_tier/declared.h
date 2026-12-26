@@ -57,7 +57,7 @@ RARE void dissolve(P o) {
   observe_bits(observation(is_packed(o) ? declaration_for(o).name : SHAPE(b)->name).marks, WAS_BROKEN);
   own_slots(b), make_unique(b)->flags &= ~DECLARED;
   for (u32 n = 0; const Field& f : fields_of(o)) PROPERTIES(SHAPE(b))[n].flags &= ~ACCESSOR, SLOT(b, n++) = UNTYPED(V, o + f.offset);
-  HEADER(o) ^= struct_bits(o);
+  if (is_packed(o)) HEADER(o) ^= struct_bits(o);
 }
 
 INLINE u32 type_of_value(V v) {

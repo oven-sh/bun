@@ -206,7 +206,6 @@ Neither do `Bun.SQL` (Postgres, MySQL and SQLite) and `Bun.RedisClient`, with or
 
 - A query is rejected with a `RangeError` if its rows would fill the heap.
 - Code that runs in the engine has the engine's classes. A fragment of one side cannot be part of a query of the other.
-- A row with more than 240 columns is a dictionary, which takes twice the memory or more.
 - They do not see accessors for the elements of `Array.prototype`.
 - The `stack` of an error from a database comes last among its keys, and `"line" in error` may be true where `error.line` is undefined.
 

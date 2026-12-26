@@ -95,6 +95,35 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     expect(await promise).toMatch(/first[^]*second/);
   });
 
+  test("rows that cannot have the same shape take little more memory than their values", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import { Database } from "bun:sqlite";
+      const [db, kept] = [new Database(), []];
+      const used = () => (Bun.gc(true), process.memoryUsage().heapUsed);
+      const changes = [row => row, Object.freeze, row => (delete row.c1, row), row => ((row.more = 1), row), row => ({ ...row })];
+      for (const [width, first] of [[60, "c".repeat(100)], [150, "c0"], [300, "c0"]]) {
+        const columns = Array.from({ length: width }, (_, n) => "i as " + (n ? "c" + n : first));
+        const query = db.query("with t(i) as (select 1 union all select i + 1 from t where i < 2000) select " + columns + " from t");
+        for (const change of changes)
+          for (const method of ["all", "iterate"]) {
+            const before = used();
+            // Whole pages count, so the copies must not lie between the originals.
+            kept.push([...query[method]()].map(row => change(row)));
+            const ratio = (kept.at(-1).every(row => row.c2) && used() - before) / (2000 * 8 * width);
+            if (ratio > 1.6) console.log(width, changes.indexOf(change), method, ratio);
+          }
+      }
+      console.log(kept.length);`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    expect(await run([output], { BUN_STATIC_STATS: "requests" })).toMatchObject({
+      stdout: "30\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("a pool that has never connected is collected", () =>
     expectOutput(
       `const pools = Array.from({ length: 100 }, () => new WeakRef(new Bun.SQL("postgres://localhost/a").options));

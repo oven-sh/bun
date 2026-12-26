@@ -103,8 +103,6 @@ INLINE i64 search_by_text(Shape* s, Key key) { return s->flags & UNIQUE ? search
 
 constexpr u32 FIRST_PRICE = 32, BYTES_PER_DOUBLING = 16 << 10, MAX_DOUBLINGS = 24, MAX_LASTING_LENGTH = 96;
 static_assert(2 * MAX_LASTING_LENGTH <= MAX_SHORT_TEXT);
-// A shared shape has no index, so an object with more keys is better off with a shape of its own.
-constexpr u32 MAX_LATE_KEYS = 128;
 // For how many of so many values a new record has room in its own cell. "follow" in json.h needs as many as it has read.
 INLINE u32 room_for_record(u64 count) { return count <= MAX_LATE_KEYS ? count : 96; }
 PROCESS_VARIABLES

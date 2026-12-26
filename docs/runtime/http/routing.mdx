@@ -196,11 +196,13 @@ Bun.serve({
 - **Built-in 404 handling** - Returns `404 Not Found` if file doesn't exist or becomes inaccessible
 - **Last-Modified support** - Uses file modification time for `If-Modified-Since` headers
 - **If-Modified-Since** - Returns `304 Not Modified` when file hasn't changed since client's cached version
-- **Range request support** - Automatically handles partial content requests with `Content-Range` headers
+- **Range request support** - Automatically handles partial content requests with `Content-Range` headers. Bun answers a `HEAD` request with a `Range` header using the same `206` or `416` status and headers as a `GET`, without the body. Send the `HEAD` without `Range` to get the full file size
 - **If-Range** - Sends the full file instead of a `206` when the `If-Range` validator is not the response's strong `ETag` or its exact `Last-Modified`
 - **Streaming transfers** - Uses buffered reader with backpressure handling for efficient memory usage
 - **Memory efficient** - Only buffers small chunks during transfer, not entire file
 - **Best for**: Large files, dynamic content, user uploads, files that change frequently
+
+Range handling applies to any `Response` with a `Bun.file()` body, not only to file routes. Bun answers a `HEAD` request with `Range` the same way when a `fetch` handler or a route handler returns `new Response(Bun.file(path))`.
 
 ### Directory routes
 

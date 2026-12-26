@@ -18,7 +18,7 @@ static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
 /// One more than the key.
 static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
 
-fn errno() -> &'static core::cell::Cell<c_int> {
+pub(super) fn errno() -> &'static core::cell::Cell<c_int> {
     // SAFETY: the C library keeps this for the thread, and a `&Cell` cannot leave the thread.
     unsafe {
         let location = cfg_select! {
@@ -265,14 +265,10 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     }
 }
 
-/// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
-/// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
-#[cfg(target_os = "linux")]
-pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
-    const USUAL: usize = 128 << 20;
-    /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
-    static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
-    let limit = |resource| {
+/// `RLIMIT_AS` and `RLIMIT_DATA`.
+#[cfg(any(target_os = "linux", all(target_os = "macos", not(miri))))]
+pub(super) fn limits() -> [Option<usize>; 2] {
+    [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
         let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
         // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
         let limit = unsafe {
@@ -280,9 +276,19 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
                 .then(|| limit.assume_init().rlim_cur)
         }?;
         (limit != libc::RLIM_INFINITY).then_some(limit as usize)
-    };
+    })
+}
+
+/// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
+/// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
+#[cfg(target_os = "linux")]
+pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
+    const USUAL: usize = 128 << 20;
+    /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
+    static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+    let [all, data] = limits();
     // With the fields of `/proc/self/statm` that count towards them.
-    let limits = [(limit(libc::RLIMIT_AS), 0), (limit(libc::RLIMIT_DATA), 5)];
+    let limits = [(all, 0), (data, 5)];
     if limits.iter().all(|(limit, _)| limit.is_none()) {
         return usize::MAX;
     }

@@ -155,6 +155,31 @@ fn pages_move_to_where_others_moved_from() {
 }
 
 #[test]
+fn where_pages_moved_from_is_like_new_memory() {
+    in_own_process(|| {
+        purge_only_when_asked();
+        let size = 64 * MIB;
+        free(numbered(size));
+        // In dirty slices, and at the start of a group.
+        let old = numbered(size);
+        moved(old, size);
+        let before = footprint();
+        let blocks: Vec<_> = (0..128).map(|_| mi_zalloc(MIB / 4)).collect();
+        assert!(footprint() < before + 2 * GROUP + 4 * MIB);
+        for &p in &blocks {
+            assert!(p.addr().abs_diff(old.addr()) < size);
+            assert!(is_zero(p, MIB / 4));
+        }
+        blocks.iter().copied().for_each(free);
+        mi_collect(true);
+        let p = numbered(size - GROUP);
+        assert!(p.addr().abs_diff(old.addr()) < GROUP);
+        free(p);
+        assert!(is_zero(mi_zalloc(size - GROUP), size - GROUP));
+    });
+}
+
+#[test]
 fn moved_pages_are_not_shared_with_a_forked_child() {
     in_own_process(|| {
         let size = 32 * MIB;
@@ -243,7 +268,7 @@ fn a_zeroed_block_holds_zeros_after_any_purge_and_fork() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(bun_asan)))]
 fn a_purge_repairs_a_group_that_was_mapped_over() {
     in_own_process(|| {
         let p = numbered(3 * GROUP);
@@ -257,7 +282,7 @@ fn a_purge_repairs_a_group_that_was_mapped_over() {
 }
 
 #[test]
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", not(bun_asan)))]
 fn purged_groups_count_towards_the_footprint_when_they_are_used_again() {
     in_own_process(|| {
         let size = 64 * MIB;
@@ -271,7 +296,16 @@ fn purged_groups_count_towards_the_footprint_when_they_are_used_again() {
 }
 
 #[test]
-fn nothing_is_mapped_over_under_a_limit() {
+fn nothing_is_mapped_over_under_a_limit_of_address_space() {
+    nothing_is_mapped_over_under(libc::RLIMIT_AS);
+}
+
+#[test]
+fn nothing_is_mapped_over_under_a_limit_of_data() {
+    nothing_is_mapped_over_under(libc::RLIMIT_DATA);
+}
+
+fn nothing_is_mapped_over_under(resource: c_int) {
     in_own_process(|| {
         purge_only_when_asked();
         let limit = libc::rlimit {
@@ -279,7 +313,7 @@ fn nothing_is_mapped_over_under_a_limit() {
             rlim_max: libc::RLIM_INFINITY,
         };
         // SAFETY: the pointer outlives the call.
-        let error = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
+        let error = unsafe { libc::setrlimit(resource, &raw const limit) };
         assert_eq!(error, 0);
         let size = 32 * MIB;
         let p = numbered(size);

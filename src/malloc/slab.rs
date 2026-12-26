@@ -264,6 +264,9 @@ pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, is_touched: bool) 
     Some(())
 }
 
+/// On Apple silicon a slice is only four page faults, and threads wait longer for each other in the call than in those.
+const POPULATES: bool = !cfg!(all(target_os = "macos", target_arch = "aarch64"));
+
 /// Whether all of the next page is about to be touched, so that one system call can stand for its page faults.
 fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
     match slab.size() {
@@ -297,10 +300,12 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
     if contents.nonzero == 0 {
         cursor.untouched.set(0);
     }
-    if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
-        if crate::Opt::ProbePopulate.is_on() {
-            os::populate(page.start(), SLICE);
-        }
+    if POPULATES
+        && is_touched
+        && (contents.resident == 0 || contents.is_light)
+        && will_be_filled(slab, filled)
+    {
+        os::populate(page.start(), SLICE);
     }
     Some(())
 }

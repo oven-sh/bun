@@ -875,7 +875,7 @@ impl Arena {
         }
     }
 
-    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, so that none is dirty.
+    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, which is as good as a purge.
     #[inline]
     fn take_emptied(&self, group: usize) -> bool {
         let (emptied, bit) = (&self.summaries[group / 64].emptied, 1 << (group % 64));
@@ -883,6 +883,8 @@ impl Arena {
         if is_emptied {
             clear_bits(emptied, bit);
             clear_bits(&self.groups[group].dirty, !0);
+            clear_bits(&self.groups[group].stale, !0);
+            map::records(self.start + group * GROUP, 64).for_each(|it| _ = it.give_back_bitmap());
         }
         is_emptied
     }
@@ -959,10 +961,7 @@ impl Arena {
         for part in parts(index, span.slices) {
             let group = &self.groups[part.group];
             let contents = match os::IS_MACH && part.mask == !0 && self.take_emptied(part.group) {
-                true => Contents {
-                    resident: 0,
-                    ..contents
-                },
+                true => Contents::UNTOUCHED,
                 false => contents,
             };
             let place = |word: u64| {
@@ -1406,7 +1405,7 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
 /// Slices that begin as far into a group as the slice of `address`, so that `move_bytes` can move whole groups to them.
 pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
     let from = containing(address).filter(|it| it.has_objects)?;
-    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() {
+    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() || !os::may_map_over() {
         return None;
     }
     let (source, padded) = (Source::Shared, slices + 63);
@@ -1421,7 +1420,8 @@ pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
 /// Like a copy, but leaves `from` with any contents.
 ///
 /// # Safety
-/// Each range must be in another block, and both the caller's. The range at `from` must be released next, and not written.
+/// Each range must be in another block of the caller's, and `to` in one from `claim_to_move`. The range at `from` must be
+/// released next, and not written.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn move_bytes(from: usize, to: usize, size: usize) {
     let group_at = |address: usize| {

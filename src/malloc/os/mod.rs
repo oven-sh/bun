@@ -28,6 +28,10 @@ mod mach {
 
     pub(crate) fn separate(_start: usize, _size: usize) {}
 
+    pub(crate) fn may_map_over() -> bool {
+        false
+    }
+
     pub(crate) unsafe fn replace_object(_start: usize, _size: usize) -> bool {
         false
     }

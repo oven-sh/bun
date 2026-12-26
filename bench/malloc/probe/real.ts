@@ -70,14 +70,13 @@ const modes: [string, object][] = [
   [buns[0], {}],
   [buns[0], {}],
   [buns[1], {}],
-  [buns[1], { MIMALLOC_PROBE_MOVE: "0" }],
-  [buns[1], { MIMALLOC_PROBE_POPULATE: "0" }],
+  [buns[1], {}],
 ];
-console.log("main, main, new, new without moving, new without populating");
+console.log("main, main, new, new");
 for (const [name, code] of Object.entries(workloads)) {
   const samples: number[][][] = modes.map(() => []);
   const end = Date.now() + 15000;
-  const least = process.platform === "linux" ? 1 : 11;
+  const least = process.platform === "linux" ? 1 : 21;
   for (let round = 0; round < least || (least > 1 && round < 101 && Date.now() < end); round++) {
     for (const index of modes.map((_, at) => (at + round) % modes.length)) {
       const [bun, more] = modes[index];
@@ -94,4 +93,7 @@ for (const [name, code] of Object.entries(workloads)) {
   );
   console.log(`${name}: ms ${ms} | peak ${peak} n=${samples[0].length}`);
 }
-if (process.platform === "darwin") await $`bun ${import.meta.dir}/run.ts ${"mt-exchange|marked|purge-1m"}`;
+for (const bun of buns) {
+  await $`${bun} test ./test/js/bun/jsc/heapStats-mimalloc.test.ts -t "both sides|moves the pages"`.nothrow();
+}
+if (process.platform === "darwin") await $`bun ${import.meta.dir}/run.ts ${"startup"}`;

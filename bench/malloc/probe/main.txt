@@ -1,5 +1,5 @@
 diff --git b/src/malloc/arena.rs a/src/malloc/arena.rs
-index b9299d6ad..8aa152272 100644
+index 51925a9bb..8aa152272 100644
 --- b/src/malloc/arena.rs
 +++ a/src/malloc/arena.rs
 @@ -24,9 +24,6 @@ const FALLBACK_SIZE: usize = 128 << 20;
@@ -70,7 +70,7 @@ index b9299d6ad..8aa152272 100644
                  sparse_in: None,
              };
              LAST_RESORT.set(Arena::add(start, GROUP, traits));
-@@ -865,28 +852,6 @@ impl Arena {
+@@ -865,30 +852,6 @@ impl Arena {
          is_done
      }
  
@@ -84,7 +84,7 @@ index b9299d6ad..8aa152272 100644
 -        }
 -    }
 -
--    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, so that none is dirty.
+-    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, which is as good as a purge.
 -    #[inline]
 -    fn take_emptied(&self, group: usize) -> bool {
 -        let (emptied, bit) = (&self.summaries[group / 64].emptied, 1 << (group % 64));
@@ -92,6 +92,8 @@ index b9299d6ad..8aa152272 100644
 -        if is_emptied {
 -            clear_bits(emptied, bit);
 -            clear_bits(&self.groups[group].dirty, !0);
+-            clear_bits(&self.groups[group].stale, !0);
+-            map::records(self.start + group * GROUP, 64).for_each(|it| _ = it.give_back_bitmap());
 -        }
 -        is_emptied
 -    }
@@ -99,7 +101,7 @@ index b9299d6ad..8aa152272 100644
      /// Makes slices that the caller took ready for use, or puts them back.
      #[inline]
      fn prepare(&self, index: usize, slices: usize) -> Result<Claim, Refusal> {
-@@ -921,9 +886,6 @@ impl Arena {
+@@ -923,9 +886,6 @@ impl Arena {
          let mut clean = 0;
          for part in parts(index, slices) {
              let group = &self.groups[part.group];
@@ -109,21 +111,18 @@ index b9299d6ad..8aa152272 100644
              clear_bits(&group.aged, part.mask);
              let own = |word: u64| (word & part.mask) >> part.mask.trailing_zeros();
              let dirty = own(group.dirty.get());
-@@ -958,13 +920,6 @@ impl Arena {
+@@ -960,10 +920,6 @@ impl Arena {
          let mut clean = 0;
          for part in parts(index, span.slices) {
              let group = &self.groups[part.group];
 -            let contents = match os::IS_MACH && part.mask == !0 && self.take_emptied(part.group) {
--                true => Contents {
--                    resident: 0,
--                    ..contents
--                },
+-                true => Contents::UNTOUCHED,
 -                false => contents,
 -            };
              let place = |word: u64| {
                  let own = (word.cast_signed() >> part.offset.min(63)).cast_unsigned();
                  (own << part.mask.trailing_zeros()) & part.mask
-@@ -1012,17 +967,10 @@ impl Arena {
+@@ -1011,17 +967,10 @@ impl Arena {
          for run in bits::runs(mask) {
              let start = self.start + index * GROUP + run.start * SLICE;
              let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
@@ -143,14 +142,14 @@ index b9299d6ad..8aa152272 100644
              };
              if takes_bitmaps {
                  map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
-@@ -1403,56 +1351,6 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
+@@ -1402,57 +1351,6 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
      }
  }
  
 -/// Slices that begin as far into a group as the slice of `address`, so that `move_bytes` can move whole groups to them.
 -pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
 -    let from = containing(address).filter(|it| it.has_objects)?;
--    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() {
+-    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() || !os::may_map_over() {
 -        return None;
 -    }
 -    let (source, padded) = (Source::Shared, slices + 63);
@@ -165,7 +164,8 @@ index b9299d6ad..8aa152272 100644
 -/// Like a copy, but leaves `from` with any contents.
 -///
 -/// # Safety
--/// Each range must be in another block, and both the caller's. The range at `from` must be released next, and not written.
+-/// Each range must be in another block of the caller's, and `to` in one from `claim_to_move`. The range at `from` must be
+-/// released next, and not written.
 -#[expect(unsafe_code)]
 -pub(crate) unsafe fn move_bytes(from: usize, to: usize, size: usize) {
 -    let group_at = |address: usize| {
@@ -227,7 +227,7 @@ index b9299d6ad..8aa152272 100644
          };
          let start = os::reserve(0, 16 * GROUP, false).unwrap();
 diff --git b/src/malloc/block.rs a/src/malloc/block.rs
-index 9e8ea0a86..c28d94669 100644
+index 3a66f40c9..c28d94669 100644
 --- b/src/malloc/block.rs
 +++ a/src/malloc/block.rs
 @@ -110,16 +110,9 @@ fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
@@ -250,13 +250,12 @@ index 9e8ea0a86..c28d94669 100644
  }
  
  /// `align` is a power of two.
-@@ -417,47 +410,12 @@ unsafe fn reallocate_slowly(
+@@ -417,46 +410,12 @@ unsafe fn reallocate_slowly(
                  .is_some_and(|shard| resize(shard, address, found, size));
          if stays {
              at(address)
 -        } else if os::IS_MACH
 -            && size.min(old_size) >= 2 * arena::GROUP
--            && crate::Opt::ProbeMove.is_on()
 -            && let Some(new) = relocate_groups(address, size, heap, align, old_size)
 -        {
 -            new
@@ -424,24 +423,11 @@ index 387af86d8..ca9d6e16b 100644
      #[test]
      fn only_its_holder_enters_a_lock_again_with_or_without_a_record() {
          let lock = Lock::new();
-diff --git b/src/malloc/options.rs a/src/malloc/options.rs
-index 501e618e4..28876fef6 100644
---- b/src/malloc/options.rs
-+++ a/src/malloc/options.rs
-@@ -70,8 +70,6 @@ options! {
-     PurgeHolesMinInterval = 58, "purge_holes_min_interval", Number, 100;
-     PurgeHolesLargeFloor = 60, "purge_holes_large_floor", KiB, 4096;
-     PurgeHolesLargeFloorEpochs = 61, "purge_holes_large_floor_epochs", Number, 256;
--    ProbeMove = 62, "probe_move", Number, 1;
--    ProbePopulate = 63, "probe_populate", Number, 1;
- }
- 
- const OTHER_NAMES: [(&str, Opt); 6] = [
 diff --git b/src/malloc/os/mod.rs a/src/malloc/os/mod.rs
-index 4bfe7111a..76aadbe80 100644
+index 7cd48690f..76aadbe80 100644
 --- b/src/malloc/os/mod.rs
 +++ a/src/malloc/os/mod.rs
-@@ -16,32 +16,8 @@ mod windows;
+@@ -16,36 +16,8 @@ mod windows;
  #[cfg(windows)]
  pub(crate) use windows::*;
  
@@ -456,6 +442,10 @@ index 4bfe7111a..76aadbe80 100644
 -    }
 -
 -    pub(crate) fn separate(_start: usize, _size: usize) {}
+-
+-    pub(crate) fn may_map_over() -> bool {
+-        false
+-    }
 -
 -    pub(crate) unsafe fn replace_object(_start: usize, _size: usize) -> bool {
 -        false
@@ -475,7 +465,7 @@ index 4bfe7111a..76aadbe80 100644
  
  /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
  ///
-@@ -71,6 +47,7 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
+@@ -75,6 +47,7 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
  /// What memory holds after the system took it back.
  #[derive(Clone, Copy, PartialEq, Eq)]
  pub(crate) enum Purged {
@@ -484,10 +474,19 @@ index 4bfe7111a..76aadbe80 100644
      /// Faults until it is committed, and is zero then.
      #[cfg(windows)]
 diff --git b/src/malloc/os/unix.rs a/src/malloc/os/unix.rs
-index 259e8ea63..8d2d9b56a 100644
+index 5c3736c74..8d2d9b56a 100644
 --- b/src/malloc/os/unix.rs
 +++ a/src/malloc/os/unix.rs
-@@ -31,9 +31,9 @@ fn errno() -> &'static core::cell::Cell<c_int> {
+@@ -18,7 +18,7 @@ static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
+ /// One more than the key.
+ static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
+ 
+-pub(super) fn errno() -> &'static core::cell::Cell<c_int> {
++fn errno() -> &'static core::cell::Cell<c_int> {
+     // SAFETY: the C library keeps this for the thread, and a `&Cell` cannot leave the thread.
+     unsafe {
+         let location = cfg_select! {
+@@ -31,9 +31,9 @@ pub(super) fn errno() -> &'static core::cell::Cell<c_int> {
  }
  
  /// `free`, and a `malloc` that succeeds, leave `errno` alone.
@@ -508,7 +507,48 @@ index 259e8ea63..8d2d9b56a 100644
      match Opt::OsTag.get() {
          _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
          tag @ 100..=255 => (tag as c_int) << 24,
-@@ -479,7 +479,7 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
+@@ -265,20 +265,6 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
+     }
+ }
+ 
+-/// `RLIMIT_AS` and `RLIMIT_DATA`.
+-#[cfg(any(target_os = "linux", all(target_os = "macos", not(miri))))]
+-pub(super) fn limits() -> [Option<usize>; 2] {
+-    [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
+-        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
+-        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
+-        let limit = unsafe {
+-            (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
+-                .then(|| limit.assume_init().rlim_cur)
+-        }?;
+-        (limit != libc::RLIM_INFINITY).then_some(limit as usize)
+-    })
+-}
+-
+ /// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
+ /// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
+ #[cfg(target_os = "linux")]
+@@ -286,9 +272,17 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
+     const USUAL: usize = 128 << 20;
+     /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
+     static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
+-    let [all, data] = limits();
++    let limit = |resource| {
++        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
++        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
++        let limit = unsafe {
++            (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
++                .then(|| limit.assume_init().rlim_cur)
++        }?;
++        (limit != libc::RLIM_INFINITY).then_some(limit as usize)
++    };
+     // With the fields of `/proc/self/statm` that count towards them.
+-    let limits = [(all, 0), (data, 5)];
++    let limits = [(limit(libc::RLIMIT_AS), 0), (limit(libc::RLIMIT_DATA), 5)];
+     if limits.iter().all(|(limit, _)| limit.is_none()) {
+         return usize::MAX;
+     }
+@@ -485,7 +479,7 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
      unsafe { set_access(start, size, libc::PROT_NONE) }
  }
  
@@ -517,7 +557,7 @@ index 259e8ea63..8d2d9b56a 100644
      let _errno = keep_errno();
      // SAFETY: the caller can do without the contents, unless the advice keeps them.
      let call = || unsafe {
-@@ -505,14 +505,9 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
+@@ -511,14 +505,9 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
  pub(crate) fn populate(start: usize, size: usize) {
      /// Since Linux 5.14.
      const MADV_POPULATE_WRITE: c_int = 23;
@@ -534,7 +574,7 @@ index 259e8ea63..8d2d9b56a 100644
          WORKS.set(false);
      }
  }
-@@ -632,13 +627,8 @@ pub(crate) fn were_other_threads_killed() -> bool {
+@@ -638,13 +627,8 @@ pub(crate) fn were_other_threads_killed() -> bool {
  
  #[cfg(target_os = "macos")]
  unsafe extern "C" {
@@ -551,7 +591,7 @@ index 259e8ea63..8d2d9b56a 100644
  #[cfg(target_os = "macos")]
  const UL_COMPARE_AND_WAIT: u32 = 1;
 diff --git b/src/malloc/os/windows.rs a/src/malloc/os/windows.rs
-index cc740201e..2511c0567 100644
+index e26fbe1b1..2511c0567 100644
 --- b/src/malloc/os/windows.rs
 +++ a/src/malloc/os/windows.rs
 @@ -17,8 +17,6 @@ const MEM_DECOMMIT: u32 = 0x4000;
@@ -563,21 +603,29 @@ index cc740201e..2511c0567 100644
  const PAGE_READWRITE: u32 = 4;
  const CURRENT_PROCESS: Handle = -1;
  const CURRENT_THREAD: Handle = -2;
-@@ -254,13 +252,6 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
+@@ -253,21 +251,7 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
+ }
  
  pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
-     let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
 -    // Only an arena has a hint.
--    if hint != 0
--        && Opt::AllowThp.is_on()
--        && let Some(start) = allocate(hint, size, kind | MEM_64K_PAGES)
+-    let pages = match hint != 0 && Opt::AllowThp.is_on() {
+-        true => MEM_64K_PAGES,
+-        false => 0,
+-    };
+-    reserve_preferring(pages, hint, size, commit)
+-}
+-
+-fn reserve_preferring(pages: u32, hint: usize, size: usize, commit: bool) -> Option<usize> {
+     let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
+-    if pages != 0
+-        && let Some(start) = allocate(hint, size, kind | pages)
 -    {
 -        return Some(start);
 -    }
      allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
  }
  
-@@ -534,26 +525,3 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
+@@ -541,35 +525,3 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
          page_faults: counters.page_faults as usize,
      };
  }
@@ -588,19 +636,28 @@ index cc740201e..2511c0567 100644
 -    use crate::class::SLICE;
 -
 -    #[test]
--    fn one_fault_makes_a_whole_slice_resident_only_with_allow_thp() {
--        for is_on in [true, false] {
--            Opt::AllowThp.set(is_on.into());
--            let start = reserve(1 << 40, 16 * SLICE, true).unwrap();
--            // The system falls back to small pages where it has no 64 KiB in a row.
--            let is_any_whole = (0..16).map(|it| start + it * SLICE).any(|slice| {
--                // SAFETY: the byte is in the mapping that was just made.
--                unsafe { at::<u8>(slice).write_volatile(1) };
+-    fn one_fault_makes_a_whole_slice_resident_only_with_pages_of_64_kib() {
+-        const SIZE: usize = 16 * SLICE;
+-        // SAFETY: each caller has a reservation of that size, which nothing else uses.
+-        let faults_whole_slices = |start: usize| unsafe {
+-            assert!(commit(start, SIZE, false));
+-            let is_any_whole = (start..start + SIZE).step_by(SLICE).any(|slice| {
+-                at::<u8>(slice).write_volatile(1);
 -                resident_units(slice, 16, page_size()) == 0xffff
 -            });
--            // SAFETY: nothing else uses the mapping.
--            unsafe { release(start, 16 * SLICE) };
--            assert_eq!(is_any_whole, is_on);
+-            assert!(protect(start, SIZE));
+-            is_any_whole
+-        };
+-        let reserve = |pages| reserve_preferring(pages, 0, SIZE, false).unwrap();
+-        assert!(!faults_whole_slices(reserve(0)));
+-        // The flag is only a hint.
+-        let is_granted = || {
+-            allocate(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_64K_PAGES)
+-                .is_some_and(faults_whole_slices)
+-        };
+-        let start = reserve(MEM_64K_PAGES);
+-        for _before_and_after_a_purge in 0..2 {
+-            assert!(faults_whole_slices(start) || !is_granted());
 -        }
 -    }
 -}
@@ -698,20 +755,32 @@ index 99ee1374e..9e4f89258 100644
  
      #[inline(never)]
 diff --git b/src/malloc/slab.rs a/src/malloc/slab.rs
-index b0e450d03..d55bcfbc5 100644
+index be2095adb..d55bcfbc5 100644
 --- b/src/malloc/slab.rs
 +++ a/src/malloc/slab.rs
-@@ -298,9 +298,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
-         cursor.untouched.set(0);
-     }
-     if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
--        if crate::Opt::ProbePopulate.is_on() {
--            os::populate(page.start(), SLICE);
--        }
-+        os::populate(page.start(), SLICE);
-     }
+@@ -264,9 +264,6 @@ pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, is_touched: bool)
      Some(())
  }
+ 
+-/// On Apple silicon a slice is only four page faults, and threads wait longer for each other in the call than in those.
+-const POPULATES: bool = !cfg!(all(target_os = "macos", target_arch = "aarch64"));
+-
+ /// Whether all of the next page is about to be touched, so that one system call can stand for its page faults.
+ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
+     match slab.size() {
+@@ -300,11 +297,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
+     if contents.nonzero == 0 {
+         cursor.untouched.set(0);
+     }
+-    if POPULATES
+-        && is_touched
+-        && (contents.resident == 0 || contents.is_light)
+-        && will_be_filled(slab, filled)
+-    {
++    if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
+         os::populate(page.start(), SLICE);
+     }
+     Some(())
 diff --git b/src/malloc/thread.rs a/src/malloc/thread.rs
 index ca54605d4..bdb0b148c 100644
 --- b/src/malloc/thread.rs

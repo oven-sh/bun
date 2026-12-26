@@ -253,11 +253,18 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
 }
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
-    let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
     // Only an arena has a hint.
-    if hint != 0
-        && Opt::AllowThp.is_on()
-        && let Some(start) = allocate(hint, size, kind | MEM_64K_PAGES)
+    let pages = match hint != 0 && Opt::AllowThp.is_on() {
+        true => MEM_64K_PAGES,
+        false => 0,
+    };
+    reserve_preferring(pages, hint, size, commit)
+}
+
+fn reserve_preferring(pages: u32, hint: usize, size: usize, commit: bool) -> Option<usize> {
+    let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
+    if pages != 0
+        && let Some(start) = allocate(hint, size, kind | pages)
     {
         return Some(start);
     }
@@ -541,19 +548,28 @@ mod tests {
     use crate::class::SLICE;
 
     #[test]
-    fn one_fault_makes_a_whole_slice_resident_only_with_allow_thp() {
-        for is_on in [true, false] {
-            Opt::AllowThp.set(is_on.into());
-            let start = reserve(1 << 40, 16 * SLICE, true).unwrap();
-            // The system falls back to small pages where it has no 64 KiB in a row.
-            let is_any_whole = (0..16).map(|it| start + it * SLICE).any(|slice| {
-                // SAFETY: the byte is in the mapping that was just made.
-                unsafe { at::<u8>(slice).write_volatile(1) };
+    fn one_fault_makes_a_whole_slice_resident_only_with_pages_of_64_kib() {
+        const SIZE: usize = 16 * SLICE;
+        // SAFETY: each caller has a reservation of that size, which nothing else uses.
+        let faults_whole_slices = |start: usize| unsafe {
+            assert!(commit(start, SIZE, false));
+            let is_any_whole = (start..start + SIZE).step_by(SLICE).any(|slice| {
+                at::<u8>(slice).write_volatile(1);
                 resident_units(slice, 16, page_size()) == 0xffff
             });
-            // SAFETY: nothing else uses the mapping.
-            unsafe { release(start, 16 * SLICE) };
-            assert_eq!(is_any_whole, is_on);
+            assert!(protect(start, SIZE));
+            is_any_whole
+        };
+        let reserve = |pages| reserve_preferring(pages, 0, SIZE, false).unwrap();
+        assert!(!faults_whole_slices(reserve(0)));
+        // The flag is only a hint.
+        let is_granted = || {
+            allocate(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_64K_PAGES)
+                .is_some_and(faults_whole_slices)
+        };
+        let start = reserve(MEM_64K_PAGES);
+        for _before_and_after_a_purge in 0..2 {
+            assert!(faults_whole_slices(start) || !is_granted());
         }
     }
 }

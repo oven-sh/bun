@@ -419,7 +419,6 @@ unsafe fn reallocate_slowly(
             at(address)
         } else if os::IS_MACH
             && size.min(old_size) >= 2 * arena::GROUP
-            && crate::Opt::ProbeMove.is_on()
             && let Some(new) = relocate_groups(address, size, heap, align, old_size)
         {
             new

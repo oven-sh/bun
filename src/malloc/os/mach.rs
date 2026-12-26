@@ -4,7 +4,7 @@ use core::ffi::c_int;
 use core::ops::Range;
 use core::sync::atomic::AtomicU32;
 
-use super::unix::{__ulock_wait, __ulock_wake, advise, keep_errno, tag};
+use super::unix::{__ulock_wait, __ulock_wake, advise, errno, keep_errno, limits, tag};
 
 /// The word has the holder's Mach port above two bits of its own, and a waiter lends the holder its priority.
 const UL_UNFAIR_LOCK: u32 = 2;
@@ -74,18 +74,8 @@ fn entry(mut address: usize) -> Option<Range<usize>> {
 }
 
 /// Under a limit, `map_over` fails while another thread's mapping is being refused, and that can leave the range unmapped.
-fn may_map_over() -> bool {
-    [libc::RLIMIT_AS, libc::RLIMIT_DATA]
-        .into_iter()
-        .all(|resource| {
-            let mut limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            // SAFETY: `limit` is writable.
-            unsafe { libc::getrlimit(resource, &raw mut limit) };
-            limit.rlim_cur == libc::RLIM_INFINITY
-        })
+pub(crate) fn may_map_over() -> bool {
+    limits() == [None; 2]
 }
 
 /// Only after `may_map_over`.
@@ -96,7 +86,11 @@ unsafe fn map_over(start: usize, size: usize) {
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
     // SAFETY: the caller can do without the contents.
     let mapped = unsafe { libc::mmap(start, size, protection, flags, tag(), 0) };
-    assert!(mapped == start, "malloc: cannot map over part of an arena");
+    assert!(
+        mapped == start,
+        "malloc: cannot map over part of an arena (errno {})",
+        errno().get()
+    );
 }
 
 /// Frees the VM object of a range that was given to `separate`. If this returns true, the range holds zeros.
@@ -121,13 +115,13 @@ pub(crate) unsafe fn replace_object(start: usize, size: usize) -> bool {
 ///
 /// # Safety
 /// Both must be from `reserve`, committed and the caller's, and nothing may need the contents of `to`.
+/// `may_map_over` must have returned true.
 pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> bool {
     const VM_FLAGS_OVERWRITE: c_int = 0x4000;
     const VM_INHERIT_COPY: u32 = 1;
     /// A copy on write takes longer than `memcpy` once it is written, and before macOS 26 it cannot be purged.
     const COPY: c_int = 0;
-    if entry(from) != Some(from..from + size) || entry(to) != Some(to..to + size) || !may_map_over()
-    {
+    if entry(from) != Some(from..from + size) || entry(to) != Some(to..to + size) {
         return false;
     }
     // SAFETY: caller contract.
@@ -152,10 +146,7 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
         map_over(from, size);
     }
     // Each page would fault once more, and not count towards the footprint until then.
-    if crate::Opt::ProbeMove.get() == 1 {
-        super::populate(to, size);
-    }
-    crate::report::warn(format_args!("moved"));
+    super::populate(to, size);
     true
 }
 
@@ -169,12 +160,14 @@ mod tests {
         let (thread, mut status) = (Thread::current().unwrap(), -1);
         let is_stale = || thread.lock_number.get() != crate::os::thread_id() >> 2;
         // SAFETY: the pointer outlives the call, and the child exits without unwinding.
-        unsafe {
+        let has_own_port = |_| unsafe {
             match libc::fork() {
                 0 => libc::_exit(is_stale().into()),
                 child => libc::waitpid(child, &raw mut status, 0),
-            }
+            };
+            status == 0
         };
-        assert_eq!(status, 0);
+        // Another test's thread may not have registered the fork handlers yet.
+        assert!((0..1000).any(has_own_port));
     }
 }

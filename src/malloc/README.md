@@ -72,7 +72,7 @@ slices gets its own object before it is first used (`os/mach.rs`), and threads i
 Arenas from `mi_manage_os_memory_ex` are left as they are.
 
 On Apple silicon, a purge of a whole group maps over it, which frees the object, unless there is an `RLIMIT_AS` or
-`RLIMIT_DATA`. Pages that are purged any other way do not count towards the footprint when they are used again.
+`RLIMIT_DATA` or the build has ASAN. Pages that are purged any other way do not count towards the footprint when they are used again.
 
 Mapping over part of an object is no substitute: the old pages stay in it, and before macOS 26 `MADV_FREE_REUSABLE` silently
 does nothing for an object that two map entries share.

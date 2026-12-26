@@ -45,7 +45,7 @@ struct Heirs {
   B has_gaps = false;
   void forget_unmarked(JSC::Heap&), close_gaps(void);
 };
-OUTLINE JSObject* borrower_of(P view, i32 id);
+OUTLINE JSObject *borrower_of(P view, i32 id), *take_borrower(u64& at, i32 id, JSObject* known), *end_borrowing(JSObject* borrower);
 OUTLINE i32 pair_heir(JSC::JSArrayBufferView*);
 OUTLINE void share_new_buffers(void);
 OUTLINE B may_have_borrower(V view);
@@ -358,14 +358,17 @@ static JSObject* hold_wrapper(Wrapper& entry) {
 }
 static JSObject* wrapper_at(i32 id) {
   Wrapper* entry = BRIDGE.wrappers.find(id);
-  return entry ? hold_wrapper(*entry) : nullptr;
+  return !entry ? nullptr : UNLIKELY(entry->is_put_off) && entry->object ? end_borrowing(entry->object) : hold_wrapper(*entry);
 }
 // For a look at it, which does not keep it.
 static JSObject* peek_at_wrapper(i32 id) {
   Wrapper* entry = BRIDGE.wrappers.find(id);
-  return entry ? entry->object : nullptr;
+  return entry && !entry->is_put_off ? entry->object : nullptr;
 }
-INLINE void set_weight(Wrapper& entry, u64 weight) { BRIDGE.weight -= entry.weight, BRIDGE.weight += entry.weight = std::min<u64>(weight, UINT32_MAX); }
+INLINE void set_weight(Wrapper& entry, u64 weight) {
+  BRIDGE.weight -= entry.is_put_off ? 0 : entry.weight, entry.is_put_off = false;
+  BRIDGE.weight += entry.weight = std::min<u64>(weight, UINT32_MAX);
+}
 static JSObject* add_wrapper(i32 id, JSObject* o, u64 weight) {
   if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o); view && id > 0 && (view->hasArrayBuffer() || view->borrowsVector())) view->setEmbedderID(id);
   else if (!handler_of(o)) uncheckedDowncast<JSC::JSWeakMap>(PART(Copies))->set(o->vm(), o, JSC::jsNumber(id));
@@ -663,7 +666,7 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
   BRIDGE.depth++;
   if (BRIDGE.lent > lent) call_part(PART(Reclaim), { JSC::jsNumber(lent), JSC::jsNumber(BRIDGE.lent) });
   for (u64 n = loans, end = BRIDGE.loans.size(); scope.clearExceptionExceptTermination() && n < end; n++)
-    if (JSObject* o = wrapper_at(BRIDGE.loans[n]); o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) call_part(PART(GiveBack), { o });
+    if (JSObject* o = peek_at_wrapper(BRIDGE.loans[n]) ? wrapper_at(BRIDGE.loans[n]) : nullptr; o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) call_part(PART(GiveBack), { o });
     else if (o && may_have_properties(o)) call_part(PART(Update), { o, JSC::jsNumber(0), JSC::jsBoolean(true) });
   BRIDGE.depth--, BRIDGE.lent = lent, BRIDGE.loans.shrink(loans);
 }
@@ -1012,6 +1015,7 @@ struct Message {
     P kind = pointer();
     Word word = constant(kind).word;
     JSObject *known = wrapper_at(id), *o = known;
+    if (JSObject* borrower = word == Word::View && !HAS_PARTS ? take_borrower(at, id, known) : nullptr) return borrower;
     u64 weight = WRAPPER_BYTES;
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();

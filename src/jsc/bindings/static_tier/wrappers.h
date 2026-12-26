@@ -5,10 +5,13 @@ struct Wrapper {
   // Null from when the engine has collected it until the program has heard of that.
   JSObject* object;
   i32 id;
-  u32 next, weight;
-  // It is new until it has been looked up. Only joint.h sets "is_tied", for a moment. For the last, see Heirs.
-  u32 round : 29, is_new : 1, is_tied : 1, was_heir : 1;
-  static constexpr u32 ROUNDS = 1 << 29;
+  u32 next;
+  union { u32 weight, word_of_bytes; };
+  // It is new until it has been looked up. Only joint.h sets "is_tied", for a moment. For "was_heir", see Heirs.
+  u32 round : 28, is_new : 1, is_tied : 1, was_heir : 1;
+  // For a buffer whose wrapper is yet to be made. The object is then its borrower, and it has the bytes in place of a weight. See borrowers.h.
+  u32 is_put_off : 1;
+  static constexpr u32 ROUNDS = 1 << 28;
 };
 
 // An entry moves when another is added or removed.
@@ -39,7 +42,7 @@ struct Wrappers {
   Wrapper& ensure(i32 id) {
     if (Wrapper* known = find(id)) return *known;
     if (UNLIKELY(size() >= heads.size())) rehash();
-    all.append({ nullptr, id, head_of(id), 0, 0, false, false, false });
+    all.append({ nullptr, id, head_of(id), { 0 }, 0, false, false, false, false });
     return head_of(id) = size(), all.last();
   }
   void remove(Wrapper& entry) {

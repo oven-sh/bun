@@ -6,8 +6,10 @@
 //
 // If a joint collection finds that only the engine's view leads to the static one, and that a new one would be no different, the pair ends.
 // The engine's view is then an "heir", which only keeps the bytes or their buffer. It gets a new static view as soon as anything asks for its id.
+//
+// Only the compiler knows how an inferred program lays out a view and a buffer. So there both cross, only the wrapper of the buffer is put off, and there are no heirs.
 
-// A borrower has an even id from this range, and its buffer the next. "newId" of host.js stays below.
+// In parts, a borrower has an even id from this range, and its buffer the next. "newId" of host.js stays below.
 constexpr i32 FIRST_VIEW_ID = 1 << 30;
 // About what an heir takes beside its bytes.
 constexpr u64 HEIR_BYTES = 128;
@@ -15,6 +17,9 @@ constexpr u64 HEIR_BYTES = 128;
 #define VIEW_TYPES(X) X(Int8) X(Uint8) X(Uint8Clamped) X(Int16) X(Uint16) X(Int32) X(Uint32) X(Float32) X(Float64)
 #define X(name) JSC::name##ArrayType,
 constexpr JSC::JSType TYPES_OF_VIEWS[] = { VIEW_TYPES(X) JSC::Uint8ArrayType };
+#undef X
+#define X(name) #name "Array"_s,
+constexpr ASCIILiteral NAMES_OF_VIEWS[] = { VIEW_TYPES(X) "Buffer"_s };
 #undef X
 static_assert(std::size(TYPES_OF_VIEWS) == BUFFER_TAG - I8_TAG + 1);
 
@@ -58,21 +63,25 @@ static V new_buffer(V view) {
   add_property(body_of(V_P(view)), PROPERTIES((Shape*)R_P(shapes.view))->key, buffer, 0);
   return bytes_adopt(V_P(bytes), V_P(view), element_size(view)), buffer;
 }
+static JSC::ArrayBuffer& add_buffer(i32 id, P bytes) { return *downcast<JSC::JSArrayBuffer>(add_wrapper(id, share_bytes(bytes, false), WRAPPER_BYTES + LEN(bytes)))->impl(); }
 static JSC::ArrayBuffer& shared_buffer(i32 id) {
-  JSObject* known = wrapper_at(id);
+  if (JSObject* known = wrapper_at(id)) return *downcast<JSC::JSArrayBuffer>(known)->impl();
   P bytes = V_P(FIELD(exposed_at(id), 0));
-  auto* buffer = downcast<JSC::JSArrayBuffer>(known ?: add_wrapper(id, share_bytes(bytes, false), WRAPPER_BYTES + LEN(bytes)))->impl();
+  auto& buffer = add_buffer(id, bytes);
   // Its view was not empty.
-  if (!known && !LEN(bytes)) buffer->detach(BRIDGE.realm->vm());
-  return *buffer;
+  if (!LEN(bytes)) buffer.detach(BRIDGE.realm->vm());
+  return buffer;
 }
 static Ref<JSC::ArrayBuffer> buffer_for_borrower(JSC::JSArrayBufferView* borrower) {
   RELEASE_ASSERT(!is_collecting);
   InHeap in_heap;
   i32 id = static_id(borrower).asInt32();
+  if (!HAS_PARTS) return add_buffer(id + 1, R_P(address_for(BRIDGE.wrappers.find(id + 1)->word_of_bytes)));
   V view = exposed_at(id), buffer = known_buffer(view) ?: new_buffer(view);
   return shared_buffer(exposed_id(buffer) ?: expose(buffer, id + 1));
 }
+// Returns the wrapper of its buffer.
+OUTLINE JSObject* end_borrowing(JSObject* borrower) { return downcast<JSC::JSArrayBufferView>(borrower)->possiblySharedBuffer()->m_wrapper.get(); }
 // Static code has given a buffer to the view. It may not detach that without the engine.
 static void dyn_note_buffer(V view) {
   if (i32 id = the_bridge && BRIDGE.last_view_id ? exposed_id(view) : 0; id >= FIRST_VIEW_ID) expose(known_buffer(view), id + 1), BRIDGE.views_with_buffers.append(id);
@@ -94,6 +103,7 @@ static B dyn_send_view(V view) {
   return BRIDGE.outgoing.appendList({ Bridge::Item { (f64)Tag::Borrower, nullptr }, Bridge::Item { (f64)id, (P)Tag::Static }, Bridge::Item { 0, V_P(view) } }), true;
 }
 static JSC::JSArrayBufferView* blank_view(u32 tag) {
+  JSC::JSArrayBufferView::setVectorLender(buffer_for_borrower);
   auto* realm = BRIDGE.realm;
   auto type = TYPES_OF_VIEWS[tag - I8_TAG];
   auto* structure = tag == BUFFER_TAG ? defaultGlobalObject(realm)->JSBufferSubclassStructure() : realm->typedArrayStructure(JSC::typedArrayType(type), false);
@@ -107,7 +117,6 @@ static JSC::JSArrayBufferView* blank_view(u32 tag) {
 OUTLINE JSObject* borrower_of(P view, i32 id) {
   note_buffer_loan(id + 1), note_loan(id);
   if (JSObject* known = wrapper_at(id)) return known;
-  JSC::JSArrayBufferView::setVectorLender(buffer_for_borrower);
   auto* borrower = blank_view(TAG(view));
   // The message may have led to another, for which static code has made the buffer.
   B has_buffer = !owns_bytes(view);
@@ -115,6 +124,28 @@ OUTLINE JSObject* borrower_of(P view, i32 id) {
   add_wrapper(id, borrower, WRAPPER_BYTES + borrower->byteLengthRaw());
   if (UNLIKELY(has_buffer)) borrower->possiblySharedBuffer();
   return borrower;
+}
+// Of an inferred program. Takes what "sendView" has written from there on, unless the view needs its buffer.
+OUTLINE JSObject* take_borrower(u64& at, i32 id, JSObject* known) {
+  enum { NAME = 1, BUFFER, BUFFER_ID, KIND, BYTES, OFFSET = BYTES + 2, LENGTH = OFFSET + 2, END };
+  auto items = BRIDGE.outgoing.subspan(at);
+  if (id < 0 || (Tag)items[0].number != Tag::String || (Tag)items[BUFFER].number != Tag::Static || items[BUFFER_ID].number != id + 1) return nullptr;
+  if (constant(items[KIND].pointer).word != Word::Buffer || (u64)items[NAME].pointer >= HEAP) return nullptr;
+  P bytes = items[BYTES].pointer;
+  auto* borrower = known ? dynamicDowncast<JSC::JSArrayBufferView>(known) : nullptr;
+  if (known ? !borrower || !borrower->borrowsVector() : !owns_bytes(bytes) || LEN(bytes) - 1ul >= MAX_SMALL || peek_at_wrapper(id + 1)) return nullptr;
+  if (!known) {
+    StringView name = *constant(items[NAME].pointer).string->tryGetValueImpl();
+    u64 kind = std::size(NAMES_OF_VIEWS), length = items[LENGTH].number;
+    do if (!kind--) return nullptr;
+    while (name != NAMES_OF_VIEWS[kind]);
+    if (length * JSC::elementSize(TYPES_OF_VIEWS[kind]) != LEN(bytes)) return nullptr;
+    (borrower = blank_view(I8_TAG + kind))->borrowVector(BYTES_OF(bytes), length, id);
+    add_wrapper(id, borrower, WRAPPER_BYTES + LEN(bytes));
+    Wrapper& entry = BRIDGE.wrappers.ensure(id + 1);
+    set_weight(entry, 0), entry.object = borrower, entry.word_of_bytes = R(P_R(bytes)).word, entry.is_put_off = true, BRIDGE.wrappers.young.append(id + 1);
+  }
+  return at += END + 1, note_buffer_loan(id + 1), note_loan(id), borrower;
 }
 
 // Heirs

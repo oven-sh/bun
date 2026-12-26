@@ -62,7 +62,7 @@ describe.concurrent.skipIf(!hasTier)("promises", () => {
     300_000,
   );
 
-  test.each<Mode>(["closed", "open", "parts", "engine"])(
+  test.each<Mode>(["inferred", "open", "parts", "engine"])(
     "report a handler that comes after a collection: %s",
     mode =>
       expectSameAsBun(

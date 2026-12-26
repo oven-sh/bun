@@ -2048,33 +2048,7 @@ async function main() {
   }
 
   startGroup("Generating pipeline...");
-  const pipeline = getCommitMessage()?.includes("[malloc probe]")
-    ? {
-        steps: testPlatforms
-          .filter(({ os, profile = "release" }) => (os === "darwin" || os === "windows") && profile === "release")
-          .filter(({ os }) => !getCommitMessage()?.includes(`[not ${os}]`))
-          .map(platform => ({
-            key: `${getPlatformKey(platform)}-malloc-probe`,
-            label: `${getPlatformLabel(platform)} - malloc-probe`,
-            agents: getTestAgent(platform),
-            timeout_in_minutes: 25,
-            command: `${platform.os === "windows" ? "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 " : ""}bun bench/malloc/probe/run.ts`,
-          })),
-      }
-    : await getPipeline(options);
-  if (getCommitMessage()?.includes("[malloc compare]")) {
-    for (const platform of testPlatforms) {
-      if (platform.os !== "darwin" || platform.profile) continue;
-      (pipeline!.steps as Step[]).push({
-        key: `${getPlatformKey(platform)}-malloc-probe`,
-        label: `${getPlatformLabel(platform)} - malloc-probe`,
-        depends_on: [`${getTargetKey(platform)}-build-bun`],
-        agents: getTestAgent(platform),
-        timeout_in_minutes: 25,
-        command: "bun bench/malloc/probe/real.ts",
-      } as CommandStep);
-    }
-  }
+  const pipeline = await getPipeline(options);
   if (!pipeline) {
     console.log("Generated pipeline is empty, skipping...");
     return;

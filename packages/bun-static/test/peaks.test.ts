@@ -639,6 +639,33 @@ const server = createServer({ noDelay: true }, socket => socket.once("data", asy
     expect(+(await run(cwd, "./main"))).toBeLessThan(11);
   });
 
+  test("the engine does not keep each short chunk of a body that it gathers", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { connect } from "node:net";
+import { runInThisContext } from "node:vm";
+const read = runInThisContext("/* bun:jsc */ async request => " + process.argv[2]);
+const text = "abcdefghijk".repeat(2000), chunks = Buffer.from(text.replace(/./g, "001\r\n$&\r\n") + "0\r\n\r\n");
+const { port } = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: async request => Response.json(text === (await read(request))) });
+const post = () => new Promise(resolve => {
+  const socket = connect(port, "127.0.0.1").once("data", answer => resolve(answer.includes("true")));
+  socket.write("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"), socket.write(chunks);
+});
+const before = (await post(), peak());
+const answers = await Promise.all(Array.from({ length: 50 }, post));
+console.log(answers.every(Boolean) ? peak() - before : "wrong"), process.exit();`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "inference");
+    for (const read of [
+      "request.text()",
+      "Buffer.from(await request.bytes()).toString()",
+      "Buffer.from(await request.arrayBuffer()).toString()",
+      "(await request.blob()).text()",
+      "Promise.all([request.clone().text(), request.text()]).then(([a, b]) => a === b && a)",
+    ])
+      expect(+(await run(cwd, "./main", read)), read).toBeLessThan(90);
+  });
+
   test("a long text is compressed in pieces, with the same result", async () => {
     using server = Bun.serve({
       port: 0,

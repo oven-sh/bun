@@ -616,6 +616,29 @@ const server = createServer({ noDelay: true }, socket => socket.on("close", clos
     for (const how of ["later", "text", "blob"]) expect(+(await run(cwd, "./main", "", how))).toBeLessThan(11);
   });
 
+  test("a frame of a WebSocket takes no more room for coming byte by byte", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
+const text = "abcdefghijkl".repeat(2 ** 14);
+const server = createServer({ noDelay: true }, socket => socket.once("data", async head => {
+  const key = /key: (\S+)/i.exec(head)[1] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  socket.write("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + createHash("sha1").update(key).digest("base64") + "\r\n\r\n");
+  // It begins in the read that has the frame before it.
+  socket.write(Buffer.from([129, 1, 33, 129, 127, 0, 0, 0, 0, 0, 3, 0, 0]));
+  for (const letter of text) socket.write(letter), await new Promise(setImmediate);
+})).listen(0, "127.0.0.1", () => {
+  const before = peak();
+  new WebSocket("ws://127.0.0.1:" + server.address().port).onmessage = ({ data }) => {
+    if (data !== "!") console.log(data === text ? peak() - before : "wrong"), process.exit();
+  };
+});`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(+(await run(cwd, "./main"))).toBeLessThan(11);
+  });
+
   test("a long text is compressed in pieces, with the same result", async () => {
     using server = Bun.serve({
       port: 0,

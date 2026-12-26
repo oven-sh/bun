@@ -2,7 +2,7 @@
 // Spelled: \bWebSocket\b
 
 // prettier-ignore
-const { asInterface, constructInEngine, codedTypeError, anyBytesIn, piecesOf, copyOf, decodeText, ByteBuffer, joinOwned } = require("./interfaces");
+const { asInterface, constructInEngine, codedTypeError, anyBytesIn, piecesOf, copyOf, decodeText, ByteBuffer, joinOwned, joinShort } = require("./interfaces");
 const { CloseEvent, ErrorEvent, messageEvent, defineHandler, setInEngine } = require("./events");
 const { optionsFrom, planOf, Handshake } = require("./handshake");
 
@@ -251,7 +251,7 @@ class WebSocket extends EventTarget {
 
   #take(bytes) {
     if (this.#farewell) return;
-    this.#input.push(bytes);
+    (this.#input.push(bytes), joinShort(this.#input));
     // The rest waits in the kernel until these frames have had their turns.
     if (this.#isReading) this.#connection.pause();
     if ((this.#missing -= bytes.length) <= 0 && !this.#isReading) this.#read();

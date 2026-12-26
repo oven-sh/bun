@@ -89,7 +89,7 @@ it("should be enumerable", () => {
 
 describe("access", () => {
   it("should work", async () => {
-    await access(__filename, 0);
+    assert.strictEqual(await access(__filename, 0), undefined);
   });
 
   it("should fail on non-existant files", async () => {

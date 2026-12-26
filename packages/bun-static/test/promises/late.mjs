@@ -14,3 +14,12 @@ for (let n = 0; n < 2; n++) {
   (await turn(), Bun.gc(true), await turn());
   console.log(counts.reported, counts.handled);
 }
+
+// The engine comes first with these, so a second handler is no news.
+const others = [];
+for (let n = 0; n < 20; n++) others.push(Promise.reject(n));
+await Promise.allSettled(others.map(promise => WebAssembly.compileStreaming(promise)));
+for (let n = 0; n < 3; n++) (await turn(), Bun.gc(true));
+for (const promise of others) promise.catch(() => {});
+(await turn(), await turn());
+console.log(counts.reported, counts.handled);

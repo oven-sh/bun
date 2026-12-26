@@ -3043,7 +3043,7 @@ class Promise {
     this.$$reason = this.$$first = this.$$others = undefined;
     if (HAS_LEADS) this.$$lead = this.$$leads = undefined;
     if (!__open) this.$$copyId = undefined;
-    if (!__open && __mentions.lateHandlers) this.$$holderOfCopy = undefined;
+    if (!__open && __mentions.lateHandlers) this.$$isOnlyListed = false;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }

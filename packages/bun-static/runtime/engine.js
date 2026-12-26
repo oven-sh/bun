@@ -2798,6 +2798,7 @@ function bridge(roots, units, open) {
       const promise = rejections.get(x) ?? x;
       if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
     },
+    reportHandler: ({ promise }) => binding.reportHandler(promise),
     originOf: binding.originOf,
     callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */

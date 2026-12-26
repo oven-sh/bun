@@ -119,4 +119,18 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
       process.exit();`;
     expect(await outputOf(source, flags)).toBeLessThan(100);
   }, 300_000);
+
+  test("a large block that is used again is not given back first", async () => {
+    const source = `import { scrypt } from "node:crypto";
+      const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      const derive = () => new Promise(resolve => scrypt("a", "b", 8, { N: 2 ** 16, maxmem: 2 ** 30 }, resolve));
+      await fetch(server.url), await Bun.sleep(1100), await Bun.sleep(10), await derive();
+      let least, count = 0;
+      setInterval(() => (least = Math.min(least, megabytes("RssAnon"))), 2);
+      for (let n = 0; n < 20; n++) (least = 64), await derive(), (count += +(least < 48));
+      console.log(count);
+      process.exit();`;
+    // Not in each round, that is. Free memory also goes back by the clock, so in more rounds on a busy machine.
+    expect(await outputOf(source, flags, { BUN_STATIC_MEMORY_MB: "120" })).toBeLessThan(19);
+  }, 300_000);
 });

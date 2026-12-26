@@ -17,6 +17,8 @@ const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_RESET: u32 = 0x8_0000;
 const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+/// One page fault makes 64 KiB resident. Needs no privilege, and parts can still be discarded.
+const MEM_64K_PAGES: u32 = 0x2040_0000;
 const PAGE_READWRITE: u32 = 4;
 const CURRENT_PROCESS: Handle = -1;
 const CURRENT_THREAD: Handle = -2;
@@ -251,7 +253,21 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
 }
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
+    // Only an arena has a hint.
+    let pages = match hint != 0 && Opt::AllowThp.is_on() {
+        true => MEM_64K_PAGES,
+        false => 0,
+    };
+    reserve_preferring(pages, hint, size, commit)
+}
+
+fn reserve_preferring(pages: u32, hint: usize, size: usize, commit: bool) -> Option<usize> {
     let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
+    if pages != 0
+        && let Some(start) = allocate(hint, size, kind | pages)
+    {
+        return Some(start);
+    }
     allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
 }
 
@@ -524,4 +540,43 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
         peak_commit: counters.peak_pagefile,
         page_faults: counters.page_faults as usize,
     };
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::class::SLICE;
+
+    #[test]
+    fn one_fault_makes_a_whole_slice_resident_only_with_pages_of_64_kib() {
+        const SIZE: usize = 16 * SLICE;
+        // SAFETY: each caller has a reservation of that size, which nothing else uses.
+        let faults_whole_slices = |start: usize| unsafe {
+            assert!(commit(start, SIZE, false));
+            let is_any_whole = (start..start + SIZE).step_by(SLICE).any(|slice| {
+                at::<u8>(slice).write_volatile(1);
+                resident_units(slice, 16, page_size()) == 0xffff
+            });
+            assert!(protect(start, SIZE));
+            is_any_whole
+        };
+        let check_and_release = |start: usize| {
+            let is_any_whole = faults_whole_slices(start);
+            // SAFETY: as above, and it is not used again.
+            unsafe { release(start, SIZE) };
+            is_any_whole
+        };
+        // As for an arena, with the default options.
+        assert!(!check_and_release(reserve(1 << 40, SIZE, false).unwrap()));
+        // The flag has to be accepted, but it is only a hint.
+        check_and_release(allocate(0, SIZE, MEM_RESERVE | MEM_64K_PAGES).unwrap());
+        let is_granted = || {
+            allocate(0, SIZE, MEM_RESERVE | MEM_COMMIT | MEM_64K_PAGES)
+                .is_some_and(check_and_release)
+        };
+        let start = reserve_preferring(MEM_64K_PAGES, 0, SIZE, false).unwrap();
+        assert!(faults_whole_slices(start) || !is_granted());
+        // Also after it was decommitted.
+        assert!(check_and_release(start) || !is_granted());
+    }
 }

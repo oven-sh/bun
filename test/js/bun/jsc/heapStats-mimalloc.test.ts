@@ -642,6 +642,64 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     },
   );
 
+  // JavaScriptCore maps over the memory of a resizable buffer, and macOS 14 and 15 then ignore a purge of its VM object.
+  test.skipIf(isDebug)("gives back the memory on both sides of a resizable buffer", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const first = new Uint8Array(32 * 2 ** 20).fill(1);
+        globalThis.resizable = new ArrayBuffer(1, { maxByteLength: 8 * 2 ** 20 });
+        const last = new Uint8Array(32 * 2 ** 20).fill(1);
+        const before = process.memoryUsage.rss();
+        first.buffer.transfer(0);
+        last.buffer.transfer(0);
+        Bun.gc(true);
+        console.log(JSON.stringify((before - process.memoryUsage.rss()) / 2 ** 20));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [megabytes, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    expect(megabytes).toBeGreaterThan(40);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(!isMacOS || isDebug)("moves the pages of growing buffers instead of copying them", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const start = process.memoryUsage.rss();
+        // Each is in the way of the other, so they cannot grow where they are.
+        const sinks = [new Bun.ArrayBufferSink(), new Bun.ArrayBufferSink()];
+        const chunk = Buffer.alloc(2 ** 20);
+        for (let i = 0; i < 80; i++) sinks.forEach((sink, which) => sink.write(chunk.fill(2 * i + which + 1)));
+        const megabytes = (process.memoryUsage.rss() - start) / 2 ** 20;
+        // These go where the pages moved from.
+        const hasOldBytes = Array.from({ length: 8 }, () => Buffer.alloc(8 * 2 ** 20)).some(it => !it.equals(Buffer.allocUnsafe(it.length).fill(0)));
+        const intact = sinks.map((sink, which) => {
+          const bytes = sink.end();
+          let count = 0;
+          for (let i = 0; i < 80; i++) count += chunk.fill(2 * i + which + 1).equals(Buffer.from(bytes, i * 2 ** 20, 2 ** 20));
+          return count;
+        });
+        console.log(JSON.stringify({ megabytes, intact, hasOldBytes }));
+        `,
+      ],
+      // A purge would hide the copies.
+      env: { ...bunEnv, MIMALLOC_PURGE_DELAY: "-1" },
+      stderr: "inherit",
+    });
+    const [{ megabytes, ...contents }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    expect(contents).toEqual({ intact: [80, 80], hasOldBytes: false });
+    expect(megabytes).toBeWithin(150, 230);
+    expect(exitCode).toBe(0);
+  });
+
   test("does not reserve an arena for each size of a growing buffer", async () => {
     await using proc = Bun.spawn({
       cmd: [

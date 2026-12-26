@@ -16,10 +16,8 @@ mod waiting {
     use core::ffi::c_void;
     use core::ptr::{self, NonNull};
 
-    use crate::block::Target;
-    use crate::capi::{
-        Heap, allocate_aligned, inlined, must_use_aligned_alloc, reallocate_aligned,
-    };
+    use crate::block::{Target, allocate_if_quick};
+    use crate::capi::{Heap, allocate_aligned, must_use_aligned_alloc, reallocate_aligned};
     use crate::os;
 
     fn wait_for(size: usize, mut allocate: impl FnMut() -> *mut c_void) -> *mut c_void {
@@ -50,11 +48,18 @@ mod waiting {
 
     #[inline(always)]
     fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize) -> *mut c_void {
-        let block = allocate_aligned::<ZERO>(heap, size, align);
-        match block.is_null() {
-            true => wait_and_allocate(size, ZERO, heap, align),
-            false => block,
+        #[inline(never)]
+        fn slowly<const ZERO: bool>(size: usize, heap: Target, align: usize) -> *mut c_void {
+            let block = allocate_aligned::<ZERO>(heap, size, align);
+            match block.is_null() {
+                true => wait_and_allocate(size, ZERO, heap, align),
+                false => block,
+            }
         }
+        allocate_if_quick::<ZERO>(heap, size, align).unwrap_or_else(|| {
+            core::hint::cold_path();
+            slowly::<ZERO>(size, heap, align)
+        })
     }
 
     #[inline(always)]
@@ -71,11 +76,7 @@ mod waiting {
 
     #[inline(never)]
     pub fn mi_malloc(size: usize) -> *mut c_void {
-        #[inline(never)]
-        fn slowly(size: usize) -> *mut c_void {
-            allocate::<false>(None, size, 1)
-        }
-        inlined::malloc_or_else(size, slowly)
+        allocate::<false>(None, size, 1)
     }
 
     #[inline(never)]

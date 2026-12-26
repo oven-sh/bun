@@ -94,6 +94,18 @@ pub(crate) fn allocate(
     create(shard, &claim, offset, usable, sample.unwrap_or(0))
 }
 
+/// A block for `arena::move_bytes` from the huge block at `address`.
+pub(crate) fn allocate_to_move(shard: &Shard, size: usize, address: usize) -> Option<Block> {
+    let offset = address % SLICE;
+    let slices = (size <= MAX_SIZE).then(|| (offset + size).div_ceil(SLICE))?;
+    let Source::Shared = shard.heap().source(HUGE, slices)? else {
+        return None;
+    };
+    os::tls::get().read_inbox();
+    let claim = arena::claim_to_move(address, slices)?;
+    create(shard, &claim, offset, claim.span.size() - offset, 0)
+}
+
 /// A block that ends where memory that faults begins. `align` is at most a system page.
 pub(crate) fn allocate_guarded(shard: &Shard, size: usize, align: usize) -> Option<Block> {
     let size = (size <= MAX_SIZE).then(|| size.max(1).next_multiple_of(align.max(16)))?;

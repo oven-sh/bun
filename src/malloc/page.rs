@@ -409,6 +409,17 @@ impl Page {
     /// No other thread may allocate in the page or release it meanwhile.
     #[expect(unsafe_code)]
     pub(crate) unsafe fn punch_holes(&'static self) {
+        // There discarded memory still counts against the commit limit. What is decommitted needs no discard.
+        if cfg!(windows)
+            && let Kind::Runs(runs) = self.kind()
+        {
+            for (span, units) in runs.committed_free_slices() {
+                // SAFETY: the slices hold no block, and `runs` is told.
+                if unsafe { arena::decommit(span) } {
+                    runs.did_decommit(units);
+                }
+            }
+        }
         let (idle, unit_size) = match self.kind() {
             Kind::Slab(slab) => (slab::idle_units(self, slab), crate::class::UNIT),
             Kind::Runs(runs) => (runs.idle_units(), runs.unit_size()),
@@ -434,17 +445,6 @@ impl Page {
             match self.kind() {
                 Kind::Runs(runs) => runs.did_discard(units, if is_zero { units } else { cleared }),
                 _ => self.resident().set(self.resident().get() & !units),
-            }
-        }
-        // There discarded memory still counts against the commit limit.
-        if cfg!(windows)
-            && let Kind::Runs(runs) = self.kind()
-        {
-            for (span, units) in runs.committed_free_slices() {
-                // SAFETY: the slices hold no block, and `runs` is told.
-                if unsafe { arena::decommit(span) } {
-                    runs.did_decommit(units);
-                }
             }
         }
     }

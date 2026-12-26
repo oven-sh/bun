@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -29,6 +29,34 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("the audit accepts reads whose profile is that of a store that adds a key", async () => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        class Pair { constructor(n) { this.first = n; this.second = [n]; } }
+        const pairs = JSON.parse("[]");
+        for (let n = 0; n < 5000; n++) pairs.push(new Pair(n));
+        let total = 0;
+        for (const pair of pairs) total += pair.first + pair.second[0];
+        console.log(total);`,
+    });
+    const [exe, recording, saved] = ["main", "recording", "saved"].map(name => `${directory}/${name}`);
+    async function check(env: object, ...flags: string[]) {
+      const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed", "--without=inference"];
+      expect(await run(env, ...build, ...flags)).toMatchObject({ exitCode: 0 });
+      expect(await run({}, exe)).toEqual({ stdout: "24995000\n", stderr: "", exitCode: 0 });
+    }
+    await check({}, "--record", recording);
+    await check({}, "--profile", recording, "--save-profile", saved);
+    // The last two of seven facts are the shape and the slot, which has the claims above it.
+    const [ABSENT, truth] = [255, `${Bun.zstdDecompressSync(readFileSync(saved))}`];
+    const lie = truth.replace(/(?<=":\[(?:\w+,){5}[1-9]\d*,)\d+(?=\])/g, slot =>
+      +slot % 1024 < ABSENT ? `${+slot + ABSENT}` : slot,
+    );
+    expect(lie).not.toBe(truth);
+    writeFileSync(saved, Bun.zstdCompressSync(lie));
+    await check({ BUN_STATIC_AUDIT: "1" }, "--profile", saved);
   });
 
   test("doubts accept an owned argument of a function's tail call of itself", async () => {

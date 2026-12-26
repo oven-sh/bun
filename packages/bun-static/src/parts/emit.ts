@@ -2383,7 +2383,8 @@ export class PartEmitter {
       };
       return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
     }
-    if (slot < 0 || !whereabouts || (lacks && !mayLack)) return;
+    // A slot above that is of a store that adds the key.
+    if (slot < 0 || slot > RUNTIME.ABSENT || !whereabouts || (lacks && !mayLack)) return;
     if (facts.shape) {
       const shape = this.#shape(facts.shape, slot, facts.claims!, key);
       if (!this.#reaches(WARM))

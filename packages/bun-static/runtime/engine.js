@@ -387,9 +387,13 @@ function bridge(roots, units, open) {
         return o;
       case "url":
         if (o && times.get(o) !== a) Reflect.set(URL.prototype, "href", a, binding.followText(o, 0));
+        // The last operand of each is the other, or its id. See `url_of_query`.
+        if (open && !o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
         times.set((o ??= new URL(a)), a);
         return open ? followed(o, id, b) : withProperties(o, [...arguments].slice(4));
       case "query":
+        if (open && c && id > 0) o ??= binding.queryOfCopy(c);
+        if (o && typeof times.get(o) === "object") return o;
         if (o && times.get(o) !== a) {
           const { keys, delete: remove, append } = URLSearchParams.prototype;
           const now = stateOf(binding.followText(o, 0), kind);

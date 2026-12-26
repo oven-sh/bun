@@ -303,11 +303,34 @@ function noteChangedQuery(query, change, name, text) {
   "use reserve";
   "use shared";
   if (query.$$isCopied === TextCopy.CURRENT) repeatChange(query, exposedIds.get(query), change, name, text);
-  const url = query.$$idOfURL && exposed.get(query.$$idOfURL);
-  if (url && url.$$isCopied === TextCopy.CURRENT && $hasOwn(url, "$$query") && url.$$query === query)
-    repeatChange(url, query.$$idOfURL, change, name, text);
-  // It has no copy, or that gets the whole text, which links them again.
-  else query.$$idOfURL = 0;
+  const id = query.$$idOfURL;
+  if (!(id > 0)) return;
+  const url = ownerOfQuery(query, id);
+  if (url && url.$$isCopied === TextCopy.CURRENT) repeatChange(url, id, change, name, text);
+  // It is negative until the copy has got the whole text.
+  else query.$$idOfURL = url ? -id : 0;
+}
+/** The id may have been used again. */
+function ownerOfQuery(query, id) {
+  "use inline";
+  const url = exposed.get(id);
+  return url && $hasOwn(url, "$$query") && url.$$query === query && url;
+}
+/** That of the exposed URL whose query it is, or 0. */
+function idOfURL(query) {
+  "use reserve";
+  "use shared";
+  const id = query.$$idOfURL < 0 ? -query.$$idOfURL : query.$$idOfURL;
+  return id && ownerOfQuery(query, id) ? id : 0;
+}
+/** If its query is exposed and may have properties, that crosses with it. */
+function sendWithQuery(url, href) {
+  "use reserve";
+  "use shared";
+  linkQuery(url);
+  const id = exposedIds.get(url.$$query);
+  if (!id || !mayBeDecorated(url.$$query)) return sendCopy("url", href, true, id);
+  ($c_host_text("url"), sendPrimitive(href), sendPrimitive(true), send(url.$$query), $c_host_number(Tag.END));
 }
 function repeatChange(o, id, change, name, text) {
   "use reserve";
@@ -316,7 +339,7 @@ function repeatChange(o, id, change, name, text) {
   const isStep = change !== TextChange.WHOLE && change !== TextChange.SORT;
   if (!id || !isStep || !$c_host_change_text(id | 0, change | 0, textOnly(name), textOnly(text))) noteChangedText(o);
 }
-/** If it does not, the copy of the query is left alone, since that may have a change that is told next. */
+/** If it does not, the copy of the query needs no text. */
 function changesQuery(url, href) {
   "use shared";
   if (url.$$query.$$isChanged && url !== renewedText) return true;
@@ -377,12 +400,9 @@ function takeSteps(o, values) {
   "use shared";
   const query = $hasOwn(o, "$$pairs") ? o : (o.$$query ?? addQuery(o));
   const outer = renewedText;
-  // If both a URL and its query have a copy that has changed, each has its own steps first.
-  if (values[2] && query.$$isCopied !== TextCopy.NONE && query.$$idOfURL && o.$$isCopied === TextCopy.CURRENT)
-    noteChangedText(o);
   try {
     renewedText = o;
-    for (let n = 3; n + 2 < values.length; n += 3) {
+    for (let n = 2; n + 2 < values.length; n += 3) {
       const [change, name, text] = [
         numberOnly($at(values, n)),
         textOnly($at(values, n + 1)),

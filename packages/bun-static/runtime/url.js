@@ -53,9 +53,9 @@ function sendAsText(o, kind, text) {
   if (!__open || !__mentions.otherCode) return sendCopy(kind, text);
   sharesURLs = true;
   if (o.$$isCopied === TextCopy.NONE) o.$$isCopied = TextCopy.CURRENT;
-  if (kind === "url" && o.$$query) linkQuery(o);
+  if (kind === "url" && o.$$query) return sendWithQuery(o, text);
   // See `followed` in engine.js.
-  sendCopy(kind, text, true);
+  sendCopy(kind, text, true, kind === "query" && idOfURL(o));
 }
 function hrefOf(url) {
   "use shared";

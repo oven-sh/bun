@@ -840,6 +840,45 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     );
   });
 
+  test.each(TWO_TIERS)("a URL and its query belong together in both tiers, %s", async (flags, other) => {
+    const loaded = `const changes = [
+        (query, url) => (query.set("a", "1"), (url.href = "http://other/?b=%20")),
+        (query, url) => ((url.search = "c"), query.set("a", "1")),
+        (query, url) => (query.append("a", "1"), url.searchParams.append("a", "2"), query.append("a", url.search)),
+        (query, url) => void (url.hash = query === url.searchParams),
+      ];
+      module.exports = { changes, take() {}, queryOf: url => url.searchParams, listOf: url => [url.searchParams] };`;
+    const source = `const { changes, take, queryOf, listOf } = ${other};
+      for (const change of changes)
+        for (const first of [url => url.searchParams, url => (take(url), url.searchParams), queryOf, url => listOf(url)[0]]) {
+          const url = new URL("http://localhost/?b=%20");
+          const query = first(url);
+          change(query, url);
+          console.log(url.href, query.size, String(query) === String(url.searchParams), (take(url.searchParams), url.searchParams === queryOf(url)));
+        }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toStartWith("http://other/?b=%20 1 true true\n".repeat(4));
+  });
+
+  test.each(TWO_TIERS)("the properties of a URL's query, %s", async (flags, other) => {
+    const loaded = `module.exports = {
+        take() {},
+        queryOf: url => Object.assign(url.searchParams, { a: 1, toString: () => "own" }),
+        read: url => url.searchParams.b,
+        write: url => void (url.searchParams.c = 3),
+      };`;
+    const source = `const { take, queryOf, read, write } = ${other};
+      for (const hasCrossed of [false, true]) {
+        const url = new URL("http://localhost/?x");
+        if (hasCrossed) take(url.searchParams);
+        const query = queryOf(url);
+        Object.assign(query, { b: 2, url });
+        console.log(query.a, String(query), read(url), (write(url), query.c));
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("1 own 2 3\n".repeat(2));
+  });
+
   test.each(TWO_TIERS)("a URL that the engine's code keeps, %s", async (flags, other) => {
     const loaded = `let url;
       module.exports = { keep(given) { url = given; }, set(key, value) { url[key] = value; }, get: key => url[key] };`;

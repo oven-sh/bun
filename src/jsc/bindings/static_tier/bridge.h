@@ -62,10 +62,9 @@ struct Bridge {
   // What static code has done to URLs and queries since the engine last ran, and about how many bytes that takes.
   WTF::Vector<TextChange> text_changes;
   u64 text_changes_size;
-  // Their copies that have changed since static code last ran, and how often a setter of such a copy has been called.
-  struct ChangedText { JSC::Strong<JSObject> object; WTF::Vector<TextChange> steps; u64 added, setters; B is_whole; };
+  // Their copies that have changed since static code last ran.
+  struct ChangedText { JSC::Strong<JSObject> object; WTF::Vector<TextChange> steps; u64 added; B is_whole; };
   WTF::HashMap<u64, ChangedText> changed_texts;
-  u64 text_setters;
   // Ids of URLs whose changes have been told since they last crossed.
   u32 told_urls[32];
   // That holds for all of a program's copies or for none. See `followed` in engine.js.
@@ -376,6 +375,8 @@ static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
   });
   return most - left;
 }
+// If a URL and its query both have a copy, one is the `searchParams` of the other, and "times" leads back. Their changes are all told as the URL's.
+static JSObject* url_of_query(JSObject* query) { return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->get(query).getObject(); }
 // A private field changes the structure. That of an error has changed once from the start.
 INLINE B has_changed(JSC::Structure* s) { return s->didTransition() && s->previousID() != BRIDGE.error_structure; }
 // Code may tie something to a wrapper, as a weak key or as the private field of a subclass. Once there is any but Bun's own, all wrappers are held between the bridge's own collections.
@@ -404,7 +405,7 @@ RARE void anchor_tied(void) {
   auto may_own_key = [&](JSObject* o, JSC::JSType type) {
     if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(type) || type == JSC::ArrayBufferType || type == JSC::JSDateType || type == JSC::JSPromiseType || type == JSC::RegExpObjectType) return false;
     auto* url = dynamicDowncast<JSURL>(o);
-    return url ? url->m_searchParams && (has_queries || !link_query(url->m_searchParams.get(), url)) : !o->inherits<JSURLSearchParams>();
+    return url ? url->m_searchParams && !url_of_query(url->m_searchParams.get()) && (has_queries || !link_query(url->m_searchParams.get(), url)) : !o->inherits<JSURLSearchParams>();
   };
   for (auto& entry : BRIDGE.wrappers.values()) if (JSObject* o = entry.object.get(); o && (may_own_key(o, o->type()) || has_changed(o->structure()))) anchor_wrapper(o);
   // Only a full collection takes an anchored one. If that is over a quarter of them, joint collections cost less.
@@ -702,7 +703,7 @@ static Bridge::ChangedText* changed_text(u32 id) {
   JSObject* o = peek_at_wrapper(id);
   if (!o) return nullptr;
   auto& change = BRIDGE.changed_texts.add(table_key(id), Bridge::ChangedText {}).iterator->value;
-  if (!change.object) change.object.set(o->vm(), o), change.setters = BRIDGE.text_setters;
+  if (!change.object) change.object.set(o->vm(), o);
   return &change;
 }
 // Those of a URL and of its query, or of a query.
@@ -720,7 +721,6 @@ static void note_changed_text(const void* payload, u32 id, u32 kind, StringImpl*
   if (payload != url && payload != query) return;
   auto* change = changed_text(id);
   change->added += !kind ? UINT32_MAX : text ? 64ul + name->length() + text->length() : 0;
-  BRIDGE.text_setters += !kind;
   // The whole text is quicker than many steps.
   change->is_whole |= !kind || change->steps.size() > std::min(2 + pairs / 2, 256u);
   if (!change->is_whole) change->steps.append(Bridge::TextChange { id, kind, String(name), String(text) });
@@ -735,12 +735,11 @@ static void weigh_text(JSObject* copy, u32 id, u64 added) {
 }
 INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
 static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
-  // A setter of a URL may have replaced this query.
-  if (change.is_whole || change.setters != BRIDGE.text_setters) return false;
+  if (change.is_whole) return false;
   // For steps, static code parses the query of a URL. That only pays if it changes again and again.
   return !is_url || std::exchange(told_url(id), id) == id;
 }
-static void tell_steps(const Bridge::ChangedText& change, B is_among_others);
+static void tell_steps(const Bridge::ChangedText& change);
 // What a full stack or a timeout keeps from being told waits for the next switch.
 OUTLINE void tell_changed_texts(void) {
   using Bun::Bindgen::Generated::JSURL, Bun::Bindgen::Generated::JSURLSearchParams;
@@ -749,13 +748,15 @@ OUTLINE void tell_changed_texts(void) {
   auto all = std::exchange(BRIDGE.changed_texts, {});
   JSObject* gift = std::exchange(BRIDGE.gift, nullptr);
   BRIDGE.depth++;
-  // As in STATEFUL of engine.js. URLs come first, since a query renews the copy of its URL.
+  // As in STATEFUL of engine.js.
   for (i32 kind : { 3, 4 })
     for (auto& [key, change] : all) {
       JSObject* o = change.object.get();
       if (!o || scope.exception() || !(kind == 3 ? o->inherits<JSURL>() : o->inherits<JSURLSearchParams>())) continue;
       weigh_text(o, key - 1, change.added);
-      if (tells_steps(change, key - 1, kind == 3)) tell_steps(change, all.size() > 1);
+      // Its URL may have crossed since it has changed.
+      if (JSObject* url = kind == 4 ? url_of_query(o) : nullptr) call_part(PART(Update), { url, JSC::jsNumber(3), JSC::jsBoolean(false) });
+      else if (tells_steps(change, key - 1, kind == 3)) tell_steps(change);
       else call_part(PART(Update), { o, JSC::jsNumber(kind), JSC::jsBoolean(false) });
       if (!scope.exception()) change.object.clear();
       scope.clearExceptionExceptTermination();
@@ -764,7 +765,7 @@ OUTLINE void tell_changed_texts(void) {
   for (auto& [key, change] : all)
     if (change.object && (change.object->inherits<JSURL>() || change.object->inherits<JSURLSearchParams>()))
       if (auto* again = changed_text(key - 1))
-        again->is_whole = true, uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(BRIDGE.realm->vm(), change.object.get(), JSC::jsBoolean(true));
+        again->is_whole = true, uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(BRIDGE.realm->vm(), url_of_query(change.object.get()) ?: change.object.get(), JSC::jsBoolean(true));
   // The finalizer of a string may throw.
   all.clear(), scope.clearExceptionExceptTermination();
   BRIDGE.depth--, BRIDGE.gift = gift;
@@ -1751,7 +1752,32 @@ BINDING(ageTickQueue) { return Bun__ageNextTickQueue(), JSC::jsUndefined(); }
 BINDING(followText) {
   u32 id = ARGUMENT(1).asNumber();
   if (told_url(id) == id) told_url(id) = 0;
+  // The copy of its query is lent with it, while that leaves room for other loans.
+  if (auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(ARGUMENT(0)); id && url && url->m_searchParams && BRIDGE.may_tie && BRIDGE.loans.size() < 1 << 10)
+    if (JSValue query = static_id(url->m_searchParams.get()); query.isNumber()) BRIDGE.loans.append(query.asNumber());
   return follow_text(ARGUMENT(0), id);
+}
+// Takes the new copy of a URL, and the copy of its query. See url_of_query.
+BINDING(joinQuery) {
+  auto* url = dynamicDowncast<Bun::Bindgen::Generated::JSURL>(ARGUMENT(0));
+  auto* query = dynamicDowncast<Bun::Bindgen::Generated::JSURLSearchParams>(ARGUMENT(1));
+  if (!url || !query) return JSC::jsUndefined();
+  u32 id = Bun__StaticTier__idOfQuery(query->payload());
+  if (!BRIDGE.changed_texts.contains(table_key(id))) Bun__StaticTier__forgetChangeOfQuery(query->payload());
+  url->m_searchParams.set(realm->vm(), url, query), weigh_text(query, id, UINT32_MAX);
+  return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(realm->vm(), query, url), JSC::jsUndefined();
+}
+// The other way round. Takes the id of a URL. If that has a copy, this returns its `searchParams`, whatever code has done to the getter.
+BINDING(queryOfCopy) {
+  auto& vm = realm->vm();
+  auto scope = DECLARE_THROW_SCOPE(vm);
+  u32 id = ARGUMENT(0).asNumber();
+  JSObject* url = wrapper_at(id);
+  if (!url || !url->inherits<Bun::Bindgen::Generated::JSURL>()) return JSC::jsUndefined();
+  JSValue query = JSValue::decode(jsURLPrototypeGetter_searchParams(realm, JSValue::encode(url), vm.propertyNames->emptyIdentifier));
+  RETURN_IF_EXCEPTION(scope, {});
+  weigh_text(url, id, UINT32_MAX);
+  return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, JSC::asObject(query), url), query;
 }
 BINDING(lend) { return JSC::jsNumber(BRIDGE.lent <= 1024 ? BRIDGE.lent++ : 1024); }
 // One with no frames of its own. Takes its ErrorType.
@@ -2014,7 +2040,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(weight) X(weaken) X(collect) X(sweep)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(loosen) X(dropTargets) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(keepsWrappers) X(anchorWrapper) X(anchorTied)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(followText) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
+  X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
   X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)
@@ -2166,10 +2192,10 @@ static void end_setup(void) {
 static B host_has_realms(void) { return BRIDGE.has_realms; }
 static B host_has_changed_texts(void) { return !BRIDGE.changed_texts.isEmpty(); }
 // See `takeSteps` in open/host.js.
-static void tell_steps(const Bridge::ChangedText& change, B is_among_others) {
+static void tell_steps(const Bridge::ChangedText& change) {
   auto& vm = BRIDGE.realm->vm();
   JSC::MarkedArgumentBuffer values;
-  values.append(change.object.get()), values.append(JSC::jsNull()), values.append(JSC::jsBoolean(is_among_others));
+  values.append(change.object.get()), values.append(JSC::jsNull());
   for (auto& step : change.steps) values.append(JSC::jsNumber(step.kind)), values.append(JSC::jsString(vm, step.name)), values.append(JSC::jsString(vm, step.text));
   if (values.hasOverflowed()) die("out of memory");
   uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->set(vm, change.object.get(), JSC::jsBoolean(true));
@@ -2177,7 +2203,7 @@ static void tell_steps(const Bridge::ChangedText& change, B is_among_others) {
 }
 // Leaves a change for repeat_changes. Returns false if it has no room for a step of a query.
 static B host_change_text(u64 id, u64 kind, P name, P text) {
-  if (!peek_at_wrapper(id)) return true;
+  if (JSObject* o = peek_at_wrapper(id); !o || (o->inherits<Bun::Bindgen::Generated::JSURLSearchParams>() && url_of_query(o))) return true;
   // From APPEND to SET.
   if (kind >= 1 && kind <= 4) {
     if (BRIDGE.text_changes_size > 16 << 10) return false;

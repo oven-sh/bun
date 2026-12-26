@@ -256,6 +256,16 @@ extern "C" fn Bun__StaticTier__sizeOfURL(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__idOfQuery(query: &bun_jsc::webcore::URLSearchParams) -> u32 {
+    static_url::id_of_query(query)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__forgetChangeOfQuery(query: &bun_jsc::webcore::URLSearchParams) {
+    static_url::forget_change(query)
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__changeURL(
     part: u64,
     value: &WTFStringImplStruct,

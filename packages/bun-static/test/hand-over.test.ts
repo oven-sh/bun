@@ -344,6 +344,20 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
       expect(await run([output, event])).toMatchObject({ lines: ["true"] });
   });
 
+  // See host_masks of bridge.h.
+  test("the context of a module graph lasts through its collections", async () => {
+    using directory = tempDir("bun-static-turns", {
+      "main.js": `
+        const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+        const enter = require("node:vm").runInThisContext("(graph, f) => graph.run(() => (Bun.gc(true), f()))");
+        const graph = new Bun.ModuleGraph();
+        for (let n = 0; n < 3; n++) storage.run(n, enter, graph, () => console.log(storage.getStore()));`,
+    });
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, `${output}.js`, "-o", output, "--without=inference", "--allow-code-from-disk"]);
+    expect(await run([output])).toMatchObject({ lines: ["0", "1", "2"] });
+  });
+
   test.each(["inference", "closed"])("the built-ins that it sends keep their identity without %s", async mode => {
     using directory = tempDir("bun-static-identities", {});
     const [source, output] = await build("identities.js", `${directory}`, `--without=${mode}`);

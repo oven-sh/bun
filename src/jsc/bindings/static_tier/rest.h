@@ -27,6 +27,8 @@ static void trim_allocator(f64 now) {
 }
 // When the program has last asked a terminal for keys, which it does again after each.
 static MonotonicTime typed_at;
+// Up to 2. See dormant.h.
+NO_ROOT u8 keys_since_rest;
 static void sys_note_keys(void) { if (!is_prebuilding) typed_at = MonotonicTime::now(); }
 static f64 until_rest_is_due(f64 now) {
   constexpr f64 period = 1000;

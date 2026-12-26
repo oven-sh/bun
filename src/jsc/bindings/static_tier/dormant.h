@@ -21,8 +21,10 @@ class Dormancy {
   // Out of 16 pages, how many may stay awake for their warmth.
   static constexpr u64 WARM_SHARE = 6;
   static constexpr u64 MOST_REVIEWED_FOR_KEYS = (24 << 20) / PAGE;
-  // What a page gets for each recent cell, for each other cell that such a one holds, and at most for both. Then what it has once a key has woken it.
-  static constexpr u8 RECENT_WARMTH = 4, HELD_WARMTH = 1, MOST_GUESSED = 127, KEY_WARMTH = 255;
+  // What a page gets for each recent cell, for each other cell that such a one holds, and at most for both. Such a guess halves at each rest.
+  static constexpr u8 RECENT_WARMTH = 4, HELD_WARMTH = 1, MOST_GUESSED = 127;
+  // Above that, it fades in small steps. What the first key after a wait has woken outranks all guesses for a while. Later keys may start any work.
+  static constexpr u8 FADING = 4, FIRST_KEY_WARMTH = 255, KEY_WARMTH = MOST_GUESSED + 1;
 
   // The compressed pages lie in bunks. Each of those closes its own gaps, which never takes long.
   static constexpr u64 BUNK = 256 << 10, BUNKS = MOST_PAGES * PAGE / BUNK, MOST_BYTES = PAGE * 3 / 4;
@@ -202,7 +204,8 @@ class Dormancy {
   void spread_warmth(void) {
     // It lasts through any wait.
     B fades = std::exchange(faded_at, typed_at) != typed_at;
-    for (u64 n = first_own() / PAGE; n < page_top; n++) warmth[n] = page_state[n] == USED ? warmth[n] >> fades : 0;
+    auto faded = [](u8 old) -> u8 { return old > MOST_GUESSED ? std::max<u8>(old - FADING, MOST_GUESSED) : old / 2; };
+    for (u64 n = first_own() / PAGE; n < page_top; n++) warmth[n] = page_state[n] != USED ? 0 : fades ? faded(warmth[n]) : warmth[n];
     auto spread = [&, low = first_own(), end = page_top * PAGE](Address cell, Address at, u64 size) {
       if (!has_bit(recent, cell) || !has_bit(live_bits, cell)) return;
       if (warm_up(at / PAGE, RECENT_WARMTH); has_no_references(*PAGE_OF(cell)) || PAGE_OF(cell)->has_only_numbers) return;
@@ -341,7 +344,7 @@ public:
     if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;
     u64 from = address / PAGE, to = from + 1;
-    if (!is_collecting && !is_resting && is_answering()) warmth[from] = KEY_WARMTH;
+    if (!is_collecting && !is_resting && is_answering()) warmth[from] = std::max(warmth[from], keys_since_rest == 1 && stages[from] == DORMANT ? FIRST_KEY_WARMTH : KEY_WARMTH);
     // A review is likely to read the neighbors too, and a fault takes longer than to expand a page.
     if (constexpr u64 GROUP = 16; page_sleep != stages) {
       while (from % GROUP && stages[from - 1]) from--;
@@ -432,7 +435,7 @@ public:
     for (u32 n = 0; n < BUNKS; n++) if (bunks[n].gaps > bunks[n].end / 32) close_gaps(n);
     if (recent_bits && is_possible()) spread_warmth();
     if (std::exchange(recent_bits, nullptr)) clear(recent), clear(held_by_recent);
-    lost = 0, last_rest = earned();
+    lost = keys_since_rest = 0, last_rest = earned();
   }
 
   // Before a full collection. Returns whether that is to leave dormant pages alone.

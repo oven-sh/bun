@@ -19,6 +19,25 @@ async function run(cwd: string, cmd: string[], env = {}) {
   const [, pages = 0, woken = 0] = /pages compressed: (\d+), woken: (\d+)/.exec(stderr) ?? [];
   return { stdout, pages: +pages, woken: +woken };
 }
+/** Types a key for each bell. */
+async function runAtTerminal(cwd: string, cmd: string[]) {
+  let screen = "";
+  const shown = Promise.withResolvers<void>();
+  await using proc = Bun.spawn({
+    cmd,
+    cwd: String(cwd),
+    env: { ...bunEnv, BUN_STATIC_STATS: "dormancy", BUN_STATIC_UPPER_HEAP: undefined },
+    terminal: {
+      data(terminal, bytes) {
+        screen += Buffer.from(bytes).toString().replaceAll("\x07", "");
+        if (bytes.includes(7)) terminal.write("a");
+      },
+      exit: () => shown.resolve(),
+    },
+  });
+  const [exitCode] = await Promise.all([proc.exited, shown.promise]);
+  return { screen, exitCode };
+}
 const pathOf = (name: string) => join(import.meta.dir, "dormant", name);
 const buildWith = (env: object, cwd: string, name: string, ...flags: string[]) =>
   run(cwd, [bunExe(), join(import.meta.dir, "../cli.ts"), pathOf(name), "-o", "main", ...flags], env);
@@ -93,21 +112,22 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
   test("stay awake for the next key at a terminal", async () => {
     using cwd = tempDir("bun-static-dormant", {});
     await build(cwd, "keys.mjs", "--with=dormancy", "--without=inference");
-    let screen = "";
-    const shown = Promise.withResolvers<void>();
-    await using proc = Bun.spawn({
-      cmd: ["./main"],
-      cwd: String(cwd),
-      env: { ...bunEnv, BUN_STATIC_STATS: "dormancy", BUN_STATIC_UPPER_HEAP: undefined },
-      terminal: { data: (_, bytes) => void (screen += Buffer.from(bytes)), exit: () => shown.resolve() },
-    });
-    const [piped, exitCode] = await Promise.all([run(cwd, ["./main"]), proc.exited, shown.promise]);
+    const [piped, { screen, exitCode }] = await Promise.all([run(cwd, ["./main"]), runAtTerminal(cwd, ["./main"])]);
     expect(screen).toStartWith("done");
     const [, pages, woken] = /pages compressed: (\d+), woken: (\d+)/.exec(screen)!;
     expect(+pages).toBeGreaterThan(1500);
     expect(+woken).toBeLessThan(piped.woken / 4);
     expect(exitCode).toBe(0);
   });
+
+  for (const name of ["stay awake once a first key has woken them"])
+    test(name + " at a terminal", async () => {
+      using cwd = tempDir("bun-static-dormant", {});
+      await build(cwd, "terminal.mjs", "--with=dormancy", "--without=inference");
+      const { screen, exitCode } = await runAtTerminal(cwd, ["./main", name]);
+      expect(screen).toStartWith("done");
+      expect(exitCode).toBe(0);
+    });
 
   test("sleep in static workers", async () => {
     using cwd = tempDir("bun-static-dormant", {});

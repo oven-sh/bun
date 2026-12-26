@@ -32,7 +32,7 @@ async function agrees(given: string | Record<string, unknown>, flags = SEALED, o
 const check = (name: string, ...args: Parameters<typeof agrees>) =>
   test.concurrent.skipIf(!hasTier)(name, () => agrees(...args), 900_000);
 
-test.concurrent.skipIf(!hasTier).each(Object.entries(MODES))(
+test.concurrent.skipIf(!hasTier).each(Object.entries({ ...MODES, engine: ["--without", "inference,clients"] }))(
   "Bun.SQL takes and refuses the same objects, %s",
   async (_, flags) => {
     const [JSONB, TEXT] = [3802, 25];

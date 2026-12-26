@@ -28,6 +28,8 @@ for (const [name, startsEngine] of Object.entries(STARTS_ENGINE))
   test.concurrent.skipIf(!hasTier).each([[[...PARTS, "--check"]], [PARTS], [[]]])(`${name} %j`, async flags => {
     using directory = tempDir("bun-static-in-place", {});
     const [entry, exe] = [join(import.meta.dir, `in-place/${name}.js`), `${directory}/main`];
+    // The rows have to be the engine's.
+    if (name === "rows") flags = flags.map(flag => flag.replace("inference", "inference,clients"));
     await run([bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags]);
     const { stdout } = await run([bunExe(), entry]);
     expect(await run([exe], { BUN_STATIC_STATS: "1" })).toMatchObject(

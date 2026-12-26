@@ -99,7 +99,9 @@ struct Joint final : JSC::HeapAnalyzer {
       if (taken.empty()) continue;
       for (Elements all(list); auto [o, at] : taken)
         if (keeps_all || !m.is_dead(o)) {
-          all.set(at, o), note_store(all.at(at)), page_contents[(u64)all.at(at) / PAGE] = UNSEARCHED;
+          all.set(at, o), page_contents[(u64)all.at(at) / PAGE] = UNSEARCHED;
+          // With a card for each entry, the next young collections would cost as much as this one, and so make the next full one due.
+          if (m.is_young() || (u64)all.at(at) < first_own() || !(HAS_PARTS ? is_old(o) : m.has_survived(o))) note_store(all.at(at));
           HAS_PARTS && kind != HANDLES ? m.mark_at(all.at(at)) : m.mark(o);
         } else if (kind == HANDLES) release_host(at), BRIDGE.dead_handles++;
         else if (HAS_PARTS) remove_entry(P_V(list), all.at(at & -2), 1);

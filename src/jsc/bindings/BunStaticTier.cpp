@@ -1177,6 +1177,7 @@ extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}
 extern "C" bool Bun__StaticTier__isNearLimit() { return false; }
+extern "C" size_t Bun__StaticTier__mostLength() { return 0; }
 extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
 extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }

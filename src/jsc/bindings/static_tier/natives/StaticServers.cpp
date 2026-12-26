@@ -1,6 +1,8 @@
 // Bun.serve and cookies. This only converts the values for src/runtime/server/static_tier, which has the functions.
 #include "Natives.h"
 
+#include "helpers.h"
+
 namespace Bun::StaticTier::Natives::Servers {
 
 #if OS(LINUX) && defined(__GLIBC__)
@@ -67,7 +69,9 @@ extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count)
         std::span narrow(static_cast<const Latin1Character*>(data), length);
         if (kind == Lent::Latin1 || (kind == Lent::Utf8 && charactersAreAllASCII(narrow)))
             return { 0, narrow, {} };
-        decoded.append(std::get<String>(borrow(lent[n]).held));
+        // "decode" goes through a Vector, which cannot have 2 GB.
+        auto text = kind == Lent::Utf8 ? Zig::convertUTF8ToString(bytes) : String();
+        decoded.append(text.isNull() ? std::get<String>(borrow(lent[n]).held) : WTF::move(text));
         return { 0, decoded.last(), {} };
     });
     return callBack({}, views.span());

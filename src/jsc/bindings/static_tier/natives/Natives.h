@@ -258,6 +258,8 @@ void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();
+    // Of a text or of bytes.
+    size_t (*mostLength)();
     void (*check)();
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);

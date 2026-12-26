@@ -177,6 +177,8 @@ unsafe extern "C" {
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub safe fn Bun__StaticTier__isRunning() -> bool;
     pub safe fn Bun__StaticTier__isNearLimit() -> bool;
+    /// Of a string or a Buffer of static code.
+    pub safe fn Bun__StaticTier__mostLength() -> usize;
     /// May collect garbage, so it is only for where a script could run.
     pub safe fn Bun__StaticTier__beforeWrite();
     #[cold]

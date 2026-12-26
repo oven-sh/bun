@@ -255,4 +255,4 @@ static f64 sys_lull(void) {
   wait = collect_by_clock();
   return std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };

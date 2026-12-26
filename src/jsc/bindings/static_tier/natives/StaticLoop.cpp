@@ -339,6 +339,7 @@ extern "C" void Bun__StaticTier__beforeWrite()
     Memory::runtime->collectIfPressed();
 }
 extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunning() && isMainThread() && Memory::isNearLimit(Memory::level); }
+extern "C" size_t Bun__StaticTier__mostLength() { return Memory::runtime->mostLength(); }
 // An engine that has only answered questions leaves the turns to static code.
 static bool engineHasTurns;
 void reviewTurn() { reviewTurn(!engineHasTurns); }

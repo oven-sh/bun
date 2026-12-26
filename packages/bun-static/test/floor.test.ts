@@ -96,4 +96,26 @@ describe.concurrent.skipIf(!hasTier)("a guess does not get in the way", () => {
     );
     expect(within("mix")).toEqual(expect.arrayContaining(["guessed", "seen"]));
   });
+
+  test("of a small frame", async () => {
+    const within = await emitted(
+      `function sum(list) {
+        let all = 0;
+        for (const x of list) for (const y of list) for (const z of list) all += x * y * z;
+        return all;
+      }
+      const withList = (x, y) => sum([x, y]) + 1;
+      const plain = x => x + 1;
+      function descend(isRare, depth) {
+        if (isRare) return withList(depth, 1) + plain(depth);
+        return depth && descend(isRare, depth - 1) + 1;
+      }
+      let all = 0;
+      for (let n = 0; n < 5000; n++) all += descend(process.argv[2], 5) + withList(n, 2);
+      console.log(all);`,
+      true,
+    );
+    expect(within("descend")).toContain("plain");
+    expect(within("descend")).not.toContain("withList");
+  });
 });

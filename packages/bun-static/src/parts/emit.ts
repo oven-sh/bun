@@ -4410,7 +4410,11 @@ export class PartEmitter {
       ((this.#body.result && returnsLiteral(flow)) ||
         (flow.blocks.some(isMostlyEmpty) && this.#taker.accepts(readsEmptyList)));
     const pays = isShort || (size <= limit && share > leastShare) || isOneOfFew(size) || computes() || spares();
-    if (pays && this.#canCopy(flow, given)) return ((this.#inlined[account] += Math.max(size, 1)), flow);
+    if (!pays || !this.#canCopy(flow, given)) return;
+    // Each frame of this function would have room for its objects, also on the ways that have run.
+    const isFramed = (site: Site) => site.home === "frame";
+    if (account === "onFloor" && [...this.around.planOf(id, 0).sites.values()].some(isFramed)) return;
+    return ((this.#inlined[account] += Math.max(size, 1)), flow);
   }
   /** Without the number of arguments, the function must not look at its call. */
   #canCopy(flow: Flow, given?: number) {

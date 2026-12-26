@@ -169,6 +169,8 @@ implement(TypedArray.prototype, {
   subarray(start, end) {
     const from = relative(start, this.length, 0);
     const count = $max(relative(end, this.length, this.length) - from, 0);
+    // A conversion may have changed the species.
+    if (__open && !$isRegular(this)) return partOfSpecies($any(this), from, count);
     if (__open) checkAttached(this);
     const buffer = bufferOf(this);
     return attach(viewLike(this, 0), buffer, $c_bytes_offset(this, buffer.$$bytes) + from * this.$$size, count);
@@ -189,6 +191,11 @@ implement(TypedArray.prototype, {
       }
       if (items.length >= MOST_FILTERED) count = moveItems(items, (kept ??= viewLike(this, n)), count);
       from = end;
+    }
+    // The callback may have changed the species.
+    if (__open && !$isRegular(this)) {
+      kept ??= viewLike(this, items.length);
+      return withFirstOf(kept, viewOfSpecies(viewOnly($any(this)), moveItems(items, kept, count)));
     }
     if (kept) return withFirstOf(kept, viewLike(this, $min(moveItems(items, kept, count), kept.length)));
     return this instanceof Buffer ? Buffer.from(items) : new this.constructor(items);

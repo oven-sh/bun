@@ -104,6 +104,12 @@ for (const flags of ["--without parts --check", "--without inference"])
     async () => void (await agrees(pathOf("keyed.js"), flags.split(" "))),
     600_000,
   );
+for (const flags of ["--without parts --check", "--without inference --check", "--sealed"])
+  test.concurrent.skipIf(!hasTier)(
+    `a species that changes during a method with ${flags}`,
+    async () => void (await agrees(pathOf("species.js"), flags.split(" "))),
+    600_000,
+  );
 test.concurrent.skipIf(!hasTier)(
   "cloning a pattern leaves the layout of the others",
   async () => {

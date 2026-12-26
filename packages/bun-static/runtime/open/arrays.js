@@ -558,6 +558,13 @@ function checkedView(made, length, name = "prototype.slice") {
 }
 const speciesOfView = view => binarySpecies(view, VIEWS[view.$$kindOfArray]);
 const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(length), length);
+function partOfSpecies(x, from, count) {
+  const view = viewOnly(x);
+  const buffer = bufferOf(view);
+  const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
+  const offset = start + from * view.$$size;
+  return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
+}
 const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
 /** A view that is too long for parts is the engine's. An element of it costs far less than a call from there. */
@@ -596,13 +603,9 @@ const ANY_VIEW = {
     return out;
   },
   subarray(x, args) {
-    const view = viewOnly(x);
-    const [{ length }, buffer] = [view, bufferOf(view)];
+    const { length } = viewOnly(x);
     const from = relative(nth(args, 0), length, 0);
-    const count = $max(relative(nth(args, 1), length, length) - from, 0);
-    const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
-    const offset = start + from * view.$$size;
-    return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
+    return partOfSpecies(x, from, $max(relative(nth(args, 1), length, length) - from, 0));
   },
   map(x, args) {
     const [{ length }, f] = [attachedView(x), viewCallback(nth(args, 0), "map")];

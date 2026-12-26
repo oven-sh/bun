@@ -126,6 +126,10 @@ OUTLINE UNSANITIZED void wipe_ended_frames(void) {
   }
 }
 
+// See reviews.h.
+NO_ROOT B is_review_due;
+OUTLINE void plan_review(void), review_roots(void);
+
 // Between two turns of the event loop. A job would otherwise find the words of the last one in its holes, and keep all that this has dropped.
 // Turns that come faster than a few in a tick of the clock have had no time to make much. Most of those do not even read the clock.
 constexpr u64 WIPES_IN_TICK = 8;
@@ -138,6 +142,7 @@ OUTLINE void wipe_between_turns(u64 used) {
 }
 static void sys_wipe(void) {
   u64 used = state.used_pages * PAGE + state.outside_bytes;
+  if (UNLIKELY(is_review_due)) review_roots();
   if (LIKELY(used < 16 << 20) && !STRESSING) return;
   if (++turns_in_tick <= WIPES_IN_TICK || turns_in_tick % 32 == 0 || used != used_at_wipe) wipe_between_turns(used);
 }

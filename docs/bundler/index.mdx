@@ -1261,7 +1261,9 @@ console.log(logo);
 
 </CodeGroup>
 
-Setting `publicPath` prefixes all file paths with the specified value.
+Setting `publicPath` prefixes all file paths with the specified value. Bun joins the prefix with each file's path relative to `outdir`, not relative to the file that references it. Bun adds no separator between the prefix and the path: `publicPath: "/app"` produces `/applogo-a7305bdef.svg`. Use an absolute path or URL, such as `/app/` or `https://cdn.example.com/`.
+
+A relative prefix such as `"./"` resolves correctly only from files at the root of `outdir`. The browser resolves a relative path against the file that contains it, so a stylesheet in a subdirectory resolves its `url()` paths against its own folder. With `publicPath: "./"` and `naming: { entry: "assets/[name]-[hash].[ext]", asset: "assets/[name]-[hash].[ext]" }`, Bun writes the stylesheet to `out/assets/index-0ancrqke.css` with `url(./assets/bg-v6qd1dsx.png)`, and the browser requests `out/assets/assets/bg-v6qd1dsx.png`.
 
 <Tabs>
   <Tab title="JavaScript">

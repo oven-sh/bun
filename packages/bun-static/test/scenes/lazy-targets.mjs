@@ -73,6 +73,16 @@ const cases = {
       port1.close();
     }
   },
+  async graph() {
+    const graph = new Bun.ModuleGraph();
+    const { port1, port2 } = graph.run(() => new MessageChannel());
+    port1.onmessage = () => console.log(Bun.ModuleGraph.current === graph);
+    port2.postMessage(0);
+    await next(port1, "message");
+    graph.dispose();
+    console.log(port1.hasRef());
+    port1.close();
+  },
   async closedLongAgo() {
     const { port1, port2 } = new MessageChannel();
     port1.close();

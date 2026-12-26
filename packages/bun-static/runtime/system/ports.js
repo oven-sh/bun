@@ -195,8 +195,9 @@ class State {
     this.ref(false);
     postOwn(() => (this.#tellOfClose(), this.#removeListeners()));
   }
-  move() {
-    const { port1, port2 } = inContext(undefined, () => constructInEngine(MessageChannel, MessageChannel, []));
+  /** The channel belongs to the Bun.ModuleGraph of the context. One that is made in a graph moves at once, so no other has any. */
+  move(context = undefined) {
+    const { port1, port2 } = inContext(context, () => constructInEngine(MessageChannel, MessageChannel, []));
     const other = this.end?.other.owner;
     (this.#moveTo(port1), other?.#moveTo(port2));
     for (const [state, sender] of [
@@ -317,7 +318,7 @@ class MessageChannel {
     [first.other, second.other] = [second, first];
     (stateOf(this.#port1).adopt(first), stateOf(this.#port2).adopt(second));
     $prelude.crossesAs(this, makeRealChannel);
-    if ($isInModuleGraph()) stateOf(this.#port1).move();
+    if ($isInModuleGraph()) stateOf(this.#port1).move($sys.context());
   }
   get port1() {
     return this.#port1;

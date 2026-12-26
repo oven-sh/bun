@@ -219,6 +219,7 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
         "closing",
         "closedThere",
         "closedLongAgo",
+        "graph",
         "contexts",
         "timeoutInMove",
         "timeoutInListener",

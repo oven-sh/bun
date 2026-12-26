@@ -117,7 +117,7 @@ static void purge_surplus(u64 used, u32 reason) {
 }
 // See "grace".
 static void sys_hurry(B is_awaited) {
-  if (is_awaited && typed_at) sys_note_keys();
+  if (is_awaited && typed_at) sys_note_keys(), keys_since_rest += keys_since_rest < 2;
   // Past the first megabyte, only as far as there are free pages that are resident anyway.
   i64 spare = (i64)(dirty_pages * PAGE) - (until_collection - grace);
   i64 more = (is_awaited ? i64_max(grace, std::clamp<i64>(spare, 1 << 20, 3 << 20)) : 0) - grace;

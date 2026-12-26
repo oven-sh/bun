@@ -1426,7 +1426,7 @@ BINDING(connect) {
   isOrdinary = [](JSObject* o) { return call_part(PART(IsOrdinary), { o }).isTrue(); };
   isNamespace = [](JSObject* o) { return call_part(PART(IsNamespace), { o }).isTrue(); };
   noteStore = note_store, noteDisposal = [] { call_part(PART(TellDisposal), {}); };
-  if (program.has_system && !is_launching) consider_scavenger();
+  if (shorten_first_credit(); program.has_system && !is_launching) consider_scavenger();
   return BRIDGE.realm = realm, JSC::jsUndefined();
 }
 // Serves the request that the engine was started for, and returns when the program's top level has ended.

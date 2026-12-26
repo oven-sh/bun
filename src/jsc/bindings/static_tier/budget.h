@@ -38,7 +38,12 @@ RARE void renew_credit(size_t coming) {
 static void start_budget(void) {
   static constexpr void (*keeper)(size_t) = renew_credit;
   if (program.prebuilt == PREBUILDS) return;
-  Natives::Memory::threadOfProgram = pthread_self(), mi_grant_credit(program.checking || program.inspects ? 0 : 16 << 20), mi_set_gate(&keeper);
+  Natives::Memory::threadOfProgram = pthread_self(), mi_grant_credit(program.checking || program.inspects ? 0 : FIRST_CHECK), mi_set_gate(&keeper);
+}
+// The first look takes long for a short script. But a server, or a program with the engine, may have a limit below the first credit.
+OUTLINE void shorten_first_credit(void) {
+  constexpr i64 CREDIT = 1 << 20;
+  if (!known_level.own && !program.checking && !program.inspects) fresh_bytes = i64_max(fresh_bytes, FIRST_CHECK - CREDIT), mi_grant_credit(CREDIT);
 }
 // Other threads wait for this.
 RARE void make_room_for_threads(int64_t coming) { if (check_memory(coming); !has_finished && (is_pressed || is_engine_pressed)) relieve_for_clients(); }
@@ -54,7 +59,7 @@ OUTLINE i64 until_joint_look(B has_ended) {
   return began = now, due ? i64_max(due - now, 0) : NO_LULL;
 }
 static f64 collect_by_clock(void) {
-  if (!Natives::Memory::hasServed && Natives::Loop::isServing()) Natives::Memory::hasServed = true;
+  if (!Natives::Memory::hasServed && Natives::Loop::isServing()) Natives::Memory::hasServed = true, shorten_first_credit();
   if (!Natives::Memory::hasServed || !is_connected() || has_finished || STRESSING) return NO_LULL;
   if (i64 wait = until_joint_look(false)) return wait;
   return sys_wipe(), relieve_for_clients(), until_joint_look(true);

@@ -408,6 +408,7 @@ INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= (STRESSING ? 40 : 256) <<
 NO_ROOT struct Twins* twins;
 RARE void end_twin(u64 page), free_spent_texts(void);
 // Memory is also taken outside of this heap.
+OUTLINE void shorten_first_credit(void);
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;

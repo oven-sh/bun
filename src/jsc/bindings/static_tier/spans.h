@@ -3,7 +3,7 @@
 // See "Spans" in DESIGN.md.
 //
 // Those pages have the size of the cells, but nothing "carved" or "used", so whatever visits the cells of a page finds none. "next" is the offset in the span.
-// "free" is at least PAGE, and the rest of it stands for "copied".
+// "free" is at least PAGE.
 
 // A span has from 9 to 15 pages, and 32, 16, 8 or 4 cells.
 INLINE u32 span_shift(u64 size) { return std::bit_width(size - 1) - 4; }

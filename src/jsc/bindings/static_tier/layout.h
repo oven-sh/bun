@@ -443,8 +443,8 @@ typedef struct Page {
   // Marked cells.
   i16 used;
   union { u32 carved, head; };
-  // The second page of a string has "copied". See "name_without_owner". For "tag", see "note_rows".
-  union { u32 next, count, copied, tag; };
+  // For "tag", see "note_rows".
+  union { u32 next, count, tag; };
 } Page;
 // A byte for each so many. A store of a reference sets the bit for its 16 bytes, or all eight. See tracing.h.
 constexpr u64 CARD = 128, CARDED = std::bit_ceil(std::max(UPPER, UPPER_END)), CARDS = STATE - CARDED / CARD;

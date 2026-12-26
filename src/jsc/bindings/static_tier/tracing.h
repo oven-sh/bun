@@ -488,6 +488,14 @@ struct Marker {
   }
   void set(Address p) { pin(p), set_loosely(p); }
   void mark(V v) { pin(v), mark_loosely(v); }
+  // See owners.h.
+  B defers_owners = false;
+  B defers_owner_of(Address view) { return defers_owners && view >= first_own() && PAGE_OF(view)->bin == bin_of(VIEW_SIZE); }
+  // Once the roots have been read. Whatever has a view there may have the address of its characters too.
+  void defer_owners(void) {
+    for (u64 n = 0; n < unowned.size(); n++) if (PAGE_OF(unowned[n])->bin == bin_of(VIEW_SIZE)) guess(OWNER(R_P(unowned[n]))), set(unowned[n]);
+    defers_owners = true;
+  }
   // Takes where a reference into the heap is, and returns that. Only the page tells the mover what a cell is, so it has to agree.
   u32 list_place(u32 place, B is_storage) {
     u32 p = UNTYPED(u32, R_P(place));
@@ -732,7 +740,7 @@ struct Marker {
           if (in_slice && UNLIKELY(idle_slots(p))) { add_body((Body*)(p + 4)), read_frame_in_slice(*this, p); continue; }
           if (!in_slice && UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_later(p + 24, &INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose && views.size() < room_for_lists / 32 ? views.append(P_R(p)) : set(OWNER(p));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose && views.size() < room_for_lists / 32 ? views.append(P_R(p)) : !moves && !in_slice && defers_owner_of(P_R(p)) ? (void)0 : set(OWNER(p));
         else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
           set_loosely(storage_of(p)), add_body((Body*)(p + 16));
           if (UNLIKELY(is_weak_table(p))) weak_tables.append(P_R(p));
@@ -852,7 +860,7 @@ struct Marker {
         } else if (tag - FUNCTION_TAG < 2) {
           if (UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_all(o + 24, INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : set_loosely(widen(OWNER(p).word));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : defers_owner_of(o) ? (void)0 : set_loosely(widen(OWNER(p).word));
         else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
           Address data = ((Sequence*)p)->tested_data();
           if (add_body((Body*)(p + 16)); EXTRA(p) & OWNS_DATA) set_loosely(UNLIKELY(EXTRA(p) & SHIFTED) ? storage_of(p) : data);
@@ -931,7 +939,7 @@ struct Marker {
     for (Address cell : unowned.span().subspan(first)) {
       if (!is_dead(cell)) continue;
       B waits = !PAGE_OF(cell)->size;
-      if (!waits) each_word(R_P(cell), R_P(cell) + size_of_cell(cell), [&](Address word, P) { waits |= word % 4 == 0 && (reason & FOR_OWNERS || is_dead(word)) && cell_at(word) == word; });
+      if (!waits && !defers_owner_of(cell)) each_word(R_P(cell), R_P(cell) + size_of_cell(cell), [&](Address word, P) { waits |= word % 4 == 0 && (reason & FOR_OWNERS || is_dead(word)) && cell_at(word) == word; });
       waits ? (void)(unowned[first++] = cell) : set(cell);
     }
     unowned.shrink(first);
@@ -957,7 +965,7 @@ struct Marker {
         Address cell = unowned[n];
         u64 known = unowned.size();
         if (work += 64 * HAS_PARTS; n >= AHEAD) __builtin_prefetch(R_P(unowned[n - AHEAD]));
-        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), guess_and_drain(p, end);
+        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), defers_owner_of(cell) ? (void)0 : guess_and_drain(p, end);
         // A view that a stale word has marked may be alive all the same, and is not looked at again.
         if (!HAS_PARTS && depth + 1 >= MAX_UNOWNED_DEPTH && PAGE_OF(cell)->bin != bin_of(VIEW_SIZE)) unowned.shrink(known);
       }
@@ -1328,6 +1336,7 @@ static void sweep_build(void) {
 }
 #include "cold.h"
 #include "moving.h"
+#include "owners.h"
 #include "upper_moving.h"
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
 static void review_survivors(B again) {
@@ -1593,12 +1602,16 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
 
   frame = std::max(frame, end_of_native);
   hide_weak_lists(m), mark_roots(m, frame);
+  // The mover has its own way.
+  if ((reason & (FULLY | MOVING | TOURED)) == FULLY && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING)
+    if (Owners::is_due() || STRESSING || program.inspects) m.defer_owners();
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
+  if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};
   for (Address p : std::span(retired_shapes.items, retired_shapes.length)) m.set(p);

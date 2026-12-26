@@ -43,11 +43,14 @@ static Vector frames_of_build;
 // The caller stores any further values. See "FRAME_KEYS" for the first three slots.
 static V part_frame(V info, V size, V a, V b, V c) {
   P f = new_box(size);
-  // These may reach back into what is stored below.
-  for (P at = f + size; at > f + 72; at -= 64) { memset(at - 64, 0, 64); asm("" : "+r"(at)); }
-  HEADER(f) = FUNCTION_TAG, set_body(f + 4, REALM->empty_shape, 0, 0, 0), UNTYPED(R, f + 20) = info;
   // The smallest has no slot for "c".
-  UNTYPED(V, f + std::min(size, 72ul) - 8) = c, with(0ul, 0ul, 0ul, a, b)(f + 24);
+  if (size > 64) {
+    // These may reach back into what is stored below.
+    for (P at = f + size; at > f + 72; at -= 64) { memset(at - 64, 0, 64); asm("" : "+r"(at)); }
+    with(c)(f + 64);
+  }
+  HEADER(f) = FUNCTION_TAG, set_body(f + 4, REALM->empty_shape, 0, 0, 0), UNTYPED(R, f + 20) = info;
+  with(0ul, 0ul, 0ul, a, b)(f + 24);
   if (UNLIKELY(is_prebuilding)) vector_push(&frames_of_build, P_R(f));
   return P_V(f);
 }

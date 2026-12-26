@@ -564,11 +564,13 @@ static void dyn_react(V record);
 static void dyn_run_jobs(u64 stops_at_tick) {
   P jobs = R_P(parts.jobs);
   job_loop = { 0, state_of_engine(), !!stops_at_tick };
-  B overflows = is_stack_low();
+  // One comparison finds a function, with enough stack to call it.
+  u8 last_other_tag = is_stack_low() ? 0xff : CELL_TAG;
+  asm("" : "+r"(last_other_tag));
   do {
     V job = job_loop.job = ELEMENT(jobs, 0);
     if (--LEN(jobs)) shift_data(jobs, 8), EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
-    UNLIKELY(overflows) ? (void)overflow_counted(0) : SHORT_TAG(job) == CELL_TAG ? dyn_react(job) : (void)call<0>(job, 0);
+    SHORT_TAG(job) > last_other_tag ? (void)call<0>(job, 0) : LIKELY(last_other_tag == CELL_TAG) ? dyn_react(job) : (void)overflow_counted(0);
     if (keep(job), UNLIKELY(*throwing)) break;
     context_handle = 0, pause_between_jobs(allowance >> 3);
   } while (LEN(jobs) && may_run_jobs());
@@ -652,12 +654,14 @@ OUTLINE void subscribe_with_care(V promise, u32 kind, V target, V detail) {
   } else if (UNLIKELY(ids_of_promises)) note_shared_reaction(promise);
   add_reaction(promise, kind, target, detail);
 }
-OUTLINE void subscribe_again(V promise, u32 kind, V target, V detail) {
-  if (is_rejected(promise) || UNLIKELY(ids_of_promises) || has_lead_mark(promise)) TAIL subscribe_with_care(promise, kind, target, detail);
+INLINE void subscribe_behind(V promise, u32 kind, V target, V detail) {
+  if (is_rejected(promise) || UNLIKELY(ids_of_promises) || has_lead_mark(promise)) return subscribe_with_care(promise, kind, target, detail);
   add_marks(promise, IS_HANDLED), add_to_ring(promise, { kind, target, detail });
 }
+OUTLINE void subscribe_again(V promise, u32 kind, V target, V detail) { subscribe_behind(promise, kind, target, detail); }
+OUTLINE void call_behind(V promise, V f) { subscribe_behind(promise, CALLS, f, 0); }
 INLINE void subscribe_with(V promise, Reaction r) { is_vacant(promise) ? subscribe_to_vacant<queue_job>(promise, r) : subscribe_again(promise, r.kind, r.target, r.detail); }
-static void subscribe(V promise, V f) { subscribe_with(promise, { CALLS, f, 0 }); }
+static void subscribe(V promise, V f) { is_vacant(promise) ? subscribe_to_vacant<queue_job>(promise, { CALLS, f, 0 }) : call_behind(promise, f); }
 static V fulfill(V promise, V value) { return conclude(promise, IS_FULFILLED, value); }
 template<auto read = look> INLINE B has_no_then(V v) {
   return !is_tagged(v, OBJECT_TAG, BYTES_TAG) || (BODY(v)->shape != shapes.promise && !read(v, parts.then_key) && !is_promise(v));

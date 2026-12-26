@@ -2,7 +2,7 @@
 // Spelled: readableStreamTo|stream/consumers
 
 // prettier-ignore
-const { codedError, anyBytesIn, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull } = require("./interfaces");
+const { codedError, anyBytesIn, joinBytes, joinOwned, textOfOwned, joinShort, compactOwned, joinText, isListFull } = require("./interfaces");
 const { OPEN, ERRORED, DONE, upon, react, Deferred, quietly, refusal, Source, Lock } = require("./readable");
 
 const isFulfilled = promise => $prelude.stateOfPromise(promise)[0] === 1;
@@ -16,7 +16,8 @@ function converted(promise, convert) {
   }
 }
 
-function chunksOf(source, how, areOwned) {
+/** "compact" may join some of them, if nothing else has them. */
+function chunksOf(source, how, compact) {
   const [chunks, result] = [[], new Deferred()];
   let [lock, size, counted] = [undefined, 0, 0];
   const fail = error => (result.reject(error), lock?.release());
@@ -26,7 +27,7 @@ function chunksOf(source, how, areOwned) {
       else if (!step.done) chunks.push(step.value);
       while (source.queue.items.length) source.takeChunks(chunks);
       while (how !== "array" && counted < chunks.length) size += $prelude.sizeOfView(chunks[counted++]);
-      if (areOwned) (compactOwned(chunks), (counted = chunks.length));
+      if (compact) (compact(chunks), (counted = chunks.length));
       if (source.state === ERRORED) return step ? fail(source.error) : result.reject(source.error);
       const isOpen = source.state === OPEN;
       // No text or buffer could be made of more.
@@ -79,10 +80,11 @@ function consume(source, how) {
   const whole = how !== "array" && how !== "json" && readFeed(source, how);
   if (whole) return whole;
   if (how === "json") return converted(consume(source, "text"), $prelude.parseJSON);
-  if (how === "blob") return upon(consume(source, "array"), joinBlob);
+  if (how === "blob")
+    return upon(source.feed?.ownsChunks ? chunksOf(source, "array", joinShort) : consume(source, "array"), joinBlob);
   if (how === "array") return chunksOf(source, how);
   if (source.feed?.ownsChunks)
-    return converted(chunksOf(source, how, true), chunks => {
+    return converted(chunksOf(source, how, compactOwned), chunks => {
       if (how === "text") return textOfOwned(chunks);
       return how === "bytes" ? joinOwned(chunks) : joinOwned(chunks).buffer;
     });

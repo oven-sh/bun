@@ -1,6 +1,6 @@
 // A request of fetch over HTTP/1.1, with its redirects. It follows src/http/lib.rs.
 
-const { joinOwned, nothing } = require("./interfaces");
+const { joinOwned, joinShort, nothing } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
 const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
@@ -691,12 +691,7 @@ class Exchange {
     const { link, unreadSize } = this;
     let at = 0;
     while (at < bytes.length && this.stage !== DONE && this.link === link)
-      at =
-        this.stage <= HEAD
-          ? this.readHead(bytes, at)
-          : this.stage === DATA
-            ? this.readData(bytes, at)
-            : this.readUsualLine(bytes, at) || this.readLine(bytes, at);
+      at = this.stage <= HEAD ? this.readHead(bytes, at) : this.readBody(bytes, at);
     this.received += this.unreadSize - unreadSize;
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     if (this.source) this.deliver();
@@ -922,32 +917,47 @@ class Exchange {
     this.release(isClean && isIdempotent(plan.method));
     this.connect(true);
   }
-  readData(bytes, at) {
-    const count = Math.min(this.left, bytes.length - at);
-    if (count < 256 && this.isChunked && at + count + 8 < bytes.length) return this.readShortChunks(bytes, at);
-    this.unread.push(count === bytes.length ? bytes : $sys.copyOfBytes(bytes, at, at + count));
-    this.unreadSize += count;
-    if (!(this.left -= count)) this.stage = this.isChunked ? END_OF_CHUNK : DONE;
-    return at + count;
-  }
-  /** The rest of a chunk, and those behind it that are whole and have a size of one or two digits. They are moved together. */
-  readShortChunks(bytes, from) {
+  /** The chunks of one read are moved together, over the lines between them, and become one piece. */
+  readBody(bytes, start) {
     const length = bytes.length | 0;
-    let at = (from + this.left) | 0,
-      end = at;
-    while (at + 6 < length && bytes[at] === 13 && bytes[at + 1] === 10) {
-      let size = digitOf(bytes[at + 2] | 0),
-        next = (at + 5) | 0;
-      if (bytes[at + 3] !== 13) ((size = (size << 4) | digitOf(bytes[at + 3] | 0)), (next = (at + 6) | 0));
-      if (size <= 0 || next + size > length || bytes[next - 2] !== 13 || bytes[next - 1] !== 10) break;
-      at = (next + size) | 0;
-      if (size > 8) bytes.copyWithin(end, next, at);
-      else for (let n = 0; n < size; n++) bytes[end + n] = bytes[next + n];
-      end = (end + size) | 0;
+    let at = start | 0,
+      from = 0,
+      end = 0;
+    try {
+      while (at < length && this.stage !== DONE) {
+        if (this.stage !== DATA) {
+          at = (this.readUsualLine(bytes, at) || this.readLine(bytes, at)) | 0;
+          continue;
+        }
+        const count = Math.min(this.left, length - at) | 0;
+        if (end) $sys.putRange(bytes, end, bytes, at, at + count);
+        else from = end = at;
+        ((at = (at + count) | 0), (end = (end + count) | 0));
+        if (!(this.left -= count)) this.stage = this.isChunked ? END_OF_CHUNK : DONE;
+        if (this.stage !== END_OF_CHUNK) break;
+        // Those behind it that are whole and have a size of one or two digits.
+        while (at + 6 < length && bytes[at] === 13 && bytes[at + 1] === 10) {
+          let size = digitOf(bytes[at + 2] | 0),
+            next = (at + 5) | 0;
+          if (bytes[at + 3] !== 13) ((size = (size << 4) | digitOf(bytes[at + 3] | 0)), (next = (at + 6) | 0));
+          if (size <= 0 || next + size > length || bytes[next - 2] !== 13 || bytes[next - 1] !== 10) break;
+          at = (next + size) | 0;
+          if (size > 8) bytes.copyWithin(end, next, at);
+          else for (let n = 0; n < size; n++) bytes[end + n] = bytes[next + n];
+          end = (end + size) | 0;
+        }
+      }
+      return at;
+    } finally {
+      // A reader also gets what has come before an invalid line.
+      if (end && !this.failure)
+        this.keep(end - from === length ? bytes : $sys.copyOfBytes(bytes, from, end), end - from);
     }
-    this.unread.push($sys.copyOfBytes(bytes, from, end));
-    this.unreadSize += end - from;
-    return ((this.left = 0), (this.stage = END_OF_CHUNK), at);
+  }
+  keep(piece, size) {
+    this.unread.push(piece);
+    this.unreadSize += size;
+    joinShort(this.unread);
   }
   /** The end of a chunk, or a short size that has no extension. Returns 0 for anything else. */
   readUsualLine(bytes, from) {

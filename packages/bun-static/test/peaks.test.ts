@@ -588,6 +588,34 @@ for (let round = 0; round < 1500; round++) {
     expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  test("a response takes no more room for coming in short pieces", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { createServer } from "node:net";
+const [framing, how] = process.argv.slice(2);
+const text = "abcdefghijk".repeat(18_000), bytes = Buffer.from(text), line = framing + "\r\n?\r\n";
+const chunks = Buffer.alloc(bytes.length * line.length, line);
+bytes.forEach((byte, n) => (chunks[(n + 1) * line.length - 3] = byte));
+const closed = Promise.withResolvers();
+const server = createServer({ noDelay: true }, socket => socket.on("close", closed.resolve).once("data", async () => {
+  socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\n");
+  if (framing) return socket.write("Transfer-Encoding: chunked\r\n\r\n"), socket.write(chunks), socket.end("0\r\n\r\n");
+  socket.write("\r\n");
+  for (const letter of text) socket.write(letter), await new Promise(setImmediate);
+  socket.end();
+})).listen(0, "127.0.0.1", async () => {
+  const before = peak(), response = await fetch("http://127.0.0.1:" + server.address().port);
+  if (how === "later") await closed.promise;
+  const isWhole = text === (await (how === "blob" ? await response.blob() : response).text());
+  console.log(isWhole && peak() - before);
+  server.close();
+});`,
+    });
+    await build(cwd, "--without", "inference");
+    for (const framing of ["001", "1;a"]) expect(+(await run(cwd, "./main", framing, "later"))).toBeLessThan(11);
+    for (const how of ["later", "text", "blob"]) expect(+(await run(cwd, "./main", "", how))).toBeLessThan(11);
+  });
+
   test("a long text is compressed in pieces, with the same result", async () => {
     using server = Bun.serve({
       port: 0,

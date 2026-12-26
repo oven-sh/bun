@@ -309,8 +309,18 @@ function joinOwned(chunks) {
 }
 const textOfOwned = chunks =>
   $sys.joinAscii(chunks, true) ?? joinAnyText(chunks.length > 8 ? [joinOwned(chunks.splice(0))] : chunks);
+const [GROUP, MIN_IN_GROUP] = [32, 8192];
+/** After a chunk was added. Each takes far more room than a few bytes, so a group of them is joined until it has enough. */
+function joinShort(chunks) {
+  const { length } = chunks;
+  if (!length || length % GROUP) return;
+  let size = 0;
+  for (let n = length - GROUP; n < length; n++) if ((size += chunks[n].length) >= MIN_IN_GROUP) return;
+  chunks.push(joinBytes(chunks.splice(-GROUP)));
+}
 /** After a chunk was added. Only large ones have pages to give back. */
 function compactOwned(chunks) {
+  joinShort(chunks);
   if (chunks.length < 128) return;
   const sizes = chunks.slice(-32).map(chunk => chunk.length);
   const total = sizes.reduce((sum, size) => sum + size);
@@ -378,4 +388,4 @@ function joinAnyText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, joinShort, compactOwned, joinText, isListFull, checkGrowth };

@@ -699,6 +699,19 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=inference", "--witho
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a server keep no buffers",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const [cli, source] = ["../cli.ts", "stale/served.mjs"].map(name => join(import.meta.dir, name));
+    await runIn(`${cwd}`, bunExe(), cli, source, "-o", "main", "--without=inference");
+    await using proc = Bun.spawn({ cmd: ["./main"], cwd: `${cwd}`, env: bunEnv });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    expect(await (await fetch(`http://127.0.0.1:${port}`)).json()).toBeLessThan(120);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

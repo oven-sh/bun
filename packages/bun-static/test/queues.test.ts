@@ -234,6 +234,27 @@ describe.concurrent.skipIf(!hasTier || isASAN)("no node is kept", () => {
     },
     600_000,
   );
+
+  test("by an object of the frame that a second copy of the loop has made", () => {
+    // One round has a string, against the hunch.
+    const source = `function weigh@(o) { return o.depth > 9 ? weigh@(o) + 1 : (o.depth++, o.from.id); }
+      function add@(queue, node) { (queue.tail = queue.tail.next@ = node), (queue.head = queue.head.next@); }
+      const factors@ = [one, "1"], queue@ = { head: null, tail: null };
+      function main@() {
+        let sum = 0;
+        queue@.head = queue@.tail = { id: one, next@: null };
+        for (let id = 0; id < 10_000_000; id++) {
+          const x = factors@[id === 5000 ? 1 : 0];
+          sum += x * x * 3 + x * 5 - x / 7;
+          const o = { from: queue@.head, depth: 1 };
+          add@(queue@, { id, next@: null });
+          sum += weigh@(o);
+          sum += ((x * sum) % 3) - x * 2;
+        }
+        return sum;
+      }`;
+    return expectNoLeak("sealed", [source]);
+  }, 600_000);
 });
 
 test.concurrent.skipIf(!hasTier).each(["closed", "open"] as const)(

@@ -1,0 +1,13 @@
+diff --git a/src/malloc/arena.rs b/src/malloc/arena.rs
+index b9299d6ad..96863a972 100644
+--- a/src/malloc/arena.rs
++++ b/src/malloc/arena.rs
+@@ -448,7 +448,7 @@ impl Arena {
+             is_pinned: large.is_some(),
+             is_zero: true,
+             is_exclusive: false,
+-            has_objects: os::IS_MACH && is_committed,
++            has_objects: false,
+             sparse_in: None,
+         };
+         let set_aside = GROUP * usize::from(LAST_RESORT.get().is_none() && size >= 8 * GROUP);

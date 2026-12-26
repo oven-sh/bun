@@ -425,14 +425,15 @@ index 387af86d8..ca9d6e16b 100644
      fn only_its_holder_enters_a_lock_again_with_or_without_a_record() {
          let lock = Lock::new();
 diff --git b/src/malloc/options.rs a/src/malloc/options.rs
-index 1e9d503bc..28876fef6 100644
+index 501e618e4..28876fef6 100644
 --- b/src/malloc/options.rs
 +++ a/src/malloc/options.rs
-@@ -70,7 +70,6 @@ options! {
+@@ -70,8 +70,6 @@ options! {
      PurgeHolesMinInterval = 58, "purge_holes_min_interval", Number, 100;
      PurgeHolesLargeFloor = 60, "purge_holes_large_floor", KiB, 4096;
      PurgeHolesLargeFloorEpochs = 61, "purge_holes_large_floor_epochs", Number, 256;
 -    ProbeMove = 62, "probe_move", Number, 1;
+-    ProbePopulate = 63, "probe_populate", Number, 1;
  }
  
  const OTHER_NAMES: [(&str, Opt); 6] = [
@@ -696,6 +697,21 @@ index 99ee1374e..9e4f89258 100644
      }
  
      #[inline(never)]
+diff --git b/src/malloc/slab.rs a/src/malloc/slab.rs
+index b0e450d03..d55bcfbc5 100644
+--- b/src/malloc/slab.rs
++++ a/src/malloc/slab.rs
+@@ -298,9 +298,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
+         cursor.untouched.set(0);
+     }
+     if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
+-        if crate::Opt::ProbePopulate.is_on() {
+-            os::populate(page.start(), SLICE);
+-        }
++        os::populate(page.start(), SLICE);
+     }
+     Some(())
+ }
 diff --git b/src/malloc/thread.rs a/src/malloc/thread.rs
 index ca54605d4..bdb0b148c 100644
 --- b/src/malloc/thread.rs

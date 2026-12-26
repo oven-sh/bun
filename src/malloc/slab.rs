@@ -298,7 +298,9 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
         cursor.untouched.set(0);
     }
     if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
-        os::populate(page.start(), SLICE);
+        if crate::Opt::ProbePopulate.is_on() {
+            os::populate(page.start(), SLICE);
+        }
     }
     Some(())
 }

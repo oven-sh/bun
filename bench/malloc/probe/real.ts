@@ -32,116 +32,66 @@ await Bun.write(`${out}/entry.js`, entry);
 await Bun.write(`${out}/big.gz`, Bun.gzipSync(Buffer.alloc(128 << 20, "hello world")));
 console.log("PROBE", release(), cpus()[0].model, cpus().length);
 for (const bun of buns) await $`${bun} --revision`;
+const prelude = `const c = Buffer.alloc(1 << 20, 1), read = b => { if (Buffer.from(b).includes(0)) throw 1 };
+  const body = n => async function* () { for (let i = 0; i < n; i++) yield c; };`;
+const fetches = (n: number, rounds: number) =>
+  `${prelude} using s = Bun.serve({ port: 0, fetch: () => new Response(body(${n})) });
+   await Promise.all([1, 2, 3, 4].map(async () => { for (let r = 0; r < ${rounds}; r++) read(await (await fetch(s.url)).arrayBuffer()) }))`;
+const uploads = (n: number, rounds: number) =>
+  `${prelude} using s = Bun.serve({ port: 0, async fetch(r) { read(await r.arrayBuffer()); return new Response() } });
+   await Promise.all([1, 2, 3, 4].map(async () => { for (let r = 0; r < ${rounds}; r++) if (!(await fetch(s.url, { method: "POST", body: body(${n}) })).ok) throw 2 }))`;
+const sinks = (count: number, n: number, rounds: number) =>
+  `${prelude} for (let r = 0; r < ${rounds}; r++) { const all = Array.from({ length: ${count} }, () => new Bun.ArrayBufferSink());
+   for (let i = 0; i < ${n}; i++) for (const s of all) s.write(c); for (const s of all) { const b = s.end(); read(b); b.transfer(0) } }`;
+const workers = (count: number) =>
+  `const url = URL.createObjectURL(new Blob(['const a = []; for (let i = 0; i < 4e5; i++) a.push({ i, s: "x" + i, b: [i] }); postMessage(0)']));
+   await Promise.all(Array.from({ length: ${count} }, () => new Promise(r => { new Worker(url).onmessage = r; }))); process.exit()`;
 const workloads = {
-  "startup": ["-e", "0"],
+  "4 fetches of 20M": fetches(20, 1),
+  "4 fetches of 80M": fetches(80, 1),
+  "4 uploads of 80M": uploads(80, 1),
+  "2 sinks of 160M": sinks(2, 160, 1),
+  "4 fetches of 20M x20": fetches(20, 20),
+  "4 fetches of 80M x10": fetches(80, 10),
+  "4 uploads of 80M x10": uploads(80, 10),
+  "2 sinks of 160M x10": sinks(2, 160, 10),
+  "2 workers": workers(2),
+  "4 workers": workers(4),
+  "8 workers": workers(8),
+  "16 workers": workers(16),
+  "startup": "0",
   "build three x30": ["build", "entry.js", "--minify", "--sourcemap", "--outdir=dist"],
-  "require typescript": ["-e", `require("typescript")`],
-  "objects": ["-e", `const a = []; for (let i = 0; i < 2e6; i++) a.push({ i, s: "x" + i, b: [i] });`],
-  "json": [
-    "-e",
-    `JSON.parse(JSON.stringify(Array.from({ length: 3e5 }, (_, i) => ({ i, s: String(i).padEnd(200) }))))`,
-  ],
-  "8 workers": [
-    "-e",
-    `const url = URL.createObjectURL(new Blob(['const a = []; for (let i = 0; i < 4e5; i++) a.push({ i, s: "x" + i, b: [i] }); postMessage(0)']));
-     await Promise.all(Array.from({ length: 8 }, () => new Promise(r => { new Worker(url).onmessage = r; }))); process.exit()`,
-  ],
-  "sink 128M": [
-    "-e",
-    `const s = new Bun.ArrayBufferSink(), c = Buffer.alloc(65536, 1); for (let i = 0; i < 2048; i++) s.write(c); s.end()`,
-  ],
-  "sink 128M, kept chunks": [
-    "-e",
-    `const s = new Bun.ArrayBufferSink(), k = []; for (let i = 0; i < 2048; i++) s.write(k[i] = Buffer.alloc(65536, 1)); s.end()`,
-  ],
-  "chunked fetch 128M": [
-    "-e",
-    `const c = Buffer.alloc(1 << 20, 1); using s = Bun.serve({ port: 0, fetch: () => new Response(async function* () { for (let i = 0; i < 128; i++) yield c; }) }); await (await fetch(s.url)).arrayBuffer()`,
-  ],
-  "gunzip 128M": ["-e", `Bun.gunzipSync(await Bun.file("big.gz").bytes())`],
-  "sparse buffers": ["-e", `for (let i = 0; i < 2000; i++) new Uint8Array(1 << 20)[0] = 1`],
-  "filled buffers": ["-e", `for (let i = 0; i < 2000; i++) new Uint8Array(1 << 20).fill(1)`],
+  "require typescript": `require("typescript")`,
+  "objects": `const a = []; for (let i = 0; i < 2e6; i++) a.push({ i, s: "x" + i, b: [i] });`,
+  "json": `JSON.parse(JSON.stringify(Array.from({ length: 3e5 }, (_, i) => ({ i, s: String(i).padEnd(200) }))))`,
 };
 const median = (numbers: number[]) => numbers.toSorted((a, b) => a - b)[numbers.length >> 1];
-const env = { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
-if (!win) {
-  const serve = (n: number) =>
-    `const c = Buffer.alloc(1 << 20, 1); using s = Bun.serve({ port: 0, fetch: () => new Response(async function* () { for (let i = 0; i < ${n}; i++) yield c; }) });`;
-  const sinks = (count: number, n: number) =>
-    `const c = Buffer.alloc(1 << 20, 1), all = Array.from({ length: ${count} }, () => new Bun.ArrayBufferSink()); for (let i = 0; i < ${n}; i++) for (const s of all) s.write(c); for (const s of all) read(s.end())`;
-  const growing = {
-    "4 fetches of 20M": `${serve(20)} await Promise.all([1, 2, 3, 4].map(async () => read(await (await fetch(s.url)).arrayBuffer())))`,
-    "4 fetches of 80M": `${serve(80)} await Promise.all([1, 2, 3, 4].map(async () => read(await (await fetch(s.url)).arrayBuffer())))`,
-    "4 sinks of 20M": sinks(4, 20),
-    "4 sinks of 80M": sinks(4, 80),
-    "2 sinks of 160M": sinks(2, 160),
-    "1 sink of 128M": sinks(1, 128),
-    "1 blocked sink of 257M": `const c = Buffer.alloc(1 << 20, 1), s = new Bun.ArrayBufferSink(); for (let i = 0; i < 256; i++) s.write(c); globalThis.k = new ArrayBuffer(256 << 20); s.write(c); read(s.end())`,
-  };
-  const modes = ["0", "0", "1", "2"];
-  for (const [name, code] of Object.entries(growing)) {
-    const cmd = [buns[1], "-e", `const read = b => { if (Buffer.from(b).includes(0)) throw 1 }; ${code}`];
-    const run = (mode: string, errors = "0") =>
-      Bun.spawnSync(cmd, { env: { ...env, MIMALLOC_PROBE_MOVE: mode, MIMALLOC_SHOW_ERRORS: errors }, timeout: 20000 });
-    const moved = 4 * (`${run("1", "1").stderr}`.split("moved").length - 1);
-    const samples: number[][][] = modes.map(() => []);
-    for (let round = 0; round < 21; round++) {
-      for (const index of modes.map((_, at) => (at + round) % modes.length)) {
-        const start = performance.now();
-        const { exitCode, resourceUsage, stderr } = run(modes[index]);
-        if (exitCode !== 0) throw new Error(`${name} ${stderr}`);
-        samples[index].push([performance.now() - start, resourceUsage.maxRSS / 2 ** 20]);
-      }
-    }
-    const [ms, peak] = [0, 1].map(column => samples.map(runs => median(runs.map(it => it[column])).toFixed(1)).join(" "));
-    console.log(`REMAP ${name} (off off on lazy): ms ${ms} | peak ${peak} | moved ${moved} MiB n=21`);
-  }
-}
-const cases: [string, string[], object?][] = Object.entries(workloads);
-if (!win) {
-  cases.push(["8 workers, no purge", workloads["8 workers"], { MIMALLOC_PURGE_DELAY: "-1" }]);
-  cases.push(["8 workers, no GC", workloads["8 workers"], { BUN_JSC_useGC: "0" }]);
-  for (const n of ["2", "4", "8", "12"])
-    cases.push([`${n} threads build`, workloads["build three x30"], { GOMAXPROCS: n, UV_THREADPOOL_SIZE: n }]);
-}
-for (const [name, args, more] of cases) {
-  const samples: number[][][] = win ? [[], [], []] : [[], []];
-  const end = Date.now() + (process.platform === "linux" ? 0 : name.startsWith("build") ? 20000 : 6000);
-  for (let run = 0; run < 1 || (run < 201 && Date.now() < end); run++) {
-    for (const index of samples.map((_, at) => (at + run) % samples.length)) {
+const modes: [string, object][] = [
+  [buns[0], {}],
+  [buns[0], {}],
+  [buns[1], {}],
+  [buns[1], { MIMALLOC_PROBE_MOVE: "0" }],
+  [buns[1], { MIMALLOC_PROBE_POPULATE: "0" }],
+];
+console.log("main, main, new, new without moving, new without populating");
+for (const [name, code] of Object.entries(workloads)) {
+  const samples: number[][][] = modes.map(() => []);
+  const end = Date.now() + 15000;
+  const least = process.platform === "linux" ? 1 : 11;
+  for (let round = 0; round < least || (least > 1 && round < 101 && Date.now() < end); round++) {
+    for (const index of modes.map((_, at) => (at + round) % modes.length)) {
+      const [bun, more] = modes[index];
+      const env = { ...process.env, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0", ...more };
+      const cmd = [bun, ...(typeof code === "string" ? ["-e", code] : code)];
       const start = performance.now();
-      const { resourceUsage, exitCode, stderr } = Bun.spawnSync([buns[index && 1], ...args], { cwd: out, env: { ...env, ...more, MIMALLOC_ALLOW_THP: `${index >> 1}` } });
+      const { exitCode, resourceUsage, stderr } = Bun.spawnSync(cmd, { cwd: out, env, timeout: 30000 });
       if (exitCode !== 0) throw new Error(`${name} ${index} ${stderr}`);
-      samples[index].push([
-        performance.now() - start,
-        Number(resourceUsage.cpuTime.user) / 1000,
-        Number(resourceUsage.cpuTime.system) / 1000,
-        resourceUsage.maxRSS / 2 ** 20,
-      ]);
+      samples[index].push([performance.now() - start, resourceUsage.maxRSS / 2 ** 20]);
     }
   }
-  const cells = ["ms", "user", "sys", "peak"].map((label, column) => {
-    const [before, ...after] = samples.map(runs => median(runs.map(it => it[column])));
-    return `${label} ${before.toFixed(1)} ${after.map(it => `${it.toFixed(1)} (${(it / before).toFixed(2)})`).join(" ")}`;
-  });
-  console.log(`${name}: ${cells.join(" | ")} n=${samples[0].length}`);
+  const [ms, peak] = [0, 1].map(column =>
+    samples.map(runs => median(runs.map(it => it[column])).toFixed(1 - column)).join(" "),
+  );
+  console.log(`${name}: ms ${ms} | peak ${peak} n=${samples[0].length}`);
 }
-for (const bun of buns) {
-  await $`${bun} test ./test/js/bun/jsc/heapStats-mimalloc.test.ts -t "both sides"`.nothrow();
-}
-if (process.platform === "darwin") {
-  const loops = {
-    build: `await Bun.build({ entrypoints: ["entry.js"], minify: true, sourcemap: "linked", outdir: "dist" })`,
-    workers: `const url = URL.createObjectURL(new Blob(['const a = []; for (let i = 0; i < 4e5; i++) a.push({ i, s: "x" + i, b: [i] })']));
-      await Promise.all(Array.from({ length: 8 }, () => new Promise(r => new Worker(url).addEventListener("close", r))))`,
-  };
-  for (const [name, body] of Object.entries(loops)) {
-    const code = `while (performance.now() < 20000) { ${body}; Bun.gc(true) }`;
-    await using child = Bun.spawn([buns[1], "-e", code], { cwd: out, env });
-    Bun.spawnSync(["/usr/bin/sample", `${child.pid}`, "8", "1", "-mayDie", "-file", `${out}/sample.txt`], { timeout: 120000 });
-    const text = await Bun.file(`${out}/sample.txt`).text().catch(String);
-    const top = text.slice(text.indexOf("Sort by top of stack"), text.indexOf("Binary Images"));
-    for (const line of top.split("\n")) console.log(`SAMPLE ${name} ${line.trim()}`);
-  }
-}
-if (process.platform === "darwin") await $`bun ${import.meta.dir}/run.ts ${"realloc-huge|mt-fresh|purge|marked|mt-exchange-small"}`;
+if (process.platform === "darwin") await $`bun ${import.meta.dir}/run.ts ${"mt-exchange|marked|purge-1m"}`;

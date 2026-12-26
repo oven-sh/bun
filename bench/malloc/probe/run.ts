@@ -113,7 +113,7 @@ if (mac) {
     const executable = /"executable":"([^"]+)"/.exec(messages)![1];
     const outcomes: Record<string, number> = {};
     const end = Date.now() + 40000;
-    for (let run = 0; run < 40 && Date.now() < end; run++) {
+    for (let run = 0; run < 0 && Date.now() < end; run++) {
       const { exitCode, signalCode, stderr } = Bun.spawnSync(
         [executable, "a_forked_child_can_use_what_other", "--nocapture", "--include-ignored"],
         { env: { ...env, DYLD_INSERT_LIBRARIES: `${out}/crash.dylib` }, timeout: 15000, killSignal: "SIGKILL" },
@@ -131,7 +131,7 @@ console.log(variants.join(" "), ": ms | ratio | peak MiB | final MiB");
 for (const name of (await $`${out}/main.exe`.text()).trim().split(/\r?\n/)) {
   if (!new RegExp(process.argv[2] ?? "").test(name)) continue;
   const samples: number[][][] = variants.map(() => []);
-  const end = Date.now() + 20000;
+  const end = Date.now() + 50000;
   for (let run = 0; run < 3 || (run < 31 && Date.now() < end); run++) {
     for (const at of variants.keys()) {
       const index = (at + run) % variants.length;

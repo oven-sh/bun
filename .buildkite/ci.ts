@@ -2064,7 +2064,7 @@ async function main() {
     : await getPipeline(options);
   if (getCommitMessage()?.includes("[malloc compare]")) {
     for (const platform of testPlatforms) {
-      if (!["darwin", "windows"].includes(platform.os) || platform.profile) continue;
+      if (platform.os !== "darwin" || platform.profile) continue;
       (pipeline!.steps as Step[]).push({
         key: `${getPlatformKey(platform)}-malloc-probe`,
         label: `${getPlatformLabel(platform)} - malloc-probe`,

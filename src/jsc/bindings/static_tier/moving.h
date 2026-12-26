@@ -289,7 +289,8 @@ static void each_malloc_block(auto visit) {
   threads[0] = ~0ul, at = strchr(at, '[') + 1;
   do {
     u64 block = after("["), size = after(",");
-    if (block != (u64)dump && thread_of(block) == thread_of(own)) visit((P)block, size);
+    // With the sanitizer, its own block ends with a canary, which is another number each time.
+    if (block != (u64)dump && block != own && thread_of(block) == thread_of(own)) visit((P)block, size);
   } while (at[1] == ',');
   mi_free(dump), mi_free((P)own);
 }

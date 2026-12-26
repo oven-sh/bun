@@ -328,10 +328,15 @@ INLINE void each_upper_reading(P at, auto visit, u64 size = upper_size) {
   if (is_upper(upper_data(0, word)) && (u64)at - IMAGE >= 8)
     if (Address data = upper_data(UNTYPED(u32, at - 8), word); may_be_data(at, data)) visit(data);
 }
+// Its data is then the start of the next cell.
+INLINE B is_array_without_room(P o, P end) {
+  B is_array = end - o >= (i64)sizeof(Sequence) && is_indexed(o) && (!is_dynamic(o) || TAG(o) == ARRAY_TAG);
+  return is_array && !LEN(o) && !(EXTRA(o) & ~SHIFTED) && ((Sequence*)o)->tested_data() == P_R(end);
+}
 // Visits the stretches of an unfinished object where its class may have references. They may still have anything.
 // Its header, and the data of an array, are stored before anything else is allocated.
 INLINE void each_possible_reference(P o, P end, auto visit) {
-  if (HAS_PARTS || TAG(o) <= ZERO_TAG || TAG(o) >= program.tags || OUTLINE_OF(o).is_typed) return visit(o + 4, end);
+  if (HAS_PARTS || TAG(o) <= ZERO_TAG || TAG(o) >= program.tags || OUTLINE_OF(o).is_typed) return visit(o + (is_array_without_room(o, end) ? sizeof(Sequence) : 4), end);
   const Outline& outline = OUTLINE_OF(o);
   auto visit_word = [&](u32 offset) { if (o + offset < end) visit(o + offset, o + offset + 4); };
   for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields))

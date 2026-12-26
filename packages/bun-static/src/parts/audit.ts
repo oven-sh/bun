@@ -491,7 +491,11 @@ class Audit extends Terms {
       return !(offset >= 0 && offset + size <= +rest[0].args[1].x) && "a place in a box";
     const fixed = take(({ op }) => op === "Link" || op === "Slot");
     if (fixed?.op === "Slot" && (size === 8 ? offset % 4 === 0 : writes))
-      return (!!rest.length || offset + size > +fixed.x) && !this.#isMistaken(fixed) && "a place in the frame";
+      return (
+        (!!rest.length || (offset + size > +fixed.x && !this.#passesForLarger(fixed, offset, size, writes))) &&
+        !this.#isMistaken(fixed) &&
+        "a place in the frame"
+      );
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
@@ -661,6 +665,16 @@ class Audit extends Terms {
     const isInfo = (term?: Term) => term?.op === "Link" && term.x[0] === "i";
     const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
     return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
+  }
+  /** Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out. */
+  #passesForLarger(slot: Term, offset: number, size: number, writes: boolean) {
+    const [shape, room] = [4, 16].map(at => {
+      const store = new RegExp(`^Store \\d+ ${slot.line} ${at} `);
+      return this.lines.flatMap((text, n) => (store.test(text) ? bare(this.at(n).args[1]) : []))[0];
+    });
+    const isLiteral = shape?.op === "Link" && shape.x[0] === "o";
+    const hasRoom = room?.op === "Const" && 20 + 8 * (Number(room.x) >> 1) <= +slot.x;
+    return isLiteral && hasRoom && this.#isInStruct(slot, offset, size, writes);
   }
   /** What is claimed of the runtime's result has to be shown of its fast paths. */
   #hasType(phi: Term, kinds: number) {

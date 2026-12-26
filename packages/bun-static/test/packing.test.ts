@@ -33,6 +33,7 @@ test.skipIf(!hasTier)("packed objects take what their profile has not seen", asy
       {},
       { BUN_STATIC_PACK_ALL: "2" },
       { BUN_STATIC_CHAOS: "2" },
+      { BUN_STATIC_CHAOS: "8" },
       { BUN_STATIC_FICKLE: "1", BUN_STATIC_AUDIT: "" },
     ].map(async (env, n) => {
       await build(exe + n, env, "--profile", recording, ...(n === 1 ? ["--check"] : []));

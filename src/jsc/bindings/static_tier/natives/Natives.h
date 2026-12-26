@@ -263,6 +263,8 @@ inline const struct Runtime {
     void (*check)();
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
+    // See handover.h.
+    void (*handOver)(char* to, char* from, size_t bytes, size_t all);
     void (*checkAndCollect)();
     void (*collectIfPressed)();
     void (*runParser)(size_t length, const std::function<void()>&);
@@ -292,6 +294,8 @@ inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_o
 void finishReadsBefore(Arguments call);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
+// The same for any native that knows how many bytes it is going to make, whether or not it runs as a job. It may collect. Null if they are few.
+std::shared_ptr<uint8_t> roomForResult(size_t);
 // For a job that has found no descriptor. Returns whether another may have closed one since.
 bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.

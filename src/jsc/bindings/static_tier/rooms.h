@@ -28,11 +28,13 @@ INLINE const Natives::Block* room_in(const Natives::Value& value) {
   auto* block = std::get_if<Natives::Block>(&value.held);
   return block && block->kind ? block : nullptr;
 }
+// Of a large cell of bytes, which has the characters behind room for the start of a string.
+static P as_text(P cell, u64 length) { return set_sequence(cell, STRING_TAG, length, P_R(cell + 16), 0), PAGE_OF(cell)->is_string = true, PAGE_OF(cell)->is_bytes = false, cell; }
 // The storage of a typed array, or a string.
 OUTLINE P take_room(const Natives::Block& block) {
   B is_text = block.kind != Natives::Block::Room;
   P cell = (P)block.start.get() - 16 * is_text;
-  if (is_text) note_length(block.size), set_sequence(cell, STRING_TAG, block.size, P_R(cell + 16), 0), PAGE_OF(cell)->is_string = true, PAGE_OF(cell)->is_bytes = false;
+  if (is_text) note_length(block.size), as_text(cell, block.size);
   RELEASE_ASSERT(lent_rooms->removeFirstMatching([&](LentRoom& room) { return room.cell == cell; }));
   has_lent_rooms = !lent_rooms->isEmpty();
   // Its life begins now. Otherwise it would take a full collection to free it.

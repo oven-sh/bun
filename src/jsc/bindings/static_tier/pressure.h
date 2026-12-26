@@ -20,7 +20,7 @@ static MemoryLevel give_back(i64 coming, B has_collected = false) {
   if (!is_in_malloc || waiting_frame || has_collected) {
     InHeap in_heap;
     if (outside) outside->purge();
-    refilled_pages = 0, purge(), purge_spans();
+    returned_pages = refilled_pages = 0, purge(), purge_spans();
   }
   mi_collect(true), errno = error;
   return Natives::Memory::measure(coming);
@@ -107,16 +107,6 @@ RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   // The more memory is left, the likelier the addresses run out first.
   while (most > room && lacks_pages_for(3 * (length + most) << wide)) most = most / 4 * 3;
   return most > room ? (has_lasting_room = true, most) : room;
-}
-// From storage that is about to be freed. If memory is short, the bytes are never there twice.
-RARE void copy_for_good(P to, P from, u64 bytes) {
-  if ((u64)from < first_own_page * PAGE || has_memory_for(bytes)) return (void)memcpy(to, from, bytes);
-  int error = errno;
-  for (u64 count; bytes; to += count, from += count, bytes -= count) {
-    memcpy(to, from, count = std::min(bytes, HUGE_PAGE - (u64)from % HUGE_PAGE));
-    if (count == HUGE_PAGE) madvise(from, count, MADV_DONTNEED);
-  }
-  errno = error;
 }
 RARE void review_engine_pressure(void) {
   mi_on_thread_idle();
@@ -255,4 +245,4 @@ static f64 sys_lull(void) {
   wait = collect_by_clock();
   return std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };

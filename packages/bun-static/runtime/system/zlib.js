@@ -240,15 +240,14 @@ class Handle {
     if ($prelude.isHost(input) && input.buffer?.resizable) return false;
     const bytes = lastingBytes(input);
     if (this.#mayExceed(bytes, limit)) return false;
-    const isQuick = bytes.length <= this.#quickLength;
-    const most = Math.min(limit, isQuick ? 2 ** 20 : 2 ** 28);
     const use = result => {
       // Without a result, the steps start again from there, and a buffer of the engine's may be gone by now.
       this.buffer = bytes;
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
-    const result = isQuick && $sys.codecWhole(this.#id, bytes, most);
-    this.#answer(use, bytes, bytes, isQuick, result, $sys.codecWhole, bytes, most);
+    // A short input may turn out to have a long result, which is for a thread too.
+    const result = bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20));
+    this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28));
     return (this.#hasBegun = true);
   }
   reset() {

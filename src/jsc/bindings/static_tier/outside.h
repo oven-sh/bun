@@ -154,6 +154,7 @@ struct Outside {
       if (dirty.bytes > std::max(spare, state.outside_bytes / 32) + (2 << 20)) purge();
       if ((fresh_bytes += most) > FIRST_CHECK) check_memory(most);
       start = clean.take(size, most) ?: grow(size) ? clean.take(size, most) : 0;
+      if (start) note_refill(size / PAGE);
       if (HAS_PARTS && start && start + size > reached && start < QUICK_BYTES) reach(start, start + size);
     }
     return start && (run = { start, start + size }, true);
@@ -222,7 +223,7 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   if (HAS_PARTS || !zeroed) outside->advise(KEEPER(cell), MADV_HUGEPAGE);
   state.outside_bytes += size, pages_since_rest += size / PAGE;
   if ((until_collection -= size) < 0) end_runs();
-  if (HAS_PARTS) limit_peak();
+  if (HAS_PARTS) limit_peak(outside->is_run_clean ? size / PAGE : 0);
   if (INSPECTS(THE_REST)) Fast::inspect_block(outside->base + start, size, zeroed);
   return outside->base + start;
 }

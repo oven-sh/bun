@@ -706,7 +706,7 @@ OUTLINE void grow_slots(Body* b) {
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
   P slots = alloc_slots(b, capacity);
-  UNLIKELY(s->count > 1 << 20) && b->room & 1 ? copy_for_good(slots, R_P(b->slots), 8ul * s->count) : (void)copy_bytes(slots, R_P(b->slots), 8ul * s->count);
+  UNLIKELY(s->count > MAX_SMALL / 8) && b->room & 1 ? hand_over(slots, R_P(b->slots), 8ul * s->count) : copy_bytes(slots, R_P(b->slots), 8ul * s->count);
   if (b->room & 1) dealloc(R_P(b->slots));
   set_slots(b, slots, capacity);
   forget_keys(s);
@@ -741,7 +741,7 @@ OUTLINE void grow_properties(Body* b) {
   }
   s->count = live, forget_tally(s), note_store(&s->properties);
   P moved = alloc_blank(8ul * (s->capacity = std::min(capacity, MAX_PROPERTIES)));
-  UNLIKELY(live > 1 << 20) ? copy_for_good(moved, R_P(s->properties), 8ul * live) : (void)memcpy(moved, PROPERTIES(s), 8ul * live);
+  hand_over(moved, R_P(s->properties), 8ul * live);
   dealloc_unless_image(std::exchange(s->properties, P_R(moved)));
   dealloc_unless_image(std::exchange(s->index, 0));
 }

@@ -110,6 +110,7 @@ const OF_RUNTIME: Record<string, string> = {
   roomFor: "room_for",
   putChunk: "put_chunk",
   putRange: "put_range",
+  moveRange: "move_range",
   plainPairs: "plain_pairs",
   plainHead: "plain_head",
   areUsualBytes: "are_usual_bytes",

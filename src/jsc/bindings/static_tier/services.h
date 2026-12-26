@@ -71,8 +71,7 @@ static void native_take_status(void) {
 static void native_take_bytes(u64 n, P to) {
   auto x = native_result_bytes(n);
   if (!x) return;
-  if (LEN(to) >= x->size() && crowds_memory(native_state().results[n], x->size())) copy_for_good(BYTES_OF(to), (P)x->data(), x->size());
-  else if (LEN(to) >= 64 * MB && LEN(to) >= x->size()) copy_result(BYTES_OF(to), *x);
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size());
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }

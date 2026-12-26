@@ -31,6 +31,12 @@ static V part_put_range(V room, V start, V bytes, V first, V end) {
   u64 at = clamped(start, LEN(room), 0), to = clamped(end, LEN(bytes), 0), from = clamped(first, to, 0);
   return to - from > LEN(room) - at ? 0 : (memmove(BYTES_OF(room) + at, BYTES_OF(bytes) + from, to - from), boolean(true));
 }
+// The same for the first so many bytes, which are lost.
+static V part_move_range(V room, V start, V bytes, V count) {
+  if (!is_bytes(room) || !is_bytes(bytes) || !V_is_number(start) || !V_is_number(count)) return 0;
+  u64 at = clamped(start, LEN(room), 0), size = clamped(count, LEN(bytes), 0);
+  return size > LEN(room) - at ? 0 : (hand_over(BYTES_OF(room) + at, BYTES_OF(bytes), size, LEN(room)), boolean(true));
+}
 // Zeroed bytes that will soon be filled. The constructor takes pages for an array that may stay blank, which cost more.
 static V part_room_for(V count) {
   u64 size = V_is_number(count) ? clamped(count, MAX_LENGTH, 0) : 0;
@@ -47,14 +53,12 @@ static u64 size_of_pieces(V list, B must_be_ascii) {
   }
   return size;
 }
-// Those that are "spent" are lost. The pages of a few megabytes are soon needed again, and it costs more to get them back than to fill them.
+// Those that are "spent" are lost.
 static void gather_pieces(V list, P at, u64 size, B are_spent) {
   for (u32 n = 0; n < LEN(list); n++) {
     V piece = ELEMENT(list, n);
-    for (u64 from = 0, to; from < LEN(piece); at += to - from, from = to) {
-      to = std::min<u64>(from + 4 * MB, LEN(piece)), memcpy(at, BYTES_OF(piece) + from, to - from);
-      if (are_spent && size >= 16 * MB) part_discard_bytes(piece, i64_V(from), i64_V(to));
-    }
+    are_spent ? hand_over(at, BYTES_OF(piece), LEN(piece), size) : (void)memcpy(at, BYTES_OF(piece), LEN(piece));
+    at += LEN(piece);
   }
   // Not before, since one may be in the list twice.
   for (u32 n = 0; are_spent && n < LEN(list); n++) part_free_bytes(ELEMENT(list, n));
@@ -69,8 +73,18 @@ static V part_join_spent(V list) {
   V whole = new_bytes(U8_TAG, parts.bytes_prototype, size);
   return gather_pieces(list, BYTES_OF(whole), size, true), whole;
 }
+// The pages of a long array become those of a string. Null if they cannot.
+static P text_in_place_of(V bytes) {
+  P cell = BYTES_OF(bytes);
+  u64 length = LEN(bytes);
+  if (FENCING || length >= TOO_LONG || !may_take_bytes(bytes) || is_outside(cell) || (u64)cell < first_own_page * PAGE || PAGE_OF(cell)->size) return 0;
+  if (size_of_cell(P_R(cell)) < 16 + length && !grow_in_place(cell, usable_size(16 + length))) return 0;
+  note_length(length), set_bytes(V_P(bytes), 0, V_P(bytes) + 32, 0), memmove(cell + 16, cell, length);
+  return as_text(cell, length);
+}
 static V part_join_ascii(V list, V are_spent) {
   u64 size = size_of_pieces(list, true);
+  if (P text = size && are_spent == boolean(true) && LEN(list) == 1 ? text_in_place_of(ELEMENT(list, 0)) : 0) return P_V(text);
   if (size < 2 || !str_fits(size, 0)) return 0;
   P text = str_new(size, 0);
   return gather_pieces(list, DATA(text), size, are_spent == boolean(true)), P_V(text);

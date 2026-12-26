@@ -252,9 +252,9 @@ INLINE B is_last_owner(const String& text) {
 RARE P str_of_spent(String&& given) {
   String text = WTF::move(given);
   P from = characters_of(text);
-  if (!is_much(text.sizeInBytes()) || !is_last_owner(text) || !mi_is_in_heap_region(from)) return str_of(text);
+  if (!is_last_owner(text) || !mi_is_in_heap_region(from)) return str_of(text);
   P s = str_new(text.length(), !text.is8Bit());
-  return copy_for_good(DATA(s), from, text.sizeInBytes()), s;
+  return hand_over(DATA(s), from, text.sizeInBytes()), s;
 }
 INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
 INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.most_form_entries) || sure_page_limit() > state.used_pages + 2 * LOWER_PAGES; }

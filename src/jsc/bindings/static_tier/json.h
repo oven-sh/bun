@@ -16,7 +16,7 @@ struct Sheet {
       B is_refused = !most || !has_room(bytes) || (STRESSING && stress.seed > 1 && !FENCING && !stress.below(16));
       if (is_refused && start + 16 + more <= end) return most = 0, start + 16;
       P pages = (collect_before(bytes), alloc_pages(bytes, false));
-      has_pages && used >= 16 << 20 ? copy_for_good(pages, start, used) : (void)memcpy(pages, start, used);
+      has_pages ? hand_over(pages, start, used) : (void)memcpy(pages, start, used);
       abandon(), start = pages;
     }
     return has_pages = true, is_owned = false, end = start + bytes, start + used;
@@ -520,7 +520,7 @@ template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader
     if (!eat(']') || !fits(8ul * (LEN(stack) - bottom))) return HOLE;
     V out = new_list(LEN(stack) - bottom);
     V *from = (V*)DATA(stack) + bottom, *to = (V*)DATA(out);
-    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) UNLIKELY(count > 1 << 20) ? copy_for_good((P)to, (P)from, 8 * count) : (void)memcpy(to, from, 8 * count);
+    if (u64 count = LEN(out) = LEN(stack) - bottom; count > 8) hand_over((P)to, (P)from, 8 * count);
     else copy_stored(to, from, count);
     return LEN(stack) = bottom, out;
   }

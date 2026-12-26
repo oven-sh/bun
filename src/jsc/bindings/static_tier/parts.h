@@ -64,7 +64,6 @@ INLINE P part_alloc(u64 size) {
   if (size > MAX_SMALL) die("unsupported: an object of more than 8 KB");
   return alloc_by_bin(bin_of(size));
 }
-static B has_finished;
 // Of the first zone of zones.h.
 static u64 end_of_common_cells;
 static void advise(u64 from, u64 to, int advice) {

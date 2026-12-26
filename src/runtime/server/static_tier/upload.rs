@@ -10,10 +10,10 @@ use super::{DONE, Id, Outcome, STATE};
 
 /// Shorter chunks share a block.
 const BLOCK_SIZE: usize = 256 * 1024;
-/// From this size on, a body is not to be in memory twice while it moves.
-const LARGE: usize = 8 << 20;
-/// Nor is any while so many bytes wait, since all of them may end at once.
-const MUCH: usize = 64 << 20;
+
+unsafe extern "C" {
+    fn Bun__StaticServer__handOver(to: *mut u8, from: *mut u8, count: usize, all: usize);
+}
 
 /// The bytes of all uploads.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
@@ -58,41 +58,23 @@ pub(super) fn take(call: &mut Call<'_>) -> Outcome {
     let id = Id(call.count());
     let upload = STATE.uploads.get(id)?;
     let mut room = call.room();
-    let is_large =
-        room.len() >= LARGE || (room.len() >= BLOCK_SIZE && WAITING.load(Relaxed) >= MUCH);
+    // All of them may end at once.
+    let all = WAITING.load(Relaxed);
     let mut blocks = upload.blocks.borrow_mut();
     while let Some(mut block) = blocks.pop_front() {
         let count = block.len().min(room.len());
-        room.split_off_mut(..count)?
-            .copy_from_slice(&block[..count]);
+        let to = room.split_off_mut(..count)?;
+        // SAFETY: both have so many bytes.
+        unsafe { Bun__StaticServer__handOver(to.as_mut_ptr(), block.as_mut_ptr(), count, all) };
         upload.size.update(|size| size - count);
         WAITING.fetch_sub(count, Relaxed);
         if count < block.len() {
             blocks.push_front(block.split_off(count));
             return DONE;
         }
-        if is_large {
-            give_pages_back(block);
-        }
     }
     STATE.uploads.remove(id);
     DONE
-}
-
-/// The allocator would keep them for a while.
-fn give_pages_back(mut block: Vec<u8>) {
-    let page = bun_alloc::page_size();
-    let start = block.as_ptr().align_offset(page);
-    if let Some(rest) = block.get_mut(start..) {
-        // SAFETY: these whole pages are inside the block, which nothing reads any more.
-        unsafe {
-            libc::madvise(
-                rest.as_mut_ptr().cast(),
-                rest.len() / page * page,
-                libc::MADV_DONTNEED,
-            )
-        };
-    }
 }
 
 pub(super) fn free(call: &mut Call<'_>) -> Outcome {

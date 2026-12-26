@@ -34,6 +34,26 @@ async function peakOf(...cmd: string[]) {
 }
 
 describe.concurrent.skipIf(!hasTier)("space", () => {
+  test.skipIf(isASAN)(
+    "a long text moves into its cell with only one huge page to spare",
+    async () => {
+      using directory = tempDir("bun-static-space", {
+        "main.mjs": String.raw`import { readFileSync } from "node:fs";
+          const status = () => readFileSync("/proc/self/status", "latin1").match(/(?<=Vm(HWM|RSS):\s+)\d+/g);
+          status();
+          globalThis.text = "<".repeat(+process.argv[2]);
+          globalThis.escaped = RegExp.escape(text);
+          const [peak, now] = status();
+          console.log(peak - now);`,
+      });
+      const exe = `${directory}/main`;
+      await build(exe + ".mjs", exe, MODES.parts);
+      // It depends on the addresses, and on where the text ends.
+      for (let n = 0; n < 30; n++) expect(await peakOf(exe, String(1e7 + 2e4 * n))).toBeLessThan(2600);
+    },
+    300_000,
+  );
+
   for (const [mode, flags] of Object.entries(MODES)) {
     test.skipIf(isASAN).each(Object.entries(SIZES))(
       `%s, ${mode}`,

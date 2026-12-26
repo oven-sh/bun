@@ -77,7 +77,7 @@ static f64 math_hypot(f64 x, f64 y) { return hypot(x, y); }
 [[noreturn]] RARE void dead_code(void) { die("reached code that was inferred to be dead"); }
 
 // See prebuilt.h.
-static B is_prebuilding;
+static B is_prebuilding, has_finished;
 [[noreturn]] RARE void leave_step(const char* reason, u64 subject);
 
 // For tracing.h, in bytes: the pages that may be taken between two collections, what is left of those, and how far the heap may outgrow what is live.

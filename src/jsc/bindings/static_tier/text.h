@@ -1034,41 +1034,33 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
 RARE B text_fits(u64 from, u64 to) {
   return !lacks_pages_for(16 + 2 * (to - from)) || str_fits(to - from, text_wide && std::any_of((u16*)text + from, (u16*)text + to, [](u16 c) { return c > 255; }));
 }
-constexpr u64 MIN_HANDED_OVER = 512 << 10;
-PROCESS_VARIABLES
-static f64 next_handover;
-KEPT_VARIABLES
-// The stack may need those pages again, which takes about half a millisecond for each MB. That gets 2% of the time.
-static B may_hand_over(u64 bytes) {
-  f64 now = MonotonicTime::now().secondsSinceEpoch().milliseconds();
-  if (now < next_handover) return false;
-  return next_handover = std::max(next_handover, now - 100) + bytes / 40e3, true;
-}
 // Takes the start of a result, and how much of all of its source that has come from.
 static B text_is_much(P s, u64 done, u64 all) {
   NO_ROOT u64 asked;
   u64 bytes = std::min<u64>(LEN(s) * all / (done + 1), MAX_LENGTH) << IS_WIDE(s);
   return std::exchange(asked, std::bit_floor(LEN(s))) != std::bit_floor(LEN(s)) && (bytes > 256 << 20 || is_much(bytes / 2));
 }
-// Gives up the pages of the stack as it copies them, so that the text is never in memory twice. Null if it is to be copied as usual.
 RARE P text_hand_over(u64 from, u64 to) {
-  u64 size = (to - from) << text_wide;
-  if (!is_text_mapped || !(may_hand_over(size) || is_much(size))) return 0;
   B narrows = text_wide && WTF::charactersAreAllLatin1(std::span((const char16_t*)text + from, to - from));
-  P s = str_new(to - from, text_wide && !narrows), out = DATA(s);
-  for (u64 at = (u64)text + (from << text_wide), end = at + size, next; at < end; out += (next - at) >> narrows, at = next) {
-    next = std::min(end, (at + MIN_HANDED_OVER) & -SEGMENT);
-    narrows ? (void)std::copy((u16*)at, (u16*)next, out) : (void)memcpy(out, (P)at, next - at);
-    if (u64 first = (at + SEGMENT - 1) & -SEGMENT, last = next & -SEGMENT; first < last) madvise((P)first, last - first, MADV_DONTNEED);
-  }
+  P s = str_new(to - from, text_wide && !narrows), start = text + (from << text_wide);
+  u64 size = (to - from) << text_wide;
+  if (narrows) hand_over_by(start, size, size, [&](u64 at, u64 end) { return std::copy((u16*)(start + at), (u16*)(start + end), DATA(s) + at / 2) - 1; });
+  else hand_over_by(start, size, size, [&](u64 at, u64 end) { return memcpy(DATA(s) + at, start + at, end - at), DATA(s) + end - 1; }, DATA(s));
   return s;
 }
 // For a lean process, which needs the addresses back: first those that the text does not use, then all.
 RARE P text_end_and_unmap(u64 length) {
   u64 size = 2 * text_capacity + SEGMENT, used = (length << text_wide) + SEGMENT;
   if (mremap(text, size, used, 0) != MAP_FAILED) size = used, text_capacity = (used - SEGMENT) / 2;
-  P s = !text_fits(0, length) ? 0 : text_hand_over(0, length) ?: text_wide ? str_narrowed((u16*)text, length) : str_latin1(text, length);
+  P s = !text_fits(0, length) ? 0 : text_hand_over(0, length);
   return munmap(text, size), start_text(), s;
+}
+// Only the growth of the stack counts as fresh memory. So it does not keep room whose pages have gone back.
+RARE P text_end_mapped(u64 from, u64 to) {
+  B is_long = to << text_wide > tolerated_pages() * PAGE;
+  P s = text_hand_over(from, to);
+  if (is_long && !from && !FENCING && was_absent(DATA(s) + ((u64)LEN(s) << IS_WIDE(s)) - 1)) munmap(text, 2 * text_capacity + SEGMENT), start_text();
+  return s;
 }
 RARE P text_give_up(void) {
   if (lean.is_on && !text_top && is_text_mapped && !FENCING) munmap(text, 2 * text_capacity + SEGMENT), start_text();
@@ -1085,7 +1077,7 @@ OUTLINE P text_end(u64 from, u64 to) {
   }
   if (UNLIKELY(to > 1 << 20) && lean.is_on && !from && is_text_mapped && !FENCING && 32 * to > last_heap_end() - HEAP) return text_end_and_unmap(to);
   if (UNLIKELY(to - from > HUGE_TEXT) && !text_fits(from, to)) return 0;
-  if (P s = UNLIKELY((to - from) << text_wide >= MIN_HANDED_OVER) ? text_hand_over(from, to) : 0) return s;
+  if (UNLIKELY(to - from > MAX_SMALL) && is_text_mapped) return text_end_mapped(from, to);
   if (!text_wide) return str_latin1(text + from, to - from);
   return str_narrowed((u16*)text + from, to - from);
 }
@@ -1276,8 +1268,11 @@ template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
   if (n == length) return without_owner(s);
   // A long result is measured, and then written in its place.
   P whole = 0;
-  if (u64 size = n; !is_short && length > 1 << 18 && (length >= MAX_LENGTH / 2 || !has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
-    for (u32 c; n < length; n++) c = code_at(n), size += is_kept(c) ? 1 : c < 128 ? 3 : c < 0x800 || c >> 11 == 0x1b ? 6 : 9;
+  if (u64 size = n; !is_short && length > 1 << 18) {
+    u8 sizes[256];
+    for (u32 c = 0; c < 256; c++) sizes[c] = is_kept(c) ? 1 : c < 128 ? 3 : 6;
+    if (!IS_WIDE(s)) for (auto* codes = (const u8*)DATA(s); n < length; n++) size += sizes[codes[n]];
+    else for (auto* codes = (const u16*)DATA(s); n < length; n++) size += codes[n] < 256 ? sizes[codes[n]] : codes[n] < 0x800 || codes[n] >> 11 == 0x1b ? 6 : 9;
     if (!str_fits(size, 0)) return EMPTY;
     whole = str_new(size, 0);
   } else if (!is_short && !has_room(9 * length)) return EMPTY;

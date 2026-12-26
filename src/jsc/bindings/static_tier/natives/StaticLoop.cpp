@@ -1275,7 +1275,7 @@ struct Helper {
 // To copy large files would take the loop longer than it takes the threads to read them. But they must not wait for a loop that is busy.
 std::shared_ptr<uint8_t> askForRoom(size_t size, bool isForText)
 {
-    if (!jobOfThread || !(Files::sharesCore || (isInPool && !Files::areInline)))
+    if (!jobOfThread || !(Files::sharesCore || isInPool))
         return nullptr;
     Wish wish { size, isForText };
     std::unique_lock locker(pool().lock);
@@ -1297,6 +1297,13 @@ std::shared_ptr<uint8_t> askForRoom(size_t size, bool isForText)
         locker.unlock(), end = MonotonicTime::infinity();
     }
     return std::move(wish.room);
+}
+
+std::shared_ptr<uint8_t> roomForResult(size_t size)
+{
+    if (size <= 256 << 10)
+        return nullptr;
+    return jobOfThread ? askForRoom(size, false) : Memory::runtime->lendRoom(size, false);
 }
 
 // Each call that is under way may have one or two for a moment, and Bun may have fewer under way.

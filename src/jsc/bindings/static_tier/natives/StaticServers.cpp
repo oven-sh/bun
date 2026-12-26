@@ -25,6 +25,7 @@ struct Lent {
 
 extern "C" double Bun__StaticServer__callBack(const Lent*, size_t) { return NAN; }
 extern "C" void Bun__StaticServer__give(void*, const Lent*) {}
+extern "C" void Bun__StaticServer__handOver(char*, char*, size_t, size_t) {}
 extern "C" bool Bun__StaticTier__lodge(void*, int) { return false; }
 extern "C" void Bun__StaticTier__runLodger(void*) {}
 extern "C" void* Bun__StaticTier__tlsContext(uint64_t) { return nullptr; }
@@ -55,6 +56,8 @@ static Value borrow(const Lent& lent)
     }
     return lent.number;
 }
+
+extern "C" void Bun__StaticServer__handOver(char* to, char* from, size_t count, size_t all) { Memory::runtime->handOver(to, from, count, all); }
 
 extern "C" double Bun__StaticServer__callBack(const Lent* lent, size_t count)
 {

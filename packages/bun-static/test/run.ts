@@ -16,12 +16,16 @@ const [shard, shards] = values.shard.split("/").map(Number);
 const all = positionals.length
   ? positionals.map(name => `${name}.test.ts`)
   : readdirSync(import.meta.dir).filter(name => name.endsWith(".test.ts"));
-// On 16 processors. The others take under a minute on average.
+// On 16 processors, four tests at once. The others take under a minute on average.
 // prettier-ignore
 const MINUTES: Record<string, number> = {
-  parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3.5, system: 6, serve: 2, static: 2.5, peaks: 2.5, scarcity: 2, modules: 2,
-  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, calls: 1.5, pages: 1.5, prebuilt: 1.5, choice: 2,
-  full: 1.5, margins: 6, "found-system": 2, storage: 1.5, utilities: 1.5, dropped: 1.5,
+  long: 11, upper: 7, system: 6.5, parts: 6, margins: 6, ropes: 6, choice: 5, checkers: 4.5, "found-memory": 3.5,
+  language: 3.5, scarcity: 3.5, solver: 3, changes: 3, "found-growth": 3, static: 3, packages: 3, "found-modules": 2.5,
+  modules: 2.5, shortcuts: 2.5, outside: 2.5, "found-system": 2, dropped: 2, forecasts: 2, storage: 2, steps: 2,
+  annotations: 2, crowds: 2, ownership: 2, utilities: 2, "harden-ordinary": 2, "found-bridge": 2, serve: 2, dist: 2,
+  scenes: 2, "harden-own": 1.5, lasting: 1.5, unforeseen: 1.5, requests: 1.5, "module-objects": 1.5, building: 1.5,
+  peaks: 1.5, stale: 1.5, "found-parts": 1.5, rlimits: 1.5, "upper-suites": 1.5, "harden-types": 1.5, admission: 1.5,
+  "found-text": 1.5, stepping: 1.5, pages: 1.5, records: 1.5, "harden-native": 1.5, heat: 1.5, tours: 1.5,
 };
 const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
 // The longest that is left goes to the shard that has the least.

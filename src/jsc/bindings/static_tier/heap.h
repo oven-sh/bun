@@ -584,6 +584,8 @@ static void advise_size(u64 start, u64 bytes, int advice) {
 // A bulky cell, like the body of a request, is mostly dead when the next one is made, and seldom sooner. So these have a budget of their own,
 // and only count as live once they are old. In bytes: the new ones, and those that have been marked once.
 static i64 young_bulk, marked_bulk;
+// The bytes of the other large cells that have been made since the last joint collection.
+NO_ROOT i64 large_since_joint;
 // By so much, the next one may exceed the budget.
 static i64 extra_bulk;
 #define IS_BULK(head) (head).free
@@ -609,7 +611,7 @@ static P take_large_cell(u64 bytes, B zeroed);
 INLINE B count_large_cell(i64 size) {
   B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
   if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
-  else largest_allocation = i64_max(largest_allocation, size);
+  else largest_allocation = i64_max(largest_allocation, size), large_since_joint += size;
   return is_bulk;
 }
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {

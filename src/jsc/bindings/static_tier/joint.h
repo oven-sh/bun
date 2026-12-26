@@ -360,7 +360,8 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
   B is_tested = STRESSING || program.inspects;
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + i64_min(times[0], times[1]), i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
-  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost)) joint.extent = OLD_IN_ENGINE;
+  // So a few new buffers, which a young one frees too, do not pay for a full one.
+  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20))) joint.extent = OLD_IN_ENGINE;
   if (joint.go_on = &go_on; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
@@ -368,8 +369,9 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
     sift(), joint.answer(m);
     if (!joint.extent) times[1] = std::exchange(times[0], 1e6 * (thread_time() - start));
     BRIDGE.script_limit = std::max<u64>(BRIDGE.script_limit, joint.vm.heap.totalBytesAllocated() + (4 << 20));
-    // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance.
-    joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2);
+    // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance, except that large cells take none.
+    i64 most = (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2 + std::exchange(large_since_joint, 0);
+    joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most);
     if (STRESSING) Joint::verify();
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);

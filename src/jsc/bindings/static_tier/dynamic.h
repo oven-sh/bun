@@ -91,8 +91,8 @@ INLINE B is_list(P o) { return TAG(o) - ARRAY_TAG < 2u; }
 INLINE B is_bodiless(P o) { return UNLIKELY(HEADER(o) & IS_BODILESS); }
 INLINE Body* body_of(P o) { return (Body*)(is_bodiless(o) ? R_P(loaded<4>(*(R*)(o + 4))) + sizeof(Shape) : o + (TAG(o) < ARRAY_TAG ? 4 : 16)); }
 INLINE Shape* shape_of(P o) { return SHAPE(body_of(o)); }
-INLINE u32 struct_bits(P o) { return HEADER(o) & (MAX_DECLARED - 1) << STRUCT_SHIFT; }
-INLINE B is_packed(P o) { return UNLIKELY(struct_bits(o)) && TAG(o) == OBJECT_TAG; }
+INLINE u32 struct_bits(P o) { return HEADER(o) & (STRUCT_BIAS + MAX_DECLARED - 1) << STRUCT_SHIFT; }
+INLINE B is_packed(P o) { return UNLIKELY(HEADER(o) & PACKED_BITS) && TAG(o) == OBJECT_TAG; }
 // These refuse any change to the Body, also in a build where they have their own.
 INLINE B is_packed_literal(P o) { return is_packed(o) && body_of(o)->proto == REALM->object; }
 INLINE B is_declared(P o) { return UNLIKELY(shape_of(o)->flags & DECLARED); }
@@ -893,14 +893,6 @@ static P dyn_create(V proto) {
   Shape* above = shape_of(V_P(proto));
   if (above->flags & UNIQUE && above->credit < 255) above->credit++;
   return dyn_object(REALM->empty_shape, proto, i64_max(above->expected, 2));
-}
-// Gives a new object the slots of one of the prelude's MODELS, which generated code finds without a cache.
-static void dyn_stamp(P o, P model) {
-  Body *b = body_of(o), *from = body_of(model);
-  u32 count = SHAPE(from)->count;
-  if (b->shape != REALM->empty_shape || b->room & 1) dead_code();
-  if (b->room >> 1 < count) set_slots(b, alloc(8 * count, OF_VALUES), count), shape_of(R_P(b->proto))->expected = count + 1;
-  copy_bytes(R_P(b->slots), R_P(from->slots), 8 * count), note_stores(R_P(b->slots), 8 * count), set_shape(b, from->shape);
 }
 static P dyn_function(const FunctionInfo* info) {
   P f = new_cell(24 + 8 * info->captures, true);

@@ -119,15 +119,53 @@ template<typename Action> INLINE void each_key(u64 count, Action action) {
   if (LIKELY(!innermost_evaluation)) return each_return(count, action);
   each_call(count, action, [&](const Evaluation& e) { action(place_in_text(e).key, e.function); });
 }
-INLINE P new_trace(u64 limit, u64 depth, u32 room) {
-  u32 few[128], count = 0;
-  each_key(depth, [&](u32 pc, u64) { few[count++ % std::size(few)] = pc; });
-  P trace = str_new(4 + 4 * (count + room), 0);
-  UNTYPED(u32, DATA(trace)) = limit;
-  if (count <= std::size(few)) return copy_bytes(DATA(trace) + 4, (P)few, 4 * count), trace;
-  return count = 0, each_key(depth, [&](u32 pc, u64) { KEY_AT(trace, count++) = pc; }), trace;
+// Errors are mostly made at the same few places, so they share their traces and lists. Nothing changes those. Each collection empties this.
+NO_ROOT struct { u32 hash; R cell; } recent_traces[512][2];
+static B has_recent_traces;
+INLINE void forget_traces(void) { if (std::exchange(has_recent_traces, false)) memset(recent_traces, 0, sizeof recent_traces); }
+[[gnu::flatten]] INLINE P shared_frames(u32 hash, auto is_equal, auto make) {
+  auto& [known, earlier] = recent_traces[hash * 0x9e3779b1 >> 23];
+  if (auto& found = known.hash == hash ? known : earlier; found.hash == hash && is_equal(R_P(found.cell))) return R_P(found.cell);
+  P made = make();
+  return has_recent_traces = true, earlier = std::exchange(known, { hash, P_R(made) }), made;
 }
-static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
+// The hash of a trace ends in 1, and that of a list in 10.
+INLINE P trace_with(const u32* words, u64 count, u32 hash) {
+  // Loading several at once would have to wait for their stores.
+  auto each = [&](auto action) {
+#pragma clang loop unroll(disable) vectorize(disable)
+    for (u64 n = 0; n < count; n++) if (!action(n, *(const volatile u32*)&words[n])) return false;
+    return true;
+  };
+  auto is_equal = [&](P known) { return LEN(known) == 4 * count && each([data = DATA(known)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) == word; }); };
+  return shared_frames(2 * hash + 1, is_equal, [&] {
+    P trace = str_new(4 * count, 0);
+    return each([data = DATA(trace)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) = word, true; }), trace;
+  });
+}
+constexpr u32 MAX_SHARED_WORDS = 128;
+OUTLINE P any_trace(u64 limit, u64 depth, V awaits) {
+  auto each = [&](auto action) {
+    each_key(depth, action);
+    for (u32 n = 0; awaits && n < LEN(V_P(awaits)); n++) {
+      V waiter = ELEMENT(V_P(awaits), n);
+      action(V_is_number(waiter) ? (u32)V_f64(waiter) : place_in_text(waiter).key | AWAITS_THERE, 0);
+    }
+  };
+  u32 few[MAX_SHARED_WORDS], count = 1, hash = few[0] = limit;
+  each([&](u32 key, u64) { few[count++ % MAX_SHARED_WORDS] = key, hash = std::rotl(hash, 5) + key; });
+  if (count <= MAX_SHARED_WORDS) return trace_with(few, count, hash);
+  P trace = str_new(4 * count, 0);
+  return UNTYPED(u32, DATA(trace)) = limit, count = 0, each([&](u32 key, u64) { KEY_AT(trace, count++) = key; }), trace;
+}
+INLINE P new_trace(u64 limit, u64 depth, V awaits) {
+  if (UNLIKELY(awaits || innermost_relay || innermost_evaluation || depth >= MAX_SHARED_WORDS)) return any_trace(limit, depth, awaits);
+  u32 few[MAX_SHARED_WORDS], *end = few + 1, hash = few[0] = limit;
+  each_return(depth, [&](u32 key, u64) { *end++ = key, hash = std::rotl(hash, 5) + key; });
+  return trace_with(few, end - few, hash);
+}
+// Some processors are slow with a jump that crosses 32 bytes. With this, that does not depend on where the linker puts these loops.
+[[gnu::aligned(32)]] static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
 // See src/compile.ts.
 INLINE B is_of_bridge(StringView place) { return place.contains("-static-engine/"_s); }
 INLINE u64 requests_in_progress(void);
@@ -158,40 +196,57 @@ static V engine_frames(void) {
   });
   return bytes.isEmpty() ? 0 : P_V(str_latin1((P)&bytes[0], bytes.size()));
 }
-// A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. `awaits` is a list of keys or undefined.
+// A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. It ends with the last of those.
+INLINE P list_of_frames(V trace, V above, V of_engine, std::span<const V> functions = {}) {
+  auto at = [&](u64 n) { return n > 2 ? UNTYPED(V, &functions[n - 3]) : n > 1 ? of_engine : n ? above : trace; };
+  auto is_equal = [&](P known) {
+    if (LEN(known) != 3 + functions.size() || ELEMENT(known, 0) != trace || ELEMENT(known, 1) != above || ELEMENT(known, 2) != of_engine) return false;
+    return same_bytes(DATA(known) + 24, (P)functions.data(), functions.size_bytes());
+  };
+  return shared_frames(4 * (trace + 3 * above) + 2, is_equal, [&] { return list_from(3 + functions.size(), at); });
+}
+OUTLINE P with_functions_of(P list, V above) {
+  P shared = list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2), { (const V*)DATA(list) + 3, LEN(list) - 3 });
+  return keep(P_V(list)), shared;
+}
+static P dyn_frames_above(P list, V above) {
+  if (LEN(list) > 3) TAIL with_functions_of(list, above);
+  return list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2));
+}
+// `awaits` is a list of keys or undefined.
 // `walk` is 0 to leave the stack out, 1 for its return addresses (and in parts the engine's frames), 2 for its functions and the engine's frames too, and 3 to go far.
 static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
   B has_callees = walk >= 2;
   // Below the first request there is only the event loop.
   V of_engine = (has_callees || (walk && program.parts)) && requests_in_progress() > (walk < 3) ? engine_frames() : 0;
   u32 waiting = awaits ? LEN(V_P(awaits)) : 0;
-  P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, waiting);
+  P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, awaits);
   u32 count = keys_in(trace) - waiting;
-  u32 listed = has_callees || innermost_evaluation ? count : 0;
-  P out = dyn_array(3 + listed);
-  ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = above, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
-  each_key(listed, [&](u32 pc, u64 fp) {
-    if (pc >= IN_TEXT || !has_callees) return void(ELEMENT(out, LEN(out)++) = pc >= IN_TEXT ? fp : 0);
+  u32 listed = has_callees || innermost_evaluation ? count : 0, next = 0;
+  P out = nullptr;
+  auto add = [&](u32 n, V function) {
+    if (!function) return;
+    if (!out) out = dyn_array(3 + listed), ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = 0, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
+    for (array_reserve(out, n + 4, 8); LEN(out) < n + 3;) ELEMENT(out, LEN(out)++) = 0;
+    ELEMENT(out, LEN(out)++) = function;
+  };
+  if (listed) each_key(listed, [&](u32 pc, u64 fp) {
+    if (pc >= IN_TEXT || !has_callees) return add(next++, pc >= IN_TEXT ? fp : 0);
     // Reading the table takes far longer than walking the stack.
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : R(0);
+    add(next++, known.offset_at && fp ? +UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0);
   });
-  for (u32 n = count; n < count + waiting; n++)
-    if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
-    else {
-      for (array_reserve(out, n + 4, 8); LEN(out) < n + 3;) ELEMENT(out, LEN(out)++) = 0;
-      auto [key, function] = place_in_text(waiter);
-      KEY_AT(trace, n) = key | AWAITS_THERE, ELEMENT(out, LEN(out)++) = function;
-    }
+  for (u32 n = 0; n < waiting; n++) if (V waiter = ELEMENT(V_P(awaits), n); !V_is_number(waiter)) add(count + n, place_in_text(waiter).function);
+  if (!out) return list_of_frames(P_V(trace), above, of_engine);
   V last = 0, kept = 0;
   for (u32 n = 3; n < LEN(out); n++)
     if (V f = ELEMENT(out, n); (KEY_AT(trace, n - 3) & ~AWAITS_THERE) >= IN_TEXT && f != above) {
       if (f != std::exchange(last, f)) kept = without_variables(f);
       replace_at(DATA(out) + 8 * n, kept);
     }
-  return out;
+  return with_functions_of(out, above);
 }
 
 static P frame_text(const u8* at) {

@@ -2889,8 +2889,7 @@ export class PartEmitter {
     if (!this.#isHot) return this.#made(slowly());
     const few = all.length > MAX_HEADERS ? [] : all.filter(struct => usableField(struct, key, !!value));
     if (few.length) return this.#byHeader(few, object, key, value, otherwise, false);
-    const number = () =>
-      this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 2 ** RUNTIME.STRUCT_SHIFT));
+    const number = () => this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(RUNTIME.PACKED_BITS));
     // A typed array has flags there.
     const isPacked = () => this.#and(number(), () => this.#hasTag(o, [TAG.object, TAG.object]));
     return this.#made(

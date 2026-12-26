@@ -707,11 +707,11 @@ struct Marker {
           if (work += 4 * LEN(p); UNLIKELY(out >= full)) out = flush(out);
         } else if (tag - OBJECT_TAG < 2) {
           if (!is_bodiless(p)) add_body((Body*)(p + 4));
-          if (!is_packed(p)) continue;
-          const Declaration& d = declaration_for(p);
+          if (!has_fields(p)) continue;
+          FieldRange d = range_of_fields(p);
 #pragma nounroll
           for (u32 k = 0; k < d.halves; k++) add_at(p + d.start + 8 * d.values + 4 * k);
-          if (add_all(p + d.start, d.values); UNLIKELY(parts.observations) && !prebuild) observe_survivor(d);
+          if (add_all(p + d.start, d.values); UNLIKELY(parts.observations) && !prebuild && is_packed(p)) observe_survivor(declaration_for(p));
         } else if (tag - FUNCTION_TAG < 2) {
           if (in_slice && UNLIKELY(idle_slots(p))) { add_body((Body*)(p + 4)), read_frame_in_slice(*this, p); continue; }
           if (!in_slice && UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
@@ -827,11 +827,11 @@ struct Marker {
             for (Address at = data; at < end; at += outline.element_size) add_field(at, step);
         } else if (tag - OBJECT_TAG < 2) {
           if (!is_bodiless(p)) add_body((Body*)(p + 4));
-          if (!is_packed(p)) continue;
-          const Declaration& d = declaration_for(p);
+          if (!has_fields(p)) continue;
+          FieldRange d = range_of_fields(p);
 #pragma nounroll
           for (u32 k = 0; k < d.halves; k++) add(widen(UNTYPED(u32, p + d.start + 8 * d.values + 4 * k))), make_room();
-          if (add_all(o + d.start, d.values); UNLIKELY(parts.observations)) observe_survivor(d);
+          if (add_all(o + d.start, d.values); UNLIKELY(parts.observations) && is_packed(p)) observe_survivor(declaration_for(p));
         } else if (tag - FUNCTION_TAG < 2) {
           if (UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_all(o + 24, INFO(p)->captures), add_body((Body*)(p + 4));
@@ -1557,7 +1557,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   Marker m { low, page_top * PAGE - low + 1, reason };
   auto clear = [&](u64* bits) { m.cleared(bits); };
   is_collecting = true, collections++, end_runs(), close_spans(), age_view_index();
-  std::ranges::fill(dropped_boxes, 0), empty_region();
+  std::ranges::fill(dropped_boxes, 0), forget_traces(), empty_region();
   if (!m.is_young()) HAS_PARTS ? (void)0 : std::swap(live_bits, older_bits), clear(live_bits);
   else if (HAS_PARTS) review_survivors(reason & AGAIN);
   if (is_touring) m.is_young() ? copy_cards() : end_tour(m);

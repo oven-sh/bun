@@ -1329,9 +1329,9 @@ function currentGraph() {
   const id = engineLeads && $c_host_has_graphs() ? $c_host_context() : 0;
   return id ? engine("askAboutFrame", handleFor(id, false), "ModuleGraphOfFrame") : undefined;
 }
+/** That of one that is queued now. */
+const contextOfJob = () => (__mentions.context && engineLeads ? currentContext() : undefined);
 function inCurrentContext(job) {
-  const id = __mentions.context && engineLeads ? $c_host_context() : 0;
-  if (!id) return job;
-  const context = handleFor(id, false);
-  return () => void ($c_host_enter(context.$$id | 0), job());
+  const context = contextOfJob();
+  return context ? () => void (enterContext(context), job()) : job;
 }

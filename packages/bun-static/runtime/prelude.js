@@ -2807,13 +2807,10 @@ const INTERNAL = {};
 const newPromise = () => new Promise(INTERNAL);
 /** Whether a promise knows those that wait for it. In parts, its reactions tell. */
 const HAS_LEADS = !__inParts && __mentions.leads;
-/** Where slots have no types, a pending promise keeps it in that of its value. */
-const firstLead = promise => (__open ? promise.$$value : promise.$$lead);
 /** One that the engine waits for leads to itself. The last lead of one that the loader watches is `leadMark`. */
 function noteLead(promise, next) {
   if (promise.$$state !== PENDING) return;
-  if (firstLead(promise) !== undefined) addLead(promise, next);
-  else if (__open) promise.$$value = next;
+  if (promise.$$lead !== undefined) addLead(promise, next);
   else promise.$$lead = next;
 }
 let leadMark;
@@ -2823,7 +2820,7 @@ function addLead(promise, next) {
 }
 function hasLeadMark(promise) {
   const others = promise.$$leads;
-  return !!leadMark && (others ? others[others.length - 1] : firstLead(promise)) === leadMark;
+  return !!leadMark && (others ? others[others.length - 1] : promise.$$lead) === leadMark;
 }
 const watchLeads = promise => void (hasLeadMark(promise) || noteLead(promise, (leadMark ??= newPromise())));
 function findLeads(first) {
@@ -2831,7 +2828,7 @@ function findLeads(first) {
   for (let at = 0, promise = first; promise; promise = found[at++]) {
     if (promise.$$state !== PENDING) continue;
     const others = promise.$$leads;
-    for (let n = 0, next = firstLead(promise); next !== undefined; next = others?.[n++]) {
+    for (let n = 0, next = promise.$$lead; next !== undefined; next = others?.[n++]) {
       const lead = next === promise ? first : next;
       if (lead !== leadMark && !seen.has(lead)) (seen.add(lead), $push(found, lead));
     }
@@ -2859,11 +2856,14 @@ function swapContext(context) {
   const outer = currentContext();
   return (enterContext(context), outer);
 }
+function forgetLeads(promise) {
+  if (HAS_LEADS) promise.$$lead = undefined;
+  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
+}
+/** For a closed program. See open/reactions.js for the others. */
 function settle(promise, state) {
   promise.$$state = state;
-  if (HAS_LEADS && !__open) promise.$$lead = undefined;
-  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
-  noteContext(promise);
+  forgetLeads(promise);
   const first = promise.$$first;
   if (first === undefined) return;
   promise.$$first = undefined;
@@ -2884,8 +2884,7 @@ function subscribe(promise, reaction) {
     if (promise.$$copyId) $c_host_note_reaction(promise.$$copyId | 0);
   }
 }
-const rejectionOf = promise => promise.$$reason;
-const setRejection = (promise, reason) => void (promise.$$reason = reason);
+const rejectionOf = promise => (__open ? promise.$$value : promise.$$reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
 /** A timeout of node:vm passes the handlers of the prelude too. */
@@ -2896,10 +2895,10 @@ function passTimeout(reason) {
 function rejectPromise(promise, reason) {
   if (__open) passTimeout(reason);
   if (__open) noteRejection(promise, reason);
-  setRejection(promise, reason);
+  else promise.$$reason = reason;
   if (!promise.$$handled) $push(rejections, promise);
   if (__open && __mentions.unhandled && __mentions.context) keepRejectionContext(promise);
-  settle(promise, REJECTED);
+  __open ? settleRejected(promise, reason) : settle(promise, REJECTED);
 }
 function resolvePromise(promise, value) {
   if (value instanceof Promise) {
@@ -3042,7 +3041,7 @@ class Promise {
     this.$$state = PENDING;
     this.$$handled = false;
     this.$$reason = this.$$first = this.$$others = undefined;
-    if (HAS_LEADS && !__open) this.$$lead = this.$$leads = undefined;
+    if (HAS_LEADS) this.$$lead = this.$$leads = undefined;
     if (!__open) this.$$copyId = undefined;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
@@ -3112,7 +3111,17 @@ class Promise {
     );
   }
   static race(items) {
-    return gather(this, items, follow, () => {});
+    if (objectOnly(this) !== Promise) $unsupported("extending Promise");
+    const first = newPromise();
+    try {
+      for (const item of items) {
+        const promise = toPromise(item);
+        subscribe(promise, () => void (first.$$state === PENDING && follow(first, promise)));
+      }
+    } catch (error) {
+      rejectPromise(first, error);
+    }
+    return first;
   }
   static try(f, ...args) {
     if (objectOnly(this) !== Promise) $unsupported("extending Promise");
@@ -3126,21 +3135,30 @@ class Promise {
     return $unsupported("this member of Promise");
   }
 }
+function countSettled(gathering, finish) {
+  const { all, promises } = gathering;
+  gathering.arrived = (gathering.arrived + 1) | 0;
+  if (all.$$state === PENDING && gathering.arrived === promises.length) finish(all, promises);
+}
 /** `each` may settle the result early. Otherwise `finish` gets all of the promises. */
 function gather(C, items, each, finish) {
   if (objectOnly(C) !== Promise) $unsupported("extending Promise");
   const all = newPromise();
   const promises = [];
-  let arrived = 0;
+  // A reaction captures no more than this and its promise. Those that are fulfilled already share theirs.
+  const gathering = { all, promises, arrived: 0 };
+  const arrive = () => countSettled(gathering, finish);
   try {
     for (const item of items) {
       const promise = toPromise(item);
       $push(promises, promise);
-      if (HAS_LEADS && each !== follow) noteLead(promise, all);
-      subscribe(promise, () => {
-        if (all.$$state === PENDING) each(all, promise);
-        if (all.$$state === PENDING && ++arrived === promises.length) finish(all, promises);
-      });
+      if (HAS_LEADS) noteLead(promise, all);
+      if (promise.$$state === FULFILLED) subscribe(promise, arrive);
+      else
+        subscribe(promise, () => {
+          if (gathering.all.$$state === PENDING) each(gathering.all, promise);
+          countSettled(gathering, finish);
+        });
     }
   } catch (error) {
     rejectPromise(all, error);

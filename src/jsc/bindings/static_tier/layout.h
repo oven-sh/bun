@@ -89,7 +89,8 @@ constexpr u32 VENEER = 16, FACT_ROWS = 1 << 20, SHAPE_BITS = 11, INHERITS_ROOM =
 // The position of a key that a shape lacks, and the number of entries in a column. See "part_get_column".
 constexpr u32 ABSENT = 255, COLUMN = 2048, COLUMN_ABSENT = 127;
 // Where the header of a packed object has the number of its struct, and whether it has no Body of its own. See declared.h.
-constexpr u32 STRUCT_SHIFT = 17, MAX_DECLARED = 1 << 14, IS_BODILESS = 1 << 16;
+// The bias is added to that number. Anything less is the marks of a promise. See promises.h.
+constexpr u32 STRUCT_SHIFT = 17, STRUCT_BIAS = 256, MAX_DECLARED = (1 << 14) - STRUCT_BIAS, PACKED_BITS = MAX_DECLARED << STRUCT_SHIFT, IS_BODILESS = 1 << 16;
 // In the header of a typed array: whether it owns its bytes. A detached one keeps the allocation that it points into, whoever owns that by now.
 constexpr i32 OWNS_BYTES = 1 << 17, KEEPS_BYTES = 1 << 18;
 // What a claim says besides the position of a key. See structs.h.
@@ -106,7 +107,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
 #define PROGRAM_FIELDS(X) \
   X(interface) X(data_size) X(code_size) X(checking) X(atoms) \
   X(atom_mask) X(inspects) X(results) X(results_size) X(descriptions) X(objects) X(pieces) X(piece_count) X(sees_deaths) X(run) X(set_globals) \
-  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(inlines_files) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
+  X(outlines) X(tags) X(regions_hold) X(moves) X(compresses) X(compresses_at_work) X(trims) X(tours) X(finds_dangling) X(max_position) X(too_long) X(shapes) X(shapes_size) X(built_shapes_size) X(sites) X(site_count) X(realm) X(jobs) X(parts) X(notes_size) X(frames) X(quotes) X(source) X(source_length) X(live_words) X(word_kinds) X(has_system) X(max_bytes) X(acts_large) X(has_ropes) X(prebuilt) X(prebuilt_size) X(heap_offset) X(heap_size) X(recorded_patterns) X(reads) X(maps_by_page) X(inlines_files) X(rare_atoms) X(rare_atom_mask) X(atom_filter) X(atom_filter_size) X(lower_room) X(upper_trial)
 
 // What separately compiled code calls. See parts.h.
 #define WITH_COUNTS(Y, X, name) Y(X, name##0) Y(X, name##1) Y(X, name##2) Y(X, name##3) Y(X, name##4) Y(X, name)
@@ -152,14 +153,14 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, get_method) Y(X, get_at_unlisted) Y(X, get_accessor_at_unlisted) Y(X, set_at_unlisted) Y(X, offer_at_unlisted) Y(X, get_unlisted) Y(X, set_unlisted) Y(X, offer_unlisted) Y(X, invoke_unlisted0) Y(X, invoke_unlisted1) Y(X, invoke_unlisted2) Y(X, invoke_unlisted3) Y(X, invoke_unlisted4) \
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
-  Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, take_input) Y(X, join_bytes) Y(X, discard_bytes) Y(X, free_bytes) Y(X, encode_piece) Y(X, quick_hash) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, file_read) Y(X, file_write) Y(X, follower) Y(X, arrival) Y(X, unwrapper) Y(X, stepped) \
+  Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, take_input) Y(X, join_bytes) Y(X, discard_bytes) Y(X, free_bytes) Y(X, encode_piece) Y(X, quick_hash) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, file_read) Y(X, file_write) Y(X, unwrapper) Y(X, stepped) \
   Y(X, object_of_fields) Y(X, calling_from_sql) Y(X, count_native) Y(X, sqlite_values) Y(X, sqlite_rows) Y(X, sqlite_bind) Y(X, sqlite_bind_all) \
   Y(X, pending_promise) Y(X, try_fulfill) Y(X, try_react) Y(X, are_usual_bytes) Y(X, put_chunk) Y(X, put_range) Y(X, room_for) Y(X, join_spent) Y(X, join_ascii) Y(X, plain_pairs) Y(X, plain_head) Y(X, texts_of_record) Y(X, is_field_value) \
   Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, relay_step) Y(X, inherits_steps) Y(X, inherits_return) Y(X, blank_frame) Y(X, iterate_own) \
   \
   Y(X, guard) Y(X, census) Y(X, holds) Y(X, doubt) Y(X, doubt_function) Y(X, doubt_key) Y(X, doubt_site) Y(X, doubt_made) Y(X, doubt_calls) Y(X, doubt_entry) Y(X, doubt_frame) Y(X, doubt_exit) \
   Y(X, expect) Y(X, step) Y(X, end_step) Y(X, reveal) Y(X, variable) Y(X, checked_variable) Y(X, declare) Y(X, at_run_time) Y(X, use_function) Y(X, note_store) \
-  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, reaction) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
+  Y(X, bound) Y(X, stoppable_bound) Y(X, resolver) Y(X, in_context) Y(X, tick) Y(X, wasm_export) Y(X, noting_get) Y(X, noting_get_computed) \
   Y(X, get_by_symbol) Y(X, set_by_symbol) Y(X, offer_by_symbol)
 #define PART_FUNCTION(X, name, ...) X(part_##name, writes)
 #define DATE_SHORTCUTS(Y, X, name, field) \
@@ -299,7 +300,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(enumerable_key, "senumerable") X(configurable_key, "sconfigurable") X(add_key, "sadd") X(next_key, "snext") X(then_key, "sthen") X(to_json_key, "stoJSON") \
   X(primitive_key, "h$$primitive") X(real_key, "h$$real") X(make_real_key, "h$$makeReal") X(stores_key, "h$$stores") X(export_rules_key, "h$$exportRules") X(as_held_text, "sas it is held") \
   X(map_keys, "k$$values") X(set_keys, "k$$keys") X(weak_map_keys, "k$$weakMap") X(weak_set_keys, "k$$weakSet") X(cursor_keys, "k$$map $$table $$cursor") \
-  X(generator_keys, "k$$frame $$ended $$running") X(promise_keys, "k$$state $$handled $$first $$value") \
+  X(generator_keys, "k$$frame $$ended $$running") X(promise_keys, "k$$value") \
   X(async_generator_keys, "k$$frame $$requests $$phase $$promise $$mode $$given") X(regexp_keys, "k$$pattern $$lastIndex $$program $$traits") \
   X(match_keys, "kindex input groups") X(result_shape, "kvalue done") X(weak_table_shape, "w") X(bound_infos, "b") \
   X(index_keys, "k$$list $$kind $$index") X(index_next, "pIndexSteps#next") X(data_view_keys, "k$$view") X(view_keys, "k$$buffer") X(array_buffer_keys, "k$$bytes") X(bound_name, "sbound") \
@@ -312,7 +313,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(search_symbol, "pSymbol.search") X(regexp_search, "pRegExp.prototype[Symbol.search]") X(utf_8_text, "sutf-8") X(latin1_text, "slatin1") X(hex_text, "shex") X(hex_digits, "s0123456789abcdef") \
   X(matches_prototype, "pMatchSteps.prototype") X(matches_next, "pMatchSteps#next") X(matches_keys, "k$$searched $$subject $$from $$regexp") \
   X(environment_handler, "pENVIRONMENT_HANDLER") X(shape_places, "T") \
-  X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") X(follower, "qfollower 3 0") X(arrival, "qarrival 3 0") \
+  X(status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs") \
   X(exact_status_shape, "kdev ino mode nlink uid gid rdev size blksize blocks atimeMs mtimeMs ctimeMs birthtimeMs atimeNs mtimeNs ctimeNs birthtimeNs") \
   X(promise_then, "pPromise#then") X(promise_of, "pPromise.resolve") X(resolve_key, "sresolve") X(async_next, "pAsyncGenerator#next") \
   X(resolvers_shape, "kpromise resolve reject") X(fulfilled_shape, "kstatus value") X(rejected_shape, "kstatus reason") X(fulfilled_text, "sfulfilled") X(rejected_text, "srejected") \
@@ -327,7 +328,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(u32_prototype, "pUint32Array.prototype") X(f32_prototype, "pFloat32Array.prototype") X(f64_prototype, "pFloat64Array.prototype") \
   X(data_view_prototype, "pDataView.prototype") X(async_iterator_symbol, "pSymbol.asyncIterator") X(own_async_iterator, "pAsyncGenerator.prototype[Symbol.asyncIterator]") \
   X(wasm_export, "qwasm_export 5 0") X(detached_key, "h$$detached") X(interface_key, "h$$interface") \
-  X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 2 0") X(reaction, "qreaction 5 0")
+  X(buffer_prototype, "pBuffer.prototype") X(exec_key, "sexec") X(regexp_exec, "pRegExp#exec") X(in_context, "qin_context 2 0") X(resolver, "qresolver 1 0")
 
 #define RUNTIME_FUNCTIONS(X) \
   SEALED_METHODS(SEALED_METHOD, X) WALKS(SEALED_WALK, X) \
@@ -340,7 +341,9 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(word_error, writes) X(quoted_text, writes) X(json_problem, writes) X(dyn_is_bare, reads) X(dyn_distrust_patterns, writes) X(dyn_changes_builtin, writes) X(dyn_note_module, writes) \
   X(settle, writes) X(dyn_start, reads) X(dyn_frames, writes) X(dyn_awaits, writes) X(dyn_leads, writes) X(dyn_frames_text, writes) X(dyn_sites, writes) X(frames_capture, writes) X(frames_text, writes) X(re_is_valid, reads) X(re_recorded, reads) X(re_note_new, writes) X(re_compile, writes) X(re_problem, writes) \
   X(dyn_find_key, writes) X(dyn_entry_steps, writes) X(dyn_next_entry, writes) \
-  X(dyn_stamp, writes) X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(reflect_trim, writes) X(expect_length, writes) X(dyn_expected_array, writes) X(expects_one_element, writes) X(dyn_blank_handle, writes) X(expects_short_list, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
+  X(dyn_make_promise, writes) X(dyn_settle, writes) X(dyn_subscribe, writes) X(dyn_follow, writes) X(dyn_follow_later, writes) X(dyn_follow_fulfilled, writes) X(dyn_then, writes) X(dyn_gathering, writes) X(dyn_gather, writes) \
+  X(dyn_count_items, writes) X(dyn_end_gathering, writes) X(dyn_frames_above, writes) X(dyn_pass_reaction, writes) X(dyn_react, writes) X(dyn_watch_leads, writes) \
+  X(dyn_append_view, writes) X(dyn_is_record, writes) X(dyn_first_key, writes) X(dyn_count_keys, writes) X(reflect_count, writes) X(reflect_trim, writes) X(expect_length, writes) X(dyn_expected_array, writes) X(expects_one_element, writes) X(dyn_blank_handle, writes) X(expects_short_list, writes) X(tail_loop, writes) X(dyn_tail_loop, writes) \
   X(math_cbrt, none) X(math_sin, none) X(math_cos, none) X(math_tan, none) X(math_asin, none) X(math_acos, none) X(math_atan, none) \
   X(math_sinh, none) X(math_cosh, none) X(math_tanh, none) X(math_exp, none) X(math_expm1, none) X(math_log, none) X(math_log2, none) \
   X(math_log10, none) X(math_log1p, none) X(math_atan2, none) X(math_hypot, none) X(f64_mod, none) X(f64_pow, none) X(f64_min, none) \
@@ -409,7 +412,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(SHAPES) X(MAX_IMAGE_SHAPES) X(MAX_SYSTEM_PAGE) X(LOWER_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
   X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
-  X(STRUCT_SHIFT) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
+  X(STRUCT_SHIFT) X(STRUCT_BIAS) X(PACKED_BITS) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(FREELY_PADDED) X(MAX_PADDED) X(MIN_THINNED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.heap_end) X(&state.sure_elements) X(&state.shapes_end) X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.own_stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
 
 // As "prebuilt". See prebuilt.h.

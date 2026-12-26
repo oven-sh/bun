@@ -81,12 +81,106 @@ function keepSteps(o) {
   if (o.$$step) [o.$$step, o.$$current, o.$$close, o.$$abandon] = [o.$$step, o.$$current, o.$$close, o.$$abandon];
   keepRequests(o);
 }
+// Async generators, with their slots where steps.h expects them.
+const [IS_NEW, IS_WAITING, IS_BUSY, IS_DONE] = [0, 1, 2, 3];
+/** The current request is in the last three slots, and only later ones are in the list. */
+const NEW_ASYNC_GENERATOR = {
+  $$frame: undefined,
+  $$requests: undefined,
+  $$phase: IS_NEW,
+  $$promise: undefined,
+  $$mode: 0,
+  $$given: undefined,
+};
+if (hasWaiters()) NEW_ASYNC_GENERATOR.$$waiter = undefined;
+MODELS.push(NEW_ASYNC_GENERATOR);
+class AsyncGenerator {
+  next(value) {
+    "use frame";
+    return requestOf(this, 0, value);
+  }
+  return(value) {
+    "use frame";
+    return requestOf(this, 1, value);
+  }
+  throw(error) {
+    "use frame";
+    return requestOf(this, 2, error);
+  }
+  [Symbol.asyncIterator]() {
+    return this;
+  }
+  $$request(mode, value) {
+    "use shared";
+    $needStack();
+    const promise = newPromise();
+    if (this.$$promise) $push((this.$$requests ??= []), { mode, value, promise });
+    else [this.$$promise, this.$$mode, this.$$given] = [promise, mode, value];
+    if (this.$$phase === IS_DONE || (this.$$phase === IS_NEW && mode)) this.$$drain();
+    else if (this.$$phase !== IS_BUSY) ((this.$$phase = IS_BUSY), $call(this.$$frame, undefined));
+    // On a borrowed job, the frame would get to this request before anything awaits the first.
+    else if (!__inParts) $push(jobs, () => {});
+    return promise;
+  }
+  /** Goes on to the next request, and returns the promise of this one. */
+  $$advance() {
+    "use shared";
+    const promise = __inParts ? $c_dyn_promise_for(this.$$promise) : this.$$promise;
+    const requests = this.$$requests;
+    if (!requests) return ((this.$$promise = this.$$given = undefined), promise);
+    const next = $shift(requests);
+    if (!requests.length) this.$$requests = undefined;
+    [this.$$promise, this.$$mode, this.$$given] = [next.promise, next.mode, next.value];
+    return promise;
+  }
+  $$yield(value) {
+    fulfill(this.$$advance(), { value, done: false });
+    return !!this.$$promise || ((this.$$phase = IS_WAITING), false);
+  }
+  $$sent() {
+    if (this.$$mode === 2) throw this.$$given;
+    return this.$$given;
+  }
+  $$returns() {
+    return this.$$mode === 1;
+  }
+  $$finish(value) {
+    "use shared";
+    fulfill(this.$$advance(), { value, done: true });
+    this.$$drain();
+  }
+  $$fail(error) {
+    "use shared";
+    rejectPromise(this.$$advance(), error);
+    this.$$drain();
+  }
+  $$drain() {
+    "use shared";
+    this.$$frame = undefined;
+    while (this.$$promise && !this.$$returns()) {
+      const value = this.$$given;
+      this.$$mode
+        ? rejectPromise(this.$$advance(), value)
+        : fulfill(this.$$advance(), { value: undefined, done: true });
+    }
+    this.$$phase = this.$$promise ? IS_BUSY : IS_DONE;
+    if (!this.$$promise) return;
+    let given;
+    try {
+      given = toAwaited(this.$$given);
+    } catch (error) {
+      return this.$$fail(error);
+    }
+    const promise = given;
+    subscribe(promise, () =>
+      promise.$$state === FULFILLED ? this.$$finish(promise.$$value) : this.$$fail(rejectionOf(promise)),
+    );
+  }
+}
 const keepRequests = o => {};
 function newAsyncGenerator(prototype) {
   "use shared";
-  const generator = new AsyncGenerator();
-  if ($is(prototype, "object")) $c_dyn_set_prototype(generator, prototype);
-  return generator;
+  return $c_dyn_like($is(prototype, "object") ? prototype : AsyncGenerator.prototype, NEW_ASYNC_GENERATOR);
 }
 /** For the generators of functions that nothing else can see. */
 const PASSING_PROTOTYPES = [Generator, AsyncGenerator].map(C => Object.create(C.prototype));

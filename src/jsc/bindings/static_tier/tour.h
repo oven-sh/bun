@@ -143,7 +143,7 @@ struct Slice : Marker {
     // They must not pile up.
     if (UNLIKELY(long_lists.size() > 32)) return append_to(tour.waiting, p), work -= 32, false;
     B has_many_slots = adopt(p, slots_of(o)), has_many_elements = adopt(p, elements_of(o));
-    if (LIKELY(!has_many_elements && !(has_many_slots && TAG(o) == OBJECT_TAG && !is_packed(o)))) return true;
+    if (LIKELY(!has_many_elements && !(has_many_slots && TAG(o) == OBJECT_TAG && !has_fields(o)))) return true;
     Body* b = body_of(o);
     if (mark(b->proto); b->room & 1) set(b->slots);
     if (b->room && !has_many_slots && SHAPE(b)->count) long_lists.append({ b->slots, (i32)SHAPE(b)->count });

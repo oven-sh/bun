@@ -2,6 +2,7 @@
 
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
 import { isMostlyStatic } from "./library";
+import { shareSlots } from "./open/slots";
 import { placeAt, Placer, places, START } from "./places";
 import { seesCoercion } from "./receivers";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
@@ -1523,9 +1524,10 @@ export class Lowering {
   }
   /** What an async generator was resumed with. */
   protected takeRequest(mode: Reg, sent: Reg) {
-    const request = this.invoke(this.promise, HIDDEN + "oldest");
-    this.move(mode, this.get(request, this.const("mode")));
-    this.move(sent, this.get(request, this.const("value")));
+    const { open } = this.snapshot;
+    const request = open ? this.promise : this.invoke(this.promise, HIDDEN + "oldest");
+    this.move(mode, this.get(request, this.const(open ? HIDDEN + "mode" : "mode")));
+    this.move(sent, this.get(request, this.const(open ? HIDDEN + "given" : "value")));
   }
   protected afterAsyncYield(_isUsed: boolean): Reg {
     const sent = this.invoke(this.promise, HIDDEN + "sent");
@@ -1628,7 +1630,9 @@ export class Lowering {
     this.emit("param", [], 3, this.sentValue);
     const state = this.emit("load", [this.frame], STATE);
     this.emit("store", [this.frame, this.const(-1)], STATE);
-    const allKeys = [...FRAME_KEYS];
+    // Only a generator passes values through its frame. In parts, steps.h reads these slots of any frame.
+    const first = this.fn.node.async && !this.snapshot.parts ? [STATE] : FRAME_KEYS;
+    const [allKeys, suspensionsOf] = [[...first], new Map<string, Set<number>>()];
     const code = (this.#lateFrame.code = { ...this.code, resume, keys: allKeys });
     if (this.#hasAwaitedEntry) this.emit("const", [], false, this.isAwaited);
     this.suspensions.forEach((point, index) => {
@@ -1638,7 +1642,7 @@ export class Lowering {
       const saved = [...live.get(next)!].filter(r => r > this.sentValue && r !== this.isAwaited && !idle.includes(r));
       const idleKeys = idle.map(r => `${IDLE}${r} of ${this.fn.id}`);
       // Only the first fields can be marked for the collector.
-      allKeys.splice(FRAME_KEYS.length, 0, ...idleKeys.filter(key => !allKeys.includes(key)));
+      allKeys.splice(first.length, 0, ...idleKeys.filter(key => !allKeys.includes(key)));
       // A frame has to fit a cell, so in a long function the registers of different suspensions share fields.
       const keys = saved.map((r, n) => {
         const name = allKeys.length < 100 || !this.snapshot.open ? r : `${n} shared`;
@@ -1646,6 +1650,7 @@ export class Lowering {
         return `${HIDDEN}${this.isValue(r) ? name : r === this.self ? "self" : `${r} cell`} of ${this.fn.id}`;
       });
       allKeys.push(...keys.filter(key => !allKeys.includes(key)));
+      for (const key of keys) suspensionsOf.getOrInsert(key, new Set()).add(index);
       this.if(this.emit("seq", [state, this.const(index)]), () => {
         saved.forEach((r, i) => this.emit("take", [this.frame], keys[i], r));
         for (const r of idle) this.emit("const", [], undefined, r);
@@ -1674,6 +1679,7 @@ export class Lowering {
       }
       this.block = dispatch;
     });
+    if (this.snapshot.open) shareSlots(allKeys, suspensionsOf);
     this.afterYield(this.sentValue);
     this.end("ret", [this.const(false)]);
   }

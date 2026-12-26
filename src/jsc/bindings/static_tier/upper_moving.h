@@ -22,8 +22,8 @@ class UpperMover {
     if (tag >= SYMBOL_TAG) return;
     if (tag - OBJECT_TAG < 2) {
       if (!is_bodiless(o)) body((Body*)(o + 4));
-      if (!is_packed(o)) return;
-      const Declaration& d = declaration_for(o);
+      if (!has_fields(o)) return;
+      FieldRange d = range_of_fields(o);
       for (u32 k = 0; k < d.halves; k++) one(UNTYPED(R, o + d.start + 8 * d.values + 4 * k));
       values(o + d.start, d.values);
     } else if (tag - FUNCTION_TAG < 2) values(o + 24, INFO(o)->captures), body((Body*)(o + 4));

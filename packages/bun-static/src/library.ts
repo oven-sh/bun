@@ -15,7 +15,7 @@ export const PRELUDE = files(
   "prelude library regexp protocol host bigint node loop process files crypto text url collections",
 );
 export const OPEN_PRELUDE = files(
-  "objects library arrays generators traces iterators patterns proxies json weak host node events",
+  "objects library reactions arrays generators traces iterators patterns proxies json weak host node events",
   "open/",
 );
 

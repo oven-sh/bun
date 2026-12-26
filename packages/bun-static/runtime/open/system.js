@@ -482,14 +482,11 @@ function takeMirrored(o, key, d) {
 
 // Asynchronous context. It goes along with each message, as a frame of the engine's that stands for it.
 
-function inCurrentContext(job) {
-  const context = $c_dyn_context();
-  return context ? () => void ($c_dyn_enter(context), job()) : job;
-}
+const contextOfJob = () => $c_dyn_context();
 function runInOwnContext(job) {
   const outer = $c_dyn_context();
   try {
-    ($c_dyn_enter(undefined), (runningJob = job), job());
+    ($c_dyn_enter(undefined), (runningJob = job), callJob(job));
   } catch (error) {
     ($c_dyn_enter(firstContextOf($c_dyn_context())), report(error));
   } finally {
@@ -499,9 +496,7 @@ function runInOwnContext(job) {
 }
 const currentContext = () => $c_dyn_context();
 const enterContext = context => $c_dyn_enter(context);
-function noteContext(promise) {
-  if (promise.$$first) $c_dyn_pass_context(promise);
-}
+const noteContext = promise => $c_dyn_pass_context(promise);
 /** The two that stood for each other at the latest message. Only the side that runs changes its own. */
 let sharedContext, sharedFrame;
 /** The requests that find the one for the other carry neither. */

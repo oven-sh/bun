@@ -50,8 +50,8 @@ struct Sieve {
     for (R* next = start; P p = R_P(root); root = next < end ? *next++ : R(0)) {
       if (u32 tag = TAG(p); tag - OBJECT_TAG < 2) {
         if (!is_bodiless(p)) reach_body((Body*)(p + 4));
-        if (!is_packed(p)) continue;
-        const Declaration& d = declaration_for(p);
+        if (!has_fields(p)) continue;
+        FieldRange d = range_of_fields(p);
         for (u32 k = 0; k < d.halves; k++) reach(UNTYPED(R, p + d.start + 8 * d.values + 4 * k));
         reach_all(p + d.start, d.values);
       } else if (tag >= SYMBOL_TAG) {

@@ -9,7 +9,7 @@ static V part_try_fulfill(V promise, V value) { return has_shape(promise, shapes
 // As `then`, without its result.
 static V part_try_react(V promise, V fulfilled, V rejected) {
   if (!can_subscribe(promise)) return 0;
-  return subscribe(promise, box_of(parts.reaction, promise, 0ul, fulfilled, rejected, (V)context_handle)), boolean(true);
+  return subscribe_with(promise, reaction_with(0, fulfilled, rejected, context_handle)), boolean(true);
 }
 
 // Bytes

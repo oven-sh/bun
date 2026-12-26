@@ -738,9 +738,13 @@ for (const [name, [takes, run]] of Object.entries(FILE_FUNCTIONS)) {
     try {
       return afterTask(run(path, rest[0], rest[1]));
     } catch (error) {
-      const promise = afterTask().then(() => {
+      // The promise that `then` makes has no waiter.
+      const promise = newPromise();
+      const task = afterTask();
+      if (HAS_LEADS) noteLead(task, promise);
+      subscribe(task, () => {
         if (__open) noteNativeRejection(promise, error);
-        throw error;
+        rejectPromise(promise, error);
       });
       return promise;
     }

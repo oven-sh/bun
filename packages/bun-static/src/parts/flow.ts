@@ -308,7 +308,7 @@ export class Flow {
     // A bit for each slot: those that a block needs, and those that may have a reference at its end.
     const [busy, filled] = [0, 1].map(() => blocks.map(() => 0n));
     // The runtime fills as many.
-    this.frameSize = FRAME_KEYS.length + 3;
+    this.frameSize = FRAME_KEYS.length + 2;
     // steps.h expects the promise first, and only the first slots can be idle.
     const rank = ({ r }: Range) => (r === lowering.promise ? 2 : +idle.has(r));
     ranges.sort((a, b) => rank(b) - rank(a));

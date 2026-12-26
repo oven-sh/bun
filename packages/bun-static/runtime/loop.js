@@ -16,7 +16,6 @@ function noteLoadedStreams() {
   isInJob = __mentions.importsStreams;
 }
 if (!__inParts) noteLoadedStreams();
-const noteContext = () => {};
 /** While a top level awaits, timers run even if they are not referenced. A program in parts has several. */
 let topLevels = 0;
 let engineAwaits = false;
@@ -29,7 +28,10 @@ function finishTopLevel() {
 const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0));
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
-const runJob = job => void job();
+function runJob(job) {
+  "use inline";
+  __open ? callJob(job) : job();
+}
 
 function runInOwnContext(job) {
   if (!__open || !__mentions.context) return runJob(job);

@@ -92,8 +92,8 @@ struct Scout {
       for (u32 offset : o.tables) if (Table* t = offset ? TABLE((TableRef*)(p + offset)) : 0) add_table(t);
     } else if (tag - OBJECT_TAG < 2) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));
-      if (!is_packed(p)) return;
-      const Declaration& d = declaration_for(p);
+      if (!has_fields(p)) return;
+      FieldRange d = range_of_fields(p);
       add_all(p + d.start, d.values), add_all(p + d.start + 8 * d.values, d.halves, 4, WORD);
     } else if (tag - FUNCTION_TAG < 2) add_body((Body*)(p + 4)), add_all(p + 24, INFO(p)->captures);
     else if (tag == CELL_TAG) add_all(p + 8, LEN(p));

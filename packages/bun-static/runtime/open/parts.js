@@ -315,93 +315,7 @@ function recentPattern(source, flags) {
   return entry.$$pattern;
 }
 
-// Async generators, with their slots where steps.h expects them.
-const [IS_NEW, IS_WAITING, IS_BUSY, IS_DONE] = [0, 1, 2, 3];
-/** The current request is in the last three slots, and only later ones are in the list. */
-class AsyncGenerator {
-  constructor() {
-    this.$$frame = undefined;
-    this.$$requests = undefined;
-    this.$$phase = IS_NEW;
-    this.$$promise = undefined;
-    this.$$mode = 0;
-    this.$$given = undefined;
-  }
-  next(value) {
-    return requestOf(this, 0, value);
-  }
-  return(value) {
-    return requestOf(this, 1, value);
-  }
-  throw(error) {
-    return requestOf(this, 2, error);
-  }
-  [Symbol.asyncIterator]() {
-    return this;
-  }
-  $$request(mode, value) {
-    "use shared";
-    $needStack();
-    const promise = newPromise();
-    if (this.$$promise) $push((this.$$requests ??= []), { mode, value, promise });
-    else [this.$$promise, this.$$mode, this.$$given] = [promise, mode, value];
-    if (this.$$phase === IS_DONE || (this.$$phase === IS_NEW && mode)) this.$$drain();
-    else if (this.$$phase !== IS_BUSY) ((this.$$phase = IS_BUSY), $call(this.$$frame, undefined));
-    return promise;
-  }
-  /** Goes on to the next request, and returns the promise of this one. */
-  $$advance() {
-    "use shared";
-    const [promise, next] = [$c_dyn_promise_for(this.$$promise), this.$$requests && $shift(this.$$requests)];
-    if (!this.$$requests?.length) this.$$requests = undefined;
-    [this.$$promise, this.$$mode, this.$$given] = [next?.promise, next?.mode, next?.value];
-    return promise;
-  }
-  $$yield(value) {
-    fulfill(this.$$advance(), { value, done: false });
-    return !!this.$$promise || ((this.$$phase = IS_WAITING), false);
-  }
-  $$sent() {
-    if (this.$$mode === 2) throw this.$$given;
-    return this.$$given;
-  }
-  $$returns() {
-    return this.$$mode === 1;
-  }
-  $$finish(value) {
-    "use shared";
-    fulfill(this.$$advance(), { value, done: true });
-    this.$$drain();
-  }
-  $$fail(error) {
-    "use shared";
-    rejectPromise(this.$$advance(), error);
-    this.$$drain();
-  }
-  $$drain() {
-    "use shared";
-    this.$$frame = undefined;
-    while (this.$$promise && !this.$$returns()) {
-      const value = this.$$given;
-      this.$$mode
-        ? rejectPromise(this.$$advance(), value)
-        : fulfill(this.$$advance(), { value: undefined, done: true });
-    }
-    this.$$phase = this.$$promise ? IS_BUSY : IS_DONE;
-    if (!this.$$promise) return;
-    let given;
-    try {
-      given = toAwaited(this.$$given);
-    } catch (error) {
-      return this.$$fail(error);
-    }
-    const promise = given;
-    subscribe(promise, () =>
-      promise.$$state === FULFILLED ? this.$$finish(promise.$$value) : this.$$fail(rejectionOf(promise)),
-    );
-  }
-}
-/** It goes on running, whatever prototype it gets. */
+/** An async generator goes on running, whatever prototype it gets. */
 function keepRequests(o) {
   "use shared";
   if (!o.$$request) return;
@@ -487,11 +401,7 @@ function findLeads(first, watches) {
 }
 /** The last reaction of a promise that the loader watches. The next one takes its place. */
 const LEAD_MARK = () => {};
-function watchLeads(promise) {
-  const others = promise.$$first;
-  if (others === undefined) promise.$$first = LEAD_MARK;
-  else if (($is(others, "array") ? others[others.length - 1] : others) !== LEAD_MARK) addReaction(promise, LEAD_MARK);
-}
+const watchLeads = promise => $c_dyn_watch_leads(promise);
 const noteSpecies = o => void (o === Promise && $c_dyn_distrust_species());
 function clonePlainly(x, copies, depth) {
   const out = ($runtimeOnly(), $c_dyn_plain_copy(x));
@@ -499,9 +409,6 @@ function clonePlainly(x, copies, depth) {
   $call(MAP_SET, copies, x, out);
   return $c_dyn_clone_members(objectOnly(out), cloneOf, copies, depth + 1) ? out : copies;
 }
-// A promise keeps its shape, by which steps.h knows it: the reason is in place of the value, and several reactions are in a list.
-const rejectionOf = promise => promise.$$value;
-const setRejection = (promise, reason) => void $store(promise, "value", reason);
 /** Rejected promises, each with its context behind it. Most get a handler while they are here, and so keep their shape. */
 const rejectionContexts = [];
 function keepRejectionContext(promise) {
@@ -516,22 +423,6 @@ function attachRejectionContexts() {
       [promise.$$rejectedIn, hasRejectionContexts] = [$at(rejectionContexts, n + 1), true];
   }
   $truncate(rejectionContexts, 0);
-}
-function addReaction(promise, reaction) {
-  const others = promise.$$first;
-  if ($is(others, "array")) {
-    if (others[others.length - 1] === LEAD_MARK) ($pop(others), $push(jobs, announceLead));
-    $push(others, $any(reaction));
-  } else if (others === LEAD_MARK) ((promise.$$first = reaction), $push(jobs, announceLead));
-  else promise.$$first = $any([others, reaction]);
-}
-function settle(promise, state) {
-  promise.$$state = state;
-  noteContext(promise);
-  const reactions = promise.$$first;
-  promise.$$first = undefined;
-  if ($is(reactions, "array")) for (let i = 0; i < reactions.length; i++) $push(jobs, $at(reactions, i));
-  else if (reactions !== undefined) $push(jobs, reactions);
 }
 // The iterator helpers. See stages.h.
 const [STAGE_MAPS, STAGE_FILTERS, STAGE_FLATTENS, STAGE_TAKES, STAGE_DROPS] = [0, 1, 2, 3, 4];
@@ -566,7 +457,7 @@ let runningJob;
 function runJob(job) {
   const outer = runningJob;
   try {
-    ((runningJob = job), job());
+    ((runningJob = job), callJob(job));
   } finally {
     runningJob = outer;
   }
@@ -653,8 +544,8 @@ const HELPERS = [
   re => re.$$pattern.names,
   copyExcept,
   rejectPromise,
-  subscribe,
-  follow,
+  noteHandler,
+  fulfill,
   stepsFrom,
   iteratorResult,
   nameOfGroup,

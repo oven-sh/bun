@@ -78,7 +78,7 @@ struct DataComparison {
   }
 
   static std::span<Property> properties_of(Shape* s) { return { PROPERTIES(s), s->count }; }
-  static B is_ordinary(P o) { return TAG(o) == OBJECT_TAG && !struct_bits(o) && !(shape_of(o)->flags & (EXOTIC | BUILTIN)); }
+  static B is_ordinary(P o) { return TAG(o) == OBJECT_TAG && !is_packed(o) && !(shape_of(o)->flags & (EXOTIC | BUILTIN)); }
   static B is_builtin(R o) { return o && shape_of(R_P(o))->flags & BUILTIN; }
   static B has_only_slots(P o) { return std::ranges::all_of(properties_of(shape_of(o)), [](Property p) { return !p.key || is_hidden(p.key); }); }
   // -1 if it has anything else.

@@ -286,6 +286,7 @@ static void each_reference(P o, auto visit) {
   }
   if (Body* b = body_of(o); visit(b->proto), b->room) each(R_P(b->slots), SHAPE(b)->count);
   for (const Field& f : fields_of(o)) visit(value_in(o, f));
+  for (R half : halves_of_promise(o)) visit(half);
   if (is_function(P_V(o))) each(o + 24, INFO(o)->captures);
 }
 // The objects that only the tables keep alive. They may be most of the program's state, but the engine only has to know which of those in the tables

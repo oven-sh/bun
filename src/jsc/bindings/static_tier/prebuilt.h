@@ -51,7 +51,10 @@ template<typename Inner> static u64 digest_with(V v, Inner of_inner) {
   add(SHAPE(b)->flags & (CLOSED | READ_ONLY | PERMANENT));
   // A table has something else there.
   if (!verifies && !is_list(p)) add_value(b->proto);
-  for (u32 n = 0; b->room && n < SHAPE(b)->count; n++) {
+  if (is_promise(v)) add(marks_of(v) % STRUCT_BIAS);
+  B has_pair = is_promise(v) && marks_of(v) & IS_PAIR;
+  if (has_pair) add_value(own_reaction(v).target), add_value(own_reaction(v).detail);
+  for (u32 n = has_pair; b->room && n < SHAPE(b)->count; n++) {
     auto [key, flags] = PROPERTIES(SHAPE(b))[n];
     if (!key || flags & LAZY) continue;
     if (is_function(v) && (key == parts.name_key || key == parts.length_key || (key == REALM->prototype_key && (verifies || is_bare_prototype(SLOT(b, n), v))))) continue;

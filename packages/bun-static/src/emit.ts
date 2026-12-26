@@ -2626,6 +2626,7 @@ export class Emitter {
     const results_size = 8 * Math.max(1, ...[...STRUCTS.values()].map(words => words.length));
     const scratch = image.reserve(results_size);
     return {
+      jobs: plan.inference.snapshot.open ? image.address(plan.inference.snapshot.prelude("jobs")) : 0,
       realm: this.finishProgram(procedures),
       code: () =>
         linearize(

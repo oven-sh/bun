@@ -1717,6 +1717,7 @@ constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 #include "json.h"
 #include "formats.h"
 #include "boxes.h"
+#include "promises.h"
 #include "steps.h"
 #include "stages.h"
 #include "sealed.h"

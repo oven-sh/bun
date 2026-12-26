@@ -1,5 +1,7 @@
 // Functions of static_tier/dynamic.h that the prelude and open/lower.ts call. Their operands escape.
 
+import { HIDDEN } from "../scope";
+import type { Key } from "../snapshot";
 import type { Instr } from "../ssa";
 import * as T from "../types";
 import type { OpenInference } from "./infer";
@@ -16,6 +18,14 @@ const pure = (params: string, result: Result) => ({ params, result, runs: false 
 /** It may run a function. */
 const runs = (params: string, result: Result) => ({ params, result, runs: true });
 
+/** To the prelude, the marks of a promise are internal slots. See promises.ts. */
+export const [STATE, HANDLED, WAITER] = ["state", "handled", "ownWaiter"].map(name => HIDDEN + name);
+export const MARKED_SLOTS = new Map<Key, T.Type>([
+  [STATE, T.int(0, 2)],
+  [HANDLED, T.join(BOOLEAN(), T.int(1, 1))],
+  [WAITER, T.make(T.NULL)],
+]);
+
 export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_blank_handle: pure("", OBJECT),
   dyn_create: pure("v", OBJECT),
@@ -24,7 +34,27 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_first_key: pure("o", () => T.make(T.STR | T.UNDEF)),
   dyn_append_view: pure("ao", BOOLEAN),
   dyn_is_record: pure("v", BOOLEAN),
-  dyn_stamp: pure("oo", VOID),
+  dyn_promise: pure("oov", OBJECT),
+  dyn_make_promise: pure("oo", VOID),
+  dyn_settle: pure("viv", VOID),
+  dyn_subscribe: pure("vv", BOOLEAN),
+  dyn_follow: pure("vv", BOOLEAN),
+  dyn_follow_later: pure("vv", VOID),
+  dyn_follow_fulfilled: pure("v", BOOLEAN),
+  dyn_is_rejected: pure("v", BOOLEAN),
+  dyn_then: pure("vvvvv", BOOLEAN),
+  dyn_gathering: pure("vvvi", ANY),
+  dyn_count_items: pure("vi", BOOLEAN),
+  dyn_end_gathering: pure("v", ANY),
+  dyn_gather: pure("vvi", BOOLEAN),
+  dyn_pass_reaction: pure("vv", BOOLEAN),
+  dyn_watch_leads: pure("v", VOID),
+  dyn_job_marks: pure("v", () => T.int(0, 255)),
+  dyn_is_long_job: pure("v", BOOLEAN),
+  dyn_record_of: pure("vv", ANY),
+  dyn_record: pure("viv", VOID),
+  dyn_recorded: pure("vi", ANY),
+  dyn_react: runs("v", VOID),
   dyn_count_keys: pure("o", () => T.int(-1, T.MAX_LENGTH)),
   dyn_find_key: pure("vv", () => T.int(-33, 2 ** 29)),
   dyn_entry_steps: pure("ovv", (inference, i) => T.join(OBJECT(inference, i), VOID())),
@@ -129,6 +159,7 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_frames: pure("iviv", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_awaits: pure("vi", ({ any }) => any),
   dyn_leads: pure("v", ({ dynamic }) => T.instanceOf(dynamic.array)),
+  dyn_frames_above: pure("av", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames_text: pure("ai", () => T.make(T.STR)),
   dyn_sites: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_table: runs("iivvv", ANY),

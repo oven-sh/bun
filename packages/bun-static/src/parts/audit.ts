@@ -11,7 +11,7 @@ import { IDLE_SLOTS } from "../lower";
 import { INFO, KIND, TAG } from "../open/image";
 import { FUNCTIONS, RUNTIME } from "../runtime";
 import { TYPEOF } from "../types";
-import { annotations, headerOf, placesOf, structIn, type Struct } from "./annotations";
+import { annotations, headerOf, placesOf, structIn, typeOfHeader, type Struct } from "./annotations";
 import { MAY, type Known as Proven } from "./facts";
 import * as types from "./flow";
 import { CAPTURES } from "./lower";
@@ -387,8 +387,8 @@ class Audit extends Terms {
       (structIn: typeof guessedIn) =>
       (a: Term, { op, x }: Term, [o]: Term[]) =>
         op === "Const" &&
-        has(structIn(+x)) &&
-        headerOf(structIn(+x)!) === +x &&
+        has(structIn(typeOfHeader(+x))) &&
+        headerOf(structIn(typeOfHeader(+x))!) === +x &&
         a.op === "BitAnd" &&
         isConstant(a.args[1], 2 ** 31 - 1) &&
         fieldOf(a.args[0], o, 0);

@@ -93,8 +93,7 @@ export const explainGuesses = () =>
   ]);
 /** Declared or guessed, by number. */
 export const allStructs = () => [...(annotations?.structs ?? [undefined!]), ...guessed];
-export const guessedIn = (header: number): Struct | undefined =>
-  guessed[(header >> RUNTIME.STRUCT_SHIFT) - firstGuessed()];
+export const guessedIn = (type: number): Struct | undefined => guessed[(type >> RUNTIME.STRUCT_SHIFT) - firstGuessed()];
 export const guessedAs = (facts?: Facts) => byShape.get(facts?.shape!);
 export const guessedWithKeys = (keys: string[]) => byKeys.get(`${keys}`);
 /** Those that a use of the key is likely to meet. */

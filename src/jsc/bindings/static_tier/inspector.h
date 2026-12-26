@@ -334,10 +334,13 @@ public:
     }
     if (Body* b = (Body*)(o + (tag < ARRAY_TAG ? 4 : 16)); !is_bodiless(o) && (on.inside((P)(b + 1)), on.shape(b))) {
       on.value((P)&b->proto, b->proto);
-      if (b->room && on.storage((P)&b->slots, 8ul * SHAPE(b)->count, 8ul * (b->room >> 1), b->room & 1)) values(R_P(b->slots), SHAPE(b)->count);
+      B starts_with_pair = is_promise(P_V(o)) && kind_of_reaction(P_V(o)) & IS_PAIR && R_P(b->slots) == o + DETAIL_AT;
+      if (b->room && on.storage((P)&b->slots, 8ul * SHAPE(b)->count, 8ul * (b->room >> 1), b->room & 1)) values(R_P(b->slots) + 8 * starts_with_pair, SHAPE(b)->count - starts_with_pair);
     }
     if (is_packed(o) && (on.inside(o + declaration_for(o).size), declaration_for(o).rare)) on.value(rare_cell_in(o), UNTYPED(u32, rare_cell_in(o)));
     for (const Field& f : fields_of(o)) if (f.size) on.value(o + f.offset, value_in(o, f));
+    for (R& half : halves_of_promise(o)) on.value((P)&half, half);
+    if (is_promise(P_V(o)) && kind_of_reaction(P_V(o)) == ARRIVES) on.value(o + DETAIL_AT, own_reaction(P_V(o)).detail);
     if (is_function(P_V(o))) on.inside(o + 24 + 8ul * INFO(o)->captures), values(o + 24, INFO(o)->captures);
     constexpr u8 SIZES[] = { 8, 8, 1, 1, 1, 2, 2, 4, 4, 4, 8, 1, 1 };
     if (tag >= ARRAY_TAG && elements(SIZES[tag - ARRAY_TAG]) && tag < I8_TAG && on.list(o)) values(DATA(o), LEN(o));

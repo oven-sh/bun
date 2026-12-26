@@ -121,7 +121,18 @@ import {
 } from "./image";
 import { isDynamic, type OpenInference } from "./infer";
 import { CALLEE, RECEIVER, TARGET } from "./lower";
-import { DYNAMIC_NATIVES } from "./natives";
+import { DYNAMIC_NATIVES, MARKED_SLOTS } from "./natives";
+import {
+  addHandlers,
+  fulfill,
+  headerOfPromise,
+  INLINE_NATIVES,
+  isPromise,
+  readMarked,
+  subscribe,
+  writeMarked,
+} from "./promises";
+import { ownerOfSlot, ownersAmong } from "./slots";
 
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));
 const [COUNT, ARGUMENTS] = ENTRY.slice(2);
@@ -376,10 +387,11 @@ export class OpenEmitter extends Emitter {
     const keys = [FRAME_KEYS as Key[], code.keys ?? this.instance.frameKeys, this.#captures.get(callee)].find(keys =>
       keys?.includes(f.key),
     )!;
-    return place("V", object.code, 24 + 8 * this.#laidOut(keys).indexOf(f.key), "capture");
+    return place("V", object.code, 24 + 8 * this.#laidOut(keys).indexOf(ownerOfSlot(keys, f.key)), "capture");
   }
-  #laidOut(keys: Key[]) {
-    return isIdleKey(keys[FRAME_KEYS.length])
+  #laidOut(all: Key[]) {
+    const keys = ownersAmong(all);
+    return isIdleKey(keys[1]) || isIdleKey(keys[FRAME_KEYS.length])
       ? keys.filter(key => !isIdleKey(key) || this.plan.idleKeys.has(key))
       : keys;
   }
@@ -1057,12 +1069,23 @@ export class OpenEmitter extends Emitter {
   }
   /** As `dyn_create`, where that has settled on just as many slots for the heirs of this prototype. */
   #create(proto: Node, wanted: number) {
+    const { snapshot } = this.inference;
+    if (proto.op === "Const" && proto === this.#promisePrototype()) {
+      const { length } = Object.keys(snapshot.prelude("NEW_PROMISE"));
+      return this.#outlined("create_promise", "i", [proto], proto =>
+        ret(this.#cell(TAG.object, 20 + 8 * length, this.image.shape([]), proto, add(NEW, 20), length << 1)),
+      );
+    }
     if (this.#isCompact || this.hasParts) return native("dyn_create", proto);
     const room = Math.max(wanted, 2);
     return this.#outlined(`create${room}`, "i", [proto], proto => [
       this.#tryCreate(proto, room),
       ret(native("dyn_create", proto)),
     ]);
+  }
+  #promisePrototype() {
+    const { prototype } = this.inference.snapshot.prelude("Promise");
+    return this.inference.objects.has(prototype) && int(this.image.address(prototype));
   }
   #tryCreate(proto: Node, room: number) {
     // Its `expected`, below a `credit` that is full. With `has_plain_tag`, it is left to the runtime.
@@ -1093,9 +1116,19 @@ export class OpenEmitter extends Emitter {
     });
   }
   /** A native function whose usual case takes no call of the runtime. */
-  #quickNative(i: Instr, [a, b]: Value[]): Node | undefined {
+  #quickNative(i: Instr, args: Value[]): Node | undefined {
+    const [a, b, c] = args;
     if (i.x === "dyn_like") return this.#like(a, b.type.only);
+    if (i.x === "dyn_promise") return this.#promise(a, b.type.only, i.args[2].x);
+    if (i.x in INLINE_NATIVES)
+      return INLINE_NATIVES[i.x](
+        ...args.map((v, n) => (DYNAMIC_NATIVES[i.x].params[n] === "i" ? as(v, "i64") : boxed(v))),
+      );
     if (this.hasParts) return;
+    const jobs = () => int(this.image.address(this.inference.snapshot.prelude("jobs")));
+    if (i.x === "dyn_subscribe") return subscribe(jobs(), boxed(a), boxed(b));
+    if (i.x === "dyn_then") return addHandlers(args.map(boxed), this.isKind(c, "function"));
+    if (i.x === "dyn_settle" && i.args[1].op === "const" && !i.args[1].x) return fulfill(jobs(), boxed(a), boxed(c));
     if (i.x === "dyn_instance") return this.#instanceFor(boxed(a), this.#roomFor(i));
     if (i.x === "dyn_create" && a.type.cls.length) return this.#create(boxed(a), this.#roomFor(i));
     if (i.x !== "dyn_prototype" || this.#isCompact) return;
@@ -1143,6 +1176,29 @@ export class OpenEmitter extends Emitter {
       ),
       values.map((value, n) => store(word(NEW, 20 + 8 * n, "V"), boxed(this.literal(value)))),
       NEW,
+    );
+  }
+  /** As `promise_with`. A waiter is behind the first slot, so there is none if the model has more. */
+  #promise(prototype: Value, model: object, hasWaiter: boolean) {
+    const { length } = Object.keys(model);
+    const [header, size] = [headerOfPromise(hasWaiter), 20 + 8 * length + 4 * +hasWaiter];
+    return seq(
+      this.#cell(header, size, this.#shapeOf(model), boxed(prototype), add(NEW, 20), length << 1),
+      Array.from({ length }, (_, n) => store(word(NEW, 20 + 8 * n, "V"), 0)),
+      hasWaiter && store(word(NEW, size - 4), 0),
+      NEW,
+    );
+  }
+  #marked(i: Instr, o: Node, value: Value): Code {
+    if (i.op === "has") return this.made(isPromise(o), "B");
+    const key = keyOf(i.args[1])!;
+    if (i.op === "set") return writeMarked(o, key, boxed(value), this.trap("this promise"));
+    return readMarked(
+      o,
+      key,
+      v => this.#found(v),
+      n => this.madeNumber(n, "i64"),
+      x => this.result(this.literal(x)),
     );
   }
   #isLike(object: Value, model: object) {
@@ -1264,6 +1320,7 @@ export class OpenEmitter extends Emitter {
         );
     }
     if (!i.dynamic) return super.operation(i);
+    if (/^(get|set|has)$/.test(i.op) && MARKED_SLOTS.has(keyOf(i.args[1])!)) return this.#marked(i, boxed(a), c);
     switch (i.op) {
       case "get":
         return this.#get(i, a, b);

@@ -176,12 +176,11 @@ const answerWithItem = (generator, value) => generator.$$yield(value);
 const answerWithResult = (generator, value) => generator.$$finish(value);
 const answerWithError = (generator, error) => generator.$$fail(error);
 function requestedMode(generator) {
-  if (__inParts) return generator.$$mode;
   // A loop may have offered its job to this generator, and no other may take that.
-  takeStep();
-  return generator.$$oldest().mode;
+  if (!__inParts) takeStep();
+  return generator.$$mode;
 }
-const requestedValue = generator => (__inParts ? generator.$$given : generator.$$oldest().value);
+const requestedValue = generator => generator.$$given;
 
 const TYPEOF_NAMES = ["undefined", "boolean", "number", "string", "symbol", "bigint", "function", "object"];
 /** As a Frame of static_tier/frames.h has it. */

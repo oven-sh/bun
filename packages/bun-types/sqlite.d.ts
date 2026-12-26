@@ -48,6 +48,14 @@ declare module "bun:sqlite" {
     create?: boolean | undefined;
 
     /**
+     * Create missing parent directories for a database file. Applies to filesystem paths only.
+     * Throws a `TypeError` if the open mode does not allow creating the database.
+     *
+     * @default false
+     */
+    createPath?: boolean | undefined;
+
+    /**
      * Open the database as read-write
      *
      * Equivalent to {@link constants.SQLITE_OPEN_READWRITE}

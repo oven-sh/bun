@@ -120,6 +120,7 @@ interface SQLiteConnectionInfo {
   filename: string;
   readonly?: boolean;
   create?: boolean;
+  createPath?: boolean;
   safeIntegers?: boolean;
   strict?: boolean;
   onconnect?: (err: Error | null) => void;
@@ -144,7 +145,7 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
     super();
     this.connectionInfo = connectionInfo;
 
-    const { filename, readonly, create, safeIntegers, strict, onconnect } = {
+    const { filename, readonly, create, createPath, safeIntegers, strict, onconnect } = {
       __proto__: null,
       ...connectionInfo,
     } as unknown as SQLiteConnectionInfo;
@@ -155,11 +156,12 @@ class SQLiteAdapter extends SQLDialect implements DatabaseAdapter<Database, Data
         filename,
         // Read-only wins over `create` and `readwrite`. Else a file that is not there is made, unless `create` is false.
         (readonly
-          ? { __proto__: null, readonly: true, safeIntegers, strict }
+          ? { __proto__: null, readonly: true, createPath, safeIntegers, strict }
           : {
               __proto__: null,
               readwrite: true,
               create: create !== false,
+              createPath,
               safeIntegers,
               strict,
             }) as unknown as ConstructorParameters<BunSQLite["Database"]>[1],

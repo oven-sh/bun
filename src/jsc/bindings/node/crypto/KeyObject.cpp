@@ -36,6 +36,23 @@
 #include "BunString.h"
 #include "BunProcess.h"
 
+std::span<const uint8_t> KeyObjectData::uncompressedPublicPoint()
+{
+    WTF::Locker locker { m_publicPointLock };
+    if (m_publicPoint.isEmpty()) {
+        const EC_KEY* ec = asymmetricKey;
+        const EC_GROUP* group = ncrypto::ECKeyPointer::GetGroup(ec);
+        const EC_POINT* point = ncrypto::ECKeyPointer::GetPublicKey(ec);
+        if (!group || !point)
+            return {};
+        WTF::FixedVector<uint8_t> bytes(EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, nullptr));
+        if (bytes.isEmpty() || !EC_POINT_point2oct(group, point, POINT_CONVERSION_UNCOMPRESSED, bytes.mutableSpan().data(), bytes.size(), nullptr))
+            return {};
+        m_publicPoint = WTF::move(bytes);
+    }
+    return m_publicPoint.span();
+}
+
 namespace Bun {
 
 using namespace Bun;
@@ -230,16 +247,10 @@ JSC::JSValue KeyObject::exportJwkEcKey(JSC::JSGlobalObject* lexicalGlobalObject,
     const EC_KEY* ec = pkey;
     ASSERT(ec);
 
-    const auto pub = ncrypto::ECKeyPointer::GetPublicKey(ec);
     const auto group = ncrypto::ECKeyPointer::GetGroup(ec);
 
-    int degree_bits = EC_GROUP_get_degree(group);
-    int degree_bytes = (degree_bits / CHAR_BIT) + (7 + (degree_bits % CHAR_BIT)) / 8;
-
-    auto x = ncrypto::BignumPointer::New();
-    auto y = ncrypto::BignumPointer::New();
-
-    if (!EC_POINT_get_affine_coordinates(group, pub, x.get(), y.get(), nullptr)) {
+    auto point = m_data->uncompressedPublicPoint();
+    if (point.empty()) {
         throwCryptoError(lexicalGlobalObject, scope, ERR_get_error(),
             "Failed to get elliptic-curve point coordinates");
         return {};
@@ -253,6 +264,14 @@ JSC::JSValue KeyObject::exportJwkEcKey(JSC::JSGlobalObject* lexicalGlobalObject,
         vm,
         Identifier::fromString(vm, ktyKey),
         commonStrings.jwkEcString());
+
+    int degree_bytes = point.size() / 2;
+    ncrypto::BignumPointer x(point.subspan(1).data(), degree_bytes);
+    ncrypto::BignumPointer y(point.last(degree_bytes).data(), degree_bytes);
+    if (!x || !y) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
 
     setEncodedValue(lexicalGlobalObject, scope, jwk, commonStrings.jwkXString(), x.get(), degree_bytes);
     RETURN_IF_EXCEPTION(scope, {});
@@ -425,28 +444,22 @@ JSC::JSValue KeyObject::exportRaw(JSC::JSGlobalObject* globalObject, JSC::ThrowS
 
     if (format == ncrypto::EVPKeyPointer::PKFormatType::RawPublic) {
         if (id == EVP_PKEY_EC) {
-            const EC_KEY* ec = pkey;
-            const EC_GROUP* group = ncrypto::ECKeyPointer::GetGroup(ec);
-            const EC_POINT* point = ncrypto::ECKeyPointer::GetPublicKey(ec);
-            if (group == nullptr || point == nullptr) {
+            auto point = m_data->uncompressedPublicPoint();
+            if (point.empty()) {
                 ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to get raw public key"_s);
                 return {};
             }
-            point_conversion_form_t form = static_cast<point_conversion_form_t>(ecPointForm);
-            size_t len = EC_POINT_point2oct(group, point, form, nullptr, 0, nullptr);
-            if (len == 0) {
-                ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to get raw public key"_s);
-                return {};
-            }
-            auto buf = ncrypto::DataPointer::Alloc(len);
+            bool isCompressed = ecPointForm == POINT_CONVERSION_COMPRESSED;
+            auto buf = ncrypto::DataPointer::Alloc(isCompressed ? 1 + point.size() / 2 : point.size());
             if (!buf) {
                 throwOutOfMemoryError(globalObject, scope);
                 return {};
             }
-            if (EC_POINT_point2oct(group, point, form, static_cast<unsigned char*>(buf.get()), len, nullptr) == 0) {
-                ERR::CRYPTO_OPERATION_FAILED(scope, globalObject, "Failed to get raw public key"_s);
-                return {};
-            }
+            auto* bytes = static_cast<uint8_t*>(buf.get());
+            memcpy(bytes, point.data(), buf.size());
+            // SEC 1, section 2.3.3: the first byte carries the parity of y.
+            if (isCompressed)
+                bytes[0] = POINT_CONVERSION_COMPRESSED | (point.back() & 1);
             return dataPointerToBuffer(globalObject, scope, WTF::move(buf));
         }
 
@@ -970,7 +983,7 @@ JSValue KeyObject::toCryptoKey(JSGlobalObject* lexicalGlobalObject, ThrowScope& 
     auto algorithm = WebCore::convert<WebCore::IDLUnion<WebCore::IDLObject, WebCore::IDLDOMString>>(*lexicalGlobalObject, algorithmValue);
     RETURN_IF_EXCEPTION(scope, {});
     bool extractable = extractableValue.toBoolean(lexicalGlobalObject);
-    auto keyUsages = WebCore::convert<WebCore::IDLSequence<WebCore::IDLEnumeration<WebCore::CryptoKeyUsage>>>(*lexicalGlobalObject, keyUsagesValue);
+    auto keyUsages = WebCore::convertKeyUsages(*lexicalGlobalObject, keyUsagesValue);
     RETURN_IF_EXCEPTION(scope, {});
     auto usagesBitmap = WebCore::SubtleCrypto::toCryptoKeyUsageBitmap(keyUsages);
 

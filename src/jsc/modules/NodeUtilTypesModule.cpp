@@ -1,4 +1,5 @@
 #include "BunClientData.h"
+#include "DenseArrayElements.h"
 #include "GeneratedResolveMessage.h"
 #include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
@@ -225,7 +226,7 @@ static bool partialBufferContentsEquiv(JSC::JSGlobalObject* globalObject, JSC::T
     if (actualResult != ByteSpanResult::Ok || expectedResult != ByteSpanResult::Ok || actualType != expectedType)
         return false;
 
-    if (equalSpans(actual, expected))
+    if (expected.empty() || spanHasPrefix(actual, expected))
         return true;
 
     bool result;
@@ -348,9 +349,14 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
     // getOwnNonIndexPropertyNames skips integer indexes at the source (no per-element Identifier
     // for typed arrays). Array/typed-array `length` is non-enumerable/prototype so neither appears.
     JSC::PropertyNameArrayBuilder names(vm, JSC::PropertyNameMode::StringsAndSymbols, JSC::PrivateSymbolMode::Exclude);
-    expectedObject->getOwnNonIndexPropertyNames(globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
+    if (expectedObject->isProxy()) [[unlikely]]
+        expectedObject->methodTable()->getOwnPropertyNames(expectedObject, globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
+    else
+        expectedObject->getOwnNonIndexPropertyNames(globalObject, names, JSC::DontEnumPropertiesMode::Exclude);
     RETURN_IF_EXCEPTION(scope, false);
     for (size_t i = 0; i < names.size(); i++) {
+        if (JSC::parseIndex(names[i]))
+            continue;
         bool equal = ownEnumerableThenCompare(globalObject, gcBuffer, cycles, scope, actualObject, expectedObject, names[i]);
         RETURN_IF_EXCEPTION(scope, false);
         if (!equal)
@@ -362,7 +368,7 @@ static bool nonIndexObjectSubset(JSC::JSGlobalObject* globalObject, JSC::MarkedA
 // Empty for a hole.
 static ALWAYS_INLINE JSValue getElementOrEmpty(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, JSC::JSObject* array, uint64_t index)
 {
-    if (JSValue element = array->tryGetIndexQuickly(index)) [[likely]]
+    if (JSValue element = Bun::tryGetElementQuickly(array, index)) [[likely]]
         return element;
     JSValue element = array->getIndex(globalObject, index);
     RETURN_IF_EXCEPTION(scope, {});
@@ -423,6 +429,8 @@ static bool arraySubsequence(JSC::JSGlobalObject* globalObject, JSC::MarkedArgum
     RETURN_IF_EXCEPTION(scope, false);
     if (expectedLength > actualLength)
         return false;
+    if (Bun::identicalPrefixLength(actualObject, expectedObject) == expectedLength)
+        return nonIndexObjectSubset(globalObject, gcBuffer, cycles, scope, actual, expected);
 
     uint64_t actualPos = 0;
     for (uint64_t i = 0; i < expectedLength; i++) {
@@ -771,14 +779,19 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
     if (actualIsView || expectedIsView) {
         if (actualIsView != expectedIsView || actualType != expectedType)
             return false;
-        bool contents = partialBufferContentsEquiv(globalObject, scope, actual, expected);
+        auto* actualView = uncheckedDowncast<JSC::JSArrayBufferView>(actual.asCell());
+        auto* expectedView = uncheckedDowncast<JSC::JSArrayBufferView>(expected.asCell());
+        // node reads byteLength first, which throws for such a DataView and is 0 for such a typed array.
+        if (actualType == JSC::DataViewType && (actualView->isOutOfBounds() || expectedView->isOutOfBounds())) [[unlikely]] {
+            throwTypeError(globalObject, scope, "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer"_s);
+            return false;
+        }
+        bool contents = actualView->length() ? partialBufferContentsEquiv(globalObject, scope, actual, expected) : !expectedView->length();
         RETURN_IF_EXCEPTION(scope, false);
         if (!contents)
             return false;
-        if (actualType == JSC::DataViewType)
-            return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
         // node also matches expected's own enumerable non-index properties
-        // on typed arrays; index keys stay with the contents containment.
+        // on every view; index keys stay with the contents containment.
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, nonIndexObjectSubset);
     }
 

@@ -29,3 +29,50 @@ extern "C" void Bun__ensureICUDefaultLocale()
 }
 
 #endif
+
+#if !OS(WINDOWS)
+
+#include <wtf/Language.h>
+#include <wtf/text/StringBuilder.h>
+
+// The language, script and region of `language[_script][_territory][.codeset][@modifier]`. Empty for C, POSIX and what is no locale.
+static String languageTagOfPOSIXLocale(StringView locale)
+{
+    locale = locale.left(std::min<size_t>({ locale.find('.'), locale.find('@'), locale.length() }));
+    StringBuilder tag;
+    auto takeSubtag = [&](unsigned length, bool (*isAllowed)(char16_t)) {
+        if (locale.length() < length || (locale.length() > length && locale[length] != '_' && locale[length] != '-'))
+            return false;
+        for (unsigned i = 0; i < length; i++) {
+            if (!isAllowed(locale[i]))
+                return false;
+        }
+        tag.append(tag.isEmpty() ? ""_s : "-"_s, locale.left(length));
+        locale = locale.substring(length + 1);
+        return true;
+    };
+    if (!takeSubtag(2, isASCIILower) && !takeSubtag(3, isASCIILower))
+        return {};
+    takeSubtag(4, isASCIIAlpha);
+    if (!takeSubtag(2, isASCIIAlpha))
+        takeSubtag(3, isASCIIDigit);
+    return tag.toString();
+}
+
+// Node's default locale is ICU's. Asking ICU for it here would page ICU in at every start.
+extern "C" void Bun__useLocaleOfEnvironment()
+{
+    for (const char* name : { "LC_ALL", "LC_MESSAGES", "LANG" }) {
+        const char* value = getenv(name);
+        if (!value || !*value)
+            continue;
+        String tag = languageTagOfPOSIXLocale(StringView::fromLatin1(value));
+        // In these JSC makes a dotless i of "I".toLocaleLowerCase(). V8 gives "i", so code that calls it on identifiers works in Node.
+        bool hasDotlessI = tag == "tr"_s || tag == "az"_s || tag.startsWith("tr-"_s) || tag.startsWith("az-"_s);
+        if (!tag.isEmpty() && !hasDotlessI)
+            WTF::overrideUserPreferredLanguages({ tag });
+        return;
+    }
+}
+
+#endif

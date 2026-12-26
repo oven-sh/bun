@@ -1,9 +1,10 @@
 //! <https://encoding.spec.whatwg.org/#interface-textencoder>
 #![forbid(unsafe_code)]
 
+use bun_core::node_module_flags::pretends_to_be_node;
 use bun_core::strings::{self, CodeUnits};
 use bun_jsc::bindgen::{BufferSource, JsHeap, JsLocal, JsScope, Result};
-use bun_jsc::{JSArrayBufferView, JSString, JsResult};
+use bun_jsc::{JSArrayBufferView, JSString, JSType, JsError, JsResult};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 use crate::generated_bindgen::text_encoder::{
@@ -16,6 +17,12 @@ const SHORT_LENGTH: usize = 64;
 
 fn copy<'a>(heap: &JsHeap<'a>, bytes: &[u8]) -> JsResult<Bytes<'a>> {
     heap.create_uint8_array_with(bytes.len(), |mut to| to.append(bytes))
+}
+
+#[cold]
+fn not_a_uint8_array(cx: &mut JsScope<'_>, destination: JsLocal<'_>) -> JsError {
+    let expected = "an instance of Uint8Array";
+    (cx.global()).throw_invalid_argument_type_value2("dest", expected, destination.to_js())
 }
 
 fn encode_latin1<'a>(heap: &JsHeap<'a>, latin1: &[u8]) -> JsResult<Bytes<'a>> {
@@ -110,6 +117,9 @@ impl TextEncoder {
     ) -> Result<'a, JsLocal<'a>> {
         cx.heap.check_termination()?;
         let source = to_string(cx, source)?.view(&cx.heap)?;
+        if destination.to_js().js_type_loose() != JSType::Uint8Array && pretends_to_be_node() {
+            return Err(not_a_uint8_array(cx, destination).into());
+        }
         let Some(destination) = destination.downcast::<JSArrayBufferView>() else {
             return Err(cx.heap.type_error(format_args!("Expected Uint8Array")));
         };

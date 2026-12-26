@@ -358,6 +358,43 @@ static RESOLVER_MUTEX: Mutex = Mutex::new();
 static BIN_FOLDERS: bun_threading::Guarded<BoundedArray<&'static [u8], 128>> =
     bun_threading::Guarded::new(BoundedArray::new());
 
+/// <https://nodejs.org/api/modules.html#loading-from-the-global-folders>, without `NODE_PATH`.
+pub fn global_folders() -> impl Iterator<Item = Vec<u8>> {
+    let home = bun_core::env_var::HOME
+        .get()
+        .filter(|_| bun_core::env_var::node_trusts_environment());
+    let exe = bun_core::self_exe_path()
+        .ok()
+        .and_then(|it| bun_paths::dirname(it.as_bytes()));
+    let lib = if cfg!(windows) {
+        "lib/node"
+    } else {
+        "../lib/node"
+    };
+    [
+        (home, ".node_modules"),
+        (home, ".node_libraries"),
+        (exe, lib),
+    ]
+    .into_iter()
+    // All three depend on how the caller started the process.
+    .filter(|_| bun_core::env_var::is_trusted())
+    .filter_map(|(base, folder)| {
+        let base = base.filter(|it| bun_paths::is_absolute(it))?;
+        let path: bun_paths::Path = bun_paths::Path::resolve(&[base, folder.as_bytes()]);
+        Some(path.to_vec())
+    })
+}
+
+fn has_global_paths() -> bool {
+    bun_core::node_module_flags::GLOBAL_SEARCH_PATHS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+fn node_path_folders(node_path: &[u8]) -> impl Iterator<Item = std::borrow::Cow<'_, [u8]>> {
+    strings::tokenize(node_path, if cfg!(windows) { b";" } else { b":" })
+        .map(|path| bun_sys::typed_spelling(bun_core::top_level_dir(), path, from_portable_rooted))
+}
+
 pub struct Resolver<'a> {
     pub opts: options::BundleOptions,
     pub log: &'a bun_ast::Log,
@@ -472,6 +509,8 @@ pub struct Resolver<'a> {
 
     /// The importer is a file that the executable loaded from disk, so files on disk take precedence over compiled ones.
     pub resolves_for_code_from_disk: bool,
+    /// During `Module._findPath()`, whose caller lists the folders.
+    pub skips_global_folders: bool,
 
     /// Folders of packages that such importers requested by name: second instances of compiled packages.
     packages_of_code_from_disk: Vec<Box<[u8]>>,
@@ -602,6 +641,7 @@ impl<'a> Resolver<'a> {
             // never carried across worker init.
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            skips_global_folders: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
             folder_versions: bun_collections::StringHashMap::new(),
@@ -806,6 +846,7 @@ impl<'a> Resolver<'a> {
             ignores_preserve_symlinks_main: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
+            skips_global_folders: false,
             packages_of_code_from_disk: Vec::new(),
             packages_not_in_executable: bun_collections::StringHashMap::new(),
             folder_versions: bun_collections::StringHashMap::new(),
@@ -1324,13 +1365,15 @@ impl<'a> Resolver<'a> {
             _ => options::ExtOrder::DefaultDefault,
         };
 
-        if FeatureFlags::TRACING {
+        // `elapsed` is only printed at this level.
+        let is_timed = FeatureFlags::TRACING && this.log.level.get().at_least(bun_ast::Level::Info);
+        if is_timed {
             this.timer.reset();
         }
 
         // The tracing-elapsed accumulation fires on EVERY return path.
         let mut traced = scopeguard::guard(this, |this| {
-            if FeatureFlags::TRACING {
+            if is_timed {
                 this.elapsed += this.timer.read();
             }
         });
@@ -2520,6 +2563,9 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::bust_dir_cache`], unless the folder has the same entries as at the last call.
     pub fn bust_dir_cache_if_changed(&mut self, path: &[u8]) -> bool {
+        if strings::contains_char(path, 0) {
+            return false;
+        }
         let path = bun_paths::without_trailing_sep(path);
         self.note_folder_version(path) && self.bust_dir_cache(path)
     }
@@ -2635,6 +2681,7 @@ impl<'a> Resolver<'a> {
     ) -> bool {
         if specifier.starts_with(b"#")
             || strings::contains_char(specifier, 0)
+            || strings::contains_char(source_dir, 0)
             || !is_package_path(specifier)
             || !bun_paths::is_absolute(source_dir)
         {
@@ -2650,15 +2697,12 @@ impl<'a> Resolver<'a> {
         let source_dir = &bun_paths::Path::resolve(&[self.fs().top_level_dir(), source_dir]);
         let source_dir = bun_paths::without_trailing_sep(source_dir);
         let Some(folder) = self.find_folder_with_package(source_dir, name) else {
-            return false;
+            return self.bust_dir_cache_of_new_global_package(name, &path, kind);
         };
         let package = bun_paths::Path::resolve(&[folder, b"node_modules", name]);
         let requested = bun_paths::Path::resolve(&[folder, b"node_modules", &path]);
         if self.finds_package_folder(source_dir, folder, package.as_bytes()) {
-            // It may have been read while it was being installed.
-            return self.bust_dir_cache_of_new_main_file(&requested)
-                | self.bust_dir_cache_of_new_file_of_package(&package, &requested)
-                | self.bust_dir_cache_if_changed(&package);
+            return self.bust_dir_cache_of_known_package(&package, &requested);
         }
         let modules = bun_paths::Path::resolve(&[folder, b"node_modules"]);
         let around = || {
@@ -2681,6 +2725,78 @@ impl<'a> Resolver<'a> {
             busted |= self.bust_dir_cache(it);
         }
         busted
+    }
+
+    /// It may have been read while it was being installed.
+    fn bust_dir_cache_of_known_package(&mut self, package: &[u8], requested: &[u8]) -> bool {
+        self.bust_dir_cache_of_new_main_file(requested)
+            | self.bust_dir_cache_of_new_file_of_package(package, requested)
+            | self.bust_dir_cache_if_changed(package)
+    }
+
+    /// [`Self::bust_dir_cache_of_new_package`] for `NODE_PATH` and the global folders.
+    fn bust_dir_cache_of_new_global_package(
+        &mut self,
+        name: &[u8],
+        path: &[u8],
+        kind: ast::ImportKind,
+    ) -> bool {
+        let cwd = bun_core::top_level_dir();
+        // `load_package` has just asked the disk for a scoped package in `NODE_PATH`.
+        let node_path = match name.starts_with(b"@") {
+            true => b"",
+            false => self.searched_node_path(),
+        };
+        let global_folders = self.searched_global_folders(kind).iter().map(Into::into);
+        let mut busted = false;
+        for folder in node_path_folders(node_path).chain(global_folders) {
+            let package = bun_paths::Path::resolve(&[cwd, &folder, name]);
+            if self.dir_cache.get(&package).is_some() {
+                // Probing for an optional file of a package stays free of system calls.
+                if path != name {
+                    break;
+                }
+                busted |= self.bust_dir_cache_of_known_package(&package, &package);
+            } else if bun_sys::directory_exists_at(FD::cwd(), &package).unwrap_or(false)
+                && self.is_dir_cache_outdated(&package)
+            {
+                let requested = bun_paths::Path::resolve(&[cwd, &folder, path]);
+                // The first folder that is known has a listing without the new one, which can be a link.
+                for it in bun_paths::ancestors(&requested) {
+                    let is_known = it.len() < package.len() && self.dir_cache.get(it).is_some();
+                    busted |= self.bust_dir_cache(it);
+                    if is_known {
+                        break;
+                    }
+                }
+            }
+        }
+        busted
+    }
+
+    fn searched_node_path(&self) -> &'a [u8] {
+        let is_node = self.is_for_runtime && bun_core::node_module_flags::pretends_to_be_node();
+        (self.env_loader())
+            .and_then(|env| env.get(b"NODE_PATH"))
+            .filter(|_| has_global_paths() || !is_node)
+            .unwrap_or(b"")
+    }
+
+    fn searched_global_folders(&self, kind: ast::ImportKind) -> &'static [Vec<u8>] {
+        // Looked for once, unlike in Node.js: they rarely exist, and every failed require() gets here.
+        static GLOBAL_FOLDERS: std::sync::LazyLock<Vec<Vec<u8>>> = std::sync::LazyLock::new(|| {
+            global_folders()
+                .filter(|path| bun_sys::exists(path))
+                .collect()
+        });
+        let is_searched = has_global_paths()
+            && self.is_for_runtime
+            && !self.skips_global_folders
+            && matches!(
+                kind,
+                ast::ImportKind::Require | ast::ImportKind::RequireResolve
+            );
+        if is_searched { &GLOBAL_FOLDERS } else { &[] }
     }
 
     /// The nearest folder around `source_dir` where the disk has the package in `node_modules`.
@@ -3022,15 +3138,10 @@ impl<'a> Resolver<'a> {
 
         // try resolve from `NODE_PATH`
         // https://nodejs.org/api/modules.html#loading-from-the-global-folders
-        let node_path: &[u8] = this
-            .env_loader()
-            .and_then(|env| env.get(b"NODE_PATH"))
-            .unwrap_or(b"");
+        let node_path = this.searched_node_path();
         if !node_path.is_empty() {
-            let delim = if cfg!(windows) { b';' } else { b':' };
-            for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
-                let cwd = bun_core::top_level_dir();
-                let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
+            let cwd = bun_core::top_level_dir();
+            for path in node_path_folders(node_path) {
                 // The cache would go on missing a scope that the running program installs.
                 let is_missing = |name: &[u8]| {
                     if this.care_about_path_attributes || !name.starts_with(b"@") {
@@ -3068,6 +3179,12 @@ impl<'a> Resolver<'a> {
                 if let Some(status) = status {
                     return status;
                 }
+            }
+        }
+
+        for folder in this.searched_global_folders(kind) {
+            if let Some(status) = this.try_to_resolve_package([folder, b""], &query, out) {
+                return status;
             }
         }
 
@@ -3685,6 +3802,18 @@ impl<'a> Resolver<'a> {
         key: &[u8],
         out: &mut MatchResult,
     ) -> MatchStatus {
+        use crate::package_json::Status;
+        if self.is_for_runtime
+            && bun_core::node_module_flags::pretends_to_be_node()
+            && esm_resolution.status == Status::ExactEndsWithStar
+            && strings::contains(key, b"//")
+        {
+            self.findings.double_slash_warning.get_or_insert_with(|| {
+                crate::node_error::double_slash_warning(package_json, key, &esm_resolution.path)
+            });
+            // No extension is guessed for it.
+            esm_resolution.status = Status::Exact;
+        }
         let status = self.load_esm_resolution(
             &mut esm_resolution,
             abs_package_path,
@@ -4076,7 +4205,26 @@ impl<'a> Resolver<'a> {
         package_id: Option<Install::PackageID>,
         last: Option<&'static PackageJSON>,
     ) -> Option<&'static PackageJSON> {
-        use crate::package_json::{IncludeDependencies, IncludeScripts};
+        use crate::package_json::{IncludeDependencies, IncludeScripts, ParseOptions};
+        let depends_on_lockfile =
+            ALLOW_DEPENDENCIES && (package_id.is_some() || self.package_manager.is_some());
+        let options = (last.is_some() && !depends_on_lockfile).then(|| {
+            Box::new(ParseOptions {
+                includes_dependencies: ALLOW_DEPENDENCIES,
+                includes_scripts: self.care_about_scripts,
+                main_fields: self.opts.main_fields.clone(),
+                log_level: self.log.level.get(),
+            })
+        });
+        if let (Some(last), Some(options)) = (last, &options)
+            && last.reusable_with.get() == Some(options)
+            && crate::cache::Fs::read_file_and_close(last.source.path.text, dirname_fd)
+                .is_ok_and(|contents| *contents == *last.source_contents)
+        {
+            return Some(last);
+        }
+        let logged_before = self.log.msgs.len();
+
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
         // gates one branch).
@@ -4107,10 +4255,22 @@ impl<'a> Resolver<'a> {
         };
         let pkg = pkg?;
 
-        Some(match last {
+        let pkg = match last {
             Some(last) if last.is_same_as(&pkg) => last,
             _ => intern_package_json(pkg),
-        })
+        };
+        // One that has logged is parsed again: its warnings are the notes of the error.
+        if let Some(options) = options
+            && self.log.msgs.len() == logged_before
+            && !(pkg.exports.iter().chain(&pkg.imports)).any(|map| map.is_cut_off)
+            // How an absolute target is spelled depends on which files exist.
+            && !(pkg.main_fields.values().iter())
+                .chain(pkg.browser_map.values())
+                .any(|target| bun_paths::is_absolute(target))
+        {
+            pkg.reusable_with.get_or_init(|| options);
+        }
+        Some(pkg)
     }
 
     fn dir_info_cached(&mut self, path: &[u8]) -> crate::CrateResult<Option<DirInfoRef>> {
@@ -5291,6 +5451,8 @@ impl<'a> Resolver<'a> {
                     }
 
                     out.package_json = out.package_json.or(package_json);
+                    this.findings.package_with_legacy_main =
+                        package_json.filter(|_| key == b"main");
                     return MatchStatus::Success;
                 }
             }
@@ -5302,6 +5464,7 @@ impl<'a> Resolver<'a> {
             .is_success()
         {
             out.package_json = out.package_json.or(package_json);
+            this.findings.package_with_legacy_main = package_json;
             if kind.is_common_js() {
                 this.findings.package_with_invalid_main =
                     package_json.filter(|it| !it.main().is_empty());

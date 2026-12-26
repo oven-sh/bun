@@ -1030,3 +1030,53 @@ describe.skipIf(isWindows)("a byte of a mapped file can change during write()", 
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
 });
+
+it.concurrent("short decoded strings count towards the next collection", async () => {
+  const fixture = `
+    const { StringDecoder } = require("node:string_decoder");
+    // The share of the strings' bytes that the heap was told about, to the nearest quarter.
+    function share(length, size, decode) {
+      const bytes = Buffer.alloc(length, "a");
+      const count = Math.ceil((1024 * 1024) / size);
+      decode(bytes);
+      const before = process.memoryUsage().external;
+      for (let i = 0; i < count; i++) globalThis.text = decode(bytes);
+      return Math.round((4 * (process.memoryUsage().external - before)) / (count * size)) / 4;
+    }
+    const decoder = new StringDecoder("base64");
+    const textDecoder = new TextDecoder();
+    const letters = Buffer.alloc(180, "a").toString();
+    console.log(JSON.stringify({
+      bySize: [64, 65, 256, 257].map(size => share(size, size, bytes => bytes.toString())),
+      latin1: share(250, 250, bytes => bytes.toString("latin1")),
+      ascii: share(250, 250, bytes => bytes.toString("ascii")),
+      utf16le: share(250, 250, bytes => bytes.toString("utf16le")),
+      base64: share(63, 84, bytes => bytes.toString("base64")),
+      hex: share(64, 128, bytes => bytes.toString("hex")),
+      StringDecoder: share(180, 240, bytes => decoder.write(bytes)),
+      TextDecoder: share(250, 250, bytes => textDecoder.decode(bytes)),
+      btoa: share(0, 240, () => btoa(letters)),
+      atob: share(0, 135, () => atob(letters)),
+    }));
+  `;
+  // A collection resets the count.
+  const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+    stdout: {
+      bySize: [0, 0.25, 0.25, 1],
+      latin1: 0.25,
+      ascii: 0.25,
+      utf16le: 0.25,
+      base64: 0.25,
+      hex: 0.25,
+      StringDecoder: 0.25,
+      TextDecoder: 0.25,
+      btoa: 0.25,
+      atob: 0.25,
+    },
+    stderr: "",
+    exitCode: 0,
+  });
+});

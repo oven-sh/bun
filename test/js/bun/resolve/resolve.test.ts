@@ -3937,3 +3937,180 @@ describe.concurrent("after a failed lookup", () => {
     });
   });
 });
+
+describe.concurrent("after a failed require()", () => {
+  async function run(files: DirectoryTree, source: string) {
+    using dir = tempDir("failed-require", {
+      ...files,
+      "node_modules/.keep": "",
+      "index.js": `const fs = require("node:fs");
+      function find(name) {
+        try {
+          return require("node:path").basename(require.resolve(name));
+        } catch (error) {
+          return error.code;
+        }
+      }
+      ${source}`,
+    });
+    // What ASAN keeps of freed memory would count as growth.
+    const env = { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "quarantine_size_mb=1"].filter(Boolean).join(":") };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return stdout.trim();
+  }
+
+  const printGrowth = `function rssAfter(count) {
+    for (let i = 0; i < count; i++) find(i % 2 ? "missing" : "./missing");
+    Bun.gc(true);
+    return process.memoryUsage.rss() / 2 ** 20;
+  }
+  const before = rssAfter(50);
+  console.log(rssAfter(400) - before);`;
+
+  test("the listing of a directory that has not changed is not allocated again", async () => {
+    const padding = Buffer.alloc(100, "X").toString();
+    const growth = await run(Object.fromEntries(Array.from({ length: 400 }, (_, i) => [padding + i, ""])), printGrowth);
+    // A listing for each failure is about 70 MB.
+    expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test.each(["index.js", "gone/index.js"])("nor is that of a package that lacks what %s asks for", async importer => {
+    const prefix = "node_modules/pkg/" + Buffer.alloc(100, "X").toString();
+    const source = `const from = require("node:module").createRequire(process.cwd() + "/${importer}");
+    find = name => {
+      fs.utimesSync("node_modules/pkg", 1e9, 1e9);
+      try {
+        from.resolve("pkg/" + name);
+      } catch {}
+    };
+    ${printGrowth}`;
+    const growth = await run(Object.fromEntries(Array.from({ length: 400 }, (_, i) => [prefix + i, ""])), source);
+    expect(parseFloat(growth)).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test("a package that is installed later is found from a folder that does not exist", async () => {
+    const source = `const from = require("node:module").createRequire(process.cwd() + "/gone/index.js");
+    const names = ["pkg", "pkg/lib/x"];
+    for (const name of names) {
+      try {
+        from.resolve(name);
+      } catch {}
+    }
+    fs.mkdirSync("node_modules/pkg/lib", { recursive: true });
+    for (const file of ["index.js", "lib/x.js"]) fs.writeFileSync("node_modules/pkg/" + file, "");
+    console.log(names.map(name => require("node:path").basename(from.resolve(name))).join());`;
+    expect(await run({}, source)).toBe("index.js,x.js");
+  });
+
+  const long = Buffer.alloc(200_000, "x").toString();
+  const aliasTo = (target: string, name = "alias") =>
+    JSON.stringify({ compilerOptions: { paths: { [name]: [target] } } });
+  const extendsBase = `{"extends":"./base.json"}`;
+
+  test.each<[string, DirectoryTree]>([
+    ["package.json", { "package.json": JSON.stringify({ description: long }) }],
+    ["package.json with a warning", { "later.json": JSON.stringify({ description: long, type: "other" }) }],
+    ["tsconfig.json", { "tsconfig.json": aliasTo("./a.js", long) }],
+    ["tsconfig.json with many values", { "tsconfig.json": JSON.stringify({ other: Array(8000).fill([]) }) }],
+    ["base of a tsconfig.json", { "tsconfig.json": extendsBase, "base.json": aliasTo("./a.js", long) }],
+  ])("a %s that has not changed is not kept again", async (_, files) => {
+    // At startup the warning would be printed.
+    const rename = `if (fs.existsSync("later.json")) fs.renameSync("later.json", "package.json");`;
+    // A copy for each failure is about 80 MB.
+    expect(parseFloat(await run(files, rename + printGrowth))).toBeLessThan(isASAN || isDebug ? 40 : 20);
+  });
+
+  test.each<[string, string, string, DirectoryTree]>([
+    ["package.json", "#alias", `{"imports":{"#alias":"./a.js"}}`, {}],
+    ["tsconfig.json", "alias", aliasTo("./a.js"), {}],
+    ["base.json", "alias", aliasTo("./a.js"), { "tsconfig.json": extendsBase }],
+  ])("each edit of %s is seen, also with the same size and time", async (file, specifier, text, others) => {
+    // Written at run time: test/aot/runner-suites compiles this program, which would embed a file that exists.
+    const source = `const text = ${JSON.stringify(text)};
+    fs.writeFileSync("a.js", ""), fs.writeFileSync("b.js", "");
+    for (const next of [text, text.replace("a.js", "b.js"), text, "{", text, undefined, text]) {
+      if (next === undefined) fs.rmSync("${file}");
+      else fs.writeFileSync("${file}", next), fs.utimesSync("${file}", 1e9, 1e9);
+      for (let i = 0; i < 3; i++) {
+        find("missing");
+        const found = find("${specifier}");
+        console.log(found.endsWith(".js") ? found : "none");
+      }
+    }`;
+    expect((await run({ [file]: text, ...others }, source)).split("\n")).toEqual(
+      ["a.js", "b.js", "a.js", "none", "a.js", "none", "a.js"].flatMap(it => [it, it, it]),
+    );
+  });
+
+  // Which parse runs out of stack first depends on the frame sizes of the build.
+  test.skipIf(!isLinux || isASAN || isDebug)("a package.json that ran out of stack is parsed again", async () => {
+    let target: unknown = "./a.js";
+    for (let i = 0; i < 200; i++) target = { default: target };
+    const source = `const { Worker, isMainThread } = require("node:worker_threads");
+    if (isMainThread) new Worker(__filename);
+    else {
+      let frames = 0;
+      (function overflow() {
+        try {
+          overflow();
+        } catch {}
+        if (frames++ < 4000 && frames % 20 === 0) find("missing");
+      })();
+      find("missing");
+      console.log(find("#a"));
+    }`;
+    expect(await run({ "a.js": "", "package.json": JSON.stringify({ imports: { "#a": target } }) }, source)).toBe(
+      "a.js",
+    );
+  });
+
+  test("every error has the warnings about the package.json", async () => {
+    const source = `fs.writeFileSync("package.json", '{"type":"other"}');
+    for (let i = 0; i < 5; i++) {
+      try {
+        require("missing");
+      } catch (error) {
+        console.log(Bun.inspect(error).includes('is not a valid value for "type"'));
+      }
+    }`;
+    expect((await run({}, source)).split("\n")).toEqual(Array(5).fill("true"));
+  });
+
+  test.each([
+    ["a new file", `fs.writeFileSync("b.js", "")`, "./b", "b.js"],
+    ["a renamed file", `fs.renameSync("a.js", "b.js")`, "./b", "b.js"],
+    ["a change of case", `fs.renameSync("a.js", "A.js")`, "./A", "A.js"],
+    ["the case of a file once found in another", `fs.writeFileSync("b.js", ""); find("./B")`, "./b", "b.js"],
+    ["a deleted file", `fs.rmSync("a.js")`, "./a", "MODULE_NOT_FOUND"],
+    ["a directory in place of a file", `fs.rmSync("a.js"); fs.mkdirSync("a.js")`, "./a", "MODULE_NOT_FOUND"],
+    ["an edited package.json", `fs.writeFileSync("package.json", '{"imports":{"#a":"./a.js"}}')`, "#a", "a.js"],
+  ])("%s is seen", async (_, change, specifier, expected) => {
+    // Written at run time: test/aot/runner-suites compiles this program, which would embed a file that exists.
+    const source = `fs.writeFileSync("a.js", ""); find("missing"); console.log(find("./a"));
+      ${change}; find("missing"); console.log(find("${specifier}"));`;
+    expect(await run({ "package.json": "{}" }, source)).toBe(`a.js\n${expected}`);
+  });
+
+  test.skipIf(isWindows)("an absolute main with a backslash is found once it exists", async () => {
+    const source = `const main = process.cwd() + "/pkg/a\\\\b.js";
+    fs.mkdirSync("pkg");
+    fs.writeFileSync("pkg/package.json", JSON.stringify({ main }));
+    for (let i = 0; i < 4; i++) find("./pkg/missing"), find("./pkg");
+    fs.writeFileSync(main, "");
+    find("./pkg/missing");
+    console.log(find("./pkg"));`;
+    expect(await run({}, source)).toBe("a\\b.js");
+  });
+
+  test.skipIf(isWindows)("the new target of a symlink is seen", async () => {
+    const source = `for (const target of ["a.js", "b.js"]) {
+      fs.rmSync("link.js", { force: true });
+      fs.symlinkSync(target, "link.js");
+      find("missing");
+      console.log(find("./link"));
+    }`;
+    expect(await run({ "a.js": "", "b.js": "" }, source)).toBe("a.js\nb.js");
+  });
+});

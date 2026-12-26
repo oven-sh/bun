@@ -7,12 +7,12 @@ const { CryptoHasher } = Bun;
 
 const {
   getCurves,
-  getHashes,
+  getHashes: listHashes,
   oneShotDigest,
   certVerifySpkac,
   certExportPublicKey,
   certExportChallenge,
-  getCiphers,
+  getCiphers: listCiphers,
   getCipherInfo,
   Sign: _Sign,
   sign,
@@ -518,6 +518,14 @@ crypto_exports.createHmac = function createHmac(
   return new Hmac(hmac, key, options);
 };
 
+function copyNames(names: string[]) {
+  const copy = $newArrayWithSize<string>(names.length);
+  for (let i = 0; i < names.length; i++) $putByValDirect(copy, i, names[i]);
+  return copy;
+}
+
+let hashNames: string[] | undefined;
+const getHashes = () => copyNames((hashNames ??= listHashes()));
 crypto_exports.getHashes = getHashes;
 
 // BoringSSL has no EVP_MAC. Node built with it answers the same.
@@ -836,6 +844,8 @@ crypto_exports.createECDH = function createECDH(curve: string) {
   ): $Node.Cipher {
     return new Decipheriv(cipher, key, iv, options);
   };
+  let cipherNames: string[] | undefined;
+  const getCiphers = () => copyNames((cipherNames ??= listCiphers()));
   crypto_exports.getCiphers = getCiphers;
 }
 

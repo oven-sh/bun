@@ -270,6 +270,28 @@ export function getStdinStream(
     if (closesLikeSocket && !err) process.nextTick(emitClose);
   };
 
+  // A terminal is open in both directions.
+  if (isTTY) {
+    let writer: any;
+    const getWriter = () => {
+      writer ??= new (require("node:tty").WriteStream)(fd)
+        .on("error", (error: Error) => stream.destroy(error))
+        .on("drain", () => stream.emit("drain"))
+        .on("finish", () => {
+          (stream as any).writableFinished = true;
+          stream.emit("finish");
+        });
+      if (stream.destroyed) writer.destroy();
+      return writer;
+    };
+    (stream as any).write = (chunk: unknown, encoding: unknown, cb: unknown) => getWriter().write(chunk, encoding, cb);
+    (stream as any).end = (chunk: unknown, encoding: unknown, cb: unknown) => {
+      getWriter().end(chunk, encoding, cb);
+      (stream as any).writableEnded = true;
+      return stream;
+    };
+  }
+
   // tty.ReadStream is supposed to extend from net.Socket.
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
   if (isSocketLike) {
@@ -547,7 +569,12 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
     const count = args.length | 0;
     const frame: TickFrame = $getInternalField(asyncContext, 0);
     if (count > 3 || hooked) {
-      const tock = { callback: cb, args: count !== 0 ? args : undefined, frame };
+      // If `args` itself left this function, the JIT would allocate it for every tick.
+      const list = count !== 0 ? $newArrayWithSize(count) : undefined;
+      // An array of only numbers would turn its integers into doubles.
+      if (count !== 0) $putByValDirect(list!, 0, undefined);
+      for (let i = 0; i < count; i++) $putByValDirect(list!, i, args[i]);
+      const tock = { callback: cb, args: list, frame };
       if (hooked) {
         // node fires one TickObject init per process.nextTick() call, at
         // construction time (before the callback runs).
@@ -878,7 +905,8 @@ export function createOnWarning(
           program = require("node:path").basename(argv0);
         } catch {}
       }
-      msg += `\n(Use \`${program} --trace-warnings ...\` to show where the warning was created)`;
+      const flag = isDeprecation ? "--trace-deprecation" : "--trace-warnings";
+      msg += `\n(Use \`${program} ${flag} ...\` to show where the warning was created)`;
     }
     writeOut(msg);
   };

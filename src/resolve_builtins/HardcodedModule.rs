@@ -234,7 +234,7 @@ bun_core::comptime_string_map! {
         b"bun:sqlite" => HardcodedModule::BunSqlite,
         b"bun:wrap" => HardcodedModule::BunWrap,
         b"bun:internal-for-testing" => HardcodedModule::BunInternalForTesting,
-        b"internal:cluster/RoundRobinHandle" => HardcodedModule::InternalClusterRoundRobinHandle,
+        b"internal/cluster/round_robin_handle" => HardcodedModule::InternalClusterRoundRobinHandle,
         b"internal/repl" => HardcodedModule::NodeInternalRepl,
         b"internal/repl/await" => HardcodedModule::NodeInternalReplAwait,
         b"internal/repl/history" => HardcodedModule::NodeInternalReplHistory,
@@ -735,16 +735,9 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     entry!("bun:sqlite"),
     entry!("bun:wrap"),
     entry!("bun:internal-for-testing"),
-    (
-        b"internal/cluster/round_robin_handle",
-        Alias {
-            path: zstr!("internal:cluster/RoundRobinHandle"),
-            tag: import_record::Tag::Builtin,
-            provider: Provider::Bun,
-        },
-    ),
     // Node internal modules for the vendored Node.js test suite (gated in
     // jsc_hooks like bun:internal-for-testing: debug / --expose-internals).
+    entry!("internal/cluster/round_robin_handle"),
     entry!("internal/repl"),
     entry!("internal/repl/await"),
     entry!("internal/repl/history"),
@@ -876,6 +869,13 @@ static RESOLVES_BARE_FFI_AS_PACKAGE: AtomicBool = AtomicBool::new(false);
 /// As `node`, "ffi" does not mean `bun:ffi`.
 pub fn resolve_bare_ffi_as_package() {
     RESOLVES_BARE_FFI_AS_PACKAGE.store(true, Ordering::Relaxed);
+}
+
+static RESOLVES_INTERNAL_AS_PACKAGE: AtomicBool = AtomicBool::new(false);
+
+/// As `node`, "internal/repl" and the like only mean Bun's modules where those can be loaded.
+pub fn set_resolves_internal_as_package(enabled: bool) {
+    RESOLVES_INTERNAL_AS_PACKAGE.store(enabled, Ordering::Relaxed);
 }
 
 /// An option of Node.js that a builtin module needs.
@@ -1036,6 +1036,12 @@ impl Alias {
                 !cfg.is_for_runtime
                     || name != b"ffi"
                     || !RESOLVES_BARE_FFI_AS_PACKAGE.load(Ordering::Relaxed)
+            })
+            // By `path`: an alias that changes the name goes into cached output.
+            .filter(|alias| {
+                !cfg.is_for_runtime
+                    || !alias.path.as_bytes().starts_with(b"internal/")
+                    || !RESOLVES_INTERNAL_AS_PACKAGE.load(Ordering::Relaxed)
             })
     }
 

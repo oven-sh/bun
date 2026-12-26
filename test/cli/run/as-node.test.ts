@@ -4,7 +4,7 @@ import { chmodSync, copyFileSync, linkSync, readFileSync, symlinkSync } from "fs
 import { connect, type AddressInfo } from "net";
 import { join, sep } from "path";
 import { createServer } from "tls";
-import { bunEnv, bunExe, fakeNodeRun, isLinux, isWindows, tempDir, tls } from "../../harness";
+import { bunEnv, bunExe, fakeNodeRun, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "../../harness";
 
 describe("fake node cli", () => {
   test("the node cli actually works", () => {
@@ -12,6 +12,114 @@ describe("fake node cli", () => {
       "index.ts": "console.log(Bun.version)",
     });
     expect(fakeNodeRun(temp, join(String(temp), "index.ts")).stdout).toBe(Bun.version);
+  });
+  test.each([
+    [["--experimental-default-type", "module"]],
+    [["--experimental-default-type=nope"]],
+    [["--experimental-wasm-nope"]],
+    [["--harmony-nope"]],
+    [["--experimental-wasm-jspi=false"]],
+    [["--huge-max-old-generation-size=1"]],
+  ])("%j is a bad option", args => {
+    using temp = tempDir("fake-node", { "index.js": "" });
+    expect(() => fakeNodeRun(temp, [...args, "index.js"])).toThrow(`bad option: ${args[0]}`);
+  });
+  test("an unused call of Symbol.for() runs", () => {
+    using temp = tempDir("fake-node", {
+      "index.cjs": `const original = Symbol.for, keys = [];
+        Symbol.for = key => keys.push(key);
+        Symbol.for("a");
+        Symbol.for = original;
+        console.log(keys.join());`,
+    });
+    expect(fakeNodeRun(temp, "index.cjs").stdout).toBe("a");
+  });
+  test("an enum member without an initializer counts on from a computed number", () => {
+    using temp = tempDir("fake-node", {
+      "index.ts": `const n = 2;
+        let calls = 0, text = "a";
+        enum Length { A = "abc".length, B, C, D = C * 2, E = 20, F }
+        const enum Constant { "é" = n, B }
+        enum Call { Call = ++calls, B }
+        enum NotNumber { A = "a", B, C = text, D, E = 1n, F, G = Symbol(), H, I = null, J, K }
+        console.log(Length.B, Length.C, Length.D, Length.F, Length[4], Constant.B, Call.B, calls);
+        console.log([..."BDFHJK"].every(key => NotNumber[key] === undefined));
+        console.log(new Bun.Transpiler({ loader: "ts" }).transformSync("enum E { A = n, B }").includes("+ 1"));`,
+    });
+    expect(fakeNodeRun(temp, "index.ts")).toEqual({ stdout: "4 5 10 21 B 3 2 1\ntrue\nfalse", stderr: "" });
+  });
+  test("ignores the feature flags of earlier versions of Node.js", () => {
+    const flags = [
+      "--experimental-async-context-frame",
+      "--experimental-default-type=commonjs",
+      "--experimental-default-type=module",
+      "--experimental-network-imports",
+      "--experimental-transform-types",
+      "--experimental-transform-types=true",
+      "--experimental-wasm-bigint",
+      "--experimental-wasm-imported-strings",
+      "--experimental-wasm-jspi",
+      "--experimental-wasm-simd",
+      "--experimental-wasm-stack-switching",
+      "--experimental-wasm-threads",
+      "--harmony-import-assertions",
+      "--harmony_top_level_await",
+      "--huge-max-old-generation-size",
+      "--trace-atomics-wait",
+    ];
+    using temp = tempDir("fake-node", {
+      "index.ts": `require("child_process").fork("child.ts");`,
+      "child.ts": "enum A { B = 1 } console.log(A.B, ...process.execArgv);",
+    });
+    expect(fakeNodeRun(temp, [...flags, "index.ts"])).toEqual({ stdout: `1 ${flags.join(" ")}`, stderr: "" });
+  });
+  test.each(["--experimental-nope", "--experimental-permission", "--experimental-policy=a.json"])(
+    "refuses %s",
+    flag => {
+      using temp = tempDir("fake-node", { "index.js": "" });
+      expect(() => fakeNodeRun(temp, [flag, "index.js"])).toThrow(`bad option: ${flag}`);
+    },
+  );
+  describe("the feature flags of earlier versions of Node.js", () => {
+    const negated = ["--no-experimental-transform-types", "--no_harmony_top_level_await"];
+    test("are ignored in their --no- forms", () => {
+      using temp = tempDir("fake-node", { "index.js": "console.log(...process.execArgv);" });
+      expect(fakeNodeRun(temp, [...negated, "index.js"])).toEqual({ stdout: negated.join(" "), stderr: "" });
+    });
+
+    test.concurrent.each([
+      ["bun", "bun", [], "true"],
+      ["the shim", "bun", ["--bun", "node"], "true"],
+      ["node", "node", [], "ERR_WORKER_INVALID_EXEC_ARGV"],
+    ])("given to a Worker of %s", async (_, argv0, args, result) => {
+      const ignored = [...negated, "--experimental-wasm-jspi", "--experimental-transform-types"];
+      const refused = ["--permission", "--experimental-permission", "--experimental-policy=a.json", "--no-nope"];
+      using temp = tempDir("fake-node", {
+        "worker.cjs": `require("worker_threads").parentPort.postMessage(globalThis.preloaded);`,
+        "preload.cjs": "globalThis.preloaded = true;",
+        "index.mjs": `import { once } from "events";
+          import { Worker } from "worker_threads";
+          const run = async options => once(new Worker("./worker.cjs", options), "message");
+          for (const last of ["--require=./preload.cjs", ...${JSON.stringify(refused)}]) {
+            const execArgv = [...${JSON.stringify(ignored)}, last];
+            const runs = [{ execArgv }, { env: { NODE_OPTIONS: execArgv.join(" ") } }].map(run);
+            console.log((await Promise.allSettled(runs)).map(it => it.value ?? it.reason.code).join());
+          }`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), ...args, "index.mjs"],
+        argv0: args.length ? undefined : argv0,
+        cwd: String(temp),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, exitCode }).toEqual({
+        stdout: [result, ...refused.map(() => "ERR_WORKER_INVALID_EXEC_ARGV")].map(it => `${it},${it}\n`).join(""),
+        stderr: "",
+        exitCode: 0,
+      });
+    });
   });
   test("doesnt resolve bins", () => {
     using temp = tempDir("fake-node", {
@@ -765,6 +873,23 @@ describe.concurrent("started as node", () => {
     return { stdout: clean(stdout), stderr: clean(stderr), exitCode };
   }
 
+  test("advanced IPC and v8.serialize() write the own properties of a URL, and of classes like it", async () => {
+    const files = {
+      "child.js": `process.once("message", message => process.send(message, () => process.disconnect()));`,
+      "main.js": `
+        const { serialize, deserialize } = require("v8");
+        const url = Object.assign(new URL("http://localhost/"), { own: 1 });
+        const values = [url, url, url.searchParams, new Headers({ a: "b" }), new AbortController(), AbortSignal.abort(), new EventTarget()];
+        const show = copy => console.log(JSON.stringify([copy[0] === copy[1], ...copy.slice(1)]));
+        show(deserialize(serialize(values)));
+        const child = require("child_process").fork("child.js", { serialization: "advanced" });
+        require("assert").throws(() => child.send(new WeakMap()), /could not be cloned/);
+        child.on("message", show).send(values);`,
+    };
+    const line = `[true,{"own":1},{},{},{},{},{}]\n`;
+    expect(await node(files, ["main.js"])).toEqual({ stdout: line + line, stderr: "", exitCode: 0 });
+  });
+
   test.each([
     [["-v"], `${process.version}\n`],
     [["--version"], `${process.version}\n`],
@@ -783,6 +908,7 @@ describe.concurrent("started as node", () => {
 
   test.each([
     [["--nope"], "<node>: bad option: --nope\n"],
+    [["--experimental-transform-types"], "<node>: bad option: --experimental-transform-types\n"],
     [["--env-file=nope", "-p", "1"], "<node>: nope: not found\n"],
   ])("refuses node %j", async (args, stderr) => {
     expect(await node({}, args)).toEqual({ stdout: "", stderr, exitCode: 9 });
@@ -803,6 +929,42 @@ describe.concurrent("started as node", () => {
   test("runs what stdin holds", async () => {
     expect(await node({}, [], "console.log(__filename)")).toEqual({ stdout: "[stdin]\n", stderr: "", exitCode: 0 });
     expect(await node({}, ["-p", "-", "a"], "process.argv[2]")).toEqual({ stdout: "a\n", stderr: "", exitCode: 0 });
+  });
+
+  const compileNote = `note: use "bun build --compile" to build a single-file executable\n`;
+  test.each([
+    [["--build-sea", "a.json"], "--build-sea", compileNote],
+    [["--experimental-sea-config=a.json"], "--experimental-sea-config", compileNote],
+    [["--build-snapshot"], "--build-snapshot", ""],
+    [["--build-snapshot-config", "a.json"], "--build-snapshot-config", ""],
+    [["--prof-process"], "--prof-process", ""],
+  ])("node %j fails and does not read stdin", async (args, name, note) => {
+    expect(await node({}, args, "process.exit(3)")).toEqual({
+      stdout: "",
+      stderr: `error: Bun does not support ${name}\n${note}`,
+      exitCode: 1,
+    });
+  });
+
+  test.each([
+    [["--snapshot-blob", "a.blob"], ""],
+    [["--build-snapshot", "a.js"], ""],
+    [["--build-snapshot", "-"], ""],
+    [["--build-snapshot", "-i"], ""],
+    [["--build-snapshot", "--no-build-snapshot"], ""],
+    [["--build-snapshot-config", "a.json", "--no-build-snapshot"], ""],
+    [[], "--snapshot-blob=a.blob"],
+  ])("node %j with NODE_OPTIONS=%j runs the program", async (args, NODE_OPTIONS) => {
+    const source = "process.exit(3)\n";
+    expect(await node({ "a.js": source }, args, source, { NODE_OPTIONS })).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test("--v8-options lists the options and does not read stdin", async () => {
+    const { stdout, ...rest } = await node({}, ["--v8-options"], "process.exit(3)");
+    // As the v8flags package reads it.
+    const names = stdout.slice(stdout.indexOf("\nOptions:")).match(/(?<=^\s\s)--[\w-]+/gm);
+    expect(names).toEqual(expect.arrayContaining(["--expose-gc", "--max-old-space-size"]));
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
   });
 
   test("--check parses and does not run", async () => {
@@ -927,6 +1089,24 @@ describe.concurrent("started as node", () => {
     });
   });
 
+  // A debug build always exposes its internals.
+  test.skipIf(isDebug).each([
+    ["internal/repl", [], "string string MODULE_NOT_FOUND\n"],
+    ["internal/repl", ["--expose-internals"], "object object undefined\n"],
+    ["internal/cluster/round_robin_handle", [], "string string MODULE_NOT_FOUND\n"],
+    ["internal/cluster/round_robin_handle", ["--expose-internals"], "function function undefined\n"],
+  ])("%s is a file of a package unless internals are exposed: %j", async (id, flags, stdout) => {
+    const files = {
+      [`node_modules/${id}.js`]: "module.exports = 'package'",
+      "a.js": `let code;
+try { require("internal/util/inspect"); } catch (e) { code = e.code; }
+console.log(typeof require("${id}"), typeof require(process.argv[2]), code);`,
+    };
+    const env = { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: undefined };
+    const result = await node(files, [...flags, "a.js", id], undefined, env);
+    expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
   test("what a CommonJS entry point throws ends it ahead of ticks and jobs", async () => {
     const files = {
       "a.js": `process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job"));
@@ -937,6 +1117,28 @@ throw error;`,
     const { stdout, stderr, exitCode } = await node(files, ["a.js"]);
     expect(stderr).toStartWith("<dir>/a.js:4\nthrow error;\n^\n");
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 1 });
+  });
+
+  describe.each(["", "await new Promise(setImmediate);"])("what an ES module entry point throws after %j", start => {
+    test.each(["file", "-e"])("ends it ahead of ticks (%s)", async way => {
+      const source = `${start} process.nextTick(process.exit, 0); throw new Error("boom");`;
+      const args = way === "file" ? ["a.mjs"] : ["--input-type=module", "-e", source];
+      expect(await node({ "a.mjs": source }, args)).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("Error: boom"),
+        exitCode: 1,
+      });
+    });
+
+    test("reaches a handler once, ahead of ticks", async () => {
+      const source = `process.on("uncaughtException", (e, origin) => console.log(e.message, origin));
+        ${start} process.nextTick(console.log, "tick"); queueMicrotask(() => console.log("job")); throw new Error("boom");`;
+      expect(await node({ "a.mjs": source }, ["a.mjs"])).toEqual({
+        stdout: "job\nboom unhandledRejection\ntick\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
   });
 
   test("what -e throws after a preload ends it ahead of ticks and jobs", async () => {
@@ -1033,6 +1235,61 @@ throw error;`,
       exitCode: 0,
     });
   });
+
+  test("console shows dates", async () => {
+    const source = `
+      const date = new Date(-1);
+      console.log(date, { date }, [new Date(8.64e15)]);
+      console.log([date, date, date]);
+      console.log(new Date(NaN));
+      console.log(Object.assign(new Date(0), { a: 1 }));
+      console.log(new (class Day extends Date {})(0));
+      Date.prototype[Symbol.for("nodejs.util.inspect.custom")] = () => "custom";
+      console.log(date);
+    `;
+    expect((await node({ "a.js": source }, ["a.js"])).stdout).toMatchInlineSnapshot(`
+      "1969-12-31T23:59:59.999Z { date: 1969-12-31T23:59:59.999Z } [ +275760-09-13T00:00:00.000Z ]
+      [
+        1969-12-31T23:59:59.999Z,
+        1969-12-31T23:59:59.999Z,
+        1969-12-31T23:59:59.999Z
+      ]
+      Invalid Date
+      1970-01-01T00:00:00.000Z { a: 1 }
+      Day 1970-01-01T00:00:00.000Z
+      custom
+      "
+    `);
+  });
+
+  test.each(["-e", "-"])("%s resolves NODE_COMPILE_CACHE before the script runs", async flag => {
+    const source = `const start = process.cwd();
+      process.chdir("bin");
+      console.log(require("path").relative(start, require("module").getCompileCacheDir() + "/.."));`;
+    const stdin = flag === "-" ? source : undefined;
+    expect(await node({}, [flag, source], stdin, { NODE_COMPILE_CACHE: "cache" })).toEqual({
+      stdout: "cache\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("-e keeps the compile cache that it enables", async () => {
+    const source = `const m = require("module"); m.enableCompileCache("cache"); require("./a.js"); console.log(typeof m.getCompileCacheDir());`;
+    expect(await node({ "a.js": "" }, ["-e", source])).toEqual({ stdout: "string\n", stderr: "", exitCode: 0 });
+  });
+
+  test.each([`getCompileCacheDir()`, `enableCompileCache("other").directory`])(
+    "-e finds NODE_COMPILE_CACHE in %s before it loads a file",
+    async call => {
+      const source = `console.log(require("module").${call}.split(require("path").sep).at(-2))`;
+      expect(await node({}, ["-e", source], undefined, { NODE_COMPILE_CACHE: "cache" })).toEqual({
+        stdout: "cache\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
 
   test("console shows the members of native classes", async () => {
     const source = `
@@ -1177,6 +1434,71 @@ throw error;`,
       `,
     };
     expect(await node(files, ["a.js"])).toEqual({ stdout: letters + "\n", stderr: "", exitCode: 0 });
+  });
+
+  describe("a collection before a stack is read", () => {
+    test.each([
+      ["in a context", `errors.push(require("vm").runInNewContext("(() => new Error('e'))()"))`, ""],
+      [
+        "in a microtask, before Error gets a property",
+        `setImmediate(() => queueMicrotask(new Function("errors.push(new Error('e'))")))`,
+        "Error.custom = 1",
+      ],
+      [
+        "in a timer, before Error is frozen",
+        `setImmediate(new Function("errors.push(new Error('e'))"))`,
+        "Object.freeze(Error)",
+      ],
+    ])("formats an error made %s", async (_, make, change) => {
+      const source = `
+        globalThis.errors = [];
+        for (let i = 0; i < 4; i++) ${make};
+        setImmediate(() => setImmediate(() => {
+          ${change};
+          Bun.gc(true);
+          console.log(errors.filter(error => error.stack.startsWith("Error: e\\n    at ")).length);
+        }));
+      `;
+      expect(await node({ "a.js": source }, ["a.js"])).toEqual({ stdout: "4\n", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["no collection", ""],
+      ["a collection", "Bun.gc(true)"],
+      ["a collection under a limit of 0", "Error.stackTraceLimit = 0; Bun.gc(true); Error.stackTraceLimit = 10"],
+      ["a limit of 0", "Error.stackTraceLimit = 0"],
+    ])("the frame of the timers follows the limit at capture, after %s", async (_, between) => {
+      const source = `
+        globalThis.errors = [];
+        globalThis.callbacks = [];
+        (async () => {
+          for (const schedule of [setTimeout, setImmediate])
+            for (const limit of [1, 2])
+              for (const recapture of ["", "Error.captureStackTrace(errors.at(-1));"])
+                for (const outlivesTimer of [false, true])
+                  await new Promise(resolve => {
+                    globalThis.done = resolve;
+                    const callback = new Function("errors.push(new Error());" + recapture + "done()");
+                    if (outlivesTimer) callbacks.push(callback);
+                    Error.stackTraceLimit = limit;
+                    schedule(callback);
+                  });
+          Error.stackTraceLimit = 10;
+          await new Promise(setImmediate);
+          ${between};
+          for (const { stack } of errors) console.log(stack.split("\\n    at ").slice(2).join() || "none");
+        })();
+      `;
+      const stdout = [
+        "none",
+        "listOnTimeout (node:internal/timers:685:17)",
+        "none",
+        "process.processImmediate (node:internal/timers:574:21)",
+      ]
+        .map(line => `${line}\n`.repeat(4))
+        .join("");
+      expect(await node({ "a.js": source }, ["a.js"])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    });
   });
 
   test("call sites answer like those of V8", async () => {
@@ -1568,13 +1890,13 @@ throw error;`,
         "false\n",
       ],
       [
-        "no global folders",
+        "global folders",
         {
           "a.cjs": attempt(`require("p"), require("module").globalPaths.length`),
           "node_modules/.keep": "",
           ".node_modules/p.js": "module.exports = 'p'",
         },
-        "MODULE_NOT_FOUND\n",
+        "p 3\n",
         "MODULE_NOT_FOUND\n",
       ],
       ["node:quic", { "a.cjs": attempt(`typeof require("node:quic")`) }, "ERR_UNKNOWN_BUILTIN_MODULE\n", "object\n"],
@@ -1662,6 +1984,67 @@ throw error;`,
         "b.ts": "module.exports = 'ts'",
       };
       expect(await node(files, ["a.js"])).toEqual({ stdout: "js\n", stderr: "", exitCode: 0 });
+    });
+
+    test("import.meta.main is true when a resolve hook adds a query to the entry point", async () => {
+      const files = {
+        "hook.mjs": `import { registerHooks } from "node:module";
+          registerHooks({ resolve: (specifier, context, next) => ({ url: next(specifier, context).url + "?v=1" }) });`,
+        "a.mjs": `console.log(import.meta.main);`,
+      };
+      expect(await node(files, ["--import", "./hook.mjs", "a.mjs"])).toEqual({
+        stdout: "true\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test("--import refuses an encoded separator in the path of a file: URL only", async () => {
+      using dir = tempDir("import-encoded", { "a/b.mjs": `console.log("loaded");` });
+      const run = (name: string) =>
+        node({ "main.mjs": "" }, ["--import", `${Bun.pathToFileURL(String(dir))}/${name}`, "main.mjs"]);
+      expect(await Promise.all([run("a%2Fb.mjs"), run("a/b.mjs?c=%2F")])).toEqual([
+        { stdout: "", stderr: expect.stringContaining("ERR_INVALID_MODULE_SPECIFIER"), exitCode: 1 },
+        { stdout: "loaded\n", stderr: "", exitCode: 0 },
+      ]);
+    });
+
+    test("without module hooks, a type that names no loader makes no second module", async () => {
+      const files = {
+        "main.mjs": `import "./a.mjs"; import "./a.mjs" with { type: "other" }; import { a } from "./b.mjs"; console.log(a);`,
+        "a.mjs": `console.log("ran"); export const a = 1;`,
+        "b.mjs": `export * from "./a.mjs"; export * from "./a.mjs" with { type: "other" };`,
+      };
+      expect(await node(files, ["main.mjs"])).toEqual({ stdout: "ran\n1\n", stderr: "", exitCode: 0 });
+    });
+
+    test("a file: URL with an encoded separator is refused", async () => {
+      const files = {
+        "a/b.mjs": `console.log("loaded");`,
+        "main.mjs": `for (const name of ["a%2Fb.mjs", "c/..%2fa/b.mjs", "a%5Cb.mjs"])
+          await import(new URL(name, import.meta.url)).catch(e => console.log(e.code));`,
+      };
+      const code = "ERR_INVALID_MODULE_SPECIFIER";
+      expect(await node(files, ["main.mjs"])).toEqual({
+        stdout: `${code}\n${code}\n${code}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await node(files, ["--entry-url", "./a%2Fb.mjs"])).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining(code),
+        exitCode: 1,
+      });
+    });
+
+    // On Windows the host names a share.
+    test.skipIf(isWindows)("--entry-url refuses a host", async () => {
+      using dir = tempDir("entry-url-host", { "a.mjs": `console.log("loaded");` });
+      expect(await node({}, ["--entry-url", `file://host${dir}/a.mjs`])).toEqual({
+        stdout: "",
+        stderr: expect.stringContaining("ERR_INVALID_FILE_URL_HOST"),
+        exitCode: 1,
+      });
     });
 
     test("--conditions and --entry-url", async () => {
@@ -2102,6 +2485,32 @@ throw error;`,
       expect(stdout).toContain("1 pass");
     });
 
+    test("answers --revision, unless it is an argument of the script", async () => {
+      await using bun = Bun.spawn({ cmd: [bunExe(), "--revision"], env: bunEnv });
+      const files = { "a.js": `console.log(process.argv[2]); ${child(["--revision"])}` };
+      expect(await node(files, ["a.js", "--revision"])).toEqual({
+        stdout: `--revision\n${await bun.stdout.text()}`,
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.each([
+      [["--user-agent", "--revision"], 3],
+      [["--user-agent", "a", "--revision"], 0],
+      [["--user-agent=a", "--revision"], 0],
+    ])("tells --revision from the value of another flag in %j", async (args, exitCode) => {
+      const stdout = exitCode ? "" : expect.stringContaining(Bun.revision.slice(0, 9));
+      expect(await node({ "a.js": "process.exit(3)" }, [...args, "a.js"])).toEqual({ stdout, stderr: "", exitCode });
+    });
+
+    test.each([
+      [["--version", "--revision"], process.version],
+      [["--user-agent", "--env-file=a", "--title=b", "-p", "process.title"], "b"],
+    ])("%j prints %s", async (args, line) => {
+      expect(await node({}, args)).toEqual({ stdout: line + "\n", stderr: "", exitCode: 0 });
+    });
+
     test.each(["install.js", "install/index.js", "install"])("prefers the file %s to a command", async name => {
       const files = { [name]: "console.log('file')", "a.js": child(["install"]) };
       expect(await node(files, ["a.js"])).toEqual({ stdout: "file\n", stderr: "", exitCode: 0 });
@@ -2469,6 +2878,268 @@ file();
   });
   const { stdout } = fakeNodeRun(String(dir), ["--enable-source-maps", "gen.cjs"]);
   expect(stdout.split(/\r?\n/)).toEqual(["orig.ts", "gen.cjs", "orig.ts", "gen.cjs", "orig.ts"]);
+});
+
+describe("URL specifiers", () => {
+  test.each(["application/javascript-jsx", "application/typescript-jsx", "text/tsx"])("data:%s runs", mime => {
+    using dir = tempDir("as-node-data", { "main.mjs": `import "data:${mime},console.log(1)";` });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("1");
+  });
+
+  test("a type attribute picks the loader of a data: URL", () => {
+    using dir = tempDir("as-node-data", {
+      "main.mjs": `console.log((await import("data:text/plain,a=1", { with: { type: "toml" } })).default.a);`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("1");
+  });
+
+  test("a decoded path follows a symlink, but guesses no file", () => {
+    using dir = tempDir("as-node-decode", {
+      "c.js": "",
+      "c/index.js": "",
+      "d.js": "",
+      "main.mjs": `for (const url of ["./a%20b.js", "./c#/x.js", "./d#/x.js"])
+        console.log(await import(url).then(() => "loaded", () => "refused"));`,
+    });
+    symlinkSync("c.js", join(String(dir), "a b.js"));
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("loaded\nrefused\nrefused");
+  });
+
+  test("import.meta.resolve() returns a URL that has no host", () => {
+    const urls = ["npm:foo", "mailto:x", "node:fs", "bun:sqlite"];
+    using dir = tempDir("as-node-scheme", {
+      "main.mjs": `for (const url of ${JSON.stringify(urls)}) console.log(import.meta.resolve(url));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe(urls.join("\n"));
+  });
+
+  test("import.meta.resolve() with a parent URL", () => {
+    const cases = [
+      ["foo", "http://a/b/c.js", "ERR_INVALID_URL"],
+      ["foo", "HTTPS://a/b/c.js", "ERR_INVALID_URL"],
+      ["foo", "custom://a/b", "ERR_INVALID_URL"],
+      ["foo", "node:fs", "ERR_INVALID_URL"],
+      ["@scope", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      [".foo", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      ["a%20b", "https://a/b/c.js", "ERR_INVALID_URL_SCHEME"],
+      ["/x", "https://a/b/c.js", "https://a/x"],
+      ["..", "https://a/b/c.js", "https://a/"],
+      ["//", "https://a/b/c.js", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      ["/x", "blob:abc", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      ["/x", "data:text/javascript,", "ERR_UNSUPPORTED_RESOLVE_REQUEST"],
+      [".", "file:///C:/a/b/c.js", "file:///C:/a/b/"],
+      ["..", "file:///C:/a/b/c.js", "file:///C:/a/"],
+      ["npm:foo", "file:///C:/a/b/c.js", "npm:foo"],
+    ];
+    const source = `console.log(JSON.stringify(JSON.parse(process.env.CASES).map(([specifier, parent]) => {
+      try { return [specifier, parent, import.meta.resolve(specifier, parent)]; } catch (e) { return [specifier, parent, e.code]; }
+    })))`;
+    const args = ["--experimental-import-meta-resolve", "--input-type=module", "-e", source];
+    expect(JSON.parse(fakeNodeRun(import.meta.dir, args, { CASES: JSON.stringify(cases) }).stdout)).toEqual(cases);
+  });
+
+  test("import.meta.resolve() takes a URL object as parent, and normalizes an https: URL", () => {
+    using dir = tempDir("as-node-url-parent", {
+      "node_modules/.keep": "",
+      "sub/node_modules/p/index.js": "",
+      "main.mjs": `const root = new URL(".", import.meta.url).href;
+        console.log(import.meta.resolve("p", new URL("sub/a.js", root)).replace(root, ""));
+        try { import.meta.resolve("p", new URL("https://a/b.js")); } catch (e) { console.log(e.code); }
+        console.log(import.meta.resolve("https://A:443/b/../c d"));`,
+    });
+    expect(fakeNodeRun(String(dir), ["--experimental-import-meta-resolve", "main.mjs"]).stdout).toBe(
+      "sub/node_modules/p/index.js\nERR_INVALID_URL\nhttps://a/c%20d",
+    );
+  });
+
+  test("import.meta.resolve() prefers a tsconfig alias to a URL", () => {
+    using dir = tempDir("as-node-alias", {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "app:*": ["./src/*"] } } }),
+      "src/worker.ts": "",
+      "main.mjs": `console.log(import.meta.resolve("app:worker"));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toEndWith("/src/worker.ts");
+  });
+
+  test("import.meta.resolve() warns about a guessed entry point", () => {
+    using dir = tempDir("as-node-dep0151", {
+      "node_modules/p/package.json": `{ "type": "module" }`,
+      "node_modules/p/index.js": "",
+      "main.mjs": `process.on("warning", w => console.log(w.code)); import.meta.resolve("p");`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("DEP0151");
+  });
+
+  test("a double slash in an exports pattern warns, and gets no extension", () => {
+    using dir = tempDir("as-node-dep0166", {
+      "node_modules/p/package.json": `{ "exports": { "./*": "./lib/*" } }`,
+      "node_modules/p/lib/a.js": "module.exports = 1;",
+      "main.cjs": `process.on("warning", w => console.log(w.code, w.message.split(" module resolution")[0]));
+        console.log(require("p/a"), require("p//a.js"));
+        try { require("p//a"); } catch (e) { console.log(e.code); }`,
+    });
+    expect(fakeNodeRun(String(dir), "main.cjs").stdout.split("\n")).toEqual([
+      "1 1",
+      "MODULE_NOT_FOUND",
+      ...["a.js", "a"].map(
+        name =>
+          `DEP0166 Use of deprecated double slash resolving "./lib//${name}" for module request ".//${name}" matched to "./*" in the "exports" field`,
+      ),
+    ]);
+  });
+
+  test("an escaped question mark in an exports target is part of the name", () => {
+    using dir = tempDir("as-node-target-escape", {
+      "node_modules/p/package.json": `{ "exports": "./a.mjs%3Fx" }`,
+      "node_modules/p/a.mjs": "",
+      "main.mjs": `console.log(await import("p").catch(e => e.code));`,
+    });
+    expect(fakeNodeRun(String(dir), "main.mjs").stdout).toBe("ERR_MODULE_NOT_FOUND");
+  });
+
+  test("a file of no type that redeclares a CommonJS variable is an ES module", () => {
+    const files = {
+      "const.js": "const require = 1;",
+      "let.js": "let exports;",
+      "class.js": "class module {}",
+      "pattern.js": "const { __dirname } = {};",
+      "var.js": "var __filename;",
+      "function.js": "async function require() {}",
+      "nested.js": "{ const module = 1; }",
+      "typed.cjs": "const require = 1;",
+    };
+    using dir = tempDir("as-node-redeclared", {
+      ...Object.fromEntries(Object.entries(files).map(([name, text]) => [name, `${text} console.log(typeof this);`])),
+      "main.cjs": `for (const name of process.argv.slice(2)) try { require("./" + name); } catch (e) { console.log(e.name); }`,
+    });
+    expect(fakeNodeRun(String(dir), ["main.cjs", ...Object.keys(files)]).stdout.replaceAll("\n", " ")).toBe(
+      "undefined undefined undefined undefined object object object SyntaxError",
+    );
+  });
+
+  test("--no-experimental-detect-module keeps such a file CommonJS, whatever is cached", () => {
+    using dir = tempDir("as-node-no-detect", {
+      "const.js": `const require = 1; console.log(typeof this); // ${Buffer.alloc(60_000, "x")}`,
+      "main.cjs": `try { require("./const.js"); } catch (e) { console.log(e.name); }`,
+    });
+    const env = {
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: join(String(dir), "cache"),
+      BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
+    };
+    const run = (...flags: string[]) => fakeNodeRun(String(dir), [...flags, "main.cjs"], env).stdout;
+    expect([run(), run("--no-experimental-detect-module"), run()]).toEqual(["undefined", "SyntaxError", "undefined"]);
+  });
+});
+
+// /dev/pts has only character devices, and making one takes privileges.
+test.skipIf(!isLinux)("cpSync() passes over nested devices", () => {
+  using dir = tempDir("as-node-cp", {
+    "main.cjs": `const fs = require("fs");
+      fs.cpSync("/dev/pts", "out", { recursive: true });
+      console.log(fs.existsSync("/dev/pts/ptmx"), fs.readdirSync("out").length);`,
+  });
+  expect(fakeNodeRun(String(dir), "main.cjs").stdout).toBe("true 0");
+});
+
+describe.concurrent("Web APIs", () => {
+  async function evaluate(args: string[], expression: string, expected: string) {
+    using temp = tempDir("fake-node-web", {
+      "index.cjs": `(async () => ${expression})().catch(it => it.code ?? it.name).then(it => console.log(String(it)));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args, "index.cjs"],
+      cwd: String(temp),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  }
+  const asNode = (expression: string, expected: string) => evaluate(["--bun", "node"], expression, expected);
+  const asBun = (expression: string, expected: string) => evaluate([], expression, expected);
+  const form = `new Response("\\uFEFFa=1", { headers: { "content-type": "application/x-www-form-urlencoded" } })`;
+  const withEntry = (method: string, args: string) =>
+    `((it, ...args) => (it.${method}("a", ...args), it))(new FormData(), ${args})`;
+
+  test.each([
+    [`${withEntry("append", "new Blob()")}.get("a").name`, "undefined", "blob"],
+    [`/filename="(.*)"/.exec(await new Response(${withEntry("set", "new Blob()")}).text())[1]`, "", "blob"],
+    [`${withEntry("append", `new File([], "")`)}.get("a").name`, "", ""],
+    [`new Blob(["a", null, undefined, , "b"]).text()`, "ab", "anullundefinedundefinedb"],
+    [`new File(new Set(["a", null]), "name").text()`, "a", "anull"],
+    [`(await ${form}.formData()).has("a")`, "true", "false"],
+    [`new TextEncoder().encodeInto("a", new Int8Array(1)).written`, "1", "ERR_INVALID_ARG_TYPE"],
+    [`typeof (0, performance.now)()`, "number", "ERR_INVALID_THIS"],
+    [`typeof performance.now.call({})`, "number", "ERR_INVALID_THIS"],
+    [`typeof new Proxy(performance, {}).now()`, "number", "number"],
+    [`typeof { ...performance, now: performance.now }.now()`, "number", "number"],
+    [`typeof performance.now.call({ ...performance })`, "number", "number"],
+    [`((globalThis.crypto = 1), typeof crypto)`, "number", "object"],
+    [`(class { static { globalThis.crypto = 1 } }, typeof crypto)`, "number", "TypeError"],
+    [`(Object.defineProperty(globalThis, "crypto", { value: 1 }), typeof crypto)`, "number", "number"],
+    [`((crypto.subtle = 1), typeof crypto.subtle)`, "object", "object"],
+    [`(class { static { crypto.subtle = 1 } }, typeof crypto.subtle)`, "object", "TypeError"],
+  ])("%s is %j as bun, and %j as in Node", async (expression, inBun, inNode) => {
+    await Promise.all([asBun(expression, inBun), asNode(expression, inNode)]);
+  });
+
+  test("the getter of crypto needs no receiver", () =>
+    asNode(`(({ get }) => () => get() === crypto)(Object.getOwnPropertyDescriptor(globalThis, "crypto"))()`, "true"));
+
+  test.each([
+    [`[b, b.slice(1), new Blob([b])].map(it => typeof it.name)`, "undefined,undefined,undefined"],
+    [`${withEntry("append", "b")}.get("a").name`, "blob"],
+    [`${withEntry("append", "b.slice(1)")}.get("a").name`, "blob"],
+    [`${withEntry("append", "b, b.name")}.get("a").name`, "blob"],
+    [`${withEntry("append", `b, b.name ?? "upload.txt"`)}.get("a").name`, "upload.txt"],
+  ])("a Blob has no name: %s", (expression, expected) =>
+    asNode(`require("fs").openAsBlob("index.cjs").then(b => ${expression})`, expected),
+  );
+
+  test.each([
+    [`${withEntry("append", `Bun.file("index.cjs")`)}.get("a").name`, "index.cjs"],
+    [`new Blob(new Uint8Array([97])).text()`, "a"],
+    [`require("vm").runInNewContext("typeof crypto", Object.create(globalThis))`, "object"],
+  ])("unlike in Node, %s is %j under both names", async (expression, expected) => {
+    await Promise.all([asBun(expression, expected), asNode(expression, expected)]);
+  });
+});
+
+// macOS has the system's ICU.
+test.concurrent.skipIf(isMacOS)("node replaces a language that is an alias", async () => {
+  const canonical = {
+    "cmn": "zh",
+    "cmn-Hant-TW-u-nu-hanidec": "zh-Hant-TW-u-nu-hanidec",
+    "ger-1996": "de-1996",
+    "tl-PH-x-a": "fil-PH-x-a",
+    "sh": "sr-Latn",
+    "sh-Cyrl-BA": "sr-Cyrl-BA",
+    "prs": "fa-AF",
+    "tw-GH": "ak-GH",
+    "twi": "ak",
+    "bh-IN": "bho-IN",
+    "bih": "bho",
+    "tw": "tw",
+    "bh": "bh",
+    "pcm": "pcm",
+    "und-Latn": "und-Latn",
+  };
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-p",
+      `JSON.stringify({
+         canonical: Intl.getCanonicalLocales(${JSON.stringify(Object.keys(canonical))}),
+         supported: Intl.DateTimeFormat.supportedLocalesOf(["tw", "bh", "tl"]),
+       })`,
+    ],
+    argv0: "node",
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout)).toEqual({ canonical: Object.values(canonical), supported: ["fil"] });
+  expect(exitCode).toBe(0);
 });
 
 describe.concurrent("loading and callbacks", () => {

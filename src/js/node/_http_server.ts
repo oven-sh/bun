@@ -425,11 +425,15 @@ function secureConnectionListener(this: Server, socket) {
 function staysWithNativeParser(socket) {
   if (socket[kHandle] === undefined || socket[kHandedOff]) return false;
   if (!tookReadsFromParser(socket)) return true;
+  leaveNativeParser(socket);
+  return false;
+}
+
+function leaveNativeParser(socket) {
   socket[kHandle].detachParser(false);
   detachFromHttp(socket, undefined);
   connectionState(socket);
   startNextResponse(socket);
-  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/https.js#L103-L106
@@ -1462,7 +1466,7 @@ Server.prototype[kRealListen] = function (
           // Like Node 26, a body is parsed and delivered through req. The connection leaves HTTP behind it.
           if (hasBody) {
             socketHandle.leaveHttpAfterBody();
-            handle.ondata = onUpgradeBodyData.bind(http_req);
+            handle.ondata = onUpgradeBodyData.bind(http_req, socket);
             handle.notifyWhenReadParsed();
             return;
           }
@@ -1924,7 +1928,7 @@ function detachFromHttp(socket, req) {
   socket.removeListener("end", nativeSocketOnEnd);
   socket.removeListener("pause", onSocketPause);
   socket.removeListener("resume", nativeSocketOnResume);
-  socket.removeListener("data", noopOnData);
+  socket.removeListener("data", nativeSocketOnData);
   socket.removeListener("newListener", unconsumeForListener);
   delete socket._onTimeout;
   // Only that function ignores the keep-alive timer, which stays armed while a request is in flight.
@@ -1990,8 +1994,7 @@ Server.prototype[kLeaveHttp] = function (socket, req) {
   if (!req.complete) onDataIncomingMessage.$call(req, undefined, true, NodeHTTPResponseAbortEvent.none);
 };
 // The body of an accepted Upgrade request. Node parses the whole read before it emits 'upgrade': onConnectionClosed() emits it for a body that came with its head.
-function onUpgradeBodyData(this: any, chunk, isLast, event) {
-  const socket = this.socket;
+function onUpgradeBodyData(this: any, socket, chunk, isLast, event) {
   if (event === NodeHTTPResponseAbortEvent.readParsed) {
     if (!socket[kHandedOff]) emitUpgrade(socket, this, undefined);
     return;
@@ -3032,7 +3035,7 @@ function nativeConnectionListener(server: Server, socket) {
   socket.parser = createServerParserShim(socket);
   asyncWrap.hooks?.initHTTPConnection(socket);
   // uWS reads for the parser. The listener keeps the socket flowing like Node's, so that 'end' comes at the peer's FIN.
-  socket.on("data", noopOnData);
+  socket.on("data", nativeSocketOnData);
   socket.on("end", nativeSocketOnEnd);
   if (socket._eventsCount !== 2) {
     socket.on("timeout", socketOnTimeout);
@@ -3075,7 +3078,16 @@ function nativeConnectionListener(server: Server, socket) {
 function unconsumeForListener(this: any, event) {
   if (event === "data" || event === "readable") unconsume(this);
 }
-function noopOnData() {}
+// A consumed socket emits only what the program pushed. uWS can't be fed, so a connection it has read nothing of changes parsers.
+function nativeSocketOnData(this: any, chunk: Buffer) {
+  if (!this?.parser?._consumed || this[kHandle] === undefined || this[kHandedOff] || this.destroyed) return;
+  if (this.bytesRead !== 0 || readOption(this, "encrypted")) return;
+  const { server, timeout } = this;
+  leaveNativeParser(this);
+  connectionListenerInternal(server, this);
+  if (this.timeout !== timeout) this.setTimeout(timeout ?? 0);
+  this.emit("data", chunk);
+}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket) {
   const parser = socket.parser;
@@ -3098,7 +3110,7 @@ function tookReadsFromParser(socket) {
   return (
     socket.parser?._consumed === false &&
     socket[kStopParsingOnCloseListener] === true &&
-    socket.listenerCount("data", noopOnData) === 0
+    socket.listenerCount("data", nativeSocketOnData) === 0
   );
 }
 function removeAllListeners(this: any, _event) {
@@ -3225,7 +3237,7 @@ function onConnectionClosed(this: any, tracked, left, head) {
       flushPendingFinish.$call(message);
       socket[kFinishedAtClose] = message;
     } else if (!socket.destroyed) {
-      failHeldCallbacks(message, message[kErrored] ?? socket.errored);
+      failHeldCallbacks(message, message[kErrored] || socket.errored);
     } else {
       setImmediate(failRemainingHeldCallbacks, message, socket);
     }
@@ -3968,7 +3980,19 @@ ServerResponse.prototype.uncork = function uncork() {
   socket?.uncork();
   // What follows the last uncork() is a chunk of its own.
   if (this[kAccountingFlushScheduled] && !socket?.writableCorked) this[kAccountingFlushScheduled] = false;
+  flushWrittenOutput(this);
 };
+
+function flushWrittenOutput(res) {
+  const handle = res[kHandle];
+  if (handle?.keepWrites() && !res[kSocket]?.writableCorked) handle.flushWritten();
+}
+
+// From such a write on, Node keeps a chunked response, head and all, from the socket until uncork() or the next tick.
+// https://github.com/nodejs/node/blob/v26.12.1/lib/_http_outgoing.js (write_)
+function startsChunkBuffer(res, chunk) {
+  return !res._headerSent && !!chunk?.length && !res[kSocket]?.writableCorked;
+}
 
 // The native handle bypasses socket.write(). If the user replaced that method, drop the handle and write through the socket, as Node does.
 function resolveWriteHandle(res) {
@@ -4033,13 +4057,17 @@ function failHeldCallbacks(res, error) {
 }
 // The response normally fails its held callbacks before 'close', unless the user removed the socket's listeners.
 function failRemainingHeldCallbacks(res, socket) {
-  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
+  if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] || socket.errored);
 }
 
 // What the callback writes is a chunk of its own.
 function afterWriteNT(res, callback) {
   if (res[kAccountingFlushScheduled]) res[kAccountingFlushScheduled] = false;
-  callback();
+  if (res[kHandle]?.keepWrites() === false) {
+    callback(res[kErrored] || res[kSocket]?.errored || $ERR_STREAM_DESTROYED("write"));
+  } else {
+    callback();
+  }
 }
 
 ServerResponse.prototype._ended = false;
@@ -4201,7 +4229,7 @@ ServerResponse.prototype.end = function (chunk, encoding, callback) {
 
   // Node's write_() drops the chunk of a destroyed response before _implicitHeader(), and end() goes on: https://github.com/nodejs/node/blob/v26.3.0/lib/_http_outgoing.js#L951-L964
   const droppedChunk = !!chunk && this.destroyed;
-  if (droppedChunk) chunk = undefined;
+  if (droppedChunk || !chunk) chunk = undefined;
 
   if (!this._header) validateImplicitHead(this);
   if (chunk && !this._hasBody) {
@@ -4388,6 +4416,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
     return true;
   }
 
+  const startsBuffer = !!callback && startsChunkBuffer(this, chunk);
   if (this[kAccountingFlushScheduled]) handle.joinNextChunk();
   const result = writeToHandle(this, handle, chunk, encoding, strictContentLength(this, hadHeader, false));
 
@@ -4411,7 +4440,7 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
   this._callPendingCallbacks();
   if (callback) {
     // A write callback reports that its bytes reached the socket: uncork them before the callback can destroy the response.
-    handle.flushHeaders();
+    handle.flushForCallback(startsBuffer);
     if (handle.bufferedAmount > 0) {
       this[kPendingCallbacks].push(callback);
       handle.onwritable = allowWritesToContinue.bind(this);
@@ -4548,6 +4577,7 @@ ServerResponse.prototype._send = function (data, encoding, callback, _byteLength
   const hadHeader = !!this._header;
   if (!hadHeader) validateImplicitHead(this);
   const result = writeToHandle(this, handle, data, encoding, strictContentLength(this, hadHeader, false));
+  handle.keepWrites();
   if (result >= 0) return;
   if (holdsOutput(handle)) afterHeldWrite(this, handle, callback);
   else if (callback) handle.onwritable = callback;
@@ -4652,7 +4682,9 @@ ServerResponse.prototype.destroy = function (err?: Error) {
   // is undefined) so `res.errored` reports it, and forward it to the socket.
   this[kErrored] = err;
   if (handle) {
-    handle.abort();
+    // A tick has passed since the last write, so Node has sent it.
+    if (this[kAccountingFlushScheduled] === false) flushWrittenOutput(this);
+    handle.abort(!!this[kSocket]?.writableCorked);
   }
   const socket = this[kSocket];
   if (socket) {
@@ -4667,7 +4699,7 @@ ServerResponse.prototype.emit = function (event) {
   if (event === "close") {
     const callback = this[kPendingFinish];
     if (callback !== undefined) {
-      failHeldCallbacks(this, this[kErrored] ?? this[kSocket]?.errored);
+      failHeldCallbacks(this, this[kErrored] || this[kSocket]?.errored);
       process.nextTick(emitClose, this);
       return false;
     }
@@ -4698,7 +4730,7 @@ ServerResponse.prototype.flushHeaders = function () {
   }
   if (!handle) return OutgoingMessagePrototype.flushHeaders.$call(this);
   // Should be idempotent.
-  if (this._headerSent) return;
+  if (this._headerSent) return flushWrittenOutput(this);
 
   // Called from a replaced writeHead() that end() is driving. end() sends the head with the body, like Node's corked end().
   if (this[kImplicitHeaderFromEnd]) return;

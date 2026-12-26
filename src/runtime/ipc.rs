@@ -1764,7 +1764,8 @@ impl SendQueue {
         handle: Option<Handle>,
     ) -> SerializeAndSendResult {
         log!("SendQueue#serializeAndSend");
-        let indicate_backoff = self.waiting_for_ack.is_some() && !self.queue.get().is_empty();
+        let is_behind_handle = self.waiting_for_ack.is_some();
+        let had_backlog = !self.queue.get().is_empty();
         let mode = self.mode;
         let mut payload = StreamBuffer::default();
         let payload_length = match serialize(mode, &mut payload, global, value, is_internal) {
@@ -1801,10 +1802,25 @@ impl SendQueue {
             self.continue_send(global, reason);
         }
 
+        let indicate_backoff = if is_behind_handle {
+            had_backlog
+        } else {
+            self.is_backlog_full()
+        };
         if indicate_backoff {
             return SerializeAndSendResult::Backoff;
         }
         SerializeAndSendResult::Success
+    }
+
+    fn is_backlog_full(&self) -> bool {
+        // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/child_process.js#L942
+        const HIGH_WATER_MARK: usize = 65536 * 2;
+        let mut unsent = 0;
+        self.queue.get().iter().any(|item| {
+            unsent += item.data.list.len() - item.data.cursor;
+            unsent >= HIGH_WATER_MARK
+        })
     }
 
     fn debug_log_message_queue(&self) {

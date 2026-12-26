@@ -138,10 +138,9 @@ export function overridableRequire(
   if (out === -1) {
     try {
       out = $requireESM(id, this) as RequiredESMNamespace;
-    } catch (exception) {
-      // Since the ESM code is mostly JS, we need to handle exceptions here.
-      requireMap.$delete(id);
-      throw exception;
+    } finally {
+      // Not `catch`: throwing again would lose the place where the module threw.
+      if (out === -1) requireMap.$delete(id);
     }
 
     const namespace = out;

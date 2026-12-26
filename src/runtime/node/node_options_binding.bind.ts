@@ -19,6 +19,13 @@ export const startedAsNode = b.fn({ returns: b.bool });
 /** The flags that `NODE_OPTIONS` and the config file hold, each in one string. */
 export const presetArgs = b.fn({ returns: b.array(b.string) });
 
+export const splitNodeOptionsForTesting = b.fn({
+  args: { text: b.string.utf8 },
+  returns: b.array(b.string),
+  capability: "js",
+  throws: true,
+});
+
 export const isConfiguredByEnvironment = b.fn({ returns: b.bool });
 
 export const trustsWorkingDirectory = b.fn({ returns: b.bool });
@@ -28,6 +35,10 @@ export const canStoreCodeOnDisk = b.fn({ returns: b.bool });
 
 /** Windows only: a temporary folder that no other user can write to. Empty if there is none. */
 export const privateTempFolder = b.fn({ returns: b.string });
+
+export const allowsAddons = b.fn({ returns: b.bool });
+
+export const auditsPermissions = b.fn({ returns: b.bool });
 
 export const OptionInfo = b.dictionary({
   name: b.string,
@@ -42,6 +53,10 @@ export const OptionAlias = b.dictionary({ from: b.string, to: b.string });
 export const aliasTable = b.fn({ returns: b.array(OptionAlias) });
 
 export const builtinIds = b.fn({ returns: b.array(b.string) });
+
+/** `option` is empty for a module that needs none. */
+export const BuiltinPolicy = b.dictionary({ id: b.string, needsPrefix: b.bool, option: b.string });
+export const builtinPolicies = b.fn({ returns: b.array(BuiltinPolicy) });
 
 /** What `process.allowedNodeEnvironmentFlags` lists. */
 export const allowedEnvironmentFlags = b.fn({ returns: b.array(b.string) });

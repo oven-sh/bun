@@ -769,11 +769,6 @@ extern "C" BunString URL__fileSystemPath(const WTF::URL* url)
     return Bun::toStringRef(url->fileSystemPath()).leak();
 }
 
-extern "C" void URL__setHostAndPort(WTF::URL* url, const EncodedSlice* value)
-{
-    url->setHostAndPort(Zig::toStringView(*value));
-}
-
 extern "C" void URL__setPort(WTF::URL* url, uint16_t port)
 {
     url->setPort(port);
@@ -1088,6 +1083,7 @@ extern "C" WTF::StringImpl* WTFStringImpl__tryCreateUninitialized16(size_t lengt
 }
 
 extern "C" size_t WTFStringImpl__costDuringGC(WTF::StringImpl& string) { return string.costDuringGC(); }
+extern "C" size_t WTFStringImpl__cost(WTF::StringImpl& string) { return string.cost(); }
 
 extern "C" WTF::StringImpl* WTFStringImpl__toWellFormed(WTF::StringImpl* string)
 {

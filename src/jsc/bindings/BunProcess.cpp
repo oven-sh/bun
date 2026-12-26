@@ -10,6 +10,9 @@
 #include <JavaScriptCore/JSWeakMap.h>
 #include "UtilInspect.h"
 #include "BunProcess.h"
+#include "JSBuffer.h"
+#include "JSBufferEncodingType.h"
+#include "TraceSigint.h"
 #include "BunDebugger.h"
 #include "ProcessTimeout.h"
 #include "NodeAsyncHooks.h"
@@ -404,8 +407,8 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
     return !thrown || scope.tryClearException();
 }
 
-// signal-exit learns of the end of the process from a process.emit of its own.
-static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* process, ASCIILiteral event, int exitCode)
+// signal-exit learns of the end of the process from a process.emit of its own, and tools filter warnings with one.
+static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* process, ASCIILiteral event, JSValue argument)
 {
     auto& vm = JSC::getVM(globalObject);
     JSValue emit = process->getDirect(vm, Identifier::fromString(vm, "emit"_s));
@@ -413,7 +416,7 @@ static bool emitThroughReplacedEmit(JSC::JSGlobalObject* globalObject, Process* 
         return false;
     MarkedArgumentBuffer arguments;
     arguments.append(jsNontrivialString(vm, event));
-    arguments.append(jsNumber(exitCode));
+    arguments.append(argument);
     NakedPtr<JSC::Exception> exception;
     JSC::call(globalObject, emit, JSC::getCallData(emit), process, arguments, exception);
     if (exception) [[unlikely]]
@@ -438,7 +441,7 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 
     putDirectNamed(vm, process, "_exiting"_s, jsBoolean(true));
     auto event = Identifier::fromString(vm, "exit"_s);
-    if (!emitThroughReplacedEmit(globalObject, process, "exit"_s, exitCode) && emitter.hasEventListeners(event)) {
+    if (!emitThroughReplacedEmit(globalObject, process, "exit"_s, jsNumber(exitCode)) && emitter.hasEventListeners(event)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsNumber(exitCode));
         emitter.emit(event, arguments);
@@ -975,7 +978,7 @@ extern "C" void Process__dispatchOnBeforeExit(Zig::GlobalObject* globalObject, u
     Bun__VirtualMachine__exitDuringUncaughtException(bunVM(vm));
     // What the entry point entered is not the context of the listeners.
     globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
-    auto fired = emitThroughReplacedEmit(globalObject, process, "beforeExit"_s, exitCode) || process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
+    auto fired = emitThroughReplacedEmit(globalObject, process, "beforeExit"_s, jsNumber(exitCode)) || process->wrapped().emit(Identifier::fromString(vm, "beforeExit"_s), arguments);
     RETURN_IF_EXCEPTION(scope, );
     if (fired) {
         // The ticks and the microtasks of the listeners run now, with or without a tick queue (node: MakeCallback).
@@ -1099,17 +1102,22 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     uint64_t time = Bun__readHRTime(globalObject->bunVM());
-    double seconds = static_cast<double>(time / 1000000000);
-    double nanoseconds = static_cast<double>(time % 1000000000);
+    JSValue secondsValue = JSC::jsNumber(time / 1000000000);
+    JSValue nanosecondsValue = JSC::jsNumber(static_cast<int32_t>(time % 1000000000));
 
     auto arg0 = callFrame->argument(0);
     if (callFrame->argumentCount() > 0 && !arg0.isUndefined()) {
-        JSArray* relativeArray = dynamicDowncast<JSC::JSArray>(arg0);
-        if (!relativeArray) {
-            return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
+        auto* array = dynamicDowncast<JSC::JSArray>(arg0);
+        if (!array || array->length() != 2) [[unlikely]] {
+            bool isArray = JSC::isArray(globalObject, arg0);
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (!isArray) return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
+            JSValue length = arg0.get(globalObject, vm.propertyNames->length);
+            RETURN_IF_EXCEPTION(throwScope, {});
+            if (!length.isNumber() || length.asNumber() != 2) return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject_, "time"_s, "2"_s, length);
         }
-        if (relativeArray->length() != 2) return Bun::ERR::OUT_OF_RANGE(throwScope, globalObject_, "time"_s, "2"_s, jsNumber(relativeArray->length()));
 
+        JSObject* relativeArray = asObject(arg0);
         JSValue relativeSecondsValue = relativeArray->getIndex(globalObject, 0);
         RETURN_IF_EXCEPTION(throwScope, {});
         JSValue relativeNanosecondsValue = relativeArray->getIndex(globalObject, 1);
@@ -1122,30 +1130,14 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
         double relativeNanoseconds = relativeNanosecondsValue.toNumber(globalObject);
         RETURN_IF_EXCEPTION(throwScope, {});
 
+        double seconds = secondsValue.asNumber();
+        double nanoseconds = nanosecondsValue.asNumber();
         bool needsBorrow = nanoseconds < relativeNanoseconds;
-        seconds = needsBorrow ? seconds - relativeSeconds - 1 : seconds - relativeSeconds;
-        nanoseconds = needsBorrow ? nanoseconds + 1000000000 - relativeNanoseconds : nanoseconds - relativeNanoseconds;
+        secondsValue = JSC::jsNumber(needsBorrow ? seconds - relativeSeconds - 1 : seconds - relativeSeconds);
+        nanosecondsValue = JSC::jsNumber(needsBorrow ? nanoseconds + 1000000000 - relativeNanoseconds : nanoseconds - relativeNanoseconds);
     }
 
-    JSC::JSArray* array = nullptr;
-    {
-        JSC::ObjectInitializationScope initializationScope(vm);
-        if ((array = JSC::JSArray::tryCreateUninitializedRestricted(
-                 initializationScope, nullptr,
-                 globalObject->arrayStructureForIndexingTypeDuringAllocation(JSC::ArrayWithContiguous),
-                 2))) {
-
-            array->initializeIndex(initializationScope, 0, JSC::jsNumber(seconds));
-            array->initializeIndex(initializationScope, 1, JSC::jsNumber(nanoseconds));
-        }
-    }
-
-    if (!array) [[unlikely]] {
-        JSC::throwOutOfMemoryError(globalObject, throwScope);
-        return {};
-    }
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(array));
+    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::constructArrayPair(globalObject, secondsValue, nanosecondsValue)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionHRTimeBigInt, (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
@@ -1961,6 +1953,8 @@ static void uninstallForwardSignalHandler(int signalNumber)
     struct sigaction current;
     if (Bun::setSignalAction(signalNumber, nullptr, &current) == 0 && current.sa_sigaction == forwardSignal)
         Bun::setDefaultSignalAction(signalNumber);
+    if (signalNumber == SIGINT)
+        Bun::resumeTracingSigint();
 }
 
 static bool isInspectorSignalTakenByGC()
@@ -2251,7 +2245,7 @@ static void readMembersThatMakingStandardErrorReads(Zig::GlobalObject* globalObj
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    static constexpr ASCIILiteral membersOfObject[] = { "freeze"_s, "create"_s, "defineProperty"_s, "setPrototypeOf"_s, "getOwnPropertyDescriptor"_s, "keys"_s, "getPrototypeOf"_s, "defineProperties"_s, "assign"_s, "is"_s };
+    static constexpr ASCIILiteral membersOfObject[] = { "freeze"_s, "create"_s, "defineProperty"_s, "setPrototypeOf"_s, "getOwnPropertyDescriptor"_s, "getPrototypeOf"_s, "defineProperties"_s, "assign"_s, "keys"_s, "is"_s };
     static constexpr ASCIILiteral membersOfReflect[] = { "defineProperty"_s, "getPrototypeOf"_s, "ownKeys"_s, "getOwnPropertyDescriptor"_s };
     static constexpr ASCIILiteral membersOfSymbol[] = { "for"_s };
     static constexpr ASCIILiteral membersOfNumber[] = { "isNaN"_s };
@@ -2411,6 +2405,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_emitWarning, (JSC::JSGlobalObject * lexicalG
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* process = globalObject->processObject();
     auto value = callFrame->argument(0);
+
+    bool wasEmitted = emitThroughReplacedEmit(globalObject, process, "warning"_s, value);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (wasEmitted)
+        return JSValue::encode(jsUndefined());
 
     auto ident = builtinNames(vm).warningPublicName();
     JSC::MarkedArgumentBuffer args;
@@ -4003,6 +4002,7 @@ __attribute__((minsize)) static JSValue constructProcessConfigObject(VM& vm, JSO
     putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-system.gyp"_s)));
 #else
     putDirectNamed(vm, variables, "icu_gyp_path"_s, JSC::jsString(vm, String("tools/icu/icu-generic.gyp"_s)));
+    putDirectNamed(vm, variables, "icu_ver_major"_s, JSC::jsString(vm, String(U_ICU_VERSION_SHORT ""_s)));
 #endif
     putDirectNamed(vm, variables, "enable_lto"_s, JSC::jsBoolean(false));
     // Node 26's common.gypi evaluates enable_thin_lto/lto_jobs conditions; gyp
@@ -4206,8 +4206,19 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionWriteToStandardSink, (JSC::JSGlobalObje
     JSValue kept = defaultGlobalObject(globalObject)->processObject()->getDirect(vm, WebCore::builtinNames(vm).lightStandardStreamsPrivateName());
     JSValue sink = asObject(kept)->getDirectIndex(globalObject, callFrame->argument(0).asInt32());
     RETURN_IF_EXCEPTION(scope, {});
+    JSValue data = callFrame->argument(1);
+    if (JSValue name = callFrame->argument(2); name.isString() && data.isString()) {
+        auto encoding = WebCore::parseEnumeration<WebCore::BufferEncodingType>(*globalObject, name);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (encoding && *encoding != WebCore::BufferEncodingType::utf8) {
+            auto text = data.toWTFString(globalObject);
+            RETURN_IF_EXCEPTION(scope, {});
+            data = JSValue::decode(WebCore::constructFromEncoding(globalObject, text, *encoding));
+            RETURN_IF_EXCEPTION(scope, {});
+        }
+    }
     JSC::MarkedArgumentBuffer args;
-    args.append(callFrame->argument(1));
+    args.append(data);
     RELEASE_AND_RETURN(scope, JSValue::encode(callMethod(globalObject, sink, "write"_s, args)));
 }
 
@@ -6396,8 +6407,14 @@ extern "C" int getPeakRSS(size_t* peak)
     *peak = static_cast<size_t>(info.ledger_phys_footprint_peak);
     return 0;
 #else
+#if OS(LINUX)
+    // Its ru_maxrss is that of the process too, and the kernel does not visit every thread for it.
+    constexpr int who = RUSAGE_THREAD;
+#else
+    constexpr int who = RUSAGE_SELF;
+#endif
     struct rusage rusage;
-    if (getrusage(RUSAGE_SELF, &rusage) != 0)
+    if (getrusage(who, &rusage) != 0)
         return errno;
     // ru_maxrss is kilobytes on Linux and FreeBSD.
     *peak = static_cast<size_t>(rusage.ru_maxrss) * 1024;
@@ -7633,10 +7650,12 @@ extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValu
 {
     auto* process = global->processObject();
     auto& vm = JSC::getVM(global);
-    if (process->wrapped().hasEventListeners(vm.propertyNames->error)) {
-        JSC::MarkedArgumentBuffer args;
-        args.append(JSValue::decode(value));
-        process->wrapped().emit(vm.propertyNames->error, args);
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSValue::decode(value));
+    auto errorMonitor = vm.symbolRegistry().symbolForKey("events.errorMonitor"_s);
+    for (const auto& event : { Identifier::fromUid(vm, errorMonitor.ptr()), vm.propertyNames->error }) {
+        if (process->wrapped().hasEventListeners(event))
+            process->wrapped().emit(event, args);
     }
 }
 
@@ -7672,7 +7691,7 @@ extern "C" void Process__emitErrorEvent(Zig::GlobalObject* global, EncodedJSValu
   cwd                              Process_functionCwd                                 Function 1
   debugPort                        processDebugPort                                    CustomAccessor
   disconnect                       constructProcessDisconnect                          PropertyCallback
-  dlopen                           Process_functionDlopen                              Function 1
+  dlopen                           Process_functionDlopen                              Function 0
   emitWarning                      Process_emitWarning                                 Function 1
   env                              constructEnv                                        PropertyCallback
   execArgv                         constructExecArgv                                   PropertyCallback

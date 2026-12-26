@@ -593,6 +593,13 @@ function spawnSync(file, args, options?): SpawnSyncResult {
     }
   }
 
+  if (!IS_COMPILED_AHEAD_OF_TIME) return require("internal/shared").childProcessInternals.spawnSync!(options);
+  return spawnSyncValidated(options);
+}
+
+if (!IS_COMPILED_AHEAD_OF_TIME) require("internal/shared").childProcessInternals.spawnSync = spawnSyncValidated;
+
+function spawnSyncValidated(options): SpawnSyncResult {
   const binding = require("internal/spawn_sync");
   if (binding.spawn !== originalBindingSpawn) exposeEnvPairs(options);
   const result: SpawnSyncResult = binding.spawn(options);
@@ -1353,6 +1360,8 @@ class ChildProcess extends EventEmitter {
               );
             pipe._handle = new OutputPipe(pipe);
             pipe._read = readOutputPipe;
+            pipe.read = readAndKeepFlowing;
+            pipe[require("internal/streams/native-readable").kOnListenerThrow] = reportAndKeepFlowing;
             this.#closesNeeded++;
             pipe.once("close", () => {
               pipe._handle = null;
@@ -1643,6 +1652,10 @@ class ChildProcess extends EventEmitter {
       const publishes = spawnErrorChannel.hasSubscribers && this.#handle === undefined;
       const exCode =
         ex != null && typeof ex === "object" && ObjectHasOwn(ex, "code") ? (ex as SystemError).code : undefined;
+      // Bun alone has these, of any code: a program in an executable can't be written to `dest`, where it would start from.
+      const hasDest = exCode !== undefined && ObjectHasOwn(ex as object, "dest");
+      // Node's message would blame the program for a bad `cgroup`.
+      const keepsMessage = hasDest || options.cgroup != null;
       if (
         // node sends these errors on the next tick rather than throwing
         exCode === "EACCES" ||
@@ -1650,10 +1663,10 @@ class ChildProcess extends EventEmitter {
         exCode === "EMFILE" ||
         exCode === "ENFILE" ||
         exCode === "ENOENT" ||
-        // Bun alone has these, of any code: a program in an executable can't be written to `dest`, where it would start from.
-        (exCode !== undefined && ObjectHasOwn(ex as object, "dest"))
+        hasDest
       ) {
         this.#handle = null;
+        if (!keepsMessage) (ex as SystemError).message = "spawn " + this.spawnfile + " " + exCode;
         (ex as SystemError).syscall = "spawn " + this.spawnfile;
         (ex as SystemError).spawnargs = Array.prototype.slice.$call(this.spawnargs, 1);
         if (exCode === "EMFILE" || exCode === "ENFILE") {
@@ -1672,6 +1685,7 @@ class ChildProcess extends EventEmitter {
           // Node throws errors that are not in the deferred list above
           // synchronously, with `syscall: "spawn"` (no file appended).
           (ex as SystemError).syscall = "spawn";
+          if (!keepsMessage && ObjectHasOwn(ex as object, "errno")) (ex as SystemError).message = "spawn " + exCode;
         }
         if (publishes) spawnErrorChannel.publish({ process: this, error: ex });
         throw ex;
@@ -1950,6 +1964,25 @@ function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
   this._handle.readStart(size);
 }
 
+// A 'data' listener that throws unwinds what would have asked for the next chunk. Node's pipe reads on by itself.
+function flowAfterThrow(stream: $Node.Readable) {
+  while (stream.readableFlowing && !stream.destroyed && stream.read() !== null);
+}
+
+function readAndKeepFlowing(this: $Node.Readable, size?: number) {
+  try {
+    return require("internal/streams/readable").prototype.read.$call(this, size);
+  } catch (error) {
+    process.nextTick(flowAfterThrow, this);
+    throw error;
+  }
+}
+
+function reportAndKeepFlowing(this: $Node.Readable, error: unknown) {
+  reportUncaughtException(error);
+  process.nextTick(flowAfterThrow, this);
+}
+
 // Any other program may be an older Bun, or compiled with one, which only reads Bun's format.
 function detectSerializationFormat(file: string, PATH: string | undefined, cwd: string | undefined) {
   if (file === process.execPath) return "v8-between-buns";
@@ -2027,6 +2060,12 @@ function nodeToBun(item: string, index: number): Bun.Spawn.NodeStdio[number] {
   // we can get the fd from the ReadStream for the corresponding stdio
   if (typeof item === "number") {
     return item;
+  }
+  const FileHandle = typeof item === "object" ? require("internal/fs/file_handles").internals?.FileHandle : undefined;
+  if (FileHandle !== undefined && (item as unknown) instanceof FileHandle) {
+    const { fd } = item as any;
+    validateInt32(fd, `options.stdio[${index}].fd`, 0);
+    return fd;
   }
   if (isNodeStreamReadable(item) || isNodeStreamWritable(item)) {
     const fd = streamFdOf(item);

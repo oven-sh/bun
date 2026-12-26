@@ -2326,6 +2326,9 @@ impl<'a> Serializer<'_, 'a> {
             return Ok(());
         }
         match class {
+            _ if !leaves_memory && let Some(shared) = serializable::share(value) => {
+                self.out.attach(tag::ATTACHMENT, Attachment::Native(shared));
+            }
             // TODO: a Blob backed by a file descriptor should not be stored either.
             serializable::Class::Blob if self.purpose.has_blobs() => {
                 self.out.writer.u8(tag::BLOB);
@@ -2334,10 +2337,7 @@ impl<'a> Serializer<'_, 'a> {
                 }
             }
             _ if leaves_memory => self.out.empty_object(),
-            _ => {
-                let shared = serializable::share(value).ok_or(Failure::DataClone)?;
-                self.out.attach(tag::ATTACHMENT, Attachment::Native(shared));
-            }
+            _ => return Err(Failure::DataClone),
         }
         Ok(())
     }

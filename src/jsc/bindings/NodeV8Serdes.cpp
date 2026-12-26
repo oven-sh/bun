@@ -6,6 +6,9 @@
 #include "ErrorCode.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBlockList.h"
+#include "GeneratedDOMURL.h"
+#include "GeneratedEventTarget.h"
+#include "GeneratedFetchHeaders.h"
 #include "GeneratedHistogram.h"
 #include "JSBuffer.h"
 #include "JSCryptoKey.h"
@@ -15,6 +18,7 @@
 #include "JSDOMExceptionHandling.h"
 #include "GeneratedMessagePort.h"
 #include "JSX509Certificate.h"
+#include "NodeCommandLine.h"
 #include "ObjectBindings.h"
 #include "StructuredCloneBinding.h"
 #include "ZigGlobalObject.h"
@@ -119,8 +123,8 @@ enum ViewFlag : uint32_t {
 enum ChannelTag : uint32_t {
     View = 0,
     NotView = 1,
-    // Bun's structured clone format, prefixed with its length.
-    BunClone = 2,
+    // Bun's structured clone format, prefixed with its length. Far from the numbers that Node.js would use next.
+    BunClone = 'B',
 };
 
 struct ViewKind {
@@ -263,6 +267,7 @@ public:
     }
 
     void writeValue(JSGlobalObject*, JSValue);
+    void writeUncloneableObject(JSGlobalObject*, JSObject*);
     void writeViewAsHostObject(JSGlobalObject*, JSValue);
     void transferArrayBuffer(VM&, JSArrayBuffer*, uint32_t id);
     void setViewsAreHostObjects(bool value) { m_viewsAreHostObjects = value; }
@@ -518,7 +523,7 @@ void JSV8Serializer::writeObject(JSGlobalObject* globalObject, JSObject* object)
     JSC::JSType type = object->type();
     if ((object->structure()->hasNonEnumerableProperties() || type == CompiledObjectType) && type != ArrayBufferType && !isTypedArrayTypeIncludingDataView(type)
         && object->getDirect(vm, WebCore::builtinNames(vm).isUncloneablePrivateName())) [[unlikely]]
-        RELEASE_AND_RETURN(scope, throwDataCloneError(globalObject, "Cannot clone object of unsupported type."_s));
+        RELEASE_AND_RETURN(scope, writeUncloneableObject(globalObject, object));
     if (isTypedArrayTypeIncludingDataView(type) && !m_viewsAreHostObjects && !m_ids.contains(object)) {
         auto* buffer = uncheckedDowncast<JSArrayBufferView>(object)->possiblySharedJSBuffer(globalObject);
         RETURN_IF_EXCEPTION(scope, );
@@ -807,6 +812,14 @@ static bool isClonedAsPlainObject(JSGlobalObject* globalObject, JSObject* object
     return false;
 }
 
+// Node.js has these classes in JavaScript, so V8 writes their own properties.
+static bool isPlainObjectInNode(JSObject* object)
+{
+    using namespace Bindgen::Generated;
+    return object->inherits<JSURL>() || object->inherits<JSURLSearchParams>() || object->inherits<JSHeaders>()
+        || object->inherits<JSAbortController>() || object->inherits<JSEventTarget>();
+}
+
 NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject, JSObject* object)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
@@ -844,9 +857,12 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
     bool isKeyOrCertificate = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>() || object->inherits<JSX509Certificate>();
     if (isChannel(m_host) && isKeyOrCertificate)
         return m_host == Host::BunChannel ? writeBunClone(globalObject, object) : throwUncloneable(globalObject, object);
-    if (isKeyOrCertificate || object->inherits<Bindgen::Generated::JSMessagePort>())
+    bool isPort = object->inherits<Bindgen::Generated::JSMessagePort>();
+    if (isPort && isChannel(m_host) && Bun__pretendsToBeNode)
+        return writePlainObject(globalObject, object);
+    if (isKeyOrCertificate || isPort)
         return writeHostObject(globalObject, object);
-    if (isClonedAsPlainObject(globalObject, object))
+    if (isClonedAsPlainObject(globalObject, object) || (Bun__pretendsToBeNode && isPlainObjectInNode(object)))
         return writePlainObject(globalObject, object);
     throwUncloneable(globalObject, object);
 }
@@ -881,13 +897,30 @@ NEVER_INLINE void JSV8Serializer::writeHostObject(JSGlobalObject* globalObject, 
     RELEASE_AND_RETURN(scope, writeViewAsHostObject(globalObject, object));
 }
 
+NEVER_INLINE void JSV8Serializer::writeUncloneableObject(JSGlobalObject* globalObject, JSObject* object)
+{
+    auto& vm = getVM(globalObject);
+    if (object->getDirect(vm, WebCore::builtinNames(vm).isUncloneablePrivateName()) != hostObjectMark())
+        return throwDataCloneError(globalObject, "Cannot clone object of unsupported type."_s);
+    if (auto id = findOrAssignId(vm, object)) {
+        write(Tag::ObjectReference);
+        return writeVarint(*id);
+    }
+    writeHostObject(globalObject, object);
+}
+
 void JSV8Serializer::writeViewAsHostObject(JSGlobalObject* globalObject, JSValue value)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* view = dynamicDowncast<JSArrayBufferView>(value);
-    if (!view)
-        RELEASE_AND_RETURN(scope, throwDataCloneError(globalObject, makeString("Unserializable host object: "_s, value.isObject() ? asObject(value)->classInfo()->className : "primitive"_s)));
+    if (!view) {
+        // Node.js has util.inspect() of it, which would run code of the program.
+        constexpr unsigned maxClassNameLength = 256;
+        String name = value.isObject() ? JSObject::calculatedClassName(asObject(value)) : "primitive"_s;
+        RETURN_IF_EXCEPTION(scope, );
+        RELEASE_AND_RETURN(scope, throwDataCloneError(globalObject, makeString("Unserializable host object: "_s, name.left(maxClassNameLength), value.isObject() ? " {}"_s : ""_s)));
+    }
     JSValue constructor = view->get(globalObject, vm.propertyNames->constructor);
     RETURN_IF_EXCEPTION(scope, );
     auto bytes = viewByteSpan(view);
@@ -1609,6 +1642,9 @@ JSValue JSV8Deserializer::readHostObject(JSGlobalObject* globalObject)
         m_hasCalledScript = true;
         object = JSValue::decode(Bun__StructuredClone__deserializeFromAnotherProcess(globalObject, copy.span().data(), copy.size()));
         RETURN_IF_EXCEPTION(scope, {});
+    } else if (tag) {
+        throwError(globalObject, scope, ErrorCode::ERR_INVALID_STATE, "Invalid host object tag"_s);
+        return {};
     }
     return object && object.isObject() ? remember(vm, asObject(object), id) : nullptr;
 }

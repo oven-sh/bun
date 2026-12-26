@@ -131,6 +131,8 @@ pub(crate) struct CompressionStreamCoder {
     /// DecompressionStream only: the codec has reported end-of-stream. Any
     /// further input is the spec's "trailing junk" TypeError.
     ended: bool,
+    /// The last step returned the output that precedes trailing junk. The next one fails.
+    has_trailing_junk: bool,
     /// Zstd decode only: bytes of a split frame magic carried across chunks.
     /// A zstd stream is one or more concatenated frames (RFC 8878 §3.1), but
     /// anything else after a completed frame is trailing junk; when a chunk
@@ -228,6 +230,7 @@ impl CompressionStreamCoder {
             backend,
             loan: None,
             ended: false,
+            has_trailing_junk: false,
             zstd_head: [0; 4],
             zstd_head_len: 0,
             high_water_mark,
@@ -260,10 +263,28 @@ impl CompressionStreamCoder {
 
     /// One step of the chunk (or, with `finish`, the final flush) in progress:
     /// collects at most `max(high_water_mark, chunk length)` bytes into `out` and
-    /// returns `true` if the codec stopped at that cap, in which case the caller
-    /// must step again (with no input) before feeding the next chunk.
+    /// returns `true` if the codec stopped at that cap or at trailing junk, in which
+    /// case the caller must step again (with no input) before feeding the next chunk.
     fn step(&mut self, input: &[u8], finish: bool, out: &mut Vec<u8>) -> Result<bool, CodecError> {
         out.clear();
+        if self.has_trailing_junk {
+            return Err(CodecError::TrailingJunk);
+        }
+        match self.advance(input, finish, out) {
+            Err(CodecError::TrailingJunk) if !out.is_empty() => {
+                self.has_trailing_junk = true;
+                Ok(true)
+            }
+            result => result,
+        }
+    }
+
+    fn advance(
+        &mut self,
+        input: &[u8],
+        finish: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool, CodecError> {
         // It grows in steps if that is too much.
         let _ = out.try_reserve_exact(self.expected_output(input));
         if let Some(mut pending) = self.pending.take() {
@@ -585,6 +606,13 @@ pub(crate) extern "C" fn CompressionStreamCoder__destroy(
     {
         (state.spare_codec_memory).with_mut(|spare| this.swap_memory(spare));
     }
+}
+
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn CompressionStreamCoder__hasTrailingJunk(
+    this: &CompressionStreamCoder,
+) -> bool {
+    this.has_trailing_junk
 }
 
 /// One JS-thread [`step`](CompressionStreamCoder::step): returns its output as

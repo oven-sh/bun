@@ -1,6 +1,7 @@
 #include "config.h"
 #include "JSEventEmitter.h"
 
+#include "BunProcess.h"
 #include "IDLTypes.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConstructorCallable.h"
@@ -332,6 +333,28 @@ JSC_DEFINE_HOST_FUNCTION(jsEventEmitterPrototypeFunction_removeAllListeners, (JS
     return IDLOperation<JSEventEmitter>::call<jsEventEmitterPrototypeFunction_removeAllListenersBody>(*lexicalGlobalObject, *callFrame, "removeAllListeners");
 }
 
+// As in node:events, the monitors are called through a replaced emit() too.
+static NEVER_INLINE void emitErrorMonitor(JSC::JSGlobalObject* globalObject, JSEventEmitter* process, const JSC::ArgList& errorArgs)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto errorMonitor = vm.symbolRegistry().symbolForKey("events.errorMonitor"_s);
+    if (!process->wrapped().hasEventListeners(JSC::Identifier::fromUid(vm, errorMonitor.ptr())))
+        return;
+    JSC::JSValue emit = process->get(globalObject, JSC::Identifier::fromString(vm, "emit"_s));
+    RETURN_IF_EXCEPTION(scope, );
+    JSC::MarkedArgumentBuffer args;
+    args.append(JSC::Symbol::create(vm, errorMonitor.get()));
+    for (size_t i = 0; i < errorArgs.size(); ++i)
+        args.append(errorArgs.at(i));
+    if (args.hasOverflowed()) [[unlikely]] {
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return;
+    }
+    scope.release();
+    JSC::call(globalObject, emit, process, args, "process.emit is not a function"_s);
+}
+
 static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_emitBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSEventEmitter>::ClassParameter castedThis)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
@@ -345,6 +368,10 @@ static inline JSC::EncodedJSValue jsEventEmitterPrototypeFunction_emitBody(JSC::
     JSC::MarkedArgumentBuffer args;
     for (size_t i = 1; i < argumentCount; ++i) {
         args.append(callFrame->uncheckedArgument(i));
+    }
+    if (eventType == vm.propertyNames->error && castedThis->inherits<Bun::Process>()) [[unlikely]] {
+        emitErrorMonitor(lexicalGlobalObject, castedThis, JSC::ArgList(callFrame, 1));
+        RETURN_IF_EXCEPTION(throwScope, {});
     }
     RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, impl.emitForBindings(eventType, args))));
 }

@@ -26,6 +26,7 @@ unsafe extern "C" {
         owner: &mut &'a JSString,
     ) -> StringView<'a>;
     safe fn JSC__JSString__length(this: &JSString) -> usize;
+    safe fn JSC__JSString__didDecode(this: &JSString, global: &JSGlobalObject);
     fn JSC__JSString__substringOfResolved(
         this: &JSString,
         global: &JSGlobalObject,
@@ -81,6 +82,14 @@ pub(crate) struct Characters<'a> {
 }
 
 impl JSString {
+    /// Counts a new string of 65 to 256 bytes towards the next collection, which it may start.
+    #[inline]
+    pub fn did_decode(value: JSValue, global: &JSGlobalObject) {
+        if let Some(string) = value.as_string() {
+            JSC__JSString__didDecode(string, global);
+        }
+    }
+
     pub fn to_js(&self) -> JSValue {
         JSValue::from_cell(self)
     }

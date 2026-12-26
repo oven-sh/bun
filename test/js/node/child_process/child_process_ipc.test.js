@@ -123,3 +123,51 @@ test.skipIf(!nodeExe())('serialization: "advanced" refuses to send a key to node
   child.send("end");
   expect(await once(child, "close")).toEqual([0, null]);
 });
+
+describe.each(["json", "advanced"])("send() with %s serialization", serialization => {
+  test.concurrent.each(["parent", "child"])("returns false in the %s while 128 KiB are unsent", async sender => {
+    using dir = tempDir("ipc-backpressure", {
+      "index.cjs": `
+        const fs = require("fs");
+        const peer = process.send ? process : require("child_process").fork(__filename, { serialization: "${serialization}" });
+        if ((process.send ? "child" : "parent") === "${sender}") {
+          const padding = Buffer.alloc(8192, "x").toString();
+          let sent = 0, hasRoom = true;
+          while (hasRoom && sent < 1024) hasRoom = peer.send({ index: sent++, padding });
+          const whileFull = peer.send("end", () => peer.send({ sent, hasRoom, whileFull, afterDrain: peer.send("more") }));
+          fs.writeFileSync("full", "");
+          peer.on("message", () => peer.disconnect());
+        } else {
+          while (!fs.existsSync("full")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+          let received = 0;
+          peer.on("message", ({ index, sent, hasRoom, whileFull, afterDrain }) => {
+            if (index === received) received++;
+            if (!sent) return;
+            console.log(JSON.stringify({ hasRoom, whileFull, afterDrain, tooEarly: sent < 16, lost: sent - received }));
+            peer.send("done");
+          });
+        }`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: '{"hasRoom":false,"whileFull":false,"afterDrain":true,"tooEarly":false,"lost":0}\n',
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+test.concurrent("the error of process.send() goes to errorMonitor listeners first", async () => {
+  using dir = tempDir("ipc-monitor", {
+    "child.cjs": `
+      process.on("error", error => console.log("listener", error.code));
+      process.on(require("events").errorMonitor, error => console.log("monitor", error.code));
+      process.disconnect();
+      process.send("x");`,
+  });
+  const child = fork(`${dir}/child.cjs`, { env: bunEnv, stdio: ["ignore", "pipe", "inherit", "ipc"] });
+  const [stdout, [exitCode]] = await Promise.all([Array.fromAsync(child.stdout), once(child, "close")]);
+  expect(stdout.join("")).toBe("monitor ERR_IPC_CHANNEL_CLOSED\nlistener ERR_IPC_CHANNEL_CLOSED\n");
+  expect(exitCode).toBe(0);
+});

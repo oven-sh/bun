@@ -17,25 +17,21 @@ const JSC::ClassInfo HandleScopeImpl::s_info = {
     CREATE_METHOD_TABLE(HandleScopeImpl)
 };
 
-HandleScopeImpl::HandleScopeImpl(JSC::VM& vm, JSC::Structure* structure, HandleScopeImpl* parent, bool escapable)
+HandleScopeImpl::HandleScopeImpl(JSC::VM& vm, JSC::Structure* structure, HandleScopeImpl* parent)
     : Base(vm, structure)
     , m_parent(parent)
-    , m_escapeSlot(nullptr)
+    , m_depth(parent ? parent->m_depth + 1 : 0)
 {
-    if (escapable) {
-        m_escapeSlot = parent->reserveSlot();
-    }
 }
 
 HandleScopeImpl::~HandleScopeImpl() = default;
 
 HandleScopeImpl* HandleScopeImpl::create(JSC::VM& vm,
     JSC::Structure* structure,
-    HandleScopeImpl* parent,
-    bool escapable)
+    HandleScopeImpl* parent)
 {
     HandleScopeImpl* buffer = new (NotNull, JSC::allocateCell<HandleScopeImpl>(vm))
-        HandleScopeImpl(vm, structure, parent, escapable);
+        HandleScopeImpl(vm, structure, parent);
     buffer->finishCreation(vm);
     return buffer;
 }
@@ -60,13 +56,14 @@ void HandleScopeImpl::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     if (thisObject->m_parent) {
         visitor.appendUnbarriered(thisObject->m_parent);
     }
+    visitor.append(thisObject->m_child);
 }
 
 DEFINE_VISIT_CHILDREN(HandleScopeImpl);
 
 void HandleScopeImpl::append(JSC::JSValue val)
 {
-    WTF::Locker locker { cellLock() };
+    auto locker = lockDuringMarking();
     m_storage.append(Slot(vm(), this, val));
 }
 
@@ -83,39 +80,46 @@ bool HandleScopeImpl::escape(JSC::JSValue val)
 
 HandleScopeImpl::Slot* HandleScopeImpl::reserveSlot()
 {
-    WTF::Locker locker { cellLock() };
+    auto locker = lockDuringMarking();
     m_storage.append(Slot());
     return &m_storage.last();
 }
 
-v8::shim::HandleScopeBuffer& HandleScopeImpl::ensureV8Handles(v8::Isolate* isolate)
+v8::shim::HandleScopeBuffer& HandleScopeImpl::attachV8Handles(v8::Isolate* isolate)
 {
-    if (m_v8Handles) {
-        return *m_v8Handles;
+    if (!m_spareV8Handles) [[unlikely]] {
+        m_spareV8Handles = makeUnique<v8::shim::HandleScopeBuffer>(this, isolate);
     }
-    auto v8Handles = makeUnique<v8::shim::HandleScopeBuffer>(this, isolate);
-    WTF::Locker locker { cellLock() };
-    m_v8Handles = WTF::move(v8Handles);
+    m_spareV8Handles->open();
+    auto locker = lockDuringMarking();
+    m_v8Handles.swap(m_spareV8Handles);
     return *m_v8Handles;
 }
 
 void HandleScopeImpl::releaseHandles()
 {
-    // Match V8: closing a scope releases its handles immediately. Otherwise a
-    // closed scope cell that stays live for any reason (e.g. a conservative-scan
-    // pin) keeps marking every value it ever held, plus its whole parent chain.
     if (m_v8Handles) {
-        // close() can move handles into m_parent, so call it before dropping the parent edge.
         m_v8Handles->close(m_parent);
+        auto locker = lockDuringMarking();
+        m_v8Handles.swap(m_spareV8Handles);
     }
-    std::unique_ptr<v8::shim::HandleScopeBuffer> v8Handles;
-    {
-        WTF::Locker locker { cellLock() };
-        v8Handles = WTF::move(m_v8Handles);
+    if (!m_storage.isEmpty()) {
+        auto locker = lockDuringMarking();
         m_storage.clear();
-        m_escapeSlot = nullptr;
-        m_parent = nullptr;
     }
+    m_escapeSlot = nullptr;
+}
+
+NEVER_INLINE HandleScopeImpl* HandleScopeImpl::createNested(Zig::GlobalObject* globalObject, HandleScopeImpl* parent)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto* impl = create(vm, globalObject->HandleScopeImplStructure(), parent);
+    if (!parent) {
+        globalObject->m_outermostHandleScopeImpl.set(vm, globalObject, impl);
+    } else if (impl->m_depth < reusedDepth) {
+        parent->m_child.set(vm, parent, impl);
+    }
+    return impl;
 }
 
 HandleScopeImpl* HandleScopeImpl::open(Zig::GlobalObject* globalObject, bool escapable)
@@ -133,10 +137,14 @@ HandleScopeImpl* HandleScopeImpl::open(Zig::GlobalObject* globalObject, bool esc
         return nullptr;
     }
 
-    auto* impl = HandleScopeImpl::create(vm,
-        globalObject->HandleScopeImplStructure(),
-        globalObject->m_currentHandleScopeImpl.get(),
-        escapable);
+    auto* parent = globalObject->m_currentHandleScopeImpl.get();
+    auto* impl = parent ? parent->m_child.get() : globalObject->m_outermostHandleScopeImpl.get();
+    if (!impl) [[unlikely]] {
+        impl = createNested(globalObject, parent);
+    }
+    if (escapable) {
+        impl->m_escapeSlot = parent->reserveSlot();
+    }
     globalObject->m_currentHandleScopeImpl.set(vm, globalObject, impl);
     return impl;
 }

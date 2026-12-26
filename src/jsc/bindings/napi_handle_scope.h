@@ -18,7 +18,7 @@ namespace Bun {
 // is the innermost one. It keeps alive the napi_values appended to it (a napi_value is the JSValue
 // itself, so plain write barriers are enough) and the V8 handles created inside it (in a
 // HandleScopeBuffer, attached on first use). NapiHandleScope, napi_open_handle_scope and
-// v8::HandleScope all wrap open() and close().
+// v8::HandleScope all wrap open() and close(). A closed scope is empty, and open() reuses it.
 class HandleScopeImpl : public JSC::JSCell {
 public:
     using Base = JSC::JSCell;
@@ -26,8 +26,7 @@ public:
     static HandleScopeImpl* create(
         JSC::VM& vm,
         JSC::Structure* structure,
-        HandleScopeImpl* parent,
-        bool escapable = false);
+        HandleScopeImpl* parent);
 
     static JSC::Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
     {
@@ -66,20 +65,34 @@ public:
 
     // Returns null until the first V8 call inside this scope attaches a buffer.
     v8::shim::HandleScopeBuffer* v8Handles() const { return m_v8Handles.get(); }
-    v8::shim::HandleScopeBuffer& ensureV8Handles(v8::Isolate* isolate);
+    v8::shim::HandleScopeBuffer& ensureV8Handles(v8::Isolate* isolate) { return m_v8Handles ? *m_v8Handles : attachV8Handles(isolate); }
+
+    // Guards a change to the handles. Marking only begins at a safepoint, so the holder must not reach one.
+    WTF::Locker<JSC::JSCellLock> lockDuringMarking()
+    {
+        return WTF::Locker<JSC::JSCellLock> { vm().heap.mutatorShouldBeFenced() ? &cellLock() : nullptr };
+    }
 
 private:
     using Slot = JSC::WriteBarrier<JSC::Unknown>;
 
-    HandleScopeImpl* m_parent;
-    WTF::Vector<Slot, 16> m_storage;
-    Slot* m_escapeSlot;
-    std::unique_ptr<v8::shim::HandleScopeBuffer> m_v8Handles;
+    // Deeper scopes are left to the GC.
+    static constexpr unsigned reusedDepth = 32;
 
+    HandleScopeImpl* const m_parent;
+    const unsigned m_depth;
+    JSC::WriteBarrier<HandleScopeImpl> m_child;
+    WTF::Vector<Slot, 16> m_storage;
+    Slot* m_escapeSlot { nullptr };
+    std::unique_ptr<v8::shim::HandleScopeBuffer> m_v8Handles;
+    std::unique_ptr<v8::shim::HandleScopeBuffer> m_spareV8Handles;
+
+    static HandleScopeImpl* createNested(Zig::GlobalObject*, HandleScopeImpl* parent);
     Slot* reserveSlot();
+    v8::shim::HandleScopeBuffer& attachV8Handles(v8::Isolate*);
     void releaseHandles();
 
-    HandleScopeImpl(JSC::VM& vm, JSC::Structure* structure, HandleScopeImpl* parent, bool escapable);
+    HandleScopeImpl(JSC::VM& vm, JSC::Structure* structure, HandleScopeImpl* parent);
 };
 
 // Opens a scope for the duration of a C++ block. Bun opens one around every Node-API callback it makes.

@@ -3251,3 +3251,31 @@ describe("QuicStream.onstopsending", () => {
     await client.closed;
   });
 });
+
+test("a throwing 'close' listener of a FileHandle body doesn't stop session.destroy()", async () => {
+  const script = `
+    import { createPrivateKey } from "node:crypto";
+    import { open, readFile } from "node:fs/promises";
+    import { connect, listen } from "node:quic";
+    const identity = { keys: [createPrivateKey(await readFile("agent1-key.pem"))], certs: [await readFile("agent1-cert.pem")] };
+    const server = await listen(session => void session.closed.catch(() => {}), { sni: { "*": identity }, alpn: ["test"] });
+    const client = await connect(server.address, { alpn: "test", servername: "localhost", verifyPeer: "manual" });
+    await client.opened;
+    const body = await open("agent1-cert.pem");
+    const streams = [await client.createBidirectionalStream({ body }), await client.createBidirectionalStream()];
+    body.on("close", () => {
+      console.log("listener");
+      throw new Error("from a listener");
+    });
+    client.destroy();
+    console.log(streams.map(stream => stream.destroyed).join());
+    process.exit();`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--no-warnings", "--experimental-quic", "--experimental-stream-iter", "-e", script],
+    cwd: keysDir,
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(result).toEqual(["listener\ntrue,true\n", "", 0]);
+});

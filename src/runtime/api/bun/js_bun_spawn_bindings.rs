@@ -160,7 +160,9 @@ fn get_argv(
 
     let mut cmds_array = args.array_iterator(global_this)?;
 
-    if cmds_array.len > u32::MAX - 2 {
+    // Far more than an OS takes. The length of a sparse array costs nothing, but each argument does.
+    const MAX_ARGUMENTS: u32 = 1 << 21;
+    if cmds_array.len > MAX_ARGUMENTS {
         return Err(global_this.throw_invalid_arguments(format_args!("cmd array is too large")));
     }
 

@@ -601,14 +601,13 @@ declare var ReadableStreamDefaultReader: {
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
-  /** `node:worker_threads` replaces it with a function that takes a listener for "close". */
   close(callback?: () => void): void;
   ref(): void;
   unref(): void;
   hasRef(): boolean;
   onmessage: ((event: any) => void) | null;
   onmessageerror: ((event: any) => void) | null;
-  // `node:worker_threads` adds these to the prototype. A listener gets the event's `data`, `error` or `detail`.
+  // From `NodeEventTarget`. A listener gets the event's `data`, `error` or `detail`.
   on(event: string, listener: (...args: any[]) => void): this;
   once(event: string, listener: (...args: any[]) => void): this;
   off(event: string, listener: (...args: any[]) => void): this;
@@ -1051,7 +1050,7 @@ declare namespace $Node {
   // src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp
   interface WasmStreamingCompiler {
     addBytes(bytes: ArrayBufferView | ArrayBuffer): void;
-    finalize(): void;
+    finalize(promise: Promise<unknown>): void;
     fail(reason: unknown): void;
     cancel(): void;
   }
@@ -1182,7 +1181,7 @@ declare namespace $Node {
     readonly remotePort: number | undefined;
 
     /** `true`: all of it was taken. `false`: the rest waits for `drain`. A negative number: -errno. */
-    $write(data: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean | number;
+    $write(data: string | ArrayBufferView | ArrayBuffer | Uint8Array[], encoding?: string): boolean | number;
     $holdLoop(): void;
     $releaseLoop(): void;
     $end(data?: string | ArrayBufferView | ArrayBuffer, encoding?: string): boolean;
@@ -1597,9 +1596,12 @@ interface $BunModules {
   "internal/streams/utils": $ModuleValue<typeof import("./internal/streams/utils")>;
   "internal/streams/writable": $ModuleValue<typeof import("./internal/streams/writable")>;
   "internal/test/binding": $ModuleValue<typeof import("./internal/test/binding")>;
+  "internal/test/exposed/errors": $ModuleValue<typeof import("./internal/test/exposed/errors")>;
+  "internal/test/exposed/util": $ModuleValue<typeof import("./internal/test/exposed/util")>;
   "internal/errors/error_source": $ModuleValue<typeof import("./internal/errors/error_source")>;
   "internal/test_runner/mock/mock": any;
   "internal/test_runner/mock_timers": $ModuleValue<typeof import("./internal/test_runner/mock_timers")>;
+  "internal/timer_clock": $ModuleValue<typeof import("./internal/timer_clock")>;
   "internal/timers": $ModuleValue<typeof import("./internal/timers")>;
   "internal/tls": $ModuleValue<typeof import("./internal/tls")>;
   "internal/tls_callbacks": $ModuleValue<typeof import("./internal/tls_callbacks")>;
@@ -2025,6 +2027,8 @@ declare namespace $Node {
       errorOnExist: boolean,
       force: boolean,
       mode: number,
+      newTree?: boolean,
+      skipSpecialFiles?: boolean,
     ): Promise<void>;
     cpSync(
       source: string,
@@ -2033,6 +2037,8 @@ declare namespace $Node {
       errorOnExist: boolean,
       force: boolean,
       mode: number,
+      newTree?: boolean,
+      skipSpecialFiles?: boolean,
     ): void;
     existsSync(path: PathLike): boolean;
     fchmodSync(fd: number, mode: number | string): void;
@@ -2489,7 +2495,10 @@ declare namespace $Node {
     ): number;
     end(chunk?: HttpChunk | null, encoding?: string | null, callback?: undefined, strictContentLength?: number): number;
     flushHeaders(): void;
-    abort(): void;
+    flushForCallback(startsChunkBuffer: boolean): void;
+    flushWritten(): void;
+    keepWrites(): boolean;
+    abort(isSocketCorked: boolean): void;
   }
 
   /** The native class `NodeHTTPResponse` (src/runtime/server/NodeHTTPResponse.rs): one request and its response. */

@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunRun } from "harness";
 import path from "path";
+import { pathToFileURL } from "url";
 
 test.concurrent(
   "pathToFileURL doesn't leak memory",
@@ -33,4 +34,10 @@ test("pathToFileURL escapes special characters", () => {
   for (const [input, expected] of cases) {
     expect(Bun.pathToFileURL(`${input}`).toString()).toInclude(expected);
   }
+});
+
+test("the separators of a Windows path leave RegExp's static properties alone", () => {
+  /before/.test("before");
+  const { href } = pathToFileURL("C:\\a\\b\\", { windows: true });
+  expect([RegExp.input, href]).toEqual(["before", "file:///C:/a/b/"]);
 });

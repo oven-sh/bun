@@ -311,3 +311,23 @@ describe("crypto.verify", () => {
     expect(verified).toBe(true);
   });
 });
+
+describe("crypto.hash of a string that is not ASCII", () => {
+  test.each(["md5", "sha1", "sha256", "sha512", "sha3-256"])("%s hashes its UTF-8", algorithm => {
+    for (const fill of ["a", "é", "日"]) {
+      for (const length of [0, 4094, 4095, 4096, 8191]) {
+        const start = Buffer.alloc(length * 2, fill, "utf16le").toString("utf16le");
+        for (const end of ["é", "😀", "\ud83d", "\ud83da", "\ude00", "\ud83d😀"]) {
+          expect(crypto.hash(algorithm, start + end)).toBe(crypto.hash(algorithm, Buffer.from(start + end)));
+        }
+      }
+    }
+  });
+
+  test("gives the digest in the encoding that is asked for", () => {
+    const hex = "bf15be717ac1b080b4f1c456692825891ff5073d";
+    expect(crypto.hash("sha1", "é")).toBe(hex);
+    expect(crypto.hash("sha1", "é", "buffer")).toEqual(Buffer.from(hex, "hex"));
+    expect(crypto.hash("sha1", "é", "base64")).toBe(Buffer.from(hex, "hex").toString("base64"));
+  });
+});

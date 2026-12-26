@@ -37,7 +37,9 @@ async function readAll<T>(blob: Blob, read: (this: Blob) => Promise<T>) {
   return result;
 }
 
-function clampIndex(index: number, size: number) {
+function clampIndex(value: number, size: number) {
+  // [Clamp] rounds a tie to the even integer.
+  const index = (Math.abs(value % 1) === 0.5 ? 2 * Math.round(value / 2) : Math.round(value)) || 0;
   return index < 0 ? Math.max(size + index, 0) : Math.min(index, size);
 }
 
@@ -71,8 +73,8 @@ const prototype = {
   },
   slice(this: Blob, start = 0, end?: number, contentType = "") {
     const snapshot = getSnapshot(this);
-    const from = clampIndex(Math.trunc(+start) || 0, snapshot.size);
-    const to = end === undefined ? snapshot.size : clampIndex(Math.trunc(+end) || 0, snapshot.size);
+    const from = clampIndex(+start, snapshot.size);
+    const to = end === undefined ? snapshot.size : clampIndex(+end, snapshot.size);
     const size = Math.max(to - from, 0);
     const type = normalizeType(`${contentType}`);
     return adopt(type ? slice.$call(this, from, from + size, type) : slice.$call(this, from, from + size), {
@@ -126,6 +128,8 @@ function createBlobFromFilePath(path: string | Uint8Array, type: string): Blob {
   const { mtimeNs, size } = fs.statSync(path, { bigint: true });
   if (typeof path === "string") path = $bindgen("node_path.bind.ts", "resolveWithRealCwd")(path) as string;
   const file = type ? Bun.file(path as string, { type }) : Bun.file(path as string);
+  // In Node.js this Blob has no name.
+  if ($bindgen("node_options_binding.bind.ts", "startedAsNode")()) (file as { name: unknown }).name = undefined;
   return adopt(file, { path, mtimeNs, fileSize: size, size: Number(size), type });
 }
 

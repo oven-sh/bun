@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::ptr;
+use core::ptr::{self, NonNull};
 
 /// An intrusive heap implementation backed by a pairing heap[1] implementation.
 ///
@@ -22,6 +22,10 @@ use core::ptr;
 /// [2]: https://www.boost.org/doc/libs/1_64_0/doc/html/intrusive/intrusive_vs_nontrusive.html
 pub struct Intrusive<T: HeapNode> {
     root: Cell<*mut T>,
+    /// `None` once that element has left the heap.
+    last_appended: Cell<Option<NonNull<T>>>,
+    /// One bit for each of the last eight appends: whether its element was greater than the one before.
+    ascents: Cell<u8>,
 }
 
 /// An element of an [`Intrusive`] heap.
@@ -34,6 +38,8 @@ impl<T: HeapNode> Default for Intrusive<T> {
     fn default() -> Self {
         Self {
             root: Cell::new(ptr::null_mut()),
+            last_appended: Cell::new(None),
+            ascents: Cell::new(0),
         }
     }
 }
@@ -51,6 +57,47 @@ impl<T: HeapNode> Intrusive<T> {
         } else {
             v
         });
+    }
+
+    /// As [`Self::insert`]. Elements appended in ascending order form a chain, so each is popped in constant time.
+    pub unsafe fn append(&self, v: *mut T) {
+        // SAFETY: as in `insert`; `last` is a node in this heap.
+        let last = self.last_appended.replace(NonNull::new(v));
+        let ascends = last.is_some_and(|last| last.as_ref().less(&*v));
+        self.ascents.update(|bits| (bits << 1) | u8::from(ascends));
+        // Short chains cost more than they save.
+        if self.ascents.get() == u8::MAX
+            && let Some(last) = last
+            && last.as_ref().heap().child.get().is_null()
+        {
+            last.as_ref().heap().child.set(v);
+            (*v).heap().prev.set(last.as_ptr());
+        } else {
+            self.insert(v);
+        }
+    }
+
+    /// As [`Self::remove`], but a chain that `v` is in the middle of stays in one piece.
+    pub unsafe fn remove_appended(&self, v: *mut T) {
+        // SAFETY: as in `remove`; the links of `v` are either null or valid nodes.
+        let (prev, child) = ((*v).heap().prev.get(), (*v).heap().child.get());
+        let is_only_child = |parent: *mut T, node: *mut T| {
+            (*parent).heap().child.get() == node && (*node).heap().next.get().is_null()
+        };
+        if prev.is_null() || child.is_null() || !is_only_child(prev, v) || !is_only_child(v, child)
+        {
+            return self.remove(v);
+        }
+        self.forget_if_last_appended(v);
+        (*prev).heap().child.set(child);
+        (*child).heap().prev.set(prev);
+        (*v).heap().clear();
+    }
+
+    fn forget_if_last_appended(&self, v: *mut T) {
+        if self.last_appended.get() == NonNull::new(v) {
+            self.last_appended.set(None);
+        }
     }
 
     /// Look at the next minimum value but do not remove it.
@@ -96,6 +143,7 @@ impl<T: HeapNode> Intrusive<T> {
     pub unsafe fn delete_min(&self) -> *mut T {
         let root = self.root.get();
         if !root.is_null() {
+            self.forget_if_last_appended(root);
             self.unlink_root(root);
         }
         root
@@ -118,6 +166,8 @@ impl<T: HeapNode> Intrusive<T> {
 
     /// Remove the value v from the heap.
     pub unsafe fn remove(&self, v: *mut T) {
+        self.forget_if_last_appended(v);
+
         // If v doesn't have a previous value, this must be the root
         // element. If it is NOT the root element, v can't be in this
         // heap and we trigger an assertion failure.

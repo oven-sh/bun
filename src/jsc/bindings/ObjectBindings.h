@@ -49,6 +49,10 @@ ALWAYS_INLINE bool putDirectOrThrow(JSC::JSGlobalObject* globalObject, JSC::JSOb
     return object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, true);
 }
 
+// For a handle that is native in Node.js. It is uncloneable, and a v8.Serializer gives it to _writeHostObject().
+JSC_DECLARE_HOST_FUNCTION(jsFunctionMarkAsHostObject);
+inline JSC::JSValue hostObjectMark() { return JSC::jsNull(); }
+
 // worker_threads.markAsUncloneable() and markAsUntransferable().
 void markAsUncloneable(JSC::VM&, JSC::JSObject&);
 void markAsUntransferable(JSC::VM&, JSC::JSObject&);

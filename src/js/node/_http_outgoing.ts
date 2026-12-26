@@ -106,22 +106,17 @@ function lowercaseHeaderName(name) {
 // is full instead of staying filled with names nobody sets again.
 const kMaxValidatedHeaderNames = 256;
 const kMaxValidatedHeaderNameLength = 64;
-let validatedHeaderNames = { __proto__: null };
-let validatedHeaderNameCount = 0;
+let validatedHeaderNames = new $Map<string, string>();
 function validatedLowercaseHeaderName(name) {
   if (typeof name === "string") {
-    const known = commonLowercasedHeaders[name] ?? validatedHeaderNames[name];
+    const known = commonLowercasedHeaders[name] ?? validatedHeaderNames.$get(name);
     if (known !== undefined) return known;
   }
   validateHeaderName(name);
   const lowercased = name.toLowerCase();
   if (name.length <= kMaxValidatedHeaderNameLength) {
-    if (validatedHeaderNameCount === kMaxValidatedHeaderNames) {
-      validatedHeaderNames = { __proto__: null };
-      validatedHeaderNameCount = 0;
-    }
-    validatedHeaderNameCount++;
-    validatedHeaderNames[name] = lowercased;
+    if (validatedHeaderNames.$size === kMaxValidatedHeaderNames) validatedHeaderNames = new $Map();
+    validatedHeaderNames.$set(name, lowercased);
   }
   return lowercased;
 }
@@ -748,8 +743,10 @@ function isValidHeaderValue(value, options?) {
   if (options !== undefined) {
     validateObject(options, "options");
     const { httpValidation } = options;
-    if (httpValidation !== undefined) validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
     lenient = httpValidation === "relaxed";
+    if (!lenient && httpValidation !== undefined && httpValidation !== "strict") {
+      validateOneOf(httpValidation, "options.httpValidation", ["strict", "relaxed"]);
+    }
   }
   if (value === undefined || typeof value === "symbol") return false;
   return !checkInvalidHeaderChar(value, lenient);

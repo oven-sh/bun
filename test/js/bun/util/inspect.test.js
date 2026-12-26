@@ -1819,3 +1819,37 @@ it("inspect.custom is not called on the prototype of a class", () => {
   expect(Bun.inspect(CryptoKey.prototype)).toStartWith("CryptoKey {");
   expect(Bun.inspect(require("node:crypto").X509Certificate.prototype)).toStartWith("X509Certificate {");
 });
+
+it.concurrent.each([
+  ["sloppy", "return arguments"],
+  ["captured", "(() => a)(); return arguments"],
+  ["strict", "'use strict'; return arguments"],
+])("prints %s arguments whose length is missing or huge", async (_, body) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const children = new Function("a", ${JSON.stringify(body)})(1, 2, 3);
+       const element = { $$typeof: Symbol.for("react.element"), type: "a", props: { children } };
+       const print = () => console.log([children, element].map(it => Bun.inspect(it).replace(/\\s+/g, " ")).join(" "));
+       delete children[1];
+       children[1000] = 4;
+       children.length = 2 ** 32 - 1;
+       print();
+       delete children.length;
+       print();`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ lines: stdout.split("\n"), stderr, exitCode }).toEqual({
+    lines: [
+      "[ 1, empty item, 3, 997 x empty items, 4, 4294966294 x empty items ] <a> 1 undefined 3 undefined 4 undefined </a>",
+      `[] ${Bun.inspect({ $$typeof: Symbol.for("react.element"), type: "a", props: { children: [] } })}`,
+      "",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});

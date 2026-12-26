@@ -43,6 +43,12 @@ impl<'a> IoVec<'a> {
     }
 
     #[inline]
+    pub fn truncated(mut self, max_size: usize) -> Self {
+        self.0.iov_len = self.0.iov_len.min(max_size);
+        self
+    }
+
+    #[inline]
     pub fn size(&self) -> usize {
         self.0.iov_len
     }

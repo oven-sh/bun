@@ -109,7 +109,7 @@ describe("url", () => {
     expect(url.origin).toBe("null");
     url = new URL("blob:ws://example.com");
     expect(url.protocol).toBe("blob:");
-    expect(url.origin).toBe("ws://example.com");
+    expect(url.origin).toBe("null");
     url = new URL("blob:file:///folder/else/text.txt");
     expect(url.protocol).toBe("blob:");
     expect(url.origin).toBe("file://");
@@ -140,43 +140,33 @@ describe("url", () => {
     expect(hn.hostname).toBe("xn--s5a.com");
   });
 
-  it("rejects invalid punycode labels however they are spelled in the input (like Node)", () => {
-    for (const input of [
-      "https://xn--a.com/",
-      "https://XN--a.com/",
-      "https://x%6E--a.com/",
-      "https://x\tn--a.com/",
-      "https://xn-\n-a/",
-      "https://xn-\r-a/",
-      "  https://xn--a/",
-      "https:xn--a/",
-      "https:\\\\u:p@xn--a\\p",
+  // https://url.spec.whatwg.org/#idna
+  it("keeps the invalid punycode labels of an ASCII host however they are spelled in the input", () => {
+    for (const [href, input, base] of [
+      ["https://xn--a.com/", "https://xn--a.com/"],
+      ["https://xn--a.com/", "https://XN--a.com/"],
+      ["https://xn--a.com/", "https://x%6E--a.com/"],
+      ["https://xn--a.com/", "https://x\tn--a.com/"],
+      ["https://xn--a/", "https://xn-\n-a/"],
+      ["https://xn--a/", "https://xn-\r-a/"],
+      ["https://xn--a/", "  https://xn--a/"],
+      ["https://xn--a/", "https:xn--a/"],
+      ["https://u:p@xn--a/p", "https:\\\\u:p@xn--a\\p"],
+      ["https://xn--a.com/p", "/p", "https://x%6E--a.com/"],
+      ["https://xn--a/p", "//xn--a/p", "https://example.com/"],
+      ["https://example.com/xn--a", "xn--a", "https://example.com/"],
     ]) {
-      expect(() => new URL(input)).toThrow(TypeError);
-      expect(URL.canParse(input)).toBe(false);
-      expect(URL.parse(input)).toBe(null);
-    }
-    for (const [input, base] of [
-      ["/p", "https://x%6E--a.com/"],
-      ["//xn--a/p", "https://example.com/"],
-      ["xn--a", "https://example.com/"],
-    ]) {
-      if (input === "xn--a") {
-        // A relative path never supplies a host.
-        expect(new URL(input, base).href).toBe("https://example.com/xn--a");
-        continue;
-      }
-      expect(() => new URL(input, base)).toThrow(TypeError);
-      expect(URL.canParse(input, base)).toBe(false);
-      expect(URL.parse(input, base)).toBe(null);
+      expect(new URL(input, base).href).toBe(href);
+      expect(URL.canParse(input, base)).toBe(true);
+      expect(URL.parse(input, base)?.href).toBe(href);
     }
     expect(new URL("https://xn--ls8h.com/?q=%E3%81#xn--a").href).toBe("https://xn--ls8h.com/?q=%E3%81#xn--a");
     expect(new URL("https://\u{1F4A9}.com/p%20q?xn--a").hostname).toBe("xn--ls8h.com");
     expect(new URL("https://\u{1F4A9}.com/xn--a/%41").pathname).toBe("/xn--a/%41");
   });
 
-  it("judges literal punycode labels like Node (fast path and ICU path)", () => {
-    // [input, canParse] — expectations match Node 26 / ICU UTS #46 (CheckBidi, CheckJoiners, non-transitional).
+  it("validates punycode labels only in a host that is not ASCII", () => {
+    // [input, is valid] — expectations match Node 26 / ICU UTS #46 (CheckBidi, CheckJoiners, non-transitional).
     const cases: [string, boolean][] = [
       ["https://xn--ls8h.com/", true], // valid emoji label
       ["https://XN--LS8H.com/", true], // case-insensitive prefix and digits
@@ -195,11 +185,37 @@ describe("url", () => {
       ["https://xn--a-b.com/", false], // "a" + U+0080-ish: disallowed after decoding
     ];
     for (const [input, ok] of cases) {
-      expect([input, URL.canParse(input)]).toEqual([input, ok]);
-      expect([input, URL.parse(input)?.href ?? null]).toEqual([input, ok ? input.toLowerCase() : null]);
-      if (ok) expect(new URL(input).href).toBe(input.toLowerCase());
-      else expect(() => new URL(input)).toThrow(TypeError);
+      expect(new URL(input).href).toBe(input.toLowerCase());
+      for (const label of ["\u00e9", "%C3%A9"]) {
+        const mixed = input.replace("//", `//${label}.`);
+        const href = ok ? input.toLowerCase().replace("//", "//xn--9ca.") : null;
+        expect([mixed, URL.canParse(mixed), URL.parse(mixed)?.href ?? null]).toEqual([mixed, ok, href]);
+        if (!ok) expect(() => new URL(mixed)).toThrow(TypeError);
+      }
     }
+  });
+
+  it("sets the host with and without a port", () => {
+    for (const [value, host] of [
+      ["example.net", "example.net:8080"],
+      ["example.net:81", "example.net:81"],
+      ["example.net:443", "example.net"],
+      ["example.net:65536", "example.net:8080"],
+      ["bücher.example:81", "xn--bcher-kva.example:81"],
+      ["[::1]:81", "[::1]:81"],
+    ]) {
+      const url = new URL("https://example.com:8080/");
+      url.host = value;
+      expect(url.href).toBe(`https://${host}/`);
+    }
+  });
+
+  it("only the empty string clears the port", () => {
+    const url = new URL("https://example.com:8080/");
+    url.port = "\n\t";
+    expect(url.port).toBe("8080");
+    url.port = "";
+    expect(url.port).toBe("");
   });
 
   it("resolves against repeated, alternating and invalid string bases consistently", () => {
@@ -214,7 +230,7 @@ describe("url", () => {
       expect(URL.parse("#f", b)!.href).toBe("http://b.example:8080/x/y/#f");
       expect(() => new URL("rel", "not a url")).toThrow(TypeError);
       expect(() => new URL("rel", "not a url")).toThrow(TypeError);
-      expect(URL.canParse("rel", "https://xn--a.example/")).toBe(false);
+      expect(URL.canParse("rel", "https://xn--a.\u00e9xample/")).toBe(false);
       expect(URL.parse("rel", "")).toBe(null);
       expect(new URL("rel", a + "\u00e9/").href).toBe("https://a.example/dir/page%C3%A9/rel");
       expect(new URL("rel", "HTTPS://A.example/dir/page").href).toBe("https://a.example/dir/rel");

@@ -72,26 +72,33 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_isCPUProfilerRunning, (JSGlobalObject*, Call
 // Compiled instrumented code writes through raw BasicBlockLocation pointers the
 // profiler owns (op_profile_control_flow), so without that recompile the
 // profiler can never be freed again once code has been compiled against it: it
-// is enabled once and stays for the VM's lifetime. "stop" is protocol state in
-// node/inspector.ts only.
+// is enabled once and stays for the VM's lifetime. "stop" only lets go of the
+// scripts that were kept for the report.
 JSC_DECLARE_HOST_FUNCTION(jsFunction_startPreciseCoverage);
 JSC_DEFINE_HOST_FUNCTION(jsFunction_startPreciseCoverage, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = globalObject->vm();
     if (!vm.controlFlowProfiler())
         vm.enableControlFlowProfiler();
+    WebCore::clientData(vm)->preciseCoverageSessions++;
     return JSValue::encode(jsUndefined());
 }
 
 JSC_DECLARE_HOST_FUNCTION(jsFunction_stopPreciseCoverage);
-JSC_DEFINE_HOST_FUNCTION(jsFunction_stopPreciseCoverage, (JSGlobalObject*, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsFunction_stopPreciseCoverage, (JSGlobalObject * globalObject, CallFrame*))
 {
+    auto* clientData = WebCore::clientData(globalObject->vm());
+    clientData->preciseCoverageSessions--;
+    if (!clientData->isCollectingCoverage())
+        clientData->vmScriptsKeptForCoverage.clear();
     return JSValue::encode(jsUndefined());
 }
 
-__attribute__((minsize)) static Vector<Ref<JSC::SourceProvider>> liveScriptProviders(VM& vm)
+using ProvidersByID = Vector<std::pair<SourceID, Ref<JSC::SourceProvider>>>;
+
+__attribute__((minsize)) static ProvidersByID liveAndKeptScriptProviders(VM& vm)
 {
-    Vector<Ref<JSC::SourceProvider>> providers;
+    ProvidersByID providers;
     HashSet<SourceID> seenSourceIDs;
     {
         HeapIterationScope iterationScope(vm.heap);
@@ -103,9 +110,13 @@ __attribute__((minsize)) static Vector<Ref<JSC::SourceProvider>> liveScriptProvi
                     return;
                 if (!seenSourceIDs.add(provider->asID()).isNewEntry)
                     return;
-                providers.append(*provider);
+                providers.append({ provider->asID(), Ref { *provider } });
             });
         });
+    }
+    for (auto& kept : WebCore::clientData(vm)->vmScriptsKeptForCoverage) {
+        if (!seenSourceIDs.contains(kept.key))
+            providers.append({ kept.key, kept.value });
     }
     return providers;
 }
@@ -134,16 +145,19 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue describe = callFrame->argument(0);
-    auto providers = WebCore::clientData(vm)->modulesKeptForCoverage;
+    ProvidersByID providers;
+    for (auto& provider : WebCore::clientData(vm)->modulesKeptForCoverage)
+        providers.append({ provider->asID(), provider });
     size_t moduleCount = providers.size();
-    providers.appendVector(liveScriptProviders(vm));
+    providers.appendVector(liveAndKeptScriptProviders(vm));
 
     StringBuilder result { WTF::OverflowPolicy::RecordOverflow };
     result.append('[');
     HashSet<SourceID> seenSourceIDs;
     for (size_t i = 0; i < providers.size(); i++) {
-        auto& provider = providers[i].get();
-        if (provider.sourceURL().isEmpty() || !seenSourceIDs.add(provider.asID()).isNewEntry)
+        SourceID sourceID = providers[i].first;
+        auto& provider = providers[i].second.get();
+        if (provider.sourceURL().isEmpty() || !seenSourceIDs.add(sourceID).isNewEntry)
             continue;
         bool isTranspiled = i < moduleCount && !static_cast<Zig::SourceProvider&>(provider).m_alreadyBundled;
         String compiled = provider.source().toStringWithoutCopying();
@@ -170,10 +184,10 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribu
         BunString sourceURL = Bun::toString(provider.sourceURL());
         BunString compiledText = Bun::toString(compiled);
         BunString originalText = Bun::toString(urlAndText[1]);
-        String functions = CodeCoverage__takeV8Functions(&vm, provider.asID(), &sourceURL, &compiledText, &originalText, isTranspiled, wrapperPrefixLength).transferToWTFString();
+        String functions = CodeCoverage__takeV8Functions(&vm, sourceID, &sourceURL, &compiledText, &originalText, isTranspiled, wrapperPrefixLength).transferToWTFString();
         if (functions.isEmpty())
             continue;
-        result.append(result.length() > 1 ? ","_s : ""_s, "{\"scriptId\":\""_s, provider.asID(), "\",\"url\":"_s);
+        result.append(result.length() > 1 ? ","_s : ""_s, "{\"scriptId\":\""_s, sourceID, "\",\"url\":"_s);
         result.appendQuotedJSONString(urlAndText[0]);
         result.append(",\"functions\":["_s, functions, "]}"_s);
     }
@@ -216,14 +230,13 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectPreciseCoverage, __at
 
     // Enumerate SourceIDs by walking only the four ScriptExecutable subspaces
     // (not the whole heap). Providers whose executables were all GC'd are not
-    // reported, and offsets index the transpiled source for Bun-loaded modules;
+    // reported, except those of node:vm. Offsets index the transpiled source for Bun-loaded modules;
     // Bun appends an inline //# sourceMappingURL, so consumers that read the
     // script source (v8-to-istanbul) can remap.
-    auto providers = liveScriptProviders(vm);
+    auto providers = liveAndKeptScriptProviders(vm);
 
     auto scripts = JSON::Array::create();
-    for (auto& provider : providers) {
-        SourceID sourceID = provider->asID();
+    for (auto& [sourceID, provider] : providers) {
         auto blocks = profiler->getBasicBlocksForSourceIDWithoutFunctionRange(sourceID, vm, JSC::ControlFlowProfiler::Gaps::With);
         auto functionRanges = vm.functionHasExecutedCache()->getFunctionRanges(sourceID);
         if (blocks.isEmpty() && functionRanges.isEmpty())

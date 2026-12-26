@@ -263,6 +263,9 @@ pub(crate) fn shell_cmd_from_js(
     let mut jsobjref_buf = [0u8; 128];
 
     let mut string_iter = string_args.array_iterator(global)?;
+    if string_iter.len == 0 && !string_args.is_array_or_array_proxy() && !string_args.is_string() {
+        return Err(global.throw(format_args!("Shell script template must be an array")));
+    }
     let mut i: u32 = 0;
     let last = string_iter.len.saturating_sub(1);
     while let Some(js_value) = string_iter.next()? {

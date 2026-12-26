@@ -181,6 +181,13 @@ const IOV_MAX: usize = libc::IOV_MAX as usize;
 #[cfg(windows)]
 const IOV_MAX: usize = core::ffi::c_uint::MAX as usize;
 
+/// Linux writes no more than this in one call, and macOS says EINVAL to more than `i32::MAX`.
+const MAX_WRITEV_SIZE: usize = if cfg!(windows) {
+    isize::MAX as usize
+} else {
+    0x7fff_f000
+};
+
 // ──────────────────────────────────────────────────────────────────────────
 // Local cross-crate shims
 //
@@ -677,7 +684,12 @@ fn graph_may_answer_for(path: &[u8]) -> bool {
 
 /// The disk has failed `stat` or `lstat` with `err`; `path` is what the system call was given.
 #[allow(clippy::needless_pass_by_value)] // handed on as the answer
-fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOrNotFound> {
+fn stat_failure(
+    mut err: sys::Error,
+    path: &[u8],
+    args: &args::Stat,
+    flavor: Flavor,
+) -> Maybe<StatOrNotFound> {
     let written = args.path.slice();
     report_as_missing(&mut err, path);
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
@@ -690,9 +702,13 @@ fn stat_failure(mut err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<St
             return Ok(stats);
         }
     }
-    // `throwIfNoEntry` does not apply to ENOTDIR, which `error_for_caller` reports.
-    let is_absent = || cfg!(windows) || !lies_below_embedded_file(written);
-    if err.get_errno() == E::ENOENT && !args.throw_if_no_entry && is_absent() {
+    // As in Node, `throwIfNoEntry` covers neither an asynchronous `lstat` nor the ENOTDIR of `lstatSync`. Below an embedded file, `error_for_caller` reports it.
+    let is_absent = || match err.get_errno() {
+        E::ENOENT | E::ENOTDIR if err.syscall != sys::Tag::lstat => true,
+        E::ENOENT if flavor == Flavor::Sync => cfg!(windows) || !lies_below_embedded_file(written),
+        _ => false,
+    };
+    if !args.throw_if_no_entry && is_absent() {
         return Ok(StatOrNotFound::NotFound);
     }
     Err(err.with_path(written))
@@ -1504,7 +1520,15 @@ mod _async_tasks {
     impl FsReturn for StringOrBytes {
         fn fs_to_js(self, global: &JSGlobalObject) -> JsResult<JSValue> {
             match self {
-                Self::String(string) => bun_jsc::Utf8WithStringJsc::into_js(string, global),
+                Self::String(string) => {
+                    // `readlink` and `realpath` can return their argument, which is not new memory.
+                    let is_new = string.has_one_ref();
+                    let string = bun_jsc::Utf8WithStringJsc::into_js(string, global)?;
+                    if is_new {
+                        bun_jsc::JSString::did_decode(string, global);
+                    }
+                    Ok(string)
+                }
                 Self::Bytes(OwnedBytes::Heap(bytes)) => {
                     JSValue::create_buffer_from_box(global, bytes)
                 }
@@ -2245,6 +2269,11 @@ mod _async_tasks {
             let Ok(mut dest_path) = args.dest.os_path() else {
                 return this.finish_concurrently(Err(cp_name_too_long(args.dest.slice())));
             };
+            #[cfg(target_os = "linux")]
+            if args.flags.new_tree {
+                let copied = nodefs.cp_new_tree(&mut src_path, &mut dest_path, args.flags);
+                return this.finish_concurrently(copied);
+            }
             let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (&src_path, &dest_path);
 
             #[cfg(windows)]
@@ -3202,8 +3231,8 @@ pub(crate) mod args {
                             break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
-                            throw_if_no_entry = v;
+                        if let Some(v) = next_val.get(ctx, "throwIfNoEntry")? {
+                            throw_if_no_entry = v.get_boolean() != Some(false);
                         }
                         break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
@@ -4182,6 +4211,13 @@ pub(crate) mod args {
                 })?)
             };
 
+            // Unlike in Node, a length of 2 GiB or more that fits the buffer does not wrap.
+            let length_float = if (0.0..=buffer.slice().len() as f64).contains(&length_float) {
+                length_float.trunc()
+            } else {
+                f64::from(JSValue::js_number(length_float).coerce_to_i32(ctx)?)
+            };
+
             //   if (length === 0) {
             //     return process.nextTick(function tick() {
             //       callback(null, 0, buffer);
@@ -4207,16 +4243,6 @@ pub(crate) mod args {
                 ));
             }
             // validateOffsetLengthRead(offset, length, buffer.byteLength);
-            if length_float % 1.0 != 0.0 {
-                return Err(ctx.throw_range_error(
-                    length_float,
-                    bun_jsc::RangeErrorOptions {
-                        field_name: b"length",
-                        msg: b"an integer",
-                        ..Default::default()
-                    },
-                ));
-            }
             let length_int: i64 = length_float as i64;
             // Negative `length_int` must fall through to the `< 0` arm
             // below. Guard the `as usize` cast so it doesn't wrap-to-huge here.
@@ -4755,6 +4781,11 @@ pub(crate) mod args {
         pub(crate) recursive: bool,
         pub(crate) error_on_exist: bool,
         pub(crate) force: bool,
+        /// `src` is a directory and `dest` does not exist. See `NodeFS::cp_new_tree`.
+        #[cfg(target_os = "linux")]
+        pub(crate) new_tree: bool,
+        #[cfg(target_os = "linux")]
+        pub(crate) skip_special_files: bool,
     }
 
     pub(crate) struct Cp<'a> {
@@ -4798,6 +4829,10 @@ pub(crate) mod args {
                     recursive,
                     error_on_exist,
                     force,
+                    #[cfg(target_os = "linux")]
+                    new_tree: arguments.next_eat().is_some_and(JSValue::to_boolean),
+                    #[cfg(target_os = "linux")]
+                    skip_special_files: arguments.next_eat().is_some_and(JSValue::to_boolean),
                 },
             })
         }
@@ -5025,7 +5060,13 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Files(items) => JSValue::from_any(global_object, items),
+                Readdir::Files(items) => {
+                    JSValue::create_array_from_iter(global_object, items.into_iter(), |name| {
+                        let name = name.into_js(global_object)?;
+                        bun_jsc::JSString::did_decode(name, global_object);
+                        Ok(name)
+                    })
+                }
             }
         }
     }
@@ -5152,7 +5193,7 @@ pub(crate) mod ret {
                     if text.is_dead() {
                         return Err(global.throw_out_of_memory());
                     }
-                    bun_jsc::Utf8WithStringJsc::into_js(Utf8WithString::js_only(text), global)
+                    StringOrBytes::String(Utf8WithString::js_only(text)).fs_to_js(global)
                 }
             }
         }
@@ -5332,6 +5373,9 @@ impl NodeFS {
                 while !data.is_empty() {
                     let written = sys::write(file.fd(), data)?;
                     data = &data[written..];
+                }
+                if args.flush {
+                    sys::fsync(file.fd())?;
                 }
                 Ok(())
             }
@@ -6100,8 +6144,8 @@ impl NodeFS {
             .map_err(|err| err.with_path_dest(args.old_path.slice(), args.new_path.slice()))
     }
 
-    pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
-        self.stat_path(args, FollowSymlink::No)
+    pub(crate) fn lstat(&mut self, args: &args::Lstat, flavor: Flavor) -> Maybe<ret::Lstat> {
+        self.stat_path(args, FollowSymlink::No, flavor)
     }
 
     pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
@@ -6433,14 +6477,47 @@ impl NodeFS {
     }
 
     pub(crate) fn writev(&mut self, args: &args::Writev, _: Flavor) -> Maybe<ret::Writev> {
-        if args.buffers.readable().is_empty() {
-            return Ok(ret::Writev { bytes_written: 0 });
+        // libuv `uv__fs_write_all`: loop over batches until every buffer is
+        // written; an error after the first batch returns the accumulated
+        // total instead of the error.
+        let mut remaining = args.buffers.readable();
+        let mut total: u64 = 0;
+        while let Some(first) = remaining.first() {
+            let (mut count, mut size) = (1, first.size());
+            while count < remaining.len().min(IOV_MAX)
+                && size + remaining[count].size() <= MAX_WRITEV_SIZE
+            {
+                size += remaining[count].size();
+                count += 1;
+            }
+            let batch = match count {
+                1 => &[first.truncated(MAX_WRITEV_SIZE)],
+                _ => &remaining[..count],
+            };
+            let result = match args.position {
+                Some(position) => sys::pwritev(args.fd, batch, (position + total) as i64),
+                None => sys::writev(args.fd, batch),
+            };
+            let written = match result {
+                Ok(written) => written,
+                Err(_) if total > 0 => break,
+                Err(err) => {
+                    return Err(sys::Error {
+                        errno: err.errno,
+                        syscall: sys::Tag::write,
+                        ..Default::default()
+                    });
+                }
+            };
+            total += written as u64;
+            if written < size {
+                break;
+            }
+            remaining = &remaining[count..];
         }
-        if let Some(position) = args.position {
-            self.pwritev_inner(args, position)
-        } else {
-            self.writev_inner(args)
-        }
+        Ok(ret::Writev {
+            bytes_written: total,
+        })
     }
 
     pub(crate) fn write(&mut self, args: &args::Write, _: Flavor) -> Maybe<ret::Write> {
@@ -6510,64 +6587,6 @@ impl NodeFS {
                 bytes_read: amt as u64,
             }),
         }
-    }
-
-    fn pwritev_inner(&mut self, args: &args::Writev, position: u64) -> Maybe<ret::Write> {
-        let mut position = position as i64;
-        // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
-        // buffer is written; an error after the first batch returns the
-        // accumulated total instead of the error.
-        let mut remaining = args.buffers.readable();
-        let mut total: u64 = 0;
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(IOV_MAX);
-            let chunk = &remaining[..chunk_len];
-            match sys::pwritev(args.fd, chunk, position) {
-                Err(err) if total == 0 => return Err(err),
-                Err(_) => break,
-                Ok(0) => break,
-                Ok(amt) => {
-                    total += amt as u64;
-                    position = position.wrapping_add(amt as i64);
-                    let chunk_capacity: usize = chunk.iter().map(sys::IoVec::size).sum();
-                    if amt < chunk_capacity {
-                        break;
-                    }
-                    remaining = &remaining[chunk_len..];
-                }
-            }
-        }
-        Ok(ret::Write {
-            bytes_written: total,
-        })
-    }
-
-    fn writev_inner(&mut self, args: &args::Writev) -> Maybe<ret::Write> {
-        // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
-        // buffer is written; an error after the first batch returns the
-        // accumulated total instead of the error.
-        let mut remaining = args.buffers.readable();
-        let mut total: u64 = 0;
-        while !remaining.is_empty() {
-            let chunk_len = remaining.len().min(IOV_MAX);
-            let chunk = &remaining[..chunk_len];
-            match sys::writev(args.fd, chunk) {
-                Err(err) if total == 0 => return Err(err),
-                Err(_) => break,
-                Ok(0) => break,
-                Ok(amt) => {
-                    total += amt as u64;
-                    let chunk_capacity: usize = chunk.iter().map(sys::IoVec::size).sum();
-                    if amt < chunk_capacity {
-                        break;
-                    }
-                    remaining = &remaining[chunk_len..];
-                }
-            }
-        }
-        Ok(ret::Write {
-            bytes_written: total,
-        })
     }
 
     pub(crate) fn readdir(&mut self, args: &args::Readdir, flavor: Flavor) -> Maybe<ret::Readdir> {
@@ -7703,8 +7722,13 @@ impl NodeFS {
             return Err(err);
         }
 
-        if args.flush {
-            let _ = sys::fsync(file.fd());
+        // Node does not sync a FileHandle, so one that cannot be synced (a pipe) must not fail.
+        if args.flush
+            && let Err(err) = sys::fsync(file.fd())
+            && (matches!(args.file, PathOrFileDescriptor::Path(_))
+                || matches!(err.get_errno(), E::EIO | E::ENOSPC | E::EDQUOT))
+        {
+            return Err(err);
         }
 
         Ok(())
@@ -8065,12 +8089,17 @@ impl NodeFS {
         }
     }
 
-    pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
-        self.stat_path(args, FollowSymlink::Yes)
+    pub(crate) fn stat(&mut self, args: &args::Stat, flavor: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes, flavor)
     }
 
     #[inline(always)]
-    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
+    fn stat_path(
+        &mut self,
+        args: &args::Stat,
+        follow: FollowSymlink,
+        flavor: Flavor,
+    ) -> Maybe<StatOrNotFound> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
         if let Some(graph) = graph_before_disk(path.as_bytes()) {
             if let Some(result) = graph.stat(path.as_bytes()) {
@@ -8093,7 +8122,7 @@ impl NodeFS {
                     &result,
                     args.stats_kind,
                 )))),
-                Err(err) => stat_failure(err, path.as_bytes(), args),
+                Err(err) => stat_failure(err, path.as_bytes(), args, flavor),
             };
         }
         let result = match follow {
@@ -8105,7 +8134,7 @@ impl NodeFS {
                 &PosixStat::init(&result),
                 args.stats_kind,
             )))),
-            Err(err) => stat_failure(err, path.as_bytes(), args),
+            Err(err) => stat_failure(err, path.as_bytes(), args, flavor),
         }
     }
 
@@ -8326,12 +8355,94 @@ impl NodeFS {
         Self::copy_embedded_source(err, args)
     }
 
+    /// Like `CopyDirRecursive` with `fresh_destination` in <https://github.com/nodejs/node/blob/v26.12.1/src/node_file.cc>.
+    /// Whatever is in the way is EEXIST, so nothing is written through a link. A special file is ENOTSUP.
+    #[cfg(target_os = "linux")]
+    fn cp_new_tree(
+        &mut self,
+        src: &mut OSPath,
+        dest: &mut OSPath,
+        flags: args::CpFlags,
+    ) -> Maybe<ret::Cp> {
+        let mut pending = CpPendingDirs::default();
+        // A directory gets its mode once all that is below it is there: it may be read-only.
+        let mut unfinished = Vec::new();
+        loop {
+            sys::mkdir(dest, args::Mkdir::DEFAULT_MODE)?;
+            let pending_outside = pending.dirs.len();
+            let mode = self.cp_new_tree_entries(src, dest, flags, &mut pending)?;
+            unfinished.push((pending_outside, dest.len(), mode));
+            while let Some((_, len, mode)) =
+                unfinished.pop_if(|(pending_outside, ..)| *pending_outside == pending.dirs.len())
+            {
+                dest.truncate(len);
+                sys::chmod(dest, mode)?;
+            }
+            if !pending.pop_into(src, dest) {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Queues the subdirectories of `src_dir` on `pending`, copies its other entries and returns its mode.
+    #[cfg(target_os = "linux")]
+    fn cp_new_tree_entries(
+        &mut self,
+        src_dir: &mut OSPath,
+        dest_dir: &mut OSPath,
+        flags: args::CpFlags,
+        pending: &mut CpPendingDirs,
+    ) -> Maybe<Mode> {
+        let scan_error = |err: sys::Error, path: &[u8]| {
+            sys::Error::from_code(err.get_errno(), sys::Tag::scandir).with_path(path)
+        };
+        let open_flags = sys::O::DIRECTORY | sys::O::RDONLY | sys::O::NOFOLLOW | sys::O::CLOEXEC;
+        let dir = sys::open(src_dir, open_flags, 0).map_err(|err| scan_error(err, src_dir))?;
+        let dir = sys::File::from_fd(dir);
+        let mut iterator = DirIterator::iterate(dir.fd());
+        while let Some(entry) = iterator.next().map_err(|err| scan_error(err, src_dir))? {
+            let name = entry.name.slice();
+            let kind = match entry.kind() {
+                sys::FileKind::Unknown => {
+                    sys::kind_from_mode(sys::lstat(&src_dir.push_scoped(name))?.st_mode as Mode)
+                }
+                kind => kind,
+            };
+            if kind == sys::FileKind::Directory {
+                pending.push(src_dir, dest_dir, name);
+                continue;
+            }
+            let (src, dest) = (src_dir.push_scoped(name), dest_dir.push_scoped(name));
+            match kind {
+                sys::FileKind::File => {
+                    let file = args::CopyFile {
+                        src: PathLike::borrowed(&src),
+                        dest: PathLike::borrowed(&dest),
+                        mode: constants::Copyfile::from_raw(constants::COPYFILE_EXCL),
+                    };
+                    self.copy_file(&file, Flavor::Sync)?;
+                }
+                sys::FileKind::SymLink => self.cp_symlink(&src, &dest, false)?,
+                _ if flags.skip_special_files => {}
+                _ => {
+                    let err = sys::Error::from_code(E::ENOTSUP, sys::Tag::copyfile);
+                    return Err(err.with_path_dest(&src, &dest));
+                }
+            }
+        }
+        Ok(sys::fstat(dir.fd())?.st_mode as Mode)
+    }
+
     fn cp_sync_inner(
         &mut self,
         src_path: &mut OSPath,
         dest_path: &mut OSPath,
         args: &args::Cp,
     ) -> Maybe<ret::Cp> {
+        #[cfg(target_os = "linux")]
+        if args.flags.new_tree {
+            return self.cp_new_tree(src_path, dest_path, args.flags);
+        }
         let cp_flags = &args.flags;
         let (src, dest): (&OSPathSliceZ, &OSPathSliceZ) = (src_path, dest_path);
 
@@ -8526,7 +8637,12 @@ impl NodeFS {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
-    fn cp_symlink(&mut self, src: &ZStr, dest: &ZStr) -> Maybe<ret::CopyFile> {
+    fn cp_symlink(
+        &mut self,
+        src: &ZStr,
+        dest: &ZStr,
+        keep_trailing_sep: bool,
+    ) -> Maybe<ret::CopyFile> {
         let mut target_buf = bun_paths::path_buffer_pool::get();
         let link_len = match sys::readlink(src, &mut target_buf[..]) {
             Ok(result) => result,
@@ -8540,14 +8656,18 @@ impl NodeFS {
         }
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
         let src_dir = paths::dirname_or_root(src.as_bytes());
-        let Ok(cwd_len) = sys::getcwd(&mut cwd_buf[..]) else {
+        let mut resolved = if paths::is_absolute(src_dir) {
+            Path::resolve(&[src_dir, link_target])
+        } else if let Ok(cwd_len) = sys::getcwd(&mut cwd_buf[..]) {
+            Path::resolve(&[&cwd_buf[..cwd_len], src_dir, link_target])
+        } else {
             // If we can't resolve cwd, preserve the link target as-is rather
             // than pointing the copied link back at the source path.
             return sys::symlink(link_target, dest);
         };
-        let cwd = &cwd_buf[..cwd_len];
-        let mut resolved = Path::resolve(&[cwd, src_dir, link_target]);
-        resolved.copy_trailing_sep_from(link_target);
+        if keep_trailing_sep {
+            resolved.copy_trailing_sep_from(link_target);
+        }
         sys::symlink(&resolved, dest)
     }
 
@@ -8698,7 +8818,7 @@ impl NodeFS {
                     if err.get_errno() == E::ELOOP {
                         // ELOOP is returned when you open a symlink with NOFOLLOW.
                         // as in, it does not actually let you open it.
-                        return self.cp_symlink(src, dest);
+                        return self.cp_symlink(src, dest, true);
                     }
                     return Err(err);
                 }
@@ -8849,7 +8969,7 @@ impl NodeFS {
                     // open(2) returns EMLINK for this case, though POSIX
                     // specifies ELOOP; accept either.
                     if matches!(err.get_errno(), E::EMLINK | E::ELOOP) {
-                        return self.cp_symlink(src, dest);
+                        return self.cp_symlink(src, dest, true);
                     }
                     return Err(err);
                 }

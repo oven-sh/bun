@@ -1,11 +1,11 @@
 use bun_core::String as BunString;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::virtual_machine::{VirtualMachine, WorkerLimits};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_resolve_builtins::Gate;
 
 use crate::cli::node_options::{self, Kind, Options, Source};
-use crate::generated_bindgen::node_options_binding::{OptionAlias, OptionInfo};
+use crate::generated_bindgen::node_options_binding::{BuiltinPolicy, OptionAlias, OptionInfo};
 
 fn slices(args: &[Vec<u8>]) -> Vec<&[u8]> {
     args.iter().map(Vec::as_slice).collect()
@@ -155,6 +155,15 @@ pub(crate) fn builtin_ids() -> Vec<BunString> {
     (bun_resolve_builtins::node_builtin_ids().map(BunString::from_static_bytes)).collect()
 }
 
+#[optimize(size)]
+pub(crate) fn builtin_policies() -> impl Iterator<Item = BuiltinPolicy> {
+    (bun_resolve_builtins::POLICIES.iter()).map(|&(id, needs_prefix, gate)| BuiltinPolicy {
+        id: BunString::static_(id),
+        needs_prefix,
+        option: BunString::static_(gate.map_or("", Gate::option)),
+    })
+}
+
 #[unsafe(no_mangle)]
 #[inline(never)]
 extern "C" fn Bun__Node__hasExperimentalVMModules(global: &JSGlobalObject) -> bool {
@@ -268,6 +277,15 @@ pub(crate) fn preset_args() -> Vec<BunString> {
         .collect()
 }
 
+pub(crate) fn split_node_options_for_testing(
+    cx: &mut JsScope<'_>,
+    text: &[u8],
+) -> JsResult<Vec<BunString>> {
+    let args = node_options::split_environment_variable(text)
+        .map_err(|message| cx.global().throw(format_args!("{message}")))?;
+    Ok(args.iter().map(|arg| BunString::clone_utf8(arg)).collect())
+}
+
 pub(crate) fn is_configured_by_environment() -> bool {
     VirtualMachine::get().standalone_module_graph.is_none()
         && bun_core::env_var::node_trusts_environment()
@@ -287,6 +305,14 @@ pub(crate) fn private_temp_folder() -> BunString {
         return BunString::clone_utf8(bun_resolver::fs::RealFS::tmpdir_path());
     }
     BunString::EMPTY
+}
+
+pub(crate) fn allows_addons() -> bool {
+    VirtualMachine::allow_addons(VirtualMachine::get())
+}
+
+pub(crate) fn audits_permissions() -> bool {
+    crate::permission::is_audit()
 }
 
 #[optimize(size)]

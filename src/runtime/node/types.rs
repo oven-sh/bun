@@ -1147,6 +1147,10 @@ pub(crate) struct VectorArrayBuffer {
     /// The pinned elements over a non-shared `WebAssembly.Memory`. A pin doesn't stop `grow()`
     /// from freeing the memory's block.
     wasm: Vec<WasmElement>,
+    /// The bytes of the small elements of an async write, which are not in `views`.
+    copied: Vec<u8>,
+    /// For each span of `copied`, in order: its position in `buffers` and its length.
+    copied_spans: Vec<(usize, usize)>,
     pinned: bool,
 }
 
@@ -1185,6 +1189,9 @@ unsafe extern "C" {
             byte_len: usize,
             is_wasm_memory: bool,
         ),
+        copy: Option<
+            unsafe extern "C" fn(ctx: *mut std::ffi::c_void, data: *const u8, byte_len: usize),
+        >,
     ) -> i32;
 }
 
@@ -1217,6 +1224,28 @@ unsafe extern "C" fn append_buffer_span(
     out.views.push(element);
 }
 
+unsafe extern "C" fn copy_buffer_span(
+    ctx: *mut std::ffi::c_void,
+    data: *const u8,
+    byte_len: usize,
+) {
+    // SAFETY: as in `append_buffer_span`.
+    let out = unsafe { &mut *ctx.cast::<VectorArrayBuffer>() };
+    // SAFETY: the storage of a view that is not empty. No JS runs during this call.
+    let bytes = unsafe { core::slice::from_raw_parts(data, byte_len) };
+    out.copied.extend_from_slice(bytes);
+    match out.copied_spans.last_mut() {
+        // On Windows each span is a write of its own, which a message pipe keeps apart.
+        Some((index, len)) if cfg!(unix) && *index + 1 == out.buffers.len() => *len += byte_len,
+        _ => {
+            out.copied_spans.push((out.buffers.len(), byte_len));
+            // SAFETY: it is empty. `from_js` fills it in once `copied` has stopped growing.
+            let placeholder = unsafe { IoVecMut::from_raw(core::ptr::dangling_mut(), 0) };
+            out.buffers.push(placeholder);
+        }
+    }
+}
+
 impl VectorArrayBuffer {
     /// Collect an array of ArrayBufferViews into iovecs. Every element is read
     /// before any raw pointer is taken, so user code run by an indexed read (a
@@ -1238,6 +1267,8 @@ impl VectorArrayBuffer {
             buffers: Vec::new(),
             views: Vec::new(),
             wasm: Vec::new(),
+            copied: Vec::new(),
+            copied_spans: Vec::new(),
             pinned: false,
         };
         bun_jsc::validation_scope!(scope, global_object);
@@ -1250,6 +1281,7 @@ impl VectorArrayBuffer {
                 pin,
                 (&raw mut out).cast(),
                 append_buffer_span,
+                (pin && !read).then_some(copy_buffer_span),
             )
         };
         scope.assert_exception_presence_matches(status == -1);
@@ -1266,6 +1298,12 @@ impl VectorArrayBuffer {
         }
         match status {
             0 => {
+                let mut start = out.copied.as_mut_ptr();
+                for &(index, len) in &out.copied_spans {
+                    // SAFETY: the spans add up to `copied`, which is not touched again until drop.
+                    out.buffers[index] = unsafe { IoVecMut::from_raw(start, len) };
+                    start = start.wrapping_add(len);
+                }
                 for element in &mut out.wasm {
                     let pinned = if read {
                         PinnedArrayBuffer::root(global_object, element.view).map(|mut pinned| {

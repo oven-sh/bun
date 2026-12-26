@@ -15,7 +15,7 @@ namespace shim {
 
 // Stores the V8 handles for one Bun::HandleScopeImpl, which owns this and attaches it on the first
 // V8 call inside the scope. v8::Locals point to the handles, so a SegmentedVector keeps their
-// addresses stable. The owning scope visits the handles, and mutations must lock its cellLock().
+// addresses stable. The owning scope visits the handles, and mutations must hold its lockDuringMarking().
 class HandleScopeBuffer {
     WTF_MAKE_TZONE_ALLOCATED(HandleScopeBuffer);
 
@@ -79,7 +79,10 @@ public:
     // returns the location of the new handle's V8 object pointer or Smi
     TaggedPointer* createHandleFromExistingObject(TaggedPointer address, Handle* reuseHandle = nullptr);
 
-    // Called when the owning scope is closing and about to free this. Restores the isolate's
+    // Called each time the owning scope attaches this.
+    void open();
+
+    // Called when the owning scope is closing. Drops every handle, restores the isolate's
     // HandleScopeData and moves any handle a live callback return value still points to into `parent`.
     void close(Bun::HandleScopeImpl* parent);
 
@@ -96,19 +99,19 @@ public:
 private:
     Bun::HandleScopeImpl* m_owner;
     Isolate* m_isolate;
-    WTF::SegmentedVector<Handle, 16> m_storage;
+    WTF::SegmentedVector<Handle, 16, 16> m_storage;
     // (slot, index in m_storage) for every createRawHandleSlot grant, in creation order.
-    WTF::Vector<std::pair<TaggedPointer*, size_t>> m_rawGrants;
+    WTF::Vector<std::pair<TaggedPointer*, size_t>, 8> m_rawGrants;
     // HandleScopeData::{next,limit} at the time this was attached. They're the same as when the
     // owning scope was opened, because changing them requires a buffer on the innermost scope.
     // close() restores them so they never point into freed handles.
-    uintptr_t* m_savedNext;
-    uintptr_t* m_savedLimit;
+    uintptr_t* m_savedNext { nullptr };
+    uintptr_t* m_savedLimit { nullptr };
 
     JSC::VM& vm() const;
-    Handle& createEmptyHandle();
+    template<typename... Args> Handle& appendHandle(Args&&...);
 
-    // Requires the owner's cellLock(). Return `value`'s target if it is the ObjectLayout of a
+    // Requires the owner's lock. Return `value`'s target if it is the ObjectLayout of a
     // handle at index >= begin, else null.
     const ObjectLayout* findLayoutInRangeLocked(TaggedPointer value, size_t begin) const;
 

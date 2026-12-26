@@ -81,6 +81,24 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
         scheduler.m_pendingTicketsOther.add(WTF::move(ticket), pending);
     }
 }
+
+void JSCTaskScheduler::keepEventLoopAliveFor(WebCore::JSVMClientData* clientData, JSValue target)
+{
+    auto& scheduler = clientData->deferredWorkTimer;
+    Locker<Lock> holder { scheduler.m_lock };
+    if (scheduler.m_isShuttingDown) [[unlikely]]
+        return;
+    auto& others = scheduler.m_pendingTicketsOther;
+    for (auto it = others.begin(); it != others.end(); ++it) {
+        if (it->key->isCancelled() || target != it->key->target())
+            continue;
+        Bun__eventLoop__refKeepAlive(clientData->bunVM);
+        scheduler.m_pendingTicketsKeepingEventLoopAlive.add(it->key.copyRef(), it->value);
+        others.remove(it);
+        return;
+    }
+}
+
 void JSCTaskScheduler::onScheduleWorkSoon(WebCore::JSVMClientData* clientData, Ref<Ticket>&& ticket, Task&& task)
 {
     auto& scheduler = clientData->deferredWorkTimer;
@@ -189,7 +207,7 @@ extern "C" void Bun__deleteDeferredWorkTask(Bun::JSCDeferredWorkTask* ownedJob)
 
 }
 
-// Atomics.waitAsync() and WebAssembly.compileStreaming() can still settle a promise but don't keep the event loop alive.
+// Atomics.waitAsync() and a WebAssembly.compileStreaming() that waits for bytes can still settle a promise but don't keep the event loop alive.
 extern "C" [[ZIG_EXPORT(nothrow)]] bool Bun__hasDeferredWorkNotKeepingEventLoopAlive(Zig::GlobalObject* globalObject)
 {
     return WebCore::clientData(globalObject->vm())->deferredWorkTimer.hasWorkNotKeepingEventLoopAlive();

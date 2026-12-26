@@ -163,6 +163,47 @@ function runUnderSeccomp(bin: string, errno: number, snippet: string, args: stri
   return runBunUnderSeccomp(bin, errno, ["-e", snippet, ...args]);
 }
 
+describe.skipIf(!isLinux)("fs.promises with `flush` when fsync fails", () => {
+  const helperBin = tryBuildHelper("__NR_fsync");
+  const EIO = 5;
+  const ENOSPC = 28;
+  const EDQUOT = 122;
+
+  test.skipIf(!helperBin).concurrent.each([
+    ["writeFile", "a"],
+    ["writeFile", ["a"]],
+    ["appendFile", "a"],
+    ["appendFile", ["a"]],
+  ])("%s() of %j", async (method, data) => {
+    using dir = tempDir("flush-seccomp", {});
+    const script = `const fs = require("node:fs/promises");
+      const path = process.argv[1];
+      for (const flush of [true, false, "yes"]) {
+        console.log(await fs.${method}(path, ${JSON.stringify(data)}, { flush }).then(() => "ok", e => e.code));
+      }`;
+    const out = await runUnderSeccomp(helperBin!, EIO, script, [join(String(dir), "file")]);
+    if (out === null) return console.warn("SKIP: seccomp is not permitted in this environment");
+    expect(out).toEqual({ stdout: "EIO\nok\nERR_INVALID_ARG_TYPE\n", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(!helperBin).concurrent.each([
+    [EIO, "EIO"],
+    [ENOSPC, "ENOSPC"],
+    [EDQUOT, "EDQUOT"],
+    [EINVAL, "ok"],
+  ])("writeFile() to an open file, with errno %d", async (errno, expected) => {
+    using dir = tempDir("flush-seccomp", {});
+    const script = `const fs = require("node:fs/promises");
+      await using handle = await fs.open(process.argv[1], "w");
+      for (const file of [handle, handle.fd]) {
+        console.log(await fs.writeFile(file, "a", { flush: true }).then(() => "ok", e => e.code));
+      }`;
+    const out = await runUnderSeccomp(helperBin!, errno, script, [join(String(dir), "file")]);
+    if (out === null) return console.warn("SKIP: seccomp is not permitted in this environment");
+    expect(out).toEqual({ stdout: `${expected}\n${expected}\n`, stderr: "", exitCode: 0 });
+  });
+});
+
 // Reproduces the seccomp class of failures documented in libuv's
 // deps/uv/src/unix/fs.c: statx under a seccomp filter that does not
 // whitelist it returns EPERM (libseccomp < 2.3.3, docker < 18.04, various

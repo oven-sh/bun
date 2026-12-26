@@ -3441,7 +3441,7 @@ impl VirtualMachine {
             argv: opts.argv,
             origin_timer,
             origin_timestamp,
-            node_timing: NodeTiming::new(loop_utilization),
+            node_timing: NodeTiming::new(opts.thread, loop_utilization),
             has_pending_gc_performance_entries: Cell::new(false),
             overridden_performance_now: Cell::new(None),
             overridden_time_origin: Cell::new(None),
@@ -3858,6 +3858,8 @@ impl VirtualMachine {
         }
 
         if let MainEntryPoint::Node(main) = self.main_entry_point.get() {
+            // Before the script can change the working directory.
+            crate::node_compile_cache::init_from_env_unless_standalone();
             let global = self.global();
             self.has_loaded.set(true);
             let result = jsc::from_js_host_call(global, || {
@@ -3948,6 +3950,7 @@ impl VirtualMachine {
     pub fn load_entry_point(
         &self,
         entry_path: Option<&[u8]>,
+        on_settled_as_node: crate::host_fn::JSHostFn,
     ) -> crate::CrateResult<&JSInternalPromise> {
         let promise = self.reload_entry_point(entry_path)?;
 
@@ -3977,6 +3980,12 @@ impl VirtualMachine {
         } else {
             if promise.status() == crate::js_promise::Status::Rejected {
                 return Ok(promise);
+            }
+            if self.should_exit_like_node()
+                && promise.status() == crate::js_promise::Status::Pending
+            {
+                let reaction = on_settled_as_node;
+                (promise.to_js()).then2(self.global(), JSValue::UNDEFINED, reaction, reaction);
             }
             self.event_loop().tick();
             // With nothing left it stays pending, for `report_unsettled_entry_point` after 'beforeExit'.
@@ -4294,9 +4303,16 @@ pub enum ResolveMode {
     RequireResolve,
     /// `import.meta.resolve()`, `Bun.resolveSync()`: ESM resolution that loads nothing.
     EsmResolve,
+    /// `Module._findPath()`: `RequireResolve` without the global folders or auto-install. Plugins see `RequireResolve`.
+    FindPath,
 }
 
 impl ResolveMode {
+    #[inline]
+    pub fn is_require_resolve(self) -> bool {
+        matches!(self, Self::RequireResolve | Self::FindPath)
+    }
+
     #[inline]
     pub fn is_esm(self) -> bool {
         matches!(self, Self::Esm | Self::EsmResolve)
@@ -4307,14 +4323,14 @@ impl ResolveMode {
         match self {
             Self::Esm | Self::EsmResolve => bun_ast::ImportKind::Stmt,
             Self::Require => bun_ast::ImportKind::Require,
-            Self::RequireResolve => bun_ast::ImportKind::RequireResolve,
+            Self::RequireResolve | Self::FindPath => bun_ast::ImportKind::RequireResolve,
         }
     }
 
     /// The caller only wants the path; nothing is loaded.
     #[inline]
     pub fn only_resolves(self) -> bool {
-        matches!(self, Self::RequireResolve | Self::EsmResolve)
+        self.is_require_resolve() || self == Self::EsmResolve
     }
 
     /// For functions that load nothing when they resolve as ESM (`import.meta.resolveSync()`).
@@ -4401,6 +4417,40 @@ fn normalize_specifier_for_resolution<'a>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn warn_about_double_slash(global: &JSGlobalObject, start: &str, importer: &[u8]) -> JsResult<()> {
+    let message = [start.as_bytes(), b" imported from ", importer, b"."].concat();
+    let message = bun_core::String::clone_utf8(&message);
+    // SAFETY: the string outlives the call.
+    unsafe { crate::cpp::Bun__warnAboutDoubleSlash(global, &raw const message) }
+}
+
+/// `./a b.js?#c` for `./a%20b.js#c`: a module key has its fragment in its query.
+#[cold]
+fn decode_relative_url(specifier: &[u8]) -> Option<Vec<u8>> {
+    use bun_core::strings;
+    if !specifier.starts_with(b"./") && !specifier.starts_with(b"../") {
+        return None;
+    }
+    let end = strings::index_of_any(specifier, b"?#").unwrap_or(specifier.len());
+    let (path, suffix) = specifier.split_at(end);
+    let mut decoded = bun_url::PercentEncoding::decode_alloc(path)
+        .ok()?
+        .into_vec();
+    if strings::index_of_any(&decoded, b"\\?\0").is_some()
+        || strings::count_char(&decoded, b'/') != strings::count_char(path, b'/')
+        || !strings::is_valid_utf8(&decoded)
+    {
+        return None;
+    }
+    if suffix.starts_with(b"#") {
+        decoded.push(b'?');
+    }
+    decoded.extend_from_slice(suffix);
+    (decoded != specifier).then_some(decoded)
+}
+
 /// `C:\a` for `\\?\C:\a`, whose `?` starts no query.
 #[cfg(windows)]
 #[cold]
@@ -4414,10 +4464,21 @@ fn without_nt_prefix(text: &[u8]) -> Option<bun_core::String> {
 }
 
 fn normalize_source(source: &[u8]) -> &[u8] {
-    if let Some(rest) = source.strip_prefix(b"file://") {
-        return rest;
+    let source = source.strip_prefix(b"file://").unwrap_or(source);
+    match bun_core::strings::index_of_char_usize(source, b'?') {
+        Some(mark) if starts_query_with_separator(source, mark) => &source[..mark],
+        _ => source,
     }
-    source
+}
+
+/// `/a/b.js?c=/d` is the file `/a/b.js`, if there is one and no folder `/a/b.js?c=`.
+#[cold]
+fn starts_query_with_separator(key: &[u8], mark: usize) -> bool {
+    use crate::node_module_module::stat;
+    let (path, query) = key.split_at(mark);
+    bun_paths::is_absolute(path)
+        && bun_core::strings::index_of_any(query, b"/\\")
+            .is_some_and(|end| stat(path) == 0 && stat(&key[..mark + end]) != 1)
 }
 
 // `JSGlobalObject` / `VM` are opaque `UnsafeCell`-backed ZST handles, so
@@ -4440,7 +4501,7 @@ unsafe extern "C" {
 impl VirtualMachine {
     /// Whether native addons (`process.dlopen`) are allowed (`--no-addons` disables them).
     #[unsafe(export_name = "Bun__VM__allowAddons")]
-    pub(crate) extern "C" fn allow_addons(this: &VirtualMachine) -> bool {
+    pub extern "C" fn allow_addons(this: &VirtualMachine) -> bool {
         this.transpiler
             .transform_options()
             .allow_addons
@@ -5431,7 +5492,8 @@ impl VirtualMachine {
         // A `loop`
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
-        let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
+        let has_source_dir = bun_paths::is_absolute(source_to_use);
+        let mut retry_on_not_found = has_source_dir || bun_paths::is_absolute(normalized_specifier);
         // An executable often asks for packages that nobody installs: optional ones, in a `try`.
         // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
         let busts_only_changed_folders =
@@ -5499,7 +5561,10 @@ impl VirtualMachine {
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
                         // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
                         let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        let busted = bust_parent_from(source_to_use);
+                        let busted = bust_parent_from(match has_source_dir {
+                            true => source_to_use,
+                            false => top_level_dir,
+                        });
                         (self.transpiler)
                             .with_mut(|t| t.resolver.bust_dir_cache_if_changed(as_spelled))
                             || busted
@@ -5762,7 +5827,7 @@ impl VirtualMachine {
                 ModuleLoader::alias_cfg(),
             ) {
                 return Ok(Ok(
-                    if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
+                    if mode.is_require_resolve() && hardcoded.is_node_builtin() {
                         specifier.clone()
                     } else {
                         bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5798,7 +5863,7 @@ impl VirtualMachine {
             )
         {
             return Ok(Ok(
-                if mode == ResolveMode::RequireResolve && hardcoded.is_node_builtin() {
+                if mode.is_require_resolve() && hardcoded.is_node_builtin() {
                     specifier.clone()
                 } else {
                     bun_core::String::static_(hardcoded.path.as_bytes())
@@ -5885,10 +5950,15 @@ impl VirtualMachine {
         global_cache: Option<bun_resolver::GlobalCache>,
         is_a_file_path: bool,
     ) -> JsResult<Result<bun_core::String, JSValue>> {
+        let decoded;
         let mut result = ResolveFunctionResult::default();
         let jsc_vm = global.bun_vm();
-        let global_cache =
-            global_cache.unwrap_or_else(|| jsc_vm.transpiler.get().resolver.opts.global_cache);
+        let global_cache = if mode == ResolveMode::FindPath {
+            // `module.paths` goes on above the project's node_modules, where a miss would auto-install.
+            bun_resolver::GlobalCache::disable
+        } else {
+            global_cache.unwrap_or_else(|| jsc_vm.transpiler.get().resolver.opts.global_cache)
+        };
 
         // Swap in a fresh log so resolver errors don't pollute the VM's main log.
         let log = jsc_vm.log.set_for_scope(bun_ast::Log::default());
@@ -5896,6 +5966,7 @@ impl VirtualMachine {
         jsc_vm.transpiler.with_mut(|t| {
             t.resolver.esm_failure = None;
             t.resolver.findings = Default::default();
+            t.resolver.skips_global_folders = mode == ResolveMode::FindPath;
         });
         if mode == ResolveMode::Esm {
             let is_from_disk = jsc_vm.is_code_from_disk(source);
@@ -5913,11 +5984,49 @@ impl VirtualMachine {
             is_a_file_path,
             global_cache,
         );
+        // Node only tries the URL. The literal name goes first here, so that `./a%20b.js` still finds a file of that name.
+        if resolve_result.is_err()
+            && mode.is_esm()
+            && pretends_to_be_node()
+            && let Some(path) = decode_relative_url(specifier)
+        {
+            decoded = path;
+            let _discarded = jsc_vm.log.set_for_scope(bun_ast::Log::default());
+            resolve_result = jsc_vm
+                ._resolve(
+                    &mut result,
+                    &decoded,
+                    normalize_source(source),
+                    ModuleSystem::Esm,
+                    is_a_file_path,
+                    global_cache,
+                )
+                .ok()
+                // No guessed extension or index file: `./C#/missing.js` is not `./C.js`.
+                .filter(|_| {
+                    let path = normalize_specifier_for_resolution(&decoded, &mut &b""[..]);
+                    bun_paths::basename(result.path) == bun_paths::basename(path) || {
+                        // The target of a symlink can have another name.
+                        let up: &[u8] = if is_a_file_path { b".." } else { b"." };
+                        let link: bun_paths::Path =
+                            <bun_paths::Path>::join(&[normalize_source(source), up, path]);
+                        matches!(
+                            bun_sys::exists_at_type(bun_sys::Fd::cwd(), &link),
+                            Ok(bun_sys::ExistsAtType::File)
+                        )
+                    }
+                })
+                .map_or(resolve_result, Ok);
+        }
         if mode == ResolveMode::Esm {
             (jsc_vm.transpiler).with_mut(|t| t.resolver.resolves_for_code_from_disk = false);
+        } else if mode == ResolveMode::FindPath {
+            (jsc_vm.transpiler).with_mut(|t| t.resolver.skips_global_folders = false);
         }
         let findings = &jsc_vm.transpiler.get().resolver.findings;
         let package_with_invalid_main = findings.package_with_invalid_main;
+        let package_with_legacy_main = findings.package_with_legacy_main;
+        let double_slash_warning = findings.double_slash_warning.clone();
         if let Some(folder) = findings.folder_with_unreadable_package_json {
             resolve_result = Err(crate::CrateError::ModuleNotFound);
             // The next attempt reads the file again.
@@ -6016,7 +6125,15 @@ impl VirtualMachine {
                 }),
                 _ if is_entry_url => {
                     let path = normalize_specifier_for_resolution(specifier, &mut &b""[..]);
-                    Some(NodeError::missing_file(path, jsc_vm.top_level_dir()))
+                    explain_url_failure(specifier, jsc_vm.top_level_dir())
+                        .or_else(|| Some(NodeError::missing_file(path, jsc_vm.top_level_dir())))
+                }
+                // From `--import`, which has no importer.
+                _ if mode.is_esm()
+                    && specifier.starts_with(b"file:")
+                    && bun_resolver::node_error::refuses_encoded_separator(specifier) =>
+                {
+                    explain_url_failure(specifier, jsc_vm.top_level_dir())
                 }
                 _ => refusal.map(|code| NodeError::new(code, String::new())),
             };
@@ -6039,6 +6156,9 @@ impl VirtualMachine {
                     &bun_core::String::clone_utf8(specifier),
                 )?;
             }
+            if let Some(warning) = &double_slash_warning {
+                warn_about_double_slash(global, warning, importer)?;
+            }
             return Ok(Err(error));
         }
 
@@ -6047,7 +6167,10 @@ impl VirtualMachine {
         }
 
         let path = bun_core::String::clone_utf8(result.path);
-        if let Some(package) = package_with_invalid_main {
+        if let Some(warning) = &double_slash_warning {
+            drop(log);
+            warn_about_double_slash(global, warning, normalize_source(source))?;
+        } else if let Some(package) = package_with_invalid_main {
             drop(log);
             let package_json_path = bun_core::String::clone_utf8(package.source.path.text);
             let main = bun_core::String::clone_utf8(package.main());
@@ -6057,6 +6180,31 @@ impl VirtualMachine {
                     global,
                     &raw const package_json_path,
                     &raw const main,
+                )
+            }?;
+        } else if let Some(package) = package_with_legacy_main
+            && mode.is_esm()
+            && pretends_to_be_node()
+            && package.module_type == bun_bundler::options::ModuleType::Esm
+            && bun_resolver::is_package_path(specifier)
+            && result.path.ends_with(b".js")
+            && !package.main().ends_with(b".js")
+        {
+            drop(log);
+            let [package_json_path, main, importer] = [
+                package.source.path.text,
+                package.main(),
+                normalize_source(source),
+            ]
+            .map(bun_core::String::clone_utf8);
+            // SAFETY: the strings outlive the call.
+            unsafe {
+                crate::cpp::Bun__warnAboutGuessedMain(
+                    global,
+                    &raw const package_json_path,
+                    &raw const main,
+                    &raw const path,
+                    &raw const importer,
                 )
             }?;
         }

@@ -27,6 +27,7 @@
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPromiseDeferred.h"
+#include "TryEnterCode.h"
 
 #include <JavaScriptCore/ErrorHandlingScope.h>
 #include <JavaScriptCore/ErrorInstance.h>
@@ -101,10 +102,13 @@ extern "C" bool WebCore__reportException(JSGlobalObject* globalObject, EncodedJS
     return reportAndTakeTermination(globalObject, unthrown ? JSC::Exception::create(vm, JSValue::decode(unthrown), JSC::Exception::StackCaptureAction::DoNotCaptureStack) : vm.exceptionForInspection());
 }
 
-extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
+extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, EncodedJSValue argument)
 {
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
-    JSValue result = profiledCall(globalObject, ProfilingReason::Other, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto callData = getCallDataInline(function);
+    auto returned = tryEnterCode<vmEntryToJavaScriptWith1Arguments>(globalObject, scope, function, callData, thisValue, argument);
+    JSValue result = returned ? *returned : profiledCall(globalObject, ProfilingReason::Other, function, callData, JSValue::decode(thisValue), ArgList(&argument, 1));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
 }
@@ -112,7 +116,10 @@ extern "C" EncodedJSValue JSC__JSObject__callDirectly(JSObject* function, JSGlob
 extern "C" EncodedJSValue JSC__JSObject__call(JSObject* function, JSGlobalObject* globalObject, EncodedJSValue thisValue, const FfiSlice<EncodedJSValue>& arguments)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-    JSValue result = profiledCall(globalObject, ProfilingReason::API, function, getCallData(function), JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
+    auto callData = getCallDataInline(function);
+    // forEach() passes three.
+    auto returned = arguments.len == 3 ? tryEnterCode<vmEntryToJavaScriptWith3Arguments>(globalObject, scope, function, callData, thisValue, arguments.ptr[0], arguments.ptr[1], arguments.ptr[2]) : std::nullopt;
+    JSValue result = returned ? *returned : profiledCall(globalObject, ProfilingReason::API, function, callData, JSValue::decode(thisValue), ArgList(const_cast<EncodedJSValue*>(arguments.ptr), arguments.len));
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
 }

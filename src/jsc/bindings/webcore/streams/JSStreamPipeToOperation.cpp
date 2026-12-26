@@ -17,7 +17,6 @@
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/Error.h>
-#include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSCast.h>
@@ -109,25 +108,31 @@ static void registerPipeReaction(JSGlobalObject* globalObject, JSPromise* promis
     promise->performPromiseThenWithContext(vm, globalObject, onFulfilled ? onFulfilled : runtime->onReturnUndefined(), onRejected ? onRejected : runtime->onReturnUndefined(), jsUndefined(), context);
 }
 
-// [reaction-convention] deferral: runs handler(value, context) as its own microtask,
+// [reaction-convention] deferral: runs job(value, context) as its own microtask,
 // carrying the current async context, without allocating a promise.
-static void queuePipeReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
+static void queuePipeReactionJob(JSGlobalObject* globalObject, JSStreamsRuntime::Job job, JSValue value, JSValue context)
 {
     JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
-    QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };
-    vm.queueMicrotask(WTF::move(task));
+    JSStreamsRuntime::from(globalObject)->queueJob(globalObject, job, value, context, asyncContext);
 }
 
-// Publish a write for the shutdown paths: currentWrite is the newest write, and every
-// write gets the settled reaction that re-checks the pipe's state.
-static void publishPipeWrite(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSPromise* writePromise)
+// The shutdown paths wait for currentWrite. A failure reaches the pipe through the writer's closed promise.
+static void pipeWriteChunk(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSValue chunk)
 {
     auto& vm = getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // A chunk that was read is still written if a shutdown has merely begun.
+    if (op->m_finalized)
+        return;
+    auto* writePromise = writableStreamDefaultWriterWrite(globalObject, op->writer(), chunk);
+    RETURN_IF_EXCEPTION(scope, );
     op->setCurrentWrite(vm, writePromise);
-    auto* settledHandler = JSStreamsRuntime::from(globalObject)->onPipeWriteSettled();
-    registerPipeReaction(globalObject, writePromise, settledHandler, settledHandler, op);
+    // The rejection tracker already knows of a rejected promise, and only a reaction takes that back.
+    if (writePromise->status() == JSPromise::Status::Rejected) [[unlikely]]
+        RELEASE_AND_RETURN(scope, registerPipeReaction(globalObject, writePromise, nullptr, nullptr, op));
+    markPromiseAsHandled(vm, writePromise);
 }
 
 // One tick of the read/write loop: backpressure first, then at most one read.
@@ -152,6 +157,43 @@ static void pipeToLoopStep(JSGlobalObject* globalObject, JSStreamPipeToOperation
     op->m_readInFlight = true;
     readableStreamDefaultReaderRead(globalObject, op->reader(), readRequest);
     RETURN_IF_EXCEPTION(scope, );
+}
+
+// Writes `firstChunk`, if not empty, then what the source has queued while the destination has room: no
+// read request and no microtask per chunk. The dequeue and the write both run user JS.
+static void pipeWriteChunks(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSValue firstChunk)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    if (firstChunk) {
+        pipeWriteChunk(globalObject, op, firstChunk);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+    while (!op->m_finalized && !op->m_shuttingDown) {
+        auto desiredSize = writableStreamDefaultWriterGetDesiredSize(op->writer());
+        if (!desiredSize || *desiredSize <= 0)
+            break;
+        JSValue chunk = readableStreamDefaultReaderTryReadFromQueue(globalObject, op->reader());
+        RETURN_IF_EXCEPTION(scope, );
+        if (!chunk)
+            break;
+        pipeWriteChunk(globalObject, op, chunk);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
+// Only for the pipe's own microtasks, since the sink must not run inside pipeTo() or enqueue().
+static void pipeWriteChunksAndContinue(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSValue firstChunk)
+{
+    auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
+    auto abortBoth = [&](JSValue error) { op->shutdownWithAction(globalObject, JSStreamPipeToOperation::ShutdownAction::AbortBoth, error, true); };
+    // The user JS can drain microtasks, and so run a shutdown.
+    op->m_holdsChunk = true;
+    atStreamsBoundary(globalObject, [&] { pipeWriteChunks(globalObject, op, firstChunk); }, abortBoth);
+    op->m_holdsChunk = false;
+    RETURN_IF_EXCEPTION(scope, );
+    if (op->m_shutdownAwaitsChunk)
+        RELEASE_AND_RETURN(scope, op->onWritesFinishedForShutdown(globalObject));
+    RELEASE_AND_RETURN(scope, atStreamsBoundary(globalObject, [&] { pipeToLoopStep(globalObject, op); }, abortBoth));
 }
 
 // The pipe's signal abort algorithm: START both actions back-to-back, then wait for ALL of
@@ -289,7 +331,7 @@ void JSStreamPipeToOperation::shutdownWithAction(JSGlobalObject* globalObject, S
         }
         // Step 3.2's write-drain wait is ALWAYS a reaction ("In parallel"): with no pending
         // write, defer so no shutdown effect is observable inside the pipeTo() call.
-        queuePipeReactionJob(vm, globalObject, JSStreamsRuntime::from(globalObject)->onPipeWritesFinishedForShutdown(), jsUndefined(), this);
+        queuePipeReactionJob(globalObject, JSStreamsRuntime::Job::onPipeWritesFinishedForShutdown, jsUndefined(), this);
         return;
     }
     performPipeShutdownAction(globalObject, this);
@@ -359,13 +401,12 @@ void JSStreamPipeToOperation::onDestClosedRejected(JSGlobalObject* globalObject,
 
 void JSStreamPipeToOperation::onWriterReadyFulfilled(JSGlobalObject* globalObject)
 {
-    pipeToLoopStep(globalObject, this);
+    pipeWriteChunksAndContinue(globalObject, this, JSValue());
 }
 
-// Reacting to every write promise is the point (no spurious unhandledRejection); the
-// loop and shutdown are driven by the read requests and onWritesFinishedForShutdown.
-void JSStreamPipeToOperation::onWriteSettled(JSGlobalObject*)
+void JSStreamPipeToOperation::onChunkDeferredWrite(JSGlobalObject* globalObject, JSValue chunk)
 {
+    pipeWriteChunksAndContinue(globalObject, this, chunk);
 }
 
 // "Wait until every chunk that has been read has been written": re-checks the CURRENT
@@ -373,6 +414,9 @@ void JSStreamPipeToOperation::onWriteSettled(JSGlobalObject*)
 void JSStreamPipeToOperation::onWritesFinishedForShutdown(JSGlobalObject* globalObject)
 {
     if (m_finalized)
+        return;
+    m_shutdownAwaitsChunk = m_holdsChunk;
+    if (m_shutdownAwaitsChunk)
         return;
     if (auto* currentWrite = this->currentWrite(); currentWrite && currentWrite->status() == JSPromise::Status::Pending) {
         auto* handler = JSStreamsRuntime::from(globalObject)->onPipeWritesFinishedForShutdown();
@@ -461,68 +505,20 @@ WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE(onPipeSourceClosedRejecte
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeDestClosedFulfilled, onDestClosedFulfilled)
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE(onPipeDestClosedRejected, onDestClosedRejected)
 WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeWriterReadyFulfilled, onWriterReadyFulfilled)
-WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeWriteSettled, onWriteSettled)
-WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE(onPipeWritesFinishedForShutdown, onWritesFinishedForShutdown)
 
 #undef WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE
 #undef WEB_STREAMS_DEFINE_PIPE_REACTION_TRAMPOLINE_WITH_VALUE
 
-// The deferred sink write's body (onPipeChunkDeferredWrite below). After the head write, chunks
-// the source already has queued are written in place while the destination reports capacity: no
-// read request, no extra microtask per chunk. The dequeue and the write both run user JS, so
-// every guard is re-established around each of them.
-static void pipeChunkDeferredWrite(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSPromise* trackingPromise, JSValue chunk)
+void webStreamsJob_onPipeChunkDeferredWrite(JSGlobalObject* globalObject, JSValue chunk, JSValue context)
 {
-    auto& vm = getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    if (op->m_finalized)
-        RELEASE_AND_RETURN(scope, resolvePromise(globalObject, trackingPromise, jsUndefined()));
-    auto* writePromise = writableStreamDefaultWriterWrite(globalObject, op->writer(), chunk);
-    RETURN_IF_EXCEPTION(scope, );
-    writePromise->performPromiseThenWithContext(vm, globalObject, jsUndefined(), jsUndefined(), trackingPromise, jsUndefined());
-    RETURN_IF_EXCEPTION(scope, );
-
-    while (!op->m_finalized && !op->m_shuttingDown) {
-        auto* writer = op->writer();
-        auto desiredSize = writableStreamDefaultWriterGetDesiredSize(writer);
-        if (!desiredSize || *desiredSize <= 0)
-            return;
-        auto* reader = op->reader();
-        if (!reader)
-            return;
-        JSValue next = readableStreamDefaultReaderTryReadFromQueue(globalObject, reader);
-        RETURN_IF_EXCEPTION(scope, );
-        if (!next)
-            return;
-        // The dequeue can run the source's pull(): re-check before touching the writer.
-        // A dequeued chunk must still be written if a shutdown merely began (the
-        // shutdown waits on currentWrite); only a finalized op or a replaced writer
-        // makes the write invalid.
-        if (op->m_finalized || op->writer() != writer)
-            return;
-        auto* nextWrite = writableStreamDefaultWriterWrite(globalObject, writer, next);
-        RETURN_IF_EXCEPTION(scope, );
-        publishPipeWrite(globalObject, op, nextWrite);
-        RETURN_IF_EXCEPTION(scope, );
-    }
+    if (auto* op = dynamicDowncast<JSStreamPipeToOperation>(context)) [[likely]]
+        op->onChunkDeferredWrite(globalObject, chunk);
 }
 
-// [reaction-convention] the deferred sink write, queued as a plain job (enterStreams).
-// argument(0) = the chunk; context = InternalFieldTuple{op, the promise published as
-// currentWrite}, which adopts the real write's settlement. The shutdown paths wait on that
-// published promise, so a throw here must never leave it pending: it is rejected with the error.
-JSC_DEFINE_HOST_FUNCTION(jsWebStreamsHandler_onPipeChunkDeferredWrite, (JSGlobalObject * globalObject, CallFrame* callFrame))
+void webStreamsJob_onPipeWritesFinishedForShutdown(JSGlobalObject* globalObject, JSValue, JSValue context)
 {
-    auto* context = dynamicDowncast<InternalFieldTuple>(callFrame->argument(1));
-    if (!context) [[unlikely]]
-        return JSValue::encode(jsUndefined());
-    auto* op = dynamicDowncast<JSStreamPipeToOperation>(context->getInternalField(0));
-    if (!op) [[unlikely]]
-        return JSValue::encode(jsUndefined());
-    auto* trackingPromise = uncheckedDowncast<JSPromise>(context->getInternalField(1));
-    return enterStreams(globalObject, [&] { pipeChunkDeferredWrite(globalObject, op, trackingPromise, callFrame->argument(0)); }, [&](JSValue error) {
-        if (trackingPromise->status() == JSPromise::Status::Pending)
-            rejectPromise(globalObject, trackingPromise, error); });
+    if (auto* op = dynamicDowncast<JSStreamPipeToOperation>(context)) [[likely]]
+        op->onWritesFinishedForShutdown(globalObject);
 }
 
 // [reaction-convention] shutdown-action settlement. The context is the op cell; the
@@ -624,25 +620,13 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
 // No {value,done} object and no read promise: the chunk goes straight into the writer.
 void pipeToReadRequestChunkSteps(JSGlobalObject* globalObject, JSStreamPipeToOperation* op, JSValue chunk)
 {
-    auto& vm = getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
     op->m_readInFlight = false;
     if (op->m_finalized)
         return;
-    auto* writer = op->writer();
-    auto* runtime = JSStreamsRuntime::from(globalObject);
     // The sink write is deferred by one microtask so an enqueue() inside the source never
-    // synchronously reenters the destination's write algorithm. currentWrite is the deferred
-    // write's promise, so a shutdown that must drain the pending writes still waits for it.
-    auto* writePromise = JSPromise::create(vm, globalObject->promiseStructure());
-    auto* context = InternalFieldTuple::create(vm, globalObject->internalFieldTupleStructure(), op, writePromise);
-    queuePipeReactionJob(vm, globalObject, runtime->onPipeChunkDeferredWrite(), chunk, context);
-    publishPipeWrite(globalObject, op, writePromise);
-    RETURN_IF_EXCEPTION(scope, );
-    // A shutdown that is waiting on currentWrite re-checks it when its reaction fires.
-    if (op->m_shuttingDown)
-        return;
-    RELEASE_AND_RETURN(scope, WebCore::registerPipeReaction(globalObject, writer->readyPromise(globalObject), runtime->onPipeWriterReadyFulfilled(), nullptr, op));
+    // synchronously reenters the destination's write algorithm.
+    op->m_holdsChunk = true;
+    queuePipeReactionJob(globalObject, JSStreamsRuntime::Job::onPipeChunkDeferredWrite, chunk, op);
 }
 
 void pipeToReadRequestCloseSteps(JSGlobalObject* globalObject, JSStreamPipeToOperation* op)

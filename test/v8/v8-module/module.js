@@ -5,6 +5,26 @@ module.exports = debugMode => {
   return {
     ...nativeModule,
 
+    test_v8_integer_value(...values) {
+      for (const value of values) {
+        try {
+          nativeModule.test_v8_integer_value(value);
+        } catch (error) {
+          console.log(error.name);
+        }
+      }
+    },
+
+    test_handle_scope_reuse(rounds, innermost) {
+      let intact = 0;
+      function nest(depth, count) {
+        const result = nativeModule.hold_strings(count, depth ? () => nest(depth - 1, count) : innermost);
+        intact += result;
+      }
+      for (let i = 0; i < rounds; i++) nest(i % 2 ? 40 : 2, i % 3 ? 3 : 40);
+      console.log(intact);
+    },
+
     test_v8_function_script_origin() {
       function namedFunction(a, b) {
         return a + b;

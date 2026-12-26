@@ -17,7 +17,7 @@ namespace Bun {
 // barriered slot store dirties only the owning block; blocks untouched since
 // the last full GC stay old-gen-marked and are skipped on eden.
 //
-// Active blocks form a singly-linked list via m_next whose head is rooted by
+// Active blocks form a linked list via m_next whose head is rooted by
 // JSVMClientData::m_strongRootBlockHead. One spare empty block is kept in
 // JSVMClientData::m_strongRootBlockFree; further empties are unlinked and
 // reclaimed by GC.
@@ -84,7 +84,10 @@ public:
     }
 
     StrongRootBlock* next() const { return m_next.get(); }
-    void setNext(JSC::VM& vm, StrongRootBlock* next) { m_next.setMayBeNull(vm, this, next); }
+
+    // An active block is listed exactly while it is not full. No write barrier, so these are safe during a sweep.
+    void listAsHavingRoom(WebCore::JSVMClientData*);
+    void unlistAsHavingRoom(WebCore::JSVMClientData*);
 
     static StrongRootBlock* acquire(WebCore::JSVMClientData* clientData, JSC::VM& vm, unsigned& outFreeSlot);
     static void release(WebCore::JSVMClientData* clientData, JSC::VM& vm, StrongRootBlock* block);
@@ -106,6 +109,9 @@ public:
 
 private:
     JSC::WriteBarrier<StrongRootBlock> m_next;
+    StrongRootBlock* m_previous { nullptr };
+    StrongRootBlock* m_nextWithRoom { nullptr };
+    StrongRootBlock* m_previousWithRoom { nullptr };
     unsigned m_occupiedCount { 0 };
     WTF::BitSet<capacity> m_occupied;
     std::array<Slot, capacity> m_slots {};

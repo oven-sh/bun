@@ -82,6 +82,22 @@ describe("path.normalize", () => {
     }
   });
 
+  test("win32 reserved device names", () => {
+    const { join, normalize } = path.win32;
+    const check = (input, expected) => {
+      for (const form of [input, ("\u65e5" + input).slice(1)]) assert.strictEqual(normalize(form), expected);
+    };
+    const long = Buffer.alloc(70_000, "n").toString();
+    for (const name of ["CON", "prn", "Aux", "NUL", "COM1", "lpt9", "COM\xb9", "LPT\xb2", "com\xb3"]) {
+      for (const tail of [".", "a", "a\\b\\", "::a", long]) check(`${name}:${tail}`, `.\\${name}:${tail}`);
+      check(`${name}:a//b`, `.\\${name}:a\\b`);
+      assert.strictEqual(join(normalize(`${name}:\\a`), "b"), `.\\${name}:\\a\\b`);
+    }
+    for (const input of ["CON", "CON.txt", "COM:a", "COM0:a", "COM10:a", "CON1:a", "\u0143ON:a", "a\\CON:b"]) {
+      check(input, input);
+    }
+  });
+
   test("win32 devices", () => {
     const { join, normalize, resolve } = path.win32;
     for (const [base, up, expected] of [

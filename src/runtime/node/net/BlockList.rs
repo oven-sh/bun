@@ -1,8 +1,10 @@
-use core::cmp::Ordering;
+use core::cmp::{Ordering, Reverse};
+use core::net::IpAddr;
 use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+use std::collections::BTreeMap;
 
 use bun_collections::ArrayHashMap;
-use bun_core::{String as BunString, strings};
+use bun_core::{String as BunString, ip_address, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_ptr::RefPtr;
@@ -44,13 +46,13 @@ fn subnet_from_js(
     network: JSValue,
     prefix: JSValue,
     family: JSValue,
-) -> JsResult<Rule> {
+) -> JsResult<Subnet> {
     let network = sockaddr_from_js(global, network, "network", family)?;
     let bits = if network.as_sin6().is_some() { 128 } else { 32 };
     let name = format_args!("prefix");
     let prefix = validators::validate_int32(global, prefix, name, 0..=bits)?;
     let prefix = prefix as u8;
-    Ok(Rule::Subnet { network, prefix })
+    Ok(Subnet { network, prefix })
 }
 
 fn validate_primitive_string(global: &JSGlobalObject, value: JSValue, name: &str) -> JsResult<()> {
@@ -101,7 +103,7 @@ impl Cidr {
         })
     }
 
-    fn into_subnet(self, global: &JSGlobalObject) -> JsResult<Rule> {
+    fn into_subnet(self, global: &JSGlobalObject) -> JsResult<Subnet> {
         let prefix = JSValue::js_number(self.prefix as f64);
         let family = family_to_js(global, self.family);
         subnet_from_js(global, self.address.into_js(global)?, prefix, family)
@@ -183,12 +185,80 @@ struct Rules {
     /// By [`address_bits`].
     addresses: ArrayHashMap<u128, sockaddr>,
     /// The newest is the last.
-    spans: Vec<Rule>,
+    ranges: Vec<Range>,
+    /// The newest is the last.
+    subnets: Vec<Subnet>,
+    subnet_index: SubnetIndex,
 }
 
 impl Rules {
     fn len(&self) -> usize {
-        self.addresses.len() + self.spans.len()
+        self.addresses.len() + self.ranges.len() + self.subnets.len()
+    }
+
+    fn add_subnet(&mut self, subnet: Subnet) {
+        self.subnet_index.add(subnet.bounds());
+        self.subnets.push(subnet);
+    }
+
+    fn remove_subnet(&mut self, subnet: &Subnet) {
+        if remove_newest(&mut self.subnets, subnet) {
+            self.subnet_index.remove(subnet.bounds());
+        }
+    }
+}
+
+fn remove_newest<T: PartialEq>(rules: &mut Vec<T>, rule: &T) -> bool {
+    let index = rules.iter().rposition(|it| it == rule);
+    index.map(|index| rules.remove(index)).is_some()
+}
+
+/// Two subnets either nest or are apart.
+#[derive(Default)]
+struct SubnetIndex {
+    /// The last address by the first, of the subnets that are inside no other.
+    outermost: BTreeMap<u128, u128>,
+    /// How many of the other subnets have these bounds. A subnet sorts before those inside it.
+    covered: BTreeMap<(u128, Reverse<u128>), usize>,
+}
+
+impl SubnetIndex {
+    fn contains(&self, first: u128, last: u128) -> bool {
+        (self.outermost.range(..=first).next_back()).is_some_and(|(_, end)| last <= *end)
+    }
+
+    fn add(&mut self, (first, last): (u128, u128)) {
+        if self.contains(first, last) {
+            *self.covered.entry((first, Reverse(last))).or_default() += 1;
+            return;
+        }
+        for (first, last) in self.outermost.extract_if(first..=last, |_, _| true) {
+            *self.covered.entry((first, Reverse(last))).or_default() += 1;
+        }
+        self.outermost.insert(first, last);
+    }
+
+    fn remove(&mut self, (first, last): (u128, u128)) {
+        let key = (first, Reverse(last));
+        if let Some(count) = self.covered.get_mut(&key) {
+            *count -= 1;
+            if *count == 0 {
+                self.covered.remove(&key);
+            }
+            return;
+        }
+        self.outermost.remove(&first);
+        let mut covered_until = None;
+        let uncover = |&(first, Reverse(last)): &_, count: &mut usize| {
+            if covered_until.is_none_or(|end| end < first) {
+                covered_until = Some(last);
+                self.outermost.insert(first, last);
+                *count -= 1;
+            }
+            *count == 0
+        };
+        let inside = key..=(last, Reverse(last));
+        self.covered.extract_if(inside, uncover).for_each(drop);
     }
 }
 
@@ -270,7 +340,7 @@ impl BlockList {
     pub(crate) fn add_cidr(&self, cx: &mut JsScope<'_>, cidr: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
         let subnet = Cidr::from_js(global, cidr.to_js(), "cidr")?.into_subnet(global)?;
-        self.change(|rules| rules.spans.push(subnet));
+        self.change(|rules| rules.add_subnet(subnet));
         Ok(())
     }
 
@@ -285,14 +355,15 @@ impl BlockList {
         }
         for cidr in parsed {
             let subnet = cidr.into_subnet(global)?;
-            self.change(|rules| rules.spans.push(subnet));
+            self.change(|rules| rules.add_subnet(subnet));
         }
         Ok(())
     }
 
     pub(crate) fn remove_cidr(&self, cx: &mut JsScope<'_>, cidr: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
-        self.remove_span(&Cidr::from_js(global, cidr.to_js(), "cidr")?.into_subnet(global)?);
+        let subnet = Cidr::from_js(global, cidr.to_js(), "cidr")?.into_subnet(global)?;
+        self.change(|rules| rules.remove_subnet(&subnet));
         Ok(())
     }
 
@@ -335,7 +406,7 @@ impl BlockList {
                     let digits = prefix.iter().map(|digit| i32::from(digit - b'0'));
                     let prefix = JSValue::from(digits.fold(0, |sum, digit| 10 * sum + digit));
                     let subnet = subnet_from_js(global, to_js(network)?, prefix, family)?;
-                    self.change(|rules| rules.spans.push(subnet));
+                    self.change(|rules| rules.add_subnet(subnet));
                 }
                 RuleText::Address(address) => {
                     let address = to_js(address)?;
@@ -390,7 +461,7 @@ impl BlockList {
                 ));
             }
         }
-        self.change(|rules| rules.spans.push(Rule::Range { start, end }));
+        self.change(|rules| rules.ranges.push(Range { start, end }));
         Ok(())
     }
 
@@ -403,7 +474,9 @@ impl BlockList {
     ) -> JsResult<()> {
         let start = sockaddr_from_js(cx.global(), start.to_js(), "start", family.to_js())?;
         let end = sockaddr_from_js(cx.global(), end.to_js(), "end", family.to_js())?;
-        self.remove_span(&Rule::Range { start, end });
+        self.change(|rules| {
+            remove_newest(&mut rules.ranges, &Range { start, end });
+        });
         Ok(())
     }
 
@@ -415,7 +488,7 @@ impl BlockList {
         family: JsLocal<'_>,
     ) -> JsResult<()> {
         let subnet = subnet_from_js(cx.global(), network.to_js(), prefix.to_js(), family.to_js())?;
-        self.change(|rules| rules.spans.push(subnet));
+        self.change(|rules| rules.add_subnet(subnet));
         Ok(())
     }
 
@@ -427,7 +500,7 @@ impl BlockList {
         family: JsLocal<'_>,
     ) -> JsResult<()> {
         let subnet = subnet_from_js(cx.global(), network.to_js(), prefix.to_js(), family.to_js())?;
-        self.remove_span(&subnet);
+        self.change(|rules| rules.remove_subnet(&subnet));
         Ok(())
     }
 
@@ -439,18 +512,10 @@ impl BlockList {
         self.da_rules.lock().len()
     }
 
-    fn remove_span(&self, span: &Rule) {
-        self.change(|rules| {
-            if let Some(index) = rules.spans.iter().rposition(|it| it == span) {
-                rules.spans.remove(index);
-            }
-        });
-    }
-
     fn change(&self, change: impl FnOnce(&mut Rules)) {
         let mut rules = self.da_rules.lock();
         change(&mut rules);
-        let size = rules.len().saturating_mul(size_of::<Rule>());
+        let size = rules.len().saturating_mul(size_of::<Range>());
         (self.estimated_size).store(size.try_into().unwrap_or(u32::MAX), AtomicOrdering::Relaxed);
     }
 
@@ -463,6 +528,11 @@ impl BlockList {
         let global = cx.global();
         let (address_js, mut family_js) = (address.to_js(), family.to_js());
         if family_js.is_undefined() {
+            if address_js.is_string_literal()
+                && let Some(IpAddr::V4(ip)) = ip_address::parse_strict(&address_js.to_utf8(global)?)
+            {
+                return Ok(self.check_sockaddr(&SocketAddress::init_ipv4(ip.octets(), 0)._addr));
+            }
             family_js = global.common_strings().ipv4_lower();
         }
         if let Some(sa) = address_js.as_class_ref::<SocketAddress>() {
@@ -484,18 +554,10 @@ impl BlockList {
         let rules = self.da_rules.lock();
         let bits = address_bits(address);
         rules.addresses.contains(&bits)
-            || rules.spans.iter().any(|span| match span {
-                Rule::Range { start, end } => {
-                    compare(address, start).is_some_and(Ordering::is_ge)
-                        && compare(address, end).is_some_and(Ordering::is_le)
-                }
-                Rule::Subnet { network, prefix } => {
-                    let width = if network.as_sin6().is_some() { 128 } else { 32 };
-                    let host_bits = width - u32::from(*prefix);
-                    (bits ^ address_bits(network))
-                        .checked_shr(host_bits)
-                        .is_none_or(|rest| rest == 0)
-                }
+            || rules.subnet_index.contains(bits, bits)
+            || rules.ranges.iter().any(|Range { start, end }| {
+                compare(address, start).is_some_and(Ordering::is_ge)
+                    && compare(address, end).is_some_and(Ordering::is_le)
             })
     }
 
@@ -512,23 +574,21 @@ impl BlockList {
                 address.text(),
             ))
         });
-        let subnets = rules.spans.iter().rev().filter_map(|span| match span {
-            Rule::Subnet { network, prefix } => Some(BunString::create_format(format_args!(
+        let subnets = rules.subnets.iter().rev().map(|subnet| {
+            BunString::create_format(format_args!(
                 "Subnet: {} {}/{}",
-                network.family().upper(),
-                network.text(),
-                prefix,
-            ))),
-            Rule::Range { .. } => None,
+                subnet.network.family().upper(),
+                subnet.network.text(),
+                subnet.prefix,
+            ))
         });
-        let ranges = rules.spans.iter().rev().filter_map(|span| match span {
-            Rule::Range { start, end } => Some(BunString::create_format(format_args!(
+        let ranges = rules.ranges.iter().rev().map(|Range { start, end }| {
+            BunString::create_format(format_args!(
                 "Range: {} {}-{}",
                 start.family().upper(),
                 start.text(),
                 end.text(),
-            ))),
-            Rule::Subnet { .. } => None,
+            ))
         });
         for (i, rule) in addresses.chain(subnets).chain(ranges).enumerate() {
             array.put_index(global, i as u32, rule.into_js(global)?)?;
@@ -537,28 +597,46 @@ impl BlockList {
     }
 }
 
-enum Rule {
-    Range { start: sockaddr, end: sockaddr },
-    Subnet { network: sockaddr, prefix: u8 },
+struct Range {
+    start: sockaddr,
+    end: sockaddr,
 }
 
-impl PartialEq for Rule {
+impl PartialEq for Range {
     fn eq(&self, other: &Self) -> bool {
-        let same = |l: &sockaddr, r| compare(l, r).is_some_and(Ordering::is_eq);
-        match (self, other) {
-            (Rule::Range { start, end }, Rule::Range { start: s, end: e }) => {
-                same(start, s) && same(end, e)
-            }
-            (
-                Rule::Subnet { network, prefix },
-                Rule::Subnet {
-                    network: n,
-                    prefix: p,
-                },
-            ) => network.family_raw() == n.family_raw() && same(network, n) && prefix == p,
-            _ => false,
-        }
+        same(&self.start, &other.start) && same(&self.end, &other.end)
     }
+}
+
+struct Subnet {
+    network: sockaddr,
+    prefix: u8,
+}
+
+impl Subnet {
+    /// The [`address_bits`] of its first and last address.
+    fn bounds(&self) -> (u128, u128) {
+        let mapped_prefix = if self.network.as_sin6().is_some() {
+            0
+        } else {
+            96
+        };
+        let host_mask = u128::MAX.unbounded_shr(mapped_prefix + u32::from(self.prefix));
+        let bits = address_bits(&self.network);
+        (bits & !host_mask, bits | host_mask)
+    }
+}
+
+impl PartialEq for Subnet {
+    fn eq(&self, other: &Self) -> bool {
+        self.network.family_raw() == other.network.family_raw()
+            && same(&self.network, &other.network)
+            && self.prefix == other.prefix
+    }
+}
+
+fn same(l: &sockaddr, r: &sockaddr) -> bool {
+    compare(l, r).is_some_and(Ordering::is_eq)
 }
 
 fn compare(l: &sockaddr, r: &sockaddr) -> Option<Ordering> {

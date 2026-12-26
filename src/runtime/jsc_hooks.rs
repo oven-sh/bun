@@ -703,7 +703,9 @@ fn import_preload<'a>(
     // resolves them internally, so `bun --import node:*` works like Node's.
     let module_name = if stripped.starts_with(b"node:") {
         bun_core::StringView::from_bytes(stripped)
-    } else if vm.has_module_hooks.get() {
+    } else if vm.has_module_hooks.get()
+        || (url.is_some() && bun_resolver::node_error::refuses_encoded_separator(preload_slice))
+    {
         bun_core::StringView::from_bytes(preload_slice)
     } else {
         // ── resolve ─────────────────────────────────────────────────────

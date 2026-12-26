@@ -81,6 +81,8 @@ pub(crate) fn find(name: &[u8]) -> Option<&'static NodeOption> {
 fn find_alias(name: &[u8], suffix: &[u8]) -> Option<&'static [&'static str]> {
     ALIASES
         .iter()
+        // strip_suffix() calls memcmp even for an empty suffix, where it is slow.
+        .filter(|(from, _)| from.len() == name.len() + suffix.len())
         .find_map(|(from, to)| (from.as_bytes().strip_suffix(suffix) == Some(name)).then_some(*to))
 }
 
@@ -304,6 +306,7 @@ fn unexpected_value_policy(name: &[u8]) -> bun_clap::UnexpectedValue {
         | b"frozen-intrinsics"
         | b"permission"
         | b"permission-audit"
+        | b"trace-sigint"
         | b"trace-sync-io" => Ignore,
         it if it.starts_with(b"allow-")
             || it.starts_with(b"report-")
@@ -544,6 +547,13 @@ fn parse_args(args: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Par
 
         let found = find(&name)
             .filter(|option| knows_process_options || option.flags & table::PROCESS == 0);
+        if found.is_none()
+            && !knows_process_options
+            && is_removed_feature_flag(arg)
+            && is_bun_or_node_shim()
+        {
+            continue;
+        }
         if is_environment && !found.is_some_and(NodeOption::is_allowed_in_environment) {
             may_be_eval_code |= matches!(
                 written_name,
@@ -1000,16 +1010,86 @@ pub(crate) fn find_script_arg<'a>(args: &[&'a [u8]]) -> Option<&'a [u8]> {
     args.get(parsed.consumed).copied()
 }
 
-/// Whether V8 takes the flag, which is then not a mistake.
 // Read while a program starts, where `embed_compressed!` must not be used.
 #[cfg_attr(mordant, allow(compressible_embed))]
+fn v8_flags() -> impl Iterator<Item = &'static [u8]> {
+    strings::split(include_bytes!("v8_flags.txt"), b"\n").filter(|flag| !flag.is_empty())
+}
+
+/// `node --v8-options`. The `v8flags` package reads the names that follow "\nOptions:".
+#[cold]
+pub(crate) fn print_v8_options() {
+    Output::print(format_args!(
+        "Bun accepts these V8 options. Most have no effect on JavaScriptCore.\n\nOptions:\n"
+    ));
+    for flag in v8_flags() {
+        Output::print(format_args!("  --{}\n", BStr::new(flag)));
+    }
+}
+
+/// With one of these, Node never runs a program from stdin or starts the REPL.
+#[cold]
+pub(crate) fn reject_unsupported_modes() {
+    for (name, builds_executable) in [
+        ("--build-sea", true),
+        ("--experimental-sea-config", true),
+        ("--build-snapshot", false),
+        ("--prof-process", false),
+    ] {
+        if is_on_command_line(name) {
+            let config = "--build-snapshot-config";
+            let is_implied = name == "--build-snapshot" && is_on_command_line(config);
+            let name = if is_implied { config } else { name };
+            Output::err_generic("Bun does not support {}", (name,));
+            if builds_executable {
+                bun_core::note!("use \"bun build --compile\" to build a single-file executable");
+            }
+            Global::exit(1);
+        }
+    }
+}
+
+/// Whether V8 takes the flag, which is then not a mistake.
 fn is_v8_flag(arg: &[u8]) -> bool {
     let name = arg.strip_prefix(b"-").unwrap_or(arg);
     let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
     let name = &normalize(&[b"--", name].concat())[2..];
     let positive = (name.strip_prefix(b"no-")).or_else(|| name.strip_prefix(b"no"));
-    strings::split(include_bytes!("v8_flags.txt"), b"\n")
-        .any(|flag| !flag.is_empty() && (flag == name || Some(flag) == positive))
+    v8_flags().any(|flag| flag == name || Some(flag) == positive)
+}
+
+/// Earlier versions of Node have these, and the scripts that `--bun` runs are often written for one.
+#[cold]
+fn is_removed_feature_flag(arg: &[u8]) -> bool {
+    let mut arg = normalize(arg);
+    if matches!(
+        &*arg,
+        b"--experimental-default-type=commonjs" | b"--experimental-default-type=module"
+    ) {
+        return true;
+    }
+    if arg.starts_with(b"--no-") {
+        arg.drain(2..5);
+    }
+    // Node ignores the value of its booleans. V8 refuses one.
+    matches!(
+        without_value(&arg),
+        b"--experimental-async-context-frame"
+            | b"--experimental-network-imports"
+            | b"--experimental-transform-types"
+            | b"--trace-atomics-wait"
+    ) || matches!(
+        &*arg,
+        b"--experimental-wasm-bigint"
+            | b"--experimental-wasm-imported-strings"
+            | b"--experimental-wasm-jspi"
+            | b"--experimental-wasm-simd"
+            | b"--experimental-wasm-stack-switching"
+            | b"--experimental-wasm-threads"
+            | b"--harmony-import-assertions"
+            | b"--harmony-top-level-await"
+            | b"--huge-max-old-generation-size"
+    )
 }
 
 pub(crate) struct NodeCommandLine {
@@ -1041,7 +1121,10 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
     let bun_options_args = &args[..bun_core::bun_options_argc().min(args.len())];
     let is_known = |arg: &[u8]| {
         let name = without_value(arg);
-        is_v8_flag(arg) || find(&normalize(name)).is_some() || bun_options_args.contains(&arg)
+        is_v8_flag(arg)
+            || find(&normalize(name)).is_some()
+            || bun_options_args.contains(&arg)
+            || is_removed_feature_flag(arg) && is_bun_or_node_shim()
     };
     let mut bad = (parsed.unhandled.iter())
         .filter(|arg| !is_known(arg))
@@ -1050,12 +1133,23 @@ pub(crate) fn load_as_node() -> NodeCommandLine {
         bad.for_each(|arg| print_error(&[b"bad option: ", &**arg].concat()));
         Global::exit(9);
     }
+    let mut bun_args = parsed.bun_args.iter();
+    while let Some(arg) = bun_args.next() {
+        if **arg == *b"--revision" && !is_on_command_line("--version") {
+            super::print_revision_and_exit();
+        }
+        if bun_param_takes_next_arg(arg) == Some(true) {
+            bun_args.next();
+        }
+    }
 
     let mut flags = preset.to_vec();
+    let settings = to_args_excluding(&parsed.settings, RUN_MODE_FLAGS)
+        .into_iter()
+        .filter(|arg| !arg.starts_with(b"--env-file="));
     flags.extend(
         (parsed.bun_args.into_iter())
-            .chain(to_args_excluding(&parsed.settings, RUN_MODE_FLAGS))
-            .filter(|arg| !arg.starts_with(b"--env-file="))
+            .chain(settings)
             .map(|arg| super::cli_dupe(&arg)),
     );
     NodeCommandLine {
@@ -1475,7 +1569,9 @@ fn settings_after_command() -> Vec<Setting> {
         if !is_node()
             && name.starts_with(b"--")
             && !matches!(positive, b"--watch" | b"--eval" | b"--print" | b"--preload")
-            && (bun_param(name).is_some() || bun_param(positive).is_some())
+            && (bun_param(name).is_some()
+                || bun_param(positive).is_some()
+                || name == b"--env-file-if-exists")
         {
             let len = 1 + usize::from(takes_next_arg(arg, rest.get(index + 1).copied()));
             let args = rest.get(index..index + len).unwrap_or_default();

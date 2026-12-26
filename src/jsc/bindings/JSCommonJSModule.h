@@ -42,6 +42,19 @@ void populateESMExports(
     // See SyntheticSourceProvider::createWithLazyExports.
     bool mayBeLazy = false);
 
+// Node's relativeResolveCache, but only for what a module asks for more than once.
+struct RepeatedRequests {
+    WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(RepeatedRequests);
+
+    struct Entry {
+        WTF::String from;
+        JSC::Weak<JSString> key;
+        JSC::Weak<JSCommonJSModule> module;
+    };
+    WTF::HashMap<WTF::String, Entry> entries;
+    uint32_t seenRequireCacheDeletions { 0 };
+};
+
 class JSCommonJSModule final : public JSC::JSDestructibleObject {
 public:
     using Base = JSC::JSDestructibleObject;
@@ -83,7 +96,7 @@ public:
     bool m_isParentStored { false };
     // Of the object that createRequire() has made: code of the executable called it. A loader that code from disk makes finds no file of the executable, whatever path it is given.
     bool isCreatedByImageCode { false };
-    // What else an ahead-of-time executable keeps of a few of these objects lies in a record beside the cell.
+    // What else is kept of a few of these objects lies in a record beside the cell.
     bool hasRecordBesideCell { false };
     // For an object that require() created for a compiled file: the parent's `children` already list it.
     bool isListedAsChild { false };
@@ -99,10 +112,14 @@ public:
     // wrapper closes over are the graph's. Null: the global object's.
     JSC::WriteBarrier<JSModuleGraph> m_moduleGraph;
 
-    bool ignoreESModuleAnnotation { false };
+    // Where this module was last found in the m_children of any parent. Only a hint.
+    uint16_t lastIndexAsChild { 0 };
+    bool hasEvaluated : 1 { false };
+    bool ignoreESModuleAnnotation : 1 { false };
     // False means no parent's m_children holds this module, so addChild need not search. Unlike isListedAsChild, it stays true once set.
-    bool hasBeenAddedAsChild { false };
-    bool hasEvaluated { false };
+    bool hasBeenAddedAsChild : 1 { false };
+    // They are in JSVMClientData::repeatedRequests.
+    bool hasRepeatedRequests : 1 { false };
     bool isExecuting : 1 { false };
     bool wasRequiredInCycle : 1 { false };
     bool isPreload : 1 { false };
@@ -133,6 +150,7 @@ public:
 private:
     uint32_t compiledModuleThatAsksByRecord() const;
     bool listsCompiledModuleAsChild(uint32_t);
+    bool hasChild(JSCommonJSModule*) const;
 
 public:
     ~JSCommonJSModule();
@@ -185,6 +203,9 @@ public:
     JSValue filename() { return m_filename.get(); }
 
     bool load(JSC::VM& vm, Zig::GlobalObject* globalObject);
+    // The key in require.cache that `request` resolved to before, if the same module is still under it. Otherwise null.
+    JSString* findRepeatedRequest(Zig::GlobalObject*, JSString* request, JSString* from);
+    void didResolveRequest(Zig::GlobalObject*, JSString* request, JSString* from, JSString* key);
     void addChild(JSC::VM&, JSCommonJSModule* child);
     void createChildrenArray(JSC::JSGlobalObject*);
 

@@ -3725,12 +3725,7 @@ class ServerHttp2Stream extends Http2Stream {
       if (fd !== null && typeof fd === "object" && typeof fd.fd === "number") {
         fd = fd.fd;
       } else {
-        const err = new TypeError(
-          `The "fd" argument must be of type number or an instance of FileHandle.` +
-            ` Received ${receivedValueLabel(fd)}`,
-        );
-        err.code = "ERR_INVALID_ARG_TYPE";
-        throw err;
+        throw $ERR_INVALID_ARG_TYPE("fd", ["number", "FileHandle"], fd);
       }
     }
     if (this.destroyed || this.closed) {
@@ -4213,17 +4208,6 @@ function stripInvalidWhitespaceFields(rawheaders: string[]): string[] {
 // the user's sensitive-headers list matches case-insensitively, and `authorization` (always)
 // plus short `cookie` values (< 20 chars) are never indexed even when not listed.
 
-// Renders a received value the way node's determineSpecificType does for error messages.
-function receivedValueLabel(value) {
-  if (value === null) return "null";
-  if (typeof value === "object") return "an instance of " + (value.constructor?.name || "Object");
-  if (typeof value === "function") return `function ${value.name}`;
-  if (typeof value === "string") return `type string ('${value}')`;
-  if (typeof value === "symbol") return `type symbol (${String(value)})`;
-  if (typeof value === "number") return `type number (${String(value)})`;
-  return `type ${typeof value} (${JSON.stringify(value)})`;
-}
-
 function buildSensitiveNames(sensitives): Record<string, boolean> {
   const map: Record<string, boolean> = {};
   if (sensitives) {
@@ -4316,6 +4300,10 @@ function getOrigin(origin: any, isAltSvc: boolean): string {
 
   return origin;
 }
+// Node throws if it doesn't parse, but on a server the name is the peer's choice.
+function serializeOrigin(origin: string): string {
+  return URL.parse(origin)?.origin ?? origin;
+}
 function initOriginSet(session: Http2Session, socket: TLSSocket | Socket) {
   let originSet = session[bunHTTP2OriginSet];
   if (originSet === undefined) {
@@ -4330,7 +4318,7 @@ function initOriginSet(session: Http2Session, socket: TLSSocket | Socket) {
     }
     let originString = `https://${hostName}`;
     if (socket.remotePort != null) originString += `:${socket.remotePort}`;
-    originSet.add(originString);
+    originSet.add(serializeOrigin(originString));
   }
   return originSet;
 }
@@ -4338,7 +4326,9 @@ function removeOriginFromSet(session: Http2Session, stream: ClientHttp2Stream) {
   const originSet = session[bunHTTP2OriginSet];
   const origin = `https://${stream.authority}`;
   if (originSet && origin) {
+    // The entries of an ORIGIN frame are stored as they came.
     originSet.delete(origin);
+    originSet.delete(serializeOrigin(origin));
   }
 }
 class ServerHttp2Session extends Http2Session {
@@ -6470,7 +6460,7 @@ class ClientHttp2Session extends Http2Session {
       }
 
       let rejectContentLengthOnNoPayload = false;
-      if (NoPayloadMethods.has(method.toUpperCase())) {
+      if (typeof method === "string" && NoPayloadMethods.has(method.toUpperCase())) {
         // Like Node, a payload-meaningless method only defaults endStream to
         // true when the caller expressed no preference; an explicit endStream
         // (validated above) is honored, so { endStream: false } stays open.

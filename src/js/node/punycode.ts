@@ -1,7 +1,13 @@
 // taken directly from https://www.npmjs.com/package/punycode
 "use strict";
 
-if (!require("internal/shared").isInsideNodeModules(10)) {
+const isInsideNodeModules: (frameLimit?: number) => boolean = $newCppFunction(
+  "FormatStackTraceForJS.cpp",
+  "jsFunctionIsInsideNodeModules",
+  0,
+);
+
+if (!isInsideNodeModules(10)) {
   process.emitWarning(
     "The `punycode` module is deprecated. Please use a userland alternative instead.",
     "DeprecationWarning",

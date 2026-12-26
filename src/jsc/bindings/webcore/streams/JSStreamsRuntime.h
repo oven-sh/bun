@@ -46,6 +46,10 @@
 #include <JavaScriptCore/Structure.h>
 #include <utility>
 
+namespace JSC {
+class JSMicrotaskDispatcher;
+}
+
 namespace WebCore {
 
 // [reaction-convention] handlers, grouped by the .cpp that OWNS the body.
@@ -116,11 +120,8 @@ namespace WebCore {
     V(onAsyncIteratorResolveMicrotask)                          \
     V(onAsyncIteratorRejectMicrotask)
 
-// owner: JSStreamPipeToOperation.cpp. context = the JSStreamPipeToOperation, EXCEPT
-// onPipeChunkDeferredWrite, whose context is an InternalFieldTuple{op, currentWrite
-// promise} and whose argument is the chunk (the pipe's deferred sink write job).
-// onPipeWriteSettled is registered as BOTH the fulfillment and the rejection handler of
-// every write-request promise (the pipe must react to every one).
+// owner: JSStreamPipeToOperation.cpp. context = the JSStreamPipeToOperation.
+// onPipeChunkDeferredWrite's argument is the chunk (the pipe's deferred sink write job).
 #define FOR_EACH_WEB_STREAMS_REACTION_HANDLER_PIPE(V) \
     V(onPipeChunkDeferredWrite)                       \
     V(onPipeSourceClosedFulfilled)                    \
@@ -128,7 +129,6 @@ namespace WebCore {
     V(onPipeDestClosedFulfilled)                      \
     V(onPipeDestClosedRejected)                       \
     V(onPipeWriterReadyFulfilled)                     \
-    V(onPipeWriteSettled)                             \
     V(onPipeWritesFinishedForShutdown)                \
     V(onPipeShutdownActionFulfilled)                  \
     V(onPipeShutdownActionRejected)
@@ -311,6 +311,21 @@ FOR_EACH_WEB_STREAMS_BOUND_HANDLER_TARGET(WEB_STREAMS_DECLARE_HANDLER_HOST_FUNCT
 FOR_EACH_WEB_STREAMS_METHOD_HANDLER(WEB_STREAMS_DECLARE_HANDLER_HOST_FUNCTION)
 #undef WEB_STREAMS_DECLARE_HANDLER_HOST_FUNCTION
 
+// The reaction handlers that queueJob() runs without a call frame. The owner defines
+// webStreamsJob_<name>, and JSStreamsRuntime.cpp defines the trampoline.
+#define FOR_EACH_WEB_STREAMS_JOB(V)       \
+    V(onRSDefaultControllerPullFulfilled) \
+    V(onRSByteControllerPullFulfilled)    \
+    V(onAsyncIteratorResolveMicrotask)    \
+    V(onWSSinkWriteFulfilled)             \
+    V(onPipeChunkDeferredWrite)           \
+    V(onPipeWritesFinishedForShutdown)
+
+#define WEB_STREAMS_DECLARE_JOB(name) \
+    void webStreamsJob_##name(JSC::JSGlobalObject*, JSC::JSValue value, JSC::JSValue context);
+FOR_EACH_WEB_STREAMS_JOB(WEB_STREAMS_DECLARE_JOB)
+#undef WEB_STREAMS_DECLARE_JOB
+
 // The per-realm queuing-strategy size functions (owner: WebStreamsMisc.cpp).
 JSC_DECLARE_HOST_FUNCTION(jsWebStreamsByteLengthQueuingStrategySize);
 JSC_DECLARE_HOST_FUNCTION(jsWebStreamsCountQueuingStrategySize);
@@ -355,6 +370,12 @@ public:
         Count
     };
 #undef WEB_STREAMS_HANDLER_INDEX_ENTRY
+
+#define WEB_STREAMS_JOB_INDEX_ENTRY(name) name = static_cast<uint8_t>(Handler::name),
+    enum class Job : uint8_t {
+        FOR_EACH_WEB_STREAMS_JOB(WEB_STREAMS_JOB_INDEX_ENTRY)
+    };
+#undef WEB_STREAMS_JOB_INDEX_ENTRY
     // clang-format on
 
     JSStreamsRuntime() = default;
@@ -379,6 +400,11 @@ public:
     FOR_EACH_WEB_STREAMS_BOUND_HANDLER_TARGET(WEB_STREAMS_DECLARE_HANDLER_ACCESSOR)
     FOR_EACH_WEB_STREAMS_METHOD_HANDLER(WEB_STREAMS_DECLARE_HANDLER_ACCESSOR)
 #undef WEB_STREAMS_DECLARE_HANDLER_ACCESSOR
+
+    JSC::JSFunction* handlerOf(Job job) const { return m_handlers[static_cast<size_t>(job)].getInitializedOnMainThread(m_globalObject); }
+
+    // Runs job(value, context) as a microtask, in `asyncContext` unless that is empty.
+    void queueJob(JSC::JSGlobalObject*, Job, JSC::JSValue value, JSC::JSValue context, JSC::JSValue asyncContext = {});
 
     // The per-realm queuing-strategy size functions (spec: same function object per realm;
     // %ByteLengthQueuingStrategy%.prototype.size / %CountQueuingStrategy%.prototype.size).
@@ -405,6 +431,7 @@ private:
     JSC::JSGlobalObject* m_globalObject { nullptr };
 
     JSC::LazyProperty<JSC::JSGlobalObject, JSC::JSFunction> m_handlers[static_cast<size_t>(Handler::Count)];
+    JSC::WriteBarrier<JSC::JSMicrotaskDispatcher> m_jobDispatcher;
 
     JSC::LazyProperty<JSC::JSGlobalObject, JSC::JSFunction> m_byteLengthQueuingStrategySizeFunction;
     JSC::LazyProperty<JSC::JSGlobalObject, JSC::JSFunction> m_countQueuingStrategySizeFunction;

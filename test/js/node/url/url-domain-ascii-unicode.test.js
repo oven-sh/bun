@@ -108,9 +108,32 @@ test("rejects a host too long for the IDNA conversion buffer", () => {
   const originalLimit = setSyntheticAllocationLimitForTesting(1024 * 1024);
   try {
     expect(() => url.domainToUnicode("xn--nxa." + rest).length).toThrow("Out of memory");
-    expect(url.domainToASCII("xn--mgbh0fb." + rest).length).toBe(0);
-    expect(URL.canParse("http://xn--mgbh0fb." + rest)).toBe(false);
+    expect(url.domainToUnicode("xn--mgbh0fb." + rest).slice(0, 12)).toBe("xn--mgbh0fb.");
+    // An ASCII host is not converted.
+    expect(url.domainToASCII("xn--mgbh0fb." + rest).length).toBe(12 + rest.length);
+    expect(URL.canParse("http://xn--mgbh0fb." + rest)).toBe(true);
   } finally {
     setSyntheticAllocationLimitForTesting(originalLimit);
   }
+});
+
+test("a label that decodes to another xn-- label is kept", () => {
+  expect(url.domainToUnicode("xn--xn--a--gua.pt")).toBe("xn--xn--a--gua.pt");
+});
+
+test.each(["xn--", "xn--a", "xn--0", "xn--example-", "xn--8i7caa", "xn--1ug", "xn--u-ccb", "xn--a-yoc"])(
+  "the invalid label %s is kept and never decoded",
+  label => {
+    const host = `${label}.xn--bcher-kva.com`;
+    expect(url.domainToASCII(host.toUpperCase())).toBe(host);
+    expect(url.parse(`http://${host}/`).hostname).toBe(host);
+    expect(url.domainToUnicode(host)).toBe(host);
+    expect(url.format(new URL(`http://${host}/`), { unicode: true })).toBe(`http://${host}/`);
+    expect(url.fileURLToPath(`file://${label}/a`, { windows: true })).toBe(`\\\\${label}\\a`);
+    expect(url.domainToASCII(`${label}.bücher.com`)).toBe("");
+  },
+);
+
+test.each(["", "/a", "?a", "#a", "\\a", ":80"])("%j has no domain", input => {
+  expect([url.domainToASCII(input), url.domainToUnicode(input)]).toEqual(["", ""]);
 });

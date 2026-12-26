@@ -18,6 +18,7 @@
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "JavaScriptCore/Exception.h"
 #include "ErrorCode+List.h"
+#include "DenseArrayElements.h"
 #include "ErrorCode.h"
 #include "StringSizeLimit.h"
 #include "JavaScriptCore/ThrowScope.h"
@@ -55,6 +56,8 @@
 #include "JavaScriptCore/HeapSnapshotBuilder.h"
 #include "JavaScriptCore/Identifier.h"
 #include "JavaScriptCore/IteratorOperations.h"
+#include "JavaScriptCore/DirectArguments.h"
+#include "JavaScriptCore/ScopedArguments.h"
 #include "JavaScriptCore/JSArray.h"
 #include "JavaScriptCore/JSArrayBuffer.h"
 #include "JavaScriptCore/JSDataView.h"
@@ -870,12 +873,8 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
     return result.toBoolean(globalObject);
 }
 
-JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
+static NEVER_INLINE JSValue getIndexWithoutAccessorsSlow(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
 {
-    if (obj->canGetIndexQuickly(i)) {
-        return obj->tryGetIndexQuickly(i);
-    }
-
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertySlot slot(obj, PropertySlot::InternalMethodType::Get);
@@ -888,6 +887,13 @@ JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, ui
     }
 
     return JSValue();
+}
+
+static ALWAYS_INLINE JSValue getIndexWithoutAccessors(JSGlobalObject* globalObject, JSObject* obj, uint64_t i)
+{
+    if (JSValue element = Bun::tryGetElementQuickly(obj, i)) [[likely]]
+        return element;
+    return getIndexWithoutAccessorsSlow(globalObject, obj, i);
 }
 
 template<bool isStrict, bool enableAsymmetricMatchers, bool checkPrototypes, bool skipPrototypeIdentity = false>
@@ -1252,6 +1258,22 @@ static ALWAYS_INLINE bool isTypeofObject(JSValue value)
     return value.isObject() && !value.isCallable();
 }
 
+// A string that is not a number is `==` to no other key, unless that is a function.
+template<typename Collection>
+static bool isLooselyEqualToNoOtherKey(JSC::JSGlobalObject* globalObject, ThrowScope& scope, JSValue key, Collection* collection, bool& hasFunctionKey)
+{
+    if (hasFunctionKey || !key.isString() || !collection->storage())
+        return false;
+    double number = key.toNumber(globalObject);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!std::isnan(number))
+        return false;
+    VM& vm = globalObject->vm();
+    for (auto next = Collection::Helper::transitAndNext(vm, *collection->storage(), 0); next.storage && !hasFunctionKey; next = Collection::Helper::transitAndNext(vm, *next.storage, next.entry + 1))
+        hasFunctionKey = next.key.isObject() && next.key.isCallable();
+    return !hasFunctionKey;
+}
+
 // Of two sets of one size. An iterator object costs more than comparing a few keys.
 static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSSet* set1, JSSet* set2)
 {
@@ -1268,13 +1290,16 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         return true;
 
     auto collectMissing = [&](auto next, JSSet* other, MarkedArgumentBuffer& missing) {
+        bool hasFunctionKey = false;
         for (; next.storage; next = JSSet::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
             JSValue key = next.key;
             bool has = other->has(globalObject, key);
             RETURN_IF_EXCEPTION(scope, false);
             if (has)
                 continue;
-            if (mode.isStrict && !isTypeofObject(key))
+            bool hasNoMatch = mode.isStrict ? !isTypeofObject(key) : isLooselyEqualToNoOtherKey(globalObject, scope, key, other, hasFunctionKey);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (hasNoMatch)
                 return false;
             missing.appendWithCrashOnOverflow(key);
         }
@@ -1292,6 +1317,17 @@ static NEVER_INLINE bool nodeSetsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     return mayBeEqual && nodeUnorderedEntriesEqual(mode, globalObject, gcBuffer, stack, scope, onlyInFirst, onlyInSecond, 1);
 }
 
+static ALWAYS_INLINE bool isKnownToBeSameValue(JSValue first, JSValue second)
+{
+    if (first == second)
+        return true;
+    if (!first.isString() || !second.isString())
+        return false;
+    auto* text1 = asString(first)->tryGetValueImpl();
+    auto* text2 = asString(second)->tryGetValueImpl();
+    return text1 && text2 && WTF::equal(*text1, *text2);
+}
+
 static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSMap* map1, JSMap* map2)
 {
     VM& vm = globalObject->vm();
@@ -1299,8 +1335,17 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
     MarkedArgumentBuffer onlyInSecond;
     if (!map1->storage())
         return true;
+    auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0);
+    if (map2->storage()) {
+        auto next2 = JSMap::Helper::transitAndNext(vm, *map2->storage(), 0);
+        while (next.storage && next2.storage && isKnownToBeSameValue(next.key, next2.key) && isKnownToBeSameValue(next.value, next2.value)) {
+            next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1);
+            next2 = JSMap::Helper::transitAndNext(vm, *next2.storage, next2.entry + 1);
+        }
+    }
+    bool hasFunctionKey = false;
     // This follows changes to the map as an iterator object does.
-    for (auto next = JSMap::Helper::transitAndNext(vm, *map1->storage(), 0); next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
+    for (; next.storage; next = JSMap::Helper::transitAndNext(vm, *next.storage, next.entry + 1)) {
         JSValue key = next.key;
         JSValue value = next.value;
         JSValue other = map2->get(globalObject, key);
@@ -1311,7 +1356,9 @@ static NEVER_INLINE bool nodeMapsEqual(const DeepEqualsMode& mode, JSC::JSGlobal
         RETURN_IF_EXCEPTION(scope, false);
         if (isEqual)
             continue;
-        if (mode.isStrict && !isTypeofObject(key))
+        bool hasNoMatch = mode.isStrict ? !isTypeofObject(key) : isLooselyEqualToNoOtherKey(globalObject, scope, key, map2, hasFunctionKey);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (hasNoMatch)
             return false;
         onlyInFirst.appendWithCrashOnOverflow(key);
         onlyInFirst.appendWithCrashOnOverflow(value);
@@ -1654,7 +1701,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
                 tag2 = objectPrototypeToString(globalObject, protoCheck2);
                 RETURN_IF_EXCEPTION(scope, false);
             }
-            if (tag1 != tag2) {
+            if (tag1 != tag2 && !(c1->type() == c2->type() && isTypedArrayTypeIncludingDataView(c1->type()) && protoCheck1->getPrototypeDirect() == protoCheck2->getPrototypeDirect())) {
                 bool sameTag = tag1->equal(globalObject, tag2);
                 RETURN_IF_EXCEPTION(scope, false);
                 if (!sameTag) {
@@ -1674,6 +1721,9 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 
     bool areOrdinary = areOrdinaryErrors || (c1->type() == FinalObjectType && c2->type() == FinalObjectType);
+    // Node only asks whether the first value is a promise, and a proxy of one is not.
+    if constexpr (checkPrototypes)
+        areOrdinary = areOrdinary || (c1->type() == ProxyObjectType && c2->type() == JSPromiseType);
     std::optional<bool> isSpecialEqual = areOrdinary ? std::nullopt : specialObjectsDequal<isStrict, enableAsymmetricMatchers, checkPrototypes, skipPrototypeIdentity>(globalObject, gcBuffer, stack, scope, c1, c2);
     RETURN_IF_EXCEPTION(scope, false);
     if (isSpecialEqual.has_value()) return WTF::move(*isSpecialEqual);
@@ -1719,7 +1769,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
             }
         }
 
-        uint64_t i = 0;
+        // A matcher or an equality tester can find that a value differs from itself.
+        uint64_t i = enableAsymmetricMatchers ? 0 : Bun::identicalPrefixLength(o1, o2);
         for (; i < array1Length; i++) {
             JSValue left = getIndexWithoutAccessors(globalObject, o1, i);
             RETURN_IF_EXCEPTION(scope, false);
@@ -2108,8 +2159,8 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
         // offset), then falls through to own enumerable properties.
         JSC::JSDataView* left = uncheckedDowncast<JSC::JSDataView>(c1);
         JSC::JSDataView* right = uncheckedDowncast<JSC::JSDataView>(c2);
-        if (left->isDetached() || right->isDetached()) [[unlikely]] {
-            // The C++ byteLength() accessor silently reports 0 for a detached
+        if (left->isOutOfBounds() || right->isOutOfBounds()) [[unlikely]] {
+            // The C++ byteLength() accessor silently reports 0 for such a
             // view; node reads the JS accessor, which throws. Keep node's
             // exact error contract.
             throwTypeError(globalObject, scope, "Cannot perform get DataView.prototype.byteLength on a detached or out-of-bounds ArrayBuffer"_s);
@@ -4671,6 +4722,11 @@ JSC::JSPromise* JSC__JSInternalPromise__resolvedPromise(JSC::JSGlobalObject* arg
 
 #pragma mark - JSC::JSGlobalObject
 
+[[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue JSC__JSGlobalObject__globalThis(JSC::JSGlobalObject* globalObject)
+{
+    return JSValue::encode(globalObject->globalThis());
+}
+
 JSC::EncodedJSValue JSC__JSGlobalObject__generateHeapSnapshot(JSC::JSGlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -5503,10 +5559,10 @@ NEVER_INLINE size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         // A compilation that is under way, or done and not installed yet, holds the values it was started with.
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        WebCore::clientData(*vm)->isForcingCollection = true;
+        WebCore::clientData(*vm)->forcedCollection = JSC::CollectionScope::Full;
         Bun__zeroStackBelow();
         collectInClearedFrame(vm->heap);
-        WebCore::clientData(*vm)->isForcingCollection = false;
+        WebCore::clientData(*vm)->forcedCollection = std::nullopt;
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);
 #endif
@@ -5704,6 +5760,7 @@ enum class BuiltinNamesMap : uint8_t {
     stack,
     cause,
     handleEvent,
+    removeEventListener,
     then,
     target,
     code,
@@ -5814,6 +5871,9 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
     }
     case BuiltinNamesMap::handleEvent: {
         return clientData->builtinNames().handleEventPublicName();
+    }
+    case BuiltinNamesMap::removeEventListener: {
+        return clientData->builtinNames().removeEventListenerPublicName();
     }
     case BuiltinNamesMap::then: {
         return vm.propertyNames->then;
@@ -7395,6 +7455,8 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getProperty(
 // is never detachable and never moves, so it is left unpinned.
 // `isWasmMemory` marks a pinned element over a non-shared WebAssembly.Memory,
 // whose block `grow()` can free despite the pin.
+// With `copy`, a small view that has no ArrayBuffer goes there instead of to
+// `append`: pinning would allocate one for it, and copy its bytes as well.
 //
 // Returns 0 on success, 1 if the value is not a JSArray or an element is not
 // an ArrayBufferView, 2 on allocation failure, -1 if an exception is pending.
@@ -7403,7 +7465,8 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     JSC::EncodedJSValue encodedValue,
     bool pinBuffers,
     void* ctx,
-    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory))
+    void (*append)(void* ctx, JSC::EncodedJSValue element, void* data, size_t byteLength, bool isWasmMemory),
+    void (*copy)(void* ctx, const void* data, size_t byteLength))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -7426,10 +7489,21 @@ extern "C" int32_t Bun__JSArray__collectBufferSpans(
     if (values.hasOverflowed()) [[unlikely]]
         return 2;
 
+    // A view is not copied again once pinned, so this bounds the copies of one that is listed many times.
+    constexpr size_t maxCopiedBetweenPins = 64 * 1024;
+    size_t copiedSincePin = 0;
     for (unsigned i = 0; i < unsigned(values.size()); i++) {
         auto* view = dynamicDowncast<JSC::JSArrayBufferView>(values.at(i));
         if (!view)
             return 1;
+        if (copy && view->mode() == JSC::FastTypedArray && view->byteLength()) {
+            if (copiedSincePin < maxCopiedBetweenPins) {
+                copiedSincePin += view->byteLength();
+                copy(ctx, view->vector(), view->byteLength());
+                continue;
+            }
+            copiedSincePin = 0;
+        }
         bool isWasmMemory = false;
         if (pinBuffers) {
             // possiblySharedBuffer() converts a FastTypedArray (GC-movable
@@ -7500,7 +7574,13 @@ extern "C" bool Bun__JSArray__contiguousVectorIsStillValid(
     return reinterpret_cast<const JSC::EncodedJSValue*>(butterfly->contiguous().data()) == expected;
 }
 
-// Smallest own present index of a JSArray that is >= `start`, or UINT64_MAX
+extern "C" bool Bun__JSValue__isNonBoundHostFunction(JSC::EncodedJSValue value)
+{
+    auto* function = dynamicDowncast<JSC::JSFunction>(JSC::JSValue::decode(value));
+    return function && function->isNonBoundHostFunction();
+}
+
+// Smallest own present index of a JSArray or an arguments object that is >= `start`, or UINT64_MAX
 // when every index from `start` to the end of the array is a hole. Mirrors the
 // butterfly walk in JSObject::getOwnIndexedPropertyNames so the caller can skip
 // a run of holes without probing each index of a huge sparse array.
@@ -7510,7 +7590,16 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
 {
     static constexpr uint64_t notFound = std::numeric_limits<uint64_t>::max();
 
-    JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
+    JSC::JSObject* array = asObject(JSC::JSValue::decode(encodedValue));
+
+    // These keep what was passed outside the butterfly.
+    uint32_t passed = 0;
+    if (auto* direct = dynamicDowncast<JSC::DirectArguments>(array))
+        passed = direct->internalLength();
+    else if (auto* scoped = dynamicDowncast<JSC::ScopedArguments>(array))
+        passed = scoped->internalLength();
+    if (start < passed)
+        return start;
 
     switch (array->indexingType()) {
     case ALL_BLANK_INDEXING_TYPES:

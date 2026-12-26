@@ -370,6 +370,14 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({ extends: b.class({ ...sized, extends: b.class(sized) }), rustPath: "U" })).toThrow(
     "extends with a rustPath: the base extends nothing",
   );
+  expect(() => b.class({ rustPath: "T", proto: { x: { constant: 1, writable: true } } })).toThrow(
+    "x: a writable constant has configurable: true",
+  );
+  const between = (base: ReturnType<typeof b.class>) => b.class({ extends: base, final: false });
+  expect(b.class({ extends: between(b.class(sized)), rustPath: "U" }).hasTwoStructs).toBe(true);
+  expect(() => b.class({ extends: between(b.class({ ...sized, extends: b.class(sized) })), rustPath: "U" })).toThrow(
+    "extends with a rustPath: the base extends nothing",
+  );
   expect(() => b.class({ extends: b.class(sized), rustPath: "U", webIDL: true, construct: "illegal" })).toThrow(
     "extends: both are webIDL, or neither",
   );

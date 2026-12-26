@@ -1,10 +1,12 @@
 //! <https://url.spec.whatwg.org/#application/x-www-form-urlencoded>
 #![forbid(unsafe_code)]
 
+use core::mem::MaybeUninit;
+
 use bun_alloc::AllocError;
 use bun_collections::smallvec::SmallVec;
 use bun_core::strings::{self, ByteSet, CodeUnits};
-use bun_core::vec::BorrowedCursor;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _};
 
 use crate::uri_component::{PercentEncoding, take_escaped_byte};
@@ -16,6 +18,9 @@ pub fn parse(
 ) -> Result<(), AllocError> {
     let max_utf8_length = String::max_length() / size_of::<u16>();
     let may_be_too_long = input.len * 3 > max_utf8_length;
+    if !may_be_too_long && let CodeUnits::U8(latin1) = input.code_units() {
+        return parse_latin1(latin1, each);
+    }
     let decode = |part: EncodedSlice<'_>| {
         if may_be_too_long
             && (!part.is_ascii() || part.contains_ascii(b'%'))
@@ -31,14 +36,89 @@ pub fn parse(
     })
 }
 
-static DECODES_TO_ITSELF: ByteSet = ByteSet::new(&[0..=b'$', b'&'..=b'*', b','..=0xff]);
+/// Reads what needs no decoding only once.
+fn parse_latin1(
+    mut rest: &[u8],
+    mut each: impl FnMut(WTFString, WTFString) -> Result<(), AllocError>,
+) -> Result<(), AllocError> {
+    loop {
+        while let [b'&', after @ ..] = rest {
+            rest = after;
+        }
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let name = take_part(&mut rest, NAME_STOPS, &PLAIN_IN_NAME, |it| {
+            IN_NAME.short_prefix_len(it)
+        })?;
+        let value = match rest {
+            [b'=', after @ ..] => {
+                rest = after;
+                take_part(&mut rest, VALUE_STOPS, &PLAIN_IN_VALUE, |it| {
+                    (EncodedSlice::latin1(it).split_once_ascii(b'&'))
+                        .map_or(it.len(), |it| it.0.len)
+                })?
+            }
+            _ => WTFString::empty(),
+        };
+        each(name, value)?;
+    }
+}
+
+static IN_NAME: ByteSet = ByteSet::new(&[0..=b'%', b'\''..=b'<', b'>'..=0xff]);
+static PLAIN_IN_NAME: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=b'<', b'>'..=0xff]);
+static PLAIN_IN_VALUE: ByteSet = ByteSet::new(&[0..=b'$', b'\''..=b'*', b','..=0xff]);
+
+const NAME_STOPS: [u8; 4] = stops_of(&PLAIN_IN_NAME);
+const VALUE_STOPS: [u8; 3] = stops_of(&PLAIN_IN_VALUE);
+
+const fn stops_of<const N: usize>(plain: &ByteSet) -> [u8; N] {
+    let (mut stops, mut count, mut byte) = ([0; N], 0, 0usize);
+    while byte <= 0xff {
+        if !plain.contains(byte as u8) {
+            stops[count] = byte as u8;
+            count += 1;
+        }
+        byte += 1;
+    }
+    assert!(count == N);
+    stops
+}
+
+/// So much of a part is read a word at a time, which spares a short one the call of the SIMD kernel.
+const WORD_SCAN_LENGTH: usize = 3 * size_of::<u64>();
+
+/// `plain` is everything but `stops`.
+#[inline(always)]
+fn take_part<const N: usize>(
+    rest: &mut &[u8],
+    stops: [u8; N],
+    plain: &ByteSet,
+    find_end: impl Fn(&[u8]) -> usize,
+) -> Result<WTFString, AllocError> {
+    let (text, mut length) = (*rest, 0);
+    length = loop {
+        let Some(&word) = text[length..]
+            .first_chunk()
+            .filter(|_| length < WORD_SCAN_LENGTH)
+        else {
+            break length + plain.prefix_len(&text[length..]);
+        };
+        if let Some(index) = strings::index_of_any_in_word(word, stops) {
+            break length + index;
+        }
+        length += word.len();
+    };
+    *rest = &text[length..];
+    if !matches!(rest, [b'%' | b'+', ..]) {
+        return WTFString::try_from_latin1(&text[..length]);
+    }
+    let part;
+    (part, *rest) = text.split_at(length + find_end(rest));
+    decode(EncodedSlice::latin1(part))
+}
 
 fn decode(part: EncodedSlice<'_>) -> Result<WTFString, AllocError> {
-    if let CodeUnits::U8(latin1) = part.code_units()
-        && DECODES_TO_ITSELF.contains_all(latin1)
-    {
-        return WTFString::try_from_latin1(latin1);
-    }
     if !part.contains_ascii(b'%') {
         return WTFString::try_copy_replacing(part, b'+', b' ');
     }
@@ -86,18 +166,50 @@ static FORM: PercentEncoding = PercentEncoding::keeping(&[
 
 type Pairs = [(WTFString, WTFString)];
 
+/// Up to so many code units, with the separators, are encoded on the stack and not measured first.
+const MAX_SHORT_LENGTH: usize = 256;
+/// A code unit is at most three bytes of UTF-8.
+const MAX_ENCODED_UNIT_LENGTH: usize = 3 * "%XX".len();
+type ShortBuffer = [MaybeUninit<u8>; MAX_SHORT_LENGTH * MAX_ENCODED_UNIT_LENGTH];
+
+#[inline]
+fn serialize_short<'b>(pairs: &Pairs, buffer: &'b mut ShortBuffer) -> Option<&'b [u8]> {
+    pairs
+        .iter()
+        .try_fold(MAX_SHORT_LENGTH, |room, (name, value)| {
+            room.checked_sub(name.length() as usize + value.length() as usize + "=&".len())
+        })?;
+    let mut buffer = BorrowedBuf::from(&mut buffer[..]);
+    write(pairs, buffer.unfilled());
+    Some(buffer.into_filled())
+}
+
 pub fn serialize(pairs: &Pairs) -> Result<WTFString, AllocError> {
-    let length = serialized_length(pairs);
+    if pairs.is_empty() {
+        return Ok(WTFString::empty());
+    }
+    let mut buffer = [MaybeUninit::uninit(); _];
+    let short = serialize_short(pairs, &mut buffer);
+    let length = short.map_or_else(|| serialized_length(pairs), <[u8]>::len);
     if length > String::max_length() {
         return Err(AllocError);
     }
-    WTFString::try_latin1_with(length, |to| write(pairs, to))
+    match short {
+        Some(short) => WTFString::try_from_latin1(short),
+        None => WTFString::try_latin1_with(length, |to| write(pairs, to)),
+    }
 }
 
 pub fn serialize_to_vec(pairs: &Pairs) -> Result<Vec<u8>, AllocError> {
-    let mut bytes = Vec::new();
-    (bytes.try_reserve_exact(serialized_length(pairs))).map_err(|_| AllocError)?;
-    bun_core::vec::append_with(&mut bytes, usize::MAX, |to| write(pairs, to));
+    let (mut buffer, mut bytes) = ([MaybeUninit::uninit(); _], Vec::new());
+    let short = serialize_short(pairs, &mut buffer);
+    let length = short.map_or_else(|| serialized_length(pairs), <[u8]>::len);
+    bytes.try_reserve_exact(length).map_err(|_| AllocError)?;
+    if let Some(short) = short {
+        bytes.extend_from_slice(short);
+    } else {
+        bun_core::vec::append_with(&mut bytes, usize::MAX, |to| write(pairs, to));
+    }
     Ok(bytes)
 }
 

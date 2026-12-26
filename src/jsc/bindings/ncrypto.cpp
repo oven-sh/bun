@@ -2681,7 +2681,7 @@ const Cipher Cipher::FromName(WTF::StringView name)
     if (auto* cipher = getCipherByName(name)) return Cipher(cipher);
 
     for (auto& item : Bun::CipherModes::names()) {
-        if (WTF::equalIgnoringASCIICase(name, WTF::StringView::fromLatin1(item.name))) return Cipher(item.cipher);
+        if (name.length() == item.name.size() && WTF::equalIgnoringASCIICase(name, WTF::StringView::fromLatin1(item.name.data()))) return Cipher(item.cipher);
     }
     return {};
 }

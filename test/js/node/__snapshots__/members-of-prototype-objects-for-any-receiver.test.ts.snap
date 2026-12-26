@@ -1620,7 +1620,9 @@ node:net.Socket.prototype _writeGeneric()
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:net.Socket.prototype _writeGeneric("a", 1)
-  throws TypeError ERR_INVALID_ARG_TYPE: The "list" argument must be an instance of Array. Received type number (1) <- every receiver
+  throws TypeError ERR_INVALID_ARG_TYPE: The "list[0]" argument must be an instance of Buffer or Uint8Array. Received undefined <- every object, a number, a string
+  throws TypeError: undefined is not an object <- undefined
+  throws TypeError: null is not an object <- null
 node:net.Socket.prototype [kAttach]()
   throws TypeError: undefined is not an object <- every receiver
 node:net.Socket.prototype [kAttach]("a", 1)
@@ -7035,13 +7037,11 @@ node:url.Url.prototype parse("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:url.Url.prototype format()
-  string <- every object, a number
-  throws TypeError: what is called is not a function <- a string
+  string <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:url.Url.prototype format("a", 1)
-  string <- every object, a number
-  throws TypeError: what is called is not a function <- a string
+  string <- every object, a number, a string
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:url.Url.prototype resolve()
@@ -7963,25 +7963,13 @@ node:console.Console.prototype [kGetInspectOptions]("a", 1)
   throws TypeError: undefined is not an object <- undefined
   throws TypeError: null is not an object <- null
 node:console.Console.prototype [kFormatForStdout]()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: undefined is not an object <- every receiver
 node:console.Console.prototype [kFormatForStdout]("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  string <- every receiver
 node:console.Console.prototype [kFormatForStderr]()
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  throws TypeError: Spread syntax requires ...iterable not be null or undefined <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  throws TypeError: undefined is not an object <- every receiver
 node:console.Console.prototype [kFormatForStderr]("a", 1)
-  throws TypeError: what is called is not a function <- {}, an object without a prototype, an instance of another class, a proxy of {}, a number, a string
-  string <- an heir of the prototype object, a proxy of such an heir, the prototype object
-  throws TypeError: undefined is not an object <- undefined
-  throws TypeError: null is not an object <- null
+  string <- every receiver
 "
 `;
 

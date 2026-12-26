@@ -59,7 +59,8 @@ var constants = {
 };
 
 const milestone = $bindgen("node_timing.bind.ts", "milestone");
-const loopCounters = $bindgen("node_timing.bind.ts", "loopCounters");
+const loopCounter = $bindgen("node_timing.bind.ts", "loopCounter");
+const loopCounterBigInt = $bindgen("node_timing.bind.ts", "loopCounterBigInt");
 const loopTimes = $bindgen("node_timing.bind.ts", "loopTimes");
 $bindgen("node_timing.bind.ts", "didLoadPerfHooks")();
 
@@ -72,13 +73,11 @@ const getterDescriptor = (get: () => unknown, enumerable = true) => ({
 const valueDescriptor = (value: unknown) => ({ __proto__: null, enumerable: true, configurable: true, value });
 
 function uvMetricsInfo() {
-  const counters = loopCounters();
-  return { loopCount: Number(counters[0]), events: Number(counters[1]), eventsWaiting: Number(counters[2]) };
+  return { loopCount: loopCounter(0), events: loopCounter(1), eventsWaiting: loopCounter(2) };
 }
 
 function uvMetricsInfoBigInt() {
-  const counters = loopCounters();
-  return { loopCount: counters[0], events: counters[1], eventsWaiting: counters[2] };
+  return { loopCount: loopCounterBigInt(0), events: loopCounterBigInt(1), eventsWaiting: loopCounterBigInt(2) };
 }
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/perf/nodetiming.js
@@ -158,6 +157,8 @@ type ObserverCallback = (
   observer: unknown,
 ) => void;
 
+let supportedEntryTypes: readonly string[] | undefined;
+
 class PerformanceObserverForNodeTypes extends PerformanceObserver {
   declare [kNodeObserver]: NodeEntryObserver | undefined;
   declare [kObserverCallback]: ObserverCallback;
@@ -170,7 +171,9 @@ class PerformanceObserverForNodeTypes extends PerformanceObserver {
 
   /** The native list plus the Node-only types routed through the JS registry. */
   static get supportedEntryTypes() {
-    return [...new Set([...(PerformanceObserver.supportedEntryTypes ?? []), ...kNodeEntryTypes])].sort();
+    return (supportedEntryTypes ??= Object.freeze(
+      [...new Set([...(PerformanceObserver.supportedEntryTypes ?? []), ...kNodeEntryTypes])].sort(),
+    ));
   }
 
   observe(options: PerformanceObserverInit = kEmptyObject) {

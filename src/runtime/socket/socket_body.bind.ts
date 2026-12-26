@@ -212,6 +212,8 @@ export const hasPendingRead = b.fn({ args: { socket: SocketHandle }, returns: b.
 /** Whether this is `req.socket._handle` of a node:http server, and the connection has not left HTTP. */
 export const isOwnedByHTTP = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 export const getBytesRead = b.fn({ args: { socket: SocketHandle }, returns: b.f64 });
+/** Gives back what the `data` handler got, which nothing uses any more. The next read may overwrite it. */
+export const recycleReadBuffer = b.fn({ capability: "js", args: { socket: SocketHandle, buffer: b.any } });
 
 // `bun:internal-for-testing`
 export const createSocketPair = b.fn({ ...js, returns: b.array(b.i32) });

@@ -49,6 +49,7 @@
 #include "wtf/LazyRef.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include "BunString.h"
+#include "DecodedString.h"
 #include "ErrorCode.h"
 static constexpr int32_t kSafeIntegersFlag = 1 << 1;
 static constexpr int32_t kStrictFlag = 1 << 2;
@@ -683,7 +684,7 @@ static JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Source sourc
         }
 
         if (len < 64) {
-            return jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences({ text, len }));
+            return Bun::jsDecodedString(vm, WTF::String::fromUTF8ReplacingInvalidSequences({ text, len }));
         }
 
         auto encoded = Bun__encoding__toStringUTF8(text, len, globalObject);

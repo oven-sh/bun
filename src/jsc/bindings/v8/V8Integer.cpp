@@ -6,6 +6,7 @@
 
 ASSERT_V8_TYPE_LAYOUT_MATCHES(v8::Integer)
 ASSERT_V8_TYPE_LAYOUT_MATCHES(v8::Int32)
+ASSERT_V8_TYPE_LAYOUT_MATCHES(v8::Uint32)
 
 namespace v8 {
 
@@ -15,6 +16,14 @@ int32_t Int32::Value() const
     if (value.isInt32()) [[likely]]
         return value.asInt32();
     return JSC::toInt32(value.asNumber());
+}
+
+uint32_t Uint32::Value() const
+{
+    JSC::JSValue value = localToJSValue();
+    if (value.isInt32()) [[likely]]
+        return static_cast<uint32_t>(value.asInt32());
+    return JSC::toUInt32(value.asNumber());
 }
 
 Local<Integer> Integer::New(Isolate* isolate, int32_t value)

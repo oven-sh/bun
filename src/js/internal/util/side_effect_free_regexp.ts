@@ -37,6 +37,10 @@ function getCrossRealmRegex(regex: RegExp): RegExp {
   return crossRealmRegex;
 }
 
+function SideEffectFreeRegExpPrototypeExec(regex: RegExp, string: string) {
+  return getCrossRealmRegex(regex).exec(string);
+}
+
 function SideEffectFreeRegExpPrototypeSymbolReplace(regex: RegExp, string: string, replacement) {
   return getCrossRealmRegex(regex)[Symbol.replace](string, replacement);
 }
@@ -46,6 +50,7 @@ function SideEffectFreeRegExpPrototypeSymbolSplit(regex: RegExp, string: string,
 }
 
 export default {
+  SideEffectFreeRegExpPrototypeExec,
   SideEffectFreeRegExpPrototypeSymbolReplace,
   SideEffectFreeRegExpPrototypeSymbolSplit,
 };

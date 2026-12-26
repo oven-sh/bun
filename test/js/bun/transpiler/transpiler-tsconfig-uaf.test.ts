@@ -1,6 +1,24 @@
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunRun, isASAN, isDebug, withoutAsanQuarantine } from "harness";
 
 describe("Transpiler tsconfig lifetime", () => {
+  test("the parsed JSON is not kept", async () => {
+    const code = `const tsconfig = JSON.stringify({ other: Array(4000).fill([]) });
+      function rssAfter(count) {
+        for (let i = 0; i < count; i++) {
+          new Bun.Transpiler({ tsconfig });
+          if (i % 25 === 24) Bun.gc(true);
+        }
+        return process.memoryUsage.rss() / 2 ** 20;
+      }
+      const before = rssAfter(50);
+      console.log(rssAfter(${isDebug ? 150 : 400}) - before);`;
+    const result = await bunRun(["-e", code], withoutAsanQuarantine(bunEnv));
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    // Each copy is about 0.1 MB.
+    expect(parseFloat(result.stdout)).toBeLessThan(isDebug ? 8 : isASAN ? 25 : 15);
+  });
+
   test("multiple async transform() calls with tsconfig do not crash", async () => {
     const transpiler = new Bun.Transpiler({
       loader: "tsx",

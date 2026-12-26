@@ -34,7 +34,7 @@ export const NodeHTTPResponse = b.class({
   lockedMembers: ["prototype"],
   internalFields: ["onAborted", "onWritable", "onData", "pendingWriteBuffer"],
   proto: {
-    abort: { capability: "js" },
+    abort: { args: { isSocketCorked: b.bool.default(false) }, capability: "js" },
     bufferedAmount: { getter: b.u64, pure: true },
     end: { ...method, ...body, returns: b.any.returning("number", "undefined"), length: 2 },
     /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
@@ -47,10 +47,16 @@ export const NodeHTTPResponse = b.class({
     endAfterRawWrite: { capability: "js" },
     finished: { getter: b.bool, pure: true },
     flags: { getter: b.i32, pure: true },
+    /** `flushHeaders()` behind a write that has a callback. */
+    flushForCallback: { args: { startsChunkBuffer: b.bool.default(false) } },
     flushHeaders: {},
+    /** Sends what has been written, even if `abort()` follows. Unlike `flushHeaders()`, it never writes a head. */
+    flushWritten: {},
     hasBody: { getter: b.i32, pure: true },
     headersObject: { returns: b.any.returning("object", "undefined"), capability: "js", throws: true },
     joinNextChunk: {},
+    /** From now on `abort()` doesn't discard a write that has a callback. `false`: it has done so already. */
+    keepWrites: { returns: b.bool },
     notifyWhenReadParsed: { returns: b.bool },
     onabort: eventHandler,
     ondata: eventHandler,

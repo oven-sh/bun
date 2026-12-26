@@ -507,7 +507,7 @@ export default b.declarations(
       swap16: byteSwap,
       swap32: byteSwap,
       swap64: byteSwap,
-      // { type: "Buffer", data: Array.from(this) }, whatever `this` is. Array.from throws for undefined and null before it does anything else.
+      // { type: "Buffer", data }: the elements of a typed array, else Array.from(this). Array.from throws for undefined and null before it does anything else.
       toJSON: {
         this: b.any.refusing(b.null),
         returns: b.object.fresh,

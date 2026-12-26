@@ -164,6 +164,13 @@ impl<'a> JsHeap<'a> {
         crate::cpp::Bun__emitAsyncHooksEvent(global, event as u8, value, JSValue::UNDEFINED)
     }
 
+    /// The proxy that `globalThis` is.
+    pub fn global_this_value(&self) -> JsLocal<'a, JSObject> {
+        JsLocal::from_raw(crate::cpp::JSC__JSGlobalObject__globalThis(
+            self.global_object(),
+        ))
+    }
+
     /// The global object itself, not the proxy that `globalThis` is.
     #[inline]
     pub fn global_object_value(&self) -> JsLocal<'a, JSObject> {
@@ -279,15 +286,17 @@ impl<'a> JsHeap<'a> {
     }
 
     /// As [`try_create_latin1_string`](Self::try_create_latin1_string) for either width. 16-bit text is narrowed if it fits.
+    /// The string is counted: see [`JSString::did_decode`].
     #[inline(always)]
     pub fn try_create_string_from_units(
         &self,
         units: CodeUnits<'_>,
     ) -> Result<'a, JsLocal<'a, JSString>> {
-        match units {
-            CodeUnits::U8(latin1) => self.try_create_latin1_string(latin1),
-            CodeUnits::U16(utf16) => self.try_create_narrowed_string(utf16),
-        }
+        let (string, size) = match units {
+            CodeUnits::U8(latin1) => (self.try_create_latin1_string(latin1)?, latin1.len()),
+            CodeUnits::U16(utf16) => (self.try_create_narrowed_string(utf16)?, size_of_val(utf16)),
+        };
+        Ok(self.did_decode_string_of_size(string, size))
     }
 
     #[inline(never)]
@@ -355,6 +364,28 @@ impl<'a> JsHeap<'a> {
         crate::bun_string_jsc::try_owned_utf16_into_js(self.global_object(), utf16)
             .map(JsLocal::from_raw)
             .ok_or_else(|| self.string_too_long())
+    }
+
+    /// See [`JSString::did_decode`].
+    #[inline]
+    pub fn did_decode_string(&self, string: JsLocal<'a, JSString>) -> JsLocal<'a, JSString> {
+        JSString::did_decode(string.to_js(), self.global_object());
+        string
+    }
+
+    /// As [`did_decode_string`](Self::did_decode_string), for a string of at most `size` bytes.
+    #[inline(always)]
+    pub fn did_decode_string_of_size(
+        &self,
+        string: JsLocal<'a, JSString>,
+        size: usize,
+    ) -> JsLocal<'a, JSString> {
+        // `largestUncountedString` in DecodedString.h.
+        const LARGEST_UNCOUNTED: usize = 64;
+        if size <= LARGEST_UNCOUNTED {
+            return string;
+        }
+        self.did_decode_string(string)
     }
 
     #[inline]
@@ -1166,11 +1197,11 @@ impl<'a> JsLocal<'a, Callable> {
         self,
         cx: &mut JsScope<'a>,
         this: JsLocal<'a, T>,
-        args: &[JsLocal<'a>],
+        argument: JsLocal<'a>,
     ) -> crate::JsResult<JsLocal<'a>> {
-        let (heap, args) = (&cx.heap, JsLocal::to_js_slice(args).into());
+        let heap = &cx.heap;
         heap.empty_is_throw(|| {
-            extern_types::JSC__JSObject__callDirectly(self, heap, this.as_value(), &args)
+            extern_types::JSC__JSObject__callDirectly(self, heap, this.as_value(), argument)
         })
     }
 

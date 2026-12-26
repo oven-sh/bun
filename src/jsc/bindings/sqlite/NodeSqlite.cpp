@@ -53,6 +53,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "DOMIsoSubspaces.h"
 #include "DOMClientIsoSubspaces.h"
 #include "BunClientData.h"
+#include "DecodedString.h"
 
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/JSCast.h>
@@ -389,7 +390,7 @@ static inline JSValue sqliteToJS(JSGlobalObject* globalObject, Source source, bo
         size_t len = source.bytes();
         const unsigned char* text = source.text();
         if (len == 0 || text == nullptr) return jsEmptyString(vm);
-        return jsString(vm, sqliteText(reinterpret_cast<const char*>(text), len));
+        return jsDecodedString(vm, sqliteText(reinterpret_cast<const char*>(text), len));
     }
     case SQLITE_BLOB: {
         size_t len = source.bytes();

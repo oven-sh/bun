@@ -225,7 +225,7 @@ unsafe extern "C" {
         function: JsLocal<'a, Callable>,
         heap: &JsHeap<'a>,
         this: JsLocal<'a>,
-        arguments: &FfiSlice<'_, JSValue>,
+        argument: JsLocal<'a>,
     ) -> Maybe<'a>;
     pub(super) safe fn JSC__JSObject__call<'a>(
         function: JsLocal<'a, Callable>,

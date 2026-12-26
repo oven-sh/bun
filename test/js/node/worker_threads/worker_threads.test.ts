@@ -666,6 +666,28 @@ describe("captured stdio backpressure", () => {
   });
 });
 
+test("the console of a worker has Console", async () => {
+  const worker = new Worker(
+    `Object.assign(console, new console.Console({ stdout: process.stdout, colorMode: true }));
+     console.log(console.Console === require("node:console").Console);`,
+    { eval: true, stdout: true },
+  );
+  const [chunks, [code]] = await Promise.all([worker.stdout.toArray(), once(worker, "exit")]);
+  expect({ stdout: chunks.join(""), code }).toEqual({ stdout: "\x1b[33mtrue\x1b[39m\n", code: 0 });
+});
+
+test.concurrent.each(["bun", "node"])("the console of a worker has the inspector methods as %s", async argv0 => {
+  const source = `console.log(console.profile("a"), console.timeStamp("a"), console.profileEnd("a"));`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", `new (require("node:worker_threads").Worker)(${JSON.stringify(source)}, { eval: true });`],
+    argv0,
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined undefined undefined\n", stderr: "", exitCode: 0 });
+});
+
 // A synchronous worker exit leaves no loop turns for the reader's ack to release
 // the parked writev, so everything buffered behind it must be flushed from the
 // worker's process 'exit' (node's flushSync).

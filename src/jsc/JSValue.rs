@@ -1316,11 +1316,13 @@ impl JSValue {
     pub fn get_index(self, global: &JSGlobalObject, i: u32) -> JsResult<JSValue> {
         JSObject::get_index(self, global, i)
     }
+    /// 0 for a value without a length.
     pub fn get_length(self, global: &JSGlobalObject) -> JsResult<u64> {
         let len = host_fn::from_js_host_call_generic(global, || {
             JSC__JSValue__getLengthIfPropertyExistsInternal(self, global)
         })?;
-        if len == f64::MAX {
+        // A proxy of an array has a length, even if it answers infinity.
+        if len >= f64::MAX && !self.is_array_or_array_proxy() {
             return Ok(0);
         }
         // Clamps to i52 max (2^51 − 1), not MAX_SAFE_INTEGER.
@@ -1787,11 +1789,6 @@ impl FromAny for &[u8] {
     #[inline]
     fn into_js_value(self, global: &JSGlobalObject) -> JsResult<JSValue> {
         bun_string_jsc::create_utf8_for_js(global, self)
-    }
-}
-impl FromAny for Box<[bun_core::String]> {
-    fn into_js_value(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        JSValue::create_array_from_iter(global, self.into_iter(), |text| text.into_js(global))
     }
 }
 
@@ -2463,13 +2460,20 @@ impl JSValue {
         }
         crate::call_check_slow(global, || JSC__JSValue__getDirectIndex(self, global, i))
     }
+    /// False for every function that script can write or bind.
+    pub(crate) fn is_non_bound_host_function(self) -> bool {
+        unsafe extern "C" {
+            safe fn Bun__JSValue__isNonBoundHostFunction(this: JSValue) -> bool;
+        }
+        Bun__JSValue__isNonBoundHostFunction(self)
+    }
     /// Smallest own present index of a `JSArray` that is `>= start`, or
     /// `None` when every index from `start` to the end of the array is a
     /// hole. Walks the array's backing storage (and sparse map) so a run of
     /// holes is skipped in one call instead of probing each index.
-    /// Asserts `self` is a `JSArray` (`Array` or `DerivedArray`).
+    /// Asserts `self` is a `JSArray` or an arguments object, where a deleted argument can count as present.
     pub(crate) fn next_present_index(self, start: u32) -> Option<u32> {
-        debug_assert!(self.is_cell() && self.js_type().is_array());
+        debug_assert!(self.is_array() || (self.is_cell() && self.js_type().is_arguments()));
         unsafe extern "C" {
             safe fn Bun__JSArray__nextPresentIndex(this: JSValue, start: u32) -> u64;
         }
@@ -2767,8 +2771,8 @@ impl JSValue {
     }
 
     // ── Length introspection. ──────────────────────────
-    /// `JSValue.getLengthIfPropertyExistsInternal` — returns `f64::MAX` when
-    /// no `length`-ish property exists. Do not call directly; prefer
+    /// `JSValue.getLengthIfPropertyExistsInternal` — returns infinity when
+    /// no `length`-ish property exists, and `f64::MAX` for a `Blob` of unknown size. Do not call directly; prefer
     /// [`JSValue::get_length`].
     pub fn get_length_if_property_exists_internal(self, global: &JSGlobalObject) -> JsResult<f64> {
         host_fn::from_js_host_call_generic(global, || {

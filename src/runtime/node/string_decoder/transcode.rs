@@ -48,7 +48,7 @@ pub(super) fn to_js<'a>(
         (Encoding::Ascii, ..) => ascii(body),
         (Encoding::Hex, ..) => hex(body),
     };
-    Ok(heap.adopt_string(string?))
+    Ok(heap.did_decode_string(heap.adopt_string(string?)))
 }
 
 #[inline(never)]

@@ -2199,6 +2199,42 @@ describe("Symbol.asyncDispose destroys with node's default AbortError", () => {
   });
 });
 
+describe("stream operators before node:stream is loaded", () => {
+  it.concurrent.each([
+    [
+      "a worker's stdout",
+      `new (require("node:worker_threads").Worker)("process.stdout.write('d')", { eval: true, stdout: true }).stdout`,
+    ],
+    [
+      "a child's stdout",
+      `require("node:child_process").spawn(process.execPath, ["-p", "'d'"], { stdio: ["ignore", "pipe", "ignore"] }).stdout`,
+    ],
+    ["a socket", `filled(new (require("node:net").Socket)())`],
+    ["a TLS socket", `filled(new (require("node:tls").TLSSocket)())`],
+    ["a hash", `require("node:crypto").createHash("sha1").setEncoding("hex").end()`],
+  ])("%s", async (_, make) => {
+    using dir = tempDir("stream-operators", {
+      "main.cjs": `
+        const filled = stream => (stream.push("d"), stream.push(null), stream);
+        const stream = ${make};
+        const names = "drop filter flatMap map take every forEach reduce toArray some find".split(" ");
+        const operators = names.map(name => stream[name]);
+        stream.map(chunk => String(chunk)[0]).toArray().then(([first]) => {
+          const { prototype } = require("node:stream").Readable;
+          console.log(first, operators.every(operator => prototype[operator.name] === operator));
+          console.log(operators.map(({ name, length }) => name + length).join());
+        });`,
+    });
+    await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "d true\ndrop1,filter2,flatMap2,map2,take1,every1,forEach2,reduce3,toArray1,some1,find2\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("stream operators argument validation (nodejs/node#59529)", () => {
   it("map/filter throw synchronously with the validateFunction message", () => {
     for (const method of ["map", "filter"]) {
@@ -2799,4 +2835,30 @@ it("reduce() hears a timeout signal that nothing else holds", async () => {
   await new Promise(setImmediate);
   Bun.gc(true);
   expect(await Promise.all(all.map(([, reduced]) => reduced))).toEqual(Array(10).fill("aborted"));
+});
+
+it.each([
+  ["pushes", stream => stream.push(Buffer.from("e")), Buffer.from("ab"), 3],
+  ["ends the stream", stream => stream.push(null), Buffer.from("ab"), 2],
+  ["unshifts", stream => (stream.unshift("xyz"), stream.push("e")), Buffer.from("xyz"), 5],
+  ["reads", stream => (stream.read(1), stream.push("e")), Buffer.from("b"), 3],
+  ["sets an encoding", stream => stream.setEncoding("utf8").push("e"), "abcde", 0],
+])("read() with chunks waiting, when _read() %s", (_, change, chunk, left) => {
+  const stream = new Readable({ read: () => change(stream) });
+  stream.push("ab");
+  stream.push("cd");
+  const result = [stream.read(), stream.readableLength];
+  stream.destroy();
+  expect(result).toEqual([chunk, left]);
+});
+
+it("a Writable behind a Proxy that prints its keys writes a batch", () => {
+  const sizes = [];
+  const writable = new Writable({ writev: (chunks, callback) => (sizes.push(chunks.length), callback()) });
+  const proxy = new Proxy(writable, { get: (target, key) => target[`${key}`] });
+  proxy.cork();
+  proxy.write("a");
+  proxy.write("b");
+  proxy.uncork();
+  expect(sizes).toEqual([2]);
 });

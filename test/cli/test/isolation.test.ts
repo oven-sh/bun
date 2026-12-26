@@ -2164,14 +2164,14 @@ describe.concurrent("bun test --isolate=modules", () => {
       import "node:worker_threads";
       test("reads the additions", () => {
         const { timerify, eventLoopUtilization, nodeTiming } = performance;
-        // The native close() has no parameters.
-        console.log(JSON.stringify([typeof timerify, typeof eventLoopUtilization, typeof nodeTiming, MessagePort.prototype.close.length]));
+        const inspectsPorts = Object.hasOwn(MessagePort.prototype, Bun.inspect.custom);
+        console.log(JSON.stringify([typeof timerify, typeof eventLoopUtilization, typeof nodeTiming, inspectsPorts]));
       });
     `;
     const lines = (await passes({ "a.test.js": file, "b.test.js": file }, 2))
       .split("\n")
       .filter(line => line.startsWith("["));
-    expect(lines).toEqual(Array(2).fill(JSON.stringify(["function", "function", "object", 1])));
+    expect(lines).toEqual(Array(2).fill(JSON.stringify(["function", "function", "object", true])));
   });
 
   // If this fails, load the module before the snapshot in src/js/internal/test/globals.ts.

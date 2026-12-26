@@ -1577,10 +1577,42 @@ it("promises.readdir on a large folder withFileTypes", async () => {
   rmSync(huge, { force: true, recursive: true });
 });
 
+it.each([0, 1, null, "", "false"])("a non-boolean throwIfNoEntry counts as true: %p", async throwIfNoEntry => {
+  using dir = tempDir("stat-no-entry", {});
+  for (const fn of [statSync, lstatSync, promises.stat, promises.lstat, promisify(fs.stat), promisify(fs.lstat)]) {
+    const stat = async (name: string) => (fn as Function)(join(String(dir), name), { throwIfNoEntry });
+    expect((await stat(".")).isDirectory()).toBe(true);
+    await expect(stat("missing")).rejects.toMatchObject({ code: "ENOENT" });
+  }
+});
+
 it("statSync throwIfNoEntry", () => {
   const path = join(tmpdirSync(), "does", "not", "exist");
   expect(statSync(path, { throwIfNoEntry: false })).toBeUndefined();
   expect(lstatSync(path, { throwIfNoEntry: false })).toBeUndefined();
+});
+
+it.skipIf(isWindows)("throwIfNoEntry: false covers ENOTDIR for stat, and not for lstat", async () => {
+  const path = join(import.meta.path, "x");
+  const options = { throwIfNoEntry: false };
+  expect(statSync(path, options)).toBeUndefined();
+  expect(statSync(path, { ...options, bigint: true })).toBeUndefined();
+  expect(await promises.stat(path, options)).toBeUndefined();
+  expect(await promisify(fs.stat)(path, options)).toBeUndefined();
+  expect(() => statSync(path)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
+  expect(() => lstatSync(path, options)).toThrow(expect.objectContaining({ code: "ENOTDIR" }));
+});
+
+it.each([false, true])("only the asynchronous lstat ignores throwIfNoEntry (bigint: %p)", async bigint => {
+  using dir = tempDir("lstat-no-entry", {});
+  const path = join(String(dir), "missing");
+  const options = { throwIfNoEntry: false, bigint };
+  const error = { code: "ENOENT", syscall: "lstat", path };
+  await expect(promises.lstat(path, options)).rejects.toMatchObject(error);
+  await expect(promisify(fs.lstat)(path, options)).rejects.toMatchObject(error);
+  expect(lstatSync(path, options)).toBeUndefined();
+  expect(await promises.stat(path, options)).toBeUndefined();
+  expect(await promisify(fs.stat)(path, options)).toBeUndefined();
 });
 
 it("statSync throwIfNoEntry: true", () => {
@@ -2560,11 +2592,9 @@ describe("explicit undefined behaves like an absent optional argument", () => {
   });
 
   // Node coerces a positional read `length` with `length |= 0`, so `undefined`
-  // reads 0 bytes. Bun validates it as an integer instead and throws
-  // ERR_OUT_OF_RANGE 'The value of "length" is out of range. It must be an
-  // integer. Received NaN'. The 3-argument form is the options overload in
+  // reads 0 bytes. The 3-argument form is the options overload in
   // Node, so the comparison is against an explicit 0.
-  it.failing("readSync(fd, buffer, offset, undefined) reads 0 bytes like readSync(fd, buffer, offset, 0)", () => {
+  it("readSync(fd, buffer, offset, undefined) reads 0 bytes like readSync(fd, buffer, offset, 0)", () => {
     using dir = tempDir("fs-undefined-arg", {});
     const c = makeCtx(String(dir));
     expect(outcome(() => c.withFd("r", fd => (readSync as any)(fd, Buffer.alloc(2), 0, undefined)))).toEqual(
@@ -5410,6 +5440,164 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
       ["ENOENT open", "ENOENT open", "ENOENT open", "EISDIR open", "EISDIR open"].join("\n"),
     );
     expect(readdirSync(String(dir))).toEqual([]);
+  });
+});
+
+describe("writev() of small views", () => {
+  it("does not copy one for each time that it is listed", async () => {
+    await using handle = await _promises.open(os.devNull, "r+");
+    const views = Array(32_000).fill(new Float64Array(1000));
+    const before = process.memoryUsage.rss();
+    const written = handle.writev(views);
+    const growth = process.memoryUsage.rss() - before;
+    expect((await written).bytesWritten).toBe(256e6);
+    expect(growth).toBeLessThan(isASAN || isDebug ? 128e6 : 64e6);
+  });
+
+  it("keeps their order when some are copied and some are pinned", async () => {
+    using dir = tempDir("writev-small", {});
+    const makeViews = () => {
+      const repeated = Buffer.alloc(700, "-");
+      return Array.from({ length: 600 }, (_, i) => (i % 3 ? Buffer.alloc(900, `${i},`) : repeated));
+    };
+    await using handle = await _promises.open(`${dir}/out`, "w");
+    await handle.writev(makeViews());
+    expect(readFileSync(`${dir}/out`, "utf8")).toBe(Buffer.concat(makeViews()).toString());
+  });
+});
+
+describe("createWriteStream with queued chunks", () => {
+  // More than IOV_MAX, of each kind of storage, with a run of empty ones in front.
+  const makeChunks = () => [
+    ...Array.from({ length: 1100 }, () => Buffer.alloc(0)),
+    ...Array.from({ length: 2100 }, (_, i) =>
+      i % 500 === 0 ? Buffer.alloc(3000, `${i}:`) : i % 3 ? Buffer.from(`${i},`) : Buffer.from(`-${i};`).subarray(1),
+    ),
+  ];
+  const text = Buffer.concat(makeChunks()).toString();
+  const failure = (code: string) => Object.assign(new Error(code), { code });
+
+  async function writeAll(stream: fs.WriteStream, chunks: (Buffer | string)[] = makeChunks()) {
+    stream.cork();
+    for (const chunk of chunks) stream.write(chunk);
+    await once(stream.end(), "close");
+    return stream.bytesWritten;
+  }
+
+  describe.each([
+    [{ flags: "w" }, ""],
+    [{ flags: "a" }, "0123456789"],
+    [{ flags: "r+", start: 0 }, ""],
+    [{ flags: "r+", start: 4 }, "0123"],
+  ])("%j", (options: { flags: string; start?: number }, kept) => {
+    it("writes them with one fs.writev()", async () => {
+      using dir = tempDir("ws-writev", { out: "0123456789" });
+      using writev = spyOn(fs, "writev");
+      expect(await writeAll(createWriteStream(`${dir}/out`, options))).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+      expect(writev.mock.calls.map(([, buffers]) => buffers.length)).toEqual([makeChunks().length]);
+    });
+
+    it("writes them through a FileHandle", async () => {
+      using dir = tempDir("ws-handle", { out: "0123456789" });
+      const handle = await _promises.open(`${dir}/out`, options.flags);
+      expect(await writeAll(handle.createWriteStream({ start: options.start }))).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+    });
+
+    it.each([2999, 3000, 3001])("goes on after EAGAIN and writes cut at %d bytes", async limit => {
+      using dir = tempDir("ws-short", { out: "0123456789" });
+      let calls = 0;
+      function writev(fd, buffers, position, cb) {
+        if (calls++ % 2) return process.nextTick(cb, failure("EAGAIN"), 0, buffers);
+        fs.writev(fd, [Buffer.concat(buffers).subarray(0, limit)], position, (err, n) => cb(err, n, buffers));
+      }
+      const stream = createWriteStream(`${dir}/out`, { ...options, fs: { open: fs.open, close: fs.close, writev } });
+      expect(await writeAll(stream)).toBe(text.length);
+      expect(readFileSync(`${dir}/out`, "utf8")).toBe(kept + text);
+    });
+  });
+
+  it("writes them if there is no fs.writev()", async () => {
+    using dir = tempDir("ws-no-writev", {});
+    const { writev } = fs;
+    fs.writev = undefined as any;
+    try {
+      await writeAll(createWriteStream(`${dir}/out`), ["a", "b", "c"]);
+    } finally {
+      fs.writev = writev;
+    }
+    expect(readFileSync(`${dir}/out`, "utf8")).toBe("abc");
+  });
+
+  // Node writes "abc" wherever _writev() is not replaced too.
+  it.concurrent.each(["bun", "node"])("does not go around a replaced _write() or fs.write(), as %s", async argv0 => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        join(import.meta.dir, "../../../aot/parallel/library-modules/replaced-write-of-a-file-stream.mjs"),
+      ],
+      argv0,
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout.trimEnd().split("\n")).toEqual([
+      "fs.write, before the first stream: ABC, batches: 0",
+      "fs.write, once the chunks are queued: ABC, batches: 0",
+      "fs.write, under a subclass with _writev: ABC, batches: 0",
+      "subclass: ABC, batches: 0",
+      "subclass with options.fs: abc, batches: 1",
+      "subclass with a FileHandle: abc, batches: 1",
+      "class field: ABC, batches: 0",
+      "options.write: ABC, batches: 0",
+      "instance, once the chunks are queued: ABC, batches: 0",
+      "WriteStream.prototype: ABC, batches: 0",
+      "subclass of one with both: ABC, batches: 0",
+      "superclass of one with both: ABC, batches: 0",
+      "subclass with both: ABC, batches: 0",
+      "subclass with neither: abc, batches: 1",
+      "nothing: abc, batches: 1",
+      "options.writev and a spy on fs.write: ABC, batches: 1",
+      "subclass and a spy on _writev: ABC, batches: 0",
+      "subclass and a bound _writev: ABC, batches: 0",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  it.skipIf(!isLinux).each([undefined, 0])("gives ENOSPC to every callback, with start %p", async start => {
+    const stream = createWriteStream("/dev/full", { start });
+    const callback = mock();
+    for (const chunk of "abc") stream.write(chunk, callback);
+    const [error] = await once(stream, "error");
+    expect(error).toMatchObject({ syscall: "write", message: "ENOSPC: no space left on device, write" });
+    expect(callback.mock.calls).toEqual([[error], [error], [error]]);
+    expect(stream.bytesWritten).toBe(0);
+  });
+
+  describe.each(["write", "writev"])("when fs.%s() says EAGAIN", name => {
+    it("gives the reader time", async () => {
+      let isFull = true;
+      setImmediate(() => (isFull = false));
+      const write = (_fd, data, ...rest) =>
+        process.nextTick(rest.at(-1), isFull ? failure("EAGAIN") : null, isFull ? 0 : 1, data);
+      const stream = createWriteStream("", { fd: 1000, fs: { [name]: write, close: (_fd, cb) => cb() } });
+      expect(await writeAll(stream, ["a", "b"])).toBe(2);
+    });
+
+    it("does not write again once destroyed", async () => {
+      const write = mock((_fd, data, ...rest) =>
+        process.nextTick(() => {
+          rest.at(-1)(failure("EAGAIN"), 0, data);
+          if (++failures === 2) stream.destroy();
+        }),
+      );
+      let failures = 0;
+      const stream = createWriteStream("", { fd: 1000, fs: { [name]: write, close: (_fd, cb) => cb() } });
+      expect(await writeAll(stream, ["a", "b"]).catch(err => err.code)).toBe("ERR_STREAM_DESTROYED");
+      expect(write).toHaveBeenCalledTimes(2);
+    });
   });
 });
 
@@ -10807,4 +10995,72 @@ it.skipIf(isWindows).each([14, 40])("readdirSync sorts names by their bytes, wit
   );
   using dir = tempDir("readdir-order", Object.fromEntries(names.map(name => [name, ""])));
   expect(fs.readdirSync(String(dir))).toEqual(names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
+});
+
+it.each([
+  [2.5, 2],
+  [4.5, 4],
+  [-0.5, 0],
+  [NaN, 0],
+  [Infinity, 0],
+  [-Infinity, 0],
+  [2 ** 32 + 2, 2],
+])("read() truncates a length of %p to %p", async (length, expected) => {
+  await using handle = await promises.open(import.meta.filename);
+  const buffer = Buffer.alloc(4);
+  expect(readSync(handle.fd, buffer, 0, length, 0)).toBe(expected);
+  expect((await promisify(fs.read)(handle.fd, buffer, 0, length, 0)).bytesRead).toBe(expected);
+});
+
+describe("the share of a short result's bytes that counts towards the next collection", () => {
+  async function expectShare(call: string, share: number) {
+    using dir = tempDir("fs-short-result", {});
+    const fixture = `
+      const fs = require("node:fs");
+      const buffer = Buffer.alloc(240, "a");
+      const name = buffer.toString().slice(fs.realpathSync.native(".").length);
+      fs.writeFileSync(name, buffer);
+      const canonical = fs.realpathSync.native(name);
+      const loop = Buffer.alloc(240, "b").toString();
+      if (process.platform !== "win32") for (const link of ["link", loop]) fs.symlinkSync(loop, link);
+      fs.mkdirSync("d");
+      for (let i = 0; i < 32; i++) fs.writeFileSync("d/" + String(i).padEnd(100, "a"), "");
+      const read = () => fs.${call};
+      await read();
+      const before = process.memoryUsage().external;
+      let size = 0;
+      while (size < 1024 * 1024) {
+        const result = await read();
+        size += Array.isArray(result) ? result.length * 100 : result.length;
+      }
+      console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
+    `;
+    // A collection resets the count.
+    const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], cwd: String(dir), env, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${share}\n`, stderr: "", exitCode: 0 });
+  }
+
+  it.concurrent.each([
+    [`readFileSync(name, "utf8")`, 0.25],
+    [`readFileSync(name, { encoding: "utf8", buffer })`, 0.25],
+    [`promises.readFile(name, "utf8")`, 0.25],
+    [`readdirSync("d")`, 0.25],
+    [`readdirSync("d", { recursive: true })`, 0.25],
+    [`readdirSync("d", { withFileTypes: true })`, 0.25],
+    [`promises.readdir("d")`, 0.25],
+  ])("%s", expectShare);
+
+  // A path that is not ASCII becomes a 16-bit string of more than 256 bytes, which counts in full.
+  it.concurrent.skipIf(/[^ -~]/.test(fs.realpathSync.native(os.tmpdir()))).each([
+    [`realpathSync.native(name)`, 0.25],
+    [`realpathSync.native(canonical)`, 0],
+  ])("%s", expectShare);
+
+  // Creating a symlink needs a privilege on Windows.
+  it.concurrent.skipIf(isWindows).each([
+    [`readlinkSync("link")`, 0.25],
+    [`readlinkSync(loop)`, 0],
+  ])("%s", expectShare);
 });

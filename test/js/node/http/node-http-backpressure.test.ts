@@ -763,6 +763,7 @@ describe("backpressure", () => {
       ["the client resets", (_res, client) => client.resetAndDestroy()],
       ["socket.destroy()", res => res.socket!.destroy()],
       ["res.destroy()", res => res.destroy()],
+      ["res.destroy(false)", res => res.destroy(false as any)],
     ] as [string, (res: http.ServerResponse, client: net.Socket) => void][])(
       "the end() callback gets ECANCELED ahead of 'close': %s",
       async (_, close) => {

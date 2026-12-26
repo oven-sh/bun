@@ -5,7 +5,7 @@ const { isArrayBufferView } = require("node:util/types");
 const { join, sep } = require("node:path");
 const { fileURLToPath } = require("node:url");
 const { kEmptyObject } = require("internal/shared");
-const { validateObject } = require("internal/validators");
+const { validateBuffer, validateObject } = require("internal/validators");
 const { createENOENT, createEROFS, createEXDEV } = require("internal/vfs/errors");
 const { VirtualFileSystem, kLayerId, kReservedRoot, normalizeMountedPath } = require("internal/vfs/file_system");
 const { getLayerIdFromPath, getNormalizedVfsRoot } = require("internal/vfs/router");
@@ -635,7 +635,7 @@ function loadFromCopy(bytes, load) {
     throw $ERR_DLOPEN_FAILED("A library in a virtual file system needs a temporary folder that belongs to this user");
   }
   const fs = require("node:fs");
-  const directory = fs.mkdtempSync(join(parent, "bun-vfs-"));
+  const directory = fs.mkdtempSync(join(parent, "node-addon-"));
   const remove = () => {
     try {
       fs.rmSync(directory, { recursive: true, force: true });
@@ -650,21 +650,29 @@ function loadFromCopy(bytes, load) {
   }
 }
 
+function dlopenBinary(dlopen, module, filename, flags, bytes) {
+  // Do not forward a missing flags argument as `undefined`:
+  // process.dlopen() coerces it to 0, which is not a valid dlopen(2)
+  // mode, instead of applying the default flags.
+  const load = path => (flags === undefined ? dlopen(module, path) : dlopen(module, path, flags));
+  // With addons disabled, dlopen() throws before it looks at the path.
+  if (bytes === undefined || !$bindgen("node_options_binding.bind.ts", "allowsAddons")()) return load(filename);
+  // An audit gets its one event from dlopen().
+  if (!$bindgen("node_options_binding.bind.ts", "auditsPermissions")()) {
+    require("internal/process/permission").check("addon");
+  }
+  validateBuffer(bytes, "binary");
+  return loadFromCopy(bytes, load);
+}
+
 function installAddonLoader() {
   originalDlopen = process.dlopen;
   process.dlopen = function (module, filename, flags) {
     // dlopen(2) cannot open a native addon that lives in a VFS by path (it has
     // no real inode), so it is loaded from a private temporary copy.
-    if (StringPrototypeStartsWith(filename, normalizedVfsRootPrefix)) {
-      return loadFromCopy(require("node:fs").readFileSync(filename), image =>
-        flags === undefined ? originalDlopen(module, image) : originalDlopen(module, image, flags),
-      );
-    }
-    // Do not forward a missing flags argument as `undefined`:
-    // process.dlopen() coerces it to 0, which is not a valid dlopen(2)
-    // mode, instead of applying the default flags.
-    if (flags === undefined) return originalDlopen(module, filename);
-    return originalDlopen(module, filename, flags);
+    const isVirtual = StringPrototypeStartsWith(filename, normalizedVfsRootPrefix);
+    const bytes = isVirtual ? require("node:fs").readFileSync(filename) : undefined;
+    return dlopenBinary(originalDlopen, module, filename, flags, bytes);
   };
 }
 
@@ -712,4 +720,5 @@ function uninstallHooks() {
 export default {
   registerVFS,
   deregisterVFS,
+  dlopenBinary,
 };

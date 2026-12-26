@@ -3542,6 +3542,13 @@ mod v8_api {
         pub(super) fn _ZNK2v812ScriptOrigin7OptionsEv() -> *mut c_void;
         pub(super) static _ZN2v88Function19kLineOffsetNotFoundE: i32;
         pub(super) fn _ZN2v87Context6GlobalEv() -> *mut c_void;
+        pub(super) fn _ZN2v86Object25GetCreationContextCheckedEPNS_7IsolateE() -> *mut c_void;
+        pub(super) fn _ZN2v87Context5EnterEv() -> *mut c_void;
+        pub(super) fn _ZN2v87Context4ExitEv() -> *mut c_void;
+        pub(super) fn _ZNK2v815ArrayBufferView9HasBufferEv() -> *mut c_void;
+        pub(super) fn _ZNK2v85Value12IntegerValueENS_5LocalINS_7ContextEEE() -> *mut c_void;
+        pub(super) fn _ZNK2v85Value17IsArrayBufferViewEv() -> *mut c_void;
+        pub(super) fn _ZNK2v86Uint325ValueEv() -> *mut c_void;
         pub(super) fn _ZNK2v86Object18InternalFieldCountEv() -> *mut c_void;
         pub(super) fn _ZN2v86Object15GetIdentityHashEv() -> *mut c_void;
         pub(super) fn _ZN2v86Object17DefineOwnPropertyENS_5LocalINS_7ContextEEENS1_INS_4NameEEENS1_INS_5ValueEEENS_17PropertyAttributeE()
@@ -3902,6 +3909,20 @@ mod v8_api {
         pub(super) static v8_Function_kLineOffsetNotFound: i32;
         #[link_name = "?Global@Context@v8@@QEAA?AV?$Local@VObject@v8@@@2@XZ"]
         pub(super) fn v8_Context_Global() -> *mut c_void;
+        #[link_name = "?GetCreationContextChecked@Object@v8@@QEAA?AV?$Local@VContext@v8@@@2@PEAVIsolate@2@@Z"]
+        pub(super) fn v8_Object_GetCreationContextChecked() -> *mut c_void;
+        #[link_name = "?Enter@Context@v8@@QEAAXXZ"]
+        pub(super) fn v8_Context_Enter() -> *mut c_void;
+        #[link_name = "?Exit@Context@v8@@QEAAXXZ"]
+        pub(super) fn v8_Context_Exit() -> *mut c_void;
+        #[link_name = "?HasBuffer@ArrayBufferView@v8@@QEBA_NXZ"]
+        pub(super) fn v8_ArrayBufferView_HasBuffer() -> *mut c_void;
+        #[link_name = "?IntegerValue@Value@v8@@QEBA?AV?$Maybe@_J@2@V?$Local@VContext@v8@@@2@@Z"]
+        pub(super) fn v8_Value_IntegerValue() -> *mut c_void;
+        #[link_name = "?IsArrayBufferView@Value@v8@@QEBA_NXZ"]
+        pub(super) fn v8_Value_IsArrayBufferView() -> *mut c_void;
+        #[link_name = "?Value@Uint32@v8@@QEBAIXZ"]
+        pub(super) fn v8_Uint32_Value() -> *mut c_void;
         #[link_name = "?InternalFieldCount@Object@v8@@QEBAHXZ"]
         pub(super) fn v8_Object_InternalFieldCount() -> *mut c_void;
         #[link_name = "?GetIdentityHash@Object@v8@@QEAAHXZ"]
@@ -4446,6 +4467,13 @@ pub(crate) fn fix_dead_code_elimination() {
             _ZNK2v812ScriptOrigin21GetHostDefinedOptionsEv,
             _ZNK2v812ScriptOrigin7OptionsEv,
             _ZN2v87Context6GlobalEv,
+            _ZN2v86Object25GetCreationContextCheckedEPNS_7IsolateE,
+            _ZN2v87Context5EnterEv,
+            _ZN2v87Context4ExitEv,
+            _ZNK2v815ArrayBufferView9HasBufferEv,
+            _ZNK2v85Value12IntegerValueENS_5LocalINS_7ContextEEE,
+            _ZNK2v85Value17IsArrayBufferViewEv,
+            _ZNK2v86Uint325ValueEv,
             _ZNK2v86Object18InternalFieldCountEv,
             _ZN2v86Object15GetIdentityHashEv,
             _ZN2v86Object17DefineOwnPropertyENS_5LocalINS_7ContextEEENS1_INS_4NameEEENS1_INS_5ValueEEENS_17PropertyAttributeE,
@@ -4640,6 +4668,13 @@ pub(crate) fn fix_dead_code_elimination() {
             v8_ScriptOrigin_GetHostDefinedOptions,
             v8_ScriptOrigin_Options,
             v8_Context_Global,
+            v8_Object_GetCreationContextChecked,
+            v8_Context_Enter,
+            v8_Context_Exit,
+            v8_ArrayBufferView_HasBuffer,
+            v8_Value_IntegerValue,
+            v8_Value_IsArrayBufferView,
+            v8_Uint32_Value,
             v8_Object_InternalFieldCount,
             v8_Object_GetIdentityHash,
             v8_Object_DefineOwnProperty,

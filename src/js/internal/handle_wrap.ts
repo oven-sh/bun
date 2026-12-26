@@ -5,6 +5,15 @@ function countPendingCloses() {
   return pendingCloses;
 }
 
+/** The callback of uv_close(), which is no Immediate of the program's. */
+function afterClose(callback: () => void) {
+  pendingCloses++;
+  setImmediate(() => {
+    pendingCloses--;
+    callback();
+  });
+}
+
 function addHandleWrapMethods(handle: any, setRef: (hasRef: boolean) => void, close: () => void) {
   let hasRef = true;
   let isClosing = false;
@@ -19,10 +28,7 @@ function addHandleWrapMethods(handle: any, setRef: (hasRef: boolean) => void, cl
     if (isClosing) return;
     isClosing = true;
     close();
-    // The callback of uv_close(), which is no Immediate of the program's.
-    pendingCloses++;
-    setImmediate(() => {
-      pendingCloses--;
+    afterClose(() => {
       hasRef = false;
       if (typeof callback === "function") callback.$call(handle);
     });
@@ -39,4 +45,4 @@ function wrapListener(listener: any) {
   );
 }
 
-export default { addHandleWrapMethods, countPendingCloses, wrapListener };
+export default { addHandleWrapMethods, afterClose, countPendingCloses, wrapListener };

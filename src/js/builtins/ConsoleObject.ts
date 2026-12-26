@@ -583,6 +583,7 @@ export function createConsoleConstructor(console: Console) {
     [kFormatForStdout]: {
       ...consolePropAttributes,
       value: function (this: ConsoleInstance, args: unknown[]) {
+        if (args.length === 1 && typeof args[0] === "string") return args[0];
         const opts = this[kGetInspectOptions](kUseStdout);
         return formatWithOptions(opts, ...args);
       },
@@ -590,6 +591,7 @@ export function createConsoleConstructor(console: Console) {
     [kFormatForStderr]: {
       ...consolePropAttributes,
       value: function (this: ConsoleInstance, args: unknown[]) {
+        if (args.length === 1 && typeof args[0] === "string") return args[0];
         const opts = this[kGetInspectOptions](kUseStderr);
         return formatWithOptions(opts, ...args);
       },

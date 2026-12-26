@@ -245,7 +245,6 @@ function loadImpl(): Loaded {
     decorateErrorStack,
     prepareStackWithoutReplFrames,
     isError,
-    deprecate,
     SideEffectFreeRegExpPrototypeSymbolReplace,
     SideEffectFreeRegExpPrototypeSymbolSplit,
   } = require("internal/repl/node-shims");
@@ -283,7 +282,7 @@ function loadImpl(): Loaded {
   const { getOptionValue } = require("internal/repl/node-shims");
   const { validateFunction, validateObject } = require("internal/validators");
   const experimentalREPLAwait = getOptionValue("--experimental-repl-await");
-  const pendingDeprecation = getOptionValue("--pending-deprecation");
+  const pendingDeprecate = require("internal/util/pending_deprecate");
   const {
     isRecoverableError,
     kStandaloneREPL,
@@ -468,39 +467,31 @@ function loadImpl(): Loaded {
 
       ObjectDefineProperty(this, "inputStream", {
         __proto__: null,
-        get: pendingDeprecation
-          ? deprecate(
-              () => this.input,
-              "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
-              "DEP0141",
-            )
-          : () => this.input,
-        set: pendingDeprecation
-          ? deprecate(
-              (val: $Node.ReadlineInput) => (this.input = val),
-              "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
-              "DEP0141",
-            )
-          : (val: $Node.ReadlineInput) => (this.input = val),
+        get: pendingDeprecate(
+          () => this.input,
+          "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
+          "DEP0141",
+        ),
+        set: pendingDeprecate(
+          (val: $Node.ReadlineInput) => (this.input = val),
+          "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
+          "DEP0141",
+        ),
         enumerable: false,
         configurable: true,
       });
       ObjectDefineProperty(this, "outputStream", {
         __proto__: null,
-        get: pendingDeprecation
-          ? deprecate(
-              () => this.output,
-              "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
-              "DEP0141",
-            )
-          : () => this.output,
-        set: pendingDeprecation
-          ? deprecate(
-              (val: $Node.ReadlineOutput) => (this.output = val),
-              "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
-              "DEP0141",
-            )
-          : (val: $Node.ReadlineOutput) => (this.output = val),
+        get: pendingDeprecate(
+          () => this.output,
+          "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
+          "DEP0141",
+        ),
+        set: pendingDeprecate(
+          (val: $Node.ReadlineOutput) => (this.output = val),
+          "repl.inputStream and repl.outputStream are deprecated. " + "Use repl.input and repl.output instead",
+          "DEP0141",
+        ),
         enumerable: false,
         configurable: true,
       });
@@ -1155,7 +1146,7 @@ function loadImpl(): Loaded {
       let errStack = "";
 
       if (typeof e === "object" && e !== null) {
-        prepareStackWithoutReplFrames(e);
+        prepareStackWithoutReplFrames(e, this[kContextId]);
         decorateErrorStack(e);
 
         if (isError(e)) {
@@ -1598,40 +1589,32 @@ function loadImpl(): Loaded {
 
   ObjectDefineProperty(_loaded, "builtinModules", {
     __proto__: null,
-    get: pendingDeprecation
-      ? deprecate(
-          () => getReplBuiltinLibs(),
-          "repl.builtinModules is deprecated. Check module.builtinModules instead",
-          "DEP0191",
-        )
-      : () => getReplBuiltinLibs(),
-    set: pendingDeprecation
-      ? deprecate(
-          (val: string[]) => setReplBuiltinLibs(val),
-          "repl.builtinModules is deprecated. Check module.builtinModules instead",
-          "DEP0191",
-        )
-      : (val: string[]) => setReplBuiltinLibs(val),
+    get: pendingDeprecate(
+      () => getReplBuiltinLibs(),
+      "repl.builtinModules is deprecated. Check module.builtinModules instead",
+      "DEP0191",
+    ),
+    set: pendingDeprecate(
+      (val: string[]) => setReplBuiltinLibs(val),
+      "repl.builtinModules is deprecated. Check module.builtinModules instead",
+      "DEP0191",
+    ),
     enumerable: false,
     configurable: true,
   });
 
   ObjectDefineProperty(_loaded, "_builtinLibs", {
     __proto__: null,
-    get: pendingDeprecation
-      ? deprecate(
-          () => getReplBuiltinLibs(),
-          "repl._builtinLibs is deprecated. Check module.builtinModules instead",
-          "DEP0142",
-        )
-      : () => getReplBuiltinLibs(),
-    set: pendingDeprecation
-      ? deprecate(
-          (val: string[]) => setReplBuiltinLibs(val),
-          "repl._builtinLibs is deprecated. Check module.builtinModules instead",
-          "DEP0142",
-        )
-      : (val: string[]) => setReplBuiltinLibs(val),
+    get: pendingDeprecate(
+      () => getReplBuiltinLibs(),
+      "repl._builtinLibs is deprecated. Check module.builtinModules instead",
+      "DEP0142",
+    ),
+    set: pendingDeprecate(
+      (val: string[]) => setReplBuiltinLibs(val),
+      "repl._builtinLibs is deprecated. Check module.builtinModules instead",
+      "DEP0142",
+    ),
     enumerable: false,
     configurable: true,
   });

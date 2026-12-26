@@ -13,6 +13,9 @@ class GlobalObject;
 
 namespace Bun {
 
+// The checker of internal/main/syntax.ts.
+JSC::JSFunction* createCheckSyntax(JSC::JSGlobalObject*);
+
 void installNodeConsoleMethods(JSC::JSGlobalObject*, JSC::JSObject* console);
 WTF::String nodeStyleModuleURL(const WTF::String&);
 WTF::String nodeStyleSourceURL(const JSC::StackFrame&, const WTF::String&);

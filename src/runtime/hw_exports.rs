@@ -201,6 +201,20 @@ pub(crate) fn report_entry_point_exception(this: &VirtualMachine, exception: JSV
     false
 }
 
+/// Reports what an ES module entry point threw ahead of the ticks it queued, as Node does.
+pub(crate) fn on_entry_point_settled(cx: &mut JsScope<'_>) {
+    let global = cx.global();
+    let vm = global.bun_vm();
+    let result = &vm.entry_point_result;
+    if let Some(promise) = vm.pending_internal_promise()
+        && promise.status() == bun_jsc::js_promise::Status::Rejected
+        && !result.was_exception_reported.get()
+    {
+        let handled = vm.entry_point_uncaught_exception(global, promise.result(vm.jsc_vm()));
+        result.was_exception_handled.set(Some(handled));
+    }
+}
+
 /// The loader learns of the error only after the handler, which may require the entry point.
 // HOST_EXPORT(Bun__VM__inFlightEntryPointException, c)
 pub(crate) fn in_flight_entry_point_exception(

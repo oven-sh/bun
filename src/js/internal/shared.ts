@@ -189,52 +189,6 @@ function guardCallback(callback: (...args: any[]) => unknown) {
   };
 }
 
-const nodeModulesRE = /[\\/]node_modules[\\/]/;
-const ErrorCaptureStackTrace = Error.captureStackTrace;
-function returnStackFrames(_err: unknown, frames: unknown[]) {
-  return frames;
-}
-
-// Port of node's IsInsideNodeModules: first real user frame inside node_modules?
-// Guarded so a tampered Error.* never escapes to callers like url.parse.
-// https://github.com/nodejs/node/blob/main/src/node_util.cc
-function isInsideNodeModules(frameLimit: number = 10): boolean {
-  let prevLimit: unknown, prevPrepare: unknown;
-  let frames: { getFileName(): string | null; isNative(): boolean }[] | undefined;
-  try {
-    prevLimit = Error.stackTraceLimit;
-    prevPrepare = Error.prepareStackTrace;
-    Error.stackTraceLimit = frameLimit;
-    Error.prepareStackTrace = returnStackFrames;
-    const target: { stack?: unknown } = {};
-    ErrorCaptureStackTrace(target, isInsideNodeModules);
-    frames = target.stack as typeof frames;
-  } catch {
-  } finally {
-    try {
-      Error.stackTraceLimit = prevLimit as typeof Error.stackTraceLimit;
-      Error.prepareStackTrace = prevPrepare as typeof Error.prepareStackTrace;
-    } catch {}
-  }
-  if (!$isJSArray(frames)) return false;
-  try {
-    for (const frame of frames) {
-      const filename = frame.getFileName();
-      if (
-        !filename ||
-        frame.isNative() ||
-        filename.startsWith("node:") ||
-        filename.startsWith("internal:") ||
-        filename === "native"
-      ) {
-        continue;
-      }
-      return nodeModulesRE.test(filename);
-    }
-  } catch {}
-  return false;
-}
-
 // Marks an addEventListener() options object so that dispatch still invokes the
 // listener after an unrelated listener called event.stopImmediatePropagation().
 // `$kResistStopPropagation` is a private symbol the native EventTarget reads, so
@@ -532,7 +486,8 @@ function emitExperimentalWarning(feature: string) {
 }
 
 /** What node:child_process looks up on each call, as Node does in `internal/child_process`. */
-const childProcessInternals: { releaseHTTPParser?: (socket: object) => void } = {};
+const childProcessInternals: { releaseHTTPParser?: (socket: object) => void; spawnSync?: (options: object) => any } =
+  {};
 
 // Filled by internal/v8/coverage, which only a run that collects coverage loads.
 const v8Coverage: { take?(): void; stop?(): void } = { __proto__: null } as {};
@@ -544,6 +499,10 @@ const loaded = { __proto__: null } as unknown as {
   onScript?: (Script: { prototype: object }) => void;
   /** As it was when node:util loaded. */
   NODE_DEBUG?: string;
+  /** The original. Set by the first read of `fs.WriteStream`, so that other compiled programs leave it out. */
+  fsWrite?: unknown;
+  /** Set by the file streams. Not a property of the stream, which can be a Proxy. */
+  refusesBatch?(stream: object): boolean;
 };
 
 /** A thread has one CPU profiler. */
@@ -572,7 +531,6 @@ export default {
   withMembers,
   guardCallback,
   reportUncaughtException,
-  isInsideNodeModules,
   resistStopPropagation,
 
   hasObserver,

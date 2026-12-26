@@ -2533,3 +2533,38 @@ describe("parsePKCS12 does not print a passphrase that it refuses", () => {
     );
   });
 });
+
+it("getCiphers() returns a new array each time", () => {
+  const names = crypto.getCiphers().splice(0);
+  expect(names).toContain("aes-256-gcm");
+  expect(crypto.getCiphers()).toEqual(names);
+});
+
+it("getHashes() returns a new array each time", () => {
+  const names = crypto.getHashes().splice(0);
+  expect(names).toContain("sha256");
+  expect(crypto.getHashes()).toEqual(names);
+});
+
+describe.each([
+  ["Hash", () => crypto.createHash("sha256")],
+  ["Hmac", () => crypto.createHmac("sha256", "key")],
+])("%s#update takes the low byte of each character", (_, create) => {
+  it.each(["latin1", "binary", "ascii"])("%s", encoding => {
+    const everyByte = String.fromCharCode(...Array(256).keys());
+    for (const text of ["", "abc", everyByte, everyByte.slice(100, 200), "a\u0161\ud83d"]) {
+      const bytes = Uint8Array.from(text.split(""), character => character.charCodeAt(0));
+      expect(create().update(text, encoding).digest("hex")).toBe(create().update(bytes).digest("hex"));
+    }
+  });
+});
+
+it.each([
+  ["aes-128-ccm", "id-aes128-ccm"],
+  ["aes-192-cbc-cts", "aes-192-cbc-cts"],
+  ["aes256-wrap", "id-aes256-wrap"],
+  ["chacha20-poly1305", "chacha20-poly1305"],
+])("getCipherInfo() finds %s by its whole name, in either case", (name, found) => {
+  const names = [name, name.toUpperCase(), name.slice(0, -1), name.slice(0, -1) + "x", name + "x"];
+  expect(names.map(it => crypto.getCipherInfo(it)?.name)).toEqual([found, found, undefined, undefined, undefined]);
+});

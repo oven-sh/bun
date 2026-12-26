@@ -61,7 +61,7 @@ fn convert(form: Form, name: EncodedSlice<'_>) -> Result<(WTFString, u32), Error
 
 /// Whether `xn--` is anywhere in `text`, in either case.
 #[inline]
-pub fn has_punycode_prefix(text: EncodedSlice<'_>) -> bool {
+fn has_punycode_prefix(text: EncodedSlice<'_>) -> bool {
     text.len >= 4 && text.contains_ascii(b'-') && text.contains_ignore_ascii_case(b"xn--")
 }
 
@@ -91,8 +91,17 @@ pub fn to_unicode(name: EncodedSlice<'_>) -> Result<WTFString, Error> {
     Ok(convert(Form::Unicode, name)?.0)
 }
 
+/// <https://url.spec.whatwg.org/#concept-domain-to-unicode>. A host with an invalid label stays as it is.
+/// Node decodes its other labels.
+pub fn host_to_unicode(host: EncodedSlice<'_>) -> Result<WTFString, Error> {
+    match has_valid_punycode(host) {
+        true => to_unicode(host),
+        false => Ok(WTFString::try_copy(host)?),
+    }
+}
+
 /// Whether the `xn--` labels of `host` are valid. The URL parser does not decode those of an ASCII host.
-pub fn has_valid_punycode(host: EncodedSlice<'_>) -> bool {
+fn has_valid_punycode(host: EncodedSlice<'_>) -> bool {
     if !has_punycode_prefix(host) {
         return true;
     }
@@ -150,7 +159,9 @@ fn check_label<T: PathByte + Into<u32>>(label: &[T]) -> Verdict {
         return Verdict::Unknown;
     }
     let mut decoded = BoundedArray::new();
-    if decode_punycode(encoded, &mut decoded).is_none() {
+    if decode_punycode(encoded, &mut decoded).is_none()
+        || decoded.as_slice().starts_with(&['x', 'n', '-', '-'])
+    {
         return Verdict::Invalid;
     }
     let Some(&first) = decoded.as_slice().first() else {

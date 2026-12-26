@@ -295,6 +295,48 @@ it("a write to an object that inherits from process.env changes nothing about th
   });
 });
 
+it.concurrent.each([
+  ["date.toLocaleString()", "1/1/2020, 7:00:00 PM", "1/2/2020, 9:00:00 AM"],
+  ["date.toLocaleDateString()", "1/1/2020", "1/2/2020"],
+  ["date.toLocaleTimeString()", "7:00:00 PM", "9:00:00 AM"],
+  ["date.toLocaleTimeString('de')", "19:00:00", "09:00:00"],
+  ["Intl.DateTimeFormat().resolvedOptions().timeZone", "America/New_York", "Asia/Tokyo"],
+  ["dateOfContext.toLocaleDateString()", "1/1/2020", "1/2/2020"],
+])("%s follows process.env.TZ after its first use", async (expression, newYork, tokyo) => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const date = new Date("2020-01-02"), dateOfContext = require("node:vm").runInNewContext('new Date("2020-01-02")');
+       for (const zone of ["America/New_York", "Asia/Tokyo", "America/New_York"]) {
+         process.env.TZ = zone;
+         console.log(${expression}.replace(/\\s/g, " "));
+       }`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: `${newYork}\n${tokyo}\n${newYork}\n`,
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+it.concurrent.each([
+  [":Asia/Tokyo", 9],
+  ["America/Argentina/ComodRivadavia", 21],
+])("process.env.TZ takes %s", async (zone, hours) => {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-p", `process.env.TZ = "${zone}"; new Date("2020-01-02").getHours()`],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${hours}\n`, stderr: "", exitCode: 0 });
+});
+
 it("process.env.TZ writes inside a worker do not change the main thread's timezone", async () => {
   // Node does not intercept TZ in workers (only RealEnvStore::Set calls
   // DateTimeConfigurationChangeNotification, and every worker env is a
@@ -459,6 +501,50 @@ it("process.hrtime()", async () => {
 
   // A second may begin in between.
   expect(end2[0] * 1e9 + end2[1]).toBeGreaterThan(start[0] * 1e9 + start[1]);
+});
+
+it.each([[undefined], [[0, 0]], [[0, 999_999_999]], [[-(2 ** 32), 1]]])(
+  "process.hrtime(%j) reads the clock of hrtime.bigint()",
+  since => {
+    const total = ([seconds, nanoseconds] = [0, 0]) => BigInt(seconds) * 1_000_000_000n + BigInt(nanoseconds);
+    const before = process.hrtime.bigint();
+    const time = process.hrtime(since);
+    const after = process.hrtime.bigint();
+    expect(time).toHaveLength(2);
+    expect(time[1]).toBeWithin(0, 1e9);
+    expect(total(time) + total(since)).toBeGreaterThanOrEqual(before);
+    expect(total(time) + total(since)).toBeLessThanOrEqual(after);
+  },
+);
+
+it("process.hrtime() takes a proxy of an array", () => {
+  const reads = [];
+  const since = new Proxy([-1000, 0], { get: (target, key) => (reads.push(key), target[key]) });
+  const [before] = process.hrtime();
+  const [seconds] = process.hrtime(since);
+  const [after] = process.hrtime();
+  expect(seconds - 1000).toBeWithin(before, after + 1);
+  expect([...new Set(reads)]).toEqual(["length", "0", "1"]);
+
+  expect(() => process.hrtime(new Proxy([0], {}))).toThrow(
+    'The value of "time" is out of range. It must be 2. Received 1',
+  );
+  expect(() => process.hrtime(new Proxy([0, 0], { get: () => "2" }))).toThrow(
+    expect.objectContaining({ code: "ERR_OUT_OF_RANGE" }),
+  );
+  expect(() => process.hrtime(new Proxy({ 0: 0, 1: 0, length: 2 }, {}))).toThrow(
+    expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }),
+  );
+  for (const failing of ["length", "0", "1"]) {
+    const get = (target, key) => {
+      if (key === failing) throw new Error("no " + key);
+      return target[key];
+    };
+    expect(() => process.hrtime(new Proxy([0, 0], { get }))).toThrow("no " + failing);
+  }
+  const { proxy, revoke } = Proxy.revocable([0, 0], {});
+  revoke();
+  expect(() => process.hrtime(proxy)).toThrow(TypeError);
 });
 
 it("process.hrtime.bigint()", () => {
@@ -3902,6 +3988,12 @@ describe("default 'warning' listener is registered at startup", () => {
     expect({ stdout, exitCode }).toEqual({ stdout: "", exitCode: 0 });
   });
 
+  it.concurrent("a deprecation points to --trace-deprecation", async () => {
+    const { stderr, exitCode } = await run(["-e", `process.emitWarning("made up", "DeprecationWarning");`]);
+    expect(stderr).toEndWith(" --trace-deprecation ...` to show where the warning was created)\n");
+    expect(exitCode).toBe(0);
+  });
+
   it.concurrent("the first warning names the program without .exe", async () => {
     const { stderr, exitCode } = await run(["-e", `process.argv0 = "/a/tool.exe"; process.emitWarning("made up");`]);
     expect(stderr).toContain("(Use `tool --trace-warnings");
@@ -4532,6 +4624,18 @@ describe.concurrent("active resources", () => {
       lines: ["UDPWrap,TCPServerWrap,ProcessWrap,FSEventWrap,StatWatcher", "true", "none", "ProcessWrap", "none"],
       exitCode: 0,
     });
+  });
+
+  // 53 and 54 leave 47 and 48 active, on either side of minRadixSortLength.
+  it.each([10, 53, 54, 100])("lists %d handles in creation order, without Array.prototype.sort", async count => {
+    const script = `
+      Array.prototype.sort = () => { throw new Error("sort") };
+      const sockets = Array.from({ length: ${count} }, () => require("dgram").createSocket("udp4"));
+      for (let i = 0; i < sockets.length; i += 10) sockets[i].unref();
+      console.log(process._getActiveHandles().map(handle => sockets.indexOf(handle)).join());
+      for (const socket of sockets) socket.close();`;
+    const expected = [...Array(count).keys()].filter(i => i % 10 !== 0);
+    expect(await run(script)).toEqual({ lines: [expected.join()], exitCode: 0 });
   });
 
   it("does not list a watcher that its signal closed", async () => {

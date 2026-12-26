@@ -6760,3 +6760,20 @@ describe("an exception that is raised behind a step ends a statement that writes
     });
   });
 });
+
+it.concurrent("short TEXT values that need 16 bits count towards the next collection", async () => {
+  const fixture = `
+    const db = new (require("bun:sqlite").Database)(":memory:");
+    const statement = db.prepare("SELECT hex(zeroblob(30)) || char(8364) AS text");
+    statement.get();
+    const before = process.memoryUsage().external;
+    let size = 0;
+    while (size < 1024 * 1024) size += 2 * statement.get().text.length;
+    console.log(Math.round((4 * (process.memoryUsage().external - before)) / size) / 4);
+  `;
+  // A collection resets the count.
+  const env = { ...bunEnv, BUN_JSC_useGC: "0" };
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", fixture], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0.25\n", stderr: "", exitCode: 0 });
+});

@@ -5818,6 +5818,69 @@ it("UTF-8 decoders don't write out of bounds while another thread writes to the 
   expect(exitCode).toBe(0);
 });
 
+describe("toJSON() reads the elements", () => {
+  it("not the iterator or the length property", () => {
+    const buf = Object.defineProperties(Buffer.from([1, 2, 3]), {
+      length: { value: 1 },
+      [Symbol.iterator]: { value: () => [9].values() },
+    });
+    expect(buf.toJSON()).toStrictEqual({ type: "Buffer", data: [1, 2, 3] });
+  });
+
+  it("of which a view that is out of bounds or detached has none", () => {
+    const arrayBuffer = new ArrayBuffer(4, { maxByteLength: 8 });
+    const buf = Buffer.from(arrayBuffer, 1, 2).fill(7);
+    expect(buf.toJSON().data).toStrictEqual([7, 7]);
+    arrayBuffer.resize(2);
+    expect(buf.toJSON().data).toStrictEqual([]);
+    arrayBuffer.resize(4);
+    expect(buf.toJSON().data).toStrictEqual([7, 0]);
+    arrayBuffer.transfer();
+    expect(buf.toJSON().data).toStrictEqual([]);
+  });
+
+  it("into an array that is not sparse", async () => {
+    // An indexed setter gives every array the storage that otherwise starts at 2 ** 27 elements.
+    const script = `
+      const { jscDescribeArray } = require("bun:jsc");
+      Object.defineProperty(Array.prototype, 1e9, { set() {} });
+      console.log(jscDescribeArray(Buffer.alloc(100_001).toJSON().data));
+    `;
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(Number(/vector length: (\d+)/.exec(stdout)?.[1])).toBeGreaterThanOrEqual(100_001);
+    expect(exitCode).toBe(0);
+  });
+});
+
+describe("variable-width integers", () => {
+  it("truncates a negative fraction that is written to three bytes", () => {
+    const buf = Buffer.alloc(6);
+    buf.writeIntBE(-0.5, 0, 3);
+    buf.writeIntLE(-65536.5, 3, 3);
+    expect(buf.toString("hex")).toBe("0000000000ff");
+  });
+
+  it.each([
+    ["detached", undefined, arrayBuffer => arrayBuffer.transfer()],
+    ["shrunk", { maxByteLength: 8 }, arrayBuffer => arrayBuffer.resize(2)],
+  ])("are out of the bounds of a buffer that was %s", (_, options, change) => {
+    const buf = Buffer.from(new ArrayBuffer(8, options), 0, 8);
+    change(buf.buffer);
+    const error = expect.objectContaining({ code: "ERR_BUFFER_OUT_OF_BOUNDS" });
+    expect(() => buf.readUIntBE(0, 3)).toThrow(error);
+    expect(() => buf.writeUIntBE(1, 0, 3)).toThrow(error);
+  });
+});
+
+it.each([Uint16Array, Int16Array, Uint32Array, Int32Array])("Buffer.from() keeps the low bytes of a %p", Type => {
+  const source = Type.from({ length: 80 }, (_, i) => (i - 40) * 0x01020305);
+  for (const length of [0, 1, 15, 16, 17, 79]) {
+    const view = source.subarray(1, 1 + length);
+    expect([...Buffer.from(view)]).toEqual(Array.from(view, element => element & 0xff));
+  }
+});
+
 // Windows has neither Bun.mmap nor /dev/zero.
 describe.skipIf(isWindows)("decoding bytes that change gives at most a code unit per byte", () => {
   async function expectToFinish(fixture) {

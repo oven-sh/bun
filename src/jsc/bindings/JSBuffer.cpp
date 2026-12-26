@@ -14,6 +14,7 @@
 #include "JavaScriptCore/JSCJSValue.h"
 
 #include "JSBuffer.h"
+#include "DecodedString.h"
 #include "BunString.h"
 
 #include "JavaScriptCore/ArgList.h"
@@ -58,6 +59,7 @@
 #include "JSBufferEncodingType.h"
 #include "BunProcess.h"
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include <JavaScriptCore/StackVisitor.h>
 #include "NodeValidator.h"
 #include "wtf/Assertions.h"
@@ -316,12 +318,21 @@ static int normalizeCompareVal(int val, size_t a_length, size_t b_length)
     return val;
 }
 
+// Out of line, create() spills its std::optional field by field and reloads it whole, which stalls the CPU.
+static ALWAYS_INLINE JSC::JSUint8Array* createFixedLengthView(JSC::JSGlobalObject* globalObject, JSC::Structure* structure, RefPtr<JSC::ArrayBuffer>&& buffer, size_t byteOffset, size_t length)
+{
+    [[clang::always_inline]] return JSC::JSUint8Array::create(globalObject, structure, WTF::move(buffer), byteOffset, length);
+}
+
 // `arg` is the original, uncoerced encoding argument; it only shapes the
 // ERR_INVALID_ARG_TYPE message. `argString` is its resolved JSString.
 static WebCore::BufferEncodingType parseEncoding(JSC::ThrowScope& scope, JSC::JSGlobalObject* lexicalGlobalObject, JSString* argString, JSValue arg, bool validateUnknown)
 {
     const auto& view = argString->view(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(scope, WebCore::BufferEncodingType::utf8);
+
+    if (auto common = parseCommonEncodingName(view)) [[likely]]
+        return *common;
 
     std::optional<BufferEncodingType> encoded = parseEnumerationFromView<BufferEncodingType>(view);
     if (!encoded) [[unlikely]] {
@@ -366,16 +377,23 @@ static std::optional<JSString*> resolveEncodingString(JSC::ThrowScope& scope, JS
 // Matches Node's validateOffset (lib/buffer.js), which is validateInteger and
 // therefore renders its range as ">= min && <= max", unlike boundsError's
 // ">= min and <= max".
-size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
+static NEVER_INLINE size_t validateOffsetSlow(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
 {
     if (!value.isNumber()) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, name, "number"_s, value);
     auto value_num = value.asNumber();
-    if (std::fmod(value_num, 1.0) != 0) [[unlikely]]
+    if (!JSC::isInteger(value_num)) [[unlikely]]
         return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, "an integer"_s, value);
     if (value_num < min || value_num > max) [[unlikely]]
         return Bun::ERR::OUT_OF_RANGE(scope, globalObject, name, makeString(">= "_s, min, " && <= "_s, max), value);
     return static_cast<size_t>(value_num);
+}
+
+static ALWAYS_INLINE size_t validateOffset(JSC::ThrowScope& scope, JSC::JSGlobalObject* globalObject, JSC::JSValue value, WTF::ASCIILiteral name, size_t min, size_t max)
+{
+    if (value.isUInt32() && value.asUInt32() >= min && value.asUInt32() <= max) [[likely]]
+        return value.asUInt32();
+    return validateOffsetSlow(scope, globalObject, value, name, min, max);
 }
 
 namespace WebCore {
@@ -1016,8 +1034,7 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_byteLengthBody(JSC::JSGlo
     EnsureStillAliveScope arg0 = callFrame->argument(0);
     EnsureStillAliveScope arg1 = callFrame->argument(1);
 
-    if (callFrame->argumentCount() > 1) {
-
+    if (arg0.value().isString()) [[likely]] {
         if (arg1.value().isString()) {
             std::optional<BufferEncodingType> encoded = parseEnumeration<BufferEncodingType>(*lexicalGlobalObject, arg1.value());
             RETURN_IF_EXCEPTION(scope, {});
@@ -1027,10 +1044,8 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_byteLengthBody(JSC::JSGlo
                 encoding = encoded.value();
             }
         }
-    }
-
-    if (arg0.value().isString()) [[likely]]
         RELEASE_AND_RETURN(scope, jsBufferByteLengthFromStringAndEncoding(lexicalGlobalObject, asString(arg0.value()), encoding));
+    }
 
     if (auto* arrayBufferView = dynamicDowncast<JSC::JSArrayBufferView>(arg0.value())) {
         return JSValue::encode(jsNumber(arrayBufferView->byteLength()));
@@ -1085,14 +1100,27 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_compareBody(JSC::JSGlobal
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::jsNumber(normalizeCompareVal(result, sourceLength, targetLength))));
 }
 
+// Leaves `elements` empty if reading `list` could run JavaScript.
+static ALWAYS_INLINE bool tryAppendDenseElements(MarkedArgumentBuffer& elements, JSValue list)
+{
+    if (!isJSArray(list) || !hasContiguous(asArray(list)->indexingType()))
+        return false;
+    auto* butterfly = asArray(list)->butterfly();
+    for (auto& element : std::span { butterfly->contiguous().data(), butterfly->publicLength() }) {
+        if (!element) [[unlikely]] {
+            elements.clear();
+            return false;
+        }
+        elements.append(element.get());
+    }
+    return true;
+}
+
 static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
-    if (callFrame->argumentCount() < 1) {
-        RELEASE_AND_RETURN(throwScope, constructBufferEmpty(lexicalGlobalObject));
-    }
     auto listValue = callFrame->argument(0);
 
     // Node's validateArray(list, 'list') renders this as "an instance of Array".
@@ -1125,11 +1153,13 @@ static JSC::EncodedJSValue jsBufferConstructorFunction_concatBody(JSC::JSGlobalO
         }
     }
 
-    JSC::forEachInArrayLike(lexicalGlobalObject, asObject(listValue), [&](JSValue element) -> bool {
-        args.append(element);
-        return true;
-    });
-    RETURN_IF_EXCEPTION(throwScope, {});
+    if (!tryAppendDenseElements(args, listValue)) {
+        JSC::forEachInArrayLike(lexicalGlobalObject, asObject(listValue), [&](JSValue element) -> bool {
+            args.append(element);
+            return true;
+        });
+        RETURN_IF_EXCEPTION(throwScope, {});
+    }
     if (args.hasOverflowed()) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, throwScope);
         return {};
@@ -1545,19 +1575,11 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_equalsBody(JSC::JSGlobalObj
     // Either side may be detached: it then has byteLength() 0 and a null vector,
     // and only equals another empty view, like in Node. The memcmp below is
     // skipped for a zero length, so the null vector is never read.
-    size_t a_length = castedThis->byteLength();
-    size_t b_length = view->byteLength();
-    auto sourceStartPtr = castedThis->typedVector();
-    auto targetStartPtr = reinterpret_cast<unsigned char*>(view->vector());
+    size_t length = castedThis->byteLength();
+    if (length != view->byteLength())
+        return JSValue::encode(jsBoolean(false));
 
-    // same pointer, same length, same contents
-    if (sourceStartPtr == targetStartPtr && a_length == b_length)
-        RELEASE_AND_RETURN(throwScope, JSValue::encode(jsBoolean(true)));
-
-    size_t compare_length = std::min(a_length, b_length);
-    auto result = compare_length > 0 ? memcmp(sourceStartPtr, targetStartPtr, compare_length) : 0;
-
-    RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(JSC::jsBoolean(normalizeCompareVal(result, a_length, b_length) == 0)));
+    return JSValue::encode(jsBoolean(!length || castedThis->vector() == view->vector() || !memcmp(castedThis->vector(), view->vector(), length)));
 }
 
 static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSArrayBufferView>::ClassParameter castedThis)
@@ -2288,7 +2310,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
         }
 
         memcpy(data.data(), bytes.data(), bytes.size());
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
     case BufferEncodingType::ucs2:
     case BufferEncodingType::utf16le: {
@@ -2302,7 +2324,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
             return Bun::ERR::MEMORY_ALLOCATION_FAILED(scope, lexicalGlobalObject);
         }
         memcpy(reinterpret_cast<void*>(data.data()), bytes.data(), u16length * 2);
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
     case BufferEncodingType::ascii: {
         std::span<Latin1Character> data;
@@ -2311,7 +2333,7 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
             return Bun::ERR::MEMORY_ALLOCATION_FAILED(scope, lexicalGlobalObject);
         }
         Bun__encoding__writeLatin1(byteCast<Latin1Character>(bytes.data()), bytes.size(), byteCast<uint8_t>(data.data()), data.size(), static_cast<uint8_t>(encoding));
-        return JSValue::encode(jsString(vm, WTF::move(str)));
+        return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(str)));
     }
 
     case WebCore::BufferEncodingType::utf8:
@@ -2320,15 +2342,18 @@ JSC::EncodedJSValue jsBufferToStringFromBytes(JSGlobalObject* lexicalGlobalObjec
     case WebCore::BufferEncodingType::hex: {
         constexpr size_t lengthOfLongestDigest = 64;
         if (bytes.size() <= lengthOfLongestDigest && encoding == BufferEncodingType::base64)
-            return JSValue::encode(jsString(vm, WTF::base64EncodeToString(bytes)));
+            return JSValue::encode(Bun::jsDecodedString(vm, WTF::base64EncodeToString(bytes)));
         if (bytes.size() <= lengthOfLongestDigest && encoding == BufferEncodingType::hex) {
             std::span<Latin1Character> digits;
             auto text = String::createUninitialized(bytes.size() * 2, digits);
-            for (size_t i = 0; i < bytes.size(); ++i) {
-                digits[2 * i] = "0123456789abcdef"[bytes[i] >> 4];
-                digits[2 * i + 1] = "0123456789abcdef"[bytes[i] & 15];
+            // Unlike a table or an index into a span, this is vectorized.
+            auto digit = [](uint8_t nibble) -> uint8_t { return nibble + (nibble < 10 ? '0' : 'a' - 10); };
+            auto* next = digits.data();
+            for (uint8_t byte : bytes) {
+                *next++ = digit(byte >> 4);
+                *next++ = digit(byte & 15);
             }
-            return JSValue::encode(jsString(vm, WTF::move(text)));
+            return JSValue::encode(Bun::jsDecodedString(vm, WTF::move(text)));
         }
         EncodedJSValue res = Bun__encoding__toString(bytes.data(), bytes.size(), lexicalGlobalObject, static_cast<uint8_t>(encoding));
         RETURN_IF_EXCEPTION(scope, {});
@@ -2459,7 +2484,7 @@ static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObjec
     auto* subclassStructure = view->isResizableOrGrowableShared()
         ? globalObject->JSResizableOrGrowableSharedBufferSubclassStructure()
         : globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset, length);
+    auto* uint8Array = createFixedLengthView(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -2467,6 +2492,17 @@ static ALWAYS_INLINE JSC::EncodedJSValue createBufferOverView(JSC::JSGlobalObjec
     }
 
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
+}
+
+// A Buffer of `bytes` in the memory of `spare`, all of which is the caller's to overwrite. Undefined if they do not fit.
+extern "C" JSC::EncodedJSValue JSBuffer__refill(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue spare, const uint8_t* bytes, size_t length)
+{
+    auto* view = dynamicDowncast<JSC::JSUint8Array>(JSC::JSValue::decode(spare));
+    RefPtr<ArrayBuffer> memory = view && !view->isDetached() ? view->possiblySharedBuffer() : nullptr;
+    if (!memory || memory->byteLength() < length)
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    memcpy(memory->data(), bytes, length);
+    return createBufferOverView(lexicalGlobalObject, view, 0, length);
 }
 
 // What `readFile` answers for its `buffer` option: `Buffer.from(view.buffer, view.byteOffset, view.byteLength).subarray(0, length)`.
@@ -3519,8 +3555,56 @@ static bool bufferWriteVarWidthCheckValue(JSC::JSGlobalObject* lexicalGlobalObje
     return false;
 }
 
+// Empty unless the receiver is a Uint8Array and both arguments are valid int32s.
+static ALWAYS_INLINE std::span<uint8_t> bufferVarWidthBytes(JSValue thisValue, JSValue offsetValue, JSValue byteLengthValue)
+{
+    auto* view = dynamicDowncast<JSC::JSUint8Array>(thisValue);
+    if (!view || view->isResizableOrGrowableShared() || !offsetValue.isUInt32() || !byteLengthValue.isUInt32()) [[unlikely]]
+        return {};
+    size_t offset = offsetValue.asUInt32();
+    size_t byteLength = byteLengthValue.asUInt32();
+    if (byteLength > 6 || offset + byteLength > view->lengthRaw()) [[unlikely]]
+        return {};
+    return { view->typedVector() + offset, byteLength };
+}
+
+// The integer that the low `byteLength` bytes of `bits` stand for.
+template<bool isSigned>
+static ALWAYS_INLINE int64_t bufferVarWidthInteger(uint64_t bits, size_t byteLength)
+{
+    unsigned shift = 64 - 8 * byteLength;
+    return static_cast<std::conditional_t<isSigned, int64_t, uint64_t>>(bits << shift) >> shift;
+}
+
 template<bool isSigned, bool isLittleEndian>
-static JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static ALWAYS_INLINE JSValue bufferVarWidthLoad(const uint8_t* address, size_t byteLength)
+{
+    ASSERT(byteLength >= 1 && byteLength <= 6);
+    uint64_t bits = 0;
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i) {
+        uint64_t byte = address[i];
+        bits = isLittleEndian ? bits | byte << 8 * i : bits << 8 | byte;
+        if (i + 1 == byteLength)
+            break;
+    }
+    return jsNumber(isSigned ? bufferVarWidthInteger<true>(bits, byteLength) : static_cast<int64_t>(bits));
+}
+
+template<bool isLittleEndian>
+static ALWAYS_INLINE void bufferVarWidthStore(uint8_t* address, size_t byteLength, uint64_t bits)
+{
+    ASSERT(byteLength >= 1 && byteLength <= 6);
+#pragma clang loop unroll(full)
+    for (size_t i = 0; i < 6; ++i, bits >>= 8) {
+        address[isLittleEndian ? i : byteLength - 1 - i] = static_cast<uint8_t>(bits);
+        if (i + 1 == byteLength)
+            break;
+    }
+}
+
+template<bool isSigned, bool isLittleEndian>
+static NEVER_INLINE JSC::EncodedJSValue bufferReadVarWidthSlow(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3548,21 +3632,20 @@ static JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobal
         return {};
 
     const uint8_t* address = static_cast<const uint8_t*>(view->vector()) + *checkedOffset;
-    // Assemble the little-endian byte sequence, then reinterpret (matches the DataView arithmetic
-    // in lib/internal/buffer.js for every width, including the 3/5/6-byte sign extension).
-    uint64_t bits = 0;
-    for (size_t i = 0; i < byteLength; ++i)
-        bits |= static_cast<uint64_t>(address[i]) << (8 * (isLittleEndian ? i : byteLength - 1 - i));
-    if constexpr (isSigned) {
-        unsigned shift = 64 - 8 * byteLength;
-        int64_t value = static_cast<int64_t>(bits << shift) >> shift;
-        return JSValue::encode(jsNumber(static_cast<double>(value)));
-    } else
-        return JSValue::encode(jsNumber(static_cast<double>(bits)));
+    return JSValue::encode(bufferVarWidthLoad<isSigned, isLittleEndian>(address, byteLength));
 }
 
 template<bool isSigned, bool isLittleEndian>
-static JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+static ALWAYS_INLINE JSC::EncodedJSValue bufferReadVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), callFrame->argument(0), callFrame->argument(1));
+    if (bytes.empty()) [[unlikely]]
+        return bufferReadVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
+    return JSValue::encode(bufferVarWidthLoad<isSigned, isLittleEndian>(bytes.data(), bytes.size()));
+}
+
+template<bool isSigned, bool isLittleEndian>
+static NEVER_INLINE JSC::EncodedJSValue bufferWriteVarWidthSlow(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3612,33 +3695,22 @@ static JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGloba
         return {};
 
     // The stored bytes are the JS arithmetic of lib/internal/buffer.js: the low 32 bits are
-    // ToInt32(value); the high bytes (5/6-byte widths) are ToInt32(Math.floor(value * 2 ** -32));
-    // for 3 bytes the high byte is Math.floor(value * 2 ** -16).
-    uint8_t bytes[8] = {};
-    auto putLittleEndian = [&](size_t at, uint64_t chunk, size_t width) {
-        for (size_t i = 0; i < width; ++i)
-            bytes[at + i] = static_cast<uint8_t>(chunk >> (8 * i));
-    };
-    switch (byteLength) {
-    case 1:
-    case 2:
-    case 4:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), byteLength);
-        break;
-    case 3:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), 2);
-        putLittleEndian(2, static_cast<uint32_t>(JSC::toInt32(std::floor(number / 65536.0))), 1);
-        break;
-    case 5:
-    case 6:
-        putLittleEndian(0, static_cast<uint32_t>(JSC::toInt32(number)), 4);
-        putLittleEndian(4, static_cast<uint32_t>(JSC::toInt32(std::floor(number / 4294967296.0))), byteLength - 4);
-        break;
-    }
-    uint8_t* address = static_cast<uint8_t*>(view->vector()) + *checkedOffset;
-    for (size_t i = 0; i < byteLength; ++i)
-        address[i] = bytes[isLittleEndian ? i : byteLength - 1 - i];
+    // ToInt32(value); the high bytes (5/6-byte widths) are ToInt32(Math.floor(value * 2 ** -32)).
+    uint64_t bits = JSC::toUInt32(number) | static_cast<uint64_t>(JSC::toUInt32(std::floor(number / 4294967296.0))) << 32;
+    bufferVarWidthStore<isLittleEndian>(static_cast<uint8_t*>(view->vector()) + *checkedOffset, byteLength, bits);
     return JSValue::encode(jsNumber(*checkedOffset + byteLength));
+}
+
+template<bool isSigned, bool isLittleEndian>
+static ALWAYS_INLINE JSC::EncodedJSValue bufferWriteVarWidth(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame)
+{
+    JSValue value = callFrame->argument(0);
+    JSValue offset = callFrame->argument(1);
+    auto bytes = bufferVarWidthBytes(callFrame->thisValue(), offset, callFrame->argument(2));
+    if (bytes.empty() || !value.isAnyInt() || bufferVarWidthInteger<isSigned>(value.asAnyInt(), bytes.size()) != value.asAnyInt()) [[unlikely]]
+        return bufferWriteVarWidthSlow<isSigned, isLittleEndian>(lexicalGlobalObject, callFrame);
+    bufferVarWidthStore<isLittleEndian>(bytes.data(), bytes.size(), value.asAnyInt());
+    return JSValue::encode(jsNumber(offset.asUInt32() + bytes.size()));
 }
 
 } // namespace
@@ -4136,7 +4208,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
     }
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
+    auto* uint8Array = createFixedLengthView(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -4144,6 +4216,13 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
     }
 
     RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
+}
+
+// setFromTypedArray() converts one element at a time. `source` has at least as many as `target`.
+template<typename Element>
+static void copyLowBytes(JSC::JSUint8Array* target, JSC::JSArrayBufferView* source)
+{
+    std::copy_n(static_cast<const Element*>(source->vector()), target->length(), target->typedVector());
 }
 
 static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlobalObject, JSValue newTarget, ArgList args)
@@ -4207,7 +4286,11 @@ static JSC::EncodedJSValue createJSBufferFromJS(JSC::JSGlobalObject* lexicalGlob
             }
             auto* uint8Array = createUninitializedBuffer(lexicalGlobalObject, byteLength);
             RETURN_IF_EXCEPTION(throwScope, {});
-            if (byteLength) {
+            if (type == Uint16ArrayType || type == Int16ArrayType)
+                copyLowBytes<uint16_t>(uint8Array, view);
+            else if (type == Uint32ArrayType || type == Int32ArrayType)
+                copyLowBytes<uint32_t>(uint8Array, view);
+            else if (byteLength) {
                 uint8Array->setFromTypedArray(lexicalGlobalObject, 0, view, 0, byteLength, CopyType::LeftToRight);
                 RETURN_IF_EXCEPTION(throwScope, {});
             }
@@ -4263,8 +4346,7 @@ static NEVER_INLINE void warnIfUserCodeCallsConstructor(Zig::GlobalObject* globa
             shouldWarn = true;
             return IterationStatus::Done;
         }
-        auto url = visitor->sourceURL();
-        shouldWarn = !(url.contains("/node_modules/"_s) || url.contains("\\node_modules\\"_s) || url.contains("/node_modules\\"_s) || url.contains("\\node_modules/"_s));
+        shouldWarn = !Bun::isPathInsideNodeModules(visitor->sourceURL());
         return IterationStatus::Done;
     });
     if (!shouldWarn)

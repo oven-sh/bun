@@ -56,6 +56,9 @@ void willRequireWithESMDisabled(Zig::GlobalObject*, const String& key, const Str
 void willRequireESModule(Zig::GlobalObject*, JSC::JSModuleLoader*, const JSC::Identifier& key, JSCommonJSModule* requirer, ParsedModules&);
 void didFindESModuleInRequireCache(Zig::GlobalObject*, JSCommonJSModule*);
 
+// Adds "in ES module scope" to what a required ES module threw.
+void explainMissingCommonJSGlobal(Zig::GlobalObject*, JSC::ErrorInstance*);
+
 // The value that both import and require() give.
 JSC::JSValue shareImportedJSONWithRequire(Zig::GlobalObject*, JSModuleGraph*, const String& key, JSC::JSValue parsed);
 
@@ -67,6 +70,17 @@ WTF::URL prepareVMDefaultLoaderImport(Zig::GlobalObject*, const WTF::URL& referr
 // Until the module has loaded, a read of what it does not export yet warns.
 void didRequireInCycle(Zig::GlobalObject*, JSCommonJSModule*);
 void didLoadModuleInCycle(Zig::GlobalObject*, JSCommonJSModule*);
+
+// Adds the names that only the text of a CommonJS module has.
+void addStaticExportNames(Zig::GlobalObject*, WTF::String path, const JSC::SourceCode& loaded, JSC::JSValue exports, WTF::Vector<JSC::Identifier, 4>& names, JSC::MarkedArgumentBuffer& values);
+
+// False if a hook or a plugin may supply the text of a module.
+bool loadsTextFromDisk(Zig::GlobalObject*);
+
+void throwIfUnknownDataURLFormat(Zig::GlobalObject*, const WTF::String& url);
+
+// Undefined leaves the request to the resolver.
+JSC::JSValue resolveImportMetaAsNode(Zig::GlobalObject*, const WTF::String& specifier, const WTF::String& url, JSC::JSValue parent);
 
 // --pending-deprecation
 void emitModuleParentDeprecationWarning(Zig::GlobalObject*);

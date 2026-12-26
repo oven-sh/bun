@@ -248,7 +248,9 @@ interface Body {
   /** With where the frame has the string of each variable. */
   appends?: Appends & { slots: Map<Reg, Line> };
   /** The call whose result this is inlined for, if that is owned, and whether it may use the region. */
-  owner?: { site: Site; takes: boolean };
+  owner?: { site: Site; takes: boolean; planned: Site };
+  /** The first that a call of the current instruction has. */
+  note?: number;
 
   /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
   methods: Map<Reg, { code: string; key: Value; isLeft: boolean; isGuess?: boolean }>;
@@ -688,6 +690,7 @@ export class PartEmitter {
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
     const isBusy = this.#hasHot && this.flow.blocks.some(b => this.#isBusy(b));
     const request = pays ? requestOf(BUDGETS[+isBusy], comparer, this.#hints) : undefined;
+    for (const [line, bounds] of this.ledger.lifetimes) this.lines[line] += " " + bounds.join(" ");
     return { text: this.lines.join("\n") + "\n\n", request };
   }
   get flow() {
@@ -896,6 +899,7 @@ export class PartEmitter {
       if (this.#body.appends) this.#share(this.#body.appends.shares.get(i));
       this.#body.copy!.steps?.push([this.lines.length, i]);
       if (storage && n === b.instrs.length - 1) this.#leave(storage, i);
+      const note = (this.#body.note = this.notes.length);
       this.#instr = i;
       const result = this.#census ? this.#counted(i, n) : this.#result(i, n);
       if (i.type && result?.line && result.rep === "V")
@@ -903,6 +907,7 @@ export class PartEmitter {
       this.#body.copy!.steps?.push([this.lines.length]);
       if (result && i.guards?.result) this.#guardResult(result, i.guards.result, i.dst);
       if (result) this.#define(i.dst, result);
+      if (note < this.notes.length) storage?.steps.push([(i as IrInstr).index, note, this.notes.length]);
     }
     if (this.#added.length) throw new Error("a store to a struct is still waiting");
   }
@@ -1000,7 +1005,7 @@ export class PartEmitter {
     this.ledger.hasSlots ||= !call && !!flow.slots.size;
     this.#body.copy = this.ledger.open(idOf(flow.lowering.fn), this.lines.length, plan, call?.outer.copy);
     if (!sites.size || this.around.without.includes("ownership")) return;
-    const storage = (this.#body.storage = new Storage(blocks, sites));
+    const storage = (this.#body.storage = new Storage(blocks, sites, this.notes.length));
     const pins = new Set(sites.values().flatMap(site => (!site.needsRegion && site.pins) || []));
     for (const b of pins.size ? blocks : []) for (const i of b.instrs) if (pins.has(i.dst)) this.#pinned.add(i.site);
     for (const site of this.around.checks ? sites.values() : [])
@@ -1052,6 +1057,16 @@ export class PartEmitter {
     const { storage, copy } = this.#body;
     copy!.end = this.lines.length;
     if (storage && !storage.isUsed) for (const n of storage.lines) this.lines[n] = "Const i 0";
+    for (const [line, site, since] of storage?.slots ?? [])
+      this.ledger.lifetimes.set(line, storage!.lifetimeOf(site, since, this.notes.length));
+  }
+  /** For the result of the current instruction. The site that owns it may be that of an inlined call. */
+  #ownedSlot(size: number) {
+    let [body, site] = [this.#body, this.#owned!];
+    while (site.home === "caller") [site, body] = [body.owner!.planned, body.call!.outer];
+    const line = this.#line(`Slot ${size} 0`);
+    if (site.needed && !FINDS_DANGLING) body.storage!.slots.push([line, site, this.#body.note!]);
+    return line;
   }
   get #owned() {
     return this.#body.storage?.siteOf(this.#instr);
@@ -1129,7 +1144,7 @@ export class PartEmitter {
       if (!this.#isWarm) slowly();
       else this.#either("v", need => need(this.#is(this.#load(this.#state("is_overdue"), 0), 0)), slowly);
     }
-    let at = box ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size)) : this.#line(`Slot ${size}`);
+    let at = box ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size)) : this.#ownedSlot(size);
     if (FINDS_DANGLING && !box && !isBare) at = this.#stub("lend_frame", at, this.#int(size));
     const isCell = FRAMED[name] === 8;
     const tag = isCell ? TAG.cell : name === "closure" ? TAG.function : TAG[name as "object" | "array"];
@@ -3833,6 +3848,7 @@ export class PartEmitter {
               ? { ...site, home: "frame", mayGoRound: this.#mayGoRound }
               : site,
           takes: this.#body.storage!.takers.has(this.#instr),
+          planned: site,
         }
       : undefined;
     const body: Body = (this.#body = { ...this.#bodyOf(flow, count), call, owner, generator });

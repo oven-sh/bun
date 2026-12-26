@@ -65,7 +65,7 @@ const KINDS: Record<string, string> = {
 };
 function kindOf(line: Line): string {
   const op = line[0] as string;
-  if (typeof line[1] === "string") return line[1];
+  if (typeof line[1] === "string") return line[1][0];
   if (WORD_OPERATION.test(op)) return op.startsWith("Narrow") ? "w" : "i";
   if (isLoad(line) || COMPARISON.test(op)) return "w";
   if (op === "BitwiseCast") return kindOf(line[1] as Line) === "d" ? "i" : "d";

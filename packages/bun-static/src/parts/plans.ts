@@ -57,6 +57,8 @@ export interface Lot {
   loop?: number;
   box?: Site["box"];
   pins?: Reg[];
+  /** Of one in a frame: the registers that may lead to it. */
+  holders?: Reg[];
   /** In a ring of tail calls. */
   mayGoRound?: boolean;
   /** Its bit among the offers of the function. */
@@ -267,6 +269,7 @@ export class Planner {
     else if (isSingle && BOXED.test(maker) && !summary.returned.size && body.boxes < MAX_BOXES)
       [lot.home, lot.box] = ["coroutine", { slot: body.boxes++, drops: dropsOf(walk, instr) }];
     else ((walk.at = instr), walk.fail("held in a suspension"));
+    if (lot.home === "frame") lot.holders = [...walk.holds.keys()];
     return lot;
   }
 
@@ -374,7 +377,8 @@ export class Planner {
   }
 }
 function siteOf(lots: Lot[]): Site {
-  const [{ kind, maker, loop, instr }] = lots;
+  const [{ kind, maker, loop, instr, body }] = lots;
+  const holders = lots.every(lot => lot.holders) ? lots.flatMap(lot => lot.holders!) : undefined;
   return {
     index: instr.index,
     kind: KINDS[kind] ?? "other",
@@ -386,6 +390,7 @@ function siteOf(lots: Lot[]): Site {
     grows: lots.some(lot => lot.summary.grows),
     isPruned: lots.some(lot => lot.summary.isPruned) || undefined,
     box: lots[0].box,
+    needed: holders && body.rangesWith(holders, instr),
     mayGoRound: lots.some(lot => lot.mayGoRound) || undefined,
     pins: lots.some(lot => lot.pins) ? lots.flatMap(lot => lot.pins ?? []) : undefined,
   };

@@ -68,6 +68,7 @@ import {
   shr,
   signed,
   slot,
+  slotOf,
   sub,
   threw,
   toDouble,
@@ -75,6 +76,7 @@ import {
   umod,
   unlikely,
   unsigned,
+  using,
   variable,
   when,
   wordsOf,
@@ -1309,7 +1311,7 @@ export class Emitter {
     const size = layout.size + extra;
     const inFrame = plan.values.has(c) || this.ownership.onStack.has(this.instr);
     if (!inFrame && size > RUNTIME.MAX_SMALL) throw new TooWide("unsupported: an object of more than 8 KB");
-    const p = inFrame ? slot(`${this.instr.id} ${c.id}`, size) : variable("new");
+    const p = inFrame ? this.ownSlot(`${c.id}`, size) : variable("new");
     const o = pointerTo(c, p);
     // Making its table may collect.
     if (layout.table > 0 && filled.some(key => c.fields.get(key)?.external)) filled = [];
@@ -1329,6 +1331,14 @@ export class Emitter {
         .map(f => store(this.fieldPlace(o, f), c.has(f.key) ? zero(plan.fieldRep(f)) : as(HOLE, plan.fieldRep(f)))),
       body(o),
     ];
+  }
+  /** The latest instruction that has asked for a slot. */
+  #withSlot?: Instr;
+  /** Room in the frame for the current instruction, and for as long as that holds an object on the stack. */
+  protected ownSlot(name: string, size: number) {
+    const [{ ownership }, i] = [this, (this.#withSlot = this.instr)];
+    const isNeverDropped = ownership.onStack.has(i) && !ownership.isOwned(i);
+    return isNeverDropped ? slot(`${i.id} ${name}`, size) : slotOf(i.id, name, size);
   }
   protected instantiate(c: Class, _prototype: object, body: (o: Value) => Code): Code {
     return this.allocate(c, body);
@@ -2248,12 +2258,16 @@ export class Emitter {
   protected block(b: Block, integers: Integers): Code {
     const { ownership } = this;
     const held = (this.held = new Set([...ownership.liveIn.get(b)!].filter(v => ownership.isOwned(v))));
+    const heldOnStack = () => (held.size ? [...held].filter(v => ownership.onStack.has(v)).map(v => v.id) : []);
+    let inUse = heldOnStack();
     const code: Code[] = [
       label(this.#label(b)),
+      inUse.length > 0 && using(inUse),
       this.#turns?.starts.has(b) && this.#endTurn(this.#turns.starts.get(b)!),
     ];
     for (const i of b.instrs.slice(0, b.length)) {
       this.instr = i;
+      const [ids, start] = [heldOnStack(), code.push(undefined) - 1];
       const live = i.liveAfter;
       const isBorrowed = (v: Instr) =>
         i.args.some((a, n) => !ownership.consumes(i, n) && ownership.needs(a).includes(v));
@@ -2280,8 +2294,10 @@ export class Emitter {
       if (runs) code.push(atFrame(-1, false));
       if (ownership.isOwned(i)) held.add(i);
       if (!isNever(i.type)) for (const v of held) if (!live.has(v) && held.delete(v)) code.push(this.drop(v));
+      if (this.#withSlot === i) ids.push(i.id);
+      if (ids.length + inUse.length) code[start] = using((inUse = ids));
     }
-    return [code, this.#unreachable()];
+    return [code, inUse.length > 0 && using([]), this.#unreachable()];
   }
   /** The collector may end a recursion of the program early. See recursion.h. */
   #lacksStack(needed = 0, mayEndEarly = false) {

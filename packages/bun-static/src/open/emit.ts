@@ -937,7 +937,7 @@ export class OpenEmitter extends Emitter {
           ? and(this.isKind(callee, "function"), eq(half(f, 20), this.#infoOf(closure)))
           : eq(f, this.image.address(c.singleton)),
       );
-      const list = slot(`guessed ${this.instr.id}`, 8 * Math.max(args.length, 1));
+      const list = this.ownSlot("guessed", 8 * Math.max(args.length, 1));
       return when(
         n ? isIt : likely(isIt),
         [

@@ -61,6 +61,11 @@ export const forecast = {
       typeof key === "number" ? calleeOf(flow, i, i.node.callee?.property?.name) : ofAccess(flow, i as IrInstr, key);
     return facts && { ...NO_FACTS, ...facts };
   },
+  /** The `f` of `f.call()` or `f.apply()`. */
+  forwardedBy(flow: Flow, call: RegInstr): Facts | undefined {
+    const target = calleeOf(flow, call);
+    return target && { ...NO_FACTS, ...target };
+  },
   callersOf: (id: number) => heatOf(id)?.callers || Infinity,
   seemsToCall: (flow: Flow, call: RegInstr, id: number) => targetOf(predictionFor(flow, call))?.callee === id,
   areObjects(flow: Flow, i: RegInstr) {

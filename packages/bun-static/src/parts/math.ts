@@ -114,6 +114,8 @@ function ofNumbers(w: Writer, code: string, args: Value[]): ((need: Need) => Val
       return { type: INT, rep: "I", line: w.op("SExt32", w.op(OF_BITS[code][0], x, y)) };
     };
 }
+export const hasFormula = (code: string, count: number) =>
+  FORMULAS.has(code) && !!ofNumbers(undefined!, code, Array(count));
 /** The fast path of a call of that built-in, if it has one. */
 export function formulaOf(w: Writer, code: string, args: Value[]): ((need: Need) => Line) | undefined {
   const compute = FORMULAS.has(code) && args.every(v => v.type & NUMBER) && ofNumbers(w, code, args);

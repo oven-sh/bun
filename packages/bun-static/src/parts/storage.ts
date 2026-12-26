@@ -41,6 +41,8 @@ export class Storage {
   slots: [line: number, site: Site, since: number][] = [];
   /** The index of each instruction that is emitted, with the notes of its calls. */
   steps: [index: number, from: number, to: number][] = [];
+  /** The indices of the instructions that stretches lead to. */
+  exits: number[] = [];
   #repeated?: Set<Block>;
 
   /** The blocks are in reverse postorder. */
@@ -65,6 +67,9 @@ export class Storage {
       bounds.at(-1) === from ? (bounds[bounds.length - 1] = to) : bounds.push(from, to);
     }
     return [...bounds, end];
+  }
+  isNeededAtExit({ needed, index: maker }: Site) {
+    return this.exits.some(exit => exit !== maker && needed?.some(([first, last]) => first <= exit && exit < last));
   }
   /** It errs on the side of yes. */
   isRepeated(b: Block) {

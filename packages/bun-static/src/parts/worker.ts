@@ -372,7 +372,8 @@ function lower(from: number, to: number) {
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
-  const shelf = newShelf((setup.isSmall || setup.guessesHeat) && (!profile || setup.hasFloor) && !part.isSystem);
+  const guesses = (setup.isSmall || setup.guessesHeat || !!profile) && !part.isSystem;
+  const shelf = newShelf(guesses && (!profile || setup.hasFloor), guesses);
   const survey = guessesHeat(part) ? new Survey() : undefined;
   const sightings: Sighting[] = [];
   // The early ones do not wait for the facts, and only the last wait for the plans.
@@ -470,9 +471,9 @@ function consult(id: number) {
     );
   });
 }
-function otherFunction(id: number) {
+function otherFunction(id: number, maxSize = MAX_INLINED_SOURCE) {
   const found = consult(id);
-  if (found && found.fn.size < MAX_INLINED_SOURCE) return (found.flow ??= takeFlow(id));
+  if (found && found.fn.size < maxSize) return (found.flow ??= takeFlow(id));
 }
 
 /** As if each block had its group, but were cold. */

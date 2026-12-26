@@ -208,6 +208,32 @@ describe.concurrent.skipIf(!hasTier || isASAN)("no node is kept", () => {
       loops.map(body => helpers + main("attempt@(id)", use + body)),
     );
   }, 600_000);
+
+  test.each([
+    ["is gone at its end", "const o = pair@(queue, id); sum += o.from.id + o.size.depth; add@(queue, node@(id));"],
+    ["outlasts it", "const o = flat@(queue, id); add@(queue, { id, next@: null }); sum += weigh@(o);"],
+  ])(
+    "by an object of the frame that a stretch makes no more, and that %s",
+    (_, use) => {
+      // The stretch fails once, so the usual code runs for a while.
+      const helpers = `class Size@ { constructor(id) { if (id === 5000) kept.push(id); this.depth = id & 1; } }
+      function pair@(queue, id) { return { from: queue.head, size: new Size@(id) }; }
+      function flat@(queue, id) { return { from: queue.head, depth: new Size@(id).depth }; }
+      function node@(id) { return { id: new Size@(id).depth, next@: null }; }
+      function weigh@(o) { return o.depth > 9 ? weigh@(o) + 1 : (o.depth++, o.from.id); }
+      function add@(queue, node) { (queue.tail = queue.tail.next@ = node), (queue.head = queue.head.next@); }
+      function queue@() { const queue = { head: node@(one), tail: null }; return (queue.tail = queue.head), kept.push(queue), queue; }
+      const first@ = queue@();`;
+      const rounds = (body: string) => `function main@() {
+        let sum = 0;
+        for (let id = 0, queue = first@; id < 10_000_000; id++) { ${body} }
+        return sum;
+      }`;
+      const step = `function step@(queue, id) { let sum = id < 0 ? step@(queue, 0) + step@(queue, 1) : 0; ${use} return sum; }`;
+      return expectNoLeak("sealed", [helpers + rounds(use), helpers + step + rounds("sum += step@(queue, id);")]);
+    },
+    600_000,
+  );
 });
 
 test.concurrent.skipIf(!hasTier).each(["closed", "open"] as const)(

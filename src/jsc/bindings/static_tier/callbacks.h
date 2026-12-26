@@ -109,8 +109,8 @@ template<u32 n> OUTLINE V walk_with_new_closure(SIX) {
   });
   TAIL walk_unexpectedly<n>(f, self, FIRST(n));
 }
-template<u32 n> static V lend_to_walk(SIX) {
-  if (UNLIKELY(!is_right_guess(f, self))) TAIL walk_with_new_closure<n>(f, self, a, b, c, d);
+// Its frame has only the closure. A saved register would need padding, in which an earlier call may have left an address.
+template<u32 n> OUTLINE V walk_with_lent_closure(SIX) {
   V result;
   {
     u32 given = n + ((PartInfo*)a)->captures;
@@ -122,5 +122,9 @@ template<u32 n> static V lend_to_walk(SIX) {
   }
   PROPAGATE;
   return result;
+}
+template<u32 n> static V lend_to_walk(SIX) {
+  if (UNLIKELY(!is_right_guess(f, self))) TAIL walk_with_new_closure<n>(f, self, a, b, c, d);
+  TAIL walk_with_lent_closure<n>(f, self, a, b, c, d);
 }
 constexpr auto part_walk1 = guessed_walk<1>, part_walk2 = guessed_walk<2>, part_lend_to_walk1 = lend_to_walk<1>, part_lend_to_walk2 = lend_to_walk<2>;

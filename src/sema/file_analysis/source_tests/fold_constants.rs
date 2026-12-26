@@ -1474,6 +1474,27 @@ fn initialized_reads() {
 }
 
 #[test]
+fn reads_above_a_declaration_find_its_constant_outside_the_dead_zone() {
+    let cases = [
+        ("function g() { v(X); } const X = 'a';", true),
+        ("function g() { v(X); } let X = 'a';", true),
+        ("class C { m() { v(X); } } const X = 'a' + 'b';", true),
+        ("function g() { v(X); } var X = 'a';", false),
+        ("function g() { v(X); } let X = 'a'; X = 'b';", false),
+        ("function g() { v(X); } const X = f();", false),
+        ("function g() { v(X); } const { X } = { X: 'a' };", false),
+    ];
+    for (text, is_constant) in cases {
+        analyzed("a.mjs", text, |s| {
+            let decisions = &s.analysis.decisions;
+            let found = decisions.constant_outside_dead_zone(probe(s));
+            assert_eq!(found.is_some(), is_constant, "{text}");
+            assert_eq!(constant(s, probe(s)), FoldedValue::Unknown, "{text}");
+        });
+    }
+}
+
+#[test]
 fn reads_that_bun_run_replaces_check_nothing() {
     for &(path, text, expected) in REPLACED_READS {
         folded(path, text, Fold::MINIFIED, |s| {

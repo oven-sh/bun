@@ -1,3 +1,4 @@
+// Runs alone: it judges by the memory that a check holds.
 import { afterAll, expect, test } from "bun:test";
 import { bunExe, isASAN, isDebug, runCommandMaxRSS, tempDir } from "harness";
 import { endChildren, longLimit } from "../children";

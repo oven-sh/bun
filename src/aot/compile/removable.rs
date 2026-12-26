@@ -185,6 +185,7 @@ pub(crate) struct Removable<'a, 's> {
     parents_above_long_chains: RefCell<FxHashMap<ExprId, Parent>>,
     is_value_taken: Cell<bool>,
     is_below_void: Cell<bool>,
+    has_class_that_may_throw: Cell<bool>,
 }
 
 impl<'a, 's> Removable<'a, 's> {
@@ -220,6 +221,7 @@ impl<'a, 's> Removable<'a, 's> {
             parents_above_long_chains: RefCell::default(),
             is_value_taken: Cell::new(false),
             is_below_void: Cell::new(false),
+            has_class_that_may_throw: Cell::new(false),
         }
     }
 
@@ -237,11 +239,17 @@ impl<'a, 's> Removable<'a, 's> {
         answer
     }
 
-    fn below_void<T>(&self, ask: impl FnOnce() -> T) -> T {
-        let before = self.is_below_void.replace(true);
+    /// `void` leaves out a read of a name that has no value yet. It leaves out nothing if a class
+    /// below it extends a value or converts a key: see `can_skip_evaluating` in the parser.
+    fn below_void(&self, ask: impl Fn() -> bool) -> bool {
+        if self.is_below_void.get() {
+            return ask();
+        }
+        self.has_class_that_may_throw.set(false);
+        self.is_below_void.set(true);
         let answer = ask();
-        self.is_below_void.set(before);
-        answer
+        self.is_below_void.set(false);
+        answer && (!self.has_class_that_may_throw.get() || ask())
     }
 
     fn may_run_before(&self, modules: &ModuleGraph, file: FileId, exporter: FileId) -> bool {
@@ -378,6 +386,9 @@ impl<'a, 's> Removable<'a, 's> {
         let mut checks = ClassChecks::default();
         if node.flags.contains(Flags::AMBIENT) {
             return Some(checks);
+        }
+        if node.extends.is_some() {
+            self.has_class_that_may_throw.set(true);
         }
         if self.has_decorator(node.modifiers)
             || !node.other_extends.is_empty()
@@ -622,14 +633,19 @@ impl<'a, 's> Removable<'a, 's> {
             }
             PropKey::Computed(key) => hir.skip_type_assertions(key),
         };
+        let is_reference = matches!(hir[key].kind, ExprKind::Ident(_) | ExprKind::Dot { .. });
         if let Some(literal) = self.literal(key) {
+            if !(self.analysis.decisions).is_constant_under_minify_syntax(hir, key)
+                && self.find_enum_member(key).is_none()
+            {
+                self.has_class_that_may_throw.set(true);
+            }
             let may_be_prototype = literal == Primitive::String
                 && self
                     .find_string(key)
                     .is_none_or(|text| text == known::prototype);
             return (!is_static || !may_be_prototype).then_some(false);
         }
-        let is_reference = matches!(hir[key].kind, ExprKind::Ident(_) | ExprKind::Dot { .. });
         if !is_reference || !self.stored_value(key) {
             return None;
         }

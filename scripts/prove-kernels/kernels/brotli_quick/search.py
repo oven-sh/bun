@@ -16,6 +16,7 @@ from .world import CHUNK, PATH_END, ROUNDS, TABLES, WORD, Step, down, least, loc
 from .world import PATHS, PICKS, SCRATCH, SOURCE, overlapping, provided, signed, up, wide
 
 WALKERS = ["chunk", "limit", *(f"{a}{b}" for a in ("bounds", "rounds") for b in range(6)), "state", "scratch"]
+WALKERS += ["dictionary_end"]
 spare = lambda bits: wide((1 << bits) + 31) << 34
 
 
@@ -78,7 +79,7 @@ class Indexing(Step):
     def filtered(self, s, chunk, length, count):
         def holds(it):
             here, there = self.w.get(s, "here", it), self.w.get(s, "there", it)
-            is_near = And(ULE(here, length), ULE(here - there, least(self.w.max_backward, chunk + here - 16)))
+            is_near = And(ULE(here, length), ULE(here - there, least(self.w.reach, chunk + here - 16)))
             return Implies(ULT(it, resized(count)), And(self.w.have(s, "here there", it), is_near))
 
         return self.w.each(s, "here there", holds)
@@ -92,7 +93,7 @@ class Indexing(Step):
 
 
 class Index(Indexing):
-    members, writes, instances = ["sources"], ["sources", "valid", *TABLES[2:]], 3
+    members, writes, instances = ["sources"], ["sources", "valid", *TABLES[3:]], 3
 
     @property
     def options(self):
@@ -309,7 +310,7 @@ class Filter(Indexing):
     members = writes = Pick.members
 
     def pre(self, s, a):
-        facts = {"count": And(ULE(a.count, PICKS), self.w.radius != 0)}
+        facts = {"count": And(ULE(a.count, PICKS), Or(self.w.radius != 0, self.w.dictionary_end != 0))}
         return facts | self.chunk(a.at, a.length) | self.swapped(s, a.base, a.length, a.count, 63)
 
     def post(self, s, a, new, result):
@@ -349,7 +350,7 @@ class Compare(Indexing):
 
 
 class StartTables(Step):
-    writes = [it for it in TABLES if it != "seams"]
+    writes = [it for it in TABLES if it not in ("prepared", "seams")]
     sets = ["state.table_bits", "state.flags", *writes, *(f"special {it}" for it in writes)]
 
     def post(self, s, a, new, result):
@@ -382,12 +383,23 @@ class IndexAll(Indexing):
         ]
 
 
+class Prepare(Indexing):
+    members, writes = Pick.members, ["picks", "prepared"]
+
+    def pre(self, s, a):
+        return self.chunk(a.at, a.length) | {"dictionary": self.w.dictionary_end != 0}
+
+    def cuts(self, a):
+        return [Loop("i < kFirstNode + count", lambda s: {"i": order(16, s["i"], PICKS + 16)}, up("i"))]
+
+
 class BrotliQuickIndex(Indexing):
-    writes, sets = IndexAll.writes, IndexAll.sets
+    writes = [*IndexAll.writes, "prepared"]
+    sets = [*IndexAll.sets, "state.is_prepared", "prepared", "special prepared"]
 
     def tables(self, a, old, state):
         tables = Or(state.table_bits == 0, And(*self.w.tables(a, state).values()))
-        return {"tables": tables, "flags": state.flags | 40 == old.flags | 40}
+        return {"tables": tables, "flags": state.flags | 40 == old.flags | 40} | self.w.prepared(a, state)
 
     def pre(self, s, a):
         facts = {"range": And(order(32, a.at, WORD), order(80, self.w.size), ULE(a.end, self.w.size - 80))}
@@ -408,8 +420,9 @@ class BrotliQuickIndex(Indexing):
 class Walking(Indexing):
     members = ["sources", "found", "equal_before", "probes", "reaches"]
     structs = {"rounds": (48, 8, {f"it{it}": (8 * it, 8) for it in range(6)}), "trust": (4, 4, {"it": (0, 4)})}
-    structs["all"] = (128, 8, {a: (8 * b, 8) for b, a in enumerate(WALKERS)})
-    pointers, long = {"all.chunk": "bytes", "all.scratch": "valid"}, ["all.state"]
+    structs["all"] = (136, 8, {a: (8 * b, 8) for b, a in enumerate(WALKERS)})
+    pointers = {"all.chunk": "bytes", "all.scratch": "valid"}
+    long = ["all.state", "all.dictionary_end", "dictionary_end"]
     # Of which it changes one cell.
     slots = []
 
@@ -453,7 +466,7 @@ class Walking(Indexing):
         """Cuts for the loop, in which the walkers start at `last` or before."""
 
         def invariant(s, step=0):
-            _, _, *all_, _, _ = s.lanes("all", 8)
+            _, _, *all_, _, _, _ = s.lanes("all", 8)
             facts, round_ = {"last": ULE(last(s), CHUNK)}, s["round"]
             for it, (at, bound, rounds) in enumerate(zip(s.lanes("at", 8), all_, all_[6:])):
                 is_short = And(ULE(round_ + bound + step, 682 + at + 1), Or(step == 1, ULE(at, bound)))
@@ -517,18 +530,16 @@ class GoFar(Walking):
         return [Loop("while (Zeros(", is_in, up("at"))]
 
 
-class Walk(Walking):
-    writes = [*Walking.members, "valid"]
-    sets = [*GoFar.sets, *(f"rounds.it{it}" for it in range(6))]
-    this = "rounds"
+class PreferFavorite(Walking):
+    writes, sets = Continue.writes, ["state.trust"]
 
     def pre(self, s, a):
-        facts = {"range": And(a.length == a.chunk_size, ULE(a.first, a.length), ULE(a.limit, a.length + 32))}
+        facts = {"range": And(a.length == a.chunk_size, ULE(a.first, a.length))}
         facts["reach"] = ULE(a.reach, least(a.chunk - 31, self.w.reach))
         return self.chunk(a.chunk, a.length) | facts | self.indexed(s, a.chunk, a.length)
 
     def post(self, s, a, new, result):
-        return self.walked(s, a.chunk, a.length, new.rounds) | self.padded(s, a.chunk, a.length)
+        return self.padded(s, a.chunk, a.length)
 
     def cuts(self, a):
         padded, length = lambda s: self.padded(s, a.chunk, a.length), wide(a.length)
@@ -538,8 +549,23 @@ class Walk(Walking):
         return [
             Loop("i < length + 64;", padding, up("i")),
             Loop("i += 256)", lambda s: {"i": ULT(s["i"], WORD)} | padded(s), up("i")),
-            *self.rounds(a.chunk, a.length, lambda s: length, padded),
         ]
+
+
+class Walk(Walking):
+    writes = [*Walking.members, "valid"]
+    sets = [*GoFar.sets, *(f"rounds.it{it}" for it in range(6))]
+    this = "rounds"
+
+    def pre(self, s, a):
+        facts = {"range": And(a.length == a.chunk_size, ULE(a.first, a.length), ULE(a.limit, a.length + 32))}
+        return self.chunk(a.chunk, a.length) | facts | self.padded(s, a.chunk, a.length)
+
+    def post(self, s, a, new, result):
+        return self.walked(s, a.chunk, a.length, new.rounds) | self.padded(s, a.chunk, a.length)
+
+    def cuts(self, a):
+        return self.rounds(a.chunk, a.length, lambda s: wide(a.length), lambda s: self.padded(s, a.chunk, a.length))
 
 
 class GoFarInList(Walking):
@@ -784,7 +810,7 @@ class Choose(LookBack):
 
 
 class Measure(Compare, LookBack):
-    writes = [*Compare.writes, "distances"]
+    writes, long = [*Compare.writes, "distances"], ["sources_end"]
 
     def pre(self, s, a):
         is_in = And(order(a.chunk_size, a.limit, a.chunk_size + 32), ULE(a.chunk + a.limit + 80, self.w.size))
@@ -818,6 +844,70 @@ class Measure(Compare, LookBack):
             Loop("first += 64)", outer, up("first"), defined=["last"]),
             Loop("i += kLanes16)", inner, up("i"), defined=["go_on"]),
             Loop("go_on &= go_on - 1)", lambda s: marked(s, s["first"] + 64), down("go_on"), defined=["last"]),
+        ]
+
+
+class LookUpPrepared(Measure):
+    writes = [*Pick.members, *Measure.writes]
+
+    def pre(self, s, a):
+        is_in = And(order(a.length, a.limit, a.length + 32), ULE(a.at + a.limit + 80, self.w.size))
+        facts = {"range": And(a.length == a.chunk_size, is_in, ULE(a.skims, 1))} | self.chunk(a.at, a.length)
+        return facts | {"dictionary": self.w.dictionary_end != 0, "table": UGE(a.prepared, 4 << self.w.prepared_bits)}
+
+    def post(self, s, a, new, result):
+        return {"count": order(16, result, PICKS + 16)} | self.nodes(s, a, result, first=16)
+
+    def cuts(self, a):
+        def looking(s):
+            facts = {"i": order(16, s["i"], PICKS + 16)}
+            return facts | self.w.all_(s, "steps", lambda it: ULT(it - 16, resized(s["i"]) - 16))
+
+        keeping = lambda s: {"kept": order(16, s["kept"], s["i"], s["count"])} | self.nodes(s, a, s["count"], first=16)
+        return [
+            Cut("i < kFirstNode + picked", lambda s: self.picked(s, a.at, a.length, resized(s["picked"]) + 8)),
+            Loop("i < kFirstNode + picked", looking, up("i")),
+            Loop("i < count; ++i", keeping, up("i"), defined=["kept"]),
+        ]
+
+
+class Covered(Step):
+    def pre(self, s, a):
+        are_set = lambda name: self.w.all_(s, name, lambda it: order(16, it, a.count - 1))
+        return {"count": order(16, a.count, PICKS + 16)} | are_set("starts") | are_set("ends")
+
+    def cuts(self, a):
+        invariant = lambda s: {"i": order(16, s["i"], s["count"])}
+        return [Loop("i < count;", invariant, up("i"), defined=["sum", "last"])]
+
+
+class CostOfWalk(Walking):
+    def pre(self, s, a):
+        is_in = And(ULE(a.start, a.length), order(a.end, a.stop, 4 * CHUNK), ULE(a.chunk + a.stop + 80, self.w.size))
+        return self.chunk(a.chunk, a.length) | {"range": is_in} | self.padded(s, a.chunk, a.length)
+
+    def cuts(self, a):
+        return [Loop("at <= last &&", lambda s: {"at": ULE(s["at"], 4 * CHUNK)}, up("at"), defined=["cost"])]
+
+
+class PreferPrepared(LookUpPrepared):
+    members, writes = ["sources"], [*LookUpPrepared.writes, "sources", "valid"]
+
+    def pre(self, s, a):
+        is_in = And(order(a.limit, a.stop, 4 * CHUNK), ULE(a.at + a.stop + 80, self.w.size))
+        return super().pre(s, a) | {"stop": is_in} | self.padded(s, a.at, a.length)
+
+    def post(self, s, a, new, result):
+        return self.padded(s, a.at, a.length)
+
+    def cuts(self, a):
+        padded = lambda s: self.padded(s, a.at, a.length)
+        covered = lambda s: {"covered": ULE(s["PreferPrepared.covered"], wide(a.length))}
+        outer = lambda s: {"k": order(16, s["k"], s["count"])} | covered(s) | padded(s)
+        inner = lambda s: {"i": And(s["i"] >= s["within"], ULE(s["i"], CHUNK + 8))} | padded(s)
+        return [
+            Loop("k < count; ++k", outer, up("k"), defined=["saved", "credit", "PreferPrepared.covered"]),
+            Loop("i < end; i += kLanes", inner, up("i"), defined=["saved"]),
         ]
 
 
@@ -1048,6 +1138,7 @@ class Missed(Matched):
 
 
 STEPS = [MatchEnd, Index, IndexSome, FindLandmarks, Pick, PickAny, Swap, TryRuns, Filter, Compare, StartTables]
-STEPS += [IndexAll, BrotliQuickIndex, Continue, GoFar, Walk]
+STEPS += [IndexAll, Prepare, BrotliQuickIndex, Continue, GoFar, PreferFavorite, Walk]
 STEPS += [GoFarInList, WalkList, DropWhatLeftTheWindow, LookBack, Choose, BitsInUse, OddBytes, Period, FindStride]
-STEPS += [Measure, Repeated, Cover, Stride, Matched, Shorter, Near, Missed]
+STEPS += [Measure, LookUpPrepared, Covered, CostOfWalk, PreferPrepared]
+STEPS += [Repeated, Cover, Stride, Matched, Shorter, Near, Missed]

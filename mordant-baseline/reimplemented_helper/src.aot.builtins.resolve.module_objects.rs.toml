@@ -1,2 +1,0 @@
-[bun_aot_builtins]
-"reimplemented_helper:src/aot/builtins/resolve/module_objects.rs" = 1

@@ -376,7 +376,7 @@ impl<'p, 's> Checker<'p, 's> {
         Some(Prop {
             name,
             flags: so_far.flags,
-            source: PropSource::Intersected(union, self.list_of(all)),
+            source: PropSource::Intersected(union, self.packed_list_of(all)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
         })
@@ -456,7 +456,7 @@ impl<'p, 's> Checker<'p, 's> {
         Some(Prop {
             name,
             flags,
-            source: PropSource::Intersected(union, self.list_of(all)),
+            source: PropSource::Intersected(union, self.packed_list_of(all)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
         })
@@ -935,7 +935,7 @@ impl<'p, 's> Checker<'p, 's> {
         Some(Prop {
             name,
             flags,
-            source: PropSource::Intersected(containing_type, self.list_of(prop_set)),
+            source: PropSource::Intersected(containing_type, self.packed_list_of(prop_set)),
             mapper: MapperId::IDENTITY,
             name_type: TypeId::UNRESOLVED,
         })

@@ -80,6 +80,7 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     pass.find_redeclared_commonjs_variables();
     pass.collect_dynamic_declarators();
     pass.collect_stores();
+    pass.bind_names_in_keys_of_decorated_classes();
     pass.resolve_exports();
     pass.resolve_entity_roots();
     pass.resolve_classic_jsx();
@@ -115,7 +116,8 @@ pub(super) fn compute_references(input: &mut RuntimeInput<'_, '_>, scopes: &Runt
     let mut redeclared = references.redeclared_commonjs_variables.iter();
     bound.runtime.may_name_own_require = import_meta.is_some()
         || named.any(names_require_or_own_path)
-        || redeclared.any(|it| it.1 == CommonJsVariable::Require);
+        || redeclared
+            .any(|it| matches!(it.1, CommonJsVariable::Require | CommonJsVariable::Module));
     let names_own_path = |&(_, binding): &(ExprId, Binding)| {
         matches!(
             binding,
@@ -182,19 +184,23 @@ fn find_arguments_variables(
         dynamic: DynamicScopes::default(),
         global_code: hir.global_code(),
     };
-    for scope in bound.scopes.iter() {
-        let Some(local) = bound.find_in_table(scope.locals, name) else {
-            continue;
-        };
-        let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
-        let Some(arguments @ Binding::Arguments(_)) = binding else {
-            continue;
-        };
-        for &decl in bound.symbols[local.idx()].decls.iter() {
-            if let Decl::Var(pat) | Decl::Require(pat) = decl
-                && declaration_kind(hir, bound, decl) == DeclarationKind::Var
-            {
-                variables.push((pat, arguments));
+    for (index, scope) in bound.scopes.iter().enumerate() {
+        let appended = scopes.appended_bindings.get(&(ScopeId(index as u32), name));
+        let locals = [
+            bound.find_in_table(scope.locals, name),
+            appended.map(|entry| entry.0),
+        ];
+        for local in locals.into_iter().flatten() {
+            let binding = lookup.local_binding(scope.kind, ScopeKind::Block, name, local);
+            let Some(arguments @ Binding::Arguments(_)) = binding else {
+                continue;
+            };
+            for &decl in bound.symbols[local.idx()].decls.iter() {
+                if let Decl::Var(pat) | Decl::Require(pat) = decl
+                    && declaration_kind(hir, bound, decl) == DeclarationKind::Var
+                {
+                    variables.push((pat, arguments));
+                }
             }
         }
     }

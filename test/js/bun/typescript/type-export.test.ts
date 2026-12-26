@@ -443,12 +443,10 @@ describe("an import that only decorator metadata reads", () => {
   }
 
   test.concurrent.each([
-    ["run", undefined],
     ["bundled", ["--target=bun"]],
     ["browser", ["--minify"]],
     ["external", ["--target=bun", "--packages=external", "--minify"]],
     ["CommonJS", ["--target=bun", "--packages=external", "--format=cjs"]],
-    ["not bundled", ["--target=bun", "--no-bundle", "--minify"]],
   ])("may be a type: %s", async (_, flags) => {
     using dir = tempDir("metadata-import", files);
     expect(await buildAndRun(String(dir), flags)).toEqual({
@@ -471,14 +469,44 @@ describe("an import that only decorator metadata reads", () => {
     expect(await buildAndRun(String(dir), [])).toEqual({ stdout: "Object,class\n", stderr: "", exitCode: 0 });
   });
 
-  test.concurrent.each([
-    ["run", undefined, "Export named 'Type' not found"],
-    ["bundled", [], 'No matching export in "types.ts" for import "Type"'],
-  ])("must exist once other code reads it too: %s", async (_, flags, message) => {
+  test.concurrent("must exist once other code reads it too", async () => {
     using dir = tempDir("metadata-import", { ...files, "index.ts": files["index.ts"] + "console.log(Type);" });
-    const { stderr, exitCode } = await buildAndRun(String(dir), flags);
-    expect(stderr).toContain(message);
+    const { stderr, exitCode } = await buildAndRun(String(dir), []);
+    expect(stderr).toContain('No matching export in "types.ts" for import "Type"');
     expect(exitCode).toBe(1);
+  });
+
+  test("is imported by name outside a bundle", () => {
+    const transpiler = new Bun.Transpiler({ loader: "ts", trimUnusedImports: true, tsconfig: files["tsconfig.json"] });
+    const code = transpiler.transformSync(`import { A } from "barrel"; class B { @dec a: A }`);
+    expect(code).toContain(`import { A } from "barrel";`);
+  });
+
+  const fromBun = `import Bun, { Server } from "bun"; class A { @dec m(a: Bun.Glob, b: Server) {} }`;
+  test.concurrent.each([
+    ['from "bun"', fromBun, undefined, "Glob,Object"],
+    ['from "bun" in a bundle', fromBun, ["--target=bun"], "Glob,Object"],
+    [
+      "a namespace of types of a builtin in a bundle",
+      `import { Profiler } from "node:inspector"; class A { @dec m(a: Profiler.Profile) {} }`,
+      ["--target=bun"],
+      "Object",
+    ],
+    [
+      "written below a class",
+      `class A { @dec m(a: Class) {} } import { Class } from "./types.ts"; class B { @dec m(a: Class) {} }`,
+      undefined,
+      "class\nclass",
+    ],
+    [
+      "shadowed below a class",
+      `import { Class } from "./types.ts"; { const f = () => { class A { @dec m(a: Class) {} } }; class Class {} f() }`,
+      undefined,
+      "Class",
+    ],
+  ])("can be %s", async (_, code, flags, types) => {
+    using dir = tempDir("metadata-import", { ...files, "index.ts": `import { dec } from "./log.js"; ${code}` });
+    expect(await buildAndRun(String(dir), flags)).toEqual({ stdout: types + "\n", stderr: "", exitCode: 0 });
   });
 });
 

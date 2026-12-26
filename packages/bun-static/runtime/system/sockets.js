@@ -315,5 +315,8 @@ class Connection {
 
 module.exports = {
   connect: (options, handlers, isOfFetch) => new Connection(options, handlers, isOfFetch),
+  addressIn,
   contextFor,
+  isDisabled,
+  withoutBrackets,
 };

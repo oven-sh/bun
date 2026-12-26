@@ -134,6 +134,15 @@ function contextFor(options, isPrivate, mayServe, inUse) {
   return context;
 }
 
+/** The options of a context as they were, without what it has taken from the defaults. */
+function snapshotOf({ settings }, { ciphers, minVersion }) {
+  const options = { __proto__: null };
+  NAMES.forEach((name, n) => (options[name] = settings[n]));
+  return { __proto__: null, ...options, ca: settings.at(-1) ? undefined : options.ca, ciphers, minVersion };
+}
+/** Whether the defaults that it has taken still hold. */
+const isCurrent = ({ settings }, snapshot) => isSame(settings, settingsOf(snapshot));
+
 module.exports = {
   VERSIONS,
   NAMES,
@@ -141,6 +150,8 @@ module.exports = {
   contextFor,
   defaults,
   withDefaults,
+  isCurrent,
+  snapshotOf,
   ownBytes,
   settingsOf,
   stampOf,

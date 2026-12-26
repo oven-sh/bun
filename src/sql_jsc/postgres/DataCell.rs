@@ -14,10 +14,10 @@ type Result<T, E = AnyPostgresError> = core::result::Result<T, E>;
 bun_core::declare_scope!(Postgres, visible);
 
 /// The StartupMessage pins DateStyle=ISO; a style the session chose later reads as Invalid Date.
-fn parse_date_time_text(bytes: &[u8], global_object: &JSGlobalObject) -> f64 {
+fn parse_date_time_text(bytes: &[u8]) -> f64 {
     use crate::postgres::types::date;
     date::parse_infinity(bytes)
-        .or_else(|| date::timestamptz_text_to_ms_utc(global_object, bytes))
+        .or_else(|| date::timestamptz_text_to_ms_utc(bytes))
         .unwrap_or(f64::NAN)
 }
 
@@ -110,7 +110,6 @@ struct ArrayParser<'a> {
     element: types::Tag,
     delimiter: u8,
     bigint: bool,
-    global_object: &'a JSGlobalObject,
     unescaped: Vec<u8>,
 }
 
@@ -203,7 +202,7 @@ impl<'a> ArrayParser<'a> {
                     self.unescaped.extend_from_slice(plain);
                     self.unescaped.as_slice()
                 };
-                return from_text(self.bigint, self.element, text, self.global_object);
+                return from_text(self.bigint, self.element, text);
             }
             let escaped = *tail
                 .get(1)
@@ -217,7 +216,7 @@ impl<'a> ArrayParser<'a> {
     fn bare(&mut self) -> Result<SQLDataCell> {
         match self.bare_text()? {
             b"NULL" => Ok(SQLDataCell::null()),
-            text => from_text(self.bigint, self.element, text, self.global_object),
+            text => from_text(self.bigint, self.element, text),
         }
     }
 
@@ -237,7 +236,6 @@ fn parse_array(
     array: types::Tag,
     element: types::Tag,
     bigint: bool,
-    global_object: &JSGlobalObject,
 ) -> Result<SQLDataCell> {
     // `[0:2]={1,2,3}`: only the whole value has bounds, and JS arrays start at 0.
     let rest = if bytes.first() == Some(&b'[') {
@@ -252,7 +250,6 @@ fn parse_array(
         element,
         delimiter: array.array_delimiter(),
         bigint,
-        global_object,
         unescaped: Vec::new(),
     };
     let cell = parser.level(1)?;
@@ -406,12 +403,7 @@ fn from_binary(tag: types::Tag, bytes: &[u8]) -> Result<SQLDataCell> {
     }
 }
 
-fn from_text(
-    bigint: bool,
-    tag: types::Tag,
-    bytes: &[u8],
-    global_object: &JSGlobalObject,
-) -> Result<SQLDataCell> {
+fn from_text(bigint: bool, tag: types::Tag, bytes: &[u8]) -> Result<SQLDataCell> {
     use bun_core::fmt::{parse_decimal, parse_f64};
     use types::Tag as T;
     match tag {
@@ -433,10 +425,7 @@ fn from_text(
             if bytes.is_empty() {
                 return Ok(SQLDataCell::null());
             }
-            Ok(SQLDataCell::date(parse_date_time_text(
-                bytes,
-                global_object,
-            )))
+            Ok(SQLDataCell::date(parse_date_time_text(bytes)))
         }
         T::bytea => parse_bytea(
             bytes
@@ -444,7 +433,7 @@ fn from_text(
                 .ok_or(AnyPostgresError::UnsupportedByteaFormat)?,
         ),
         _ => match tag.array_element() {
-            Some(element) => parse_array(bytes, tag, element, bigint, global_object),
+            Some(element) => parse_array(bytes, tag, element, bigint),
             None => Ok(SQLDataCell::string(bytes)),
         },
     }
@@ -456,22 +445,26 @@ pub(crate) struct Putter<'a> {
     /// What Bind asked for; the `fields` of the Describe before it always say text.
     pub formats: types::ResultFormats,
     pub bigint: bool,
-    pub global_object: &'a JSGlobalObject,
 }
 
 impl<'a> Putter<'a> {
-    pub(crate) fn to_js(
-        &mut self,
-        array: JSValue,
-        flags: Flags,
-        shape: RowShape<'_>,
-    ) -> Result<JSValue, AnyPostgresError> {
+    pub(crate) fn put_missing(&mut self) {
         // A short DataRow still has to match the Structure built from these fields.
         for (i, field) in self.fields.iter().enumerate().skip(self.list.len()) {
             self.list
                 .push(SQLDataCell::null_for_column(i as u32, &field.name_or_index));
         }
-        SQLDataCell::to_js_object(self.global_object, array, &mut self.list, flags, shape)
+    }
+
+    pub(crate) fn to_js(
+        &mut self,
+        global_object: &JSGlobalObject,
+        array: JSValue,
+        flags: Flags,
+        shape: RowShape<'_>,
+    ) -> Result<JSValue, AnyPostgresError> {
+        self.put_missing();
+        SQLDataCell::to_js_object(global_object, array, &mut self.list, flags, shape)
             .map_err(crate::jsc::js_error_to_postgres)
     }
 
@@ -499,7 +492,7 @@ impl<'a> Putter<'a> {
             None => SQLDataCell::null(),
             Some(data) if IS_RAW => SQLDataCell::raw(data),
             Some(data) if field.binary || tag.is_binary_in(self.formats) => from_binary(tag, data)?,
-            Some(data) => from_text(self.bigint, tag, data, self.global_object)?,
+            Some(data) => from_text(self.bigint, tag, data)?,
         };
         // TODO: when duplicate and we know the result will be an object
         // and not a .values() array, we can discard the data

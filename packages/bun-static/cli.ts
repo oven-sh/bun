@@ -8,7 +8,7 @@ import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
   [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,caution]] [--with tours,workers,dormancy]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,bargains,stretches,predictions,foresight,training,precompiled,bootstrap,ffi]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,bargains,stretches,predictions,foresight,training,precompiled,bootstrap,ffi,clients]
   [--record <profile>] [--profile <profile> [--save-profile <file>]] [--foresee <profile>] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`;
 const SYNTAX = {
@@ -80,7 +80,7 @@ if (
   ) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi|clients)$/.test(
         name,
       ),
   )

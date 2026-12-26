@@ -19,7 +19,7 @@ use bun_sql::shared::ConnectionFlags;
 const MAX_COPY_DATA_LENGTH: usize = 0x3fff_fffe - 4;
 const MAX_COPY_FAIL_LENGTH: usize = 10_000 - 4 - 1;
 
-fn copy_fail_message(message: &[u8]) -> &[u8] {
+pub(crate) fn copy_fail_message(message: &[u8]) -> &[u8] {
     let mut end = message.len().min(MAX_COPY_FAIL_LENGTH);
     while !strings::is_on_char_boundary(message, end) {
         end -= 1;

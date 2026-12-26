@@ -182,6 +182,7 @@ if (__inParts || __mentions.hooksTraces) {
 }
 function placeError(o) {
   "use shared";
+  if (__inParts && o.$$hasNoPlace) return;
   const put = (key, value) => void ($c_dyn_flags(o, key) < 0 && $c_dyn_put(o, key, value, UNLISTED));
   for (const site of callSitesOf(o)) {
     if (!factOf(site, 2)) continue;
@@ -269,7 +270,7 @@ for (const key of __mentions.errorPlace ? ["line", "column", "sourceURL"] : []) 
     defineOwn(objectOnly(this), key, {
       value,
       writable: true,
-      enumerable: !$hasOwn(this, "$$error"),
+      enumerable: !$hasOwn(this, "$$error") || (__inParts && !!this.$$hasNoPlace),
       configurable: true,
     });
   });

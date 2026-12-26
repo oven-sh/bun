@@ -1335,6 +1335,7 @@ const SYSTEM = {
   },
   resolvePromise: (promise, value) => void resolvePromise(objectOnly(promise), value),
   rejectPromise: (promise, error) => void rejectPromise(objectOnly(promise), error),
+  markAsHandled: promise => void (objectOnly(promise).$$handled = true),
   report: error => void report(error),
   /** For an error that nothing has taken, once it is printed. A server outlasts one that is not fatal. */
   noteError,
@@ -1576,6 +1577,11 @@ const SYSTEM = {
     eventSources += numberOnly(difference);
   },
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
+  /** As deleting its "line" and "column", which it only gets once they are read. */
+  dropPlace(error, withFrames) {
+    objectOnly(error).$$hasNoPlace = true;
+    if (withFrames && objectOnly(error).$$frames) objectOnly(error).$$frames = undefined;
+  },
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
   /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */

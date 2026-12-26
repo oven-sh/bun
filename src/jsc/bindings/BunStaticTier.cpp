@@ -2,6 +2,7 @@
 #include "root.h"
 #include "static_tier/natives/Natives.h"
 #include "static_tier/natives/Databases.h"
+#include "static_tier/natives/SQLRows.h"
 #include "static_tier/natives/Foreign.h"
 
 #ifdef HAS_STATIC_TIER

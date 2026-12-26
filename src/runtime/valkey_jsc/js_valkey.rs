@@ -38,6 +38,11 @@ bun_output::define_scoped_log!(debug, RedisJS, visible);
 
 pub(crate) use crate::generated_bindgen::valkey::js_RedisClient as js;
 
+pub(super) fn not_restored(channel: &[u8], message: &[u8]) -> String {
+    let (channel, message) = (bstr::BStr::new(channel), bstr::BStr::new(message));
+    format!("Redis refused to subscribe to {channel:?} again: {message:?}")
+}
+
 fn is_handler(value: JSValue) -> bool {
     value.without_async_context().is_callable()
 }
@@ -991,8 +996,7 @@ impl JSValkeyClient {
                 self.fail_for_now(valkey_error_to_js(global, &message, error))
             }
             Event::NotRestored { channel, message } => {
-                let (channel, message) = (bstr::BStr::new(&channel), bstr::BStr::new(&message));
-                let text = format!("Redis refused to subscribe to {channel:?} again: {message:?}");
+                let text = not_restored(&channel, &message);
                 let text = create_utf8_for_js(global, text.as_bytes())?;
                 let code = create_utf8_for_js(global, b"ERR_REDIS_SERVER_ERROR")?;
                 global.emit_warning(text, JSValue::UNDEFINED, code, JSValue::UNDEFINED)

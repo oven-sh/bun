@@ -136,11 +136,11 @@ function hasSameList(name) {
 }
 const listenersInEngine = name =>
   [...$leaveToEngine("process.listeners", name)].filter(f => f !== uncork && !catchers?.has(f));
-const uncork = () => hooks.uncork?.();
+const uncork = () => (hooks.deferred?.(), hooks.uncork?.());
 /** A listener of "exit" may write to a connection. */
 function uncorkLast() {
-  // The engine's code sees this listener, so only a program with a server has it.
-  if (!hooks.uncork) return;
+  // The engine's code sees this listener, so only a program with a server or a database has it.
+  if (!hooks.uncork && !hooks.hasDatabase) return;
   $leaveToEngine("process.off", "exit", uncork);
   addQuietly("on", "exit", uncork);
 }
@@ -270,7 +270,7 @@ const presentCode = () => process.exitCode ?? +$prelude.hasFailed();
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
-  (emit("exit", code), hooks.uncork?.(), hooks.requests?.catchUp());
+  (emit("exit", code), hooks.deferred?.(), hooks.uncork?.(), hooks.requests?.catchUp());
 }
 function reallyExit(given) {
   const code = Number.isInteger(given) ? given & 255 : 0;
@@ -278,7 +278,8 @@ function reallyExit(given) {
 }
 function exit(code) {
   hooks.uncork?.();
-  if ($prelude.engineLeads() && !isExiting) return (hooks.requests?.catchUp(), $leaveToEngine("process.exit", code));
+  if ($prelude.engineLeads() && !isExiting)
+    return (hooks.deferred?.(), hooks.requests?.catchUp(), $leaveToEngine("process.exit", code));
   if (code != null) process.exitCode = Number.isSafeInteger(code) ? code & 255 : code;
   else if (presentCode()) process.exitCode = presentCode();
   ((isExitCalled ||= !isExiting), emitExit(presentCode()));

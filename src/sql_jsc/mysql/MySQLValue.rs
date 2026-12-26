@@ -154,23 +154,27 @@ impl<'a> Value<'a> {
         }
 
         if let Some(number) = value.get_number() {
-            let is_safe_integer =
-                number.trunc() == number && number.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64;
-            // -0 stays a double, an integer type would drop its sign
-            if !is_safe_integer || (number == 0.0 && number.is_sign_negative()) {
-                return Ok(Value::Double(number));
-            }
-            let int = number as i64;
-            return Ok(if let Ok(int) = i32::try_from(int) {
-                Value::Int(int)
-            } else if let Ok(int) = u32::try_from(int) {
-                Value::Uint(int)
-            } else {
-                Value::Long(int)
-            });
+            return Ok(Self::from_number(number));
         }
 
         Ok(Value::Bool(value.to_boolean()))
+    }
+
+    pub(crate) fn from_number(number: f64) -> Self {
+        let is_safe_integer =
+            number.trunc() == number && number.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64;
+        // -0 stays a double, an integer type would drop its sign
+        if !is_safe_integer || (number == 0.0 && number.is_sign_negative()) {
+            return Value::Double(number);
+        }
+        let int = number as i64;
+        if let Ok(int) = i32::try_from(int) {
+            Value::Int(int)
+        } else if let Ok(int) = u32::try_from(int) {
+            Value::Uint(int)
+        } else {
+            Value::Long(int)
+        }
     }
 }
 
@@ -285,7 +289,7 @@ impl DateTime {
         &buffer[..1 + buffer[0] as usize]
     }
 
-    pub(crate) fn to_js_timestamp(&self, global_object: &JSGlobalObject) -> JsResult<f64> {
+    pub(crate) fn to_js_timestamp(&self) -> f64 {
         // MySQL in permissive sql_mode can store zero / partial-zero dates like
         // "0000-00-00" or "2024-00-15" and send them over the binary protocol.
         // WTF::GregorianDateTime would silently wrap month=0 to December of the
@@ -299,23 +303,20 @@ impl DateTime {
             || self.minute > 59
             || self.second > 59
         {
-            return Ok(f64::NAN);
+            return f64::NAN;
         }
         // from_js() breaks a Date's epoch into UTC fields, so decode must also
         // treat the stored wall-clock as UTC.
-        global_object.gregorian_date_time_to_ms_utc(
-            i32::from(self.year),
-            i32::from(self.month),
-            i32::from(self.day),
-            i32::from(self.hour),
-            i32::from(self.minute),
-            i32::from(self.second),
-            if self.microsecond > 0 {
-                (self.microsecond / 1000) as i32
-            } else {
-                0
-            },
-        )
+        crate::shared::datetime_text::DateTimeText {
+            year: self.year.into(),
+            month: self.month,
+            day: self.day,
+            hour: self.hour,
+            minute: self.minute,
+            second: self.second,
+            microsecond: self.microsecond,
+        }
+        .to_ms_utc()
     }
 
     fn from_js(value: JSValue, global_object: &JSGlobalObject) -> JsResult<DateTime> {

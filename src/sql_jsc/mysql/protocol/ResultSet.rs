@@ -1,4 +1,3 @@
-use crate::jsc::JSGlobalObject;
 use crate::mysql::my_sql_value::DateTime;
 use bun_core::{LosslessFrom, parse_int};
 
@@ -27,7 +26,6 @@ pub(crate) struct Row<'a> {
     pub protocol: Protocol,
     pub raw: bool,
     pub bigint: bool,
-    pub global_object: &'a JSGlobalObject,
 }
 
 impl<'a> Row<'a> {
@@ -110,7 +108,7 @@ impl<'a> Row<'a> {
                 // binary protocols disagree on non-UTC hosts. Zero/invalid dates
                 // fall through to NaN (Invalid Date).
                 let date = match DateTime::from_text(value) {
-                    Some(dt) => dt.to_js_timestamp(self.global_object).unwrap_or(f64::NAN),
+                    Some(dt) => dt.to_js_timestamp(),
                     None => f64::NAN,
                 };
                 SQLDataCell::date(date)
@@ -193,7 +191,7 @@ impl<'a> Row<'a> {
             let mut value = if is_null {
                 SQLDataCell::null()
             } else {
-                decode_binary_value(self.global_object, column, self.raw, self.bigint, reader)?
+                decode_binary_value(column, self.raw, self.bigint, reader)?
             };
             value.set_column(u32::try_from(i).expect("int cast"), &column.name_or_index);
             cells.push(value);

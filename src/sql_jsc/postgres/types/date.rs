@@ -37,30 +37,9 @@ pub(crate) fn parse_infinity(bytes: &[u8]) -> Option<f64> {
 }
 
 /// Text without a `±HH[:MM[:SS]]` offset is UTC, as the binary format is.
-pub(crate) fn timestamptz_text_to_ms_utc(
-    global_object: &JSGlobalObject,
-    bytes: &[u8],
-) -> Option<f64> {
+pub(crate) fn timestamptz_text_to_ms_utc(bytes: &[u8]) -> Option<f64> {
     let (parsed, offset_seconds) = crate::shared::datetime_text::parse_postgres_timestamptz(bytes)?;
-    let wall_clock_as_utc = components_to_ms_utc(global_object, &parsed)?;
-    Some(wall_clock_as_utc - f64::from(offset_seconds) * 1000.0)
-}
-
-fn components_to_ms_utc(
-    global_object: &JSGlobalObject,
-    parsed: &crate::shared::datetime_text::DateTimeText,
-) -> Option<f64> {
-    global_object
-        .gregorian_date_time_to_ms_utc(
-            parsed.year,
-            i32::from(parsed.month),
-            i32::from(parsed.day),
-            i32::from(parsed.hour),
-            i32::from(parsed.minute),
-            i32::from(parsed.second),
-            (parsed.microsecond / 1000) as i32,
-        )
-        .ok()
+    Some(parsed.to_ms_utc() - f64::from(offset_seconds) * 1000.0)
 }
 
 pub(crate) fn to_binary(date: JSValue) -> Option<i64> {
@@ -68,7 +47,11 @@ pub(crate) fn to_binary(date: JSValue) -> Option<i64> {
     if unix_ms.is_nan() {
         return None;
     }
-    Some((unix_ms as i64 - POSTGRES_EPOCH_DATE) * US_PER_MS)
+    Some(to_microseconds(unix_ms))
+}
+
+pub(crate) fn to_microseconds(unix_ms: f64) -> i64 {
+    (unix_ms as i64 - POSTGRES_EPOCH_DATE) * US_PER_MS
 }
 
 pub(crate) fn write_text(

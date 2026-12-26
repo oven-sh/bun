@@ -3,6 +3,7 @@
 //! conversion paths live here.
 
 use crate::jsc::{JSGlobalObject, JSType, JSValue, JsResult};
+use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_sql::postgres::types::tag::Tag;
 
 /// A buffer stands for its bytes. An Int32Array is a list of numbers, like an Array.
@@ -82,4 +83,12 @@ fn from_double(number: f64) -> Tag {
     }
 
     Tag::int8
+}
+
+pub(crate) fn is_indexable(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<bool> {
+    Ok(value
+        .to_js()
+        .likeness(cx.global())?
+        .js_type()
+        .is_indexable())
 }

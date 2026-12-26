@@ -344,6 +344,7 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   const shares = options?.allowCodeFromDisk && !options.without?.includes("sharing");
   let marks = options?.allowCodeFromDisk ? `\n__readsDisk ${shares ? "__sharesObjects" : ""}` : "";
   if (options?.without?.includes("ffi")) marks += "\n__withoutFFI";
+  if (options?.without?.includes("clients")) marks += "\n__withoutClients";
   const program = text === undefined || options?.precompiles ? undefined : new ProgramText(text + marks);
   const directory = options && !shares && !options.without?.includes("precompiled") && product("library");
   const catalog: FixedCatalog = directory

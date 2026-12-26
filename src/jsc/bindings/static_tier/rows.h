@@ -119,3 +119,91 @@ static V part_sqlite_bind_all(V id, V given, V names, V is_strict, V prototype) 
   for (u64 n = 0; n < LEN(values); n++) if (bind_value(statement, n + 1, ELEMENT(values, n)) != boolean(true)) return boolean(false);
   return boolean(true);
 }
+
+// The rows of Postgres and MySQL, for sql-connections.js. As toJS in SQLClient.cpp, except for what JavaScript makes better:
+// "unfinished" gets the holder, the key and the tag of each date, JSON text, Buffer and typed array, which is a number, a string or bytes so far.
+struct SQLRows {
+  using Cell = Bun::DataCell;
+  using Tag = Bun::DataCellTag;
+  V names, unfinished, rows;
+  // That of the first row, if the others can have it.
+  R shape = 0;
+
+  static V bytes_of(const void* from, u64 size) {
+    if (size >= MAX_LENGTH || !has_room_for_bytes(size)) return 0;
+    V bytes = new_bytes(BUFFER_TAG, parts.buffer_prototype, size);
+    return copy_bytes(BYTES_OF(bytes), (P)from, size), bytes;
+  }
+  // Nothing reads a cell twice.
+  static V text_of(StringImpl& text) {
+    StringView view(text);
+    if (!str_fits(text.length(), !text.is8Bit())) return 0;
+    if (LIKELY(text.length() <= HUGE_TEXT) || !text.hasOneRef()) return P_V(str_of(view));
+    P s = str_new(text.length(), !text.is8Bit());
+    return copy_for_good(DATA(s), (P)view.rawCharacters(), view.sizeInBytes()), P_V(s);
+  }
+  // Undefined if it is too large for this heap.
+  V value_of(const Cell& cell) {
+    auto& x = cell.value;
+    switch (cell.tag) {
+    case Tag::Null: return 1;
+    case Tag::Json: if (!x.json) return 1; [[fallthrough]];
+    case Tag::String: return x.string && x.string->length() ? text_of(*x.string) : P_V(EMPTY);
+    case Tag::Double: case Tag::Date: return f64_V(purify(x.number));
+    case Tag::Integer: return i64_V(x.integer);
+    case Tag::UnsignedInteger: return i64_V(x.unsigned_integer);
+    case Tag::Bigint: return new_bigint(x.bigint);
+    case Tag::UnsignedBigint: return new_bigint(x.unsigned_bigint);
+    case Tag::Boolean: return boolean(x.boolean);
+    case Tag::Bytea: return bytes_of(x.bytea.bytes, x.bytea.length);
+    case Tag::Raw: return bytes_of(x.raw.ptr, x.raw.length);
+    case Tag::Int32Array: case Tag::Float32Array: return bytes_of(x.raw.ptr, x.raw.length * 8);
+    case Tag::Array: return list_of({ x.array.cells, x.array.length });
+    case Tag::Numbers: break;
+    }
+    if (!has_room(x.numbers.length * sizeof(V))) return 0;
+    V list = new_list(x.numbers.length);
+    for (auto number : std::span { x.numbers.values, x.numbers.length }) part_push(list, number.isNumber() ? f64_V(purify(number.asNumber())) : 1);
+    return list;
+  }
+  void note(V holder, V key, const Cell& cell) {
+    if (Tag tag = cell.tag; tag == Tag::Date || tag >= Tag::Int32Array || (tag == Tag::Json && cell.value.json))
+      part_push(unfinished, holder), part_push(unfinished, key), part_push(unfinished, i64_V((int)tag));
+  }
+  V list_of(std::span<const Cell> cells) {
+    if (!has_room(cells.size() * sizeof(V))) return 0;
+    V list = new_list(cells.size());
+    for (auto& cell : cells)
+      if (note(list, i64_V(LEN(list)), cell); !part_push(list, value_of(cell))) return 0;
+    return list;
+  }
+  // A column has no name if a later one has taken it.
+  V record_of(std::span<const Cell> cells) {
+    RELEASE_ASSERT(cells.size() == LEN(names));
+    u64 count = shape ? ((Shape*)R_P(shape))->count : cells.size(), at = 0;
+    V o = shape ? new_object(shape, count, with_all(0, 0, count), object_prototype) : new_object(REALM->empty_shape, room_for_record(count), with(), object_prototype);
+    for (u64 n = 0; n < cells.size(); n++) {
+      if (!ELEMENT(names, n)) continue;
+      V x = value_of(cells[n]);
+      if (!x) return 0;
+      if (shape) set_field(o, at, x);
+      else put_member(o, (key_at(names, n), ELEMENT(names, n)), x);
+      note(o, ELEMENT(names, n), cells[n]), at++;
+    }
+    if (Shape* s = SHAPE(BODY(o)); !s->flags && s->count == at && at <= MAX_LATE_KEYS) shape = P_R((P)s);
+    return o;
+  }
+  static bool add(void* context, const Cell* cells, size_t count) {
+    auto& self = *(SQLRows*)context;
+    V row = self.names ? self.record_of({ cells, count }) : self.list_of({ cells, count });
+    return row ? part_push(self.rows, row) : (self.rows = 0);
+  }
+};
+// Those that come next in the input: lists, or objects if there are "names". Undefined if one is too large.
+static V part_sql_rows(V session, V flags, V names, V unfinished) {
+  RELEASE_ASSERT(is_tagged(unfinished, ARRAY_TAG, ARRAY_TAG) && (!names || is_tagged(names, ARRAY_TAG, ARRAY_TAG)));
+  for (u64 n = 0; names && n < LEN(names); n++) RELEASE_ASSERT(!ELEMENT(names, n) || is_text(ELEMENT(names, n)));
+  SQLRows made { names, unfinished, new_list(0) };
+  Natives::Network::readRows(V_i64(session), { &made, SQLRows::add, !!(V_i64(flags) & AS_BYTES), !!(V_i64(flags) & WITH_BIGINTS) });
+  return made.rows;
+}

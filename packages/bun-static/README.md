@@ -60,6 +60,7 @@ What `.json()`, `.bytes()`, `.arrayBuffer()`, `bun:sqlite`, `node:sqlite` and Bu
 A script that mostly uses file streams, `node:readline`, sockets or child processes is still inferred if it also seems to compute, or closed if it only uses them in a package or under a condition. It is then faster and smaller with `--without inference`, which gives it the system library.
 So is one that uses SQLite, unless its loops only make queries or do a little with each row, and one that uses `bun:ffi` or a `BigInt64Array` beside other loops.
 The same goes for a server. One that is not in parts listens in the engine, with about twice the memory.
+A program that may query `Bun.SQL` or `Bun.redis` in a loop, a callback or a handler is in parts even if it computes, unless it has dynamic objects elsewhere and inference resolves nearly all of its loops.
 Conversely, the build does not always recognize a program that mostly computes, and never one above 100 KB that cannot be closed. That, or one that builds tables at its top level, can be several times faster and smaller with `--without parts`.
 
 Where the tiers meet:
@@ -200,6 +201,12 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
 
 In parts, `bun:sqlite` and `node:sqlite` need no engine. A program gets the engine's `node:sqlite` if it spells the channel `sqlite.db.query` or `ModuleGraph`, or may load code from disk. One that computes the name of that channel gets no messages.
 `console.log` names no class for `db.limits` or an iterator.
+
+Neither do `Bun.SQL` (Postgres, MySQL and SQLite) and `Bun.RedisClient`, with or without TLS. They share their protocol code with Bun's. A program gets the engine's if it spells `ModuleGraph`, or with `--without clients`, and the engine's `Bun.SQL` if it spells the prototype of a class of `bun:sqlite`. Invalid TLS options start the engine, as do parameters like a `Map`. The differences:
+
+- A query is rejected with a `RangeError` if its rows would fill the heap.
+- They do not see accessors for the elements of `Array.prototype`.
+- The `stack` of an error from a database comes last among its keys, and `"line" in error` may be true where `error.line` is undefined.
 
 ### Native libraries
 

@@ -88,6 +88,8 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod static_results;
 mod unsettled_top_level_await;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;

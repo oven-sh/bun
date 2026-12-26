@@ -13,6 +13,8 @@ const [WITH_BIGINTS, AS_BYTES, WITHOUT_HUGE, AS_LIST, ONE_ROW] = [1, 2, 4, 8, 16
 const CURRENT_CALL = -1;
 /** Why StaticDatabases.cpp calls back. */
 const [BIND, CHANGE, FUNCTION, START, STEP, INVERSE, RESULT, END] = [0, 1, 2, 3, 4, 5, 6, 7];
+/** In place of a number of changes. */
+const [NO_STATEMENT, HAS_PARAMETERS] = [-2, -3];
 /** About what SQLite has allocated after a first query. */
 const CONNECTION_SIZE = 128 << 10;
 const PIECE = 1 << 20;
@@ -241,13 +243,15 @@ class Connection {
   /** It has had a function or a hook. Without one, it is never calling and has no orphans. */
   canCall = false;
   hasHadHook = false;
+  /** Bun.SQL is asking the program for the names of columns, while a statement is on a row. */
+  isRenaming = false;
   finalizer;
   constructor(id) {
     this.id = id;
   }
   /** SQLite is calling a function of the program's. */
   get isCalling() {
-    return this.canCall && $sys.sqliteIsCalling(this.id);
+    return this.canCall && (this.isRenaming || $sys.sqliteIsCalling(this.id));
   }
   get hasLock() {
     return !this.isCalling && $sys.sqliteIsInTransaction(this.id);
@@ -395,6 +399,7 @@ class SQLStatement {
   #names = [];
   /** An object with the prototype of the rows. */
   #model = PLAIN;
+  #transform;
   constructor(handle, prepared) {
     this.#handle = handle;
     this.#prepared = prepared;
@@ -443,7 +448,37 @@ class SQLStatement {
     }
     if (how & AS_LIST) return values;
     const row = create(getPrototypeOf(this.#model));
-    return ($sys.sqliteColumns(id, false).forEach((key, n) => define(row, key, values[n])), row);
+    const keys = this.#transform ? this.#names : $sys.sqliteColumns(id, false);
+    return (keys.forEach((key, n) => define(row, key, values[n])), row);
+  }
+  #readRenamed(id, transform) {
+    const values = this.#read(id, AS_LIST, undefined);
+    if (!values) return [];
+    const [{ connection }, names] = [this.#handle, $sys.sqliteColumns(id, false)];
+    connection.canCall = connection.isRenaming = true;
+    try {
+      for (let n = 0; n < names.length; n++) names[n] = `${transform(names[n])}`;
+    } finally {
+      connection.isRenaming = false;
+    }
+    const first = {};
+    (this.#names = names).forEach((key, n) => define(first, key, values[n]));
+    return this.#read(id, 0, [first]);
+  }
+
+  // These two are for Bun.SQL, which runs a statement only once.
+  static setColumnNameTransform(statement, transform) {
+    statement.#enter();
+    if (transform != null && typeof transform !== "function") throw new TypeError("Expected a function or null");
+    statement.#transform = transform;
+  }
+  /** Runs the rest of the text that it was prepared from. Returns how many rows that has changed, unless there is no rest. */
+  static runTail(statement, sql) {
+    const id = statement.#enter();
+    const { callBack, connection } = statement.#handle;
+    const count = $sys.callingFromSQL(callBack, $sys.sqliteRunTail, connection.id, sql, id);
+    if (count === HAS_PARAMETERS) throw new Error("Only the first statement of a SQLite query can have parameters");
+    return count === NO_STATEMENT ? undefined : checked(count);
   }
 
   run(_, values = undefined) {
@@ -457,7 +492,8 @@ class SQLStatement {
     return SQLStatement.#only(this).#read(this.#start(values), ONE_ROW, undefined);
   }
   all(values) {
-    return SQLStatement.#only(this).#read(this.#start(values), 0, []);
+    const id = SQLStatement.#only(this).#start(values);
+    return this.#transform ? this.#readRenamed(id, this.#transform) : this.#read(id, 0, []);
   }
   iterate(values) {
     return SQLStatement.#only(this).#read(this.#start(values), 0, undefined);
@@ -648,6 +684,8 @@ const SQL = {
     $sys.sqliteReportChanges(id, hasHook);
   },
 };
+
+module.exports = { runTail: SQLStatement.runTail, setColumnNameTransform: SQLStatement.setColumnNameTransform };
 
 $provide("JSSQLStatement.cpp:createJSSQLStatementConstructor", [SQL, CHANGES]);
 $provide("node_fs_binding.bind.ts:findEmbeddedFile", path => {

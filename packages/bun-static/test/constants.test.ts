@@ -44,6 +44,7 @@ const COPIES = [
   "runtime/regexp.js matches.h",
   "runtime/system/globals.js dynamic.h",
   "runtime/system/printedMembers.js object.h",
+  "runtime/system/sql-connections.js rows.h",
   "runtime/system/sqlite.js rows.h",
   "runtime/system/utilities.top.js object.h",
 ];

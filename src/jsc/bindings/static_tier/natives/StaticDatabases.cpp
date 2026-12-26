@@ -507,16 +507,18 @@ static int64_t runToEnd(sqlite3_stmt* stmt, int64_t start)
 }
 static int64_t sqliteRun(int64_t id) { return runToEnd(stmtAt(id), 0); }
 // Runs all statements of the text. Returns how many rows they have changed, or -2 if there are none.
-static int64_t sqliteRunText(int64_t id, std::string sql, bool hasValues)
+static int64_t runText(int64_t id, const std::string& sql, size_t start, bool hasValues)
 {
     Database connection = connectionAt(id);
     std::optional<int64_t> changes;
-    for (const char *head = sql.c_str(), *tail; *(head += strspn(head, " ;\t\n\v\f\r")); head = tail) {
+    for (const char *head = sql.c_str() + start, *tail; *(head += strspn(head, " ;\t\n\v\f\r")); head = tail) {
         SqlitePtr<sqlite3_stmt> prepared;
         if (int code = sqlite3_prepare_v3(connection->db.get(), head, -1, 0, outPtr(prepared), &tail); code != SQLITE_OK)
             return fail(Failure::of(connection->db.get(), head - sql.c_str()));
         if (!prepared)
             continue;
+        if (start && sqlite3_bind_parameter_count(prepared.get()))
+            return -3;
         int64_t statement = addStatement(connection, std::move(prepared));
         auto finalize = makeScopeExit([=] { sqliteFinalize(statement); });
         // It throws if that closes the connection.
@@ -528,6 +530,12 @@ static int64_t sqliteRunText(int64_t id, std::string sql, bool hasValues)
         changes = changes.value_or(0) + count;
     }
     return changes.value_or(-2);
+}
+static int64_t sqliteRunText(int64_t id, std::string sql, bool hasValues) { return runText(id, sql, 0, hasValues); }
+// The same for the rest of the text that a statement was prepared from. Returns -3 if that has parameters.
+static int64_t sqliteRunTail(int64_t id, std::string sql, int64_t statement)
+{
+    return runText(id, sql, std::min(strlen(sqlite3_sql(stmtAt(statement))), sql.size()), false);
 }
 
 static int sqliteStatementSize(int64_t id) { return sqlite3_stmt_status(stmtAt(id), SQLITE_STMTSTATUS_MEMUSED, 0); }
@@ -565,7 +573,8 @@ std::span<const Native> all()
         STATIC_NATIVE(sqliteIsCalling), STATIC_NATIVE(sqliteOpen), STATIC_NATIVE(sqliteOpenImage), STATIC_NATIVE(sqliteClose), STATIC_NATIVE(sqliteSerialize),
         STATIC_NATIVE(sqliteIsInTransaction), STATIC_NATIVE(sqliteLoadExtension), STATIC_NATIVE(sqliteControlFile), STATIC_NATIVE(sqlitePrepare),
         STATIC_NATIVE(sqliteFinalize), STATIC_NATIVE(sqliteReset), STATIC_NATIVE(sqliteUnbind), STATIC_NATIVE(sqliteLastRowid),
-        STATIC_NATIVE(sqliteRun), STATIC_NATIVE(sqliteRunText), STATIC_NATIVE(sqliteStatementSize), STATIC_NATIVE(sqliteRunCount), STATIC_NATIVE(sqliteIsOnRow),
+        STATIC_NATIVE(sqliteRun), STATIC_NATIVE(sqliteRunText),
+        STATIC_NATIVE(sqliteRunTail), STATIC_NATIVE(sqliteStatementSize), STATIC_NATIVE(sqliteRunCount), STATIC_NATIVE(sqliteIsOnRow),
         STATIC_NATIVE(sqliteIsReadOnly), STATIC_NATIVE(sqliteParameterCount), STATIC_NATIVE(sqliteParameterName), STATIC_NATIVE(sqliteColumnCount),
         STATIC_NATIVE(sqliteColumns), STATIC_NATIVE(sqliteExpand),
         STATIC_NATIVE(sqliteOpenForNode), STATIC_NATIVE(sqliteBeDefensive), STATIC_NATIVE(sqliteAllowExtensions), STATIC_NATIVE(sqliteLimit),

@@ -14,7 +14,7 @@ pub(crate) enum RowShape<'a> {
     Raw,
 }
 
-/// `DataCell` in SQLClient.cpp, which only reads it.
+/// `DataCell` in SQLDataCell.h. C++ only reads it.
 #[repr(C)]
 pub struct SQLDataCell {
     value: Value,
@@ -88,7 +88,7 @@ impl Raw {
     }
 }
 
-// SQLClient.cpp asserts the same.
+// SQLDataCell.h asserts the same.
 bun_core::assert_ffi_layout!(SQLDataCell, 32, 8; is_indexed_column @ 24, index @ 28);
 
 impl SQLDataCell {

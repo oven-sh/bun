@@ -20,6 +20,8 @@ pub enum LinkedSignatures {}
 
 pub mod mysql;
 pub mod postgres;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier;
 
 pub mod shared {
     #[path = "CachedStructure.rs"]

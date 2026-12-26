@@ -186,6 +186,9 @@ function $isJSArray(x) {
 function $isPromise(x) {
   return x instanceof Promise;
 }
+function $pokePromiseAsHandled(promise) {
+  $prelude.markAsHandled(promise);
+}
 function $isTypedArrayView(x) {
   return $prelude.isHost(x)
     ? ArrayBuffer.isView(x) && !(x instanceof DataView)

@@ -41,7 +41,7 @@ use crate::mysql::protocol::error_packet_jsc::ErrorPacketJsc;
 
 bun_core::declare_scope!(MySQLConnection, visible);
 
-const MAX_PIPELINE_SIZE: usize = u16::MAX as usize; // about 64KB per connection
+pub(crate) const MAX_PIPELINE_SIZE: usize = u16::MAX as usize; // about 64KB per connection
 
 // JS can re-enter any method, so they all take `&self` and the fields are cells.
 /// `MySQLConnection`, declared in `JSMySQLConnection.bind.ts`.
@@ -781,7 +781,6 @@ impl JSMySQLConnection {
             ResultMode::Raw => RowShape::Raw,
         };
         let row = ResultSet::Row {
-            global_object: &self.global_object,
             columns: &statement.wire.get().columns,
             protocol: request.protocol,
             raw: result_mode == ResultMode::Raw,

@@ -7,7 +7,7 @@ use bun_boringssl_sys::OwnedSslCtx;
 use bun_sql::shared::SSLMode;
 use bun_uws as uws;
 
-const SSL_MODES: [SSLMode; 5] = [
+pub(crate) const SSL_MODES: [SSLMode; 5] = [
     SSLMode::Disable,
     SSLMode::Prefer,
     SSLMode::Require,

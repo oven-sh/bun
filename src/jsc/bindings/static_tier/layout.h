@@ -143,7 +143,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   Y(X, get_slot) Y(X, get_absent) Y(X, get_column) Y(X, get_column_at) Y(X, set_slot) Y(X, extend) Y(X, define_all) Y(X, clone) Y(X, noting_length) Y(X, noting_set) Y(X, noting_offer) Y(X, noting_define) \
   Y(X, between_steps) Y(X, count_block) Y(X, count_call) Y(X, initialized) Y(X, noting_reveal) Y(X, noting_value) Y(X, noting_callee) Y(X, noting_made) Y(X, noting_instance_made) Y(X, pack) Y(X, packed_like) Y(X, noting_has) Y(X, noting_fields) Y(X, instanceof_builtin) Y(X, has_column) Y(X, walk_item) Y(X, sealed_reduce2) Y(X, flatten) Y(X, escaped) Y(X, list) Y(X, lend_keys) \
   Y(X, native) Y(X, calling_back) Y(X, context) Y(X, set_context) Y(X, copy_of_bytes) Y(X, join_bytes) Y(X, discard_bytes) Y(X, free_bytes) Y(X, encode_piece) Y(X, quick_hash) Y(X, file_status) Y(X, file_link) Y(X, file_content) Y(X, file_real_path) Y(X, file_read) Y(X, file_write) Y(X, follower) Y(X, arrival) Y(X, unwrapper) Y(X, stepped) \
-  Y(X, object_of_fields) Y(X, calling_from_sql) Y(X, count_native) Y(X, sqlite_values) Y(X, sqlite_rows) Y(X, sqlite_bind) Y(X, sqlite_bind_all) \
+  Y(X, object_of_fields) Y(X, calling_from_sql) Y(X, count_native) Y(X, sqlite_values) Y(X, sqlite_rows) Y(X, sqlite_bind) Y(X, sqlite_bind_all) Y(X, sql_rows) \
   Y(X, pending_promise) Y(X, try_fulfill) Y(X, try_react) Y(X, are_usual_bytes) Y(X, put_chunk) Y(X, put_range) Y(X, room_for) Y(X, join_spent) Y(X, join_ascii) Y(X, plain_pairs) Y(X, plain_head) Y(X, texts_of_record) Y(X, is_field_value) \
   Y(X, frame) Y(X, box) Y(X, drop_boxes) Y(X, drop_frame) Y(X, offer_frame) Y(X, sink) Y(X, deliver) Y(X, deliver_error) Y(X, own_generator) Y(X, relay_step) Y(X, inherits_steps) Y(X, inherits_return) Y(X, blank_frame) Y(X, iterate_own) \
   \

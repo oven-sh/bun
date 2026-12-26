@@ -10,7 +10,40 @@ pub(crate) fn mysql_error_to_js(
     message: Option<&[u8]>,
     err: Error,
 ) -> JSValue {
-    let code: &'static [u8] = match err {
+    let code = match err {
+        Error::JSError => {
+            return global_object.take_exception(JsError::Thrown);
+        }
+        Error::OutOfMemory => {
+            return global_object.create_out_of_memory_error();
+        }
+        _ => code_of(err).unwrap_or_default(),
+    };
+
+    let default_message;
+    let message: &[u8] = match message {
+        Some(message) => message,
+        None => {
+            default_message = err.to_string();
+            default_message.as_bytes()
+        }
+    };
+
+    create_mysql_error(
+        global_object,
+        message,
+        &MySQLErrorOptions {
+            code,
+            errno: None,
+            sql_state: None,
+        },
+    )
+    .unwrap_or_else(|ex| global_object.take_exception(ex))
+}
+
+/// `None`: it is not reported as a `MySQLError`.
+pub(crate) fn code_of(err: Error) -> Option<&'static [u8]> {
+    Some(match err {
         Error::ConnectionClosed => b"ERR_MYSQL_CONNECTION_CLOSED",
         Error::ConnectionFailed => b"ERR_MYSQL_CONNECTION_FAILED",
         Error::ConnectionRefused => b"ERR_MYSQL_CONNECTION_REFUSED",
@@ -40,31 +73,6 @@ pub(crate) fn mysql_error_to_js(
         Error::UnexpectedPacket => b"ERR_MYSQL_UNEXPECTED_PACKET",
         Error::MalformedPacket => b"ERR_MYSQL_MALFORMED_PACKET",
         Error::UnknownError => b"ERR_MYSQL_UNKNOWN_ERROR",
-        Error::JSError => {
-            return global_object.take_exception(JsError::Thrown);
-        }
-        Error::OutOfMemory => {
-            return global_object.create_out_of_memory_error();
-        }
-    };
-
-    let default_message;
-    let message: &[u8] = match message {
-        Some(message) => message,
-        None => {
-            default_message = err.to_string();
-            default_message.as_bytes()
-        }
-    };
-
-    create_mysql_error(
-        global_object,
-        message,
-        &MySQLErrorOptions {
-            code,
-            errno: None,
-            sql_state: None,
-        },
-    )
-    .unwrap_or_else(|ex| global_object.take_exception(ex))
+        Error::JSError | Error::OutOfMemory => return None,
+    })
 }

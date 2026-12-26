@@ -45,7 +45,7 @@ use bun_sql::postgres::frontend;
 use bun_sql::postgres::handshake::{ChannelBinding, ConnectionStrings, Handshake, Phase, Refusal};
 use bun_sql::postgres::pipeline::{self, Cached, OnCancel, OnError, Protocol, Step, Turn};
 use bun_sql::postgres::postgres_protocol as protocol;
-use bun_sql::postgres::postgres_types::{Int4, ResultFormats};
+use bun_sql::postgres::postgres_types::Int4;
 use bun_sql::postgres::socket_monitor as SocketMonitor;
 use bun_sql::shared::ConnectionFlags;
 use bun_sql::shared::SQLQueryResultMode;
@@ -65,7 +65,7 @@ const CANCELLED_ON_THE_WIRE: &[u8] =
 use crate::generated_bindgen::postgres_sql_connection::js_PostgresSQLConnection as js;
 
 #[path = "CopyStream.rs"]
-mod copy_stream;
+pub(crate) mod copy_stream;
 
 use crate::jsc::verify_error_to_js;
 
@@ -1292,40 +1292,12 @@ impl PostgresSQLConnection {
             bstr::BStr::new(&statement.name),
             request.query
         );
-        let parse = |out: &mut Vec<u8>| {
-            let query = request.query.to_utf8();
-            frontend::parse(out, &statement.name, query.slice(), &statement.declared)
-        };
-        let formats = match step {
-            // Alone: a Sync elicits a second ReadyForQuery, a Flush stops the server's idle timers.
-            Step::Query => {
-                return self.write(|out| frontend::query(out, request.query.to_utf8().slice()));
-            }
-            Step::Parse { close, bind } => {
-                self.write(|out| {
-                    if close {
-                        frontend::close_statement(out, &statement.name)?;
-                    }
-                    parse(out)?;
-                    frontend::describe_statement(out, &statement.name)
-                })?;
-                if !bind {
-                    self.write(|out| out.extend_from_slice(&frontend::SYNC));
-                    return Ok(());
-                }
-                ResultFormats::Text
-            }
-            // PgBouncer in transaction mode may give this batch to another backend.
-            Step::Bind if !statement.is_named() => {
-                self.write(parse)?;
-                ResultFormats::Text
-            }
-            // A statement without parameters is prepared before its RowDescription arrives.
-            Step::Bind if statement.columns.get().fields.is_empty() => ResultFormats::Text,
-            Step::Bind => match request.result_mode.get() {
-                SQLQueryResultMode::Raw => ResultFormats::Raw,
-                _ => ResultFormats::Decodable,
-            },
+        let is_raw = request.result_mode.get() == SQLQueryResultMode::Raw;
+        let query = || request.query.to_utf8();
+        let Some(formats) = self
+            .write(|out| PostgresRequest::write_before_bind(out, statement, step, is_raw, query))?
+        else {
+            return Ok(());
         };
         request.formats.set(formats);
         PostgresRequest::bind_and_execute(self, self.global(), statement, values, formats)
@@ -1484,7 +1456,6 @@ impl PostgresSQLConnection {
             fields: &columns.fields,
             formats: request.formats.get(),
             bigint: request.bigint,
-            global_object: global,
         };
         putter.list.reserve_exact(columns.fields.len());
 
@@ -1512,7 +1483,7 @@ impl PostgresSQLConnection {
         let pending_value =
             postgres_sql_query::js::pending_value_get_cached(this_value).unwrap_or_default();
         pending_value.ensure_still_alive();
-        match putter.to_js(pending_value, columns.flags, shape) {
+        match putter.to_js(global, pending_value, columns.flags, shape) {
             Ok(result) if pending_value.is_empty() => {
                 postgres_sql_query::js::pending_value_set_cached(this_value, global, result)
             }

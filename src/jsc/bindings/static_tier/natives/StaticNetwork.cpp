@@ -10,6 +10,7 @@
 #include "bun-usockets/src/internal/internal.h"
 #include "bun-usockets/src/internal/networking/bsd.h"
 #include "ncrypto.h"
+#include "SQLRows.h"
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <linux/errqueue.h>
@@ -593,6 +594,9 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
 #include "StaticResolvers.h"
 #include "StaticDatagrams.h"
 #include "StaticTLSServers.h"
+#include "StaticSessions.h"
+#include "StaticSQL.h"
+#include "StaticRedis.h"
 
 // The parser of responses in static_http_parser.rs
 
@@ -712,7 +716,18 @@ std::span<const Native> all()
         STATIC_NATIVE(backlogWrite),
         STATIC_NATIVE(backlogEncrypt),
         STATIC_NATIVE(backlogTake),
-        STATIC_NATIVE(framesOpen),
+        STATIC_NATIVE(postgresOpen),
+        STATIC_NATIVE(postgresArrayForm),
+        STATIC_NATIVE(mysqlOpen),
+        STATIC_NATIVE(mysqlMessage),
+        STATIC_NATIVE(sqlFree),
+        STATIC_NATIVE(redisOpen),
+        STATIC_NATIVE(redisFree),
+#define X(name, ...) STATIC_NATIVE(name),
+        STATIC_SQL_NATIVES(X)
+            STATIC_REDIS_NATIVES(X)
+#undef X
+                STATIC_NATIVE(framesOpen),
         STATIC_NATIVE(framesFree),
         STATIC_NATIVE(framesRead),
         STATIC_NATIVE(framesWrite),

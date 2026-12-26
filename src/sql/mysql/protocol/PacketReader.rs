@@ -17,7 +17,7 @@ pub struct PacketReader<'a> {
 }
 
 impl<'a> PacketReader<'a> {
-    pub(crate) fn new(payload: &'a [u8], offset: &'a Cell<usize>) -> Self {
+    pub fn new(payload: &'a [u8], offset: &'a Cell<usize>) -> Self {
         Self {
             wrapped: StackReader {
                 buffer: payload,

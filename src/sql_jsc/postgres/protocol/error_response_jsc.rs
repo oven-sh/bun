@@ -9,6 +9,17 @@ use crate::postgres::error_jsc::create_postgres_error;
 use bun_sql::postgres::any_postgres_error::PostgresErrorOptions;
 
 pub(crate) fn to_js(this: &ErrorResponse, global_object: &JSGlobalObject) -> JSValue {
+    with_options(this, |message, options| {
+        create_postgres_error(global_object, message, options)
+    })
+    .unwrap_or_else(|e| global_object.take_error(e))
+}
+
+/// Calls `make` with the message and the fields of the error.
+pub(crate) fn with_options<T>(
+    this: &ErrorResponse,
+    make: impl FnOnce(&[u8], &PostgresErrorOptions) -> T,
+) -> T {
     let mut b = StringBuilder::default();
 
     for msg in this.messages.iter() {
@@ -98,8 +109,7 @@ pub(crate) fn to_js(this: &ErrorResponse, global_object: &JSGlobalObject) -> JSV
         b"ERR_POSTGRES_SERVER_ERROR"
     };
 
-    create_postgres_error(
-        global_object,
+    make(
         b.written_slice(),
         &PostgresErrorOptions {
             code: error_code,
@@ -121,5 +131,4 @@ pub(crate) fn to_js(this: &ErrorResponse, global_object: &JSGlobalObject) -> JSV
             routine: utf8(routine).as_deref(),
         },
     )
-    .unwrap_or_else(|e| global_object.take_error(e))
 }

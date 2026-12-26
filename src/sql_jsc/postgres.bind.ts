@@ -26,6 +26,13 @@ export const binding = b.namespace({
     returns: PostgresSQLQuery,
     rustPath: "crate::postgres::PostgresSQLQuery::create_query",
   },
+  /** For the static tier, which does not know the `JSType` of every built-in object. */
+  isIndexable: {
+    ...js,
+    args: { value: b.any },
+    returns: b.bool,
+    rustPath: "crate::postgres::types::tag_jsc::is_indexable",
+  },
   /** The arguments of `NativeCreateConnection` in `src/js/internal/sql/pool.ts`. The ones that are `b.any`, except `tls`, are for MySQL. */
   createConnection: {
     ...js,

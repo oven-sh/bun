@@ -28,6 +28,7 @@ function copyLast(channel, bytes) {
   for (const piece of pieces) queue.push(piece);
 }
 
+const LONG_READ = 64 << 10;
 const [MAX_SMALL, MAX_LOOSE] = [512, 512];
 /** A buffer takes more memory than a few bytes do, and a peer that does not read can cause any number of those. */
 function enqueue(channel, bytes) {
@@ -86,6 +87,8 @@ class Channel {
   watchesInPause = false;
   /** Whether a reset first delivers the rest of the input, even in a pause, and is no error of the output that waits. */
   drainsOnReset = false;
+  /** How often it reads again at once after a long read, as uSockets does. A server may drop a client that falls behind. */
+  repeats = 0;
   constructor(fd, owner, isConnecting) {
     this.fd = fd;
     this.owner = owner;
@@ -162,10 +165,13 @@ class Channel {
     }
     // Input comes first: a peer that refuses the rest of a request may have said why.
     if (events !== WRITABLE && !this.hasEnded && !this.isPaused) {
-      const bytes = $sys.readSome(this.fd, this.isSocket);
-      if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
-      else if (bytes.length) this.owner.onData(bytes, true);
-      else this.#onEnd();
+      for (let left = this.repeats; ;) {
+        const bytes = $sys.readSome(this.fd, this.isSocket);
+        if (typeof bytes === "number") bytes === EAGAIN || this.#finish(bytes);
+        else if (bytes.length) this.owner.onData(bytes, true);
+        else this.#onEnd();
+        if (!left-- || !(bytes.length >= LONG_READ) || this.fd < 0 || this.isPaused) break;
+      }
       if (this.fd < 0 || events & (FAILED | HUNG_UP)) return;
     }
     if (this.unsent && events !== READABLE) {

@@ -138,3 +138,17 @@ fn parse(text: &[u8], separator: Separator) -> Option<(DateTimeText, usize)> {
     result.microsecond = micro;
     Some((result, year_len + 16 + frac_len))
 }
+
+impl DateTimeText {
+    /// As `Date.UTC`, but for any year: a field past its range carries into the next.
+    pub(crate) fn to_ms_utc(&self) -> f64 {
+        // Counted from March, the leap day is the last of its year.
+        let months = i64::from(self.year) * 12 + i64::from(self.month) - 3;
+        let (year, month) = (months.div_euclid(12), months.rem_euclid(12));
+        let leap_days = year.div_euclid(4) - year.div_euclid(100) + year.div_euclid(400);
+        let days = year * 365 + leap_days + (153 * month + 2) / 5 + i64::from(self.day) - 719_469;
+        let seconds =
+            (u32::from(self.hour) * 60 + u32::from(self.minute)) * 60 + u32::from(self.second);
+        days as f64 * 86_400_000.0 + f64::from(seconds * 1000 + self.microsecond / 1000)
+    }
+}

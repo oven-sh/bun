@@ -86,6 +86,7 @@ const OPTIONS_OF_ENGINE = /\b(tls|http[123]) *[:,}\n]/;
 /** Bun's own servers also take it outside of `tls`. */
 const CERTIFICATE = /\bcert(File)? *[:,}\n]/;
 const LOADS_SQLITE = /"(bun|node):sqlite"/;
+const IS_CLIENT = /^Bun\.(SQL|sql|postgres|RedisClient|redis)$/;
 const READS_ROWS = /^(all|iterate)$/;
 const KEEPS_ROWS = /^(map|filter|slice|sort|toSorted|reverse|entries)$/;
 const REPEATS = /^(forEach|map|flatMap|filter|reduce|find|some|every|sort|toSorted|groupBy)/;
@@ -118,7 +119,7 @@ function isMethodOfData({ property, computed }: Node) {
   return computed || (property && property.name !== "write" && types.some(type => property.name in type.prototype));
 }
 const unwrapped = (n: Node) => (n?.type === "BlockStatement" && n.body.length === 1 ? n.body[0] : n);
-const nameOfMember = (n: Node): string => (n?.callee ?? n)?.property?.name ?? "";
+const nameOfMember = (n: Node): string => (n?.callee ?? n?.tag ?? n)?.property?.name ?? "";
 /** How often the innermost of its loops and callbacks over lists that are written out has a turn. */
 function turnsIn(n: Node): number {
   const list = n.type === "ForOfStatement" ? n.right : n.callee && REPEATS.test(nameOfMember(n)) && n.callee.object;
@@ -227,11 +228,32 @@ export class Trips {
   /** Not just by way of the engine, which is inferred to call any handler. */
   #recurs = (i: Instr) =>
     this.plan.recursions.has(i) && this.#below(this.#writtenCallees(i)).has(this.plan.owner.get(i)!);
-  #usesOtherThan(provided: Set<string>, i: Instr) {
+  /** Each has its global or its module, and the path of the member. */
+  #apisUsedIn(i: Instr) {
     const { paths } = this.plan.inference.snapshot;
     const used = this.#usesIn(i).flatMap(arm => arm.type.cls.map(c => paths.get(c.singleton)?.map(String) ?? []));
-    return used.some(([root, , key = nameOfMember(i.node)]) => !provided.has(root) && !provided.has(`${root}.${key}`));
+    return used.map(([root, , key = nameOfMember(i.node)]) => [root, `${root}.${key}`]);
   }
+  #usesOtherThan(provided: Set<string>, i: Instr) {
+    return this.#apisUsedIn(i).some(names => !names.some(name => provided.has(name)));
+  }
+
+  /** A use of Bun.SQL or Bun.redis in a program that may make many queries. In the engine, each takes several times AOT's time and memory. */
+  busyClient() {
+    const use = writtenIn(this.plan).find(i => i.node && this.#apisUsedIn(i).some(([, path]) => IS_CLIENT.test(path)));
+    if (!use) return;
+    const { inference, owner } = this.plan;
+    const straightIn = (f: Instance) => f.instrs().filter(i => !loopsAround(i) || this.#entersOwnBody(i));
+    const direct = reachedFrom([inference.roots.main], f => straightIn(f).flatMap(this.#callees));
+    const turns = this.#own.filter(i => (loopsAround(i) || this.#recurs(i)) && !this.#entersOwnBody(i));
+    const repeated = this.#below(turns.flatMap(this.#callees));
+    const mayRepeat = (i: Instr) => loopsAround(i) || repeated.has(owner.get(i)!) || !direct.has(owner.get(i)!);
+    const mayAsk = (i: Instr) => i.op === "call" && this.#mayBeTrip(i);
+    if (this.#own.some(i => mayAsk(i) && mayRepeat(i))) return use;
+  }
+  /** As an asynchronous function does. That call has the position of its last statement. */
+  #entersOwnBody = (i: Instr) =>
+    targets(i).some(({ fn }) => fn.node === this.plan.owner.get(i)!.fn.node) && !this.#recurs(i);
   /** Whether a loop or a callback is plain, and reads records that the engine sees. Their fields may hold anything. */
   #searches(n: Node, sent: Set<Class>) {
     const { body, left, params } = n.arguments?.[0] ?? n;

@@ -1,5 +1,6 @@
 // FileSink, as in FileSink.rs and PipeWriter.rs: for file.writer(), the standard streams and the input of a child.
 
+const { unflushed, flushLater } = require("./deferred");
 const { Watch, WRITABLE } = require("./loop");
 const { FILE, TERMINAL, guardOf } = require("./pipes");
 
@@ -8,11 +9,6 @@ const failure = (errno, syscall = "write", path) => require("./errors").systemEr
 /** Less than this is kept until the end of the turn. */
 const CHUNK = 4096;
 
-const unflushed = new Set();
-$prelude.hooks.deferred = () => {
-  $flushFileSinks = undefined;
-  for (const writer of unflushed) (unflushed.delete(writer), writer.flushAtEndOfTurn());
-};
 function flushFiles() {
   $flushFileSinks = undefined;
   for (const writer of unflushed) writer.flushEarly();
@@ -137,8 +133,7 @@ class Writer {
   }
   #flushLater() {
     this.#willFlush = true;
-    unflushed.add(this);
-    $prelude.askForDeferred();
+    flushLater(this);
   }
 
   /** It keeps what it cannot write, so that the error comes when it would have. */

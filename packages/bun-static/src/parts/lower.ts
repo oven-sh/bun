@@ -131,6 +131,7 @@ const OF_RUNTIME: Record<string, string> = {
   sqliteRows: "sqlite_rows",
   sqliteBind: "sqlite_bind",
   sqliteBindAll: "sqlite_bind_all",
+  sqlRows: "sql_rows",
   foreign: "foreign",
   outing: "outing",
 };

@@ -98,21 +98,39 @@ static V part_object_of_fields(V list) {
   }
   return o;
 }
-OUTLINE V list_of_items(std::span<const u64> words) {
-  V list = new_list(std::min<u64>(words.size() / 2, 64));
+RARE V value_of_lent(P from, u64 size, B is_text) {
+  if (is_text && !simdutf::validate_ascii(from, size)) return P_V(str_decode((const u8*)from, size));
+  V made = is_text ? P_V(str_new(size, 0)) : new_bytes(BUFFER_TAG, parts.buffer_prototype, size);
+  return copy_for_good(is_text ? DATA(made) : BYTES_OF(made), from, size), made;
+}
+OUTLINE V with_items(V list, std::span<const u64> words) {
   for (const u64 *item = words.data(), *end = item + words.size(); item < end;) {
-    u64 kind = item[0], size = item[1];
-    V value = f64_V(purify(std::bit_cast<f64>(size)));
-    if (kind == Natives::Items::Latin1) value = P_V(str_of(std::span((const Latin1Character*)(item + 2), size)));
-    else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(BYTES_OF(value), item + 2, size);
-    else if (kind == Natives::Items::Group) {
+    u64 kind = (u8)*item, size = *item >> 8;
+    V value;
+    if (kind == Natives::Items::Number) value = f64_V(purify(std::bit_cast<f64>(item[1]))), size = sizeof *item;
+    else if (kind == Natives::Items::Latin1) value = P_V(str_of(std::span((const Latin1Character*)(item + 1), size)));
+    else if (kind == Natives::Items::UTF8) value = P_V(size ? str_decode((const u8*)(item + 1), size) : EMPTY);
+    else if (kind == Natives::Items::Null) value = 1;
+    else if (kind == Natives::Items::Boolean) value = boolean(std::exchange(size, 0));
+    else if (kind >= Natives::Items::LentBytes) value = value_of_lent((P)item[1], std::exchange(size, sizeof *item), kind == Natives::Items::LentUTF8);
+    else if (kind == Natives::Items::Bytes) value = new_bytes(BUFFER_TAG, parts.buffer_prototype, size), memcpy(BYTES_OF(value), item + 1, size);
+    else if (size == LEN(list) && size >= 4096) value = list, list = new_list(2), size = 0;
+    else {
       RELEASE_ASSERT(size <= LEN(list));
       for (value = new_list(size); size; size--) part_push(value, ELEMENT(list, LEN(list) - size));
       LEN(list) -= LEN(value);
-    } else size = 0;
+    }
     part_push(list, value), item += Natives::Items::wordsFor(size);
   }
   return list;
+}
+RARE V list_of_pieces(std::span<const Natives::Items::Words> pieces) {
+  V list = new_list(64);
+  for (auto& words : pieces) list = with_items(list, words.span()), advise((u64)words.begin(), (u64)words.end(), MADV_DONTNEED);
+  return list;
+}
+OUTLINE V list_of_items(const Natives::Items& items) {
+  return with_items(LIKELY(items.earlier.isEmpty()) ? new_list(std::min<u64>((items.words.size() + 1) / 2, 64)) : list_of_pieces(items.earlier.span()), items.words.span());
 }
 // It uses up the bytes.
 static V value_of(const Natives::Value& value) {
@@ -120,7 +138,7 @@ static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
   if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
   if (auto x = value.bytes()) return buffer_with(*x);
-  if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());
+  if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(*x);
   auto* items = std::get_if<Natives::List>(&value.held);
   if (!items) return 0;
   V list = new_list(items->size() ?: 4);

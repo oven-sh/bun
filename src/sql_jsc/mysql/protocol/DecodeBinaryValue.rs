@@ -1,4 +1,3 @@
-use crate::jsc::JSGlobalObject;
 use crate::mysql::my_sql_value::{DateTime, Time};
 use crate::shared::sql_data_cell::SQLDataCell;
 use bun_sql::mysql::mysql_types::FieldType;
@@ -15,7 +14,6 @@ bun_core::declare_scope!(MySQLDecodeBinaryValue, visible);
 pub(crate) const BINARY_CHARSET: u16 = 63;
 
 pub(crate) fn decode_binary_value(
-    global_object: &JSGlobalObject,
     column: &ColumnDefinition41,
     raw: bool,
     bigint: bool,
@@ -181,15 +179,9 @@ pub(crate) fn decode_binary_value(
             if length == 0 {
                 return Ok(SQLDataCell::date(f64::NAN));
             }
-            let ts = DateTime::from_binary(data)
-                .to_js_timestamp(global_object)
-                .map_err(|e| match e {
-                    bun_jsc::JsError::OutOfMemory => AnyMySQLError::OutOfMemory,
-                    bun_jsc::JsError::Thrown | bun_jsc::JsError::Terminated => {
-                        AnyMySQLError::InvalidBinaryValue
-                    }
-                })?;
-            Ok(SQLDataCell::date(ts))
+            Ok(SQLDataCell::date(
+                DateTime::from_binary(data).to_js_timestamp(),
+            ))
         }
 
         // NEWDECIMAL is always sent as an ASCII decimal string regardless of the

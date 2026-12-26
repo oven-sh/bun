@@ -133,8 +133,7 @@ mod static_frames;
 mod static_h2;
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[path = "node/static_results.rs"]
-pub(crate) mod static_results;
+pub(crate) use bun_jsc::static_results;
 
 #[path = "node/MIMEType.rs"]
 pub(crate) mod mime_type;

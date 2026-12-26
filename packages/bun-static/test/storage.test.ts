@@ -72,6 +72,39 @@ const READS_ON_LOOP = `import fs from "node:fs";
   }`;
 
 describe.concurrent.skipIf(!hasTier)("storage", () => {
+  test.each(["", "new Bun.Transpiler();"])("what a client has kept back is sent at exit %s", async before => {
+    const { promise, resolve } = Promise.withResolvers<string>();
+    let received = "";
+    using server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data: (socket, bytes) => void (received || socket.write("+OK\r\n"), (received += bytes)),
+        close: () => resolve(received),
+      },
+    });
+    const source = `const client = new Bun.RedisClient("127.0.0.1:${server.port}");
+      await client.connect(); ${before}
+      process.on("exit", () => client.get("second"));
+      client.get("first");
+      process.exit();`;
+    using directory = tempDir("bun-static-storage", { "main.mjs": source });
+    const output = `${directory}/main`;
+    await buildWithout("inference", `${output}.mjs`, output);
+    expect(await run([output])).toMatchObject({ exitCode: 0 });
+    expect(await promise).toMatch(/first[^]*second/);
+  });
+
+  test.each(['new Bun.SQL(":memory:")', "new Bun.RedisClient()"])("%s is the engine's on request", async source => {
+    using directory = tempDir("bun-static-storage", { "main.mjs": source + ".close();" });
+    const output = `${directory}/main`;
+    await buildWithout("inference,clients", `${output}.mjs`, output);
+    expect(await run([output], { BUN_STATIC_STATS: "1" })).toMatchObject({
+      stderr: expect.stringContaining("starting the engine"),
+      exitCode: 0,
+    });
+  });
+
   test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common|^huge)\.js$/.test(name)))("%s", async name => {
     using directory = tempDir("bun-static-storage", {});
     const [source, output] = [join(PROGRAMS, name), `${directory}/main`];

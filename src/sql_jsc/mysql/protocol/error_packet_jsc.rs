@@ -32,24 +32,28 @@ pub(crate) trait ErrorPacketJsc {
 
 impl ErrorPacketJsc for ErrorPacket<'_> {
     fn to_js(&self, global: &JSGlobalObject) -> JSValue {
-        let mut msg = self.error_message;
-        if msg.is_empty() {
-            msg = b"MySQL error occurred";
-        }
+        let (msg, code) = message_and_code(self);
 
         create_mysql_error(
             global,
             msg,
             &MySQLErrorOptions {
-                code: if self.error_code == 1064 {
-                    b"ERR_MYSQL_SYNTAX_ERROR"
-                } else {
-                    b"ERR_MYSQL_SERVER_ERROR"
-                },
+                code,
                 errno: Some(self.error_code),
                 sql_state: self.sql_state,
             },
         )
         .unwrap_or_else(|err| global.take_exception(err))
+    }
+}
+
+pub(crate) fn message_and_code<'a>(err: &ErrorPacket<'a>) -> (&'a [u8], &'static [u8]) {
+    let message = match err.error_message {
+        b"" => b"MySQL error occurred",
+        message => message,
+    };
+    match err.error_code {
+        1064 => (message, b"ERR_MYSQL_SYNTAX_ERROR"),
+        _ => (message, b"ERR_MYSQL_SERVER_ERROR"),
     }
 }

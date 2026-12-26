@@ -6,6 +6,7 @@ use bun_core::String as BunString;
 use bun_core::fmt as bun_fmt;
 
 use bun_sql::postgres::frontend::{self, Length};
+use bun_sql::postgres::pipeline::Step;
 use bun_sql::postgres::postgres_types as types;
 use bun_sql::postgres::postgres_types::{AnyPostgresError, Int4};
 
@@ -135,17 +136,20 @@ fn parameter_text(
     Ok(Some(value.json_stringify_fast(global)?.into_js(global)?))
 }
 
-fn array_literal(global: &JSGlobalObject, list: JSValue, tag: types::Tag) -> JsResult<JSValue> {
-    let kind = match tag.array_element() {
+pub(crate) fn array_kind(tag: types::Tag) -> i32 {
+    match tag.array_element() {
         Some(element) if element.is_json() => 1,
         _ if tag.array_delimiter() == b';' => 2,
         _ => 0,
-    };
+    }
+}
+
+fn array_literal(global: &JSGlobalObject, list: JSValue, tag: types::Tag) -> JsResult<JSValue> {
     let function = realm_callback(global, SqlCallback::PostgresArrayLiteral)?;
     let literal = function.call(
         global,
         JSValue::UNDEFINED,
-        &[list, JSValue::js_number_from_int32(kind)],
+        &[list, JSValue::js_number_from_int32(array_kind(tag))],
     )?;
     // `call` does nothing for a script context that is gone, and `undefined` would bind as NULL.
     if !literal.is_string() {
@@ -162,23 +166,7 @@ pub(crate) fn bind_and_execute(
     values: JSValue,
     formats: types::ResultFormats,
 ) -> Result<(), AnyPostgresError> {
-    let len = statement.parameter_types().len();
-    let name = &statement.name;
-    bun_core::scoped_log!(Postgres, "Bind: {} ({} args)", bun_fmt::quote(name), len);
-
-    let (length, format_codes) = connection.encode_more(|out| {
-        let length = frontend::begin(out, b'B');
-        // The unnamed portal.
-        out.push(0);
-        out.extend_from_slice(name);
-        out.push(0);
-
-        frontend::count(out, len)?;
-        let format_codes = out.len();
-        out.resize(format_codes + len * 2, 0);
-        frontend::count(out, len)?;
-        Ok((length, format_codes))
-    })?;
+    let (length, format_codes) = connection.encode_more(|out| begin_bind(out, statement))?;
 
     let mut iter = JSArrayIterator::init(values, global).map_err(js_error_to_postgres)?;
     let mut i: usize = 0;
@@ -209,24 +197,89 @@ pub(crate) fn bind_and_execute(
         i += 1;
     }
 
-    connection.encode_more(|out| {
-        let fields = &statement.columns.get().fields;
-        if fields
-            .iter()
-            .any(|field| field.type_tag().is_binary_in(formats))
-        {
-            frontend::count(out, fields.len())?;
-            for field in fields {
-                out.extend_from_slice(&field.type_tag().format_code(formats).to_be_bytes());
-            }
-        } else {
-            out.extend_from_slice(&[0, 0]);
-        }
+    connection.encode_more(|out| end_bind(out, statement, length, formats))
+}
 
-        length.end_message(out)?;
-        out.extend_from_slice(&frontend::EXECUTE_AND_SYNC);
-        Ok(())
-    })
+/// Returns the formats that the Bind asks for, if one follows.
+pub(crate) fn write_before_bind<Q: core::ops::Deref<Target = [u8]>>(
+    out: &mut Vec<u8>,
+    statement: &PostgresSQLStatement,
+    step: Step,
+    is_raw: bool,
+    query: impl FnOnce() -> Q,
+) -> Result<Option<types::ResultFormats>, AnyPostgresError> {
+    use types::ResultFormats;
+    Ok(Some(match step {
+        // Alone: a Sync elicits a second ReadyForQuery, a Flush stops the server's idle timers.
+        Step::Query => return frontend::query(out, &query()).map(|()| None),
+        Step::Parse { close, bind } => {
+            if close {
+                frontend::close_statement(out, &statement.name)?;
+            }
+            frontend::parse(out, &statement.name, &query(), &statement.declared)?;
+            frontend::describe_statement(out, &statement.name)?;
+            if !bind {
+                out.extend_from_slice(&frontend::SYNC);
+                return Ok(None);
+            }
+            ResultFormats::Text
+        }
+        // PgBouncer in transaction mode may give this batch to another backend.
+        Step::Bind if !statement.is_named() => {
+            frontend::parse(out, &statement.name, &query(), &statement.declared)?;
+            ResultFormats::Text
+        }
+        // A statement without parameters is prepared before its RowDescription arrives.
+        Step::Bind if statement.columns.get().fields.is_empty() => ResultFormats::Text,
+        Step::Bind if is_raw => ResultFormats::Raw,
+        Step::Bind => ResultFormats::Decodable,
+    }))
+}
+
+/// Up to the values of the parameters. Also returns where their format codes are.
+pub(crate) fn begin_bind(
+    out: &mut Vec<u8>,
+    statement: &PostgresSQLStatement,
+) -> Result<(Length, usize), AnyPostgresError> {
+    let len = statement.parameter_types().len();
+    let name = &statement.name;
+    bun_core::scoped_log!(Postgres, "Bind: {} ({} args)", bun_fmt::quote(name), len);
+
+    let length = frontend::begin(out, b'B');
+    // The unnamed portal.
+    out.push(0);
+    out.extend_from_slice(name);
+    out.push(0);
+
+    frontend::count(out, len)?;
+    let format_codes = out.len();
+    out.resize(format_codes + len * 2, 0);
+    frontend::count(out, len)?;
+    Ok((length, format_codes))
+}
+
+pub(crate) fn end_bind(
+    out: &mut Vec<u8>,
+    statement: &PostgresSQLStatement,
+    length: Length,
+    formats: types::ResultFormats,
+) -> Result<(), AnyPostgresError> {
+    let fields = &statement.columns.get().fields;
+    if fields
+        .iter()
+        .any(|field| field.type_tag().is_binary_in(formats))
+    {
+        frontend::count(out, fields.len())?;
+        for field in fields {
+            out.extend_from_slice(&field.type_tag().format_code(formats).to_be_bytes());
+        }
+    } else {
+        out.extend_from_slice(&[0, 0]);
+    }
+
+    length.end_message(out)?;
+    out.extend_from_slice(&frontend::EXECUTE_AND_SYNC);
+    Ok(())
 }
 
 fn write_binary_parameter(

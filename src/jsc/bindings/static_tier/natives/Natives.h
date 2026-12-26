@@ -65,18 +65,39 @@ struct Items {
         Bytes,
         Latin1,
         Group,
+        UTF8,
+        Null,
+        Boolean,
+        // These have the address of their bytes, which are used up.
+        LentBytes,
+        LentUTF8,
     };
-    Vector<uint64_t, 0, CrashOnOverflow, 128> words;
+    // An item begins with a word that has its kind, and its size above that.
+    using Words = Vector<uint64_t, 0, CrashOnOverflow, 128>;
+    Words words;
+    // A long list is in pieces, which do not move as it grows.
+    Vector<Words> earlier;
 
-    static size_t wordsFor(size_t size) { return 2 + (size + 7) / 8; }
+    static constexpr size_t wordsInPiece = 1 << 17;
+    static size_t wordsFor(size_t size) { return 1 + (size + 7) / 8; }
     void add(Kind kind, double number, std::span<const uint8_t> bytes = {})
     {
-        size_t at = words.size();
-        words.grow(at + wordsFor(bytes.size()));
-        uint64_t* item = &words[at];
-        item[0] = kind, item[1] = kind == Number ? std::bit_cast<uint64_t>(number) : static_cast<uint32_t>(number) + bytes.size();
+        uint64_t size = kind == Group || kind == Boolean ? static_cast<uint32_t>(number) : bytes.size();
+        auto address = reinterpret_cast<uintptr_t>(bytes.data());
+        if (kind == Number)
+            bytes = asByteSpan(number);
+        else if (kind >= LentBytes) [[unlikely]]
+            bytes = asByteSpan(address);
+        size_t count = wordsFor(bytes.size());
+        if (words.size() + count > wordsInPiece) [[unlikely]] {
+            earlier.append(std::exchange(words, {}));
+            words.reserveInitialCapacity(std::max(count, wordsInPiece));
+        }
+        words.grow(words.size() + count);
+        uint64_t* item = &words[words.size() - count];
+        *item = size << 8 | kind;
         if (!bytes.empty())
-            memcpy(item + 2, bytes.data(), bytes.size());
+            memcpy(item + 1, bytes.data(), bytes.size());
     }
 };
 

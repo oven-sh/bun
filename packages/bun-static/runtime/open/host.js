@@ -1252,7 +1252,7 @@ __native(Function, function (...parts) {
     ? returnsGlobal
     : functionOfText(parts);
 });
-/** In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. */
+/** In Bun, a `for await` or a `yield*` over a generator or a synchronous iterable goes on in the context that ended the step. */
 function noteContext(promise) {
   if (__mentions.entersContext) promise.$$settledIn = currentContext();
 }

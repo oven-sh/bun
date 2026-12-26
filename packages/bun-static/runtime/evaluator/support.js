@@ -163,8 +163,9 @@ function generatorFor(frame, f, anything) {
   return newGenerator(frame, f.prototype);
 }
 const stepOfDelegate = (iterator, method, mode, sent) => delegateStep(iterator, method, mode, sent);
-const asyncIteratorOf = iterable => iterateAsync(iterable);
-const checkedStep = step => iteratorResult(step);
+// In parts, these two have shortcuts.
+const asyncIteratorOf = __inParts ? iterateAsync : iterable => iterateAsync(iterable);
+const checkedStep = __inParts ? iteratorResult : step => iteratorResult(step);
 function asyncGeneratorFor(frame, f) {
   const generator = newAsyncGenerator(f.prototype);
   generator.$$frame = frame;

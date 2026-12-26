@@ -1,4 +1,4 @@
-// The context that a `for await` goes on in after a step.
+// The context that a `for await` or a `yield*` goes on in after a step.
 
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -40,6 +40,19 @@ const sources = {
   proxyAsIterator: () => ({ [Symbol.asyncIterator]: () => watched({ next: () => ({ done: true }) }) }),
 };
 const evaluate = text => new Function("note", `return ${text}` + " ".repeat(process.argv.length))(note);
+async function* relay(source) {
+  try {
+    yield* source;
+  } finally {
+    note();
+  }
+}
+const relays = {
+  none: source => source,
+  relay,
+  twice: source => relay(relay(source)),
+  evaluated: evaluate("async function* (source) { try { yield* source; } finally { note(); } }"),
+};
 const consumers = {
   async all(source) {
     for await (const _ of source) note();
@@ -54,8 +67,9 @@ const consumers = {
 };
 setTimeout(async () => {
   for (const source in sources)
-    for (const consumer in consumers) {
-      await storage.run("outer", () => consumers[consumer](sources[source]())).catch(note);
-      console.log(source, consumer, seen.splice(0).join());
-    }
+    for (const through in relays)
+      for (const consumer in consumers) {
+        await storage.run("outer", () => consumers[consumer](relays[through](sources[source]()))).catch(note);
+        console.log(source, through, consumer, seen.splice(0).join());
+      }
 });

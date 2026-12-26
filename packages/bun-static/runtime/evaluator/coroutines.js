@@ -6,8 +6,9 @@ const [GOES_ON, RETURNS, THROWS] = Array(3).keys();
 /** Returns the register that has the mode afterwards. The next one has the value that was sent. */
 const suspend = result => (emit(SUSPEND, result, unit.frame, unit.top), reserve(2));
 
+const FOLLOWS_CONTEXTS = __inParts || __mentions.entersContext;
 const followsContext = (iterable, iterator, next) =>
-  __inParts || __mentions.entersContext ? helper(stepsDirectly, iterable, iterator, next) : constant(false);
+  FOLLOWS_CONTEXTS ? helper(stepsDirectly, iterable, iterator, next) : constant(false);
 /** If the operand `isDirect` is true, it goes on in the context that ended the step. */
 function awaitStep(operand, isDirect) {
   const { frame, owner } = unit;
@@ -70,12 +71,14 @@ function obey(mode) {
 const yieldValue = operand => obey(giveItem(unit.fn.isAsync ? awaitValue(operand) : operand));
 
 /** Passes a request on to an async iterator. The register `method` starts with its `next`. */
-function stepOfAsyncDelegate(iterator, method, mode, sent) {
+function stepOfAsyncDelegate(iterator, method, isDirect, mode, sent) {
   const { handler } = unit;
   const awaited = label();
   const other = label();
   const found = label();
+  if (FOLLOWS_CONTEXTS) isDirect = move(ANYWHERE, isDirect);
   jump(found, UNLESS, mode);
+  if (FOLLOWS_CONTEXTS) move(isDirect, constant(false));
   unlessMode(mode, RETURNS, other);
   setHandler(label());
   move(sent, awaitValue(sent));
@@ -93,7 +96,7 @@ function stepOfAsyncDelegate(iterator, method, mode, sent) {
   returnValue(awaitValue(sent));
 
   place(found);
-  return helper(checkedStep, awaitValue(give(CALL_0 + 1, ANYWHERE, method, iterator, sent)));
+  return helper(checkedStep, awaitStep(give(CALL_0 + 1, ANYWHERE, method, iterator, sent), isDirect));
 }
 function delegate(n, iterable) {
   const { isAsync } = unit.fn;
@@ -106,10 +109,11 @@ function delegate(n, iterable) {
     ? helper(asyncIteratorOf, iterable)
     : give(CALL_0, ANYWHERE, give(GET, ANYWHERE, iterable, constant(Symbol.iterator)), iterable);
   const method = getNamed(ANYWHERE, iterator, "next");
+  const isDirect = isAsync ? followsContext(iterable, iterator, method) : NOTHING;
   const [mode, sent] = [move(ANYWHERE, constant(GOES_ON)), move(ANYWHERE, NOTHING)];
   place(again);
   const step = isAsync
-    ? stepOfAsyncDelegate(iterator, move(ANYWHERE, method), mode, sent)
+    ? stepOfAsyncDelegate(iterator, move(ANYWHERE, method), isDirect, mode, sent)
     : helper(stepOfDelegate, iterator, method, mode, sent);
   jump(last, IF, getNamed(ANYWHERE, step, "done"));
   const request = giveItem(getNamed(ANYWHERE, step, "value"));

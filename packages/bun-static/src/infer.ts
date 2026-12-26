@@ -127,6 +127,8 @@ export class Class {
   standIn = false;
   /** Stands for a built-in prototype, or for a method of one, that a computed key has found. */
   inherited = false;
+  /** Of such a class: whether the program may store to it. */
+  isWritten = false;
   falsy = false;
   /** One of the few classes whose objects carry their keys and prototype with them. See open/infer.ts. */
   dynamic = false;
@@ -399,6 +401,22 @@ function textOf({ args }: Instr) {
   if (text.length < 2000 && !isHidden(text)) return T.primitive(text);
 }
 
+/** Whether it calls a member of a built-in or spells the way to it, and so has no use for data under that name. */
+function meansMember(i: Instr) {
+  if (i.op === "has") return false;
+  if (i.op !== "get" || i.instance.fn.prelude || i.node?.type === "CallExpression") return true;
+  while (i.op === "get") i = base(i.args[0]);
+  return i.op === "const" && i.type.cls.some(c => c.shared);
+}
+
+/** The keys under which something that stands for a built-in cannot be changed. */
+const fixedKeysOf = (c: Class): Key[] =>
+  c.kind === "function"
+    ? ["name", "length", "caller", "arguments"]
+    : c.name === "Object.prototype"
+      ? ["__proto__"]
+      : [];
+
 const PRIMITIVES = [T.STRING, T.NUMBER, T.BOOL];
 /** Splits a type into the parts that have their own prototype or layout. */
 export function parts(t: Type): Type[] {
@@ -446,6 +464,9 @@ export class Inference {
   #accessor: object;
   #definesAccessors = new Slot();
   #environment: object;
+  /** What stands for each built-in that a computed key may find. It has the properties that the program adds. */
+  #opaques = new Map<unknown, object>();
+  #opaquesChange = new Slot();
   #builtinMembers = new Map<object, { opaque: Map<Key, object>; others: Map<Key, PropertyDescriptor>; type?: Type }>();
 
   constructor(public snapshot: Snapshot) {
@@ -813,6 +834,7 @@ export class Inference {
         proto,
       );
       c.inherited = true;
+      if (c.isWritten) this.wake(this.#opaquesChange);
     } else if (ArrayBuffer.isView(o) && !types.isDataView(o)) {
       if (!(name in TYPED) || !snapshot.builtins.has(proto)) throw new Error(`unsupported: ${name}`);
       c = this.typedClass(name);
@@ -922,6 +944,7 @@ export class Inference {
     }
     if (key === HIDDEN + "allNames" || key === HIDDEN + "ownNames")
       return [{ value: c.shared ? this.snapshot.namesOfReal(c.singleton, key.endsWith("allNames")) : undefined }];
+    if (key === HIDDEN + "additions") return [{ value: this.#additionsOf(c) }];
     if (key === HIDDEN + "source" && !c.inherited) return [{ value: this.snapshot.sourceOf(c.code?.fn, c.singleton) }];
     if (c.code && !c.singleton) {
       const { name, node } = c.code.fn;
@@ -951,6 +974,7 @@ export class Inference {
       if (key === "prototype" && node.type !== "ArrowFunctionExpression")
         return this.#unknown(".prototype of a run-time function", arm);
     }
+    if (part.cls.length) steps.push(...this.#addedTo(c, key));
     for (let via: Field | undefined; ;) {
       if (c.dynamic) return [...steps, ...this.lookupInBuiltin(c.proto ?? object, key, arm, ownOnly)];
       this.read(c.facts);
@@ -963,7 +987,7 @@ export class Inference {
         const optional = !c.has(key);
         steps.push({ field, object, via, optional });
         if (!optional) return steps;
-      } else if (d) return [...steps, { value: d.value }];
+      } else if (d && !(c === part.cls[0] && this.#hasMoved(c, key))) return [...steps, { value: d.value }];
       if (this.snapshot.hosts.has(object) && !isHidden(key)) return this.#unknown(`the host API .${String(key)}`, arm);
       via = isHidden(key) ? undefined : c.delegate;
       if (ownOnly || !(via || c.proto)) return steps;
@@ -1030,7 +1054,7 @@ export class Inference {
         if (isHidden(key) || found.opaque.has(key) || found.others.has(key)) continue;
         const original =
           key === "__proto__" ? above : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
-        if (snapshot.paths.has(original)) found.opaque.set(key, snapshot.prelude("opaque")(original, key, o));
+        if (snapshot.paths.has(original)) found.opaque.set(key, this.#opaque(original, key, o));
         else if (
           "value" in d ||
           (snapshot.closure(d.get) &&
@@ -1041,6 +1065,44 @@ export class Inference {
           found.others.set(key, d);
       }
     return found;
+  }
+  #opaque(original: object, key: Key, holder: object): object {
+    const { snapshot } = this;
+    if (this.#opaques.has(original)) return this.#opaques.get(original)!;
+    const member = snapshot.prelude("opaque")(original, key, holder);
+    this.#opaques.set(original, member);
+    if (snapshot.open || snapshot.hosts.has(original) || snapshot.standIns.has(original)) return member;
+    // It starts with what the program has done to the original during the build.
+    const given = snapshot.library.get(original) ?? {};
+    for (const [name, d] of snapshot.properties(original))
+      if (d.enumerable && "value" in d && !isHidden(name) && !Object.hasOwn(given, name))
+        Reflect.defineProperty(member, name, d);
+    if (Object.isFrozen(original)) return Object.freeze(member);
+    if (Object.isSealed(original)) return Object.seal(member);
+    return Object.isExtensible(original) ? member : Object.preventExtensions(member);
+  }
+  /** What stands for this built-in, if the program may store to that. */
+  writtenOpaque(original: unknown) {
+    const member = this.#opaques.get(original);
+    return member && this.objects.get(member)?.isWritten ? member : undefined;
+  }
+  #additionsOf(c: Class) {
+    if (this.snapshot.open || !c.shared || !c.singleton || this.snapshot.hosts.has(c.singleton)) return;
+    this.read(this.#opaquesChange);
+    return this.writtenOpaque(c.singleton);
+  }
+  /** Whether it is data that the build has added to a built-in, and that lives on in what stands for that. */
+  #hasMoved(c: Class, key: Key) {
+    const member = !isHidden(key) && key !== "prototype" && this.#additionsOf(c);
+    const d = member ? this.snapshot.properties(member).get(key) : undefined;
+    return !!d?.writable && typeof d.value !== "function";
+  }
+  /** Depends on the instruction, so nothing may conclude from it what another one has read. */
+  #addedTo(c: Class, key: Key): Step[] {
+    const member = !isHidden(key) && key !== "prototype" && this.#additionsOf(c);
+    if (!member || this.snapshot.properties(member).get(key)?.writable === false) return [];
+    if (key in c.singleton && !this.#hasMoved(c, key) && (!this.instr || meansMember(this.instr))) return [];
+    return this.#lookup(this.typeOf(member), key, undefined, true);
   }
   /** Whether a computed key finds only what stands for the members of this object. */
   isOpaque(c: Class) {
@@ -1202,6 +1264,8 @@ export class Inference {
           for (const [k, d] of others) if (d.set && k !== "stack" && k !== "__proto__") special.push(k);
         if (i.op === "set" && !i.x && !this.snapshot.open && c?.code && seemsConstructor(c.code.fn))
           special.push("prototype");
+        if (c?.inherited && (i.op === "delete" || (i.op === "set" && c.kind === "object")))
+          special.push(...fixedKeysOf(c));
         if (isSequence && (i.op !== "get" || inherits || !i.instance.fn.prelude)) special.push("length");
         // These are own properties, which the prelude has as accessors of the prototype.
         if (i.op === "get" && !i.instance.fn.prelude && c && !c.singleton)
@@ -1360,7 +1424,7 @@ export class Inference {
     const c = arm.type.cls[0];
     if (!c || c.kind === "symbol" || c.kind === "bigint")
       this.#refuse(arm, this.instr.op === "delete" ? "deleteFromPrimitive" : undefined);
-    else if (c.inherited) this.#refuse(arm, "throwLocked");
+    else if (c.inherited) this.#changeOpaque(arm, c, key);
     // A closure is made with its captures, but not with the slots that a built-in may give any receiver.
     else if (key !== undefined && isHidden(key)) return (c.code && !c.singleton && c.unsure.add(key), true);
     else if (this.isFixed(c)) this.fail("changing a built-in object at run time", arm);
@@ -1376,6 +1440,15 @@ export class Inference {
     else if (c.indexed && arm.how === "named" && changesProtocol(key!))
       this.fail("an array with a prototype or protocol of its own", arm);
     return arm.how !== "trap" && arm.how !== "host";
+  }
+  #changeOpaque(arm: Arm, c: Class, key?: Key) {
+    if (this.snapshot.open || (key !== undefined && isHidden(key))) return this.#refuse(arm, "throwLocked");
+    if (fixedKeysOf(c).includes(key!))
+      return this.#refuse(
+        arm,
+        this.instr.op === "delete" ? "ignoreChange" : key === "__proto__" ? "storeLastPrototype" : undefined,
+      );
+    if (!c.isWritten) ((c.isWritten = true), this.wake(this.#opaquesChange));
   }
   maxLength({ kind, name }: Class) {
     if (kind !== "typed") return T.MAX_LENGTH;
@@ -1534,6 +1607,7 @@ export class Inference {
         else if (
           (d && !d.writable) ||
           (c.kind === "function" &&
+            !c.inherited &&
             (key === "prototype" ||
               (!d && (key === "name" || key === "length") && !(constant && this.#mayRedefine(c)))))
         )
@@ -2172,6 +2246,7 @@ export class Inference {
       case "field":
         return filter(t, ~T.NULLISH, c => {
           if (c.dynamic || (this.snapshot.open && (c.kind === "symbol" || c.kind === "bigint"))) return true;
+          if (this.#additionsOf(c)) return true;
           const steps = this.#lookup(instanceOf(c, t.only), key, undefined, false, true);
           return (
             c.indexed ||

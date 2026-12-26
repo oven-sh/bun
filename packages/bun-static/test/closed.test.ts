@@ -13,7 +13,7 @@ async function run(...cmd: string[]) {
 const hasTier = !(await run(process.execPath, "--static-tier", "--describe")).exitCode;
 
 /** Checks a run without arguments against Bun, and returns one with an argument. */
-async function agrees(body: string, rules = "", top = "") {
+async function agrees(body: string, rules = "", top = "", flags: string[] = []) {
   using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-closed-"));
   const [entry, exe, signatures] = ["a.mjs", "a", "a.sig"].map(name => join(directory.path, name));
   await Bun.write(signatures, rules);
@@ -26,7 +26,7 @@ async function agrees(body: string, rules = "", top = "") {
     main(process.argv.length);`,
   );
   const cli = join(import.meta.dir, "../cli.ts");
-  const build = await run(process.execPath, cli, entry, "-o", exe, "--check", "--signatures", signatures);
+  const build = await run(process.execPath, cli, entry, "-o", exe, "--check", "--signatures", signatures, ...flags);
   expect(build).toMatchObject({ stderr: "", exitCode: 0 });
   expect(await run(exe)).toEqual({ ...(await run(process.execPath, entry)), exitCode: 0 });
   return { isClosed: !build.stdout.includes("dynamic"), ...(await run(exe, "x")) };
@@ -176,4 +176,78 @@ test.concurrent.skipIf(!hasTier)("JSON has the inherited value of a key that its
     show(JSON.stringify(o, (key, v) => (key && delete o[k], v)));
   }`;
   expect((await agrees(body, "", top)).isClosed).toBe(true);
+});
+
+describe.concurrent.skipIf(!hasTier)("a table of records finds a built-in under a word", () => {
+  test.each([
+    ["record.count++", "record.count", true],
+    ["record[word + word] = n", "Object.entries(record)", true],
+    ["Object.assign(record, { count: n }), delete record.count", "record.count", true],
+    ["(record['call'.slice(n >> 3)] ??= {}).text = word", "record.call.text", true],
+    ["record.text = word", "get('constructor').text, table.toString.text", true],
+    ["record.groupBy = word", "typeof get('constructor').groupBy", true],
+    ["record.text = word", "Object.keys(get('constructor'))", false],
+  ])("runs %s and reads %s", async (change, read, isClosed) => {
+    const body = `const table = {}, get = key => table[key];
+    for (const word of "a constructor a toString constructor".slice(n >> 3).split(" ")) {
+      const record = (table[word] ??= { count: 0 });
+      ${change};
+      show(table, ${read});
+    }`;
+    expect((await agrees(body)).isClosed).toBe(isClosed);
+  });
+});
+
+describe.concurrent.skipIf(!hasTier)("a built-in that serves as a record", () => {
+  const withRecords = (body: string, words = "a constructor toString") => `const table = {}, get = key => table[key];
+    for (const word of "${words}".slice(n >> 3).split(" ")) {
+      const record = (table[word] ??= {});
+      ${body};
+    }`;
+  const ALL = "a constructor toString __proto__";
+  test.each(
+    [
+      [
+        "is told apart by a member that it has replaced",
+        `record.bind = 1;
+      const o = word === "toString" ? table.toString : { bind: 1, list: [1.5, word] };
+      if (o.bind === 1) show(o.list?.[1], typeof o)`,
+      ],
+      ["has a key of its own that it used to inherit", `record.bind = 1; show(Object.hasOwn(get("toString"), "bind"))`],
+      [
+        "lists what it has been given",
+        `record.x = record[1] = word;
+      for (const o of [record, get("toString")]) show(Object.getOwnPropertyNames(o).filter(key => /^(.|name)$/.test(key)))`,
+      ],
+      ["lets any key be deleted", `for (const key of "name length".slice(n >> 3).split(" ")) show(delete record[key])`],
+      ["may have a key named prototype", `record.prototype = word; show(record.prototype)`, "a toString"],
+      ["ignores a number for its prototype", `record[word.slice(0, 9)] = 1; show(word)`, "a __proto__"],
+      ["may be skipped", `if (word in Object.prototype) continue; record.x = 1; show(table)`, ALL],
+      ["stays frozen", `show(!attempt(() => (record.x = 1)), record.x)`, ALL, "Object.freeze(Object.prototype);"],
+      [
+        "changes what the build has stored",
+        `record.x = word; show(Object.x); delete record.x; show(Object.x)`,
+        "a constructor",
+        "Object.x = 1.5;",
+      ],
+      [
+        "keeps what the build has stored",
+        `(record.list ??= []).push(word); show({ ...record })`,
+        "a constructor toString",
+        `for (const word of ["constructor", "toString"]) (({})[word] ??= {}).list = [word];`,
+      ],
+    ].map(([name, body, words, top]) => ({ name, body, words, top })),
+  )("$name", async ({ body, words, top }) => {
+    expect((await agrees(withRecords(body, words), "", top)).isClosed).toBe(true);
+  });
+
+  test("keeps the later of two stores, of which one has a constant key", async () => {
+    await agrees(withRecords(`record.x = word; table.toString.x = n; show(table.toString.x, record.x)`));
+  });
+  test("needs no engine for a key named arguments", async () => {
+    await agrees(withRecords(`show(!attempt(() => (record.arguments = word)))`), "", "", ["--strict"]);
+  });
+  test("is no error under the closed rule", async () => {
+    await agrees(withRecords(`record.x = word; show(Object.keys(n > 5 ? Object : record))`), "closed");
+  });
 });

@@ -743,6 +743,17 @@ export function obstacles(plan: Plan): [Instr, string][] {
       ),
   );
   const classes = all.filter(i => i.op === "closure" && i.args.length && detached.has(i.x.code.fn.classNode));
+  // What is stored to something that stands for a built-in can only be read by name from the built-in itself.
+  const isDivided = (c: Class) => !!plan.inference.writtenOpaque(c.singleton);
+  // A program asks this in order to skip such a key.
+  const isGuard = (i: Instr, c: Class) => i.op === "has" && c.singleton === snapshot.realm.Object.prototype;
+  const divided = all.filter(
+    i =>
+      (/^(get|has|ownValue)$/.test(i.op) &&
+        i.arms.some(arm => arm.how !== "named" && arm.type.cls.some(c => isDivided(c) && !isGuard(i, c)))) ||
+      (/^(set|delete)$/.test(i.op) && !isHidden(i.args[1].x) && i.args[0].type.cls.some(isDivided)) ||
+      (/^(keys|copy)$/.test(i.op) && i.args.some(v => v.type.cls.some(isDivided))),
+  );
   const inexact = [
     ...members.map((i): [Instr, string] => [i, "a member of a built-in under a computed key"]),
     ...classes.map((i): [Instr, string] => [i, "a detached method of a class created at run time"]),
@@ -751,6 +762,8 @@ export function obstacles(plan: Plan): [Instr, string][] {
     for (const [i, what] of [...wrong, ...inexact]) i.error = `${what}, in a closed program`;
     return [];
   }
+  // Not an error under that rule, since the store to a built-in may never happen.
+  for (const i of divided) inexact.push([i, "the keys of a built-in that may have been changed"]);
   // What only a wrapper can be asked for is found out at run time.
   return [...plan.errors, ...inexact].filter(([i]) => i.op === "prototypeOf" || blamed(i).length);
 }

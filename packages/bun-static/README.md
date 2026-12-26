@@ -89,7 +89,7 @@ Most applications cannot be closed, need the system library, and so are [compile
 | `--without closed`       | Open, or in parts above 1.5 MB     |
 | `--without closed,parts` | Open                               |
 
-A profile makes a program in parts faster and smaller:
+A profile makes a program in parts faster, and a large one also smaller:
 
 ```sh
 bun cli.ts app.ts -o app --record app.profile
@@ -97,6 +97,7 @@ bun cli.ts app.ts -o app --record app.profile
 bun cli.ts app.ts -o app --profile app.profile
 ```
 
+- In a small program, code that the runs of a profile have missed keeps most of the fast paths that it has without one. `--without floor` removes them, which makes the executable smaller. `--with floor` gives a large program the fast paths of a small one.
 - `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. A damaged file is refused. Without `--sealed`, what it gets wrong only costs speed. With that, it also decides which declarations the build evaluates, so a new profile can change the results of a program that breaks the rule for those. So can an edit, since it knows the declarations that differed by their files and names. If one is gone, it leaves all of that file and all of that name. Test the build that is shipped.
 - `bun cli.ts --rehearse app -- <command>` makes a large program start sooner, most of all from the disk. It runs the command, watches each start of `app` in it, and appends the pages that those have touched. A thread then fetches them ahead, and ends with the start. The command should start it as users do, at a terminal too. It is the last step of each build, ahead of any signing, and its result varies with timing. Any run then copies up to 4 MB that the rehearsed ones have written. If it is killed outright, the executable starts slowly until it is rehearsed again. Without what `--map-by-page` needs, the list is coarser.
 - With `--file-calls threads`, an asynchronous call on a file takes a thread unless the kernel answers it from its caches. Under seccomp, as in most containers, it always does. `BUN_STATIC_TRUST_SECCOMP=1` in the environment says that the filter does not kill for `openat2`, `cachestat`, `preadv2` or `sched_setaffinity`. With `--file-calls inline`, the default, the loop makes most calls on local files itself, except in servers. That takes less CPU time, but a disk that hangs stops the whole program.
@@ -269,7 +270,7 @@ a pattern may have that read after the arguments of its call. So may any other o
 The generators of an inner function that is only ever called share a prototype, which is sealed too.
 A promise that has been reported as an unhandled rejection cannot hide what it inherits, or get another prototype.
 The seal is that of static code. Code that runs in the engine, as that of `node:vm` does, may get no error for such a change, and
-static code goes on with the original, with a warning if evaluated text names the built-in or code has been loaded from disk. The gain needs a profile.
+static code goes on with the original, with a warning if evaluated text names the built-in or code has been loaded from disk. Most of the gain needs a profile.
 
 A sealed build also leaves out checks and [unreachable code](DESIGN.md#removal), and frees objects, by [proofs](DESIGN.md#proofs). **A wrong proof is a memory error, and each review so far has found some.** `--without solver,ownership` turns them off.
 `--without trust` keeps both, but [tests the facts](DESIGN.md#guards) of the solver or does without them, so that a wrong one at worst ends the program. With a profile, that costs packages 4% of their CPU time on average, and a tight loop over objects up to 2.6 times its time.

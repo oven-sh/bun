@@ -593,6 +593,14 @@ void us_ssl_flush_pending_events(struct ssl_st *ssl);
 struct ssl_session_st *us_ssl_latest_session(const struct ssl_st *ssl);
 /* For a client SSL that no us_socket_t drives: `check(owner, ssl)` gives the US_IDENTITY_* verdict of the verify step. `owner` must outlive `ssl`. */
 void us_ssl_set_identity_check(struct ssl_st *ssl, int (*check)(void *owner, struct ssl_st *ssl), void *owner);
+/* For an SSL that no Bun socket owns: these are asked in place of the us_dispatch_* functions of the same names. `dispatch` must outlive `ssl`. */
+struct us_ssl_dispatch_t {
+  struct ssl_ctx_st *(*server_name)(struct ssl_st *ssl, const char *hostname, int *abort_handshake);
+  int (*alpn_offer)(struct ssl_st *ssl, const unsigned char *protocols, unsigned int length);
+  int (*alpn_select)(struct ssl_st *ssl, const unsigned char **out, unsigned char *outlen, const unsigned char *in, unsigned int inlen);
+  unsigned int (*psk)(struct ssl_st *ssl, const char *peer_name, char *identity, unsigned int identity_size, unsigned char *psk, unsigned int psk_size);
+};
+void us_ssl_set_dispatch(struct ssl_st *ssl, const struct us_ssl_dispatch_t *dispatch);
 /* `on_session(sink, session)` runs inside SSL_read/SSL_do_handshake, so it must not run JS. `on_free(sink)` runs once, on SSL_free. */
 struct ssl_session_st;
 void us_socket_set_session_sink(us_socket_r s, void *sink, void (*on_session)(void *, struct ssl_session_st *), void (*on_free)(void *));
@@ -612,6 +620,32 @@ void *us_loop_ext(us_loop_r loop) nonnull_fn_decl;
 /* Signals the loop from any thread to wake up.
  * This is the only fully thread-safe function and serves as the basis for thread safety */
 void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
+
+/* With epoll, one loop of the process can have a guest: another event loop on its thread.
+ * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
+void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
+/* With epoll, two loops of one thread can have a doorman, which is the same for both. It is asked before a poll is read or accepts.
+ * If it returns 0, the next tick finds that poll ready again. It must not change any poll.
+ * With no poll, it is asked whether a tick is to go on after a full batch. */
+struct us_poll_t;
+void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
+/* The doorman gets this in the place of is_broken, for us_socket_holds_frames, plus has_opened. */
+#define LIBUS_ABOUT_FRAMES 2
+/* And this before the last data of TLS, of which nothing is held back. If it returns 0, that is delivered even if empty. */
+#define LIBUS_INPUT_ENDS 4
+/* Whether HTTP/2 is to hold back the requests and the data that it has read. If so, it gets empty data later.
+ * has_opened is 1 if the peer has opened a stream since the last call, otherwise 0. */
+int us_socket_holds_frames(struct us_socket_t *s, int has_opened);
+/* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
+int us_loop_watch_guest(int fd);
+/* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.
+ * The data of each of its events is a pointer. Returns 0 if successful. */
+int us_loop_lodge(struct us_loop_t *loop, int poller);
+struct epoll_event;
+/* A tick of a lodger, with fewer than 1024 events that a wait has found since anything last used it. */
+void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count);
+/* The monotonic time at which a lodger needs a tick even without an event. 0 is now, and -1 is never. */
+long long us_loop_next_tick_ns(struct us_loop_t *loop);
 
 /* Public interfaces for polls */
 

@@ -66,6 +66,15 @@ extern "C"
     uWS::Loop::data(loop)->dateExpired = true;
   }
 
+  us_loop_t *uws_exchange_loop(us_loop_t *loop) {
+    return (us_loop_t *) uWS::Loop::exchange((uWS::Loop *) loop);
+  }
+
+  bool uws_loop_has_corked_socket(us_loop_t *loop) {
+    bool ssl;
+    return uWS::Loop::data(loop)->getAnyCorkedSocket(&ssl);
+  }
+
   void uws_loop_flush_pending_writes(us_loop_t *loop) {
     ((uWS::Loop *) loop)->flushPendingWrites();
   }
@@ -127,6 +136,11 @@ extern "C"
   size_t uws_app_close_idle(const uws_any_app_t *app, int close_when_idle)
   {
     return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
+  }
+
+  void uws_app_close_after_pipelines(const uws_any_app_t *app)
+  {
+    withApp(app, [](auto *uwsApp) { uwsApp->closeIdle(true, true); });
   }
 
   void uws_app_set_on_clienterror(const uws_any_app_t *app, void (*handler)(void *user_data, struct us_socket_t *rawSocket, uint8_t errorCode, const us_iovec_t *rawPacket), void *user_data)
@@ -668,4 +682,67 @@ __attribute__((callback (corker, ctx)))
   }
 
 #pragma clang attribute pop
+}
+
+// Whether it is an HTTP/1 connection whose latest response has neither a length nor chunks.
+extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
+{
+  auto check = []<typename Data>(Data *data) { return (data->state & Data::HTTP_BODY_MASK) == Data::HTTP_BODY_UNTIL_CLOSE; };
+  if (us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP_TLS)
+    return check(((uWS::HttpResponse<true> *)socket)->getHttpResponseData());
+  return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
+}
+
+// Whether it is of HTTP/1, or not yet of any protocol, and owes its client nothing.
+extern "C" bool uws_socket_awaits_request(us_socket_t *socket, bool onlyFirst)
+{
+  auto check = [&](auto *response) { return response->hasResponded() && response->hasFullyDrained() && !(onlyFirst && response->getHttpResponseData()->isIdle); };
+  if (us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP_TLS)
+    return check((uWS::HttpResponse<true> *)socket);
+  return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check((uWS::HttpResponse<false> *)socket);
+}
+
+extern "C" bool uws_h2_is_used()
+{
+  return uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
+}
+
+extern "C" bool uws_socket_is_h2(us_socket_t *socket)
+{
+  return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
+}
+
+extern "C" uint32_t uws_h2_open_streams(us_socket_t *socket)
+{
+  return (uint32_t) uWS::Http2Context::connection(socket)->streams.size();
+}
+
+// Whether it has that much of unfinished bodies, or all of its complete requests wait to send their answers.
+extern "C" bool uws_h2_fills_memory(us_socket_t *socket, uint64_t largeInput)
+{
+  auto *connection = uWS::Http2Context::connection(socket);
+  uint64_t received = 0;
+  bool isBehind = !connection->writable.empty();
+  for (auto &stream : connection->streams) {
+    if (!stream->remoteClosed)
+      received += stream->receivedBodyBytes;
+    else if (!stream->wantsWrite)
+      isBehind = false;
+  }
+  return isBehind || received >= largeInput;
+}
+
+extern "C" size_t uws_h2_waiting_bytes(us_socket_t *socket, bool isInput)
+{
+  auto *connection = uWS::Http2Context::connection(socket);
+  // Only the owner of a stream knows how much it has left.
+  return !isInput ? connection->writable.size() << 18 : connection->holdsFrames ? connection->in.length() : 0;
+}
+
+extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)
+{
+  if (listener->accept_kind == US_SOCKET_KIND_UWS_HTTP_TLS)
+    uWS::HttpContext<true>::askFilter(&listener->s);
+  else
+    uWS::HttpContext<false>::askFilter(&listener->s);
 }

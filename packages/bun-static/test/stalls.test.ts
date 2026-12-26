@@ -1,0 +1,174 @@
+// With "--file-calls threads", the loop only makes the asynchronous calls on files that the kernel answers from its caches.
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { readFileSync, statfsSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const outputs = tempDir("bun-static-stalls", {});
+afterAll(() => outputs[Symbol.dispose]());
+const sourceOf = (name: string) => join(import.meta.dir, "stalls", name);
+const hold = join(outputs + "", "hold");
+// That takes Linux 5.19.
+const canHold =
+  hasTier &&
+  !!Bun.which("cc") &&
+  Bun.spawnSync(["cc", "-pthread", sourceOf("hold.c"), "-o", hold]).success &&
+  Bun.spawnSync([hold, "0", "cat", "/dev/null"]).success;
+
+const [EXT4, XFS] = [0xef53, 0x58465342];
+const hasCache =
+  canHold &&
+  [EXT4, XFS].includes(statfsSync(outputs + "").type) &&
+  /^Seccomp:\s*0/m.test(readFileSync("/proc/self/status", "utf8"));
+
+async function run(cmd: string[], variables = {}) {
+  using cwd = tempDir("bun-static-stalls", {});
+  await using proc = Bun.spawn({
+    cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd,
+    stderr: "pipe",
+    env: { ...bunEnv, ...variables },
+    cwd: cwd + "",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+async function build(name: string, flags: string) {
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), join(outputs + "", name + flags.replace(/\W/g, ""))];
+  const built = await run([bunExe(), cli, sourceOf(name), "-o", output, ...flags.split(" ")]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  return output;
+}
+// prettier-ignore
+const CALLS = ["stat", "missing", "readlink", "realpath", "readdir", "text", "bytes", "blob", "callback", "callback-change", "mkdir", "mkdtemp",
+  "access", "overwrite", "create", "append", "rename", "unlink", "refused", "rm", "copy", "long-text", "long-blob"];
+
+const FILTERS = [{}, { BUN_STATIC_TRUST_SECCOMP: "1" }];
+const WITH_PIPE = ["sh", "-c", 'mkfifo pipe && exec "$@"', "sh"];
+// In a new namespace, only the program's own threads count.
+const withThreads = (count: number) => ["timeout", "20", "unshare", "-Ur", "prlimit", "--nproc=" + count];
+const canLimit =
+  canHold && !process.env.BUN_STATIC_TARGET && !isASAN && Bun.spawnSync([...withThreads(2), "true"]).success;
+const printed = (line: string) => ({ stdout: line + "\n", stderr: "", exitCode: 0 });
+
+describe.concurrent.skipIf(!canHold).each(["parts", "closed,parts", "inference"])("without %s", without => {
+  const flags = "--file-calls threads --without " + without;
+  let built: Promise<string> | undefined;
+  const many = () => (built ??= build("many.mjs", flags));
+
+  test("a program goes on while a call hangs", async () => {
+    const output = await build("calls.mjs", flags);
+    for (const name of CALLS) {
+      const expected = await run([hold, "1", bunExe(), sourceOf("calls.mjs"), name]);
+      expect([name, expected.stdout.split("\n")[0], expected.stderr]).toEqual([name, "held", ""]);
+      for (const variables of FILTERS)
+        expect({ name, ...(await run([hold, "1", output, name], variables)) }).toEqual({ name, ...expected });
+      const stdout = "not " + expected.stdout;
+      expect({ name, ...(await run([output, name])) }).toEqual({ name, ...expected, stdout });
+    }
+  });
+
+  test("other calls go on beside several that hang", async () => {
+    for (const variables of FILTERS)
+      expect(await run([hold, "12", await many(), "beside"], variables)).toEqual(printed("120500"));
+  });
+
+  let builtLate: Promise<string> | undefined;
+  const late = () => (builtLate ??= build("late.mjs", flags));
+
+  test.each([
+    ["Bun.write takes its bytes when it is called", "reused"],
+    ["the engine takes over a call that hangs, and needs no timers for it", "engine"],
+    ["calls that hang do not slow the others down", "pace"],
+    ["of writes that are a moment apart, the last one stays", "order"],
+    ["a large file is read while the program computes", "meanwhile"],
+    ["no timeout passes the calls that have finished", "timeout"],
+    ["nor beside the engine", "timeout-engine"],
+  ])("%s", async (_, name) => {
+    expect(await run([...WITH_PIPE, await late(), name])).toEqual(printed("0"));
+  });
+
+  let builtLater: Promise<string> | undefined;
+  const later = () => (builtLater ??= build("later.mjs", flags));
+
+  test.each([
+    ["a change that has failed is not made again", "failed", "ENOENT,ENOENT,ENOENT,EEXIST,done a,b,c,d,dee"],
+    ["rm only removes a file in a later turn", "rm", "a missing"],
+    ["a larger file is read while the program computes", "large", "60000000"],
+    ["a write does not wait for reads that are held back", "behind", "500 new"],
+    ["those are made before their file is unlinked", "unlinked", "500"],
+    ["or their directory is removed", "removed", "500"],
+    ["or renamed", "renamed", "500"],
+  ])("%s", async (_, name, line) => {
+    expect(await run([await later(), name])).toEqual(printed(line));
+  });
+
+  test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("the loop does not copy large files", async () => {
+    expect(await run([await later(), "rooms"])).toEqual(printed("true"));
+  });
+
+  test("calls share the last descriptors", async () => {
+    expect(await run(["sh", "-c", 'ulimit -n 64 && exec "$0" descriptors', await later()])).toEqual(printed("300"));
+  });
+
+  test.skipIf(!canLimit)("with few threads, a child and its children get some", async () => {
+    expect(await run([...withThreads(10), await build("child.mjs", flags)])).toEqual(printed("0"));
+  });
+
+  test("random calls do what they do in Bun", async () => {
+    const output = await build("random.mjs", flags);
+    const belowPipe = ["sh", "-c", 'mkfifo pipe && mkdir below && cd below && exec "$@"', "sh"];
+    for (const text of ["1 1 200", "2 6 50 d", "3 200 5", "4 20 30 de"]) {
+      const given = text.split(" ");
+      const expected = await run([bunExe(), sourceOf("random.mjs"), ...given.slice(0, 3)]);
+      expect(await run([...belowPipe, output, ...given])).toEqual({ ...expected, exitCode: 0 });
+    }
+  });
+
+  test("only a helper is bound to a core", async () => {
+    for (let n = 0; n < 30; n++) expect(await run([await late(), "cores"])).toEqual(printed("0"));
+  });
+
+  test.skipIf(!canLimit).each([
+    ["the engine gets one", "few-engine"],
+    ["the loop makes no call that hangs", "few-hung"],
+  ])("with few threads, %s", async (_, name) => {
+    for (const count of [2, 3, 4, 5])
+      expect(await run([...WITH_PIPE, ...withThreads(count), await late(), name])).toEqual(printed("0"));
+  });
+
+  test("a rejection ends the program while a call hangs", async () => {
+    expect(await run([...WITH_PIPE, await late(), "rejected"])).toMatchObject({ exitCode: 1 });
+  });
+
+  test("an exit does not lose the latest writes", async () => {
+    expect(await run(["sh", "-c", '"$0" exit && cat file* | wc -c', await late()])).toEqual(printed("0\n20"));
+  });
+
+  test("a buffer stays attached while it is written", async () => {
+    for (const cmd of [[bunExe(), sourceOf("transfer.mjs")], [await build("transfer.mjs", flags)]])
+      expect(await run([...WITH_PIPE, ...cmd])).toEqual(printed("4096 4096 7 0"));
+  });
+
+  test.skipIf(isASAN || !!process.env.BUN_STATIC_TARGET)("threads do not read far ahead of the program", async () => {
+    expect(await run([await many(), "ahead"])).toEqual(printed("100000000 true"));
+  });
+
+  test.skipIf(!hasCache)("what the kernel has in memory takes no thread", async () => {
+    expect(await run([await many(), "threads"])).toEqual(printed("1000 false true"));
+  });
+
+  test.skipIf(!hasCache)("nor does a write with --file-calls inline", async () => {
+    const output = await build("many.mjs", `--without ${without} --file-calls inline`);
+    expect(await run([output, "threads"])).toEqual(printed("1000 false false"));
+  });
+});
+
+test.skipIf(!hasCache || isASAN || !!process.env.BUN_STATIC_TARGET || navigator.hardwareConcurrency < 4)(
+  "a busy server leaves its files to threads",
+  async () => {
+    const output = await build("busy.mjs", "--without inference --file-calls threads");
+    for (const size of ["small", "large"]) expect([size, await run([output, size])]).toEqual([size, printed("true")]);
+  },
+);

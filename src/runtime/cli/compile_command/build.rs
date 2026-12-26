@@ -95,6 +95,9 @@ pub(crate) fn compile_to_executable(
         }
     };
     log_part_outside_stages("behind the engine: end of the build");
+    if options.lists_inputs_only {
+        return list_inputs(request, build);
+    }
     let mut used = used_features(&build.engine);
     // With =strict a Worker runs nothing but compiled code.
     used.starts_workers_from_unseen_code = build.starts_workers_from_unseen_code
@@ -214,17 +217,30 @@ fn real_path(path: &[u8]) -> Option<Vec<u8>> {
     Some(found.to_vec())
 }
 
-#[allow(clippy::needless_pass_by_value)] // made for this call
-fn write_product(
-    request: &mut CompileRequest<'_, '_>,
+fn list_inputs(
+    request: &CompileRequest<'_, '_>,
+    mut build: AotBuild,
+) -> Result<CompileOutcome, CompileFailure> {
+    let CompileProduct::Executable { outfile } = request.product else {
+        return Ok(CompileOutcome::default());
+    };
+    add_and_list_assets(request, Some(outfile), &mut build)?;
+    build.output_files.truncate(1);
+    Ok(CompileOutcome {
+        metafile: reports::collect_metafile(&build, outfile),
+        output_files: build.output_files,
+        ..Default::default()
+    })
+}
+
+fn add_and_list_assets(
+    request: &CompileRequest<'_, '_>,
+    outfile: Option<&[u8]>,
     build: &mut AotBuild,
-    product: ProductInputs<'_>,
-    outcome: &mut CompileOutcome,
-) -> Result<(), CompileFailure> {
-    let options = request.options;
-    let (assets_named_at_root, files_for_file_system_alone) = add_assets(
+) -> Result<(Vec<u8>, Vec<u8>), CompileFailure> {
+    let added = add_assets(
         request,
-        product.outfile,
+        outfile,
         &build.root_directory,
         &build.files_for_file_system,
         &mut build.output_files,
@@ -238,6 +254,19 @@ fn write_product(
             build.preserves_symlinks,
         ));
     }
+    Ok(added)
+}
+
+#[allow(clippy::needless_pass_by_value)] // made for this call
+fn write_product(
+    request: &mut CompileRequest<'_, '_>,
+    build: &mut AotBuild,
+    product: ProductInputs<'_>,
+    outcome: &mut CompileOutcome,
+) -> Result<(), CompileFailure> {
+    let options = request.options;
+    let (assets_named_at_root, files_for_file_system_alone) =
+        add_and_list_assets(request, product.outfile, build)?;
     let mut entry_points = pair_entry_points(
         &build.entry_points,
         build.engine.entry_module_ids(),

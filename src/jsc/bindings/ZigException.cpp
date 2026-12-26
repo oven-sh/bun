@@ -53,6 +53,8 @@ static WTF::StringView StringView_slice(WTF::StringView sv, unsigned start, unsi
 {
     return sv.substring(start, end - start);
 }
+#include "BunStaticTierFrames.h"
+#include "BunStaticTierLikeness.h"
 
 using namespace JSC;
 using namespace WebCore;
@@ -344,7 +346,7 @@ public:
             }
 
             // The code of a module or a script has no name, and so no parentheses around its location.
-            if (!endsWithLineAndColumn(line)) {
+            if (!endsWithLineAndColumn(line) && !(line.contains(':') && Bun__StaticTier__hasFrames())) {
                 offset = stack.length();
                 return false;
             }
@@ -470,6 +472,53 @@ public:
         }
     }
 };
+
+static void populateStackTraceFromText(StringView stack, ZigStackTrace& trace, bool hidesTicks = false)
+{
+    V8StackTraceIterator iterator(stack);
+    const uint8_t frame_count = trace.frames_cap;
+
+    trace.frames_len = 0;
+
+    iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
+        // As populateStackTrace would.
+        if (Bun__StaticTier__hasFrames() && (frame.sourceURL.isEmpty() || frame.sourceURL == "unknown"_s))
+            return;
+        // See is_noisy_builtin.
+        if (hidesTicks && frame.sourceURL == "native"_s && frame.functionName == "processTicksAndRejections"_s)
+            return;
+        ASSERT(trace.frames_len < frame_count);
+        auto& current = trace.frames_ptr[trace.frames_len];
+        current = {};
+
+        String functionName = frame.functionName.toString();
+        String sourceURL = frame.sourceURL.toString();
+        current.function_name = Bun::toStringRef(functionName);
+        current.source_url = Bun::toStringRef(sourceURL);
+        current.position.line_zero_based = frame.lineNumber.zeroBasedInt();
+        current.position.column_zero_based = frame.columnNumber.zeroBasedInt();
+
+        current.remapped = true;
+        current.is_async = frame.isAsync;
+
+        if (frame.isConstructor) {
+            current.code_type = ZigStackFrameCodeConstructor;
+        } else if (frame.isGlobalCode) {
+            current.code_type = ZigStackFrameCodeGlobal;
+        } else if (frame.isFunction) {
+            current.code_type = ZigStackFrameCodeFunction;
+        }
+
+        trace.frames_len += 1;
+
+        stop = trace.frames_len >= frame_count;
+    });
+}
+
+extern "C" void ZigStackTrace__populateFromText(const StringView& stack, ZigStackTrace& trace)
+{
+    populateStackTraceFromText(stack, trace);
+}
 
 static void populateStackTrace(JSC::VM& vm, const WTF::Vector<JSC::StackFrame>& frames, ZigStackTrace& trace, PopulateStackTraceFlags flags)
 {
@@ -657,6 +706,14 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
     bool getFromSourceURL = false;
     if (hasFrames) {
         // The caller has populated the stack.
+    } else if (Bun__StaticTier__hasFrames()) [[unlikely]] {
+        getFromSourceURL = true;
+        JSC::JSValue likeness = Bun::likenessOf(global, err);
+        if (!scope.clearExceptionExceptTermination())
+            return;
+        if (auto* copy = likeness ? dynamicDowncast<JSC::ErrorInstance>(likeness) : nullptr)
+            obj = err = copy;
+
     } else if (stackTrace != nullptr && stackTrace->size() > 0) {
         populateStackTrace(vm, *stackTrace, except.stack, flags);
         RETURN_IF_EXCEPTION(scope, );
@@ -781,39 +838,7 @@ __attribute__((minsize)) static void fromErrorInstance(ZigException& except, JSC
                     return;
                 }
                 if (!stack.isEmpty()) {
-
-                    V8StackTraceIterator iterator(stack);
-                    const uint8_t frame_count = except.stack.frames_cap;
-
-                    except.stack.frames_len = 0;
-
-                    iterator.forEachFrame([&](const V8StackTraceIterator::StackFrame& frame, bool& stop) -> void {
-                        ASSERT(except.stack.frames_len < frame_count);
-                        auto& current = except.stack.frames_ptr[except.stack.frames_len];
-                        current = {};
-
-                        String functionName = frame.functionName.toString();
-                        String sourceURL = frame.sourceURL.toString();
-                        current.function_name = Bun::toStringRef(functionName);
-                        current.source_url = Bun::toStringRef(sourceURL);
-                        current.position.line_zero_based = frame.lineNumber.zeroBasedInt();
-                        current.position.column_zero_based = frame.columnNumber.zeroBasedInt();
-
-                        current.remapped = true;
-                        current.is_async = frame.isAsync;
-
-                        if (frame.isConstructor) {
-                            current.code_type = ZigStackFrameCodeConstructor;
-                        } else if (frame.isGlobalCode) {
-                            current.code_type = ZigStackFrameCodeGlobal;
-                        } else if (frame.isFunction) {
-                            current.code_type = ZigStackFrameCodeFunction;
-                        }
-
-                        except.stack.frames_len += 1;
-
-                        stop = except.stack.frames_len >= frame_count;
-                    });
+                    populateStackTraceFromText(stack, except.stack, Bun__StaticTier__hasFrames());
 
                     if (except.stack.frames_len > 0) {
                         getFromSourceURL = false;
@@ -1040,7 +1065,8 @@ static void toZigException(JSC::JSValue value, JSC::JSGlobalObject* global, ZigE
             const auto& thrown = jscException->stackForReporting(vm);
             bool hasFrames = false;
             bool isThrownElsewhere = false;
-            {
+            // The frames of the static tier are only in the text of the stack.
+            if (!Bun__StaticTier__hasFrames()) [[likely]] {
                 // The frames of an error go away when one of its properties is read, or in a collection.
                 JSC::DeferGC deferGC(vm);
                 const auto* frames = framesOfException(vm, global, jscException, error);

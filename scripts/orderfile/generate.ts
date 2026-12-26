@@ -81,6 +81,7 @@ import {
 import { availableParallelism, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { linesOfClusters } from "../build/trim/clusters.ts";
 import { selfSignedCertificate } from "./self-signed.ts";
 import { readWindowsTextSymbols } from "./windows-symbols.ts";
 
@@ -546,7 +547,7 @@ function buildWindowsTracer(scratch: string): Tracer {
 const CLONE_SUFFIXES = /(\.llvm\.\d+|\.cold(\.\d+)?|\.isra\.\d+|\.part\.\d+|\.constprop\.\d+|\.\d+)+$/;
 
 /** A name without the suffixes the optimizer gives a function's clones (`.llvm.123`, `.cold`, `.isra.0`, …), which differ from build to build. */
-const withoutCloneSuffix = (name: string) => name.replace(CLONE_SUFFIXES, "");
+export const withoutCloneSuffix = (name: string) => name.replace(CLONE_SUFFIXES, "");
 
 /** Mach-O puts an underscore before every C-level name: `malloc` is `_malloc` there, `_ZN3JSC…` is `__ZN3JSC…`. */
 export type ObjectFormat = "elf" | "macho";
@@ -566,6 +567,65 @@ export interface HintList {
 export function readHintList(path: string, fallback: ObjectFormat = hostObjectFormat): HintList {
   const format = /^#\s*format:\s*(elf|macho)\s*$/m.exec(readFileSync(path, "utf8"))?.[1] as ObjectFormat | undefined;
   return { names: readNameList(path), format: format ?? fallback };
+}
+
+/** See static-tier.ts. */
+export const STATIC_TIER_HINTS = join(here, "static-tier.hints");
+export const STATIC_TIER_ENGINE_HINTS = join(here, "static-tier-engine.hints");
+/** Starts the line of an order file's header that says how many of its last names no workload entered. */
+const STATIC_TIER_NOTE = "# Added at the end for the static tier: ";
+
+/**
+ * Moves the `wanted` names of `startup` and `later` together, to the front.
+ * A static program enters a few hundred functions from all over the order, and
+ * would keep the pages around each resident. Those of `later` go first, so that
+ * `startup` stays in one piece for every other program.
+ */
+export function gatherNames(startup: string[], later: string[], wanted: string[]): string[] {
+  const among = (names: Set<string>) => wanted.filter(name => names.has(name));
+  return [...new Set([...among(new Set(later)).reverse(), ...among(new Set(startup)), ...startup, ...later])];
+}
+
+/** The names of a list, by the paragraphs that empty lines divide it into. */
+export function readParagraphs(path: string): string[][] {
+  return readFileSync(path, "utf8")
+    .split("\n\n")
+    .map(paragraph => paragraph.split("\n").filter(line => line && !line.startsWith("#")));
+}
+
+/**
+ * See scripts/build/trim/clusters.ts. Startup stays in one piece, with the little
+ * that nearly all static programs add to it. More clusters would save hardly any
+ * memory, and each splits the features further, which makes trimmed executables larger.
+ */
+export function clustersOf(startup: string[], later: string[], alone: string[][], withEngine: string[]): string[][] {
+  const [ofStartup, ofLater, seen] = [new Set(startup), new Set(later), new Set<string>()];
+  // What the workloads enter would otherwise be diluted.
+  const tracedFirst = (names: string[]) => [...names.filter(name => ofLater.has(name)), ...names];
+  return [
+    [...alone[0]!.filter(name => !ofStartup.has(name)), ...alone.flat().filter(name => ofStartup.has(name))],
+    [...withEngine.filter(name => ofStartup.has(name)), ...startup],
+    tracedFirst(alone.flat()),
+    [...tracedFirst(withEngine), ...later],
+  ].map(names => names.filter(name => seen.size < seen.add(name).size));
+}
+
+/** The namespaces of simdutf and of Highway for current x64 processors, as they are mangled. */
+const PROCESSORS = [
+  ["7simdutf7haswell", "7simdutf7icelake"],
+  ["3bun6N_AVX2", "3bun6N_AVX3", "3bun9N_AVX3_DL", "3bun10N_AVX3_SPR", "3bun11N_AVX3_ZEN4"],
+];
+
+/**
+ * A trace only has the version of a function for the processor that it was made on.
+ * On any other, each of those would keep pages of its own resident.
+ */
+export function forEachProcessor(name: string): string[] {
+  for (const namespaces of PROCESSORS) {
+    const own = namespaces.find(namespace => name.includes(namespace));
+    if (own) return namespaces.map(other => name.replace(own, other));
+  }
+  return [name];
 }
 
 /** The list's names as `format` spells them. A Mach-O name with no underscore has no ELF spelling and stays as it is. */
@@ -1155,6 +1215,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       return { cmd, options, out };
     };
     let traces = 0;
+    let endOfStartup = hinted;
     const emit = (addresses: number[]) => {
       traces++;
       for (const address of addresses) tracedAddresses.add(address);
@@ -1168,6 +1229,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
         const r = runCommand(cmd, { ...options, timeout: WORKLOAD_TIMEOUT_MS });
         if (r.status !== 0) throw new Error(`workload "${step.name}" exited ${r.status}\n${r.stderr}`);
         const { added, unresolved } = emit(readTrace(out, step.name));
+        if (step === steps[0]) endOfStartup = order.length;
         const note = unresolved ? ` (${unresolved} unresolved)` : "";
         log(`  ${step.name.padEnd(21)} +${added} functions${note}`);
         continue;
@@ -1230,14 +1292,32 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       );
     }
 
+    const notes: string[] = [];
+    let clusters: string[][] = [];
+    if (process.platform === "linux") {
+      const namesOf = (hints: string[]) =>
+        resolveHints(hints.flatMap(forEachProcessor), [...symbols.values()].flat()).names;
+      const paragraphs = [STATIC_TIER_HINTS, STATIC_TIER_ENGINE_HINTS].map(path => readParagraphs(path).map(namesOf));
+      const [alone, withEngine] = [paragraphs[0]!.flat(), paragraphs[1]!.flat()];
+      clusters = clustersOf(order.slice(0, endOfStartup), order.slice(endOfStartup), paragraphs[0]!, withEngine);
+      const later = order.splice(endOfStartup);
+      order.push(...gatherNames(order.splice(hinted), later, alone));
+      // Last, out of the way of any other program.
+      const added = [...new Set([...alone, ...withEngine])].filter(name => !seen.has(name));
+      order.push(...added);
+      notes.push(STATIC_TIER_NOTE + added.length);
+      log(`  ${"static tier".padEnd(21)} +${added.length} functions`);
+    }
+
     const header = [
       `# ${tracer.linker}: functions bun executes while starting up,`,
       "# in first-entry order, so they land together at the front of .text.",
       "# Generated by scripts/orderfile/generate.ts — not committed.",
       `# ${order.length} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
+      ...notes,
     ];
     await checkpoint(interrupted);
-    writeFileSync(outPath, header.join("\n") + "\n" + order.join("\n") + "\n");
+    writeFileSync(outPath, [...header, ...order, ...linesOfClusters(clusters)].join("\n") + "\n");
     return { count: order.length, outPath };
   });
 }

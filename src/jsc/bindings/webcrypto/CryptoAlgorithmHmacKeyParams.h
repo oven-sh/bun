@@ -37,7 +37,7 @@ namespace WebCore {
 class CryptoAlgorithmHmacKeyParams final : public CryptoAlgorithmParameters {
 public:
     // FIXME: Consider merging hash and hashIdentifier.
-    std::variant<JSC::Strong<JSC::JSObject>, String> hash;
+    std::variant<JSC::Strong<JSC::JSObject>, String> hash { String() };
     CryptoAlgorithmIdentifier hashIdentifier;
     std::optional<size_t> length;
 

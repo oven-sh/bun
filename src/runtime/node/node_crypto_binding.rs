@@ -652,7 +652,7 @@ pub(crate) struct Argon2<Bytes> {
     memory: u32,
     passes: u32,
     variant: rust_argon2::Variant,
-    output: Vec<u8>,
+    pub(crate) output: Vec<u8>,
     failed: bool,
 }
 
@@ -1035,7 +1035,7 @@ fn argon2_variant(variant: u8) -> rust_argon2::Variant {
 }
 
 impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
-    fn new(
+    pub(crate) fn new(
         message: Bytes,
         nonce: Bytes,
         parallelism: u32,
@@ -1061,7 +1061,7 @@ impl<Bytes: AsRef<[u8]>> Argon2<Bytes> {
         }
     }
 
-    fn run(&mut self) {
+    pub(crate) fn run(&mut self) {
         if self.failed {
             return;
         }

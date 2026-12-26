@@ -292,7 +292,18 @@ static long long us_internal_next_wakeup_ns(struct us_loop_t *loop, const struct
     return us_internal_sooner(wait, deadline > *now ? deadline - *now : 0);
 }
 
-static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
+long long us_loop_next_tick_ns(struct us_loop_t *loop) {
+    const struct us_internal_loop_data_t *data = &loop->data;
+    if (data->low_prio_head || data->closed_head) return 0;
+
+    /* Idle sweeps count too: a timeout that is set between two ticks starts at sweep_tick. */
+    long long deadline = data->sweep_timer_count ? data->sweep_next_tick_ns : -1;
+    if (data->scratch_trim_ns) deadline = us_internal_sooner(deadline, data->scratch_trim_ns);
+    if (data->accept_retry_ns) deadline = us_internal_sooner(deadline, data->accept_retry_ns);
+    return us_internal_loop_has_polls(loop) ? deadline : -1;
+}
+
+__attribute__((always_inline)) static void us_internal_sweep_if_due(struct us_loop_t *loop, uint32_t idle_sweeps) {
 #ifdef LIBUS_USE_EPOLL
     if (UNLIKELY(loop->data.accept_retry_ns)) {
         us_internal_accept_retry_if_due(loop);
@@ -540,7 +551,7 @@ static const int MAX_LOW_PRIO_SOCKETS_PER_LOOP_ITERATION = 5;
 /* Once this many sockets of an accept batch linger, it ends with what is queued by then. The next tick's poll reports the rest. */
 static const int LINGERING_ACCEPTS_TO_END_BATCH = 32;
 
-void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *loop_data = &loop->data;
     struct us_socket_t *s;
 
@@ -616,7 +627,7 @@ void us_internal_loop_close_unresumable_socket(struct us_loop_t *loop, struct us
     us_wakeup_loop(loop);
 }
 
-static void us_internal_close_unresumable_sockets(struct us_loop_t *loop) {
+__attribute__((always_inline)) static void us_internal_close_unresumable_sockets(struct us_loop_t *loop) {
     struct us_internal_loop_data_t *data = &loop->data;
     /* A close handler can queue another socket or close a queued one. */
     while (data->num_unresumable_sockets) {
@@ -666,7 +677,7 @@ void us_internal_free_closed_sockets(struct us_loop_t *loop) {
 }
 
 /* These may have somewhat different meaning depending on the underlying event library */
-void us_internal_loop_pre(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_loop_pre(struct us_loop_t *loop) {
     loop->data.iteration_nr++;
     us_internal_handle_dns_results(loop);
     us_internal_handle_low_priority_sockets(loop);
@@ -680,7 +691,7 @@ void us_internal_loop_pre(struct us_loop_t *loop) {
 #endif
 }
 
-void us_internal_loop_post(struct us_loop_t *loop) {
+__attribute__((always_inline)) void us_internal_loop_post(struct us_loop_t *loop) {
     us_internal_handle_dns_results(loop);
 #ifdef LIBUS_USE_QUIC
     if (loop->data.quic_head) us_quic_loop_process(loop, US_QUIC_AFTER_POLL);
@@ -692,6 +703,66 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 
 extern bool Bun__JSC_onBeforeWait(void * _Nonnull jsc_vm, int * _Nonnull released_heap_access);
 extern void Bun__JSC_acquireHeapAccessAfterWait(void * _Nonnull jsc_vm);
+
+#ifdef LIBUS_USE_EPOLL
+static struct {
+    struct us_loop_t *_Atomic host;
+    struct us_poll_t poll;
+    void (*on_readable)(void);
+    long long (*before_wait)(long long limit);
+} guest;
+
+void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long)) {
+    guest.on_readable = on_readable;
+    guest.before_wait = before_wait;
+    guest.host = loop;
+}
+
+static struct {
+    struct us_loop_t *_Atomic loops[2];
+    int (*admits)(struct us_poll_t *, int);
+} doorman;
+
+void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int)) {
+    doorman.admits = admits;
+    doorman.loops[doorman.loops[0] && doorman.loops[0] != loop] = loop;
+}
+
+__attribute__((always_inline)) int us_internal_admits(struct us_loop_t *loop, struct us_poll_t *p, int is_broken) {
+    return LIKELY(!doorman.loops[0]) || (loop != doorman.loops[0] && loop != doorman.loops[1]) || doorman.admits(p, is_broken);
+}
+
+int us_loop_watch_guest(int fd) {
+    struct us_loop_t *loop = guest.host;
+    loop->num_polls++;
+    us_poll_init(&guest.poll, fd, POLL_TYPE_CALLBACK);
+    return us_poll_start_rc(&guest.poll, loop, LIBUS_SOCKET_READABLE);
+}
+
+/* As us_loop_run_bun_tick with a timeout of zero. The steps that they share are always_inline, or this second caller would cost that one a call for each. */
+void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count) {
+    if (!us_internal_loop_has_polls(loop))
+        return;
+
+    /* First, so that anything that stops a poll scrubs this batch. */
+    memcpy(loop->ready_polls, events, count * sizeof(*events));
+    loop->num_ready_polls = count;
+    loop->current_ready_poll = 0;
+    us_internal_loop_pre(loop);
+
+    long long now = -1;
+    us_internal_next_wakeup_ns(loop, NULL, &now);
+    const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+    if (idle_sweeps && now >= loop->data.sweep_next_tick_ns)
+        us_internal_skip_idle_sweeps(loop, idle_sweeps, now);
+
+    us_internal_loop_dispatch(loop);
+    /* Nothing is left for a tick that this one is nested in. The next wait finds its events again. */
+    loop->num_ready_polls = 0;
+    us_internal_sweep_if_due(loop, idle_sweeps);
+    us_internal_loop_post(loop);
+}
+#endif
 
 void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout, uint64_t now_ns) {
     if (!us_internal_loop_has_polls(loop))
@@ -716,6 +787,11 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
         wait_ns = us_internal_next_wakeup_ns(loop, queued_task ? &no_wait : timeout, &wait_start_ns);
     }
     const uint32_t idle_sweeps = us_internal_idle_sweeps(loop);
+
+#ifdef LIBUS_USE_EPOLL
+    if (loop == guest.host)
+        wait_ns = guest.before_wait(wait_ns);
+#endif
 
     /* Must come after everything that can change a poll. */
     if (us_internal_loop_prepare_wait(loop) || wait_ns == 0)
@@ -768,10 +844,18 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
     return 1;
 }
 
+int us_socket_holds_frames(struct us_socket_t *s, int has_opened) {
+    return !us_socket_is_closed(s) && !us_internal_admits(s->group->loop, &s->p, LIBUS_ABOUT_FRAMES + has_opened);
+}
+
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:
         /* The wakeup async only has to end the wait. */
+#ifdef LIBUS_USE_EPOLL
+        if (p == &guest.poll)
+            guest.on_readable();
+#endif
         break;
     case POLL_TYPE_SEMI_SOCKET: {
             /* Both connect and listen sockets are semi-sockets
@@ -878,7 +962,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             if (queued >= 0) last = accepted + queued;
                         }
 
-                    } while (++accepted <= last &&
+                    } while (++accepted <= last && us_internal_admits(loop, p, 0) &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                 }
             }

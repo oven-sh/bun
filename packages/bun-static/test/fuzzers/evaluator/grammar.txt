@@ -1,0 +1,132 @@
+// The productions of texts.ts, separated by a line break or by " ¦ ". The first of each rule ends the recursion.
+// One that begins with [word]: needs that of its place. Between «word word: and », the place has those. "fn" starts a function, and "own" one that is no arrow.
+
+= v
+a ¦ b ¦ c ¦ d ¦ f
+= n
+x ¦ y ¦ z ¦ @v
+= name
+@v ¦ @v ¦ @v ¦ @n
+= p
+a ¦ b ¦ m ¦ unspelled ¦ unspelled ¦ unspelled ¦ $ ¦ length ¦ name ¦ value ¦ next ¦ get ¦ async ¦ static ¦ if
+= private
+#p ¦ #q ¦ #m ¦ #g
+= key
+@p ¦ @p ¦ 0 ¦ 1.0 ¦ "a" ¦ "n\x61me" ¦ 1n ¦ [@e] ¦ [@name] ¦ __proto__ ¦ ["__proto__"] ¦ valueOf ¦ then ¦ [Symbol.iterator]
+= atom
+@name ¦ @name ¦ @name ¦ @name ¦ 0 ¦ 1 ¦ 2 ¦ 0.5 ¦ 0x7fffffff ¦ 4294967296 ¦ 1e21 ¦ 1_0 ¦ 0b11 ¦ .5e-1 ¦ NaN ¦ 0n ¦ 2n ¦ "" ¦ "a" ¦ '1' ¦ "\x41\u{1f600}\n" ¦ "é"
+null ¦ undefined ¦ true ¦ false ¦ [] ¦ [1, 2, 3] ¦ ({ a: 1, b: 2 }) ¦ /a[/]/g ¦ this ¦ log ¦ Base ¦ Symbol.iterator
+converted(@name) ¦ converted("a") ¦ watched() ¦ steps(3) ¦ steps(1, 1) ¦ steps(2, 2) ¦ steps(2, 3) ¦ thenable(1) ¦ Promise.resolve(2) ¦ Promise.reject(3)
+[arguments]: arguments[0] ¦ [arguments]: arguments.length ¦ [arguments]: [...arguments] ¦ [target]: new.target
+= place
+@name ¦ @name ¦ @name ¦ (@name) ¦ @o.@p ¦ @o[@e] ¦ [class]: this.@private ¦ [class]: @o.@private ¦ [method]: super.@p ¦ [method]: super[@atom]
+= o
+@name ¦ c ¦ d ¦ this ¦ (@e) ¦ watched()
+= op
++ ¦ + ¦ - ¦ * ¦ / ¦ % ¦ & ¦ | ¦ ^ ¦ << ¦ >> ¦ >>> ¦ && ¦ || ¦ ?? ¦ **
+= relation
+=== ¦ !== ¦ == ¦ != ¦ < ¦ <= ¦ > ¦ >= ¦ in ¦ instanceof
+= unary
+! ¦ - ¦ + ¦ ~ ¦ typeof ¦ void
+= type
+"undefined" ¦ "object" ¦ "function" ¦ "number" ¦ "string" ¦ "boolean" ¦ "bigint" ¦ "symbol" ¦ "other"
+= items
+@e ¦ @e, @e ¦ /**/ ¦ @e, @items ¦ ...@list ¦ ...@list, @items ¦ @atom, @atom, @atom, @atom, @items
+= list
+d ¦ [@items] ¦ steps(3) ¦ steps(2, 2) ¦ steps(2, 3) ¦ steps(2, 1) ¦ "ab" ¦ @e ¦ (@generator)(@items)
+= stream
+@list ¦ asyncSteps(2) ¦ asyncSteps(2, 1) ¦ asyncSteps(2, 2) ¦ asyncSteps(2, 3) ¦ (@asyncGenerator)(@items)
+= e
+@atom ¦ @atom ¦ @place ¦ (@e) ¦ log(@e) ¦ log(@e) ¦ (@e, @e) ¦ (@bare) ¦ (@bare) ¦ @bare ¦ @call ¦ @literal ¦ (@function)
+[await]: await @o ¦ [await]: await @atom ¦ [yield]: (yield @e) ¦ [yield]: (yield) ¦ [yield]: (yield* @list) ¦ [both]: (yield* @stream)
+[derived]: super(@items) ¦ [class]: (@private in @o)
+= bare
+@e @op @e ¦ @e @relation @e ¦ @unary @e ¦ @e ? @e : @e ¦ @place = @e ¦ @place @op= @e ¦ @place++ ¦ --@place ¦ @e == null ¦ @e !== undefined
+typeof @e === @type ¦ typeof @name != @type ¦ delete @o.@p ¦ delete @o[@e] ¦ delete @o?.@p ¦ [@targets] = @list ¦ ({ @members } = @e)
+= call
+log(@items) ¦ f(@items) ¦ @name(@items) ¦ c.m(@items) ¦ @place(@items) ¦ new @o(@items) ¦ new Base(@items) ¦ @o?.@p ¦ @o?.@p.@p ¦ @o?.[@e] ¦ @place?.(@items) ¦ @o?.m(@items).a
+(@function)(@items) ¦ (@function).call(@items) ¦ drive((@generator)(@items), @mode) ¦ drive((@asyncGenerator)(@items), @mode) ¦ settle((@async)(@items))
+probe(new (@class)(@items)) ¦ probe(@class) ¦ probe({ @properties }) ¦ new (@function)(@items) ¦ log`a${@e}\n` ¦ c.m`` ¦ later(() => «fn: @e»)
+= mode
+"nnnn" ¦ "nrn" ¦ "ntn" ¦ "rn" ¦ "tn" ¦ "nnrrt" ¦ "nntr"
+= literal
+[@items] ¦ [, @e, ,] ¦ ({ @properties }) ¦ `${@e}` ¦ `a${@e}b${@e}` ¦ (@class)
+= properties
+@property ¦ @property, @properties
+= property
+@name ¦ @key: @e ¦ @key: @function ¦ ...@e ¦ @method
+= method
+@key«fn own method arguments: (@parameters) @body» ¦ get @key«fn own method arguments: () @body» ¦ set @key«fn own method arguments: (@element) @body»
+*@key«fn own method arguments: (@parameters) «yield: @body»» ¦ async @key«fn own method arguments: (@parameters) «await: @body»»
+= label
+/**/ ¦ @n
+= function
+«fn: () => (tick(), @e)» ¦ «fn: (@parameters) => @body» ¦ «fn: @n => (tick(), @e)» ¦ function @label«fn own arguments: (@parameters) @body» ¦ @async ¦ @generator
+= async
+«fn: async (@parameters) => «await: @body»» ¦ async function @label«fn own arguments: (@parameters) «await: @body»» ¦ «fn await: async @n => (tick(), @e)»
+= generator
+function* @label«fn own arguments: (@parameters) «yield: @body»»
+= asyncGenerator
+async function* @label«fn own arguments: (@parameters) «yield await both: @body»»
+= body
+«return: { tick(); @ss }» ¦ «return: { tick(); @ss return @e; }» ¦ «return: { tick(); @ss @ss }» ¦ «return: { "use strict"; tick(); @ss }»
+= parameters
+/**/ ¦ @n ¦ a, b ¦ @elements
+= binding
+@n ¦ @n ¦ @n ¦ [@elements] ¦ { @fields }
+= element
+@binding ¦ @binding = (tick(), @e) ¦ @n = @function
+= elements
+@element ¦ @element, @elements ¦ , @element ¦ ...@binding ¦ /**/
+= fields
+@n ¦ @n = (tick(), @e) ¦ @p: @element ¦ [(tick(), @e)]: @element, @fields ¦ ...@n ¦ @n, @fields
+= target
+@place ¦ @place = @e ¦ [@targets] ¦ { @members } ¦ [@targets] = @list
+= targets
+@target ¦ @target, @targets ¦ , @target ¦ ...@place ¦ /**/
+= members
+@name ¦ @name = @e ¦ @key: @target ¦ @key: @target, @members ¦ ...@place
+= class
+class @label { @parts } ¦ class @label { «class: @privates @parts» } ¦ class @label { constructor«fn own method arguments: (@parameters) @body» @parts }
+class @label extends @parent { «class: @parts @privates» } ¦ class extends @parent { constructor«fn own method arguments derived: (@parameters) @body» @parts }
+class extends @parent { @parts constructor«fn own method arguments derived return: (@parameters) { tick(); @s super(@items); @ss }» }
+= parent
+Base ¦ Base ¦ (@class) ¦ @o ¦ null ¦ Array ¦ Returner
+= privates
+#p = @initial; static #q = 2; #m«fn own method arguments: (a) @body» get #g() { return log(1); } set #g(x) { log(x); }
+#p; #q = @initial; static #m«fn own method arguments: (a) @body» get #g«fn own method: () @body»
+= initial
+«fn own method: (tick(), @e)» ¦ «fn own method: @function»
+= parts
+@part ¦ @part @parts
+= part
+@key; ¦ @method ¦ static @method ¦ @key = @initial; ¦ static @key = @initial; ¦ static «fn own method: { @ss }»
+= kind
+let ¦ const ¦ var
+= ss
+@item ¦ @item @item ¦ @item @ss ¦ @item @item @ss
+= item
+@s ¦ @s ¦ @s ¦ @s ¦ @kind @n = @e; ¦ @kind @binding = @e, @n = @e; ¦ let @n; ¦ var @n; ¦ @kind [@elements] = @list;
+function @n«fn own arguments: (@parameters) @body» ¦ class @n { @parts }
+= s
+log(@e); ¦ log(@e); ¦ (@e); ¦ @bare; ¦ @call; ¦ { @ss } ¦ if (@e) @s ¦ if (@e) @s else @s ¦ @loop ¦ A: «A: @loop» ¦ B: «B: { @ss }» ¦ ;
+try { @ss } catch (@binding) { @ss } ¦ try { @ss } catch (e) { log(e); } ¦ try { @ss } finally { @ss } ¦ try { @ss } catch { @ss } finally { @ss }
+switch (@e) { «break: case @e: @ss default: @ss case @atom: @s» } ¦ switch (@name) { «break: case 1: @ss case "b": @ss» } ¦ with (@o) @s ¦ @leave ¦ if (@e) @leave
+[yield]: log(yield @e); ¦ [await]: log(await @o);
+= leave
+throw @e; ¦ [return]: return @e; ¦ [return]: return; ¦ [break]: break; ¦ [loop]: continue; ¦ [A]: continue A; ¦ [A]: break A; ¦ [B]: break B;
+= turn
+«loop break: @s» ¦ «loop break: { @ss }»
+= each
+@kind @binding ¦ @kind @n ¦ @place ¦ [@place, @place]
+= loop
+while (goesOn() && (@e)) @turn ¦ do @turn while (goesOn() && (@e)); ¦ for (@kind @n = 0; goesOn() && @name < 3; @name++) @turn
+for (let x = 0, y = @e; goesOn() && x < 2; x++, @e) @turn ¦ for (@each of @list) if (tick()) @turn ¦ for (@each in @e) @turn ¦ for (@each in c) @turn
+[await]: for await (@each of @stream) if (tick()) @turn
+= top
+try { @ss } catch (e) { log(e); } ¦ try { @call; } catch (e) { log(e); } ¦ @item
+= token
+@n ¦ @op ¦ @relation ¦ @unary ¦ @atom ¦ @kind ¦ @private ¦ @key ¦ @leave ¦ @item ¦ @e ¦ @element ¦ @part
+( ¦ ) ¦ [ ¦ ] ¦ { ¦ } ¦ , ¦ ; ¦ : ¦ . ¦ ?. ¦ ? ¦ ... ¦ = ¦ => ¦ += ¦ ++ ¦ -- ¦ * ¦ / ¦ ` ¦ ${ ¦ " ¦ \ ¦ # ¦ // ¦ /* ¦ */ ¦ --> ¦ <!-- ¦ 08 ¦ 1. ¦ 1e ¦ 0_1 ¦ "\01" ¦ \u0061 ¦ ℮ ¦ ℘
+async ¦ await ¦ yield ¦ of ¦ get ¦ set ¦ static ¦ eval ¦ arguments ¦ new ¦ super ¦ class ¦ extends ¦ function ¦ constructor ¦ prototype ¦ enum ¦ public ¦ undefined
+else ¦ case ¦ default ¦ delete ¦ import ¦ using ¦ accessor ¦ new.target ¦ super.a ¦ super() ¦ A: ¦ break ¦ continue ¦ return ¦ debugger ¦ "use strict";

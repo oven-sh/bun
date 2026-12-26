@@ -23,6 +23,12 @@
 #include <JavaScriptCore/JSCInlines.h>
 #include <variant>
 
+extern "C" {
+bool Bun__isMainThreadVM();
+// Set while a static program adds a listener for which it has emitted "newListener" itself.
+std::atomic<bool> Bun__Process__addsQuietly = false;
+}
+
 namespace WebCore {
 using namespace JSC;
 
@@ -183,7 +189,8 @@ inline JSC::EncodedJSValue JSEventEmitter::addListener(JSC::JSGlobalObject* lexi
     args.append(argument0.value());
     args.append(argument1.value());
 
-    JSValue::encode(toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.emitForBindings(WTF::move(newListenerEventType), WTF::move(args)); }));
+    if (!Bun__Process__addsQuietly.load(std::memory_order_relaxed) || !Bun__isMainThreadVM()) [[likely]]
+        JSValue::encode(toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl.emitForBindings(WTF::move(newListenerEventType), WTF::move(args)); }));
     RETURN_IF_EXCEPTION(throwScope, {});
 
     // then, add the listener

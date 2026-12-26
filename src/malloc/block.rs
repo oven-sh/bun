@@ -7,6 +7,7 @@ use crate::arena::{self, Contents};
 use crate::cell::Plain;
 use crate::class::{self, MAX_SLAB_BLOCK, SLABS, SLICE, Slab};
 use crate::heap::{Heap, MAIN};
+use crate::options::Opt;
 use crate::page::{Found, Kind, Page};
 use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
@@ -410,10 +411,42 @@ unsafe fn reallocate_slowly(
                 .is_some_and(|shard| resize(shard, address, found, size));
         if stays {
             at(address)
+        } else if (1..=old_size).contains(&Opt::PurgeMovedMinSize.amount()) {
+            relocate_and_purge(block, size, heap, align, old_size)
         } else {
             relocate(block, size, heap, align, old_size)
         }
     }
+}
+
+/// As `relocate`, but the bytes are never there twice.
+#[cold]
+#[inline(never)]
+unsafe fn relocate_and_purge(
+    block: *mut c_void,
+    size: usize,
+    heap: Target,
+    align: usize,
+    old_size: usize,
+) -> *mut c_void {
+    const STEP: usize = 2 << 20;
+    let new = allocate::<false>(heap, size, align);
+    if !new.is_null() {
+        let (mut from, mut to) = (block.addr(), new.cast::<u8>());
+        let end = from + size.min(old_size);
+        // SAFETY: as in `relocate`. A whole step is aligned, lies within the old block and has been copied.
+        unsafe {
+            while let count @ 1.. = (end - from).min(STEP - from % STEP) {
+                ptr::copy_nonoverlapping(at::<u8>(from), to, count);
+                if count == STEP {
+                    arena::discard(from, STEP);
+                }
+                (from, to) = (from + count, to.add(count));
+            }
+            free(block);
+        }
+    }
+    new
 }
 
 #[inline(never)]

@@ -487,6 +487,28 @@ fn heap_in_uncommitted_arena() -> &'static Heap {
 }
 
 #[test]
+fn a_block_that_moves_leaves_the_pages_of_a_pinned_arena() {
+    in_own_process(|| {
+        let (size, mut arena) = (1024 * MIB, None);
+        // SAFETY: no other thread reads the environment, the mapping is new and is never unmapped, and the block is live.
+        let (old, new) = unsafe {
+            libc::setenv(c"MIMALLOC_PURGE_MOVED_MIN_SIZE".as_ptr(), c"8M".as_ptr(), 1);
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(at(0), size, access, flags, -1, 0);
+            mi_manage_os_memory_ex(start, size, true, true, true, -1, true, &mut arena);
+            let heap = mi_heap_new_in_arena(arena).unwrap();
+            let old = mi_heap_malloc(heap, 12 * MIB);
+            old.write_bytes(1, 12 * MIB);
+            assert!(!mi_heap_malloc(heap, 12 * MIB).is_null());
+            (old.addr(), mi_heap_realloc(heap, old, 100 * MIB).addr())
+        };
+        assert!(new != old && new != 0);
+        assert_eq!(count_resident(&[old + 6 * MIB, new + 6 * MIB]), 2);
+    });
+}
+
+#[test]
 fn buffers_do_not_add_to_the_room_for_the_collector() {
     extern "C" fn refuse() -> bool {
         false

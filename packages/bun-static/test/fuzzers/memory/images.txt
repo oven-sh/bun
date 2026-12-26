@@ -1,0 +1,64 @@
+# The grammar of "images" in mixes.ts. @V is a value, @K a kind of container, @O an operation on those at n, and @X a statement.
+[world]
+let state = SEED, sum = 0;
+const r = n => ((state = (Math.imul(state, 1664525) + 1013904223) | 0) >>> 10) % n;
+function mix(s) { for (let n = s.length - 1; n >= 0; n -= 1 + (n >> 7)) sum = (Math.imul(sum, 31) + s.charCodeAt(n) + n) | 0; }
+const text = () => r(9) ? "t" + r(999) : "\u3042 long text ".repeat(1 + r(300)) + r(9);
+const many = () => r(4) ? r(4) : r(6) ? r(40) : r(3) ? 300 : 4200;
+const value = () => (@V);
+class Cell { constructor(v, next) { this.v = v; this.next = next; } }
+const A = @K, B = @K, C = @K;
+let AS = [], BS = [], CS = [], junk = [];
+const N = 24;
+function newA() { const x = A.make(); for (let n = many(); n--; ) A.put(x, n); return x; }
+function newB() { const x = B.make(); for (let n = many(); n--; ) B.put(x, n); return x; }
+function newC() { const x = C.make(); for (let n = many(); n--; ) C.put(x, n); return x; }
+function churn(n) { for (let i = 0; i < n; i++) junk[i % 100000] = { t: "j" + i, a: AS[i % N], b: BS[i % N], c: CS[i % N] }; mix("" + junk.length); junk = []; }
+for (let n = 0; n < N; n++) AS.push(newA()), BS.push(newB()), CS.push(newC());
+function review() { churn(r(4) ? 3000 : 300000); for (let n = 0; n < N; n++) mix(A.see(AS[n]) + B.see(BS[n]) + C.see(CS[n])); }
+[main]
+async function main(seed, operations) {
+  for (let step = (state = seed, 1); step <= 60; step++) {
+    operations[r(operations.length)]();
+    if (!r(4)) await new Promise(done => setImmediate(done));
+    if (step % 30 === 0) review(), console.log(sum);
+  }
+}
+[V]
+text()
+text()
+[text()]
+r(2) ? text() : r(99) / 4
+r(2) ? [text()] : text()
+BigInt(r(99)) << 70n
+[K]
+{ make: () => ({}), put(x, n) { x["k" + n] = value(); }, cut(x, n) { delete x["k" + n]; }, see: x => Object.keys(x).map(k => k + x[k]).join() }
+{ make: () => ({}), put(x, n) { x[n * 3] = value(); }, cut(x, n) { delete x[n * 3]; }, see: x => Object.values(x).join() }
+{ make: () => new Map(), put(x, n) { x.set("k" + n, value()); }, cut(x, n) { n ? x.delete("k" + n) : x.clear(); }, see: x => [...x.values()].join() }
+{ make: () => new Map(), put(x, n) { x.set(n, value()); }, cut(x, n) { x.delete(n); }, see: x => [...x].join() }
+{ make: () => new Set(), put(x, n) { x.add(value()); }, cut(x, n) { for (const v of x) { x.delete(v); break; } }, see: x => [...x].join() }
+{ make: () => [], put(x, n) { x.push(value()); }, cut(x, n) { n & 1 ? x.shift() : x.pop(); }, see: x => x.join() }
+{ make: () => [], put(x, n) { x[n === 2 ? 3e6 : n] = value(); }, cut(x, n) { n ? delete x[n] : (x.length = 2); }, see: x => "" + x[0] + x[1] + x[3e6] + x.length }
+{ make: () => [], put(x, n) { x[n & 1 ? "k" + n : n] = value(); }, cut(x, n) { delete x["k" + n]; }, see: x => Object.values(x).join() }
+{ make: () => new Cell(value(), null), put(x, n) { x.next = new Cell(value(), x.next); }, cut(x, n) { if (x.next) x.next = x.next.next; }, see(x) { let s = ""; for (; x; x = x.next) s += x.v; return s; } }
+{ make() { let v = value(); return f => f ? (v = value()) : v; }, put(x, n) { x(true); }, cut(x, n) {}, see: x => "" + x(false) }
+{ make: () => ({ s: text() }), put(x, n) { x.s += n < 9 ? text() : n; }, cut(x, n) { x.s = x.s.slice(n); }, see: x => x.s }
+{ make: () => ({ b: new Uint8Array(9 + many() * 9) }), put(x, n) { x.b[n] = r(99); }, cut(x, n) { x.b = n & 1 ? x.b.subarray(1) : n & 2 ? new Uint8Array(x.b.buffer) : x.b.slice(); }, see: x => x.b.subarray(0, 99).join() }
+{ make: () => ({ w: new WeakMap(), k: [] }), put(x, n) { x.w.set((x.k[n % 9] = [n]), value()); }, cut(x, n) { x.k.pop(); }, see: x => x.k.map(k => "" + x.w.get(k)).join() }
+{ make: () => JSON.parse('{"k0":"a","k1":"b","k2":"c"}'), put(x, n) { x["k" + n] = text(); }, cut(x, n) { delete x["k" + n]; }, see: x => JSON.stringify(x) }
+{ make: () => /(?<k0>.)(?<k1>.)/.exec(text()).groups, put(x, n) { x["k" + n] = text(); }, cut(x, n) { delete x["k" + n]; }, see: x => Object.values(x).join() }
+{ make: () => ({ p: new RegExp("\\d|" + r(99), "g"), m: null }), put(x, n) { x.m = x.p.exec(text()); }, cut(x, n) { x.p = new RegExp(x.p); }, see: x => x.p.lastIndex + ":" + x.m?.input }
+{ make: () => ({}), put(x, n) { (x["k" + (n & 3)] ??= {})["j" + n] = value(); }, cut(x, n) { x["k" + n] = { ...x["k" + n] }; }, see: x => Object.values(x).map(y => Object.values(y).join()).join() }
+{ make: () => ({ a: value() }), put(x, n) { n & 1 ? (x.b = value()) : n & 2 ? (x.c = value()) : (x.a = value()); }, cut(x, n) { delete x.b; }, see: x => "" + x.a + x.b + x.c }
+[O]
+A.put(AS[n], r(5)); B.put(BS[n], r(5)); C.put(CS[n], r(5));
+A.put(AS[n], 0); B.put(BS[n], 0); C.put(CS[n], 0);
+A.cut(AS[n], r(5)); B.cut(BS[n], r(5)); C.cut(CS[n], r(5));
+if (!r(4)) AS[n] = AS[r(N)]; if (!r(4)) BS[n] = BS[r(N)]; if (!r(4)) CS[n] = CS[r(N)];
+if (!r(5)) AS[n] = newA(), BS[n] = newB(), CS[n] = newC();
+if (!r(9)) for (let k = many(); k--; ) A.put(AS[n], k), B.cut(BS[n], k), C.put(CS[n], k);
+r(9) || churn(r(2000));
+[X]
+{ const n = r(N); @O }
+for (let n = r(3); n < N; n += 1 + r(4)) { @O @O }
+{ const n = r(N); @O @O @O }

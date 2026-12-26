@@ -16,6 +16,7 @@
 #include <JavaScriptCore/SourceCodeKey.h>
 #include <JavaScriptCore/CodeCache.h>
 #include "BunBuiltinNames.h"
+#include "BunStaticTierLikeness.h"
 
 RefPtr<JSC::CachedBytecode> ResolvedSourceBytecode::take()
 {
@@ -117,6 +118,9 @@ Ref<SourceProvider> SourceProvider::create(
 
     auto string = resolvedSource.source_code.transferToWTFString();
     auto sourceURLString = resolvedSource.source_url.transferToWTFString();
+    // An embedded file is loaded as a built-in module.
+    if (!isBuiltin || sourceURLString.startsWith("/$bunfs/"_s))
+        Bun__StaticTier__noteSource(string);
 
     // The record of such a file is made in Bun__analyzeTranspiledModule(), see Bun::hasRunAsCommonJS().
     bool mayNeverRun = sourceType != JSC::SourceProviderSourceType::Program && !isBuiltin && !resolvedSource.already_bundled && Bun::hasCommonJSExtension(sourceURLString);

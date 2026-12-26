@@ -1036,6 +1036,8 @@ impl File {
         // A text module's bytes are not the file's UTF-8.
         !self.is_text_module()
             && (self.side == FileSide::Client || !self.loader.is_javascript_like())
+            // packages/bun-static adds these for its own use.
+            && !self.name.starts_with(b"/$bunfs/root/.static-wasm/")
     }
 
     /// `contents` as the file's bytes: the section itself, or a UTF-8 transcode of a UTF-16 body made once.
@@ -3433,6 +3435,10 @@ pub fn to_executable(
 impl StandaloneModuleGraph {
     /// Loads the embedded graph and sets it globally. `Option` is outermost so that plain `bun` tests one tag.
     pub fn from_executable() -> Option<crate::Result<&'static StandaloneModuleGraph>> {
+        // The static tier may have read an embedded file.
+        if let Some(graph) = INSTANCE.get() {
+            return Some(Ok(graph));
+        }
         #[cfg(target_os = "macos")]
         let data = macho::get_data();
         #[cfg(windows)]

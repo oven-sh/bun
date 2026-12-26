@@ -1,6 +1,7 @@
 #include "JSNodeHTTPServerSocket.h"
 #include "JSNodeHTTPServerSocketPrototype.h"
 #include "AsyncContextFrame.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #include "DOMIsoSubspaces.h"
 #include "GeneratedDomContext.h"
@@ -292,8 +293,10 @@ static bool isRequestTimedOutImpl(us_socket_t* socket, uint64_t headersTimeoutMs
     }
     uint64_t now = uWS::nodeCompatMonotonicMs();
     uint64_t elapsed = now > start ? now - start : 0;
-    bool expired = (headersTimeoutMs > 0 && !httpResponseData->headersCompleted && elapsed > headersTimeoutMs)
-        || (requestTimeoutMs > 0 && elapsed > requestTimeoutMs);
+    auto isOver = [&](uint64_t timeout) {
+        return timeout > 0 && elapsed > timeout && !(Bun__StaticTier__isRunning() && Bun__StaticTier__wasKeptWaiting(static_cast<int>(us_socket_get_fd(socket)), timeout));
+    };
+    bool expired = (!httpResponseData->headersCompleted && isOver(headersTimeoutMs)) || isOver(requestTimeoutMs);
     if (expired) {
         httpResponseData->requestTimeoutReported = true;
     }

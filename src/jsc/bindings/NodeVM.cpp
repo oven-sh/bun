@@ -12,6 +12,7 @@
 #include <JavaScriptCore/SourceProvider.h>
 
 #include "BunClientData.h"
+#include "BunStaticTierLikeness.h"
 #include "CallSite.h"
 #include "NodeVM.h"
 #include "RemovableFeatures.h"
@@ -489,6 +490,10 @@ static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue re
 
     JSObject* object = result.getObject();
     if (object && !isSourcePhase && (object->inherits<JSModuleNamespaceObject>() || JSC::AOT::isModuleNamespace(object)))
+        return JSValue::encode(object);
+    bool isStaticNamespace = object && !isSourcePhase && Bun__StaticTier__isNamespace(object);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (isStaticNamespace)
         return JSValue::encode(object);
 
     bool isModule = object && isVMModule(globalObject, object);
@@ -1449,6 +1454,69 @@ static bool isSafeToForwardToContextifiedObject(JSGlobalObject* globalObject, Th
     return false;
 }
 
+// True if a wrapper has a property of its own, and otherwise its prototype. May throw.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject* wrapper, const JSC::PropertyName&);
+
+// Each access to a global asks this, so it makes no call without the tier.
+static ALWAYS_INLINE bool isStaticTierWrapper(JSObject* object)
+{
+    if (!Bun__StaticTier__isRunning()) [[likely]]
+        return false;
+    return Bun__StaticTier__isWrapper(JSValue::encode(object));
+}
+
+// Empty unless the static tier can tell without running code.
+static JSValue peekAtWrapper(VM& vm, JSObject* wrapper, PropertyName name, decltype(Bun__StaticTier__peek)* peek)
+{
+    return name.isSymbol() ? JSValue() : JSValue::decode(peek(wrapper, JSValue::encode(jsOwnedString(vm, String(name.uid())))));
+}
+
+// Whether reading a property of an object may find more than its own ones and those of its prototypes.
+static bool interceptsReads(JSObject* object)
+{
+    if (auto* proxy = dynamicDowncast<JSGlobalProxy>(object))
+        return proxy->target()->inherits<NodeVMGlobalObject>();
+    return object->type() == ProxyObjectType && !Bun__StaticTier__isWrapper(JSValue::encode(object));
+}
+
+// A wrapper of the static tier stands for an ordinary object, but answers for all of its prototypes, like a Proxy.
+// This finds the first object of the chain that has the property or intercepts reads. `slot` describes the property in the first case.
+static JSObject* findHolderFromWrapper(JSGlobalObject* globalObject, JSObject* object, PropertyName propertyName, PropertySlot* slot = nullptr)
+{
+    NO_TAIL_CALLS();
+
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
+        return nullptr;
+
+    JSValue next;
+    if (!slot && Bun__StaticTier__isWrapper(JSValue::encode(object))) {
+        next = JSValue::decode(Bun__StaticTier__ownOrPrototype(globalObject, object, propertyName));
+    } else {
+        bool isOwn = slot ? object->getOwnPropertySlotInline(globalObject, propertyName, *slot) : object->hasOwnProperty(globalObject, propertyName);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+        next = isOwn ? jsBoolean(true) : object->getPrototype(globalObject);
+    }
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!next.isObject())
+        return next.isTrue() ? object : nullptr;
+    if (interceptsReads(asObject(next)))
+        return asObject(next);
+    RELEASE_AND_RETURN(scope, findHolderFromWrapper(globalObject, asObject(next), propertyName, slot));
+}
+
+// JSObject::getPropertySlot() of what a wrapper stands for. `slot` is for [[GetOwnProperty]].
+static bool getPropertySlotOfWrapper(JSGlobalObject* globalObject, JSObject* wrapper, PropertyName propertyName, PropertySlot& slot)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSObject* holder = findHolderFromWrapper(globalObject, wrapper, propertyName, &slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    if (!holder || !interceptsReads(holder))
+        return holder;
+    PropertySlot read(wrapper, PropertySlot::InternalMethodType::Get);
+    RELEASE_AND_RETURN(scope, holder->getPropertySlot(globalObject, propertyName, read));
+}
+
 bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
@@ -1474,8 +1542,10 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
         isContextualStore = false;
     }
     bool isDeclaredOnGlobalObject = slot.type() == JSC::PutPropertySlot::NewProperty;
-    PropertySlot getter(sandbox, PropertySlot::InternalMethodType::Get, nullptr);
-    bool isDeclaredOnSandbox = sandbox->getPropertySlot(globalObject, propertyName, getter);
+    bool isWrapper = isStaticTierWrapper(sandbox);
+    PropertySlot getter(sandbox, isWrapper ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get, nullptr);
+    JSValue dataFlags = isWrapper ? peekAtWrapper(vm, sandbox, propertyName, Bun__StaticTier__peekFlags) : JSValue();
+    bool isDeclaredOnSandbox = isWrapper ? (dataFlags && dataFlags.asNumber() >= 0) || getPropertySlotOfWrapper(globalObject, sandbox, propertyName, getter) : sandbox->getPropertySlot(globalObject, propertyName, getter);
     RETURN_IF_EXCEPTION(scope, false);
 
     bool isDeclared = isDeclaredOnGlobalObject || isDeclaredOnSandbox;
@@ -1518,6 +1588,19 @@ static bool getPropertySlotOfContextifiedObject(JSGlobalObject* globalObject, JS
     }
 
     while (true) {
+        if (isStaticTierWrapper(object)) {
+            if (JSValue value = peekAtWrapper(vm, object, propertyName, Bun__StaticTier__peek)) {
+                slot.setValue(object, 0, value);
+                return true;
+            }
+            JSObject* holder = findHolderFromWrapper(globalObject, object, propertyName);
+            RETURN_IF_EXCEPTION(scope, false);
+            if (!holder)
+                return false;
+            if (interceptsReads(holder))
+                RELEASE_AND_RETURN(scope, getPropertySlotOfContextifiedObject(globalObject, holder, propertyName, slot));
+        }
+
         if (auto* proxy = dynamicDowncast<ProxyObject>(object); proxy && !proxy->isRevoked() && !propertyName.isPrivateName()) {
             JSObject* target = proxy->target();
             JSObject* handler = asObject(proxy->handler());
@@ -1585,6 +1668,16 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
                 unsigned ignoredAttributes = 0;
                 slot.disableCaching();
                 slot.setValue(contextifiedObject, ignoredAttributes, value);
+                return true;
+            }
+        } else if (isStaticTierWrapper(contextifiedObject) && slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::HasProperty) {
+            // As below. The wrapper itself would also report what it inherits.
+            slot.disableCaching();
+            slot.setIsTaintedByOpaqueObject();
+            JSValue found = JSValue::decode(Bun__StaticTier__ownOrPrototype(globalObject, contextifiedObject, propertyName));
+            RETURN_IF_EXCEPTION(scope, false);
+            if (found.isTrue()) {
+                slot.setValue(contextifiedObject, 0, jsUndefined());
                 return true;
             }
         } else {
@@ -1824,6 +1917,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
 
     auto* zigGlobalObject = defaultGlobalObject(globalObject);
 
+    Bun__StaticTier__expectRealms();
+    RETURN_IF_EXCEPTION(scope, {});
     auto* targetContext = NodeVMGlobalObject::create(vm, contextOptions, importer, sandbox);
 
     RETURN_IF_EXCEPTION(scope, {});
@@ -1862,7 +1957,7 @@ bool NodeVMGlobalObject::deleteProperty(JSCell* cell, JSGlobalObject* globalObje
 
     auto* sandbox = thisObject->m_sandbox.get();
     // Objects and functions of compiled code have properties that only their own method table finds. All other objects, including Proxies, take the same path as in bun run.
-    bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType;
+    bool isCompiled = sandbox->type() == CompiledObjectType || sandbox->type() == SlimClosureType || Bun__StaticTier__isWrapper(JSValue::encode(sandbox));
     bool deleted = isCompiled ? sandbox->methodTable()->deleteProperty(sandbox, globalObject, propertyName, slot) : sandbox->deleteProperty(sandbox, globalObject, propertyName, slot);
     RETURN_IF_EXCEPTION(scope, false);
     if (!deleted) {

@@ -1534,6 +1534,11 @@ export const linkerFlags: Flag[] = [
     desc: "Hardened: the stack is not executable (lld's default, stated)",
   },
   {
+    flag: c => `-Wl,-T,${relocatedScriptPath(c)}`,
+    when: groupsRelocatedData,
+    desc: "What only ld.so writes gets pages of its own, for the static tier",
+  },
+  {
     flag: c => `-Wl,-T,${btiScriptPath(c)}`,
     when: usesBranchProtection,
     toolchain: true,
@@ -1851,6 +1856,15 @@ export function btiScriptPath(cfg: Pick<Config, "cwd">): string {
   return join(cfg.cwd, "src", "bti.lds");
 }
 
+/** Wherever there may be a static tier. */
+export function groupsRelocatedData(cfg: Pick<Config, "linux" | "abi" | "hardened">): boolean {
+  return cfg.linux && cfg.abi === "gnu" && !cfg.hardened;
+}
+
+export function relocatedScriptPath(cfg: Pick<Config, "cwd">): string {
+  return join(cfg.cwd, "src", "relocated.lds");
+}
+
 /** The version scripts of an ELF link. */
 export function versionScriptPaths(cfg: Config): string[] {
   return definesLibcFunctions(cfg) ? [versionScriptPath(cfg), libcFunctionsScriptPath(cfg)] : [versionScriptPath(cfg)];
@@ -1996,6 +2010,13 @@ export const fileOverrides: FileOverride[] = [
     extraFlags: ["-fno-lto", "-fno-whole-program-vtables"],
     when: c => c.linux && c.lto && c.abi === "gnu",
     desc: "Disable LTO: LLD (first seen with 21; not re-checked on 23) emits glibc versioned symbols (exp@GLIBC_2.17) into .lto_discard which fails to parse '@'",
+  },
+  {
+    file: "src/jsc/bindings/BunStaticTier.cpp",
+    // The register still has the caller's frame, so a walk from a signal only misses the caller itself.
+    extraFlags: ["-momit-leaf-frame-pointer", "-mreserve-frame-pointer-reg"],
+    when: c => c.linux && c.release && !c.asan,
+    desc: "Generated code calls its small functions all the time, and those that only jump on need no frame.",
   },
   {
     file: "packages/bun-usockets/src/crypto/openssl.cpp",

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dee7e704af445c20388af209e9764b3defb6f8e62221b77627cb0eeb1238332.
+// Written against that file with the SHA-256 37bf0a63e92cdf99c344a374796c297bcc75ae0c0f4263ec7e0be6ae0f1ce462.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5165,12 +5165,17 @@ function destroyTransportSoon(this: $Node.Duplex) {
 function closeDuplexTransportOnEnd(socket) {
   if (!(socket instanceof net.Socket)) socket.on("end", destroyTransportSoon);
 }
+// Only in the static tier, which leaves the input of clients unread while memory is short.
+const wasKeptWaiting = $newCppFunction("ObjectBindings.cpp", "jsFunctionWasKeptWaiting", 2);
+function refreshIfKeptWaiting(owner: any, session: any) {
+  return wasKeptWaiting(session?.[bunHTTP2Socket]?._handle?.fd, owner.timeout) && owner[kTimeout]?.refresh();
+}
 // node callTimeout (lib/internal/http2/core.js): when the timer expires while writes are still in
 // flight and bytes have reached the wire since the previous expiry, the session is not idle —
 // refresh instead of emitting 'timeout' (a large flow-controlled response trickling out to a slow
 // peer must not be treated as an idle connection).
 function sessionTimerExpired(session: Http2Session) {
-  if (session.destroyed) return;
+  if (session.destroyed || refreshIfKeptWaiting(session, session)) return;
   const parser = session[bunHTTP2Native];
   if (parser) {
     // Node compares a monotonic chunks-sent counter, not instantaneous buffer
@@ -5205,7 +5210,7 @@ function sessionTimerExpired(session: Http2Session) {
 }
 // A stream whose pending write still reaches the wire isn't idle (node's callTimeout).
 function streamTimerExpired(stream: Http2Stream) {
-  if (stream.destroyed) return;
+  if (stream.destroyed || refreshIfKeptWaiting(stream, stream[bunHTTP2Session])) return;
   if (stream.writableLength > 0) {
     const bytesWritten = sessionBytesWritten(stream[bunHTTP2Session]);
     if (bytesWritten !== stream[kTimeoutWrittenSnapshot]) {

@@ -147,8 +147,12 @@ static AccessFaultSignal& accessFaultSignal(int signalNumber)
                                                                                   : 0];
 }
 
+static constinit std::atomic<FaultHandler> firstFaultHandler;
+
 static AccessFaultSignal* findAccessFaultSignalOfCompiledCode(int signalNumber)
 {
+    if (signalNumber == SIGSEGV && firstFaultHandler.load()) [[unlikely]]
+        return &accessFaultSignal(signalNumber);
     if ((signalNumber != SIGSEGV && signalNumber != SIGBUS && signalNumber != SIGILL) || !JSC::AOT::Image::isRegistered()) [[likely]]
         return nullptr;
     return &accessFaultSignal(signalNumber);
@@ -200,6 +204,8 @@ static void handleAccessFaultSignal(int signalNumber, siginfo_t* info, void* con
 {
     auto* userContext = static_cast<ucontext_t*>(context);
     bool isFault = isRaisedByInstruction(*info);
+    if (FaultHandler first = firstFaultHandler.load(); first && isFault && signalNumber == SIGSEGV && first(info->si_addr, context))
+        return;
     if (isFault && signalNumber != SIGILL && JSC::AOT::handleAccessFault(info->si_addr, WTF::registersFromUContext(userContext)))
         return;
 
@@ -294,6 +300,28 @@ static void installHandlerOnce(int signalNumber, AccessFaultSignal& signal)
     exchangeAction(signal, &actionOfEngine);
     installHandlerInKernel(signalNumber, signal, actionOfEngine.sa_flags);
     signal.state.store(State::Installed, std::memory_order_release);
+}
+
+void handleAccessFaultsFirstWith(FaultHandler handler)
+{
+    firstFaultHandler.store(handler);
+    resumeFirstFaultHandler();
+}
+
+void suspendFirstFaultHandler()
+{
+    if (!firstFaultHandler.load())
+        return;
+    AccessFaultSignal& signal = accessFaultSignal(SIGSEGV);
+    struct sigaction action = exchangeAction(signal, nullptr);
+    callLibcSigaction(SIGSEGV, &action, nullptr);
+    signal.state.store(AccessFaultSignal::State::NotInstalled, std::memory_order_release);
+}
+
+void resumeFirstFaultHandler()
+{
+    if (firstFaultHandler.load())
+        installHandlerOnce(SIGSEGV, accessFaultSignal(SIGSEGV));
 }
 
 static struct sigaction setActionBehindCompiledCode(int signalNumber, AccessFaultSignal& signal, const struct sigaction& action)

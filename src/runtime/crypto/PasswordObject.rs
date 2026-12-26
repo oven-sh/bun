@@ -176,7 +176,7 @@ pub(crate) struct Argon2Params {
 }
 
 impl Argon2Params {
-    const DEFAULT: Argon2Params = Argon2Params {
+    pub(crate) const DEFAULT: Argon2Params = Argon2Params {
         memory_cost: pwhash::argon2::Params::INTERACTIVE_2ID_M,
         time_cost: pwhash::argon2::Params::INTERACTIVE_2ID_T,
     };

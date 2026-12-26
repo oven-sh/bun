@@ -33,6 +33,7 @@
 #include "Http3Request.h"
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -44,6 +45,8 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+extern "C" size_t Bun__h2_admitInPause(unsigned char *input, size_t length, uint32_t lastStreamId);
 
 namespace uWS {
 
@@ -297,6 +300,8 @@ struct Http2Connection {
     bool wroteStreamBytes = false;
     /* Set by frames that make progress on a stream during onData. */
     bool progressed = false;
+    /* `in` has whole frames. See us_socket_holds_frames. */
+    bool holdsFrames = false;
     /* Per-stream byte budget for the current drainWritable() pass; 0 = none. */
     size_t drainSlice = 0;
     /* Outbound bytes not yet accepted by the socket. */
@@ -610,6 +615,9 @@ struct Http2Context {
 
     std::vector<Http2Connection::Pin> sweepList;
 
+    /* Tells these sockets from others. Naming the table itself would link all of its handlers. */
+    static inline std::atomic<const us_socket_vtable_t *> usedVtable;
+
     static Http2Connection *connection(us_socket_t *s) {
         return *(Http2Connection **) us_socket_ext(s);
     }
@@ -621,6 +629,7 @@ struct Http2Context {
 
     Http2Context(Loop *loop, unsigned idleTimeoutS, uint64_t maxRequestBodySize) : loop(loop), idleTimeoutS(idleTimeoutS), maxRequestBodySize(maxRequestBodySize) {
         us_socket_group_init(&group, (us_loop_t *) loop, &vtable, this);
+        usedVtable.store(&vtable, std::memory_order_relaxed);
     }
 
     ~Http2Context() {
@@ -1144,6 +1153,10 @@ inline void Http2Connection::onData(const char *data, size_t length) {
 }
 
 inline bool Http2Connection::parse(const char *data, size_t length) {
+    bool heldFrames = std::exchange(holdsFrames, false);
+    /* A large read is mostly data, which takes more memory here than it would with its streams. */
+    bool mayHold = length < 64 * 1024;
+    uint32_t idBefore = lastStreamId, notedId = lastStreamId;
     /* While a TLS close waits for unsent records, the socket still delivers reads and is neither closed nor shut down. */
     if (us_socket_ssl_close_waits_for_spill(s)) return false;
 
@@ -1175,9 +1188,22 @@ inline bool Http2Connection::parse(const char *data, size_t length) {
         uint32_t streamId = http2::readU32BE(h + 5) & 0x7fffffff;
         if (flen > http2::LOCAL_MAX_FRAME_SIZE) return connectionError(http2::ERR_FRAME_SIZE_ERROR);
         if (avail - consumed < http2::FRAME_HEADER_SIZE + flen) break;
+        if (mayHold && type <= http2::HEADERS && (heldFrames || !writable.empty() || lastStreamId != idBefore) &&
+            us_socket_holds_frames(s, std::exchange(notedId, lastStreamId) != lastStreamId)) [[unlikely]] {
+            if (!std::exchange(buffered, true)) {
+                avail -= std::exchange(consumed, 0);
+                in.append((const char *) h, avail);
+                p = (const unsigned char *) in.data();
+            }
+            if (Bun__h2_admitInPause(const_cast<unsigned char *>(p) + consumed, avail - consumed, lastStreamId)) continue;
+            holdsFrames = true;
+            break;
+        }
         if (!handleFrame(type, flags, streamId, h + http2::FRAME_HEADER_SIZE, flen) || closed || us_socket_is_shut_down(s)) return false;
         consumed += http2::FRAME_HEADER_SIZE + flen;
     }
+    /* The last request counts too. */
+    if (notedId != lastStreamId) us_socket_holds_frames(s, 1);
 
     if (buffered) {
         in.erase(consumed);

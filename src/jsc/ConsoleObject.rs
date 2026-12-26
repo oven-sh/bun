@@ -3354,6 +3354,7 @@ pub mod formatter {
             // `Proxy { target: ..., handlers: ... }` — this is default off so
             // it is not used.
             loop {
+                target = target.likeness(self.global_this)?;
                 let tag = Tag::get(target, self.global_this)?;
                 if !matches!(tag.tag.tag(), Tag::Proxy) {
                     return self.format::<C>(tag, writer_, target, self.global_this);
@@ -3651,6 +3652,7 @@ pub mod formatter {
                     self.failed = true;
                 }
             } else {
+                let result = result.likeness(self.global_this)?;
                 // A custom inspector that returns its own `this` would recurse
                 // forever; re-tag without the custom hook so it falls through to
                 // default formatting (mirrors util.inspect's `ret !== context`).
@@ -3992,6 +3994,7 @@ pub mod formatter {
             if let Some(func) = value.get(self.global_this, "toJSON")? {
                 let result = func.call(self.global_this, value, &[])?;
                 let global_this = self.global_this;
+                let result = result.likeness(global_this)?;
                 let tag = Tag::get(result, global_this)?;
                 return SetForScope::new(self, |f| &mut f.quote_keys, true).format::<C>(
                     tag,
@@ -4928,6 +4931,7 @@ pub mod formatter {
                     }
 
                     if let Some(children) = children_prop {
+                        let children = children.likeness(self.global_this)?;
                         let tag = Tag::get(children, self.global_this)?;
 
                         'children: {
@@ -5360,6 +5364,27 @@ pub mod formatter {
             }
         }
 
+        #[cold]
+        #[inline(never)]
+        fn print_likeness_as<const C: bool>(
+            &mut self,
+            format: Tag,
+            writer: &mut dyn bun_io::Write,
+            value: JSValue,
+            js_type: jsc::JSType,
+        ) -> JsResult<()> {
+            let likeness = value.likeness(self.global_this)?;
+            if likeness == value {
+                return self.print_as::<C>(format, writer, value, js_type);
+            }
+            let opts = self.tag_opts() & TagOptions::DISABLE_INSPECT_CUSTOM;
+            let result = Tag::get_advanced(likeness, self.global_this, opts)?;
+            if let TagPayload::CustomFormattedObject(obj) = result.tag {
+                self.custom_formatted_object = obj;
+            }
+            self.print_as::<C>(result.tag.tag(), writer, likeness, result.cell)
+        }
+
         #[inline(always)]
         pub fn format<const ENABLE_ANSI_COLORS: bool>(
             &mut self,
@@ -5371,8 +5396,13 @@ pub mod formatter {
             if let TagPayload::CustomFormattedObject(obj) = result.tag {
                 self.custom_formatted_object = obj;
             }
-            SetForScope::new(self, |f| &mut f.global_this, global_this)
-                .print_as::<ENABLE_ANSI_COLORS>(result.tag.tag(), writer, value, result.cell)
+            let tag = result.tag.tag();
+            let mut this = SetForScope::new(self, |f| &mut f.global_this, global_this);
+            if crate::event_loop::Bun__StaticTier__isRunning() {
+                this.print_likeness_as::<ENABLE_ANSI_COLORS>(tag, writer, value, result.cell)
+            } else {
+                this.print_as::<ENABLE_ANSI_COLORS>(tag, writer, value, result.cell)
+            }
         }
 
         /// Format a single value into `writer`, propagating a JS exception

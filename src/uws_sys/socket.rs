@@ -265,6 +265,11 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// See `us_socket_holds_frames`.
+    pub fn holds_frames(&self, has_opened: bool) -> bool {
+        matches!(self.socket, InternalSocket::Connected(s) if s.holds_frames(has_opened))
+    }
+
     pub fn is_established(&self) -> bool {
         on_socket!(self.socket;
             connected s => s.is_established(),

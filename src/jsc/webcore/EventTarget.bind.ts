@@ -75,6 +75,31 @@ export const EventTarget = b.class({
     /** A boolean. */
     hasListenersFor: { args: { type: b.any }, returns: b.any, ...js },
     fireMessageEvent: { args: { type: b.any, data: b.any }, passThis: true, ...js },
+    adoptEvent: {
+      static: true,
+      args: { target: b.any, event: b.any, isTrusted: b.bool, isBeingDispatched: b.bool, isPassive: b.bool },
+      capability: "heap",
+    },
+    /** A number. */
+    followDispatch: {
+      static: true,
+      args: { event: b.any, isBeingDispatched: b.bool, isPassive: b.bool },
+      returns: b.any,
+      capability: "heap",
+    },
+    adoptPort: { static: true, args: { port: b.any, hasToldOfClose: b.bool, isOver: b.bool }, capability: "heap" },
+    followPort: {
+      static: true,
+      args: { port: b.any, isDispatching: b.bool, hasBegunToClose: b.bool },
+      capability: "heap",
+    },
+    /** What `dispatchEvent()` returns. */
+    finishDispatch: {
+      static: true,
+      args: { target: b.any, event: b.any, first: b.f64, endOfCapture: b.f64, endOfBubble: b.f64 },
+      returns: b.any,
+      ...js,
+    },
   },
 });
 

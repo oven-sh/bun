@@ -175,6 +175,53 @@ mod drain_result {
 unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
+    pub safe fn Bun__StaticTier__isRunning() -> bool;
+    pub safe fn Bun__StaticTier__isNearLimit() -> bool;
+    /// May collect garbage, so it is only for where a script could run.
+    pub safe fn Bun__StaticTier__beforeWrite();
+    #[cold]
+    pub(crate) safe fn Bun__StaticTier__noteChangedText(
+        payload: *const core::ffi::c_void,
+        id: u32,
+        kind: u32,
+        name: Option<&bun_core::WTFStringImplStruct>,
+        value: Option<&bun_core::WTFStringImplStruct>,
+        pairs: u32,
+    );
+    safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
+    safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__queueSignals() {
+    let event_loop = VirtualMachine::get().event_loop();
+    if let Some(signal_handler) = event_loop.signal_handler.get() {
+        signal_handler.drain(event_loop);
+    }
+}
+
+/// The turn in which a static program has started this loop.
+#[repr(C)]
+struct StaticTurn {
+    rest: u8,
+    refills: u8,
+    /// With `RestOfStaticTurn::IMMEDIATES`, how many of the first ones belong to it.
+    immediates: u32,
+}
+
+bitflags::bitflags! {
+    /// What is left of that. `Rest` in packages/bun-static/runtime/loop.js.
+    #[derive(Copy, Clone)]
+    struct RestOfStaticTurn: u8 {
+        const TASKS = 1;
+        const REFILL = 2;
+        const POLL = 4;
+        const REJECTIONS = 8;
+        const WAIT_FOR_ENTRY = 16;
+        const END_OF_TURN = 32;
+        const END_OF_BEFORE_EXIT = 64;
+        const IMMEDIATES = 128;
+    }
 }
 
 impl JSGlobalObject {
@@ -289,9 +336,19 @@ bun_core::declare_linked! {
 }
 
 /// An owned ref on a type-erased `bun_runtime::timer::ImmediateObject`. Like `Task`, it has no `Drop`.
+#[derive(PartialEq, Eq)]
 pub struct QueuedImmediate(*mut ());
 
 impl QueuedImmediate {
+    /// Holds the place of some immediates of a static program, which has a queue of its own.
+    pub const STATIC: Self = Self(core::ptr::null_mut());
+    /// Likewise for those that were left of the turn in which that program started this loop.
+    pub const REST_OF_STATIC_TURN: Self = Self(core::ptr::dangling_mut());
+
+    pub fn is_static(&self) -> bool {
+        *self == Self::STATIC || *self == Self::REST_OF_STATIC_TURN
+    }
+
     /// SAFETY: `task` comes from `RefPtr::<ImmediateObject>::into_raw`, and the caller transfers that ref.
     pub unsafe fn from_raw(task: *mut ()) -> Self {
         Self(task)
@@ -805,11 +862,19 @@ impl EventLoop {
             .set(Self::CONCURRENT_REFILLS_PER_TICK);
         self.tick_concurrent();
         vm.gc_controller.process_gc_timer();
+        self.tick_batches(scope, 0)
+    }
 
+    #[inline(always)]
+    fn tick_batches(
+        &self,
+        scope: &mut crate::TopExceptionScope,
+        mut refills: u32,
+    ) -> Result<(), Stopped> {
+        let vm = self.vm_ref();
         let global = vm.global();
         let global_vm = vm.jsc_vm();
 
-        let mut refills = 0u32;
         'tick: loop {
             loop {
                 if self.tick_with_count(vm)? == 0 {
@@ -1029,6 +1094,10 @@ impl EventLoop {
             .immediate_tasks
             .replace(self.next_immediate_tasks.take());
 
+        if to_run_now.first() == Some(&QueuedImmediate::REST_OF_STATIC_TURN) {
+            self.immediate_tasks.set(to_run_now.split_off(1));
+        }
+
         let mut exception_thrown = false;
         for task in to_run_now.drain(..) {
             exception_thrown = __bun_run_immediate_task(task, virtual_machine);
@@ -1123,6 +1192,64 @@ impl EventLoop {
         Ok(())
     }
 
+    /// A static program has run a loop like this one so far. This one goes on from where that has stopped.
+    #[cold]
+    fn run_static_entry(&self) -> RestOfStaticTurn {
+        let vm = self.vm_ref();
+        let turn = Bun__StaticTier__runEntry(vm.global());
+        let rest = RestOfStaticTurn::from_bits_retain(turn.rest);
+        if rest.contains(RestOfStaticTurn::TASKS) {
+            crate::top_scope!(scope, self.global_ref());
+            let _entered = self.enter_scope_without_checkpoint();
+            self.plugin_request_refills_left
+                .set(Self::CONCURRENT_REFILLS_PER_TICK);
+            if rest.contains(RestOfStaticTurn::REFILL) {
+                self.tick_concurrent();
+            }
+            let _ = self.tick_batches(&mut scope, u32::from(turn.refills));
+        }
+        if rest.contains(RestOfStaticTurn::IMMEDIATES) {
+            let mut due = self.immediate_tasks.take();
+            let later = due.split_off(due.len().min(turn.immediates as usize));
+            self.immediate_tasks.set(due);
+            // The tick below makes these the queue.
+            self.next_immediate_tasks.set(later);
+        }
+        if rest.contains(RestOfStaticTurn::POLL) {
+            // The turn so far may have settled the entry's promise.
+            self.wakeup();
+            vm.auto_tick_active();
+        } else if rest.contains(RestOfStaticTurn::IMMEDIATES) {
+            self.tick_immediate_tasks();
+        }
+        if rest.contains(RestOfStaticTurn::REJECTIONS) {
+            let _ = vm.global().handle_rejected_promises();
+        }
+        if rest.contains(RestOfStaticTurn::END_OF_BEFORE_EXIT) {
+            (vm.exit_handler.skip_next_before_exit).set(!vm.is_event_loop_alive());
+        } else if rest.contains(RestOfStaticTurn::END_OF_TURN) {
+            self.end_static_turn();
+        }
+        rest
+    }
+
+    /// In a static executable, a rejection that has yet to be reported to a listener keeps the loop alive.
+    pub fn end_static_turn(&self) {
+        let vm = self.vm_ref();
+        if vm.is_main_thread() && !vm.is_event_loop_alive() {
+            use bun_options_types::schema::api::UnhandledRejections;
+            let has_other_mode = vm.unhandled_rejections_mode() != UnhandledRejections::Bun;
+            Bun__StaticTier__awaitReport(vm.global(), has_other_mode);
+        }
+    }
+
+    /// How many immediates and tasks wait for the next turn. Those of other threads count as one.
+    pub fn waiting_count(&self) -> usize {
+        self.immediate_task_count()
+            + self.queued_task_count()
+            + usize::from(self.has_concurrent_tasks() || self.has_yield_tasks())
+    }
+
     /// [`wait_for_promise`](Self::wait_for_promise) for the entry point, which gives up as [`wait_at_top_level`](Self::wait_at_top_level) does.
     pub(crate) fn wait_for_entry_point(
         &self,
@@ -1134,9 +1261,24 @@ impl EventLoop {
             if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
                 return Err(TopLevelWaitError::Stopped);
             }
-            self.tick();
+            let is_static = Bun__StaticTier__isRunning() && vm.is_main_thread();
+            let rest = if is_static {
+                self.run_static_entry()
+            } else {
+                RestOfStaticTurn::empty()
+            };
+            if rest.contains(RestOfStaticTurn::END_OF_TURN) {
+                continue;
+            }
+            if !rest.contains(RestOfStaticTurn::WAIT_FOR_ENTRY) {
+                self.tick();
+            }
             if promise.status() != PromiseStatus::Pending {
                 break;
+            }
+            // It may have emitted 'beforeExit' before it started this loop. Only ref'd work counts from then on.
+            if is_static && vm.exit_on_uncaught_exception.get() && !vm.is_event_loop_alive() {
+                return Err(TopLevelWaitError::NothingLeft);
             }
             // The order spares a program that waits for ref'd work the longer look for unref'd work.
             if vm.is_event_loop_alive_despite_errors()

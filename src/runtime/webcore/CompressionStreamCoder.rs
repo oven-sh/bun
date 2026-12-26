@@ -30,6 +30,10 @@ use crate::node::node_zlib_binding::{Loan, OutputScratch, SpareCodecMemory};
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
 use bun_zstd::{EndDirective, Status};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "static_coder.rs"]
+mod static_tier;
+
 /// Matches `Bun::WebStreams::CompressionFormat` in `StreamsForward.h`.
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,6 +173,7 @@ impl CompressionStreamCoder {
         format: Format,
         direction: Direction,
         high_water_mark: usize,
+        context: bun_jsc::ContextId,
     ) -> Result<Box<Self>, CodecError> {
         let inflater = |container| Backend::Inflate(Box::new(Inflater::new(container)));
         let backend = match (format, direction) {
@@ -232,9 +237,7 @@ impl CompressionStreamCoder {
             zstd_head_len: 0,
             high_water_mark,
             pending: None,
-            context: bun_jsc::virtual_machine::VirtualMachine::get()
-                .context_of_caller()
-                .id(),
+            context,
         }))
     }
 
@@ -568,7 +571,11 @@ pub(crate) extern "C" fn CompressionStreamCoder__create(
             level: has_level.then_some(level),
         }
     };
-    let mut coder = CompressionStreamCoder::new(format, direction, high_water_mark.max(1)).ok()?;
+    let context = bun_jsc::virtual_machine::VirtualMachine::get()
+        .context_of_caller()
+        .id();
+    let mut coder =
+        CompressionStreamCoder::new(format, direction, high_water_mark.max(1), context).ok()?;
     if !matches!(coder.backend, Backend::Deflate(_) | Backend::Inflate(_)) {
         coder.loan = SpareCodecMemory::lend(|spare| coder.swap_memory(spare));
     }

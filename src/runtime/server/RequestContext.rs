@@ -4191,7 +4191,7 @@ impl Flags {
 }
 
 /// RFC 9110 5.6.4 `qdtext`: a byte a quoted-string can carry without a backslash escape.
-fn is_qdtext(byte: u8) -> bool {
+pub(super) fn is_qdtext(byte: u8) -> bool {
     matches!(byte, b'\t' | b' ' | 0x21 | 0x23..=0x5B | 0x5D..=0x7E | 0x80..=0xFF)
 }
 
@@ -4226,4 +4226,4 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
     (content_type, needs_content_type)
 }
 
-static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");
+pub(super) static WELCOME_PAGE_HTML_GZ: &[u8] = include_bytes!("../api/welcome-page.html.gz");

@@ -198,6 +198,14 @@
       "InitialStatTask"
     ]
   },
+  "src/runtime/node/node_fs_static_tier.rs": {
+    "unsafe impl Send": [
+      "Parked"
+    ],
+    "unsafe impl Waiter": [
+      "Parked"
+    ]
+  },
   "src/runtime/node/path_watcher.rs": {
     "thread spawn": 2,
     "unsafe impl Send": [

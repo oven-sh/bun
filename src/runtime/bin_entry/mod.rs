@@ -216,6 +216,9 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     StackCheck::configure_thread();
     bun_io::ParentDeathWatchdog::install();
 
+    // SAFETY: these are the arguments of `main`.
+    unsafe { crate::cli::static_tier::run_embedded(argc, argv.cast()) };
+
     // 7. CLI dispatch.
     crate::cli::Cli::start()
 }

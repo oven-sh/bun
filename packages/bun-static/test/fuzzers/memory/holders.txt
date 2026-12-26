@@ -1,0 +1,301 @@
+# What extremes.ts combines. A line with "!" is for programs that need not be closed.
+
+# Something that holds x, and after ">>" how to get that back from h. "@" is a number that no other use has.
+[holders]
+({ p@: x }) >> h.p@
+({ n: count, p@: x, s: "s" + count }) >> h.p@
+[x] >> h[0]
+[count, "s", x] >> h[2]
+Array.from({ length: 40 }, () => x) >> h[39]
+Object.assign([], { p@: x }) >> h.p@
+(a => ((a[3e6 + count] = x), a))([]) >> h[h.length - 1]
+(a => (a.push(x, x), a.shift(), a))([]) >> h[0]
+({ ["k" + count]: x }) >> Object.values(h)[0]
+({ [count]: x }) >> Object.values(h)[0]
+(s => ({ s, [s]: x }))(Symbol("s")) >> h[h.s]
+({ get p@() { return x; } }) >> h.p@
+Object.freeze({ ...{ p@: x } }) >> h.p@
+Object.create({ p@: x }) >> h.p@
+new Box(x) >> h.get()
+(() => x) >> h()
+(y => [() => y, z => (y = z)])(x) >> h[0]()
+(function () { return this.x; }).bind({ x }) >> h()
+(y => y).bind(null, x) >> h()
+Object.assign(() => {}, { p@: x }) >> h.p@
+(function () { return arguments; })(x) >> h[0]
+new Map([[count, x]]) >> h.values().next().value
+new Map([[x, 1]]) >> h.keys().next().value
+new Set([x]) >> [...h][0]
+new Set([x]).values() >> h.next().value
+new Map([[1, x]]).entries() >> h.next().value[1]
+[x].values() >> h.next().value
+(k => [k, new WeakMap([[k, x]])])({}) >> h[1].get(h[0])
+(k => (weak.set(k, x), k))({}) >> weak.get(h)
+(k => (weak.set(k, x), k))(() => count) >> weak.get(h)
+(k => (weak.set(k, x), k))([count]) >> weak.get(h)
+(k => (weak.set(k, x), k))(new Uint8Array(1)) >> weak.get(h)
+# A symbol in a weak collection that lasts would stay, as README.md says.
+(k => [k, new WeakMap().set(k, x)])(Symbol()) >> h[1].get(h[0])
+new WeakMap().set(lasting, x) >> h.get(lasting)
+(function* () { yield x; })() >> h.next().value
+(g => (g.next(), g.next(x), g))((function* () { const y = yield; try { yield; } finally { yield y; } })()) >> h.return().value
+(g => (g.next(), g))((function* () { yield* [x, x]; })()) >> h.next().value
+Object.assign(new Error("e"), { p@: x }) >> h.p@
+new Error("e", { cause: x }) >> h.cause
+new AggregateError([x]) >> h.errors[0]
+Object.assign(/a/, { p@: x }) >> h.p@
+Object.assign(new Uint8Array(2), { p@: x }) >> h.p@
+Object.assign(/(a)/.exec("a" + count), { p@: x }) >> h.p@
+Promise.resolve([x])
+(p => (p.then(() => x), p))(new Promise(() => {}))
+(w => ((async () => (await w.promise, x))(), w.resolve))(Promise.withResolvers())
+(async function* () { yield x; })()
+(t => (clearTimeout(t), t))(setTimeout(() => x, 1e6))
+! Object.assign(new Date(), { p@: x }) >> h.p@
+! Object.assign(new String("s"), { p@: x }) >> h.p@
+! new Uint8Array(Object.assign(new ArrayBuffer(2), { p@: x })) >> h.buffer.p@
+! new DataView(Object.assign(new ArrayBuffer(2), { p@: x })) >> h.buffer.p@
+! Object.assign(/a/, { lastIndex: x }) >> h.lastIndex
+! new Proxy({ x }, {}) >> h.x
+! new Proxy(() => {}, { apply: () => x }) >> h()
+! Proxy.revocable([x], {}) >> h.proxy[0]
+! Object.defineProperty({}, "p", { get: () => x }) >> h.p
+! new (class { #p = x; get p() { return this.#p; } })() >> h.p
+! new (class extends Box { #m() { return x; } get() { return this.#m(); } })() >> h.get()
+! (class { static p = x; }) >> h.p
+! (f => ((f.prototype.p = x), new f()))(function () {}) >> h.p
+! Object.setPrototypeOf([], { p: x }) >> h.p
+! ({ x, m() { return super.y ?? this.x; } }) >> h.m()
+! [x].values().map(y => y) >> h.next().value
+! Iterator.from({ next: () => ({ value: x }) }).drop(0) >> h.next().value
+! (s => (s.adopt(x, () => {}), s))(new DisposableStack())
+! new SuppressedError(x, 0) >> h.error
+! (k => [k, new WeakRef(k)])({ x }) >> h[1].deref().x
+! new FinalizationRegistry(() => x)
+! new EventEmitter().on("e", () => x) >> h.listeners("e")[0]()
+! (t => (t.addEventListener("e", () => x), t))(new EventTarget())
+! AbortSignal.abort([x]) >> h.reason[0]
+! Object.assign(AbortSignal.any([signal]), { x }) >> h.x
+! new CustomEvent("e", { detail: x }) >> h.detail
+! store.run(x, () => (p => (p.then(() => {}), p))(new Promise(() => {})))
+! Object.assign(new URL("http://a/?b"), { x }).searchParams
+
+# What is large. "big" has 50,000 characters.
+[payloads]
+big.repeat(2) + count
+(big.repeat(2) + count).slice(5)
+new Array(14000).fill(count + 0.5)
+new Uint8Array(1e5).fill(count)
+new Uint8Array(1e5).fill(count).subarray(9, 19)
+Array.from({ length: 3000 }, () => ({ count, big }))
+({ [big + count + big]: 1 })
+[Symbol("s" + count), big + count + big]
+new Error(big + count + big)
+/\d/.exec(count + big + big)
+JSON.parse(`{"${big + count}":"${big}"}`)
+Buffer.from(big + count + big)
+! Array.from({ length: 200 }, () => BigInt(count + 1) << 4000n)
+
+# What does something with x, and should forget it.
+[uses]
+latest = x
+recent[count % 5] = x
+queue.push(x), queue.length > 5 && queue.shift()
+queue.unshift(x), (queue.length = Math.min(queue.length, 5))
+table.set(count, x), table.delete(count - 5)
+table.set(x, count), table.size > 5 && table.delete(table.keys().next().value)
+(record["k" + count] = x), delete record["k" + (count - 5)]
+weak.set([x], x)
+(k => weak.set(k, { k }))([x])
+(k => (seen.add(k), weak.set(k, 1)))([x])
+(k => (weak.set(k, x), weak.delete(k)))([x])
+(() => { try { throw x; } catch {} })()
+(() => { for (const y of [x, x].values()) return y; })()
+(g => (g.next(), g.next(), (latest = g)))((function* (y) { yield y; })(x))
+(g => (g.next(), g.return(), (latest = g)))((function* (y) { yield y, yield y; })(x))
+# A finished iterator of a Set would keep that, as in Bun.
+(g => ([...g], (latest = g)))(new Set([x]).values())
+(a => (a.pop(), kept.push(a)))([x])
+(m => (m.clear(), kept.push(m)))(new Map([[1, x]]))
+(o => (delete o.x, kept.push(o)))({ x, count })
+kept.push((y => (latest = y, makeError()))(x))
+kept.push((y => ((latest = y), () => count))(x))
+sink.next(x)
+await Promise.resolve([x])
+await Promise.all([[x], Promise.resolve([x])])
+await new Promise(f => setImmediate(f, [x]))
+await new Promise(f => process.nextTick(f, [x]))
+await Promise.reject(x).catch(() => {})
+await (p => (kept.push(p), p))(Promise.resolve([x]).then(() => 0))
+await (p => (kept.push(p), p))((async y => (await 0, (latest = y), 0))(x))
+await (tail = tail.then(() => void (latest = x)))
+await asyncSink.next([x])
+clearTimeout(setTimeout(() => x, 1e6))
+clearInterval(setInterval(() => {}, 1e6, x))
+! (t => (registry.register([x], [count], t), registry.unregister(t)))({})
+! registry.register([x], count), await turn()
+! registry.register({}, count % 8 ? count : x), await turn()
+! kept.push(new WeakRef([x])), await turn()
+! store.run(x, () => store.getStore())
+! await store.run(x, turn)
+! await new AsyncLocalStorage().run(x, turn)
+! (f => emitter.on("e" + count, f).off("e" + count, f))(() => x)
+! emitter.once("e", () => x).emit("e", x)
+! (f => (signal.addEventListener("abort", f), signal.removeEventListener("abort", f)))(() => x)
+! (c => (signal.addEventListener("abort", () => x, { signal: c.signal }), c.abort()))(new AbortController())
+! (p => (p.revoke(), kept.push(p.proxy)))(Proxy.revocable({}, { x }))
+! Object.setPrototypeOf(lasting, { x }).x
+
+# Something around h, from "start" on, and what then goes through all of the layers.
+[layers]
+[] >> [h] >> JSON.stringify(h) >> String(h) >> h.flat(Infinity) >> h.toLocaleString() >> h + 1 >> h < h >> ({})[h] >> [h, h].sort() >> Number(h) >> h == "" >> structuredClone(h) >> JSON.stringify(h, (k, v) => v) >> new Uint8Array([h]) >> new Error(h) >> Bun.deepEquals(h, [h]) >> Bun.inspect(h, { depth: 9 })
+({}) >> ({ h }) >> JSON.stringify(h) >> JSON.stringify(h, ["h"]) >> structuredClone(h) >> Bun.deepEquals(h, { h }) >> isDeepStrictEqual(h, { h })
+new Map() >> new Map([[1, h]]) >> structuredClone(h) >> isDeepStrictEqual(h, h.get(1))
+new Set() >> new Set([h]) >> structuredClone(h)
+0 >> h + 1 >> JSON.parse("[".repeat(h) + "]".repeat(h)) >> JSON.parse('{"a":'.repeat(h) + 1 + "}".repeat(h), (k, v) => v) >> JSON.parse("[".repeat(h)) >> RegExp("(?:".repeat(h) + ")".repeat(h)).test("") >> RegExp("[".repeat(h) + "]".repeat(h), "v").test("") >> /^(?:a|(b))*$/.test("ab".repeat(h)) >> Math.max(...Array(h).fill(1)) >> String.fromCharCode.apply(null, Array(h).fill(65)) >> [].push(...Array(h).fill("")) >> (function () { return arguments.length; }).bind(...Array(h).fill(0))(1) >> [].concat(...Array(h).fill([1])) >> Object.assign({}, ...Array(h).fill({ a: 1 }))
+(() => 0) >> (() => h() + 1) >> h() >> [1].map(h) >> "a".replace(/a/, h)
+(() => 0) >> h.bind(null) >> h() >> h.length >> Reflect.apply(h, 0, [])
+(() => 0) >> h.call.bind(h) >> h()
+(() => 0) >> h.apply.bind(h, null, []) >> h()
+(() => 0) >> [].forEach.bind([1], h) >> h()
+(() => 0) >> [].map.bind([1], h) >> h()
+(() => 0) >> [].reduce.bind([1, 2], h) >> h()
+(() => 0) >> [].sort.bind([1, 2], h) >> h()
+(() => 0) >> "".replace.bind("a", /a/, h) >> h()
+(() => 0) >> Reflect.apply.bind(null, h, null, []) >> h()
+(() => 0) >> JSON.stringify.bind(null, { toJSON: h }) >> h()
+(() => 0) >> String.bind(null, { toString: h }) >> h()
+(() => 0) >> Array.from.bind(Array, [1], h) >> h()
+({ p: 0 }) >> ({ get p() { return h.p + 1; }, set p(v) { h.p = v; } }) >> h.p >> (h.p = 1) >> ({ ...h }) >> h["pq"[count & 0]]
+0 >> ({ valueOf: () => h + 1 }) >> h * 2 >> Math.abs(h)
+[1].values() >> (function* () { yield* h; })() >> h.next() >> (h.next(), h.return()) >> (h.next(), h.throw(1))
+[1].values() >> (function* () { for (const y of h) yield y; })() >> [...h] >> (([y]) => y)(h)
+[1].values() >> (async function* () { yield* h; })() >> await h.next()
+Promise.resolve(1) >> h.then(y => y) >> await h
+Promise.resolve(1) >> new Promise(f => f(h)) >> await h
+Promise.resolve(1) >> Promise.all([h]) >> await h
+1 >> ({ then: f => f(h) }) >> await h
+(async () => 0) >> (async () => { for (;;) return (await h()) + 1; }) >> await h()
+new Error("e") >> new Error("e", { cause: h }) >> h.stack >> structuredClone(h)
+! [1].values() >> h.map(y => y) >> h.next() >> h.return() >> h.toArray()
+! [1].values() >> [h].values().flatMap(y => y) >> h.next()
+! Box >> h.bind(null) >> new h() >> ({}) instanceof h >> Reflect.construct(Box, [], h)
+! ({ p: 0 }) >> Object.create(h) >> h.p >> (h.q = 1) >> "q" in h >> h instanceof Box >> (() => { for (const k in h) return k; })() >> Object.setPrototypeOf([], h)[0] >> String(h)
+! ({ p: 0 }) >> new Proxy(h, {}) >> h.p >> (h.q = 1) >> "q" in h >> delete h.p >> Object.keys(h) >> Object.getPrototypeOf(h) >> Object.freeze(h) >> Array.isArray(h) >> JSON.stringify(h) >> Object.prototype.toString.call(h) >> h instanceof Box >> [].concat(h) >> ({ ...h })
+! ({}) >> new Proxy({}, h) >> h.p >> (h.q = 1) >> Object.keys(h)
+! ({}) >> new Proxy(h, Reflect) >> h.p >> "p" in h
+! ({}) >> Object.create(new Proxy(h, {})) >> h.p >> (h.q = 1) >> "q" in h
+! (function () {}) >> new Proxy(h, {}) >> h() >> new h() >> typeof h >> h.bind(0) >> ({}) instanceof h
+! ({}) >> Object.defineProperty({}, "p", { get: Reflect.get.bind(null, h, "p") }) >> h.p
+! ({}) >> Object.defineProperty({}, "p", { get: Object.values.bind(null, h), enumerable: true }) >> h.p
+! ({}) >> Object.defineProperty({}, "p", { set: Object.assign.bind(null, h, { p: 1 }) }) >> (h.p = 1)
+! 0 >> h + 1 >> Function.prototype.call.apply(Function.prototype.call, Array(Math.min(h, 2e4)).fill(Function.prototype.call)) >> (a => ((a[1] = a), a[0].apply(a[0], a)))([Function.prototype.apply]) >> (a => ((a[2] = a), Reflect.apply(...a)))([Reflect.apply, 0]) >> (a => ((a[1] = a), Reflect.construct(new Proxy(Box, { construct: Reflect.construct }), a)))([Box]) >> String({ toString: Object.prototype.toLocaleString }) >> (e => String((e.name = e)))(new Error()) >> (a => ((a.join = a.toString), String(a)))([]) >> (x => ((x.exec = x.test), x.test("")))(/a/) >> (o => Object.setPrototypeOf(o, new Proxy(o, {})).p)({}) >> (f => Object.defineProperty(f, Symbol.hasInstance, { value: f[Symbol.hasInstance].bind(f.bind()) }) && {} instanceof f)(function () {}) >> (p => ((p.then = p.catch), p.catch()))(Promise.resolve())
+
+# What makes something of size n.
+[sizes]
+"ab".repeat(n).length
+"あ".repeat(n).length
+"".padEnd(n, "あb").length
+("a".repeat(n / 2) + "あ".repeat(n / 2)).length
+(s => `${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${s}${count}`)("a".repeat(n / 16)).length
+"".concat(...Array(64).fill("a".repeat(n / 64))).length
+Array(64).fill("a".repeat(n / 64)).join("").length
+Array(65).fill("").join("あ".repeat(n / 64)).length
+"a".repeat(64).replaceAll("a", "b".repeat(n / 64)).length
+"a".repeat(64).replace(/a/g, "b".repeat(n / 64)).length
+(s => "a".repeat(64).replace(/a/g, () => s))("b".repeat(n / 64)).length
+"a".repeat(n / 64).replace("a", "$'".repeat(64)).length
+JSON.stringify(Array(64).fill("a".repeat(n / 64))).length
+JSON.stringify("\0".repeat(n / 6)).length
+encodeURIComponent("あ".repeat(n / 9)).length
+escape("あ".repeat(n / 6)).length
+"ß".repeat(n / 2).toUpperCase().length
+"\ufdfa".repeat(n / 18).normalize("NFKD").length
+btoa("a".repeat(n * 0.75)).length
+Buffer.alloc(n / 2).toString("hex").length
+Buffer.alloc(n).toString("latin1").length
+Buffer.from("あ".repeat(n / 3)).length
+Buffer.concat(Array(64).fill(Buffer.alloc(n / 64))).length
+Buffer.concat([Buffer.alloc(1)], n).length
+new TextEncoder().encode("é".repeat(n / 2)).length
+new TextDecoder().decode(new Uint8Array(n)).length
+(a => ((a[a.length - 1] = 7), a.at(-1) + a.length))(new Uint8Array(n))
+(a => ((a[a.length - 1] = 7), a.at(-1) + a.buffer.byteLength))(new Float64Array(n / 8))
+(a => ((a[a.length - 1] = 7), a.at(-1) + a.length))(new Float64Array(n))
+new Float64Array(new Uint8Array(n / 8)).length
+new Int32Array(new ArrayBuffer(64), 8, n).length
+new Uint8Array(new ArrayBuffer(64), n).length
+new DataView(new ArrayBuffer(64)).getFloat64(n)
+(a => (a.set([1], n), a.join()))(new Uint8Array(9))
+new Uint8Array(9).fill(1, n).copyWithin(n, 0).subarray(0, n).join()
+(a => ((a[n] = 1), a.length + a[n]))([0])
+(a => ((a.length = n), a.push(1), a.pop() + a.length))([0])
+(a => ((a[a.length - 1] = "s"), a.slice(-2).length))(new Array(n))
+[1, 2].splice(n, n).length + "abc".substr(n, n) + "abc".codePointAt(n) + "a,b".split(",", n) + [1].at(n) + "abc".indexOf("", n)
+(x => ((x.lastIndex = n), x.test("aaa")))(/a/g)
+! new ArrayBuffer(8).transfer(n).byteLength
+! (b => (b.resize(n), b.byteLength))(new ArrayBuffer(8, { maxByteLength: n }))
+! BigInt.asUintN(n, 5n) + (5n >> BigInt(Math.floor(n)))
+
+# What is tried with ever more of the stack, and has to work afterward. Much of it sets something up when it is first used.
+[firsts]
+JSON.stringify({ a: [count, { b: [new Date(0)] }] }, null, 1)
+JSON.stringify(shared)
+String(shared)
+JSON.parse("[[[" + count + "]]]", (k, v) => v)
+[...shared].sort((a, b) => String(a).localeCompare(String(b))).length
+RegExp("(?<x>a+)\\p{L}" + count, "u").exec("aab0").groups.x
+"aab".replace(/a/g, x => x.replace(/./, "[$&]"))
+(table.set("k" + tries, 1), table.delete("k" + (tries - 30)), [...table].length === table.size && [...table].every(([k, v]) => v && table.has(k)))
+(weak.set((latest = [tries]), 1), weak.get(latest))
+((record["k" + tries] = 1), delete record["k" + (tries - 30)], Object.keys(record).every(k => record[k]))
+Symbol.keyFor(Symbol.for("s" + count)) + (Symbol.for("early") === Symbol.for("early" + "".repeat(count)))
+Promise.all([Promise.resolve(1), 2])
+new Promise(f => setTimeout(f, 1, 5))
+new Promise(f => setImmediate(f, 5))
+new Promise(f => process.nextTick(f, 5))
+new Promise(f => queueMicrotask(() => f(5)))
+(async function* () { yield* [1]; })().next().then(x => x.value)
+structuredClone(shared)
+Bun.inspect(shared)
+new Date(count).toString().length
+(1234.5 + count).toLocaleString()
+(BigInt(count + 7) ** 200n).toString().length
+Buffer.from("é" + count).toString("base64")
+new TextDecoder().decode(new TextEncoder().encode("é" + count))
+new URL("http://a/b/../c?d=" + count).searchParams.get("d")
+typeof process.env.PATH + typeof process.cwd() + typeof process.hrtime.bigint() + typeof performance.now()
+process.stdout.write("")
+require("node:path").resolve("/a", "b" + count)
+require("node:fs").statSync("/").isDirectory()
+require("node:fs/promises").stat("/").then(s => s.isDirectory())
+require("node:crypto").createHash("sha256").update("" + count).digest("hex")
+require("node:util").format("%o", shared)
+isDeepStrictEqual(shared, [shared[0], shared[1]])
+Bun.hash.crc32("" + count)
+LAZY.list[1].get(1) + LAZY.pattern.source + new LAZY.Kind().n
+! new Error("e").stack.split("\n")[0]
+! Function("a", "return [a, /x/].map(x => x + 1)")(count)
+! eval("/* bun:jsc */ (class { static #a = " + count + "; static b = this.#a })").b
+! new WebAssembly.Memory({ initial: 1 + count }).buffer.byteLength
+! BigInt64Array.of(BigInt(count))[0]
+! new DataView(new ArrayBuffer(9, { maxByteLength: 60 })).getUint8({ valueOf: () => 1 })
+! new Intl.NumberFormat("en").format(1234 + count)
+! [...new Intl.Segmenter().segment("ab" + count)].length
+! new WeakRef((latest = [1])).deref()[0]
+! (registry.register([], 1, lasting), registry.unregister(lasting))
+! store.getStore() + ":" + store.run(1, () => store.getStore())
+! emitter.once("e", () => {}).emit("e")
+! (c => (c.signal.addEventListener("abort", Date.now), c.abort(), c.signal.reason.name))(new AbortController())
+! new Headers({ a: count }).get("a")
+! new Response("a" + count).text()
+! new Blob(["a" + count]).stream().getReader().read().then(x => x.value.length)
+! require("node:stream").Readable.from([count]).toArray()
+! require("node:zlib").inflateSync(require("node:zlib").deflateSync("a" + count))
+! require("node:os").EOL.length + typeof require("node:os").tmpdir()
+! require("node:querystring").parse("a=" + count).a
+! require("node:assert").deepStrictEqual(shared, [shared[0], shared[1]])
+! require("node:vm").runInNewContext("f(1)", { f: x => x + count })
+! typeof require("node:http").createServer().listen + require("node:net").isIP("::1")
+! new (require("node:string_decoder").StringDecoder)().end(Buffer.from("a" + count))
+! Bun.stringWidth("あ" + count) + Bun.YAML.parse("a: " + count).a

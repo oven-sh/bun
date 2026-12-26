@@ -105,6 +105,21 @@ async function resizePixels(src: Uint8Array, w: number, h: number, filter: Bun.I
 // ─── resize filters ─────────────────────────────────────────────────────────
 
 describe("resize filter properties", () => {
+  // Stripes do not change along their length, and growing that side takes a second buffer.
+  test.each(["nearest", "box", "lanczos3", "mks2021"] as const)(
+    "%s shrinks alike in place and in a copy",
+    async filter => {
+      const color = (n: number): [number, number, number, number] => [(n * n) & 255, (n * 97) & 255, n & 255, 255];
+      const [tall, wide] = [makePng(3, 700, (_, y) => color(y)), makePng(700, 3, color)];
+      for (const n of [699, 350, 33, 2, 1]) {
+        const taller = await resizePixels(wide, n, 4, filter);
+        expect(await resizePixels(wide, n, 3, filter)).toEqual(taller.subarray(0, 12 * n));
+        const wider = await resizePixels(tall, 4, n, filter);
+        expect(await resizePixels(tall, 3, n, filter)).toEqual(wider.filter((_, at) => at % 16 < 12));
+      }
+    },
+  );
+
   const allFilters = [
     "nearest",
     "box",

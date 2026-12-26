@@ -72,6 +72,7 @@ impl bun_jsc::JsClass for Response {
     }
     fn from_js_direct(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, Self>> {
         js::from_js_direct(value)
+            .or_else(|| super::is_pristine_in_static_tier(*value).then(|| js::from_js(value))?)
     }
     fn to_js(self, global: &JSGlobalObject) -> JSValue {
         RefPtr::new(self).to_js(global)
@@ -90,7 +91,7 @@ pub(crate) struct Response {
     body: Body,
     init: JsCell<Init>,
     url: JsCell<BunString>,
-    redirected: Cell<bool>,
+    pub(crate) redirected: Cell<bool>,
     /// The JS wrapper, fetch (so a discarded JS Response can still resolve
     /// its body) and HTMLRewriter each hold a ref.
     ref_count: Cell<u32>,

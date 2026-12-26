@@ -846,6 +846,10 @@ impl BlobExt for Blob {
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
         if let Some(cached) = get_cached(this_value) {
+            // The static tier has the stream of this descriptor, and has left a function that gives it.
+            if cached.is_callable() {
+                return cached.call(global_this, JSValue::UNDEFINED, &[]);
+            }
             return Ok(cached);
         }
         let mut recommended_chunk_size: SizeType = 0;
@@ -1083,6 +1087,7 @@ impl BlobExt for Blob {
             .to_js());
         };
 
+        let mirrored_file = readable_stream.ask_static_tier(cx.global())?;
         if let Some(err) = readable_stream.error_if_failed(cx.global()) {
             return Ok(JSPromise::rejected_promise(cx.global(), err).to_js());
         }
@@ -1090,6 +1095,7 @@ impl BlobExt for Blob {
         let is_path = matches!(file.pathlike, PathOrFileDescriptor::Path(_));
         let reads_the_destination = readable_stream
             .stat_file()
+            .or(mirrored_file)
             .is_some_and(|source| is_same_regular_file(&source, stat_file(file)));
         if (reads_the_destination || (is_path && readable_stream.waits_for_handler_only()))
             && has_content_to_lose(&file.pathlike)
@@ -3821,7 +3827,7 @@ pub(crate) fn write(
 
 /// The program writes to the file of `blob`, so the size that somebody has asked for is out of date. A page that is rewritten in place once
 /// more would lose its end. A stream or body that was made of `blob` before keeps the old store, as it ends at that size.
-fn forget_size_of_file(blob: &Blob) {
+pub(crate) fn forget_size_of_file(blob: &Blob) {
     let Some(store::Data::File(file)) = blob.store().map(|store| &store.data) else {
         return;
     };
@@ -4372,7 +4378,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
 }
 
 #[inline]
-fn stat_to_js_mtime(stat: &bun_sys::Stat) -> jsc::JSTimeType {
+pub(crate) fn stat_to_js_mtime(stat: &bun_sys::Stat) -> jsc::JSTimeType {
     let mtime = bun_sys::stat_mtime(stat);
     jsc::to_js_time(mtime.sec as isize, mtime.nsec as isize)
 }
@@ -4685,7 +4691,7 @@ fn update_file_stat(blob: &Blob) {
 }
 
 /// resolve file stat like size, last_modified
-fn resolve_file_stat(file: &store::File) {
+pub(crate) fn resolve_file_stat(file: &store::File) {
     // the file may not exist yet. That's okay.
     let Ok(stat) = stat_file(file) else { return };
     let max_size = if bun_sys::S::ISREG(stat.st_mode as _) || stat.st_size > 0 {

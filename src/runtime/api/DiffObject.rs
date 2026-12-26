@@ -255,10 +255,7 @@ fn without_cr(texts: [&String; 2]) -> Option<Box<[String; 2]>> {
 fn text_runs(split: Split, old: &String, new: &String, compare: Compare) -> Option<Vec<Run>> {
     let b = units(new);
     let edits = compare.diff(split, units(old), b)?;
-    let kept_at_end = |from| match b {
-        CodeUnits::U8(b) => split.count(&b[from..]),
-        CodeUnits::U16(b) => split.count(&b[from..]),
-    };
+    let kept_at_end = |from| split.count_from(b, from);
     Some(runs(edits.into_iter(), new.length(), kept_at_end))
 }
 

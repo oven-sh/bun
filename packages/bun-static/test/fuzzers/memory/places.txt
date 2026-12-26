@@ -1,0 +1,124 @@
+# What loans.ts combines. Columns are separated by ">>", and "@" is a number that no other case has.
+
+# A new value, and how to make a text of it as x.
+[values]
+text() >> x
+text().repeat(9).slice(3) >> x
+({ s@: text() }) >> x?.s@
+({ s@: text(), t@: { u@: text() } }) >> x?.s@ + x?.t@.u@
+(o => ((o.s@ = text()), o))({ s@: "" }) >> x?.s@
+new Pair@(text(), [text()]) >> x?.a + x?.b[0]
+[text(), text()] >> x?.[1]
+[next(), 2.5] >> x?.[0]
+(s => () => s)(text()) >> x?.()
+(s => () => (s += "!"))(text()) >> x?.()
+new Uint8Array(20).fill(next()) >> x?.[19]
+new Int32Array(20).fill(next()).subarray(4) >> x?.[9]
+new Map([[1, text()]]) >> x?.get(1)
+new Error(text()) >> x?.message
+/\d+/.exec(text()) >> x?.[0] + x?.input
+(function* (s) { for (;;) yield s; })(text()) >> x?.next().value
+(next() % 2 ? text() : [text()]) >> String(x)
+(next() % 3 ? { s@: text() } : undefined) >> x?.s@
+Symbol(text()) >> x?.description
+! BigInt(next()) << 90n >> String(x)
+
+# A new h that holds NEW, ways to read that, and ways to replace or remove it. " | " separates the ways.
+[places]
+({ p@: NEW }) >> h.p@ | h[same("p@")] | (({ p@ }) => p@)(h) | Object.values(h)[0] | ({ ...h }).p@ | Reflect.get(h, "p@") | Object.getOwnPropertyDescriptor(h, "p@")?.value | h?.p@ | (h.p@ ??= NEW) | (h.p@ = NEW) >> h.p@ = NEW | h[same("p@")] = NEW | delete h.p@ | delete h[same("p@")] | Object.assign(h, { p@: NEW }) | Object.assign(h, { [same("p@")]: NEW }) | Object.defineProperty(h, "p@", { value: NEW }) | Object.defineProperties(h, { p@: { value: NEW } }) | Reflect.set(h, "p@", NEW) | Reflect.deleteProperty(h, "p@") | [h.p@] = [NEW] | ({ a: h.p@ } = { a: NEW }) | h.p@ &&= NEW | (() => { for (h.p@ of [NEW]); })() | (() => { for (const k in h) h[k] = NEW; })() | Old@.call(h, NEW) | new Stamp@(h, NEW) | Object.defineProperty(h, "p@", { get: () => NEW })
+new Old@(NEW) >> h.p@ | h.get() | h[same("p@")] >> Old@.call(h, NEW) | h.constructor(NEW) | Old@.apply(h, [NEW]) | h.p@ = NEW | new Other@(h, NEW) | new Stamp@(h, NEW)
+new Secret@(NEW) >> h.p | h.get() | Secret@.of(h) >> h.p = NEW | h.swap(NEW) | new Secret@(NEW, h) | Object.assign(h, { p: NEW })
+({ [same("k")]: NEW }) >> h.k | h[same("k")] | Object.entries(h)[0]?.[1] | (() => { for (const k in h) return h[k]; })() >> h.k = NEW | h[same("k")] = NEW | delete h.k | delete h[same("k")] | Object.assign(h, { k: NEW }) | (() => { for (let n = 0; n < 40; n++) h["k" + n] = NEW; h.k = NEW; })()
+({ 0: NEW, length: 1 }) >> h[0] | h[zero] | h[same("0")] | [].at.call(h, 0) >> h[0] = NEW | h[zero] = NEW | h[same("0")] = NEW | [].fill.call(h, NEW) | [].pop.call(h) | Object.assign(h, [NEW])
+({ [KEY]: NEW }) >> h[KEY] | h[Object.getOwnPropertySymbols(h)[0]] >> h[KEY] = NEW | delete h[KEY] | Object.assign(h, { [KEY]: NEW }) | h[Reflect.ownKeys(h)[0]] = NEW
+({ i@: { p@: NEW } }) >> h.i@.p@ | (({ i@: { p@ } }) => p@)(h) >> h.i@ = { p@: NEW } | h.i@.p@ = NEW | h.i@ = { ...h.i@, p@: NEW }
+[{ p@: NEW, n: 1 }] >> h[0]?.p@ | h.find(o => o.n)?.p@ >> h[0] = { p@: NEW, n: 2 } | h.pop() | (() => { for (let n = 0; n < 40; n++) h.push({ p@: NEW, n }); })() | (h.unshift({ p@: NEW, n: 1 }), h.pop())
+Object.create({ p@: NEW }) >> h.p@ | h[same("p@")] >> Object.getPrototypeOf(h).p@ = NEW | h.__proto__.p@ = NEW | Object.setPrototypeOf(h, { p@: NEW }) | h.__proto__ = { p@: NEW }
+[NEW, NEW] >> h[0] | h[zero] | h.at(0) | h[same("0")] | h.find(() => true) | (([x]) => x)(h) | (x => x)(...h) | h.values().next().value | (() => { for (const x of h) return x; })() | h.reduce((a, x) => a ?? x, undefined) | h[h.length - 1] | h.findLast(() => true) >> h[0] = h[1] = NEW | h[same("0")] = NEW | h.length = 0 | h[same("length")] = 0 | h.length && h.length-- | h.shift() | (h.pop(), h.pop()) | h.splice(0, 2) | h.splice(0, 2, NEW, NEW) | h.fill(NEW) | h.copyWithin(0, 1) | h.copyWithin(1, 0) | delete h[0] | Object.assign(h, [NEW, NEW]) | Object.assign(h, { length: 0 }) | Object.defineProperty(h, "length", { value: 0 }) | h.reverse().pop() | (h.push(NEW), h.shift()) | (h.unshift(NEW), h.pop()) | (h.push(...[NEW, NEW]), h.splice(0, 2)) | [h[0], h[1]] = [NEW, NEW] | Reflect.set(h, 0, NEW) | ((h[5e6 + zero] = NEW), (h.length = 0))
+(a => ((a[zero - 1] = NEW), a))([]) >> h[zero - 1] | h[-1] | h[same("-1")] >> h[zero - 1] = NEW | h["-1"] = NEW | delete h[-1] | h[same("-1")] = NEW
+(a => ((a[5e6 + zero] = NEW), a))([]) >> h[5e6] | h.at(-1) >> h[5e6] = NEW | h.length = 0 | h.pop() | delete h[5e6]
+Object.assign([1], { p@: NEW }) >> h.p@ | h[same("p@")] >> h.p@ = NEW | h[same("p@")] = NEW | delete h.p@
+Object.assign(() => zero, { p@: NEW }) >> h.p@ | h[same("p@")] >> h.p@ = NEW | h[same("p@")] = NEW | delete h.p@
+(function () { return arguments; })(NEW) >> h[0] | (x => x)(...h) >> h[0] = NEW | [].shift.call(h) | delete h[0]
+new Error("e", { cause: NEW }) >> h.cause | h[same("cause")] >> h.cause = NEW | delete h.cause | Object.assign(h, { cause: NEW })
+new Map([[1, NEW]]) >> h.get(1) | h.values().next().value | h.getOrInsert(1, NEW) | (() => { for (const [, x] of h) return x; })() >> h.set(1, NEW) | h.delete(1) | h.clear() | (h.clear(), h.getOrInsertComputed(1, () => NEW))
+new Set([NEW]) >> h.values().next().value | (([x]) => x)(h) | (() => { for (const x of h) return x; })() >> h.clear() | h.forEach(x => h.delete(x)) | (h.clear(), h.add(NEW))
+(k => ({ k, w: new WeakMap([[k, NEW]]) }))([1]) >> h.w.get(h.k) >> h.w.delete(h.k) | h.w.set(h.k, NEW) | (() => { for (let n = 0; n < 40; n++) h.w.set((h.k = [n]), NEW); })()
+(v => ({ get: () => v, set: x => (v = x), get p() { return v; } }))(NEW) >> h.get() | h.p >> h.set(NEW)
+((top@ = NEW), [zero]) >> top@ | (() => top@)() >> top@ = NEW | [top@] = [NEW] | top@ = undefined
+((Secret@.kept = NEW), Secret@) >> h.kept | Secret@.kept | h[same("kept")] >> Secret@.kept = NEW | h[same("kept")] = NEW | delete h.kept
+((globalThis.g@ = NEW), [zero]) >> globalThis.g@ | g@ >> globalThis.g@ = NEW | g@ = NEW
+(g => (g.next(), g))((function* (v) { for (;;) v = (yield v) ?? v; })(NEW)) >> h.next().value | (() => { for (const x of h) return x; })() >> h.next(NEW) | h.return()
+
+# Ways to get DO done.
+[routes]
+DO
+(() => DO)()
+({ get g@() { DO; return 1; } }).g@
+({ set g@(v) { DO; } }).g@ = 1
+({ get g@() { DO; return 1; } })[same("g@")]
+({ ...{ get g@() { DO; return 1; } } })
+Object.values({ get g@() { DO; return 1; } })
+Object.assign({ set g@(v) { DO; } }, { g@: 1 })
++{ valueOf() { DO; return 1; } }
+({ valueOf() { DO; return 1; } }) == 1
+`${{ toString() { DO; return ""; } }}`
+({ a: 1 })[{ toString() { DO; return "a"; } }]
+[{ toString() { DO; return ""; } }].join()
+new Uint8Array(1)[0] = { valueOf() { DO; return 1; } }
+JSON.stringify([{ toJSON() { DO; } }])
+JSON.stringify({ get g@() { DO; return 1; } })
+JSON.parse("1", () => void DO)
+1 instanceof { [Symbol.hasInstance]() { DO; } }
+[1].forEach(() => DO)
+[2, 1].sort(() => (DO, 0))
+"a".replace(/a/, () => (DO, ""))
+new Map([[1, 1]]).forEach(() => DO)
+[...(function* () { DO; })()]
+(([y]) => y)((function* () { try { yield 1; } finally { DO; } })())
+(([y]) => y)({ [Symbol.iterator]: () => ({ next: () => ({ done: false }), return: () => (DO, {}) }) })
+((y = DO) => 0)()
+new Runs@(() => DO)
+(() => { try { DO; throw 1; } catch {} })()
+(() => { try { throw 1; } catch { DO; } })()
+(function again(n) { return n ? again(n - 1) : void DO; })(2 + zero)
+[() => 0, () => void DO][1 + zero]()
+(() => DO).bind(null)()
+new Promise(() => DO)
+(async () => void DO)()
+! new Proxy({}, { get: () => DO }).a
+! (() => { using u = { [Symbol.dispose]() { DO; } }; })()
+
+# READ is used after KILL, and SHOW(x) prints it.
+[loans]
+{ const v = READ; KILL; SHOW(v); }
+((v, w) => SHOW(v))(READ, KILL);
+(v => { KILL; SHOW(v); })(READ);
+SHOW([READ, (KILL, undefined)][0]);
+SHOW(({ v: READ, w: (KILL, 0) }).v);
+SHOW((() => { try { return READ; } finally { KILL; } })());
+{ const v = (() => READ)(); KILL; SHOW(v); }
+{ const v = (y => y)(zero ? NEW : READ); KILL; SHOW(v); }
+{ let v = READ; for (let n = zero; n < 3; n++) { SHOW(v); if (n === 1) v = READ; KILL; } SHOW(v); }
+{ let v, w; for (let n = zero; n < 3; n++) { w = v; v = READ; KILL; SHOW(w); } }
+{ const v = READ; try { KILL; if (!zero) throw 1; } catch { SHOW(v); } }
+{ const v = READ, f = () => SHOW(v); KILL; f(); }
+{ const o = { v@: READ }; KILL; SHOW(o.v@); }
+{ const v = new Pair@(READ, 0).a; KILL; SHOW(v); }
+for (const v of [READ, READ]) { KILL; SHOW(v); }
+{ const g = (function* () { const v = READ; yield; SHOW(v); })(); g.next(); KILL; g.next(); }
+for (const v of (function* () { yield READ; })()) { KILL; SHOW(v); }
+(function () { KILL; SHOW(arguments[0]); })(READ);
+((...all) => { KILL; SHOW(all[5]); })(0, 0, 0, 0, 0, READ);
+(function () { KILL; SHOW(this); }).call(READ);
+(function again(v, n) { KILL; SHOW(v); return n ? again(READ, n - 1) : 0; })(READ, 2 + zero);
+{ const v = READ; h = PLACE; SHOW(v); }
+{ const v = (h => READ)(PLACE); KILL; SHOW(v); }
+{ let v; for (let n = zero; n < 3; n++) { const h = PLACE; SHOW(v); v = READ; } SHOW(v); }
+{ (() => void KILL)(); SHOW(READ); KILL; SHOW(READ); }
+{ const all = []; for (let n = zero; n < 3; n++) { KILL; all.push(READ); } for (const v of all) SHOW(v); }
+{ const v = READ; await 0; KILL; await 0; SHOW(v); }
+{ queueMicrotask(() => void KILL); ((v, w) => SHOW(v))(READ, await 0); }
+new Twice@(READ, () => (KILL, NEW), v => SHOW(v));
+(function deep(v, w, n) { if (n < 3) KILL, SHOW(w); return n ? deep(n % 1e5 < 4 ? READ : w, v, n - 1) : SHOW(v); })(READ, NEW, +process.argv[3]);
+{ const f = (o, n) => (n ? g([o.v], n - 1) : (KILL, SHOW(o.v))), g = (a, n) => f({ v: a[0] }, n); f({ v: READ }, process.argv[3] / 20); }

@@ -1,4 +1,5 @@
 #include "NodeVMScript.h"
+#include "BunStaticTierLikeness.h"
 #include "CodeGenerationFromStrings.h"
 #include "BunClientData.h"
 
@@ -320,6 +321,11 @@ static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVM
         }
     }
 
+    if (options.timeout) {
+        Bun__StaticTier__expectRealms(true);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+
     NakedPtr<JSC::Exception> exception;
     JSValue result {};
     {
@@ -371,6 +377,11 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInThisContext, (JSGlobalObject * globalObject,
     if (!options.fromJS(globalObject, vm, scope, optionsArg)) {
         RETURN_IF_EXCEPTION(scope, {});
         options = {};
+    }
+
+    if (options.timeout || options.breakOnSigint) {
+        Bun__StaticTier__expectRealms(!!options.timeout);
+        RETURN_IF_EXCEPTION(scope, {});
     }
 
     NakedPtr<JSC::Exception> exception;
@@ -530,6 +541,8 @@ JSC_DEFINE_HOST_FUNCTION(scriptRunInNewContext, (JSGlobalObject * globalObject, 
     NodeVMGlobalObject* targetContext = context ? getGlobalObjectFromContext(globalObject, context, false) : nullptr;
     RETURN_IF_EXCEPTION(scope, {});
     if (!targetContext || targetContext->contextifiedObject()) {
+        Bun__StaticTier__expectRealms();
+        RETURN_IF_EXCEPTION(scope, {});
         targetContext = NodeVMGlobalObject::create(vm, contextOptions, importer, context);
         RETURN_IF_EXCEPTION(scope, {});
     }

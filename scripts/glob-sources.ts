@@ -73,6 +73,14 @@ const patterns = {
   removableFeatures: {
     paths: ["src/trim/features/*.def"],
   },
+  /** hashed by generate-static-tier-sources.ts, and again by packages/bun-static/src/checkout.ts */
+  staticTier: {
+    paths: [
+      "src/jsc/bindings/static_tier/**/*.{cpp,h}",
+      "src/jsc/bindings/BunStatic*.{cpp,h}",
+      "src/jsc/bindings/ErrorCode.ts",
+    ],
+  },
   /** one page per lint rule, read by generate-lint-docs.ts */
   lintRuleDocs: {
     paths: ["docs/lint/rules/*/**/*.mdx"],
@@ -112,6 +120,7 @@ const patterns = {
       "src/jsc/bindings/webcore/*.cpp",
       "src/jsc/bindings/webcore/streams/*.cpp",
       "src/jsc/bindings/sqlite/*.cpp",
+      "src/jsc/bindings/static_tier/natives/*.cpp",
       "src/jsc/bindings/webcrypto/*.cpp",
       "src/jsc/bindings/node/*.cpp",
       "src/jsc/bindings/node/crypto/*.cpp",

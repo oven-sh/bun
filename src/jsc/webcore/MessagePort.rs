@@ -447,6 +447,33 @@ impl MessagePort {
         result
     }
 
+    /// A static program calls this in the async context of the port that it hands over.
+    /// `is_over`: that has been closed or transferred, and has lost its listeners.
+    pub(super) fn adopt_static_port<'a>(
+        this: Object<'a>,
+        heap: &JsHeap<'a>,
+        has_told_of_close: bool,
+        is_over: bool,
+    ) {
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
+        let port = this.payload_guard();
+        port.set(Flags::CLOSE_EVENT_DISPATCHED, has_told_of_close);
+        if is_over {
+            port.close_end();
+        }
+        port.keep_object_if_needed();
+    }
+
+    /// For a port that a static program has handed over while it was dispatching a message.
+    pub(super) fn follow_static_port(&self, is_dispatching: bool, has_begun_to_close: bool) {
+        self.set(Flags::DISPATCHING, is_dispatching);
+        if !self.has(Flags::DETACHED) {
+            self.set(Flags::CLOSING, has_begun_to_close);
+        }
+    }
+
     /// False if it was detached.
     fn close_end(&self) -> bool {
         if self.has(Flags::DETACHED) {

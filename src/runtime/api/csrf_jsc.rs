@@ -44,17 +44,22 @@ fn algorithm<'a>(heap: &JsHeap<'a>, name: Option<&[u8]>) -> bindgen::Result<'a, 
     let Some(name) = name else {
         return Ok(csrf::DEFAULT_ALGORITHM);
     };
-    match evp::lookup_ignore_case(name) {
-        Some(
-            algorithm @ (EvpAlgorithm::Blake2b256
-            | EvpAlgorithm::Blake2b512
-            | EvpAlgorithm::Sha256
-            | EvpAlgorithm::Sha384
-            | EvpAlgorithm::Sha512
-            | EvpAlgorithm::Sha512_256),
-        ) => Ok(algorithm),
-        _ => Err(heap.invalid_arguments(format_args!("Algorithm not supported"))),
-    }
+    supported_algorithm(name)
+        .ok_or_else(|| heap.invalid_arguments(format_args!("Algorithm not supported")))
+}
+
+pub(crate) fn supported_algorithm(name: &[u8]) -> Option<EvpAlgorithm> {
+    evp::lookup_ignore_case(name).filter(|algorithm| {
+        matches!(
+            algorithm,
+            EvpAlgorithm::Blake2b256
+                | EvpAlgorithm::Blake2b512
+                | EvpAlgorithm::Sha256
+                | EvpAlgorithm::Sha384
+                | EvpAlgorithm::Sha512
+                | EvpAlgorithm::Sha512_256
+        )
+    })
 }
 
 fn default_secret<'a>() -> &'a [u8] {

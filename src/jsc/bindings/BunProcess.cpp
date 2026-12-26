@@ -2,6 +2,7 @@
 #include "napi.h"
 
 #include "BunProcess.h"
+#include "BunStaticTierLikeness.h"
 #include "GeneratedGlobalScope.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
@@ -1669,9 +1670,15 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
+// Of the main thread. A static program keeps copies of the lists.
+extern "C" {
+size_t Bun__Process__listenerChanges = 0;
+}
+
 static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
 {
     if (Bun__isMainThreadVM()) {
+        Bun__Process__listenerChanges++;
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
@@ -4795,6 +4802,8 @@ JSValue createCryptoX509Object(JSGlobalObject* globalObject)
     return cryptoX509;
 }
 
+extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject*);
+
 JSC_DEFINE_HOST_FUNCTION(Process_functionBinding, (JSGlobalObject * jsGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(jsGlobalObject);
@@ -4853,6 +4862,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionBinding, (JSGlobalObject * jsGlobalObje
     if (moduleName == "stream_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED_ISSUE("stream_wrap", "4957");
     if (moduleName == "tcp_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("tcp_wrap");
     if (moduleName == "tls_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("tls_wrap");
+    if (auto* exchange = moduleName == "static_tier"_s ? Bun__StaticTier__takeExchange(globalObject) : nullptr) return JSValue::encode(exchange);
     if (moduleName == "tty_wrap"_s) return JSValue::encode(Bun::createNodeTTYWrapObject(globalObject));
     if (moduleName == "udp_wrap"_s) PROCESS_BINDING_NOT_IMPLEMENTED("udp_wrap");
     if (moduleName == "url"_s) PROCESS_BINDING_NOT_IMPLEMENTED("url");
@@ -5919,7 +5929,7 @@ JSC_DEFINE_CUSTOM_GETTER(processTitle, (JSC::JSGlobalObject * globalObject, JSC:
     RELEASE_AND_RETURN(scope, JSValue::encode(result));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
+JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName key))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -5932,6 +5942,7 @@ JSC_DEFINE_CUSTOM_SETTER(setProcessTitle, (JSC::JSGlobalObject * globalObject, J
     RETURN_IF_EXCEPTION(scope, false);
     BunString str = Bun::toString(wtfStr);
     Bun__Process__setTitle(globalObject, &str);
+    Bun__StaticTier__noteStore(thisObject, key);
     return true;
 }
 

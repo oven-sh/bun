@@ -831,6 +831,7 @@ pub(crate) fn apply_developer_word<'a>(
         "record-order" => options.records_order = true,
         // The other words of --aot-testing are the engine's.
         "testing" if text == b"NoExecutable" => options.writes_no_executable = true,
+        "testing" if text == b"InputsOnly" => options.lists_inputs_only = true,
         "testing" if text == b"FirstTexts" => options.takes_first_texts = true,
         "testing" if text == b"DiscardsFirstVisits" => options.discards_first_visits = true,
         "testing" if text == b"LowersInParts" => options.lowers_small_files_in_parts = true,

@@ -2,9 +2,11 @@
 
 use core::cell::Cell;
 
-use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsStructure, JsWrapper, Result, to_js};
+use crate::bindgen::{
+    JsHeap, JsLocal, JsPayload as _, JsScope, JsStructure, JsWrapper, Result, to_js,
+};
 use crate::generated_bindgen::event::{EventInit, EventName, js_Event as js};
-use crate::{JSArray, JSAtomString, JSObject};
+use crate::{JSArray, JSAtomString, JSObject, JSType};
 
 bitflags::bitflags! {
     #[derive(Clone, Copy)]
@@ -87,6 +89,10 @@ impl Event {
         self.has(Flags::IMMEDIATE_PROPAGATION_STOPPED)
     }
 
+    pub(super) fn set_trusted(&self) {
+        self.set(Flags::TRUSTED, true);
+    }
+
     pub(super) fn set_untrusted(&self) {
         self.set(Flags::TRUSTED, false);
     }
@@ -120,6 +126,66 @@ impl Event {
         let this = structure.create(heap, event);
         Self::fill(this, heap, kind);
         this
+    }
+
+    /// While the target is still an object of a static program, the event has a function in its place that hands it over.
+    pub(super) fn has_static_target<'a>(this: JsWrapper<'a, Self>, heap: &JsHeap<'a>) -> bool {
+        js::target(this, heap).is_some_and(|target| target.to_js().is_static_tier_wrapper())
+    }
+
+    /// What script gets for the value of `target` or `currentTarget`.
+    #[inline]
+    fn real_target<'a>(
+        this: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        field: Option<JsLocal<'a>>,
+    ) -> Result<'a, JsLocal<'a>> {
+        match field {
+            None => Ok(JsLocal::NULL),
+            Some(target) if target.to_js().js_type() != JSType::ProxyObject => Ok(target),
+            Some(stand_in) => Self::take_static_target(this, cx, stand_in),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_static_target<'a>(
+        this: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+        stand_in: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let Some(hand_over) = stand_in.as_callable() else {
+            return Ok(stand_in);
+        };
+        let target = hand_over.call(cx, JsLocal::UNDEFINED, &[])?;
+        // The call gives `undefined` once the VM is stopping. It may also have dispatched the event elsewhere.
+        if target.to_js().is_object()
+            && js::target(this, &cx.heap).is_some_and(|it| it.to_js() == stand_in.to_js())
+        {
+            js::set_target(this, &cx.heap, target);
+            if this.payload_guard().is_being_dispatched() {
+                js::set_current_target(this, &cx.heap, target);
+            }
+        }
+        Ok(target)
+    }
+
+    pub(crate) fn get_target<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let field = js::target(this, &cx.heap);
+        Self::real_target(this, cx, field)
+    }
+
+    pub(crate) fn get_current_target<'a>(
+        &self,
+        this: JsWrapper<'a, Self>,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let field = js::current_target(this, &cx.heap);
+        Self::real_target(this, cx, field)
     }
 
     pub(crate) fn get_is_trusted(&self) -> bool {
@@ -177,10 +243,12 @@ impl Event {
     pub(crate) fn composed_path<'a>(
         &self,
         this: JsWrapper<'a, Self>,
-        heap: &JsHeap<'a>,
+        cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a, JSArray>> {
-        let path = (self.is_being_dispatched()).then(|| Self::current_target(this, heap));
-        this.realm(heap).create_array(path, to_js::any)
+        let path = (self.is_being_dispatched())
+            .then(|| self.get_current_target(this, cx))
+            .transpose()?;
+        this.realm(&cx.heap).create_array(path, to_js::any)
     }
 
     pub(crate) fn stop_propagation(&self) {

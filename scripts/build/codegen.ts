@@ -251,6 +251,7 @@ export function emitCodegen(n: Graph, cfg: CodegenFields, sources: Sources, engi
   emitRuntimeJs(ctx);
   emitNodeFallbacks(ctx);
   emitErrorCode(ctx);
+  emitStaticTierSources(ctx);
   emitHostExports(ctx);
   emitCppBind(ctx);
   emitJsModules(ctx);
@@ -621,6 +622,22 @@ function emitErrorCode(ctx: Ctx): void {
   o.generatedTypes.push(types);
   o.rustInputs.push(rust);
   o.cppHeaders.push(...headers);
+}
+
+function emitStaticTierSources(ctx: Ctx): void {
+  const { n, cfg, sources, o } = ctx;
+  const output = resolve(cfg.codegenDir, "StaticTierSources.h");
+  const list = n.file(resolve(cfg.buildDir, "generators", "static-tier-sources.txt"), sources.staticTier.join("\n"));
+
+  generate(ctx, {
+    script: "src/codegen/generate-static-tier-sources.ts",
+    desc: "StaticTierSources.h",
+    outputs: [output],
+    inputs: [list, ...sources.staticTier],
+    options: { output, list },
+  });
+
+  o.cppHeaders.push(output);
 }
 
 function emitHostExports(ctx: Ctx): void {

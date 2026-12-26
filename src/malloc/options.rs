@@ -70,6 +70,8 @@ options! {
     PurgeHolesMinInterval = 58, "purge_holes_min_interval", Number, 100;
     PurgeHolesLargeFloor = 60, "purge_holes_large_floor", KiB, 4096;
     PurgeHolesLargeFloorEpochs = 61, "purge_holes_large_floor_epochs", Number, 256;
+    // Not in mimalloc. A block of this size gives its pages back while `realloc` copies it. 0 for none.
+    PurgeMovedMinSize = 63, "purge_moved_min_size", KiB, 0;
 }
 
 const OTHER_NAMES: [(&str, Opt); 6] = [

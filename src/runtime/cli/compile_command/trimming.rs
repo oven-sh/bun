@@ -32,6 +32,24 @@ pub(super) fn add_build_option_requirements(
             label: Box::from(&b"--compile-inspector"[..]),
         });
     }
+    // packages/bun-static sets these for the executable that it adds its image to.
+    for (variable, feature) in [
+        (
+            bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME"),
+            Feature::StaticTier,
+        ),
+        (
+            bun_core::zstr!("BUN_STATIC_KEEPS_CHECKS"),
+            Feature::StaticChecks,
+        ),
+    ] {
+        if bun_core::getenv_z(variable).is_some() {
+            requirements.push(OptionRequirement {
+                requirement: RuntimeRequirement::Feature(feature),
+                label: Box::from(&b"bun-static"[..]),
+            });
+        }
+    }
     if options.records_order {
         requirements.push(OptionRequirement {
             requirement: RuntimeRequirement::Feature(Feature::OrderRecorder),

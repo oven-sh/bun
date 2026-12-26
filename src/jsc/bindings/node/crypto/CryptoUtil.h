@@ -53,6 +53,18 @@ WebCore::BufferEncodingType getEncodingDefaultBuffer(JSGlobalObject* globalObjec
 ncrypto::EVPKeyPointer::PKFormatType parseKeyFormat(JSC::JSGlobalObject* globalObject, JSValue formatValue, WTF::ASCIILiteral optionName, std::optional<ncrypto::EVPKeyPointer::PKFormatType> defaultFormat = std::nullopt);
 std::optional<ncrypto::EVPKeyPointer::PKEncodingType> parseKeyType(JSC::JSGlobalObject* globalObject, JSValue typeValue, bool required, WTF::StringView keyType, std::optional<bool> isPublic, WTF::ASCIILiteral optionName);
 bool isArrayBufferOrView(JSValue value);
+
+// The members of an error from BoringSSL. Those that it lacks are null or empty.
+struct CryptoErrorDetails {
+    WTF::String message;
+    WTF::Vector<WTF::String> stack;
+    WTF::String library;
+    WTF::String function;
+    WTF::String reason;
+    WTF::String code;
+};
+// Drains the queue of errors. It needs no VM.
+CryptoErrorDetails describeCryptoError(uint32_t err, const char* message);
 JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, uint32_t err, const char* message);
 void throwCryptoError(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, uint32_t err, const char* message = nullptr);
 std::optional<int32_t> getIntOption(JSC::JSGlobalObject* globalObject, JSC::ThrowScope&, JSValue options, WTF::ASCIILiteral name);

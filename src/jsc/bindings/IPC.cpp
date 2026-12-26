@@ -1,4 +1,5 @@
 #include "root.h"
+#include "BunStaticTierLikeness.h"
 #include "headers-handwritten.h"
 #include "BunBuiltinNames.h"
 #include "WebCoreJSBuiltins.h"
@@ -15,6 +16,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue IPCSerialize(Zig::G
     args.append(JSC::JSValue::decode(message));
     args.append(JSC::JSValue::decode(handle));
     args.append(JSC::JSValue::decode(options));
+    args.append(JSC::jsBoolean(Bun__StaticTier__isRunning()));
 
     auto result = JSC::call(global, serializeFunction, callData, JSC::jsUndefined(), args);
     RETURN_IF_EXCEPTION(scope, {});

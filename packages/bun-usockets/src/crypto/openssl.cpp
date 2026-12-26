@@ -240,6 +240,8 @@ struct us_ssl_rare_t : us_allocated_t {
   /* us_ssl_set_identity_check: the name check of an SSLWrapper's owner. */
   int (*identity_check)(void *owner, SSL *ssl);
   void *identity_owner;
+  /* us_ssl_set_dispatch. */
+  const struct us_ssl_dispatch_t *dispatch;
   /* Non-NULL exactly while us_socket_t::ssl_spilled is set. */
   us_unique_ptr<struct us_ssl_spill_t, us_free> spill;
   /* The accepting listen socket's names. */
@@ -500,6 +502,10 @@ void us_ssl_set_identity_check(SSL *ssl, int (*check)(void *owner, SSL *ssl), vo
   struct us_ssl_rare_t *rare = us_ssl_rare_ensure(ssl);
   rare->identity_check = check;
   rare->identity_owner = owner;
+}
+
+void us_ssl_set_dispatch(SSL *ssl, const struct us_ssl_dispatch_t *dispatch) {
+  us_ssl_rare_ensure(ssl)->dispatch = dispatch;
 }
 
 void us_ssl_set_bun_socket(SSL *ssl, void *bun_socket) {
@@ -924,6 +930,16 @@ static X509_STORE *us_ssl_ctx_get_own_cert_store(SSL_CTX *ctx) {
   return store;
 }
 
+/* A long `ca` list mostly repeats the bundled roots, which are known to parse. */
+static bool us_certificate_parses(CRYPTO_BUFFER *der) {
+  const uint8_t *const *roots;
+  const size_t *lens;
+  for (size_t i = 0, count = us_bundled_root_certs_der(&roots, &lens); i < count; i++) {
+    if (lens[i] == CRYPTO_BUFFER_len(der) && memcmp(roots[i], CRYPTO_BUFFER_data(der), lens[i]) == 0) return true;
+  }
+  return us_x509_ptr{X509_parse_from_buffer(der)} != nullptr;
+}
+
 /* The `ca` option: every CERTIFICATE block of `content` as DER into `certs`. User-supplied certificates are validated
  * with a full parse here so a bad one fails the context rather than a later handshake; the parsed object is dropped and
  * the store keeps the DER lazily. Returns the number appended, or -1 for content that is not PEM or whose first
@@ -944,7 +960,7 @@ static int us_collect_ca_pem(SSL_CTX *ctx, const char *content, STACK_OF(CRYPTO_
     }
     us_unique_ptr<uint8_t, OPENSSL_free> der{out};
     us_crypto_buffer_ptr buf{CRYPTO_BUFFER_new(der.get(), der_len, NULL)};
-    if (buf == NULL || !us_x509_ptr{X509_parse_from_buffer(buf.get())} || !sk_CRYPTO_BUFFER_push(certs, buf.get())) {
+    if (buf == NULL || !us_certificate_parses(buf.get()) || !sk_CRYPTO_BUFFER_push(certs, buf.get())) {
       if (count == 0) count = -1;
       break;
     }
@@ -2672,6 +2688,11 @@ static struct us_socket_t *ssl_dispatch_read(struct us_socket_t *s, char *output
   return us_dispatch_data(s, output, read);
 }
 
+/* See LIBUS_INPUT_ENDS. */
+static int ssl_has_last_data(struct us_socket_t *s, int read) {
+  return us_internal_admits(s->group->loop, &s->p, LIBUS_INPUT_ENDS) ? read : 1;
+}
+
 /* The flight that SSL_read sealed stays held across the report, so what the owner writes there leaves with it. NULL once `s` is gone. */
 static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                          int retry_parked_write) {
@@ -2705,7 +2726,7 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
   s->ssl_handshake_state = HANDSHAKE_COMPLETED;
   ssl_flush_pending_events(s);
   if (ssl_gone(s)) return NULL;
-  if (read) {
+  if (ssl_has_last_data(s, read)) {
     s = ssl_dispatch_read(s, output, read);
     if (!s || ssl_gone(s)) return NULL;
   }
@@ -2848,7 +2869,7 @@ restart:
            * decrypted data, then the EOF. */
           ssl_flush_pending_events(s);
           if (ssl_gone(s)) return NULL;
-          if (read) {
+          if (ssl_has_last_data(s, read)) {
             s = ssl_dispatch_read(s, output, read);
             if (!s || ssl_gone(s)) return NULL;
           }
@@ -3348,6 +3369,7 @@ static int us_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char 
   (void)arg;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
   struct us_server_names_t *names = rare ? rare->server_names.get() : NULL;
+  if (rare && rare->dispatch) return rare->dispatch->alpn_select(ssl, out, outlen, in, inlen);
   if (!names || !names->alpn) return us_dispatch_alpn_select(ssl, out, outlen, in, inlen);
   if (SSL_select_next_proto((unsigned char **)out, outlen, names->alpn.get(), names->alpn_length, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
     return SSL_TLSEXT_ERR_OK;
@@ -3532,7 +3554,8 @@ static enum ssl_select_cert_result_t us_select_cert_sni(const SSL_CLIENT_HELLO *
   void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
   us_internal_ssl_loop_state_save(ssl, saved_loop_state);
   int abort_handshake = 0;
-  us_ssl_ctx_ptr dyn{us_dispatch_server_name(rare->bun_socket, hostname, &abort_handshake)};
+  us_ssl_ctx_ptr dyn{rare->dispatch ? rare->dispatch->server_name(ssl, hostname, &abort_handshake)
+                                    : us_dispatch_server_name(rare->bun_socket, hostname, &abort_handshake)};
   us_internal_ssl_loop_state_restore(saved_loop_state);
 
   if (abort_handshake == 1) {
@@ -3583,7 +3606,7 @@ static int us_select_cert_alpn(const SSL_CLIENT_HELLO *hello, struct us_ssl_rare
   while (CBS_len(&names) > 0) {
     if (!CBS_get_u8_length_prefixed(&names, &name) || CBS_len(&name) == 0) return 1;
   }
-  return us_dispatch_alpn_offer(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
+  return (rare->dispatch ? rare->dispatch->alpn_offer : us_dispatch_alpn_offer)(hello->ssl, CBS_data(&list), (unsigned int)CBS_len(&list));
 }
 
 static void ssl_bind_sessions_to_server_name(const SSL_CLIENT_HELLO *hello) {
@@ -3722,7 +3745,8 @@ static unsigned int us_psk_ask(SSL *ssl, const char *peer_name, char *identity, 
                                uint8_t *psk, unsigned int psk_size) {
   void *saved_loop_state[US_SSL_LOOP_STATE_SLOTS];
   us_internal_ssl_loop_state_save(ssl, saved_loop_state);
-  unsigned int length = us_dispatch_psk(ssl, peer_name, identity, identity_size, psk, psk_size);
+  const struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  unsigned int length = (rare && rare->dispatch ? rare->dispatch->psk : us_dispatch_psk)(ssl, peer_name, identity, identity_size, psk, psk_size);
   us_internal_ssl_loop_state_restore(saved_loop_state);
   return length;
 }

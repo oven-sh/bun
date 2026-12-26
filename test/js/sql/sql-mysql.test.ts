@@ -973,6 +973,15 @@ console.log(JSON.stringify({ outcome, closed }));`,
         expect(err.message).toContain("Cannot bind BooleanObject to query parameter");
       });
 
+      test("should throw error for Proxy parameter", async () => {
+        await using sql = new SQL({ ...getOptions(), max: 1 });
+        for (const target of [{ a: 1 }, ["a"], new Map([["a", 1]])]) {
+          const err = await sql`SELECT ${new Proxy(target, {})} as value`.catch(x => x);
+          expect(err).toBeInstanceOf(Error);
+          expect(err.message).toContain("Cannot bind this type to query parameter");
+        }
+      });
+
       test("should work with fragments", async () => {
         await using sql = new SQL({ ...getOptions(), max: 1 });
         const random_name = sql("test_" + randomUUIDv7("hex").replaceAll("-", ""));

@@ -56,6 +56,21 @@ static bool isUserFunction(JSC::JSCell* callee)
     return !JSC::isGeneratorOrAsyncFunctionBodyParseMode(function->jsExecutable()->parseMode());
 }
 
+CallSite* CallSite::create(JSGlobalObject* globalObject, const String& functionName, const String& sourceURL, OptionSet<Flags> flags)
+{
+    auto& vm = getVM(globalObject);
+    auto* context = dynamicDowncast<Bun::NodeVMGlobalObject>(globalObject);
+    auto* structure = context ? context->callSiteStructure() : defaultGlobalObject(globalObject)->callSiteStructure();
+    auto* callSite = new (NotNull, allocateCell<CallSite>(vm)) CallSite(vm, structure);
+    callSite->Base::finishCreation(vm);
+    callSite->m_thisValue.setUndefined();
+    callSite->m_function.setUndefined();
+    callSite->m_functionName.set(vm, callSite, jsString(vm, functionName));
+    callSite->m_sourceURL.set(vm, callSite, jsString(vm, sourceURL));
+    callSite->m_flags = flags.toRaw();
+    return callSite;
+}
+
 void CallSite::finishCreation(VM& vm, JSCStackFrame& stackFrame, bool encounteredStrictFrame)
 {
     Base::finishCreation(vm);
@@ -157,6 +172,17 @@ JSValue createNativeFrameForTesting(Zig::GlobalObject* globalObject)
     return JSC::JSFunction::create(vm, globalObject, 1, "nativeFrameForTesting"_s, nativeFrameForTesting, ImplementationVisibility::Public);
 }
 
+String CallSite::displayPath(const String& url) const
+{
+#if ENABLE(AOT)
+    if (m_compiledModule)
+        return JSC::AOT::displayPathOf(m_compiledModule);
+    if (Zig::hasExternalSourceMap() && url == Zig::externalSourceMapFileURL())
+        return Zig::externalSourceMapDisplayPath();
+#endif
+    return url;
+}
+
 void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WTF::StringBuilder& sb)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -220,13 +246,7 @@ void CallSite::formatAsString(JSC::VM& vm, JSC::JSGlobalObject* globalObject, WT
         } else {
             String url = mySourceURL->getString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
-#if ENABLE(AOT)
-            if (m_compiledModule)
-                url = JSC::AOT::displayPathOf(m_compiledModule);
-            else if (Zig::hasExternalSourceMap() && url == Zig::externalSourceMapFileURL())
-                url = Zig::externalSourceMapDisplayPath();
-#endif
-            sb.append(url);
+            sb.append(displayPath(url));
         }
 
         if (line && column) {

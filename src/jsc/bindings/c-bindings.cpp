@@ -674,6 +674,9 @@ extern "C" int __wrap_execve(const char* path, char* const argv[], char* const e
     return rc;
 }
 
+// Set by a static program that has threads of its own. Returns whether it has ended one.
+std::atomic<bool (*)()> Bun__giveUpThread;
+
 // The attempt bound keeps a real limit, hit while an exec never completes, from looping forever.
 static int createThreadUnlessExecIsInFlight(pthread_t* thread, const pthread_attr_t* attr, void* (*start_routine)(void*), void* arg)
 {
@@ -686,6 +689,8 @@ static int createThreadUnlessExecIsInFlight(pthread_t* thread, const pthread_att
         if (!execInFlight && threads_in_execve.load(std::memory_order_seq_cst) == 0
             && execve_generation.load(std::memory_order_seq_cst) == generation) {
             // No exec overlapped this attempt: a real limit.
+            if (auto giveUp = Bun__giveUpThread.load(); giveUp && giveUp())
+                continue;
             return rc;
         }
         usleep(1000);
@@ -857,7 +862,7 @@ extern "C" struct mach_header __dso_handle;
 #endif
 
 #if OS(LINUX) || OS(DARWIN) || OS(FREEBSD)
-static NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
+extern "C" NEVER_INLINE void openDevNullIfStdioIsClosed(int fd)
 {
     // Don't use isatty() here. It also fails with EBADF on an open O_PATH descriptor.
     if (fcntl(fd, F_GETFD) != -1 || errno != EBADF)

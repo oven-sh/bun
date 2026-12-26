@@ -1,0 +1,45 @@
+# For programs that are inferred as a whole. A class loses its destructor once any of its objects gets a second owner, so each case has
+# classes of its own, and does few things with one place. cases.ts explains the notation.
+
+# A new item, and a number from it as x.
+[item]
+>: { _v: ++tick } >> x._v++
+>: { _v: ++tick } >> x._v++
+>: { _v: [++tick] } >> x._v[0]++
+>: { _v: { _w: ++tick }, _n: 1 } >> x._n++ + x._v._w++
+>: [++tick, 1] >> x[0]++ + x.push(1)
+>: [{ _v: ++tick }] >> x[0]._v++
+>: new _Item([++tick]) >> x._v[0]++ + x._n++
+>: (n => () => n++)(++tick) >> x()
+>: new Int32Array(9).fill(++tick)«¦.subarray(2)» >> x[3]++
+>: below(2) ? [++tick] : «"s" + tick¦tick¦[[1]].pop()» >> typeof x === "object" ? x[0]++ : 1
+
+# A new holder with the item V, reading that from _h, and changing _h.
+[place]
+>: { _p: V } >> «_h._p¦_h._p¦_h._p¦_h[same("_p")]¦Object.values(_h)[0]¦({ ..._h })._p¦(({ _p }) => _p)(_h)» >> «_h._p = V¦_h._p = V¦_h._p = V¦_h[same("_p")] = V¦delete _h._p¦Object.assign(_h, { _p: V })¦_h = { ..._h }¦_h._p ??= V»
+>: { _p: V, _q: %fresher } >> «_h._p¦_h._q» >> «_h._p = V¦_h._q = V¦[_h._p, _h._q] = [_h._q, _h._p]¦_h = { ..._h, _q: V }¦_h = { _p: _h._q, _q: V }¦_h = Object.assign({}, below(2) ? _h : { _z: 1, _p: V })¦_h = (({ _q, ...r }) => r)(_h)»
+>: { _p: { _q: V } } >> «_h._p._q¦(o => o._q)(_h._p)» >> «_h._p = { _q: V }¦_h._p._q = V»
+>: { _p: V, _q: null } >> «_h._p¦_h._q?._p¦(function f(o) { return o._q ? f(o._q) : o._p; })(_h)¦(o => { while (o._q) o = o._q; return o._p; })(_h)» >> «_h = { _p: V, _q: _h }¦_h = _h._q ?? _h¦_h._q = { _p: V, _q: null }¦_h._q = _h._q?._q ?? null¦_h._p = V»
+>: new _Box(V) >> «_h._p¦_h.get()¦_h.it¦_h.swap(V)» >> «_h._p = V¦_h.it = V¦_h.swap(V)¦new _Box(V, _h)¦_h = new _Twice(V, () => %fresher)»
+>: new _Old(V) >> _h._p >> «_Old.call(_h, V)¦_h._p = V¦_h = new _Other(_h, V)»
+>: Object.create({ _p: V }) >> «_h._p¦Object.getPrototypeOf(_h)._p» >> «_h._p = V¦Object.getPrototypeOf(_h)._p = V»
+>: { [same("_p")]: V } >> «_h._p¦_h[same("_p")]¦Object.entries(_h)[0]?.[1]» >> «_h._p = V¦_h[same("_p")] = V¦delete _h[same("_p")]¦_h = { ..._h }»
+>: [V, %fresher] >> «_h[0]¦_h[0]¦_h[below(3)]¦_h.at(-1)¦_h.pop()¦_h.shift()¦_h.find(x => x)¦(([x]) => x)(_h)¦(x => x)(..._h)¦_h.splice(0, 1)[0]» >> «_h[0] = V¦_h[below(3)] = V¦_h.push(V)¦_h.unshift(V)¦_h.length = below(2)¦_h.pop()¦_h.shift()¦delete _h[0]¦_h.reverse()¦_h.splice(0, 1«¦, V»)»
+>: [V, %fresher] >> «_h[0]¦_h[1]» >> «_h[0] = _h[1] = null¦_h.length = 0¦_h.pop()¦_h.shift()¦_h.splice(0)¦_h[0] = V»
+>: [V, %fresher] >> «_h[0]¦%copy[0]¦%copy.pop()» >> «_h = %copy¦%copy¦_h.fill(V)¦_h.copyWithin(0, 1)¦_h.sort(() => -1 * zero)¦_h.push(...[V])»
+>: [{ _p: V, _n: tick }] >> «_h[0]?._p¦_h.pop()?._p¦%copy[0]?._p» >> «_h[0] = { _p: V, _n: 1 }¦_h.push({ _p: V, _n: 2 })¦_h.pop()¦_h[1] = _h[0]¦_h.reverse()»
+>: new Map().set(1, V) >> «_h.get(1)¦_h.get(1)¦_h.values().next().value» >> «_h.set(1, V)¦_h.set(below(20), V)¦_h.delete(1)¦_h.clear()¦_h = new Map(_h)»
+>: new WeakMap().set(_key, V) >> _h.get(_key) >> «_h.set(_key, V)¦_h.set([tick], V)¦_h.delete(_key)¦_key = [tick]»
+>: (v => ({ get: () => v, set(x) { v = x; } }))(V) >> _h.get() >> _h.set(V)
+>: (_top = V, 0) >> «_top¦(() => _top)()» >> «_top = V¦_top = null»
+>: V >> _h >> «_h = V¦_h = null»
+>: (function* (v) { for (;;) «v = (yield v) ?? v¦v = yield v¦_see(v), v = yield %fresher»; })(V) >> _h.next().value >> «_h.next(V)¦_h.return()»
+
+%copy = «_h.slice()¦[..._h]¦_h.concat(«¦[null]»)¦[].concat(_h)¦_h.filter(x => x)¦_h.map(x => x)¦[_h].flat()¦Array.from(_h)¦_h.toReversed()¦((...r) => r)(..._h)»
+%fresher = «%new¦_make()»
+%stored = «%fresher¦%fresher¦%fresher¦%fresher¦%fresher¦%fresher¦null¦_a¦%got»
+%got = «%read¦%read¦%read¦%read¦%read¦%fresher¦_a¦_a¦(below(2) ? %got : %got)¦(%got ?? %fresher)¦(x => x)(%got)¦(_h => %read)(«_h¦_h¦%holder»)¦((x, y) => below(2) ? x : y)(%got, %got)¦«[%got][0]¦({ _r: %got })._r¦new _Box(%got).it¦(x => () => x)(%got)()¦region(() => %got)¦(function f(x, k) { return k ? f(x, k - 1) : x; })(%got, below(3))¦(x => { try { throw x; } catch (e) { return e === x ? x : null; } })(%got)¦(x => ({ get _r() { return x; } }))(%got)._r»»
+%alter = «void (%write)¦void (%write)¦void (%write)¦void (%write)¦void (_h = %holder)¦(_h => void %alter)(_h)¦(_h => void %alter)(_h)¦«(() => %alter)()¦({ get _r() { %alter; return 1; } })._r¦({ set _r(_h) { %alter; } }._r = _h, 0)¦new (class { constructor(_h) { %alter; } })(_h)¦[1].forEach(() => %alter)¦[_h => 0, _h => %alter][below(2)](_h)¦(function f(_h, k) { k ? f(_h, k - 1) : %alter; })(_h, below(3))¦region(() => void %alter)»»
+%callees = «x => _see(x)¦x => { _top = x; }¦x => { _see(x), _see([x][0]); }¦x => { if (below(2)) throw 1; _top = x; }¦x => x»
+%deed = «%alter;¦_see(%got);¦_a = %got;¦_see(_a);¦{ const x = %got; %alter; _see(x); }¦{ const x = %got; %deed _see(x); }¦((x, _h) => { %alter; _see(x); })(%got, _h);¦((x, y) => _see(x))(%got, %alter);¦(%callees)(%got);¦«(below(2) ? %callees : %callees)(%got);¦((x, y) => { (%callees)(x); _top = null; _see(y); })(_a, _a);¦{ const x = %got; «[x, x]¦({ _r: x, _s: x })._r = null¦(%callees)(x), _top = null, _see(x)»; }¦{ let x = %got, y = «x¦null»; %twice { _see(y); y = x; x = %got; %deed } _see(x); }¦{ let x = %got; try { %deed x = %got; if (below(2)) throw 1; x = %got; } catch { %deed } _see(x); }¦{ const o = { _r: %got }; %twice { _see(o._r); o._r = %got; } }¦(function f(x, y, k) { if (k < 3) _see(y); return k ? f(%fresher, x, k - 1) : 0; })(%got, null, «3¦3¦deep»);¦_see(new (class { constructor(x) { this._r = x; «if (below(2)) throw 1;¦_last = this;¦if (below(2)) return { _r: x };» } })(%got)._r), _see(_last?._r);¦(below(2) ? null : { _r: null })._r = %got;¦Object.freeze({ _r: %got })._r = %got;¦for (const x of (function* (y) { yield y; yield %fresher; })(%got)) { %deed _see(x); }»¦if (below(2)) { %deed } «¦else { %deed }»¦%twice { %deed %deed }¦try { %deed if (below(2)) throw 1; %deed } «catch¦finally» { %deed }»
+%twice = for (let k = 0; k < 3; k++)

@@ -559,6 +559,7 @@ unsafe extern "C" {
         dst_w: i32,
         dst_h: i32,
         filter: i32,
+        in_place: bool,
     ) -> usize;
     fn bun_image_resize_rgba8(
         src: *const u8,
@@ -614,7 +615,7 @@ pub(crate) fn resize(
     // into the same size class as the row buffer alone.
     let out_sz: usize = (dw as usize) * (dh as usize) * 4;
     let [sw, sh, dw, dh] = [sw, sh, dw, dh].map(|side| i32::try_from(side).expect("int cast"));
-    let scratch_sz = bun_image_resize_scratch_size(sw, sh, dw, dh, f as i32);
+    let scratch_sz = bun_image_resize_scratch_size(sw, sh, dw, dh, f as i32, false);
     let mut block = try_with_capacity(out_sz + scratch_sz)?;
     // SAFETY: capacity = dst [0..out_sz) + scratch; the kernel fills scratch before reading it.
     let rc = unsafe {
@@ -639,6 +640,43 @@ pub(crate) fn resize(
     let _ = block.try_shrink_to_fit();
     // PERF: Vec::shrink_to_fit may not be in-place — profile if hot.
     Ok(block)
+}
+
+/// An image that only shrinks stays in its own buffer.
+pub(crate) fn resize_decoded(d: &mut Decoded, dw: u32, dh: u32, f: Filter) -> Result<(), Error> {
+    let in_place = dw <= d.width && dh <= d.height;
+    #[cfg(target_os = "macos")]
+    let in_place = in_place && !use_system();
+    if in_place {
+        assert!(d.rgba.len() >= (d.width as usize) * (d.height as usize) * 4);
+        let [sw, sh, w, h] =
+            [d.width, d.height, dw, dh].map(|n| i32::try_from(n).expect("int cast"));
+        let mut scratch: Vec<u8> =
+            try_with_capacity(bun_image_resize_scratch_size(sw, sh, w, h, f as i32, true))?;
+        let pixels = d.rgba.as_mut_ptr();
+        // SAFETY: the result fits in the source; the kernel fills scratch before reading it.
+        let rc = unsafe {
+            bun_image_resize_rgba8(pixels, sw, sh, pixels, w, h, f as i32, scratch.as_mut_ptr())
+        };
+        if rc != 0 {
+            return Err(Error::OutOfMemory);
+        }
+        d.rgba.truncate((dw as usize) * (dh as usize) * 4);
+    } else {
+        d.rgba = resize(&d.rgba, d.width, d.height, dw, dh, f)?;
+    }
+    (d.width, d.height) = (dw, dh);
+    Ok(())
+}
+
+/// It copies, since a reallocation keeps a block that is still half full.
+pub(crate) fn drop_spare_capacity(pixels: &mut Vec<u8>) {
+    if pixels.capacity() - pixels.len() > pixels.len() / 8
+        && let Ok(mut copy) = try_with_capacity(pixels.len())
+    {
+        copy.extend_from_slice(pixels);
+        *pixels = copy;
+    }
 }
 
 pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u16) -> Result<Decoded, Error> {

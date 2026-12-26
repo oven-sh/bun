@@ -273,6 +273,45 @@ us_dispatch_shims! {
         = vt.on_handshake(s, ok, err, core::ptr::null_mut()) or ();
 }
 
+/// For the static tier: what the session of node:http2 on this socket says, or else 0.
+///
+/// # Safety
+/// The socket is open.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__socket_waitingBytes(s: *const us_socket_t, is_input: bool) -> usize {
+    // SAFETY: the kind tells the type of the ext, as it does for events.
+    unsafe {
+        match (*s).kind() {
+            SocketKind::BunSocketTcp => TCPSocket::waiting_bytes(&*s.cast(), is_input),
+            SocketKind::BunSocketTls => TLSSocket::waiting_bytes(&*s.cast(), is_input),
+            _ => 0,
+        }
+    }
+}
+
+/// # Safety
+/// The socket is open.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__socket_openStreams(s: *const us_socket_t) -> u32 {
+    // SAFETY: the kind tells the type of the ext, as it does for events.
+    unsafe {
+        match (*s).kind() {
+            SocketKind::BunSocketTcp => TCPSocket::open_streams(&*s.cast()),
+            SocketKind::BunSocketTls => TLSSocket::open_streams(&*s.cast()),
+            _ => 0,
+        }
+    }
+}
+
+/// # Safety
+/// `input` has `length` bytes, which nothing else uses meanwhile.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__h2_admitInPause(input: *mut u8, length: usize, last_id: u32) -> usize {
+    // SAFETY: the caller's promise.
+    let input = unsafe { core::slice::from_raw_parts_mut(input, length) };
+    bun_http_types::h2::frame::admit_in_pause(input, last_id)
+}
+
 /// Ciphertext tap for `socket.upgradeTLS()` — fires on the `[raw, _]` half of
 /// the returned pair before decryption. Only `bun_socket_tls` ever sets the
 /// `ssl_raw_tap` bit, so this isn't part of the per-kind vtable.

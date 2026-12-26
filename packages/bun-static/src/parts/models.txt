@@ -1,0 +1,272 @@
+# What built-ins do with their operands in a sealed program. models.ts explains the notation. What is not here may do anything.
+
+Array.prototype. array
+  at(n)                            r = this[] | undefined
+  pop shift()                      change this; r = this[] | undefined
+  push unshift(..._)               this[] = rest; r = number
+  includes(=, n)                   read this[]; r = boolean
+  indexOf lastIndexOf(=, n)        read this[]; r = number
+  join(s)                          convert this[]; r = string; r ~ this[]
+  slice(n, n)                      r = new array; r[] = this[]
+  splice(n, n, ..._)               r = new array; r[] = this[]; this[] = rest
+  toSpliced(n, n, ..._)            r = new array; r[] = this[] | rest | undefined
+  with(n, _)                       r = new array; r[] = this[] | b | undefined
+  concat(...c)                     r = new array; r[] = this[] | rest.$flat
+  flat(undefined)                  r = new array; r[] = this[].$flat
+  fill(_, n, n)                    this[] = a; r = this
+  reverse()                        change this; r = this
+  copyWithin(n, n, n)              grow this; r = this
+  toReversed()                     r = new array; r[] = this[] | undefined
+  sort(function)                   change this; hold this[]; a(undefined, this[], this[]); convert k; r = this
+  sort(undefined)                  change this; hold this[]; convert this[]; r = this
+  toSorted(function)               hold this[]; a(undefined, this[], this[]); convert k; r = new array; r[] = this[] | undefined
+  toSorted(undefined)              hold this[]; convert this[]; r = new array; r[] = this[] | undefined
+  forEach(_, _)                    a(b, this[], number, this); r = undefined
+  some every(_, _)                 a(b, this[], number, this); r = boolean
+  find findLast(_, _)              a(b, this[] | undefined, number, this); r = this[] | undefined
+  findIndex findLastIndex(_, _)    a(b, this[] | undefined, number, this); r = number
+  map(_, _)                        a(b, this[], number, this); r = new array; r[] = k
+  filter(_, _)                     a(b, this[], number, this); r = new array; r[] = this[]
+  flatMap(_, _)                    a(b, this[], number, this); r = new array; r[] = k.$flat
+  reduce reduceRight(_, absent)    a(undefined, this[] | k, this[], number, this); r = this[] | k
+  reduce reduceRight(_, present)   a(undefined, b | k, this[], number, this); r = b | k
+  keys()                           r = new iterator; r.$source = this; r[] = number
+  values()                         r = new iterator; r.$source = this; r[] = this[] | undefined
+  entries()                        r = new iterator; r.$source = this; r[] = new array; r[][0] = number; r[][1] = this[] | undefined
+
+Array. itself
+  from(_, undefined)               r = new array; r[] = a.$listed
+  from(_, function, _)             hold b c; b(c, a.$listed, number); r = new array; r[] = k
+  of(..._)                         r = new array; r[] = rest
+Array.
+  isArray(=)                       r = boolean
+
+Map.prototype. map
+  get(=)                           r = this[] | undefined; quiet
+  has(=)                           r = boolean; quiet
+  set(_, _)                        this.$key = a; this[] = b; r = this; quiet
+  getOrInsert(_, _)                this.$key = a; this[] = b; r = this[]
+  getOrInsertComputed(_, _)        b(undefined, a); this.$key = a; this[] = k; r = this[]
+  delete(=)                        change this; r = boolean; quiet
+  clear()                          change this; r = undefined; quiet
+  get:size()                       r = number; quiet
+  forEach(_, _)                    hold this this[] this.$key; a(b, this[], this.$key, this); r = undefined
+  keys()                           r = new iterator; r.$source = this; r[] = this.$key
+  values()                         r = new iterator; r.$source = this; r[] = this[]
+  entries()                        r = new iterator; r.$source = this; r[] = new array; r[][0] = this.$key; r[][1] = this[]
+
+Set.prototype. set
+  has(=)                           r = boolean; quiet
+  add(_)                           this[] = a; r = this; quiet
+  delete(=)                        change this; r = boolean; quiet
+  clear()                          change this; r = undefined; quiet
+  get:size()                       r = number; quiet
+  forEach(_, _)                    hold this this[]; a(b, this[], this[], this); r = undefined
+  keys values()                    r = new iterator; r.$source = this; r[] = this[]
+  entries()                        r = new iterator; r.$source = this; r[] = new array; r[][0] = this[]; r[][1] = this[]
+  union intersection difference symmetricDifference(set)  hold this a this[] a[]; r = new set; r[] = this[] | a[]
+  isSubsetOf isSupersetOf isDisjointFrom(set)             hold this a this[] a[]; r = boolean
+
+# The collector ends a weak entry, so it has to own both sides.
+WeakMap.prototype. weakMap
+  get(=)                           r = this[] | undefined; quiet
+  has(=)                           r = boolean; quiet
+  set(_, _)                        count a b; this[] = b; r = this
+  delete(=)                        change this; r = boolean; quiet
+WeakSet.prototype. weakSet
+  has(=)                           r = boolean; quiet
+  add(_)                           count a; grow this; r = this
+  delete(=)                        change this; r = boolean; quiet
+
+# Of the iterators that the models here make.
+%iterator. iterator
+  next()                           change this; r = new object; r.value = this[] | undefined; r.done = boolean
+  toArray()                        change this; hold this this[]; r = new array; r[] = this[]
+  forEach(_)                       change this; hold this this[] a; a(undefined, this[], number); r = undefined
+  some every(_)                    change this; hold this this[] a; a(undefined, this[], number); r = boolean
+  find(_)                          change this; hold this this[] a; a(undefined, this[], number); r = this[] | undefined
+
+String.prototype. string
+  includes startsWith endsWith(m, n)  text this; r = boolean; sends a
+  indexOf lastIndexOf(s, n)        text this; r = number
+  charCodeAt(n)                    text this; r = number
+  codePointAt(n)                   text this; r = number | undefined
+  charAt(n)                        text this; r = string
+  at(n)                            text this; r = string | undefined
+  isWellFormed()                   text this; r = boolean
+  slice substring substr(n, n)     r = string; r ~ this
+  trim trimStart trimEnd trimLeft trimRight toLowerCase toUpperCase toWellFormed toString valueOf()  r = string; r ~ this
+  repeat(n)                        r = string; r ~ this
+  padStart padEnd(n, s)            r = string; r ~ this; r ~ b
+  concat(...S)                     r = string
+  normalize(primitive)             r = string; r ~ this
+  toLocaleLowerCase toLocaleUpperCase(..._)  keep rest; r = string
+  localeCompare(..._)              keep rest; r = number
+  split(primitive, n)              text a; r = new array; r[] = string; r[] ~ this
+  split(regexp, n)                 matches; hold a; r = new array; r[] = string | undefined; r[] ~ this; sends a
+  search(primitive/regexp)         matches; text this; change a; hold a; r = number; sends a
+  match(primitive/regexp)          matches; change a; hold a; r = null; MATCH(r, this); r.index = undefined; r.input = undefined; sends a
+  matchAll(primitive/regexp)       matches; hold a; r = new iterator; r.$source = this; MATCH(r[], this); sends a
+  replace replaceAll(primitive/regexp, primitive)  matches; change a; hold a; r = string; r ~ this; r ~ a; r ~ b; sends a
+  replace replaceAll(primitive/regexp, function)   matches; change a; hold a b; b(undefined, string, ...unknown); convert k; r = string; sends a
+String.
+  fromCharCode fromCodePoint(...n)  r = string
+
+RegExp.prototype. regexp
+  test(s)                          matches; change this; r = boolean; sends this
+  exec(s)                          matches; change this; r = null; MATCH(r, a); sends this
+  toString get:source get:flags()  r = string; sends this
+  get:global get:sticky get:unicode get:ignoreCase get:multiline()  r = boolean
+RegExp.
+  escape(primitive)                r = string
+
+Number.prototype. number
+  toString toFixed toPrecision toExponential(n)  r = string
+  toLocaleString(..._)             keep rest; r = string
+  valueOf()                        r = number
+Number.
+  isInteger isSafeInteger isFinite isNaN(=)  r = boolean
+  parseInt(s, n)                   r = number
+  parseFloat(s)                    r = number
+Boolean.prototype. boolean
+  toString()                       r = string
+Symbol.
+  for(S)                           r = symbol
+Math.
+  abs acos acosh asin asinh atan atanh cbrt ceil clz32 cos cosh exp expm1 floor fround log log10 log1p log2 round sign sin sinh sqrt tan tanh trunc(n)  r = number
+  atan2 imul pow(n, n)             r = number
+  max min hypot(...n)              r = number
+  random()                         varies; r = number
+
+Object.
+  is(=, =)                         r = boolean; quiet
+  keys getOwnPropertyNames(_)      inspect a; r = new array; r[] = string; sends a
+  getOwnPropertySymbols(_)         inspect a; r = new array; r[] = symbol; sends a
+  values(_)                        r = new array; r[] = a.*; sends a
+  entries(_)                       r = new array; r[] = new array; r[][0] = string; r[][1] = a.*; sends a
+  fromEntries(_)                   convert a.$each[0]; r = new object; r.* = a.$each[1]
+  hasOwn(_, S)                     inspect a; r = boolean
+  assign(reference, ..._)          hold rest; a.& = rest.&; r = a
+  freeze seal preventExtensions(_)  reshape a; r = a; sends a
+  isFrozen isSealed isExtensible(_)  inspect a; r = boolean; sends a
+  getPrototypeOf(_)                inspect a; r = a.$prototype | null
+  create(_, undefined)             count a; r = new object; r.$prototype = a; sends a
+  groupBy(_, _)                    hold b a.$each; b(undefined, a.$each, number); convert k; r = new object; r.$prototype = null; r.* = new array; r.*[] = a.$each
+Object.prototype. any
+  hasOwnProperty propertyIsEnumerable(S)  inspect this; r = boolean; sends this
+  isPrototypeOf(_)                 inspect a; r = boolean; sends this
+  toString()                       convert this; r = string; sends this
+Map.
+  groupBy(_, _)                    hold b a.$each; b(undefined, a.$each, number); r = new map; r.$key = k; r[] = new array; r[][] = a.$each
+Reflect.
+  has(_, S)                        inspect a; r = boolean
+  ownKeys(_)                       inspect a; r = new array; r[] = string | symbol; sends a
+  getPrototypeOf(_)                inspect a; r = a.$prototype | null
+  apply(_, _, _)                   convert c.length; hold c[]; a(b, ...c[] | undefined); r = k
+
+JSON.
+  stringify(_, primitive, primitive)  serialize a; r = string | undefined
+  parse(S, primitive)              r = new json
+
+new
+  Array(..._)                      r = new array; r[] = rest
+  Map(_)                           r = new map; r.$key = a.$each[0]; r[] = a.$each[1]
+  Set(_)                           r = new set; r[] = a.$each
+  Promise(function)                a(undefined, unknown, unknown); r = unknown
+  WeakMap(undefined)               r = new weakMap
+  WeakSet(undefined)               r = new weakSet
+  RegExp(primitive/regexp, primitive)  r = new regexp; sends a
+  Date(...primitive/date)          varies; r = new date
+  Uint8Array Uint16Array Uint32Array Int8Array Int16Array Int32Array Float32Array Float64Array(primitive)  r = new typed; r[] = number
+
+global
+  Array(..._)                      r = new array; r[] = rest
+  Boolean(=)                       r = boolean; quiet
+  Number(n)                        r = number
+  String(S)                        r = string; r ~ a
+  Symbol(S)                        r = symbol
+  BigInt(n)                        r = bigint
+  Object(reference)                r = a
+  Object(undefined/null)           r = new object
+  parseInt(s, n)                   r = number
+  parseFloat(s)                    r = number
+  isNaN isFinite(n)                r = boolean
+  encodeURI encodeURIComponent decodeURI decodeURIComponent(S)  r = string
+
+# The solvers know "call" and "bind" by themselves, since those move their arguments.
+Function.prototype. function
+  apply(_, _)                      convert b.length; hold b[]; this(a, ...b[] | undefined); r = k
+
+Date.
+  now()                            varies; r = number
+  parse(S)                         varies; r = number
+  UTC(...n)                        r = number
+Date.prototype. date
+  getTime valueOf getUTCFullYear getUTCMonth getUTCDate getUTCDay getUTCHours getUTCMinutes getUTCSeconds getUTCMilliseconds()  r = number
+  getFullYear getMonth getDate getDay getHours getMinutes getSeconds getMilliseconds getTimezoneOffset()  varies; r = number
+  toISOString()                    r = string
+performance. itself
+  now()                            varies; r = number
+
+# A function of the host leaves odd arguments to the engine.
+PATH.
+  join normalize basename dirname extname(..._)  keep rest; r = string; r ~ rest
+  resolve(..._)                    keep rest; varies; r = string; r ~ rest
+  relative(..._)                   keep rest; varies; r = string; r ~ rest
+  isAbsolute(..._)                 keep rest; text rest; r = boolean
+  parse(string)                    r = new object; r.root = string; r.dir = string; r.base = string; r.ext = string; r.name = string; r.root ~ a; r.dir ~ a; r.base ~ a; r.ext ~ a; r.name ~ a
+Buffer.
+  byteLength(..._)                 keep rest; text rest; r = number
+  isBuffer(_)                      inspect a; r = boolean
+
+# The prelude's name for it. coroutines.ts knows more of a generator that it follows.
+Generator#
+  next(_)                          keep this a; r = new object; r.value = unknown; r.done = boolean
+
+# What the lowering calls.
+global
+  namesOf firstNames(_, _)         inspect a; r = shared array; r[] = string
+  countKeys(=, _)                  inspect b; r = number
+  isStillListed(_, S)              inspect a; r = boolean
+  hasPrivateField(=, =)            r = boolean
+  toKey(S)                         r = primitive
+  appendHole(array)                grow a; r = undefined
+  filled(number, _)                r = new array; r[] = b
+  tail(array, number)              r = new array; r[] = a[] | undefined
+  takeNothing(array)                r = undefined
+  takeRest(array, number)          r = new array; r[] = a[] | undefined
+  sloppyThis(primitive)            r = unknown
+  throwTypeError throwReferenceError throwNeedsNewFor(primitive)
+  throwAbout(primitive, _)         inspect b
+
+# The operands of a "runtime" instruction are a, b, c and d. A word counts as a primitive.
+runtime:
+  iterate(array)                   r = a
+  iterate(set)                     r = new iterator; r.$source = a; r[] = a[]
+  iterate(map)                     r = new iterator; r.$source = a; r[] = new array; r[][0] = a.$key; r[][1] = a[]
+  iterate(string)                  r = new iterator; r[] = string
+  iterate(iterator)                r = a | new iterator; r.$source = a; r[] = a[]
+  take(array)                      r = a
+  next next_pair(array, _)         r = a[] | undefined | hole
+  next next_pair(iterator, _)      change a; r = a[] | hole
+  taken(array, _)                  r = a[] | undefined
+  close(array/iterator, _)         r = undefined
+  abandon(array/iterator, _, _)    keep b
+  append(array, _)                 a[] = b.$each; r = a
+  spread_alone(array)              r = a | new array; r[] = a[] | undefined
+  spread_alone(set/map/string/iterator)  r = new array; r[] = a.$each
+  spread(_, _, _, _)               a.& = b.&; r = a | primitive
+  clone(_, _)                      r = new object; r.& = a.&
+  copy_elements(_, _, _, ..._)     change c; r = boolean
+  pattern(_, _)                    r = new regexp
+  shared_pattern(_, _)             r = shared regexp
+  uninitialized()
+  native(=, array)                 text b[]; varies; r = unknown
+  context()                        varies; r = unknown
+  set_context object_of_fields(_)  keep a; r = unknown
+  copy_of_bytes(=, =, =)           r = unknown
+  take_input(_)                    varies; r = unknown
+  join_bytes(array)                text a[]; r = unknown
+  quick_hash(_, _, _, _)           text b; r = primitive
+  file_link file_real_path(_, _)   varies; r = primitive
+  file_read file_write(...=)       varies; r = primitive

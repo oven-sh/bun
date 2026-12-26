@@ -1,0 +1,159 @@
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+async function run(...cmd: string[]) {
+  if (isASAN) cmd.unshift("setarch", "-R");
+  await using proc = Bun.spawn({ cmd, stderr: "pipe", env: { ...bunEnv, IDENTITY: JSON.stringify(tls) } });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+const MODES = {
+  closed: { flags: ["--without", "parts"], note: /^\d+ functions;/ },
+  open: { flags: ["--without", "closed"], note: /^some objects are dynamic/ },
+  parts: { flags: ["--without", "inference"], note: /compiled in parts/ },
+};
+
+describe.concurrent.skipIf(!hasTier)("the bridge", () => {
+  test.each([
+    ["plain", "closed"],
+    ["plain", "open"],
+    ["plain", "parts"],
+    ["originals", "open"],
+    ["natives", "open"],
+    ["natives", "parts"],
+    ["printing", "open"],
+    ["printing", "parts"],
+    ["values", "open"],
+    ["values", "parts"],
+    ["realms", "open"],
+    ["realms", "parts"],
+    ["namespaces", "parts"],
+    ["network", "parts"],
+    ["spelled", "open"],
+    ["patches", "open"],
+    ["twins", "open"],
+    ["itself", "open"],
+    ["delegates", "closed"],
+    ["statements", "open"],
+    ["statements", "parts"],
+    ["unfinished", "closed"],
+    ["unfinished", "open"],
+    ["json", "closed"],
+    ["json", "open"],
+    ["json", "parts"],
+    ["sizes", "closed"],
+    ["sizes", "open"],
+    ["rewrites", "parts"],
+  ] as const)("%s, %s", async (name, mode) => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, `bridge/${name}.js`), `${directory}/main`];
+    const expected = await run(bunExe(), entry);
+    expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+    const { flags, note } = MODES[mode];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--check", ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
+    expect(await run(exe)).toEqual(expected);
+  });
+
+  test("AOT applies an array with its present length", async () => {
+    using directory = tempDir("bun-static-bridge", { rules: "aot hold" });
+    const [entry, exe] = [join(import.meta.dir, "bridge/applied.js"), `${directory}/main`];
+    const flags = ["--check", "--signatures", `${directory}/rules`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringContaining("hold"), exitCode: 0 });
+    expect(await run(exe)).toEqual({ stdout: (await run(bunExe(), entry)).stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.each(["open", "parts"] as const)("cycles are freed early while the heaps are small, %s", async mode => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge/cycles.js"), `${directory}/main`];
+    const { flags, note } = MODES[mode];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
+    const { stdout, ...rest } = await run(exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    const { untraced, small, large } = JSON.parse(stdout);
+    expect(untraced).toBe(40);
+    expect(small).toBeLessThan(3000);
+    expect(large).toBeGreaterThan(3000);
+  });
+
+  async function resultOf(file: string, mode: "open" | "parts") {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge", file), `${directory}/main`];
+    const { flags, note } = MODES[mode];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
+    const { stdout, ...rest } = await run(exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test.each(["open", "parts"] as const)("tracing finds the paths of random graphs, %s", async mode => {
+    const { live, lost, dead, kept } = await resultOf("graphs.js", mode);
+    expect(lost).toBe(0);
+    expect(Math.min(live, dead)).toBeGreaterThan(1000);
+    expect(kept).toBeLessThan(dead / 100);
+  });
+
+  test.each(["open", "parts"] as const)("an early trace is a pause of its own, %s", async mode => {
+    expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
+  });
+
+  test.each(["open", "parts"] as const)("the cycles of a script go without a full collection, %s", async mode => {
+    const { long, sum } = await resultOf("script-pauses.js", mode);
+    expect(sum).toBe(8000 * 4950);
+    expect(long).toBeLessThan(5);
+  });
+
+  test.each(["open", "parts"] as const)("contexts that are used once go early, %s", async mode => {
+    expect(await resultOf("contexts.js", mode)).toBeLessThan(isASAN ? Infinity : 55);
+  });
+
+  test("a WeakRef does not bring back what tracing has freed", async () => {
+    const { cleared, ...rest } = await resultOf("targets.js", "parts");
+    expect(rest).toMatchObject({ broken: 0, lost: 0 });
+    expect(cleared).toBeGreaterThan(1000);
+  });
+
+  test.each(["closed", "open", "parts"] as const)("cycles do not each mark a large heap, %s", async mode => {
+    const { long, sum } = await resultOf("host-pauses.js", mode);
+    expect(sum).toBe(8000 * 4950);
+    expect(long).toBeLessThan(5);
+  });
+
+  test("the lists that tracing makes keep no cycles alive", async () => {
+    expect(await resultOf("first.js", "open")).toBeLessThan(100);
+  });
+
+  test.each(["open", "parts"] as const)("tracing does not copy what only the engine holds, %s", async mode => {
+    const { cycles, megabytes } = await resultOf("held.js", mode);
+    expect(cycles).toBeLessThan(10);
+    expect(megabytes).toBeLessThan(65);
+  });
+
+  async function countCollections(name: string) {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, `bridge/${name}.js`), `${directory}/main`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES.open.flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(MODES.open.note), exitCode: 0 });
+    // The collections that the engine begins by itself would end in any round.
+    const { stdout, ...rest } = await run("env", "BUN_JSC_useConcurrentGC=0", "BUN_GC_TIMER_DISABLE=1", exe);
+    expect(rest).toEqual({ stderr: "", exitCode: 0 });
+    return JSON.parse(stdout);
+  }
+
+  test("slow young collections do not come early", async () => {
+    // It is about 50 if none is early, and 130 if all are. One may be early every 100 ms.
+    const { count, time } = await countCollections("young");
+    expect(count).toBeWithin(20, 70 + time / 100);
+  });
+
+  test("a single slow young collection does not put off the next", async () => {
+    // It is 16 if both are early, and 29 if only the first is.
+    expect(await countCollections("slow-once")).toBeLessThan(23);
+  });
+});

@@ -440,8 +440,21 @@ struct Frame {
 enum Members {
     Elements(Range<u32>),
     DenseElements(Range<u32>),
-    Entries { end_tag: u8, holds_value: bool },
+    Entries {
+        end_tag: u8,
+        holds_value: bool,
+    },
     Properties(Properties),
+    /// Of an object of the static tier, whose reader is the last that is `held`.
+    Read(Section),
+}
+
+/// What the reader of an object of the static tier is giving.
+#[derive(Clone, Copy)]
+enum Section {
+    Elements,
+    Entries { end_tag: u8 },
+    Names,
 }
 
 struct Properties {
@@ -552,6 +565,8 @@ struct Serializer<'s, 'a> {
     depth: u32,
     suspend_at_depth: u32,
     shape_count: u32,
+    /// How many epochs have only asked the static tier about its objects.
+    quiet_epochs: u32,
     transferred: Option<&'s Transferred>,
     held: MarkedList<'s, DirectValue<'a>>,
     entries: MarkedList<'s, JsLocal<'a, JSMapOrSetIterator>>,
@@ -608,6 +623,7 @@ pub(super) fn serialize<'a>(
             depth: 0,
             suspend_at_depth: MAX_NESTED_CALLS,
             shape_count: 0,
+            quiet_epochs: 0,
             transferred,
             held: rooted.held,
             entries: rooted.entries,
@@ -1125,6 +1141,7 @@ impl<'a> Serializer<'_, 'a> {
     fn members(&mut self, object: u32, members: Members) -> Result<()> {
         match members {
             Members::Properties(properties) => self.properties(object, properties),
+            Members::Read(section) => self.read_members(object, section),
             Members::Elements(range) => self.elements(object, range),
             Members::DenseElements(range) => self.dense_elements(object, range),
             Members::Entries {
@@ -1176,6 +1193,9 @@ impl<'a> Serializer<'_, 'a> {
         self.world.heap().check_termination()?;
         match value {
             Kind::CompiledObject(object) => return self.compiled_object(object),
+            Kind::OtherObject(object) if object.to_js().is_static_tier_wrapper() => {
+                return self.static_tier_object(object);
+            }
             Kind::OtherObject(object) => return self.other_object(object),
             Kind::Map(map) => {
                 if self.open(map.upcast(), tag::MAP)? {
@@ -2018,6 +2038,96 @@ impl<'a> Serializer<'_, 'a> {
     }
 
     // ── everything else ──
+
+    #[cold]
+    fn static_tier_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
+        let (global, epoch) = self.ask_static_tier()?;
+        let likeness = object.to_js().likeness(global)?;
+        let reader = object.to_js().static_tier_reader(global, epoch)?;
+        let likeness = Kind::of(JsLocal::new(self.world.heap(), likeness));
+        let entries = |end_tag| Section::Entries { end_tag };
+        let (copy, tag, section) = match likeness {
+            Kind::OtherObject(it) => {
+                let before = self.world.epoch;
+                self.other_object(it)?;
+                if reader.is_null() {
+                    self.quiet_epochs += self.world.epoch - before;
+                }
+                return Ok(());
+            }
+            _ if reader.is_undefined() => return self.value(likeness),
+            Kind::FinalObject(it) => (it.upcast(), tag::OBJECT, Section::Names),
+            Kind::CompiledObject(it) => (it.upcast(), tag::OBJECT, Section::Names),
+            Kind::Array(it)
+                if self.out.dialect == Dialect::Message && it.vector_length() >= it.length() =>
+            {
+                (it.upcast(), tag::ALLOCATED_ARRAY, Section::Elements)
+            }
+            Kind::Array(it) => (it.upcast(), tag::ARRAY, Section::Elements),
+            Kind::Map(it) => (it.upcast(), tag::MAP, entries(tag::NON_MAP_PROPERTIES)),
+            Kind::Set(it) => (it.upcast(), tag::SET, entries(tag::NON_SET_PROPERTIES)),
+            _ => return self.value(likeness),
+        };
+        if !self.open(copy, tag)? {
+            return Ok(());
+        }
+        if let Kind::Array(array) = likeness {
+            self.out.writer.u32(array.length());
+        }
+        let reader: JsLocal<'a> = JsLocal::new(self.world.heap(), reader);
+        self.held.push(reader.into());
+        self.descend(Members::Read(section))
+    }
+
+    /// As [`World::script`]. Also returns the number of the other epochs.
+    fn ask_static_tier(&mut self) -> Result<(&crate::JSGlobalObject, u32)> {
+        let others = self.world.epoch - self.quiet_epochs;
+        let global = self.world.script()?.global();
+        self.quiet_epochs += 1;
+        Ok((global, others))
+    }
+
+    /// A likeness would miss what a getter changes. See `readerOf` in the static tier's runtime/engine.js.
+    #[cold]
+    fn read_members(&mut self, number: u32, mut section: Section) -> Result<()> {
+        let last = self.held.len() - 1;
+        let Some(Kind::OtherObject(reader)) = self.held.get(last).map(Kind::of) else {
+            unreachable!()
+        };
+        loop {
+            let (global, epoch) = self.ask_static_tier()?;
+            let epoch = JSValue::js_number(f64::from(epoch));
+            let run = reader.to_js().call(global, JSValue::UNDEFINED, &[epoch])?;
+            if run.is_undefined() {
+                break;
+            }
+            // Only the last value can have members, so nothing is left of the run if that is put off.
+            for at in (0..run.get_length(global)? as u32).step_by(2) {
+                let (global, _) = self.ask_static_tier()?;
+                let (key, value) = (run.get_index(global, at)?, run.get_index(global, at + 1)?);
+                if let Some(index) = key.get_number() {
+                    self.out.writer.u32(index as u32);
+                } else if key.is_string() {
+                    let name = key.to_bun_string(global)?;
+                    match core::mem::replace(&mut section, Section::Names) {
+                        Section::Elements => self.out.writer.u32(NON_INDEX_PROPERTIES),
+                        Section::Entries { end_tag } => self.out.writer.u8(end_tag),
+                        Section::Names => {}
+                    }
+                    self.out.owned_string(self.world.heap(), name);
+                }
+                if let Err(stop) = self.value(Kind::of(JsLocal::new(self.world.heap(), value))) {
+                    return self.interrupt(stop, number, Members::Read(section));
+                }
+            }
+        }
+        if let Section::Entries { end_tag } = section {
+            self.out.writer.u8(end_tag);
+        }
+        self.held.truncate(last);
+        self.close();
+        Ok(())
+    }
 
     fn other_object(&mut self, object: JsLocal<'a, JSObject>) -> Result<()> {
         let class = Class::of(object);

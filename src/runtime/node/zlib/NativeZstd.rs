@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) use _impl::Context;
 pub(crate) use _impl::NativeZstd;
 
 mod _impl {
@@ -345,7 +347,7 @@ mod _impl {
     impl Context {
         const DICTIONARY_LOAD_FAILED: &str = "Failed to load zstd dictionary";
 
-        fn new(mode: NodeMode) -> Self {
+        pub(crate) fn new(mode: NodeMode) -> Self {
             Self {
                 mode,
                 state: None,
@@ -354,7 +356,7 @@ mod _impl {
             }
         }
 
-        fn init(
+        pub(crate) fn init(
             &mut self,
             pledged_src_size: Option<u64>,
             dictionary: &[u8],
@@ -398,7 +400,7 @@ mod _impl {
             Ok(())
         }
 
-        fn set_params(&mut self, key: c_uint, value: u32) -> bool {
+        pub(crate) fn set_params(&mut self, key: c_uint, value: u32) -> bool {
             match &mut self.state {
                 Some(State::Compress(state)) => {
                     const ZSTD_C_COMPRESSION_LEVEL: c_uint = 100;

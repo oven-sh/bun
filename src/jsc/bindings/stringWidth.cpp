@@ -1184,4 +1184,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionBunStringWidth, (JSC::JSGlobalObject * global
     return JSC::JSValue::encode(JSC::jsNumber(static_cast<double>(width)));
 }
 
+size_t StringWidth::perCodePointWidth(WTF::StringView text, bool excludeAnsiColors, bool ambiguousAsWide)
+{
+    if (text.is8Bit())
+        return perCodePointLatin1Width(byteCast<uint8_t>(text.span8()), excludeAnsiColors, ambiguousAsWide);
+    return perCodePointUTF16Width(text.span16(), excludeAnsiColors, ambiguousAsWide);
+}
+
 } // namespace Bun

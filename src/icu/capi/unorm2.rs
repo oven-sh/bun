@@ -1,6 +1,6 @@
 //! `unicode/unorm2.h`
 
-use crate::capi::ffi::{Dest, ErrorCode, NulStr, Text, UBool, UChar};
+use crate::capi::ffi::{Dest, ErrorCode, NulStr, Text, UBool, UChar, UChar32};
 use crate::common::normalizer2::{self, Normalizer2};
 use crate::common::sink::{AliasEnd, US_STACKBUF_SIZE, WritableAlias, stack_or_heap};
 use crate::common::slice_ext::{SliceExt, to_length};
@@ -81,6 +81,12 @@ fn unorm2_normalize(
         let end = text.end();
         dest.extract_aliased(end, status)
     })
+}
+
+/// Requires a composing form.
+#[capi]
+fn unorm2_hasBoundaryBefore(norm2: Option<&UNormalizer2>, c: UChar32) -> UBool {
+    UBool::from(norm2.is_some_and(|norm2| norm2.has_boundary_before(c as u32)))
 }
 
 #[capi]

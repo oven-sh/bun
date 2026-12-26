@@ -1,0 +1,39 @@
+# What reentry.ts reports, and why it is safe.
+element spread_counted: a shared shape never changes or dies.
+element part_assign: the same.
+element dyn_assign: the same.
+element define_all_counted: the same.
+element dyn_frames: the program cannot reach the list.
+argument dyn_tail_loop: the same.
+element call_import: the same.
+element named_match: the same, for the new match and for the names of its groups.
+pointer run: nor the instructions and constants of a unit.
+argument construct: only another target can run code, and then it passes a copy.
+argument run: the instructions that read them come first. evaluator/mixed.js tests that.
+argument dyn_apply: a callee copies its arguments before it runs any code. safety/lists.js tests that.
+argument apply_many: the same.
+element digest_with: only with --verify-prebuilt or --record, for the text of a pattern.
+argument digest_of: the same.
+pointer digest_with: the same.
+argument look_into: it only gets there through digest_with, and never while that verifies.
+element look_into: the same.
+slot look_into: the same.
+pointer re_search: strings and the code of a pattern never change.
+element re_search: the same.
+argument re_search: the same.
+argument re_search_by_code: the same.
+element re_search_by_code: the same.
+argument yarr_search: the same.
+pointer yarr_run: the same.
+element re_search_far: the same.
+argument re_overspend: the same.
+element typed_walk: the same, for the typed array that map makes. Until then nothing can detach it.
+element mapped_view: the same.
+element dyn_clone_members: cloneOf runs none of the program's code, which cannot reach the copy either.
+element finds: a matcher only reads, and the program cannot reach the list of a literal.
+element dyn_spread: only a declared object complains, and a literal with a spread is none.
+quiet member: nor is one with an accessor, or a class before all of its methods are there.
+argument apply_native: it only runs code to throw, and reads no argument after that.
+element object: of messages.h. partsToPost runs none of the program's code.
+element remove_own: own_element has just compared the index with the length, unless it returns a hole.
+element dyn_delete: the same.

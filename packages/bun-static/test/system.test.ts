@@ -1,0 +1,359 @@
+import { describe, expect, test } from "bun:test";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+const PROGRAMS = join(import.meta.dir, "system");
+
+/** A program starts in an empty directory. It can run its peers, which are in system/peers, with plain Bun. */
+async function run(cmd: string[], variables = {}) {
+  using cwd = tempDir("bun-static-system", {});
+  const env = { ...bunEnv, PLAIN_BUN: bunExe(), PEERS: join(PROGRAMS, "peers"), ...variables };
+  await using proc = Bun.spawn({ cmd: isASAN ? ["setarch", "-R", ...cmd] : cmd, stderr: "pipe", env, cwd: `${cwd}` });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr: stderr.replace(/^collections.*\n/gm, ""), exitCode };
+}
+
+describe.concurrent.skipIf(!hasTier)("the system library", () => {
+  test.each(readdirSync(PROGRAMS).filter(name => /(?<!^common)\.js$/.test(name)))("%s", async name => {
+    using directory = tempDir("bun-static-system", {});
+    const [source, output] = [join(PROGRAMS, name), `${directory}/main`];
+    const checkpoints = readFileSync(source, "utf8").match(/\bcheckpoint\b/g)?.length ?? 1;
+    // Only the second reuses memory.
+    for (const flags of [["--check"], []]) {
+      const cli = join(import.meta.dir, "../cli.ts");
+      const built = await run([bunExe(), cli, source, "-o", output, "--without", "inference", ...flags]);
+      expect(built).toMatchObject({ exitCode: 0 });
+      for (let at = 0; at <= checkpoints; at++) {
+        const variables = at ? { ENGINE_AT: `${at}` } : { BUN_STATIC_STATS: "requests" };
+        const expected = await run([bunExe(), source], variables);
+        expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+        expect({ at, ...(await run([output], variables)) }).toEqual({ at, ...expected });
+      }
+    }
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("a query has as many pairs as Bun's limit on lists allows", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `const query = new URLSearchParams(await new Response("a&".repeat(4096)).text());
+      for (const grow of [() => query.append("a", ""), () => query.set("b", ""), () => new URLSearchParams(query + "&a")])
+        await Promise.try(grow).then(() => console.log("grown"), error => console.log(error.name, query.size));`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const variables = { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: "65536" };
+  expect(await run([output], variables)).toMatchObject({ stdout: "RangeError 4096\n".repeat(3), exitCode: 0 });
+  expect(await run([output])).toMatchObject({ stdout: "grown\n".repeat(3), exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("more files can wait to be uploaded than there are descriptors", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import fs from "node:fs";
+      const post = (url, proxy) => fetch(url, { method: "POST", body: Bun.file("a"), proxy, tls: { rejectUnauthorized: false } });
+      const outcome = sent => sent.then(response => response.text(), error => error.code);
+      const isFile = fd => fs.statSync("/proc/self/fd/" + fd, { throwIfNoEntry: false })?.size === 11e5;
+      const [secure, plain] = process.argv.slice(2);
+      const directory = process.cwd();
+      process.cwd = () => "/";
+      for (const [url, proxy] of [[secure], [plain, plain]]) {
+        for (const name of "ab") fs.writeFileSync(name, Buffer.alloc(11e5, name));
+        const many = length => Promise.all(Array.from({ length }, (_, n) => outcome(post(url + (n % 50 ? "" : "moved"), proxy))));
+        const waiting = many(720);
+        (fs.mkdirSync("gone"), process.chdir("gone"), fs.rmdirSync("../gone"));
+        console.log(...new Set(await waiting));
+        process.chdir(directory);
+        const replaced = many(100);
+        fs.renameSync("b", "a");
+        console.log((await replaced).every(text => text === "1100000 97" || text === "ESTALE"), (await replaced)[0]);
+        const endless = await post(url + "endless", proxy);
+        const count = () => fs.readdirSync("/proc/self/fd").filter(isFile).length;
+        for (let n = 0; n < 500 && count(); n++) await Bun.sleep(10);
+        console.log(count());
+        await endless.body.cancel();
+      }`,
+  });
+  async function fetch(request: Request) {
+    let [size, last] = [0, 0];
+    for await (const bytes of request.body!) [size, last] = [size + bytes.length, bytes.at(-1) ?? last];
+    if (request.url.endsWith("moved")) return Response.redirect("/", 307);
+    if (request.url.endsWith("endless")) return new Response(new ReadableStream({ start: it => it.enqueue("a") }));
+    return new Response(`${size} ${last}`);
+  }
+  const options = { hostname: "127.0.0.1", port: 0, idleTimeout: 0, fetch };
+  using secure = Bun.serve({ ...options, tls });
+  using plain = Bun.serve(options);
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const command = ["sh", "-c", 'ulimit -n 700; exec "$0" "$1" "$2"', output, secure.url.href, plain.url.href];
+  expect(await run(command, { BUN_STATIC_STATS: "requests" })).toEqual({
+    stdout: "1100000 97\ntrue 1100000 97\n0\n".repeat(2),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("an upload over TLS takes the rest of a descriptor", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import fs from "node:fs";
+      fs.writeFileSync("file", new Uint32Array(1e6).map((_, n) => n));
+      for (const route of ["", "moved"])
+        for (const header of [0, 100, 3_999_000, 4e6]) {
+          const fd = fs.openSync("file");
+          fs.readSync(fd, Buffer.alloc(4e6), 0, header, null);
+          const send = more =>
+            fetch(process.argv[2] + route, { method: "POST", body: Bun.file(fd), tls: { rejectUnauthorized: false }, ...more });
+          for (const refused of [{ signal: AbortSignal.abort() }, { method: "GET" }])
+            console.log(await send(refused).then(String, error => error.name));
+          const sent = send();
+          console.log(header, fs.readFileSync(fd).length, fs.closeSync(fd), await (await sent).text());
+        }`,
+  });
+  async function fetch(request: Request) {
+    const bytes = await request.bytes();
+    if (request.url.endsWith("moved")) return Response.redirect("/", 307);
+    return new Response(`${bytes.length} ${Bun.hash.crc32(bytes)}`);
+  }
+  using server = Bun.serve({ hostname: "127.0.0.1", port: 0, tls, fetch });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  const expected = await run([bunExe(), `${output}.js`, server.url.href]);
+  expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(await run([output, server.url.href], { BUN_STATIC_STATS: "requests" })).toEqual(expected);
+});
+
+test.concurrent.skipIf(!hasTier)("an old timeout fires after the numbers of timers have wrapped around", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `import { stat } from "node:fs/promises";
+      for (let n = 0; n < 60000; n++) clearImmediate(setImmediate(() => {}));
+      let [hasFired, turns] = [false, 0];
+      setTimeout(() => (hasFired = true), 1);
+      for (let n = 0; n < 6000; n++) clearImmediate(setImmediate(() => {}));
+      Bun.sleepSync(3);
+      while (!hasFired && turns++ < 1000) await stat(".").then(() => new Promise(setImmediate));
+      console.log(hasFired);`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const build = [bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"];
+  expect(await run(build, { BUN_STATIC_ID_BITS: "16" })).toMatchObject({ exitCode: 0 });
+  expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("fetch takes only another frame behind a frame of zstd", async () => {
+  const [frame, bad] = ["\x28\xb5\x2f\xfd\x20\x01\x09\0\0a", "ZstdDecompressionError"];
+  // What follows the frame, the outcome, and the outcome if the response lacks its last line.
+  const cases = [
+    ["", "a", "a"],
+    [frame, "aa", "aa"],
+    ["P*M\x18\0\0\0\0", "a", "a"],
+    ["P", "a", "ECONNRESET"],
+    [frame.slice(0, 3), "a", "ECONNRESET"],
+    ["\0", bad, bad],
+    ["\x28\xb5x", bad, bad],
+    ["x" + frame, bad, bad],
+  ];
+  using directory = tempDir("bun-static-system", {
+    "main.js": String.raw`import { spawn } from "node:child_process";
+      import { once } from "node:events";
+      const peer = spawn(process.env.PLAIN_BUN, [process.env.PEERS + "/web.js"]);
+      const url = "http://127.0.0.1:" + JSON.parse(await once(peer.stdout, "data")).ports[0] + "/raw?";
+      const head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: zstd\r\n\r\n";
+      const chunk = text => text && text.length.toString(16) + "\r\n" + text + "\r\n";
+      for (const body of ${JSON.stringify(cases.map(([rest]) => frame + rest))})
+        for (const end of ["0\r\n\r\n", "0\r\n"]) {
+          const outcomes = new Set();
+          for (let at = 0; at < body.length; at++) {
+            const pieces = [head + chunk(body.slice(0, at)), chunk(body.slice(at)) + end, null];
+            const response = fetch(url + encodeURIComponent(JSON.stringify(pieces)), { keepalive: false });
+            outcomes.add(await response.then(it => it.text()).catch(error => error.code));
+          }
+          console.log(...outcomes);
+        }
+      peer.kill();`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const build = [bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"];
+  expect(await run(build)).toMatchObject({ exitCode: 0 });
+  const stdout = cases.map(([, whole, cut]) => `${whole}\n${cut}\n`).join("");
+  const variables = { BUN_STATIC_STATS: "requests", http_proxy: "", HTTP_PROXY: "" };
+  expect(await run([bunExe(), `${output}.js`], variables)).toMatchObject({ stdout, exitCode: 0 });
+  expect(await run([output], variables)).toEqual({ stdout, stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("a child gets what its stdin has enqueued before a pull fails", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `function failing(size, type, n = 0) {
+        function pull(controller) {
+          controller.enqueue(Buffer.alloc(size, "ab"[n++]));
+          if (n === 2) throw new Error("failed");
+        }
+        return new ReadableStream({ pull, type }, { highWaterMark: 1 });
+      }
+      for (const type of [undefined, "bytes"]) {
+        console.log(await Bun.spawn(["cat"], { stdin: failing(1, type) }).stdout.text());
+        // This one ends while a chunk is left.
+        console.log(await Bun.spawn(["head", "-c1"], { stdin: failing(2e6, type) }).stdout.text());
+      }`,
+  });
+  const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+  const built = await run([bunExe(), cli, `${output}.js`, "-o", output, "--without", "inference"]);
+  expect(built).toMatchObject({ exitCode: 0 });
+  for (const command of [[bunExe(), `${output}.js`], [output]])
+    expect(await run(command)).toEqual({ stdout: "ab\na\nab\na\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("the classes of the web at their extremes", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/web-extremes.js"), `${directory}/main`];
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
+  for (const [scene, line, variables] of [
+    ["query", "RangeError,0,1", { BUN_STATIC_STATS: "requests" }],
+    ["lists", "RangeError", { BUN_STATIC_STATS: "requests" }],
+    ["deflate", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
+    ["whole", "ZlibError,ZlibError,,", { BUN_STATIC_STATS: "requests" }],
+    ["damage", "InvalidHTTPResponse,ZlibError", { BUN_STATIC_STATS: "requests" }],
+    ["join", "RangeError", { BUN_STATIC_STATS: "requests" }],
+    ["imported", "true,true", {}],
+    ["decode", "3,RangeError", {}],
+  ] as const)
+    expect(await run([output, scene], { ...variables, BUN_STATIC_BYTES_INSIDE: "1" })).toEqual({
+      stdout: `${line}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+});
+
+test.concurrent.skipIf(!hasTier)("the options of Bun hold without the engine", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, ours, theirs] = [join(PROGRAMS, "peers/options.js"), `${directory}/ours`, `${directory}/theirs`];
+  const options = ["--zero-fill-buffers", "--tls-min-v1.3", "--max-http-header-size=999"];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", ours, "--without", "inference"];
+  expect((await run([...build, "--exec-argv=--expose-gc"])).stderr).toBe(
+    "error: static code would ignore --expose-gc\n",
+  );
+  for (const command of [
+    [...build, ...options.map(word => `--exec-argv=${word}`)],
+    [bunExe(), "build", "--compile", source, "--outfile", theirs, `--compile-exec-argv=${options.join(" ")}`],
+  ])
+    expect(await run(command)).toMatchObject({ exitCode: 0 });
+  for (const variables of [
+    { BUN_STATIC_STATS: "1" },
+    { BUN_STATIC_STATS: "1", BUN_OPTIONS: "--use-openssl-ca", SSL_CERT_FILE: "/dev/null" },
+    { ENGINE_AT: "1", BUN_OPTIONS: "--smol" },
+    { BUN_OPTIONS: "--tls-max-v1.2" },
+    { BUN_OPTIONS: "--max-http-header-size=99" },
+    { BUN_OPTIONS: "--no-deprecation" },
+  ])
+    expect(await run([ours, "--version"], variables)).toEqual(await run([theirs, "--version"], variables));
+  expect((await run([ours], { ENGINE_AT: "1", BUN_STATIC_STATS: "1" })).stderr).toContain("starting the engine");
+  // Plain Bun heeds this one, but its executables do not.
+  expect((await run([ours], { BUN_OPTIONS: "--dns-result-order=ipv4first" })).stdout).toContain(`999,"ipv4first"`);
+});
+
+test.concurrent.skipIf(!hasTier)("code from the disk shares channels, contexts, classes and defaults", async () => {
+  using directory = tempDir("bun-static-system", {
+    "agent.cjs": `const channels = require("node:diagnostics_channel");
+      const hear = (message, name) => console.log("agent", name, typeof message);
+      for (const name of ["own", "http.server.request.start", "net.client.socket"]) channels.subscribe(name, hear);
+      channels.tracingChannel("work").subscribe({ start: hear, end: hear });
+      require("node:tls").DEFAULT_MAX_VERSION = "TLSv1.2";
+      exports.publish = message => channels.channel("own").publish(message);
+      exports.context = options => require("node:tls").createSecureContext(options);
+      exports.handle = (_, response) => Object.setPrototypeOf(response, require("node:http").ServerResponse.prototype).setHeader("a", "b").end();
+      require("node:dns").setServers(["127.0.0.1:5"]);
+      exports.stop = () => channels.unsubscribe("own", hear);`,
+    "main.js": `import channels from "node:diagnostics_channel";
+      import dns from "node:dns";
+      import https from "node:https";
+      import { key, leaf } from ${JSON.stringify(join(PROGRAMS, "peers/network.json"))};
+      if (!process.argv[2]) process.exit();
+      const agent = require(process.argv[2]);
+      const [own, hear] = [channels.channel("own"), message => console.log("main", message)];
+      own.publish(1), agent.publish("a"), own.subscribe(hear), own.publish(2), agent.publish("b"), own.unsubscribe(hear);
+      console.log(own.hasSubscribers, agent.stop(), own.hasSubscribers, agent.stop());
+      channels.tracingChannel("work").traceSync(() => own.publish(3));
+      console.log(dns.getServers().join());
+      const SNICallback = (_, callback) => callback(null, agent.context({ key, cert: leaf }));
+      const server = https.createServer({ SNICallback }, agent.handle).listen(0, "127.0.0.1", () =>
+        https.get({ ...server.address(), host: "127.0.0.1", servername: "a.test", rejectUnauthorized: false, agent: false }, response => {
+          console.log(response.socket.getProtocol());
+          response.resume(), server.close();
+        }));`,
+  });
+  const [source, output, agent] = ["main.js", "main", "agent.cjs"].map(name => `${directory}/${name}`);
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run([...build, "--allow-code-from-disk"])).toMatchObject({ exitCode: 0 });
+  const expected = await run([bunExe(), source, agent]);
+  expect(expected.stdout).toEndWith("agent http.server.request.start object\nTLSv1.2\n");
+  expect(await run([output, agent])).toEqual(expected);
+  expect(await run([output], { BUN_STATIC_STATS: "requests" })).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier)("Bun.serve with the engine's streams", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/served.js"), `${directory}/main`];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run([...build, "--check"])).toMatchObject({ exitCode: 0 });
+  expect(await run([output])).toEqual({ ...(await run([bunExe(), source])), exitCode: 0 });
+});
+
+test.concurrent.skipIf(!hasTier || isASAN || !Bun.which("cc"))("fetch goes on when the clock is set back", async () => {
+  using directory = tempDir("bun-static-system", {
+    "main.js": `const { url } = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("a") });
+      setTimeout(() => process.exit(1), 20_000);
+      for (let n = 0; n < 100; n++) await Promise.all(Array.from({ length: 32 }, async () => (await fetch(url)).text()));
+      process.exit();`,
+    // As if that happened after each reading.
+    "clock.c": `#include <sys/syscall.h>
+      #include <time.h>
+      #include <unistd.h>
+      int clock_gettime(clockid_t id, struct timespec* time) {
+        int result = syscall(SYS_clock_gettime, id, time);
+        if (id == CLOCK_REALTIME) time->tv_sec += 3600;
+        return result;
+      }`,
+  });
+  const [source, output, clock] = ["main.js", "main", "clock"].map(name => `${directory}/${name}`);
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  for (const command of [build, ["cc", "-shared", "-fPIC", clock + ".c", "-o", clock]])
+    expect(await run(command)).toMatchObject({ exitCode: 0 });
+  expect(await run([output], { LD_PRELOAD: clock, BUN_STATIC_STATS: "1" })).toEqual({
+    stdout: "",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent.skipIf(!hasTier)("the static loop is a guest of the engine", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(import.meta.dir, "guest-loop.js"), `${directory}/main`];
+  const cli = join(import.meta.dir, "../cli.ts");
+  expect(await run([bunExe(), cli, source, "-o", output, "--without", "inference"])).toMatchObject({ exitCode: 0 });
+  const places = ["input", "first", "early"].flatMap(name =>
+    ["", " tick", " job", " late tick"].map(end => name + end),
+  );
+  for (const place of [...places, "throw"]) {
+    const [ours, { stdout, exitCode }] = await Promise.all([run([output, place]), run([bunExe(), source, place])]);
+    expect({ place, ...ours }).toMatchObject({ place, stdout, exitCode });
+  }
+  // There are 200 timeouts.
+  const { stderr } = await run([output, "nowhere"], { BUN_STATIC_STATS: "requests" });
+  expect(stderr).toContain("starting the engine");
+  expect(stderr.split("request: startTimer").length).toBeLessThan(80);
+});
+
+test.skipIf(!hasTier || isASAN)("more bytes than a static array holds", async () => {
+  using directory = tempDir("bun-static-system", {});
+  const [source, output] = [join(PROGRAMS, "peers/huge.js"), `${directory}/main`];
+  const build = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without", "inference"];
+  expect(await run(build)).toMatchObject({ exitCode: 0 });
+  for (const name of (await run([bunExe(), source])).stdout.trim().split(",")) {
+    const expected = await run([bunExe(), source, name]);
+    expect({ name, ...(await run([output, name])) }).toEqual({ name, ...expected, exitCode: 0 });
+  }
+});

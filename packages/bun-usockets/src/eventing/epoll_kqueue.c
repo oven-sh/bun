@@ -258,6 +258,10 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
              * are down and is level-triggered, so tag it for the dispatch to close. */
             const int eof = (events & EPOLLHUP) ? LIBUS_POLL_HANGUP : 0;
             events &= us_poll_events(poll);
+            if ((events & LIBUS_SOCKET_READABLE) && !us_internal_admits(loop, poll, error || eof)) {
+                if (error || eof) continue;
+                events &= ~LIBUS_SOCKET_READABLE;
+            }
             if (events || error || eof) {
                 us_internal_dispatch_ready_poll(poll, error, eof, events);
             }
@@ -398,7 +402,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
  * (src/unix/linux.c and kqueue.c). */
 static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     int drain_count = 48;
-    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0) {
+    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0 && us_internal_admits(loop, NULL, 0)) {
 #ifdef LIBUS_USE_EPOLL
         static const struct timespec zero = {0, 0};
         loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero);
@@ -723,6 +727,15 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
     }
 
     return a;
+}
+
+int us_loop_lodge(struct us_loop_t *loop, int poller) {
+    struct us_poll_t *wakeup = &loop->data.wakeup_async->p;
+    struct epoll_event event = {.events = EPOLLIN | EPOLLET, .data.ptr = wakeup};
+    if (epoll_ctl(poller, EPOLL_CTL_ADD, us_poll_fd(wakeup), &event)) return -1;
+    close(loop->fd);
+    loop->fd = poller;
+    return 0;
 }
 
 void us_internal_async_close(struct us_internal_async *a) {

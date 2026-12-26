@@ -96,7 +96,9 @@ void JSNextTickQueue::drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
         if (!drainFn)
             return; // discarded at teardown
         MarkedArgumentBuffer drainArgs;
+        bool wasRunning = std::exchange(m_isRunning, true);
         JSC::call(globalObject, drainFn, drainArgs, "Failed to drain next tick queue"_s);
+        m_isRunning = wasRunning;
         auto* exception = scope.exception();
         if (!exception)
             return;

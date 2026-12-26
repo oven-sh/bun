@@ -1284,6 +1284,7 @@ mod settings_for_debugging {
         safe fn Bun__AOT__setVerbose(is_verbose: bool);
         fn Bun__AOT__startOrderRecording(path: *const core::ffi::c_char) -> super::Bytes;
         safe fn Bun__AOT__recordsOrder() -> bool;
+        safe fn Bun__StaticTier__newOrderFile() -> *const core::ffi::c_char;
     }
 
     pub(super) fn image_summary(
@@ -1302,6 +1303,12 @@ mod settings_for_debugging {
 
     pub(super) fn record_order() {
         if !Bun__AOT__recordsOrder() {
+            return;
+        }
+        let beside_profile = Bun__StaticTier__newOrderFile();
+        if !beside_profile.is_null() {
+            // SAFETY: it ends with a NUL and is never freed. A static program runs on without an order.
+            unsafe { Bun__AOT__startOrderRecording(beside_profile) };
             return;
         }
         let Some(path) = bun_core::env_var::BUN_AOT_ORDER_OUT.get_not_empty() else {

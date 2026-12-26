@@ -1,0 +1,31 @@
+const p = { set a(v) {} }, m = Object.create(p, { a: { value: 1, writable: true, configurable: true } }), o = Object.create(m); | delete m.a; o.a = 2; return Object.keys(o);
+const o = Object.create({ set a(v) {} }, { a: { value: 1, writable: true } }); | o.a = 2; return o.a;
+const p = Object.defineProperty({}, "a", { value: 1, configurable: true }), o = Object.create(p); | delete p.a; o.a = 2; return o.a;
+const o = Object.defineProperty({}, "a", { value: 1, configurable: true }); | delete o["xa".slice(1 + zero)]; o.a = 2; return o.a;
+class A { get b() {} b = 0; } const o = new A(); | return Object.assign(o, { b: 1 }).b;
+const a = []; a[4294967295] = a["01"] = 1; | return Object.keys(a);
+const make = n => () => n; | const f = make(zero); delete f.length; return Object.hasOwn(f, "length");
+const name = n => "xjoin".slice(1 + n); | const all = [Object.defineProperty({}, "a", { get: () => 1 }), [3, 4]]; return all[zero + 1][name(zero)]("-");
+const f = x => x; | return f.call(0, f.call(0, f.call(0, zero, ...[1]), ...[2]), ...[3]);
+const attempt = (f, o) => { try { f(o); } catch { return Object.isExtensible(o); } }; | return [{}, new Int8Array(1 + zero)].map(o => attempt(x => Object.seal(x), o)) + attempt(x => Object.freeze(x), new Uint8Array(1));
+const order = [], key = { toString: () => order.push("key") }; | const o = {}; ({ [key]: o[order.push("target")] } = o); return order;
+const keep = f => f; | try { for (const x of x) keep(() => x); } catch (e) { return e.name; }
+const steps = []; class A {} class B extends A { constructor() { (() => this)(); steps.push(1); } } | try { new B(); } catch (e) { return e.name + steps; }
+const attempt = f => { try { return f(); } catch (e) { return e.message; } }; | return [attempt(() => btoa()), attempt(() => atob()), btoa(undefined)];
+const cause = 1; | const e = new Error("a" + zero, { cause }); delete e.cause; return Object.keys(Object.assign(e, { cause }));
+class Heir extends RegExp {} | /(a)/.test("a" + zero); try { return Heir.lastParen; } catch (e) { return RegExp.$1 + e.message; }
+const maps = [new Map(), new Map()]; Object.defineProperty(maps[0], "k", { get: () => 1 }); | return [maps[zero].set(1, 2).k, maps[zero + 1].k, maps[0].get(1), maps[1].size];
+const o = {}; [1].forEach(() => { Error.captureStackTrace(o); }); | return [o.stack.split("\n").map(line => line.slice(0, 7)), o.stack.includes("snapshot.ts")];
+const e = new TypeError("m"); Error.captureStackTrace(e); | return [e.stack.split("\n")[0], e.stack.split("\n").length, e.stack.includes("snapshot.ts")];
+let closed = 0; Iterator.prototype.return = () => (closed++, {}); | for (const x of new Set([zero, 1])) break; return closed;
+let closed = 0; Object.getPrototypeOf(""[Symbol.iterator]()).return = () => (closed++, {}); | for (const x of "a" + zero) break; return closed;
+let closed = 0; Object.getPrototypeOf([].values()).return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;
+let closed = 0; Object.prototype.return = () => (closed++, {}); | for (const x of [zero, 1]) break; return closed;
+const id = JSON.rawJSON("12345678901234567890"); | return JSON.stringify({ id, zero });
+let done = 0; const stack = new DisposableStack(); stack.defer(() => done++); | stack.dispose(); return done + zero;
+const stack = new (class extends AsyncDisposableStack {})(); | return stack.disposed + zero;
+const hasOwner = (o, k) => k.length > 0; function read(o, k) { if (hasOwner(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const hasOwn = (o, k) => k in o; function read(o, k) { if (hasOwn(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+function hasOwnKey(o, k) { return k.length > 0; } function read(o, k) { if (hasOwnKey(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const hasOwn_x = (o, k) => k in o; function read(o, k) { if (hasOwn_x(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
+const tools = { hasOwn: (o, k) => Object.hasOwn(o, k) ? true : k in o }; const read = (o, k) => tools.hasOwn(o, k) && o[k]; | return typeof read({ a: 1 }, "toString".slice(zero));

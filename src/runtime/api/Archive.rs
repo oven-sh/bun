@@ -715,19 +715,22 @@ impl Contents {
             },
         };
         // What is in a `Map`, a `Response` or a `Promise` is not in its properties.
-        let mut target = data;
-        while target.js_type() == JSType::ProxyObject {
-            target = target.get_proxy_target();
-        }
-        let has_properties = matches!(recipe, Recipe::Tar { .. })
-            || matches!(
+        let has_properties = || -> JsResult<bool> {
+            let mut target = data.likeness(global)?;
+            while target.js_type() == JSType::ProxyObject {
+                target = target.get_proxy_target().likeness(global)?;
+            }
+            Ok(matches!(
                 target.js_type(),
                 JSType::CompiledObject | JSType::ModuleNamespaceObject
-            )
-            || target.get_class_info_name() == Some(b"Object");
+            ) || target.get_class_info_name() == Some(b"Object"))
+        };
+        let is_zip = matches!(recipe, Recipe::Zip(_));
         let contents = (data.get_object()).map(|object| Self::from_object(global, object, recipe));
         match contents.transpose()? {
-            Some(Self::Loose { files, .. }) if files.is_empty() && !has_properties => None,
+            Some(Self::Loose { files, .. }) if is_zip && files.is_empty() && !has_properties()? => {
+                None
+            }
             contents => contents,
         }
         .ok_or_else(|| global.throw_invalid_arguments(format_args!("Expected {expected}")))
@@ -1208,7 +1211,7 @@ fn parse_pattern_arg(
     }
 
     // Array of strings
-    if arg.js_type() == jsc::JSType::Array {
+    if arg.is_array() {
         let len = arg.get_length(global)?;
         // Empty array = no filter
         if len == 0 {

@@ -856,7 +856,7 @@ static JSValue intoArrayLoop(JSC::VM& vm, JSGlobalObject* globalObject, WebCore:
     }
 }
 
-JSValue readableStreamIntoArray(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream)
+JSValue readableStreamIntoArray(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, ChunkArrayUse use)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -896,6 +896,7 @@ JSValue readableStreamIntoArray(JSGlobalObject* globalObject, WebCore::JSReadabl
         auto* runtime = JSStreamsRuntime::from(globalObject);
         auto* resultPromise = JSPromise::create(vm, globalObject->promiseStructure());
         auto* op = JSReadableStreamIntoArrayOperation::create(vm, runtime->intoArrayOperationStructure(domGlobalObject), reader, chunks, resultPromise);
+        op->m_joinsShortChunks = use == ChunkArrayUse::Concatenated && stream->m_isStaticBody;
         pendingRead->performPromiseThenWithContext(vm, globalObject, runtime->onIntoArrayReadFulfilled(), runtime->onIntoArrayReadRejected(), jsUndefined(), op);
         RETURN_IF_EXCEPTION(scope, nullptr);
         return resultPromise;
@@ -911,7 +912,7 @@ JSValue readableStreamIntoText(JSGlobalObject* globalObject, WebCore::JSReadable
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue arrayResult = readableStreamIntoArray(globalObject, stream);
+    JSValue arrayResult = readableStreamIntoArray(globalObject, stream, ChunkArrayUse::Concatenated);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, convertChunkArrayPromise(vm, globalObject, arrayResult, ChunkArrayConversion::Text));
 }
@@ -1167,7 +1168,7 @@ JSValue readableStreamToText(JSGlobalObject* globalObject, WebCore::JSReadableSt
     RELEASE_AND_RETURN(scope, readableStreamIntoText(globalObject, stream));
 }
 
-JSValue readableStreamToArray(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream)
+JSValue readableStreamToArray(JSGlobalObject* globalObject, WebCore::JSReadableStream* stream, ChunkArrayUse use)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1175,7 +1176,7 @@ JSValue readableStreamToArray(JSGlobalObject* globalObject, WebCore::JSReadableS
         RELEASE_AND_RETURN(scope, readableStreamToArrayDirect(globalObject, stream));
     if (auto* error = unusableStreamError(globalObject, stream))
         RELEASE_AND_RETURN(scope, promiseRejectedWith(globalObject, error));
-    RELEASE_AND_RETURN(scope, readableStreamIntoArray(globalObject, stream));
+    RELEASE_AND_RETURN(scope, readableStreamIntoArray(globalObject, stream, use));
 }
 
 // The chunk arrays these conversions consume are built by the array pump and never escape
@@ -1250,7 +1251,7 @@ JSValue readableStreamToArrayBuffer(JSGlobalObject* globalObject, WebCore::JSRea
     RETURN_IF_EXCEPTION(scope, {});
     if (fastPath)
         return fastPath;
-    JSValue arrayResult = readableStreamToArray(globalObject, stream);
+    JSValue arrayResult = readableStreamToArray(globalObject, stream, ChunkArrayUse::Concatenated);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, convertChunkArrayPromise(vm, globalObject, arrayResult, ChunkArrayConversion::ArrayBuffer));
 }
@@ -1267,7 +1268,7 @@ JSValue readableStreamToBytes(JSGlobalObject* globalObject, WebCore::JSReadableS
     RETURN_IF_EXCEPTION(scope, {});
     if (fastPath)
         return fastPath;
-    JSValue arrayResult = readableStreamToArray(globalObject, stream);
+    JSValue arrayResult = readableStreamToArray(globalObject, stream, ChunkArrayUse::Concatenated);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, convertChunkArrayPromise(vm, globalObject, arrayResult, ChunkArrayConversion::Bytes));
 }
@@ -1316,7 +1317,7 @@ JSValue readableStreamToBlob(JSGlobalObject* globalObject, WebCore::JSReadableSt
     RETURN_IF_EXCEPTION(scope, {});
     if (fastPath)
         return fastPath;
-    JSValue arrayResult = readableStreamToArray(globalObject, stream);
+    JSValue arrayResult = readableStreamToArray(globalObject, stream, ChunkArrayUse::Concatenated);
     RETURN_IF_EXCEPTION(scope, {});
     auto* arrayPromise = dynamicDowncast<JSPromise>(arrayResult);
     if (!arrayPromise) [[unlikely]] {
@@ -1386,7 +1387,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArray, (JSGlobalObject * glob
     auto* stream = dynamicDowncast<JSReadableStream>(streamValue);
     if (!stream) [[unlikely]]
         return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "stream"_s, "ReadableStream"_s, streamValue);
-    RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToArray(globalObject, stream)));
+    RELEASE_AND_RETURN(scope, JSValue::encode(Bun::WebStreams::readableStreamToArray(globalObject, stream, Bun::WebStreams::ChunkArrayUse::Returned)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionReadableStreamToArrayBuffer, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -1604,6 +1605,38 @@ static void intoArraySettle(JSC::VM& vm, JSGlobalObject* globalObject, WebCore::
         Bun::WebStreams::readableStreamDefaultReaderRelease(globalObject, reader);
 }
 
+// Joins the latest chunks until there is a group of them whose bytes outweigh their arrays. See joinShort in the static tier.
+static void joinShortChunks(JSC::VM& vm, JSGlobalObject* globalObject, JSReadableStreamIntoArrayOperation* op)
+{
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    constexpr size_t group = 32, minAverage = 256;
+    auto* chunks = op->chunks();
+    const unsigned start = op->m_keptChunks, end = chunks->length();
+    if (end < start + group)
+        return;
+    size_t size = 0;
+    for (unsigned i = start; i < end; i++) {
+        JSValue value = chunks->tryGetIndexQuickly(i);
+        auto* chunk = value ? dynamicDowncast<JSUint8Array>(value) : nullptr;
+        if (!chunk || chunk->isDetached() || chunk->isResizableOrGrowableShared() || (size += chunk->length()) >= (end - start) * minAverage) {
+            op->m_keptChunks = end;
+            return;
+        }
+    }
+    auto* joined = JSUint8Array::createUninitialized(globalObject, globalObject->typedArrayStructure(TypeUint8, false), size);
+    RETURN_IF_EXCEPTION(scope, );
+    auto rest = joined->typedSpan();
+    for (unsigned i = start; i < end; i++) {
+        auto bytes = uncheckedDowncast<JSUint8Array>(chunks->tryGetIndexQuickly(i))->span();
+        memcpySpan(rest, bytes);
+        rest = rest.subspan(bytes.size());
+    }
+    chunks->putDirectIndex(globalObject, start, joined);
+    RETURN_IF_EXCEPTION(scope, );
+    scope.release();
+    chunks->setLength(globalObject, start + 1);
+}
+
 // One step of the queue-backed pump: consume the read result, refill from the queue; true = done.
 static bool intoArrayStep(JSC::VM& vm, JSGlobalObject* globalObject, JSReadableStreamIntoArrayOperation* op, JSValue readResult, JSPromise*& pendingRead)
 {
@@ -1617,6 +1650,10 @@ static bool intoArrayStep(JSC::VM& vm, JSGlobalObject* globalObject, JSReadableS
     auto* chunks = op->chunks();
     chunks->push(globalObject, value);
     RETURN_IF_EXCEPTION(scope, true);
+    if (op->m_joinsShortChunks) [[unlikely]] {
+        joinShortChunks(vm, globalObject, op);
+        RETURN_IF_EXCEPTION(scope, true);
+    }
     auto step = Bun::WebStreams::readableStreamDefaultReaderFillFromQueue(globalObject, op->reader(), chunks, &pendingRead);
     RETURN_IF_EXCEPTION(scope, true);
     return step == Bun::WebStreams::ConsumerFillStep::Done;

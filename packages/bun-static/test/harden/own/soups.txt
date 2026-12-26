@@ -1,0 +1,59 @@
+# A few variables that change along any control flow, and what the compiler only handles in a certain spelling. cases.ts explains the notation.
+
+%flow = «%it¦%it¦%it¦%it¦%it %it¦%flow %flow¦%pause¦if (%coin) { %flow } «¦else { %flow }»¦%turn { %flow %flow }¦%guard¦if (%coin) «break¦continue¦break _out¦continue _out¦null.a¦throw 1»;¦switch (below(3)) { case 0: %flow case 1: %flow break; default: %flow }»
+%guard = try { %flow if (%coin) null.a; %flow } «catch { %flow }¦catch { %flow }¦catch {} finally { %flow }¦finally { %flow }»
+%turn = «for (let _k = 0; _k < 3; _k++)¦for (const _k of [0, 1])¦while (below(3))¦for (const _k in { a: 1, b: 2 })»
+%coin = «below(2)¦below(2)¦below(2)¦late¦!below(9)»
+%soup = _out: «do { %flow %flow %flow } while (false);¦%turn { %flow %flow %flow }¦%turn try { %flow %flow %flow } catch { %flow }»
+%var = «_a¦_a¦_b¦_b¦_c»
+
+%piece = «"x"¦"some more text"¦w¦s¦++tick¦"\u3042"¦v¦u[0]¦´<§{tick}>´»
+%appending = «%var += %piece¦_a += %piece¦_a += %piece¦_a = _a + %piece + %piece¦%var = %var¦%var = %var += %piece¦if (_a.length + _b.length + _c.length < 999) %var += «%var¦(%var += "y")¦{ toString: () => _c }¦´§{%var}§{(_a += "z")}´»¦%var = «""¦s + t¦v ?? 1¦LONG[2]¦´§{%var}´¦´§{%var}§{w}´¦%var.slice(1)¦%var || w¦%var + ""»¦«peek¦keep»(«%var¦%var += "k"¦%var + "!"¦´§{%var}´¦%var.length¦%var === %var¦%var === (_a += "q")¦[_a, (_a += "r")]¦{ [%var]: 1 }»)»;
+
+%part = «++tick¦++tick¦tick + 0.5¦u¦X¦yes¦undefined¦%var?.a¦%var?.b¦%var?.[0]¦%var?.[1]¦_n¦_n++»
+%whole = «{ a: %part, b: %part }¦{ a: %part, b: %part }¦{ b: %part }¦{ a: %part, a: %part }¦[%part, %part]¦[%part]¦[, %part]¦{ 0: %part, length: 1 }¦_f(%part)¦_f(%part)¦_g(%var)¦%var¦%var¦%var ?? %var¦%coin ? %var : { a: 1 }¦null¦p»
+%splitting = «%var = %whole¦%var = %whole¦%var = %whole¦peek(%var?.«a¦b¦[0]¦[1]¦length¦["0"]¦[2]»)¦peek(%var?.a)¦{ const «{ a, b = 1 }¦[a, b]¦[a = _n++, b]¦[, a, b]» = %whole; peek(a), peek(b); }¦[%var, %var] = [%var, %var]¦peek(_h(%whole))¦mix(+(%var «=== null¦== null¦=== undefined¦? 1 : 0»))¦«_n++¦_n++¦_n++¦mix(+(_a === _b))¦if (_b) _b.a = ++tick¦say(typeof _a)»»;
+
+%fresh = «[++tick]¦{ a: ++tick }¦[%var]¦{ a: %var }¦[++tick, 1].slice()¦{ ...{ a: ++tick } }¦s + ++tick¦_f(++tick)¦_f(%var)¦new _C(«++tick¦%var»)¦[1].map(x => [++tick])¦Object.entries({ a: ++tick })[0]¦u.split("a")¦X»
+%owning = «%var = %fresh¦%var = %fresh¦%var = %var¦peek(%var)¦peek(%var)¦peek(%fresh)¦%var = «0¦%var?.[0]¦%var?.a¦_o.a¦_l.pop()»¦«_o.a = %var¦_l.push(%var)¦peek(_l), peek(_o)»»;
+
+%delayed = «{ a: %var }¦[%var, ++tick]¦{ a: _x }¦{ a: 0 }¦() => _x¦() => _x++¦new «Map¦Set»()»
+%delaying = «{ let _x = %var; { const _o = %delayed; %flow %flow } }¦{ let _x = ++tick; var _v = %delayed; %flow }¦%var = ++tick¦%var++¦«peek(_o)¦peek(_v)¦keep(_o)¦mix(+(_o === _last)), _last = _o¦mix(+(_v === _last)), _last = _v¦peek(_o.a++)¦peek(_o.call?.())¦peek(_o.add?.(++tick).size)¦peek(_x)»»;
+
+[soup]
+n > S: let _a = «""¦s + t¦u», _b = "", _c = "c"; %soup:appending peek(_b), peek(_c); const Y = _a;
+> ?: function _f(x) { «¦if (%coin) return «null¦p¦[x]»;» return «{ a: x, b: tick }¦[x, tick]»; } function _g(o) { return «o¦{ a: o?.b, b: o?.a }»; } function _h(«{ a, b }¦[a, b]¦{ a, b } = {}») { return a ?? b; } @ let _n = 0, _a = { a: 1, b: 2 }, _b = «[3, 4]¦{ a: 3 }», _c; %soup:splitting peek(_b?.a), peek(_c?.[0]); const Y = _a?.a;
+> ?: function _f(x) { %busy return «[x]¦{ a: [x] }¦%coin ? x : [x].slice()»; } class _C { constructor(x) { this.a = x; } } @ let _a, _b, _c; const _o = { a: 0 }, _l = []; %soup:owning const Y = «0¦%var»;
+> ?: function _f(x) { return [x].slice(); } class _C { a = [++tick]; } @ let _a, _b, _c; const _o = { a: 0 }, _l = []; %soup:owning const Y = «0¦%var»;
+> ?: let _a = 1, _b = 2, _c = 3, _x = X, _last; var _v; const _o = %delayed; %soup:delaying const Y = _a;
+
+%pairs = «new Map([[X, 1], [, X], [[X], 2]])¦[X, , [X]].entries()¦new Set([X, undefined]).entries()¦Object.entries({ a: X, b: [X] })¦_g(X)»
+%yields = «yield x; yield [x];¦yield* [x, x];¦yield* _h(x); yield x;¦return yield* _h([x]);¦for (const e of _h(x)) yield e;¦try { yield x; } finally { «peek(x)¦yield x¦throw 1¦yield* _h(x)»; }¦try { yield* _h(x); } catch { yield x; }¦yield () => x;¦yield x; null.a;¦yield yield* _h(x);»
+%inner = «yield x; return x;¦try { yield x; yield x; } finally { «churn(1)¦yield [x]»; }¦return [x];¦try { yield x; } catch { return x; }¦yield x; throw x;»
+%tamper = «¦¦¦if (late) «_g¦_h».prototype«.«next¦return¦throw» = function () { return keep(this), { done: true }; }¦[Symbol.iterator] = spyIterator¦ = { __proto__: _h.prototype, get return() { keep(this); } }»;»
+[idiom]
+> ?: function* _g(x) { yield [x, 1]; } function _f() { for (const [a, b] of new Map([[7, 8]])) return a + b; } const _o = { set a(x) { _f(); } }; @ let _a, Y; for («[_a, Y]¦[Y]¦[_a = _f(), Y]¦[_o.a, Y]¦[[_a] = [], Y]¦[...Y]¦[_a, ...Y]¦{ 1: Y }¦[_a, , Y]¦var [_b = _f(), _c]¦var [_b, _c]¦var { length: _b, ..._c }» of %pairs) { _f(), peek(_a), peek(Y); var _c; «peek¦keep»(_c); %pause }
+> ?: function* _g(x) { %yields } function* _h(x) { %inner } @ %tamper let Y; for (const _e of _g(X)) { Y = _e; %pause «¦%tamper» «¦break;¦if (late) throw 1;¦for (const _d of _g(X)) peek(_d);» }
+> ?: function* _g(x) { %yields } function* _h(x) { %inner } @ %tamper «const [Y] = _g(X)¦const Y = [..._g(X)]¦const _it = _g(X), Y = [_it.next(), _it.«next¦return¦throw»(1), _it.next(), _it.next()]¦const _it = _g(X); for (const _e of _it) _it.«next¦return»(); const Y = _it.next().value»;
+OA > ?: const _l = «Object.keys¦Object.keys¦Reflect.ownKeys¦Object.values¦Object.getOwnPropertySymbols»(X); «¦_l.«push(1)¦pop()¦shift()¦reverse()¦sort(() => -1)¦splice(0, 1)¦unshift(1)¦length = 0¦z = 1¦forEach((x, k, all) => all.pop())¦fill(1)»¦_l[0] = 1¦delete _l[0]¦[_l][0].pop()¦(l => { l[0]++; })(_l)¦mix(+(_l === Object.keys(X)))¦for (const _k of _l) delete X[_k], X.z = 1»; peek(_l); const Y = Object.keys(X).join();
+> ?: const _f = () => «[]¦({})¦[1, 2]¦new Map()¦/a/g¦[0].filter(Boolean)¦((...r) => r)()¦() => 1», _a = _f(), _b = _f(); «¦_a[0] = X;¦_a.a = 1;¦_a.test?.("a");» const Y = [_a === _b, _b[0], _b.a, _b.lastIndex];
+MKT > ?: [«¦1, »...X.«keys¦values¦entries»()]
+ATS > ?: [«¦1, ¦...X, »...new Set(X)]
+> ?: let _n = 0; { using _r = { a: X, [Symbol.dispose]() { _n++; «peek¦keep»(«this¦this.a¦X»); } }; %pause } const Y = _n;
+> ?: const _o = { a: X, m() { return «super.valueOf()¦() => this¦() => super.a¦arguments[0]¦new Error("e")¦() => arguments[0]»; } }; const Y = _o.m(X);
+> ?: const _f = function _g(x) { return «_g¦new Error("e")¦new.target¦this», «_g¦new Error("e")¦X && new.target¦this»; }; const Y = «_f(X)¦new _f(X)¦[X].map(_f)¦_f.call(X)»;
+> ?: class _B { constructor(o) { return o; } } class _C extends _B { #a = «1¦this¦keep(this)»; static has(o) { return #a in o && o.#a; } } @ new _C(X); const Y = _C.has(X);
+
+%body = «return x;¦await 0; return [x];¦if (%coin) await 0; mix(1); return x;¦throw x;¦await 0; throw x;¦return _h(x);¦return await _h(x);¦_h(x); return 1;¦try { return «¦await» _h(x); } finally { mix(2); «¦await 0;» }¦return { then: r => r(x) };¦const y = _h(x); await 0; return await y;»
+%step = «yield x;¦store.enterWith(++tick); yield x;¦await store.run(++tick, after, 1); yield x;¦yield [x]; await 0; yield x;¦yield* _h(x);¦for await (const e of _h(x)) yield e;¦try { yield x; } finally { await 0; peek(x); }¦yield Promise.«resolve¦reject»(x);¦return x;¦yield* [x, x];»
+[future]
+> ?: async function _f(x«¦¦, y_ = keep(_h(x))¦, { a } = p¦, ...r») { %body } async function _h(x) { «¦await 0;¦if (%coin) throw 1;» return peek(x), x; } const _o = { m: «_f¦_f.bind(0)¦proxy(_f)¦x => _f(x)¦x => (keep(_h(x)), _f(x))¦x => { const y = _f(x); return keep(y), y; }¦x => _f(x).then(peek)¦x => x» }; @ let Y; «¦%turn» try { Y = await «_f(X)¦_o.m(X)¦_o.m?.(X)¦(late ? _o.m : _f)(X)¦_f(...[X])¦_f(await _h(X))¦_f(_h(X))»; mix(3); } catch (e) { peek(e); }
+> ?: async function* _g(x) { %step { %step } } «async¦async¦» function* _h(x) { %inner } @ let Y; «for await (const _e of _g(X)) { Y = _e; mix(1); «¦break;¦await 0;¦if (late) throw 1;» }¦const _it = _g(X); Y = [await _it.next(), await _it.«next¦return¦throw»(1), await _it.next()];¦const _it = _g(X), _p = _it.next(); Y = [(await _it.«next¦return»()).value, await _p];¦const _it = _g(X); for await (Y of _it) _it.next().then(keep, keep);»
+> ?: async function _f(x) { where(); %body } async function _h(x) { «¦await 0;¦if (%coin) throw 1;» return where(), x; } async function* _g(x) { %step where(); { %step } } @ let _a = _f(X), _b = 1, _c, _r, _j; const _d = new Promise((r, j) => { _r = r, _j = j; }); after(below(9)).then(_r); let _it = _g(X); %soup:promising const Y = 0;
+> ?: async function* _g(x) { %step where(); { %step } } «async¦async¦» function* _h(x) { %inner } @ let _it = _g(X); %soup:requesting const Y = 0;
+
+%promise = «%var¦%var¦_d¦_f(«X¦%var¦_d¦%odd»)¦_f(X)¦_h([++tick])¦after(below(4))¦Promise.«resolve¦resolve¦reject»(«X¦%var¦%odd»)¦new Promise((r, j) => { «r(%var)¦r(X), j(1)¦j(X), r(1)¦throw X¦_d.then(r, j)¦r(%odd)»; })¦Promise.«all¦all¦race¦allSettled¦any»([«%var¦X¦%odd», «%var¦_d¦_f(X)¦_a, _a¦, 1»])¦Promise.all([])¦Promise.resolve(%var).«then(%handler)¦then(%handler, %handler)¦catch(%handler)¦finally(%handler)»¦_d.then(%handler)¦store.run(++tick, «_f, X¦() => _d.then(%handler)¦async () => { await _d, where(); }»)¦%odd»
+%handler = «x => (where(), peek(x), x)¦x => [x, X]¦x => { throw x; }¦_f¦() => _d¦undefined¦x => keep(x)»
+%odd = «{ then(r) { r(X), r(1); } }¦{ then(r, j) { _d.then(j, r); } }¦SubPromise.resolve(X)¦Object.assign(_h(X), { «z: 1¦constructor: Object¦then(r) { r(2), r(3); }» })¦Object.setPrototypeOf(_h(X), SubPromise.prototype)¦Object.freeze(_h(X))»
+%promising = «%var = %promise¦%var = %promise¦try { peek(await %promise), where(); } catch (e) { peek(e), where(); }¦try { peek(await %promise), where(); } catch (e) { peek(e); }¦«_r(X)¦_j(X)¦_r(_h(X))¦_r(_d)¦_c = (async () => (await 0, _d))()¦{ const _p = (async () => (await 0, _p))(); _c = _p; }¦store.run(++tick, _r, 1)»»;
+%requesting = «try { keep(await _it.«next()¦next()¦next([X])¦return(«X¦after(1)¦Promise.reject(X)»)¦throw(X)»), where(); } catch (e) { peek(e); }¦_it.«next¦next¦return¦throw»(X).then(keep, keep)¦store.run(++tick, () => _it.next()).then(where, where)¦_it = «_g(X)¦_g([++tick])¦Object.assign(_g(X), { z: 1 })¦_g(store.run(++tick, after, 2))»¦for await (const _e of «_it¦_g(X)¦[X, store.run(++tick, after, 1)]») { peek(_e), where(); «¦if (%coin) break;¦await 0;» }¦try { await «_it.next.call({})¦({ next: _it.next }).next()»; } catch { await after(1); }»;

@@ -333,6 +333,55 @@ impl FdOp for ReadFile {
     }
 }
 
+/// For the static tier, which has jobs of its own. There are no bytes as long as the read has to wait.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl ReadFile {
+    pub(crate) fn without_engine(
+        file: PathOrFileDescriptor<'static>,
+        [offset, max_length, max_length_of_pipe]: [SizeType; 3],
+        cached_mode: bun_sys::Mode,
+    ) -> Self {
+        use crate::webcore::blob::store::StoreExt as _;
+        ReadFile {
+            store: bun_core::handle_oom(Store::init_file(file, None)),
+            cached_mode,
+            offset,
+            max_length: max_length.min(MAX_SIZE),
+            max_length_of_pipe: max_length_of_pipe.min(MAX_SIZE),
+            buffer: Vec::new(),
+            could_block: false,
+        }
+    }
+
+    #[inline(never)] // There is a large buffer on the stack.
+    pub(crate) fn begin(&mut self) -> Result<(JobFd, Option<Box<[u8]>>), Box<SystemError>> {
+        let (fd, step) = self.open()?;
+        self.until_wait(fd.get(), step).map(|bytes| (fd, bytes))
+    }
+
+    #[inline(never)]
+    pub(crate) fn go_on(&mut self, fd: Fd) -> Result<Option<Box<[u8]>>, Box<SystemError>> {
+        let step = self.step(fd, true)?;
+        self.until_wait(fd, step)
+    }
+
+    fn until_wait(
+        &mut self,
+        fd: Fd,
+        mut step: Step,
+    ) -> Result<Option<Box<[u8]>>, Box<SystemError>> {
+        loop {
+            match step {
+                Step::Done => {
+                    return Ok(Some(core::mem::take(&mut self.buffer).into_boxed_slice()));
+                }
+                Step::Wait => return Ok(None),
+                Step::Again => step = self.step(fd, false)?,
+            }
+        }
+    }
+}
+
 fn path_for_error(file: &PathOrFileDescriptor<'_>) -> BunString {
     match file {
         PathOrFileDescriptor::Path(path) => BunString::clone_utf8(path.slice()),

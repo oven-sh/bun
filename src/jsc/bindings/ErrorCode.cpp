@@ -14,6 +14,7 @@
 #include "JavaScriptCore/JSString.h"
 #include "JavaScriptCore/JSType.h"
 #include "JavaScriptCore/ProxyObject.h"
+#include "BunStaticTierLikeness.h"
 #include "JavaScriptCore/Symbol.h"
 #include "wtf/Assertions.h"
 #include "wtf/Vector.h"
@@ -590,7 +591,9 @@ static WTF::String constructorNameOf(JSC::VM& vm, JSC::JSGlobalObject* globalObj
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    object = objectThatAnswersReads(vm, globalObject, object);
+    JSValue likeness = Bun::likenessOf(globalObject, object);
+    RETURN_IF_EXCEPTION(scope, {});
+    object = objectThatAnswersReads(vm, globalObject, asObject(likeness));
     RETURN_IF_EXCEPTION(scope, {});
     if (!object)
         return {};
@@ -711,7 +714,9 @@ void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, Messa
     }
     if (cell->isCallable()) {
         builder.append("function "_s);
-        auto name = Zig::functionName(vm, cell->getObject());
+        JSValue likeness = Bun::likenessOf(globalObject, cell);
+        RETURN_IF_EXCEPTION(scope, );
+        auto name = Zig::functionName(vm, asObject(likeness));
 
         if (!name.isEmpty()) {
             builder.append(name);

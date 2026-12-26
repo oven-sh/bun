@@ -1,6 +1,6 @@
 //! <https://url.spec.whatwg.org/#url-class>
 
-use core::cell::{Ref, RefCell};
+use core::cell::{Cell, Ref, RefCell};
 
 use bun_alloc::AllocError;
 use bun_core::fmt::{ItoaBuf, itoa};
@@ -12,15 +12,43 @@ use super::{URLSearchParams, inspect};
 use crate::bindgen::{
     Error, Fillable, Fresh, JsHeap, JsLocal, JsPayload, JsScope, JsStructure, JsWrapper, Result,
 };
+use crate::event_loop::Bun__StaticTier__noteChangedText;
 use crate::generated_bindgen::domurl::{self as generated, js_URL};
 use crate::resolve_path_jsc::resolve_in_working_directory;
 use crate::virtual_machine::VirtualMachine;
 use crate::{ErrorCode, JSGlobalObject, JSObject, JSString, JSValue, JsError, JsResult};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[path = "dom_url_static_tier.rs"]
+pub mod static_tier;
+
 /// To release a string can run the finalizer of an addon, so `url` is replaced and never changed in place.
 pub struct DOMURL {
     url: RefCell<Parsed>,
     initial_cost: u16,
+    static_id: StaticId,
+}
+
+/// Zero, unless this is the copy of an object of the static tier, which has to follow its changes.
+#[derive(Default)]
+pub(super) struct StaticId(Cell<u32>);
+
+impl StaticId {
+    #[inline]
+    pub(super) fn get(&self) -> Option<u32> {
+        Some(self.0.get()).filter(|&id| id != 0)
+    }
+}
+
+/// `TextChange` of the static tier's protocol.js.
+pub(super) mod text_change {
+    pub(crate) const WHOLE: u32 = 0;
+    pub(crate) const APPEND: u32 = 1;
+    pub(crate) const DELETE: u32 = 2;
+    pub(crate) const DELETE_PAIR: u32 = 3;
+    pub(crate) const SET: u32 = 4;
+    pub(crate) const SORT: u32 = 5;
+    pub(crate) const PAIR: u32 = 7;
 }
 
 type This<'a> = JsWrapper<'a, DOMURL>;
@@ -268,6 +296,70 @@ fn set_host_and_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
     has_acceptable_host(url)
 }
 
+fn set_protocol(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    url.set_protocol(value);
+    true
+}
+
+fn set_username(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    url.set_username(value);
+    true
+}
+
+fn set_password(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    url.set_password(value);
+    true
+}
+
+fn set_hostname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
+        return false;
+    }
+    url.set_host(value);
+    has_acceptable_host(url)
+}
+
+fn set_port(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if cannot_have_credentials_or_port(url) {
+        return false;
+    }
+    (parse_port(value, url).map(|port| url.set_port(port))).is_some()
+}
+
+fn set_pathname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if url.has_opaque_path() {
+        return false;
+    }
+    url.set_pathname(value);
+    true
+}
+
+fn set_hash(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
+    if value.len == 0 {
+        url.remove_fragment_identifier();
+    } else {
+        url.set_fragment_identifier(value.substring(value.starts_with_ascii(b"#").into()));
+    }
+    true
+}
+
+fn set_search(url: &mut Parsed, value: EncodedSlice<'_>) -> core::result::Result<(), AllocError> {
+    if value.len == 0 {
+        url.remove_query();
+    } else if !value.contains_ascii(b'#') {
+        url.set_query(value);
+    } else {
+        url.set_query(WTFString::try_copy_expanding(value, b'#', b"%23")?.to_encoded_slice());
+    }
+    Ok(())
+}
+
 type Params<'a> = JsWrapper<'a, URLSearchParams>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -285,7 +377,11 @@ impl DOMURL {
     fn new(url: Parsed) -> Self {
         let initial_cost = u16::try_from(url.string().cost_during_gc()).unwrap_or(u16::MAX);
         let url = RefCell::new(url);
-        Self { url, initial_cost }
+        Self {
+            url,
+            initial_cost,
+            static_id: StaticId::default(),
+        }
     }
 
     /// With what has been done to `searchParams`.
@@ -343,6 +439,10 @@ impl DOMURL {
             .map(|it| it.payload_guard().set_search(search(&url)))
             .unzip();
         js_URL::clear_href(this);
+        if let Some(id) = self.static_id.get() {
+            let payload = core::ptr::from_ref(self).cast();
+            Bun__StaticTier__noteChangedText(payload, id, text_change::WHOLE, None, None, 0);
+        }
         heap.release((self.url.replace(url), pairs))?;
         Ok(result.unwrap_or(Ok(())))
     }
@@ -486,6 +586,25 @@ impl DOMURL {
         Ok(result.ok_or_else(|| invalid_url(heap, value, None))???)
     }
 
+    /// As that of [`URLSearchParams`].
+    pub(crate) fn repeat_change<'a>(
+        &self,
+        this: This<'a>,
+        heap: &JsHeap<'a>,
+        kind: JsLocal<'a>,
+        name: JsLocal<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        if kind.to_js().get_number() == Some(text_change::WHOLE.into())
+            && let Some(href) = name.downcast::<JSString>()
+        {
+            self.set_href(this, heap, href)?;
+            return Ok(JsLocal::UNDEFINED);
+        }
+        let params = self.get_search_params(this, heap)?.payload_guard();
+        params.repeat_change(heap, kind, name, value)
+    }
+
     pub(crate) fn get_origin<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
         self.component(this, heap, origin)
     }
@@ -504,10 +623,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            url.set_protocol(value);
-            true
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_protocol)
     }
 
     pub(crate) fn get_username<'a>(
@@ -524,13 +640,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            url.set_username(value);
-            true
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_username)
     }
 
     pub(crate) fn get_password<'a>(
@@ -547,13 +657,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            url.set_password(value);
-            true
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_password)
     }
 
     pub(crate) fn get_host<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -583,13 +687,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
-                return false;
-            }
-            url.set_host(value);
-            has_acceptable_host(url)
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_hostname)
     }
 
     pub(crate) fn get_port<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -602,12 +700,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if cannot_have_credentials_or_port(url) {
-                return false;
-            }
-            (parse_port(value, url).map(|port| url.set_port(port))).is_some()
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_port)
     }
 
     pub(crate) fn get_pathname<'a>(
@@ -624,13 +717,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if url.has_opaque_path() {
-                return false;
-            }
-            url.set_pathname(value);
-            true
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_pathname)
     }
 
     pub(crate) fn get_hash<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -643,14 +730,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Sets::OtherPart, |url, value| {
-            if value.len == 0 {
-                url.remove_fragment_identifier();
-            } else {
-                url.set_fragment_identifier(value.substring(value.starts_with_ascii(b"#").into()));
-            }
-            true
-        })
+        self.change(this, heap, value, Sets::OtherPart, set_hash)
     }
 
     pub(crate) fn get_search<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -665,14 +745,7 @@ impl DOMURL {
     ) -> Result<'a, ()> {
         let mut result = Ok(());
         self.change(this, heap, value, Sets::Query, |url, value| {
-            if value.len == 0 {
-                url.remove_query();
-            } else if !value.contains_ascii(b'#') {
-                url.set_query(value);
-            } else {
-                result = WTFString::try_copy_expanding(value, b'#', b"%23")
-                    .map(|escaped| url.set_query(escaped.to_encoded_slice()));
-            }
+            result = set_search(url, value);
             result.is_ok()
         })?;
         Ok(result?)
@@ -695,6 +768,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
     ) -> Result<'a, Params<'a>> {
         let params = URLSearchParams::from_search(search(&self.url.borrow()))?;
+        params.static_id.0.set(self.static_id.0.get());
         let params = params.into_js(this.realm(heap));
         js_URL::set_search_params(this, heap, params);
         Ok(params)

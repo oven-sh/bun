@@ -298,6 +298,15 @@ pub(crate) fn to_upper(c: u32) -> u32 {
     simple_mapping(c, Props::of(c), Kind::Upper)
 }
 
+pub(crate) fn fold(c: u32) -> u32 {
+    match c {
+        // The two with UCASE_EXC_CONDITIONAL_FOLD.
+        0x49 => 0x69,
+        0x130 => c,
+        _ => simple_mapping(c, Props::of(c), Kind::Fold),
+    }
+}
+
 /// The result of a full case mapping.
 #[derive(Clone, Copy)]
 pub(crate) enum Mapped {

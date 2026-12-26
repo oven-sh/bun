@@ -213,6 +213,8 @@ void readableStreamAddReadRequest(JSGlobalObject* globalObject, JSReadableStream
         throwOutOfMemoryError(globalObject, scope);
         return;
     }
+    if (stream->m_isStaticInput) [[unlikely]]
+        setStaticInputAwaited(stream, true);
     auto* reader = static_cast<JSReadableStreamDefaultReader*>(stream->m_reader.get());
     WTF::Locker locker { reader->cellLock() };
     reader->m_readRequests.append(WriteBarrier<JSReadRequest>(vm, reader, readRequest));
@@ -249,6 +251,8 @@ void readableStreamFulfillReadRequest(JSGlobalObject* globalObject, JSReadableSt
         WTF::Locker locker { reader->cellLock() };
         readRequest = reader->m_readRequests.takeFirst().get();
     }
+    if (stream->m_isStaticInput) [[unlikely]]
+        setStaticInputAwaited(stream, !reader->m_readRequests.isEmpty());
     if (done)
         readRequest->closeSteps(globalObject);
     else
@@ -524,6 +528,8 @@ static void releaseNativeSourceRef(JSGlobalObject* globalObject, JSReadableStrea
     auto* handle = uncheckedDowncast<WebCore::JSNativeStreamSourceAdapter>(controller->m_algorithms.algorithmContext.get())->handle();
     if (!handle)
         return;
+    if (stream->m_isStaticInput) [[unlikely]]
+        return staticInputReleased(stream);
     nativeSourceReaderReleased(handle);
     JSValue updateRef = handle->getIfPropertyExists(globalObject, builtinNames(vm).updateRefPublicName());
     RETURN_IF_EXCEPTION(scope, void());
@@ -1187,6 +1193,9 @@ JSPromise* defaultTeeCancelAlgorithm(JSGlobalObject* globalObject, JSStreamTeeSt
         RETURN_IF_EXCEPTION(scope, nullptr);
         resolvePromise(globalObject, teeState->cancelPromise(), cancelResult);
         RETURN_IF_EXCEPTION(scope, nullptr);
+    } else if (teeState->branch1()->m_isStaticBody) {
+        // It is teed even if it has arrived in full, when the clones of any other body would not wait for each other.
+        RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, JSC::jsUndefined()));
     }
     return teeState->cancelPromise();
 }
@@ -1551,6 +1560,7 @@ std::pair<JSReadableStream*, JSReadableStream*> readableStreamTee(JSGlobalObject
     uint8_t facts = stream->m_bodyFacts & (isBodyClone ? 0xff : ~0x2);
     branches.first->m_bodyFacts = facts;
     branches.second->m_bodyFacts = facts;
+    branches.first->m_isStaticBody = branches.second->m_isStaticBody = isBodyClone && stream->m_isStaticBody;
     return branches;
 }
 

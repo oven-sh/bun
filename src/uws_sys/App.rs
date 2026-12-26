@@ -149,6 +149,11 @@ impl<const SSL: bool> App<SSL> {
         c::uws_app_close_idle(&self.as_any(), i32::from(close_when_idle))
     }
 
+    /// As `close_idle_connections(true)`, but the requests that have arrived behind the current ones get answers too.
+    pub fn close_after_pipelines(&self) {
+        c::uws_app_close_after_pipelines(&self.as_any())
+    }
+
     pub fn set_flags(&self, lenient_http_flags: u8, http_allow_half_open: bool) {
         c::uws_app_set_flags(&self.as_any(), lenient_http_flags, http_allow_half_open)
     }
@@ -429,6 +434,7 @@ mod c {
     unsafe extern "C" {
         pub(super) safe fn uws_app_close(app: &AnyApp<'_>, thread_ends: i32);
         pub(super) safe fn uws_app_close_idle(app: &AnyApp<'_>, close_when_idle: i32) -> usize;
+        pub(super) safe fn uws_app_close_after_pipelines(app: &AnyApp<'_>);
         pub(super) safe fn uws_app_set_on_clienterror(
             app: &AnyRouter<'_>,
             handler: extern "C" fn(*mut c_void, &us_socket_t, u8, &UsIoVec<'_>),

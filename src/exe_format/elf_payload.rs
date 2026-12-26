@@ -9,7 +9,7 @@ use crate::elf::{
     SHF_TLS, SHT_NOBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
+    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment, remove_static_segments,
 };
 use crate::mapped_file::{ReadOnce, TemplateBytes};
 use crate::{align_up, read_struct, write_struct};
@@ -205,8 +205,9 @@ impl PayloadPlan {
 }
 
 impl<'a> ElfFile<TemplateBytes<'a>> {
-    pub fn over(data: TemplateBytes<'a>) -> Result<ElfFile<TemplateBytes<'a>>, ElfError> {
+    pub fn over(mut data: TemplateBytes<'a>) -> Result<ElfFile<TemplateBytes<'a>>, ElfError> {
         validate_elf64_le(&data)?;
+        remove_static_segments(&mut data).map_err(|_| ElfError::InvalidElfFile)?;
         Ok(ElfFile { data })
     }
 
@@ -692,7 +693,23 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         }
     }
 
+    /// Clears `embedded` of BunStaticTier.cpp, which would run the program of the replaced payload.
+    fn forget_static_image(&mut self, plan: &PayloadPlan) {
+        // In two parts, so that the name is in Bun only once.
+        let name = core::hint::black_box([&b" tier image:\0\0"[..], b"bun static"]);
+        let name = [name[1], name[0]].concat();
+        let end = usize::try_from(plan.pointer_file_offset).expect("int cast");
+        if let Some(at) = bun_core::strings::index_of(&self.data[..end], &name)
+            && let Some(offset) = self.data[at + name.len()..end].get_mut(..8)
+        {
+            offset.fill(0);
+        }
+    }
+
     fn write_payload_headers(&mut self, plan: &PayloadPlan) {
+        if plan.replaces_payload {
+            self.forget_static_image(plan);
+        }
         // Write the vaddr of the appended data at the ORIGINAL .bun section location (where BUN_COMPILED symbol points).
         if !plan.replaces_payload {
             write_u64_le(

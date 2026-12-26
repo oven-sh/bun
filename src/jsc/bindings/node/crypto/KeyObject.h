@@ -64,6 +64,14 @@ public:
         KeyEncodingContext ctx,
         ncrypto::EVPKeyPointer::AsymmetricKeyEncodingConfig& config);
 
+    struct ParseResult {
+        ncrypto::EVPKeyPointer::ParseKeyResult key;
+        // For a failure that BoringSSL has no message for.
+        ASCIILiteral failureMessage;
+    };
+    // The part of getPublicOrPrivateKey() that needs no VM.
+    static ParseResult parse(std::span<const uint8_t> keyData, WebCore::CryptoKeyType, const ncrypto::EVPKeyPointer::PrivateKeyEncodingConfig&);
+
     static KeyObject getPublicOrPrivateKey(
         JSC::JSGlobalObject* globalObject,
         JSC::ThrowScope& scope,

@@ -12,7 +12,7 @@ import { basename, delimiter, dirname, extname, relative, resolve, sep } from "n
 import { builtinUsesJson, removableFeaturesJson, trimDirectory, trimScript } from "./aot.ts";
 import { linksWithLld, type Config } from "./config.ts";
 import { assert } from "./error.ts";
-import { btiScriptPath, usesBranchProtection } from "./flags.ts";
+import { btiScriptPath, groupsRelocatedData, relocatedScriptPath, usesBranchProtection } from "./flags.ts";
 import type { BuildNode, Graph, Rule } from "./graph.ts";
 import { quote } from "./shell.ts";
 import { machoPostlinkCommand } from "./shims.ts";
@@ -576,6 +576,7 @@ export function link(n: Graph, cfg: Config, out: string, objects: string[], opts
     toolIdentityFile(cfg, "cxx"),
     ...(cfg.ld !== "" ? [toolIdentityFile(cfg, "ld")] : []),
     ...(usesBranchProtection(cfg) ? [btiScriptPath(cfg)] : []),
+    ...(groupsRelocatedData(cfg) ? [relocatedScriptPath(cfg)] : []),
     ...(opts.implicitInputs ?? []),
     ...(trimmable ? [...trimScripts(cfg), removableFeaturesJson(cfg), builtinUsesJson(cfg)] : []),
     ...lazyInputs,

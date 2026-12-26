@@ -1,4 +1,5 @@
 #include "InternalModuleRegistry.h"
+#include "BunStaticTierLikeness.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/BuiltinUtils.h>
 #include <JavaScriptCore/JSFunction.h>
@@ -380,6 +381,61 @@ Structure* InternalModuleRegistry::createStructure(VM& vm, JSGlobalObject* globa
     return Structure::create(vm, globalObject, jsNull(), TypeInfo(InternalFieldTupleType, StructureFlags), info(), 0, 0);
 }
 
+extern "C" void Bun__StaticTier__observe(JSGlobalObject*, const String& name, EncodedJSValue module, bool isNested);
+
+// Statically compiled code has its own copies of these. See MIRRORED in packages/bun-static/runtime/protocol.js.
+// Compiled modules load each other without this registry, so the ones that call them are listed too.
+static void showToStaticTier(JSGlobalObject* globalObject, InternalModuleRegistry::Field id, JSValue module, bool isNested = false)
+{
+    using enum InternalModuleRegistry::Field;
+    static constexpr std::pair<InternalModuleRegistry::Field, ASCIILiteral> names[] = {
+        { NodeNet, "net"_s },
+        { NodeTLS, "tls"_s },
+        { NodeHttp, "http"_s },
+        { NodeHttps, "https"_s },
+        { NodeHttpAgent, "_http_agent"_s },
+        { NodeHttp2, "http2"_s },
+        { NodeHttpClient, "_http_client"_s },
+        { NodeHttpServer, "_http_server"_s },
+        { NodeChildProcess, "child_process"_s },
+        { NodeCluster, "cluster"_s },
+        { NodeTLSWrap, "_tls_wrap"_s },
+        { ThirdpartyWS, "ws"_s },
+        { NodeDgram, "dgram"_s },
+        { NodeDNS, "dns"_s },
+        { NodeDNSPromises, "dns/promises"_s },
+    };
+    for (auto [other, name] : names) {
+        if (other == id)
+            Bun__StaticTier__observe(globalObject, name, JSValue::encode(module), isNested);
+    }
+}
+
+extern "C" void Bun__showLoadedModulesToStaticTier(JSGlobalObject* globalObject)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    auto* registry = defaultGlobalObject(globalObject)->internalModuleRegistry();
+    for (unsigned i = 0; i < InternalModuleRegistryConstants::moduleCount; i++) {
+        auto id = static_cast<InternalModuleRegistry::Field>(i);
+        if (JSValue module = registry->internalField(id).get(); module && module.isObject())
+            showToStaticTier(globalObject, id, module);
+        RETURN_IF_EXCEPTION(scope, );
+    }
+}
+
+// See NETWORK_SYMBOLS in packages/bun-static/runtime/engine.js.
+extern "C" EncodedJSValue Bun__networkSymbolForStaticTier(JSGlobalObject* globalObject, const String& name)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    using enum InternalModuleRegistry::Field;
+    JSValue module = DeclaredModuleLoad::requireAsTextWould(defaultGlobalObject(globalObject), name == "kDestroyOnRead"_s ? InternalNetSymbols : InternalHttp);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue symbol = module.isObject() && !name.isEmpty() ? asObject(module)->get(globalObject, Identifier::fromString(vm, name)) : jsUndefined();
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(symbol.isSymbol() ? symbol : jsUndefined());
+}
+
 JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, Field id)
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -391,6 +447,8 @@ JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, 
         internalField(id).set(vm, this, value);
         if (vm.hasCompiledCode()) [[unlikely]]
             JSC::AOT::hostDidLoadBuiltinModule(globalObject, id, value);
+        showToStaticTier(globalObject, id, value);
+        RETURN_IF_EXCEPTION(throwScope, {});
     }
     return value;
 }
@@ -451,6 +509,8 @@ JSValue DeclaredModuleLoad::requireNamedAtRunTime(Zig::GlobalObject* globalObjec
         }
     }
     JSValue module = requireField(globalObject, field);
+    if (module && id < InternalModuleRegistryConstants::moduleCount && Bun__StaticTier__isRunning()) [[unlikely]]
+        Bun__StaticTier__noteModule(JSValue::encode(module), String::fromUTF8(publicModuleName(id)));
     if (module && globalObject->vm().hasCompiledCode()) [[unlikely]]
         JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
     return module;
@@ -459,6 +519,20 @@ JSValue DeclaredModuleLoad::requireNamedAtRunTime(Zig::GlobalObject* globalObjec
 JSValue DeclaredModuleLoad::requireForCommandLine(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
 {
     return requireField(globalObject, field);
+}
+
+// Where the text of a module may run, the compiler expects it to load any other, so nothing has to be declared. Elsewhere this returns undefined.
+JSValue DeclaredModuleLoad::requireAsTextWould(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
+{
+    bool hasCompiledCode = globalObject->vm().hasCompiledCode();
+    if (hasCompiledCode && JSC::AOT::rejectsLibrarySource(globalObject))
+        return jsUndefined();
+    if (JSC::isFeatureRemoved(Bun::Feature::RuntimeTranspiler) && !(hasCompiledCode && JSC::AOT::hasBuiltinModule(globalObject, field)))
+        return jsUndefined();
+    JSValue module = requireField(globalObject, field);
+    if (module && hasCompiledCode)
+        JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
+    return module;
 }
 
 #include "InternalModuleRegistry+createInternalModuleById.h"
@@ -476,6 +550,8 @@ JSC_DEFINE_HOST_FUNCTION(InternalModuleRegistry::jsCreateInternalModuleById, (JS
     auto mod = registry->createInternalModuleById(lexicalGlobalObject, vm, static_cast<Field>(id));
     RETURN_IF_EXCEPTION(throwScope, {});
     registry->internalField(static_cast<Field>(id)).set(vm, registry, mod);
+    showToStaticTier(lexicalGlobalObject, static_cast<Field>(id), mod, true);
+    RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(mod);
 }
 

@@ -295,10 +295,62 @@ std::optional<ncrypto::EVPKeyPointer::PKEncodingType> parseKeyType(JSC::JSGlobal
     return std::nullopt;
 }
 
-JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, uint32_t err, const char* message)
+// Build "ERR_OSSL_<LIB>_THIS_ERROR" like Node's error::Decorate (crypto_util.cc);
+// the SSL library drops the OSSL_ prefix. Node uppercases and replaces spaces with
+// underscores: most BoringSSL reason strings are already macro names, but compound
+// ones like "ASN.1 encoding routines" (a library name forwarded as a PEM reason) are
+// not, and Node's test-tls-set-default-ca-certificates-recovery pins the underscored
+// form for the BoringSSL case.
+static String cryptoErrorCode(uint32_t err, const String& reasonString)
 {
-    JSC::VM& vm = globalObject->vm();
+    String upperReason = makeStringByReplacingAll(reasonString.convertToASCIIUppercase(), ' ', '_');
 
+    int errLib = ERR_GET_LIB(err);
+    ASCIILiteral lib = ""_s;
+    switch (errLib) {
+#define BUN_OSSL_LIB_CASE(name) \
+    case ERR_LIB_##name:        \
+        lib = #name "_"_s;      \
+        break;
+        BUN_OSSL_LIB_CASE(SYS)
+        BUN_OSSL_LIB_CASE(BN)
+        BUN_OSSL_LIB_CASE(RSA)
+        BUN_OSSL_LIB_CASE(DH)
+        BUN_OSSL_LIB_CASE(EVP)
+        BUN_OSSL_LIB_CASE(BUF)
+        BUN_OSSL_LIB_CASE(OBJ)
+        BUN_OSSL_LIB_CASE(PEM)
+        BUN_OSSL_LIB_CASE(DSA)
+        BUN_OSSL_LIB_CASE(X509)
+        BUN_OSSL_LIB_CASE(ASN1)
+        BUN_OSSL_LIB_CASE(CONF)
+        BUN_OSSL_LIB_CASE(CRYPTO)
+        BUN_OSSL_LIB_CASE(EC)
+        BUN_OSSL_LIB_CASE(SSL)
+        BUN_OSSL_LIB_CASE(BIO)
+        BUN_OSSL_LIB_CASE(PKCS7)
+        BUN_OSSL_LIB_CASE(X509V3)
+        BUN_OSSL_LIB_CASE(RAND)
+        BUN_OSSL_LIB_CASE(ENGINE)
+        BUN_OSSL_LIB_CASE(OCSP)
+        BUN_OSSL_LIB_CASE(UI)
+        BUN_OSSL_LIB_CASE(COMP)
+        BUN_OSSL_LIB_CASE(ECDSA)
+        BUN_OSSL_LIB_CASE(ECDH)
+        BUN_OSSL_LIB_CASE(CMS)
+        BUN_OSSL_LIB_CASE(HMAC)
+        BUN_OSSL_LIB_CASE(USER)
+#undef BUN_OSSL_LIB_CASE
+    default:
+        break;
+    }
+
+    ASCIILiteral prefix = errLib == ERR_LIB_SSL ? ""_s : "OSSL_"_s;
+    return makeString("ERR_"_s, prefix, lib, upperReason);
+}
+
+CryptoErrorDetails describeCryptoError(uint32_t err, const char* message)
+{
     // Format OpenSSL error message if err is provided
     char message_buffer[128] = { 0 };
     if (err != 0 || message == nullptr) {
@@ -306,29 +358,49 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
         message = message_buffer;
     }
 
-    WTF::String errorMessage = WTF::String::fromUTF8(message);
-
-    // Create error object with the message
-    JSC::JSObject* errorObject = createError(globalObject, errorMessage);
-
-    PutPropertySlot messageSlot(errorObject, false);
-    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, errorMessage), messageSlot);
-    RETURN_IF_EXCEPTION(scope, {});
+    CryptoErrorDetails details;
+    details.message = WTF::String::fromUTF8(message);
 
     // Without a code from the caller, the oldest entry describes the error, like Node's CryptoErrorStore::ToException.
     if (err == 0)
         err = ERR_peek_error();
 
-    // Captures (and drains) the queue on construction.
-    ncrypto::CryptoErrorList errorStack;
+    // Captures (and drains) the queue. Most recent error first, like Node's CryptoErrorStore::Capture.
+    for (const WTF::String& error : ncrypto::CryptoErrorList())
+        details.stack.append(error);
 
-    if (errorStack.size() > 0) {
+    if (err == 0)
+        return details;
+
+    if (const char* lib = ERR_lib_error_string(err))
+        details.library = WTF::String::fromUTF8(lib);
+    if (const char* func = ERR_func_error_string(err))
+        details.function = WTF::String::fromUTF8(func);
+    if (const char* reason = ERR_reason_error_string(err)) {
+        details.reason = WTF::String::fromUTF8(reason);
+        details.code = cryptoErrorCode(err, details.reason);
+    }
+    return details;
+}
+
+JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, uint32_t err, const char* message)
+{
+    JSC::VM& vm = globalObject->vm();
+    auto details = describeCryptoError(err, message);
+
+    // Create error object with the message
+    JSC::JSObject* errorObject = createError(globalObject, details.message);
+
+    PutPropertySlot messageSlot(errorObject, false);
+    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, details.message), messageSlot);
+    RETURN_IF_EXCEPTION(scope, {});
+
+    if (!details.stack.isEmpty()) {
         PutPropertySlot stackSlot(errorObject, false);
-        auto arr = JSC::constructEmptyArray(globalObject, nullptr, errorStack.size());
+        auto arr = JSC::constructEmptyArray(globalObject, nullptr, details.stack.size());
         RETURN_IF_EXCEPTION(scope, {});
-        // Most recent error first, like Node's CryptoErrorStore::Capture.
         unsigned i = 0;
-        for (const WTF::String& error : errorStack) {
+        for (const WTF::String& error : details.stack) {
             arr->putDirectIndex(globalObject, i++, jsString(vm, error));
             RETURN_IF_EXCEPTION(scope, {});
         }
@@ -337,92 +409,18 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
     }
 
     // If there's an OpenSSL error code, decorate the error object with additional info
-    if (err != 0) {
-        // Get library, function and reason strings from OpenSSL
-        const char* lib = ERR_lib_error_string(err);
-        const char* func = ERR_func_error_string(err);
-        const char* reason = ERR_reason_error_string(err);
-
-        // Add library info if available
-        if (lib) {
-            WTF::String libString = WTF::String::fromUTF8(lib);
-            PutPropertySlot slot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "library"_s), jsString(vm, libString), slot);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
-
-        // Add function info if available
-        if (func) {
-            WTF::String funcString = WTF::String::fromUTF8(func);
-            PutPropertySlot slot(errorObject, false);
-
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "function"_s), jsString(vm, funcString), slot);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
-
-        // Add reason info if available
-        if (reason) {
-            WTF::String reasonString = WTF::String::fromUTF8(reason);
-            PutPropertySlot reasonSlot(errorObject, false);
-
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "reason"_s), jsString(vm, reasonString), reasonSlot);
-            RETURN_IF_EXCEPTION(scope, {});
-
-            // Build "ERR_OSSL_<LIB>_THIS_ERROR" like Node's error::Decorate (crypto_util.cc);
-            // the SSL library drops the OSSL_ prefix. Node uppercases and replaces spaces with
-            // underscores: most BoringSSL reason strings are already macro names, but compound
-            // ones like "ASN.1 encoding routines" (a library name forwarded as a PEM reason) are
-            // not, and Node's test-tls-set-default-ca-certificates-recovery pins the underscored
-            // form for the BoringSSL case.
-            String upperReason = makeStringByReplacingAll(reasonString.convertToASCIIUppercase(), ' ', '_');
-
-            int errLib = ERR_GET_LIB(err);
-            ASCIILiteral lib = ""_s;
-            switch (errLib) {
-#define BUN_OSSL_LIB_CASE(name) \
-    case ERR_LIB_##name:        \
-        lib = #name "_"_s;      \
-        break;
-                BUN_OSSL_LIB_CASE(SYS)
-                BUN_OSSL_LIB_CASE(BN)
-                BUN_OSSL_LIB_CASE(RSA)
-                BUN_OSSL_LIB_CASE(DH)
-                BUN_OSSL_LIB_CASE(EVP)
-                BUN_OSSL_LIB_CASE(BUF)
-                BUN_OSSL_LIB_CASE(OBJ)
-                BUN_OSSL_LIB_CASE(PEM)
-                BUN_OSSL_LIB_CASE(DSA)
-                BUN_OSSL_LIB_CASE(X509)
-                BUN_OSSL_LIB_CASE(ASN1)
-                BUN_OSSL_LIB_CASE(CONF)
-                BUN_OSSL_LIB_CASE(CRYPTO)
-                BUN_OSSL_LIB_CASE(EC)
-                BUN_OSSL_LIB_CASE(SSL)
-                BUN_OSSL_LIB_CASE(BIO)
-                BUN_OSSL_LIB_CASE(PKCS7)
-                BUN_OSSL_LIB_CASE(X509V3)
-                BUN_OSSL_LIB_CASE(RAND)
-                BUN_OSSL_LIB_CASE(ENGINE)
-                BUN_OSSL_LIB_CASE(OCSP)
-                BUN_OSSL_LIB_CASE(UI)
-                BUN_OSSL_LIB_CASE(COMP)
-                BUN_OSSL_LIB_CASE(ECDSA)
-                BUN_OSSL_LIB_CASE(ECDH)
-                BUN_OSSL_LIB_CASE(CMS)
-                BUN_OSSL_LIB_CASE(HMAC)
-                BUN_OSSL_LIB_CASE(USER)
-#undef BUN_OSSL_LIB_CASE
-            default:
-                break;
-            }
-
-            ASCIILiteral prefix = errLib == ERR_LIB_SSL ? ""_s : "OSSL_"_s;
-            String code = makeString("ERR_"_s, prefix, lib, upperReason);
-
-            PutPropertySlot codeSlot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "code"_s), jsString(vm, code), codeSlot);
-            RETURN_IF_EXCEPTION(scope, {});
-        }
+    const std::pair<ASCIILiteral, const WTF::String&> decorations[] = {
+        { "library"_s, details.library },
+        { "function"_s, details.function },
+        { "reason"_s, details.reason },
+        { "code"_s, details.code },
+    };
+    for (auto& [name, value] : decorations) {
+        if (value.isNull())
+            continue;
+        PutPropertySlot slot(errorObject, false);
+        errorObject->put(errorObject, globalObject, Identifier::fromString(vm, name), jsString(vm, value), slot);
+        RETURN_IF_EXCEPTION(scope, {});
     }
 
     return errorObject;

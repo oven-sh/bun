@@ -44,6 +44,7 @@ impl bun_jsc::JsClass for Request {
     }
     fn from_js_direct(value: &JSValue) -> Option<bun_jsc::WrapperGuard<'_, Self>> {
         js::from_js_direct(value)
+            .or_else(|| super::is_pristine_in_static_tier(*value).then(|| js::from_js(value))?)
     }
     fn to_js(self, global: &JSGlobalObject) -> JSValue {
         RefPtr::new(self).to_js(global)
@@ -61,7 +62,7 @@ impl bun_jsc::JsClass for Request {
 pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
-    headers: OnceCell<HeadersRef>,
+    pub(super) headers: OnceCell<HeadersRef>,
     // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
     // `Arc` of an opaque ZST is meaningless (its payload address is not the
     // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
@@ -592,7 +593,7 @@ impl Request {
         self.flags.scheme.url_prefix()
     }
 
-    fn request_target_path(target: &[u8]) -> Cow<'_, [u8]> {
+    pub(crate) fn request_target_path(target: &[u8]) -> Cow<'_, [u8]> {
         let scheme_len = if strings::has_prefix_case_insensitive(target, b"https://") {
             b"https://".len()
         } else if strings::has_prefix_case_insensitive(target, b"http://") {
@@ -747,7 +748,7 @@ impl Request {
 }
 
 /// Whether the URL parser is known to leave the host of an `http` or `https` URL as it is: names in lowercase letters and IPv4 addresses.
-fn is_canonical_host(host: &[u8], default_port: u16) -> bool {
+pub(crate) fn is_canonical_host(host: &[u8], default_port: u16) -> bool {
     let (name, port) = match strings::index_of_char(host, b':') {
         Some(colon) => (&host[..colon as usize], Some(&host[colon as usize + 1..])),
         None => (host, None),
@@ -811,7 +812,7 @@ fn is_canonical_ipv4_address(name: &[u8]) -> bool {
 }
 
 /// Whether the URL parser is known to leave `target`, which begins with a `/`, as it is.
-fn is_canonical_target(target: &[u8]) -> bool {
+pub(crate) fn is_canonical_target(target: &[u8]) -> bool {
     let mut previous = 0;
     let mut is_query = false;
     target.iter().all(|&byte| {

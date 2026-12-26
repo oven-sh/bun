@@ -1063,7 +1063,7 @@ extern "C" fn napi_get_prototype(
     }
 
     // Like V8's Object::GetPrototype: a Proxy yields null and its trap never runs.
-    if object.js_type() == jsc::JSType::ProxyObject {
+    if object.js_type() == jsc::JSType::ProxyObject && !object.is_static_tier_wrapper() {
         result.set(env, JSValue::NULL);
         return env.ok();
     }

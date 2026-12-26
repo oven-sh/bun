@@ -523,6 +523,12 @@ impl HeadersRef {
         js_Headers::has_original_iterator(headers).then(|| headers.payload_guard().list.clone())
     }
 
+    /// The list of any `Headers`.
+    pub fn cast(global: &JSGlobalObject, value: JSValue) -> Option<Self> {
+        let headers = JsLocal::new(JsHeap::from_global(global), value).as_wrapper::<Headers>()?;
+        Some(headers.payload_guard().list.clone())
+    }
+
     /// A new object, which shares the list.
     pub fn to_js(&self, global: &JSGlobalObject) -> JSValue {
         let is_shared = self.ref_count.get() > 1;

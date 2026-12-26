@@ -1,0 +1,38 @@
+# The exceptions of truncations.ts: a file, and functions in it.
+
+# These do not run with an upper heap.
+dangling.h *
+doubts.h *
+inspector.h *
+moving.h *
+tour.h *
+tracing.h drain_as list_storage mark_at
+
+# Nor does a build.
+boxes.h part_frame
+census.h *
+prebuilt.h *
+tracing.h search_run
+zones.h *
+
+# They test the address, or whether there is an upper heap.
+bridge.h find_constant
+dynamic.h get_slowly remember_read
+idle.h walk
+mortal.h reach
+services.h host_lacks_global
+tracing.h each_pointee flush_upper scan_elements
+
+# It is in the executable, the code or the image, or behind that.
+evaluator.h describe_forms
+frames.h dyn_frames
+parts.h hand_over
+rosters.h has_own_keys watched_member
+symbols.h note_used_symbols
+tracing.h mark_fixed_objects
+
+# It is a count, a hash, or flags.
+builtins.h bind_any spread_again
+idle.h leave_remains
+object.h listed_flags
+trays.h keys_after

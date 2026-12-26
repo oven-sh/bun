@@ -333,6 +333,10 @@ void Held::didGarbageCollect(JSC::CollectionScope scope) {
   old = all.size(), has_collected = true, has_collected_fully |= scope == JSC::CollectionScope::Full, BRIDGE.tried_wrappers = BRIDGE.young_wrappers.size();
 }
 
+// Whether the next collection that the engine begins would be full. It never begins one while joint ones keep coming first.
+B is_full_due(JSC::Heap&);
+template<auto member> struct FullDue { friend B is_full_due(JSC::Heap& heap) { return heap.*member; } };
+template struct FullDue<&JSC::Heap::m_shouldDoFullCollection>;
 static B can_engine_collect(void) {
   auto& vm = BRIDGE.realm->vm();
   // A message that is being read may point at the engine's bytes.
@@ -358,6 +362,7 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost)) joint.extent = OLD_IN_ENGINE;
   if (joint.go_on = &go_on; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
+    if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
     // Later, it could mark a handle whose object has gone.
     sift(), joint.answer(m);

@@ -1015,6 +1015,8 @@ static B earns_list(u32 hash, u32 price) {
 // This does not collect, as no change to a key does.
 RARE P hold_list(const Body* b, HeldList held, Property changed) {
   u32 count = std::max(SHAPE(b)->count, held.position + 1);
+  // Only a list of its own is ever rid of its gaps.
+  if (count > SHAPE(b)->count && std::ranges::count_if(std::span(PROPERTIES(SHAPE(b)), count - 1), [](Property p) { return !p.key; }) > 4 + count / 8) return 0;
   u64 bytes = 48ul * count;
   for (auto [key, _] : std::span(PROPERTIES(SHAPE(b)), SHAPE(b)->count))
     if (P text = R_P(key); key_on_heap(key) && TAG(text) == STRING_TAG)

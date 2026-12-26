@@ -139,6 +139,7 @@ RARE void collect_engine_too(void) {
   B was_pressed = std::exchange(is_pressed, false), has_collected = collect_both();
   if (is_pressed = was_pressed; has_collected) collected_too_at = collections, review_engine_pressure();
 }
+#include "ration.h"
 // After the collection.
 RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
@@ -146,6 +147,7 @@ RARE void end_pressure(void) {
   rest_tracing(), mi_on_thread_idle();
   auto level = give_back(0, true);
   if (is_in_malloc) known_level = level;
+  else own_after_relief = level.own, is_over_ration = false;
   least_own = i64_min(least_own, level.own);
   is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_credit(level, 0);
 }
@@ -249,6 +251,7 @@ static void sys_wipe(void);
 static f64 sys_lull(void) {
   InHeap in_heap;
   NO_ROOT f64 wait;
+  if (watch_paging(); UNLIKELY(is_over_ration) && !has_finished) relieve_for_clients(), is_over_ration = false;
   wait = collect_by_clock();
   return std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
 }

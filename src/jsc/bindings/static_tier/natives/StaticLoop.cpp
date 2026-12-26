@@ -539,6 +539,13 @@ bool hasServer()
         || isServing() || (!ownListeners().empty() && clients && !clients->isEmpty());
 }
 
+// Whether that is what keeps the process running.
+bool isHeldByServer()
+{
+    return getenv("NODE_UNIQUE_ID") || std::ranges::any_of(ownListeners(), &Listener::isHeld)
+        || someListener(loopOfEngine, [](auto& listener) { return Bun__StaticTier__isHeld(&listener, listener.accept_kind, listener.accept_group->ext); });
+}
+
 // In the data of a descriptor that does not block, and whose callback may find that it has no input after all.
 constexpr uint64_t takesStaleInput = 1ull << 32;
 

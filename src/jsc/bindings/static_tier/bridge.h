@@ -1045,7 +1045,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     RETURN_IF_EXCEPTION(scope, );
   }
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);
-  if (BRIDGE.turns % 16 == 0) watch_memory();
+  if (BRIDGE.turns % 16 == 0) watch_memory(), watch_paging();
   if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
   if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());

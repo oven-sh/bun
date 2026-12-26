@@ -240,6 +240,9 @@ void noteComing(int64_t bytes);
 inline int64_t sharedBytes;
 // Whether addresses or data have a limit. See lean.h.
 inline bool isLimited;
+int64_t ownBytes();
+// Those of files that are resident, and those that are swapped out.
+std::pair<int64_t, int64_t> pagedBytes();
 // Whether it is time to measure again.
 bool isStale();
 // Far beyond the limit, that is evidently none.
@@ -275,6 +278,7 @@ void reviewAdmission();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
+bool isHeldByServer();
 // Whether the files that threads read could pile up. That includes a server that is new, or whose clients are silent.
 bool hasServer();
 // How many calls on files are on their way, outside servers.

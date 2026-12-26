@@ -97,12 +97,17 @@ static struct {
 } limit;
 
 // Without the pages of files, which the kernel can drop. It is 0 if unknown.
-static int64_t ownBytes()
+int64_t ownBytes()
 {
     Report pages("/proc/self/statm");
     const char* at = pages.after(" ");
     int64_t resident = Report::take(at);
     return (resident - Report::take(at)) * pageSize() + sharedBytes;
+}
+std::pair<int64_t, int64_t> pagedBytes()
+{
+    Report status("/proc/self/status");
+    return { status.number("\nRssFile:\t") << 10, status.number("\nVmSwap:\t") << 10 };
 }
 NEVER_INLINE static int64_t kernelBytes(const char* group) { return Report(group, "/memory.kmem.usage_in_bytes").number(); }
 // What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.

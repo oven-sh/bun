@@ -1613,7 +1613,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   // What waits for calls on files would be marked again and again, while their results die at once.
-  if (i64 least = i64_min(i64_max(Natives::Loop::pacedJobs * 8192l, std::exchange(joint_allowance, 0)), i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
+  if (i64 least = i64_min(i64_max(Natives::Loop::pacedJobs * 8192l, std::exchange(joint_allowance, 0)), i64_min(rationed(6 << 20), room / 16)); least > allowance && !STRESSING) allowance = least;
   if (HAS_PARTS && upper_size && !m.is_young()) is_move_overdue = !(m.reason & MOVING) && is_upper_move_due();
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);

@@ -561,6 +561,10 @@ static B has_leisure;
 static i64 haste;
 // Each collection goes through all pages, also if a few long strings have had most of them.
 static i64 least_allowance;
+// How many bytes of garbage the process has room for beside its code, or 0 if that is not known to be short. See ration.h.
+NO_ROOT i64 ration;
+INLINE i64 rationed(i64 bytes) { return UNLIKELY(ration) ? i64_min(bytes, ration / 2) : bytes; }
+INLINE void watch_paging(void);
 INLINE i64 bulk_budget(void) { return i64_max(((512 << 10) + (headroom + haste) / 8) >> has_leisure, least_allowance); }
 // Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
 NO_ROOT B has_little_memory;

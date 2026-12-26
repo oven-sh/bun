@@ -96,7 +96,7 @@ static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
   choose_thrift(took, gap);
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
-  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, 8 << 20)) : took * 12 > gap ? haste - haste / 16 : haste / 2;
+  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, rationed(8 << 20))) : took * 12 > gap ? haste - haste / 16 : haste / 2;
 }
 // Before each collection, when the fewest pages are free. Those that stay free for many, up to a full one, are given back.
 static void purge_unneeded(MonotonicTime now, u32 reason) {

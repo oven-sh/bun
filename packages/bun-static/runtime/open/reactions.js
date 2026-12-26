@@ -83,7 +83,7 @@ function reactByArriving(gathering, at, fails, value) {
 /** One that has marks is a record, which nothing but these functions may look at. */
 function callJob(job) {
   "use inline";
-  !$c_dyn_job_marks(job) ? job() : __inParts ? $c_dyn_react(job) : runRecord(job);
+  typeof job === "function" ? job() : __inParts ? $c_dyn_react(job) : runRecord(job);
 }
 /** As `dyn_react`. */
 function runRecord(job) {

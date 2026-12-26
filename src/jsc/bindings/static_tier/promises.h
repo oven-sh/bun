@@ -174,8 +174,8 @@ template<auto queue = queue_job> INLINE V conclude(V promise, u32 outcome, V val
 
 // Subscribing
 
-template<auto queue> INLINE void subscribe_to_vacant(V promise, Reaction r) {
-  is_fulfilled(promise) ? add_marks(promise, IS_HANDLED), queue(job_for(r, IS_FULFILLED, PROMISED(promise))) : set_own_reaction(promise, r, IS_HANDLED);
+INLINE void subscribe_to_vacant(V promise, Reaction r) {
+  is_fulfilled(promise) ? add_marks(promise, IS_HANDLED), queue_job(job_for(r, IS_FULFILLED, PROMISED(promise))) : set_own_reaction(promise, r, IS_HANDLED);
 }
 INLINE void add_to_ring(V promise, Reaction r) {
   V last = ring_of(promise), first = RECORDED(last, REACTION_LINK);
@@ -217,9 +217,15 @@ static void dyn_make_promise(P o, P model) {
   for (u32 n = 0; n < count; n++) SLOT(b, n) = 0;
   set_shape(b, body_of(model)->shape), add_marks(P_V(o), IS_PENDING);
 }
-static void dyn_settle(V promise, u64 fails, V value) { conclude(promise_only(promise), fails ? IS_REJECTED : IS_FULFILLED, value); }
+static void pass_context_to_first(V promise);
+INLINE void pass_context_behind(V promise) { if (kind_of_reaction(promise) && program.has_system) pass_context_to_first(promise); }
+OUTLINE void settle_in_context(V promise, u64 fails, V value) { pass_context_to_first(promise), conclude(promise, fails ? IS_REJECTED : IS_FULFILLED, value); }
+static void dyn_settle(V promise, u64 fails, V value) {
+  if (kind_of_reaction(promise_only(promise)) && program.has_system) TAIL settle_in_context(promise, fails, value);
+  conclude(promise, fails ? IS_REJECTED : IS_FULFILLED, value);
+}
 INLINE B handle_with(V promise, Reaction r) {
-  if (is_vacant(promise_only(promise))) return subscribe_to_vacant<queue_job>(promise, r), false;
+  if (is_vacant(promise_only(promise))) return subscribe_to_vacant(promise, r), false;
   return add_marks(promise, IS_HANDLED), add_reaction(promise, r.kind, r.target, r.detail);
 }
 static B dyn_subscribe(V promise, V f) { return handle_with(promise, { CALLS, f, 0 }); }

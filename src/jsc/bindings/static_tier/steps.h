@@ -561,7 +561,8 @@ INLINE u64 state_of_engine(void) { return UNLIKELY(is_connected()) ? (u64)BRIDGE
 INLINE B may_run_jobs(void) { return job_loop.job && job_loop.engine == state_of_engine() && !(job_loop.stops_at_tick && LEN(R_P(parts.ticks))); }
 static void dyn_stop_jobs(void) { job_loop.engine = 2; }
 static void dyn_react(V record);
-static void dyn_run_jobs(u64 stops_at_tick) {
+// This and `part_await` are aligned for the same reason as `frames_capture`.
+[[gnu::aligned(32)]] static void dyn_run_jobs(u64 stops_at_tick) {
   P jobs = R_P(parts.jobs);
   job_loop = { 0, state_of_engine(), !!stops_at_tick };
   // One comparison finds a function, with enough stack to call it.
@@ -660,14 +661,13 @@ INLINE void subscribe_behind(V promise, u32 kind, V target, V detail) {
 }
 OUTLINE void subscribe_again(V promise, u32 kind, V target, V detail) { subscribe_behind(promise, kind, target, detail); }
 OUTLINE void call_behind(V promise, V f) { subscribe_behind(promise, CALLS, f, 0); }
-INLINE void subscribe_with(V promise, Reaction r) { is_vacant(promise) ? subscribe_to_vacant<queue_job>(promise, r) : subscribe_again(promise, r.kind, r.target, r.detail); }
-static void subscribe(V promise, V f) { is_vacant(promise) ? subscribe_to_vacant<queue_job>(promise, { CALLS, f, 0 }) : call_behind(promise, f); }
+INLINE void subscribe_with(V promise, Reaction r) { is_vacant(promise) ? subscribe_to_vacant(promise, r) : subscribe_again(promise, r.kind, r.target, r.detail); }
+static void subscribe(V promise, V f) { is_vacant(promise) ? subscribe_to_vacant(promise, { CALLS, f, 0 }) : call_behind(promise, f); }
 static V fulfill(V promise, V value) { return conclude(promise, IS_FULFILLED, value); }
 template<auto read = look> INLINE B has_no_then(V v) {
   return !is_tagged(v, OBJECT_TAG, BYTES_TAG) || (BODY(v)->shape != shapes.promise && !read(v, parts.then_key) && !is_promise(v));
 }
 SHORTCUT(new_promise) { return new_promise(); }
-static void dyn_pass_context(V promise);
 // The prelude gives an error of the system library the frames of those that await it. Such an error has a code.
 INLINE B is_usual_reason(V v) { return is_object(v) ? !(dyn_state(v) & EXOTIC) && shape_find(shape_of(V_P(v)), parts.code_key) < 0 : !host_is_stopping(); }
 // As "keepRejectionContext" of the prelude, to which a context of the engine's is left.
@@ -680,7 +680,7 @@ SHORTCUT(reject_promise) {
   NEED(has_shape(a, shapes.promise) && is_usual_reason(b) && can_keep_context());
   if (!(marks_of(a) & IS_HANDLED)) keep_rejection_context(a);
   if (!handling_of(a)) part_push(parts.rejections, a);
-  return dyn_pass_context(a), conclude(a, IS_REJECTED, b);
+  return pass_context_behind(a), conclude(a, IS_REJECTED, b);
 }
 INLINE void resolve_or_reject(V promise, V value, B fails) { call<2>(fails ? parts.helpers[REJECT] : parts.resolve_promise, 0, promise, value); }
 
@@ -742,7 +742,7 @@ OUTLINE void react_by_following(V job) {
     if (takes_handler_quietly(value) || (helper(NOTE_HANDLER, value), !*throwing)) subscribe_with(value, { FOLLOWS, sink, 0 });
   } else if (is_rejected(job)) resolve_or_reject(dyn_promise_for(sink), value, true);
   else if (is_frame(sink)) pass_context(sink), hand_over(sink, value);
-  else if (has_shape(sink, shapes.promise)) dyn_pass_context(sink), fulfill(sink, value);
+  else if (has_shape(sink, shapes.promise)) pass_context_behind(sink), fulfill(sink, value);
   else helper(FULFILL, sink, value);
   drop_reaction(job);
 }
@@ -943,17 +943,23 @@ COUNTED(await_step, V frame, V value, V is_direct) {
 }
 // The usual cases of those.
 INLINE B awaits_quickly(V frame, V value, u32 place) {
-  if (value == frame && AWAITS_AT(frame) == IS_CALLING) AWAITS_AT(frame) = place;
-  else if (!has_room_for_job() || UNLIKELY(!program.has_system)) return false;
-  else if (value == frame) {
-    if (UNLIKELY(AWAITS_AT(frame) == HAS_PROMISE)) return false;
-    append_job(frame);
-  } else if (is_surely_plain(value) && is_vacant(value)) AWAITS_AT(frame) = place, OF_RUNNING(frame, FRAME_VALUE) = value, subscribe_to_vacant<append_job>(value, { CALLS, frame, 0 });
-  else if (has_no_then<glance>(value)) AWAITS_AT(frame) = HAS_VALUE, OF_RUNNING(frame, FRAME_VALUE) = value, append_job(frame);
+  auto can_queue = [] { return has_room_for_job() && LIKELY(program.has_system); };
+  auto wait_at = [&](u32 at) { AWAITS_AT(frame) = at, OF_RUNNING(frame, FRAME_VALUE) = value; };
+  if (value == frame) {
+    if (AWAITS_AT(frame) == IS_CALLING) AWAITS_AT(frame) = place;
+    else if (can_queue() && LIKELY(AWAITS_AT(frame) != HAS_PROMISE)) append_job(frame);
+    else return false;
+  } else if (!can_queue()) return false;
+  else if (is_surely_plain(value)) {
+    if (is_fulfilled(value)) append_job(frame), add_marks(value, IS_HANDLED);
+    else if (is_vacant(value)) set_own_reaction(value, { CALLS, frame, 0 }, IS_HANDLED);
+    else return false;
+    wait_at(place);
+  } else if (has_no_then<glance>(value)) append_job(frame), wait_at(HAS_VALUE);
   else return false;
   return OF_RUNNING(frame, FRAME_RESULT) = context_handle, true;
 }
-static V part_await(V frame, V value) {
+[[gnu::aligned(32)]] static V part_await(V frame, V value) {
   if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0)))) return 0;
   TAIL counted<await_counted>(frame, value);
 }
@@ -961,8 +967,8 @@ static V part_await_step(V frame, V value, V is_direct) {
   if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0) | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
   TAIL counted<await_step_counted>(frame, value, is_direct);
 }
-static void dyn_pass_context(V promise) {
-  V frame = program.has_system && is_promise(promise) && first_reaction(promise).kind == CALLS ? first_reaction(promise).target : 0;
+static void pass_context_to_first(V promise) {
+  V frame = LIKELY(kind_of_reaction(promise) == CALLS) ? +PROMISED(promise) : first_reaction(promise).kind == CALLS ? first_reaction(promise).target : 0;
   if (is_tagged(frame, FUNCTION_TAG, FUNCTION_TAG) && INFO(frame)->to && INFO(frame)->captures > FRAME_VALUE && CAPTURE(frame, FRAME_VALUE) == promise) pass_context(frame);
 }
 OUTLINE V ready_value(V, V value, V) { return can_subscribe(value) ? is_fulfilled(value) ? +PROMISED(value) : HOLE : has_no_then(value) ? value : HOLE; }
@@ -1126,7 +1132,7 @@ INLINE B has_one_request(V g) {
 static void give_step(V sink, V value, B is_done) {
   B is_item = is_frame(sink) && CAPTURE(sink, FRAME_VALUE) == TAKES_ITEM && !is_done;
   if (!is_item) value = step_result(value, is_done);
-  is_frame(sink) ? (pass_context(sink), hand_over(sink, value, is_item ? HAS_ITEM : HAS_VALUE)) : (dyn_pass_context(sink), fulfill(sink, value));
+  is_frame(sink) ? (pass_context(sink), hand_over(sink, value, is_item ? HAS_ITEM : HAS_VALUE)) : (pass_context_behind(sink), fulfill(sink, value));
 }
 INLINE V answer_request(V g, V value, B is_done) {
   V sink = FIELD(g, ASYNC_PROMISE);

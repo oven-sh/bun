@@ -120,7 +120,7 @@ function finishTurn() {
     while (ticks.length && !engineLeads) ((hasTicked = true), $shift(ticks)());
     if (engineLeads) return;
     isInJob = true;
-    while (jobs.length && !engineLeads && !hasFirstTick()) runJob($shift(jobs));
+    while (jobs.length && !engineLeads && !hasFirstTick()) runJob(__open ? $c_dyn_take_job(jobs) : $shift(jobs));
     isInJob = false;
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);

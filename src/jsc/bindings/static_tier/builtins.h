@@ -1745,7 +1745,7 @@ static void start_builtins(void) {
     return P_R((P)s);
   };
   shapes = { { reached(parts.map_keys), reached(parts.set_keys), reached(parts.weak_map_keys), reached(parts.weak_set_keys) },
-    reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, reached(parts.async_generator_keys), reached(parts.regexp_keys), reached(parts.match_keys),
+    reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, parts.async_generator_keys, reached(parts.regexp_keys), reached(parts.match_keys),
     reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys),
     reached(parts.protocol_keys), reached(parts.taker_keys), reached(parts.date_keys), reached(parts.matches_keys), reached(parts.lifted_keys), reached(parts.stage_keys) };
   state.data_view_shape = shapes.data_view;

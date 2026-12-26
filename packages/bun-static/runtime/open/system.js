@@ -496,7 +496,8 @@ function runInOwnContext(job) {
 }
 const currentContext = () => $c_dyn_context();
 const enterContext = context => $c_dyn_enter(context);
-const noteContext = promise => $c_dyn_pass_context(promise);
+/** `dyn_settle` sees to that. */
+const noteContext = promise => {};
 /** The two that stood for each other at the latest message. Only the side that runs changes its own. */
 let sharedContext, sharedFrame;
 /** The requests that find the one for the other carry neither. */

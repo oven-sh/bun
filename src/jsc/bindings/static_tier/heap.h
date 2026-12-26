@@ -207,6 +207,8 @@ enum {
   AT_ONCE = 16384, IF_NEW = 32768, BEFORE_CELL = 65536,
   // See "suspects_build".
   ON_SUSPICION = 131072,
+  // It is as thorough as ON_REQUEST, but the program only goes on allocating.
+  AMID_WORK = 262144,
 };
 // For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
 NO_ROOT u64 awaited_cell;
@@ -304,12 +306,18 @@ static void stop_refilling(void) { if (returned_pages = 0; std::exchange(refille
 // After so many pages have been freed. Large cells die together, and the next ones would fault all of their pages in again.
 // So as many as have come back at once stay from then on, for as long as the heap keeps coming back for them.
 OUTLINE void purge_surplus(u64 freed) {
-  if (!HAS_PARTS || is_prebuilding || has_finished) return is_purge_due() ? purge() : (void)0;
+  if (is_prebuilding || has_finished) return is_purge_due() ? purge() : (void)0;
   // After that, the faults would take under 5% of the time.
   auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * (returned_pages + refilled_pages); };
   if (returned_pages + refilled_pages && MonotonicTime::now() > refill_deadline) stop_refilling();
   if (refilled_pages && all_dirty_pages() < freed + refilled_pages / 2) wait();
   if (is_purge_due()) returned_pages = all_dirty_pages(), refilled_pages = 0, wait(), purge_all();
+}
+// For an event loop that is about to wait for so many milliseconds. Returns how many it may.
+static f64 until_end_of_refills(f64 wait) {
+  if (LIKELY(!refilled_pages)) return wait;
+  f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
+  return left < 0 ? (stop_refilling(), wait) : std::min(wait, left + 1);
 }
 INLINE void note_refill(u64 count) {
   if (UNLIKELY(count = std::min(count, returned_pages))) returned_pages -= count, refilled_pages += count;

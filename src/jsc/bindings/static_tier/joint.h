@@ -467,7 +467,7 @@ RARE u64 pace_joint(B has_grown) {
   i64 growth = after_full / 2 + (HAS_PARTS ? ALLOWANCE : std::clamp<i64>(full_work, ALLOWANCE / 4, ALLOWANCE)) + (takes_whole ? full_work / 16 : 0);
   B is_full = has_grown || has_old_wrappers || owes_full || before > after_full + growth;
   B is_whole = has_grown || (is_full && takes_whole);
-  collect_jointly(is_full * OLD_IN_ENGINE | is_whole * OLD_IN_PROGRAM | has_grown * SWEEPING, has_grown * ON_REQUEST);
+  collect_jointly(is_full * OLD_IN_ENGINE | is_whole * OLD_IN_PROGRAM | has_grown * SWEEPING, has_grown * (ON_REQUEST | AMID_WORK));
   lasting_weight = BRIDGE.weight, is_sweep_next = is_full && !has_grown, BRIDGE.releases_left = has_grown ? INT64_MAX : 8192;
   i64 after = size();
   if (is_whole) after_whole = after, wholes_left--;

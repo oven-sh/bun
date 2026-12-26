@@ -84,11 +84,7 @@ KEPT_VARIABLES
 // The milliseconds until the loop should ask again, or 0 if it is time for a collection and sys_rest.
 static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
-  f64 delay = until_rest(now);
-  if (LIKELY(!refilled_pages)) return delay;
-  // These do not wait for a rest.
-  f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
-  return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
+  return until_rest(now);
 }
 // Whether a WeakRef has shown its target in this turn. See targets.h.
 NO_ROOT B has_shown_targets;

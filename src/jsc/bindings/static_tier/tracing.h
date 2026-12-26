@@ -1713,7 +1713,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
-  if (reason & (ON_REQUEST | TIGHTLY)) stop_refilling();
+  if (reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST) stop_refilling();
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();

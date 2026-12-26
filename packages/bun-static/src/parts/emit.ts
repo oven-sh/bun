@@ -68,7 +68,7 @@ import {
 } from "./futures";
 import { canRunInLoop, closesSteps, hasCleanup, IS_MADE, startsLoop } from "./generators";
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
-import { GRADE } from "./heat";
+import { GRADE, HEAT_LOG } from "./heat";
 import { replacesWith, spreadOf, testOf } from "./idioms";
 import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
@@ -207,6 +207,8 @@ export interface Surroundings {
   isHot: boolean;
   /** Which of its blocks are, if not all. See heat.ts. */
   grades?: Uint8Array;
+  /** With a profile, what those two would be without it. A profile shows what runs often, but not that the rest never will. */
+  floor?: { isHot: boolean; grades?: Uint8Array };
   /** Count how often each block runs. */
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
@@ -269,6 +271,7 @@ interface Body {
     target: Value;
     isInLoop: boolean;
     grade: number;
+    floor: number;
   };
 }
 /** What gets the result of an inlined function. */
@@ -497,6 +500,8 @@ export class PartEmitter {
   /** As in a `Procedure`. */
   calls = [0];
   claims = AUDITS ? new Claims() : undefined;
+  /** Whether each of its own blocks has got fast paths, with all that is inlined there. */
+  heats = HEAT_LOG ? ([] as [id: number, isHot: boolean][]) : undefined;
   ledger = new Ledger();
   #hints = new Hints();
   #places = new Places();
@@ -713,7 +718,31 @@ export class PartEmitter {
   }
   /** What is inlined has that of its call. */
   #gradeOf(b: Block) {
+    if (this.#isOnFloor(b)) return this.#floorOf(b);
     return this.#body.call?.grade ?? this.around.grades?.[b.id] ?? GRADE.busy;
+  }
+  /** The grade that it has whatever the profile says. */
+  #floorOf(b: Block) {
+    const { floor } = this.around;
+    if (!floor || this.#fails(b)) return GRADE.idle;
+    if (this.#body.call) return this.#body.call.floor;
+    return floor.isHot || b.inShortLoop ? (floor.grades?.[b.id] ?? GRADE.busy) : GRADE.idle;
+  }
+  /** A loop may run far longer on another input. */
+  #wasHot(b: Block) {
+    const { counts } = this.#body;
+    return !!counts && counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]));
+  }
+  /** Whether it is hot by the guess alone. */
+  #isOnFloor(b: Block) {
+    return this.#floorOf(b) >= GRADE.hot && !(this.#body.counts?.[b.id]! >= HOT);
+  }
+  /** If its counts decide what the current block gets. Its facts are used in any case. */
+  get #profile() {
+    return this.#isOnFloor(this.#block) ? undefined : this.around.profile;
+  }
+  get #forecast() {
+    return this.around.profile && (this.#count || !this.#isOnFloor(this.#block)) ? undefined : this.around.forecast;
   }
   /** Of a hot block, whether it is worth many bytes to save a little. Code that mostly computes gains more than a little. */
   #isBusy(b: Block) {
@@ -721,22 +750,21 @@ export class PartEmitter {
   }
   /** Whether a call from here may have a lead. */
   get #isSeldom() {
-    if (this.#rarely && this.around.grades) return true;
+    if (this.#rarely && (this.around.grades || this.#isOnFloor(this.#block))) return true;
     return (this.#runsSeldom || this.#grade === GRADE.idle) && !this.#isHot && !this.#block.inShortLoop;
   }
   /** Whether the block has run so often, or without a profile is taken to. */
   #reaches(count: number) {
-    return this.around.profile ? this.#count >= count : this.#isWarm;
+    return this.#profile ? this.#count >= count : this.#isWarm;
   }
   /** What the profile has seen there, or else what is predicted. */
   #factsOf(i: RegInstr, key: string | typeof CALLEE): Facts | undefined {
-    const { profile, forecast } = this.around;
-    if (profile) return this.#count ? profile.factsOf(i, key) : undefined;
-    return this.#isWarm ? forecast?.factsOf(this.flow, i, key) : undefined;
+    if (this.#count) return this.around.profile!.factsOf(i, key);
+    return this.#isWarm ? this.#forecast?.factsOf(this.flow, i, key) : undefined;
   }
   /** In a loop, a wrong kind of value must not cost a call in each round. So the fast paths for the others stay. */
   get #hedges() {
-    return !!this.around.forecast && this.#isInLoop;
+    return !!this.#forecast && this.#isInLoop;
   }
   get #isInLoop() {
     return !!this.#block.inShortLoop || !!this.#body.call?.isInLoop;
@@ -752,7 +780,7 @@ export class PartEmitter {
     const measured = !!totals?.[0] && {
       totals,
       counts: calls ? Array.from(totals, (n, id) => Math.min((n * calls) / totals[0], peaks![id])) : [...peaks!],
-      groups: Array.from(groups!, group => (calls ? Math.max(group, this.#group) : group)),
+      groups: Array.from(groups!, group => (calls === undefined ? group : Math.max(group, this.#group))),
     };
     return {
       flow,
@@ -768,11 +796,11 @@ export class PartEmitter {
     const [isHot, records, counts] = [this.around.isHot, this.around.records, this.#body.counts];
     if (this.#gradeOf(b) < GRADE.hot) return false;
     if (isTight && !records && !this.around.without.includes("loops")) return true;
-    // A loop may run far longer on another input.
+    if (!records && this.#isOnFloor(b)) return true;
     return (
       !records &&
       (counts
-        ? counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]))
+        ? this.#wasHot(b)
         : (isHot || !!b.inShortLoop || (!!this.#body.call && !this.around.profile)) && !this.#fails(b))
     );
   }
@@ -795,7 +823,8 @@ export class PartEmitter {
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
     if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
-    if (!this.#body.call && (this.#count >= WARM || b.isTight || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot)))
+    const isGuessed = this.#isOnFloor(b) || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot);
+    if (!this.#body.call && (this.#count >= WARM || b.isTight || isGuessed))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
     return true;
   }
@@ -887,6 +916,8 @@ export class PartEmitter {
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
     if (b.isRemoved) return this.#trap();
+    if (!this.#body.call) this.heats?.push([b.id, isHot]);
+    else if (this.heats && !isHot && !this.#fails(b)) this.heats.at(-1)![1] = false;
     this.#guessRounds(b);
     if (this.around.records && (!b.id || b.instrs.at(-1)!.op !== "unreachable")) this.#countRun(b);
     const { storage } = this.#body;
@@ -1952,7 +1983,8 @@ export class PartEmitter {
   /** Unless the block is hot for no better reason than its shape. Then the function may not be optimized. */
   #usesIn(b: Block) {
     const { isHot, without, viewsNear } = this.around;
-    const pays = (isHot || this.#body.counts?.[b.id]! >= WARM) && !without.includes("hunches") && this.#heat(b);
+    const isWarm = isHot || this.#isOnFloor(b) || this.#body.counts?.[b.id]! >= WARM;
+    const pays = isWarm && !without.includes("hunches") && this.#heat(b);
     return pays ? numbersOf(this.flow, viewsNear) : undefined;
   }
   /** If the current block mostly computes. */
@@ -2292,7 +2324,7 @@ export class PartEmitter {
   }
   /** A forecast cannot tell whether a class gets its struct. Without one, every instance comes here. */
   #addSlowly(verb: string, [object, key, v]: Value[]) {
-    if (this.around.forecast) this.#stub(`${verb}_at`, object, this.#site(key.constant), v);
+    if (this.#forecast) this.#stub(`${verb}_at`, object, this.#site(key.constant), v);
     else this.#stub(verb, object, key, v);
   }
   #fill(
@@ -2649,12 +2681,12 @@ export class PartEmitter {
   }
   /** Of the object of an access. A row of a matrix mostly is one. */
   #seemsArray(i: RegInstr) {
-    const { isArray, views } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    const { isArray, views } = this.#forecast?.listsOf(this.flow, i) ?? {};
     return isArray || (!views?.length && !!this.#usesIn(this.#block)?.isRow(i.args[0]));
   }
   /** The tags that are predicted, if any, and the others that its slow path has ways for. */
   #forecastTags(i: RegInstr, r: Reg, index: Value) {
-    const { isArray, views = [] } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    const { isArray, views = [] } = this.#forecast?.listsOf(this.flow, i) ?? {};
     const first = [...(isArray ? [TAG.array] : []), ...views.map(tagOf)].slice(0, MAX_TAGS);
     const likely = first.length && this.#hedges ? (this.#likelyTags(i, r, index) ?? [TAG.array]) : [];
     const others = likely.filter(tag => !first.includes(tag));
@@ -3152,7 +3184,8 @@ export class PartEmitter {
     return this.#either("i", quickly, slowly);
   }
   #member(key?: string): Member {
-    return (key && this.around.isHot && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""];
+    const guesses = this.around.isHot || (!this.#count && this.#isOnFloor(this.#block));
+    return (key && guesses && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""];
   }
   /** What a profile would say of a place that only finds the function of that link. */
   #expecting(link: string) {
@@ -3229,7 +3262,7 @@ export class PartEmitter {
       );
     const isMethodOf = (C: Function) =>
       i.node.type === "CallExpression" && key !== "toString" && Object.hasOwn(C.prototype, key);
-    const where = !facts && i.node.type === "CallExpression" && this.around.forecast?.whereIs(this.flow, i);
+    const where = !facts && i.node.type === "CallExpression" && this.#forecast?.whereIs(this.flow, i);
     const kinds = facts
       ? facts.kinds & ~FINDS_CLOSURE
       : o === receiver || where === "own"
@@ -3259,6 +3292,9 @@ export class PartEmitter {
       need(this.#op("Equal", this.#load(this.#pointer("Cell", shape, 12), 8 * position!), this.#as(index, "V")));
       return this.#loadProperty(this.#fixedPointer("Slots", o, 12), 8 * position!);
     };
+    const isInherited = i.node.type === "CallExpression" && kinds === OF_OBJECT && facts?.whereabouts === IS_ELSEWHERE;
+    if (varies && isInherited && !key.startsWith(HIDDEN) && this.#floorOf(this.#block) >= GRADE.hot)
+      return this.#getFromMenu(object, key, this.#site(key, facts));
     if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
       return position === undefined ? slowly() : this.#either("i", byPosition, slowly);
     const [site, [reads, value]] = [this.#site(key, facts), this.#member(key)];
@@ -3296,7 +3332,7 @@ export class PartEmitter {
   /** Whether a call of the result follows, with nothing before it that could tell when the method is read. */
   #isInvoked(read: RegInstr, position: number) {
     if (this.around.records || this.flow.uses[read.dst] !== 1) return false;
-    if (this.#body.slots && (this.#count || !this.around.profile) && isAwaitedMethod(this.flow, this.#block, read))
+    if (this.#body.slots && (this.#count || !this.#profile) && isAwaitedMethod(this.flow, this.#block, read))
       return false;
     if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
     const facts = this.#factsOf(read, nameIn(this.#value(read.args[1]))!);
@@ -3328,15 +3364,21 @@ export class PartEmitter {
   /** The built-in that a read is expected to find, if it is only called and the runtime has an entry for that. */
   #sealedMethod(read: RegInstr, key: string) {
     const proven = !this.around.records && (read.guards?.found ?? onlyFunction(factOf(read).result));
-    if (!this.flow.lowering.part.sealed || !(this.#count || proven) || read.node.type !== "CallExpression") return;
+    const guess = proven || (this.#guessesWalk(key) && `Array.prototype.${key}`);
+    if (!this.flow.lowering.part.sealed || !(this.#count || guess) || read.node.type !== "CallExpression") return;
     // Both copies of a loop have to agree with what comes behind it.
     if (this.#block.scan && this.flow.crossesBlocks[read.dst]) return;
-    const codes = proven ? [`${proven}`] : BUILTINS.get(this.around.profile!.factsOf(read, key)?.callee!);
+    const codes = guess ? [`${guess}`] : BUILTINS.get(this.around.profile!.factsOf(read, key)?.callee!);
     const code = codes?.find(code => code.endsWith(`.prototype.${key}`));
     const [call, other] = code ? this.flow.usersOf(read.dst) : [];
     if (other || call?.op !== "call" || call.x.spread || call.x.isCounted || this.flow.slots.has(read.dst)) return;
     const isMethod = call.args[0] === read.dst && call.args[1] === read.args[0];
     return isMethod && STUBS.has(`sealed_${SHORTCUTS.get(code!)}${call.args.length - 2}`) ? code : undefined;
+  }
+  /** As a build that is not sealed does. */
+  #guessesWalk(key: string) {
+    const isGuessed = this.#isHot && !this.#count && !this.#profile;
+    return isGuessed && LOOPS.includes(key) && !this.around.without.includes("walks");
   }
   #getSealed(object: Value, key: Value, code: string) {
     const [o, [holder]] = [this.#as(object, "V"), code.split(".")];
@@ -3363,7 +3405,8 @@ export class PartEmitter {
       const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
       if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
         return this.#either("i", need => this.#hasAffix(self, affix, key.constant === "endsWith", need), shortly);
-      const callback = this.#count && LOOPS.includes(key.constant) && this.#callbackOfLoop(args[0]);
+      const walks = this.#count ? LOOPS.includes(key.constant) : this.#guessesWalk(key.constant);
+      const callback = walks && this.#callbackOfLoop(args[0]);
       if (!callback) return shortly();
       const walk = (need: Need) => this.#walk(key.constant, self, args, callback, need);
       // No plan has thought of a result that goes on to the next round.
@@ -3384,7 +3427,7 @@ export class PartEmitter {
   #seemsWalk(read: RegInstr, name: string, position: number) {
     const [{ flow }, { profile, records, without }] = [this, this.around];
     if (flow.lowering.part.sealed || records || without.includes("walks") || flow.uses[read.dst] !== 1) return false;
-    if ((profile && !this.#count) || !this.#isCalledAtOnce(read, position)) return false;
+    if ((this.#profile && !this.#count) || !this.#isCalledAtOnce(read, position)) return false;
     const { args } = flow.usersOf(read.dst)[0];
     if (args.length !== (name === "reduce" ? 4 : 3)) return false;
     const next = this.#block.instrs;
@@ -3424,7 +3467,7 @@ export class PartEmitter {
     const id = f.closes ?? (name?.[0] === "f" && +name.slice(1));
     if (!id) return;
     if (!this.#count) {
-      const flow = !profile && this.#inlinable(id, Infinity, 0, SMALL, -1);
+      const flow = !this.#profile && this.#inlinable(id, Infinity, 0, SMALL, -1);
       return flow ? { id, rounds: USUAL_ROUNDS, flow } : undefined;
     }
     const peak = f.closes && profile!.countsOf(id, 1, "peaks")?.[0];
@@ -3755,7 +3798,7 @@ export class PartEmitter {
     limit = count >= VERY_HOT ? MEDIUM : SMALL,
     leastShare = MAIN_CALLER,
   ) {
-    const { profile } = this.around;
+    const profile = count >= WARM ? this.around.profile : this.#profile;
     if ((profile ? count < WARM : !this.#isHot) || this.#inlined >= MAX_INLINED || DOUBTS) return;
     // The way back from a closure in a frame to the function around it may be the only call of their ring that can leave that frame.
     if (id >= FIRST_FUNCTION && positionOfId(id) < positionOfId(parseInt(this.#id)) && this.#mayCloseRing(id)) return;
@@ -3849,6 +3892,7 @@ export class PartEmitter {
       target,
       isInLoop: this.#isInLoop,
       grade: this.#grade,
+      floor: Math.max(this.#floorOf(this.#block), this.around.floor && this.#isHot ? GRADE.hot : GRADE.idle),
     };
     [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
     const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
@@ -4201,7 +4245,7 @@ export class PartEmitter {
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
     if (!this.#isWarm || !/^(iterate|taken?|close)$/.test(name)) return slowly();
     // With nothing to go by, it is taken for an array.
-    const isGuess = !this.around.profile && !a.seen && a.type & OBJECT;
+    const isGuess = !this.#profile && !a.seen && a.type & OBJECT;
     if (!isGuess && !seems(a, SEEN.list)) return slowly();
     const quickly = (need: Need) => {
       const list = this.#as(a, "V");
@@ -4348,7 +4392,7 @@ export class PartEmitter {
   /** A path that has never run leaves them to the collector if it ends the frame. */
   #dropBoxes({ op }: RegInstr) {
     const bits = this.#body.storage?.drops.get(this.#block.id);
-    if (bits && (op === "suspend" || this.#count || !this.around.profile))
+    if (bits && (op === "suspend" || this.#count || !this.#profile))
       this.#stub("drop_boxes", this.#ownerOfBox(0), this.#int(bits));
   }
   /** What stands for an instruction of a loop whose generator is inlined. */
@@ -4760,7 +4804,8 @@ export class PartEmitter {
         if (!this.#isHot) return void this.#stub(verb, a, b, c);
         const [o, site] = [this.#as(a, "V"), this.#site(key)];
         const slowly = () => this.#stub(`${verb}_at`, o, site, c);
-        if ((this.around.profile && this.#count < VERY_HOT) || this.#mayLink(i, position, c)) return void slowly();
+        const isRare = this.around.profile && this.#count < VERY_HOT && this.#floorOf(this.#block) < GRADE.hot;
+        if (isRare || this.#mayLink(i, position, c)) return void slowly();
         const bySite = (otherwise: () => Line) =>
           this.#either("v", need => this.#setBySite(a, site, c, need), otherwise);
         const learner = this.#factsOf(i, key)?.learner;
@@ -4890,7 +4935,7 @@ export class PartEmitter {
         const quickly =
           both & STRING && (a.type === STRING || b.type === STRING)
             ? ofTexts
-            : both & OBJECT && this.around.forecast?.areObjects(this.flow, i) && ofObjects;
+            : both & OBJECT && this.#forecast?.areObjects(this.flow, i) && ofObjects;
         if (!quickly) return this.#arithmetic(i, a, b);
         return this.#made(
           this.#either("w", quickly, () => this.#test("leq", a, b)),

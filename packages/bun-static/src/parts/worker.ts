@@ -46,7 +46,7 @@ import { unreachedBlocksOf, useFacts } from "./facts";
 import { Flow, type Block } from "./flow";
 import { forecast } from "./forecast";
 import { UNUSED } from "./groups";
-import { guessHeat, heatOf, Survey, useHeat } from "./heat";
+import { guessHeat, HEAT_LOG, heatOf, Survey, useHeat } from "./heat";
 import { forgetTexts, useParts } from "./ir";
 import { Leads } from "./leads";
 import { checkLoans } from "./loans";
@@ -119,6 +119,7 @@ export interface Setup {
   isSmall: boolean;
   /** See heat.ts. */
   guessesHeat: boolean;
+  hasFloor: boolean;
   savesProfile: boolean;
   provesAll: boolean;
   hasTimeLimits: boolean;
@@ -371,7 +372,7 @@ function lower(from: number, to: number) {
   forgetSites();
   const { program, main, part } = load(from, to);
   const start = program.run.length ? (part.functions.add(main), idOf(main)) : undefined;
-  const shelf = newShelf((setup.isSmall || setup.guessesHeat) && !profile && !part.isSystem);
+  const shelf = newShelf((setup.isSmall || setup.guessesHeat) && (!profile || setup.hasFloor) && !part.isSystem);
   const survey = guessesHeat(part) ? new Survey() : undefined;
   const sightings: Sighting[] = [];
   // The early ones do not wait for the facts, and only the last wait for the plans.
@@ -516,7 +517,8 @@ function emit(key: number, order: string, isDraft: boolean) {
       .filter(depth => !depth || (!(id % 8) && variantOf(id, depth) !== id))
       .map(depth => [id, depth] as const),
   );
-  const forecasts = !profile && !records && !setup.without.includes("predictions");
+  const hasFloor = setup.hasFloor && !isDraft;
+  const forecasts = (!profile || hasFloor) && !records && !setup.without.includes("predictions");
   const withStruct = (id: number, d: Description) => {
     if (forecasts && d.struct) d.struct = forecast.structOf(id) || d.struct;
     return d;
@@ -546,7 +548,8 @@ function emit(key: number, order: string, isDraft: boolean) {
       if (!log || log === "1") throw new Error(text);
       appendFileSync(log, text + "\n\n");
     };
-    const heat = guessesHeat(part) ? heatOf(flow) : undefined;
+    const guess = guessesHeat(part) ? heatOf(flow) : undefined;
+    const heat = profile ? undefined : guess;
     if (heat) description.turn = heat.turn;
     const add = (entry: Block, facts: Description, without = setup.without): void => {
       needed.clear();
@@ -576,6 +579,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           without,
           isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),
           grades: heat?.grades,
+          floor: hasFloor ? (guess ?? { isHot: false }) : undefined,
         },
         depth,
       );
@@ -587,7 +591,8 @@ function emit(key: number, order: string, isDraft: boolean) {
       }
       result.descriptions.push(facts);
       if (isDraft) return;
-      const { lines, notes, frames, calls, claims } = emitter;
+      const { lines, notes, frames, calls, claims, heats } = emitter;
+      if (heats) appendFileSync(HEAT_LOG!, Array.from(heats, ([n, hot]) => `${id}.${n} ${+hot}\n`).join(""));
       const fault = claims && audit({ lines, calls, claims }, facts.captures, at => result.links[+at.slice(1)]);
       if (fault) refuse(fault);
       const spans = setup.quotes ? new Uint32Array(3 * notes.length) : undefined;
@@ -709,6 +714,7 @@ export const REQUESTS = {
     setup.outline.treatments = { get: treatmentAt, has: position => !!treatmentAt(position) };
     profile = counts && new (chaotic(counts.saved ? SavedProfile : Recording))(counts, source);
     training = trained && new (chaotic(SavedProfile))(trained, source);
+    if (profile) [profile.training, training] = [training, undefined];
     useSymbolsOfLibrary(given.symbolsOfLibrary);
     if (training) watchCallees(training);
     if (profile instanceof Recording && given.savesProfile) profile.entries = new Map();

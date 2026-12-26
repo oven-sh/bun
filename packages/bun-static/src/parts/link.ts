@@ -361,7 +361,7 @@ export class Linker {
     const preferred = new Set<Int32Array>();
     for (const n of without?.includes("patterns") ? [] : this.#links.flatMap(({ r }) => r ?? [])) {
       const { code, source } = this.#patterns.get(this.#names[n].slice(1))!;
-      if (!code || (this.#profile && this.#groups[n] === UNUSED)) continue;
+      if (!code || (this.#profile && !front.hasFloor && this.#groups[n] === UNUSED)) continue;
       this.#codes.set(code, 0);
       const isBusyInYarr = this.#marked(Bun.hash.crc32(Buffer.from(source, "utf16le"))) !== UNUSED;
       // A guess takes no matcher from a literal.
@@ -913,7 +913,7 @@ export class Linker {
       }
     // What no run has needed is in the order of the source, where a branch tends to be near what only it calls.
     // Where only the system library has run, the rest keeps the turns of heat.ts.
-    const endOfProfiled = this.front.training ? this.front.system!.source.length : Infinity;
+    const endOfProfiled = this.front.training && !this.#profile ? this.front.system!.source.length : Infinity;
     for (let n = 0; this.#grouping && n < count; n++)
       if (column(n, GROUP) === SPARE) [places[n], turns[n]] = [BUILT, places[n - column(n, PIECE)]];
       else if (places[n] >= BUILT && described[n].from < endOfProfiled)

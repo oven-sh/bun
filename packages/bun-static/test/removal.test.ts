@@ -34,8 +34,10 @@ async function deadAwait(extra) { try { if (extra) await console.log("only-in-a-
 function main() { console.log(new Shelf().liveMethod(), deadBranch(1), typeof new Shelf().deadMethod); deadAwait(); }`;
   const TEXTS = ["only-in-a-pattern", "only-in-a-helper", "onlyInAShape", "only-in-a-branch", "only-in-a-try"];
 
-  test.each(["order", "overlap", "removal"])("is gone with its data, without %s", async without => {
-    const built = await build(PROGRAM, ["--no-function-source", "--without", without]);
+  test.each(["order", "order,floor", "overlap", "removal"])("is gone with its data, without %s", async without => {
+    // The floor has facts for code that has not run, and those fold its branches.
+    const names = without === "removal" ? "removal,floor" : without;
+    const built = await build(PROGRAM, ["--no-function-source", "--without", names]);
     expect(built.actual).toEqual(built.expected);
     expect([built.removed, TEXTS.filter(text => built.executable.includes(text))]).toEqual(
       without === "removal"
@@ -46,7 +48,10 @@ function main() { console.log(new Shelf().liveMethod(), deadBranch(1), typeof ne
 
   test("ends the process if the proof is wrong", async () => {
     const source = `function liveOne() { return 1; } function main() { try { liveOne(); } finally { console.log("on"); } }`;
-    const { actual } = await build(source, [], { BUN_STATIC_PLANT_REMOVAL: "liveOne" });
+    const env = { BUN_STATIC_PLANT_REMOVAL: "liveOne" };
+    const { actual: inlined } = await build(source, [], env);
+    expect(inlined).toEqual({ stdout: "", stderr: expect.stringMatching(/main[^]*its build removed/), exitCode: 70 });
+    const { actual } = await build(source, ["--without", "floor"], env);
     expect(actual).toMatchObject({ stdout: "", stderr: expect.stringMatching(/liveOne[^]*its build removed/) });
     expect(actual.exitCode).toBe(70);
   });

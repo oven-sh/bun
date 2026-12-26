@@ -217,7 +217,22 @@ export type Counts = { named: number; turn?: number } & Partial<Record<"totals" 
 const NAMES = [...FUNCTIONS.keys()];
 const keyOf = (...numbers: number[]) => (Bun.hash.crc32(`${numbers}`) >>> 1).toString(36);
 
+/** The training only says what may be hot. Where that goes is still up to the runs of the program. */
+function withTraining(own: Counts | undefined, { totals, peaks }: Partial<Counts> = {}): Counts | undefined {
+  if (!totals || !peaks) return own;
+  if (!own?.totals) return { named: UNUSED, ...own, totals, peaks, groups: totals.map(() => UNUSED) };
+  // The odds of the branches are from the one that has seen more calls.
+  const [more, fewer] = own.totals[0] >= peaks[0] ? [own.totals, totals] : [totals, own.totals];
+  return {
+    ...own,
+    totals: more.map((count, n) => count || Math.min(fewer[n], 1)),
+    peaks: peaks.map((count, n) => Math.max(count, own.peaks![n])),
+  };
+}
+
 export abstract class Profile {
+  /** That of the system library, for what the runs of the program have done little of. */
+  training?: Profile;
   #counts = new Map<number, Partial<Counts> | undefined>();
   protected anchors: Anchors;
   constructor(
@@ -233,7 +248,7 @@ export abstract class Profile {
   factsOf(i: RegInstr, key: string | number) {
     const [start, end] = i.node.quote;
     const name = typeof key === "number" ? key : key && i.op === "set" ? 2 * nameOfKey(key) + 1 : nameOfKey(key);
-    const facts = this.factsAt({ start, end }, name);
+    const facts = this.factsAt({ start, end }, name) ?? this.training?.factsAt({ start, end }, name);
     // The check of any other number would drop some of its bits.
     const fits = (n = 0) => Number.isInteger(n) && n >= 0 && n < 1 << 16;
     const isValid = facts && facts.shape >>> 0 === facts.shape && (facts.slot === -1 || fits(facts.slot));
@@ -252,7 +267,8 @@ export abstract class Profile {
   }
   /** Comes before any question about the later blocks of a function. */
   meet({ lowering, blocks }: Flow) {
-    const counts = this.find(idOf(lowering.fn), blocks);
+    let counts = this.find(idOf(lowering.fn), blocks);
+    if (lowering.part.isSystem) counts = withTraining(counts, this.training?.find(idOf(lowering.fn), blocks));
     return (this.#counts.set(idOf(lowering.fn), counts), counts);
   }
   countsOf(id: number, blocks: number, kind: "totals" | "peaks" | "groups" = "totals") {

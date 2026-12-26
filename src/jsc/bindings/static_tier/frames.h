@@ -131,15 +131,20 @@ INLINE void forget_traces(void) { if (std::exchange(has_recent_traces, false)) m
 }
 // The hash of a trace ends in 1, and that of a list in 10.
 INLINE P trace_with(const u32* words, u64 count, u32 hash) {
-  // Loading several at once would have to wait for their stores.
+  // Loading several at once has to wait for their stores, which only pays for many.
   auto each = [&](auto action) {
 #pragma clang loop unroll(disable) vectorize(disable)
     for (u64 n = 0; n < count; n++) if (!action(n, *(const volatile u32*)&words[n])) return false;
     return true;
   };
-  auto is_equal = [&](P known) { return LEN(known) == 4 * count && each([data = DATA(known)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) == word; }); };
+  auto is_equal = [&](P known) {
+    if (LEN(known) != 4 * count) return false;
+    if (count > 8) return same_bytes(DATA(known), (P)words, 4 * count);
+    return each([data = DATA(known)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) == word; });
+  };
   return shared_frames(2 * hash + 1, is_equal, [&] {
     P trace = str_new(4 * count, 0);
+    if (count > 8) return copy_bytes(DATA(trace), (P)words, 4 * count), trace;
     return each([data = DATA(trace)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) = word, true; }), trace;
   });
 }

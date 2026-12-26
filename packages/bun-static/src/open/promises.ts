@@ -79,6 +79,13 @@ const isPromiseWith = (o: Node, marks: number, among = STATE_MARKS | KIND_MARKS)
 const slotOf = (promise: Node) => word(load(word(promise, 12, "slots")), 0, "V");
 const replaceMarks = (o: Node, all: number, added: number) =>
   store(HEADER(o), bitOr(bitsOf(o, ~inHeader(all)), inHeader(added)));
+const NEW = variable("new");
+const newRecord = (marks: number, values: Node[]): Code => [
+  newCell(NEW, 8 + 8 * values.length),
+  store(HEADER(NEW), CELL_TAG | inHeader(marks)),
+  store(LENGTH(NEW), values.length),
+  values.map((v, n) => store(word(NEW, 8 + 8 * n, "V"), v)),
+];
 const hasRoomForJob = (jobs: Node) => likely(below(lengthOf(jobs), shr(load(EXTRA(jobs)), 2)));
 const appendJob = (jobs: Node, job: Node) =>
   once(lengthOf(jobs), end => [
@@ -118,14 +125,19 @@ export function fulfill(jobs: Node, promise: Node, value: Node) {
     hasRoomForJob(jobs),
     seq(appendJob(jobs, load(slotOf(promise))), YES),
   );
+  const pair = [TARGET_AT, DETAIL_AT].map(offset => load(word(promise, offset, "R")));
+  const queuesHandler = and(
+    isPromiseWith(promise, IS_PENDING | HANDLES_VALUE),
+    seq(newRecord(IS_FULFILLED | HANDLES_VALUE, [value, ...pair]), hasRoomForJob(jobs)),
+    seq(appendJob(jobs, NEW), YES),
+  );
   return when(
-    or(isPromiseWith(promise, IS_PENDING), queuesReaction),
+    or(isPromiseWith(promise, IS_PENDING), queuesReaction, queuesHandler),
     [store(slotOf(promise), value), replaceMarks(promise, STATE_MARKS | KIND_MARKS | HAS_WAITER, IS_FULFILLED)],
     native("dyn_settle", promise, 0, value),
   );
 }
 
-const NEW = variable("new");
 const recorded = (record: Node, n: Node) => word(add(record, shl(n, 3)), 8, "V");
 /** These natives only exist here. A function has no marks. */
 export const INLINE_NATIVES: Record<string, (...operands: Node[]) => Node> = {
@@ -134,12 +146,5 @@ export const INLINE_NATIVES: Record<string, (...operands: Node[]) => Node> = {
   dyn_is_long_job: job => below(int(REACTION_CONTEXT), lengthOf(job)),
   dyn_recorded: (record, n) => load(recorded(record, n)),
   dyn_record: (record, n, v) => store(recorded(record, n), v),
-  dyn_record_of: (...values) =>
-    seq(
-      newCell(NEW, 8 + 8 * values.length),
-      store(HEADER(NEW), CELL_TAG),
-      store(LENGTH(NEW), values.length),
-      values.map((v, n) => store(word(NEW, 8 + 8 * n, "V"), v)),
-      NEW,
-    ),
+  dyn_record_of: (...values) => seq(newRecord(0, values), NEW),
 };

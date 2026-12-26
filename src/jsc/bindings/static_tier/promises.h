@@ -224,9 +224,15 @@ INLINE B handle_with(V promise, Reaction r) {
 }
 static B dyn_subscribe(V promise, V f) { return handle_with(promise, { CALLS, f, 0 }); }
 static B dyn_follow(V promise, V sink) { return handle_with(promise, { FOLLOWS, sink, 0 }); }
+OUTLINE B handle_with_record(V promise, V next, V on_value, V on_error, V context) {
+  return handle_with(promise, { IN_RECORD, new_reaction(HANDLES_VALUE, 0ul, next, on_value, on_error, context), 0 });
+}
 static B dyn_then(V promise, V next, V on_value, V on_error, V context) {
-  if (LIKELY(!(on_error | context) && is_callable(on_value))) return handle_with(promise, { HANDLES_VALUE, next, on_value });
-  return handle_with(promise, reaction_with(next, on_value, on_error, context));
+  if (LIKELY(!context)) {
+    if (on_error < 2 && is_callable(on_value)) return handle_with(promise, { HANDLES_VALUE, next, on_value });
+    if (on_value < 2 && is_callable(on_error)) return handle_with(promise, { HANDLES_ERROR, next, on_error });
+  }
+  TAIL handle_with_record(promise, next, on_value, on_error, context);
 }
 // Its value is the promise that it has yet to subscribe to.
 static void dyn_follow_later(V promise, V sink) { queue_job(new_reaction(FOLLOWS | +IS_PENDING, promise, sink, 0ul)); }

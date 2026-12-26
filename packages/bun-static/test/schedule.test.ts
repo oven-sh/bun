@@ -19,7 +19,7 @@ describe.skipIf(!hasTier)("a server", () => {
     run([bunExe(), join(import.meta.dir, "../cli.ts"), sourceOf(name), "-o", name, "--without=inference"]);
   beforeAll(async () => {
     directory = tempDir("bun-static-schedule", {});
-    await Promise.all(["order", "costs"].map(build));
+    await Promise.all(["order", "costs", "idle"].map(build));
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -50,6 +50,21 @@ describe.skipIf(!hasTier)("a server", () => {
     async (name, size, most) => {
       // With a limit, hardly any free memory is kept.
       expect(+(await run(["./costs", name, String(size)], { BUN_STATIC_MEMORY_MB: "600" }))).toBeLessThan(most);
+    },
+    120_000,
+  );
+  test.skipIf(isASAN).each([
+    ["instance", 500, 700],
+    ["outlier", 500, 700],
+    ["huge", 1150, 1500],
+    ["http", 3700, 5000],
+    ["https", 4900, 9200],
+  ])(
+    "needs little for what is idle: %s",
+    async (name, mostInHeap, mostInAll) => {
+      const { heap, all } = JSON.parse(await run(["./idle", name, bunExe()], { BUN_STATIC_MEMORY_MB: "600" }));
+      expect(heap).toBeWithin(400, mostInHeap);
+      expect(all).toBeWithin(400, mostInAll);
     },
     120_000,
   );

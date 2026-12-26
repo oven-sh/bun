@@ -516,6 +516,7 @@ static i64 plain_position(Shape* s, Key key, B writes, u32 guess = 0) {
   return n < 0 ? ABSENT : PROPERTIES(s)[n].flags & (writes ? ~0u : +ACCESSOR | LAZY) ? -1 : n;
 }
 static B lives_up_to(Shape*, R claims), may_have_shape(const Body*, const Shape*);
+static u32 expected_after(const Shape* above, u32 outgrown);
 static Shape* settle_shape(Shape);
 static void changes_above_struct(Body*, Key);
 // A mask, then a hash table of the places where generated code expects shapes. An empty one has claims in place of properties.
@@ -714,7 +715,7 @@ OUTLINE void grow_slots(Body* b) {
   if (Shape* above = b->proto && b->proto != REALM->object && !(s->flags & UNIQUE) && !s->has_heap_keys ? shape_of(R_P(b->proto)) : 0; above && above->flags & UNIQUE) {
     // A few large objects are no reason to make all of them large.
     if (above->credit >= 4) above->credit -= 4;
-    else above->expected = i64_max(above->expected, i64_min(s->count + 1, MAX_EXPECTED));
+    else above->expected = expected_after(above, s->count);
   }
 }
 INLINE void own_slots(Body* b) {

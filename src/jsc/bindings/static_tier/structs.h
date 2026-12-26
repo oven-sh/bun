@@ -37,6 +37,17 @@ static B may_have_shape(const Body* b, const Shape* s) {
   if (is_of_struct(s) ? b->proto != structs[s->declared].proto || !structs[s->declared].root : b->proto != REALM->object) return false;
   return !has_slots_inside(s) || (b->slots == P_R((P)(b + 1)) && b->room >> 1 >= structs[s->declared].room);
 }
+// An instance that outgrows its room still has it, besides slots that are half as large again. So that much room is the smaller waste, even for a
+// large class. Beyond MAX_EXPECTED, each such instance adds one slot, and takes it back if it outgrows those slots too.
+static u32 expected_after(const Shape* above, u32 outgrown) {
+  // A shape could count two more, but those would take a cell that is a quarter larger.
+  constexpr u32 MAX_LEARNED = (1024 - 20) / 8;
+  u32 room = above->declared >= FIRST_STRUCT && above->declared < NO_STRUCT ? structs[above->declared].room : 0, expected = above->expected;
+  B is_first_time = outgrown <= std::max(room, expected);
+  if (!is_first_time && room && expected > MAX_EXPECTED) return expected - 1;
+  u32 most = is_first_time ? std::clamp(room * 3 / 2, MAX_EXPECTED, MAX_LEARNED) : MAX_EXPECTED;
+  return std::max(expected, std::min(outgrown + 1, most));
+}
 
 // Without making an index, which would write to a page of the build.
 static i64 find_atom(Shape* s, Key key) {

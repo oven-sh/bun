@@ -5,8 +5,8 @@ const { nothing } = require("./interfaces");
 const { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, quietly, Lock } = require("./readable");
 
 /** As StaticStreamFlag in WebStreamsExports.cpp. */
-const [DISTURBED, LOCKED, CONSUMED, READABLE, WANTS_MORE, HAS_CONTROLLER, FAILING, IDLE, FULL] = [
-  1, 2, 4, 8, 16, 32, 64, 128, 256,
+const [DISTURBED, LOCKED, CONSUMED, READABLE, WANTS_MORE, HAS_CONTROLLER, FAILING, IDLE, FULL, READ_WHOLE] = [
+  1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
 ];
 /** A longer queue only moves back once the engine reads, since a program may take a new reader for each chunk. */
 const SHORT_QUEUE = 16;
@@ -87,6 +87,10 @@ class SourceMirror {
   /** Whether the next chunk goes straight to the engine. */
   get hasRoom() {
     return !this.#source.queue.items.length && !(this.#poll() & FULL);
+  }
+  /** Whether no code will see the chunks before the engine has joined them all. */
+  get isReadWhole() {
+    return !!(this.#poll() & READ_WHOLE);
   }
   /** A native sink takes it away in the end. */
   get hasController() {

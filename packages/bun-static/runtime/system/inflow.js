@@ -99,7 +99,7 @@ class Inflow {
       this.#isWanted = false;
       if (bytes.length < TINY) this.#tinyChunks++;
       source.enqueue(bytes);
-    } else if (this.#isWanted && !this.isDone) return this.#demand(CHUNK);
+    } else if (this.#isWanted && !this.isDone) return this.#demand(source.mirror?.isReadWhole ? ALL : CHUNK);
     if (this.isDone && !this.hasFailed) source.close();
   }
   /** Gives all the bytes to "resolve", perhaps at once. */

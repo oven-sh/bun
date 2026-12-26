@@ -1,17 +1,12 @@
 //! What the allocator does with VM objects. Each test has a process of its own.
 #![cfg(all(target_os = "macos", not(miri)))]
-#![expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "bun_core depends on this crate"
-)]
 
 mod process;
 
 use core::ffi::{c_int, c_void};
 
 use bun_malloc::*;
-use process::in_own_process;
+use process::{holds_in_a_forked_child, in_own_process};
 
 const MIB: usize = 1 << 20;
 const GROUP: usize = 4 * MIB;
@@ -48,7 +43,7 @@ fn region(p: *mut c_void) -> (usize, u32) {
 fn footprint() -> usize {
     // SAFETY: all zeros is such a record, and it has the size for this flavor.
     unsafe {
-        let mut usage: libc::rusage_info_v0 = core::mem::zeroed();
+        let mut usage = core::mem::MaybeUninit::<libc::rusage_info_v0>::zeroed().assume_init();
         let out = (&raw mut usage).cast();
         assert_eq!(
             libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V0, out),
@@ -106,18 +101,6 @@ fn purge_only_when_asked() {
     Opt::PurgeDelay.set(1 << 30);
 }
 
-fn holds_in_a_forked_child(body: impl FnOnce() -> bool) -> bool {
-    let mut status = -1;
-    // SAFETY: the pointer outlives the call, and the child exits without unwinding.
-    unsafe {
-        match libc::fork() {
-            0 => libc::_exit((!body()).into()),
-            child => libc::waitpid(child, &raw mut status, 0),
-        }
-    };
-    status == 0
-}
-
 #[test]
 fn each_group_has_its_own_object_before_and_after_a_purge() {
     in_own_process(|| {
@@ -148,7 +131,7 @@ fn reallocating_moves_pages_instead_of_copying_them() {
         assert!(is_numbered(p, size));
         assert!(footprint().abs_diff(before) < size / 4);
         assert!(is_zero(mi_zalloc(size / 2), size / 2));
-        numbered(size / 2);
+        numbered(size / 4);
         assert!(is_numbered(p, size));
         assert!(is_numbered(moved(p, 2 * size), size));
     });

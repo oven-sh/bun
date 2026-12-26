@@ -118,6 +118,7 @@ No fast path takes one. `thread::fork` has all of them in the order in which the
 the process registers its handlers, so no other thread may `fork` during that one.
 
 On macOS a lock holds the Mach port of its holder, so that a thread that waits for it lends the holder its priority.
+There `fork` copies one mapping at a time while other threads run. Its child must not allocate if they were allocating.
 
 ## `unsafe`
 

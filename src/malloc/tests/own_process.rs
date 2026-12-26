@@ -1,10 +1,6 @@
 //! Each test has a process of its own, in which nothing has allocated before.
 #![cfg(all(target_os = "linux", not(miri)))]
-#![expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "bun_core depends on this crate"
-)]
+#![expect(clippy::disallowed_methods, reason = "bun_core depends on this crate")]
 
 mod process;
 

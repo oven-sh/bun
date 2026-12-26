@@ -306,6 +306,17 @@ static void fresh(size_t size, size_t total)
         memset(mi_malloc(size), 1, size);
 }
 
+// A buffer that doubles, and never has room where it is.
+static void growBlocked()
+{
+    char* block = nullptr;
+    for (size_t size = MB, old = 0; size <= 256 * MB; old = size, size *= 2) {
+        block = static_cast<char*>(mi_realloc(block, size));
+        touchPages(block + old, size - old);
+        mi_malloc(size);
+    }
+}
+
 // Zeroed buffers of which only the middle is written.
 static void sparseBuffers()
 {
@@ -360,6 +371,7 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "realloc-large", [] { grow(8, MB, 200); } },
     { "realloc-huge", [] { grow(1, 256 * MB, 3); } },
     { "realloc-huge-pair", [] { grow(2, 256 * MB, 1); } },
+    { "realloc-huge-blocked", growBlocked },
     { "fresh", [] { fresh(KB, 256 * MB); } },
     { "purge-1m", [] { purges(MB); } },
     { "purge-64m", [] { purges(64 * MB); } },

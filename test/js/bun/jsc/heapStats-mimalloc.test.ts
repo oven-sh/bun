@@ -642,7 +642,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     },
   );
 
-  // JavaScriptCore maps over the memory of a resizable buffer, and macOS ignores a purge of what shared its VM object.
+  // JavaScriptCore maps over the memory of a resizable buffer, and macOS 14 and 15 then ignore a purge of its VM object.
   test.skipIf(isDebug)("gives back the memory on both sides of a resizable buffer", async () => {
     await using proc = Bun.spawn({
       cmd: [

@@ -11,7 +11,7 @@ console.log("PROBE", release(), cpus()[0].model, cpus().length);
 const env = { ...process.env, RUSTC_BOOTSTRAP: "1" };
 if (mac && !Bun.which("cargo")) {
   Object.assign(env, { PATH: `${out}/rust/bin:${env.PATH}`, CARGO_HOME: `${out}/rust`, RUSTUP_HOME: `${out}/rust` });
-  await $`curl -fsSO https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init && chmod +x rustup-init && ./rustup-init -qy --no-modify-path --profile minimal --default-toolchain nightly-2026-11-14`
+  await $`curl -fsSO https://static.rust-lang.org/rustup/archive/1.28.2/aarch64-apple-darwin/rustup-init && echo "20ef5516c31b1ac2290084199ba77dbbcaa1406c45c1d978ca68558ef5964ef5  rustup-init" | shasum -a 256 -c && chmod +x rustup-init && ./rustup-init -qy --no-modify-path --profile minimal --default-toolchain nightly-2026-11-14`
     .cwd(out)
     .env(env)
     .quiet();
@@ -112,14 +112,14 @@ if (mac) {
       .text();
     const executable = /"executable":"([^"]+)"/.exec(messages)![1];
     let failures = 0;
-    for (let run = 0; run < 20; run++) {
-      const { exitCode, stderr } = await $`${executable} a_forked_child_can_use --nocapture`
+    for (let run = 0; run < 40; run++) {
+      const { exitCode, stderr } = await $`${executable} a_forked_child_can_use --nocapture --include-ignored`
         .env({ ...env, DYLD_INSERT_LIBRARIES: `${out}/crash.dylib` })
         .quiet()
         .nothrow();
       if (exitCode && failures++ < 2) console.log(`${stderr}`.slice(0, 3000));
     }
-    console.log(`fork test of ${name}: ${failures} of 20 failed`);
+    console.log(`fork test of ${name}: ${failures} of 40 failed with other threads suspended`);
   }
 }
 
@@ -128,7 +128,7 @@ console.log(variants.join(" "), ": ms | ratio | peak MiB | final MiB");
 for (const name of (await $`${out}/main.exe`.text()).trim().split(/\r?\n/)) {
   if (!new RegExp(process.argv[2] ?? "").test(name)) continue;
   const samples: number[][][] = variants.map(() => []);
-  const end = Date.now() + 3000;
+  const end = Date.now() + 20000;
   for (let run = 0; run < 3 || (run < 31 && Date.now() < end); run++) {
     for (const at of variants.keys()) {
       const index = (at + run) % variants.length;

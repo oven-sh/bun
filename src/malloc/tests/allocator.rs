@@ -1,5 +1,8 @@
 //! Run with `RUSTFLAGS=--cfg=bun_debug` or `--cfg=bun_hardened` too: those builds check more.
 
+#[cfg(all(unix, not(miri)))]
+mod process;
+
 use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::Ordering::{AcqRel, Relaxed};
@@ -925,6 +928,10 @@ mod system {
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "`fork` copies one mapping at a time while other threads run, so blocks and their bits disagree"
+    )]
     fn a_forked_child_can_use_what_other_threads_were_using() {
         // The first allocation of the process registers the fork handlers.
         free(mi_malloc(8));
@@ -949,6 +956,36 @@ mod system {
             }
         });
         free_all(slots);
+    }
+
+    #[test]
+    fn a_forked_child_can_use_what_waiting_threads_were_using() {
+        const THREADS: usize = 6;
+        process::in_own_process(|| {
+            Opt::Scavenger.set(0);
+            let (slots, barrier) = (&slots(), &std::sync::Barrier::new(THREADS + 1));
+            let results = thread::scope(|scope| {
+                for lane in 0..THREADS as u64 {
+                    scope.spawn(move || {
+                        for round in 0..8 {
+                            exchange(mi_heap_main(), slots, lane * 100 + round, 1000);
+                            barrier.wait();
+                            barrier.wait();
+                        }
+                    });
+                }
+                core::array::from_fn(|seed| {
+                    barrier.wait();
+                    let result = process::holds_in_a_forked_child(|| {
+                        exchange(mi_heap_main(), slots, seed as u64, 1000);
+                        true
+                    });
+                    barrier.wait();
+                    result
+                })
+            });
+            assert_eq!(results, [true; 8]);
+        });
     }
 
     #[cfg(target_os = "linux")]

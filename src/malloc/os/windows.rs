@@ -17,6 +17,8 @@ const MEM_DECOMMIT: u32 = 0x4000;
 const MEM_RELEASE: u32 = 0x8000;
 const MEM_RESET: u32 = 0x8_0000;
 const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+/// One page fault makes 64 KiB resident. Needs no privilege, and parts can still be discarded.
+const MEM_64K_PAGES: u32 = 0x2040_0000;
 const PAGE_READWRITE: u32 = 4;
 const CURRENT_PROCESS: Handle = -1;
 const CURRENT_THREAD: Handle = -2;
@@ -252,7 +254,13 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
-    allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
+    // Only an arena has a hint.
+    let pages = if hint != 0 && Opt::AllowThp.is_on() {
+        MEM_64K_PAGES
+    } else {
+        0
+    };
+    allocate(hint, size, kind | pages).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
 }
 
 /// Committed.

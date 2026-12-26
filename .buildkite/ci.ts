@@ -2062,6 +2062,19 @@ async function main() {
           })),
       }
     : await getPipeline(options);
+  if (getCommitMessage()?.includes("[malloc compare]")) {
+    for (const platform of testPlatforms) {
+      if (!["darwin", "windows"].includes(platform.os) || platform.profile) continue;
+      (pipeline!.steps as Step[]).push({
+        key: `${getPlatformKey(platform)}-malloc-probe`,
+        label: `${getPlatformLabel(platform)} - malloc-probe`,
+        depends_on: [`${getTargetKey(platform)}-build-bun`],
+        agents: getTestAgent(platform),
+        timeout_in_minutes: 25,
+        command: "bun bench/malloc/probe/real.ts",
+      } as CommandStep);
+    }
+  }
   if (!pipeline) {
     console.log("Generated pipeline is empty, skipping...");
     return;

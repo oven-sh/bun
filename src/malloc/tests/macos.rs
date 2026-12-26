@@ -84,11 +84,26 @@ fn free(p: *mut c_void) {
 
 /// Doubles a block that cannot grow where it is.
 fn relocate(p: *mut c_void, size: usize) -> *mut c_void {
-    assert!(!mi_malloc(GROUP).is_null());
+    let is_behind =
+        |it: *mut c_void| (size..size + GROUP).contains(&it.addr().wrapping_sub(p.addr()));
+    assert!((0..1000).any(|_| is_behind(mi_malloc(MIB))));
     // SAFETY: each caller has a live block, and does not use it again.
     let new = unsafe { mi_realloc(p, 2 * size) };
     assert_ne!(new, p);
     new
+}
+
+/// `relocate`, where the block has to keep its VM objects. It gets new ones after a `fork`.
+fn moved(p: *mut c_void, size: usize) -> *mut c_void {
+    let before = region(p.wrapping_byte_add(2 * GROUP));
+    let new = relocate(p, size);
+    assert_eq!(region(new.wrapping_byte_add(2 * GROUP)), before);
+    new
+}
+
+fn purge_only_when_asked() {
+    Opt::Scavenger.set(0);
+    Opt::PurgeDelay.set(1 << 30);
 }
 
 fn holds_in_a_forked_child(body: impl FnOnce() -> bool) -> bool {
@@ -123,16 +138,19 @@ fn each_group_has_its_own_object_before_and_after_a_purge() {
 #[test]
 fn reallocating_moves_pages_instead_of_copying_them() {
     in_own_process(|| {
+        purge_only_when_asked();
+        // The second move needs another arena.
+        Opt::ArenaReserve.set(256 << 10);
         let size = 64 * MIB + 1000;
         let p = numbered(size);
         let before = footprint();
-        let p = relocate(p, size);
+        let p = moved(p, size);
         assert!(is_numbered(p, size));
         assert!(footprint().abs_diff(before) < size / 4);
         assert!(is_zero(mi_zalloc(size / 2), size / 2));
         numbered(size / 2);
         assert!(is_numbered(p, size));
-        assert!(is_numbered(relocate(p, 2 * size), size));
+        assert!(is_numbered(moved(p, 2 * size), size));
     });
 }
 
@@ -140,8 +158,8 @@ fn reallocating_moves_pages_instead_of_copying_them() {
 fn moved_pages_are_not_shared_with_a_forked_child() {
     in_own_process(|| {
         let size = 32 * MIB;
-        let mut p = numbered(size);
-        for round in 0..3 {
+        let mut p = moved(numbered(size), size);
+        for round in 1..4 {
             assert!(holds_in_a_forked_child(|| {
                 let is_inherited = is_numbered(p, size);
                 words(p, size).fill(0);
@@ -149,8 +167,6 @@ fn moved_pages_are_not_shared_with_a_forked_child() {
             }));
             p = relocate(p, size << round);
             assert!(is_numbered(p, size));
-            // The next block that is in the way would go where this one was.
-            assert!(!mi_malloc(size << round).is_null());
         }
     });
 }
@@ -158,10 +174,9 @@ fn moved_pages_are_not_shared_with_a_forked_child() {
 #[test]
 fn parts_of_moved_groups_can_be_purged() {
     in_own_process(|| {
-        Opt::Scavenger.set(0);
-        Opt::PurgeDelay.set(1 << 30);
+        purge_only_when_asked();
         let size = 64 * MIB;
-        let p = relocate(numbered(size), size);
+        let p = moved(numbered(size), size);
         numbered(size);
         free(p);
         let blocks: Vec<_> = (0..64).map(|_| numbered(MIB)).collect();
@@ -173,6 +188,14 @@ fn parts_of_moved_groups_can_be_purged() {
 }
 
 /// As JavaScriptCore does for a resizable `ArrayBuffer`.
+fn map_over(p: *mut c_void, size: usize) {
+    let protection = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+    // SAFETY: each caller has a live block with that range.
+    let mapped = unsafe { libc::mmap(p, size, protection, flags, -1, 0) };
+    assert_eq!(mapped, p);
+}
+
 #[test]
 fn memory_is_purged_near_a_block_that_was_mapped_over() {
     in_own_process(|| {
@@ -182,11 +205,7 @@ fn memory_is_purged_near_a_block_that_was_mapped_over() {
             mi_malloc_aligned(MIB, 1 << 16),
             numbered(size),
         );
-        let protection = libc::PROT_READ | libc::PROT_WRITE;
-        let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
-        // SAFETY: the range is a block of this test.
-        let mapped = unsafe { libc::mmap(middle, MIB, protection, flags, -1, 0) };
-        assert_eq!(mapped, middle);
+        map_over(middle, MIB);
         let before = footprint();
         [first, last].into_iter().for_each(free);
         mi_collect(true);
@@ -220,6 +239,20 @@ fn a_zeroed_block_holds_zeros_after_any_purge_and_fork() {
                 blocks.chunks(2).for_each(|pair| free(pair[1]));
             }
         }
+    });
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn a_purge_repairs_a_group_that_was_mapped_over() {
+    in_own_process(|| {
+        let p = numbered(3 * GROUP);
+        let middle = p.map_addr(|it| (it + GROUP).next_multiple_of(MIB));
+        map_over(middle, MIB);
+        assert_eq!(region(middle).0, MIB);
+        free(p);
+        mi_collect(true);
+        assert_eq!(region(middle).0, GROUP);
     });
 }
 

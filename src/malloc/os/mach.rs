@@ -1,6 +1,7 @@
 //! macOS keeps the pages of a mapping in VM objects. `README.md` says what follows from that.
 
 use core::ffi::c_int;
+use core::ops::Range;
 use core::sync::atomic::AtomicU32;
 
 use super::unix::{__ulock_wait, __ulock_wake, advise, keep_errno, tag};
@@ -52,10 +53,10 @@ pub(crate) fn separate(start: usize, size: usize) {
     unsafe { advise(start, size, libc::MADV_NORMAL) };
 }
 
-/// JavaScriptCore undoes `separate` when it maps over the block of a resizable `ArrayBuffer`.
-fn is_separate(start: usize, size: usize) -> bool {
+/// The map entry that has the address. JavaScriptCore changes them when it maps over the block of a resizable `ArrayBuffer`.
+fn entry(mut address: usize) -> Option<Range<usize>> {
     const VM_REGION_BASIC_INFO_64: c_int = 9;
-    let (mut address, mut length, mut info) = (start, 0, [0; 9]);
+    let (mut length, mut info) = (0, [0; 9]);
     let mut count = info.len() as u32;
     // SAFETY: `info` has `count` words.
     let error = unsafe {
@@ -69,11 +70,11 @@ fn is_separate(start: usize, size: usize) -> bool {
             &mut 0,
         )
     };
-    error == 0 && (address, length) == (start, size)
+    (error == 0).then(|| address..address + length)
 }
 
-/// Zeroes the pages that are resident, and makes none resident. Fails on macOS 13, under Rosetta, and for a VM object that
-/// was not written since a `fork`.
+/// Zeroes the pages that are resident, and makes none resident. Fails before macOS 14.4, under Rosetta, and for a VM
+/// object that was not written since a `fork`.
 ///
 /// # Safety
 /// The range must be whole system pages whose contents nothing needs.
@@ -97,8 +98,12 @@ unsafe fn map_over(start: usize, size: usize) -> bool {
 /// # Safety
 /// The range must be from `reserve` and committed, and nothing may need its contents.
 pub(crate) unsafe fn replace_object(start: usize, size: usize) -> bool {
+    let end = start + size;
+    let has_own_entries = entry(start).is_some_and(|first| {
+        first.start == start && (first.end == end || entry(end - 1).is_some_and(|it| it.end == end))
+    });
     // SAFETY: caller contract.
-    is_separate(start, size) && unsafe { map_over(start, size) }
+    has_own_entries && unsafe { map_over(start, size) }
 }
 
 /// Moves the VM object of a range that was given to `separate` to another such range. If this returns true, `from` holds
@@ -111,10 +116,9 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
     const VM_INHERIT_COPY: u32 = 1;
     /// A copy on write takes longer than `memcpy` once it is written, and before macOS 26 it cannot be purged.
     const COPY: c_int = 0;
-    if !is_separate(from, size) || !is_separate(to, size) {
+    if entry(from) != Some(from..from + size) || entry(to) != Some(to..to + size) {
         return false;
     }
-    let flags = VM_FLAGS_OVERWRITE | tag();
     // SAFETY: caller contract.
     unsafe {
         let task = mach_task_self_;
@@ -123,7 +127,7 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
             &mut to,
             size,
             0,
-            flags,
+            VM_FLAGS_OVERWRITE,
             task,
             from,
             COPY,

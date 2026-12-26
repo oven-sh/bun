@@ -2057,7 +2057,7 @@ async function main() {
             key: `${getPlatformKey(platform)}-malloc-probe`,
             label: `${getPlatformLabel(platform)} - malloc-probe`,
             agents: getTestAgent(platform),
-            timeout_in_minutes: 15,
+            timeout_in_minutes: 25,
             command: `${platform.os === "windows" ? "pwsh -NoProfile -File .\\scripts\\vs-shell.ps1 " : ""}bun bench/malloc/probe/run.ts`,
           })),
       }

@@ -1,5 +1,5 @@
 diff --git b/src/malloc/arena.rs a/src/malloc/arena.rs
-index a2bdbba79..8aa152272 100644
+index 18828a369..8aa152272 100644
 --- b/src/malloc/arena.rs
 +++ a/src/malloc/arena.rs
 @@ -24,7 +24,6 @@ const FALLBACK_SIZE: usize = 128 << 20;
@@ -120,7 +120,7 @@ index a2bdbba79..8aa152272 100644
              #[cfg(windows)]
              if purged == os::Purged::Decommitted {
                  self.did_decommit(index, mask);
-@@ -1378,49 +1351,6 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
+@@ -1378,51 +1351,6 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
      }
  }
  
@@ -130,7 +130,9 @@ index a2bdbba79..8aa152272 100644
 -    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() {
 -        return None;
 -    }
--    let (arena, (index, _)) = search(Source::Shared, slices + 63, slices + 63)?;
+-    let (source, padded) = (Source::Shared, slices + 63);
+-    let taken = search(source, padded, padded);
+-    let (arena, (index, _)) = taken.or_else(|| search_again_or_grow(source, padded))?;
 -    let before = from.index_of(address).wrapping_sub(index) % 64;
 -    arena.put_back(index, before);
 -    arena.put_back(index + before + slices, 63 - before);
@@ -170,7 +172,17 @@ index a2bdbba79..8aa152272 100644
  /// Takes the `more` slices after `span`.
  pub(crate) fn extend(span: Span, more: usize) -> bool {
      containing(span.start).is_some_and(|arena| {
-@@ -1463,36 +1393,13 @@ fn is_resident(address: usize) -> bool {
+@@ -1447,9 +1375,6 @@ pub(crate) unsafe fn decommit(span: Span) -> bool {
+         for part in parts(arena.index_of(span.start), span.slices).filter(|_| is_done) {
+             arena.did_decommit(part.group, part.mask);
+         }
+-        if is_done {
+-            stats::did_purge(span.size());
+-        }
+         is_done
+     })
+ }
+@@ -1468,36 +1393,13 @@ fn is_resident(address: usize) -> bool {
  /// Slices of mappings that were resident when they were freed. `zeroed` clears as many, since they will be filled too.
  static FILLED_SLICES: AtomicUsize = AtomicUsize::new(0);
  
@@ -210,7 +222,7 @@ index a2bdbba79..8aa152272 100644
      // ASAN may have poisoned the range.
      if !os::PURGE_KEEPS_CONTENTS || cfg!(bun_asan) {
          return 0;
-@@ -1544,17 +1451,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
+@@ -1549,17 +1451,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
          parts(index, slices).for_each(|it| arena.purge_taken(it.group, it.mask));
          return arena.prepare(index, slices).ok();
      }
@@ -229,7 +241,7 @@ index a2bdbba79..8aa152272 100644
          && is_mostly_absent()
          && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
          && let Some(mapped) = map(slices, align.max(SLICE))
-@@ -1683,7 +1580,6 @@ mod tests {
+@@ -1688,7 +1580,6 @@ mod tests {
              is_pinned: true,
              is_zero: true,
              is_exclusive: true,
@@ -237,7 +249,7 @@ index a2bdbba79..8aa152272 100644
              sparse_in: None,
          };
          // SAFETY: nothing touches the slices of an arena that no heap has.
-@@ -1755,7 +1651,6 @@ mod tests {
+@@ -1760,7 +1651,6 @@ mod tests {
              is_pinned: false,
              is_zero: true,
              is_exclusive: true,

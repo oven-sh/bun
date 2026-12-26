@@ -642,6 +642,31 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     },
   );
 
+  // JavaScriptCore maps over the memory of a resizable buffer, and macOS ignores a purge of what shared its VM object.
+  test.skipIf(isDebug)("gives back the memory on both sides of a resizable buffer", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const first = new Uint8Array(32 * 2 ** 20).fill(1);
+        globalThis.resizable = new ArrayBuffer(1, { maxByteLength: 8 * 2 ** 20 });
+        const last = new Uint8Array(32 * 2 ** 20).fill(1);
+        const before = process.memoryUsage.rss();
+        first.buffer.transfer(0);
+        last.buffer.transfer(0);
+        Bun.gc(true);
+        console.log(JSON.stringify((before - process.memoryUsage.rss()) / 2 ** 20));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [megabytes, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    expect(megabytes).toBeGreaterThan(40);
+    expect(exitCode).toBe(0);
+  });
+
   test("does not reserve an arena for each size of a growing buffer", async () => {
     await using proc = Bun.spawn({
       cmd: [

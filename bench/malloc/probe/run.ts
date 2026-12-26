@@ -10,12 +10,16 @@ process.on("exit", () => rmSync(out, { recursive: true, force: true }));
 console.log("PROBE", release(), cpus()[0].model, cpus().length);
 const env = { ...process.env, RUSTC_BOOTSTRAP: "1" };
 if (mac && !Bun.which("cargo")) {
-  Object.assign(env, { PATH: `/opt/rust/bin:/opt/rust/cargo/bin:${env.PATH}`, CARGO_HOME: join(out, "cargo") });
+  Object.assign(env, { PATH: `${out}/rust/bin:${env.PATH}`, CARGO_HOME: `${out}/rust`, RUSTUP_HOME: `${out}/rust` });
+  await $`curl -fsSO https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init && chmod +x rustup-init && ./rustup-init -qy --no-modify-path --profile minimal --default-toolchain nightly-2026-11-14`
+    .cwd(out)
+    .env(env)
+    .quiet();
 }
 $.env(env);
 await $`cargo -V`.cwd(out).nothrow();
 const flags = mac ? ["-isysroot", (await $`xcrun --show-sdk-path`.text()).trim()] : [];
-const libs = win ? ["ntdll", "advapi32", "ws2_32", "userenv", "dbghelp"].map(it => `-l${it}`) : [];
+const libs = win ? ["ntdll", "advapi32", "ws2_32", "userenv", "dbghelp", "synchronization"].map(it => `-l${it}`) : [];
 
 if (win) await $`clang -O2 -w ${import.meta.dir}/win32.c -o probe.exe && ./probe.exe`.cwd(out).nothrow();
 let source = await Bun.file(`${repo}/bench/malloc/workloads.cpp`).text();
@@ -42,7 +46,7 @@ if (win || mac) {
 }
 if (win) source = source.replace("#include <sys/resource.h>", "");
 await Bun.write(`${out}/w.cpp`, source);
-await $`clang++ -O3 -w -std=c++20 ${flags} -c w.cpp -o w.o`.cwd(out);
+await $`clang++ -O3 -w -falign-functions=64 -std=c++20 ${flags} -c w.cpp -o w.o`.cwd(out);
 
 const variants = ["main", "new", ...(await Bun.file(`${import.meta.dir}/variants.json`).json())[process.platform]];
 for (const name of variants) {
@@ -71,7 +75,7 @@ profile.release = { panic = "abort", codegen-units = 1, lto = true }`,
 #[unsafe(no_mangle)] extern "C" fn rust_heap_malloc(h: &'static Heap, n: usize) -> *mut core::ffi::c_void { patient::mi_heap_malloc_auto_align(h, n, 8) }`,
   );
   const RUSTFLAGS = [
-    "-Awarnings -Cforce-frame-pointers=yes",
+    "-Awarnings -Cllvm-args=-align-all-functions=6 -Cforce-frame-pointers=yes",
     process.arch === "x64" ? "-Ctarget-cpu=nehalem" : "",
     win ? "-Ctarget-feature=+crt-static" : "",
     win && name !== "main" ? "-Ztls-model=local-exec" : "",
@@ -95,7 +99,28 @@ for (const [name, cfg] of [
   const shown = lines.filter(
     (it, i) => /^test result: \w+\. [1-9]|panicked|^error|signal/.test(it) || /panicked/.test(lines[i - 1] ?? ""),
   );
-  console.log(`tests of ${name} ${cfg}\n${shown.map(it => it.slice(0, 1100)).join("\n")}`);
+  console.log(`tests of ${name} ${cfg}\n${shown.map(it => it.replace(/Output .* stderr:/, "").slice(0, 400)).join("\n")}`);
+}
+
+if (mac) {
+  await $`clang -w ${flags} ${import.meta.dir}/fork.c -o fork.exe && ./fork.exe`.cwd(out);
+  await $`clang -w ${flags} -shared ${import.meta.dir}/crash.c -o crash.dylib`.cwd(out);
+  for (const name of ["main", "new"]) {
+    const messages = await $`cargo test -q --no-run --message-format=json -p bun_malloc --test allocator`
+      .cwd(join(out, name))
+      .env({ ...env, RUSTFLAGS: "-Awarnings" })
+      .text();
+    const executable = /"executable":"([^"]+)"/.exec(messages)![1];
+    let failures = 0;
+    for (let run = 0; run < 20; run++) {
+      const { exitCode, stderr } = await $`${executable} a_forked_child_can_use --nocapture`
+        .env({ ...env, DYLD_INSERT_LIBRARIES: `${out}/crash.dylib` })
+        .quiet()
+        .nothrow();
+      if (exitCode && failures++ < 2) console.log(`${stderr}`.slice(0, 3000));
+    }
+    console.log(`fork test of ${name}: ${failures} of 20 failed`);
+  }
 }
 
 const median = (numbers: number[]) => numbers.toSorted((a, b) => a - b)[numbers.length >> 1];

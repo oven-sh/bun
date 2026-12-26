@@ -1384,7 +1384,9 @@ pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
     if slices * SLICE > Opt::ArenaMaxObjectSize.amount() {
         return None;
     }
-    let (arena, (index, _)) = search(Source::Shared, slices + 63, slices + 63)?;
+    let (source, padded) = (Source::Shared, slices + 63);
+    let taken = search(source, padded, padded);
+    let (arena, (index, _)) = taken.or_else(|| search_again_or_grow(source, padded))?;
     let before = from.index_of(address).wrapping_sub(index) % 64;
     arena.put_back(index, before);
     arena.put_back(index + before + slices, 63 - before);
@@ -1444,6 +1446,9 @@ pub(crate) unsafe fn decommit(span: Span) -> bool {
         let is_done = unsafe { os::protect(span.start, span.size()) };
         for part in parts(arena.index_of(span.start), span.slices).filter(|_| is_done) {
             arena.did_decommit(part.group, part.mask);
+        }
+        if is_done {
+            stats::did_purge(span.size());
         }
         is_done
     })

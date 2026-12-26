@@ -52,6 +52,12 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     test.each(["4100-4500", "8200-9000"])("pieces of %s bytes waste little", async name => {
       expect(await peakOf(name, 150)).toBeLessThanOrEqual(150);
     });
+    test("blank buffers stay untouched when they take the place of others", async () => {
+      await build("untouched");
+      const [isIntact, peak] = (await run(["./untouched"], within(100))).split(" ");
+      expect(isIntact).toBe("true");
+      expect(+peak).toBeLessThan(28);
+    }, 600_000);
     describe("spans", () => {
       beforeAll(() => build("spans"), 600_000);
       const measure = async (name: string) => parseFloat(await run(["./spans", name]));

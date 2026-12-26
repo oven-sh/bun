@@ -59,6 +59,7 @@ RARE void check_memory(i64 coming) {
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
+  if (level.reserve) fit_outside_to(level.own + level.left);
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));

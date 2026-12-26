@@ -1691,6 +1691,12 @@ function unlink(table, buckets, i) {
   table[at] = $at(table, buckets + 2 * i + 1);
   table[buckets + 2 * i] = -1;
 }
+function fitLists(map) {
+  "use shared";
+  "use rare";
+  $shrink(map.$$keys, map.$$size);
+  if (map.$$values) $shrink(map.$$values, map.$$size);
+}
 const tableMethods = {
   $$rehash() {
     "use shared";
@@ -1725,6 +1731,7 @@ const tableMethods = {
     this.$$removed += $max(keys.length - size, 0);
     $truncate(keys, size);
     if (this.$$values) $truncate(this.$$values, size);
+    if (buckets < before) fitLists(this);
     this.$$serials = serials;
     this.$$oldest = 0;
     this.$$table = table;
@@ -1874,15 +1881,18 @@ for (const proto of [Map.prototype, Set.prototype]) {
       this.$$size = (this.$$size - 1) & 536870911;
       $clear(this.$$keys, i);
       if (this.$$values) $clear(this.$$values, i);
+      if (this.$$buckets > 8 * this.$$size + 16) this.$$rehash();
       return true;
     },
     clear() {
+      const wasLong = this.$$buckets > 16;
       this.$$removed += this.$$keys.length;
       this.$$size = this.$$buckets = this.$$oldest = 0;
       this.$$table = NO_TABLE;
       this.$$serials = NO_SERIALS;
       $truncate(this.$$keys, 0);
       if (this.$$values) $truncate(this.$$values, 0);
+      if (wasLong) fitLists(this);
     },
     forEach(f, self) {
       for (const steps = new EntrySteps(this, "values"); steps.$$step();)

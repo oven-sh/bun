@@ -2054,7 +2054,7 @@ export class Lowering {
     if (name === "has") return this.hasItem(regs[0], regs[1]);
     if (name === "item") return this.item(regs[0], regs[1]);
     // This only throws if the length is read-only.
-    if (name === "changes") return this.emit("truncate", regs, name);
+    if (name === "changes" || name === "shrink") return this.emit("truncate", regs, name);
     if (name === "rotate" || name === "sink") return this.emit("swap", regs, name);
     if (name === "define") return this.emit("set", regs, "define");
     if (name === "keys") return this.emit("keys", regs.slice(0, 2), nodes[2].value);

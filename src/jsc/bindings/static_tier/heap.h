@@ -1048,6 +1048,14 @@ OUTLINE void array_trim(P a, u64 size) {
   if (trimming.pause && EXTRA(a) >> 2 <= 2048) trimming.pause--;
   else give_up_room(a, size, known);
 }
+// For the lists of a table that has shrunk. It does not collect.
+OUTLINE void array_fit(P a, u64 size) {
+  u64 capacity = i64_max(LEN(a), 4);
+  if ((EXTRA(a) & 3) != OWNS_DATA || EXTRA(a) >> 2 < 3 * capacity || P_R(DATA(a)) < first_own_page * PAGE || is_framed(P_V(a)) || is_prebuilding || lacks_pages_for(with_fence(capacity * size))) return;
+  P data = alloc_elements(a, capacity * size, false);
+  HEADER(data) = 0, copy_bytes(data, DATA(a), LEN(a) * size), array_free(a);
+  set_data(a, data), EXTRA(a) = capacity << 2 | OWNS_DATA;
+}
 // An array under ever new ids has holes in all but its last part. "delete" in src/emit.ts has the same test.
 INLINE u64 most_when_thin(P a) { return LEN(a) / (LEN(a) > MAX_PADDED / 4 ? 16 : 128); }
 INLINE B may_be_thin(P a, u64 deleted) { return UNLIKELY(LEN(a) >= MIN_THINNED) && deleted + most_when_thin(a) >= LEN(a); }

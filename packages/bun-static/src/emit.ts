@@ -2001,6 +2001,8 @@ export class Emitter {
             );
           if (i.op === "push") return this.#push(array, cls, b);
           if (i.op === "reserve") return this.#reserve(array, cls, this.index(b));
+          if (i.op === "truncate" && i.x === "shrink")
+            return [index(), this.#truncate(array, cls), native("array_fit", array.code, this.#elementSize(cls))];
           if (i.op === "truncate") return i.x !== "changes" && [index(), this.#truncate(array, cls)];
           const [p, place] = [array.code, this.#element(array, cls, i.op === "shift" ? int(0) : INDEX)];
           return [

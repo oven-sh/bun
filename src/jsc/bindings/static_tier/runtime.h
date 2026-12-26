@@ -544,6 +544,7 @@ static void verify_exit(void);
 #include "web.h"
 #include "files.h"
 #include "rows.h"
+#include "documents.h"
 PROCESS_VARIABLES
 // All that follows is of the process.
 #undef KEPT_VARIABLES

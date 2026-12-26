@@ -119,6 +119,7 @@ const OF_RUNTIME: Record<string, string> = {
   tryFulfill: "try_fulfill",
   tryReact: "try_react",
   objectOfFields: "object_of_fields",
+  readDocument: "read_document",
   fileStatus: "file_status",
   fileContent: "file_content",
   fileLink: "file_link",

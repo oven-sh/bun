@@ -51,6 +51,7 @@ const REASONS: Record<string, string> = {
   removed: "is never reached",
   follows: "follows a statement that is left",
   dyn_frames: "makes an error",
+  read_document: "calls one of Bun's parsers",
   crashes: "ends the process",
   queues: "queues a job",
   context: "enters an asynchronous context",

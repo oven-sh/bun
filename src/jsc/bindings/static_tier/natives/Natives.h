@@ -341,6 +341,38 @@ bool readCached(int fd, Bytes);
 }
 namespace Utilities {
 uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed);
+// The tree of one of Bun's parsers, for documents.h. The characters of a text have to stay where they are.
+class Document {
+    WTF_MAKE_NONCOPYABLE(Document);
+
+public:
+    // As in static_tier_formats.rs.
+    struct Node {
+        enum Kind : uint8_t {
+            Unknown,
+            Error,
+            Null,
+            Boolean,
+            Number,
+            Latin1,
+            UTF8,
+            UTF16,
+            Alias,
+            Sequence,
+            Mapping,
+        } kind;
+        uint64_t size;
+        const uint8_t* text;
+    };
+    Document(size_t format, const Argument&);
+    ~Document();
+    Node next();
+    bool hasAliases;
+
+private:
+    std::string m_copy;
+    void* m_tree { nullptr };
+};
 }
 namespace Processes {
 // What Bun does to the process when the engine starts and when it exits.

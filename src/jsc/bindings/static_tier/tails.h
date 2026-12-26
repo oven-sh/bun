@@ -33,7 +33,7 @@ OUTLINE V loop_tail_call(u64* fp, V f, V self, V list) {
   // The owners of the arguments may be about to return.
   release_region();
   while ((u64)fp < innermost_loop && is_tail_call(return_address(fp))) fp = (u64*)*fp;
-  // The frames in between only return, so nothing collects until the loop has these.
+  // The frames in between only return, so nothing but a detour collects until the loop has these. See "collect_in_detour".
   if (*fp == innermost_loop && !waiting_call.keeps_frames) return 0;
   u64 outer = std::exchange(innermost_loop, (u64)OWN_FRAME);
   for (;;) {

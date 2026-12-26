@@ -3,7 +3,7 @@
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
 // - Flattening makes it a view, at least until the job ends. That does not collect, and leaves the runs alone, so it can happen wherever a string is read.
-//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat".
+//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back. See returns.h.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
 

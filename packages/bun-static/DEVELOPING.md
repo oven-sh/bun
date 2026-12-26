@@ -38,6 +38,8 @@ These add a test to a path that such programs take, and are not meant to change 
 The tier's `Bun.serve` (`src/runtime/server/static_tier`) calls some of Bun's server while there is no VM: `StaticRoute`, `write_head` of `FileRoute` and `DirectoryRoute`, `range_request` and `DevErrorPage`. So those must not come to need one, and `jsc_hooks::parse_date` tests for it. `uws_exchange_loop` gives uWS the tier's loop during a call.
 `exchange.rs`, `file.rs` and `serve.js` have to follow changes to `RequestContext`, `FileResponseStream` and `ServerConfig`.
 
+The slow paths of the allocator test whether a static program wants to know first (`src/malloc/gate.rs`).
+
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
 The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
@@ -299,7 +301,7 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 | ------- | ------------------------------------------------------------------------------------------------------------- |
 | Empty   | The ordinary allocator. The sanitizer sees the runtime's stack, variables and `malloc`, but not into the heap |
 | 0       | Each collection overwrites what is free, and verifies the marks                                               |
-| Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
+| Above 0 | Also, any allocation, flattening or `malloc` may collect or look for unused symbols. The number is the seed   |
 
 With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). With the seeds 3, 7, 11 and so on, `scout.h` reads the heap between any two turns, also at random addresses. `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
 
@@ -328,7 +330,7 @@ Callbacks change their receivers and collect, and threads, sockets and the engin
 A large program interprets most of its patterns, so some builds get a small `BUN_STATIC_MATCHER_BUDGET`. What the routines rely on:
 
 - No string of up to 256 characters is a rope, and the owner of a view is flat. Any longer one that is not pinned may be compressed between two jobs.
-- `flatten` and `alloc` never collect, and nothing does on the engine's stack. The bytes of a typed array never move, nor does the text of a job.
+- `flatten` and `alloc` never collect, but an operation may on its way back, and so may the `malloc` of a native or of the engine. The top of `static_tier/tracing.h` lists all such places. The bytes of a typed array never move, nor does the text of a job.
 - A copy in chunks writes up to 16 bytes too many, and an escape up to `ESCAPE_SLACK`. Whoever asks for the room adds those.
 - A string of a pile has to pass `unowned` before anything keeps it. The room of a request is used again only once it has been sent.
 

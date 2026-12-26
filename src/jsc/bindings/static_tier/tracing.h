@@ -4,7 +4,24 @@
 //
 // A cell is old once two collections have marked it, or one while most survivors go on living. Its mark then stays until the next full collection.
 // The others start from the cards that "note_store" has set.
-// A collection may start where an object, a string or the large storage of an array is allocated, but not in "alloc".
+//
+// These are all the places where a collection may start. Each kind has its own test under BUN_STATIC_STRESS.
+// 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
+//    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
+//    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
+// 2. On the way back to generated code, from whatever may call "flatten" or only makes an object. See returns.h. That includes functions
+//    that only "read". No frame of the runtime is left, so all that is still needed has to be in the result, in a root or in "state.pair".
+//    Only the result may be unfinished, and only in a program with a realm.
+// 3. In malloc, while "waiting_frame" says that a native or the engine runs. See budget.h. Their frames are not searched, so they only
+//    have what their caller or the bridge keeps, and change this heap within an "InHeap". They may be amid any change of their own data,
+//    and hold any lock. So such a collection is never joint, lets go of nothing of the engine's, and leaves each view with its owner.
+// 4. For the engine, wherever it could send a request. It switches to the program's stack, which is as in 1. See "host_switch".
+// 5. Between jobs. Only here do cells move, other than those that a root or another thread has. See moving.h.
+//
+// In all but 3, the engine may collect too, if "can_engine_collect". See joint.h. It then frees any of its objects that has no root, but no script runs.
+// In all but 3, a full collection may give a view other characters, unless the stack or a root of the runtime's own has the view or an address in its owner. See owners.h.
+// In all of them, a word in a frame of generated code is no root if the table of that call takes it for dead or for a number. See stale.h.
+// None starts within another. One that is asked for on the engine's stack in any other way is left out.
 
 // A bit for each GRANULE. After "settle", the second has the cells that it has reached only once.
 static u64 *live_bits, *lone_bits;
@@ -496,7 +513,7 @@ struct Marker {
   // See owners.h.
   B defers_owners = false;
   B defers_owner_of(Address view) { return defers_owners && view >= first_own() && PAGE_OF(view)->bin == bin_of(VIEW_SIZE); }
-  // Once the roots have been read. Whatever has a view there may have the address of its characters too.
+  // Once the stack and the runtime's own roots have been read. Whatever has a view there may have the address of its characters too.
   void defer_owners(void) {
     for (u64 n = 0; n < unowned.size(); n++) if (PAGE_OF(unowned[n])->bin == bin_of(VIEW_SIZE)) guess(OWNER(R_P(unowned[n]))), set(unowned[n]);
     defers_owners = true;
@@ -1277,14 +1294,12 @@ static void mark_fixed_objects(Marker& m) {
   for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
 // The stack is searched from that frame on. The collector's own variables are below it, among words that the program has left there.
-static void mark_roots(Marker& m, P frame) {
+static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (!has_finished) m.search_stack(frame);
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
   if (m.reason & COMPLETELY) for (Address at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
   else m.scan_fixed_cards(HEAP, HEAP + program.heap_size);
   m.scan_own_cards(), m.unpin_weak_tables(), m.skip_old_storage(), m.keep_pinned();
-  for (Address word : m.found) m.guess(word);
-  for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   HAS_PARTS ? m.guess(UNTYPED(V, R_P(parts.thrown))) : mark_regions(m);
   if (m.is_young()) for (Address p : recent_prototypes) m.mark(p);
   mark_variables(m);
@@ -1292,6 +1307,10 @@ static void mark_roots(Marker& m, P frame) {
   if (the_bridge) mark_bridge(m);
   if (HAS_WASM) mark_running_wasm(m);
   if (prebuild && !has_finished) mark_prebuild(m);
+  // Before anything drains, which would mark most owners. The rest is the program's own data, which has no address of characters.
+  if (defers_owners) m.defer_owners();
+  for (Address word : m.found) m.guess(word);
+  for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
 }
@@ -1609,10 +1628,9 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
   frame = std::max(frame, end_of_native);
-  hide_weak_lists(m), mark_roots(m, frame);
   // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
-  if ((reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING)
-    if (Owners::is_due() || STRESSING || program.inspects) m.defer_owners();
+  B may_copy_views = (reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING;
+  hide_weak_lists(m), mark_roots(m, frame, may_copy_views && (Owners::is_due() || STRESSING || program.inspects));
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();

@@ -6,7 +6,7 @@ use bun_aot::statistics::{log_part_outside_stages, log_time_outside_stages};
 use bun_ast::Loader;
 use bun_bundler::aot::{
     AotBuild, AotBuildFailure, AotBuildRequest, AotEntryPoint, FileIdentity, FilesForFileSystem,
-    read_database_with_log,
+    ReplacedFile, read_database_with_log,
 };
 use bun_bundler::options::{self, OutputFile};
 use bun_core::{CodeGenerationFromStrings, ZBox};
@@ -585,11 +585,10 @@ fn build_program(
         with_executable_image(&path, |file| find_file_identity(file).is_ok()).unwrap_or(false)
             || is_program_file(&path)
     };
-    let (outfile, other_file) = match outfile {
-        Some(path) if is_earlier_output(&path) => (Some(path), None),
-        path => (None, path),
-    };
-    let replaced_file = other_file.and_then(|path| find_replaced_file(&path));
+    let replaced_file = outfile.and_then(|path| match is_earlier_output(&path) {
+        true => Some(ReplacedFile::EarlierOutput(path)),
+        false => find_replaced_file(&path).map(ReplacedFile::Other),
+    });
     let built = bun_bundler::aot::build(AotBuildRequest {
         transpiler: bundler.transpiler,
         entry_points: request.entry_points,
@@ -597,8 +596,7 @@ fn build_program(
         options: &options,
         executable_identity: target.identity,
         module_prefix,
-        outfile: outfile.as_deref(),
-        replaced_file: replaced_file.as_deref(),
+        replaced_file: replaced_file.as_ref(),
         arena: bundler.arena,
         event_loop: bundler.event_loop,
         worker_pool: bundler.worker_pool,

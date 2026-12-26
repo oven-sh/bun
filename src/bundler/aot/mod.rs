@@ -48,6 +48,14 @@ pub struct PluginSetup<'a> {
     pub completion: dispatch::CompletionHandle<'a>,
 }
 
+/// The file that is at the path where the build writes its executable.
+pub enum ReplacedFile {
+    /// What an earlier build wrote, by its absolute path.
+    EarlierOutput(Vec<u8>),
+    /// Any other file, by its real path.
+    Other(Vec<u8>),
+}
+
 pub struct AotBuildRequest<'r, 'a> {
     pub transpiler: &'a mut Transpiler<'a>,
     pub entry_points: &'r [&'r [u8]],
@@ -55,10 +63,7 @@ pub struct AotBuildRequest<'r, 'a> {
     pub options: &'r AotOptions,
     pub executable_identity: ExecutableIdentity,
     pub module_prefix: &'r [u8],
-    /// The absolute path of the executable that the build writes.
-    pub outfile: Option<&'r [u8]>,
-    /// The real path of the file that the executable replaces, if any.
-    pub replaced_file: Option<&'r [u8]>,
+    pub replaced_file: Option<&'r ReplacedFile>,
     pub arena: &'a bun_alloc::Arena,
     pub event_loop: &'a bun_event_loop::AnyEventLoop,
     pub worker_pool: Option<&'a bun_threading::ThreadPool>,
@@ -153,7 +158,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         options: aot,
         executable_identity,
         module_prefix,
-        outfile,
         replaced_file,
         arena,
         event_loop,
@@ -168,7 +172,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         false => Vec::new(),
     };
 
-    if let Some(outfile) = outfile {
+    if let Some(ReplacedFile::EarlierOutput(outfile)) = replaced_file {
         transpiler.resolver.pass_over_outfile(outfile);
     }
     let is_root_written = !transpiler.options.root_dir.is_empty();
@@ -324,11 +328,15 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 shown: &options.paths.entry_point_names,
                 embedded: &options.paths.entry_point_file_names,
             };
-            let is_source_replaced = replaced_file.is_some_and(|replaced| {
-                let mut sources = compilation.program_files.iter();
-                sources.any(|source| source.source_path == replaced)
-                    || embedded.iter().any(|file| &*file.src_path == replaced)
-            });
+            let is_source_replaced = match replaced_file {
+                Some(ReplacedFile::Other(replaced)) => {
+                    let replaced = replaced.as_slice();
+                    let mut sources = compilation.program_files.iter();
+                    sources.any(|source| source.source_path == replaced)
+                        || embedded.iter().any(|file| &*file.src_path == replaced)
+                }
+                Some(ReplacedFile::EarlierOutput(_)) | None => false,
+            };
             let prefixed_forms = core::mem::take(&mut compilation.prefixed_forms);
             let mut build = output::finish_build(compilation, &names, embedded);
             if let Some(modules) = &mut build.modules {

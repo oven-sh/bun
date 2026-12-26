@@ -34,8 +34,8 @@ import {
   USES_HASHES,
 } from "./library";
 import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
-import { MARKS_NAMESPACES, WATCH_NAMESPACES, withMarksOfBuild } from "./namespaces";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
+import { MARKS_NAMESPACES, WATCH_NAMESPACES, withMarksOfBuild } from "./namespaces";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";

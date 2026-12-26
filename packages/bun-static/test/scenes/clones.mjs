@@ -40,10 +40,11 @@ function show(x, seen = new Map()) {
   const members = Object.keys(x).map(key => `${key}:${show(x[key], seen)}`);
   return `${x.constructor.name}${x.length ?? x.message ?? ""}<${entries}>{${members}}`;
 }
+const NAMES = [..."abc1", "long".repeat(64), "語".repeat(128)];
 function scene() {
   const [objects, calls] = [[], []];
   let count = 0;
-  const keyFor = o => (Array.isArray(o) && below(4) ? (below(9) ? below(7) : below(4) * 100000) : "abc1"[below(4)]);
+  const keyFor = o => (Array.isArray(o) && below(4) ? (below(9) ? below(7) : below(4) * 100000) : NAMES[below(6)]);
   function add(o, depth) {
     const [key, id] = [keyFor(o), count++];
     function get() {

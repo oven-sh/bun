@@ -1057,6 +1057,17 @@ impl<'a> Output<'_, 'a> {
         }
     }
 
+    /// Unlike other strings, a long name is never an attachment.
+    fn owned_name(&mut self, heap: &JsHeap<'a>, name: bun_core::String) {
+        match name.into_wtf() {
+            Some(name) if name.byte_length() >= LONG_STRING => {
+                self.long_pooled_string(heap, &name);
+            }
+            Some(name) => self.untagged_string(heap, &name),
+            None => self.short_latin1(&[]),
+        }
+    }
+
     fn nullable_string(&mut self, heap: &JsHeap<'a>, string: Option<bun_core::String>) {
         self.writer.boolean(string.is_none());
         if let Some(string) = string {
@@ -2114,7 +2125,7 @@ impl<'a> Serializer<'_, 'a> {
                         Section::Entries { end_tag } => self.out.writer.u8(end_tag),
                         Section::Names => {}
                     }
-                    self.out.owned_string(self.world.heap(), name);
+                    self.out.owned_name(self.world.heap(), name);
                 }
                 if let Err(stop) = self.value(Kind::of(JsLocal::new(self.world.heap(), value))) {
                     return self.interrupt(stop, number, Members::Read(section));

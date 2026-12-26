@@ -98,7 +98,7 @@ static void sys_pause(void) {
   if (UNLIKELY(has_shown_targets) && !is_connected()) end_showings_if_idle();
   loop_turns++, pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewTurn();
 }
-static void sys_before_input(i64 fd) { Natives::Loop::beforeInput(fd); }
+static void sys_before_input(void) { Natives::Loop::beforeInput(); }
 static void sys_rest(void) {
   // Or the kernel would fill the holes again.
   advise(HEAP, page_top << PAGE_BITS, MADV_NOHUGEPAGE);

@@ -1627,6 +1627,7 @@ const SYSTEM = {
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
   timeoutsWait: () => dueBy > 0,
+  hasTimeoutBy: time => timeouts.length > 0 && $at(timeouts, 0).$$due <= numberOnly(time),
   /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
   isSureToPoll: jobCount =>
     hasHadImmediates || immediates.length > 0 || heldTimers + holds > numberOnly(jobCount) || hasTasks(),
@@ -1860,8 +1861,8 @@ const SYSTEM = {
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
-  /** It may collect, if the descriptor is that of a client. */
-  beforeInput: fd => void $c_sys_before_input(numberOnly(fd) | 0),
+  /** Before a client of a server is read or accepted. It may collect. */
+  beforeInput: () => void $c_sys_before_input(),
   shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),
   countCopy: count => void $c_count_copy(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),

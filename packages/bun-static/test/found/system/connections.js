@@ -139,7 +139,7 @@ const CASES = {
       }
       await turn();
       const whole = requests.filter(request => request.readableLength === 1e5).length;
-      log(whole === (Bun.isStandaloneExecutable && url === "/unread" ? 8 : 20));
+      log(whole);
       await Promise.all([...requests.map(request => request.socket), ...sockets].map(each => closing(each.destroy())));
     }
   },

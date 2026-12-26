@@ -273,7 +273,7 @@ void start();
 // In milliseconds.
 uint64_t coarseTime();
 // See StaticRelief.h. Both may collect.
-void beforeInput(int fd);
+void beforeInput();
 void reviewTurn();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
@@ -295,7 +295,6 @@ bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);
-bool isAccepted(int fd);
 // Before the engine's loop first runs.
 void followEngine();
 bool sendBehind(int fd, std::span<const uint8_t>);

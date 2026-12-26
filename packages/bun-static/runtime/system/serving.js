@@ -37,7 +37,7 @@ function onEvent(event, id, a, b, c, d, e, f, g, h) {
   if (event === WATCH) return watchPipe(id, a);
   if (event === CORKED) return corked();
   if (event === DATE) return parseDate(a);
-  if (event === SHORT_OF_MEMORY) return $prelude.beforeInput(-1);
+  if (event === SHORT_OF_MEMORY) return $prelude.beforeInput();
   const outer = $sys.context();
   try {
     if (event === REQUEST) receivers.get(a).receive(id, b, c, d, e, f, g, h, isAtTop);

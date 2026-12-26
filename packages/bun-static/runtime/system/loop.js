@@ -28,7 +28,8 @@ function othersHaveMore() {
 }
 $prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0) && !isPollStale && !isBatchFull() && !othersHaveMore();
 
-// A turn of Bun has an event of each descriptor that is ready, with up to eleven reads of 512 KB. Ours are smaller, which is fairer and saves memory.
+// A turn of Bun has an event of each descriptor that is ready, with up to eleven reads of 512 KB. So have those of a server's clients.
+// With less, more of their requests would be half done at a time. Other descriptors have smaller events, which is fairer and saves memory.
 // Only a timeout could tell. So before one fires, each descriptor gets the rest of its share: what Bun's event would have been, and no more.
 
 /** When the loop has last looked for input, in milliseconds. */
@@ -36,6 +37,10 @@ let lastLook = 0;
 const [READ_SIZE, READ_SIZE_OF_BUN] = [65536, 524288];
 /** Of a share. The small ones stand for Bun's first read, and the others have its size. */
 const [SMALL_READS, MAX_READS] = [8, 18];
+/** After such a read, uSockets reads again, up to so many times. */
+const [NEARLY_WHOLE, MAX_REPEATS] = [READ_SIZE_OF_BUN - 24 * 1024, 10];
+/** Enough to keep a client from counting as idle. It has the end of a record of TLS. */
+const SIGN_OF_LIFE = 20 * 1024;
 /** With so many events, uSockets reads each socket once. The other is the size of "batch" in StaticLoop.cpp. */
 const [BUSY_BATCH, FULL_BATCH] = [25, 256];
 const isBatchFull = () => $sys.sizeOfBatch() === FULL_BATCH;
@@ -87,9 +92,12 @@ class Watch {
   #shortReads = 2;
   /** Only for a socket, since the requests for a pipe's answers may not be counted. */
   #sendsWhenFilled = -1;
+  /** Of a client: when its last event with a large read has ended, or -1 during one. */
+  #endOfLarge = 0;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
+    this.isOfClient = $sys.isAccepted(fd);
   }
   get events() {
     return this.#events;
@@ -120,27 +128,38 @@ class Watch {
   }
   /** Returns bytes, which are empty at the end, or an errno. */
   read(isSocket) {
+    if (this.isOfClient) return this.#readClient();
     const queued = this.#readsMuch ? Math.min($sys.queuedInput(this.fd), READ_SIZE_OF_BUN) : 0;
     const result = queued > READ_SIZE ? readMuch(this.fd, queued, isSocket) : $sys.readSome(this.fd, isSocket);
     const isFull = typeof result !== "number" && result.length >= READ_SIZE;
     if (isFull && isSocket) this.#sendsWhenFilled = sends;
     return (this.noteRead(isFull), result);
   }
+  #readClient() {
+    $prelude.beforeInput();
+    // In Bun, that timeout comes before any more input. It may finish the requests of the last event.
+    if (this.#endOfLarge > 0 && $prelude.hasTimeoutBy(this.#endOfLarge)) return readMuch(this.fd, SIGN_OF_LIFE, true);
+    const result = $sys.readClient(this.fd);
+    if (typeof result !== "number" && result.length > SIGN_OF_LIFE) this.#endOfLarge = -1;
+    return result;
+  }
   noteRead(mayHaveMore) {
     if (mayHaveMore) owesMore = true;
     [this.#readsMuch, this.#shortReads] = [false, mayHaveMore ? 0 : this.#shortReads ? 2 : 1];
   }
-  /** Whether the last read has filled its room, which is an eighth of Bun's. */
-  get isAmidRead() {
-    return !this.#shortReads;
+  /** Whether the event of a client goes on after a read of that size, which so many have come before. */
+  readsAgain(size, count) {
+    return size >= NEARLY_WHOLE && this.isOfClient && count < MAX_REPEATS && $sys.sizeOfBatch() < BUSY_BATCH;
   }
-  /** Before a socket is closed. Unread input would make that a reset, which drops the output. */
-  skipRestOfRead() {
-    if (this.isAmidRead) $sys.socketSkipRestOfRead(this.fd, READ_SIZE);
+  /** The kernel has kept it until it had input. Otherwise all of a burst would be accepted before any is answered. */
+  static readAccepted(fd) {
+    const watch = watches[fd];
+    if (watch && watch.#events & READABLE && $sys.socketHasData(fd)) (watch.deliver(READABLE), $prelude.runJobs());
   }
   deliver(events) {
     [this.#servedBefore, this.#servedAt] = [this.#servedAt, lastLook];
-    ($prelude.beforeInput(this.fd), $sys.setContext(this.context), this.callback(events));
+    ($sys.setContext(this.context), this.callback(events));
+    if (this.#endOfLarge < 0) this.#endOfLarge = $prelude.clock(1);
   }
   /** Whether the events belong to its share for timeouts that were due by that time. */
   takesForShare(time, events) {
@@ -157,7 +176,7 @@ class Watch {
     if (this.isOfThread && count < MAX_TURNS) return true;
     const hasEnded = () => !!(events & (FAILED | HUNG_UP) || $sys.socketEvents(this.fd, POLLRDHUP));
     // The end of the input and that of the descriptor are events of their own here.
-    if (!this.isAmidRead && !this.#mayWaitForRoom()) return count < MAX_READS + 2 && hasEnded();
+    if (this.#shortReads && !this.#mayWaitForRoom()) return count < MAX_READS + 2 && hasEnded();
     if (count < SMALL_READS) return true;
     const hasTime = $prelude.clock(1) < this.#largeUntil;
     return (this.#readsMuch = hasTime && count < MAX_READS && $sys.sizeOfBatch() < BUSY_BATCH);

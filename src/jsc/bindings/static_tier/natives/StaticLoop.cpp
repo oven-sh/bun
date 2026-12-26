@@ -230,12 +230,11 @@ static int64_t connectionCount()
     return (clients ? clients->bitCount() : 0) + std::max(polls(loopOfLodger), polls(Network::servingInEngine));
 }
 
-bool isAccepted(int fd) { return clients && clients->get(fd); }
+static bool isAccepted(int fd) { return clients && clients->get(fd); }
 
-// It takes -1 for a socket of Bun.serve.
-void beforeInput(int fd)
+void beforeInput()
 {
-    if ((fd < 0 || isAccepted(fd)) && Relief::isDue()) [[unlikely]]
+    if (Relief::isDue()) [[unlikely]]
         Relief::collect();
 }
 static bool isOfClient(us_poll_t* poll)
@@ -421,17 +420,21 @@ static int changeWatch(int fd, uint32_t before, uint32_t events, bool mayBeStale
 // As in Bun, all but the start of the room for input is given back a second after the last read that needed it.
 constexpr size_t keptRoom = 32 << 10;
 static MonotonicTime roomIsDue;
+// The clients of a server have one as large as Bun's.
+static std::span<uint8_t> roomForClients;
 // Takes and returns how many milliseconds the loop may wait.
 static int trimRoom(int timeout)
 {
     int left = (roomIsDue - MonotonicTime::now()).milliseconds();
     if (left > 0)
         return std::min<unsigned>(timeout, left);
-    auto rest = roomForInput().subspan(keptRoom);
-    auto start = reinterpret_cast<uintptr_t>(rest.data());
-    uintptr_t from = roundUpToMultipleOf(pageSize(), start), to = (start + rest.size()) & -pageSize();
-    if (roomIsDue = {}; from < to)
-        madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
+    for (auto room : { roomForInput(), roomForClients }) {
+        auto start = reinterpret_cast<uintptr_t>(room.data());
+        uintptr_t from = roundUpToMultipleOf(pageSize(), start + keptRoom), to = (start + room.size()) & -pageSize();
+        if (from < to)
+            madvise(reinterpret_cast<void*>(from), to - from, MADV_DONTNEED);
+    }
+    roomIsDue = {};
     return timeout;
 }
 
@@ -1668,6 +1671,21 @@ static Value readSome(int fd, bool isSocket)
         roomIsDue = MonotonicTime::now() + 1_s;
     return count < 0 ? Value(count) : Value(Buffer(std::span<const uint8_t>(chunk.first(count))));
 }
+// The same for a client of a server, with as much as uSockets takes at once.
+static Value readClient(int fd)
+{
+    if (roomForClients.empty()) [[unlikely]] {
+        void* start = mmap(nullptr, LIBUS_RECV_BUFFER_LENGTH, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (start == MAP_FAILED)
+            return readSome(fd, true);
+        madvise(start, LIBUS_RECV_BUFFER_LENGTH, MADV_NOHUGEPAGE);
+        roomForClients = { static_cast<uint8_t*>(start), LIBUS_RECV_BUFFER_LENGTH };
+    }
+    int64_t count = checked([&] { return recv(fd, roomForClients.data(), roomForClients.size(), MSG_DONTWAIT); });
+    if (std::cmp_greater(count, keptRoom))
+        roomIsDue = MonotonicTime::now() + 1_s;
+    return count < 0 ? Value(count) : Value(Block { { std::shared_ptr<uint8_t>(), roomForClients.data() }, static_cast<size_t>(count) });
+}
 static int64_t writeSome(int fd, Bytes bytes, size_t from, bool isSocket, bool posts)
 {
     if (posts && sendBehind(fd, bytes))
@@ -1704,7 +1722,7 @@ static void expectPlainJob();
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }

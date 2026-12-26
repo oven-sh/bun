@@ -10,11 +10,6 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 /** The events of static_http_parser.rs. */
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
-/** With these, a read is as long as one of Bun. */
-const MORE_READS = 7;
-/** Of connections that have made those for a body that nothing reads yet. It stays for as long as the response waits. */
-const MAX_STORING = 8;
-let storing = 0;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
 const latin1 = text => Buffer.from(text, "latin1");
 
@@ -22,6 +17,9 @@ const latin1 = text => Buffer.from(text, "latin1");
 const corkable = new Set();
 $prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
 $prelude.hooks.mayCork?.();
+
+/** The first way does not clear the bytes that it is about to fill. */
+const copyOfBody = (input, from, to) => $sys.copyAsBuffer(input, from, to) ?? $copyOfRange(input, from, to);
 
 class NodeHTTPServerSocket {
   #server;
@@ -45,9 +43,6 @@ class NodeHTTPServerSocket {
   /** The response whose request is getting its body. */
   #reader;
   #isParsing = false;
-  /** A listener that sends the last response at once still gets the body that has come with the head. */
-  #readsLeft = 0;
-  #isStoring = false;
   #isStopped = false;
   #isDetached = false;
   #isTunnel = false;
@@ -149,13 +144,11 @@ class NodeHTTPServerSocket {
     [this.#isParsing, this.#isIdle] = [true, false];
     try {
       outcome = this.#parse(bytes);
-      for (let more; this.#readsLeft && outcome === true && (more = this.#readOn());)
-        outcome = this.#parse((bytes = more));
     } catch (error) {
       // The rest of the read is lost, so the next one would start in the middle of a message.
       throw (this.#finish(0), error);
     } finally {
-      [this.#isParsing, this.#readsLeft] = [false, 0];
+      this.#isParsing = false;
     }
     if (this.closed) return;
     if (typeof outcome === "object") return this.#leaveBehindBody(outcome);
@@ -176,14 +169,6 @@ class NodeHTTPServerSocket {
     } else if (outcome && wasIdle && this.#owesNothing && !this.#hasPartialBody) this.#isIdle = true;
     this.uncork();
     if (outcome || (this.#parseError && !this.#isShutDown)) this.#closeIfDone();
-  }
-  #readOn() {
-    const isWanted = this.#hasPartialBody && this.#readsBehindShutdown && !this.#isStopped && !this.#passesReads;
-    const stores = !this.#isStoring && this.unsent && this.#duplex?._httpMessage?.req?.readableFlowing === null;
-    const bytes = isWanted && !(stores && storing >= MAX_STORING) ? this.#channel?.readOn() : undefined;
-    if (bytes) (this.#readsLeft--, (this.#handle.bytesRead += bytes.length));
-    if (bytes && stores) ((this.#isStoring = true), storing++);
-    return bytes;
   }
   #reportParseError(bytes) {
     guarded(this.#server.context, () => this.#server.onClientError(this, this.#parseError, bytes));
@@ -251,12 +236,11 @@ class NodeHTTPServerSocket {
       onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
     );
     if (!this.closed) this.#hasPartialBody = hasBody;
-    if (hasBody && (this.#isDrainingBeforeClose || this.#closesAfterMessage)) this.#readsLeft = MORE_READS;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #onBody(from, to, isLast, input) {
     if (isLast) this.#noteMessageEnd();
-    this.#reader?.onBody(to - from === input.length ? input : $copyOfRange(input, from, to), isLast);
+    this.#reader?.onBody(to - from === input.length ? input : copyOfBody(input, from, to), isLast);
     return isLast || (!this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #noteMessageEnd() {
@@ -300,7 +284,10 @@ class NodeHTTPServerSocket {
     if (isOn && reason !== FOR_SOCKET && this.#isDetached) return;
     const before = this.#pauses;
     this.#pauses = isOn ? before | reason : before & ~reason;
-    if (!before !== !this.#pauses) (this.#channel?.pause(!!this.#pauses && !this.#lost), this.updateHold());
+    if (!before === !this.#pauses) return;
+    (this.#channel?.pause(!!this.#pauses), this.updateHold());
+    // No read is going to tell.
+    if (this.#pauses && this.#lost) $prelude.soon(() => this.#pauses && this.#finish(0));
   }
 
   // Output
@@ -389,7 +376,6 @@ class NodeHTTPServerSocket {
     const responses = [...(this.#current ? [this.#current] : []), ...this.#waiting];
     [this.#channel, this.#waiting, this.#corked, this.#lost] = [undefined, [], "", 0];
     ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), corkable.delete(this));
-    if (this.#isStoring) storing--;
     for (const response of responses) response.onClosed();
     return (this.updateHold(), this.#server.forget(this), responses);
   }

@@ -13,10 +13,12 @@ import {
   describeLink,
   isX64,
   linkByHand,
+  linked,
   linkSkipReason,
   mainReturning,
   objectPath,
   objectsWithMore,
+  sectionOf,
   sources,
   tools,
 } from "./link-elf-support.ts";
@@ -64,6 +66,40 @@ test.skipIf(!canLink)("the end of an ignored section is no reference to whatever
   const read = readElfObject(join(folder, "ends.o"), new Set([".text.distance"]), new ArchiveCache());
   if (typeof read === "string") throw new Error(`ends.o was not read: ${read}`);
   expect(read.references.get(".text.distance")).toEqual(new Set(["G__stop_other"]));
+});
+
+describeLink("the static tier's list of sites", () => {
+  const withSites = (name: string) => String.raw`
+    __attribute__((noinline)) int ${name}(int x) {
+      __asm__("1: nop\n.pushsection static_tier_sites,\"aR\"\n.rept 40000\n.long 1b - .\n.endr\n.popsection");
+      return x + ${name.length};
+    }`;
+  const reader = `extern const int __start_static_tier_sites[], __stop_static_tier_sites[];
+    int count_sites(void) {
+      int count = 0;
+      for (const int *at = __start_static_tier_sites; at < __stop_static_tier_sites; at++) count += *at != 0;
+      return count;
+    }`;
+
+  test.each([
+    ["leaves with its reader", "0", false],
+    ["stays whole with its reader", "count_sites() != 80000", true],
+  ])("%s, and keeps no code", async (_, check, stays) => {
+    using dir = tempDir("trim-elf-sites", {
+      ...sources,
+      "entry.c": entryCalling("more"),
+      "more.c": `${withSites("of_feature")} ${reader} int more(int x) { return of_feature(x) + count_sites(); }`,
+      "main.c": `${start} ${withSites("own")} int count_sites(void); ${mainReturning(`!own(argc) || ${check}`)}`,
+    });
+    const { table, featuresOf, trimmedResult } = await linked(String(dir), { objects: objectsWithMore });
+    const { address, size } = sectionOf(join(String(dir), "program"), "static_tier_sites");
+    const end = address + size;
+    expect(table.ranges.filter(range => range.start < end && address < range.end)).toMatchObject(
+      stays ? [] : [{ start: address, end, canBeCut: true }],
+    );
+    expect(featuresOf("of_feature")).toBeDefined();
+    expect(trimmedResult).toMatchObject({ exitCode: 0 });
+  });
 });
 
 const symbolBytes = 24;

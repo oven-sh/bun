@@ -31,6 +31,33 @@ _ZN3Bun10StaticTier7CheckedL16measure_by_linesItEElPKT_S5_  [AVX, AVX2, AVX512BW
 
 
 # ----------------------------------------------------------------------------
+# The static tier's collector (static_tier/lanes.h). Gate: IF_LANES, by choose_lanes() in static_tier/tracing.h
+# (simdutf chose haswell or icelake, each of which needs AVX2, BMI1 and BMI2).
+# (20 symbols)
+# ----------------------------------------------------------------------------
+_ZN3Bun10StaticTier4Fast7InLanesL10find_wordsERNS1_6MarkerEPjPcmj                                [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL10scan_pagesERNS1_6MarkerESt4spanIjLm18446744073709551615EE     [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL10search_runEj                                                  [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL11drain_roundERNS1_6MarkerEPjm                                  [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL11sweep_pagesERNS1_6MarkerERNS1_5UsageES6_                      [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL12flush_insideERNS1_6MarkerEPj                                  [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL16review_survivorsEb                                            [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL18find_written_pagesEPjmmh                                      [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL18pass_small_objectsERNS1_6MarkerEPKjS6_                        [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier4Fast7InLanesL5flushERNS1_6MarkerEPj                                          [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL10find_wordsERNS1_6MarkerEPjPcmj                             [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL10scan_pagesERNS1_6MarkerESt4spanIjLm18446744073709551615EE  [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL10search_runEj                                               [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL11drain_roundERNS1_6MarkerEPjm                               [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL11sweep_pagesERNS1_6MarkerERNS1_5UsageES6_                   [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL12flush_insideERNS1_6MarkerEPj                               [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL16review_survivorsEb                                         [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL18find_written_pagesEPjmmh                                   [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL18pass_small_objectsERNS1_6MarkerEPKjS6_                     [AVX, AVX2, BMI1, BMI2]
+_ZN3Bun10StaticTier7Checked7InLanesL5flushERNS1_6MarkerEPj                                       [AVX, AVX2, BMI1, BMI2]
+
+
+# ----------------------------------------------------------------------------
 # simdutf AVX2 (Haswell). Gate: set_best() dispatcher — CPUID at first call, cached in atomic ptr.
 # (101 symbols)
 # ----------------------------------------------------------------------------

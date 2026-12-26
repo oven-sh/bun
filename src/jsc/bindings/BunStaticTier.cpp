@@ -935,8 +935,8 @@ extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntry
         _exit(70);
     }
     // The engine needs much more of Bun.
-    end_sparing(true);
-    work_ahead(WITH_ENGINE);
+    REMOVABLE(end_sparing)(true);
+    REMOVABLE(work_ahead)(WITH_ENGINE);
 }
 
 // Setting up the allocator touches a megabyte, and most programs never use it. `main` knows what the two variables mean.

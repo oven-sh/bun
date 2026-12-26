@@ -779,8 +779,8 @@ fn is_file_of_compiled_program(path: &[u8]) -> bool {
         .is_some_and(|graph| graph.find_data(path).is_some() || graph.is_source_file(path))
 }
 
-fn is_embedded_in_compiled_program(path: &[u8]) -> bool {
-    compiled_program_graph().is_some_and(|graph| graph.contains_file(path) || graph.find_dir(path))
+fn is_embedded_in_executable(path: &[u8]) -> bool {
+    standalone_module_graph().is_some_and(|graph| graph.contains_file(path) || graph.find_dir(path))
 }
 
 /// For a path that the disk does not have: `Graph::source_path_kind`.
@@ -6817,7 +6817,7 @@ impl NodeFS {
                 Err(err)
                     if err.get_errno() == E::ENOENT
                         && (is_source_path(args.path.slice())
-                            || is_embedded_in_compiled_program(args.path.slice())) =>
+                            || is_embedded_in_executable(args.path.slice())) =>
                 {
                     return Ok(encode_path_result(args.path.slice(), args.encoding));
                 }
@@ -6855,7 +6855,7 @@ impl NodeFS {
             let is_only_in_the_executable = |err: &sys::Error| {
                 is_missing_error(err)
                     && (is_source_path(path.as_bytes())
-                        || is_embedded_in_compiled_program(path.as_bytes()))
+                        || is_embedded_in_executable(path.as_bytes()))
             };
 
             #[cfg(target_os = "macos")]

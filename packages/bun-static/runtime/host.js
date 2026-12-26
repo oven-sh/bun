@@ -199,8 +199,7 @@ function sender(objects, ids, writes) {
     if (writes && !$is(o, "typed") && !(o instanceof ArrayBuffer)) exposesObjects = true;
     let id = ids.get(o);
     if (id === undefined) (ids.set(o, (id = writes ? newId() : ~newId())), objects.set(id, o));
-    $c_host_number(Tag.STATIC);
-    $c_host_number(id);
+    $c_host_reference(Tag.STATIC, id);
     // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
     if ($is(o, "typed")) sendView(o, o.constructor.name);
     else if (o instanceof DataView && o.$$view) sendView(o.$$view, "DataView");
@@ -218,7 +217,7 @@ function sender(objects, ids, writes) {
   return x => {
     "use reserve";
     "use shared";
-    if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$value));
+    if ($is(x, "host")) $c_host_reference(Tag.HOST, x.$$value);
     else if ($is(x, "shared")) ($c_host_number(Tag.SHARED), $c_host_text(x.$$path));
     else if ($is(x, "object")) sendObject(x);
     else typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
@@ -249,19 +248,12 @@ const hasNewArrivals = () => false;
 const loadArrivals = () => {};
 const ourVersionOf = o => o;
 const isPinned = () => false;
-const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
-const usedPages = () => $c_dyn_used_pages();
-function collectsMuch() {
-  const before = $c_dyn_used_pages();
-  return ($c_collect_released(), 8 * $c_dyn_used_pages() < 7 * before);
-}
-/** For `mirror` in engine.js. */
-function traceTables() {
-  "use shared";
-  "use rare";
-  const ids = new Int32Array(exposed.$$keys.length);
-  for (let n = 0; n < ids.length; n++) if (isLive(exposed, n)) ids[n] = $at(exposed.$$keys, n);
-  (noteTables(), $c_weak_trace(ids));
+function noteTables() {
+  "use reserve";
+  const ids = exposed.$$keys;
+  // A dead key has no hash.
+  if (!exposedIds.$$buckets) exposedIds.$$rehash();
+  ($push(ids, 1), $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles, ids), $pop(ids));
 }
 const leastSweep = () => 64;
 const replayChanges = () => {};
@@ -407,8 +399,8 @@ function callWithCopy(f, self, bytes, isBuffer) {
   "use shared";
   if (!$is(f, "host") || !$is(self, "host") || !$is(bytes, "typed")) return;
   isBuffer ? (copiesBuffers = true) : (copiesBytes = true);
-  ($c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
-  ($c_host_number(Tag.HOST), $c_host_number(idOf(self)));
+  ($c_host_text("call"), $c_host_reference(Tag.HOST, idOf(f)));
+  $c_host_reference(Tag.HOST, idOf(self));
   ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_number(idOf(self)), $c_host_bytes(bytes));
   return awaitEngine();
 }
@@ -516,7 +508,8 @@ function handleFor(id, isFunction) {
 function sweepTables() {
   "use reserve";
   "use shared";
-  for (let id; (id = $c_host_collected());) (exposedIds.delete(exposed.get(id)), exposed.delete(id));
+  for (let id; (id = $c_host_collected());)
+    id === -1 ? tidyTables() : (exposedIds.delete(exposed.get(id)), exposed.delete(id));
   if (handleCount < sweepAt) return;
   ($c_host_tidy(), $c_weak_note_handles(handles));
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
@@ -548,22 +541,23 @@ function settleLargeHeap() {
   lastSettling = $min(500 * ($c_sys_clock(1) - start), $c_dyn_used_pages()) | 0;
   return $min(before, lastSettling);
 }
-/** The static half of a joint collection. */
-function traceJointly(extent) {
+/** Does the bookkeeping for what joint collections have freed. See static_tier/joint.h. */
+function tidyTables() {
+  "use reserve";
   "use shared";
-  "use rare";
-  let at = (noteTables(), $c_dyn_trace_tables(extent));
-  while (!__inParts && at >= 0) at = $c_dyn_name_loose(numberOnly($at(exposed.$$keys, at)) | 0);
-}
-function releaseDeadHandles() {
-  "use shared";
-  "use rare";
-  for (let id; (id = $c_dyn_dead_handle());)
-    if (handles[id] !== undefined && $c_host_release(id, 0)) ($put(handles, id, undefined), handleCount--);
-  // A sweep would only make the next ones old.
-  sweepAt = fullSweepAt = $max(fullSweepAt, handleCount + 65536);
+  if (!$c_weak_knows_tables()) return void noteTables();
+  if (!__inParts) {
+    for (let at = exposedIds.$$keys.length; (at = $c_weak_take_dead_key(at)) >= 0;) {
+      exposed.delete($at(exposedIds.$$values, at));
+      unlink(exposedIds.$$table, exposedIds.$$buckets, at);
+      exposedIds.$$size = (exposedIds.$$size - 1) & 536870911;
+      $clear(exposedIds.$$keys, at);
+    }
+  }
+  const dead = $c_weak_take_dead_handles();
+  if (!dead) return;
+  handleCount -= dead;
   $truncate(youngIds, 0);
-  return $c_dyn_used_pages();
 }
 
 // Requests to the engine
@@ -636,8 +630,7 @@ function awaitEngine() {
         continue;
       }
       // Nothing may cross in the middle of a collection.
-      if (request !== Op.TRACE && request !== Op.SWEEP && request !== Op.JOINT && !isOwnTask(request))
-        (takeContext(), (hasContext = true));
+      if (request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
       result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
       if (hasContext) giveContext();
       $c_host_text(replyName);
@@ -926,11 +919,8 @@ function serve(request, values) {
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());
-    case Op.JOINT:
-      return o === Joint.END ? releaseDeadHandles() : traceJointly(numberOnly(o) & 3);
     case Op.SWEEP:
-      // What was let go of would be traced again.
-      return o ? collectsMuch() : usedPages();
+      return;
     case Op.REJECTIONS:
       // The first tick of all does not wait for the jobs. The engine asks again.
       if ($c_host_microtasks() > 0) return;
@@ -946,7 +936,6 @@ function serve(request, values) {
     case Op.FAIL:
       return typeof o === "string" && $c_sys_trap(o);
   }
-  if (!__open && request === Op.TRACE) return traceTables();
   if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
   if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
   return serveObject(request, o, values);

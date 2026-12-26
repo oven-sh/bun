@@ -75,10 +75,10 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
     const { stdout, ...rest } = await run(exe);
     expect(rest).toEqual({ stderr: "", exitCode: 0 });
-    const { untraced, small, large } = JSON.parse(stdout);
-    expect(untraced).toBe(40);
-    expect(small).toBeLessThan(3000);
-    expect(large).toBeGreaterThan(3000);
+    const { amongOthers, small, large } = JSON.parse(stdout);
+    expect(amongOthers).toBeLessThan(4);
+    expect(small).toBeLessThan(4000);
+    expect(large).toBeGreaterThan(4000);
   });
 
   async function resultOf(file: string, mode: "open" | "parts") {
@@ -99,8 +99,8 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(kept).toBeLessThan(dead / 100);
   });
 
-  test.each(["open", "parts"] as const)("an early trace is a pause of its own, %s", async mode => {
-    expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
+  test.each(["open", "parts"] as const)("cycles go about as soon as the engine's own garbage, %s", async mode => {
+    expect(await resultOf("pauses.js", mode)).toBeLessThan(3);
   });
 
   test.each(["open", "parts"] as const)("the cycles of a script go without a full collection, %s", async mode => {

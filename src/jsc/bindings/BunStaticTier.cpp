@@ -26,6 +26,7 @@
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultController.h"
+#include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/HeapObserver.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <bitset>

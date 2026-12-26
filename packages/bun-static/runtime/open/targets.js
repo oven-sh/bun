@@ -1,11 +1,14 @@
 // What a program that makes weak references has in the place of weak.js. The collector knows their targets: see static_tier/targets.h.
 
 let hasTargets = false;
+/** Only a joint collection takes an object of the engine. */
+let hasShownHost = false;
 const [NEEDS_REVIEW, HAS_GONE_TARGETS] = [1, 2];
 /** Between two callbacks. */
 function attendToTargets(endsTurn) {
   "use shared";
-  const news = $c_dyn_target_news(endsTurn, heldLinks.length + firstLinks.length);
+  const news = $c_dyn_target_news(endsTurn, +hasShownHost);
+  hasShownHost = false;
   if (news & NEEDS_REVIEW) reviewTargets(true);
   if (news) expectCallbacks();
 }
@@ -28,21 +31,19 @@ const mayLoopWait = () =>
   !(hasTargets && (expectCallbacks(), expectsCallbacks)) && (awaitsEntry ? topLevels > 0 : isLoopActive());
 function beforeServing(request) {
   if (!hasTargets) return;
-  if ((request === Op.SWEEP || request === Op.TIMER) && (latestLink || hostTokens))
-    letGoIfPressed(request === Op.SWEEP);
   if (request === Op.CALL || request === Op.SETTLED || request === Op.TICK || request === Op.TIMER) attendToTargets(0);
 }
 function reviewTargets(isOfBoth) {
   "use shared";
   "use rare";
   $c_dyn_clear_targets();
-  if (isOfBoth && engineLeads) (releaseFirstLinks(), releaseLinks(false), engine("collect"));
+  if (isOfBoth && engineLeads) engine("collect");
   $c_dyn_review_targets();
 }
 function collectTargets(collector, isFull) {
   $runtimeOnly();
   // Once the engine has code, its own collections take no wrappers.
-  if (isFull && engineLeads) ($c_dyn_clear_targets(), releaseFirstLinks(), releaseLinks(false), engine("collect"));
+  if (isFull && engineLeads) ($c_dyn_clear_targets(), engine("collect"));
   const size = engineLeads ? forward(collector, undefined, isFull) : 0;
   if (isFull || hasTargets) ($c_forget_everything(), reviewTargets(false), expectCallbacks());
   return size + 32768 * $c_dyn_used_pages();
@@ -57,73 +58,28 @@ function shadowOf(o) {
 }
 const tracedFor = o => (isTraced(o) ? o : shadowOf(o));
 
-/** These keep their targets until the heaps have grown. */
-const firstLinks = [];
-function releaseFirstLinks() {
-  "use shared";
-  for (lastingHosts = 0; firstLinks.length;) $push(heldLinks, $pop(firstLinks));
-}
-function linkTo(target) {
-  "use shared";
-  const turn = $c_dyn_note_showing();
-  if (latestLink?.target === target) return ((latestLink.turn = turn), latestLink);
-  const link = { ask: engine("weaken", target), target, turn };
-  if (lastingHosts-- > 0 && !$c_dyn_clears_targets()) return ($push(firstLinks, link), (latestLink = link));
-  if ((releaseFirstLinks(), 16 * ++newLinks > heldLinks.length)) releaseLinks(true);
-  return (holdLink(link, target), (latestLink = link));
-}
-function releaseLinks(isAmidJob) {
-  "use shared";
-  const turn = isAmidJob ? $c_dyn_note_showing() : -1;
-  // A request may overflow the stack, so a link is listed until it has let go.
-  for (newLinks = 0; heldLinks.length;) {
-    const link = $at(heldLinks, heldLinks.length - 1);
-    if (link.turn === turn) $call(link.ask, undefined);
-    // It may also shorten the list.
-    if (heldLinks.length && $at(heldLinks, heldLinks.length - 1) === link) $pop(heldLinks).target = undefined;
-  }
-}
-let hasEngineCollected = false;
-/** Also before and after a look for dropped data. It makes no request. */
-function letGoIfPressed(isEngineCollecting) {
-  "use shared";
-  const turn = $c_dyn_turn_if_pressed();
-  if (turn < 0) return;
-  // A shadow goes one collection later than its handle.
-  if (hostTokens && hasEngineCollected && !isEngineCollecting) $c_collect_all();
-  hasEngineCollected = isEngineCollecting;
-  releaseFirstLinks();
-  let count = 0;
-  for (let n = 0; n < heldLinks.length; n++) {
-    const link = $at(heldLinks, n);
-    link.turn === turn ? $put(heldLinks, count++, link) : (link.target = undefined);
-  }
-  $truncate(heldLinks, count);
-}
-function targetOfLink(link) {
-  "use shared";
-  link.turn = $c_dyn_note_showing();
-  return link.target ?? (link.ask && holdLink(link, $call(link.ask, undefined)));
-}
+/** A pinned handle lives as long as its object does. */
+const targetFor = o => ($is(o, "host") ? ((o.$$isPinned = true), o) : tracedFor(o));
+const shownTarget = target => ((hasShownHost ||= $is(target, "host")), target);
 class WeakRef {
   /** For the collector, this stands for the WeakRef, which would lose its layout. */
   #ticket;
-  /** The place of an object, or -2 minus that of a symbol. With -1, the ticket is a link. */
+  /** The place of an object, or -2 minus that of a symbol. */
   #at = -1;
   constructor(target) {
     $runtimeOnly();
     if (!canBeWeak(target)) throwTypeError(`First argument to WeakRef should be ${WEAKLY}`);
     hasTargets = true;
-    if ($is(target, "host")) return void (this.#ticket = $any(linkTo($any(target))));
-    const at = $c_dyn_refer_weakly((this.#ticket = $c_dyn_blank_handle()), tracedFor($any(target)));
+    const at = $c_dyn_refer_weakly((this.#ticket = $c_dyn_blank_handle()), targetFor(shownTarget($any(target))));
     this.#at = typeof target === "symbol" ? -2 - at : at;
   }
   deref() {
     const at = this.#at | 0;
-    return at >= 0 ? $c_dyn_show_target(this.#ticket, at) : otherTarget(this.#ticket, at);
+    return at >= 0
+      ? shownTarget($c_dyn_show_target(this.#ticket, at))
+      : $c_dyn_show_target(this.#ticket, -2 - at)?.symbol;
   }
 }
-const otherTarget = (ticket, at) => (at === -1 ? targetOfLink(ticket) : $c_dyn_show_target(ticket, -2 - at)?.symbol);
 
 /** For each place, a callback or an entry, and then the argument. */
 const registrations = [];
@@ -228,10 +184,10 @@ class FinalizationRegistry {
         ? { cleanup, entries: undefined, at: -1 }
         : { cleanup: undefined, entries: new Set(), at: -1 },
     ));
-    const traced = tracedFor($any(target));
+    const traced = targetFor($any(target));
     if (!given && registry.cleanup) return void registerTarget(traced, $any(cleanup), $any(held));
     const token = given && watchOf(tracedFor($any(given)));
-    const entry = $any({ registry, token, at: -1, uses: given === target ? 2 : 1 });
+    const entry = $any({ registry, token, at: -1, uses: given === target && typeof given === "symbol" ? 2 : 1 });
     if (token) token.registered = withEntry(token.registered, entry);
     if (registry.entries) {
       ((this.#calls ??= $any(new Map())).set(entry, { cleanup, held }), registry.entries.add(entry));

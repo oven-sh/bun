@@ -61,6 +61,15 @@ test.concurrent.skipIf(!hasTier).each([
     "the options of responses",
     `const read = vm.runInThisContext("r => r.status / 5"); let sum = 0; for (let n = 0; n < 40; n++) sum += read(new Response("a", { status: 250 })); console.log(sum);`,
   ],
+  [
+    "the callbacks for an array of the engine",
+    `console.log(vm.runInThisContext("Array.from({ length: 2000 }, () => 1)").reduce((sum, n) => sum + n, 0));`,
+  ],
+  [
+    "the calls that read numbers in a Buffer of the engine",
+    // Looking up the method takes one each time.
+    `const bytes = vm.runInThisContext("Buffer.alloc(125, 16)"); let sum = 0; for (let n = 0; n < 125; n++) sum += bytes.readUInt8(n); console.log(sum);`,
+  ],
 ])("%s take no requests", async (_, code) => {
   using directory = tempDir("bun-static-in-place", { "main.js": `import vm from "node:vm"; ${code}` });
   const [entry, exe] = [`${directory}/main.js`, `${directory}/main`];

@@ -8,8 +8,6 @@ NO_ROOT struct Patience {
   // The same for the last one that could find old handles, and the least that has survived in the engine since.
   MonotonicTime settled_until;
   u64 engine_bytes;
-  // The last trace that has found little to be held only by the bridge.
-  u64 firm_at;
 } patience;
 // About a tenth of a second.
 INLINE B is_marking_long(void) { return UNLIKELY(full_work > 128 << 20) && !is_prebuilding && !has_finished; }
@@ -30,10 +28,10 @@ RARE B may_settle_later(void) {
   patience.engine_bytes = std::min(patience.engine_bytes, engine_survivors());
   return MonotonicTime::now() < patience.settled_until && engine_survivors() < patience.engine_bytes + marked_bytes / 8;
 }
-// If memory is short. A trace is always a full collection, and finds the handles that have died unless there are very many.
+// If memory is short. A joint collection follows that of "relieve_both".
 RARE B may_relieve_later(void) {
   if (!is_marking_long()) return false;
-  if (is_relieving_both && !is_pressed) return BRIDGE.hosts.size() - BRIDGE.free_ids.size() < 1 << 16 && !BRIDGE.crumbs;
+  if (is_relieving_both && !is_pressed) return true;
   return MonotonicTime::now() < patience.vain_until && has_time_to_wait();
 }
 // A young collection first lists each old object that has been written to. This goes by a sample of the pages.
@@ -50,8 +48,4 @@ RARE i64 most_marked_bytes(void) {
   for (u64 n = first_own() / PAGE; n < page_top; n++)
     if (Page& page = state.pages[n]; page_state[n] == USED) bytes += is_span(page) ? count_bits(live_bits, n) * 4 * PAGE : page.size ? count_bits(live_bits, n) * page.size : has_bit(live_bits, page.head * PAGE) * PAGE;
   return bytes;
-}
-// For what the engine has let go of after a trace, unless the program has asked for that.
-static void collect_released(void) {
-  if (!is_marking_long() || collections > patience.firm_at + 2 || BRIDGE.page_limit != UINT64_MAX || !has_time_to_wait()) collect_all();
 }

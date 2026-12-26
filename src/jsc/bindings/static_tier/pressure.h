@@ -110,23 +110,25 @@ RARE void copy_for_good(P to, P from, u64 bytes) {
   }
   errno = error;
 }
-// On the engine's stack, for static code that takes long to send its next message. It runs no code of either side.
+RARE void review_engine_pressure(void) {
+  mi_on_thread_idle();
+  auto level = give_back(0);
+  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+}
+// On the engine's stack, in the middle of a gift. It runs no code of either side.
 RARE void collect_engine(void) {
   auto& vm = BRIDGE.realm->vm();
   if (!vm.currentThreadIsHoldingAPILock() || !vm.heap.hasAccess() || vm.heap.isDeferred() || vm.heap.currentThreadIsDoingGCWork()) return;
   for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
   if (twins) free_spent_texts();
-  mi_on_thread_idle();
-  auto level = give_back(0);
-  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+  review_engine_pressure();
 }
-// After a collection of the program's heap.
+// After a collection of the program's heap, for static code that takes long to send its next message.
 RARE void collect_engine_too(void) {
-  // A message that is being read may point at the engine's bytes.
-  NO_ROOT u64 last_turn;
-  if (!is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
-    switchStack(&programStack, engineStack, [] { return collect_engine(), programStack; });
+  if (is_relieving_both || (u64)__builtin_frame_address(0) >= HEAP) return;
+  B was_pressed = std::exchange(is_pressed, false), has_collected = collect_both();
+  if (is_pressed = was_pressed; has_collected) review_engine_pressure();
 }
 // After the collection.
 RARE void end_pressure(void) {
@@ -175,8 +177,7 @@ RARE void relieve_both(void) {
   B was_precaution = std::exchange(is_precaution, false) && is_engine_pressed;
   i64 engine_before = engine_size(), pages_before = pages_in_use();
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
-  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
-  park_hosts(), call_part(PART(Relieve), {});
+  park_hosts(), collect_both(ON_REQUEST), BRIDGE.releases_left = INT64_MAX;
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = least_engine_size = 0;
   if (twins) free_spent_texts();
   // The garbage was the engine's, which has gathered too little to need more than is left. It would only fault the same memory in again.

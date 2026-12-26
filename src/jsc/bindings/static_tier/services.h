@@ -169,7 +169,7 @@ static i64 host_method(u64 id, P key) {
   JSValue x = member.above ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
   if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
-  return member.id;
+  return BRIDGE.hosts.use(member.id);
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
   auto* view = real_view_at(id);

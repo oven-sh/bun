@@ -698,7 +698,7 @@ function dropDeadEntries(map, limit) {
   "use shared";
   "use rare";
   const keys = map.$$keys;
-  if (limit === 8) $c_weak_watch(keys, map.$$values);
+  if (!limit) return ($c_weak_watch(keys, map.$$values), 8);
   if (!map.$$buckets) map.$$rehash();
   for (let i = -1; (i = $c_weak_next_dead(keys, i + 1)) >= 0;) {
     map.$$table[map.$$buckets + 2 * i] = -1;
@@ -721,10 +721,7 @@ function squeezeEntries(map) {
 }
 const weakenSymbol = key => {};
 __native(weakenSymbol, key => void (typeof key === "symbol" && $c_symbol_weaken(key)));
-const weakenHandle = key => {};
-__native(weakenHandle, key => void ($is(key, "host") && $c_host_note_key(idOf(key) | 0)));
 function weakKey(key, what) {
-  weakenHandle(key);
   if (typeof key === "symbol" && Symbol.keyFor(key) === undefined) return (weakenSymbol(key), key);
   return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
 }

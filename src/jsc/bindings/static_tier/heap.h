@@ -214,6 +214,13 @@ static void sys_wipe(void);
 NO_ROOT P frames_of_callers;
 static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
+// See joint.h. Without the first two, only young objects are looked at. The last takes all of the engine's objects for alive, and changes none of the bridge's hash tables that the program does.
+enum { OLD_IN_PROGRAM = 1, OLD_IN_ENGINE = 2, SWEEPING = 4, WITHOUT_ENGINE = 8 };
+// On the program's stack it can come wherever "collect" can, and on the engine's wherever a request can. False if either heap could not be collected.
+OUTLINE B collect_jointly(u32 extent, u32 reason);
+// Frees all that neither side can reach.
+INLINE B collect_both(u32 reason = AMID_OBJECT) { return collect_jointly(OLD_IN_PROGRAM | OLD_IN_ENGINE | SWEEPING, reason); }
+INLINE B collect_without_engine(void) { return collect_jointly(OLD_IN_PROGRAM | WITHOUT_ENGINE, AMID_OBJECT); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
 static B is_move_overdue, is_shelving_due, is_touring;

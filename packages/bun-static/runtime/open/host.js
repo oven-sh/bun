@@ -27,7 +27,7 @@ function getInEngine(handle, key) {
   if (readsAtOnce(handle, key)) return takeRead();
   const word = readWord(handle, key);
   if (word !== undefined) return word;
-  (giveContext(), $c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
+  (giveContext(), $c_host_text("get"), $c_host_reference(Tag.HOST, handle.$$id));
   typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
   return awaitEngine();
 }
@@ -35,10 +35,11 @@ function newHandle(id, isFunction) {
   "use reserve";
   const handle = !isFunction
     ? $c_dyn_exotic($c_dyn_blank_handle(), 1)
-    : $c_dyn_exotic(function (...args) {
+    : $c_dyn_exotic(function self(...args) {
         "use factory";
         "use rare";
-        const callee = handles[id];
+        // By its own name, it would be taken for a static function.
+        const callee = $any(self);
         if (new.target) return engine("construct", new.target, callee, ...args);
         const given = n => (n < args.length ? $at(args, n) : undefined);
         const result = accessAtOnce(callee, this, given(0), given(1), given(2));
@@ -59,7 +60,7 @@ const builtinAt = position => BUILTINS[position];
 /** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
 const isPinned = handle => !!(handle.$$isPinned || handle.$$waiter || handle.$$followers?.length);
 function preparePrivate(o, isPresent, isBrand) {
-  if ($is(o, "host")) ((o.$$isPinned = true), weakenHandle(o));
+  if ($is(o, "host")) o.$$isPinned = true;
   if (isPresent)
     throwAbout(
       (isBrand
@@ -89,8 +90,8 @@ function stepInStream(next, source) {
 function advanceInEngine(next, source) {
   "use reserve";
   const [method, id] = [next.$$id, source.$$id];
-  (giveContext(), $c_host_text("advance"), $c_host_number(Tag.HOST), $c_host_number(id));
-  ($c_host_number(Tag.HOST), $c_host_number(method), $c_host_number(Tag.HOST), $c_host_number(id));
+  (giveContext(), $c_host_text("advance"), $c_host_reference(Tag.HOST, id));
+  ($c_host_reference(Tag.HOST, method), $c_host_reference(Tag.HOST, id));
   awaitEngine();
 }
 function settleFollower(handle, outcome, value) {
@@ -98,25 +99,6 @@ function settleFollower(handle, outcome, value) {
   if (!waiter) return settleNow($shift(listOnly(handle.$$followers)), !!outcome, value);
   handle.$$waiter = undefined;
   settleNow(waiter, !!outcome, outcome === 1 ? { value, done: false } : value);
-}
-/** For `mirror` in engine.js. */
-function traceTables() {
-  "use shared";
-  const [held, ids] = [[], []];
-  for (const id of exposed.keys()) $push(ids, id);
-  for (let id = 0; id < handles.length; id++)
-    if (handles[id] !== undefined && ($c_host_is_traced(id, handleCount | 0) || isPinned(handles[id]))) $push(ids, id);
-  // If it grew, a word left on the stack could make a root of its former elements.
-  $reserve(held, ids.length + exposedIds.size);
-  for (const o of exposed.values()) $push(held, o);
-  for (let n = exposed.size; n < ids.length; n++) $push(held, handles[numberOnly(ids[n]) | 0]);
-  for (const o of exposedIds.keys()) $push(held, o);
-  const words = (noteTables(), $c_dyn_trace(held));
-  const out = new Int32Array(2 + ids.length + words.length);
-  [out[0], out[1]] = [exposed.size, ids.length - exposed.size];
-  for (let n = 0; n < ids.length; n++) out[2 + n] = numberOnly(ids[n]);
-  for (let n = 0; n < words.length; n++) out[2 + ids.length + n] = numberOnly(words[n]);
-  return out;
 }
 
 const kindOfBuffer = o => "buffer";
@@ -126,9 +108,8 @@ function sendObject(o) {
   let id = exposedIds.get(o);
   if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
-  if (isDecorated) ($c_host_number(Tag.STATIC), $c_host_number(id), $c_host_text("decorated"));
-  $c_host_number(Tag.STATIC);
-  $c_host_number(id);
+  if (isDecorated) ($c_host_reference(Tag.STATIC, id), $c_host_text("decorated"));
+  $c_host_reference(Tag.STATIC, id);
   const prototype = $prototypeOf(o);
   if ($is(o, "typed")) sendView(o, prototype === Buffer.prototype && isBytes(o) ? "Buffer" : o.$$kindOfArray);
   else if (isProxy(o) && !$hasOwn(o, "$$primitive")) sendProxy(o);
@@ -486,7 +467,7 @@ function skipMembers(o, at, end) {
 function sendBuffer(o, id) {
   "use reserve";
   const isPinned = staysAttached(o);
-  if (isPinned) ($c_host_text("pinned"), $c_host_number(Tag.STATIC), $c_host_number(id));
+  if (isPinned) ($c_host_text("pinned"), $c_host_reference(Tag.STATIC, id));
   ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
   if (isPinned) $c_host_number(Tag.END);
 }
@@ -550,7 +531,7 @@ function leadsToBuiltin(prototype) {
 }
 function send(x) {
   "use reserve";
-  if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$id));
+  if ($is(x, "host")) $c_host_reference(Tag.HOST, x.$$id);
   else if (!$is(x, "object")) typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
   else if (isBuiltin(x)) ($c_host_number(Tag.BUILTIN), $c_host_number(x.$$position), $c_host_text(x.$$path));
   else sendObject(x);
@@ -596,7 +577,6 @@ const callForEngine = (f, self, values) =>
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
-  if (request === Op.TRACE) return traceTables();
   if (request === Op.MIRROR) return takeMirroredFields(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");

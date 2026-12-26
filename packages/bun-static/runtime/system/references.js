@@ -114,23 +114,23 @@ $prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), loo
 // After a task, "beforeExit" would come again, and its listener may be what collects.
 $prelude.hooks.beforeCollection = () => ($sys.endShowings(), (limit = 0), entries.size && schedule());
 
+/** Only a joint collection takes an object of the engine. */
+let hasShownHost = false;
 class WeakRef {
-  /** For an object of the engine, it is a function that asks a WeakRef of the engine. */
   #cell;
   constructor(target) {
     if (!isWeakKey(target))
       throw new TypeError("First argument to WeakRef should be an object or a non-registered symbol");
     beforeShowing(false);
-    if ($prelude.isHost(target)) this.#cell = $prelude.engine("weaken", target);
-    else $sys.showTarget((this.#cell = cellFor(target)));
+    $sys.showTarget((this.#cell = cellFor(target)));
   }
   deref() {
-    const cell = this.#cell;
-    if (typeof cell === "function") return (beforeShowing(true), cell());
-    return (beforeShowing(false), $sys.showTarget(cell));
+    beforeShowing(hasShownHost);
+    const target = $sys.showTarget(this.#cell);
+    return ((hasShownHost = $prelude.isHost(target)), target);
   }
   static {
-    $prelude.hooks.weakTargetOf = o => #cell in o && [typeof o.#cell === "function" ? o.#cell() : targetIn(o.#cell)];
+    $prelude.hooks.weakTargetOf = o => #cell in o && [targetIn(o.#cell)];
   }
 }
 class FinalizationRegistry {

@@ -33,7 +33,6 @@ const COPIES = [
   "src/source.ts source.h",
   "src/tools.ts pages.h",
   "src/wording.ts wording.h",
-  "runtime/engine.js bridge.h",
   "runtime/evaluator/instructions.js evaluator.h steps.h",
   "runtime/evaluator/support.js evaluator.h parts.h",
   "runtime/library.js object.h",

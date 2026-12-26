@@ -114,8 +114,6 @@ static Vector gone_targets;
 static u64 taken_targets;
 // A variable may die sooner than in Bun. So nothing in those lists is cleared until that saves much, or the program asks for it.
 static B clears_targets, is_review_overdue;
-// As "loose_targets".
-static Vector loose_places;
 // One number for a place, its list, and whether the WeakRef keeps the target.
 INLINE u32 code_of_place(u32 list, u32 at, B is_kept) { return at << 2 | list << 1 | is_kept; }
 // The list gets shorter at the end of a collection.
@@ -278,10 +276,6 @@ static V dyn_show_target(P holder, u64 at) {
   auto& all = target_lists[OF_REFERENCES].all;
   return at < all.length && R_P(all.items[at].holder) == holder ? (note_showing(all.items[at].stamp), +all.items[at].object) : 0;
 }
-// For a target that is in no list. Returns a number for the turn.
-static i64 dyn_note_showing(void) { return follow_turns_of_engine(), has_shown_targets = minds_looks = true, showings.turn; }
-// That number, or -1 unless those of earlier turns should go now.
-static i64 dyn_turn_if_pressed(void) { return std::exchange(has_looked, false) || is_relieving_both ? (follow_turns_of_engine(), showings.turn) : -1l; }
 static V dyn_registered_target(u64 at) { return at < target_lists[OF_REGISTRIES].all.length ? +target_lists[OF_REGISTRIES].all.items[at].object : 0; }
 // One that has gone keeps its place until that is taken.
 static void dyn_unregister_target(u64 at) { if (dyn_registered_target(at)) target_lists[OF_REGISTRIES].remove(at); }

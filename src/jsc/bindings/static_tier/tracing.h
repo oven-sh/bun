@@ -424,6 +424,8 @@ struct Marker {
   List<WeakEdge> weak_edges;
   List<u32> weak_heads;
   u32& weak_head(Address key) { return weak_heads[(key / 16 + key_hash(key / PAGE)) & (weak_heads.size() - 1)]; }
+  // See "follow_chains" in joint.h.
+  void (*on_visit)(Address) = nullptr;
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
@@ -684,6 +686,7 @@ struct Marker {
       auto fetch = [&](u64 n) { for (u32 offset : { 0, 56, 120 }) if (is_large || offset < 64) __builtin_prefetch(R_P(batch[n]) + offset); };
       for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
       if (length > AHEAD) copy_chunks((P)(batch + AHEAD), (P)(top + AHEAD), 4 * (length - AHEAD));
+      for (u64 n = 0; UNLIKELY(on_visit) && n < length; n++) on_visit(batch[n]);
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
       for (u64 n = 0; n < length; n++) {
@@ -806,6 +809,7 @@ struct Marker {
       auto fetch = [&](u64 n) { __builtin_prefetch(R_P(batch[n])), __builtin_prefetch(R_P(batch[n]) + 56); };
       if (std::transform(top, top + length, batch, widen); reason & MOVING) objects.append(std::span(top, length));
       for (u64 n = 0; n < std::min(length, AHEAD); n++) fetch(n);
+      for (u64 n = 0; UNLIKELY(on_visit) && n < length; n++) on_visit(batch[n]);
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
       for (u64 n = 0; n < length; n++, make_room()) {
@@ -1173,13 +1177,19 @@ struct Marker {
   }
 };
 
+// A joint collection marks shared bytes last, since the engine may let go of some.
+static B is_joint;
+// How many the engine has taken part in.
+NO_ROOT u64 joint_collections;
+// The least allowance that pays for the share of the engine in this collection.
+NO_ROOT i64 joint_allowance;
 static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
   for (auto& entry : BRIDGE.long_strings) guess(entry.string);
   for (auto& member : BRIDGE.members) m.mark(member.handle);
-  for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
+  if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }
 static void mark_prebuild(Marker& m) {
@@ -1526,7 +1536,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   // What waits for calls on files would be marked again and again, while their results die at once.
-  if (i64 least = i64_min(Natives::Loop::pacedJobs * 8192l, i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
+  if (i64 least = i64_min(i64_max(Natives::Loop::pacedJobs * 8192l, std::exchange(joint_allowance, 0)), i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
   if (HAS_PARTS && upper_size && !m.is_young()) is_move_overdue = !(m.reason & MOVING) && is_upper_move_due();
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
@@ -1653,7 +1663,7 @@ OUTLINE void collect(u32 reason) {
   INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
   if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
   if (program.piece_count && !has_finished) clear_dead_pieces();
-  if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4)) collect_engine_too();
+  if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
   if (UNLIKELY(is_pressed)) end_pressure();
   else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();

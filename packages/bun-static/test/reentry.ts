@@ -97,8 +97,8 @@ const reenters = new Map<string, Instruction>();
 function runsCode(i: Instruction, by: Definitions) {
   // That is a copy of the build's process, which exits instead of returning.
   if (i.callee?.includes("leave_step")) return false;
-  // That only borrows the engine's stack for its collector, under which no JavaScript may run.
-  if (i.callee?.includes("collect_engine_too")) return false;
+  // These only borrow the other stack for its collector, under which no JavaScript may run.
+  if (i.callee?.includes("end_joint") || i.callee?.includes("collect_jointly")) return false;
   // They would only run code to complain that the bridge's table of ids is no Map.
   if (i.callee?.includes("sync_date") || i.callee?.includes("note_shared_reaction")) return false;
   if (!i.callee || i.callee[0] === "@") return reenters.has(i.callee!) || !!i.callee?.includes("switchStack");

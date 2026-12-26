@@ -559,6 +559,11 @@ public:
 
   // A collection may give such a slot another value.
   static B is_idle(P o, P at) { u64 n = (u64)(at - o - 24) / 8; return at && n < 32 && idle_slots(o) >> n & 1; }
+  // A collection may end these.
+  static void each_loan(auto visit) {
+    for (auto& member : BRIDGE.members) visit((V)member.handle);
+    for (P p : BRIDGE.shared.values()) visit((V)p);
+  }
   void find_roots(P frame) {
     for (u32 cell : pins) put_bit(pinned, cell, false);
     pins.clear(), roots.clear();
@@ -575,8 +580,6 @@ public:
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
     for (auto& entry : BRIDGE.long_strings) add(entry.string);
-    for (auto& member : BRIDGE.members) add(member.handle);
-    for (P p : BRIDGE.shared.values()) add(p);
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }
@@ -692,7 +695,8 @@ public:
     phase = BEFORE, work = lost_keys = 0;
     // Looks come in streaks, since the shadow is only of use to the next collection.
     looks_after = looking_credit > (always_looks ? -16 * looking_cost : has_shadow || reason & (MOVING | COMPLETELY) ? 0 : 4 * looking_cost), looks_before = has_shadow || looks_after;
-    compares = looks_after && HAS_PARTS && !question && chance(reason & MOVING ? 2 : 16);
+    compares = looks_after && HAS_PARTS && !question && !(the_bridge && BRIDGE.joint) && chance(reason & MOVING ? 2 : 16);
+    if (the_bridge) BRIDGE.keeps_tables = compares;
     check_pages(), open_books(), find_roots(frame);
     if (looks_before) check_objects(), check_image();
     if (has_shadow && HAS_PARTS) check_other_storage();
@@ -704,6 +708,7 @@ public:
     check_pages(), close_books();
     for (auto [place, cell] : roots) need(has_bit(used, cell), "what a root points at has been freed or moved", cell, place);
     if (HAS_PARTS) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
+    if (the_bridge) each_loan([&](V v) { need(v < HEAP || !V_is_ref(v) || cell_with(v), "the runtime has a free cell", v); });
     if (looks_after) check_objects(), check_caches();
     if (compares) picture.take();
     if ((has_shadow = looks_after)) {

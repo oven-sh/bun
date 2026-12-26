@@ -98,25 +98,32 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       return { port, ask, begin, finish, [Symbol.dispose]: () => proc.kill() };
     }
     describe.each(["serve", "http", "net"])("a server of %s", kind => {
-      test("lets clients wait until others are done", async () => {
+      test("frees the garbage of some clients for the next", async () => {
         using server = await start(kind, 300);
-        expect(new Set(await times(200, () => server.ask("/work/500")))).toEqual(new Set(["ok"]));
+        for (let n = 0; n < 4; n++)
+          expect(new Set(await times(50, () => server.ask("/work/500")))).toEqual(new Set(["ok"]));
         expect(await server.finish(300)).toBe("");
       }, 60_000);
-      test("goes on if those wait for the rest", async () => {
+      test("takes all clients at once, even beyond its limit", async () => {
+        using server = await start(kind, 150);
+        expect(new Set(await times(200, () => server.ask("/share/200", "x")))).toEqual(new Set(["ok"]));
+        expect(await server.finish(300)).toBe("");
+      }, 60_000);
+      test("goes on if its clients wait for each other", async () => {
         using server = await start(kind, 400);
         await server.ask("/fill/310");
         expect(new Set(await times(60, () => server.ask("/share/60")))).toEqual(new Set(["ok"]));
         expect(await server.finish(400)).toBe("");
       }, 60_000);
       if (kind === "net") return;
-      test("finishes some uploads before it reads the others", async () => {
+      test("frees some uploads before it reads the next", async () => {
         using server = await start(kind, 300);
         const body = Buffer.alloc(6e6);
-        expect(new Set(await times(150, () => server.ask("/upload", body)))).toEqual(new Set(["6000000"]));
+        for (let n = 0; n < 10; n++)
+          expect(new Set(await times(15, () => server.ask("/upload", body)))).toEqual(new Set(["6000000"]));
         expect(await server.finish(300)).toBe("");
       }, 60_000);
-      test("returns to the upload that has got furthest if its client stalls", async () => {
+      test("finishes the uploads of clients that stall", async () => {
         using server = await start(kind, 300);
         using _stalls = setInterval(() => Bun.sleepSync(20), 1);
         const body = Buffer.alloc(8e6);
@@ -124,14 +131,17 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
           const socket = await server.begin("/upload", body);
           return socket.destroyed ? "reset" : (socket.write("."), String(await once(socket, "data")));
         }
-        for (const answer of await times(100, upload)) expect(answer).toEndWith("8000001");
+        for (let n = 0; n < 10; n++) for (const answer of await times(10, upload)) expect(answer).toEndWith("8000001");
         expect(await server.finish(300)).toBe("");
       }, 60_000);
-      test("resets clients if nothing else helps", async () => {
+      test("resets no client, even beyond its limit", async () => {
         using server = await start(kind, 400);
         const body = Buffer.alloc(12e6);
         const sockets = await times(60, () => server.begin("/upload", body));
-        expect(await server.finish(425)).toStartWith("warn: the memory is nearly full");
+        expect(sockets.filter(socket => socket.destroyed).length).toBe(0);
+        for (const socket of sockets)
+          expect((socket.write("."), String(await once(socket, "data")))).toEndWith("12000001");
+        expect(await server.finish(1200)).toBe("");
         sockets.forEach(socket => socket.destroy());
       }, 60_000);
     });

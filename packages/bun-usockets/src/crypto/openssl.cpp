@@ -2688,11 +2688,6 @@ static struct us_socket_t *ssl_dispatch_read(struct us_socket_t *s, char *output
   return us_dispatch_data(s, output, read);
 }
 
-/* See LIBUS_INPUT_ENDS. */
-static int ssl_has_last_data(struct us_socket_t *s, int read) {
-  return us_internal_admits(s->group->loop, &s->p, LIBUS_INPUT_ENDS) ? read : 1;
-}
-
 /* The flight that SSL_read sealed stays held across the report, so what the owner writes there leaves with it. NULL once `s` is gone. */
 static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                          int retry_parked_write) {
@@ -2726,7 +2721,7 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
   s->ssl_handshake_state = HANDSHAKE_COMPLETED;
   ssl_flush_pending_events(s);
   if (ssl_gone(s)) return NULL;
-  if (ssl_has_last_data(s, read)) {
+  if (read) {
     s = ssl_dispatch_read(s, output, read);
     if (!s || ssl_gone(s)) return NULL;
   }
@@ -2869,7 +2864,7 @@ restart:
            * decrypted data, then the EOF. */
           ssl_flush_pending_events(s);
           if (ssl_gone(s)) return NULL;
-          if (ssl_has_last_data(s, read)) {
+          if (read) {
             s = ssl_dispatch_read(s, output, read);
             if (!s || ssl_gone(s)) return NULL;
           }

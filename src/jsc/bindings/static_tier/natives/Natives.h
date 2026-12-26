@@ -218,8 +218,8 @@ struct Level {
     int64_t left, reserve;
     // Whether this process ends if nothing is left.
     bool isFatal;
-    // Of what is used: the part that is not this process's, the part of that in the buffers of sockets, and this process's.
-    int64_t others { 0 }, queued { 0 }, own { 0 };
+    // Of what is used: the part that is not this process's, and this process's.
+    int64_t others { 0 }, own { 0 };
     // How much more it gets once nothing is left, but slowly, as from swap.
     int64_t beyond { 0 };
     // How much more would be left if nothing ran outside of its group.
@@ -272,9 +272,9 @@ namespace Loop {
 void start();
 // In milliseconds.
 uint64_t coarseTime();
-// See StaticAdmission.h. The second is for each turn of the loop, and may collect.
-bool admitsClient(int listener);
-void reviewAdmission();
+// See StaticRelief.h. Both may collect.
+void beforeInput(int fd);
+void reviewTurn();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
@@ -295,6 +295,7 @@ bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.
 inline void (*beforeExit)();
 void noteClient(int fd);
+bool isAccepted(int fd);
 // Before the engine's loop first runs.
 void followEngine();
 bool sendBehind(int fd, std::span<const uint8_t>);
@@ -311,37 +312,8 @@ bool someJobMayHave(Bytes);
 namespace Network {
 // Whether the program has had a client.
 inline bool hasAccepted;
-// The descriptors of its clients, and the loop that has those of Bun.serve.
-inline BitVector* accepted;
-inline us_loop_t* serving;
-// The engine's, once that has listened.
+// The loop of the engine, once that has listened.
 inline us_loop_t* servingInEngine;
-bool isClient(us_socket_t*);
-size_t waitingBytes(us_socket_t*, bool isInput);
-int openStreams(us_socket_t*);
-// Before it is closed, or something else may use it.
-inline int disownClient(int fd)
-{
-    if (accepted && fd >= 0)
-        accepted->clear(fd);
-    return fd;
-}
-inline bool mayResetClients() { return (hasAccepted || serving || servingInEngine) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
-enum class Clients {
-    // Those whose output waits, and those that have sent most.
-    Heaviest,
-    // Also those that have sent more than a few requests, or whose input waits.
-    Busy,
-    All,
-};
-void resetClients(Clients);
-// Those that a listener has not accepted yet.
-unsigned queuedClients(int listener);
-// Roughly what a client has sent since it last got something, including the bytes that are unread.
-uint64_t unansweredBytes(int fd, unsigned unread);
-// An eighth of those that have sent much without an answer or whose output waits, also of the engine's. Returns whether there were any.
-// HTTP/2 answers each part of an upload, so at the very end an answer does not spare a client.
-bool resetSomeClients(bool sparesAnswered);
 }
 namespace Files {
 // For "--file-calls inline", in parts.

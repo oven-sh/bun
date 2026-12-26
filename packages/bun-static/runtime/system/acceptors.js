@@ -13,16 +13,15 @@ class Acceptor {
     [this.fd, this.unix] = [fd, unix];
     this.#watch = new Watch(fd, () => {
       this.#handshakes = 0;
-      const sheddings = $prelude.shedLoad();
       // What stays in the queue waits for a whole turn, so on a busy loop it would overflow.
-      for (let n = 0; n < MAX_BATCH && this.#watch && $prelude.shedLoad() === sheddings; n++) {
+      for (let n = 0; n < MAX_BATCH && this.#watch; n++) {
         const accepted = $sys.socketAccept(fd);
         if (accepted === EAGAIN || accepted === ECONNABORTED) return;
         if ($prelude.mayOpenAgain(accepted)) continue;
         // Without a descriptor to spare, it would stay readable.
         if (accepted < 0) return (this.#watch.want(0), setTimeout(() => this.#watch?.want(READABLE), 100));
         const context = $sys.context();
-        (this.onAccept(accepted), $prelude.runJobs(), $sys.setContext(context));
+        ($prelude.beforeInput(accepted), this.onAccept(accepted), $prelude.runJobs(), $sys.setContext(context));
       }
     });
     this.#watch.want(READABLE);

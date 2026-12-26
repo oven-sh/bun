@@ -1,4 +1,4 @@
-// Servers whose clients need more than the heap holds. Bun has room for more, so it does not run this.
+// Servers whose clients need more than is left of the first 2.5 GB of the heap, and servers in a heap that cannot grow.
 // This process is the clients, and starts the server as its child.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -24,7 +24,7 @@ const portOf = async server => (
 );
 const answering = work => (request, response) => (request.url === "/" ? response.end("ok") : work(response, request));
 const viaHttp = work => () => {
-  const server = http.createServer(answering(work));
+  const server = http.createServer({ keepAliveTimeout: 0 }, answering(work));
   return portOf(name.endsWith("emitted") ? net.createServer(x => server.emit("connection", x)) : server);
 };
 const viaNet = work => () => {
@@ -73,7 +73,7 @@ const CASES = {
   streams: [viaServe(() => new ReadableStream({ start: x => pieces().forEach(y => x.enqueue(y)) })), 100, requests],
   sessions: [() => portOf(http2.createServer(answering(writeAll))), 100],
   pipelined: [viaHttp(response => response.end(Buffer.alloc(MB))), 1, () => requests(1500)],
-  deferred: [viaHttp(response => setImmediate(() => response.end(Buffer.alloc(MB)))), 20, () => requests(1500)],
+  deferred: [viaHttp(response => setImmediate(() => response.end(Buffer.alloc(MB)))), 20, () => requests(100)],
   files: [viaHttp(async response => response.end(await fs.promises.readFile("body"))), 1, () => requests(1000)],
   unanswered: [viaHttp(nothing), 1, () => requests(1e6)],
 };
@@ -139,11 +139,9 @@ else if (name === "steady") {
   const clients = [ofWorker, ofWorker, ofChild, port].map(connect);
   await Promise.all(clients.map(echoes));
   leave(60);
-  for (const own = clients.pop(); !own.destroyed;) await echoes(own).catch(nothing);
-  await Promise.all(clients.map(echoes));
+  for (let n = 0; n < 20; n++) await Promise.all(clients.map(echoes));
   (console.log("goes on"), process.exit());
 } else if (name === "unframed local") {
-  // If these were cut, their clients could take them for complete.
   const [first, { promise: isOver, resolve }] = [Buffer.alloc(MB), Promise.withResolvers()];
   const send = target => (target.write(first), isOver.then(() => target.end("last")));
   const start = x => void send({ write: y => x.enqueue(y), end: y => (x.enqueue(y), x.close()) }).catch(nothing);
@@ -154,7 +152,7 @@ else if (name === "steady") {
     const client = connect(port);
     return (client.write(request), await once(client, "readable"), client);
   }
-  const spared = [
+  const unframed = [
     await begin(ofHttp, "GET /work HTTP/1.0\r\n\r\n"),
     await begin(ofServe, "GET /work HTTP/1.0\r\nHost: a\r\n\r\n"),
     await begin(await viaHttp(x => (x.removeHeader("transfer-encoding"), send(x)))(), requests()),
@@ -163,20 +161,22 @@ else if (name === "steady") {
     await begin(ofTunnels, "CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n"),
     await begin(await viaNet(send)(), requests()),
   ];
-  const cut = [await begin(ofHttp, requests()), await begin(ofServe, requests())];
+  const framed = await Promise.all(
+    [ofHttp, ofServe].map(port => begin(port, "GET /work HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")),
+  );
   const endsWith = end => async client =>
     Buffer.concat(await client.toArray())
       .toString()
       .endsWith(end);
   leave(60);
-  const looksWhole = await Promise.all(cut.map(endsWith("0\r\n\r\n")));
+  for (let n = 0; n < 20; n++) await ask(connect(ofHttp));
   resolve();
-  const isWhole = await Promise.all(spared.map(endsWith("last")));
-  console.log(looksWhole.includes(true) || isWhole.includes(false) ? [looksWhole, isWhole] : "goes on");
+  const isWhole = await Promise.all([...framed.map(endsWith("0\r\n\r\n")), ...unframed.map(endsWith("last"))]);
+  console.log(isWhole.includes(false) ? isWhole : "goes on");
   process.exit();
 } else if (role) {
   fs.writeFileSync("body", Buffer.alloc(MB));
-  leave(name.startsWith("unanswered") ? 1200 : 600);
+  for (let n = 0; n < 95; n++) ballast.push(Buffer.alloc(20 * MB).toString("latin1"));
   console.log(await CASES[name][0]());
 } else {
   const [, count, input] = CASES[name];
@@ -193,12 +193,10 @@ else if (name === "steady") {
     return client;
   }
   const clients = Array.from({ length: count }, newClient);
-  const outcomes = clients.map(client => new Promise(resolve => client.on("close", resolve)));
-  // Rows leave the heap for a backlog when the kernel takes a little more. If that is soon enough, no client has to go.
-  if (name === "rows") outcomes.push(reports.read().then(() => Promise.all(clients.map(readRows))));
-  await Promise.any(outcomes);
-  while (!(await (input ? ask(connect(port)) : isAnswered(session(port).request().on("error", nothing)))));
-  // In these, the kernel cannot tell it from the others.
-  const isSpared = /sessions|greetings|together|uploads local/.test(name) || !idle.destroyed;
-  (console.log(isSpared ? "goes on" : "an idle client was reset"), child.kill(), process.exit());
+  if (name === "rows") await reports.read().then(() => Promise.all(clients.map(readRows)));
+  // The others get a turn with each of these.
+  let answers = 0;
+  while (answers < 100 && (await (input ? ask(connect(port)) : isAnswered(session(port).request())))) answers++;
+  const lost = 100 - answers + [idle, ...clients].filter(client => client.destroyed).length;
+  (console.log(lost ? lost + " clients are lost" : "goes on"), child.kill(), process.exit());
 }

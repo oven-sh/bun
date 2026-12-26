@@ -61,7 +61,7 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");
     for (const name of (await run(cwd, ["./main"])).trim().split("\n"))
-      expect(await run(cwd, ["./main", name], { ...FILLABLE, BUN_STATIC_KEEP_CLIENTS: "1" }), name).toBe("done\n");
+      expect(await run(cwd, ["./main", name], FILLABLE), name).toBe("done\n");
   });
 
   for (const without of ["inference", "closed,parts"])

@@ -1453,7 +1453,7 @@ static u32 break_span(u64 first, Usage& usage) {
 // Purging gives no addresses back, and hardly any memory if the pages of the system are large.
 OUTLINE void break_spans(Usage& usage) {
   i64 growth = std::exchange(sparse_spans.growth, 0), holes = sparse_spans.free_pages;
-  // That is well before shedding.h would refuse anything.
+  // That is well before the heap is full.
   u64 limit = upper_size ? last_page_limit() : last_heap_end() / PAGE;
   i64 lacking = std::max(first_own_page, FIRST_PAGE) + state.used_pages + (limit - FIRST_PAGE) / 3 - limit, freed = 0;
   if ((STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_BREAK_SPANS)) lacking = i64_max(lacking, holes / 2);

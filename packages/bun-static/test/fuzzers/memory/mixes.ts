@@ -127,7 +127,6 @@ async function compare(generate: typeof mixOf, seed: number, cwd: string) {
     const limit = tool === "inspector" ? 0 : pick([0, 0.7, 1]) * expected.maxRSS;
     if (limit) env.BUN_STATIC_MEMORY_MB = Math.round(limit / 2 ** 20);
     const isFair = isReal && !settings.BUN_STATIC_ACT_LARGE && (limit === 0 || limit === expected.maxRSS);
-    if (!isFair) env.BUN_STATIC_KEEP_CLIENTS = 1;
     const result = await run(["sh", "-c", bound + 'exec "$@"', "sh", exe, ...args], cwd, env, 90e3);
     count("runs");
     const how = [bound, ...Object.entries(env).map(pair => pair.join("=")), ...args.slice(0, -1)].join(" ");

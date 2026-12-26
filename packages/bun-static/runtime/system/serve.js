@@ -122,16 +122,15 @@ class Route {
   constructor(listener, { callback, context }, names) {
     [this.listener, this.callback, this.context, this.names] = [listener, callback, context, names];
   }
-  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn, isOverloaded) {
+  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn) {
     $sys.setContext(this.context);
     const exchange = new Exchange(id, this.listener, method, url, lines, mayUpgrade !== 0, oddTarget);
     const request = this.names
       ? require("./routes").routedRequest(exchange, hasBody, this.names, values)
       : exchange.newRequest(hasBody, Request);
-    exchange.handle(isOverloaded ? unavailable : this.callback, request, isTurn);
+    exchange.handle(this.callback, request, isTurn);
   }
 }
-const unavailable = () => new Response(null, { status: 503 });
 const releaser = id => () => $prelude.soon(() => call($sys.serverFree, [id]));
 
 class Listener {

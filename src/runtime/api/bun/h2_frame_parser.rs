@@ -638,8 +638,6 @@ pub(crate) struct H2FrameParser {
     /// `inbound_tail` has bytes that wait for `read_held_input`, whose task is queued.
     holds_input: Cell<bool>,
     held_input_read_in_drain: Cell<u64>,
-    /// The size of `inbound_tail` while `us_socket_holds_frames` lets that wait, otherwise 0.
-    held_in_pause: Cell<usize>,
     /// `engine.receive()` is on the stack, so events go to `deferred`.
     receiving: Cell<bool>,
     deferred: JsCell<VecDeque<Deferred>>,
@@ -2251,8 +2249,6 @@ impl H2FrameParser {
 
     /// Feeds inbound bytes to the engine and keeps what follows the last complete frame for the next read.
     fn receive(&self, bytes: &[u8]) {
-        let mut may_wait = self.held_in_pause.take() > 0;
-        let noted_id = self.engine.last_peer_id.clone();
         if self.draining.get() != Draining::No {
             return;
         }
@@ -2271,24 +2267,8 @@ impl H2FrameParser {
         }
         self.begin_batch();
         loop {
-            let mut held = 0;
-            let has_opened = noted_id.replace(self.engine.last_peer_id.get()) != noted_id.get();
-            may_wait |= has_opened || self.outbound_queue_size.get() > 0;
-            // A large read is mostly data, which takes more memory here than it would with its streams.
-            if may_wait && bytes.len() < 64 * 1024 && self.holds_frames(has_opened) {
-                if direct {
-                    owned.extend_from_slice(&bytes[pos..]);
-                    direct = false;
-                    pos = 0;
-                }
-                held = owned.len() - pos - self.engine.admit_in_pause(&mut owned[pos..]);
-            }
             let feed = {
-                let input: &[u8] = if direct {
-                    &bytes[pos..]
-                } else {
-                    &owned[pos..owned.len() - held]
-                };
+                let input: &[u8] = if direct { &bytes[pos..] } else { &owned[pos..] };
                 // The engine still calls some JS directly (streamStart, a JS transport's onWrite). Don't end it in a checkpoint.
                 let vm = self.global_this.bun_vm();
                 let _no_checkpoint = vm.enter_event_loop_scope_without_checkpoint();
@@ -2311,16 +2291,13 @@ impl H2FrameParser {
                 self.run_deferred();
                 break;
             }
-            if feed.end == FeedEnd::Drained
-                && (!pushed.is_empty() || (held > 0 && feed.consumed > 0))
-            {
-                // The pushed bytes may complete a frame, and a pause admits one at a time.
+            if feed.end == FeedEnd::Drained && !pushed.is_empty() {
+                // The pushed bytes may complete a frame.
                 continue;
             }
             let stopped = self.left_exception.get() || self.draining.get() != Draining::No;
             if feed.end == FeedEnd::Drained || stopped {
                 // The engine parsed every complete frame or has to stop. Keep the rest for the next read.
-                self.held_in_pause.set(held);
                 self.inbound_tail.set(if direct {
                     bytes[pos..].to_vec()
                 } else {
@@ -4053,27 +4030,6 @@ impl H2FrameParser {
         self.read_held_input()
     }
 
-    /// Of the input that a pause holds back, or of the data that is queued.
-    pub(crate) fn waiting_bytes(&self, is_input: bool) -> usize {
-        match is_input {
-            true => self.held_in_pause.get(),
-            false => self.queued_data_size.get() as usize,
-        }
-    }
-
-    pub(crate) fn open_peer_streams(&self) -> u32 {
-        self.engine.streams.open_peer()
-    }
-
-    fn holds_frames(&self, has_opened: bool) -> bool {
-        self.engine.role.get() == Role::Server
-            && match self.native_socket.get_if_heard() {
-                BunSocket::Tcp(socket) => socket.get().socket.get().holds_frames(has_opened),
-                BunSocket::Tls(socket) => socket.get().socket.get().holds_frames(has_opened),
-                BunSocket::None => false,
-            }
-    }
-
     pub(crate) fn on_native_writable(&self) {
         // flush() re-enters JS (write callbacks, onStreamEnd, onWantTrailers);
         // that JS can destroy the session and drop the socket's ref, so the
@@ -4232,7 +4188,6 @@ impl H2FrameParser {
             asked_in_pass: Cell::new(None),
             holds_input: Cell::new(false),
             held_input_read_in_drain: Cell::new(u64::MAX),
-            held_in_pause: Cell::new(0),
             receiving: Cell::new(false),
             deferred: JsCell::new(VecDeque::new()),
             pending_push: Cell::new(0),

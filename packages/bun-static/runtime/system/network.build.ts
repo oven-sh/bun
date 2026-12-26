@@ -30,11 +30,6 @@ const withResolvers: Patch[] = [
   [/\$newPromise\(\)/g, "Promise.withResolvers()"],
   [/return promise;/g, "return promise.promise;"],
 ];
-/** A handle takes a read of its "fd" for the program's. */
-const ownWaits: Patch[] = [
-  [/const wasKeptWaiting = .*/, ""],
-  [/wasKeptWaiting\((.*?\._handle)\?\.fd,/g, "$$sys.wasKeptWaiting($1?.channel?.fd ?? -1,"],
-];
 const standsFor = (module: string, names: string) =>
   atEnd(names.replace(/\w+/g, name => `$standsFor(${name}, "node:${module}.${name}");`));
 /** The other direction. See acceptInstances in engine.js. */
@@ -105,8 +100,6 @@ const CARRY_TLS = `function (secure, onReadError) {
   return carrier.once("close", hadError => (hadError || unsent) && secure.bytesWritten && secure.destroy());
 }`;
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
-/** Until they are aborted, the responses that wait would take more output. */
-const CLOSE_IF_OVERLOADED = `if (state.outgoing.length && require("./connections").isQueueOverloaded(state)) socket.destroy(), process.nextTick(abortOutgoing, state.outgoing);`;
 /** Notes what the objects of MIRRORED in protocol.js begin with. */
 const mirrors = (module: string) =>
   atEnd(
@@ -148,7 +141,6 @@ export const patches: Area["patches"] = {
   ],
   "node:net": [
     noTracing,
-    ...ownWaits,
     [/const setImmediate = .*/, ""],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],
@@ -261,17 +253,11 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
-    // A handle takes a read of its "fd" for the program's, and is then never reset.
-    ["socket._handle?.fd >= 0", "(socket._handle?.channel ?? socket._handle)?.fd >= 0"],
-    [/^function parserOnIncoming\(.*/m, `$&${CLOSE_IF_OVERLOADED}`],
-    // Connections with the native parser also get here, and have no "sheddings".
-    ["state.outgoingData += delta;", `$& if (delta > 0 && state.sheddings !== undefined) ${CLOSE_IF_OVERLOADED}`],
     // An https.Server is no http.Server.
     onlyForEngine(`require("node:events")`, "LeaveHttp", LEAVE_HTTP),
   ],
   "node/http2": [
     ownParts,
-    ...ownWaits,
     [/^const \{ \$data \} = .*\n.*/m, ""],
     // Without a descriptor it only makes an error that nobody sees.
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],

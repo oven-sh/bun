@@ -305,7 +305,6 @@ class NodeHTTPResponse {
   }
   #put(before, data, after) {
     if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
-    if (this.#connection.resetIfOverloaded()) return;
     const held = (this.#held ??= []);
     const isCopy = ArrayBuffer.isView(data);
     if (hasBuffer(data)) require("./attached").holdViews(data);
@@ -338,7 +337,6 @@ class NodeHTTPResponse {
 
     const head = `${statusLine(code, message)}${narrowed(lines)}${automaticLines(bits, seconds)}`;
     this.#framing = (bits >> 5) & 3 || (code < 200 || code === 204 ? NOTHING : hasLength ? COUNTED : UNDECIDED);
-    if (this.#framing === UNTIL_CLOSE || code === 101) this.#connection.loseFraming();
     [this.#hasHead, this.#head, this.#hasEncoding] = [true, head, hasEncoding];
     this.#heldSize += head.length;
   }
@@ -351,7 +349,6 @@ class NodeHTTPResponse {
     if (length >= 0 && !this.#hasEncoding && (this.#isAncient || !this.#trailers))
       return ((this.#framing = COUNTED), `${head}Content-Length: ${length}\r\n\r\n`);
     this.#framing = this.#isAncient ? UNTIL_CLOSE : CHUNKED;
-    if (this.#isAncient) this.#connection.loseFraming();
     return this.#isAncient || this.#hasEncoding ? `${head}\r\n` : `${head}Transfer-Encoding: chunked\r\n\r\n`;
   }
   flushHeaders() {

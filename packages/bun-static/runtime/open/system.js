@@ -1861,11 +1861,10 @@ const SYSTEM = {
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
-  /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
-  shedLoad: () => $c_shed_load(),
+  /** It may collect, if the descriptor is that of a client. */
+  beforeInput: fd => void $c_sys_before_input(numberOnly(fd) | 0),
   shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),
   countCopy: count => void $c_count_copy(numberOnly(count) >>> 0),
-  hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Takes how many members the record has with this one. */

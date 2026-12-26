@@ -155,18 +155,11 @@ impl Call<'_> {
         self.write_frame(FrameType::Settings, 0, 0, &[payload]);
     }
 
-    /// Reads until there are events. Returns 1 if it has to be called again, or else the size of what a pause holds back, negated.
-    fn receive(&self, is_paused: bool) -> f64 {
-        let (mut input, used) = (self.session.input.take(), self.session.input_used.take());
-        let end = match is_paused {
-            true => used + self.engine.admit_in_pause(&mut input[used..]),
-            false => input.len(),
-        };
-        let mut feed = self.engine.receive(self, &input[used..end]);
-        let (used, held) = (used + feed.consumed, input.len() - end);
-        if feed.end == FeedEnd::Drained && feed.consumed > 0 && held > 0 {
-            feed.end = FeedEnd::Yielded;
-        }
+    /// Reads until there are events. Returns whether it has to be called again.
+    fn receive(&self) -> bool {
+        let (input, used) = (self.session.input.take(), self.session.input_used.take());
+        let feed = self.engine.receive(self, &input[used..]);
+        let used = used + feed.consumed;
         match feed.end {
             FeedEnd::Fatal => {}
             FeedEnd::Drained if used == input.len() => {}
@@ -176,11 +169,7 @@ impl Call<'_> {
                 self.session.input_used.set(used);
             }
         }
-        match feed.end {
-            FeedEnd::Yielded => 1.0,
-            FeedEnd::Drained if held > 0 => -(held as f64),
-            _ => 0.0,
-        }
+        feed.end == FeedEnd::Yielded
     }
 
     /// How far it is from `id` to the nearest other id of this side.
@@ -448,7 +437,7 @@ impl Call<'_> {
             }
             Operation::Receive => {
                 self.buffered_output.set(a as usize);
-                self.add(Item::Number, self.receive(b != 0), b"");
+                self.numbers(&[self.receive().into()]);
             }
             Operation::EndRead => engine.streams.end_read(),
             Operation::Frame => {

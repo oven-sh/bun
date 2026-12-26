@@ -219,7 +219,6 @@ class TCPSocket {
     staysOpen || this.#tail ? this.#update() : this.#close();
   }
   #onTimeout() {
-    if ($sys.wasKeptWaiting(this.#fd, this.#timeout * 1000)) return this.#startTimer();
     const wasSending = this.#tail;
     this.#call("timeout", this);
     if (wasSending && this.#tail) this.#reset(ETIMEDOUT, "write");
@@ -477,7 +476,7 @@ class TCPSocket {
     return this.#fd < 0 ? undefined : this.#config.acceptor?.listener;
   }
   get fd() {
-    return $sys.disownClient(this.#fd);
+    return this.#fd;
   }
   get readyState() {
     return this.#fd < 0 ? -1 : 1;

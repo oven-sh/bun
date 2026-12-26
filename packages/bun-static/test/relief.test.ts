@@ -1,10 +1,11 @@
-// What the pauses of a server with little memory must not do to its clients.
+// A server with little memory collects between its events. None of its clients waits for that memory, or has to go.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { renameSync, writeFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const times = <T>(count: number, make: () => T) => Promise.all(Array.from({ length: count }, make));
@@ -14,7 +15,7 @@ async function waits(ask: () => Promise<string>) {
   return (expect(await ask()).toBe("ok"), performance.now() - start >= PAUSE);
 }
 
-describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])("pauses, --without %s", without => {
+describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])("relief, --without %s", without => {
   let directory: ReturnType<typeof tempDir>;
   async function run(...cmd: string[]) {
     await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
@@ -29,7 +30,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
   afterAll(() => directory[Symbol.dispose]());
 
   async function start(kind: string, timeout = 0, env: object = { BUN_STATIC_MEMORY_MB: "400" }) {
-    const proc = Bun.spawn(["./server", kind, `${timeout}`], { cwd: String(directory), env: { ...bunEnv, ...env } });
+    const proc = spawnWatched(["./server", kind, `${timeout}`], String(directory), { ...bunEnv, ...env });
     const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
     /** Unlike fetch, it never tries another connection. */
     function connect() {
@@ -46,25 +47,27 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     }
     const first = connect();
     for (const size of [100, 200, 280, 335]) await first.ask("/fill/" + size);
-    return { ...first, connect, [Symbol.dispose]: () => proc.kill() };
+    return { ...first, connect, shortages: proc.shortages, [Symbol.dispose]: () => proc.kill() };
   }
 
   test.each(["net", "listen", "http2", "keepAliveTimeout"])(
-    "a pause does not count as silence for %s",
+    "%s goes on at once, and still notices silence",
     async kind => {
       using server = await start(kind, 350);
       await server.ask("/fill/370");
-      expect(await waits(() => server.ask("/"))).toBe(true);
+      expect(await waits(() => server.ask("/"))).toBe(false);
+      expect(server.shortages()).toBeGreaterThan(0);
       expect(await server.closed).toBe("closed");
     },
     60_000,
   );
   test.each(["headersTimeout", "requestTimeout"])(
-    "a pause does not count against %s",
+    "a request goes on at once, and %s still ends the next",
     async kind => {
       using server = await start(kind, 350);
       await server.ask("/fill/370", "", "GET / HTTP/1.1\r\n");
-      expect(await waits(() => server.send("Host: a\r\n\r\nGET / HTTP/1.1\r\n"))).toBe(true);
+      expect(await waits(() => server.send("Host: a\r\n\r\nGET / HTTP/1.1\r\n"))).toBe(false);
+      expect(server.shortages()).toBeGreaterThan(0);
       expect(await server.closed).toBe("closed");
     },
     60_000,
@@ -79,7 +82,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       for (const size of [570, 594]) await server.ask("/fill/" + size);
       expect(await askAll()).toEqual(new Set(["ok"]));
     }, 60_000);
-    test("stops waiting for itself", async () => {
+    test("does not wait for itself", async () => {
       using server = await start(kind, 0, { BUN_STATIC_MEMORY_MB: "1000" });
       await server.ask("/fill/870");
       // A busy machine may take as long as a pause.
@@ -135,14 +138,16 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       ["cached files", false, group(600, { file: 590, active_file: 590 })],
       ["a limit that swap has outgrown", false, { ...group(400), "proc/self/status": "\nVmSwap:\t  500000 kB\n" }],
     ])(
-      "clients wait for %s: %p",
+      "memory is short with %s: %p",
       async (_, expected, files) => {
         using root = tempDir("bun-static-group", files);
         using server = await startIn(root);
         // Swap is read at most every 50 ms, and a fast machine gets this far in less.
         await Bun.sleep(70);
         await server.ask("/fill/370");
-        expect(await waits(() => server.ask("/"))).toBe(expected);
+        expect(await waits(() => server.ask("/"))).toBe(false);
+        // It takes one collection to learn that a limit is none.
+        expect(server.shortages() > +("proc/self/status" in files)).toBe(expected);
       },
       60_000,
     );
@@ -157,12 +162,13 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       ["has left of huge pages", false, { anon: 335, shmem: 0, inactive_anon: 580 }],
       ["has written to files in memory", true, { anon: 335, shmem: 245, inactive_anon: 580 }],
     ])(
-      "heavy clients wait for what another process %s: %p",
+      "memory is short because of what another process %s: %p",
       async (_, expected, sizes) => {
         using root = tempDir("bun-static-group", group(600));
         using server = await startIn(root);
         let size = (change(root, sizes), 335);
-        expect(await someWait(() => server.ask("/fill/" + (size += 2)))).toBe(expected);
+        expect(await someWait(() => server.ask("/fill/" + (size += 2)))).toBe(false);
+        expect(server.shortages() > 0).toBe(expected);
       },
       60_000,
     );
@@ -173,12 +179,12 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       change(root, { anon: 580, active_anon: 580 });
       expect(await someWait(() => server.ask("/"))).toBe(false);
     }, 60_000);
-    test("a pause ends if the buffers of sockets fill the memory", async () => {
+    test("nor do any if the buffers of sockets fill the memory", async () => {
       using root = tempDir("bun-static-group", group(400));
       using server = await startIn(root);
       await server.ask("/fill/365");
-      setTimeout(change, 80, root, { anon: 365, active_anon: 365, sock: 20 });
-      expect(await waits(() => server.ask("/"))).toBe(false);
+      change(root, { anon: 365, active_anon: 365, sock: 20 });
+      expect(await someWait(() => server.ask("/"))).toBe(false);
     }, 60_000);
   });
 });

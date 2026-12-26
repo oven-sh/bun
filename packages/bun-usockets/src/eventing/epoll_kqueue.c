@@ -250,6 +250,10 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
                 continue;
             }
             int events = loop->ready_polls[loop->current_ready_poll].events;
+            if (events & LIBUS_SOCKET_READABLE) {
+                us_internal_before_input(loop, poll);
+                if (UNLIKELY(GET_READY_POLL(loop, loop->current_ready_poll) != poll)) continue;
+            }
             /* Normalize to 0/1 like the kqueue path's EV_ERROR: the value is
              * forwarded as a libus close code, and a raw EPOLLERR (8) would
              * read as errno 8 (ENOEXEC) in the JS error path. */
@@ -258,10 +262,6 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
              * are down and is level-triggered, so tag it for the dispatch to close. */
             const int eof = (events & EPOLLHUP) ? LIBUS_POLL_HANGUP : 0;
             events &= us_poll_events(poll);
-            if ((events & LIBUS_SOCKET_READABLE) && !us_internal_admits(loop, poll, error || eof)) {
-                if (error || eof) continue;
-                events &= ~LIBUS_SOCKET_READABLE;
-            }
             if (events || error || eof) {
                 us_internal_dispatch_ready_poll(poll, error, eof, events);
             }
@@ -402,7 +402,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
  * (src/unix/linux.c and kqueue.c). */
 static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
     int drain_count = 48;
-    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0 && us_internal_admits(loop, NULL, 0)) {
+    while (UNLIKELY(loop->num_ready_polls == LIBUS_MAX_READY_POLLS) && --drain_count != 0 && loop->num_polls > 0) {
 #ifdef LIBUS_USE_EPOLL
         static const struct timespec zero = {0, 0};
         loop->num_ready_polls = bun_epoll_pwait2(loop->fd, loop->ready_polls, LIBUS_MAX_READY_POLLS, &zero);

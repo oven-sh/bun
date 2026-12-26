@@ -127,27 +127,14 @@ static int socketAdopt(int fd, bool listens)
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 || (listens && listen(fd, 512)) || fcntl(fd, F_SETFL, flags | O_NONBLOCK) ? -errno : fd;
 }
-// The clients whose protocol shows both sides if a transfer is cut short. See StaticClients.h.
-static BitVector* framed;
-static void markFramed(int fd, bool isFramed)
-{
-    if (framed && fd >= 0 && std::cmp_less(fd, framed->size()))
-        framed->quickSet(fd, isFramed);
-}
 static int socketAccept(int listener)
 {
-    if (!Loop::admitsClient(listener))
-        return -EAGAIN;
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd < 0)
         return fd;
     fd = aboveStdio(fd);
     bsd_socket_nodelay(fd, 1);
-    if (!std::exchange(hasAccepted, true))
-        accepted = new BitVector, framed = new BitVector;
-    accepted->ensureSize(std::bit_ceil(fd + 1u)), accepted->quickSet(fd);
-    framed->ensureSize(accepted->size()), framed->quickClear(fd);
-    Loop::noteClient(fd);
+    hasAccepted = true, Loop::noteClient(fd);
     return fd;
 }
 static bool socketHasInput(int fd)
@@ -224,7 +211,7 @@ static void socketDeliverOnClose(int fd)
 static void socketSkipRestOfRead(int fd, int taken)
 {
     int left = 0;
-    if (!accepted || !accepted->get(fd) || ioctl(fd, FIONREAD, &left) || left > LIBUS_RECV_BUFFER_LENGTH - taken)
+    if (!Loop::isAccepted(fd) || ioctl(fd, FIONREAD, &left) || left > LIBUS_RECV_BUFFER_LENGTH - taken)
         return;
     char discarded[16 * 1024];
     for (ssize_t count; left > 0 && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT | MSG_TRUNC)) > 0;)
@@ -606,7 +593,6 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
 }
 
 #include "StaticBacklogs.h"
-#include "StaticClients.h"
 #include "StaticFrames.h"
 #include "StaticResults.h"
 #include "StaticHTTP2.h"
@@ -671,9 +657,6 @@ std::span<const Native> all()
         STATIC_NATIVE(socketListen),
         STATIC_NATIVE(socketAdopt),
         STATIC_NATIVE(socketAccept),
-        STATIC_NATIVE(disownClient),
-        STATIC_NATIVE(markFramed),
-        STATIC_NATIVE(mayResetClients),
         STATIC_NATIVE(socketUnlink),
         STATIC_NATIVE(socketShutDown),
         STATIC_NATIVE(socketShutDownInput),

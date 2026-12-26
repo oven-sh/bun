@@ -4,9 +4,10 @@ import { renameSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
-const [MB, PAUSE, GROUP] = [2 ** 20, 400, "sys/fs/cgroup/"];
+const [MB, GROUP] = [2 ** 20, "sys/fs/cgroup/"];
 type Files = Record<string, string>;
 const bytes = (size: number) => size * MB + "\n";
 const lines = (sizes: object) =>
@@ -53,25 +54,25 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     SWAP_MB: String(swap),
   });
 
-  /** Whether a client has to wait by the time the server has 70 MB more than "own". The files change when it has that. */
-  async function waits(files: Files, changes: Files = {}, swap = 0, total = 2000, own = 300) {
+  /** Whether the server finds its memory short by the time it has 70 MB more than "own". The files change when it has that. */
+  async function isShort(files: Files, changes: Files = {}, swap = 0, total = 2000, own = 300) {
     using root = rootWith(files);
-    await using proc = Bun.spawn(["./waiting", "serve", "0"], {
-      cwd: String(directory),
-      env: { ...bunEnv, ...within(root, swap, total) },
+    await using proc = spawnWatched(["./waiting", "serve", "0"], String(directory), {
+      ...bunEnv,
+      ...within(root, swap, total),
     });
     const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
     async function ask(path: string) {
-      const start = performance.now();
       expect(await (await fetch("http://127.0.0.1:" + port + path)).text()).toBe("ok");
-      return performance.now() - start >= PAUSE;
     }
     for (let size = 100; size <= own; size += 100) await ask("/fill/" + size);
+    const before = proc.shortages();
     for (const [name, text] of Object.entries(changes))
       (writeFileSync(root + "/next", text), renameSync(root + "/next", root + "/" + name));
     // The limits are read once a second.
     await Bun.sleep(1100);
-    return (await ask("/")) || (await ask("/fill/" + (own + 70)), await ask("/"));
+    for (const path of ["/", "/fill/" + (own + 70), "/"]) await ask(path);
+    return proc.shortages() > before;
   }
   const older = {
     "proc/self/cgroup": "4:memory:/of/the/host\n",
@@ -100,10 +101,14 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     ["a group that an older kind of container cannot see", true, older],
   ];
   for (const [name, expected, ...rest] of CASES)
-    test("clients wait for " + name + ": " + expected, async () => expect(await waits(...rest)).toBe(expected), 60_000);
+    test(
+      "it is short for " + name + ": " + expected,
+      async () => expect(await isShort(...rest)).toBe(expected),
+      60_000,
+    );
 
-  test("clients do not wait while a quarter of what the others leave is free", async () => {
-    expect(await waits(machine(4000), machine(4000, anonymous(3720)), 0, 4000, 700)).toBe(false);
+  test("it is not short while a quarter of what the others leave is free", async () => {
+    expect(await isShort(machine(4000), machine(4000, anonymous(3720)), 0, 4000, 700)).toBe(false);
   }, 60_000);
 
   test("malloc only gets its thread if the others leave little", async () => {
@@ -120,18 +125,15 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     async without => {
       await build("exhausted", without);
       using root = rootWith(limit(400));
-      await using proc = Bun.spawn(["sh", "-c", "ulimit -n 100 && exec ./exhausted"], {
-        cwd: String(directory),
-        env: { ...bunEnv, ...within(root, 0) },
+      await using proc = spawnWatched(["sh", "-c", "ulimit -n 100 && exec ./exhausted"], String(directory), {
+        ...bunEnv,
+        ...within(root, 0),
       });
       const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
-      let [size, hasWaited] = [0, false];
-      while (!hasWaited && size < 400) {
-        const start = performance.now();
+      let size = 0;
+      while (!proc.shortages() && size < 400)
         expect(await (await fetch("http://127.0.0.1:" + port)).text()).toBe("EMFILE " + (size += 10));
-        hasWaited = size > 300 && performance.now() - start >= PAUSE;
-      }
-      expect(hasWaited).toBe(true);
+      expect([proc.shortages() > 0, size > 300]).toEqual([true, true]);
     },
     300_000,
   );

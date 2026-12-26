@@ -143,7 +143,7 @@ KEPT_VARIABLES
 #include "patterns.h"
 #include "json_tokens.h"
 #include "wording.h"
-#include "shedding.h"
+#include "headroom.h"
 #include "pressure.h"
 #include "rest.h"
 

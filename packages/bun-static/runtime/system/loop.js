@@ -166,12 +166,11 @@ class Watch {
   deliver(events) {
     const sendsBefore = sends;
     filled = -1;
-    ($prelude.shedLoad(), $sys.setContext(this.context), this.callback(events));
+    ($prelude.beforeInput(this.fd), $sys.setContext(this.context), this.callback(events));
     if (filled === this.fd && this.#backlog) this.#catchUp(sendsBefore);
   }
   #catchUp(sendsBefore) {
     const backlog = this.#backlog;
-    const sheddings = $prelude.shedLoad();
     // One short read is not the end if the peer has been waiting for room.
     for (let wasFull; filled === this.fd || (wasFull && sends === sendsBefore); backlog.repeats++) {
       wasFull = filled === this.fd;
@@ -181,8 +180,8 @@ class Watch {
       backlog.timeLeft -= lastLook - start;
       timeOfRepeats += lastLook - start;
       // It goes on after its pause.
-      if (!(this.#events & READABLE) || $prelude.shedLoad() !== sheddings) return;
-      const events = $sys.admittedEvents(this.fd, this.#events);
+      if (!(this.#events & READABLE)) return;
+      const events = $sys.socketEvents(this.fd, this.#events);
       if (!(events & READABLE)) break;
       const hasTime = backlog.timeLeft > 0 && timeOfRepeats < MAX_REPEAT_TIME;
       const limit = hasTime ? MAX_REPEATS : timeOfRepeats < 2 * MAX_REPEAT_TIME ? backlog.queuedReads : 0;
@@ -323,7 +322,7 @@ let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number)[1]);
 /** Returns whether any had finished. */
 function takeJobs(isOfPoll) {
-  const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
+  const before = jobs.size;
   try {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
@@ -332,10 +331,6 @@ function takeJobs(isOfPoll) {
       ($sys.setContext(context), isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]));
       (jobs.delete(done[0]), $prelude.hold(-1));
       peek?.(done[1]);
-      if ($prelude.shedLoad() === sheddings) continue;
-      // The other results stay outside the heap until the program has dealt with these.
-      ((jobWatch.turns = Infinity), $sys.setJobSignal());
-      break;
     }
   } catch (error) {
     // No signal would come for the rest.

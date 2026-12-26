@@ -56,7 +56,9 @@ extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" bool Bun__hasJobsForCheckpoint(Zig::GlobalObject*);
 extern "C" bool Bun__isNextTickQueueNew();
 extern "C" void Bun__ageNextTickQueue();
+extern "C" bool Bun__StaticTier__isOfHttpServer(uint8_t kind);
 extern "C" us_loop_t* uws_get_loop();
+extern "C" bool uws_socket_is_h2(us_socket_t*);
 
 namespace Bun::StaticTier::Natives {
 
@@ -112,15 +114,14 @@ void describe()
 namespace Loop {
 static int64_t connectionCount();
 static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t stackSize = 4 << 20);
-static bool waitsInVain();
 }
 
 #include "StaticMemory.h"
-#include "StaticAdmission.h"
+#include "StaticRelief.h"
 
 namespace Loop {
 
-static int admitsPoll(us_poll_t*, int isBroken);
+static void beforeInputOfPoll(us_poll_t*);
 
 static int poller()
 {
@@ -145,8 +146,8 @@ static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
 extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd)
 {
-    us_loop_set_doorman(loop, admitsPoll);
-    return lodger = fd, Network::serving = loopOfLodger = loop, !us_loop_lodge(loop, poller());
+    us_loop_set_doorman(loop, beforeInputOfPoll);
+    return lodger = fd, loopOfLodger = loop, !us_loop_lodge(loop, poller());
 }
 // Returns how many it has.
 static int putLodgerFirst(std::span<epoll_event> events)
@@ -163,7 +164,7 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
 {
     bool hasMore = eventsOfLodger && std::to_address(unserved.end()) == std::to_address(batch.end());
     us_loop_run_events(loop, batch.data(), std::exchange(eventsOfLodger, 0));
-    for (int left = 48; hasMore && left && !Admission::hasRefused; left--) {
+    for (int left = 48; hasMore && left; left--) {
         std::span room(std::max(&roomForEvents[1023], unserved.data()) - 1023, unserved.data());
         auto events = room.first(std::max(epoll_wait(poller(), room.data(), room.size(), 0), 0));
         size_t count = putLodgerFirst(events);
@@ -213,14 +214,13 @@ static void endTurn()
     if (std::exchange(turnHasTraffic, false))
         quietFrom = us_internal_coarse_ms() + afterTraffic;
 }
-// The open connections of acceptors.js. Network::accepted lacks those whose descriptor the program has seen.
+// The open connections of acceptors.js.
 static BitVector* clients;
 void noteClient(int fd)
 {
     if (!clients)
         clients = new BitVector;
     clients->ensureSize(std::bit_ceil(fd + 1u)), clients->quickSet(fd);
-    Admission::noteBehind(fd, 0);
     turnHasTraffic = true;
 }
 // Roughly. The two loops may be the same.
@@ -230,157 +230,36 @@ static int64_t connectionCount()
     return (clients ? clients->bitCount() : 0) + std::max(polls(loopOfLodger), polls(Network::servingInEngine));
 }
 
-// It is not the client that is idle.
-static void putOffTimeout(us_socket_t* socket) { socket->timeout = std::max<uint32_t>(socket->timeout, socket->group->loop->data.sweep_tick + 2); }
-// Whether a session of HTTP/2 in the engine may have frames that wait for the end of a pause.
-static bool engineHoldsFrames;
-// A session has no held frames while it parses them. This one has had some in this turn.
-static us_socket_t* lastHolder;
-static void noteHeldFrames(us_socket_t* socket)
-{
-    lastHolder = socket;
-    Admission::noteRefusal(socket->p.state.fd, false), putOffTimeout(socket);
-    engineHoldsFrames = Admission::hasHeldFrames = true;
-}
-static bool isOpen(us_socket_t* socket) { return !us_socket_is_closed(socket) && us_internal_poll_type(&socket->p) == POLL_TYPE_SOCKET; }
-static bool holds(us_socket_t* socket) { return isOpen(socket) && Network::waitingBytes(socket, true); }
-// TLS may end while its connection goes on. That of this socket has in this turn.
-static us_socket_t* finishing;
-// Before the engine waits. A turn lasts for all that was held when it began, since a client may only read once it has all of its answers.
-NEVER_INLINE static void resumeFrames(us_loop_t* loop, bool isTheirTurn)
-{
-    Vector<std::pair<MonotonicTime, us_socket_t*>> holders;
-    for (auto* group = loop->data.head; group; group = group->next)
-        for (auto* socket = group->head_sockets; socket; socket = socket->next) {
-            int fd = socket->p.state.fd;
-            if (Admission::passesPlaces() && isOpen(socket) && Admission::hasSession(fd) && Admission::sessionOf(fd).places)
-                Admission::noteStreams(fd, Network::openStreams(socket), false);
-            if (holds(socket) && !us_socket_is_shut_down(socket)) {
-                auto& since = Admission::sessionOf(fd).heldSince;
-                holders.append({ since ? since : since = MonotonicTime::now(), socket });
-            }
-        }
-    std::ranges::sort(holders, {}, [](auto& holder) { return holder.first.secondsSinceEpoch().value(); });
-    int ends = 0;
-    auto turn = turns;
-    engineHoldsFrames = !holders.isEmpty();
-    // A handler that runs the loop may free the others.
-    for (size_t n = 0; n < holders.size() && turn == turns; n++) {
-        auto* socket = holders[n].second;
-        if (!holds(socket))
-            continue;
-        int fd = socket->p.state.fd;
-        bool isEnding = std::exchange(Admission::sessionOf(fd).hasEnded, false) && (!ends++ || (ends <= 64 && !Admission::isOrGetsPaused()));
-        if (isEnding || (isTheirTurn && (isTheirTurn = !Admission::framesWait(false)))) {
-            char nothing = 0;
-            int64_t before = Network::waitingBytes(socket, true);
-            Admission::hasAdmitted = true, lastHolder = socket, us_dispatch_data(socket, &nothing, 0);
-            int64_t left = turn == turns && holds(socket) ? Network::waitingBytes(socket, true) : 0;
-            auto& session = Admission::sessionOf(fd);
-            if ((session.owed = std::min(session.owed ?: before, before) - (before - left)) <= 0)
-                session.owed = 0, session.heldSince = {};
-        } else
-            noteHeldFrames(socket);
-    }
-    us_wakeup_loop(loop);
-}
+bool isAccepted(int fd) { return clients && clients->get(fd); }
 
-extern "C" bool uws_socket_is_h2(us_socket_t*);
-extern "C" bool uws_h2_fills_memory(us_socket_t*, uint64_t largeInput);
-constexpr int largeInput = 32 << 10;
-// Requests that have waited come faster afterwards, and slow handlers then take more than they would have. So a session of Bun.serve that keeps up goes on.
-static bool goesOnAnyway(us_socket_t* socket)
+// It takes -1 for a socket of Bun.serve.
+void beforeInput(int fd)
 {
-    return uws_socket_is_h2(socket) && socket != lastHolder && (Admission::isShort() || (Admission::pacedFrom && Admission::isPaced(MonotonicTime::now()))) && !uws_h2_fills_memory(socket, largeInput);
+    if ((fd < 0 || isAccepted(fd)) && Relief::isDue()) [[unlikely]]
+        Relief::collect();
 }
-extern "C" bool uws_h2_is_used();
-extern "C" bool uws_socket_awaits_request(us_socket_t*, bool onlyFirst);
-// Whether only new clients wait, and no other has anything under way. Their sessions would pile up requests meanwhile, and then go on anyway.
-static bool waitsInVain()
+static bool isOfClient(us_poll_t* poll)
 {
-    // Work may outlast its request. If that is what fills the memory, one pause soon follows another.
-    static MonotonicTime askedAt;
-    auto now = MonotonicTime::now();
-    if (now < std::exchange(askedAt, now) + 2_s || !uws_h2_is_used() || (clients && !clients->isEmpty()))
-        return false;
-    double length = (now - Admission::pausedAt).milliseconds();
-    auto isUnderWay = [&](us_socket_t* socket) {
-        bool waits = Admission::wasKeptWaiting(socket->p.state.fd, length);
-        return uws_socket_is_h2(socket) ? waits || holds(socket) || Network::openStreams(socket) : !uws_socket_awaits_request(socket, waits);
-    };
-    for (auto* loop : { Network::servingInEngine, loopOfLodger })
-        for (auto* group = loop ? loop->data.head : nullptr; group; group = group->next)
-            for (auto* socket = group->head_sockets; socket; socket = socket->next)
-                if (Network::isClient(socket) && isUnderWay(socket))
-                    return false;
-    return true;
-}
-
-static int admitsPoll(us_poll_t* poll, int isBroken)
-{
-    // Further batches would bring the same ones again.
-    if (!poll)
-        return !Admission::hasRefused;
     int type = us_internal_poll_type(poll);
     auto* socket = reinterpret_cast<us_socket_t*>(poll);
-    if (isBroken >= LIBUS_ABOUT_FRAMES) {
-        if (isBroken == LIBUS_INPUT_ENDS)
-            return finishing = socket, !engineHoldsFrames || !holds(socket);
-        bool mayWait = socket != finishing && type == POLL_TYPE_SOCKET && socket->group->loop == Network::servingInEngine && Network::isClient(socket);
-        if (mayWait && goesOnAnyway(socket))
-            return Admission::countRequests(isBroken > LIBUS_ABOUT_FRAMES), true;
-        if (mayWait && Admission::passesPlaces())
-            Admission::noteStreams(poll->state.fd, Network::openStreams(socket), isBroken > LIBUS_ABOUT_FRAMES);
-        return !mayWait || !Admission::framesWait(isBroken > LIBUS_ABOUT_FRAMES) || bsd_peer_ended(poll->state.fd) || (noteHeldFrames(socket), false);
-    }
-    if (engineHoldsFrames && type == POLL_TYPE_SOCKET && Network::waitingBytes(socket, true) && !us_socket_is_shut_down(socket)) [[unlikely]] {
-        lastHolder = socket;
-        // Those frames come before the end. In a pause, that is for one client in each turn.
-        if (bsd_peer_ended(poll->state.fd))
-            return Admission::sessionOf(poll->state.fd).hasEnded = Admission::hasRefused = true, false;
-        if (Admission::shareOf(0, Network::waitingBytes(socket, true)) < 0)
-            return noteHeldFrames(socket), false;
-    }
-    if (isBroken)
-        return type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admitsRest(poll->state.fd, turns);
     if (type == POLL_TYPE_SEMI_SOCKET)
-        return us_poll_events(poll) & LIBUS_SOCKET_WRITABLE || Admission::admits(poll->state.fd, true);
-    if (int unread = 0; type == POLL_TYPE_SOCKET && goesOnAnyway(socket) && !ioctl(poll->state.fd, FIONREAD, &unread) && unread < largeInput)
-        return Admission::hasHadEvent = Admission::hasAdmitted = true;
-    if (type != POLL_TYPE_SOCKET || !Network::isClient(socket) || Admission::admits(poll->state.fd, false))
-        return true;
-    int share = Admission::shareOf(Network::waitingBytes(socket, false), Network::waitingBytes(socket, true));
-    return Admission::admitsWindow(poll->state.fd, share) || (putOffTimeout(socket), false);
+        return !(us_poll_events(poll) & LIBUS_SOCKET_WRITABLE);
+    return type == POLL_TYPE_SOCKET && (socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket));
 }
-using Admission::noteBehind;
-using Admission::noteStreams;
-// Whether a session of HTTP/2 is to hold back the requests and the data that it has read.
-static bool holdsFrames(int fd, int streams, bool hasOpened)
+static void beforeInputOfPoll(us_poll_t* poll)
 {
-    return clients && clients->get(fd) && (noteStreams(fd, streams, hasOpened), Admission::framesWait(hasOpened)) && (Admission::noteRefusal(fd, false), Admission::hasHeldFrames = true);
+    if (!isOfClient(poll) || !Relief::isDue()) [[likely]]
+        return;
+    // Below a native, only a callback can collect. This is SHORT_OF_MEMORY in serving.js.
+    Value event[] = { -1 };
+    callback ? void(callBack(event)) : Relief::collect();
 }
 static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
-// Returns those of the events that are to be served now.
-static uint32_t admitted(int fd, uint32_t events)
-{
-    if (events & (POLLERR | POLLHUP) && events & POLLIN && clients && clients->get(fd)) [[unlikely]]
-        return Admission::admitsRest(fd, turns) ? events : 0;
-    bool mayWait = (events & ~POLLOUT) == POLLIN && clients && clients->get(fd);
-    if (!mayWait)
-        return events;
-    int share = Admission::hasSession(fd) ? Admission::sessions->at(fd).share : 0;
-    if (share < 0 && (Admission::pausedAt || Admission::isPaced(MonotonicTime::now()))) [[unlikely]]
-        return Admission::noteRefusal(fd, false), events & ~POLLIN;
-    return Admission::admits(fd, false) || Admission::admitsWindow(fd, share) ? events : events & ~POLLIN;
-}
-using Admission::wasKeptWaiting;
-bool admitsClient(int listener) { return Admission::admits(listener, true); }
-static void reviewAdmission(bool hasEnded)
+static void reviewTurn(bool hasEnded)
 {
     // The engine's calls get here too, in the middle of its turn.
-    if (static uint32_t reviewed; Admission::isServer && std::exchange(reviewed, turns) != turns && !Admission::pausedAt)
-        Admission::reviewTurn(hasEnded);
-    Admission::beforeWait();
+    if (static uint32_t reviewed; Relief::isServer && std::exchange(reviewed, turns) != turns)
+        Relief::reviewTurn(hasEnded);
 }
 
 // The newest comes first. A loop has a group for each server and each kind of client.
@@ -408,7 +287,7 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
     if (!listens(loop))
         return void(hasHadClient = false);
     if (!std::exchange(Network::servingInEngine, loop))
-        us_loop_set_doorman(loop, admitsPoll);
+        us_loop_set_doorman(loop, beforeInputOfPoll);
     someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
     // The socket of an event may have been freed. So after the first client, outgoing ones count too.
     for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {
@@ -420,11 +299,11 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
         turnHasTraffic = hasHadClient = hasHadClient || loop->data.quic_head || someListener(loop, hasClient);
     }
 }
-// The engine may take in much while no static code runs, and while no client can be told to wait: with downloads, or over QUIC.
+// The engine may take in much while no static code runs, and with no event of a client: with downloads, or over QUIC.
 static void watchMemory(us_loop_t* loop)
 {
     // A process that has never used much of its memory has little to free.
-    if ((Memory::level.reserve <= std::min(Memory::limit.bytes, Memory::limit.around.first) / 64 && !loop->data.quic_head) || Admission::pausedAt)
+    if (Memory::level.reserve <= std::min(Memory::limit.bytes, Memory::limit.around.first) / 64 && !loop->data.quic_head)
         return;
     // Each turn may just have had a look that does not collect.
     static uint64_t lastSecond;
@@ -448,8 +327,6 @@ NEVER_INLINE static void wakeEngineWithin(us_loop_t* loop, uint64_t milliseconds
 // See lull.h.
 static void watchLull(us_loop_t* loop)
 {
-    if (Admission::pausedAt)
-        return;
     if (double wait = Memory::runtime->collectInLull(); wait < 1 << 30) [[unlikely]]
         wait ? wakeEngineWithin(loop, wait) : us_wakeup_loop(loop);
 }
@@ -480,7 +357,7 @@ extern "C" void Bun__StaticTier__beforeWrite()
 extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunning() && isMainThread() && Memory::isNearLimit(Memory::level); }
 // An engine that has only answered questions leaves the turns to static code.
 static bool engineHasTurns;
-void reviewAdmission() { reviewAdmission(!engineHasTurns); }
+void reviewTurn() { reviewTurn(!engineHasTurns); }
 // What other threads are about to take beyond their credit.
 static struct {
     std::atomic<int64_t> bytes;
@@ -502,11 +379,7 @@ void followEngine()
     static void (*beginTick)(us_loop_t*);
     if (!std::exchange(loopOfEngine, uws_get_loop()))
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
-            bool wasPaused = !!Admission::pausedAt;
-            finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
-            if (engineHoldsFrames) [[unlikely]]
-                resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
+            lookAtEngine(loop), endTurn(), reviewTurn(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
             beginTick(loop), beginWait();
         });
 }
@@ -586,8 +459,6 @@ static double nextEvent(int timeout, bool onlyOfBatch)
         pollfd now { unserved[0].data.fd, static_cast<short>(unserved[0].events), 0 };
         bool isTrusted = unserved[0].data.u64 & takesStaleInput && now.events == POLLIN;
         unserved = unserved.subspan(1);
-        if (!(now.events = admitted(now.fd, now.events)))
-            continue;
         if (isTrusted)
             return now.fd * 65536.0 + POLLIN;
         if (now.events && poll(&now, 1, 0) == 1 && !(now.revents & ~now.events))
@@ -609,15 +480,7 @@ static double nextEvent(int timeout, bool onlyOfBatch)
     unserved = unserved.subspan(std::max(eventsOfLodger, 1));
     if (eventsOfLodger)
         return lodger * 65536.0;
-    uint32_t events = admitted(batch[0].data.fd, batch[0].events & 65535);
-    return events ? batch[0].data.fd * 65536.0 + events : nextEvent(0, true);
-}
-
-// Those that a wait would give for one descriptor now.
-static int admittedEvents(int fd, int events)
-{
-    pollfd now { fd, static_cast<short>(events), 0 };
-    return poll(&now, 1, 0) > 0 ? admitted(fd, now.revents) : 0;
+    return batch[0].data.fd * 65536.0 + (batch[0].events & 65535);
 }
 
 static thread_local bool isStartingThread;
@@ -972,7 +835,7 @@ static void noteMemoryLeft(const Job& job)
     pool().memoryLeft = Memory::level.reserve && Memory::level.room() >= 0 ? Memory::level.room() : SIZE_MAX;
 }
 static bool findsUrgentJob(bool alsoOfServers);
-// It is too late to let clients wait once their reads are in the queue. A loop that copies nothing for a second may be waiting for a later job.
+// A loop that copies nothing for a second may be waiting for a later job.
 static void pauseWhileMemoryIsShort(std::unique_lock<std::mutex>& locker)
 {
     while (pool().fillsMemory() && MonotonicTime::now() < pool().waitsSince + 1_s && !pool().mustShrink) {
@@ -1693,7 +1556,7 @@ static size_t sizeToKeep(const Finished& job)
     size_t size = (list && !list->empty() ? list->front() : job.result[1]).bytes().value_or(Bytes()).size();
     return job.sizeOfFile ?: (size >= 16 << 10 ? size : 0);
 }
-// The heap has to have room for all, since "shed_load" does not see them. That keeps far more than 64 MB free.
+// The heap has to have room for all.
 static bool mayKeep(int64_t bytes) { return bytes <= 64 << 20 || bytes < Memory::runtime->levelOfHeap().left / 2; }
 static void noteCopy(const Finished& job)
 {
@@ -1843,13 +1706,12 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static bool isAccepted(int fd) { return clients && clients->get(fd); }
 static bool batchHasClients() { return turnHasTraffic; }
 static int closeDescriptor(int fd)
 {
     if (clients && fd >= 0)
         clients->clear(fd);
-    return awaitOutbox(fd), close(Network::disownClient(fd)) && errno != EINTR ? -errno : 0;
+    return awaitOutbox(fd), close(fd) && errno != EINTR ? -errno : 0;
 }
 static bool postToEngine(int queue);
 static bool engineHasRejections();
@@ -1857,9 +1719,9 @@ static void expectPlainJob();
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(batchHasClients), STATIC_NATIVE(isAccepted), STATIC_NATIVE(admittedEvents), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(wasKeptWaiting), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(takeTimeOfWaits), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(noteBehind), STATIC_NATIVE(holdsFrames), STATIC_NATIVE(noteStreams), STATIC_NATIVE(hasMuchMemory) };
+    static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(batchHasClients), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(takeTimeOfWaits), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }
 

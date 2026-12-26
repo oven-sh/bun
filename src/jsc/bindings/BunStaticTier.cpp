@@ -1174,7 +1174,6 @@ extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSVal
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
-extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}
 extern "C" bool Bun__StaticTier__isNearLimit() { return false; }

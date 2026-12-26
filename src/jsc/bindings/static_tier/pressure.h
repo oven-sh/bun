@@ -207,12 +207,11 @@ RARE void relieve_both(void) {
 
 RARE void run_parser(size_t length, const std::function<void()>&);
 RARE MemoryLevel level_under_limit(void);
-// In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
   if (UNLIKELY(lean.is_on)) if (auto level = level_under_limit(); last_heap_end() < HEAP_END || level.left < level.reserve) return level;
-  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+  return { room_in_heap() - (i64)WANTED_ROOM / 8, STRESSING ? 0 : (i64)WANTED_ROOM / 2, true };
 }
-// While clients wait.
+// Between two events. See StaticRelief.h.
 RARE void relieve_for_clients(void) {
   InHeap in_heap;
   if ((u64)__builtin_frame_address(0) < HEAP) is_pressed = true, is_engine_pressed = is_connected(), collect(AMID_OBJECT);

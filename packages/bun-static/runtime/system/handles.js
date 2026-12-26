@@ -46,7 +46,6 @@ class Handle {
     }
   }
   onEnd() {
-    if (this.reader?.readRest() && !this.isOpen) return;
     this.tell(this.handlers.end);
   }
   onDrain(errno) {
@@ -54,7 +53,6 @@ class Handle {
     this.reader?.onDrain(errno);
   }
   onClose(errno) {
-    if (errno && this.reader?.readRest() && !this.isOpen) return;
     const { isOpen, channel } = this;
     [this.channel, this.isOpen] = [undefined, false];
     this.reader?.onClose();
@@ -142,9 +140,8 @@ class Handle {
   setTypeOfService(value) {
     return Math.min(this.getTypeOfService(value), 0);
   }
-  /** The program may pass it on, so a full heap leaves the connection alone from then on. */
   get fd() {
-    return $sys.disownClient(fdOf(this));
+    return fdOf(this);
   }
   get readyState() {
     return !this.channel ? -1 : this.isOpen ? 1 : 2;

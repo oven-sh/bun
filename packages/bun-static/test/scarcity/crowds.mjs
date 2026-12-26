@@ -79,9 +79,7 @@ if (kind === "serve") {
     (stream.write(body, () => (sent += count)), stream.end());
   }
   function receive(stream, headers) {
-    // If it filled the memory during the read, the pause would begin before the next request.
-    if (headers[":path"].startsWith("/fill/")) setImmediate(respond, stream, headers);
-    else if (headers[":method"] === "GET") respond(stream, headers);
+    if (headers[":method"] === "GET") respond(stream, headers);
     else stream.resume().on("end", () => respond(stream, headers));
   }
   const server = keys ? http2.createSecureServer(keys) : http2.createServer({ maxSessionMemory: 1000 });

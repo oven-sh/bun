@@ -9,7 +9,7 @@
 // 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
 //    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
 //    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
-// 2. On the way back to generated code, from whatever may call "flatten" or only makes an object. See returns.h. That includes functions
+// 2. On the way back to generated code, from whatever may call "flatten" or returns a cell that it has just taken. See returns.h. That includes functions
 //    that only "read". No frame of the runtime is left, so all that is still needed has to be in the result, in a root or in "state.pair".
 //    Only the result may be unfinished, and only in a program with a realm.
 // 3. In malloc, while "waiting_frame" says that a native or the engine runs. See budget.h. Their frames are not searched, so they only
@@ -190,9 +190,34 @@ OUTLINE void search_run(u32 bin) {
   NO_ROOT u8 searches;
   if (UNLIKELY(++searches == 61)) searches = 0, scrub_stack();
 }
-// Its frame is small, since the stale words in it would be roots of every collection.
 static B is_marked_cell(Address cell) { return cell < first_own() || has_bit(live_bits, cell); }
-OUTLINE void collect_for_run(u32 bin, u32 reason) { collect(reason), search_run(bin); }
+// Returns whether the collection waits for the operation to return. It does so for a few runs at most.
+OUTLINE B waits_for_return(u32 bin, u32 reason) {
+  constexpr u32 MAX_WAITS = 4;
+  NO_ROOT u64 waits, counted_at;
+  if (std::exchange(counted_at, collections) != collections) waits = (STRESSING || program.inspects) && collections % 2 ? MAX_WAITS : 0;
+  if (reason & AT_ONCE || is_prebuilding || is_collecting || census || may_be_unmapped((page_top + 2 * ROUND_PAGES + shunned_count + 2) * PAGE)) return false;
+  if (reason & BEFORE_CELL) return collect_on_return(reason);
+  if (waits++ >= MAX_WAITS || !collect_on_return(reason | IF_NEW)) return false;
+  Run& run = (search_run(bin), state.runs[bin]);
+  return awaited_cell = run.first + std::countr_zero(run.free) * run.size, true;
+}
+// Its frame is small, since the stale words in it would be roots of every collection.
+OUTLINE void collect_for_run(u32 bin, u32 reason) {
+  if (!waits_for_return(bin, reason)) collect(reason & ~(AT_ONCE | BEFORE_CELL)), search_run(bin);
+}
+OUTLINE void collect_in_detour(DetourFrame* frame) {
+  u32 reason = detour_reason;
+  // The arguments of a tail call that is on its way to the loop may have no root.
+  if (detoured_address = 0; collections == collections_at_detour && !waiting_call.many && (!(reason & IF_NEW) || frame->result == awaited_cell)) {
+    SetForScope start(end_of_native, (P)frame);
+    SetForScope registers(detour_frame, frame);
+    collect(reason & ~(IF_NEW | BEFORE_CELL));
+  }
+  if (!(reason & BEFORE_CELL)) return;
+  if (!has_cell(frame->result)) next_run(frame->result, AMID_OBJECT | AT_ONCE);
+  frame->result = P_V(take_from_run(frame->result));
+}
 OUTLINE void next_run(u32 bin, u32 reason) {
   if (INSPECTS(RUNS)) TAIL Fast::inspect_run(bin, reason);
   if (check_in_heap(); STRESSING && reason != NEVER) provoke();
@@ -1303,6 +1328,7 @@ static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   HAS_PARTS ? m.guess(UNTYPED(V, R_P(parts.thrown))) : mark_regions(m);
   if (m.is_young()) for (Address p : recent_prototypes) m.mark(p);
   mark_variables(m);
+  if (detour_frame && detour_frame->result == (V)state.pair) m.guess_all((P)state.pair, (P)std::end(state.pair));
   if (has_lent_rooms) for (drop_unused_rooms(); auto& room : *lent_rooms) m.guess(is_outside(room.cell) ? outside->keeper_at(room.cell) : P_R(room.cell));
   if (the_bridge) mark_bridge(m);
   if (HAS_WASM) mark_running_wasm(m);
@@ -1709,7 +1735,7 @@ OUTLINE void collect(u32 reason) {
   int error = *find_errno();
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
-  is_descending = follow_descent(reason);
+  is_descending = follow_descent(reason), awaited_cell = 0;
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   // Giving a huge cell back leaves its address in the ended frames, and the next one is likely to get the same.

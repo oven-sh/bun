@@ -90,6 +90,8 @@ template<B with_numbers = false, typename Visit> OUTLINE UNSANITIZED i64 each_st
   u64 *saved[48], known = 0;
   for (; has_caller(fp); fp = (u64*)*fp) {
     u64* frame = (u64*)*fp;
+    if (detour_frame && fp == &detour_frame->link)
+      for (u64* at = detour_frame->registers; u32 which : KEPT_REGISTERS) saved[which] = at++, known |= 1ul << which;
     const LiveWords* live = known_calls.find(return_address(fp), work);
     if (!live || frame - live->size < fp + 2) {
       known = 0;

@@ -707,7 +707,7 @@ public:
     check_pages(), open_books(), find_roots(frame);
     if (looks_before) check_objects(), check_image();
     if (has_shadow && HAS_PARTS) check_other_storage();
-    if (HAS_PARTS && stale_words && chance(8) && !UNTYPED(u32, frame)) UNTYPED(u32, frame) = forge_storage();
+    if (HAS_PARTS && stale_words && !end_of_native && chance(8) && !UNTYPED(u32, frame)) UNTYPED(u32, frame) = forge_storage();
     if (compares) picture.take();
   }
   [[gnu::noinline]] void after(void) {
@@ -787,7 +787,8 @@ OUTLINE void inspect_run(u32 bin, u32 reason) {
   if (inspector->chance(reason == NEVER ? 8 : 1) && inspector->wants_collection()) until_collection = -1;
   if (until_collection < 0) wipe_stack<512>();
   program.inspects ^= INSPECTS_RUNS, next_run(bin, reason), program.inspects ^= INSPECTS_RUNS;
-  inspector->shorten_run(bin), wipe_stack<64>();
+  if (has_cell(bin)) inspector->shorten_run(bin);
+  wipe_stack<64>();
 }
 OUTLINE void inspect_large_cell(B may_collect) {
   if (inspector->wants_collection()) may_collect ? (wipe_stack<512>(), collect(AMID_OBJECT)) : (void)(until_collection = -1);
@@ -802,8 +803,10 @@ OUTLINE void inspect_eviction(P cell) { inspector->frees(P_R(cell)), inspector->
 OUTLINE void inspect_copy(P cell) { put_bit(inspector->used, P_R(cell), true), put_bit(inspector->skipped, P_R(cell), false), put_bit(inspector->poisoned, P_R(cell), false); }
 OUTLINE void inspect_collection(u32 reason) {
   volatile u32 stale_words[512] {};
+  // Or the invented words would seldom be searched.
+  SetForScope start(end_of_native, inspector->below(2) ? nullptr : end_of_native);
   poison_stale_words();
-  reason = inspector->choose(reason), inspector->invent_stale_words(stale_words), inspector->before((P)stale_words), wipe_stack<1024>();
+  reason = inspector->choose(reason), inspector->invent_stale_words(stale_words), inspector->before(std::max((P)stale_words, end_of_native)), wipe_stack<1024>();
   mark_and_sweep(reason);
   // "inspect_run" may be further up.
   if (inspector->after(); remains.length) {

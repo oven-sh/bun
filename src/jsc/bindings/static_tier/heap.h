@@ -202,7 +202,12 @@ enum {
   ON_REQUEST = 2048,
   // See tour.h. The first only marks for a while, and the second goes on from those marks.
   IN_SLICE = 4096, TOURED = 8192,
+  // See returns.h. The first takes no detour. The second only collects there if the result is the new cell.
+  // With the third, the operation gets no cell and returns the bin, and the detour takes one in its place.
+  AT_ONCE = 16384, IF_NEW = 32768, BEFORE_CELL = 65536,
 };
+// For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
+NO_ROOT u64 awaited_cell;
 OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
 static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(Address);
 // A collection on request goes on in the engine, which asks for more of them. For so many switches, those skip dead words too.
@@ -629,7 +634,7 @@ INLINE P take_cell(u32 bin) {
 }
 // For generated code, which only takes the first cell of a run by itself.
 OUTLINE P refill(u32 bin) {
-  if (!has_cell(bin)) next_run(bin, AMID_OBJECT);
+  if (!has_cell(bin) && (next_run(bin, AMID_OBJECT | BEFORE_CELL), UNLIKELY(!has_cell(bin)))) return (P)(u64)bin;
   Run& run = state.runs[bin];
   u64 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);

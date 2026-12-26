@@ -44,6 +44,8 @@ INLINE B on_heap(V v) { return v - HEAP < UPPER_END - HEAP && (check_alive(v), t
   asm volatile("" : : : "x19");
 #endif
   next_run(bin, 0);
+  // Generated code may fill the rest of the object, behind the detour.
+  if (Run& run = state.runs[bin]; detoured_address) memset(R_P(run.first + __builtin_ctzl(run.free) * run.size), 0, run.size);
 }
 // It saves these even if they are not in use. A small loop never overwrites them, so a stale address would be a root for as long as that runs.
 INLINE void clear_spare_registers(void) {

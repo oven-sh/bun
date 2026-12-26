@@ -2052,7 +2052,9 @@ async function main() {
     ? {
         steps: testPlatforms
           .filter(({ os, profile = "release" }) => (os === "darwin" || os === "windows") && profile === "release")
+          .filter(({ os }) => !getCommitMessage()?.includes(`[not ${os}]`))
           .map(platform => ({
+            key: `${getPlatformKey(platform)}-malloc-probe`,
             label: `${getPlatformLabel(platform)} - malloc-probe`,
             agents: getTestAgent(platform),
             timeout_in_minutes: 15,

@@ -15,6 +15,7 @@ import {
 } from "../lower";
 import { loaderDeclarations } from "../modules/output";
 import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
+import { QUIET } from "../patterns";
 import { positionOfAwait } from "../places";
 import { readsQueue } from "../queues";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
@@ -36,7 +37,6 @@ import {
 } from "../scope";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
-import { QUIET } from "../patterns";
 import { OWN_BODY, SYSTEM_BODY } from "../system";
 import { mayBeDeclared, type Struct } from "./annotations";
 import { breachIn } from "./breaches";

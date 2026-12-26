@@ -48,6 +48,10 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], sites, ...others);
     expect(result).toEqual(await inBun("forecasts/right.js"));
   });
+  test("tell apart the heirs of one class", async () => {
+    const result = await inParts("forecasts/heirs.js", { BUN_STATIC_STRESS: "" }, [], counting(/^(set|offer|define)/));
+    expect(result).toEqual(await inBun("forecasts/heirs.js"));
+  });
   test("leave the system library the shapes that its profile knows", async () => {
     const [file, place, text] = COUNTING[2];
     const counting = `${text}`.replace('"use"', '"take"').replace("|offer|define|invoke|call)", ")\\b");

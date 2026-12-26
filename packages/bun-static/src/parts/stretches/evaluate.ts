@@ -29,6 +29,8 @@ export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"
   hasScalars(r: Reg): boolean;
   /** Whether the usual code makes that instance twice, to pack it, and a stretch only once. */
   savesCopy(v: Virtual): boolean;
+  /** Whether the usual code fills it in a constructor that meets the shapes of several classes. A stretch knows which it has. */
+  savesMisses(v: Virtual): boolean;
   /** Whether few calls of its function get there. Only a profile can tell. */
   isRare(flow: Flow, block: Block): boolean | undefined;
   /** The name that a constant is, if it is no index. */
@@ -608,7 +610,8 @@ export class Evaluator {
     this.origin = { flow, block, i };
     if (i.op === "call") this.#discount(v, frame.flow);
     if (i.op === "new" && hasKeys(v) && v.kind === "instance" && areSame(v.parents[0], frame.given[0]))
-      ((v.construction = this.origin), (this.state.made += +this.advisor.savesCopy(v)));
+      ((v.construction = this.origin),
+        (this.state.made += +(this.advisor.savesCopy(v) || this.advisor.savesMisses(v))));
     this.#finish(v);
   }
 }

@@ -1167,6 +1167,7 @@ export class PartEmitter {
         ![methods, unmade, scalars, generators, this.#unread].some(all => all?.has(r)) && !values.get(r)?.lent,
       hasScalars: r => !!scalars?.has(r),
       savesCopy: v => !!this.#structOfVirtual(v),
+      savesMisses: v => !!this.#startOfHeir(v),
       isRare(flow, { id }) {
         const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
         return isMeasured ? !counts || 32 * counts[id] <= counts[0] : undefined;
@@ -1506,13 +1507,22 @@ export class PartEmitter {
       const line = this.#instance(target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
       return (this.claims?.types.set(line, OBJECT), { type: OBJECT, rep: "V", line });
     });
-    this.#addKeys(made, adders, key => valueOf(fields.get(key)!));
+    this.#addKeys(made, v, key => valueOf(fields.get(key)!));
     if (construction) made = this.#at(construction, [target], () => this.#packInstance(construction.i, made));
     for (const known of v.guards.values()) this.#guard(made, known);
     return made;
   }
+  /** How the instances of its class begin, if the constructor of its base cannot tell. */
+  #startOfHeir({ classes, adders }: Virtual) {
+    const [first] = adders;
+    if (!first || classes.length < 2 || this.around.profile) return;
+    const start = this.around.forecast?.startOf(classes[0], [...adders.keys()]);
+    const usual = start && this.#at(first[1], [], () => this.#factsOf(this.#instr, first[0]));
+    if (start && usual?.shape !== start.shape) return { ...start, slot: ABSENT };
+  }
   /** Those of a struct take one check, as long as they come in its order. */
-  #addKeys(object: Value, adders: Map<string, Origin>, valueOf: (key: string) => Value) {
+  #addKeys(object: Value, virtual: Virtual, valueOf: (key: string) => Value) {
+    const [{ adders }, start] = [virtual, this.#startOfHeir(virtual)];
     const keys = [...adders.keys()];
     const define = (key: string) => {
       const [site, v] = [this.#siteOfStep(2, key), valueOf(key)];
@@ -1521,11 +1531,13 @@ export class PartEmitter {
       this.#at(adders.get(key)!, [], () => (this.#rarely ? slowly() : this.#either("v", quickly, slowly)));
     };
     const factsOf = (key: string) => this.#at(adders.get(key)!, [], () => this.#factsOf(this.#instr, key));
-    const first = keys.length ? factsOf(keys[0]) : undefined;
+    const first = start ?? (keys.length ? factsOf(keys[0]) : undefined);
     let [count, shape] = [0, first?.shape];
     for (; first && first.slot >= ABSENT && count < keys.length; shape = nameAfter(shape!, [keys[count++], 0])) {
+      if (start && count < start.count) continue;
       // The first field of a class has the facts of all.
       if (
+        !start &&
         count &&
         adders.get(keys[count])!.i === adders.get(keys[count - 1])!.i &&
         adders.get(keys[count])!.i.op === "fields"
@@ -2858,7 +2870,7 @@ export class PartEmitter {
   }
   #fill(
     object: Value,
-    { shape, slot }: Facts,
+    { shape, slot }: Pick<Facts, "shape" | "slot">,
     keys: [key: string, claims: number][],
     values: Value[],
     slowly: () => void,

@@ -10,7 +10,7 @@ import { heatOf, KINDS, originOf, type Prediction } from "../predict";
 import { OF_LIST, OF_OTHER, type Facts } from "../profile";
 import { SEEN } from "../seen";
 import { forgetCallees, kindOfHolder, targetOf } from "./callees";
-import { forgetLayouts, structOf } from "./layouts";
+import { forgetLayouts, startOf, structOf } from "./layouts";
 import { ofProperty } from "./properties";
 import { predictionOf } from "./scramble";
 
@@ -107,6 +107,7 @@ export const forecast = {
     return { isArray: views.size ? lead > 0.5 : (operands[0] & ~KINDS.nullish) === KINDS.array, views: [...views] };
   },
   structOf,
+  startOf,
   clear: () => (forgetLayouts(), forgetCallees()),
 };
 export type Forecast = typeof forecast;

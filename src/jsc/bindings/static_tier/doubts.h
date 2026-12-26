@@ -91,7 +91,7 @@ OUTLINE V part_doubt_origins(V v, V origins, V where) {
 }
 // See RECHECK of optimize.ts.
 OUTLINE V part_doubt_same(V assumed, V actual, V what) {
-  if (assumed != actual) dprintf(2, "refuted\t%s\t%#lx is %#lx at %p\n", what ? what > 1 ? "range" : "rewrite" : "load", assumed, actual, __builtin_return_address(0)), die("the compiler has made a mistake");
+  if (assumed != actual) dprintf(2, "refuted\t%s\t%#lx is %#lx at %p\n", what ? what > 1 ? "range" : "rewrite" : "load", assumed, actual, (void*)OWN_RETURN_ADDRESS), die("the compiler has made a mistake");
   return 0;
 }
 OUTLINE V part_doubt_struct(V v, V number, V where) {
@@ -117,7 +117,7 @@ OUTLINE V part_doubt_function(V f, V ids, V where) {
 OUTLINE V guard_slowly(V v, V known, V ids) {
   B holds = may_of(v) & known & 0xffff
     && (is_function(v) ? lists((V*)ids, [=](u32 id) { return id == id_of_callee(v); }) : !is_object(v) || !refute_kind(v, known >> 16 & 31, known >> 21));
-  return holds ? 0 : end_by_fact(__builtin_return_address(0), "the program has a value that its build ruled out. Build it with --without solver");
+  return holds ? 0 : end_by_fact((void*)OWN_RETURN_ADDRESS, "the program has a value that its build ruled out. Build it with --without solver");
 }
 static V part_guard(V v, V known, V ids) {
   if (u32 kind = known >> 16 & 31; known & 1024 && (kind - 4 < 4 ? is_standard(v, Receiver(kind - 4)) : kind == 2 ? is_standard(v, A_LIST) : kind == 8 && is_standard(v, A_PATTERN))) return 0;

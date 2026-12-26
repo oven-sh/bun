@@ -11,7 +11,10 @@ typedef struct Owner { R string; } Owner;
 // A long string may have no characters yet. DATA is for one that is known to be short, new or flattened. See ropes.h.
 INLINE B is_rope(auto s) { return !((Sequence*)s)->data_word; }
 RARE __attribute__((preserve_most)) void flatten_rope(P);
+// Few strings are ropes, so a test takes a detour wherever one might have been.
+OUTLINE void provoke_detour(void);
 INLINE void flatten(auto s) {
+  if (STRESSING) provoke_detour();
   if (UNLIKELY(is_rope(s))) flatten_rope((P)s);
   if (is_rope(s)) __builtin_unreachable();
 }

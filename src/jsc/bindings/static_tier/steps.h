@@ -141,7 +141,7 @@ OUTLINE V delegate_to_generator(SIX) {
   auto [value, is_done] = resume_generator(a, d);
   if (is_done) {
     PROPAGATE;
-  } else if (self && !CAPTURE(self, FRAME_RESULT)) RELAYS_AT(self) = (u64)__builtin_return_address(0), OF_RUNNING(self, FRAME_RESULT) = a;
+  } else if (self && !CAPTURE(self, FRAME_RESULT)) RELAYS_AT(self) = OWN_RETURN_ADDRESS, OF_RUNNING(self, FRAME_RESULT) = a;
   return lend_result(value, is_done);
 }
 INLINE V throw_sent(SIX) { return throw_counted(d); }
@@ -926,12 +926,12 @@ constexpr auto part_promise_any = combinator<GATHERS_ERRORS>, part_promise_race 
 // A frame is its own reaction. It keeps its context as its result, and as its value the promise or what needed none.
 COUNTED(await, V frame, V value) {
   if (value == frame && AWAITS_AT(frame) != HAS_PROMISE) {
-    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = (u64)__builtin_return_address(0) : (queue_job(frame), 0);
+    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = OWN_RETURN_ADDRESS : (queue_job(frame), 0);
     return set_capture(frame, FRAME_RESULT, context_handle);
   }
   if (value == frame) value = CAPTURE(frame, FRAME_VALUE);
   B is_promise = can_subscribe(value);
-  AWAITS_AT(frame) = (u64)__builtin_return_address(0);
+  AWAITS_AT(frame) = OWN_RETURN_ADDRESS;
   if (!is_promise && !has_no_then(value)) return set_capture(frame, FRAME_VALUE, helper(AWAIT, value, frame));
   if (!is_promise) AWAITS_AT(frame) = HAS_VALUE;
   if (set_capture(frame, FRAME_RESULT, current_context()), *throwing) return 0;
@@ -961,11 +961,11 @@ INLINE B awaits_quickly(V frame, V value, u32 place) {
   return OF_RUNNING(frame, FRAME_RESULT) = context_handle, true;
 }
 [[gnu::aligned(32)]] static V part_await(V frame, V value) {
-  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0)))) return 0;
+  if (LIKELY(awaits_quickly(frame, value, OWN_RETURN_ADDRESS))) return 0;
   TAIL counted<await_counted>(frame, value);
 }
 static V part_await_step(V frame, V value, V is_direct) {
-  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0) | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
+  if (LIKELY(awaits_quickly(frame, value, OWN_RETURN_ADDRESS | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
   TAIL counted<await_step_counted>(frame, value, is_direct);
 }
 static void pass_context_to_first(V promise) {

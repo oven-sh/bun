@@ -83,8 +83,11 @@ static u64 repeated_length(P s, Growth sum) {
 }
 // A rope that gets no room to grow, and that stays one unless a copy fits or it needs none.
 static struct { P rope; B fits; } cramped;
+// A loop may read and drop one rope after another, and allocate nothing else.
+INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   InHeap in_heap;
+  if (is_collection_overdue() && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
   if (is_compressed(s)) return expand(s);
   u64 length = LEN(s), wide = IS_WIDE(s);
   Spine main { s };
@@ -119,8 +122,6 @@ static B flattens_in_place(P rope) {
   if (!is_draft(rope)) cramped = { rope, false }, flatten_rope(rope), cramped = {};
   return !is_rope(rope);
 }
-// A loop may read and drop one rope after another, and allocate nothing else.
-INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
 // Before a copy of so many bytes.
 static B is_collection_urgent(u64 bytes) {
   if (!is_collection_overdue() && fresh_bytes + (i64)bytes > FIRST_CHECK) check_memory(bytes);

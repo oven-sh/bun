@@ -63,7 +63,7 @@ OUTLINE void unpack(P o) {
 // Whether nothing else has what "new f" has just returned. Then a copy can take its place.
 INLINE B is_unseen(V o, V f) { return declaration_of(f) & HIDES_THIS && is_of_struct(shape_of(V_P(o))) && structs_without_setters[shape_of(V_P(o))->declared]; }
 static V part_noting_instance_made(V o, V f, V key) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), key)) vote(facts, is_unseen(o, f) ? (part_noting_made(o), shape_of(V_P(o))->name) : 0);
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, key)) vote(facts, is_unseen(o, f) ? (part_noting_made(o), shape_of(V_P(o))->name) : 0);
   return 0;
 }
 static V part_pack(V o, V f, V declaration) {

@@ -88,6 +88,7 @@ static i64 marked_bytes;
 KEPT_VARIABLES
 #include "heap.h"
 #include "region.h"
+#include "returns.h"
 #include "text.h"
 
 // Values whose type is not known at compile time

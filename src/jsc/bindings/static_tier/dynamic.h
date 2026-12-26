@@ -887,7 +887,7 @@ OUTLINE P fitted_object(R shape, R proto, u64 caller) {
   P o = dyn_object(shape, proto, room - f.is_on_trial);
   return last_fitting = &f, last_fitted = (Body*)(o + 4), o;
 }
-static P dyn_empty_object(R shape, R proto) { return UNLIKELY(fits_objects) ? fitted_object(shape, proto, (u64)__builtin_return_address(0)) : dyn_object(shape, proto, 4); }
+static P dyn_empty_object(R shape, R proto) { return UNLIKELY(fits_objects) ? fitted_object(shape, proto, OWN_RETURN_ADDRESS) : dyn_object(shape, proto, 4); }
 static P dyn_create(V proto) {
   if (!is_object(proto)) return dyn_object(REALM->empty_shape, 0, 4);
   Shape* above = shape_of(V_P(proto));

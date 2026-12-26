@@ -131,8 +131,6 @@ static P lazy_name(P f, V slot) {
 }
 // Until now, the slot has what the new object is to inherit from.
 static P lazy_prototype(P f, V slot) { return use_note(INFO(f)->direct + 1), dyn_create(slot); }
-// Without the signature that ARM64 may have put in the upper bits.
-INLINE u64 return_address(const u64* fp) { return fp[1] << 16 >> 16; }
 INLINE B is_in_part(u64 pc) { return pc > parts.code && pc <= CODE + program.code_size; }
 // See "noteOf" in src/parts/assemble.ts.
 struct CallNote {
@@ -186,6 +184,7 @@ static struct { u32 pc, handler; const u8* saves; } recent_handlers[256];
 // Changes the registers to those of the first frame that has a handler or tests the flag, and returns where that goes on.
 static u64 find_handler(u64* registers, u64 pc) {
   u64 &sp = registers[isX86_64() ? 4 : 31], &fp = registers[isX86_64() ? 5 : 29];
+  pc = past_detour(pc);
   if (UNLIKELY(marks)) count_as_built(0);
   if (auto [kind, value] = std::exchange(complaint, {}); kind) {
     *throwing = false;
@@ -248,7 +247,7 @@ RARE V end_by_fact(void* at, const char* message) {
   die(message);
 }
 // In place of code that is proven not to run.
-RARE V part_removed(void) { return end_by_fact(__builtin_return_address(0), "the program has reached code that its build removed. Build it with --without solver"); }
+RARE V part_removed(void) { return end_by_fact((void*)OWN_RETURN_ADDRESS, "the program has reached code that its build removed. Build it with --without solver"); }
 INLINE B is_stopping(void) { return (i64)__atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED) < 0; }
 // That, or the stack is low.
 INLINE B is_at_limit(void) { return UNLIKELY((u64)currentStackPointer() < __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED)); }
@@ -303,7 +302,7 @@ INLINE auto with_all(V count, V values, u64 total) {
   };
 }
 template<typename... Values> static V object_of(V shape, Values... values) {
-  if (!sizeof...(values) && UNLIKELY(fits_objects)) return P_V(fitted_object(shape, object_prototype, (u64)__builtin_return_address(0)));
+  if (!sizeof...(values) && UNLIKELY(fits_objects)) return P_V(fitted_object(shape, object_prototype, OWN_RETURN_ADDRESS));
   return new_object(shape, sizeof...(values) ?: 4, with(values...));
 }
 template<typename... Values> static V closure_of(V info, Values... values) { return new_closure(info, sizeof...(values), with(values...)); }
@@ -775,7 +774,7 @@ OUTLINE void note_read(u64 pc, V v, Key key) {
   merge(facts->callee, id_of_callee(found));
 }
 static V part_noting_callee(V f, V key) {
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   if (!facts) return 0;
   facts->callee = vote(facts, id_of_callee(f) | (u64)(f >= STACK_BOTTOM) << 32) ? facts->usual : ~0u;
   return facts->kinds = facts->usual >> 32 ? FINDS_CLOSURE : 0;
@@ -785,14 +784,14 @@ static V part_count_call(V counters, V clock) { return ((u32*)counters)[-1] = ++
 // See seen.ts. "key" is a small number that tells the operands of one place apart.
 static V part_noting_value(V v, V key) {
   static u64 noise;
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   u32 shift = 4 * (v < 16 ? v >= 2 : V_is_number(v) ? 2 : is_text(v) ? 3 + (v >= HEAP) : SHORT_TAG(v) == OBJECT_TAG ? 5 : SHORT_TAG(v) == ARRAY_TAG ? 6 : 7);
   noise = noise * 6364136223846793005 + 1;
   if (u32 logarithm = facts ? facts->kinds >> shift & 15 : 15; logarithm < 15 && std::countl_zero(noise) >= logarithm) facts->kinds += 1 << shift;
   return 0;
 }
 static V part_noting_get(V v, V key, SPARE) {
-  note_read((u64)__builtin_return_address(0), v, key);
+  note_read(OWN_RETURN_ADDRESS, v, key);
   TAIL get_rarely(v, key, 0, 0, 0, 0);
 }
 COUNTED(length, V v) {
@@ -812,7 +811,7 @@ static V part_length(V v) {
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), parts.length_key)) facts->kinds |= is_text(v) ? OF_STRING : is_tagged(v, ARRAY_TAG, ARRAY_TAG) ? OF_ARRAY : is_tagged(v, ARRAY_TAG, BYTES_TAG) ? OF_LIST : OF_OTHER;
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, parts.length_key)) facts->kinds |= is_text(v) ? OF_STRING : is_tagged(v, ARRAY_TAG, ARRAY_TAG) ? OF_ARRAY : is_tagged(v, ARRAY_TAG, BYTES_TAG) ? OF_LIST : OF_OTHER;
   TAIL part_length(v);
 }
 COUNTED(get_computed, V v, V name, SPARE) { return v < 2 ? complain(NOT_AN_OBJECT, v) : dyn_get_for(v, name, v); }
@@ -961,7 +960,7 @@ static void note_index(u64 pc, V v, V name, Key key, V value = HOLE) {
   if (!is_inside || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && ELEMENT(v, n) == HOLE)) facts->kinds |= OF_OTHER;
 }
 static V part_noting_get_computed(V v, V name, SPARE) {
-  note_index((u64)__builtin_return_address(0), v, name, 0);
+  note_index(OWN_RETURN_ADDRESS, v, name, 0);
   TAIL part_get_computed(v, name, 0, 0, 0, 0);
 }
 COUNTED(get_for, V v, V name, V receiver) { return dyn_get_for(v, name, receiver); }
@@ -1106,12 +1105,12 @@ template<auto store> static V store_declared(V v, V key, V value) {
 constexpr auto part_set_declared = store_declared<part_set>, part_offer_declared = store_declared<part_offer>;
 // Its place differs from that of a read in the same expression.
 template<auto store, B defines> static V noting_named_store(V v, V key, V value) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), name_of_key(key) << 1 | 1)) note_shape(facts, v, key, true, defines), note_field(defines ? 0 : facts, v, key, value);
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, name_of_key(key) << 1 | 1)) note_shape(facts, v, key, true, defines), note_field(defines ? 0 : facts, v, key, value);
   TAIL store(v, key, value);
 }
 constexpr auto part_noting_set = noting_named_store<part_set, false>, part_noting_offer = noting_named_store<part_offer, false>, part_noting_define = noting_named_store<part_define, true>;
 static V part_noting_fields(V v, V key, V fields) {
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   Shape *s = shape_of(V_P(v)), *keys = (Shape*)fields;
   B fits = is_of_struct(s) && s->count + keys->count <= structs[s->declared].room;
   for (u32 n = 0; fits && n < keys->count; n++) fits = shape_find(s, PROPERTIES(keys)[n].key) < 0;
@@ -1132,7 +1131,7 @@ static V part_extend(V v, V key, V value, V next, V position) {
 COUNTED(offer_computed, V v, V name, V value) { return v < 2 ? complain(NOT_AN_OBJECT, v) : (dyn_offer(v, name, value), 0); }
 constexpr auto part_offer_computed = set_element<offer_computed_counted>;
 template<auto store> static V noting_store(V v, V name, V value) {
-  note_index((u64)__builtin_return_address(0), v, name, 0, value);
+  note_index(OWN_RETURN_ADDRESS, v, name, 0, value);
   TAIL store(v, name, value);
 }
 constexpr auto part_noting_set_computed = noting_store<part_set_computed>, part_noting_offer_computed = noting_store<part_offer_computed>;
@@ -1199,7 +1198,7 @@ static V part_has_column(V v, V key, V column, V, V, V) {
   TAIL part_has(v, key, 0, 0, 0, 0);
 }
 static V part_noting_has(V v, V name, SPARE) {
-  if (Facts* facts = name < HEAP && is_text(name) ? facts_at((u64)__builtin_return_address(0), name) : 0) note_shape(facts, v, name, false, inherits_no(v, name)), note_field(0, v, 0, HOLE);
+  if (Facts* facts = name < HEAP && is_text(name) ? facts_at(OWN_RETURN_ADDRESS, name) : 0) note_shape(facts, v, name, false, inherits_no(v, name)), note_field(0, v, 0, HOLE);
   TAIL part_has(v, name, 0, 0, 0, 0);
 }
 COUNTED(delete, V v, V name) { return dyn_delete(v, name), 0; }
@@ -1505,7 +1504,7 @@ RARE V part_expect(V v, V type) {
   u32 bits = v == 1 || v == HOLE ? 1 : BY_KIND[part_kind(v)];
   if (f64 x = V_f64(v); V_is_number(v) && fabs(x) <= SAFE && i64_V(f64_i64(x)) == v) bits |= x >= -0x1p31 && x < 0x1p32 ? 4 | 8 : 8;
   if (bits & type) return 0;
-  P name = name_at(notes + function_at((u64)__builtin_return_address(0))[parts.functions]);
+  P name = name_at(notes + function_at(OWN_RETURN_ADDRESS)[parts.functions]);
   fprintf(stderr, "in %.*s, a value of type %u was proven to have type %lu\n", (int)LEN(name), DATA(name), bits, type);
   die("the compiler has made a mistake");
 }

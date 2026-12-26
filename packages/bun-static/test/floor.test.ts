@@ -154,4 +154,20 @@ describe.concurrent.skipIf(!hasTier)("a guess does not get in the way", () => {
     const walks = (name: string) => within(name).some(stub => /sealed_(map|for_each)/.test(stub));
     expect(["ofOption", "ofTable", "ofParsed", "ofEither"].filter(walks)).toEqual(["ofParsed", "ofEither"]);
   });
+
+  test("of an item in the frame, which is pushed onto a string", async () => {
+    using cwd = tempDir("bun-static-floor", {
+      "main.mjs": `function fill(count) {
+        const text = "a" + count;
+        for (let n = 0; n < 100; n++) {
+          const item = [n];
+          text.push(item);
+        }
+      }
+      for (let n = 0; n < +process.argv[2]; n++)
+        try { fill(n); } catch (error) { console.log(error.name); }`,
+    });
+    await build(cwd, ["--sealed", "--without", "inference", "--check"]);
+    expect(await run(cwd, ["./main", "1"])).toBe("TypeError\n");
+  });
 });

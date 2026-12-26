@@ -4305,7 +4305,8 @@ export class PartEmitter {
   }
   /** The common case of `push`. */
   #onList(code: string, self: Value, args: Value[]): ((need: Need) => Line) | undefined {
-    const isShort = code === "Array.prototype.push" && args.length === 1;
+    // The plan knows that a primitive keeps nothing, so the item may be in the frame.
+    const isShort = code === "Array.prototype.push" && args.length === 1 && self.type & OBJECT;
     if (!isShort || !this.#isHot || DOUBTS || this.around.without.includes("idioms")) return;
     return need => (this.#needPlainList(self, need), this.#pushInLine(this.#as(self, "V"), args[0], need));
   }

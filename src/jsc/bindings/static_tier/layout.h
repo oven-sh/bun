@@ -411,7 +411,7 @@ constexpr u32 MEMOS = 16384, READS_MASK = 16 * 4095, STORES_MASK = 16 * 2047;
 
 #define SHARED_CONSTANTS(X) \
   X(INTERFACE) X(SHADOW) X(STACK_BOTTOM) X(LARGE_TABLES) X(IMAGE) X(CODE) X(STATE) X(HEAP) X(HEAP_END) X(SHAPES) X(MAX_IMAGE_SHAPES) X(MAX_SYSTEM_PAGE) X(LOWER_END) X(UPPER_END) X(UPPER_BIAS) X(ADDRESS_BITS) X(LEAST_DATA) X(DATA_BITS) X(TARGET_SHIFT) X(SITE_NOTE) X(FORM_SHIFT) X(PAGE_BITS) X(MAX_SMALL) X(BINS) X(RE_REGISTERS) X(SEGMENT) X(HEADER_OFFSET) X(SOURCE_BLOCK) \
-  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
+  X(sizeof(Page)) X(&state.functions) X(&state.stack_top) X(&state.upper_size) X(&state.free) X(&state.runs) X(&state.molds) X(&state.allocated) X(WIDE_UNITS) X(&state.used_pages) X(&state.arena.next) \
   X(&state.arena.end) X(&state.re_stack) X(&state.re_stack.capacity) X(&state.re_registers) \
   X(STRUCT_SHIFT) X(STRUCT_BIAS) X(PACKED_BITS) X(MAX_DECLARED) X(IS_BODILESS) X(OWNS_BYTES) X(SHAPE_BITS) X(HIDES_THIS) X(INHERITS_ROOM) \
   X(MIN_FAR) X(FREELY_PADDED) X(MAX_PADDED) X(MIN_THINNED) X(MIN_TRIMMED) X(MAX_ARGUMENTS) X(LIBRARY_STACK) X(OWNED_ROOM) X(&state.region) X(&state.is_overdue) X(CARD) X(CARDS)  X(&state.heap_end) X(&state.sure_elements) X(&state.shapes_end) X(&state.list_flags) X(&state.data_view_shape) X(&state.site_misses) X(&state.memos) X(MEMOS) X(READS_MASK) X(STORES_MASK) X(&state.stack_limit) X(&state.own_stack_limit) X(&state.waiter) X(&state.plain_layout) X(&state.is_in_message) X(&state.table_hints) X(&state.pages) X(&state.call) X(&state.arguments) X(VENEER) X(BLANK) X(ABSENT) X(COLUMN) X(COLUMN_ABSENT) X(CLAIMS_WRITES) X(CLAIMS_INSIDE) X(CLAIMS_METHOD) X(CLAIMS_GETTER) X(CLAIMS_NOTHING_ABOVE) X(CLAIMS_ABOVE) X(CLAIMS_ORIGIN) X(CLAIMS_ANSWER) X(FACT_ROWS) X(MARKS)
@@ -518,6 +518,8 @@ struct State {
   u64 sure_elements;
   // Of what is mapped from SHAPES on. The last segment is only there to be read.
   u64 shapes_end;
+  // See "Mold" in structs.h.
+  alignas(64) u32 molds[512][4];
   i32 re_registers[RE_REGISTERS];
   // Where each field was last found.
   u32 table_hints[4096];

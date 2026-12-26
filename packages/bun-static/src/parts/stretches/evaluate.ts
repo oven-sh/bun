@@ -27,6 +27,8 @@ export interface Advisor extends Pick<Surroundings, "otherFunction" | "sourceOf"
   hasValue(r: Reg): boolean;
   /** Whether it has the fields of that register in variables, given a literal of its own or of the callee. */
   hasScalars(r: Reg): boolean;
+  /** Whether the usual code makes that instance twice, to pack it, and a stretch only once. */
+  savesCopy(v: Virtual): boolean;
   /** Whether few calls of its function get there. Only a profile can tell. */
   isRare(flow: Flow, block: Block): boolean | undefined;
   /** The name that a constant is, if it is no index. */
@@ -414,7 +416,11 @@ export class Evaluator {
   }
   #instance(target: Term, ...last: number[]) {
     const found = this.#step("lookup", [target], ANY, "prototype", "prototype");
-    const made = this.#make("instance", [], [real(target), this.#step("record", [found], OBJECT, undefined, "")]);
+    const prototype = this.#step("record", [found], OBJECT, undefined, "");
+    // That of a class is an ordinary object for good.
+    const id = functionIn(target);
+    if (id && this.advisor.sourceOf(id)?.classNode) found.isSure = prototype.isSure = true;
+    const made = this.#make("instance", [], [real(target), prototype]);
     const heirs = this.state.frames.slice(1).filter(({ given }) => areSame(given[2], target));
     return ((made.classes = [...heirs.map(({ flow }) => flow.code.id), ...last]), made);
   }
@@ -602,7 +608,7 @@ export class Evaluator {
     this.origin = { flow, block, i };
     if (i.op === "call") this.#discount(v, frame.flow);
     if (i.op === "new" && hasKeys(v) && v.kind === "instance" && areSame(v.parents[0], frame.given[0]))
-      v.construction = this.origin;
+      ((v.construction = this.origin), (this.state.made += +this.advisor.savesCopy(v)));
     this.#finish(v);
   }
 }

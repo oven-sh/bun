@@ -4,6 +4,7 @@ import { isOfSymbol } from "../constants";
 import { STRING_TAG } from "../image";
 import { IDLE_SLOTS, isKeep, type Reg } from "../lower";
 import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
+import { binOf } from "../primitives";
 import { FUNCTIONS, RUNTIME, sanitized, SHORTCUTS } from "../runtime";
 import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
@@ -27,6 +28,7 @@ import {
 import { findAppends, type Appends } from "./appends";
 import { Claims } from "./audit";
 import { accessOf, ACCESSORS, isMethodOfViews } from "./binary";
+import { needMold, Newborn, takeCell, type Allocator } from "./cells";
 import { CENSUS, Census } from "./census";
 import { FICKLE, isChaotic } from "./chaos";
 import { declare } from "./contents";
@@ -127,6 +129,7 @@ import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
 import type { Advisor } from "./stretches/evaluate";
+import { isInAnyLoop } from "./stretches/liveness";
 import { MAX_WORK, mayStartStretch, planStretch, type Stretch } from "./stretches/plan";
 import { Constant, virtualsOf, type Origin, type Piece, type Step, type Term, type Virtual } from "./stretches/state";
 import { areTailCalls, canStartAgain, goesRound, isTailPlace, markFalseTailCalls } from "./tails";
@@ -433,6 +436,7 @@ export const KEEP_LAYOUTS = new Set(
       : [],
   ),
 );
+/** None of these collects, which would change the runs of cells.ts. */
 const ONLY_READS = new Set(["truthy", "kind", "typeof"]);
 const stubsLike = (pattern: RegExp) => new Set([...STUBS].flatMap(([name, { id }]) => (pattern.test(name) ? id : [])));
 /** They check the stack before they run code of the program. */
@@ -445,6 +449,8 @@ const STOPPING_STUBS = stubsLike(/^(overflow|check_(own_)?stack|walk_item)$/);
 const HARMLESS_STUBS = stubsLike(
   /^(truthy|kind|seq|guard|prototype|get_rare|holds|in_use|check_(own_)?stack|(reads|indexes)_quietly|getter_at|adds_at|lacks_at|descends|(f64|math)_.*)$/,
 );
+/** The most values of an object whose cell is taken in line. */
+const MAX_TAKEN = 12;
 /** The most steps of all stretches of one function, and without a profile for each of its instructions. */
 const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
 /** A stretch that has failed is left out for 63 runs. They are counted in the upper half of a variable, in steps that make it a number. */
@@ -573,6 +579,8 @@ export class PartEmitter {
   #start?: { block: number; variables: number[]; permits: Line[] };
   /** Where a frame goes instead of returning, if it is the next job. */
   #restart = 0;
+  /** The last instance that has been made in line. */
+  #newborn?: Newborn;
   /** A read of a method that is left to its call. */
   #method?: RegInstr;
 
@@ -1092,9 +1100,13 @@ export class PartEmitter {
   get #mayHaveStretches() {
     const { records, without } = this.around;
     const { resume, lowering } = this.flow;
-    if (this.#body.call || resume || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS)
-      return false;
-    return !without.includes("stretches") && (this.#isMeasured || this.#isInLoop || this.#isBusy(this.#block));
+    if (resume && !this.#body.slots) return false;
+    if (this.#body.call || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS) return false;
+    return !without.includes("stretches") && (this.#isMeasured || this.#repeats);
+  }
+  /** Of a hot block without a profile. */
+  get #repeats() {
+    return this.#isInLoop || this.#isBusy(this.#block) || isInAnyLoop(this.flow, this.#block);
   }
   #tryStretch(position: number) {
     const [{ flow }, block] = [this, this.#block];
@@ -1135,6 +1147,8 @@ export class PartEmitter {
     const isMeasured = this.#isMeasured;
     const factsOf = (origin: Origin, key: string | typeof CALLEE) =>
       this.#at(origin, [], () => this.#factsOf(origin.i, key));
+    // A store to the frame of a coroutine is an effect. Its blocks are entered in any order, so a stretch stays in its own.
+    const isOfFrame = ({ op, dst }: RegInstr) => body.slots && (body.slots.has(dst) || op === "jmp" || op === "br");
     const ownerOf = (classes: number[], key: string) =>
       classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
@@ -1147,10 +1161,12 @@ export class PartEmitter {
       factsOf,
       mayLoop: head => !this.#pollsAt(head),
       allows: (i, isOuter) =>
-        !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
+        !isOuter ||
+        !(isOfFrame(i) || fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
       hasValue: r =>
         ![methods, unmade, scalars, generators, this.#unread].some(all => all?.has(r)) && !values.get(r)?.lent,
       hasScalars: r => !!scalars?.has(r),
+      savesCopy: v => !!this.#structOfVirtual(v),
       isRare(flow, { id }) {
         const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
         return isMeasured ? !counts || 32 * counts[id] <= counts[0] : undefined;
@@ -1440,6 +1456,44 @@ export class PartEmitter {
   }
   /** What it holds has been made. */
   #makeVirtual(v: Virtual, valueOf: (v: Term) => Value) {
+    const struct = this.#structOfVirtual(v);
+    if (!struct) return this.#makeAsUsual(v, valueOf);
+    // Nothing has seen it, so it can be packed from the start.
+    const values = Array.from(v.fields.values(), valueOf);
+    const quickly = (need: Need) => {
+      struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
+      const proto = this.#as(valueOf(v.parents[1]), "V");
+      // Otherwise it is not its own word.
+      need(this.#below(proto, 2 ** 32));
+      return this.#takePacked(struct, proto, values, need);
+    };
+    const made = this.#made(this.#either("i", quickly, () => this.#makeAsUsual(v, valueOf).line));
+    for (const known of v.guards.values()) this.#guard(made, known);
+    return made;
+  }
+  /** What the usual code would copy it into, if a stretch can make that at once. */
+  #structOfVirtual({ construction, fields }: Virtual) {
+    if (!construction || !this.#takesCells || annotations) return;
+    const struct = this.#at(construction, [], () => this.#structOfInstance(construction.i));
+    const keys = [...fields.keys()];
+    if (struct?.fields.length === keys.length && struct.fields.every((field, n) => field.key === keys[n]))
+      return struct;
+  }
+  /** As "new_packed" of declared.h. The values have to fit. */
+  #takePacked(struct: Struct, proto: Line, values: Value[], need: Need) {
+    const cell = this.#takeCell(struct.size, need);
+    this.#put(this.#int(0), cell, struct.size - 8);
+    this.#put(this.#word(headerOf(struct)), cell, 0);
+    const shape = this.#op("ZExt32", this.#loadFixed(this.#address(`D${struct.number}`), 0));
+    if (struct.isBodiless) this.#put(this.#op("Trunc", shape), cell, 4);
+    else {
+      this.#put(this.#layoutOf(shape, proto), cell, 4);
+      this.#put(this.#op("ZExt32", this.#loadFixed(this.#address("pREFUSALS"), 8)), cell, 12);
+    }
+    struct.fields.forEach((field, n) => this.#storeField(cell, field, values[n], true));
+    return cell;
+  }
+  #makeAsUsual(v: Virtual, valueOf: (v: Term) => Value) {
     const { kind, origin, fields, adders, construction } = v;
     const values = Array.from(fields.values(), valueOf).slice(0, fields.size - adders.size);
     const [target] = v.parents.map(valueOf);
@@ -1449,7 +1503,7 @@ export class PartEmitter {
       if (kind === "array") return this.#construct("array", values);
       if (kind === "record") return this.#record(values);
       if (kind === "cell") return this.#made(this.#stub("cell", ...values));
-      const line = this.#stub("instance", target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
+      const line = this.#instance(target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
       return (this.claims?.types.set(line, OBJECT), { type: OBJECT, rep: "V", line });
     });
     this.#addKeys(made, adders, key => valueOf(fields.get(key)!));
@@ -2814,20 +2868,25 @@ export class PartEmitter {
       slot - ABSENT,
       keys.reduce((name, [key]) => nameAfter(name, [key, 0]), shape),
     ];
+    const [start] = this.flow.blocks;
+    const entry = this.#block === start && !isLoopHead(start) ? this.#label(start) : undefined;
+    const newborn = values.some(v => v.unmade) ? undefined : this.#newborn?.ifUntouched(this.lines, o, entry);
     const quickly = (need: Need) => {
       const [after] = keys.map(([key, claims], n) =>
         this.#shape(name, first + n, CLAIMS_WRITES | CLAIMS_INSIDE | claims, key),
       );
-      this.#needShape(
-        object,
-        this.#field(this.#address(claimOf(name, first, CLAIMS_ORIGIN | CLAIMS_ANSWER, keys.at(-1)![0])), 0),
-        need,
-      );
+      const claim = claimOf(name, first, CLAIMS_ORIGIN | CLAIMS_ANSWER, keys.at(-1)![0]);
+      const origin = this.#field(this.#address(claim), 0);
+      // A load would wait for the stores that have just made it. The audit only knows that form.
+      if (newborn && !this.claims)
+        need(this.#op("Equal", this.#line(`Get w ${newborn.shape}`), this.#op("Trunc", origin)));
+      else this.#needShape(object, origin, need);
       const offsets: number[] = [];
       values.forEach((v, n) => {
-        this.#store(this.#as(v, "V"), o, 20 + 8 * (first + n), CONTENTS);
-        if (v.line !== undefined && v.type & (STRING | OBJECT | BIGINT)) offsets.push(20 + 8 * (first + n));
+        this.#store(this.#as(v, "V"), o, 20 + 8 * (first + n), CONTENTS, newborn && this.#places.ofKey("%new"));
+        if (!newborn && v.line !== undefined && v.type & (STRING | OBJECT | BIGINT)) offsets.push(20 + 8 * (first + n));
       });
+      if (newborn && !this.claims) return this.#put(this.#op("Trunc", after), o, 4);
       this.#store(this.#op("Trunc", after), o, 4, LAYOUTS);
       for (let at = offsets[0]; at < offsets.at(-1)! + RUNTIME.CARD; at += RUNTIME.CARD)
         this.#setCard(this.#op("Add", o, this.#int(Math.min(at, offsets.at(-1)!))));
@@ -3522,18 +3581,28 @@ export class PartEmitter {
     }
     const pack = (need: Need) => {
       struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
-      const o = this.#stub("packed", this.#address(`D${struct.number}`));
-      this.claims?.packed.set(o, struct);
-      return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+      const slowly = () => {
+        const o = this.#stub("packed", this.#address(`D${struct.number}`));
+        this.claims?.packed.set(o, struct);
+        return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+      };
+      const quickly = (need: Need) => this.#takePacked(struct, this.#address("pObject.prototype"), values, need);
+      return this.#takesCells && !annotations ? this.#either("i", quickly, slowly) : slowly();
     };
     return this.#made(this.#either("i", pack, () => make().line));
   }
   #packInstance(i: RegInstr, made: Value): Value {
-    if (!this.#mayPack || i.x.hasTarget || this.flow.constants[i.args[0]]?.x?.name?.[0] === "p") return made;
+    if (!this.#mayPackResult(i)) return made;
     const f = () => this.#value(i.args[0]);
     if (this.around.records) return (this.#stub("noting_instance_made", made, f(), this.#int(MADE)), made);
-    const struct = guessedAs(this.around.profile!.factsOf(i, MADE));
+    const struct = this.#structOfInstance(i);
     return struct ? this.#made(this.#stub("pack", made, f(), this.#address(`D${struct.number}`))) : made;
+  }
+  #mayPackResult(i: RegInstr) {
+    return this.#mayPack && !i.x.hasTarget && this.flow.constants[i.args[0]]?.x?.name?.[0] !== "p";
+  }
+  #structOfInstance(i: RegInstr) {
+    return this.#mayPackResult(i) ? guessedAs(this.around.profile!.factsOf(i, MADE)) : undefined;
   }
 
   /** The registers that have undefined in place of a function, since its calls have no use for it. */
@@ -4584,9 +4653,7 @@ export class PartEmitter {
   }
   #new(id: number, f: Value, target: Value, args: Value[]): Line {
     const { classNode, callee } = this.around.sourceOf(id)!;
-    const self: Value = classNode
-      ? UNDEFINED
-      : { type: OBJECT, rep: "V", line: this.#stub("instance", target, this.#int(0)) };
+    const self: Value = classNode ? UNDEFINED : { type: OBJECT, rep: "V", line: this.#instance(target, this.#int(0)) };
     if (!classNode) this.claims?.types.set(self.line!, OBJECT);
     const flow = this.#inlinable(id, args.length);
     const run = () =>
@@ -4721,6 +4788,8 @@ export class PartEmitter {
       const values = name === "cell" ? args : padded([], args[0].constant);
       return this.#framedUnlessDeep(() => this.#made(this.#inFrame(name, values) ?? this.#make(name, ...args))).line!;
     }
+    if (name === "instance" && this.#takesCells && this.#maker(name) === name)
+      return this.#instance(args[0], ...args.slice(1));
     const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
     const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
@@ -4762,6 +4831,111 @@ export class PartEmitter {
       waits ? (unmade = { parts: values, fill, keys: x.keys }) : fill(),
     );
     if (framed) return { ...this.#made(framed), unmade };
+    const slowly = () => this.#constructByCall(name, values, first, room);
+    // The runtime chooses the room of an empty object.
+    const isPlain = /^(object|array|closure)$/.test(name) && (values.length ? room <= values.length : name === "array");
+    if (!isPlain || values.length > MAX_TAKEN || !this.#takesCells || this.#owned) return slowly();
+    const quickly = (need: Need) => {
+      const room = values.length || 4;
+      const words = values.map(v => this.#as(v, "V"));
+      const cell = this.#takeCell(FRAMED[name] + 8 * room, need);
+      if (name === "object") {
+        const layout = this.#layoutOf(first[0] as Line, this.#address("pObject.prototype"));
+        this.#beginObject(cell, layout, this.#word(room));
+      } else if (name === "array") {
+        (this.#put(this.#word(TAG.array), cell, 0), this.#put(this.#word(values.length), cell, 4));
+        this.#put(this.#op("Add", cell, this.#int(FRAMED.array)), cell, 8, "Data");
+        this.#put(this.#word(room << 2), cell, 12);
+        this.#put(this.#layoutOf(this.#address("o[]"), this.#address("pArray.prototype")), cell, 16);
+        this.#put(this.#int(0), cell, 24);
+      } else {
+        const kind = this.#op("ZExt32", this.#loadFixed(first[0] as Line, INFO.kind));
+        (this.#put(this.#word(TAG.function), cell, 0), this.#put(this.#loadFixed(kind, KIND.shape, "i"), cell, 4));
+        this.#put(this.#op("ZExt32", this.#loadFixed(kind, KIND.slots)), cell, 12);
+        this.#put(this.#op("Trunc", first[0] as Line), cell, 20);
+      }
+      words.forEach((word, n) => this.#put(word, cell, FRAMED[name] + 8 * n));
+      return cell;
+    };
+    return this.#made(this.#either("i", quickly, () => slowly().line));
+  }
+  /** Whether new objects are worth the code of cells.ts here. */
+  get #takesCells() {
+    const { records, without } = this.around;
+    if (this.#rarely || records || CENSUS || without.includes("cells")) return false;
+    // Each program would pay for that with 130 KB.
+    if (this.flow.lowering.part.isSystem) return false;
+    return this.around.profile ? this.#count >= HOT : this.#isHot && (!!this.#stretch || this.#repeats);
+  }
+  get #allocator(): Allocator {
+    const place = this.#places.ofKey("%heap");
+    return {
+      ...this.#writer,
+      select: (...operands) => this.#line(`Select ${operands.join(" ")}`),
+      loadOwn: (base, offset, kind) => this.#ofAllocator(() => this.#placed(place, this.#load(base, offset, kind))),
+      storeOwn: (value, base, offset) => this.#ofAllocator(() => this.#store(value, base, offset, CONTENTS, place)),
+    };
+  }
+  #ofAllocator<T>(write: () => T) {
+    const [from, result] = [this.lines.length, write()];
+    for (let n = from; n < this.lines.length; n++) this.claims?.allocator.add(n);
+    return result;
+  }
+  /** The caller fills so many bytes of it. */
+  #takeCell(size: number, need: Need, bin = this.#int(binOf(Math.max(size, 16)))) {
+    const cell = takeCell(this.#allocator, bin, need);
+    return (this.claims?.cells.set(cell, size), this.claims?.types.set(cell, OBJECT), cell);
+  }
+  /** Into a cell that has just been taken. That changes nothing that has been loaded before. */
+  #put(value: Line, cell: Line, offset: number, form: Form | "" = "") {
+    this.#placed(this.#places.ofKey("%new"), this.#line(`Store${form} ${value} ${cell} ${offset} ${CONTENTS}`));
+  }
+  #layoutOf(shape: Line, proto: Line) {
+    return this.#op("BitOr", shape, this.#op("Shl", proto, this.#word(32)));
+  }
+  /** As "object_at" of parts.h. */
+  #beginObject(cell: Line, layout: Line, room: Line) {
+    (this.#put(this.#word(TAG.object), cell, 0), this.#put(layout, cell, 4));
+    this.#put(this.#op("Add", cell, this.#int(FRAMED.object)), cell, 12, "Slots");
+    this.#put(this.#op("Add", room, room), cell, 16);
+  }
+  /** As "new_instance" of parts.h. Only a class makes its instance by itself, and its prototype cannot be replaced. */
+  #instance(target: Value, ...fields: Operand[]): Line {
+    const slowly = () => this.#stub("instance", target, ...fields);
+    if (!this.#takesCells) return slowly();
+    const [f, shape] = [this.#as(target, "V"), this.#nextVariable++];
+    const quickly = (need: Need) => {
+      const mold = this.#needMold(f, need);
+      const cell = this.#takeCell(FRAMED.object, need, mold.bin);
+      const layout = mold.layout();
+      this.#line(`Set ${this.#op("Trunc", layout)} ${shape}`);
+      return (mold.use(), this.#beginObject(cell, layout, mold.room), cell);
+    };
+    const made = this.#either("i", quickly, () => {
+      const made = slowly();
+      this.claims?.types.set(made, OBJECT);
+      return (this.#line(`Set ${this.#load(made, 4, "w")} ${shape}`), made);
+    });
+    return ((this.#newborn = new Newborn(made, shape)), made);
+  }
+  #needMold(f: Line, need: Need) {
+    const isOfClass = this.#instr.op === "runtime" && this.flow.lowering.fn.classNode;
+    // As "own_prototype". Only a function has a mold, and neither an accessor nor a lazy value passes for its prototype.
+    const needPrototype = (proto: Line) => {
+      const shape = this.#pointer("Cell", f, 4);
+      need(this.#op("Below", this.#word(2), this.#load(shape, 4, "w")));
+      const property = this.#load(this.#pointer("Cell", shape, 12), 16, "w");
+      need(this.#op("Equal", property, this.#op("Trunc", this.#address(linkOf("prototype")))));
+      need(this.#op("Equal", this.#load(this.#pointer("Slots", f, 12), 16), proto));
+    };
+    return needMold(
+      this.#allocator,
+      f,
+      need,
+      isOfClass ? undefined : proto => this.#ofAllocator(() => needPrototype(proto)),
+    );
+  }
+  #constructByCall(name: string, values: Value[], first: Operand[], room: number): Value {
     if (values.length <= 4 && room <= (values.length || 4))
       return this.#made(this.#make(name + values.length, ...first, ...values));
     const isOnHeap = !this.#body.storage?.takers.has(this.#instr);

@@ -540,7 +540,7 @@ public:
         if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(memo.shape, "a memo has a free shape");
     for (auto recent : std::span(recent_texts, has_recent_texts * std::size(recent_texts))) check(recent.string, "a recent text is free");
     for (u32 s : small_integers) check(s, "the text of an integer is free");
-    for (Mold mold : molds) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");
+    for (Mold mold : all_molds()) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");
     for (Struct s : std::span(structs, struct_count)) for (u32 p : { s.root, s.proto, s.constructor, s.filled }) check(p, "a struct has a free cell");
     auto check_list = [&](auto* v) { for (u32 p : std::span(v->items, v->length)) check(p, "a list of the collector has a free cell"); };
     for (auto* v : { permanent_cells, weak_tables_made, weak_tables_made + 1, &weak_lists, &shapes_of_owned, &retired_shapes }) check_list(v);

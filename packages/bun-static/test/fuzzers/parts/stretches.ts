@@ -129,17 +129,18 @@ export function stretching(seed: number, { flags }: { flags: string[] }): Case {
       return key === "S" ? inner : `(${inner})`;
     });
   const changes = times(3, () => `() => ${pick(flags.includes("--sealed") || !oneIn(8) ? CHANGES : UNSEALED)}`);
+  const suspends = seed % 4 === 3;
   // Without a profile, a method is only expected if no other has its name.
   const text = `${HELPERS}
-function body_$(x, y, o, list, s) {
+function${suspends ? "*" : ""} body_$(x, y, o, list, s) {
   let p = { a: 1, b: 2 }, q = kept_$ = new Pair_$(3, 4);
-  for (let round = 0; round < 3; round++) { ${expand("S ".repeat(pick([1, 2, 4])), 0)} }
+  for (let round = 0; round < 3; round++) { ${expand((suspends ? "S if (round & 1) yield; " : "S ").repeat(pick([1, 2, 4])), 0)} }
   return [x, y, p, q, kept_$];
 }
 let runs_$ = 0;
 function run_$(x, y, o, list, s) {
   const undo = isTraining ? undefined : [${changes}][(++runs_$ % 51) / 17]?.();
-  try { return body_$(x, y, o, list, s); } finally { undo?.(); }
+  try { ${suspends ? "for (let steps = body_$(x, y, o, list, s), step; ; ) if ((step = steps.next()).done) return step.value;" : "return body_$(x, y, o, list, s);"} } finally { undo?.(); }
 }`.replace(/\b(plus|grow|size|total|half|secret|begin|items)\b/g, name => name + "_$");
   return { seed, text, rounds: pick([40, 400, 1100]), kinds: ["int", "num", "obj", "arr", "str"], isAsync: false };
 }

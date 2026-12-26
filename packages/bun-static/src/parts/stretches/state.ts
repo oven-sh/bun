@@ -22,6 +22,8 @@ export class Constant {
 export class Computed {
   /** The prototype that a virtual object has it from. */
   holder?: Real;
+  /** Whether its step checks nothing that could be otherwise, and so is only needed for the value. */
+  isSure?: true;
   constructor(public type: number) {}
 }
 /** A name, the index of an element, or the offset in a closure, a cell or a record. */

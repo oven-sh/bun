@@ -146,6 +146,32 @@ describe.concurrent.skipIf(!hasTier).each([
     expect(await without("")).toBeLessThan(5);
     expect(await without(",stretches")).toBeGreaterThan(50);
   });
+  test.each([
+    ["an async function", "async function", "await", "await loop(count)"],
+    ["a generator", "function*", "yield", "Array.from(loop(count)).at(-1)"],
+  ])("objects between the suspensions of %s are not made", async (_, kind, suspend, result) => {
+    const source = `${VECTOR}
+    ${kind} loop(count) {
+      let sum = 0;
+      for (let n = 0; n < count; n++) {
+        sum += new Vector(n, 1).plus(new Vector(2, n)).times(3).x;
+        if (n % 1000 === 0) ${suspend} sum;
+      }
+      return sum;
+    }
+    const count = process.argv[2] ? 1e4 : 3e6;
+    console.log(${result});`;
+    const without = (more: string) => collectionsOf(source, isProfiled, flags, "inference,ownership" + more);
+    expect(await without("")).toBeLessThan(5);
+    expect(await without(",stretches")).toBeGreaterThan(50);
+  });
+  for (const name of ["instances of a class", "instances of an heir, with fields"] as const)
+    test.if(isProfiled)(`${name} are not made in a loop that the recording has not reached`, async () => {
+      const source = looping(SHORT_LIVED[name]).replace("console.log", "if (!process.argv[2]) console.log");
+      const without = (more: string) => collectionsOf(source, isProfiled, flags, "inference,ownership" + more);
+      expect(await without("")).toBeLessThan(5);
+      expect(await without(",floor")).toBeGreaterThan(50);
+    });
   test.each(Object.entries(ENDINGS))("a stretch ends in front of %s", async (_, ending) => {
     const source = `${VECTOR} ${ending}
     function loop(count) { let sum = 0; for (let n = 0; n < count; n++) sum += last(new Vector(n, 1).times(2).times(3).times(4).times(5)); return sum; }

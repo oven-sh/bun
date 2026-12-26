@@ -61,3 +61,14 @@ export const loopAt = (head: Block) =>
     for (const b of all) if (b !== head) for (const from of b.preds) all.add(from);
     return all;
   });
+
+const repeated = new WeakMap<Flow, boolean[]>();
+/** Whether some jump leads back across it. */
+export const isInAnyLoop = (flow: Flow, { id }: Block) =>
+  repeated.getOrInsertComputed(flow, () => {
+    let end = -1;
+    return flow.blocks.map(b => {
+      for (const from of b.preds) if (from !== flow.resume) end = Math.max(end, from.id);
+      return b.id <= end;
+    });
+  })[id];

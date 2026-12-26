@@ -32,6 +32,10 @@ export class Claims {
   halves = new Set<number>();
   /** The calls that make a guessed struct. */
   packed = new Map<number, Struct>();
+  /** The cells that are taken in line, each with the size that it has at least. */
+  cells = new Map<number, number>();
+  /** The lines that do the runtime's work for those. See cells.ts. */
+  allocator = new Set<number>();
   /** The lines that it has made an iterator of. */
   iterators = new Set<number>();
   /** The link of a shape, a position and whether that is written. shapes.ts checks these. */
@@ -208,6 +212,8 @@ class Audit extends Terms {
   /** By line, the stores to the slot that a site names. */
   #filled = new Map<number, { object: Term; site: Term }>();
   #halves = new Set<Term>();
+  /** The line of each cell that is taken in line. */
+  #cells = new Map<Term, number>();
   #proven: Map<Term, Claims["known"]>;
   /** For each line, how many before it may change any object. */
   #changes = [0];
@@ -482,6 +488,11 @@ class Audit extends Terms {
         "an address"
       );
 
+    const taken = rest.length === 1 && writes ? this.#cells.get(rest[0]) : undefined;
+    if (taken) {
+      const isNew = this.#calls[taken] === this.#calls[this.#line];
+      return !(isNew && offset >= 0 && offset + size <= this.#claims.cells.get(taken)!) && "a place in a new cell";
+    }
     if (rest.length === 1 && rest[0].op === "Mul" && isConstant(rest[0].args[1], 20) && !writes) {
       const isLetter = (a: Term, b: Term, [code]: Term[]) => a === code && isConstant(b, 256);
       const isInside = offset >= RUNTIME.IMAGE && offset + size <= RUNTIME.IMAGE + 20;
@@ -691,6 +702,8 @@ class Audit extends Terms {
   #check(text: string) {
     const op = text.slice(0, text.indexOf(" "));
     const first = () => this.at(parseInt(text.slice(op.length)));
+    if (this.#claims.allocator.has(this.#line)) return false;
+    if (this.#claims.cells.has(this.#line)) this.#cells.set(this.at(this.#line), this.#line);
     for (const [line, f, id] of this.#claims.guesses)
       if (line === this.#line && !this.#isFunction(this.at(f), id)) return "its callee";
     if (

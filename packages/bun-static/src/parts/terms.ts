@@ -172,7 +172,7 @@ export class Terms {
       if (op === "Invoke") return this.#make(op, all(5), words[1], false, line);
       // The audit sees a word of words.ts as if it were its address.
       if (/^Load[A-Z]/.test(op)) return this.pure("ZExt32", [this.#make("Load", all(0, 1), words[1], true, line)]);
-      if (op === "StoreCell")
+      if (/^Store[A-Z]/.test(op))
         return this.#make("Store", [this.at(+words[1]), this.pure("Trunc", all(0, 1))], words[2], true, line);
       const earlier = op === "Load" && words[0] === "i" && this.#earlierLoad(line, all(1, 2)[0]);
       if (earlier) return this.at(earlier);

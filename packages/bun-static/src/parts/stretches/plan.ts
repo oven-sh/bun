@@ -22,6 +22,8 @@ import {
   virtualsOf,
   type Frame,
   type Real,
+  type Step,
+  type Term,
 } from "./state";
 
 /** The most instructions that one attempt follows, and the most attempts for one start. */
@@ -326,6 +328,20 @@ class Attempt {
   }
 }
 
+function dropUnused(pieces: Piece[], advisor: Advisor) {
+  const usesOf = ({ end }: Piece): Term[] => {
+    if (end.kind !== "exit") return end.kind === "jump" ? end.values : end.kind === "branch" ? [end.test] : [];
+    // Only a packed instance is made from its prototype.
+    const partsOf = (v: Virtual) => [...v.fields.values(), ...v.parents.slice(0, advisor.savesCopy(v) ? 2 : 1)];
+    return [...end.registers.values(), ...virtualsOf(end.registers.values())!.flatMap(partsOf)];
+  };
+  const steps = new Map<Term, Step>(pieces.flatMap(({ steps }) => steps).map(step => [step.result, step]));
+  const needed = steps.values().flatMap(({ result, operands }) => (result.isSure ? [] : operands));
+  const used = new Set([...pieces.flatMap(usesOf), ...needed]);
+  for (const v of used) steps.get(v)?.operands.forEach(operand => used.add(operand));
+  for (const piece of pieces) piece.steps = piece.steps.filter(({ result }) => !result.isSure || used.has(result));
+}
+
 /** The stretch that starts in front of that instruction, if one pays. */
 export function planStretch(
   flow: Flow,
@@ -339,6 +355,7 @@ export function planStretch(
     const { pieces, instrs, saved, isHopeless, isOutdated } = new Attempt(start, advisor, lessons, budget);
     if (isHopeless) return;
     if (isOutdated) continue;
+    dropUnused(pieces, advisor);
     const sizeOf = ({ steps, end }: Piece) =>
       steps.filter(({ kind }) => kind !== "edge" && kind !== "register").length +
       (end.kind === "exit" ? virtualsOf(end.registers.values())!.reduce((sum, v) => sum + 2 + v.fields.size, 0) : 0);

@@ -305,6 +305,8 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 
 With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). With the seeds 3, 7, 11 and so on, `scout.h` reads the heap between any two turns, also at random addresses. `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
 
+With any value, `hand_over` overwrites its source. That shows code that reads moved bytes again.
+
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
 Set `LD_BIND_NOW=1` too. Lazy binding saves the vector registers, which are full of references that were once copied, on the engine's stack. From there they get into the unused bytes of Bun's structures.
@@ -367,6 +369,7 @@ Counts and reports also go to the file that `BUN_STATIC_INSPECTED` names, or to 
 - **A C++ function:** write it in `static_tier/`, list it with its effects in `RUNTIME_FUNCTIONS` of `layout.h`, give it a type in `src/natives.ts`, and call it as `$c_name`.
   Those effects only reach the back end. If it keeps or overwrites a reference, see invariant 9 of DESIGN.md.
   A string may be a rope, so read it with `CHARS`. An object may be packed, so use `body_of`, or `own_body` to change it. An address that it keeps has to follow the [rules of the collector](DESIGN.md#tracing).
+- **Anything with a large result:** write it in place if its size is known, and otherwise move it with `hand_over` of `handover.h`, or `$sys.moveRange`. The tree of a parser goes through `documents.h`.
 - **A function of `dynamic.h`:** as above, with its type in `src/open/natives.ts`.
 - **An instruction:** add it to `transfer` in `src/infer.ts` and `operation` in `src/emit.ts`. If it stores, keeps an operand or throws, `written` and `src/ownership.ts` have to know.
 

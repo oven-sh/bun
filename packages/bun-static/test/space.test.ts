@@ -24,6 +24,19 @@ const SIZES = {
   "part/lower/list": 100_000,
   "value/map-drained/list": 10_000,
 };
+// Only in parts. Each has its size, and the most megabytes that it may add to those of a run with next to nothing.
+const BOUNDS = {
+  "kept/value/int/sparse": [500_000, 50],
+  "large/data/for-in/ints": [30_000_000, 155],
+  "large/format/base64/lines": [100_000_000, 218],
+  "large/format/toml/text": [50_000_000, 140],
+  "large/format/yaml/text": [50_000_000, 140],
+  "large/format/xml/text": [50_000_000, 140],
+  "large/json/json5/escaped": [50_000_000, 165],
+  "large/bytes/gzip/words": [50_000_000, 125],
+  "large/bytes/zstd/words": [50_000_000, 155],
+  "large/text/encode-uri/escapes": [30_000_000, 160],
+};
 const PRINT_PEAK = String.raw`
 import { readFileSync as readStatus } from "node:fs";
 console.log(/VmHWM:\s*(\d+)/.exec(readStatus("/proc/self/status", "utf8"))[1]);`;
@@ -136,4 +149,143 @@ describe.concurrent.skipIf(!hasTier)("space", () => {
     await build(`${directory}/main.mjs`, `${directory}/main`, MODES.parts);
     expect(await run([`${directory}/main`])).toEqual({ stdout: "0 200000\n", stderr: "", exitCode: 0 });
   }, 300_000);
+
+  test.each(["parts", "closed,parts", "inference"])(
+    "and while a thread writes it to a file, without %s",
+    async without => {
+      using directory = tempDir("bun-static-space", {
+        "main.mjs": `import { readFileSync } from "node:fs";
+          import { writeFile } from "node:fs/promises";
+          const pipes = process.argv.slice(2), ballast = Array.from({ length: 200_000 * pipes.length }, (_, id) => ({ id, name: "" }));
+          const partOfText = n => (n + "A;").repeat(100_000).toLowerCase().slice(1, 100_000);
+          const calls = pipes.map((pipe, n) => writeFile(pipe, partOfText(n)));
+          await new Promise(resolve => setTimeout(resolve));
+          for (let n = 0; n < 300; n++) ballast[n].name = "XYZ".repeat(100_000).toLowerCase();
+          console.log(pipes.filter((pipe, n) => readFileSync(pipe, "utf8") !== partOfText(n)).length, ballast[0].name.length);
+          await Promise.all(calls);`,
+      });
+      const pipes = [0, 1, 2, 3].map(n => `${directory}/${n}`);
+      await run(["mkfifo", ...pipes]);
+      await build(`${directory}/main.mjs`, `${directory}/main`, ["--without", without, "--file-calls=threads"]);
+      expect(await run([`${directory}/main`, ...pipes])).toEqual({ stdout: "0 300000\n", stderr: "", exitCode: 0 });
+    },
+    300_000,
+  );
+
+  test.skipIf(isASAN).each(Object.entries(BOUNDS))(
+    "%s exists once",
+    async (name, [size, most]) => {
+      using directory = tempDir("bun-static-space", {
+        "main.mjs": cases.find(each => each.name === name)!.source + PRINT_PEAK,
+      });
+      const exe = `${directory}/main`;
+      await build(exe + ".mjs", exe, MODES.parts);
+      expect(((await peakOf(exe, String(size))) - (await peakOf(exe, "1"))) >> 10).toBeLessThan(most);
+    },
+    300_000,
+  );
+
+  test.skipIf(isASAN)(
+    "large requests use the pages of those before them",
+    async () => {
+      using directory = tempDir("bun-static-space", {});
+      const [exe, file, body] = [`${directory}/main`, `${directory}/file`, Buffer.alloc(60 << 20, "abc")];
+      await Promise.all([build(join(import.meta.dir, "space/server.js"), exe, MODES.parts), Bun.write(file, body)]);
+      const bodies = { text: body, bytes: body, gunzip: Bun.gzipSync(body), file: Buffer.from(file) };
+      const faults: Record<string, number> = {};
+      for (const [route, given] of Object.entries(bodies)) {
+        await using server = Bun.spawn([exe, route], { env: bunEnv });
+        const url = Buffer.from((await server.stdout.getReader().read()).value!).toString();
+        const counts: number[] = [];
+        while (counts.length < 24) {
+          const [length, count] = (await (await fetch(url, { method: "POST", body: given })).json()) as number[];
+          expect(length).toBe(body.length);
+          counts.push(count);
+        }
+        // Of the pages of a body, on average.
+        const share = (counts[23] - counts[7]) / 16 / (body.length / 4096);
+        if (share > 0.5) faults[route] = share;
+      }
+      expect(faults).toEqual({});
+    },
+    300_000,
+  );
+
+  test.each([[[]], [["--check"]], [["--check", "--sealed"]]])(
+    "what is moved stays the same %j",
+    async flags => {
+      using directory = tempDir("bun-static-space", {});
+      const [entry, exe] = [join(import.meta.dir, "space/copies.js"), `${directory}/main`];
+      await build(entry, exe, [...MODES.parts, ...flags]);
+      for (const seed of ["0", "1", "2"])
+        expect(await run([exe, seed], { BUN_STATIC_STRESS: seed })).toEqual(await run([bunExe(), entry, seed]));
+    },
+    600_000,
+  );
+
+  test.skipIf(isASAN).each(["[]", "{}"])(
+    "a kept %s that gets two more elements stays as large",
+    async empty => {
+      using directory = tempDir("bun-static-space", {
+        "main.mjs": `
+          const all = [];
+          for (const [from, to] of [[0, 224], [224, Number(process.argv[2])]])
+            for (let n = 0; n < 40_000; n++) {
+              const kept = (all[n] ??= ${empty});
+              for (let k = from; k < to; k++) kept[k] = k;
+              if (n % 100 === 0) await new Promise(setImmediate);
+            }
+          ${PRINT_PEAK}`,
+      });
+      const exe = `${directory}/main`;
+      await build(exe + ".mjs", exe, MODES.parts);
+      expect(await peakOf(exe, "226")).toBeLessThan(1.15 * (await peakOf(exe, "224")));
+    },
+    300_000,
+  );
+
+  test("false lengths do not make gunzip collect", async () => {
+    using directory = tempDir("bun-static-space", {
+      "main.mjs": `
+          import { gunzipSync, gzipSync } from "node:zlib";
+          const packed = gzipSync(Buffer.alloc(300_000), { level: 0 });
+          packed.writeUInt32LE(Number(process.argv[2]), packed.length - 4);
+          let errors = 0;
+          for (let n = 0; n < 300; n++) await Promise.try(gunzipSync, packed).catch(() => errors++);
+          console.log(errors);`,
+    });
+    const exe = `${directory}/main`;
+    await build(exe + ".mjs", exe, MODES.parts);
+    async function collections(length: string) {
+      const { stderr, ...rest } = await run([exe, length], { BUN_STATIC_STATS: "1" });
+      expect(rest).toEqual({ stdout: "300\n", exitCode: 0 });
+      return Number(/collections: (\d+)/.exec(stderr)![1]);
+    }
+    expect(await collections("250e6")).toBeLessThan((await collections("1")) + 50);
+  }, 300_000);
+
+  test.skipIf(isASAN)(
+    "a few thin arrays are as fast as full ones",
+    async () => {
+      using directory = tempDir("bun-static-space", {
+        "main.mjs": `
+          function time(step) {
+            const list = [];
+            for (let n = 0; n < 400_000; n += step) list[n] = process.argv.length;
+            let least = Infinity;
+            for (let round = 0; round < 100; round++) {
+              const start = performance.now();
+              if (list.indexOf(-round) >= 0) throw new Error("found");
+              least = Math.min(least, performance.now() - start);
+            }
+            return least;
+          }
+          console.log(time(20) / time(1));`,
+      });
+      const exe = `${directory}/main`;
+      await build(exe + ".mjs", exe, MODES.parts);
+      expect(parseFloat((await run([exe])).stdout)).toBeLessThan(5);
+    },
+    300_000,
+  );
 });

@@ -561,22 +561,6 @@ function valueOfStep(steps) {
   const value = pulledValue;
   return ((pulledValue = undefined), value);
 }
-/** An async iterator for a synchronous one. The program never sees it. */
-class LiftedSteps {
-  constructor(iterator, next) {
-    $any(this).$$lifted = $any(iterator);
-    this.$$next = $any(next);
-  }
-  next(...sent) {
-    return liftedStep(this.$$lifted, this.$$next, true, ...sent);
-  }
-  return(...sent) {
-    return liftedStep(this.$$lifted, this.$$lifted.return, false, ...sent);
-  }
-  throw(...sent) {
-    return liftedStep(this.$$lifted, this.$$lifted.throw, true, ...sent);
-  }
-}
 const lifted = (iterator, next) => new LiftedSteps(iterator, next);
 let runningJob;
 function runJob(job) {

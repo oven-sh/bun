@@ -1116,8 +1116,10 @@ SHORTCUT(async_iterate) {
   if (SHORT_TAG(steps) == ARRAY_TAG) steps = new_index_steps(steps, parts.values_text);
   return new_object(shapes.lifted, 2, with(steps, look(steps, parts.next_key)), parts.lifted_prototype);
 }
+// It gets the iterable, its iterator and the `next` of that.
 SHORTCUT(steps_directly) {
-  NEED(has_shape(a, shapes.async_generator) && BODY(a)->proto && body_of(R_P(BODY(a)->proto))->proto == parts.async_generator_prototype);
+  if (c != parts.async_next || a != b) return boolean(c == parts.lifted_next);
+  NEED(has_shape(a, shapes.async_generator));
   return boolean(true);
 }
 // Until it has a value, a frame has the bit of its offer.

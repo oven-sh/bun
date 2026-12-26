@@ -1750,11 +1750,11 @@ export class Lowering {
   iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
     const iterator = this.helper("iterateAsync", source);
     const receiver = this.#receiverOfSteps(iterator);
-    const isDirect = this.entersContext && this.helper("stepsDirectly", source);
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const result = (method: Reg) =>
       this.helper("iteratorResult", this.await(this.call(method, receiver, this.args([]))));
     const next = member(iterator, "next");
+    const isDirect = this.entersContext && this.helper("stepsDirectly", source, iterator, next);
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
     if (this.#sharesJobs) this.helper("offerStep", this.isJob, next);

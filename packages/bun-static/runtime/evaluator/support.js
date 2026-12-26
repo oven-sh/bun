@@ -164,7 +164,6 @@ function generatorFor(frame, f, anything) {
 }
 const stepOfDelegate = (iterator, method, mode, sent) => delegateStep(iterator, method, mode, sent);
 const asyncIteratorOf = iterable => iterateAsync(iterable);
-const followsContext = iterable => (__inParts || __mentions.entersContext) && stepsDirectly(iterable);
 const checkedStep = step => iteratorResult(step);
 function asyncGeneratorFor(frame, f) {
   const generator = newAsyncGenerator(f.prototype);

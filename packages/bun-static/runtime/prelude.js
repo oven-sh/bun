@@ -3251,6 +3251,7 @@ function iterateAsync(source) {
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));
+  if (__open && __mentions.entersContext) return new LiftedSteps(iterator, iterator.next);
   return unbound(lifted(iterator, iterator.next));
 }
 /** Its methods need no receiver. If a loop passed it to a "next" that may be the engine's, inference would take it for exposed. */

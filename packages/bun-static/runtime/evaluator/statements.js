@@ -157,8 +157,9 @@ function eachKey(n, subject, item) {
 function eachAwaited(n, subject, item) {
   quote(n);
   emit(NONNULL, subject);
-  const [exit, iterator, isDirect] = [openExit(n), helper(asyncIteratorOf, subject), helper(followsContext, subject)];
+  const [exit, iterator] = [openExit(n), helper(asyncIteratorOf, subject)];
   const method = getNamed(ANYWHERE, iterator, "next");
+  const isDirect = followsContext(subject, iterator, method);
   place((exit.next = label()));
   const step = helper(checkedStep, awaitStep(give(CALL_0, ANYWHERE, method, iterator), isDirect));
   jump(exit.end, IF, getNamed(ANYWHERE, step, "done"));

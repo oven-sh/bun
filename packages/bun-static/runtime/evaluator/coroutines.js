@@ -6,6 +6,8 @@ const [GOES_ON, RETURNS, THROWS] = Array(3).keys();
 /** Returns the register that has the mode afterwards. The next one has the value that was sent. */
 const suspend = result => (emit(SUSPEND, result, unit.frame, unit.top), reserve(2));
 
+const followsContext = (iterable, iterator, next) =>
+  __inParts || __mentions.entersContext ? helper(stepsDirectly, iterable, iterator, next) : constant(false);
 /** If the operand `isDirect` is true, it goes on in the context that ended the step. */
 function awaitStep(operand, isDirect) {
   const { frame, owner } = unit;

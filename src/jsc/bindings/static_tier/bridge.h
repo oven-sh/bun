@@ -2253,6 +2253,7 @@ static i64 host_masks(u64 id) {
   auto& vm = BRIDGE.realm->vm();
   JSObject* context = BRIDGE.realm->m_asyncContextData->getInternalField(0).getObject();
   if (!context || context != BRIDGE.hosts[id].get()) return -1;
+  // This must not allocate. A frame is an object of AOT's, or has enough keys for its structure to keep its table (canDropTransitionChain).
   JSValue masked = context->getDirect(vm, WebCore::builtinNames(vm).maskedPublicName());
   return masked && JSC::isJSArray(masked) ? JSC::asArray(masked)->length() : 0;
 }

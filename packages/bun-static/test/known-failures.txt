@@ -522,10 +522,9 @@ private-names/an-eval-in-a-key-of-a-class-sees-its-private-names.mjs
 properties-of-the-global-object/free-names-in-iterations.ts
 strings-known-to-be-evaluated/imports-stored-into.mjs
 
-# Not fixed: a context that enterWith sets behind yield* or in an accessor of an async generator's step.
+# Not fixed: a context that enterWith sets in an accessor named then, during a step.
 a-context-entered-inside-a-step-of-an-async-generator/the-accessor-throws.mjs
-a-for-await-at-the-top-of-a-module/the-generator-delegates-to-one-that-enters.mjs
-a-for-await-over-what-is-sync/who-catches-what-rejects-under-a-delegating-yield.mjs
+a-for-await-over-what-is-sync/an-accessor-among-the-elements-of-a-list-enters-a-context.mjs
 
 # Not fixed: an object is collected at another time than in Bun, as a WeakRef or a FinalizationRegistry sees it.
 classes-written-in-factories/a-class-that-leaves-for-a-list-that-is-emptied-is-let-go.js

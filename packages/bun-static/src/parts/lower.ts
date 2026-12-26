@@ -186,6 +186,8 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  /** It can tell asynchronous contexts apart. */
+  hasContexts: boolean;
   /** See ../addresses.ts. */
   addressings: number[];
   loans: Loan[];
@@ -1026,6 +1028,9 @@ export class PartLowering extends OpenLowering {
   }
   protected override get entersContext() {
     return true;
+  }
+  protected override get delegatesInContext() {
+    return this.part.hasContexts;
   }
   protected override awaitYielded(value: Reg) {
     return this.await(value, !this.part.without.includes("steps"), true);

@@ -319,7 +319,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(stage_keys, "k$$upstream $$advance $$reader $$hasBegun $$running $$done $$rule $$visitor $$count $$inner $$last") X(stage_prototype, "pHelperSteps.prototype") \
   X(new_stage, "pnewStage") X(advance_stage, "padvanceStage") X(read_stage, "preadStage") \
   X(code_key, "scode") X(lifted_keys, "k$$lifted $$next") X(lifted_prototype, "pLiftedSteps.prototype") X(lifted_next, "pLiftedSteps#next") X(unwrapper, "qunwrapper 5 0") \
-  X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") X(async_generator_prototype, "pAsyncGenerator.prototype") \
+  X(generator_return, "pGenerator#return") X(async_function_prototype, "pFUNCTION_PROTOTYPES[1]") \
   X(generator_function_prototype, "pFUNCTION_PROTOTYPES[2]") X(async_generator_function_prototype, "pFUNCTION_PROTOTYPES[3]") \
   /* In the order of their tags. */ \
   X(i8_prototype, "pInt8Array.prototype") X(bytes_prototype, "pUint8Array.prototype") X(clamped_prototype, "pUint8ClampedArray.prototype") \

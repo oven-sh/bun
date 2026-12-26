@@ -1265,14 +1265,31 @@ __native(Function, function (...parts) {
     ? returnsGlobal
     : functionOfText(parts);
 });
-/** In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. */
+/** In Bun, a `for await` or a `yield*` over a generator or a synchronous iterable goes on in the context that ended the step. */
 function noteContext(promise) {
   if (__mentions.entersContext) promise.$$settledIn = currentContext();
 }
-const stepsDirectly = source =>
-  source instanceof AsyncGenerator
-    ? !$hasOwn(source, Symbol.asyncIterator)
-    : !isExotic(toObject(source)) && !(Symbol.asyncIterator in toObject(source));
+/** An async iterator for a synchronous one. The program never sees it. */
+class LiftedSteps {
+  constructor(iterator, next) {
+    $any(this).$$lifted = $any(iterator);
+    this.$$next = $any(next);
+  }
+  next(...sent) {
+    return liftedStep(this.$$lifted, this.$$next, true, ...sent);
+  }
+  return(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.return, false, ...sent);
+  }
+  throw(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.throw, true, ...sent);
+  }
+}
+const NEXT_LIFTED = LiftedSteps.prototype.next;
+const stepsDirectly = (source, iterator, next) =>
+  next === NEXT_STEP && iterator === source
+    ? source instanceof AsyncGenerator && !$hasOwn(source, Symbol.asyncIterator)
+    : next === NEXT_LIFTED;
 function adoptContext(isDirect, promise) {
   if (isDirect && $is(promise, "object") && $hasOwn(promise, "$$settledIn")) enterContext(promise.$$settledIn);
 }

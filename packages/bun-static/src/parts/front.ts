@@ -3,6 +3,7 @@
 import { findAddressings } from "../addresses";
 import { LIMITS_FROM_DISK, NAMES_VM } from "../library";
 import { runsScripts } from "../loader";
+import { HAS_CONTEXTS } from "../modules/awaits";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
@@ -214,6 +215,7 @@ export class Front {
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
+    const hasContexts = HAS_CONTEXTS.test(source.slice(system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
     this.mayHaveTimeLimits = this.hasTimeLimits || source.includes(LIMITS_FROM_DISK, system.length);
@@ -272,6 +274,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      hasContexts,
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,

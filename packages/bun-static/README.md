@@ -647,7 +647,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - Behind its end, `arguments` may miss an element of `Object.prototype`, or, unless the program is in parts, find one of `Array.prototype`. Outside of parts, so may a missing parameter of a function that has defaults and uses `arguments`.
   Unless the program is in parts, a recursion that adds an argument at each level may take 2 GB before it throws, or run out of memory if it goes through several functions.
 - `Array(-1).fill(f())` calls `f` before it throws.
-- Inside `with`, `void 0` finds a property named `undefined`. The `filter` of a typed array does not throw if its callback gives it the prototype of an array. A store to a long string's wrapper asks a proxy among its prototypes with `has`.
+- Inside `with`, `void 0` finds a property named `undefined`. A store to a long string's wrapper asks a proxy among its prototypes with `has`.
 - `concat` may ask a proxy among the prototypes of an item with `has`.
 - In sloppy code, `delete a?.b` is true even if it fails, `f.caller` is null, and an `arguments` object from the build no longer follows its parameters. A name that it assigns without a declaration may be missing from the global object's keys, and strict code can assign to it too.
 - A `finally` block is compiled once for each way out, so dozens of them inside each other do not build.
@@ -754,7 +754,7 @@ Known bugs:
 - `require.cache[eval("__filename")]`, which ncc writes, may throw a `ReferenceError`.
 - A `.cjs` file with no sign of CommonJS may run twice if it is both required and imported, or else its namespace has a `default`. After a failed `import()`, `require` may throw the same error where Bun runs the file again. A file that runs again keeps its template objects.
 - In a cycle of modules, a class or a default export that Bun moves to the top of its file may still be in its dead zone. A read of a member of an enum may miss a store that is more than one alias or call away.
-- In a closed program, an `arguments` object that outlives its call does not follow its parameters. In any program, a script of `node:vm` has its own `process.versions`.
+- A script of `node:vm` has its own `process.versions`.
 - `Duplex` misses earlier changes to `Writable.prototype`. `Bun.embeddedFiles` also lists the data that the build has found. In parts, a method named `stack` hides that of an error, and the reason of an aborted signal has no `line`.
 - Named imports of a built-in module are mostly read at the start, as in a bundle, even in a file that is loaded later. They see a change that the build finds in the text, if it is made before anything imports that module. The build warns of one that races with the first import in Bun.
 - In sloppy code too, a store to the `lastIndex` of a frozen pattern throws.

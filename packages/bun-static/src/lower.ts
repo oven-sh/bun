@@ -1552,18 +1552,23 @@ export class Lowering {
     const iterator = this.helper("iterateAsync", source);
     const receiver = this.#receiverOfSteps(iterator);
     const next = member(iterator, "next");
+    const stepsDirectly = this.delegatesInContext ? this.helper("stepsDirectly", source, iterator, next) : undefined;
     const [mode, sent] = [this.const(0), this.const(undefined)];
     const returns = () => this.emit("seq", [mode, this.const(1)]);
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
+    const isDirect = stepsDirectly && this.emit("mov", [stepsDirectly]);
     const method = this.if(
       mode,
-      () =>
-        this.if(
+      () => {
+        // The engine takes a step as a loop does, but makes ordinary calls of these.
+        if (isDirect) this.move(isDirect, this.const(false));
+        return this.if(
           returns(),
           () => member(iterator, "return"),
           () => member(iterator, "throw"),
-        ),
+        );
+      },
       () => next,
     );
     this.if(this.is(method, "%nullish"), () =>
@@ -1584,7 +1589,7 @@ export class Lowering {
     );
     let step!: Reg;
     const given = this.call(method, receiver, { regs: [sent], spread: false });
-    const item = this.awaitStep(given, last => ((step = last), this.jump(done)));
+    const item = this.awaitStep(given, last => ((step = last), this.jump(done)), isDirect);
     this.if(
       this.invoke(this.promise, HIDDEN + "yield", item),
       this.#sharesJobs ? () => this.move(this.isJob, this.const(false)) : undefined,
@@ -1740,6 +1745,9 @@ export class Lowering {
   protected get entersContext(): boolean {
     return this.snapshot.realm?.__mentions?.entersContext;
   }
+  protected get delegatesInContext(): boolean {
+    return this.entersContext;
+  }
   protected stepInContext(isDirect: Reg, given: Reg) {
     const promise = this.helper("toAwaited", given);
     this.#subscribe(promise);
@@ -1750,11 +1758,12 @@ export class Lowering {
   iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
     const iterator = this.helper("iterateAsync", source);
     const receiver = this.#receiverOfSteps(iterator);
-    const isDirect = this.entersContext && this.helper("stepsDirectly", source);
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const result = (method: Reg) =>
       this.helper("iteratorResult", this.await(this.call(method, receiver, this.args([]))));
     const next = member(iterator, "next");
+    // The prelude's loop is that of Array.fromAsync, which keeps its context.
+    const isDirect = this.entersContext && !this.fn.prelude && this.helper("stepsDirectly", source, iterator, next);
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
     if (this.#sharesJobs) this.helper("offerStep", this.isJob, next);

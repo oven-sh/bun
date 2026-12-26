@@ -368,7 +368,8 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
     sift(), joint.answer(m);
     if (!joint.extent) times[1] = std::exchange(times[0], 1e6 * (thread_time() - start));
     BRIDGE.script_limit = std::max<u64>(BRIDGE.script_limit, joint.vm.heap.totalBytesAllocated() + (4 << 20));
-    joint_allowance = (1 << 20) + 8 * i64_min(times[0], times[1]);
+    // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance.
+    joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2);
     if (STRESSING) Joint::verify();
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);

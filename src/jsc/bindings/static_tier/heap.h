@@ -849,11 +849,13 @@ static_assert(MAX_LENGTH < IMAGE);
 constexpr u64 MAX_BUFFER = UINT32_MAX;
 #define HOLE 4
 static u64 skipped_elements;
+// The engine also takes an array for sparse if no more than one in so many elements is there.
+constexpr u64 SPARSE_COST = 8;
 // Whether an array should rather be sparse, if it has `count` elements behind the `dense` ones. A length that was asked for may be far larger.
 INLINE B is_far(u64 length, u64 dense, u64 count) {
   // A few tables with wide gaps are faster dense, but thousands would fill the heap.
   u64 near = skipped_elements < (CHECKING ? 1 << 18 : 1 << 21) ? 1 << 17 : MIN_FAR;
-  return length > MAX_LENGTH || (length > near + 1 && length > dense + 256 + (length > MAX_PADDED / 4 ? 4 : 32) * count);
+  return length > MAX_LENGTH || (length > near + 1 && length > dense + 256 + (length > MAX_PADDED / 4 ? 4 : HAS_PARTS ? SPARSE_COST : 32) * count);
 }
 INLINE B is_far_index(u64 index, u64 dense) {
   if (index > dense + MIN_FAR && index <= 1 << 17) skipped_elements += index - dense;

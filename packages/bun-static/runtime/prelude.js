@@ -205,6 +205,7 @@ const POSITIONS = {
   splice: [0, 1],
   toSpliced: [0, 1],
   with: [0],
+  flat: [0],
   fill: [1, 2],
   copyWithin: [0, 1, 2],
   indexOf: [1],
@@ -1095,9 +1096,9 @@ function flattenInto(out, list, depth) {
   "use room";
   "use sparse";
   stopIfLate();
-  for (let i = 0; i < list.length; i++) {
-    if (!$present(list, i)) continue;
-    const item = spreadable($at(list, i), depth > 0);
+  for (let i = 0, n = list.length; i < n; i++) {
+    if (!$has(list, i)) continue;
+    const item = spreadable($item(list, i), depth > 0);
     depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : (needList(out.length + 1), $push(out, item));
   }
   return out;

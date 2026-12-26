@@ -1045,11 +1045,33 @@ static void gather_elements(P a) {
   if (HAS_PARTS && length > FREELY_PADDED && s->flags == UNIQUE && !s->count) restore_empty_shape(b);
 }
 // The opposite.
-OUTLINE void thin_out(P a) {
-  if (TAG(a) != ARRAY_TAG || shape_of(a)->flags & ~(+UNIQUE | WATCHED | IRREGULAR | SPILLED) || !is_thin<V>(a, HOLE)) return;
+INLINE B may_spread(P a) { return TAG(a) == ARRAY_TAG && !(shape_of(a)->flags & ~(+UNIQUE | WATCHED | IRREGULAR | SPILLED)); }
+static void spread_elements(P a) {
   spill(a);
   for (u64 n = MIN_FAR + 1; n < LEN(a); n++) if (ELEMENT(a, n) != HOLE) add_property(body_of(a), 2 * n + 1, ELEMENT(a, n), 0), ELEMENT(a, n) = HOLE;
   cut_thin(a, 8);
+}
+OUTLINE void thin_out(P a) { if (may_spread(a) && is_thin<V>(a, HOLE)) spread_elements(a); }
+// Before a store behind a gap. Narrow gaps add up, so an array that has to grow for one is counted. It needs some more elements to be dense again.
+INLINE B outgrows_by_gap(P a, u64 index) { return index >= EXTRA(a) >> 2 && index > LEN(a) && LEN(a) > 2 * MIN_FAR && HAS_PARTS; }
+// Whether the long arrays of the heap have so few holes, even with so many more, that speed matters more than their memory. It goes by samples.
+RARE UNSANITIZED B affords_holes(u64 more) {
+  // In bytes, since the last samples.
+  NO_ROOT i64 left;
+  if ((left -= 8 * more) >= 0) return true;
+  constexpr u64 samples = 128;
+  u64 step = i64_max(page_top - first_own_page, 1) * PAGE / samples;
+  left = tolerated_pages() * PAGE + (2 << 20) - 8 * more;
+  for (u64 n = 0; n < samples; n++)
+    if (u64 at = first_own_page * PAGE + n * step + (n * 0x9e3779b1 % step & -8); page_state[at / PAGE] == USED && !PAGE_OF(at)->size && state.pages[PAGE_OF(at)->head].bin == OF_VALUES)
+      left -= *(V*)at == HOLE ? step : 0;
+  return left >= 0;
+}
+RARE void spread_if_thin(P a) {
+  if (!may_spread(a) || is_sparse(a) || is_prebuilding || (!CHECKING && !STRESSING && affords_holes(LEN(a)))) return;
+  u64 count = 0, most = LEN(a) / SPARSE_COST;
+  for (u64 n = 0; n < LEN(a) && count < most; n++) count += ELEMENT(a, n) != HOLE;
+  if (count < most && (skipped_elements += LEN(a) / 2, is_far(LEN(a), MIN_FAR + 1, count + count / 4))) spread_elements(a);
 }
 // It stops at an element that cannot be deleted.
 static void set_length(P a, u64 length) {
@@ -1085,6 +1107,7 @@ static B put_element(P a, Key key, V value, u32 flags) {
   if (index == UINT32_MAX || shape_find(SHAPE(b), key) >= 0) return false;
   if (index >= LEN(a)) {
     if (TAG(a) != ARRAY_TAG || is_far_index(index, LEN(a))) spill(a);
+    else if (outgrows_by_gap(a, index)) spread_if_thin(a);
     if (is_sparse(a)) FAR_LENGTH(a) = f64_V(i64_max(dyn_length(a), index + 1)), gather_elements(a);
     if (SHAPE(b)->flags & SPILLED && index > LEN(a)) return false;
     if (index >= LEN(a)) resize(a, index + 1);
@@ -1888,10 +1911,15 @@ OUTLINE void set_computed(V v, V name, V value, B defines) {
       if (n < LEN(a)) return replace_at(DATA(a) + 8 * n, value);
       return list_takes(a, 1) ? (void)(ELEMENT(a, LEN(a)++) = value) : (void)refuse(REFUSED_ROOM, 0, 0);
     }
-  } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))))
+  } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))) && !outgrows_by_gap(V_P(v), n))
     return list_takes(V_P(v), n + 1 - LEN(V_P(v))) ? (resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value)) : (void)refuse(REFUSED_ROOM, 0, 0);
   else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && i64_V(n) == name && append_far(V_P(v), n, value)) return;
-  if (V_is_number(name) && UNLIKELY(is_plainly_sparse(v)) && !sparse_list_takes(V_P(v), V_i64(name))) return (void)refuse(REFUSED_ROOM, 0, 0);
+  if (V_is_number(name) && UNLIKELY(is_plainly_sparse(v))) {
+    P a = V_P(v);
+    u64 index = V_i64(name);
+    if (i64 n = i64_V(index) == name && index < 1 << 30 ? find_far(a, index) : -1; n >= 0 && !PROPERTIES(shape_of(a))[n].flags) return replace_at(R_P(body_of(a)->slots) + 8 * n, value);
+    if (!sparse_list_takes(a, index)) return (void)refuse(REFUSED_ROOM, 0, 0);
+  }
   if (V_is_number(name) && has_tag(v, OBJECT_TAG, OBJECT_TAG) && V_i64(name) == V_f64(name) && !dyn_state(v))
     if (i64 n = find_index(V_P(v), V_i64(name)); n >= 0) return replace_at(R_P(body_of(V_P(v))->slots) + 8 * n, value);
   Key atom = 0;

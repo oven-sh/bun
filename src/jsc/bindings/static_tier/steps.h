@@ -366,6 +366,9 @@ OUTLINE V next_of_view(V steps, V n) {
   if (V view = FIELD(steps, 0); is_tagged(view, I8_TAG, BYTES_TAG) && n < LEN(view) && FIELD(steps, 2) == i64_V((i64)n - 1) && *DATA(FIELD(steps, 1)) == 'v')
     return UNTYPED(V, &FIELD(steps, 2)) = i64_V(n), typed_get(V_P(view), n);
   if (V value = next_element(steps); value != HOLE) return value;
+  if (V list = FIELD(steps, STEPS_LIST); is_plainly_sparse(list) && BODY(steps)->proto == parts.index_prototype && *DATA(FIELD(steps, STEPS_KIND)) == 'v')
+    if (u64 at = V_i64(FIELD(steps, STEPS_INDEX)) + 1ul; at < (u64)dyn_length(V_P(list)))
+      if (V value = get_far(V_P(list), at); value != HOLE) return pass_element(steps), value;
   TAIL counted<next_counted>(steps, n);
 }
 RARE V next_of_detached(V view, V n) { return next_item(steps_of_view(view, n)); }

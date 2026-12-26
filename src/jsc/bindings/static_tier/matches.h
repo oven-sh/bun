@@ -33,15 +33,15 @@ OUTLINE V execute_named(SIX) {
 // More than this is added up, so that a long result is not in memory twice, and may be a rope.
 constexpr i64 MOST_BUFFERED = 4096, MOST_AT_ONCE = 512;
 // Calls it for the latest match, and converts the result.
-template<u32 frame> INLINE V replacement_by(V replacer, V s, const GroupNames& names) {
+template<u32 frame, B is_quiet> INLINE V replacement_by(V replacer, V s, const GroupNames& names) {
   release_region();
   V args[MAX_REPLACED_GROUPS + 3];
-  u32 count = latest_match.groups;
+  u32 count = matched_groups<is_quiet>();
   for (u32 n = 0; n < count; n++) {
-    const i32* range = latest_match.registers + 2 * n;
+    const i32* range = matched_ranges<is_quiet>() + 2 * n;
     args[n] = range[1] < 0 ? 0 : slice_of(s, range[0], range[1]);
   }
-  args[count] = f64_V(latest_match.registers[0]), args[count + 1] = s, args[count + 2] = UNLIKELY(names.shape) ? names.object([&](u32 n) { return args[n]; }) : 0;
+  args[count] = f64_V(matched_ranges<is_quiet>()[0]), args[count + 1] = s, args[count + 2] = UNLIKELY(names.shape) ? names.object([&](u32 n) { return args[n]; }) : 0;
   state.call = count + 2 + !!names.shape, state.arguments = args;
   V result = call_in_frame<frame, AS_ANNOUNCED>(replacer, 0, args[0], args[1], args[2], args[3]);
   if (UNLIKELY(*throwing) || LIKELY(is_text(result))) return result;
@@ -58,17 +58,17 @@ OUTLINE V with_buffered(V out, i64 begin, i64 at, V s, i64 from, i64 to, V piece
   return add_texts(add_texts(add_texts(out, P_V(buffered)), slice_of(s, from, to)), piece);
 }
 // As replaceMatches of runtime/regexp.js, from the latest match on. The replacer may use the buffer too, behind what is there.
-template<B is_all> INLINE P replaced_by_calls(V s, V re, V replacer) {
+template<B is_all, B is_quiet> INLINE P replaced_by_calls(V s, V re, V replacer) {
   B goes_on = flags_of_pattern(re) & IS_GLOBAL;
-  GroupNames names = UNLIKELY(traits_of(re) & HAS_NAMES) ? group_names(re) : GroupNames {};
+  GroupNames names = !is_quiet && UNLIKELY(traits_of(re) & HAS_NAMES) ? group_names(re) : GroupNames {};
   // The replacer may compile the pattern again.
   if (goes_on) re = copy_of_pattern(re);
   V out = P_V(EMPTY);
   for (i64 begin = text_begin(), at = begin, from = 0;;) {
-    i64 start = latest_match.registers[0], end = latest_match.registers[1];
-    V piece = replacement_by<is_all ? REPLACE_ALL_FRAME : REPLACE_FRAME>(replacer, s, names);
+    i64 start = matched_ranges<is_quiet>()[0], end = matched_ranges<is_quiet>()[1];
+    V piece = replacement_by<is_all ? REPLACE_ALL_FRAME : REPLACE_FRAME, is_quiet>(replacer, s, names);
     if (UNLIKELY(*throwing)) return text_reset(begin), nullptr;
-    if (!goes_on || !search(re, s, i64_max(end, start + 1), 0)) {
+    if (!goes_on || !search<is_quiet>(re, s, i64_max(end, start + 1), 0)) {
       if (!LEN(out) && at == begin && !from) return str_splice(V_P(s), start, end, V_P(piece));
       if (!LEN(out) && LEN(s) - from + LEN(piece) <= MOST_AT_ONCE)
         return text_end(begin, text_copy_range(text_replace(at, V_P(s), from, start, V_P(piece)), V_P(s), end, LEN(s)));
@@ -81,8 +81,8 @@ template<B is_all> INLINE P replaced_by_calls(V s, V re, V replacer) {
     from = end;
   }
 }
-template<B is_all> OUTLINE V replace_by_calls(SIX) {
-  P out = replaced_by_calls<is_all>(self, a, b);
+template<B is_all, B is_quiet> OUTLINE V replace_by_calls(SIX) {
+  P out = replaced_by_calls<is_all, is_quiet>(self, a, b);
   PROPAGATE;
   if (UNLIKELY(!out)) TAIL counted<too_long<V, V, V, V, V, V>>(f, self, a, b, c, d);
   return P_V(out);

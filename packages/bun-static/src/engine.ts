@@ -649,10 +649,15 @@ export function caveats({ open, text, isSigned, forEngine }: Snapshot): string[]
     text.own.has(/\.binding\("http_parser"\)\.HTTPParser = |\bHTTPParser\.prototype\.\w+ = /) &&
       text.own.has(/\.binding\("http_parser"\)|"(node:)?_http_common"/) &&
       "a change to HTTPParser does not reach the parsers of node:http",
-    // That is in system/external.js.
-    text.has(".followChannels(") &&
-      text.own.has(/\b(tls|http)\d*(\.default)?\.(TLSSocket|ClientRequest)\.prototype\.\w+ = /) &&
+    // That loads system/external.js.
+    text.has("load____external(") &&
+      text.own.has(
+        /\b(tls|http)\d*(\.default)?\.(TLSSocket|ClientRequest)\.prototype\.(?!(connect|emit|_start|onSocket) )\w+ = /,
+      ) &&
       "a change to the prototype of TLSSocket or ClientRequest does not hold for code from the disk",
+    text.has("load____external(") &&
+      text.own.has(/\bOutgoingMessage\d*\.prototype\.\w+ = /) &&
+      "a change to the prototype of OutgoingMessage does not hold for the requests of compiled code",
     isSigned && !forEngine.length && IGNORED_RULES,
   ].filter(text => typeof text === "string");
 }

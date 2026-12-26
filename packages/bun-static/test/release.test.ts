@@ -362,3 +362,20 @@ test.concurrent.skipIf(!hasTier || isASAN).each([OPEN, "--sealed"])(
   },
   600_000,
 );
+
+test.concurrent.skipIf(!hasTier).each([PARTS, OPEN])(
+  "a collection in beforeExit lets the program end, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-release", {
+      "main.mjs": `let [count, called] = [0, 0];
+        globalThis.registry = new FinalizationRegistry(() => called++);
+        registry.register(registry, 1);
+        for (let n = 0; n < 100 * process.argv.length; n++) registry.register({ n }, 1);
+        process.on("beforeExit", () => (++count < 100 ? Bun.gc(true) : process.exit()));
+        process.on("exit", () => console.log(count < 10, called > 0));`,
+    });
+    await build(cwd, "main.mjs", flag);
+    expect(await run(cwd, "./main")).toBe("true true\n");
+  },
+  600_000,
+);

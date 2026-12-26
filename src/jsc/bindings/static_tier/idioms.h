@@ -2,14 +2,16 @@
 // Built-ins of a sealed program whose result only goes to another one, and is never made. See src/parts/idioms.ts.
 
 // A literal pattern has a variable for its object, and a list from src/parts/link.ts. The last element of that passes for a number.
-enum { LITERAL_CODE = 2, LITERAL_MATCHER = 4 };
+enum { LITERAL_CODE = 2, LITERAL_MATCHER = 4, LITERAL_IS_QUIET = 6 };
 struct __attribute__((may_alias)) Matcher { u32 address; u16 groups; };
 INLINE Matcher matcher_of(V literal) { return *(Matcher*)(DATA(literal) + 8 * LITERAL_MATCHER); }
 INLINE B finds(V literal, V s) {
   u32 address = matcher_of(literal).address;
   return (LIKELY(address) ? generated<i64>(address, s, 0l, 0l) : re_search(V_P(ELEMENT(literal, LITERAL_CODE)), V_P(s), 0, false)) >= 0;
 }
+// For a literal whose matcher has no number of groups. So it is not compiled, or it is quiet.
 OUTLINE V test_with_object(SIX) {
+  if (LEN(self) > LITERAL_IS_QUIET && is_text(a)) return boolean(finds(self, a));
   self = has_shape(UNTYPED(V, b), shapes.regexp) ? UNTYPED(V, b) : pattern_counted(b, self);
   PROPAGATE;
   TAIL invoke_other<1>(f, self, a, 0, 0, 0);

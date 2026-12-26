@@ -1238,6 +1238,8 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
     pool().waiting.splice(pool().waiting.end(), pool().running, job->place);
     findThread(locker);
 }
+// As resume, by the thread that runs the job. Returns false if that is the loop, which has to go on with it.
+extern "C" bool Bun__StaticLoop__requeue(Job* job) { return isInPool && (Bun__StaticLoop__resume(job), true); }
 
 static void grantWishes()
 {

@@ -64,7 +64,10 @@ export function* entriesOfTables(
       yield ["SYSTEM_MODULES", name, id];
       modules.delete(name);
     }
-  for (const name of modules) yield ["MODULES", name, sources.standInOf(name)];
+  // See isLoadedLate in library.js.
+  const isLoadedLate = (name: string) =>
+    name.endsWith("_tls_wrap") && !text.own.has(/[=(]__module\("(node:)?_tls_wrap"/);
+  for (const name of modules) if (!isLoadedLate(name)) yield ["MODULES", name, sources.standInOf(name)];
   const stated = new Set(system && text.own.all(/=__module\("([^"]+)"/g));
   // Some have several names, as node:path.
   const objects = [...stated.intersection(modules)].map(name => sources.standInOf(name));

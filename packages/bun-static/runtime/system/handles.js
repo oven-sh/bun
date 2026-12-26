@@ -275,11 +275,14 @@ $provide("node_net_binding.bind.ts:doConnect", (handle, given) => {
   [handle.data, handle.handlers] = [options.data, options.socket];
   const isNew = options.fd === undefined;
   // What is only written to keeps its mode. If it blocks, nothing is left to lose at an exit.
-  const fd = isNew
-    ? $sys.socketConnect(options.hostname, options.unix ? -1 : options.port, options.localAddress, options.localPort)
-    : options.fdIsWriteOnly
-      ? options.fd
-      : adopt(options.fd);
+  let fd;
+  do
+    fd = isNew
+      ? $sys.socketConnect(options.hostname, options.unix ? -1 : options.port, options.localAddress, options.localPort)
+      : options.fdIsWriteOnly
+        ? options.fd
+        : adopt(options.fd);
+  while (isNew && $prelude.mayOpenAgain(fd));
   if (fd < 0) return (handle.onClose(fd === ENAMETOOLONG ? EINVAL : fd), STARTED);
   const channel = attach(handle, fd, isNew);
   if (options.fdIsWriteOnly) ((handle.isWriteOnly = true), (channel.watchesInPause = channel.drainsOnReset = false));

@@ -204,6 +204,7 @@ class StockLinker {
       ),
       image: image.save(),
       denied: [...words.denied],
+      showsMatches: mentions.lastMatch,
     };
     const code = {
       order: stock.order.filter(node => isReached[node]),

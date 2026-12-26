@@ -55,6 +55,7 @@ function linkedPattern(list) {
 }
 function patternAt(list) {
   const pattern = linkedPattern(list);
+  if (__mentions.lastMatch && pattern && list.length > 6) pattern.error = QUIET;
   return pattern ? regExpLiteral(pattern) : new RegExp(list[0], list[1]);
 }
 const template = (cooked, raw) =>
@@ -103,8 +104,20 @@ function finishPattern(pattern) {
 function searchSlowly(pattern, s, from, sticky) {
   "use shared";
   "use rare";
+  if (pattern.error === QUIET) return $c_re_search(pattern.code, s, from, +sticky);
   finishPattern(pattern);
-  return pattern.error ? searchInYarr(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
+  const at = pattern.error ? searchInYarr(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
+  if (__mentions.lastMatch && at >= 0) keepMatch(pattern, s);
+  return at;
+}
+/** The "error" of a pattern of the system library whose matches do not show in `RegExp.$1`. So the others need no further test. */
+const QUIET = "quiet";
+function noteCopy(re, copy) {
+  if (!__mentions.lastMatch || !$hasOwn(re, "$$pattern") || re.$$pattern.error !== QUIET) return;
+  const { source, code, names, groups, matcher } = re.$$pattern;
+  copy.$$pattern = new Pattern(textOnly(source), textOnly(copy.$$pattern.flags), code, names, groups | 0, matcher);
+  copy.$$pattern.error = QUIET;
+  preparePattern(copy);
 }
 /** builtins.h cannot look into a Pattern. */
 function preparePattern(re) {
@@ -113,7 +126,9 @@ function preparePattern(re) {
   const hasIndices = hasFlag(re.$$pattern, "d");
   const bits = (global ? 1 : 0) | (sticky ? 2 : 0) | (unicode ? 4 : 0) | (hasIndices ? 8 : 0) | (names ? 64 : 0);
   re.$$program = code;
-  re.$$traits = 2 ** 52 + (error === NOT_COMPILED ? 32 : error ? 16 : bits + 256 * matcher + 2 ** 40 * groups);
+  if (!error) re.$$traits = 2 ** 52 + (bits + 256 * matcher + 2 ** 40 * groups);
+  else if (error === QUIET) re.$$traits = 2 ** 52 + ((bits | 16 | 128) + 256 * matcher + 2 ** 40 * groups);
+  else re.$$traits = 2 ** 52 + (error === NOT_COMPILED ? 32 : 16);
 }
 /** For kept_patterns.h, which leaves an error to the constructor. */
 function patternToKeep(given, flags) {

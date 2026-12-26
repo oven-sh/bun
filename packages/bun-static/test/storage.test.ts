@@ -169,6 +169,76 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     );
   });
 
+  test("abandoned streams give up their descriptors when there are none left", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        import net from "node:net";
+        const cross = process.env.CODE ? require("node:vm").runInThisContext(process.env.CODE) : () => {};
+        const large = Buffer.alloc(3e6, "a");
+        fs.writeFileSync("large", large), fs.writeFileSync("small", "abc");
+        const fd = fs.openSync("large", "r+");
+        const answer = socket => void socket.end("HTTP/1.1 204 OK\\r\\nConnection: close\\r\\n\\r\\n");
+        using server = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data: answer } });
+        const { hostname, port } = server;
+        async function begin(target) {
+          const stream = Bun.file(target).stream();
+          const reader = stream.getReader();
+          const { length } = (await reader.read()).value;
+          return cross(stream), { reader, length };
+        }
+        async function finish({ reader, length }) {
+          for (let step; !(step = await reader.read()).done; ) length += step.value.length;
+          return length;
+        }
+        const calls = {
+          stream: async () => finish(await begin("large")),
+          duplicate: async () => finish(await begin(fd)),
+          readSync: () => fs.readFileSync("small", "utf8"),
+          listSync: () => fs.readdirSync(".").length,
+          read: () => Bun.file("small").text(),
+          match: async () => (await Promise.all([/(q)/.test("q"), fs.promises.readFile("small"), RegExp.$1])).join(),
+          append: async () => (await fs.promises.appendFile("out", large), fs.statSync("out").size),
+          async overtaken() {
+            const written = Bun.write("out", large.subarray(1));
+            for (let n = 0; n < 500 && fs.statSync("out").size !== large.length - 1; n++) Bun.sleepSync(10);
+            fs.writeFileSync("out", "newer");
+            return await written, fs.statSync("out").size;
+          },
+          write: () => Bun.write("out", "ab"),
+          copy: () => Bun.write("out", Bun.file("small")),
+          writer: () => Bun.file("out").writer().end(),
+          glob: () => [...new Bun.Glob("s*").scanSync()].join(),
+          spawn: () => Bun.spawnSync(["/bin/sh", "-c", "exit 7"]).exitCode,
+          fetch: async () => (await fetch("http://" + hostname + ":" + port)).status,
+          connect: async () => (await Bun.connect({ hostname, port, socket: { data() {} } })).unref(),
+          net: () => new Promise((resolve, reject) => void net.connect(port, hostname, resolve).on("error", reject).unref()),
+        };
+        const inUse = await begin("large");
+        await Bun.write("/dev/null", large);
+        for (const name in calls) {
+          const [streams, rest] = [[], []];
+          while (streams.length < 100) streams.push(await begin("large"));
+          try {
+            for (;;) rest.push(Bun.listen({ hostname, port: 0, socket: { data() {} } }));
+          } catch {}
+          streams.length = 0;
+          console.log(name, await calls[name]());
+          for (const listener of rest) listener.stop();
+        }
+        console.log(await finish(inUse));
+        process.exit();`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const stdout =
+      "stream 3000000\nduplicate 3000000\nreadSync abc\nlistSync 2\nread abc\nmatch true,abc,q\n" +
+      "append 3000000\novertaken 5\nwrite 2\ncopy 3\nwriter 0\nglob small\nspawn 7\n" +
+      "fetch 204\nconnect undefined\nnet undefined\n3000000\n";
+    const cmd = ["/bin/sh", "-c", 'ulimit -n 160; exec "$0"', output];
+    for (const variables of [{}, { CODE: "x => typeof x" }])
+      expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
   test("a form's file without a name has none in the engine", async () => {
     await expectOutput(
       `const form = new FormData();
@@ -190,6 +260,44 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     const stderr = expect.stringContaining("does not see a new element of Array.prototype");
     expect(await run([output], { INDEX: "1" })).toMatchObject({ stderr, exitCode: 0 });
     expect(await run([output], { INDEX: "2" })).toMatchObject({ stderr: "", exitCode: 0 });
+  });
+
+  test("a pipe's bytes move only once if there is no descriptor to wait with", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        const { WAY } = process.env;
+        const { O_RDWR, O_WRONLY, O_NONBLOCK } = fs.constants;
+        const isRead = WAY !== "many";
+        Bun.spawnSync(["mkfifo", "pipe"]);
+        const script = "(for n in 1 2 3 4 5; do sleep 0.1; head -c 4096; done; cat) < pipe | wc -c";
+        const child = isRead && Bun.spawn(["/bin/sh", "-c", script], { stdout: "inherit" });
+        await Bun.write("/dev/null", Buffer.alloc(3e6));
+        const mode = isRead ? O_WRONLY : O_RDWR;
+        const all = [fs.openSync("pipe", mode), fs.openSync("pipe", mode | O_NONBLOCK)];
+        const write = () => Bun.write(Bun.file(all[1]), Buffer.alloc(1e6));
+        const first = WAY === "second" && write();
+        if (first) await Bun.sleep(50);
+        try {
+          for (;;) all.push(fs.openSync("/dev/null"));
+        } catch {}
+        if (!isRead) {
+          for (let n = 0; n < 40; n++) write();
+          await Bun.sleep(200);
+          // There is still a thread for this.
+          await new Promise(resolve => fs.fsync(all[2], resolve));
+          console.log("synced"), process.exit();
+        }
+        console.log(await write());
+        await first;
+        all.forEach(fd => fs.closeSync(fd));
+        await child.exited;`,
+    });
+    const output = `${directory}/main`;
+    await build(`${output}.mjs`, output);
+    const cmd = ["/bin/sh", "-c", 'ulimit -n 160; exec "$0"', output];
+    expect(await Promise.all(["many", "write", "second"].map(WAY => run(cmd, { WAY })))).toMatchObject(
+      ["synced\n", "1000000\n1000000\n", "1000000\n2000000\n"].map(stdout => ({ stdout, stderr: "", exitCode: 0 })),
+    );
   });
 
   test("both tiers remember the same size of a Bun.file", async () => {

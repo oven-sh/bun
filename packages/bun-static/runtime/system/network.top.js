@@ -42,8 +42,13 @@ var $wantedMirrors;
 /** The exports of mirrors.js. */
 var $mirrors;
 function $mirror(path, o, keys, first, load) {
-  $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
+  if (keys.includes(",emit")) first.emit = o.emit;
+  $mirrored = { path, o, keys, first, load, copy: undefined, replaced: undefined, earlier: $mirrored };
   if ($wantedMirrors) $startMirrors($wantedMirrors);
+}
+/** The members that such an object began with. */
+function $firstMembers(path) {
+  for (let it = $mirrored; ; it = it.earlier) if (it.path === path) return it.first;
 }
 function $startMirrors(wanted) {
   $wantedMirrors = wanted;
@@ -59,8 +64,19 @@ function $isAccepted(module, prototype) {
   for (let it = $accepted; it; it = it.earlier) if (it.module === module) return it.prototype === prototype;
   return false;
 }
+/** Whether an object is of a subclass of the engine's version of a class, and need not be the engine's itself. */
+function $extendsOtherVersion(o, key) {
+  while ($isObject(o) && !$prelude.isHost(o)) o = Object.getPrototypeOf(o);
+  return $isObject(o) && (o === $inEngine(key).prototype || $prelude.engine("instanceof", o, $inEngine(key)));
+}
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
+  if (path === "channels") return void $optional("./followers");
+  if (path === "input")
+    return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
+  if (path === "methods") return $mirrors.METHODS;
+  if (path === "replaced") return $mirrors?.replacedMethods(key);
+  if (path === "compares") return !!$optional("./identity") && !!$mirrors;
   if (d && "prototype" in d) return $isAccepted(path, d.prototype);
   if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
   // A program may only have "fetch".

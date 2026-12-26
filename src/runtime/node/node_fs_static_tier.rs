@@ -26,6 +26,7 @@ use crate::webcore::encoding::to_bun_string;
 unsafe extern "C" {
     safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
     fn Bun__StaticLoop__resume(job: *mut c_void);
+    fn Bun__StaticLoop__requeue(job: *mut c_void) -> bool;
     fn Bun__StaticLoop__watch(job: *mut c_void, fd: i32, writes: bool) -> i32;
     safe fn Bun__StaticFiles__worksForServer() -> bool;
     fn Bun__StaticFiles__readExactly(
@@ -250,14 +251,20 @@ unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut
     static POLLER: LazyPoller<Parked> = LazyPoller::new();
     // SAFETY: it is this thread's until it is parked.
     let it = unsafe { &mut *suspended };
+    let writes = matches!(it.progress, Progress::Written(_));
     match POLLER.admit(&it.parking, &it.wait) {
         Ok(poller) => {
             poller.park(Parked { suspended, job });
             return true;
         }
+        // `write_blob` keeps trying, and the other jobs get their turns in between.
+        Err(error) if writes && lacks_descriptor(&error) => {
+            it.outcome = Err(error);
+            // SAFETY: the job is suspended, and this thread is done with it if the result is true.
+            return unsafe { Bun__StaticLoop__requeue(job) };
+        }
         Err(error) if error.syscall != sys::Tag::pthread_create => it.outcome = Err(error),
         Err(_) => {
-            let writes = matches!(it.progress, Progress::Written(_));
             // SAFETY: the job is suspended, and this thread is done with it unless there is an error.
             match unsafe { Bun__StaticLoop__watch(job, it.wait.fd().native(), writes) } {
                 0 => return true,
@@ -268,14 +275,23 @@ unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut
     false
 }
 
-fn wait_for_room(fd: Fd) {
+fn lacks_descriptor(error: &sys::Error) -> bool {
+    matches!(error.get_errno(), E::EMFILE | E::ENFILE)
+}
+
+fn has_room_within(fd: Fd, milliseconds: i32) -> bool {
     let mut asked = libc::pollfd {
         fd: fd.native(),
         events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: there is one of them.
-    while sys::get_errno(unsafe { libc::poll(&raw mut asked, 1, -1) }) == E::EINTR {}
+    while sys::get_errno(unsafe { libc::poll(&raw mut asked, 1, milliseconds) }) == E::EINTR {}
+    asked.revents != 0
+}
+
+fn wait_for_room(fd: Fd) {
+    has_room_within(fd, -1);
 }
 
 /// For this, the commonest read of a pipe, plain reads give what `read_blob` does with less time and memory.
@@ -409,10 +425,18 @@ fn write_blob(
         && let Progress::Written(count) = it.progress
     {
         let wait = match it.outcome {
-            // Another write waits for the same descriptor.
-            Err(error) if error.get_errno() == E::EEXIST => {
-                let own = sys::File::from_fd(sys::dup_at_least(it.wait.fd(), 3)?);
-                FdWait::new(Interest::Writable, JobFd::opened(own))
+            // Another write waits for the same descriptor, or there is none for the poller.
+            Err(error) if error.get_errno() == E::EEXIST || lacks_descriptor(&error) => {
+                if !lacks_descriptor(&error)
+                    && let Ok(own) = sys::dup_at_least(it.wait.fd(), 3)
+                {
+                    FdWait::new(Interest::Writable, JobFd::opened(sys::File::from_fd(own)))
+                } else if has_room_within(it.wait.fd(), 10) {
+                    it.wait
+                } else {
+                    Suspended::put(it.wait, Progress::Written(count));
+                    return Ok(());
+                }
             }
             // The next write finds out what is wrong with a socket.
             Err(error) if error.errno == 0 => it.wait,

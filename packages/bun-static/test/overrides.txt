@@ -192,6 +192,7 @@ newPromise open/library.js prelude.js
 newTimer loop.js open/system.js
 noteAbsent open/objects.js open/requests.js
 noteContext loop.js open/host.js open/system.js
+noteCopy open/parts.js open/patterns.js
 noteFollower open/parts.js open/traces.js
 noteLateHandler open/library.js open/system.js
 noteNativeRejection open/traces.js prelude.js

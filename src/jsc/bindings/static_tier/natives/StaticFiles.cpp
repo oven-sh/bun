@@ -49,6 +49,7 @@ struct Reply {
     void (*adoptDescriptor)(List*, int) = [](List* to, int fd) { to->emplace_back(static_cast<double>(fd)); };
 };
 extern "C" int Bun__StaticFiles__call(Request&, const Reply&);
+extern "C" void** Bun__StaticLoop__suspended();
 
 static bool isDescriptor(const Argument& file) { return file.text.isNull() && !file.bytes.data(); }
 static void prepare(const Argument& file)
@@ -124,9 +125,12 @@ static Value fileJob(std::string name, Argument file, Argument other, double a, 
     Request request { { name.data(), name.size() }, { path.data(), path.size() }, { (detour.room.empty() ? bytes : detour.room).data(), bytes.size() }, { a, b, c, d }, isDescriptor(file) ? file.as<int>() : -1 };
     List list;
     list.reserve(20);
+    // One that goes on after a wait has moved bytes, and must not start over.
+    void** suspended = Bun__StaticLoop__suspended();
+    bool hasBegun = suspended && *suspended;
     int error = Bun__StaticFiles__call(request, { &list });
     // Bun raises the limit when the engine starts. Another thread may just have done so.
-    if (rlimit limit; error == -EMFILE && !getrlimit(RLIMIT_NOFILE, &limit)) {
+    if (rlimit limit; error == -EMFILE && !hasBegun && !getrlimit(RLIMIT_NOFILE, &limit)) {
         bool isRaised = std::exchange(limit.rlim_cur, limit.rlim_max) < limit.rlim_max && !setrlimit(RLIMIT_NOFILE, &limit);
         // A copy of a tree would find its own files.
         bool triesAgain = isRaised || name != "cp";

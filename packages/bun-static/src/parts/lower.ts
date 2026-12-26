@@ -36,6 +36,7 @@ import {
 } from "../scope";
 import type { Snapshot } from "../snapshot";
 import { reversePostorder, type RegBlock, type RegInstr } from "../ssa";
+import { QUIET } from "../patterns";
 import { OWN_BODY, SYSTEM_BODY } from "../system";
 import { mayBeDeclared, type Struct } from "./annotations";
 import { breachIn } from "./breaches";
@@ -198,17 +199,24 @@ export interface Part {
 const MAX_JOINED_SUMS = 11;
 
 const [OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES] = [0, 1, 2];
-/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
-function readerOf(fn: Fn, { isSystem, outline }: Part) {
+/** The statement of the top level that it is in, and its name. */
+function topOf(fn: Fn): [Node, string] {
   let top = fn.node;
   while (top.parent?.parent) top = top.parent;
-  const name: string = (top.id ?? top.declarations?.[0].id)?.name ?? "";
+  return [top, (top.id ?? top.declarations?.[0].id)?.name ?? ""];
+}
+/** For such a name in the system library: whether it is not a module of src/js. */
+const standsForNative = (name: string) =>
+  !name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support";
+/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
+function readerOf(fn: Fn, { isSystem, outline }: Part) {
+  const [top, name] = topOf(fn);
   if (name.endsWith("ForCaller") || fn.node.id?.name.endsWith("ForCaller")) return OF_PROGRAM;
   if (!isSystem) {
     const isOfLoader = name.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
     return isOfLoader ? FOR_NATIVE : OF_PROGRAM;
   }
-  if (!name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support") return FOR_NATIVE;
+  if (standsForNative(name)) return FOR_NATIVE;
   // A module loads later than in Bun, so what it keeps then has to be the original.
   return fn.node === top || name.endsWith("primordials") ? FOR_NATIVE : OF_BUNS_MODULES;
 }
@@ -1230,7 +1238,8 @@ export class PartLowering extends OpenLowering {
       );
     }
     if (n.regex) {
-      const name = `${n.regex.flags}/${n.regex.pattern}`;
+      const isQuiet = this.part.isSystem && standsForNative(topOf(this.fn)[1]);
+      const name = `${isQuiet ? QUIET : ""}${n.regex.flags}/${n.regex.pattern}`;
       const { object, property, computed, parent: call } = n.parent ?? {};
       const isMatched = object === n && !computed && call?.callee === n.parent && /^(test|exec)$/.test(property.name);
       return this.runtime(

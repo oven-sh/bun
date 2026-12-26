@@ -134,7 +134,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     [`require("node:diagnostics_channel").subscribe("console.log", () => {});`, "publishes nothing"],
     [`require("node:diagnostics_channel").tracingChannel("module.require").subscribe({});`, "publishes nothing"],
     [`process.binding("http_parser").HTTPParser = class {};`, "a change to HTTPParser"],
-    [`import tls from "node:tls"; tls.TLSSocket.prototype.connect = null; require(process.argv[2]);`, "does not hold"],
+    [`import tls from "node:tls"; tls.TLSSocket.prototype._final = null; require(process.argv[2]);`, "does not hold"],
   ])("the build warns of %s", async (text, warning) => {
     using directory = tempDir("bun-static-found", { "main.js": text });
     const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];

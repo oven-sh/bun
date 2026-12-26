@@ -6,7 +6,7 @@ import { FrameTable, linkProcedures, NO_TAIL_CALL, SHORTCUT_FRAMES } from "../fr
 import { Address, hashOf, HOLE } from "../image";
 import { ACCESSOR, IMMORTAL, INFO, KIND, LAZY, PERMANENT, READ_ONLY, ShapedImage, TAG, UNLISTED } from "../open/image";
 import type { Origins } from "../origins";
-import { hashOfPattern, withSharedSets } from "../patterns";
+import { hashOfPattern, QUIET, withSharedSets } from "../patterns";
 import { placeAt } from "../places";
 import { FUNCTIONS, PART_LINKS, RUNTIME } from "../runtime";
 import { HIDDEN } from "../scope";
@@ -535,6 +535,7 @@ export class Linker {
         if (view) image.holdsNumbers(view, 4);
         if (view && isUsed) this.#codes.set(code, view + 8);
         const groups = names && listOf(Array.from(names, (name, n) => (n in names ? name : HOLE)));
+        const isQuiet = name.startsWith(QUIET) && this.prelude.showsMatches;
         const list = listOf([
           source,
           flags,
@@ -542,10 +543,11 @@ export class Linker {
           groups && new Address(groups),
           0,
           code?.[0] ?? 0,
+          ...(isQuiet ? [true] : []),
         ]);
         // See static_tier/idioms.h.
         const matcher = new Uint32Array(image.slice(list + 8, list + 12).buffer)[0] + 32;
-        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code?.[0] ?? 0));
+        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code && !isQuiet ? code[0] : 0));
         if (isUsed) this.#literals.set(code!, matcher);
         return list;
       },

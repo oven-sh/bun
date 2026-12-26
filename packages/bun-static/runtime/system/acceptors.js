@@ -18,6 +18,7 @@ class Acceptor {
       for (let n = 0; n < MAX_BATCH && this.#watch && $prelude.shedLoad() === sheddings; n++) {
         const accepted = $sys.socketAccept(fd);
         if (accepted === EAGAIN || accepted === ECONNABORTED) return;
+        if ($prelude.mayOpenAgain(accepted)) continue;
         // Without a descriptor to spare, it would stay readable.
         if (accepted < 0) return (this.#watch.want(0), setTimeout(() => this.#watch?.want(READABLE), 100));
         const context = $sys.context();

@@ -33,12 +33,15 @@ function follow(it) {
     const isSame = d ? had && d.writable && Object.is(d.value, first[key]) : !had || o[key] === first[key];
     if (!isSame) tell(it, key, ownMember(o, key));
   }
+  if (isOfClients(path) && ($optional("./identity") || replacedMethods(path))) expectRefusals();
 }
+const isShared = ({ keys }, key) => !keys || `,${keys},`.includes(`,${key},`);
 /** It is about to be made, and may leave out fields. */
 $prelude.hooks.changeMirrored = (path, key, d) => {
   const it = followed[path];
-  it.copy = undefined;
-  if (it === following || typeof key !== "string" || (it.keys && !`,${it.keys},`.includes(`,${key},`))) return;
+  it.copy = it.replaced = undefined;
+  if (it === following || typeof key !== "string") return;
+  if (!isShared(it, key)) return void (isOfClients(path) && changeUnshared(it, key, d?.value));
   const sample = { __proto__: null };
   if (Object.hasOwn(it.o, key)) Reflect.defineProperty(sample, key, ownMember(it.o, key));
   d ? Reflect.defineProperty(sample, key, d) : Reflect.deleteProperty(sample, key);
@@ -83,4 +86,43 @@ const ownMethodFor = (path, key, self) => isOwn(path, self) && followed[path].fi
 const otherMethodFor = (path, key, self) =>
   followed[path] && !isOwn(path, self) && $prelude.engine("methodFor", path, key, self);
 
-module.exports = { follow, take, toSpread, ownMethodFor, otherMethodFor };
+/** Those of Bun. Any other key replaces nothing. */
+const METHODS = $data.methodsOfClients;
+/** The keys of a prototype that are not kept the same, and that have a function which is not the library's. */
+function replacedMethods(path) {
+  const it = followed[path];
+  function isReplaced(key) {
+    const d = ownMember(it.o, key);
+    const f = d.value ?? d.get;
+    if (typeof f !== "function" || isShared(it, key) || !METHODS.includes(` ${key} `)) return false;
+    return !$prelude.isOfLibrary(f) || /^(bound|deprecated)\b/.test(ownMember(f, "name")?.value);
+  }
+  return it && (it.replaced ??= Object.getOwnPropertyNames(it.o).filter(isReplaced).join(" "));
+}
+const isOfClients = path => path.endsWith("Socket.prototype") || path.endsWith("Request.prototype");
+function changeUnshared({ path, o }, key, value) {
+  const old = ownMember(o, key)?.value;
+  const isOfProgram = typeof old === "function" && !$prelude.isOfLibrary(old) && !$prelude.isHost(old);
+  // The engine's code has not seen that one, and so will not call it.
+  if (isOfProgram && $prelude.isHost(value) && METHODS.includes(` ${key} `) && key in Object.getPrototypeOf(o))
+    $prelude.engine("warnOfLostHook", path, key);
+  expectRefusals();
+}
+let expectsRefusals = false;
+const expectRefusals = () => expectsRefusals || ((expectsRefusals = true), $prelude.engine("expectRefusals"));
+/** See refusalOfClient in engine.js. */
+function checkClient() {
+  const refusal = $prelude.engineRunsScripts() && $prelude.engine("refusalOfClient", true);
+  if (refusal) throw new Error(refusal);
+}
+
+module.exports = {
+  follow,
+  take,
+  toSpread,
+  ownMethodFor,
+  otherMethodFor,
+  replacedMethods,
+  checkClient,
+  METHODS,
+};

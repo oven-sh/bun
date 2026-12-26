@@ -23,6 +23,8 @@
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
+ * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
+ * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
@@ -167,7 +169,8 @@ function pairVersion(path) {
   if (suppliedPath(holder, key) !== undefined || $c_dyn_flags(holder, key) < 0) return;
   if (steps.length > 2 || path.includes(":")) return;
   // The tiers have one of each of these, or it is no member until there is a parent.
-  if (/^_?(std\w+|env|argv|channel|moduleLoadList|preload_modules)$/.test(key)) return;
+  const name = key.startsWith("_") ? key.slice(1) : key;
+  if (name.startsWith("std") || " env argv channel moduleLoadList preload_modules ".includes(` ${name} `)) return;
   try {
     const o = SYSTEM_HOOKS.supply(path).value;
     if (
@@ -1639,8 +1642,9 @@ const SYSTEM = {
   original: path => ORIGINALS[path] ?? engine("original", path),
   /** One of OPERATIONS in engine.js. */
   engine: (...args) => engine(...args),
-  beginSetup: () => (beginSetup(), void making++),
-  endSetup: () => (making--, $c_end_setup()),
+  /** A module loads later than in Bun, so what it matches then must not show in `RegExp.$1`. The result is for "endSetup". */
+  beginSetup: () => (beginSetup(), making++, __mentions.lastMatch ? $c_dyn_save_match() : undefined),
+  endSetup: match => (making--, __mentions.lastMatch && $c_dyn_restore_match(match), $c_end_setup()),
   beginMaking: () => void making++,
   endMaking: () => void making--,
   engineLeads: () => engineLeads,
@@ -1698,6 +1702,7 @@ const SYSTEM = {
   /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
+  isOfLibrary: o => isOfLibrary(o),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */
@@ -1884,4 +1889,7 @@ const SYSTEM = {
     const token = $any({ release, onlyFrees });
     return ($push(tokens, token), token);
   },
+  releaseUnused: isForced => void releaseUnused(!!isForced),
+  /** Whether the result is EMFILE, and there is now room for another try. It runs no code of the program. */
+  mayOpenAgain: result => result === -24 && !!SYSTEM_HOOKS.closeAbandoned?.(),
 };

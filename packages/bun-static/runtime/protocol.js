@@ -144,20 +144,25 @@ const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
  * With "isOriginal", the value is the one that the tier itself began with.
  */
 const MIRRORED = `net: connect createConnection
-net.Socket.prototype: connect
+net.Socket.prototype: connect emit
 net.Server.prototype: listen
 tls: connect createSecureContext checkServerIdentity
-http: request get ClientRequest
-https: request get globalAgent
+tls.TLSSocket.prototype: connect emit _start
+http: request get ClientRequest Agent
+http.ClientRequest.prototype: onSocket emit
+https: request get globalAgent Agent
 _http_agent: globalAgent
 _http_agent.Agent: defaultMaxSockets
 _http_agent.Agent.prototype https.Agent.prototype: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket
 _http_agent.globalAgent https.globalAgent: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket \
-options defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
+options protocol defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
 _http_agent.globalAgent.options https.globalAgent.options:
 http2: connect
 dgram: createSocket
 dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
+/** The pattern of system/identity.js. */
+const COMPARES_TLS_SOCKET =
+  "\\bTLSSocket\\b((?<=\\bconstructor\\s*[!=]==?\\s*([^\\s;,]{1,60}\\.)?TLSSocket)|\\s*[!=]==?\\s*[\\w$.?]*\\.constructor\\b|\\.prototype(\\.isPrototypeOf\\b|\\s*[!=]=|(?![\\w.[])(?<=([!=]=\\s*|isPrototypeOf\\.call\\()([^\\s;,]{1,60}\\.)?TLSSocket\\.prototype)))";
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };
 /** The key of the private symbol under which a function has the names of its results. */

@@ -261,12 +261,56 @@ class Range {
 
 /** For fileTry. Bun reads the pieces of a stream on the loop too. */
 const EVEN_IN_SERVERS = 64;
-const closer = fd => () => $sys.fileCall("close", fd);
+/** How many descriptors streams have, and those of streams that have been collected. */
+let openFiles = 0;
+const abandoned = [];
+const closeFile = fd => void (openFiles--, $sys.fileCall("close", fd));
+const closeOne = () => abandoned.length && closeFile(abandoned.pop());
+const closer = fd => () => (abandoned.push(fd), $prelude.soon(closeOne));
+const MIN_OPEN_FILES = 8;
+// A program may be at its limit for good. Each descriptor that is found pays for a millisecond of collecting.
+// The rest is paid for by waiting so many times as long, and much longer each time. The first milliseconds of that are left out.
+const [CREDIT, FIRST_FACTOR] = [2000, 64];
+let [paidBy, factor] = [0, FIRST_FACTOR];
+$prelude.hooks.closeAbandoned = () => {
+  const start = $prelude.clock(1);
+  if (!abandoned.length && openFiles >= MIN_OPEN_FILES && paidBy <= start + CREDIT) {
+    $prelude.releaseUnused(false);
+    if (4 * abandoned.length < openFiles) {
+      // An owner that has crossed is in a cycle through both heaps, and too light to bring on their collection.
+      if ($prelude.engineLeads()) $prelude.engine("collect");
+      $prelude.releaseUnused(true);
+    }
+    const debt = $prelude.clock(1) - start - (abandoned.length < MIN_OPEN_FILES ? 0 : abandoned.length);
+    [paidBy, factor] = debt < 0 ? [0, FIRST_FACTOR] : [Math.max(paidBy, start) + factor * debt, 8 * factor];
+  }
+  const hasAny = abandoned.length > 0;
+  while (abandoned.length) closeOne();
+  return hasAny;
+};
+// The starts of names. A pattern would change RegExp.$1 of the program.
+const OPENS_ONE = "open readFile readPart readdir writeFile writeBlob appendFile appendBlob realpath glob".split(" ");
+const OPENS_TWO = ["copy", "cp"];
+/** Since the last stream was opened. */
+let hasHadRoom = false;
+$prelude.hooks.makeRoomFor = name => {
+  if (hasHadRoom || openFiles < MIN_OPEN_FILES) return;
+  const fits = start => name.startsWith(start);
+  const count = OPENS_ONE.some(fits) ? 1 : OPENS_TWO.some(fits) ? 2 : 0;
+  if (!count || (hasHadRoom = $sys.hasFreeDescriptors(2))) return;
+  const first = $sys.fileDuplicate(2);
+  const last = count > 1 ? $sys.fileDuplicate(2) : first;
+  if (first >= 0) $sys.closeDescriptor(first);
+  if (last >= 0 && last !== first) $sys.closeDescriptor(last);
+  $prelude.mayOpenAgain(last);
+};
 /** The pieces of a regular file, from a descriptor that it closes. */
 function piecesOfFile(fd, size, at, limit) {
   const guard = $prelude.whenUnused(closer(fd));
+  // Its release takes care of the turn itself.
+  ((guard.onlyFrees = true), (hasHadRoom = false), openFiles++);
   let reading, undelivered;
-  const release = () => (guard.release = void guard.release?.());
+  const release = () => (guard.release &&= closeFile(fd));
   function close() {
     // Most reads are done at once, and only delivered later. By then a server may have dropped thousands of such streams.
     if (!$prelude.hooks.someJobHas?.(x => x === fd, 256)) (release(), $sys.freeBytes(undelivered));
@@ -365,6 +409,7 @@ class FileFeed {
     const { target } = this;
     const fd =
       this.#fd ?? (typeof target === "number" ? $sys.fileDuplicate(target) : binding.openSync(target, WITHOUT_WAITING));
+    if ($prelude.mayOpenAgain(fd)) return this.takeDescriptor();
     if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "dup"), { fd: target });
     return fd;
   }

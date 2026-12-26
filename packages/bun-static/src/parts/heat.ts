@@ -264,5 +264,6 @@ export function heatOf(flow: Flow) {
   const runsOnce = lowering.runsOnce(lowering.fn);
   const isHot = grades.some(grade => grade >= GRADE.hot) && (!runsOnce || scripts.has(id));
   // Each start runs the top level of every part, but perhaps few of the modules that are wrapped in it.
-  return { grades, isHot, turn: id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1] };
+  const turn = id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1];
+  return { grades, isHot, turn, isAllBusy: !limits.busy };
 }

@@ -215,6 +215,8 @@ export interface Surroundings {
   grades?: Uint8Array;
   /** With a profile, what those two would be without it. A profile shows what runs often, but not that the rest never will. */
   floor?: { isHot: boolean; grades?: Uint8Array };
+  /** The program is so short that each hot block is busy. */
+  isAllBusy?: boolean;
   /** Count how often each block runs. */
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
@@ -1106,7 +1108,8 @@ export class PartEmitter {
   }
   /** Of a hot block without a profile. */
   get #repeats() {
-    return this.#isInLoop || this.#isBusy(this.#block) || isInAnyLoop(this.flow, this.#block);
+    if (this.#isInLoop || this.#isBusy(this.#block)) return true;
+    return !!this.around.isAllBusy && isInAnyLoop(this.flow, this.#block);
   }
   #tryStretch(position: number) {
     const [{ flow }, block] = [this, this.#block];
@@ -1515,8 +1518,8 @@ export class PartEmitter {
   /** How the instances of its class begin, if the constructor of its base cannot tell. */
   #startOfHeir({ classes, adders }: Virtual) {
     const [first] = adders;
-    if (!first || classes.length < 2 || this.around.profile) return;
-    const start = this.around.forecast?.startOf(classes[0], [...adders.keys()]);
+    if (!first || classes.length < 2) return;
+    const start = this.#at(first[1], [], () => this.#forecast?.startOf(classes[0], [...adders.keys()]));
     const usual = start && this.#at(first[1], [], () => this.#factsOf(this.#instr, first[0]));
     if (start && usual?.shape !== start.shape) return { ...start, slot: ABSENT };
   }
@@ -4877,7 +4880,10 @@ export class PartEmitter {
     if (this.#rarely || records || CENSUS || without.includes("cells")) return false;
     // Each program would pay for that with 130 KB.
     if (this.flow.lowering.part.isSystem) return false;
-    return this.around.profile ? this.#count >= HOT : this.#isHot && (!!this.#stretch || this.#repeats);
+    if (this.#profile) return this.#count >= HOT;
+    // A large program has thousands of such places, and most of them hardly run.
+    const isLikely = this.around.isAllBusy ? this.#repeats : this.#isInLoop && this.#isBusy(this.#block);
+    return this.#isHot && (!!this.#stretch || isLikely);
   }
   get #allocator(): Allocator {
     const place = this.#places.ofKey("%heap");

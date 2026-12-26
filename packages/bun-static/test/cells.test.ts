@@ -27,7 +27,7 @@ const MAKERS = {
   }`,
   "instances of classes": `class Pair { constructor(a, b) { this.a = a; this.b = b; } }
     class Triple extends Pair { c = [3]; }
-    class Late { constructor(a) { const b = Array.from({ length: 20 }, () => [a]).pop(); this.a = a; this.b = b; } }
+    class Late { constructor(a) { if (a.endsWith("000")) Reflect.set(this, "first", 1); const b = [a]; this.a = a; this.b = b; } }
     class Shown { constructor(a) { if (a % 5 === 0) this.first = 1; this.a = a; this.b = a; } }
     function make(n) {
       if (n === 3e4) Object.defineProperty(Pair.prototype, "b", { set(b) { this.other = b; } });

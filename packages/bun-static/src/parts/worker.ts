@@ -581,6 +581,7 @@ function emit(key: number, order: string, isDraft: boolean) {
           isHot: heat?.isHot ?? (setup.isSmall && !part.isSystem && !profile && !flow.lowering.runsOnce(fn)),
           grades: heat?.grades,
           floor: hasFloor ? (guess ?? { isHot: false }) : undefined,
+          isAllBusy: guess?.isAllBusy,
         },
         depth,
       );

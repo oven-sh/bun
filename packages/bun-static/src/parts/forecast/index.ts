@@ -6,7 +6,7 @@ import type { Flow } from "../flow";
 import type { IrInstr } from "../ir";
 import { VIEWS } from "../numbers";
 import { FIRST_FUNCTION } from "../outline";
-import { heatOf, KINDS, originOf, type Prediction } from "../predict";
+import { heatOf, KINDS, originOf, type Origin, type Prediction } from "../predict";
 import { OF_LIST, OF_OTHER, type Facts } from "../profile";
 import { SEEN } from "../seen";
 import { forgetCallees, kindOfHolder, targetOf } from "./callees";
@@ -78,6 +78,12 @@ export const forecast = {
     const prediction = predictionFor(flow, read);
     if (!prediction?.receivers.length) return false;
     return !areInstances(layoutsAt(flow.code.id, (read as IrInstr).index, prediction));
+  },
+  /** Likewise. */
+  seemsNoArray(flow: Flow, read: RegInstr) {
+    const isArray = ({ kind, name }: Origin) => kind === "builtin" && name === "Array";
+    const receivers = predictionFor(flow, read)?.receivers ?? [];
+    return receivers.reduce((lead, [n, share]) => lead + (isArray(originOf(n)) ? share : -share), 0) < 0;
   },
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {

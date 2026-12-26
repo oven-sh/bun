@@ -135,4 +135,23 @@ describe.concurrent.skipIf(!hasTier)("a guess does not get in the way", () => {
     expect(within("ofTable")).toContain("get");
     expect(within("ofTable")).not.toContain("get_method");
   });
+
+  test("of a method that is only named like one of arrays", async () => {
+    const within = await emitted(
+      `class Some { x = 1; map(f) { return f(this.x); } }
+      class None { map() { return 0; } }
+      const [options, tables] = [[new Some(), new None()], [new Set([1]), new Map()]];
+      const lists = JSON.parse("[[1], [" + process.argv.length + "]]");
+      let all = 0;
+      const ofOption = n => options[n & 1].map(x => (all += x));
+      const ofTable = n => tables[n & 1].forEach(x => (all += x));
+      const ofParsed = n => lists[n & 1].map(x => (all += x));
+      const ofEither = n => (n & 1 ? lists[0] : [n]).map(x => (all += x));
+      for (let n = 0; n < 4; n++) ofOption(n), ofTable(n), ofParsed(n), ofEither(n);
+      console.log(all);`,
+      false,
+    );
+    const walks = (name: string) => within(name).some(stub => /sealed_(map|for_each)/.test(stub));
+    expect(["ofOption", "ofTable", "ofParsed", "ofEither"].filter(walks)).toEqual(["ofParsed", "ofEither"]);
+  });
 });

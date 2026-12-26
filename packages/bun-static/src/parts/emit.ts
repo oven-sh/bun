@@ -3931,7 +3931,8 @@ export class PartEmitter {
   /** The built-in that a read is expected to find, if it is only called and the runtime has an entry for that. */
   #sealedMethod(read: RegInstr, key: string) {
     const proven = !this.around.records && (read.guards?.found ?? onlyFunction(factOf(read).result));
-    const guess = proven || (this.#guessesWalk(key) && `Array.prototype.${key}`);
+    const seemsWalk = this.#guessesWalk(key) && !this.around.forecast?.seemsNoArray(this.flow, read);
+    const guess = proven || (seemsWalk && `Array.prototype.${key}`);
     if (!this.flow.lowering.part.sealed || !(this.#count || guess) || read.node.type !== "CallExpression") return;
     // Both copies of a loop have to agree with what comes behind it.
     if (this.#block.scan && this.flow.crossesBlocks[read.dst]) return;

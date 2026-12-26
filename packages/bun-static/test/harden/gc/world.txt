@@ -78,6 +78,8 @@ const turn = () => new Promise(f => setImmediate(f));
 // The subjects of the build.
 // That ends here.
 for (let n = 0; n < 2; n++) my.serial = n + process.argv.length * 0;
+// When the first tick runs depends on what has been loaded, and the bundler drops unused imports. See the README.
+process.nextTick(() => {}); // !
 let [width, skipped] = [0, 0];
 const ballast = [];
 const [store, registry, sides] = [new AsyncLocalStorage(), new FinalizationRegistry(hash), new WeakMap()]; // !

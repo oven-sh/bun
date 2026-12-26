@@ -259,6 +259,9 @@ static double call_from_native(std::span<const Natives::Value> values, Natives::
   auto* link = (volatile u64*)__builtin_frame_address(0);
   u64 caller = *link;
   *link = own->frame;
+  // On ARM64, up to ten more words of this frame lie above its link.
+  NativeFrames frames { (P)(link + (JSC::isARM64() ? 12 : 2)), (P)(in_heap.outer >> 32), native_frames };
+  SetForScope innermost(native_frames, &frames);
   for (auto& value : values) args[count++] = value_or_number(value);
   for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0, false) : f64_V(purify(number));
   allow_callback(nullptr);

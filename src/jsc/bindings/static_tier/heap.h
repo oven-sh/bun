@@ -420,6 +420,8 @@ constexpr u64 AWAITS_ENGINE = 1;
 NO_ROOT B is_in_malloc;
 // The frames of a native are not searched. They have no root that its caller lacks, but many sizes that pass for addresses.
 NO_ROOT P end_of_native;
+// Nor are those of the natives that are calling back, in a full collection. Most of their room is holes, with the words of earlier callbacks.
+NO_ROOT struct NativeFrames { P from, to; NativeFrames* outer; }* native_frames;
 // For what foreign code calls to change this heap. All that it makes must have a root at the end. Otherwise it has to clear "waiting_frame" for good.
 struct InHeap {
   u64 outer = std::exchange(waiting_frame, 0);

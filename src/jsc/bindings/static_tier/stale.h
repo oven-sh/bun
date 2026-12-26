@@ -75,6 +75,8 @@ template<B with_numbers = false, typename Visit> OUTLINE UNSANITIZED i64 each_st
   B takes_all = is_descending && state.used_pages > (16 << 20) / PAGE;
   for (u64* ahead = fp; !takes_all && has_caller(ahead); ahead = (u64*)*ahead) if (++depth > MOST_FRAMES + more_frames + state.used_pages / 4) fp = (u64*)*fp;
 
+  for (NativeFrames* frames = native_frames; with_numbers && frames; frames = frames->outer)
+    for (P at = frames->from; at < frames->to; at += 4) visit(at);
   if (!program.live_words) return 0;
   i64 work = 0;
   auto visit_dead = [&](u64* pair, u32 halves) {

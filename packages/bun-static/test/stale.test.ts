@@ -712,6 +712,19 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a native keep nothing while it calls back",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/callbacks.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
+    // Of 100. The runtime's own frames have a few holes too.
+    expect(parseInt((await run("./main"))[0])).toBeLessThan(25);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

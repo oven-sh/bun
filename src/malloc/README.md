@@ -55,10 +55,12 @@ the free parts of the others (`sweep.rs`). Sweeps skip the orphans that are alre
 since their last sweep. So a remote free in such a page always moves or posts it.
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
-the contents until it needs the memory, so there a purge also clears what is resident, and so does a huge `calloc`. Both use
-`MADV_ZERO`. Where that fails, a huge zeroed block that is mostly not
-resident gets a mapping of its own, unless such mappings turned out to be filled. On Linux its untouched end is
+the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
+resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
 discarded, and of the rest only the pages that do not read as zeros are cleared. On Windows it is committed anew from 16 MiB on.
+`MADV_ZERO` is no substitute on macOS: `vm_object_zero` succeeds without clearing a resident page that also has a compressed copy.
+
+On Windows, `MIMALLOC_ALLOW_THP=1` gives arenas pages of 64 KiB: fewer page faults, and more memory that is resident.
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
@@ -69,13 +71,14 @@ macOS keeps the pages of a mapping in VM objects of up to 128 MiB, and a page fa
 slices gets its own object before it is first used (`os/mach.rs`), and threads in different groups do not wait for each other.
 Arenas from `mi_manage_os_memory_ex` are left as they are.
 
-- `realloc` of 8 MiB or more puts the new block as far into a group as the old one, and moves the objects of its whole groups
-  with `mach_vm_remap`.
-- On Apple silicon, a purge of a whole group maps over it, which frees the object. Pages that are purged any other way do
-  not count towards the footprint when they are used again.
+On Apple silicon, a purge of a whole group maps over it, which frees the object, unless there is an `RLIMIT_AS` or
+`RLIMIT_DATA`. Pages that are purged any other way do not count towards the footprint when they are used again.
 
-Neither works for part of an object: the old pages stay in it, and `MADV_FREE_REUSABLE` silently does nothing for an object
-that two map entries share.
+Mapping over part of an object is no substitute: the old pages stay in it, and before macOS 26 `MADV_FREE_REUSABLE` silently
+does nothing for an object that two map entries share.
+
+`realloc` of 8 MiB or more puts the new block as far into a group as the old one. Without those limits, it moves the objects of
+its whole groups with `mach_vm_remap`.
 
 ## Running out of address space
 

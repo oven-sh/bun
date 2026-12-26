@@ -123,6 +123,21 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn a_lock_holds_the_port_of_its_holder() {
+        let check = || {
+            let lock = Lock::new();
+            let _guard = lock.lock();
+            assert_eq!(lock.0.get() | AWAITED, os::thread_id());
+        };
+        on_new_thread(|| {
+            check();
+            Thread::current().unwrap();
+            check();
+        });
+    }
+
+    #[test]
     fn only_its_holder_enters_a_lock_again_with_or_without_a_record() {
         let lock = Lock::new();
         let check = || {

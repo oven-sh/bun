@@ -28,10 +28,6 @@ mod mach {
 
     pub(crate) fn separate(_start: usize, _size: usize) {}
 
-    pub(crate) unsafe fn zero_lazily(_start: usize, _size: usize) -> bool {
-        false
-    }
-
     pub(crate) unsafe fn replace_object(_start: usize, _size: usize) -> bool {
         false
     }

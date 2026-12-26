@@ -73,24 +73,30 @@ fn entry(mut address: usize) -> Option<Range<usize>> {
     (error == 0).then(|| address..address + length)
 }
 
-/// Zeroes the pages that are resident, and makes none resident. Fails before macOS 14.4, under Rosetta, and for a VM
-/// object that was not written since a `fork`.
-///
-/// # Safety
-/// The range must be whole system pages whose contents nothing needs.
-pub(crate) unsafe fn zero_lazily(start: usize, size: usize) -> bool {
-    // SAFETY: caller contract.
-    unsafe { advise(start, size, libc::MADV_ZERO) }
+/// Under a limit, `map_over` fails while another thread's mapping is being refused, and that can leave the range unmapped.
+fn may_map_over() -> bool {
+    [libc::RLIMIT_AS, libc::RLIMIT_DATA]
+        .into_iter()
+        .all(|resource| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: `limit` is writable.
+            unsafe { libc::getrlimit(resource, &raw mut limit) };
+            limit.rlim_cur == libc::RLIM_INFINITY
+        })
 }
 
-/// If this fails, the range is left as it was.
-unsafe fn map_over(start: usize, size: usize) -> bool {
+/// Only after `may_map_over`.
+unsafe fn map_over(start: usize, size: usize) {
     let _errno = keep_errno();
     let start = core::ptr::with_exposed_provenance_mut(start);
     let protection = libc::PROT_READ | libc::PROT_WRITE;
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
     // SAFETY: the caller can do without the contents.
-    unsafe { libc::mmap(start, size, protection, flags, tag(), 0) != libc::MAP_FAILED }
+    let mapped = unsafe { libc::mmap(start, size, protection, flags, tag(), 0) };
+    assert!(mapped == start, "malloc: cannot map over part of an arena");
 }
 
 /// Frees the VM object of a range that was given to `separate`. If this returns true, the range holds zeros.
@@ -102,8 +108,12 @@ pub(crate) unsafe fn replace_object(start: usize, size: usize) -> bool {
     let has_own_entries = entry(start).is_some_and(|first| {
         first.start == start && (first.end == end || entry(end - 1).is_some_and(|it| it.end == end))
     });
+    if !has_own_entries || !may_map_over() {
+        return false;
+    }
     // SAFETY: caller contract.
-    has_own_entries && unsafe { map_over(start, size) }
+    unsafe { map_over(start, size) };
+    true
 }
 
 /// Moves the VM object of a range that was given to `separate` to another such range. If this returns true, `from` holds
@@ -116,7 +126,8 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
     const VM_INHERIT_COPY: u32 = 1;
     /// A copy on write takes longer than `memcpy` once it is written, and before macOS 26 it cannot be purged.
     const COPY: c_int = 0;
-    if entry(from) != Some(from..from + size) || entry(to) != Some(to..to + size) {
+    if entry(from) != Some(from..from + size) || entry(to) != Some(to..to + size) || !may_map_over()
+    {
         return false;
     }
     // SAFETY: caller contract.
@@ -138,12 +149,29 @@ pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> boo
         if error != 0 {
             return false;
         }
-        assert!(
-            map_over(from, size),
-            "malloc: two addresses share their memory"
-        );
+        map_over(from, size);
     }
     // Each page would fault once more, and not count towards the footprint until then.
     super::populate(to, size);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cell::Plain;
+    use crate::thread::Thread;
+
+    #[test]
+    fn a_forked_child_takes_locks_with_its_own_port() {
+        let (thread, mut status) = (Thread::current().unwrap(), -1);
+        let is_stale = || thread.lock_number.get() != crate::os::thread_id() >> 2;
+        // SAFETY: the pointer outlives the call, and the child exits without unwinding.
+        unsafe {
+            match libc::fork() {
+                0 => libc::_exit(is_stale().into()),
+                child => libc::waitpid(child, &raw mut status, 0),
+            }
+        };
+        assert_eq!(status, 0);
+    }
 }

@@ -255,12 +255,13 @@ fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Opt
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     let kind = MEM_RESERVE | if commit { MEM_COMMIT } else { 0 };
     // Only an arena has a hint.
-    let pages = if hint != 0 && Opt::AllowThp.is_on() {
-        MEM_64K_PAGES
-    } else {
-        0
-    };
-    allocate(hint, size, kind | pages).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
+    if hint != 0
+        && Opt::AllowThp.is_on()
+        && let Some(start) = allocate(hint, size, kind | MEM_64K_PAGES)
+    {
+        return Some(start);
+    }
+    allocate(hint, size, kind).or_else(|| (hint != 0).then(|| allocate(0, size, kind))?)
 }
 
 /// Committed.
@@ -532,4 +533,27 @@ pub(crate) fn fill_process_info(info: &mut ProcessInfo) {
         peak_commit: counters.peak_pagefile,
         page_faults: counters.page_faults as usize,
     };
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+    use crate::class::SLICE;
+
+    #[test]
+    fn one_fault_makes_a_whole_slice_resident_only_with_allow_thp() {
+        for is_on in [true, false] {
+            Opt::AllowThp.set(is_on.into());
+            let start = reserve(1 << 40, 16 * SLICE, true).unwrap();
+            // The system falls back to small pages where it has no 64 KiB in a row.
+            let is_any_whole = (0..16).map(|it| start + it * SLICE).any(|slice| {
+                // SAFETY: the byte is in the mapping that was just made.
+                unsafe { at::<u8>(slice).write_volatile(1) };
+                resident_units(slice, 16, page_size()) == 0xffff
+            });
+            // SAFETY: nothing else uses the mapping.
+            unsafe { release(start, 16 * SLICE) };
+            assert_eq!(is_any_whole, is_on);
+        }
+    }
 }

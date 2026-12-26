@@ -1,12 +1,14 @@
 //! What the allocator does with VM objects. Each test has a process of its own.
 #![cfg(all(target_os = "macos", not(miri)))]
 
+mod fork;
 mod process;
 
 use core::ffi::{c_int, c_void};
 
 use bun_malloc::*;
-use process::{holds_in_a_forked_child, in_own_process};
+use fork::holds_in_a_forked_child;
+use process::in_own_process;
 
 const MIB: usize = 1 << 20;
 const GROUP: usize = 4 * MIB;
@@ -138,6 +140,21 @@ fn reallocating_moves_pages_instead_of_copying_them() {
 }
 
 #[test]
+fn pages_move_to_where_others_moved_from() {
+    in_own_process(|| {
+        purge_only_when_asked();
+        let (small, _between, large) = (numbered(16 * MIB), mi_malloc(MIB), numbered(64 * MIB));
+        let before = region(small.wrapping_byte_add(2 * GROUP));
+        moved(large, 64 * MIB);
+        // SAFETY: the block is live, and not used again.
+        let p = unsafe { mi_realloc(small, 32 * MIB) };
+        assert!(p.addr().wrapping_sub(large.addr()) < 32 * MIB);
+        assert_eq!(region(p.wrapping_byte_add(2 * GROUP)), before);
+        assert!(is_numbered(p, 16 * MIB));
+    });
+}
+
+#[test]
 fn moved_pages_are_not_shared_with_a_forked_child() {
     in_own_process(|| {
         let size = 32 * MIB;
@@ -250,5 +267,25 @@ fn purged_groups_count_towards_the_footprint_when_they_are_used_again() {
         assert!(before < size / 4);
         numbered(size);
         assert!(footprint() > before + size * 3 / 4);
+    });
+}
+
+#[test]
+fn nothing_is_mapped_over_under_a_limit() {
+    in_own_process(|| {
+        purge_only_when_asked();
+        let limit = libc::rlimit {
+            rlim_cur: 1 << 46,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        // SAFETY: the pointer outlives the call.
+        let error = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
+        assert_eq!(error, 0);
+        let size = 32 * MIB;
+        let p = numbered(size);
+        let before = region(p.wrapping_byte_add(2 * GROUP));
+        assert!(is_numbered(relocate(p, size), size));
+        mi_collect(true);
+        assert_eq!(region(p.wrapping_byte_add(2 * GROUP)), before);
     });
 }

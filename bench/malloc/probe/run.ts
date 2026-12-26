@@ -111,15 +111,18 @@ if (mac) {
       .env({ ...env, RUSTFLAGS: "-Awarnings" })
       .text();
     const executable = /"executable":"([^"]+)"/.exec(messages)![1];
-    let failures = 0;
-    for (let run = 0; run < 40; run++) {
-      const { exitCode, stderr } = await $`${executable} a_forked_child_can_use --nocapture --include-ignored`
-        .env({ ...env, DYLD_INSERT_LIBRARIES: `${out}/crash.dylib` })
-        .quiet()
-        .nothrow();
-      if (exitCode && failures++ < 2) console.log(`${stderr}`.slice(0, 3000));
+    const outcomes: Record<string, number> = {};
+    const end = Date.now() + 40000;
+    for (let run = 0; run < 40 && Date.now() < end; run++) {
+      const { exitCode, signalCode, stderr } = Bun.spawnSync(
+        [executable, "a_forked_child_can_use_what_other", "--nocapture", "--include-ignored"],
+        { env: { ...env, DYLD_INSERT_LIBRARIES: `${out}/crash.dylib` }, timeout: 15000, killSignal: "SIGKILL" },
+      );
+      const outcome = signalCode ?? `exit ${exitCode}`;
+      outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+      if (exitCode && outcomes[outcome] < 3) console.log(`${stderr}`.slice(0, 600));
     }
-    console.log(`fork test of ${name}: ${failures} of 40 failed with other threads suspended`);
+    console.log(`fork test of ${name} with other threads suspended: ${JSON.stringify(outcomes)}`);
   }
 }
 

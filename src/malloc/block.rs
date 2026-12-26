@@ -448,7 +448,10 @@ unsafe fn relocate_groups(
         if IS_CHECKED {
             Trailer::write(new, Page::find_block(new).size, size);
         }
-        arena::move_bytes(address, new, size.min(old_size));
+        // `free` writes to these, so their pages have to stay.
+        let kept = WIPED.unwrap_or(0);
+        at::<u8>(new).copy_from_nonoverlapping(at(address), kept);
+        arena::move_bytes(address + kept, new + kept, size.min(old_size) - kept);
         free(at(address));
     }
     Some(at(new))

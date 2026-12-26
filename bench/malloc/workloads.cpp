@@ -317,17 +317,6 @@ static void growBlocked()
     }
 }
 
-// Zeroed buffers of which only the middle is written.
-static void sparseBuffers()
-{
-    void* blocks[32];
-    for (int round = 0; round < 50; round++) {
-        for (auto& block : blocks)
-            touch(static_cast<char*>(block = mi_zalloc(4 * MB)) + 2 * MB);
-        std::ranges::for_each(blocks, mi_free);
-    }
-}
-
 // Memory is given back between its uses, with a live block after each `size` bytes.
 static void purges(size_t size)
 {
@@ -366,7 +355,6 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "churn-huge", [] { churn(20, 20, 25, 5000); } },
     { "zalloc-small", [] { churn<mi_zalloc>(10'000, 3, 10, 8'000'000); } },
     { "zalloc-large", [] { churn<mi_zalloc>(200, 14, 22, 5000); } },
-    { "zalloc-sparse", sparseBuffers },
     { "realloc-small", [] { grow(100, 4 * KB, 8000); } },
     { "realloc-large", [] { grow(8, MB, 200); } },
     { "realloc-huge", [] { grow(1, 256 * MB, 3); } },

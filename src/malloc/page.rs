@@ -432,13 +432,16 @@ impl Page {
             // SAFETY: the units are whole system pages without a live block, and the caller keeps it that way.
             let (cleared, is_zero) = unsafe {
                 let start = self.start() + run.start * unit_size;
-                let discard = || arena::discard(start, run.len() * unit_size);
-                match self.kind() {
-                    Kind::Runs(_) => arena::clear_and(start, run.len(), unit_size, discard),
-                    _ => (0, discard()),
-                }
+                let cleared = match self.kind() {
+                    Kind::Runs(_) => arena::clear_before_purge(start, run.len(), unit_size),
+                    _ => 0,
+                };
+                (
+                    cleared << run.start,
+                    arena::discard(start, run.len() * unit_size),
+                )
             };
-            let (units, cleared) = (bits::range(run.start, run.end), cleared << run.start);
+            let units = bits::range(run.start, run.end);
             match self.kind() {
                 Kind::Runs(runs) => runs.did_discard(units, if is_zero { units } else { cleared }),
                 _ => self.resident().set(self.resident().get() & !units),

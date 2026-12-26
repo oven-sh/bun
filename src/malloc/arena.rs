@@ -24,7 +24,9 @@ const FALLBACK_SIZE: usize = 128 << 20;
 const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
 const LARGEST_STEP: usize = 16 << 30;
 const COMMIT_AHEAD: usize = 7;
-const IS_APPLE_SILICON: bool = os::IS_MACH && cfg!(target_arch = "aarch64");
+/// On Intel a new page takes five times as long to fill as a purged one that is still there. ASAN would unpoison the group.
+const PURGE_REPLACES_GROUPS: bool =
+    os::IS_MACH && cfg!(all(target_arch = "aarch64", not(bun_asan)));
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
 /// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next five.
@@ -57,6 +59,8 @@ struct Summary {
     full: AtomicU64,
     /// Was given to `os::separate`.
     separate: AtomicU64,
+    /// Lost its pages to `move_bytes`, and is about to be released.
+    emptied: AtomicU64,
     misses: Misses,
 }
 
@@ -871,6 +875,18 @@ impl Arena {
         }
     }
 
+    /// For a group that the caller releases as a whole. Returns whether its pages were moved away, so that none is dirty.
+    #[inline]
+    fn take_emptied(&self, group: usize) -> bool {
+        let (emptied, bit) = (&self.summaries[group / 64].emptied, 1 << (group % 64));
+        let is_emptied = emptied.get() & bit != 0;
+        if is_emptied {
+            clear_bits(emptied, bit);
+            clear_bits(&self.groups[group].dirty, !0);
+        }
+        is_emptied
+    }
+
     /// Makes slices that the caller took ready for use, or puts them back.
     #[inline]
     fn prepare(&self, index: usize, slices: usize) -> Result<Claim, Refusal> {
@@ -942,6 +958,13 @@ impl Arena {
         let mut clean = 0;
         for part in parts(index, span.slices) {
             let group = &self.groups[part.group];
+            let contents = match os::IS_MACH && part.mask == !0 && self.take_emptied(part.group) {
+                true => Contents {
+                    resident: 0,
+                    ..contents
+                },
+                false => contents,
+            };
             let place = |word: u64| {
                 let own = (word.cast_signed() >> part.offset.min(63)).cast_unsigned();
                 (own << part.mask.trailing_zeros()) & part.mask
@@ -990,13 +1013,15 @@ impl Arena {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
             let at_once = Opt::PurgeDecommits.is_on();
-            // On Intel a new page takes five times as long to fill as one that was purged and is still there.
-            let may_replace = IS_APPLE_SILICON && self.has_objects && size == GROUP && at_once;
+            let may_replace = PURGE_REPLACES_GROUPS && self.has_objects && size == GROUP && at_once;
             // SAFETY: the slices are in the arena, and only the caller can hand them out.
             let (cleared, purged) = unsafe {
                 match may_replace && os::replace_object(start, size) {
                     true => (0, os::Purged::Zeroed),
-                    false => clear_and(start, run.len(), SLICE, || os::purge(start, size, at_once)),
+                    false => (
+                        clear_before_purge(start, run.len(), SLICE) << run.start,
+                        os::purge(start, size, at_once),
+                    ),
                 }
             };
             if takes_bitmaps {
@@ -1012,7 +1037,7 @@ impl Arena {
                 os::Purged::Undefined => set_bits(&group.stale, unpurged),
                 _ => clear_bits(&group.stale, mask),
             }
-            clear_bits(&group.stale, cleared << run.start);
+            clear_bits(&group.stale, cleared);
             #[cfg(windows)]
             if purged == os::Purged::Decommitted {
                 self.did_decommit(index, mask);
@@ -1396,13 +1421,13 @@ pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
 /// Like a copy, but leaves `from` with any contents.
 ///
 /// # Safety
-/// Each range must be in another block, and both the caller's.
+/// Each range must be in another block, and both the caller's. The range at `from` must be released next, and not written.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn move_bytes(from: usize, to: usize, size: usize) {
     let group_at = |address: usize| {
         let arena = containing(address).filter(|it| it.has_objects)?;
         let offset = address - arena.start;
-        (offset.is_multiple_of(GROUP)).then(|| &arena.groups[offset / GROUP])
+        (offset.is_multiple_of(GROUP)).then_some((arena, offset / GROUP))
     };
     let into_group = containing(from).map_or(0, |it| from - it.start);
     let mut done = 0;
@@ -1410,12 +1435,17 @@ pub(crate) unsafe fn move_bytes(from: usize, to: usize, size: usize) {
         let length = (GROUP - (into_group + done) % GROUP).min(size - done);
         let (from, to) = (from + done, to + done);
         // A copy to resident pages is as fast, and leaves more of them for the next block.
-        let may_move = length == GROUP
-            && group_at(from).is_some()
-            && group_at(to).is_some_and(|it| bits::count(it.dirty.get()) < 32);
+        let is_mostly_clean =
+            |(arena, group): (&Arena, usize)| bits::count(arena.groups[group].dirty.get()) < 32;
         // SAFETY: caller contract.
         unsafe {
-            if !(may_move && os::move_object(from, to, length)) {
+            if length == GROUP
+                && let Some((arena, group)) = group_at(from)
+                && group_at(to).is_some_and(is_mostly_clean)
+                && os::move_object(from, to, length)
+            {
+                set_bits(&arena.summaries[group / 64].emptied, 1 << (group % 64));
+            } else {
                 at::<u8>(to).copy_from_nonoverlapping(at(from), length);
             }
         }
@@ -1468,36 +1498,13 @@ fn is_resident(address: usize) -> bool {
 /// Slices of mappings that were resident when they were freed. `zeroed` clears as many, since they will be filled too.
 static FILLED_SLICES: AtomicUsize = AtomicUsize::new(0);
 
-/// Calls `purge` for `count` units. Where that keeps the contents, this clears them. Otherwise `calloc` would have to, and
-/// the system could no longer take them. Returns a bit for each that it cleared.
+/// Where a purge keeps the contents, clears those of `count` units that are resident. Otherwise `calloc` would have to,
+/// and the system could no longer take them. Returns a bit for each.
 ///
 /// # Safety
 /// The range must be whole system pages whose contents nothing needs.
 #[expect(unsafe_code)]
-pub(crate) unsafe fn clear_and<T>(
-    start: usize,
-    count: usize,
-    unit: usize,
-    purge: impl FnOnce() -> T,
-) -> (u64, T) {
-    // SAFETY: caller contract.
-    unsafe {
-        // The first page tells whether the system does it for this range.
-        if !os::zero_lazily(start, os::page_size()) {
-            return (clear_resident(start, count, unit), purge());
-        }
-        let result = purge();
-        let is_zero = os::zero_lazily(start, count * unit);
-        (if is_zero { bits::below(count) } else { 0 }, result)
-    }
-}
-
-/// Returns a bit for each unit that it cleared.
-///
-/// # Safety
-/// The range must be whole system pages whose contents nothing needs.
-#[expect(unsafe_code)]
-unsafe fn clear_resident(start: usize, count: usize, unit: usize) -> u64 {
+pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize) -> u64 {
     // ASAN may have poisoned the range.
     if !os::PURGE_KEEPS_CONTENTS || cfg!(bun_asan) {
         return 0;
@@ -1549,17 +1556,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
         parts(index, slices).for_each(|it| arena.purge_taken(it.group, it.mask));
         return arena.prepare(index, slices).ok();
     }
-    // On Intel the system takes longer than `clear` for pages that are resident.
-    let avoids_clear = IS_APPLE_SILICON || (os::PURGE_KEEPS_CONTENTS && is_mostly_absent());
-    // SAFETY: the span is in the claim, which holds no block yet.
-    let zero_lazily = |it: Span| unsafe { os::zero_lazily(it.start, it.size()) };
-    if avoids_clear && nonzero_spans().all(zero_lazily) {
-        return Some(Claim {
-            nonzero_slices: 0,
-            ..claim
-        });
-    }
-    if avoids_clear
+    if os::PURGE_KEEPS_CONTENTS
         && is_mostly_absent()
         && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
         && let Some(mapped) = map(slices, align.max(SLICE))

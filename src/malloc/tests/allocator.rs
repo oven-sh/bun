@@ -1,6 +1,8 @@
 //! Run with `RUSTFLAGS=--cfg=bun_debug` or `--cfg=bun_hardened` too: those builds check more.
 
 #[cfg(all(unix, not(miri)))]
+mod fork;
+#[cfg(all(unix, not(miri)))]
 mod process;
 
 use core::ffi::c_void;
@@ -962,6 +964,8 @@ mod system {
     fn a_forked_child_can_use_what_waiting_threads_were_using() {
         const THREADS: usize = 6;
         process::in_own_process(|| {
+            // SAFETY: no preconditions. A thread that panics leaves the others at the barrier.
+            unsafe { libc::alarm(120) };
             Opt::Scavenger.set(0);
             let (slots, barrier) = (&slots(), &std::sync::Barrier::new(THREADS + 1));
             let results = thread::scope(|scope| {
@@ -976,7 +980,7 @@ mod system {
                 }
                 core::array::from_fn(|seed| {
                     barrier.wait();
-                    let result = process::holds_in_a_forked_child(|| {
+                    let result = fork::holds_in_a_forked_child(|| {
                         exchange(mi_heap_main(), slots, seed as u64, 1000);
                         true
                     });

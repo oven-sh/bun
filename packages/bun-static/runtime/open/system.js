@@ -294,9 +294,27 @@ function presentExports(module) {
     if ($c_dyn_flags(module, key) < ACCESSOR) values[key] = $c_dyn_own(module, key);
   return values;
 }
+/** Some members that only the engine has are primitives, which are known until it starts. Storing one starts it. Otherwise this is null. */
+function valueBeforeEngine(key) {
+  if (key === "INSPECT_MAX_BYTES") return 50;
+  if (key === "usingDomains") return false;
+  if (key === "debugPort") return 9229;
+  if (key === "_eval") return undefined;
+  // A change may have come before or after the module was loaded.
+  if (key === "schedulingPolicy" && !changesByName?.NODE_CLUSTER_SCHED_POLICY)
+    return process.env.NODE_CLUSTER_SCHED_POLICY === "none" ? 1 : 2;
+  return null;
+}
+function exportBeforeEngine(o, key) {
+  "use shared";
+  "use rare";
+  const value = valueBeforeEngine(key);
+  return value === null ? o[key] : ((o.$$imports ??= $create(null))[key] = value);
+}
 /** A method that `process` inherits is exported bound to it. */
 function presentExport(o, key) {
-  const value = o[key];
+  const isAccessor = !engineLeads && $is(o, "object") && isBuiltin(o) && $c_dyn_flags(o, key) >= ACCESSOR;
+  const value = isAccessor && $c_dyn_own(o, key)[0]?.$$isStub ? exportBeforeEngine(o, key) : o[key];
   if (o !== process || typeof value !== "function" || $hasOwn(o, key)) return value;
   if (BOUND_EXPORTS[key]?.[0] !== value) BOUND_EXPORTS[key] = [value, value.bind(o)];
   return ((o.$$imports ??= $create(null))[key] = BOUND_EXPORTS[key][1]);

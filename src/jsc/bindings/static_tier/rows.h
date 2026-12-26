@@ -62,7 +62,7 @@ static V copy_of_last_row(V rows, u64 count) {
   if (!is_record(last) || SHAPE(BODY(last))->count != count) return 0;
   // A search makes it anew.
   dealloc_unless_image(std::exchange(SHAPE(BODY(last))->index, 0));
-  V o = new_object(REALM->empty_shape, count, with(), BODY(last)->proto);
+  V o = new_object(REALM->empty_shape, 0, with(), BODY(last)->proto);
   return spread_dictionary(o, last, 0, 0) && SHAPE(BODY(o))->count == count ? o : 0;
 }
 // The first row shows whether the others can have its shape.

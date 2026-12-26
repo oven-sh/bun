@@ -28,7 +28,7 @@ function copyLast(channel, bytes) {
   for (const piece of pieces) queue.push(piece);
 }
 
-const LONG_READ = 64 << 10;
+const LONG_READ = 16 << 10;
 const [MAX_SMALL, MAX_LOOSE] = [512, 512];
 /** A buffer takes more memory than a few bytes do, and a peer that does not read can cause any number of those. */
 function enqueue(channel, bytes) {

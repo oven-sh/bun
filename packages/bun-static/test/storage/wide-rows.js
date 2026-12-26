@@ -9,14 +9,14 @@ const NAMES = [
   n => (n % 50 ? `e${n}` : n),
   n => "f".repeat(n + 1),
 ];
-for (const width of [6, 8, 30, 62, 128, 129, 240, 241, 600])
+for (const width of [6, 8, 30, 62, 128, 129, 240, 241, 600, 1021, 1022, 2000])
   for (const nameOf of NAMES) {
     const columns = Array.from(
       { length: width },
       (_, n) => `${["i + " + n, "char(i)", "'row ' || i"][n % 3]} as "${nameOf(n)}"`,
     );
     const query = db.query(
-      `with t(i) as (select 1 union all select i + 1 from t where i < 300) select ${columns} from t`,
+      `with t(i) as (select 1 union all select i + 1 from t where i < ${width > 600 ? 9 : 300}) select ${columns} from t`,
     );
     const rows = [...query.all(), query.get()];
     const [first, last] = [nameOf(1), nameOf(width - 1)];

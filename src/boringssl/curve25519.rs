@@ -1,3 +1,5 @@
+// Derived from WebKit. The copyright notices and the licenses are in src/webcrypto/lib.rs.
+
 //! Ed25519 and X25519. A key or a signature of the wrong length is a failure.
 
 use core::ffi::c_int;

@@ -1,3 +1,5 @@
+// Derived from WebKit. The copyright notices and the licenses are in src/webcrypto/lib.rs.
+
 //! Symmetric ciphers. A function that takes `buffer` and `len` replaces the first `len` bytes with its
 //! output and returns the length of that. It fails if `buffer` has no room for it.
 

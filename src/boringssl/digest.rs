@@ -1,3 +1,5 @@
+// Derived from WebKit. The copyright notices and the licenses are in src/webcrypto/lib.rs.
+
 //! Hashes, and what is made of them, in one call each.
 
 use core::ffi::{c_int, c_uint};

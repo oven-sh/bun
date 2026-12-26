@@ -1,3 +1,5 @@
+// Derived from WebKit. The copyright notices and the licenses are in src/webcrypto/lib.rs.
+
 //! Asymmetric keys. An operation on a key of another kind fails.
 
 use core::ffi::{c_int, c_long, c_uint, c_void};

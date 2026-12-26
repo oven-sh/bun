@@ -1,3 +1,5 @@
+// Derived from WebKit. The copyright notices and the licenses are in src/webcrypto/lib.rs.
+
 //! BoringSSL's parser for a `SEQUENCE` of anything.
 
 use core::ffi::{c_int, c_long, c_void};

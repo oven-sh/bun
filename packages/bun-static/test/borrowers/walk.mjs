@@ -1,6 +1,6 @@
 // Passes views back and forth at random, and prints what each side sees of them.
 import { promisify } from "node:util";
-import { runInThisContext } from "node:vm";
+import { createContext, runInThisContext } from "node:vm";
 import { gzip } from "node:zlib";
 import { newSide } from "./side.mjs";
 import source from "./side.mjs?text" with { type: "text" };
@@ -8,6 +8,8 @@ import source from "./side.mjs?text" with { type: "text" };
 let seed = Number(process.argv[2]);
 const random = n => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 8) % n;
 const [SLOTS, COUNT] = [[8, 40, 200][seed % 3], Number(process.argv[3])];
+// The bridge is more careful once there is another realm.
+if (seed & 1) createContext();
 const sides = [newSide(), runInThisContext(`(${source.replace("export ", "")})`)()];
 for (const side of sides) side.begin(SLOTS);
 const zip = promisify(gzip);

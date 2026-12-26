@@ -65,7 +65,10 @@ function report(file: string, output: string) {
   const test = /^(?:\(fail\)|✗) (.*)/m.exec(output);
   const error = /^(?:error|panic.*?|\w*Error)(: .{1,300})/m.exec(output.slice(0, test?.index));
   const last = [...output.matchAll(/^error: (.{1,200})/gm)].at(-1);
-  const first = ci.escapeHtml(!test && last ? last[1] : (test?.[1] ?? "failed") + (error?.[1] ?? ""));
+  // Only a number, since the comment is public and a text may come from the environment.
+  const received = error && /^Received: [-\d.]+$/m.exec(output.slice(error.index, test?.index));
+  const reason = (error?.[1] ?? "") + (received ? ` ${received[0]}` : "");
+  const first = ci.escapeHtml(!test && last ? last[1] : (test?.[1] ?? "failed") + reason);
   ci.reportAnnotationToBuildkite({
     label: path,
     style: process.env.STATIC_TIER_SOFT_FAIL ? "warning" : "error",

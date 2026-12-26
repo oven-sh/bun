@@ -15,6 +15,7 @@ import {
   bitOr,
   call,
   choose,
+  declared,
   eq,
   goto,
   int,
@@ -136,7 +137,7 @@ import { ownerOfSlot, ownersAmong } from "./slots";
 
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));
 const [COUNT, ARGUMENTS] = ENTRY.slice(2);
-const FOUND = variable("dynamic result");
+const FOUND = declared(variable("dynamic result"), "V");
 const BODY = variable("body");
 const HOT_BLOCKS = 16;
 /** The most that a guessed callee may cost for it to be inlined, and in a loop. */

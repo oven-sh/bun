@@ -55,7 +55,7 @@ public:
     void clear() { last = first; }
   };
   struct Edge { u32 place, to; };
-  Stack<u32> image_objects, written_cards, pins;
+  Stack<u32> image_objects, written_cards, pins, numbers;
   // Of this collection: what has to survive it, and stay where it is.
   Stack<Edge> roots;
   Run latest_runs[ALL_BINS] {};
@@ -568,14 +568,20 @@ public:
   void find_roots(P frame) {
     for (u32 cell : pins) put_bit(pinned, cell, false);
     pins.clear(), roots.clear();
+    numbers.clear();
+    each_stale_word<true>([&](P at) { if (cell_with(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at))) numbers.add(P_R(at)); }, 8);
+    std::sort(numbers.begin(), numbers.end());
+    auto is_skipped = [&](P at) { return is_in_canary(at) || std::binary_search(numbers.begin(), numbers.end(), P_R(at)); };
     for (P at = frame; at < first_frame; at += 4, credit--)
-      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !is_in_canary(at) && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
+      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !is_skipped(at) && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
     for (P at = frame; outside && at + 8 <= first_frame; at += 4)
-      if (u32 cell = is_outside(UNTYPED(P, at)) && !is_in_canary(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
+      if (u32 cell = is_outside(UNTYPED(P, at)) && !is_skipped(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
       if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))
-        for (u32 at = o + 4; at < o + PAGE_OF(o)->size; at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
+        each_possible_reference(R_P(o), R_P(o) + PAGE_OF(o)->size, [&](P from, P to) {
+          for (u32 at = P_R(from); at < P_R(to); at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
+        });
     }
     auto add = [&](auto p) { if ((V)p >= HEAP && V_is_ref((V)p)) need(cell_with((V)p), "the runtime has a free cell", (V)p), roots.add({ 0, start_of_cell((V)p) }); };
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);

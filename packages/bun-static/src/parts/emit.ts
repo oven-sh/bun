@@ -7,6 +7,7 @@ import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
 import { FUNCTIONS, RUNTIME, sanitized, SHORTCUTS } from "../runtime";
 import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
+import { slotOfValues } from "../stale";
 import { DEEP } from "../tails";
 import { BITWISE, TYPEOF } from "../types";
 import { BOX, type Form } from "../words";
@@ -28,6 +29,7 @@ import { Claims } from "./audit";
 import { accessOf, ACCESSORS, isMethodOfViews } from "./binary";
 import { CENSUS, Census } from "./census";
 import { FICKLE, isChaotic } from "./chaos";
+import { declare } from "./contents";
 import { DOUBTS, type Doubt } from "./doubts";
 import { Ledger, type Copy } from "./drops";
 import { calls, isOnlyUsed, isReturnedAtOnce, readsEmptyList, readsList, readsObject, type Use } from "./escape";
@@ -621,7 +623,7 @@ export class PartEmitter {
       for (const permit of this.#start.permits) this.lines[permit] = "Const w 0";
     this.#checkScratch();
     // As `listSlot` of lir.ts.
-    if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
+    if (this.#scratch) this.lines[2] = slotOfValues(8 * this.#scratch, 0, true);
     markFalseTailCalls(this.lines, this.frames, this.#harmless, this.#pinned);
     if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
   }
@@ -690,6 +692,7 @@ export class PartEmitter {
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
     const isBusy = this.#hasHot && this.flow.blocks.some(b => this.#isBusy(b));
     const request = pays ? requestOf(BUDGETS[+isBusy], comparer, this.#hints) : undefined;
+    declare(this.lines, this.#declarations);
     for (const [line, bounds] of this.ledger.lifetimes) this.lines[line] += " " + bounds.join(" ");
     return { text: this.lines.join("\n") + "\n\n", request };
   }
@@ -1061,10 +1064,10 @@ export class PartEmitter {
       this.ledger.lifetimes.set(line, storage!.lifetimeOf(site, since, this.notes.length));
   }
   /** For the result of the current instruction. The site that owns it may be that of an inlined call. */
-  #ownedSlot(size: number) {
+  #ownedSlot(size: number, first: number) {
     let [body, site] = [this.#body, this.#owned!];
     while (site.home === "caller") [site, body] = [body.owner!.planned, body.call!.outer];
-    const line = this.#line(`Slot ${size} 0`);
+    const line = this.#line(slotOfValues(size, first));
     if (site.needed && !FINDS_DANGLING) body.storage!.slots.push([line, site, this.#body.note!]);
     return line;
   }
@@ -1144,7 +1147,9 @@ export class PartEmitter {
       if (!this.#isWarm) slowly();
       else this.#either("v", need => need(this.#is(this.#load(this.#state("is_overdue"), 0), 0)), slowly);
     }
-    let at = box ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size)) : this.#ownedSlot(size);
+    let at = box
+      ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size))
+      : this.#ownedSlot(size, isBare ? 0 : FRAMED[name]);
     if (FINDS_DANGLING && !box && !isBare) at = this.#stub("lend_frame", at, this.#int(size));
     const isCell = FRAMED[name] === 8;
     const tag = isCell ? TAG.cell : name === "closure" ? TAG.function : TAG[name as "object" | "array"];
@@ -1662,6 +1667,11 @@ export class PartEmitter {
     if (this.#count && isChaotic(id) && id & 8 && v.line !== undefined && !v.lent)
       this.#invoke(STUBS.get("expect")!.id, [v, this.#int(type)], false);
   }
+  /** Twice a line, plus one unless it has an integer. */
+  #declarations: number[] = [];
+  #declare({ line, rep, type }: Value) {
+    if (line && type !== WORD && (rep === "V" || rep === "I")) this.#declarations.push(2 * line + +(rep === "V"));
+  }
   #canHoldUnmade(r: Reg) {
     return this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r);
   }
@@ -1671,6 +1681,7 @@ export class PartEmitter {
     // A direct call leaves out the parameters that are not used.
     if (!isThrowing && !this.#body.methods.has(r) && (this.#instr.op !== "param" || this.flow.uses[r]))
       this.#expect(v, v.type & (this.flow.types[r] || ANY));
+    this.#declare(v);
     this.#body.values.set(r, v);
     const slot = this.#body.slots?.get(r);
     if (slot && v.type === WORD) v = { ...v, line: this.#inSlot(WORD, this.#as(v, "V")) };
@@ -1691,6 +1702,7 @@ export class PartEmitter {
       return SPECIALS.includes(x) ? this.#int(SPECIALS.indexOf(x)) : this.#address(linkOf(x));
     }
     if (v.rep === rep) return line;
+    this.#declare(v);
     const first = this.lines.length;
     const converted = this.#convert(v, line, rep);
     for (let n = first; n < this.lines.length; n++) this.#harmless.conversions.add(n);
@@ -3547,7 +3559,7 @@ export class PartEmitter {
         : made;
     }
     // To the back end it is a list, so that it is no root before it is filled or after its last call.
-    const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length} 1`);
+    const slot = this.#line(slotOfValues(CAPTURES + 8 * captures.length, CAPTURES, true));
     const fill = () => {
       this.#store(this.#word((1 << 31) | TAG.function), slot, 0);
       // Nothing but the collector reads its Body. In front of a zero, the header would pass for an address in a huge string. See "is_stray".

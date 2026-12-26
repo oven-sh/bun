@@ -328,6 +328,19 @@ INLINE void each_upper_reading(P at, auto visit, u64 size = upper_size) {
   if (is_upper(upper_data(0, word)) && (u64)at - IMAGE >= 8)
     if (Address data = upper_data(UNTYPED(u32, at - 8), word); may_be_data(at, data)) visit(data);
 }
+// Visits the stretches of an unfinished object where its class may have references. They may still have anything.
+// Its header, and the data of an array, are stored before anything else is allocated.
+INLINE void each_possible_reference(P o, P end, auto visit) {
+  if (HAS_PARTS || TAG(o) <= ZERO_TAG || TAG(o) >= program.tags || OUTLINE_OF(o).is_typed) return visit(o + 4, end);
+  const Outline& outline = OUTLINE_OF(o);
+  auto visit_word = [&](u32 offset) { if (o + offset < end) visit(o + offset, o + offset + 4); };
+  for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields))
+    visit_word(step.offset);
+  for (u32 offset : outline.tables) if (offset) visit_word(offset);
+  if (!outline.element_size || end - o < (i64)sizeof(Sequence)) return;
+  if (DATA(o) <= o || DATA(o) > end || EXTRA(o) & OWNS_DATA) visit_word(8);
+  else if (outline.element_steps) visit(DATA(o), end);
+}
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
@@ -999,7 +1012,7 @@ struct Marker {
     if (HAS_PARTS) each_packed_target(from, keep);
     SkippedWords skipped { from };
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word<true>([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
     skipped.each_range_between([&](P start, P end) { each_pointee(start, end, keep); });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned), cells_on_stack = pinned.size();
@@ -1022,7 +1035,7 @@ struct Marker {
       if (data) keep_cell(data);
       if (data >= first_own() && TAG(R_P(cell)) < I8_TAG && program.realm) note_store(R_P(data));
       if (idle_limit) hide_idle(R_P(cell));
-      guess_all(R_P(cell) + 4, R_P(cell) + size_of_cell(cell));
+      each_possible_reference(R_P(cell), R_P(cell) + size_of_cell(cell), [&](P from, P to) { guess_all(from, to); });
     }
   }
 

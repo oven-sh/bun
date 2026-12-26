@@ -33,6 +33,7 @@ import {
   call,
   choose,
   constant,
+  declared,
   div,
   eq,
   flag,
@@ -152,6 +153,7 @@ import { IS_FOR_STRESS, RUNTIME, sanitized } from "./runtime";
 import { HIDDEN } from "./scope";
 import { functionName, isHidden, type Key } from "./snapshot";
 import { base, isQuiet, type Block, type Instr } from "./ssa";
+import { maskOfWords, masksOfValues } from "./stale";
 import { DEEP } from "./tails";
 import { seedOfInspector, TooWide } from "./tools";
 import { Turns } from "./turns";
@@ -329,7 +331,7 @@ export class Emitter {
   }
   #guessed(v: Instr) {
     if (!this.#integers!.guessed.has(v)) return variable(`d${v.id}`, "d");
-    return variable(`w${v.id}`, this.#integers!.small.has(v) ? "w" : "i");
+    return declared(variable(`w${v.id}`, this.#integers!.small.has(v) ? "w" : "i"), "N");
   }
   #setGuessed(v: Instr, value: Node) {
     return set(this.#guessed(v), this.#integers!.small.has(v) ? low(value) : value);
@@ -1311,7 +1313,7 @@ export class Emitter {
     const size = layout.size + extra;
     const inFrame = plan.values.has(c) || this.ownership.onStack.has(this.instr);
     if (!inFrame && size > RUNTIME.MAX_SMALL) throw new TooWide("unsupported: an object of more than 8 KB");
-    const p = inFrame ? this.ownSlot(`${c.id}`, size) : variable("new");
+    const p = inFrame ? this.#slotFor(c, size) : variable("new");
     const o = pointerTo(c, p);
     // Making its table may collect.
     if (layout.table > 0 && filled.some(key => c.fields.get(key)?.external)) filled = [];
@@ -1335,10 +1337,17 @@ export class Emitter {
   /** The latest instruction that has asked for a slot. */
   #withSlot?: Instr;
   /** Room in the frame for the current instruction, and for as long as that holds an object on the stack. */
-  protected ownSlot(name: string, size: number) {
+  protected ownSlot(name: string, size: number, masks = masksOfValues(size)) {
     const [{ ownership }, i] = [this, (this.#withSlot = this.instr)];
     const isNeverDropped = ownership.onStack.has(i) && !ownership.isOwned(i);
-    return isNeverDropped ? slot(`${i.id} ${name}`, size) : slotOf(i.id, name, size);
+    return isNeverDropped ? slot(`${i.id} ${name}`, size) : slotOf(i.id, name, size, ...masks);
+  }
+  #slotFor(c: Class, size: number) {
+    const fields = this.plan.inlineFields(c);
+    const maskOf = (half: number, ...reps: Rep[]) =>
+      maskOfWords(fields.filter(f => reps.includes(this.plan.fieldRep(f))).map(f => f.offset + half));
+    const numbers = maskOf(0, "i32", "u32", "i64", "f32", "f64", "N32", "N") + maskOf(4, "i64", "f64", "N", "V");
+    return this.ownSlot(`${c.id}`, size, [maskOf(0, "V"), numbers]);
   }
   protected instantiate(c: Class, _prototype: object, body: (o: Value) => Code): Code {
     return this.allocate(c, body);

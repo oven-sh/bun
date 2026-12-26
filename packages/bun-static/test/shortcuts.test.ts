@@ -71,7 +71,7 @@ test.concurrent.skipIf(!hasTier)(
     expect(await build(source, exe, ["--keep", kept])).toBe("");
     const parts = readdirSync(kept).filter(name => /^part.*\.ir$/.test(name));
     const code = parts.map(name => readFileSync(join(kept, name), "utf8")).join("");
-    expect(code).toMatch(new RegExp(`(Invoke|Call) i ${FUNCTIONS.get("part_sum3")!.index + 1} `));
+    expect(code).toMatch(new RegExp(`(Invoke|Call) i\\w? ${FUNCTIONS.get("part_sum3")!.index + 1} `));
     expect(await linesOf([exe, "two"])).toEqual(["<two>", ""]);
   },
   900_000,

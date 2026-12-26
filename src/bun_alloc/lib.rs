@@ -677,7 +677,8 @@ impl WTFStringImplStruct {
                 || old & Self::S_REF_COUNT_FLAG_IS_STATIC_STRING != 0
         );
     }
-    /// Inline port of `WTF::StringImpl::deref()`.
+    /// Inline port of `WTF::StringImpl::deref()`, with a subtract where that has a compare-exchange:
+    /// this does not notice contention, so it never makes a name immortal.
     ///
     /// At most one `lock xadd`; only the last-ref branch crosses FFI
     /// to `StringImpl::destroy`. `Release` matches WebKit's `m_state.exchangeSub<MemoryOrder::Release>(s_refCountIncrementBits)`, which `hasOneRef()` and `~StringImpl()` acquire.

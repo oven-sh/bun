@@ -1,0 +1,13 @@
+diff --git a/src/malloc/slab.rs b/src/malloc/slab.rs
+index d55bcfbc5..df33f76eb 100644
+--- a/src/malloc/slab.rs
++++ b/src/malloc/slab.rs
+@@ -297,7 +297,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
+     if contents.nonzero == 0 {
+         cursor.untouched.set(0);
+     }
+-    if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
++    if false && is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
+         os::populate(page.start(), SLICE);
+     }
+     Some(())

@@ -16,8 +16,36 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+#[cfg(all(target_os = "macos", not(miri)))]
+mod mach;
+#[cfg(not(all(target_os = "macos", not(miri))))]
+mod mach {
+    pub(crate) use super::wake as wake_for_lock;
+
+    pub(crate) fn wait_for_lock(word: &core::sync::atomic::AtomicU32, expected: u32) {
+        super::wait(word, expected, None);
+    }
+
+    pub(crate) fn separate(_start: usize, _size: usize) {}
+
+    pub(crate) unsafe fn zero_lazily(_start: usize, _size: usize) -> bool {
+        false
+    }
+
+    pub(crate) unsafe fn replace_object(_start: usize, _size: usize) -> bool {
+        false
+    }
+
+    pub(crate) unsafe fn move_object(_from: usize, _to: usize, _size: usize) -> bool {
+        false
+    }
+}
+pub(crate) use mach::*;
+
+pub(crate) const IS_MACH: bool = cfg!(all(target_os = "macos", not(miri)));
+
 /// Until the system needs the memory, and then it holds zeros.
-pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+pub(crate) const PURGE_KEEPS_CONTENTS: bool = IS_MACH;
 
 /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
 ///
@@ -47,7 +75,6 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
 /// What memory holds after the system took it back.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purged {
-    #[cfg(unix)]
     Zeroed,
     /// Faults until it is committed, and is zero then.
     #[cfg(windows)]

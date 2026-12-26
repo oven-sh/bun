@@ -1,0 +1,704 @@
+diff --git b/src/malloc/arena.rs a/src/malloc/arena.rs
+index a2bdbba79..8aa152272 100644
+--- b/src/malloc/arena.rs
++++ a/src/malloc/arena.rs
+@@ -24,7 +24,6 @@ const FALLBACK_SIZE: usize = 128 << 20;
+ const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
+ const LARGEST_STEP: usize = 16 << 30;
+ const COMMIT_AHEAD: usize = 7;
+-const IS_APPLE_SILICON: bool = os::IS_MACH && cfg!(target_arch = "aarch64");
+ pub(crate) const LIGHT_UNITS: u64 = 0b1111;
+ 
+ /// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next five.
+@@ -50,13 +49,11 @@ const _: () = assert!(cfg!(windows) || size_of::<Group>() == 64);
+ 
+ impl Record for Group {}
+ 
+-/// A bit for each of 64 groups, mostly to skip them in a search.
++/// A bit for each of 64 groups, to skip them in a search.
+ #[repr(C)]
+ struct Summary {
+     may_be_dirty: AtomicU64,
+     full: AtomicU64,
+-    /// Was given to `os::separate`.
+-    separate: AtomicU64,
+     misses: Misses,
+ }
+ 
+@@ -110,8 +107,6 @@ pub struct Arena {
+     starts_uncommitted: bool,
+     is_pinned: bool,
+     is_exclusive: bool,
+-    /// Each group gets a VM object of its own. Only on macOS, in memory that the allocator mapped itself.
+-    has_objects: bool,
+     /// The domain that it is in, if its free slices are not mapped.
+     sparse_in: Option<u8>,
+     next: Link<Arena>,
+@@ -123,7 +118,6 @@ pub(crate) struct Traits {
+     pub(crate) is_pinned: bool,
+     pub(crate) is_zero: bool,
+     pub(crate) is_exclusive: bool,
+-    pub(crate) has_objects: bool,
+     pub(crate) sparse_in: Option<u8>,
+ }
+ 
+@@ -415,7 +409,6 @@ impl Arena {
+             starts_uncommitted: !traits.is_committed,
+             is_pinned: traits.is_pinned,
+             is_exclusive: traits.is_exclusive,
+-            has_objects: traits.has_objects,
+             sparse_in: traits.sparse_in,
+             next: Link::none(),
+         })?;
+@@ -444,7 +437,6 @@ impl Arena {
+             is_pinned: large.is_some(),
+             is_zero: true,
+             is_exclusive: false,
+-            has_objects: os::IS_MACH && is_committed,
+             sparse_in: None,
+         };
+         let set_aside = GROUP * usize::from(LAST_RESORT.get().is_none() && size >= 8 * GROUP);
+@@ -484,7 +476,6 @@ impl Arena {
+                 is_pinned: false,
+                 is_zero: true,
+                 is_exclusive: true,
+-                has_objects: false,
+                 sparse_in: None,
+             };
+             LAST_RESORT.set(Arena::add(start, GROUP, traits));
+@@ -861,16 +852,6 @@ impl Arena {
+         is_done
+     }
+ 
+-    /// Before anything in the group is touched.
+-    #[inline]
+-    fn separate(&self, group: usize) {
+-        let (separate, bit) = (&self.summaries[group / 64].separate, 1 << (group % 64));
+-        if separate.load(SeqCst) & bit == 0 {
+-            os::separate(self.start + group * GROUP, GROUP);
+-            separate.fetch_or(bit, SeqCst);
+-        }
+-    }
+-
+     /// Makes slices that the caller took ready for use, or puts them back.
+     #[inline]
+     fn prepare(&self, index: usize, slices: usize) -> Result<Claim, Refusal> {
+@@ -905,9 +886,6 @@ impl Arena {
+         let mut clean = 0;
+         for part in parts(index, slices) {
+             let group = &self.groups[part.group];
+-            if os::IS_MACH && self.has_objects {
+-                self.separate(part.group);
+-            }
+             clear_bits(&group.aged, part.mask);
+             let own = |word: u64| (word & part.mask) >> part.mask.trailing_zeros();
+             let dirty = own(group.dirty.get());
+@@ -989,15 +967,10 @@ impl Arena {
+         for run in bits::runs(mask) {
+             let start = self.start + index * GROUP + run.start * SLICE;
+             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
+-            let at_once = Opt::PurgeDecommits.is_on();
+-            // On Intel a new page takes five times as long to fill as one that was purged and is still there.
+-            let may_replace = IS_APPLE_SILICON && self.has_objects && size == GROUP && at_once;
+             // SAFETY: the slices are in the arena, and only the caller can hand them out.
+             let (cleared, purged) = unsafe {
+-                match may_replace && os::replace_object(start, size) {
+-                    true => (0, os::Purged::Zeroed),
+-                    false => clear_and(start, run.len(), SLICE, || os::purge(start, size, at_once)),
+-                }
++                let cleared = clear_before_purge(start, run.len(), SLICE) << run.start;
++                (cleared, os::purge(start, size, Opt::PurgeDecommits.is_on()))
+             };
+             if takes_bitmaps {
+                 map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
+@@ -1012,7 +985,7 @@ impl Arena {
+                 os::Purged::Undefined => set_bits(&group.stale, unpurged),
+                 _ => clear_bits(&group.stale, mask),
+             }
+-            clear_bits(&group.stale, cleared << run.start);
++            clear_bits(&group.stale, cleared);
+             #[cfg(windows)]
+             if purged == os::Purged::Decommitted {
+                 self.did_decommit(index, mask);
+@@ -1378,49 +1351,6 @@ pub(crate) fn claim_aligned(source: Source, slices: usize, align: usize) -> Opti
+     }
+ }
+ 
+-/// Slices that begin as far into a group as the slice of `address`, so that `move_bytes` can move whole groups to them.
+-pub(crate) fn claim_to_move(address: usize, slices: usize) -> Option<Claim> {
+-    let from = containing(address).filter(|it| it.has_objects)?;
+-    if slices * SLICE > Opt::ArenaMaxObjectSize.amount() {
+-        return None;
+-    }
+-    let (arena, (index, _)) = search(Source::Shared, slices + 63, slices + 63)?;
+-    let before = from.index_of(address).wrapping_sub(index) % 64;
+-    arena.put_back(index, before);
+-    arena.put_back(index + before + slices, 63 - before);
+-    arena.prepare(index + before, slices).ok()
+-}
+-
+-/// Like a copy, but leaves `from` with any contents.
+-///
+-/// # Safety
+-/// Each range must be in another block, and both the caller's.
+-#[expect(unsafe_code)]
+-pub(crate) unsafe fn move_bytes(from: usize, to: usize, size: usize) {
+-    let group_at = |address: usize| {
+-        let arena = containing(address).filter(|it| it.has_objects)?;
+-        let offset = address - arena.start;
+-        (offset.is_multiple_of(GROUP)).then(|| &arena.groups[offset / GROUP])
+-    };
+-    let into_group = containing(from).map_or(0, |it| from - it.start);
+-    let mut done = 0;
+-    while done < size {
+-        let length = (GROUP - (into_group + done) % GROUP).min(size - done);
+-        let (from, to) = (from + done, to + done);
+-        // A copy to resident pages is as fast, and leaves more of them for the next block.
+-        let may_move = length == GROUP
+-            && group_at(from).is_some()
+-            && group_at(to).is_some_and(|it| bits::count(it.dirty.get()) < 32);
+-        // SAFETY: caller contract.
+-        unsafe {
+-            if !(may_move && os::move_object(from, to, length)) {
+-                at::<u8>(to).copy_from_nonoverlapping(at(from), length);
+-            }
+-        }
+-        done += length;
+-    }
+-}
+-
+ /// Takes the `more` slices after `span`.
+ pub(crate) fn extend(span: Span, more: usize) -> bool {
+     containing(span.start).is_some_and(|arena| {
+@@ -1463,36 +1393,13 @@ fn is_resident(address: usize) -> bool {
+ /// Slices of mappings that were resident when they were freed. `zeroed` clears as many, since they will be filled too.
+ static FILLED_SLICES: AtomicUsize = AtomicUsize::new(0);
+ 
+-/// Calls `purge` for `count` units. Where that keeps the contents, this clears them. Otherwise `calloc` would have to, and
+-/// the system could no longer take them. Returns a bit for each that it cleared.
++/// Where a purge keeps the contents, clears those of `count` units that are resident. Otherwise `calloc` would have to,
++/// and the system could no longer take them. Returns a bit for each.
+ ///
+ /// # Safety
+ /// The range must be whole system pages whose contents nothing needs.
+ #[expect(unsafe_code)]
+-pub(crate) unsafe fn clear_and<T>(
+-    start: usize,
+-    count: usize,
+-    unit: usize,
+-    purge: impl FnOnce() -> T,
+-) -> (u64, T) {
+-    // SAFETY: caller contract.
+-    unsafe {
+-        // The first page tells whether the system does it for this range.
+-        if !os::zero_lazily(start, os::page_size()) {
+-            return (clear_resident(start, count, unit), purge());
+-        }
+-        let result = purge();
+-        let is_zero = os::zero_lazily(start, count * unit);
+-        (if is_zero { bits::below(count) } else { 0 }, result)
+-    }
+-}
+-
+-/// Returns a bit for each unit that it cleared.
+-///
+-/// # Safety
+-/// The range must be whole system pages whose contents nothing needs.
+-#[expect(unsafe_code)]
+-unsafe fn clear_resident(start: usize, count: usize, unit: usize) -> u64 {
++pub(crate) unsafe fn clear_before_purge(start: usize, count: usize, unit: usize) -> u64 {
+     // ASAN may have poisoned the range.
+     if !os::PURGE_KEEPS_CONTENTS || cfg!(bun_asan) {
+         return 0;
+@@ -1544,17 +1451,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
+         parts(index, slices).for_each(|it| arena.purge_taken(it.group, it.mask));
+         return arena.prepare(index, slices).ok();
+     }
+-    // On Intel the system takes longer than `clear` for pages that are resident.
+-    let avoids_clear = IS_APPLE_SILICON || (os::PURGE_KEEPS_CONTENTS && is_mostly_absent());
+-    // SAFETY: the span is in the claim, which holds no block yet.
+-    let zero_lazily = |it: Span| unsafe { os::zero_lazily(it.start, it.size()) };
+-    if avoids_clear && nonzero_spans().all(zero_lazily) {
+-        return Some(Claim {
+-            nonzero_slices: 0,
+-            ..claim
+-        });
+-    }
+-    if avoids_clear
++    if os::PURGE_KEEPS_CONTENTS
+         && is_mostly_absent()
+         && FILLED_SLICES.try_update(Relaxed, Relaxed, spend).is_err()
+         && let Some(mapped) = map(slices, align.max(SLICE))
+@@ -1683,7 +1580,6 @@ mod tests {
+             is_pinned: true,
+             is_zero: true,
+             is_exclusive: true,
+-            has_objects: false,
+             sparse_in: None,
+         };
+         // SAFETY: nothing touches the slices of an arena that no heap has.
+@@ -1755,7 +1651,6 @@ mod tests {
+             is_pinned: false,
+             is_zero: true,
+             is_exclusive: true,
+-            has_objects: false,
+             sparse_in: None,
+         };
+         let start = os::reserve(0, 16 * GROUP, false).unwrap();
+diff --git b/src/malloc/block.rs a/src/malloc/block.rs
+index f5829af14..c28d94669 100644
+--- b/src/malloc/block.rs
++++ a/src/malloc/block.rs
+@@ -110,16 +110,9 @@ fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
+ }
+ 
+ #[inline(always)]
+-pub(crate) fn allocate_if_quick<const ZERO: bool>(
+-    heap: Target,
+-    size: usize,
+-    align: usize,
+-) -> Option<*mut c_void> {
+-    if IS_CHECKED || size > MAX_SLAB_BLOCK || !align.is_power_of_two() {
+-        return None;
+-    }
+-    let class = class::slab_class(class::round_up(size, align))?;
+-    pop::<ZERO>(shard_quickly(heap)?.cursor(class), size)
++pub(crate) fn allocate_if_quick(size: usize) -> Option<*mut c_void> {
++    let class = class::slab_class(size).filter(|_| !IS_CHECKED)?;
++    pop::<false>(os::tls::get().main.cursor(class), size)
+ }
+ 
+ /// `align` is a power of two.
+@@ -417,43 +410,12 @@ unsafe fn reallocate_slowly(
+                 .is_some_and(|shard| resize(shard, address, found, size));
+         if stays {
+             at(address)
+-        } else if os::IS_MACH
+-            && size.min(old_size) >= 2 * arena::GROUP
+-            && let Some(new) = relocate_groups(address, size, heap, align, old_size)
+-        {
+-            new
+         } else {
+             relocate(block, size, heap, align, old_size)
+         }
+     }
+ }
+ 
+-/// `relocate`, for a block that has whole groups of an arena, whose pages can move without a copy.
+-#[cold]
+-unsafe fn relocate_groups(
+-    address: usize,
+-    size: usize,
+-    heap: Target,
+-    align: usize,
+-    old_size: usize,
+-) -> Option<*mut c_void> {
+-    if sample::RATE.get() != 0 || align > SLICE || address & (align - 1) != 0 {
+-        return None;
+-    }
+-    let shard = shard_of_started_thread(heap.unwrap_or(&MAIN))?;
+-    let new = huge::allocate_to_move(shard, size.checked_add(TRAILER)?, address)?;
+-    let new = new.address.get();
+-    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one.
+-    unsafe {
+-        if IS_CHECKED {
+-            Trailer::write(new, Page::find_block(new).size, size);
+-        }
+-        arena::move_bytes(address, new, size.min(old_size));
+-        free(at(address));
+-    }
+-    Some(at(new))
+-}
+-
+ #[inline(never)]
+ unsafe fn relocate(
+     block: *mut c_void,
+diff --git b/src/malloc/capi.rs a/src/malloc/capi.rs
+index c555ec561..7c9765639 100644
+--- b/src/malloc/capi.rs
++++ a/src/malloc/capi.rs
+@@ -32,7 +32,7 @@ pub mod inlined {
+     /// `slowly` takes over wherever the fast path does not apply.
+     #[inline(always)]
+     pub fn malloc_or_else(size: usize, slowly: fn(usize) -> *mut c_void) -> *mut c_void {
+-        block::allocate_if_quick::<false>(None, size, 1).unwrap_or_else(|| {
++        block::allocate_if_quick(size).unwrap_or_else(|| {
+             core::hint::cold_path();
+             slowly(size)
+         })
+@@ -458,7 +458,6 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
+         is_pinned,
+         is_zero,
+         is_exclusive,
+-        has_objects: false,
+         sparse_in: None,
+     };
+     // SAFETY: caller contract.
+diff --git b/src/malloc/domain.rs a/src/malloc/domain.rs
+index 3c46c5daa..2f8739e38 100644
+--- b/src/malloc/domain.rs
++++ a/src/malloc/domain.rs
+@@ -101,7 +101,6 @@ pub(crate) fn add_arena(domain: usize, size: usize) -> Option<&'static Arena> {
+         is_pinned: false,
+         is_zero: true,
+         is_exclusive: domain != 0,
+-        has_objects: false,
+         sparse_in: Some(domain as u8),
+     };
+     let arena = Arena::add(start, size, traits)?;
+diff --git b/src/malloc/huge.rs a/src/malloc/huge.rs
+index b7d967261..7b10c2955 100644
+--- b/src/malloc/huge.rs
++++ a/src/malloc/huge.rs
+@@ -94,18 +94,6 @@ pub(crate) fn allocate(
+     create(shard, &claim, offset, usable, sample.unwrap_or(0))
+ }
+ 
+-/// A block for `arena::move_bytes` from the huge block at `address`.
+-pub(crate) fn allocate_to_move(shard: &Shard, size: usize, address: usize) -> Option<Block> {
+-    let offset = address % SLICE;
+-    let slices = (size <= MAX_SIZE).then(|| (offset + size).div_ceil(SLICE))?;
+-    let Source::Shared = shard.heap().source(HUGE, slices)? else {
+-        return None;
+-    };
+-    os::tls::get().read_inbox();
+-    let claim = arena::claim_to_move(address, slices)?;
+-    create(shard, &claim, offset, claim.span.size() - offset, 0)
+-}
+-
+ /// A block that ends where memory that faults begins. `align` is at most a system page.
+ pub(crate) fn allocate_guarded(shard: &Shard, size: usize, align: usize) -> Option<Block> {
+     let size = (size <= MAX_SIZE).then(|| size.max(1).next_multiple_of(align.max(16)))?;
+diff --git b/src/malloc/lock.rs a/src/malloc/lock.rs
+index 732828ce3..ca9d6e16b 100644
+--- b/src/malloc/lock.rs
++++ a/src/malloc/lock.rs
+@@ -9,7 +9,7 @@ const AWAITED: u32 = 2;
+ /// The number is the system's, because the thread had no record.
+ const HAS_SYSTEM_ID: u32 = 1 << 31;
+ 
+-/// Holds the `lock_number` of the thread that has it, above the two flags.
++/// Holds the `record_number` of the thread that has it, above the two flags.
+ pub(crate) struct Lock(AtomicU32);
+ 
+ #[must_use]
+@@ -17,7 +17,7 @@ pub(crate) struct Guard<'a>(Option<&'a Lock>);
+ 
+ #[inline]
+ fn token() -> u32 {
+-    match os::tls::get().lock_number.get() {
++    match os::tls::get().record_number.get() {
+         0 => token_without_record(),
+         number => (number << 2) | LOCKED,
+     }
+@@ -28,7 +28,6 @@ fn token() -> u32 {
+ #[inline(never)]
+ fn token_without_record() -> u32 {
+     match os::thread_id() {
+-        port if os::IS_MACH => (port & !AWAITED) | LOCKED,
+         id @ 1.. if id < HAS_SYSTEM_ID >> 2 => HAS_SYSTEM_ID | (id << 2) | LOCKED,
+         _ => LOCKED,
+     }
+@@ -82,7 +81,7 @@ impl Lock {
+                 .compare_exchange(state, state | AWAITED, Relaxed, Relaxed)
+                 .is_ok()
+             {
+-                os::wait_for_lock(&self.0, state | AWAITED);
++                os::wait(&self.0, state | AWAITED, None);
+                 token |= AWAITED;
+             }
+         }
+@@ -97,7 +96,7 @@ impl Lock {
+     #[inline]
+     pub(crate) fn unlock(&self) {
+         if self.0.swap(0, Release) & AWAITED != 0 {
+-            os::wake_for_lock(&self.0);
++            os::wake(&self.0);
+         }
+     }
+ }
+diff --git b/src/malloc/os/mod.rs a/src/malloc/os/mod.rs
+index 689adbf74..76aadbe80 100644
+--- b/src/malloc/os/mod.rs
++++ a/src/malloc/os/mod.rs
+@@ -16,36 +16,8 @@ mod windows;
+ #[cfg(windows)]
+ pub(crate) use windows::*;
+ 
+-#[cfg(all(target_os = "macos", not(miri)))]
+-mod mach;
+-#[cfg(not(all(target_os = "macos", not(miri))))]
+-mod mach {
+-    pub(crate) use super::wake as wake_for_lock;
+-
+-    pub(crate) fn wait_for_lock(word: &core::sync::atomic::AtomicU32, expected: u32) {
+-        super::wait(word, expected, None);
+-    }
+-
+-    pub(crate) fn separate(_start: usize, _size: usize) {}
+-
+-    pub(crate) unsafe fn zero_lazily(_start: usize, _size: usize) -> bool {
+-        false
+-    }
+-
+-    pub(crate) unsafe fn replace_object(_start: usize, _size: usize) -> bool {
+-        false
+-    }
+-
+-    pub(crate) unsafe fn move_object(_from: usize, _to: usize, _size: usize) -> bool {
+-        false
+-    }
+-}
+-pub(crate) use mach::*;
+-
+-pub(crate) const IS_MACH: bool = cfg!(all(target_os = "macos", not(miri)));
+-
+ /// Until the system needs the memory, and then it holds zeros.
+-pub(crate) const PURGE_KEEPS_CONTENTS: bool = IS_MACH;
++pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+ 
+ /// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
+ ///
+@@ -75,6 +47,7 @@ pub(crate) unsafe fn clear(start: usize, size: usize) {
+ /// What memory holds after the system took it back.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum Purged {
++    #[cfg(unix)]
+     Zeroed,
+     /// Faults until it is committed, and is zero then.
+     #[cfg(windows)]
+diff --git b/src/malloc/os/unix.rs a/src/malloc/os/unix.rs
+index 259e8ea63..8d2d9b56a 100644
+--- b/src/malloc/os/unix.rs
++++ a/src/malloc/os/unix.rs
+@@ -31,9 +31,9 @@ fn errno() -> &'static core::cell::Cell<c_int> {
+ }
+ 
+ /// `free`, and a `malloc` that succeeds, leave `errno` alone.
+-pub(super) struct KeepErrno(c_int);
++struct KeepErrno(c_int);
+ 
+-pub(super) fn keep_errno() -> KeepErrno {
++fn keep_errno() -> KeepErrno {
+     KeepErrno(errno().get())
+ }
+ 
+@@ -210,7 +210,7 @@ pub(crate) fn has_overcommit() -> bool {
+ }
+ 
+ /// macOS takes a tag for the memory in place of the file.
+-pub(super) fn tag() -> c_int {
++fn tag() -> c_int {
+     match Opt::OsTag.get() {
+         _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
+         tag @ 100..=255 => (tag as c_int) << 24,
+@@ -479,7 +479,7 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
+     unsafe { set_access(start, size, libc::PROT_NONE) }
+ }
+ 
+-pub(super) unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
++unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
+     let _errno = keep_errno();
+     // SAFETY: the caller can do without the contents, unless the advice keeps them.
+     let call = || unsafe {
+@@ -505,14 +505,9 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
+ pub(crate) fn populate(start: usize, size: usize) {
+     /// Since Linux 5.14.
+     const MADV_POPULATE_WRITE: c_int = 23;
+-    static WORKS: AtomicBool = AtomicBool::new(IS_LINUX || super::IS_MACH);
+-    let advice = if IS_LINUX {
+-        MADV_POPULATE_WRITE
+-    } else {
+-        libc::MADV_WILLNEED
+-    };
++    static WORKS: AtomicBool = AtomicBool::new(IS_LINUX);
+     // SAFETY: this advice does not change what the memory holds.
+-    if WORKS.get() && !unsafe { advise(start, size, advice) } {
++    if WORKS.get() && !unsafe { advise(start, size, MADV_POPULATE_WRITE) } {
+         WORKS.set(false);
+     }
+ }
+@@ -632,13 +627,8 @@ pub(crate) fn were_other_threads_killed() -> bool {
+ 
+ #[cfg(target_os = "macos")]
+ unsafe extern "C" {
+-    pub(super) safe fn __ulock_wait(
+-        operation: u32,
+-        word: &AtomicU32,
+-        value: u64,
+-        microseconds: u32,
+-    ) -> c_int;
+-    pub(super) safe fn __ulock_wake(operation: u32, word: &AtomicU32, value: u64) -> c_int;
++    safe fn __ulock_wait(operation: u32, word: &AtomicU32, value: u64, microseconds: u32) -> c_int;
++    safe fn __ulock_wake(operation: u32, word: &AtomicU32, value: u64) -> c_int;
+ }
+ #[cfg(target_os = "macos")]
+ const UL_COMPARE_AND_WAIT: u32 = 1;
+diff --git b/src/malloc/page.rs a/src/malloc/page.rs
+index 33c0a02e4..3ae4c9480 100644
+--- b/src/malloc/page.rs
++++ a/src/malloc/page.rs
+@@ -409,17 +409,6 @@ impl Page {
+     /// No other thread may allocate in the page or release it meanwhile.
+     #[expect(unsafe_code)]
+     pub(crate) unsafe fn punch_holes(&'static self) {
+-        // There discarded memory still counts against the commit limit. What is decommitted needs no discard.
+-        if cfg!(windows)
+-            && let Kind::Runs(runs) = self.kind()
+-        {
+-            for (span, units) in runs.committed_free_slices() {
+-                // SAFETY: the slices hold no block, and `runs` is told.
+-                if unsafe { arena::decommit(span) } {
+-                    runs.did_decommit(units);
+-                }
+-            }
+-        }
+         let (idle, unit_size) = match self.kind() {
+             Kind::Slab(slab) => (slab::idle_units(self, slab), crate::class::UNIT),
+             Kind::Runs(runs) => (runs.idle_units(), runs.unit_size()),
+@@ -432,18 +421,32 @@ impl Page {
+             // SAFETY: the units are whole system pages without a live block, and the caller keeps it that way.
+             let (cleared, is_zero) = unsafe {
+                 let start = self.start() + run.start * unit_size;
+-                let discard = || arena::discard(start, run.len() * unit_size);
+-                match self.kind() {
+-                    Kind::Runs(_) => arena::clear_and(start, run.len(), unit_size, discard),
+-                    _ => (0, discard()),
+-                }
++                let cleared = match self.kind() {
++                    Kind::Runs(_) => arena::clear_before_purge(start, run.len(), unit_size),
++                    _ => 0,
++                };
++                (
++                    cleared << run.start,
++                    arena::discard(start, run.len() * unit_size),
++                )
+             };
+-            let (units, cleared) = (bits::range(run.start, run.end), cleared << run.start);
++            let units = bits::range(run.start, run.end);
+             match self.kind() {
+                 Kind::Runs(runs) => runs.did_discard(units, if is_zero { units } else { cleared }),
+                 _ => self.resident().set(self.resident().get() & !units),
+             }
+         }
++        // There discarded memory still counts against the commit limit.
++        if cfg!(windows)
++            && let Kind::Runs(runs) = self.kind()
++        {
++            for (span, units) in runs.committed_free_slices() {
++                // SAFETY: the slices hold no block, and `runs` is told.
++                if unsafe { arena::decommit(span) } {
++                    runs.did_decommit(units);
++                }
++            }
++        }
+     }
+ 
+     /// A slab is one area. Any other block is an area by itself.
+diff --git b/src/malloc/patient.rs a/src/malloc/patient.rs
+index 99ee1374e..9e4f89258 100644
+--- b/src/malloc/patient.rs
++++ a/src/malloc/patient.rs
+@@ -16,8 +16,10 @@ mod waiting {
+     use core::ffi::c_void;
+     use core::ptr::{self, NonNull};
+ 
+-    use crate::block::{Target, allocate_if_quick};
+-    use crate::capi::{Heap, allocate_aligned, must_use_aligned_alloc, reallocate_aligned};
++    use crate::block::Target;
++    use crate::capi::{
++        Heap, allocate_aligned, inlined, must_use_aligned_alloc, reallocate_aligned,
++    };
+     use crate::os;
+ 
+     fn wait_for(size: usize, mut allocate: impl FnMut() -> *mut c_void) -> *mut c_void {
+@@ -48,18 +50,11 @@ mod waiting {
+ 
+     #[inline(always)]
+     fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize) -> *mut c_void {
+-        #[inline(never)]
+-        fn slowly<const ZERO: bool>(size: usize, heap: Target, align: usize) -> *mut c_void {
+-            let block = allocate_aligned::<ZERO>(heap, size, align);
+-            match block.is_null() {
+-                true => wait_and_allocate(size, ZERO, heap, align),
+-                false => block,
+-            }
++        let block = allocate_aligned::<ZERO>(heap, size, align);
++        match block.is_null() {
++            true => wait_and_allocate(size, ZERO, heap, align),
++            false => block,
+         }
+-        allocate_if_quick::<ZERO>(heap, size, align).unwrap_or_else(|| {
+-            core::hint::cold_path();
+-            slowly::<ZERO>(size, heap, align)
+-        })
+     }
+ 
+     #[inline(always)]
+@@ -76,7 +71,11 @@ mod waiting {
+ 
+     #[inline(never)]
+     pub fn mi_malloc(size: usize) -> *mut c_void {
+-        allocate::<false>(None, size, 1)
++        #[inline(never)]
++        fn slowly(size: usize) -> *mut c_void {
++            allocate::<false>(None, size, 1)
++        }
++        inlined::malloc_or_else(size, slowly)
+     }
+ 
+     #[inline(never)]
+diff --git b/src/malloc/thread.rs a/src/malloc/thread.rs
+index ca54605d4..bdb0b148c 100644
+--- b/src/malloc/thread.rs
++++ a/src/malloc/thread.rs
+@@ -22,8 +22,8 @@ pub(crate) struct Thread {
+     pub(crate) main: Shard,
+     /// From 1. New for each thread, which would otherwise take the orphans of the record's last one for its own.
+     pub(crate) number: AtomicU32,
+-    /// From 1. For locks: `number` wraps around, so two live threads can share it. See `take_port_for_locks`.
+-    pub(crate) lock_number: AtomicU32,
++    /// From 1. For locks: `number` wraps around, so two live threads can share it.
++    pub(crate) record_number: AtomicU32,
+     pub(crate) park: AtomicU32,
+     pub(crate) spares: Spares,
+     /// For single slices and for runs of them, so that the two take new memory in different places.
+@@ -63,7 +63,7 @@ impl Pooled for Thread {
+     }
+ 
+     fn init(&self, number: u32) {
+-        self.lock_number.set(number);
++        self.record_number.set(number);
+     }
+ }
+ 
+@@ -151,7 +151,6 @@ impl Thread {
+         }
+         let thread = THREADS.take()?;
+         thread.number.set(orphans::new_thread_number());
+-        thread.take_port_for_locks();
+         thread.attach(&thread.main, &MAIN);
+         #[cfg(windows)]
+         thread.waits_from.set(0);
+@@ -164,13 +163,6 @@ impl Thread {
+         Some(thread)
+     }
+ 
+-    /// macOS finds the holder of a lock by its Mach port. For the calling thread's record, while it has no lock by it.
+-    fn take_port_for_locks(&self) {
+-        if os::IS_MACH && self.is_started() {
+-            self.lock_number.set(os::thread_id() >> 2);
+-        }
+-    }
+-
+     pub(crate) fn end(&'static self) {
+         scavenger::unpark(self);
+         while let Some((shard, heap)) = self.any_shard() {
+@@ -330,7 +322,6 @@ mod fork {
+     pub(super) extern "C" fn child() {
+         scavenger::did_fork();
+         inner().chain(OUTER).for_each(Lock::unlock);
+-        os::tls::get().take_port_for_locks();
+         // Not an unlock: glibc has reset it already if there were other threads.
+         #[cfg(target_env = "gnu")]
+         if HAS_STREAM_LIST.get() {

@@ -110,9 +110,16 @@ fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
 }
 
 #[inline(always)]
-pub(crate) fn allocate_if_quick(size: usize) -> Option<*mut c_void> {
-    let class = class::slab_class(size).filter(|_| !IS_CHECKED)?;
-    pop::<false>(os::tls::get().main.cursor(class), size)
+pub(crate) fn allocate_if_quick<const ZERO: bool>(
+    heap: Target,
+    size: usize,
+    align: usize,
+) -> Option<*mut c_void> {
+    if IS_CHECKED || size > MAX_SLAB_BLOCK || !align.is_power_of_two() {
+        return None;
+    }
+    let class = class::slab_class(class::round_up(size, align))?;
+    pop::<ZERO>(shard_quickly(heap)?.cursor(class), size)
 }
 
 /// `align` is a power of two.
@@ -410,10 +417,41 @@ unsafe fn reallocate_slowly(
                 .is_some_and(|shard| resize(shard, address, found, size));
         if stays {
             at(address)
+        } else if os::IS_MACH
+            && size.min(old_size) >= 2 * arena::GROUP
+            && let Some(new) = relocate_groups(address, size, heap, align, old_size)
+        {
+            new
         } else {
             relocate(block, size, heap, align, old_size)
         }
     }
+}
+
+/// `relocate`, for a block that has whole groups of an arena, whose pages can move without a copy.
+#[cold]
+unsafe fn relocate_groups(
+    address: usize,
+    size: usize,
+    heap: Target,
+    align: usize,
+    old_size: usize,
+) -> Option<*mut c_void> {
+    if sample::RATE.get() != 0 || align > SLICE || address & (align - 1) != 0 {
+        return None;
+    }
+    let shard = shard_of_started_thread(heap.unwrap_or(&MAIN))?;
+    let new = huge::allocate_to_move(shard, size.checked_add(TRAILER)?, address)?;
+    let new = new.address.get();
+    // SAFETY: both blocks are live and have that many bytes, and the caller gives up the old one.
+    unsafe {
+        if IS_CHECKED {
+            Trailer::write(new, Page::find_block(new).size, size);
+        }
+        arena::move_bytes(address, new, size.min(old_size));
+        free(at(address));
+    }
+    Some(at(new))
 }
 
 #[inline(never)]

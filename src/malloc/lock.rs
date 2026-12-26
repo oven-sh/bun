@@ -9,7 +9,7 @@ const AWAITED: u32 = 2;
 /// The number is the system's, because the thread had no record.
 const HAS_SYSTEM_ID: u32 = 1 << 31;
 
-/// Holds the `record_number` of the thread that has it, above the two flags.
+/// Holds the `lock_number` of the thread that has it, above the two flags.
 pub(crate) struct Lock(AtomicU32);
 
 #[must_use]
@@ -17,7 +17,7 @@ pub(crate) struct Guard<'a>(Option<&'a Lock>);
 
 #[inline]
 fn token() -> u32 {
-    match os::tls::get().record_number.get() {
+    match os::tls::get().lock_number.get() {
         0 => token_without_record(),
         number => (number << 2) | LOCKED,
     }
@@ -28,6 +28,7 @@ fn token() -> u32 {
 #[inline(never)]
 fn token_without_record() -> u32 {
     match os::thread_id() {
+        port if os::IS_MACH => (port & !AWAITED) | LOCKED,
         id @ 1.. if id < HAS_SYSTEM_ID >> 2 => HAS_SYSTEM_ID | (id << 2) | LOCKED,
         _ => LOCKED,
     }
@@ -81,7 +82,7 @@ impl Lock {
                 .compare_exchange(state, state | AWAITED, Relaxed, Relaxed)
                 .is_ok()
             {
-                os::wait(&self.0, state | AWAITED, None);
+                os::wait_for_lock(&self.0, state | AWAITED);
                 token |= AWAITED;
             }
         }
@@ -96,7 +97,7 @@ impl Lock {
     #[inline]
     pub(crate) fn unlock(&self) {
         if self.0.swap(0, Release) & AWAITED != 0 {
-            os::wake(&self.0);
+            os::wake_for_lock(&self.0);
         }
     }
 }

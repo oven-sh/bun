@@ -1,0 +1,145 @@
+//! macOS keeps the pages of a mapping in VM objects. `README.md` says what follows from that.
+
+use core::ffi::c_int;
+use core::sync::atomic::AtomicU32;
+
+use super::unix::{__ulock_wait, __ulock_wake, advise, keep_errno, tag};
+
+/// The word has the holder's Mach port above two bits of its own, and a waiter lends the holder its priority.
+const UL_UNFAIR_LOCK: u32 = 2;
+
+unsafe extern "C" {
+    /// Changes in the child of a `fork`.
+    static mut mach_task_self_: u32;
+    fn mach_vm_region(
+        task: u32,
+        address: &mut usize,
+        size: &mut usize,
+        flavor: c_int,
+        info: *mut c_int,
+        info_count: &mut u32,
+        object: &mut u32,
+    ) -> c_int;
+    fn mach_vm_remap(
+        to_task: u32,
+        to: &mut usize,
+        size: usize,
+        mask: usize,
+        flags: c_int,
+        from_task: u32,
+        from: usize,
+        copy: c_int,
+        protection: &mut c_int,
+        max_protection: &mut c_int,
+        inheritance: u32,
+    ) -> c_int;
+}
+
+pub(crate) fn wait_for_lock(word: &AtomicU32, expected: u32) {
+    let _errno = keep_errno();
+    __ulock_wait(UL_UNFAIR_LOCK, word, expected.into(), 0);
+}
+
+pub(crate) fn wake_for_lock(word: &AtomicU32) {
+    let _errno = keep_errno();
+    __ulock_wake(UL_UNFAIR_LOCK, word, 0);
+}
+
+/// Gives the range a map entry of its own. If nothing was touched in the entry that it was part of, it gets its own VM
+/// object too. Otherwise the parts share one, and none of them can be purged any more.
+pub(crate) fn separate(start: usize, size: usize) {
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe { advise(start, size, libc::MADV_NORMAL) };
+}
+
+/// JavaScriptCore undoes `separate` when it maps over the block of a resizable `ArrayBuffer`.
+fn is_separate(start: usize, size: usize) -> bool {
+    const VM_REGION_BASIC_INFO_64: c_int = 9;
+    let (mut address, mut length, mut info) = (start, 0, [0; 9]);
+    let mut count = info.len() as u32;
+    // SAFETY: `info` has `count` words.
+    let error = unsafe {
+        mach_vm_region(
+            mach_task_self_,
+            &mut address,
+            &mut length,
+            VM_REGION_BASIC_INFO_64,
+            info.as_mut_ptr(),
+            &mut count,
+            &mut 0,
+        )
+    };
+    error == 0 && (address, length) == (start, size)
+}
+
+/// Zeroes the pages that are resident, and makes none resident. Fails on macOS 13, under Rosetta, and for a VM object that
+/// was not written since a `fork`.
+///
+/// # Safety
+/// The range must be whole system pages whose contents nothing needs.
+pub(crate) unsafe fn zero_lazily(start: usize, size: usize) -> bool {
+    // SAFETY: caller contract.
+    unsafe { advise(start, size, libc::MADV_ZERO) }
+}
+
+/// If this fails, the range is left as it was.
+unsafe fn map_over(start: usize, size: usize) -> bool {
+    let _errno = keep_errno();
+    let start = core::ptr::with_exposed_provenance_mut(start);
+    let protection = libc::PROT_READ | libc::PROT_WRITE;
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_FIXED;
+    // SAFETY: the caller can do without the contents.
+    unsafe { libc::mmap(start, size, protection, flags, tag(), 0) != libc::MAP_FAILED }
+}
+
+/// Frees the VM object of a range that was given to `separate`. If this returns true, the range holds zeros.
+///
+/// # Safety
+/// The range must be from `reserve` and committed, and nothing may need its contents.
+pub(crate) unsafe fn replace_object(start: usize, size: usize) -> bool {
+    // SAFETY: caller contract.
+    is_separate(start, size) && unsafe { map_over(start, size) }
+}
+
+/// Moves the VM object of a range that was given to `separate` to another such range. If this returns true, `from` holds
+/// zeros. Otherwise both are left as they were.
+///
+/// # Safety
+/// Both must be from `reserve`, committed and the caller's, and nothing may need the contents of `to`.
+pub(crate) unsafe fn move_object(from: usize, mut to: usize, size: usize) -> bool {
+    const VM_FLAGS_OVERWRITE: c_int = 0x4000;
+    const VM_INHERIT_COPY: u32 = 1;
+    /// A copy on write takes longer than `memcpy` once it is written, and before macOS 26 it cannot be purged.
+    const COPY: c_int = 0;
+    if !is_separate(from, size) || !is_separate(to, size) {
+        return false;
+    }
+    let flags = VM_FLAGS_OVERWRITE | tag();
+    // SAFETY: caller contract.
+    unsafe {
+        let task = mach_task_self_;
+        let error = mach_vm_remap(
+            task,
+            &mut to,
+            size,
+            0,
+            flags,
+            task,
+            from,
+            COPY,
+            &mut 0,
+            &mut 0,
+            VM_INHERIT_COPY,
+        );
+        if error != 0 {
+            return false;
+        }
+        assert!(
+            map_over(from, size),
+            "malloc: two addresses share their memory"
+        );
+    }
+    // Each page would fault once more, and not count towards the footprint until then.
+    super::populate(to, size);
+    true
+}

@@ -159,8 +159,8 @@ class Statement {
   #keys;
   description = undefined;
   /** A list of what the program has thrown at the name of a column. */
-  late = undefined;
   thrown = undefined;
+  late = undefined;
 
   /** "declared" is as postgresEnqueue takes it. */
   constructor(key, declared) {

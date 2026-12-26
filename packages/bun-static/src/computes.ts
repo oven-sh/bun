@@ -242,7 +242,9 @@ export class Trips {
   /** A use of Bun.SQL or Bun.redis in a program that may make many queries. In the engine, each takes several times AOT's time and memory. */
   busyClient(library: () => SystemLibrary) {
     const namesClient = (i: Instr) =>
-      this.#apisUsedIn(i).some(([root, path]) => IS_CLIENT.test(path) || (root === "Bun" && TAKES_CLIENT.test(this.#source)));
+      this.#apisUsedIn(i).some(
+        ([root, path]) => IS_CLIENT.test(path) || (root === "Bun" && TAKES_CLIENT.test(this.#source)),
+      );
     const use = writtenIn(this.plan).find(i => i.node && namesClient(i));
     if (!use) return;
     const { inference, owner } = this.plan;
@@ -269,6 +271,16 @@ export class Trips {
       if (READS_ARGUMENTS.test(this.#source.slice(n.start, n.body.start))) continue;
       const inside = loops.get(n.start) ?? [];
       if (staysHere(inside)) return true;
+      // It may only report its progress now and then.
+      const regular = inside.filter(i =>
+        this.#isRegular(
+          i,
+          outward(i.node).find(loop => isLoop(loop) && loop.start === n.start),
+        ),
+      );
+      const called = reachedFrom(regular.flatMap(this.#callees), f => this.#regularIn(f).flatMap(this.#callees));
+      const turn = [...regular, ...[...called].flatMap(f => (f.fn.prelude ? [] : this.#regularIn(f)))];
+      if (!turn.some(this.#mayBeTrip) && withCalled(inside).some(isArithmetic)) return true;
       // It may go over the same rows many times.
       const nests = inside.some(i => isArithmetic(i) && outward(i.node).find(isLoop)!.start > n.start);
       if (nests && !withCalled(inside).some(i => i.op === "call" && this.#mayBeTrip(i))) return true;

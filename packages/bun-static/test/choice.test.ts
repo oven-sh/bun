@@ -236,12 +236,23 @@ describe.concurrent.skipIf(!hasTier)("a program", () => {
         CLOSED,
       ],
     ]),
-    ...Object.entries({ "{ sql }": "sql", "* as all": "all.sql" }).map(([names, tag]): [string, string, string[], RegExp] => [
-      `with queries by ${names} has it too`,
-      `import ${names} from "bun"; if (n < 99) process.exit(); for (let k = 0; k < n; k++) await ${tag}.unsafe("select 1");`,
-      [],
-      /in parts.*would start the engine/,
-    ]),
+    ...Object.entries({ "{ sql }": "sql", "* as all": "all.sql" }).map(
+      ([names, tag]): [string, string, string[], RegExp] => [
+        `with queries by ${names} has it too`,
+        `import ${names} from "bun"; if (n < 99) process.exit(); for (let k = 0; k < n; k++) await ${tag}.unsafe("select 1");`,
+        [],
+        /in parts.*would start the engine/,
+      ],
+    ),
+    ...['if (k % 1e6 === 9999) await Bun.redis.set("a", "" + x);', "await report(k);"].map(
+      (step): [string, string, string[], RegExp] => [
+        `that reports its progress by ${step} stays closed`,
+        `const report = k => k % 1e6 === 9999 && Bun.redis.set("a", "" + k);
+      let x = 1; for (let k = 0; k < n; k++) { x = (x * 48271) % 2147483647; ${step} } console.log(x);`,
+        [],
+        CLOSED,
+      ],
+    ),
     [
       "that computes and has one command stays closed",
       `${rolling(2)} console.log(rolls); if (n > 99) await Bun.redis.set("a", "" + rolls);`,

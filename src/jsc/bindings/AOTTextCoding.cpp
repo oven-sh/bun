@@ -203,7 +203,7 @@ static JSC::JSString* tryCreateString(JSC::VM& vm, std::span<const CharacterType
     if (!impl) [[unlikely]]
         return nullptr;
     memcpy(copy.data(), characters.data(), characters.size_bytes());
-    return JSC::jsString(vm, String(impl.releaseNonNull()));
+    return JSC::jsString(vm, impl.releaseNonNull());
 }
 
 static bool hasLeadByteAboveLatin1(std::span<const uint8_t> bytes)
@@ -228,7 +228,7 @@ static JSC::JSString* tryDecodeValidUTF8(JSC::VM& vm, std::span<const uint8_t> b
     RefPtr<StringImpl> impl = StringImpl::tryCreateUninitialized(simdutf::utf16_length_from_utf8(bytes), characters);
     if (!impl || !convertUTF8Exactly(bytes, characters)) [[unlikely]]
         return nullptr;
-    return JSC::jsString(vm, String(impl.releaseNonNull()));
+    return JSC::jsString(vm, impl.releaseNonNull());
 }
 
 static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes, bool replacesInvalidBytes)
@@ -257,7 +257,7 @@ static JSC::JSString* tryDecodeUTF8(JSC::VM& vm, std::span<const uint8_t> bytes,
         if (!impl) [[unlikely]]
             return nullptr;
         StringImpl::copyCharacters(narrow, decoded);
-        return JSC::jsString(vm, String(impl.releaseNonNull()));
+        return JSC::jsString(vm, impl.releaseNonNull());
     }
     return hasLeadByteAboveLatin1(bytes) ? tryDecodeValidUTF8<char16_t>(vm, bytes) : tryDecodeValidUTF8<Latin1Character>(vm, bytes);
 }

@@ -7,7 +7,7 @@ import { test } from "./supported";
 
 const stagesOfFrontEnd = ["Load", "BindModules", "Check", "Lower", "LinkAndEmit"].map(stage => `front end | ${stage}`);
 // Between `the payload` and `the file`. Which of them there are depends on the format of the executable.
-const partsOfSomeWriters = ["name of the executable", "copy of the template", "the template", "addresses in the image"];
+const partsOfSomeWriters = ["name of the executable", "copy of the template", "the template"];
 
 async function build(env: Record<string, string>) {
   using dir = tempDir("aot-stage-log-has-no-gaps", { "main.ts": `console.log(21 * 2);\n` });

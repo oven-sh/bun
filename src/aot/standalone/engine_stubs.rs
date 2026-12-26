@@ -43,7 +43,6 @@ functions_of_no_engine! {
     fn Bun__AOT__resultSection(*const c_void, u32) -> Bytes;
     fn Bun__AOT__freeResult(*mut c_void);
     fn Bun__AOT__imageAlignment() -> usize;
-    fn Bun__AOT__relocateImage(*mut u8, usize, u64);
     fn Bun__AOT__readStoredStrings(
         *const u8,
         usize,

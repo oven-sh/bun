@@ -480,7 +480,7 @@ static JSC::FunctionExecutable* ${linkFromText}(JSC::VM& vm)
 {
     auto &builtins = static_cast<JSVMClientData*>(vm.clientData)->builtinFunctions().${lowerBasename}Builtins();
     auto *executable = builtins.${lowerBasename}${cap(fn.name)}CodeExecutable();
-    return executable->link(vm, nullptr, builtins.${lowerBasename}${cap(fn.name)}CodeSource(), std::nullopt, JSC::NoIntrinsic);
+    return executable->link(vm, nullptr, builtins.${lowerBasename}${cap(fn.name)}CodeSource(), nullptr, std::nullopt, JSC::NoIntrinsic);
 }
 
 JSC::BuiltinCode ${lowerBasename}${cap(fn.name)}CodeGenerator(JSC::VM& vm)
@@ -525,19 +525,6 @@ RefPtr<JSC::SourceProvider> createBuiltinsSourceProvider() {
 JSBuiltinFunctions::JSBuiltinFunctions(JSC::VM& vm, RefPtr<JSC::SourceProvider> provider, BunBuiltinNames& builtinNames) : m_vm(vm),
   ${files.map(({ basename }) => `m_${low(basename)}Builtins(vm, provider, builtinNames)`).join(", ")}
 {}
-
-void JSBuiltinFunctions::exportNames() {
-`;
-
-  for (const { basename, internal } of files) {
-    if (internal) {
-      bundledCPP += `     m_${low(basename)}Builtins.exportNames();\n`;
-    }
-  }
-
-  bundledCPP += `
-}
-
 `;
 
   bundledCPP += `
@@ -686,12 +673,16 @@ JSBuiltinInternalFunctions::JSBuiltinInternalFunctions(JSC::VM& vm) : m_vm(vm)
 
         WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_FUNCTION_NAME(DECLARE_BUILTIN_IDENTIFIER_ACCESSOR)
 
-        void exportNames();
-
     private:
         [[maybe_unused]] JSC::VM& m_vm;
 
-        WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_FUNCTION_NAME(DECLARE_BUILTIN_NAMES)
+        // Without the initializers of JSC's DECLARE_BUILTIN_NAMES: the public name stays null, which leaves the function
+        // without a name, and the private name is the one of BunBuiltinNames, or null.
+    #define DECLARE_BUILTIN_NAME_MEMBERS(name) \\
+        const JSC::Identifier m_##name; \\
+        const JSC::Identifier m_##name##PrivateName;
+        WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_FUNCTION_NAME(DECLARE_BUILTIN_NAME_MEMBERS)
+    #undef DECLARE_BUILTIN_NAME_MEMBERS
 
     #define DECLARE_BUILTIN_SOURCE_MEMBERS(name, functionName, overriddenName, length) \\
         JSC::SourceCode m_##name##Source;\\
@@ -714,13 +705,6 @@ JSBuiltinInternalFunctions::JSBuiltinInternalFunctions(JSC::VM& vm) : m_vm(vm)
     }
     WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_CODE(DEFINE_BUILTIN_EXECUTABLES)
     #undef DEFINE_BUILTIN_EXECUTABLES
-
-    inline void ${basename}BuiltinsWrapper::exportNames()
-    {
-    #define EXPORT_FUNCTION_NAME(name) m_vm.propertyNames->appendExternalName(name##PublicName(), name##PrivateName());
-        WEBCORE_FOREACH_${basename.toUpperCase()}_BUILTIN_FUNCTION_NAME(EXPORT_FUNCTION_NAME)
-    #undef EXPORT_FUNCTION_NAME
-    }
     `;
 
     if (internal) {
@@ -765,7 +749,6 @@ JSBuiltinInternalFunctions::JSBuiltinInternalFunctions(JSC::VM& vm) : m_vm(vm)
         WTF_DEPRECATED_MAKE_FAST_ALLOCATED(JSBuiltinFunctions);
     public:
         explicit JSBuiltinFunctions(JSC::VM& vm, RefPtr<JSC::SourceProvider> provider, BunBuiltinNames &builtinNames);
-        void exportNames();
 
     `;
 

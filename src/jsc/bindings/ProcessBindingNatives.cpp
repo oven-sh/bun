@@ -12,7 +12,7 @@ static JSValue processBindingNativesGetter(VM& vm, JSObject* bindingObject)
     // Most people just use `process.binding('natives')` to get a list of builtin modules
     // We also don't report internal modules.
     // If any of this breaks your package, please open an issue.
-    return jsString(vm, String("/* [native code] */"_s));
+    return jsString(vm, String("/* [native code] */"_s).releaseImpl());
 }
 
 static JSValue processBindingNativesReturnUndefined(VM& vm, JSObject* bindingObject)

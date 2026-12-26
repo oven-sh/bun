@@ -30,7 +30,7 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     JSArray* array = JSC::constructEmptyArray(globalObject, nullptr, 3);
     RETURN_IF_EXCEPTION(scope, {});
 
-    array->putDirectIndex(globalObject, 0, JSC::jsString(globalObject->vm(), m_specifier));
+    array->putDirectIndex(globalObject, 0, JSC::jsString(globalObject->vm(), m_specifier.impl()));
     RETURN_IF_EXCEPTION(scope, {});
 
     JSObject* attributes = JSC::constructEmptyObject(globalObject);
@@ -39,7 +39,7 @@ JSArray* NodeVMModuleRequest::toJS(JSGlobalObject* globalObject) const
     for (const auto& [key, value] : m_importAttributes) {
         constexpr unsigned propertyAttributes = PropertyAttribute::ReadOnly | PropertyAttribute::DontDelete;
         JSC::Identifier identifier = JSC::Identifier::fromString(vm, key);
-        JSValue attributeValue = JSC::jsString(vm, value);
+        JSValue attributeValue = JSC::jsString(vm, value.impl());
         // An attribute key can be any string literal, including an array index.
         if (auto index = parseIndex(identifier)) {
             attributes->putDirectIndex(globalObject, *index, attributeValue, propertyAttributes, PutDirectIndexLikePutDirect);
@@ -452,7 +452,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsNodeVmModuleGetterIdentifier, (JSGlobalObject * globa
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (auto* thisObject = dynamicDowncast<NodeVMModule>(JSC::JSValue::decode(thisValue))) {
-        return JSValue::encode(JSC::jsString(vm, thisObject->identifier()));
+        return JSValue::encode(JSC::jsString(vm, thisObject->identifier().impl()));
     }
 
     throwTypeError(globalObject, scope, "This function must be called on a SourceTextModule or SyntheticModule"_s);
@@ -489,17 +489,17 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeVmModuleGetStatus, (JSC::JSGlobalObject * globalO
     using enum NodeVMModule::Status;
     switch (thisObject->status()) {
     case Unlinked:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("unlinked"_s).releaseImpl()));
     case Linking:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linking"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linking"_s).releaseImpl()));
     case Linked:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linked"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("linked"_s).releaseImpl()));
     case Evaluating:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluating"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluating"_s).releaseImpl()));
     case Evaluated:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluated"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("evaluated"_s).releaseImpl()));
     case Errored:
-        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("errored"_s)));
+        return JSValue::encode(JSC::jsString(globalObject->vm(), WTF::String("errored"_s).releaseImpl()));
     default:
         return JSC::encodedJSUndefined();
     }
@@ -836,7 +836,7 @@ JSC::Structure* NodeVMModuleConstructor::createStructure(JSC::VM& vm, JSC::JSGlo
 void NodeVMModuleConstructor::finishCreation(VM& vm, JSObject* prototype)
 {
     Base::finishCreation(vm, 1, "Module"_s, PropertyAdditionMode::WithStructureTransition);
-    putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     ASSERT(inherits(info()));
 }
 

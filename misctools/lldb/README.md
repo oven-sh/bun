@@ -85,7 +85,7 @@ ZigString uses pointer tagging in the upper bits:
 The pretty printer automatically detects and handles these tags.
 
 ### WTFStringImpl Encoding
-WTFStringImpl uses flags in `m_hashAndFlags`:
+WTFStringImpl uses flags in the low 32 bits of `m_state`:
 - Bit 2 (s_hashFlag8BitBuffer): 1 = Latin1, 0 = UTF16
 
 ### bun.String Tag Union

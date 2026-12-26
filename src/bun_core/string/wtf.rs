@@ -277,7 +277,7 @@ pub fn append_mapped<T: Copy, U: Copy>(
 #[derive(Clone)]
 pub struct SharedString(WTFString);
 
-// SAFETY: it belongs to no VM. Its count is atomic, and `makeThreadShareable` has left one flag to set, which WTF sets atomically and Rust does not look at.
+// SAFETY: it belongs to no VM. All that is written in it is its state word, the count and the flags, which WTF and Rust read and write atomically.
 unsafe impl Send for SharedString {}
 // SAFETY: as above.
 unsafe impl Sync for SharedString {}

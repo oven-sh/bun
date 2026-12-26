@@ -274,7 +274,7 @@ static RefPtr<CryptoKey> importCryptoKey(const CryptoKeyProperties& properties, 
 extern "C" EncodedJSValue WebCore__JSCryptoKey__tryImport(JSGlobalObject* globalObject, const CryptoKeyProperties& properties, JSString* curve, const FfiSlice<FfiSlice<uint8_t>>& parts)
 {
     ncrypto::ClearErrorOnReturn clearErrorOnReturn;
-    auto key = importCryptoKey(properties, curve ? curve->tryGetValue().data : String(), WTF::map(parts.span(), [](const FfiSlice<uint8_t>& part) { return Vector<uint8_t>(part.span()); }));
+    auto key = importCryptoKey(properties, curve ? curve->tryGetValue()->get() : String(), WTF::map(parts.span(), [](const FfiSlice<uint8_t>& part) { return Vector<uint8_t>(part.span()); }));
     if (!key)
         return {};
     // A JSCryptoKey reports no memory when it is marked.

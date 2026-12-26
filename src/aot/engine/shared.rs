@@ -3,12 +3,6 @@ use bun_core::ffi::FfiSlice;
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ExecutableIdentity(pub [u8; 16]);
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum TargetImageForm {
-    Absolute,
-    PositionIndependent,
-}
-
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct EngineModuleId(pub u32);
@@ -112,14 +106,8 @@ pub fn describe_regexp_construction_error(pattern: &[u8], flags: &[u8]) -> Optio
     (!sentence.is_empty()).then_some(sentence)
 }
 
-pub fn relocate_image(image: &mut [u8], address: u64) {
-    // SAFETY: the engine reads and writes `image.len()` bytes from the pointer, which the exclusive borrow covers.
-    unsafe { Bun__AOT__relocateImage(image.as_mut_ptr(), image.len(), address) }
-}
-
 unsafe extern "C" {
     safe fn Bun__AOT__imageAlignment() -> usize;
-    fn Bun__AOT__relocateImage(image: *mut u8, size: usize, address: u64);
     safe fn Bun__AOT__hasCompiler() -> bool;
     #[expect(improper_ctypes, reason = "C++ only passes `stored` back to `take`")]
     fn Bun__AOT__readStoredStrings(

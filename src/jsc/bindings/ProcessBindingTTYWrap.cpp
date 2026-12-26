@@ -388,7 +388,7 @@ public:
             return {};
         }
 
-        auto prototypeValue = constructor->get(globalObject, vm.propertyNames->prototype);
+        auto prototypeValue = constructor->get(globalObject, JSC::Identifiers::prototypeAtom());
         RETURN_IF_EXCEPTION(scope, {});
         if (!prototypeValue.isObject()) {
             throwTypeError(globalObject, scope, "TTYWrapConstructor prototype is not an object"_s);
@@ -403,7 +403,7 @@ public:
         }
 #else
         if (!isatty(fd)) {
-            throwTypeError(globalObject, scope, makeString("fd"_s, fd, " is not a tty"_s));
+            throwTypeError(globalObject, scope, makeString("fd"_s, fd, " is not a tty"_s).impl());
             return {};
         }
 #endif
@@ -425,7 +425,7 @@ private:
     void finishCreation(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSObject* prototype)
     {
         Base::finishCreation(vm, 1, "TTYWrap"_s);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, JSC::PropertyAttribute::DontEnum | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete);
     }
 };
 

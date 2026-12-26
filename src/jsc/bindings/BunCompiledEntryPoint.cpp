@@ -47,7 +47,7 @@ static void startServerFromNamespace(Zig::GlobalObject* globalObject, JSValue en
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (entryNamespace.isUndefinedOrNull())
         return;
-    JSValue config = entryNamespace.get(globalObject, vm.propertyNames->defaultKeyword);
+    JSValue config = entryNamespace.get(globalObject, JSC::Identifiers::defaultAtom());
     RETURN_IF_EXCEPTION(scope, void());
     bool isConfig = isServerConfig(globalObject, config);
     RETURN_IF_EXCEPTION(scope, void());
@@ -57,7 +57,7 @@ static void startServerFromNamespace(Zig::GlobalObject* globalObject, JSValue en
     RETURN_IF_EXCEPTION(scope, void());
     JSValue serve = bun.get(globalObject, Identifier::fromString(vm, "serve"_s));
     RETURN_IF_EXCEPTION(scope, void());
-    config = entryNamespace.get(globalObject, vm.propertyNames->defaultKeyword);
+    config = entryNamespace.get(globalObject, JSC::Identifiers::defaultAtom());
     RETURN_IF_EXCEPTION(scope, void());
     MarkedArgumentBuffer serveArguments;
     serveArguments.append(config);
@@ -79,7 +79,7 @@ static void startServerFromNamespace(Zig::GlobalObject* globalObject, JSValue en
         RETURN_IF_EXCEPTION(scope, void());
     }
     MarkedArgumentBuffer debugArguments;
-    debugArguments.append(jsString(vm, makeString("Started "_s, isDevelopment ? "development "_s : ""_s, "server: "_s, parts[0], "://"_s, parts[1], ':', parts[2])));
+    debugArguments.append(jsString(vm, makeString("Started "_s, isDevelopment ? "development "_s : ""_s, "server: "_s, parts[0], "://"_s, parts[1], ':', parts[2]).releaseImpl()));
     scope.release();
     JSC::call(globalObject, debug, console, debugArguments, "console.debug is not a function"_s);
 }
@@ -103,11 +103,11 @@ void didEvaluateMainModule(JSGlobalObject* lexicalGlobalObject, AOT::ModuleID en
     auto scope = DECLARE_THROW_SCOPE(vm);
     Bun__VM__didLookForServer(globalObject->bunVM());
     // Most programs export neither, and need no namespace object.
-    if (!AOT::mayExport(globalObject, entryPoint, vm.propertyNames->then.impl()) && !AOT::mayExport(globalObject, entryPoint, vm.propertyNames->defaultKeyword.impl()))
+    if (!AOT::mayExport(globalObject, entryPoint, JSC::Identifiers::thenAtom().impl()) && !AOT::mayExport(globalObject, entryPoint, JSC::Identifiers::defaultAtom().impl()))
         return;
     JSValue entryNamespace = AOT::moduleNamespace(globalObject, entryPoint);
     RETURN_IF_EXCEPTION(scope, void());
-    JSValue then = entryNamespace.get(globalObject, vm.propertyNames->then);
+    JSValue then = entryNamespace.get(globalObject, JSC::Identifiers::thenAtom());
     RETURN_IF_EXCEPTION(scope, void());
     if (!then.isCallable())
         RELEASE_AND_RETURN(scope, startServerFromNamespace(globalObject, entryNamespace));

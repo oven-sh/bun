@@ -193,7 +193,7 @@ JSObject* createToken(JSGlobalObject* globalObject, LintHost* host, LintTokenLis
     const String* decoded = !isComment && !state.decodedValues.isEmpty() ? decodedValue(state, index) : nullptr;
     JSString* value;
     if (decoded) [[unlikely]]
-        value = jsString(vm, *decoded);
+        value = jsString(vm, decoded->impl());
     else {
         switch (kind) {
         case LintTokenKind::PrivateIdentifier:
@@ -296,7 +296,7 @@ JSArray* createArray(JSGlobalObject* globalObject, LintHost* host, LintTokenList
     to = std::min<int64_t>(to, list.count());
     for (int64_t index = std::max<int64_t>(from, 0); index < to; ++index) {
         JSObject* token = tokenAt(globalObject, host, list, static_cast<uint32_t>(index));
-        RETURN_IF_EXCEPTION(scope, nullptr);
+        RETURN_IF_EXCEPTION(scope, (items.overflowCheckNotNeeded(), nullptr));
         items.append(token);
     }
     RELEASE_AND_RETURN(scope, createArray(globalObject, items));
@@ -452,7 +452,7 @@ NEVER_INLINE JSValue getProperty(JSGlobalObject* globalObject, JSValue value, Pr
 
 NEVER_INLINE void throwNotAnObject(JSGlobalObject* globalObject, ThrowScope& scope, JSValue value, ASCIILiteral parameter, ASCIILiteral rest)
 {
-    throwTypeError(globalObject, scope, makeString(value.isNull() ? "null"_s : "undefined"_s, " is not an object (evaluating '"_s, parameter, rest, "')"_s));
+    throwTypeError(globalObject, scope, makeString(value.isNull() ? "null"_s : "undefined"_s, " is not an object (evaluating '"_s, parameter, rest, "')"_s).impl());
 }
 
 // `target.range`. `parameter` is what ESLint calls `target`.
@@ -569,7 +569,7 @@ struct Options {
 
 NEVER_INLINE void throwError(JSGlobalObject* globalObject, ThrowScope& scope, ASCIILiteral message)
 {
-    throwException(globalObject, scope, createError(globalObject, String(message)));
+    throwException(globalObject, scope, createError(globalObject, message));
 }
 
 void checkFilter(JSGlobalObject* globalObject, ThrowScope& scope, Options& options)
@@ -822,10 +822,10 @@ EncodedJSValue someTokens(JSGlobalObject* globalObject, LintHost* host, bool isF
             if (onlyComments && !ref.isComment)
                 continue;
             JSObject* token = tokenAt(globalObject, host, ref);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (found.overflowCheckNotNeeded(), encodedJSValue()));
             if (options.filter) {
                 bool passes = passesFilter(globalObject, options, token);
-                RETURN_IF_EXCEPTION(scope, {});
+                RETURN_IF_EXCEPTION(scope, (found.overflowCheckNotNeeded(), encodedJSValue()));
                 if (!passes)
                     continue;
             }
@@ -877,7 +877,7 @@ EncodedJSValue adjacentComments(JSGlobalObject* globalObject, LintHost* host, bo
     Cursor cursor(host->tokens, isForward, span, true);
     for (TokenRef ref; cursor.next(ref) && ref.isComment;) {
         JSObject* comment = tokenAt(globalObject, host, ref);
-        RETURN_IF_EXCEPTION(scope, {});
+        RETURN_IF_EXCEPTION(scope, (found.overflowCheckNotNeeded(), encodedJSValue()));
         found.append(comment);
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(createArray(globalObject, found, !isForward)));
@@ -1299,7 +1299,7 @@ public:
         Structure* structure = Structure::create(vm, globalObject, globalObject->functionPrototype(), TypeInfo(InternalFunctionType, StructureFlags), info());
         auto* constructor = new (NotNull, allocateCell<LintTokenStoreConstructor>(vm)) LintTokenStoreConstructor(vm, structure);
         constructor->finishCreation(vm, 2, "TokenStore"_s, PropertyAdditionMode::WithoutStructureTransition);
-        constructor->putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        constructor->putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         return constructor;
     }
 
@@ -1404,9 +1404,9 @@ JSC_DEFINE_HOST_FUNCTION(positionOffset, (JSGlobalObject * globalObject, CallFra
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue line = getProperty(globalObject, callFrame->thisValue(), vm.propertyNames->line);
+    JSValue line = getProperty(globalObject, callFrame->thisValue(), JSC::Identifiers::lineAtom());
     RETURN_IF_EXCEPTION(scope, {});
-    JSValue column = getProperty(globalObject, callFrame->thisValue(), vm.propertyNames->column);
+    JSValue column = getProperty(globalObject, callFrame->thisValue(), JSC::Identifiers::columnAtom());
     RETURN_IF_EXCEPTION(scope, {});
     double sum = column.toNumber(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1445,8 +1445,8 @@ NEVER_INLINE JSObject* createClass(VM& vm, JSGlobalObject* globalObject, ASCIILi
 {
     JSObject* prototype = constructEmptyObject(globalObject);
     JSFunction* constructor = JSFunction::create(vm, globalObject, length, name, illegalConstructor, ImplementationVisibility::Public, NoIntrinsic, construct);
-    constructor->putDirect(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
-    prototype->putDirect(vm, vm.propertyNames->constructor, constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    constructor->putDirect(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete);
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), constructor, static_cast<unsigned>(PropertyAttribute::DontEnum));
     return prototype;
 }
 
@@ -1539,7 +1539,7 @@ void LintTokenState::finishCreation(VM& vm, JSGlobalObject* globalObject, LintHo
     filterName = Identifier::fromString(vm, "filter"_s);
     // Rules compare them with literals, which are atoms too.
     for (size_t i = 0; i < lintTokenKindCount; ++i)
-        typeNames[i].set(vm, host, jsNontrivialString(vm, Identifier::fromString(vm, tokenTypeNames[i]).string()));
+        typeNames[i].set(vm, host, jsNontrivialString(vm, Identifier::fromString(vm, tokenTypeNames[i]).string().impl()));
     initializeShapes(vm, globalObject, host);
     auto initializeList = [&](size_t index, ASCIILiteral name, ASCIILiteral getterName, NativeFunction getter, GetValueFunc customValue) {
         listsOfProgram[index].name = Identifier::fromString(vm, name);
@@ -1551,7 +1551,7 @@ void LintTokenState::finishCreation(VM& vm, JSGlobalObject* globalObject, LintHo
 
     JSObject* prototype = constructEmptyObject(globalObject);
     auto* store = LintTokenStoreConstructor::create(vm, globalObject, prototype);
-    prototype->putDirect(vm, vm.propertyNames->constructor, store, static_cast<unsigned>(PropertyAttribute::DontEnum));
+    prototype->putDirect(vm, JSC::Identifiers::constructorAtom(), store, static_cast<unsigned>(PropertyAttribute::DontEnum));
     for (auto& method : methods)
         putFunction(globalObject, prototype, method.name, method.length, method.function, static_cast<unsigned>(PropertyAttribute::DontEnum));
     constructor.set(vm, host, store);

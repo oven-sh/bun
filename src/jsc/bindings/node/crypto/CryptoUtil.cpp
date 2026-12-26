@@ -176,8 +176,8 @@ JSValue unsignedBigIntToBuffer(JSGlobalObject* lexicalGlobalObject, ThrowScope& 
     RETURN_IF_EXCEPTION(scope, {});
 
     JSString* paddedHex = hex.length() % 2
-        ? jsString(vm, tryMakeString('0', hex))
-        : jsString(vm, hex);
+        ? jsString(vm, tryMakeString('0', hex).releaseImpl())
+        : jsString(vm, hex.impl());
     if (!paddedHex) [[unlikely]] {
         throwOutOfMemoryError(lexicalGlobalObject, scope);
         return {};
@@ -309,10 +309,10 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
     WTF::String errorMessage = WTF::String::fromUTF8(message);
 
     // Create error object with the message
-    JSC::JSObject* errorObject = createError(globalObject, errorMessage);
+    JSC::JSObject* errorObject = createError(globalObject, errorMessage.impl());
 
     PutPropertySlot messageSlot(errorObject, false);
-    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, errorMessage), messageSlot);
+    errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "message"_s), jsString(vm, errorMessage.impl()), messageSlot);
     RETURN_IF_EXCEPTION(scope, {});
 
     // Without a code from the caller, the oldest entry describes the error, like Node's CryptoErrorStore::ToException.
@@ -329,7 +329,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
         // Most recent error first, like Node's CryptoErrorStore::Capture.
         unsigned i = 0;
         for (const WTF::String& error : errorStack) {
-            arr->putDirectIndex(globalObject, i++, jsString(vm, error));
+            arr->putDirectIndex(globalObject, i++, jsString(vm, error.impl()));
             RETURN_IF_EXCEPTION(scope, {});
         }
         errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "opensslErrorStack"_s), arr, stackSlot);
@@ -347,7 +347,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
         if (lib) {
             WTF::String libString = WTF::String::fromUTF8(lib);
             PutPropertySlot slot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "library"_s), jsString(vm, libString), slot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "library"_s), jsString(vm, libString.impl()), slot);
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -356,7 +356,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             WTF::String funcString = WTF::String::fromUTF8(func);
             PutPropertySlot slot(errorObject, false);
 
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "function"_s), jsString(vm, funcString), slot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "function"_s), jsString(vm, funcString.impl()), slot);
             RETURN_IF_EXCEPTION(scope, {});
         }
 
@@ -365,7 +365,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             WTF::String reasonString = WTF::String::fromUTF8(reason);
             PutPropertySlot reasonSlot(errorObject, false);
 
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "reason"_s), jsString(vm, reasonString), reasonSlot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "reason"_s), jsString(vm, reasonString.impl()), reasonSlot);
             RETURN_IF_EXCEPTION(scope, {});
 
             // Build "ERR_OSSL_<LIB>_THIS_ERROR" like Node's error::Decorate (crypto_util.cc);
@@ -420,7 +420,7 @@ JSValue createCryptoError(JSC::JSGlobalObject* globalObject, ThrowScope& scope, 
             String code = makeString("ERR_"_s, prefix, lib, upperReason);
 
             PutPropertySlot codeSlot(errorObject, false);
-            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "code"_s), jsString(vm, code), codeSlot);
+            errorObject->put(errorObject, globalObject, Identifier::fromString(vm, "code"_s), jsString(vm, code.impl()), codeSlot);
             RETURN_IF_EXCEPTION(scope, {});
         }
     }
@@ -865,7 +865,7 @@ void parseKeyFormatAndType(JSGlobalObject* globalObject, ThrowScope& scope, JSOb
                 ERR::INVALID_ARG_VALUE(scope, globalObject, makeOptionString(objName, "type"_s), typeValue);
                 return;
             }
-            auto typeStr = typeValue.toWTFString(globalObject);
+            WTF::String typeStr = typeValue.toWTFString(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             if (typeStr == "compressed"_s) {
                 config.ec_point_form = POINT_CONVERSION_COMPRESSED;

@@ -263,19 +263,19 @@ extern "C" int8_t AsymmetricMatcherConstructorType__fromJS(JSC::JSGlobalObject* 
             return static_cast<uint8_t>(AsymmetricMatcherConstructorType::Boolean);
         }
 
-        auto stringConstructorValue = globalObject->stringPrototype()->getIfPropertyExists(globalObject, vm.propertyNames->constructor);
+        auto stringConstructorValue = globalObject->stringPrototype()->getIfPropertyExists(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, -1);
         if (stringConstructorValue == object) {
             return static_cast<uint8_t>(AsymmetricMatcherConstructorType::String);
         }
 
-        auto symbolConstructorValue = globalObject->symbolPrototype()->getIfPropertyExists(globalObject, vm.propertyNames->constructor);
+        auto symbolConstructorValue = globalObject->symbolPrototype()->getIfPropertyExists(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, -1);
         if (symbolConstructorValue == object) {
             return static_cast<uint8_t>(AsymmetricMatcherConstructorType::Symbol);
         }
 
-        auto bigIntConstructorValue = globalObject->bigIntPrototype()->getIfPropertyExists(globalObject, vm.propertyNames->constructor);
+        auto bigIntConstructorValue = globalObject->bigIntPrototype()->getIfPropertyExists(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, -1);
         if (bigIntConstructorValue == object) {
             return static_cast<uint8_t>(AsymmetricMatcherConstructorType::BigInt);
@@ -826,7 +826,8 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
 {
     VM& vm = globalObject->vm();
     // Any property or script that names `isEqualNode` refs this atom, so a single ref means no object has one.
-    if (WebCore::builtinNames(vm).isEqualNodePublicName().impl()->hasOneRef())
+    // A compiled object names its fields by number and refs no atom.
+    if (WebCore::builtinNames(vm).isEqualNodePublicName().impl()->hasOneRef() && !vm.hasCompiledCode())
         return std::nullopt;
     JSValue isEqualNode;
     JSValue isEqualNodeOfOther;
@@ -851,9 +852,9 @@ static NEVER_INLINE std::optional<bool> domNodesDequal(JSGlobalObject* globalObj
         return std::nullopt;
 
     if (comparison == DOMNodeComparison::StrictEqual) {
-        JSValue constructor1 = o1->get(globalObject, vm.propertyNames->constructor);
+        JSValue constructor1 = o1->get(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, std::nullopt);
-        JSValue constructor2 = o2->get(globalObject, vm.propertyNames->constructor);
+        JSValue constructor2 = o2->get(globalObject, JSC::Identifiers::constructorAtom());
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         if (constructor1 != constructor2)
             return false;
@@ -1001,7 +1002,7 @@ static constexpr DeepEqualsMode deepEqualsMode {
 
 static ALWAYS_INLINE bool isStackOfError(VM& vm, JSObject* object, PropertyName name)
 {
-    return name == vm.propertyNames->stack && object->isErrorInstance();
+    return name == JSC::Identifiers::stackAtom() && object->isErrorInstance();
 }
 
 static ALWAYS_INLINE bool pairedPropertyEqual(const DeepEqualsMode& mode, JSC::JSGlobalObject* globalObject, MarkedArgumentBuffer& gcBuffer, Vector<std::pair<JSC::JSValue, JSC::JSValue>, 16>& stack, ThrowScope& scope, JSObject* o1, JSObject* o2, PropertyName name)
@@ -1037,7 +1038,7 @@ static NEVER_INLINE bool unpairedPropertyEqual(const DeepEqualsMode& mode, JSC::
     if (value.isUndefined())
         return true;
     // How `message`, `cause` or `line` was set decides if an Error enumerates it. What it inherits as `__proto__` is its prototype.
-    if (!o1->isErrorInstance() || name == vm.propertyNames->underscoreProto)
+    if (!o1->isErrorInstance() || name == JSC::Identifiers::underscoreProtoAtom())
         return mode.enableAsymmetricMatchers && isInFirst && mode.isMatcherOfUnlistedProperty(globalObject, gcBuffer, stack, scope, value, o2, name);
     JSValue other = (isInFirst ? o2 : o1)->getIfPropertyExists(globalObject, name);
     RETURN_IF_EXCEPTION(scope, false);
@@ -1159,7 +1160,7 @@ static NEVER_INLINE bool haveSameConstructorBesideTheirOwn(JSC::JSGlobalObject* 
 {
     namespace PropertyWalk = JSC::AOT::PropertyWalk;
     VM& vm = globalObject->vm();
-    const auto& name = vm.propertyNames->constructor;
+    const auto& name = JSC::Identifiers::constructorAtom();
     if (first->structureID() != second->structureID() || PropertyWalk::structureGuaranteesAbsence(first->structure(), name.impl()))
         return true;
     bool firstHasOwn = !!PropertyWalk::getDirect(vm, first, name, nullptr);
@@ -1262,8 +1263,8 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     }
 
     if (addToStack) {
-        gcBuffer.append(v1);
-        gcBuffer.append(v2);
+        gcBuffer.appendWithCrashOnOverflow(v1);
+        gcBuffer.appendWithCrashOnOverflow(v2);
         stack.append({ v1, v2 });
     }
     auto removeFromStack = WTF::makeScopeExit([&] {
@@ -1286,7 +1287,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
         JSObject* protoCheck2 = v2.getObject();
         if (protoCheck1 && protoCheck2) {
             if constexpr (!skipPrototypeIdentity) {
-                const auto& constructorName = vm.propertyNames->constructor;
+                const auto& constructorName = JSC::Identifiers::constructorAtom();
                 PropertySlot slot1(protoCheck1, PropertySlot::InternalMethodType::Get);
                 bool hasConstructor1 = protoCheck1->getPropertySlot(globalObject, constructorName, slot1);
                 RETURN_IF_EXCEPTION(scope, false);
@@ -1858,7 +1859,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             RETURN_IF_EXCEPTION(scope, {});
             auto rightName = right->sanitizedNameString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            if (leftName != rightName) {
+            if (!equal(leftName, rightName)) {
                 // manual `.name` changes (usually in subclasses)
                 return false;
             }
@@ -1867,7 +1868,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             RETURN_IF_EXCEPTION(scope, {});
             auto rightMessage = right->sanitizedMessageString(globalObject);
             RETURN_IF_EXCEPTION(scope, {});
-            if (leftMessage != rightMessage) {
+            if (!equal(leftMessage, rightMessage)) {
                 // `.message`
                 return false;
             }
@@ -1886,7 +1887,7 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             // `.cause` is non-enumerable, so it must be checked explicitly.
             // note that an undefined cause is different than a missing cause in
             // strict mode.
-            const PropertyName cause(vm.propertyNames->cause);
+            const PropertyName cause(JSC::Identifiers::causeAtom());
             if (mode.isStrict && !isLikeVitest) {
                 bool leftHasCause = left->hasProperty(globalObject, cause);
                 RETURN_IF_EXCEPTION(scope, {});
@@ -1907,9 +1908,9 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
             }
 
             if (isLikeVitest && left->errorType() == ErrorType::AggregateError) {
-                auto leftErrors = left->get(globalObject, vm.propertyNames->errors);
+                auto leftErrors = left->get(globalObject, JSC::Identifiers::errorsAtom());
                 RETURN_IF_EXCEPTION(scope, {});
-                auto rightErrors = right->get(globalObject, vm.propertyNames->errors);
+                auto rightErrors = right->get(globalObject, JSC::Identifiers::errorsAtom());
                 RETURN_IF_EXCEPTION(scope, {});
                 bool errorsEqual = mode.deepEquals(globalObject, leftErrors, rightErrors, gcBuffer, stack, scope, true);
                 RETURN_IF_EXCEPTION(scope, {});
@@ -2509,8 +2510,8 @@ static bool matchesPrivateFieldOfCompiledClass(JSGlobalObject* globalObject, Thr
             RETURN_IF_EXCEPTION(throwScope, false);
             if (!eql) return false;
         } else {
-            state.gcBuffer.append(prop);
-            state.gcBuffer.append(subsetProp);
+            state.gcBuffer.appendWithCrashOnOverflow(prop);
+            state.gcBuffer.appendWithCrashOnOverflow(subsetProp);
             if (!state.seen.insert({ JSC::JSValue::encode(prop), JSC::JSValue::encode(subsetProp) }).second) return true;
             bool matched = Bun__deepMatch<enableAsymmetricMatchers>(prop, subsetProp, globalObject, throwScope, state, isMatchingObjectContaining);
             RETURN_IF_EXCEPTION(throwScope, false);
@@ -2625,7 +2626,7 @@ bool Bun__deepMatch(
 
     for (const auto& property : subsetProps) {
         // In Jest and Vitest, only expect.objectContaining() takes the prototype for a `__proto__` property.
-        if (property == vm.propertyNames->underscoreProto && !isMatchingObjectContaining) [[unlikely]] {
+        if (property == JSC::Identifiers::underscoreProtoAtom() && !isMatchingObjectContaining) [[unlikely]] {
             bool isOwnedByPattern = subsetObj->hasOwnProperty(globalObject, property);
             RETURN_IF_EXCEPTION(throwScope, false);
             bool isMissing = isOwnedByPattern && !hasPropertyBelowObjectPrototype(globalObject, throwScope, obj, property);
@@ -2688,8 +2689,8 @@ bool Bun__deepMatch(
                 RETURN_IF_EXCEPTION(throwScope, false);
                 if (!eql) return false;
             } else {
-                state.gcBuffer.append(prop);
-                state.gcBuffer.append(subsetProp);
+                state.gcBuffer.appendWithCrashOnOverflow(prop);
+                state.gcBuffer.appendWithCrashOnOverflow(subsetProp);
                 state.recordIfAsked(obj, subsetObj, property, prop, subsetProp);
                 // This (value, pattern) pair already matched, or is still being compared (a cycle).
                 if (!state.seen.insert({ JSC::JSValue::encode(prop), JSC::JSValue::encode(subsetProp) }).second) continue;
@@ -2823,7 +2824,7 @@ extern "C" BunString JSC__describeLimitOfHeap() { return Bun::toStringRef(descri
 
 extern "C" JSC::EncodedJSValue JSC__createErrorForLimitOfHeap(JSC::JSGlobalObject* globalObject)
 {
-    return JSValue::encode(createOutOfMemoryError(globalObject, describeLimitOfMarkedBlockCage()));
+    return JSValue::encode(createOutOfMemoryError(globalObject, describeLimitOfMarkedBlockCage().impl()));
 }
 
 extern "C" JSC::EncodedJSValue Bun__createCodeGenerationFromStringsError(JSC::JSGlobalObject* globalObject)
@@ -2858,7 +2859,7 @@ static JSC::EncodedJSValue systemErrorToErrorInstance(const SystemError* arg0, J
 
     auto& names = WebCore::builtinNames(vm);
 
-    JSC::JSObject* result = createError(globalObject, errorType, message);
+    JSC::JSObject* result = createError(globalObject, errorType, message.impl());
 
     auto clientData = WebCore::clientData(vm);
 
@@ -2949,24 +2950,24 @@ JSC::EncodedJSValue SystemError__toErrorInstanceWithInfoObject(const SystemError
 
     auto message = makeString("A system error occurred: "_s, syscallString, " returned "_s, codeString, " ("_s, messageString, ")"_s);
 
-    JSC::JSObject* result = JSC::ErrorInstance::create(vm, JSC::ErrorInstance::createStructure(vm, globalObject, globalObject->errorPrototype()), message, {});
+    JSC::JSObject* result = JSC::ErrorInstance::create(vm, JSC::ErrorInstance::createStructure(vm, globalObject, globalObject->errorPrototype()), message.impl(), {});
     JSC::JSObject* info = JSC::constructEmptyObject(globalObject);
 
     auto clientData = WebCore::clientData(vm);
 
-    result->putDirect(vm, vm.propertyNames->name, jsString(vm, String("SystemError"_s)), JSC::PropertyAttribute::DontEnum | 0);
-    result->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, String("ERR_SYSTEM_ERROR"_s)), JSC::PropertyAttribute::DontEnum | 0);
+    result->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, String("SystemError"_s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
+    result->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, String("ERR_SYSTEM_ERROR"_s).releaseImpl()), JSC::PropertyAttribute::DontEnum | 0);
 
-    info->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, codeString), JSC::PropertyAttribute::DontDelete | 0);
+    info->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, codeString.impl()), JSC::PropertyAttribute::DontDelete | 0);
 
     result->putDirect(vm, JSC::Identifier::fromString(vm, "info"_s), info, JSC::PropertyAttribute::DontDelete | 0);
 
-    auto syscallJsString = jsString(vm, syscallString);
+    auto syscallJsString = jsString(vm, syscallString.impl());
     result->putDirect(vm, clientData->builtinNames().syscallPublicName(), syscallJsString, JSC::PropertyAttribute::DontDelete | 0);
     info->putDirect(vm, clientData->builtinNames().syscallPublicName(), syscallJsString, JSC::PropertyAttribute::DontDelete | 0);
 
-    info->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, codeString), JSC::PropertyAttribute::DontDelete | 0);
-    info->putDirect(vm, vm.propertyNames->message, jsString(vm, messageString), JSC::PropertyAttribute::DontDelete | 0);
+    info->putDirect(vm, clientData->builtinNames().codePublicName(), jsString(vm, codeString.impl()), JSC::PropertyAttribute::DontDelete | 0);
+    info->putDirect(vm, JSC::Identifiers::messageAtom(), jsString(vm, messageString.impl()), JSC::PropertyAttribute::DontDelete | 0);
 
     info->putDirect(vm, clientData->builtinNames().errnoPublicName(), jsNumber(err.errno_), JSC::PropertyAttribute::DontDelete | 0);
     result->putDirect(vm, clientData->builtinNames().errnoPublicName(), jsNumber(err.errno_), JSC::PropertyAttribute::DontDelete | 0);
@@ -3068,7 +3069,7 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
         if (auto* object = dynamicDowncast<JSObject>(cell)) {
             auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
             scope.release(); // the extern-C caller checks for the pending exception
-            JSValue lengthValue = object->getIfPropertyExists(globalObject, globalObject->vm().propertyNames->length);
+            JSValue lengthValue = object->getIfPropertyExists(globalObject, JSC::Identifiers::lengthAtom());
             RETURN_IF_EXCEPTION(scope, 0);
             if (lengthValue) {
                 return lengthValue.toNumber(globalObject);
@@ -3146,7 +3147,7 @@ void JSC__JSValue___then(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1
 
 void JSC__JSGlobalObject__deleteModuleRegistryEntry(JSC::JSGlobalObject* global, const EncodedSlice* arg1)
 {
-    const JSC::Identifier identifier = Zig::toIdentifier(*arg1, global);
+    const JSC::Identifier identifier = Zig::toIdentifier(*arg1, global, Bun::NameIs::Rare);
     Bun::testFileModuleLoader(defaultGlobalObject(global))->removeEntry(identifier); // takes the loader's cellLock itself
 }
 
@@ -3316,7 +3317,7 @@ static JSValue replaceMatchedProperties(JSGlobalObject* globalObject, ThrowScope
         copy = shallowCopyForDeepMatch(globalObject, scope, asObject(JSValue::decode(pair.first)));
         RETURN_IF_EXCEPTION(scope, {});
         if (copy)
-            keepAlive.append(copy);
+            keepAlive.appendWithCrashOnOverflow(copy);
     }
     for (size_t i = 0; i < records; i++) {
         auto holder = copies.find(pairAt(i * 4));
@@ -3410,6 +3411,12 @@ extern "C" JSC::EncodedJSValue Bun__JSValue__call(JSC::JSGlobalObject* globalObj
 #endif
         argList.append(JSC::JSValue::decode(arguments[i]));
     }
+    if (argList.hasOverflowed()) [[unlikely]] {
+        if (asyncContextData)
+            asyncContextData->putInternalField(vm, 0, restoreAsyncContext);
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
 
 #if ASSERT_ENABLED
     if (jsObject.isCell())
@@ -3476,10 +3483,10 @@ static_assert(JSC::JSString::offsetOfValue() == 8 && JSC::JSString::isRopeInPoin
 static_assert(JSC::JSRopeString::offsetOfLength() == 16 && JSC::JSRopeString::offsetOfFiber1Lower() == 20 && JSC::JSRopeString::offsetOfFiber2() == 24 && JSC::JSRopeString::offsetOfFiber2Lower() == 26 && sizeof(JSC::JSRopeString) == 32, "JSRopeString's fibers are mirrored in src/jsc/JSString.rs");
 static_assert(JSC::JSRopeString::CompactFibers::addressMask <= (1ULL << 48) - 1 && JSC::JSRopeString::CompactFibers::shiftOfFiber2InUpperWord == 16, "JSRopeString's fibers are mirrored in src/jsc/JSString.rs");
 static_assert(JSC::JSString::MaxLength == std::numeric_limits<int32_t>::max(), "JSString::MaxLength is mirrored in src/jsc/JSString.rs");
-static_assert(WTF::StringImpl::lengthMemoryOffset() == 4 && WTF::StringImpl::dataOffset() == 8 && WTF::StringImpl::flagsOffset() == 16 && WTF::StringImpl::flagIs8Bit() == 4, "StringImpl is mirrored in src/bun_alloc/lib.rs");
-static_assert(WTF::StringImpl::flagIsAtom() == 16 && WTF::StringImpl::flagIsSymbol() == 32 && WTF::StringImpl::refCountOfStaticString() == 1, "StringImpl's flags are mirrored in src/bun_alloc/lib.rs");
+static_assert(WTF::StringImpl::stateOffset() == 0 && WTF::StringImpl::dataOffset() == 8 && WTF::StringImpl::lengthMemoryOffset() == 16 && WTF::StringImpl::flagIs8Bit() == 4, "StringImpl is mirrored in src/bun_alloc/lib.rs");
+static_assert(WTF::StringImpl::flagIsAtom() == 16 && WTF::StringImpl::flagIsSymbol() == 32 && WTF::StringImpl::maskStringKind() == 48 && WTF::StringImpl::refCountOfStaticString() == 1 && WTF::StringImpl::State(1, 0).bits() == 1ull << 32 && WTF::StringImpl::State(2, 0).hasOneRef(), "StringImpl's flags are mirrored in src/bun_alloc/lib.rs");
 static_assert(JSC::JSValue::ValueEmpty == 0 && JSC::JSValue::ValueNull == 0x2 && JSC::JSValue::ValueDeleted == 0x4 && JSC::JSValue::ValueFalse == 0x6 && JSC::JSValue::ValueTrue == 0x7 && JSC::JSValue::ValueUndefined == 0xa, "JSValue's immediates are mirrored in src/jsc/JSValue.rs and src/runtime/ffi/FFI.h");
-static_assert(JSC::JSValue::NumberTag == 0xfffe000000000000ll && JSC::JSValue::NotCellMask == 0xfffe000000000002ll && JSC::JSValue::DoubleEncodeOffset == 1ll << 49 && JSC::PNaNAsBits == 0x7ff8000000000000ull, "JSValue's number encoding is mirrored in src/jsc/JSValue.rs and src/runtime/ffi/FFI.h");
+static_assert(JSC::JSValue::NumberTag == 0xfffe000000000000ll && JSC::JSValue::NotCellMask == 0xfffe000000000003ll && JSC::JSValue::DoubleEncodeOffset == 1ll << 49 && JSC::PNaNAsBits == 0x7ff8000000000000ull, "JSValue's number encoding is mirrored in src/jsc/JSValue.rs and src/runtime/ffi/FFI.h");
 static_assert(JSC::JSCell::typeInfoTypeOffset() == 5, "JSCell::m_type is read by JSValue::js_type in src/jsc/JSValue.rs");
 static_assert(JSC::JSCastingHelpers::InheritsTraits<JSC::JSPromise>::typeRange->rawValue() == (89 | (89 << 8)) && JSC::JSCastingHelpers::InheritsTraits<JSC::JSBigInt>::typeRange->rawValue() == (3 | (3 << 8)), "JSValue::as_promise and JSBigInt::from_js compare JSCell::m_type with one number");
 static_assert(static_cast<int>(JSC::CallFrameSlot::firstArgument) == 6, "CallFrameSlot::firstArgument is mirrored in src/jsc/sizes.rs");
@@ -3599,7 +3606,7 @@ extern "C" JSC::EncodedJSValue JSC__JSString__tryCreateUninitializedLatin1(JSC::
     if (!text) [[unlikely]]
         return {};
     *characters = buffer.data();
-    return JSC::JSValue::encode(JSC::jsNontrivialString(JSC::getVM(globalObject), WTF::String(text.releaseNonNull())));
+    return JSC::JSValue::encode(JSC::jsNontrivialString(JSC::getVM(globalObject), WTF::move(text)));
 }
 
 #pragma mark - JSC::JSModuleLoader
@@ -3614,7 +3621,7 @@ extern "C" JSC::JSPromise* JSModuleLoader__import(JSC::JSGlobalObject* globalObj
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* graph = Bun::testFileModuleGraph(defaultGlobalObject(globalObject));
-    auto* promise = graph ? graph->import(defaultGlobalObject(globalObject), jsString(vm, moduleNameStr->toWTFString()), false) : JSC::importModule(globalObject, JSC::Identifier::fromString(vm, moduleNameStr->toWTFString()), JSC::Identifier(), nullptr, nullptr);
+    auto* promise = graph ? graph->import(defaultGlobalObject(globalObject), jsString(vm, moduleNameStr->toWTFString().releaseImpl()), false) : JSC::importModule(globalObject, JSC::Identifier::fromString(vm, moduleNameStr->toWTFString()), JSC::Identifier(), nullptr, nullptr);
 
     EXCEPTION_ASSERT(!!scope.exception() == !promise);
     return promise;
@@ -3965,10 +3972,10 @@ JSC::EncodedJSValue JSC__JSGlobalObject__createAggregateErrorWithArray(JSC::JSGl
     }
     if (Zig::isTaggedUTF16Ptr(str.ptr)) {
         auto ref = String(ExternalStringImpl::create({ reinterpret_cast<const char16_t*>(Zig::untag(str.ptr)), str.len }, Zig::untagVoid(str.ptr), free_global_string));
-        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::move(ref)));
+        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), ref.releaseImpl()));
     } else {
         auto ref = String(ExternalStringImpl::create({ byteCast<Latin1Character>(Zig::untag(str.ptr)), str.len }, Zig::untagVoid(str.ptr), free_global_string));
-        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::move(ref)));
+        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), ref.releaseImpl()));
     }
 }
 
@@ -3979,7 +3986,7 @@ __attribute__((__always_inline__)) VirtualMachine* JSC__JSGlobalObject__bunVM(JS
 
 JSC::EncodedJSValue EncodedSlice__toValueGC(const EncodedSlice* arg0, JSC::JSGlobalObject* arg1)
 {
-    return JSC::JSValue::encode(JSC::jsString(arg1->vm(), Zig::toStringCopy(*arg0)));
+    return JSC::JSValue::encode(JSC::jsString(arg1->vm(), Zig::toStringCopy(*arg0).impl()));
 }
 
 JSC::EncodedJSValue EncodedSlice__external(const EncodedSlice* arg0, JSC::JSGlobalObject* arg1, void* arg2, void (*ArgFn3)(void* arg0, void* arg1, size_t arg2))
@@ -3987,9 +3994,9 @@ JSC::EncodedJSValue EncodedSlice__external(const EncodedSlice* arg0, JSC::JSGlob
     EncodedSlice str
         = *arg0;
     if (Zig::isTaggedUTF16Ptr(str.ptr)) {
-        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::String(ExternalStringImpl::create({ reinterpret_cast<const char16_t*>(Zig::untag(str.ptr)), str.len }, arg2, ArgFn3))));
+        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::String(ExternalStringImpl::create({ reinterpret_cast<const char16_t*>(Zig::untag(str.ptr)), str.len }, arg2, ArgFn3)).releaseImpl()));
     } else {
-        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::String(ExternalStringImpl::create({ reinterpret_cast<const Latin1Character*>(Zig::untag(str.ptr)), str.len }, arg2, ArgFn3))));
+        return JSC::JSValue::encode(JSC::jsString(arg1->vm(), WTF::String(ExternalStringImpl::create({ reinterpret_cast<const Latin1Character*>(Zig::untag(str.ptr)), str.len }, arg2, ArgFn3)).releaseImpl()));
     }
 }
 
@@ -4297,13 +4304,13 @@ bool JSC__JSValue__isException(JSC::EncodedJSValue JSValue0, JSC::VM* arg1)
 void JSC__JSValue__put(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, JSC::EncodedJSValue JSValue3)
 {
     JSC::JSObject* object = JSC::JSValue::decode(JSValue0).asCell()->getObject();
-    object->putDirect(arg1->vm(), Zig::toIdentifier(*arg2, arg1), JSC::JSValue::decode(JSValue3));
+    object->putDirect(arg1->vm(), Zig::toIdentifier(*arg2, arg1, Bun::NameIs::Common), JSC::JSValue::decode(JSValue3));
 }
 
 void JSC__JSValue__putNonEnumerable(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, const EncodedSlice* arg2, JSC::EncodedJSValue JSValue3)
 {
     JSC::JSObject* object = JSC::JSValue::decode(JSValue0).asCell()->getObject();
-    object->putDirect(arg1->vm(), Zig::toIdentifier(*arg2, arg1), JSC::JSValue::decode(JSValue3), JSC::PropertyAttribute::DontEnum | 0);
+    object->putDirect(arg1->vm(), Zig::toIdentifier(*arg2, arg1, Bun::NameIs::Common), JSC::JSValue::decode(JSValue3), JSC::PropertyAttribute::DontEnum | 0);
 }
 
 void JSC__JSValue__putToPropertyKey(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue arg2, JSC::EncodedJSValue arg3)
@@ -4325,7 +4332,8 @@ extern "C" [[ZIG_EXPORT(check_slow)]] void JSC__JSValue__putMayBeIndex(JSC::Enco
     auto& vm = JSC::getVM(globalObject);
     ThrowScope scope = DECLARE_THROW_SCOPE(vm);
 
-    JSC::Identifier identifier = Bun::toIdentifier(vm, *key);
+    // The callers have the key out of data, which is why it can be an index.
+    JSC::Identifier identifier = Bun::toIdentifier(vm, *key, Bun::NameIs::Rare);
 
     JSC::JSObject* object = JSC::JSValue::decode(target).asCell()->getObject();
     object->putDirectMayBeIndex(globalObject, JSC::PropertyName(identifier), JSC::JSValue::decode(value));
@@ -4342,7 +4350,7 @@ extern "C" bool JSC__JSValue__deleteProperty(JSC::EncodedJSValue target, JSC::JS
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSC::JSObject* object = targetValue.getObject();
-    bool result = object->deleteProperty(globalObject, Zig::toIdentifier(*key, globalObject));
+    bool result = object->deleteProperty(globalObject, Zig::toIdentifier(*key, globalObject, Bun::NameIs::Common));
     RETURN_IF_EXCEPTION(scope, false);
     return result;
 }
@@ -4526,7 +4534,7 @@ JSC::EncodedJSValue JSC__JSValue__createObject2(JSC::JSGlobalObject* globalObjec
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSObject* object = JSC::constructEmptyObject(globalObject);
-    auto key1 = Zig::toIdentifier(*arg1, globalObject);
+    auto key1 = Zig::toIdentifier(*arg1, globalObject, Bun::NameIs::Common);
     JSC::PropertyDescriptor descriptor1;
     JSC::PropertyDescriptor descriptor2;
 
@@ -4535,7 +4543,7 @@ JSC::EncodedJSValue JSC__JSValue__createObject2(JSC::JSGlobalObject* globalObjec
     descriptor1.setWritable(1);
     descriptor1.setValue(JSC::JSValue::decode(JSValue3));
 
-    auto key2 = Zig::toIdentifier(*arg2, globalObject);
+    auto key2 = Zig::toIdentifier(*arg2, globalObject, Bun::NameIs::Common);
 
     descriptor2.setEnumerable(1);
     descriptor2.setConfigurable(1);
@@ -4572,9 +4580,8 @@ JSC::EncodedJSValue JSC__JSValue__createObject2(JSC::JSGlobalObject* globalObjec
     if (auto* name = vm.hasCompiledCode() ? JSC::AOT::PropertyWalk::tryFindName(vm, { byteCast<Latin1Character>(arg1), arg2 }) : nullptr)
         return JSC::JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, JSC::PropertyName(name)));
 
-    // Since Identifier might not ref the string, we need to ensure it doesn't get deref'd until this function returns
-    const auto propertyString = String(StringImpl::createWithoutCopying({ byteCast<Latin1Character>(arg1), arg2 }));
-    const auto identifier = JSC::Identifier::fromString(vm, propertyString);
+    // Rust code asks for the same few names again and again. The atom has characters of its own: `arg1` is only valid during this call.
+    const auto identifier = Bun::toIdentifier(vm, std::span { byteCast<Latin1Character>(arg1), arg2 }, Bun::NameIs::Common);
     const auto property = JSC::PropertyName(identifier);
 
     return JSC::JSValue::encode(Bun::getIfPropertyExistsPrototypePollutionMitigationUnsafe(vm, globalObject, object, property));
@@ -4587,7 +4594,7 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__getOwn(JSC::EncodedJSValue JSValue0
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue value = JSC::JSValue::decode(JSValue0);
-    auto identifier = Bun::toIdentifier(vm, *propertyName);
+    auto identifier = Bun::toIdentifier(vm, *propertyName, Bun::NameIs::Common);
     auto property = JSC::PropertyName(identifier);
     PropertySlot slot(value, PropertySlot::InternalMethodType::GetOwnProperty);
     bool hasSlot = value.getOwnPropertySlot(globalObject, property, slot);
@@ -4623,7 +4630,7 @@ JSC::EncodedJSValue JSC__JSValue__getIfPropertyExistsFromPath(JSC::EncodedJSValu
         uint32_t length = pathString.length();
 
         if (length == 0) {
-            JSValue prop = getPropertyOnPath(globalObject, value, vm.propertyNames->emptyIdentifier);
+            JSValue prop = getPropertyOnPath(globalObject, value, JSC::Identifiers::emptyIdentifier());
             RETURN_IF_EXCEPTION(scope, {});
             return JSValue::encode(prop);
         }
@@ -4638,7 +4645,7 @@ JSC::EncodedJSValue JSC__JSValue__getIfPropertyExistsFromPath(JSC::EncodedJSValu
 
         // if "." is the only character, it will search for an empty string twice.
         if (pathString.codeUnitAt(0) == '.') {
-            currProp = getPropertyOnPath(globalObject, currProp, vm.propertyNames->emptyIdentifier);
+            currProp = getPropertyOnPath(globalObject, currProp, JSC::Identifiers::emptyIdentifier());
             RETURN_IF_EXCEPTION(scope, {});
             if (currProp.isEmpty()) {
                 return JSValue::encode(currProp);
@@ -4652,7 +4659,7 @@ JSC::EncodedJSValue JSC__JSValue__getIfPropertyExistsFromPath(JSC::EncodedJSValu
                 if (i == length) {
 
                     if (ic == '.') {
-                        currProp = getPropertyOnPath(globalObject, currProp, vm.propertyNames->emptyIdentifier);
+                        currProp = getPropertyOnPath(globalObject, currProp, JSC::Identifiers::emptyIdentifier());
                         RETURN_IF_EXCEPTION(scope, {});
                         return JSValue::encode(currProp);
                     }
@@ -4668,7 +4675,7 @@ JSC::EncodedJSValue JSC__JSValue__getIfPropertyExistsFromPath(JSC::EncodedJSValu
                 char16_t previous = ic;
                 ic = pathString.codeUnitAt(i);
                 if (previous == '.' && ic == '.') {
-                    currProp = getPropertyOnPath(globalObject, currProp, vm.propertyNames->emptyIdentifier);
+                    currProp = getPropertyOnPath(globalObject, currProp, JSC::Identifiers::emptyIdentifier());
                     RETURN_IF_EXCEPTION(scope, {});
                     if (currProp.isEmpty()) {
                         return JSValue::encode(currProp);
@@ -4756,7 +4763,7 @@ JSC::EncodedJSValue JSC__JSValue__symbolFor(JSC::JSGlobalObject* globalObject, c
 {
     auto& vm = JSC::getVM(globalObject);
     WTF::String string = key->toWTFString(BunString::ZeroCopy);
-    return JSC::JSValue::encode(JSC::Symbol::create(vm, vm.symbolRegistry().symbolForKey(string)));
+    return JSC::JSValue::encode(JSC::Symbol::create(vm, WTF::SymbolRegistry::symbolForKey(*string.impl())));
 }
 
 int32_t JSC__JSValue__toInt32(JSC::EncodedJSValue JSValue0)
@@ -4889,7 +4896,7 @@ BunString JSC__JSValue__getClassName(JSC::EncodedJSValue JSValue0, JSC::JSGlobal
 
     JSObject* obj = value.toObject(arg1);
 
-    auto calculated = JSObject::calculatedClassName(obj);
+    WTF::String calculated = JSObject::calculatedClassName(obj);
     if (calculated.length() > 0) {
         return toStringAdopt(WTF::move(calculated));
     }
@@ -4918,11 +4925,11 @@ BunString JSC__JSValue__getNameProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlo
         return BunStringEmpty;
     }
 
-    JSC::JSValue name = obj->getIfPropertyExists(arg1, vm.propertyNames->toStringTagSymbol);
+    JSC::JSValue name = obj->getIfPropertyExists(arg1, JSC::Identifiers::toStringTagSymbol());
     RETURN_IF_EXCEPTION(scope, BunStringEmpty);
 
     if (name && name.isString()) {
-        auto str = name.toWTFString(arg1);
+        WTF::String str = name.toWTFString(arg1);
         RETURN_IF_EXCEPTION(scope, BunStringEmpty);
         if (!str.isEmpty()) {
             return toStringAdopt(WTF::move(str));
@@ -4965,7 +4972,7 @@ BunString JSC__JSValue__getNameProperty(JSC::EncodedJSValue JSValue0, JSC::JSGlo
 
     // JSC doesn't include @@toStringTag in calculated display name
     if (displayName.isEmpty()) {
-        auto toStringTagValue = object->getIfPropertyExists(globalObject, vm.propertyNames->toStringTagSymbol);
+        auto toStringTagValue = object->getIfPropertyExists(globalObject, JSC::Identifiers::toStringTagSymbol());
         RETURN_IF_EXCEPTION(scope, );
         if (toStringTagValue) {
             if (toStringTagValue.isString()) {
@@ -5267,7 +5274,7 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
         return clientData->builtinNames().dataPublicName();
     }
     case BuiltinNamesMap::toString: {
-        return vm.propertyNames->toString;
+        return JSC::Identifiers::toStringAtom();
     }
     case BuiltinNamesMap::redirect: {
         return clientData->builtinNames().redirectPublicName();
@@ -5276,19 +5283,19 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
         return clientData->builtinNames().inspectCustomPublicName();
     }
     case BuiltinNamesMap::asyncIterator: {
-        return vm.propertyNames->asyncIteratorSymbol;
+        return JSC::Identifiers::asyncIteratorSymbol();
     }
     case BuiltinNamesMap::name: {
-        return vm.propertyNames->name;
+        return JSC::Identifiers::nameAtom();
     }
     case BuiltinNamesMap::message: {
-        return vm.propertyNames->message;
+        return JSC::Identifiers::messageAtom();
     }
     case BuiltinNamesMap::error: {
-        return vm.propertyNames->error;
+        return JSC::Identifiers::errorAtom();
     }
     case BuiltinNamesMap::defaultKeyword: {
-        return vm.propertyNames->defaultKeyword;
+        return JSC::Identifiers::defaultAtom();
     }
     case BuiltinNamesMap::encoding: {
         return clientData->builtinNames().encodingPublicName();
@@ -5300,7 +5307,7 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
         return clientData->builtinNames().ignoreBOMPublicName();
     }
     case BuiltinNamesMap::type: {
-        return vm.propertyNames->type;
+        return JSC::Identifiers::typeAtom();
     }
     case BuiltinNamesMap::signal: {
         return clientData->builtinNames().signalPublicName();
@@ -5309,43 +5316,43 @@ static inline const JSC::Identifier& builtinNameMap(JSC::VM& vm, unsigned char n
         return clientData->builtinNames().cmdPublicName();
     }
     case BuiltinNamesMap::errors: {
-        return vm.propertyNames->errors;
+        return JSC::Identifiers::errorsAtom();
     }
     case BuiltinNamesMap::maxHeaderPairs: {
         return clientData->builtinNames().maxHeaderPairsPublicName();
     }
     case BuiltinNamesMap::line: {
-        return vm.propertyNames->line;
+        return JSC::Identifiers::lineAtom();
     }
     case BuiltinNamesMap::column: {
-        return vm.propertyNames->column;
+        return JSC::Identifiers::columnAtom();
     }
     case BuiltinNamesMap::sourceURL: {
-        return vm.propertyNames->sourceURL;
+        return JSC::Identifiers::sourceURLAtom();
     }
     case BuiltinNamesMap::stack: {
-        return vm.propertyNames->stack;
+        return JSC::Identifiers::stackAtom();
     }
     case BuiltinNamesMap::cause: {
-        return vm.propertyNames->cause;
+        return JSC::Identifiers::causeAtom();
     }
     case BuiltinNamesMap::handleEvent: {
         return clientData->builtinNames().handleEventPublicName();
     }
     case BuiltinNamesMap::then: {
-        return vm.propertyNames->then;
+        return JSC::Identifiers::thenAtom();
     }
     case BuiltinNamesMap::target: {
-        return vm.propertyNames->target;
+        return JSC::Identifiers::targetAtom();
     }
     case BuiltinNamesMap::code: {
         return clientData->builtinNames().codePublicName();
     }
     case BuiltinNamesMap::next: {
-        return vm.propertyNames->next;
+        return JSC::Identifiers::nextAtom();
     }
     case BuiltinNamesMap::iterator: {
-        return vm.propertyNames->iteratorSymbol;
+        return JSC::Identifiers::iteratorSymbol();
     }
     case BuiltinNamesMap::internal: {
         return clientData->builtinNames().internalPrivateName();
@@ -5502,7 +5509,7 @@ static void JSC__JSValue__forEachPropertyImpl(JSC::EncodedJSValue JSValue0, JSC:
         valuesOfCompiledObject.clear();
         bool hasUnderscoreProto = false;
         auto walked = JSC::AOT::PropertyWalk::forEachOwnPropertyAsCreatedAfterPreparing(globalObject, walkedObject, [&](const JSC::AOT::PropertyWalk::OwnProperty& own) -> IterationStatus {
-            hasUnderscoreProto |= own.name == vm.propertyNames->underscoreProto.impl();
+            hasUnderscoreProto |= own.name == JSC::Identifiers::underscoreProtoAtom().impl();
             propertiesOfCompiledObject.append({ Identifier::fromUid(vm, own.name), own.attributes });
             valuesOfCompiledObject.appendWithCrashOnOverflow(own.value);
             return IterationStatus::Continue;
@@ -5529,7 +5536,6 @@ static void JSC__JSValue__forEachPropertyImpl(JSC::EncodedJSValue JSValue0, JSC:
             }
         }
     }
-    auto* propertyNames = vm.propertyNames;
     auto& builtinNames = WebCore::builtinNames(vm);
     JSC::IdentifierSet visitedProperties;
 
@@ -5560,9 +5566,9 @@ restart:
             if ((attributes & (PropertyAttribute::Function)) == 0 && (attributes & (PropertyAttribute::Builtin)) != 0)
                 return;
 
-            if (prop == propertyNames->constructor
-                || prop == propertyNames->underscoreProto
-                || prop == propertyNames->toStringTagSymbol || (objectToUse != object && prop == propertyNames->__esModule))
+            if (prop == JSC::Identifiers::constructorAtom()
+                || prop == JSC::Identifiers::underscoreProtoAtom()
+                || prop == JSC::Identifiers::toStringTagSymbol() || (objectToUse != object && prop == JSC::Identifiers::__esModuleAtom()))
                 return;
 
             if (builtinNames.bunNativePtrPrivateName() == prop)
@@ -5685,11 +5691,11 @@ restart:
                     continue;
 
                 // ignore constructor
-                if (property == propertyNames->constructor || builtinNames.bunNativePtrPrivateName() == property)
+                if (property == JSC::Identifiers::constructorAtom() || builtinNames.bunNativePtrPrivateName() == property)
                     continue;
 
                 if constexpr (nonIndexedOnly) {
-                    if (property == propertyNames->length) {
+                    if (property == JSC::Identifiers::lengthAtom()) {
                         continue;
                     }
                 }
@@ -5702,8 +5708,8 @@ restart:
                     continue;
 
                 if ((slot.attributes() & PropertyAttribute::DontEnum) != 0) {
-                    if (property == propertyNames->underscoreProto
-                        || property == propertyNames->toStringTagSymbol || property == propertyNames->__esModule)
+                    if (property == JSC::Identifiers::underscoreProtoAtom()
+                        || property == JSC::Identifiers::toStringTagSymbol() || property == JSC::Identifiers::__esModuleAtom())
                         continue;
                 }
 
@@ -5868,7 +5874,7 @@ static void forEachPropertyOrderedImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlob
             continue;
 
         // ignore constructor
-        if (property == vm.propertyNames->constructor || clientData->builtinNames().bunNativePtrPrivateName() == property)
+        if (property == JSC::Identifiers::constructorAtom() || clientData->builtinNames().bunNativePtrPrivateName() == property)
             continue;
 
         JSC::PropertySlot slot(object, PropertySlot::InternalMethodType::Get);
@@ -5877,7 +5883,7 @@ static void forEachPropertyOrderedImpl(JSC::EncodedJSValue JSValue0, JSC::JSGlob
         if (!hasProperty) {
             continue;
         }
-        if ((slot.attributes() & PropertyAttribute::DontEnum) != 0 && (property == vm.propertyNames->underscoreProto || property == vm.propertyNames->toStringTagSymbol))
+        if ((slot.attributes() & PropertyAttribute::DontEnum) != 0 && (property == JSC::Identifiers::underscoreProtoAtom() || property == JSC::Identifiers::toStringTagSymbol()))
             continue;
 
         JSC::JSValue propertyValue = jsUndefined();
@@ -6134,7 +6140,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] EncodedJSValue Bun__Temporal__fromDateT
     }
 
     WTF::String string { std::span(reinterpret_cast<const Latin1Character*>(text), len) };
-    JSC::JSValue item = JSC::jsString(vm, string);
+    JSC::JSValue item = JSC::jsString(vm, string.impl());
 
     JSC::JSObject* result = nullptr;
     switch (kind) {
@@ -6654,7 +6660,7 @@ CPP_DECL [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__JSValue__bind(JS
     SourceCode bindSourceCode = makeSource("bind"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
     JSC::JSObject* valueObject = value.getObject();
     JSC::JSValue bound = JSC::JSValue::decode(bindThisArgEncoded);
-    auto boundFunction = JSBoundFunction::create(globalObject->vm(), globalObject, valueObject, bound, ArgList(args, args_len), length, jsString(globalObject->vm(), name->toWTFString()), bindSourceCode);
+    auto boundFunction = JSBoundFunction::create(globalObject->vm(), globalObject, valueObject, bound, ArgList(args, args_len), length, jsString(globalObject->vm(), name->toWTFString().releaseImpl()), bindSourceCode);
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(boundFunction));
 }
 
@@ -6664,8 +6670,8 @@ extern "C" void Bun__JSBoundFunction__setName(JSC::EncodedJSValue boundFunction,
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* object = JSC::JSValue::decode(boundFunction).getObject();
-    JSC::PropertyDescriptor descriptor(JSC::jsString(vm, name->toWTFString()), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
-    object->methodTable()->defineOwnProperty(object, globalObject, vm.propertyNames->name, descriptor, false);
+    JSC::PropertyDescriptor descriptor(JSC::jsString(vm, name->toWTFString().releaseImpl()), JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontEnum);
+    object->methodTable()->defineOwnProperty(object, globalObject, JSC::Identifiers::nameAtom(), descriptor, false);
     scope.assertNoException();
 }
 
@@ -6844,7 +6850,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__REPL__getCompletions
     for (const auto& propertyName : propertyNames) {
         WTF::String name = propertyName.string();
         if (prefix.isEmpty() || name.startsWith(prefix)) {
-            completions->putDirectIndex(globalObject, completionIndex++, JSC::jsString(vm, name));
+            completions->putDirectIndex(globalObject, completionIndex++, JSC::jsString(vm, name.impl()));
             if (scope.exception()) [[unlikely]]
                 return clearAndEncode(JSC::jsUndefined());
         }

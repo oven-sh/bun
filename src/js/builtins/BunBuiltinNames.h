@@ -13,7 +13,9 @@
 
 #include <JavaScriptCore/VM.h>
 #include <JavaScriptCore/Identifier.h>
+#include <JavaScriptCore/BuiltinNames.h>
 #include <JavaScriptCore/BuiltinUtils.h>
+#include <wtf/text/SymbolRegistry.h>
 #include "BunBuiltinNames+extras.h"
 
 namespace WebCore {
@@ -255,16 +257,15 @@ public:
     const JSC::Identifier& publicName(Name name) const { return m_publicNames[static_cast<size_t>(name)]; }
     const JSC::Identifier& privateName(Name name) const { return m_privateNames[static_cast<size_t>(name)]; }
 
-    const JSC::Identifier& resolvePublicName() const { return m_vm.propertyNames->resolve;}
+    const JSC::Identifier& resolvePublicName() const { return JSC::Identifiers::resolveAtom();}
     const JSC::Identifier& inspectCustomPublicName() {
         if (m_inspectCustomPublicName.isEmpty()) [[unlikely]] {
-            m_inspectCustomPublicName = Identifier::fromUid(m_vm.symbolRegistry().symbolForKey("nodejs.util.inspect.custom"_s));
+            m_inspectCustomPublicName = Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.util.inspect.custom"_si));
         }
         return m_inspectCustomPublicName;
     }
 
 private:
-    JSC::VM& m_vm;
     JSC::Identifier m_inspectCustomPublicName {};
     std::array<JSC::Identifier, count> m_publicNames;
     std::array<JSC::Identifier, count> m_privateNames;

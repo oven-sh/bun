@@ -43,7 +43,7 @@ JSC::JSObject* convertDictionaryToJS(JSC::JSGlobalObject& lexicalGlobalObject, J
 
     auto nameValue = toJS<IDLDOMString>(lexicalGlobalObject, throwScope, dictionary.name);
     RETURN_IF_EXCEPTION(throwScope, {});
-    result->putDirect(vm, vm.propertyNames->name, nameValue);
+    result->putDirect(vm, JSC::Identifiers::nameAtom(), nameValue);
     return result;
 }
 

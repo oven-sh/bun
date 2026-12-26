@@ -2196,7 +2196,7 @@
     {
       "domain": "Inspector",
       "debuggableTypes": ["itml", "javascript", "service-worker", "web-page", "wasm-debugger"],
-      "targetTypes": ["itml", "javascript", "page", "service-worker", "wasm-debugger"],
+      "targetTypes": ["frame", "itml", "javascript", "page", "service-worker", "wasm-debugger"],
       "commands": [
         {
           "name": "enable",
@@ -2208,12 +2208,14 @@
         },
         {
           "name": "initialized",
+          "targetTypes": ["itml", "javascript", "page", "service-worker", "wasm-debugger"],
           "description": "Sent by the frontend after all initialization messages have been sent."
         }
       ],
       "events": [
         {
           "name": "evaluateForTestInFrontend",
+          "targetTypes": ["itml", "javascript", "page", "service-worker", "wasm-debugger"],
           "parameters": [
             {
               "name": "script",
@@ -3505,6 +3507,17 @@
               "name": "context",
               "$ref": "ExecutionContextDescription",
               "description": "A newly created execution context."
+            }
+          ]
+        },
+        {
+          "name": "executionContextDestroyed",
+          "description": "Issued when an execution context's window proxy is destroyed, for example when an isolated world is cleared.",
+          "parameters": [
+            {
+              "name": "executionContextId",
+              "$ref": "ExecutionContextId",
+              "description": "Id of the destroyed context."
             }
           ]
         }

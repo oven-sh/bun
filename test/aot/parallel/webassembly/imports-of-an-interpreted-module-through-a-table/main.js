@@ -72,7 +72,9 @@ for (const index of [0, 1, 3, 4, 5, 6, 7, 8])
 // A tail call of the baseline tier through the table, to a callee of ten arguments from a caller of two: the frame of the callee is the larger one.
 for (const index of [0, 3, 5, 6, 7, 8])
   console.log("tenThrough", index, outcomeOf(() => compiled.tenThrough(index, 1)), outcomeOf(() => compiled.tenThrough(index, -4)), outcomeOf(() => compiled.tenThrough(index, 13)), seen.splice(0).join());
-const tenReferences = { "its own function": compiled.ownTen, "the import of the interpreted module": interpreted.weighTen, null: null };
+// null comes first, while plain Bun still interprets the function: the interpreter says "call_ref to a null reference", as compiled code does,
+// and the baseline tier of plain Bun says "access to a null reference". A function of this size leaves the interpreter at about its seventh call.
+const tenReferences = { null: null, "its own function": compiled.ownTen, "the import of the interpreted module": interpreted.weighTen };
 for (const name of ["refTenThrough", "tailRefTenThrough"]) {
   for (const [what, reference] of Object.entries(tenReferences))
     console.log(name, what, outcomeOf(() => compiled[name](reference, 1)), outcomeOf(() => compiled[name](reference, -4)), outcomeOf(() => compiled[name](reference, 13)), seen.splice(0).join());
@@ -85,7 +87,7 @@ for (const index of [0, 1, 2, 3]) {
   console.log("without a memory, six arguments", index, outcomeOf(() => withoutMemory.sixThrough(1, 2, 3, 4, 5, 6, index)), outcomeOf(() => withoutMemory.sixThrough(13, 0, 0, 0, 0, 0, index)), seen.splice(0).join());
 }
 console.log("baselineThrough leaves by its tail call", compiled.baselineThrough(1, -1000));
-const references = { "its own function": compiled.own, "the import of the interpreted module": interpreted.twice, "a function of the interpreted module": interpreted.viaImport, null: null, "a function of JavaScript": twice };
+const references = { null: null, "its own function": compiled.own, "the import of the interpreted module": interpreted.twice, "a function of the interpreted module": interpreted.viaImport, "a function of JavaScript": twice };
 for (const name of byReference) {
   for (const [what, reference] of Object.entries(references))
     console.log(name, what, outcomeOf(() => compiled[name](reference, 21)), outcomeOf(() => compiled[name](reference, 5)), outcomeOf(() => compiled[name](reference, 13)), seen.splice(0).join());

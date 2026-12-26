@@ -263,6 +263,78 @@ test("objects posted to channels in two workers", async () => {
   expect(exitCode).toBe(0);
 });
 
+// A message shares a long string with its receivers: the sender and every receiver hold the same string. The first
+// thread that names a property with it makes that string the atom of the process, in place, at any moment of what
+// the other threads do with it. Here the sender registers a File that has the string as its name.
+test("a string that a channel shares with two Workers names a property in every thread", async () => {
+  using dir = tempDir("broadcast-channel-one-string", {
+    "main.mjs": `import { jscDescribe } from "bun:jsc";
+      import { resolveObjectURL } from "node:buffer";
+      import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
+
+      const ROUNDS = 400, RECEIVERS = 2;
+      // state[0]: how often a receiver has named a property with a message. state[1]: how often that came out wrong.
+      const NAMED = 0, WRONG = 1;
+      const channel = new BroadcastChannel("one string");
+      if (isMainThread) {
+        const state = new Int32Array(new SharedArrayBuffer(8));
+        const workers = Array.from({ length: RECEIVERS }, () => new Worker(new URL(import.meta.url), { workerData: state }));
+        const failed = Promise.withResolvers();
+        for (const worker of workers) worker.on("error", failed.reject);
+        const ready = workers.map(worker => new Promise(resolve => worker.once("message", resolve)));
+        await Promise.race([failed.promise, Promise.all(ready)]);
+        const isAtom = string => jscDescribe(string).startsWith("String (atomic)");
+        // Long enough that a message shares the string and does not copy it.
+        const narrow = Buffer.alloc(1024, "a").toString();
+        const wide = Buffer.alloc(1024, String.fromCharCode(0x4e2d), "utf16le").toString("utf16le");
+        let atomsBefore = 0, atomsAfter = 0, wrong = 0;
+        for (let round = 0; round < ROUNDS; round++) {
+          // Made by join(): once this code is compiled, a concatenation that also names a property is an atom from the start.
+          const text = [round % 2 ? wide : narrow, round, "of", process.pid].join(" ");
+          if (isAtom(text)) atomsBefore++;
+          // The File has the string as its name before the receivers get it. They name a property with it while it is registered.
+          const file = new File(["x"], text);
+          channel.postMessage(text);
+          let url = URL.createObjectURL(file);
+          for (let calls = 1; Atomics.load(state, NAMED) < RECEIVERS * (round + 1); calls++) {
+            URL.revokeObjectURL(url);
+            url = URL.createObjectURL(file);
+            // The events of the Workers run now and then, so that an error of one ends this loop.
+            if (calls % 4096 === 0) await Promise.race([failed.promise, new Promise(resolve => setImmediate(resolve))]);
+          }
+          // Only the receivers have named a property with it, and it is the atom in this thread too.
+          if (isAtom(text)) atomsAfter++;
+          const own = {};
+          own[text] = round;
+          if (own[text] !== round || Object.keys(own)[0] !== text || resolveObjectURL(url).name !== text) wrong++;
+          URL.revokeObjectURL(url);
+        }
+        console.log(JSON.stringify({ rounds: ROUNDS, atomsBefore, atomsAfter, wrong: wrong + Atomics.load(state, WRONG) }));
+        channel.close();
+        await Promise.all(workers.map(worker => worker.terminate()));
+      } else {
+        const state = workerData;
+        let round = 0;
+        channel.onmessage = ({ data }) => {
+          // Another moment of the sender's call each time.
+          for (let wait = (round % 16) << (round >> 4) % 6; wait > 0; wait--) Atomics.load(state, NAMED);
+          const table = {};
+          table[data] = round;
+          const isRight = table[data] === round && Object.keys(table)[0] === data && data.endsWith(" " + round + " of " + process.pid);
+          if (!isRight) Atomics.add(state, WRONG, 1);
+          round++;
+          Atomics.add(state, NAMED, 1);
+        };
+        parentPort.postMessage("ready");
+      }`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout.trim()).toBe('{"rounds":400,"atomsBefore":0,"atomsAfter":400,"wrong":0}');
+  expect(exitCode).toBe(0);
+});
+
 test("user options are forwarded through custom inspect", () => {
   const bc = new BroadcastChannel("hello");
   expect(util.inspect(bc, { compact: true, breakLength: 2 })).toBe(

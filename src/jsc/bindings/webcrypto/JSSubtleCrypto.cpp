@@ -397,7 +397,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_importKeyBody(
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     // Node coerces the format argument to a string exactly once.
-    auto formatString = argument0.value().toWTFString(lexicalGlobalObject);
+    String formatString = argument0.value().toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     auto parsedFormat = parseKeyFormatFromString(formatString);
     if (!parsedFormat) [[unlikely]] {
@@ -452,7 +452,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_exportKeyBody(
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     // Node coerces the format argument to a string exactly once.
-    auto formatString = argument0.value().toWTFString(lexicalGlobalObject);
+    String formatString = argument0.value().toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     auto parsedFormat = parseKeyFormatFromString(formatString);
     if (!parsedFormat) [[unlikely]] {
@@ -485,7 +485,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_wrapKeyBody(JS
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     // Node coerces the format argument to a string exactly once.
-    auto formatString = argument0.value().toWTFString(lexicalGlobalObject);
+    String formatString = argument0.value().toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     auto parsedFormat = parseKeyFormatFromString(formatString);
     if (!parsedFormat) [[unlikely]] {
@@ -522,7 +522,7 @@ static inline JSC::EncodedJSValue jsSubtleCryptoPrototypeFunction_unwrapKeyBody(
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
     EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
     // Node coerces the format argument to a string exactly once.
-    auto formatString = argument0.value().toWTFString(lexicalGlobalObject);
+    String formatString = argument0.value().toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     auto parsedFormat = parseKeyFormatFromString(formatString);
     if (!parsedFormat) [[unlikely]] {
@@ -713,7 +713,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSubtleCryptoConstructorFunction_supports, (JSGlobalOb
     if (callFrame->argumentCount() < 2) [[unlikely]]
         return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
 
-    auto operation = callFrame->uncheckedArgument(0).toWTFString(lexicalGlobalObject);
+    String operation = callFrame->uncheckedArgument(0).toWTFString(lexicalGlobalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
     auto algorithm = convert<IDLUnion<IDLObject, IDLDOMString>>(*lexicalGlobalObject, argument1.value());

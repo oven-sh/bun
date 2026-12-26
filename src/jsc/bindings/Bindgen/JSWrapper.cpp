@@ -47,7 +47,7 @@ bool isIteratedBy(JSObject* object, NativeFunction expected)
     while (object) {
         if (TypeInfo::overridesGetOwnPropertySlot(object->inlineTypeFlags()) || TypeInfo::hasStaticPropertyTable(object->inlineTypeFlags()) || object->structure()->typeInfo().overridesGetPrototype())
             return false;
-        if (JSValue method = object->getDirect(vm, vm.propertyNames->iteratorSymbol)) {
+        if (JSValue method = object->getDirect(vm, JSC::Identifiers::iteratorSymbol())) {
             auto* function = dynamicDowncast<JSFunction>(method);
             return function && function->isHostFunction() && function->nativeFunction() == toTagged(expected);
         }
@@ -85,7 +85,7 @@ JSClassConstructor* JSClassConstructor::create(VM& vm, JSGlobalObject* globalObj
     // Reifying makes the structure a dictionary, even for no properties.
     if (!tableValues.empty())
         Bun::reifyStaticPropertyTable(vm, info(), tableValues, *constructor);
-    constructor->putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+    constructor->putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
     return constructor;
 }
 

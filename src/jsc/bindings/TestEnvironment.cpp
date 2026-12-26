@@ -111,6 +111,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionShapesOfObjects, __attribute_
         shapes.append(structure);
         forEachPropertySlot(object, structure, [&](JSC::JSValue value) { shapes.append(value); });
     }
+    if (shapes.hasOverflowed()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return {};
+    }
     return JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), shapes));
 }
 
@@ -135,6 +140,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionIndexesOfChangedObjects, __at
             forEachPropertySlot(object, structure, [&](JSC::JSValue value) { isSame &= value == shapes->getIndexQuickly(slot++); });
         if (!isSame)
             changed.append(JSC::jsNumber(i));
+    }
+    if (changed.hasOverflowed()) [[unlikely]] {
+        auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+        JSC::throwOutOfMemoryError(globalObject, scope);
+        return {};
     }
     return JSC::JSValue::encode(JSC::constructArray(globalObject, static_cast<JSC::ArrayAllocationProfile*>(nullptr), changed));
 }

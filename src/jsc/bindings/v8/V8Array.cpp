@@ -46,6 +46,11 @@ Local<Array> Array::New(Isolate* isolate, Local<Value>* elements, size_t length)
         JSValue elementValue = elements[i]->localToJSValue();
         args.append(elementValue);
     }
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return Local<Array>();
+    }
 
     // Construct array using the buffer
     JSArray* array = JSC::constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), args);
@@ -88,11 +93,17 @@ MaybeLocal<Array> Array::New(Local<Context> context, size_t length,
         Local<v8::Value> value;
         if (!maybeValue.ToLocal(&value)) {
             // Callback signaled error/exception
+            args.overflowCheckNotNeeded();
             return MaybeLocal<Array>();
         }
 
         JSValue elementValue = value->localToJSValue();
         args.append(elementValue);
+    }
+    if (args.hasOverflowed()) [[unlikely]] {
+        auto throwScope = DECLARE_THROW_SCOPE(vm);
+        JSC::throwOutOfMemoryError(globalObject, throwScope);
+        return MaybeLocal<Array>();
     }
 
     // Construct array using the buffer

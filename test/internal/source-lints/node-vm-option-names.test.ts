@@ -6,7 +6,7 @@ import path from "node:path";
 // name up in the atom table each time, and for a name that no other code holds it also allocates the atom, inserts
 // it, and removes and frees it again: about a quarter of the call before #42955. The option parsers take a name
 // from NodeVMOptionNames (src/jsc/bindings/NodeVMOptionNames.h), which atomizes it once per VM, or from
-// vm.propertyNames or builtinNames(vm).
+// JSC::Identifiers (the engine's static atoms) or builtinNames(vm).
 const optionParsers = ["src/jsc/bindings/NodeVM.cpp", "src/jsc/bindings/NodeVMScript.cpp"];
 const atomizesOnEveryLookup = /getIfPropertyExists\s*\([^;{}]*?Identifier::fromString\s*\(/g;
 

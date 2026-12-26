@@ -6,13 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-2835cb4ec3883183e65e556c213ca99840a0697c";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1234-227bbf0c";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
  * first 8 characters. Undefined for every other version.
  */
-export const WEBKIT_PREVIEW_COMMIT: string | undefined = undefined;
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "227bbf0c70e578a6e3cac149018dab6b3a831494";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.
@@ -350,6 +350,7 @@ const rows: Row[] = [
   ["ENABLE_APPLE_PAY_DEFERRED_LINE_ITEM", 0],
   ["ENABLE_APPLE_PAY_DEFERRED_PAYMENTS", 0],
   ["ENABLE_APPLE_PAY_DELEGATED_REQUEST", 0],
+  ["ENABLE_APPLE_PAY_DELEGATED_WEB_CHECKOUT", 0],
   ["ENABLE_APPLE_PAY_DISBURSEMENTS", 0],
   ["ENABLE_APPLE_PAY_INSTALLMENTS", 0],
   ["ENABLE_APPLE_PAY_LATER", 0],
@@ -442,6 +443,7 @@ const rows: Row[] = [
   ["ENABLE_PICTURE_IN_PICTURE_API", 0],
   ["ENABLE_POINTER_LOCK", 0],
   ["ENABLE_PREDEFINED_COLOR_SPACE_DISPLAY_P3", 0],
+  ["ENABLE_PREDEFINED_COLOR_SPACE_REC2100", 0],
   ["ENABLE_REFTRACKER", 0],
   ["ENABLE_RELEASE_LOG", 0],
   ["ENABLE_REMOTE_INSPECTOR", 1],
@@ -482,7 +484,6 @@ const rows: Row[] = [
   ["ENABLE_WEBGL", 0],
   ["ENABLE_WEBGL_WEBGPU", 0],
   ["ENABLE_WEBGPU", 0],
-  ["ENABLE_WEBGPU_SWIFT", 0],
   ["ENABLE_WEBKIT_OVERFLOW_SCROLLING_CSS_PROPERTY", 0],
   ["ENABLE_WEBKIT_TOUCH_CALLOUT_CSS_PROPERTY", 0],
   ["ENABLE_WEBXR", 0],
@@ -825,9 +826,15 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
   ];
   // All codegen must exist before any JSC TU compiles; after that the
   // depfiles know exactly which TU reads which header.
-  const codegenReady = [...codegen.headers, ...codegen.sources, ...aotGenerated, ...icuOutputs];
-  const jsc = jscCompileFlags(wk, flags, lists.jsc);
   const wtf = wtfGroup(wk, flags, lists.wtf, icuOutputs);
+  const codegenReady = [
+    ...codegen.headers,
+    ...codegen.sources,
+    ...aotGenerated,
+    ...icuOutputs,
+    ...wtf.generatedHeaders,
+  ];
+  const jsc = jscCompileFlags(wk, flags, lists.jsc);
   const llint = llintSteps(wk, jsc, lists.jsc, codegenReady);
   const jscSources = jscSourceList(wk, lists.jsc);
   const forwarding = frameworkHeaders(wk, lists);
@@ -846,12 +853,12 @@ function webkitBuildSpec(cfg: Config): DirectBuild {
     steps: wk.steps,
     libs: icuLibs(wk).data,
     // What a consumer's compile waits for: JSC's generated headers (bun
-    // includes them through the PrivateHeaders stubs), WTF's MIG stubs, and
-    // ICU's headers where a step produces them.
+    // includes them through the PrivateHeaders stubs), WTF's MIG stubs and
+    // static atoms, and ICU's headers where a step produces them.
     consumerOutputs: [
       ...codegen.headers,
       ...aotGenerated.filter(file => !file.endsWith(".cpp")),
-      ...wtf.migHeaders,
+      ...wtf.generatedHeaders,
       ...icuOutputs,
     ],
   };
@@ -869,6 +876,7 @@ function webkitLocalIncludes(cfg: Config): string[] {
     wk.bmallocHeaders,
     join(wk.bmallocHeaders, "bmalloc"),
     wk.WTF,
+    wk.WTF_DS,
     ...icuIncludes(wk),
   ];
 }
@@ -1020,6 +1028,9 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
       [
         "-fno-strict-aliasing",
         "/clang:-fwrapv",
+        "/clang:-fno-finite-loops",
+        "/clang:-fno-strict-float-cast-overflow",
+        "/clang:-fno-strict-bool=truncate",
         "/clang:-masm=att",
         "/Zc:dllexportInlines-",
         "/GS",
@@ -1049,7 +1060,11 @@ function webkitFlags(wk: WebKitBuild): WebKitFlags {
       ]
     : [
         "-fno-strict-aliasing",
+        // With -fwrapv, the behavior that WebKitCompilerFlags.cmake defines where C and C++ leave it undefined.
         "-fwrapv",
+        "-fno-finite-loops",
+        "-fno-strict-float-cast-overflow",
+        "-fno-strict-bool=truncate",
         // WebKitCompilerFlags.cmake's diagnostics for gcc/clang (-Wall -Wextra
         // first: enables precede the -Wno-* that trim them).
         "-Wall",
@@ -1196,8 +1211,21 @@ function wtfGroup(
   flags: WebKitFlags,
   lists: LibraryLists,
   icuOutputs: string[],
-): { group: SourceGroup; migHeaders: string[] } {
+): { group: SourceGroup; generatedHeaders: string[] } {
   const { cfg, WTF, WTF_DS } = wk;
+  // The static atoms (wtf/CMakeLists.txt). <wtf/text/AtomStrings.h> is read from WTF_DS, where cmake copies it to
+  // WTF/Headers; the data is for text/AtomStrings.cpp alone.
+  const atomStrings = join(WTF, "Scripts", "GenerateAtomStrings.ts");
+  const atomStringsInput = join(WTF, "wtf", "text", "AtomStrings.yaml");
+  const atomStringsHeader = join(WTF_DS, "wtf", "text", "AtomStrings.h");
+  const atomStringsData = join(WTF_DS, "AtomStringsData.h");
+  gen(wk, {
+    outputs: [atomStringsHeader, atomStringsData],
+    inputs: [atomStrings, atomStringsInput],
+    cwd: WTF_DS,
+    cmd: [cfg.bun, atomStrings, "--input", atomStringsInput, "--header", atomStringsHeader, "--data", atomStringsData],
+    desc: "AtomStrings.h",
+  });
   // macOS: WTF's signal handling (wasm fault trapping, VM traps) speaks Mach
   // exceptions through MIG-generated RPC stubs (PlatformJSCOnly.cmake's APPLE
   // branch, which also puts the two .c files in WTF_SOURCES).
@@ -1254,9 +1282,9 @@ function wtfGroup(
         ...flags.icuFlags,
       ],
       cxxflags: flags.cxx,
-      orderOnly: [...migOutputs, ...icuOutputs],
+      orderOnly: [...migOutputs, ...icuOutputs, atomStringsHeader, atomStringsData],
     },
-    migHeaders: migOutputs.filter(f => f.endsWith(".h")),
+    generatedHeaders: [...migOutputs.filter(f => f.endsWith(".h")), atomStringsHeader],
   };
 }
 
@@ -1608,7 +1636,7 @@ interface JSCCompileFlags {
 }
 
 function jscCompileFlags(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryLists): JSCCompileFlags {
-  const { cfg, WTF } = wk;
+  const { cfg, WTF, WTF_DS } = wk;
   // clang-cl only maps a subset of GNU -f options; the rest go through /clang:.
   const clangOpt = (f: string) => (cfg.windows ? `/clang:${f}` : f);
   return {
@@ -1616,6 +1644,7 @@ function jscCompileFlags(wk: WebKitBuild, flags: WebKitFlags, lists: LibraryList
       ...lists.paths("JavaScriptCore_INCLUDE_DIRECTORIES"),
       ...lists.paths("JavaScriptCore_PRIVATE_INCLUDE_DIRECTORIES"),
       WTF, // <wtf/X.h> straight from the source tree (cmake copies to WTF/Headers)
+      WTF_DS, // <wtf/text/AtomStrings.h>
       ...flags.bmallocConsumerIncludes,
     ],
     // What JSC's CMakeLists adds for every TU of the JavaScriptCore target,
@@ -1984,11 +2013,17 @@ function jscGroup(
           // CMake builds what ships, and does not define it: `--aot-testing=MisstateFact` is known to local builds alone.
           if ((bundled ?? [path]).some(source => basename(source) === "AOTFactFaults.cpp"))
             extra.push("-DENABLE_AOT_FAULT_INJECTION=1");
-          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement
-          // (aot/AOT.cmake has the same flags).
+          // A switch of aot/ that has no default names every enumerator, and nothing points into a temporary beyond its statement.
+          // The tables that are computed at compile time need more steps than clang allows by default where the standard library
+          // checks each subscript (aot/AOT.cmake has the same flags).
           return {
             path,
-            cflags: [...extra, "-Werror=switch", "-Werror=dangling"],
+            cflags: [
+              ...extra,
+              "-Werror=switch",
+              "-Werror=dangling",
+              cfg.windows ? "/clang:-fconstexpr-steps=4000000" : "-fconstexpr-steps=4000000",
+            ],
             pch: join(JSC, prefix.header),
             ...(bundled !== undefined && { bundled }),
           };

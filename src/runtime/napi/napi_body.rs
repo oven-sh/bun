@@ -126,6 +126,8 @@ unsafe extern "C" {
     fn NapiEnv__ref(env: *mut NapiEnv);
     /// The reference to its VM's handle the env holds (`BunVmHandleRef`).
     fn NapiEnv__vmHandle(env: *mut NapiEnv) -> *const bun_jsc::vm_handle::Shared;
+    /// `NapiEnv::isOnJSThread`.
+    fn NapiEnv__isOnJSThread(env: *mut NapiEnv) -> bool;
     fn napi_set_last_error(env: napi_env, status: napi_status) -> napi_status;
     fn NapiUngatedScope__construct(storage: *mut c_void, env: *mut NapiEnv);
     fn NapiUngatedScope__destruct(storage: *mut c_void);
@@ -147,6 +149,12 @@ impl NapiEnv {
     pub(crate) fn vm_handle(&self) -> bun_jsc::VmHandle {
         // SAFETY: the env holds a reference for its whole lifetime.
         unsafe { bun_jsc::VmHandle::clone_from_ref(NapiEnv__vmHandle(self.as_mut_ptr())) }
+    }
+
+    /// Any thread holding an env ref, also once the env's VM has gone.
+    fn is_on_js_thread(&self) -> bool {
+        // SAFETY: `self` is a live C++-owned napi_env. The thread that it compares with is fixed when it is made.
+        unsafe { NapiEnv__isOnJSThread(self.as_mut_ptr()) }
     }
 
     /// Convert err to an extern napi_status, and store the error code in env so that it can be
@@ -2603,6 +2611,24 @@ unsafe extern "C" fn Bun__napi_enqueue_finalizer(
     this.enqueue();
 }
 
+/// [`Bun__napi_enqueue_finalizer`] for a thread that is not `env`'s: it takes over the caller's reference to `env` and writes no count. `false` if the VM of `env` has closed: `fun` is never called then.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn Bun__napi_post_finalizer(
+    env: *mut NapiEnv,
+    fun: NapiFinalizeFunction,
+    data: *mut c_void,
+    hint: *mut c_void,
+) -> bool {
+    let this = Finalizer {
+        fun,
+        // SAFETY: the reference that the caller gives up.
+        env: unsafe { NapiEnvRef::adopt(env) },
+        data,
+        hint,
+    };
+    NapiFinalizerTask::init(this).post()
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // ThreadSafeFunction
 // ──────────────────────────────────────────────────────────────────────────
@@ -4739,21 +4765,15 @@ impl NapiFinalizerTask {
     }
 
     pub(crate) fn schedule(self: Box<Self>) {
-        // `bun_vm()` reads a thread-local that is null on a GC thread, so check the thread first.
-        if !VirtualMachine::is_loaded() {
-            // Off the JS thread (e.g. an external buffer finalized from a GC
-            // helper thread): post through the env's VM handle. If the VM is
-            // already torn down the finalizer can never run; free the task but
-            // not the env ref — the env's count is not atomic and the env goes
-            // with its VM — as the cleanup-hooks-already-ran case below does.
-            let handle = self.finalizer.env.vm_handle();
-            if let Posted::Refused(task) = handle.post::<Self>(self) {
-                let _ = core::mem::ManuallyDrop::new(task.finalizer.env);
+        // A thread of another VM has a VM too, so the env says whether this is its thread.
+        let vm = match VirtualMachine::get_or_null() {
+            Some(vm) if self.finalizer.env.is_on_js_thread() => vm,
+            // e.g. an external buffer finalized on the collector's thread.
+            _ => {
+                let _ = self.post();
+                return;
             }
-            return;
-        }
-
-        let vm: &VirtualMachine = self.finalizer.env.to_js().bun_vm();
+        };
 
         if vm.is_shutting_down() {
             if vm.has_run_cleanup_hooks() {
@@ -4777,6 +4797,18 @@ impl NapiFinalizerTask {
             };
         } else {
             vm.event_loop().enqueue_task(Task::from_boxed(self));
+        }
+    }
+
+    /// Off the env's thread, or on it once it has no VM. `false` if the env's VM has closed: the finalizer never runs, and the task's reference to the env is never dropped, because its count is not atomic.
+    fn post(self: Box<Self>) -> bool {
+        let handle = self.finalizer.env.vm_handle();
+        match handle.post::<Self>(self) {
+            Posted::Queued => true,
+            Posted::Refused(task) => {
+                let _ = core::mem::ManuallyDrop::new(task.finalizer.env);
+                false
+            }
         }
     }
 

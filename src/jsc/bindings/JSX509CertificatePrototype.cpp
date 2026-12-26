@@ -109,7 +109,7 @@ JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncToString, (JSGlobalObject * g
 
     // Convert the certificate to PEM format and return it
     String pemString = thisObject->toPEMString();
-    return JSValue::encode(jsString(vm, pemString));
+    return JSValue::encode(jsString(vm, pemString.impl()));
 }
 
 // What `{ ...options }` has under `name`: an own enumerable property, or undefined.
@@ -260,7 +260,7 @@ JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncCheckHost, (JSGlobalObject * 
     // Node returns the subject name that matched, which differs from the query
     // for wildcard SAN entries and for case-insensitive matches.
     if (!peerName.isEmpty())
-        return JSValue::encode(jsString(vm, WTF::move(peerName)));
+        return JSValue::encode(jsString(vm, peerName.releaseImpl()));
     return JSValue::encode(hostString);
 }
 
@@ -347,7 +347,7 @@ JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncToJSON, (JSGlobalObject * glo
 
     // There's no standardized JSON encoding for X509 certs so we
     // fallback to providing the PEM encoding as a string.
-    return JSValue::encode(jsString(vm, thisObject->toPEMString()));
+    return JSValue::encode(jsString(vm, thisObject->toPEMString().releaseImpl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsX509CertificateProtoFuncToLegacyObject, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -481,7 +481,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_signatureAlgorithm, (JSGlobalOb
     if (!algorithm.has_value())
         return JSValue::encode(jsUndefined());
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const uint8_t*>(algorithm.value().data()), algorithm.value().size() }))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const uint8_t*>(algorithm.value().data()), algorithm.value().size() }).releaseImpl())));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_signatureAlgorithmOid, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
@@ -499,7 +499,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_signatureAlgorithmOid, (JSGloba
     if (!oid.has_value())
         return JSValue::encode(jsUndefined());
 
-    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const uint8_t*>(oid.value().data()), oid.value().size() }))));
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsString(vm, WTF::String::fromUTF8ReplacingInvalidSequences(std::span { reinterpret_cast<const uint8_t*>(oid.value().data()), oid.value().size() }).releaseImpl())));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_subject, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))
@@ -552,7 +552,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_infoAccess, (JSGlobalObject * g
     BUF_MEM* bptr = bio;
     if (!bptr)
         return JSValue::encode(jsUndefined());
-    return JSValue::encode(undefinedIfEmpty(jsString(vm, String::fromUTF8(std::span(bptr->data, bptr->length)))));
+    return JSValue::encode(undefinedIfEmpty(jsString(vm, String::fromUTF8(std::span(bptr->data, bptr->length)).releaseImpl())));
 }
 
 JSC_DEFINE_CUSTOM_GETTER(jsX509CertificateGetter_keyUsage, (JSGlobalObject * globalObject, EncodedJSValue thisValue, PropertyName))

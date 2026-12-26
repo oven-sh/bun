@@ -1,5 +1,6 @@
 import {
   BunString_makeThreadShareableRefCountDelta,
+  BunString_makeThreadShareableThenAtomize,
   BunString_threadIsolatedCopyRefCountDelta,
 } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
@@ -15,6 +16,22 @@ test("BunString__threadIsolatedCopy does not leak a ref on the original StringIm
 test("BunString__makeThreadShareable on an atom releases exactly the ref it replaces", () => {
   for (let i = 0; i < 8; i++) {
     expect(BunString_makeThreadShareableRefCountDelta()).toBe(0);
+  }
+});
+
+// Any holder of a shared string makes it an atom by naming a property with it, so the string that
+// String::make_thread_shareable() asserts on can be an atom already. A reference that a round left behind would keep
+// its atom in the table, and the string of the next round could not become the atom.
+test("a string that is shared in place stays thread-shareable when a property key makes it an atom", () => {
+  for (let i = 0; i < 8; i++) {
+    expect(BunString_makeThreadShareableThenAtomize()).toEqual({
+      sharedInPlace: true,
+      wasAtom: false,
+      wasThreadShareable: true,
+      atomizedInPlace: true,
+      isAtom: true,
+      isThreadShareable: true,
+    });
   }
 });
 

@@ -2478,6 +2478,16 @@ export namespace JSC {
       context: ExecutionContextDescription;
     };
     /**
+     * Issued when an execution context's window proxy is destroyed, for example when an isolated world is cleared.
+     * @event `Runtime.executionContextDestroyed`
+     */
+    export type ExecutionContextDestroyedEvent = {
+      /**
+       * Id of the destroyed context.
+       */
+      executionContextId: ExecutionContextId;
+    };
+    /**
      * Parses JavaScript source code for errors.
      * @request `Runtime.parse`
      */
@@ -3167,6 +3177,7 @@ export namespace JSC {
     "LifecycleReporter.reload": LifecycleReporter.ReloadEvent;
     "LifecycleReporter.error": LifecycleReporter.ErrorEvent;
     "Runtime.executionContextCreated": Runtime.ExecutionContextCreatedEvent;
+    "Runtime.executionContextDestroyed": Runtime.ExecutionContextDestroyedEvent;
     "ScriptProfiler.trackingStart": ScriptProfiler.TrackingStartEvent;
     "ScriptProfiler.trackingUpdate": ScriptProfiler.TrackingUpdateEvent;
     "ScriptProfiler.trackingComplete": ScriptProfiler.TrackingCompleteEvent;

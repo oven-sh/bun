@@ -139,7 +139,7 @@ static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAl
 
     if (std::holds_alternative<String>(algorithmIdentifier)) {
         auto newParams = Strong<JSObject>(vm, constructEmptyObject(&state));
-        newParams->putDirect(vm, vm.propertyNames->name, jsString(vm, std::get<String>(algorithmIdentifier)));
+        newParams->putDirect(vm, JSC::Identifiers::nameAtom(), jsString(vm, std::get<String>(algorithmIdentifier).impl()));
 
         RELEASE_AND_RETURN(scope, normalizeCryptoAlgorithmParameters(state, newParams, operation));
     }
@@ -324,13 +324,13 @@ static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAl
         switch (*identifier) {
         case CryptoAlgorithmIdentifier::ECDH: {
             // Remove this hack once https://bugs.webkit.org/show_bug.cgi?id=169333 is fixed.
-            JSValue nameValue = value.get()->get(&state, vm.propertyNames->name);
+            JSValue nameValue = value.get()->get(&state, JSC::Identifiers::nameAtom());
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
             JSValue publicValue = value.get()->get(&state, Identifier::fromString(vm, "public"_s));
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
             JSObject* newValue = constructEmptyObject(&state);
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            newValue->putDirect(vm, vm.propertyNames->name, nameValue);
+            newValue->putDirect(vm, JSC::Identifiers::nameAtom(), nameValue);
             Bun::putDirectNamed(vm, newValue, "publicKey"_s, publicValue);
 
             auto params = convertDictionary<CryptoAlgorithmEcdhKeyDeriveParams>(state, newValue);
@@ -340,13 +340,13 @@ static ExceptionOr<std::unique_ptr<CryptoAlgorithmParameters>> normalizeCryptoAl
         }
         case CryptoAlgorithmIdentifier::X25519: {
             // Remove this hack once https://bugs.webkit.org/show_bug.cgi?id=169333 is fixed.
-            JSValue nameValue = value.get()->get(&state, vm.propertyNames->name);
+            JSValue nameValue = value.get()->get(&state, JSC::Identifiers::nameAtom());
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            JSValue publicValue = value.get()->get(&state, vm.propertyNames->publicKeyword);
+            JSValue publicValue = value.get()->get(&state, JSC::Identifiers::publicAtom());
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
             JSObject* newValue = constructEmptyObject(&state);
             RETURN_IF_EXCEPTION(scope, Exception { ExistingExceptionError });
-            newValue->putDirect(vm, vm.propertyNames->name, nameValue);
+            newValue->putDirect(vm, JSC::Identifiers::nameAtom(), nameValue);
             Bun::putDirectNamed(vm, newValue, "publicKey"_s, publicValue);
 
             auto params = convertDictionary<CryptoAlgorithmX25519Params>(state, newValue);
@@ -695,7 +695,7 @@ static void rejectWithCause(Ref<DeferredPromise>&& promise, ExceptionCode ec, co
         JSC::JSValue cause = makeCause(globalObject);
         auto exception = createDOMException(&globalObject, ec, message);
         if (auto* exceptionObject = exception.getObject(); exceptionObject && cause)
-            exceptionObject->putDirect(vm, vm.propertyNames->cause, cause);
+            exceptionObject->putDirect(vm, JSC::Identifiers::causeAtom(), cause);
         return exception;
     });
 }

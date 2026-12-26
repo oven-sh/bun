@@ -1014,6 +1014,16 @@ export const BunString_makeThreadShareableRefCountDelta: () => number = $newCppF
   0,
 );
 
+/** Makes a new string thread-shareable, then makes it an atom as a property key does. `was..` is the string before the key, `is..` after it; `..InPlace` is whether that step kept the same string. */
+export const BunString_makeThreadShareableThenAtomize: () => {
+  sharedInPlace: boolean;
+  wasAtom: boolean;
+  wasThreadShareable: boolean;
+  atomizedInPlace: boolean;
+  isAtom: boolean;
+  isThreadShareable: boolean;
+} = $newCppFunction("InternalForTesting.cpp", "jsFunction_BunString_makeThreadShareableThenAtomize", 0);
+
 export const lowercaseHeaderNameSIMD = $bindgen("FetchHeaders.bind.ts", "lowercaseHeaderNameSIMD");
 
 export const emitMemoryPressure: (level: "warning" | "critical") => void = $newCppFunction(

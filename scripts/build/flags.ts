@@ -125,7 +125,6 @@ export const hardeningFlags = [
   "-D_GLIBCXX_ASSERTIONS=1",
   "-fPIE",
   "-DBUN_HARDENED=1",
-  "-DENABLE_AOT_POSITION_INDEPENDENT_IMAGE=1",
 ];
 
 // ═══════════════════════════════════════════════════════════════════════════

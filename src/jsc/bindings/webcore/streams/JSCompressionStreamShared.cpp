@@ -102,7 +102,7 @@ CodecOptions parseCodecOptions(JSGlobalObject* globalObject, JSValue strategy, s
     }
     // !(>= && <=) also rejects NaN.
     if (!(level >= min && level <= max) || level != std::trunc(level)) {
-        throwRangeError(globalObject, scope, makeString("The compression level must be an integer between "_s, min, " and "_s, max, " for "_s, name));
+        throwRangeError(globalObject, scope, makeString("The compression level must be an integer between "_s, min, " and "_s, max, " for "_s, name).impl());
         return result;
     }
     result.level = static_cast<int32_t>(level);
@@ -143,7 +143,7 @@ static std::optional<std::span<const uint8_t>> bufferSourceBytes(JSGlobalObject*
         return std::span<const uint8_t>(static_cast<const uint8_t*>(impl->data()), impl->byteLength());
     }
     if (chunk.isString()) {
-        WTF::String s = asString(chunk)->value(globalObject);
+        WTF::String s { asString(chunk)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, std::nullopt);
         scratch = makeUTF8CString(s);
         return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(scratch.data()), scratch.length());

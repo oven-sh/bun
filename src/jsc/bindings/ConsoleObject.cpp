@@ -60,7 +60,8 @@ void ConsoleObject::messageWithTypeAndLevel(MessageType type, MessageLevel level
 
     MarkedArgumentBuffer printed;
     bool isReplaced = publishConsoleCall(defaultGlobalObject(globalObject), type, level, *args, printed, std::size(jsArgs));
-    RETURN_IF_EXCEPTION(scope, );
+    // publishConsoleCall() has checked `printed` for overflow unless it left with an exception.
+    RETURN_IF_EXCEPTION(scope, printed.overflowCheckNotNeeded());
     if (isReplaced) [[unlikely]] {
         count = printed.size();
         for (size_t i = 0; i < count; i++)

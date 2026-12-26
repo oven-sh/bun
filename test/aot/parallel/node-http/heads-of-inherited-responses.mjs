@@ -1,5 +1,6 @@
-// COUNTER: operationAOTGetByIdAndCache <= 200
+// COUNTER: operationAOTGetByIdAndCache <= 240
 // Weather bulletins go out as answers without a socket, of three families below node:http's ServerResponse. What the library keeps on an answer lies under names of its own: each bulletin's head reads them off another object, and where a family has them is found once and remembered.
+// The bound has room for the first read of each name, which asks the run time once: 33 of the 210 calls. A lookup that was not remembered would ask 1440 times.
 import { ServerResponse } from "node:http";
 
 class Bulletin extends ServerResponse {

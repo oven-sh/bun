@@ -55,12 +55,12 @@ double enforceRange(JSGlobalObject& lexicalGlobalObject, double x, double minimu
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (std::isnan(x) || std::isinf(x)) {
-        throwTypeError(&lexicalGlobalObject, scope, rangeErrorString(x, minimum, maximum));
+        throwTypeError(&lexicalGlobalObject, scope, rangeErrorString(x, minimum, maximum).impl());
         return 0;
     }
     x = trunc(x);
     if (x < minimum || x > maximum) {
-        throwTypeError(&lexicalGlobalObject, scope, rangeErrorString(x, minimum, maximum));
+        throwTypeError(&lexicalGlobalObject, scope, rangeErrorString(x, minimum, maximum).impl());
         return 0;
     }
     return x;

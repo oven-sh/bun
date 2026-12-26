@@ -294,8 +294,10 @@ for (const key of __mentions.errorPlace ? ["line", "column", "sourceURL"] : []) 
 }
 /** An error that is made for another constructor starts at the caller of that. */
 function leaveOutFrames(error, target) {
-  if (error.$$frames && target !== CodedTypeError && target !== CodedRangeError)
-    error.$$frames = $c_dyn_frames_above(listOnly(error.$$frames), target);
+  const all = error.$$frames;
+  if (!all || target === CodedTypeError || target === CodedRangeError) return;
+  const rest = $c_dyn_frames_above(listOnly(all), target);
+  if (rest !== all) error.$$frames = rest;
 }
 __native(Object.getOwnPropertyDescriptor(Error.prototype, "stack").set, function (value) {
   if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(objectOnly(this))) placeError(this);

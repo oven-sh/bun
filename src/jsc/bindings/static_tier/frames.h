@@ -119,15 +119,17 @@ template<typename Action> INLINE void each_key(u64 count, Action action) {
   if (LIKELY(!innermost_evaluation)) return each_return(count, action);
   each_call(count, action, [&](const Evaluation& e) { action(place_in_text(e).key, e.function); });
 }
-// Errors are mostly made at the same few places, so they share their traces and lists. Nothing changes those. Each collection empties this.
+// Errors are mostly made at the same few places, so they share their traces and lists. Nothing changes a shared one. Each collection empties this.
 NO_ROOT struct { u32 hash; R cell; } recent_traces[512][2];
 static B has_recent_traces;
-INLINE void forget_traces(void) { if (std::exchange(has_recent_traces, false)) memset(recent_traces, 0, sizeof recent_traces); }
+// The latest one, if it has only been handed out once.
+NO_ROOT R unshared_frames;
+INLINE void forget_traces(void) { if (std::exchange(has_recent_traces, false)) memset(recent_traces, 0, sizeof recent_traces), unshared_frames = 0; }
 [[gnu::flatten]] INLINE P shared_frames(u32 hash, auto is_equal, auto make) {
   auto& [known, earlier] = recent_traces[hash * 0x9e3779b1 >> 23];
-  if (auto& found = known.hash == hash ? known : earlier; found.hash == hash && is_equal(R_P(found.cell))) return R_P(found.cell);
+  if (auto& found = known.hash == hash ? known : earlier; found.hash == hash && is_equal(R_P(found.cell))) return unshared_frames = 0, R_P(found.cell);
   P made = make();
-  return has_recent_traces = true, earlier = std::exchange(known, { hash, P_R(made) }), made;
+  return has_recent_traces = true, earlier = std::exchange(known, { hash, P_R(made) }), unshared_frames = known.cell, made;
 }
 // The hash of a trace ends in 1, and that of a list in 10.
 INLINE P trace_with(const u32* words, u64 count, u32 hash) {
@@ -202,13 +204,14 @@ static V engine_frames(void) {
   return bytes.isEmpty() ? 0 : P_V(str_latin1((P)&bytes[0], bytes.size()));
 }
 // A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. It ends with the last of those.
-INLINE P list_of_frames(V trace, V above, V of_engine, std::span<const V> functions = {}) {
+// A spare list differs only in `above`, and may become the result.
+INLINE P list_of_frames(V trace, V above, V of_engine, std::span<const V> functions = {}, P spare = nullptr) {
   auto at = [&](u64 n) { return n > 2 ? UNTYPED(V, &functions[n - 3]) : n > 1 ? of_engine : n ? above : trace; };
   auto is_equal = [&](P known) {
     if (LEN(known) != 3 + functions.size() || ELEMENT(known, 0) != trace || ELEMENT(known, 1) != above || ELEMENT(known, 2) != of_engine) return false;
     return same_bytes(DATA(known) + 24, (P)functions.data(), functions.size_bytes());
   };
-  return shared_frames(4 * (trace + 3 * above) + 2, is_equal, [&] { return list_from(3 + functions.size(), at); });
+  return shared_frames(4 * (trace + 3 * above) + 2, is_equal, [&] { return spare ? (ELEMENT(spare, 1) = above, spare) : list_from(3 + functions.size(), at); });
 }
 OUTLINE P with_functions_of(P list, V above) {
   P shared = list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2), { (const V*)DATA(list) + 3, LEN(list) - 3 });
@@ -216,7 +219,7 @@ OUTLINE P with_functions_of(P list, V above) {
 }
 static P dyn_frames_above(P list, V above) {
   if (LEN(list) > 3) TAIL with_functions_of(list, above);
-  return list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2));
+  return list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2), {}, list == R_P(unshared_frames) ? list : nullptr);
 }
 // `awaits` is a list of keys or undefined.
 // `walk` is 0 to leave the stack out, 1 for its return addresses (and in parts the engine's frames), 2 for its functions and the engine's frames too, and 3 to go far.

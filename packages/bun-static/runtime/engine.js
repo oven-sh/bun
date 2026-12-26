@@ -755,6 +755,8 @@ function bridge(roots, units, open) {
       // An export in a cycle passes for a getter while it is undefined, and the target may have it as data by then.
       if (!Reflect.defineProperty(target, key, d) && flags & 8)
         Reflect.defineProperty(target, key, { __proto__: null, value: undefined });
+      // The target of a new wrapper would not.
+      if (flags === EXPORT_FLAGS) binding.anchorWrapper(this.proxy);
       return Reflect.getOwnPropertyDescriptor(target, key);
     }
     has(target, key) {

@@ -5,12 +5,13 @@ import { bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasTier, run } from "./comparing";
 import { targetsASAN } from "./tier";
 
-const WITHOUT = { closed: "parts", open: "closed,parts", parts: "inference", engine: "inference,system" };
-type Mode = keyof typeof WITHOUT;
+const WITHOUT = { inferred: "parts", open: "closed,parts", parts: "inference", engine: "inference,system" };
+type Mode = keyof typeof WITHOUT | "closed";
 const sourceOf = (name: string) => readFileSync(join(import.meta.dir, "promises", name), "utf8");
 
 async function build(cwd: string, mode: Mode, flags: string[] = [], variables = {}) {
-  const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", WITHOUT[mode]];
+  const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main"];
+  cmd.push(mode === "closed" ? "--strict" : "--without=" + WITHOUT[mode]);
   expect(await run([...cmd, ...flags], cwd, variables)).toMatchObject({ exitCode: 0 });
 }
 async function expectSameAsBun(source: string, mode: Mode, args: string[] = [], stress = {}) {
@@ -31,7 +32,7 @@ async function expectSameAsBun(source: string, mode: Mode, args: string[] = [], 
 
 describe.concurrent.skipIf(!hasTier)("promises", () => {
   test.each<[Mode, string]>([
-    ["closed", "nothing"],
+    ["inferred", "nothing"],
     ["open", "unhandled looks properties collections"],
     ["open", "unhandled stacks properties changes collections"],
     ["open", "unhandled contexts changes patches"],
@@ -46,6 +47,12 @@ describe.concurrent.skipIf(!hasTier)("promises", () => {
       const source = sourceOf("random.mjs").replace(/^.* \/\/ (\w+)$/gm, keepIfWanted);
       await expectSameAsBun(source, mode, ["1", "240"], { BUN_STATIC_STRESS: "1" });
     },
+    300_000,
+  );
+
+  test(
+    "do everything in the order of Bun: closed",
+    () => expectSameAsBun(sourceOf("closed.mjs"), "closed", ["1", "240"], { BUN_STATIC_STRESS: "1" }),
     300_000,
   );
 

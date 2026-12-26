@@ -195,7 +195,7 @@ describe.skipIf(!hasTier)("stdin", () => {
   test.concurrent("a short read leaves no large buffer in the heap", async () => {
     for (const kind of STREAMS) {
       const result = await resultOf([programOf("steps"), "resume", "wait", "weighChunk", "pause"], kind);
-      expect({ kind, ...result }).toMatchObject({ kind, stdout: expect.stringMatching(/^\d\d? KB\n$/), exitCode: 0 });
+      expect({ kind, ...result }).toMatchObject({ kind, stdout: "0 KB\n", exitCode: 0 });
     }
   });
   test.concurrent("unref() leaves the rest to others if nothing listens", async () => {

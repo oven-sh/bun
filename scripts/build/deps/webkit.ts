@@ -6,13 +6,13 @@
  * After changing it, run `bun run pin-webkit`: webkit.sha256 pins the sha256
  * of this version's tarballs, and a build refuses one that is not in there.
  */
-export const WEBKIT_VERSION = "autobuild-preview-pr-1234-75fd6751";
+export const WEBKIT_VERSION = "autobuild-preview-pr-1257-227bbf0c";
 
 /**
  * The commit that the tarballs of a preview are built from. Its tag, `autobuild-preview-pr-<N>-<sha8>`, only has the
  * first 8 characters. Undefined for every other version.
  */
-export const WEBKIT_PREVIEW_COMMIT: string | undefined = "75fd6751da7c1f654bff0300e0b6930d62b525be";
+export const WEBKIT_PREVIEW_COMMIT: string | undefined = "227bbf0c70e578a6e3cac149018dab6b3a831494";
 
 /**
  * WebKit (JavaScriptCore) — the JS engine, with WTF and bmalloc.

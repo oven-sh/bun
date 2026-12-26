@@ -244,6 +244,14 @@ inline bool isLimited;
 bool isStale();
 // Far beyond the limit, that is evidently none.
 inline bool isNearLimit(const Level& level) { return level.left < 2 * level.reserve && level.left > -level.reserve; }
+// See budget.h.
+extern "C" void mi_grant_credit(size_t) noexcept;
+extern "C" void mi_set_gate(void (*const*)(size_t)) noexcept;
+inline pthread_t threadOfProgram;
+inline std::atomic<bool> hasServed;
+// Other threads may let the process grow to this many bytes without asking.
+inline std::atomic<int64_t> granted;
+void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();
@@ -254,6 +262,7 @@ inline const struct Runtime {
     void (*collectIfPressed)();
     void (*runParser)(size_t length, const std::function<void()>&);
     double (*collectInLull)();
+    void (*makeRoomForThreads)(int64_t coming);
 }* runtime;
 }
 namespace Loop {

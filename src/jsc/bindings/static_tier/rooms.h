@@ -15,6 +15,7 @@ static void drop_unused_rooms(void) {
 }
 // It may collect. Until it is taken, the cell is only bytes.
 static std::shared_ptr<u8> lend_room(size_t size, bool is_for_text) {
+  InHeap in_heap;
   lent_rooms = lent_rooms ?: new WTF::Vector<LentRoom>;
   if (FENCING || size >= TOO_LONG || cannot_get_pages_for(4 * size)) return nullptr;
   // A server that is short of memory counts on having one file at a time in its heap.

@@ -24,6 +24,7 @@ static JSValue known_value(V x) {
 }
 // Empty if it takes a request.
 static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
+  InHeap in_heap;
   if (op == LOOKUP_OP ? count != 3 : count != 2 || (op != FLAGS_OP && op != GET_OP && op != OWN_OP)) return {};
   JSObject* handler = wrapper.isObject() ? handler_of(JSC::asObject(wrapper)) : nullptr;
   auto* text = name.isString() ? JSC::asString(name)->tryGetValueImpl() : nullptr;
@@ -51,6 +52,7 @@ static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name) {
 }
 // In place of the trap "get", or of a request for the flags. Undefined stands for the "length" of an array.
 static JSValue peek_member(JSObject* wrapper, JSValue name, B wants_flags) {
+  InHeap in_heap;
   if (!BRIDGE.exposed || BRIDGE.is_answering) return {};
   if (!name.isUndefined()) return peek(wants_flags ? FLAGS_OP : GET_OP, 2, wrapper, name);
   JSObject* handler = handler_of(wrapper);

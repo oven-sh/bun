@@ -232,6 +232,7 @@ static String text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<cha
 RARE String try_text_of(P s) { return flatten(s), IS_WIDE(s) ? copy_for_engine<char16_t, true>(s) : copy_for_engine<Latin1Character, true>(s); }
 static P str_of(StringView text) {
   if (text.isEmpty()) return EMPTY;
+  waiting_frame = 0;
   P s = str_new(text.length(), !text.is8Bit());
   copy_bytes(DATA(s), (P)text.rawCharacters(), text.sizeInBytes());
   return s;
@@ -1173,6 +1174,7 @@ RARE B program_has_room(u64 bytes) {
   BRIDGE.asked_room = bytes;
   if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
   void* waiting = engineStack;
+  InHeap in_heap;
   BRIDGE.wanted_room = bytes, switchStack(&engineStack, nullptr, [] { return programStack; });
   return engineStack = waiting, has_room(bytes);
 }
@@ -1217,7 +1219,7 @@ static void put_value(JSValue x) {
   symbol->uid().isNullSymbol() ? put(Tag::Undefined) : (put(Tag::String), put_text(&symbol->uid()));
 }
 INLINE void start_message(void) {
-  BRIDGE.incoming.shrink(BRIDGE.taken = 0);
+  waiting_frame = 0, BRIDGE.incoming.shrink(BRIDGE.taken = 0);
   if (UNLIKELY(BRIDGE.incoming.capacity() > 1 << 18)) BRIDGE.incoming.clear();
 }
 
@@ -2039,9 +2041,9 @@ static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(STRESSING || program.inspects)) take_census(false);
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++, BRIDGE.is_program_waiting = true;
   if (UNLIKELY(careful_switches)) scrub_engine_stack();
-  switchStack(&programStack, engineStack, serve);
+  waiting_frame = AWAITS_ENGINE, switchStack(&programStack, engineStack, serve);
   while (UNLIKELY(BRIDGE.wanted_room)) scrub_stack(), make_wanted_room(), switchStack(&programStack, nullptr, [] { return engineStack; });
-  BRIDGE.is_program_waiting = false, std::ranges::fill(BRIDGE.hosts.latest, 0);
+  waiting_frame = 0, BRIDGE.is_program_waiting = false, std::ranges::fill(BRIDGE.hosts.latest, 0);
   if (UNLIKELY(careful_switches)) careful_switches--, scrub_stack();
   if (UNLIKELY(Natives::Loop::isNewTurn)) Natives::Loop::isNewTurn = false, sys_wipe();
   if (UNLIKELY(BRIDGE.has_released_bytes.load(std::memory_order_relaxed))) forget_released_bytes();

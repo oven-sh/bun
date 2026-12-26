@@ -918,6 +918,7 @@ RARE void text_grow(u64 length) {
   }
   // A mapping of its own grows without a copy, and has no pages for the half that Latin-1 leaves empty. A vector may be read past the end.
   P old = text;
+  if (i64 more = (size - before) >> !text_wide; (fresh_bytes += more) > FIRST_CHECK) check_memory(more);
   text = (P)(is_text_mapped ? mremap(old, before + SEGMENT, size + SEGMENT, MREMAP_MAYMOVE) : mmap(0, size + SEGMENT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
   if (text == MAP_FAILED) die("out of memory");
   if (!std::exchange(is_text_mapped, true)) madvise(text, size + SEGMENT, MADV_NOHUGEPAGE), memcpy(text, old, before), release_storage(old, before);

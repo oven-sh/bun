@@ -226,12 +226,17 @@ static V call_native(V number, u64 count, P values) {
   union Made {
     Natives::Value value;
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
-  } made { Natives::call(number, { given, count }) };
+  } made { (__builtin_unwind_init(), waiting_frame = (u64)currentStackPointer() << 32 | (u64)__builtin_frame_address(0), Natives::call(number, { given, count })) };
+  waiting_frame = 0;
   if (UNLIKELY(may_lack_room(made.value)) && refuses_result(number, made.value)) return std::destroy_n(given, count), too_long();
   V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : take_value(made.value);
   return std::destroy_n(given, count), result;
 }
-OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }
+OUTLINE V apply_native(V number, V list) {
+  volatile V root = list;
+  V result = call_native(number, LEN(list), DATA(list));
+  return keep(+root), result;
+}
 ONLY_COUNTED(native, V number, V list) { return apply_native(number, list); }
 ONLY_COUNTED(native_with, V number, V count, V values) {
   V result = call_native(number, count, V_P(values));
@@ -254,6 +259,7 @@ struct Callback {
 };
 static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent) {
   Callback* own = callback_of_native;
+  InHeap in_heap;
   if (!is_callable(own->f) || *throwing) return NAN;
   V args[Natives::maxArguments];
   u64 count = 0;

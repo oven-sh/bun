@@ -380,6 +380,18 @@ OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
 // See pressure.h. It has a look when so many bytes of pages have been taken that were not resident.
 constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
+// While foreign code runs that has no part in this heap: both ends of the frame that has called a native, or AWAITS_ENGINE. Then its malloc may collect. See budget.h.
+NO_ROOT u64 waiting_frame;
+constexpr u64 AWAITS_ENGINE = 1;
+NO_ROOT B is_in_malloc;
+// The frames of a native are not searched. They have no root that its caller lacks, but many sizes that pass for addresses.
+NO_ROOT P end_of_native;
+// For what foreign code calls to change this heap. All that it makes must have a root at the end. Otherwise it has to clear "waiting_frame" for good.
+struct InHeap {
+  u64 outer = std::exchange(waiting_frame, 0);
+  ~InHeap() { waiting_frame = outer; }
+};
+INLINE void check_in_heap(void) { if (STRESSING && waiting_frame) fprintf(stderr, "a cell is made where malloc may collect\n"), abort(); }
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
 RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void), copy_for_good(P to, P from, u64 bytes);

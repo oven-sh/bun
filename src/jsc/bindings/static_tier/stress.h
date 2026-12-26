@@ -38,6 +38,7 @@ OUTLINE UNSANITIZED void scrub_stack(void) {
 // A place in the program is the likelier to collect the less often it has allocated.
 OUTLINE UNSANITIZED void provoke(void) {
   u64* fp = (u64*)__builtin_frame_address(0);
+  check_in_heap();
   if (!stress.seed || (u64)fp >= HEAP) return;
   // Reading new.target from there after this would mostly work by luck.
   if (new_target() >= HEAP) state.call = argument_count();

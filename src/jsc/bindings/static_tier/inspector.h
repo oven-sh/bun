@@ -549,7 +549,8 @@ public:
     for (u64 n : std::span(far_symbols.items, far_symbols.length)) check(P_R(numbered_symbol(n)), "a symbol on the heap is free");
     if (outside) check_blocks();
     if (twins) check_twins();
-    if (the_bridge) check_hosts();
+    // In malloc, their index may be amid growing.
+    if (the_bridge && !is_in_malloc) check_hosts();
     for (u32 p : dropped_boxes) need(!p, "a dropped box outlasts a collection", p);
     for (u32 p : state.free) need(!p, "a freed cell outlasts a collection", p);
     for (u32 pile = 0; pile < PILES * HAS_PARTS; pile++) for (u32 p : std::span(piles[pile], limit_of(pile) + 1)) need(!p, "a pile outlasts a collection", p);

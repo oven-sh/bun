@@ -84,6 +84,7 @@ static u64 repeated_length(P s, Growth sum) {
 // A rope that gets no room to grow, and that stays one unless a copy fits or it needs none.
 static struct { P rope; B fits; } cramped;
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
+  InHeap in_heap;
   if (is_compressed(s)) return expand(s);
   u64 length = LEN(s), wide = IS_WIDE(s);
   Spine main { s };

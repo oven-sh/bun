@@ -481,6 +481,22 @@ extern "C" bool Bun__StaticTier__isNearLimit() { return Bun__StaticTier__isRunni
 // An engine that has only answered questions leaves the turns to static code.
 static bool engineHasTurns;
 void reviewAdmission() { reviewAdmission(!engineHasTurns); }
+// What other threads are about to take beyond their credit.
+static struct {
+    std::atomic<int64_t> bytes;
+    // It is odd while the loop makes room.
+    std::atomic<uint32_t> round;
+    // It has let a thread wait in vain, and not come round since.
+    std::atomic<bool> isLoopAway;
+} overdraft;
+static void answerThreads()
+{
+    if (!overdraft.bytes.load(std::memory_order_relaxed) || overdraft.round & 1) [[likely]]
+        return;
+    overdraft.round++, overdraft.isLoopAway = false;
+    Memory::runtime->makeRoomForThreads(overdraft.bytes.exchange(0));
+    overdraft.round++, syscall(SYS_futex, &overdraft.round, FUTEX_WAKE_PRIVATE, INT_MAX);
+}
 void followEngine()
 {
     static void (*beginTick)(us_loop_t*);
@@ -488,7 +504,7 @@ void followEngine()
         beginTick = std::exchange(loopOfEngine->data.pre_cb, [](us_loop_t* loop) {
             bool wasPaused = !!Admission::pausedAt;
             finishing = lastHolder = nullptr;
-            lookAtEngine(loop), endTurn(), reviewAdmission(true), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
+            lookAtEngine(loop), endTurn(), reviewAdmission(true), answerThreads(), watchMemory(loop), watchLull(loop), engineHasTurns = isNewTurn = true;
             if (engineHoldsFrames) [[unlikely]]
                 resumeFrames(loop, !wasPaused || std::exchange(Admission::framesGoFirst, false));
             beginTick(loop), beginWait();
@@ -1241,8 +1257,40 @@ extern "C" void Bun__StaticLoop__resume(Job* job)
 // As resume, by the thread that runs the job. Returns false if that is the loop, which has to go on with it.
 extern "C" bool Bun__StaticLoop__requeue(Job* job) { return isInPool && (Bun__StaticLoop__resume(job), true); }
 
+}
+// The thread may have any lock. So it takes none, and does not wait for long.
+void Memory::renewCreditOfThread(int64_t coming)
+{
+    using namespace Loop;
+    // Other threads may have yet to touch what they have just been given.
+    static std::atomic<int64_t> recent;
+    static std::atomic<uint64_t> recentUntil;
+    if (uint64_t now = coarseTime(); now > recentUntil)
+        recent = 0, recentUntil = now + 50;
+    int64_t all = recent += coming;
+    // To make one for it would call malloc.
+    auto* thread = loopOfEngine ? Thread::currentMayBeNull() : nullptr;
+    int64_t room = hasServed && !(thread && thread->gcThreadType() != GCThreadType::None) ? granted - ownBytes() - all : 0;
+    if (room < 0) {
+        uint32_t end = (overdraft.round + 3) & ~1;
+        if (!overdraft.bytes.exchange(all + 1) || !overdraft.isLoopAway) {
+            if (pool().signal >= 0)
+                eventfd_write(pool().signal, 1);
+            if (loopOfEngine)
+                us_wakeup_loop(loopOfEngine);
+        }
+        for (uint32_t round; !overdraft.isLoopAway && static_cast<int32_t>(end - (round = overdraft.round)) > 0;) {
+            if (!waitWhile(overdraft.round, round, round & 1 ? 500_ms : std::min(20_ms + Seconds(coming / 1e9), 500_ms)) && overdraft.round == round)
+                overdraft.isLoopAway = true;
+        }
+    }
+    mi_grant_credit(std::max<int64_t>(room / 4, 1 << 20));
+}
+namespace Loop {
+
 static void grantWishes()
 {
+    answerThreads();
     if (!pool().hasWishes)
         return;
     std::unique_lock locker(pool().lock);

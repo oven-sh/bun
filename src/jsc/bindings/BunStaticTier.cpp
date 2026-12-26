@@ -312,14 +312,15 @@ constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
 std::span<uint8_t> Natives::roomForInput() { return { (uint8_t*)DESK.sheets, sizeof DESK.sheets }; }
 
+static void* stackOfNative;
 void Natives::onThreadStack(void (*run)(void*), void* argument)
 {
     static struct {
         void (*run)(void*);
-        void *argument, *stack;
+        void* argument;
     } call;
-    call = { run, argument, nullptr };
-    switchStack(&call.stack, engineStack, [] { return call.run(call.argument), call.stack; });
+    call = { run, argument };
+    switchStack(&stackOfNative, engineStack, [] { return call.run(call.argument), stackOfNative; });
 }
 
 #if ASSERT_ENABLED

@@ -336,7 +336,7 @@ void Held::didGarbageCollect(JSC::CollectionScope scope) {
 static B can_engine_collect(void) {
   auto& vm = BRIDGE.realm->vm();
   // A message that is being read may point at the engine's bytes.
-  if (BRIDGE.taken != BRIDGE.incoming.size()) return false;
+  if (is_in_malloc || BRIDGE.taken != BRIDGE.incoming.size()) return false;
   return JSC::Options::useGC() && vm.currentThreadIsHoldingAPILock() && vm.heap.hasAccess() && !vm.heap.isDeferred() && !vm.heap.currentThreadIsDoingGCWork();
 }
 OUTLINE void begin_joint(Marker& m) {
@@ -370,7 +370,8 @@ OUTLINE void end_joint(Marker& m, const WTF::ScopedLambda<void()>& sift, const W
 }
 OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
-  if (is_collecting || question) return false;
+  if (is_collecting || is_in_malloc || question) return false;
+  InHeap in_heap;
   if (!is_connected()) return !is_on_engine && (collect(reason | (extent & OLD_IN_PROGRAM ? FULLY : 0)), true);
   B is_complete = extent & WITHOUT_ENGINE || can_engine_collect();
   if (is_on_engine) {

@@ -32,21 +32,28 @@ struct Report {
     // Clients may hold all descriptors, and one that was kept for this would be one client less. Since Linux 5.9, a thread can get an empty table of its own.
     NEVER_INLINE bool fillApart()
     {
-        static sem_t done;
-        static bool isRefused = sem_init(&done, 0, 0);
+        static std::atomic<bool> isRefused;
+        // Any thread may get here, from malloc. Each has to wait for its own helper, which writes to its stack.
+        struct Task {
+            Report& report;
+            sem_t done;
+        } task { *this, {} };
+        sem_init(&task.done, 0, 0);
         auto run = [](void* argument) -> void* {
             constexpr unsigned unshare = 2;
-            auto& report = *static_cast<Report*>(argument);
-            if (!(isRefused = bun_close_range(0, ~0u, unshare)))
+            auto& [report, done] = *static_cast<Task*>(argument);
+            if (bun_close_range(0, ~0u, unshare))
+                isRefused = true;
+            else
                 report.fill(open(report.text, O_RDONLY | O_CLOEXEC));
             return sem_post(&done), nullptr;
         };
         // A filter may forbid that call. Bun's own start has made it, and has left a handler for this signal.
         if (struct sigaction action; Bun::setSignalAction(SIGSYS, nullptr, &action) || !(action.sa_flags & SA_SIGINFO))
             return false;
-        if (isRefused || !Loop::startThread(run, this, 512 << 10))
+        if (isRefused || !Loop::startThread(run, &task, 512 << 10))
             return false;
-        while (sem_wait(&done)) {
+        while (sem_wait(&task.done)) {
         }
         return !isRefused;
     }

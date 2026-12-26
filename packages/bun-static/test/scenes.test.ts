@@ -193,6 +193,38 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     compare("listeners.mjs", flags, product(["target", "port", "channel"], ["", "outside", "inside", "calls"])),
   );
 
+  test.each([
+    ["parts", PARTS],
+    ["open", OPEN],
+  ])("events that cross without their target, %s", (_, flags) =>
+    compare("shown-events.mjs", flags, product(["target", "heir", "port"], [0], [100])),
+  );
+
+  test("messages that cross without their target", () =>
+    compare("shown-messages.mjs", PARTS, [
+      ["plain", 200, 100],
+      ["storage", 0, 100],
+    ]));
+
+  test("single events that cross without their target", () =>
+    compare(
+      "lazy-targets.mjs",
+      PARTS,
+      product(["frequent", "overflow", "collection", "context", "printing", "closing", "closedThere"]),
+    ));
+
+  test("a few events that cross without their target do not slow the others", async () => {
+    using directory = tempDir("bun-static-scenes", {});
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, sourceOf("lazy-targets.mjs"), "-o", output, ...PARTS]);
+    for (const kind of ["events", "messages"]) {
+      const { lines, stderr, exitCode } = await run(["env", "BUN_STATIC_STATS=requests", output, kind]);
+      expect(lines).toEqual(Array(4).fill("true,true,true,true"));
+      expect(stderr.match(/^request: /gm)!.length).toBeLessThan(200);
+      expect(exitCode).toBe(0);
+    }
+  });
+
   test("timers that are traced", async () => {
     expect(await compare("traced.mjs", PARTS, [[], ["first"]])).toContain("warning: a trace lacks the events of files");
   });

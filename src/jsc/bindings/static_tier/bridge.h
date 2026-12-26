@@ -1685,6 +1685,8 @@ BINDING(adoptEvent) {
   Bun::Bindgen::Generated::JSEventTarget::adoptEvent(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue(), ARGUMENT(3).isTrue(), ARGUMENT(4).isTrue());
   return JSC::jsUndefined();
 }
+BINDING(followDispatch) { return Bun::Bindgen::Generated::JSEventTarget::followDispatch(realm, ARGUMENT(0), ARGUMENT(1).isTrue(), ARGUMENT(2).isTrue()); }
+BINDING(followPort) { return Bun::Bindgen::Generated::JSEventTarget::followPort(realm, ARGUMENT(0), ARGUMENT(1).isTrue(), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(finishDispatch) { return Bun::Bindgen::Generated::JSEventTarget::finishDispatch(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).asNumber(), ARGUMENT(3).asNumber(), ARGUMENT(4).asNumber()); }
 // Returns its id, unless that is no signal or an aborted one.
 BINDING(addAbortAlgorithm) {
@@ -2052,7 +2054,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
-  X(adoptEvent) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
+  X(adoptEvent) X(followDispatch) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)
 #undef X
   return binding;

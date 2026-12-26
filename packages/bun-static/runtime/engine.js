@@ -2719,6 +2719,9 @@ function bridge(roots, units, open) {
       return ((process.emitWarning = emitWarning), isFirst);
     },
     adoptEvent: binding.adoptEvent,
+    followDispatch: binding.followDispatch,
+    followPort: binding.followPort,
+    isDeep: binding.isDeep,
     finishDispatch: binding.finishDispatch,
     addAbortAlgorithm: binding.addAbortAlgorithm,
     addResistingListener(target, type, f, once) {

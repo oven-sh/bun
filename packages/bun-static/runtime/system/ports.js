@@ -95,9 +95,9 @@ class State {
   get #canTake() {
     return (
       !this.isDetached &&
+      this.end.messages.length > 0 &&
       !this.hasMoved &&
-      (this.isClosing || (this.isStarted && this.#messageListeners > 0)) &&
-      this.end.messages.length > 0
+      (this.isClosing || (this.isStarted && this.#messageListeners > 0))
     );
   }
   drain(task) {
@@ -115,8 +115,13 @@ class State {
       this.#isDispatching = true;
       this.#fire(messageEvent("message", data, "", ports));
       this.#isDispatching = wasDispatching;
+      if (this.hasMoved) this.tellEngine(this.isClosing);
       $prelude.runJobs();
     }
+  }
+  /** For a port that has moved during a dispatch. A listener that closes it still gets the messages that have arrived. */
+  tellEngine(isClosing) {
+    $prelude.engine("followPort", this.port, this.#isDispatching, isClosing);
   }
   receive() {
     return this.end?.messages.shift();
@@ -167,17 +172,27 @@ class State {
     return true;
   }
   close() {
+    this.ref(false);
     if (this.isClosing || this.isDetached) return;
     this.isClosing = true;
     if (this.#isDispatching) this.#dispatchRest();
-    if (this.hasMoved) return inEngine(this.port, "close");
+    if (this.hasMoved) return (this.tellEngine(false), inEngine(this.port, "close"));
     this.isDetached = true;
     this.end.close();
     this.ref(false);
     postOwn(() => (this.#tellOfClose(), this.#removeListeners()));
   }
+  /** Its listeners run in the context in which it is made. */
+  channelInEngine() {
+    const outer = $sys.context();
+    try {
+      return ($sys.setContext(this.context), constructInEngine(MessageChannel, MessageChannel, []));
+    } finally {
+      $sys.setContext(outer);
+    }
+  }
   move() {
-    const { port1, port2 } = constructInEngine(MessageChannel, MessageChannel, []);
+    const { port1, port2 } = this.channelInEngine();
     const other = this.end?.other.owner;
     (this.#moveTo(port1), other?.#moveTo(port2));
     for (const [state, sender] of [
@@ -185,7 +200,9 @@ class State {
       [other, this.port],
     ])
       for (const { data, ports } of state?.end?.messages.splice(0) ?? []) inEngine(sender, "postMessage", data, ports);
-    for (const state of [this, other]) if (state?.isDetached || state?.isClosing) inEngine(state.port, "close");
+    for (const state of [this, other])
+      if (state?.isDetached) inEngine(state.port, "close");
+      else if (state?.#isDispatching) state.tellEngine(state.isClosing);
   }
   #moveTo(real) {
     this.hasMoved = true;

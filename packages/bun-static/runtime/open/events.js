@@ -176,6 +176,63 @@ function dispatchInEngine(event, entries, capturing, bubbling) {
 const Phase = { TO_COME: -1, OVER: 0, UNDER_WAY: 1 };
 /** Undefined for the face of the global one. */
 const realTarget = target => (isProxy(target) ? undefined : realOf(target));
+/**
+ * A target that has crossed is far slower, but a stand-in costs more if most of its events cross, or if it has only a few.
+ * So each stand-in, and each event that gets one, is a debt that dispatches pay off. With too much, the target crosses too.
+ * A trusted event counts for more: the engine would have made it itself, with less memory.
+ */
+const Debt = { OF_EVENT: 4, OF_TRUSTED_EVENT: 256, OF_STAND_IN: 256, MOST_IN_A_ROW: 64 };
+/** By their targets. Each has "debt" and "handOver". */
+let standInsOfTargets;
+let hasStandIns = false;
+let debtOfStandIns = 0;
+/** It falls with each dispatch to any target, so that the lookups end some time after the last crossing. */
+let largestDebtOfTarget = 0;
+function payForStandIns(target) {
+  "use shared";
+  if (debtOfStandIns) debtOfStandIns--;
+  if (!largestDebtOfTarget) return;
+  largestDebtOfTarget--;
+  const standIn = standInsOfTargets.get(target);
+  if (standIn?.debt) standIn.debt--;
+}
+function handOverTarget(target) {
+  "use shared";
+  "use rare";
+  // An overflow halfway would lose its listeners.
+  if (($needStack(), engine("isDeep"))) throw new RangeError("Maximum call stack size exceeded.");
+  return realOf(target);
+}
+/** What the engine's version of an event has in place of its target: a function that it calls when it needs that. */
+function standInForTarget(target, isTrusted) {
+  "use shared";
+  if (!isStaticTarget(target)) return;
+  const debt = isTrusted ? Debt.OF_TRUSTED_EVENT : Debt.OF_EVENT;
+  let standIn = standInsOfTargets?.get(target);
+  if (!standIn) {
+    const most = Debt.OF_STAND_IN * Debt.MOST_IN_A_ROW;
+    if ((debtOfStandIns = $min(debtOfStandIns, most) + Debt.OF_STAND_IN) > most) return;
+    standIn = { debt: 0, handOver: $any(() => handOverTarget(target)) };
+    (standInsOfTargets ??= new WeakMap()).set(target, standIn);
+    hasStandIns = true;
+  }
+  standIn.debt = $min(numberOnly(standIn.debt), largestDebtOfTarget) + debt;
+  largestDebtOfTarget = $max(largestDebtOfTarget, debt * Debt.MOST_IN_A_ROW * 2);
+  if (standIn.debt <= debt * Debt.MOST_IN_A_ROW) return standIn.handOver;
+}
+const Followed = { IS_STOPPED: 1, IS_CANCELED: 2, HAS_OTHER_TARGET: -1 };
+/** Tells the engine how far the dispatch of an event has got that has crossed without its target. */
+function followDispatch(event, isPassive) {
+  "use shared";
+  "use rare";
+  if (__mentions.vm && $c_host_is_stopping()) return 0;
+  return numberOnly(engine("followDispatch", event.$$real, !!event.$$event.currentTarget, isPassive));
+}
+/** Once an event has crossed, "isStopped" only means that it may be. */
+function isStoppedFor(event, entry) {
+  "use shared";
+  return (!event.$$real || !!(followDispatch(event, entry.passive) & Followed.IS_STOPPED)) && !entry.resists;
+}
 const hasGraphs = () => __mentions.moduleGraphs && engineLeads && $c_host_has_graphs();
 // Only the system library knows about Bun.ModuleGraph.
 const isInDisposedGraph = () => false;
@@ -195,13 +252,14 @@ function dispatch(target, event, some) {
     const phases = some ? Phase.UNDER_WAY : Phase.TO_COME;
     return dispatchInEngine(event, some ?? [], phases, phases);
   }
+  if (hasStandIns) payForStandIns(target);
   const listeners = some ?? target.$$listeners;
   for (let phase = 0; phase < 2; phase++) {
     const found = listenersFor(listOnly(listeners), state.type, !phase);
     if (!found) continue;
     for (const entry of found) {
       const { callback } = entry;
-      if (entry.isRemoved || (state.isStopped && !entry.resists)) continue;
+      if (entry.isRemoved || (state.isStopped && isStoppedFor(event, entry))) continue;
       if (__mentions.vm && waitsForScript(target, state, entry)) continue;
       if (entry.once) removeEntry(target, entry);
       state.isPassive = entry.passive;
@@ -219,13 +277,16 @@ function dispatch(target, event, some) {
         reportFromListener(error);
       }
       state.isPassive = false;
-      if (engineLeads && (face || target.$$real) && !(__mentions.vm && $c_host_is_stopping()))
+      if (!engineLeads) continue;
+      if ((face || target.$$real) && !(__mentions.vm && $c_host_is_stopping()))
         return phase
           ? dispatchInEngine(event, entriesBehind(found, entry), Phase.OVER, Phase.UNDER_WAY)
           : dispatchInEngine(event, entriesBehind(found, entry), Phase.UNDER_WAY, Phase.TO_COME);
+      if (hasStandIns && event.$$real) state.isStopped = true;
     }
   }
   state.currentTarget = null;
+  if (hasStandIns && event.$$real) return !(followDispatch(event, false) & Followed.IS_CANCELED);
   state.cancelBubble = state.isStopped = false;
   return !state.defaultPrevented;
 }
@@ -297,18 +358,29 @@ provideClass(
 /** Undefined if the engine has the state. */
 const stateOfEvent = event =>
   $is(event, "object") && $hasOwn(event, "$$event") && !event.$$real ? event.$$event : undefined;
+/** Of the state of an event that has crossed, the targets still hold as long as they have not. */
+function stateOfCrossedEvent(event) {
+  "use shared";
+  "use rare";
+  const state = $is(event, "object") && $hasOwn(event, "$$event") ? event.$$event : undefined;
+  if (!state || !isStaticTarget(state.target)) return;
+  if (state.currentTarget || followDispatch(event, false) !== Followed.HAS_OTHER_TARGET) return state;
+  state.target = null;
+}
 function makeRealEvent() {
   const { detail } = this.$$event;
   return realEvent(this, detail === undefined ? Event : CustomEvent, { detail });
 }
-/** The engine gets its target too. */
 function realEvent(event, C, members, prototype) {
   const state = event.$$event;
   const { type, bubbles, cancelable, composed, target, isStopped, isPassive } = state;
   const real = engine("new", C, type, { __proto__: null, bubbles, cancelable, composed, ...members });
   adoptReal(real, event, prototype);
   if (state.defaultPrevented) forward(Event.prototype.preventDefault, real);
-  if (target) engine("adoptEvent", realTarget(target), real, state.isTrusted, !!state.currentTarget, isPassive);
+  if (target) {
+    const given = standInForTarget(target, state.isTrusted) ?? realTarget(target);
+    engine("adoptEvent", given, real, state.isTrusted, !!state.currentTarget, isPassive);
+  }
   if (state.cancelBubble)
     forward(isStopped ? Event.prototype.stopImmediatePropagation : Event.prototype.stopPropagation, real);
   return real;
@@ -356,7 +428,7 @@ provideClass("Event", eventConstructor(false), {
     if (!value) cancel(stateOfEvent(this) ?? $unsupported("this event"));
   },
   composedPath() {
-    const { currentTarget } = stateOfEvent(this) ?? $unsupported("this event");
+    const { currentTarget } = stateOfEvent(this) ?? stateOfCrossedEvent(this) ?? $unsupported("this event");
     return currentTarget ? [currentTarget] : [];
   },
   stopPropagation() {
@@ -370,13 +442,17 @@ provideClass("Event", eventConstructor(false), {
     cancel(stateOfEvent(this) ?? $unsupported("this event"));
   },
 });
-for (const name of "type target srcElement currentTarget bubbles cancelable defaultPrevented composed timeStamp".split(
-  " ",
-)) {
+for (const name of "type bubbles cancelable defaultPrevented composed timeStamp".split(" "))
+  addMembers("Event.prototype", {
+    get [name]() {
+      return (stateOfEvent(this) ?? $unsupported("this event"))[name];
+    },
+  });
+for (const name of ["target", "srcElement", "currentTarget"]) {
   const key = name === "srcElement" ? "target" : name;
   addMembers("Event.prototype", {
     get [name]() {
-      return (stateOfEvent(this) ?? $unsupported("this event"))[key];
+      return (stateOfEvent(this) ?? stateOfCrossedEvent(this) ?? $unsupported("this event"))[key];
     },
   });
 }

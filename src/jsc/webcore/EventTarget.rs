@@ -11,6 +11,7 @@ use super::abort_signal::{AbortSignalRef, ListenerRemoval};
 use super::event::{Event, EventType};
 use super::global_scope::GlobalScope;
 use super::message_event::MessageEvent;
+use super::message_port::MessagePortRef;
 use super::ordered::{Cursor, Ordered};
 use crate::bindgen::{
     Error, JsHeap, JsHidden, JsLocal, JsScope, JsStructure, JsWrapper, PropertyKey, Result, Slots,
@@ -661,6 +662,7 @@ impl EventTarget {
     }
 
     /// A static program has targets and events of its own until this side sees them. `event` takes the place of one that has been dispatched there.
+    /// `target` may be a stand-in. See [`Event::has_static_target`].
     #[cold]
     pub(crate) fn adopt_event<'a>(
         heap: &JsHeap<'a>,
@@ -670,10 +672,15 @@ impl EventTarget {
         is_being_dispatched: bool,
         is_passive: bool,
     ) {
-        let Some((this, event)) = Self::with_event(heap, target, event) else {
+        let found = if target.to_js().is_static_tier_wrapper() {
+            target.downcast::<JSObject>().zip(event.as_wrapper())
+        } else {
+            Self::with_event(heap, target, event)
+                .map(|(this, event)| (this.payload_guard().as_seen_by_script(this, heap), event))
+        };
+        let Some((target, event)) = found else {
             return;
         };
-        let target = this.payload_guard().as_seen_by_script(this, heap);
         Event::begin_dispatch(event, heap, target);
         let state = event.payload_guard();
         if is_trusted {
@@ -682,6 +689,42 @@ impl EventTarget {
         state.set_in_passive_listener(is_passive);
         if !is_being_dispatched {
             Event::end_dispatch(event);
+        }
+    }
+
+    /// Tells such an event how far the static program has got with its dispatch. The result has 1 if the other listeners are not to be called,
+    /// and 2 if it is canceled. It is -1 if the target is no longer that program's.
+    #[cold]
+    pub(crate) fn follow_dispatch<'a>(
+        heap: &JsHeap<'a>,
+        event: JsLocal<'a>,
+        is_being_dispatched: bool,
+        is_passive: bool,
+    ) -> JsLocal<'a> {
+        let Some(event) =
+            (event.as_wrapper::<Event>()).filter(|&it| Event::has_static_target(it, heap))
+        else {
+            return JsLocal::number(-1.0);
+        };
+        let state = event.payload_guard();
+        state.set_in_passive_listener(is_passive);
+        if state.is_being_dispatched() && !is_being_dispatched {
+            Event::end_dispatch(event);
+        }
+        let flags = u8::from(state.is_immediate_propagation_stopped())
+            | (u8::from(state.get_default_prevented()) << 1);
+        JsLocal::number(flags.into())
+    }
+
+    #[cold]
+    pub(crate) fn follow_port<'a>(
+        _: &JsHeap<'a>,
+        port: JsLocal<'a>,
+        is_dispatching: bool,
+        is_closing: bool,
+    ) {
+        if let Some(port) = port.as_wrapper::<MessagePortRef>() {
+            (port.payload_guard()).follow_static_port(is_dispatching, is_closing);
         }
     }
 

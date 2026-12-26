@@ -31,6 +31,8 @@ const construct = (options: ReturnType<typeof init>, expected?: string | string[
   fresh: true,
 });
 const initArguments = { type: b.string.atom, bubbles: flag, cancelable: flag };
+/** Only in a static program does it run code. See `real_target`. */
+const target = { getter: b.any, capability: "js", throws: true, passThis: true } as const;
 const phases = {
   NONE: { constant: 0 },
   CAPTURING_PHASE: { constant: 1 },
@@ -51,8 +53,8 @@ export const Event = b.class({
   own: { isTrusted: { getter: b.bool, pure: true } },
   proto: {
     type: { internalField: "type" },
-    target: { internalField: "target", ifEmpty: null },
-    currentTarget: { internalField: "currentTarget", ifEmpty: null },
+    target,
+    currentTarget: target,
     eventPhase: { getter: b.u16, pure: true },
     cancelBubble: { getter: b.bool.loose, setter: true },
     bubbles: { getter: b.bool, pure: true },
@@ -60,9 +62,9 @@ export const Event = b.class({
     defaultPrevented: { getter: b.bool, pure: true },
     composed: { getter: b.bool, pure: true },
     timeStamp: { getter: b.f64, pure: true },
-    srcElement: { internalField: "target", ifEmpty: null },
+    srcElement: { ...target, rustName: "target" },
     returnValue: { getter: b.bool.loose, setter: true },
-    composedPath: { returns: b.jsArray, capability: "heap", throws: true, passThis: true },
+    composedPath: { returns: b.jsArray, capability: "js", throws: true, passThis: true },
     stopPropagation: {},
     stopImmediatePropagation: {},
     preventDefault: {},

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { plant } from "./plant";
 import { hasTier } from "./tier";
 
 async function run(cwd: string, cmd: string[], env = {}) {
@@ -52,4 +53,47 @@ describe.concurrent.skipIf(!hasTier)("a profile takes no fast path from a block"
       expect([...(await lost())]).toEqual([]);
       if (!rounds) expect((await lost("--without", "floor")).size).toBeGreaterThan(1000);
     });
+});
+
+/** For each function of a sealed program, the stubs that it calls and the functions that it has copies of. */
+async function emitted(source: string, isProfiled: boolean) {
+  using cwd = tempDir("bun-static-floor", { "main.mjs": source });
+  const log = join(`${cwd}`, "log");
+  const note = (what: string) => `$&
+    let outermost = this.#body;
+    while (outermost.call) outermost = outermost.call.outer;
+    if (!outermost.flow.lowering.part.isSystem)
+      process.getBuiltinModule("fs").appendFileSync(${JSON.stringify(log)}, outermost.flow.code.name + " " + ${what} + "\\n");`;
+  const cli = plant(
+    `${cwd}`,
+    ["emit.ts", /^  #stub\(name.*/m, note("name")],
+    ["emit.ts", /^  #inline\([^]*?\): Value \{/m, note("flow.code.name")],
+  );
+  if (isProfiled) {
+    await build(cwd, ["--sealed", "--record", "profile"]);
+    await run(cwd, ["./main"]);
+  }
+  await run(cwd, [bunExe(), cli, "main.mjs", "-o", "main", "--sealed", ...(isProfiled ? ["--profile=profile"] : [])]);
+  expect(await run(cwd, ["./main", "all"])).toBe(await run(cwd, [bunExe(), "main.mjs", "all"]));
+  const text = await Bun.file(log).text();
+  return (name: string) => [...new Set(text.match(new RegExp(`(?<=^${name} ).*`, "gm")))];
+}
+
+describe.concurrent.skipIf(!hasTier)("a guess does not get in the way", () => {
+  test("of a call that the profile has seen", async () => {
+    const within = await emitted(
+      `const guessed = (x, n) => (x << n) | (x >>> (32 - n));
+      const seen = (a, b) => a ^ (b >>> 3);
+      function mix(isRare, hash) {
+        for (let n = 0; n < 5000; n++) {
+          if (isRare) { ${"hash = guessed(hash, n);".repeat(300)} }
+          hash = seen(hash, n);
+        }
+        return hash;
+      }
+      console.log(mix(process.argv[2], 1), mix(false, 2));`,
+      true,
+    );
+    expect(within("mix")).toEqual(expect.arrayContaining(["guessed", "seen"]));
+  });
 });

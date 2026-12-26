@@ -292,8 +292,11 @@ interface Body {
     isInLoop: boolean;
     grade: number;
     floor: number;
+    account: Account;
   };
 }
+/** The copies that only the floor asks for have a limit of their own, so that they take no room from calls that have run. */
+type Account = "usual" | "onFloor";
 /** What gets the result of an inlined function. */
 interface Taker {
   /** Whether it only uses that in this way. */
@@ -544,7 +547,7 @@ export class PartEmitter {
   #nextVariable = 6;
   #body: Body;
   #id: string;
-  #inlined = 0;
+  #inlined = { usual: 0, onFloor: 0 };
   /** The last read, if it went through the cell of a built-in. */
   #builtin?: { read: RegInstr; path: string[] };
   #block!: Block;
@@ -4352,6 +4355,10 @@ export class PartEmitter {
     });
     return (costs.set(flow, cost), cost);
   }
+  /** That of a copy which is entered so often. */
+  #accountOf(count: number, b = this.#block): Account {
+    return count < WARM && this.#isOnFloor(b) ? "onFloor" : (this.#body.call?.account ?? "usual");
+  }
   /** "given" is the number of arguments. */
   #inlinable(
     id: number,
@@ -4361,7 +4368,8 @@ export class PartEmitter {
     leastShare = MAIN_CALLER,
   ) {
     const profile = count >= WARM ? this.around.profile : this.#profile;
-    if ((profile ? count < WARM : !this.#isHot) || this.#inlined >= MAX_INLINED || DOUBTS) return;
+    const account = this.#accountOf(count);
+    if ((profile ? count < WARM : !this.#isHot) || this.#inlined[account] >= MAX_INLINED || DOUBTS) return;
     // The way back from a closure in a frame to the function around it may be the only call of their ring that can leave that frame.
     if (id >= FIRST_FUNCTION && positionOfId(id) < positionOfId(parseInt(this.#id)) && this.#mayCloseRing(id)) return;
     const share = profile ? count / (profile.countsOf(id, 1, "peaks")?.[0] || Infinity) : +this.#isInLoop;
@@ -4402,7 +4410,7 @@ export class PartEmitter {
       ((this.#body.result && returnsLiteral(flow)) ||
         (flow.blocks.some(isMostlyEmpty) && this.#taker.accepts(readsEmptyList)));
     const pays = isShort || (size <= limit && share > leastShare) || isOneOfFew(size) || computes() || spares();
-    if (pays && this.#canCopy(flow, given)) return ((this.#inlined += Math.max(size, 1)), flow);
+    if (pays && this.#canCopy(flow, given)) return ((this.#inlined[account] += Math.max(size, 1)), flow);
   }
   /** Without the number of arguments, the function must not look at its call. */
   #canCopy(flow: Flow, given?: number) {
@@ -4455,6 +4463,7 @@ export class PartEmitter {
       isInLoop: this.#isInLoop,
       grade: this.#grade,
       floor: this.#innerFloor,
+      account: this.#accountOf(count),
     };
     [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
     const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
@@ -5102,8 +5111,10 @@ export class PartEmitter {
   #startGenerator(i: RegInstr, position: number) {
     const [{ records, without, otherFunction, planOf }, start] = [this.around, this.#block.instrs[position + 1]];
     if (!startsLoop(this.flow, i, start) || records || DOUBTS || without.includes("futures")) return;
-    if (this.#body.methods.has(i.args[0]) || this.#block.scan || this.#inlined >= MAX_INLINED) return;
+    if (this.#body.methods.has(i.args[0]) || this.#block.scan) return;
     const head = this.flow.blocks.find(b => b.instrs.some(i => i.op === "next" && i.args[0] === start.dst))!;
+    const account = this.#accountOf(this.#body.counts?.[head.id] ?? 0, head);
+    if (this.#inlined[account] >= MAX_INLINED) return;
     const [read, [, member]] = [this.#method, this.#member(i.node.callee?.property?.name)];
     const facts = read ? this.#factsOf(read, nameIn(this.#value(read.args[1]))!) : this.#factsOf(i, CALLEE);
     const id: number = i.x.known?.id ?? (facts ?? this.#expecting(member))?.callee ?? 0;
@@ -5130,7 +5141,7 @@ export class PartEmitter {
       const kept = flow.kept.map(regs => regs.map(r => all.getOrInsertComputed(r, keep)));
       const generator = { flow, call: i, count: this.#count, state, above, item, kept };
       (this.#body.generators ??= new Map()).set(start.dst, generator);
-      this.#inlined += this.#costOf(flow)!.size;
+      this.#inlined[account] += this.#costOf(flow)!.size;
       // The solver may have counted on the check of the generator.
       if (!this.#checksStack && makesCalls(flow.blocks) && !flow.proofs?.of.cannotRecurse) this.#checkStack();
       return this.#call(i);

@@ -2872,7 +2872,7 @@ function settle(promise, state) {
 }
 function subscribe(promise, reaction) {
   // Only the engine has subscribed so far.
-  if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  if (promise.$$handled === 1 && promise.$$state === REJECTED) handleCopy(promise);
   else if (typeof promise.$$handled === "number" && promise.$$handled > 1) engine("handle", promise.$$handled);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
@@ -3043,6 +3043,7 @@ class Promise {
     this.$$reason = this.$$first = this.$$others = undefined;
     if (HAS_LEADS) this.$$lead = this.$$leads = undefined;
     if (!__open) this.$$copyId = undefined;
+    if (!__open && __mentions.lateHandlers) this.$$holderOfCopy = undefined;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }

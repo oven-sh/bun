@@ -960,15 +960,19 @@ function serveThen(o, name, id) {
   const isJob = o.$$state === PENDING;
   // Only a new copy comes with its id. If there was an earlier one, that has been handled or has reported the rejection.
   const replacesCopy = !isJob && id !== undefined && o.$$handled === 1;
-  const settleCopy = () =>
+  const settleCopy = () => {
+    const isHandled = o.$$handled === true || replacesCopy;
+    // Only this copy knows whether its rejection has been reported, so it has to last until a handler comes.
+    if (__mentions.lateHandlers && o.$$state === REJECTED && !isHandled) o.$$holderOfCopy = hostOnly(name);
     engine(
       "settle",
       name,
-      o.$$handled === true || replacesCopy,
+      isHandled,
       o.$$state === FULFILLED,
       o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
       isJob ? earlyJobs : -1,
     );
+  };
   const tell =
     __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
   if (HAS_LEADS) noteLead(o, o);
@@ -981,6 +985,10 @@ function serveThen(o, name, id) {
   }
   o.$$handled = handled;
   return void (isJob || tell());
+}
+function handleCopy(promise) {
+  engine("handle", promise);
+  if (__mentions.lateHandlers && promise.$$holderOfCopy) promise.$$holderOfCopy = undefined;
 }
 /** Whether the engine has got a copy of a pending promise. Only in a closed program does such a promise have a slot for its id. */
 let sharesPromises = false;

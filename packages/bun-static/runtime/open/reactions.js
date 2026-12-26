@@ -22,7 +22,7 @@ const noteHandler = promise => void ($c_dyn_is_rejected(promise) && handleReject
 function handleRejection(promise) {
   "use shared";
   // Only the engine has subscribed so far.
-  if (promise.$$handled === 1) engine("handle", promise);
+  if (promise.$$handled === 1) handleCopy(promise);
   if (!promise.$$handled) noteLateHandler(promise);
   promise.$$handled = true;
   while (rejections.length > olderRejections() && rejections.at(-1).$$handled) takeRejectionContext(rejections.pop());

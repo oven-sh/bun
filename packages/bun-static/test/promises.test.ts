@@ -51,6 +51,18 @@ describe.concurrent.skipIf(!hasTier)("promises", () => {
     300_000,
   );
 
+  test.each<Mode>(["closed", "open", "parts", "engine"])(
+    "report a handler that comes after a collection: %s",
+    mode =>
+      expectSameAsBun(
+        (mode === "parts" ? 'import vm from "node:vm"; vm.runInNewContext("0");' : "") + sourceOf("late.mjs"),
+        mode,
+        [],
+        upper,
+      ),
+    300_000,
+  );
+
   test.skipIf(isASAN || targetsASAN).each<Mode>(["open", "parts"])(
     "and errors are small: %s",
     async mode => {

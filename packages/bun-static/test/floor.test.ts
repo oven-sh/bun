@@ -118,4 +118,21 @@ describe.concurrent.skipIf(!hasTier)("a guess does not get in the way", () => {
     expect(within("descend")).toContain("plain");
     expect(within("descend")).not.toContain("withList");
   });
+
+  test("of methods that cannot be on a menu", async () => {
+    const within = await emitted(
+      `class Some { x = 1; has(x) { return x === this.x; } }
+      class None { y = 1; has() { return false; } }
+      const [instances, tables] = [[new Some(), new None()], [new Set([1]), new Map()]];
+      const ofInstance = n => instances[n & 1].has(1) + 1;
+      const ofTable = n => tables[n & 1].has(1) + 1;
+      let all = 0;
+      for (let n = process.argv.length; n < 5000; n++) all += ofInstance(n) + ofTable(n);
+      console.log(all);`,
+      true,
+    );
+    expect(within("ofInstance")).toContain("get_method");
+    expect(within("ofTable")).toContain("get");
+    expect(within("ofTable")).not.toContain("get_method");
+  });
 });

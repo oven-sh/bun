@@ -3858,7 +3858,9 @@ export class PartEmitter {
       return this.#loadProperty(this.#fixedPointer("Slots", o, 12), 8 * position!);
     };
     const isInherited = i.node.type === "CallExpression" && kinds === OF_OBJECT && facts?.whereabouts === IS_ELSEWHERE;
-    if (varies && isInherited && !key.startsWith(HIDDEN) && this.#floorOf(this.#block) >= GRADE.hot)
+    const mayHaveMenu = varies && isInherited && !key.startsWith(HIDDEN) && this.#floorOf(this.#block) >= GRADE.hot;
+    // The profile does not tell whether they have structs.
+    if (mayHaveMenu && !this.around.forecast?.seemsNoStruct(this.flow, i))
       return this.#getFromMenu(object, key, this.#site(key, facts));
     if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
       return position === undefined ? slowly() : this.#either("i", byPosition, slowly);

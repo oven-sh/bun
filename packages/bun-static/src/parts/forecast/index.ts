@@ -10,8 +10,8 @@ import { heatOf, KINDS, originOf, type Prediction } from "../predict";
 import { OF_LIST, OF_OTHER, type Facts } from "../profile";
 import { SEEN } from "../seen";
 import { forgetCallees, kindOfHolder, targetOf } from "./callees";
-import { forgetLayouts, startOf, structOf } from "./layouts";
-import { ofProperty } from "./properties";
+import { forgetLayouts, layoutsAt, startOf, structOf } from "./layouts";
+import { areInstances, ofProperty } from "./properties";
 import { predictionOf } from "./scramble";
 
 const NO_FACTS: Facts = { changes: 0, kinds: 0, whereabouts: 0, shape: 0, slot: -1, claims: 0 };
@@ -73,6 +73,12 @@ export const forecast = {
     return !!((a | b) & (KINDS.record | KINDS.array | KINDS.function)) && !((a | b) & (KINDS.number | KINDS.string));
   },
   whereIs: (flow: Flow, read: RegInstr) => predictionFor(flow, read)?.where,
+  /** Of the object of a read. */
+  seemsNoStruct(flow: Flow, read: RegInstr) {
+    const prediction = predictionFor(flow, read);
+    if (!prediction?.receivers.length) return false;
+    return !areInstances(layoutsAt(flow.code.id, (read as IrInstr).index, prediction));
+  },
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;

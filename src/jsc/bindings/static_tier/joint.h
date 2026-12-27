@@ -385,10 +385,11 @@ template<typename Visitor> void Held::mark(Visitor& visitor) {
   for (JSObject* o : all.subspan(from, to - from)) visitor.appendUnbarriered(o);
 }
 // Only a joint collection can tell whether their objects are alive. To any other they are roots, unless all are held anyway.
+// So they are to one that is full unasked, which has not looked at the old ones.
 template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
   B is_full = heap->collectionScope() == JSC::CollectionScope::Full;
-  if (!std::same_as<Visitor, JSC::SlotVisitor> || !BRIDGE.wrappers.size() || BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
-  if (BRIDGE.joint && BRIDGE.joint->is_marking && (!is_full || BRIDGE.joint->extent & OLD_IN_ENGINE)) return;
+  if (!std::same_as<Visitor, JSC::SlotVisitor> || !BRIDGE.wrappers.size()) return;
+  if (BRIDGE.joint && BRIDGE.joint->is_marking ? !is_full || BRIDGE.joint->extent & OLD_IN_ENGINE : BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
   JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
   each_tied<true>(is_full, [&](Wrapper& entry) { visitor.appendUnbarriered(entry.object); });
 }

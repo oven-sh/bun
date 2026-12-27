@@ -82,6 +82,25 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
   },
 );
 
+describe.skipIf(!hasTier || isASAN)("tied wrappers", () => {
+  async function numberOf(name: string, args: number[] = [], env = {}) {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+      return stdout;
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint", name + ".mjs")];
+    await run([bunExe(), cli, source, "-o", "main", "--without", "parts"]);
+    return parseFloat(await run(["./main", ...args.map(String)], env));
+  }
+
+  test("a young collection that the engine makes full keeps the old ones", async () => {
+    expect(await numberOf("unasked", [], { BUN_JSC_useGenerationalGC: "0" })).toBe(100);
+  }, 600_000);
+});
+
 test.skipIf(!hasTier || isASAN)(
   "a chain is followed right after a heap snapshot",
   async () => {

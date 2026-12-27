@@ -5,6 +5,8 @@ import type { BunPlugin } from "bun";
 export interface SolidOptions {
   /** Enable Solid Refresh for browser bundles served by Bun's development server. */
   hmr?: boolean | undefined;
+  /** Resolve Solid package exports in Bun.build and compile JSX and TSX in node_modules. */
+  includeDependencies?: boolean | undefined;
   /** Embed the compiler map in each module for composeSourceMap(). Requires Bun's sourcesContent. */
   sourceMap?: boolean | undefined;
 }
@@ -32,18 +34,32 @@ function bridgeRefresh(code: string): string {
   return code.slice(0, offset) + body.replace('("vite", import.meta.hot,', '("vite", ' + hot + ",");
 }
 
-export function SolidPlugin({ hmr = false, sourceMap = false }: SolidOptions = {}): BunPlugin {
+export function SolidPlugin({
+  hmr = false,
+  includeDependencies = false,
+  sourceMap = false,
+}: SolidOptions = {}): BunPlugin {
   return {
     name: "bun-plugin-solidjs",
     setup(builder) {
-      const target = builder.config?.target;
-      const server = target === "bun" || target === "node";
-      if (server && hmr) throw new Error("Solid Refresh requires a browser target");
+      const { config } = builder;
+      if (includeDependencies && config) {
+        const { conditions = [] } = config;
+        const list = typeof conditions === "string" ? [conditions] : conditions;
+        if (!list.includes("solid")) config.conditions = [...list, "solid"];
+      }
 
-      builder.onLoad({ filter: /\.[jt]sx$/ }, async ({ path }) => {
-        if (/[\\/]node_modules[\\/]/.test(path)) return;
+      builder.onLoad({ filter: /\.[jt]sx$/ }, async args => {
+        const { path } = args;
+        const dependency = /[\\/]node_modules[\\/]/.test(path);
+        if (dependency && !includeDependencies) return;
+
+        // HTML imports have their own client graph. Runtime preloads have no build config.
+        const server =
+          "side" in args ? args.side === "server" : !config || config.target === "bun" || config.target === "node";
+        const enableRefresh = hmr && !server && !dependency;
         const source = await Bun.file(path).text();
-        const refresh = hmr
+        const refresh = enableRefresh
           ? await transformRefreshAsync(source, {
               filename: path,
               bundler: "vite",
@@ -55,7 +71,7 @@ export function SolidPlugin({ hmr = false, sourceMap = false }: SolidOptions = {
         const compiled = await transformAsync(changed ? bridgeRefresh(refresh.code) : source, {
           filename: path,
           generate: server ? "ssr" : "dom",
-          dev: hmr,
+          dev: enableRefresh,
           hydratable: true,
           sourceMap,
         });
@@ -67,7 +83,7 @@ export function SolidPlugin({ hmr = false, sourceMap = false }: SolidOptions = {
           // Keep each map with its own revision, including older hot updates.
           contents += "\n" + marker + Buffer.from(map).toString("base64");
         }
-        return { contents, loader: "ts" };
+        return { contents, loader: path.endsWith(".jsx") ? "js" : "ts" };
       });
     },
   };

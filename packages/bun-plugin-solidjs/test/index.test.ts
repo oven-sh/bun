@@ -1,6 +1,7 @@
 import { originalPositionFor, TraceMap } from "@jridgewell/trace-mapping";
 import { expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import solid, { composeSourceMap, SolidPlugin } from "../src";
 
@@ -85,14 +86,103 @@ test.each([false, true])("renders in a browser with refresh set to %s", async hm
   expect(original.column).toBe(before.at(-1)!.length);
 });
 
-test("rejects refresh on the server", () => {
-  expect(() =>
-    Bun.build({
+test.each([false, true])("compiles both sides of an HTML import with refresh set to %s", async hmr => {
+  const { outputs } = await Bun.build({
+    target: "bun",
+    entrypoints: [fixture("fullstack.ts")],
+    plugins: [SolidPlugin({ hmr })],
+  });
+  const server = outputs.find(output => output.path.endsWith("fullstack.js"))!;
+  const url = URL.createObjectURL(server);
+  try {
+    const { html, page } = await import(url);
+    expect(html).toContain("Hello from TSX");
+    const script = page.files.find((file: { loader: string }) => file.loader === "js");
+    const client = outputs.find(output => output.path === script.path)!;
+    const window = new Window();
+    try {
+      new Function("document", "window", await client.text())(window.document, window);
+      expect(window.document.querySelector("main > span")?.textContent).toBe("Hello from TSX");
+    } finally {
+      await window.happyDOM.close();
+    }
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+});
+
+test("keeps side effects of unused named imports in JSX", async () => {
+  const { outputs } = await Bun.build({
+    target: "browser",
+    entrypoints: [fixture("effect.jsx")],
+    format: "iife",
+    plugins: [solid],
+  });
+  const window = new Window();
+  try {
+    new Function("document", await outputs[0].text())(window.document);
+    expect(window.document.body.dataset.registered).toBe("yes");
+  } finally {
+    await window.happyDOM.close();
+  }
+});
+
+test("renders TSX registered through a runtime preload", async () => {
+  const proc = Bun.spawn({
+    cmd: [
+      process.execPath,
+      "--preload",
+      fixture("preload.ts"),
+      "-e",
+      'import { html } from "./server.tsx"; console.log(html)',
+    ],
+    cwd: fixture("."),
+    stderr: "pipe",
+    timeout: 10000,
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  expect(stderr).toBe("");
+  expect(stdout).toContain("Hello from TSX");
+  expect(exitCode).toBe(0);
+});
+
+test.each([false, true])("renders a package with includeDependencies set to %s", async includeDependencies => {
+  const root = mkdtempSync(join(import.meta.dir, "solid-dep-"));
+  try {
+    const dep = join(root, "node_modules", "@test", "widget");
+    await Bun.write(
+      join(dep, "package.json"),
+      JSON.stringify({ exports: { solid: "./solid.jsx", default: "./default.js" } }),
+    );
+    await Bun.write(join(dep, "solid.jsx"), "export const Widget = () => <b>Solid export</b>;");
+    await Bun.write(join(dep, "default.js"), 'export const Widget = () => "default";');
+    const entry = join(root, "entry.tsx");
+    await Bun.write(
+      entry,
+      `import { renderToString } from "@solidjs/web";
+      import { Widget } from "@test/widget";
+      export const html = renderToString(() => <Widget />);`,
+    );
+    const { outputs } = await Bun.build({
       target: "bun",
-      entrypoints: [fixture("server.tsx")],
-      plugins: [SolidPlugin({ hmr: true })],
-    }),
-  ).toThrow("Solid Refresh requires a browser target");
+      entrypoints: [entry],
+      plugins: [SolidPlugin({ includeDependencies })],
+    });
+    const url = URL.createObjectURL(outputs[0]);
+    try {
+      const { html } = await import(url);
+      if (includeDependencies) expect(html).toContain(">Solid export</b>");
+      else expect(html).toBe("default");
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("@refresh reload requests a page reload when Bun accepts the edit", async () => {

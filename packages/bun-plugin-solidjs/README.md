@@ -1,8 +1,7 @@
 # bun-plugin-solidjs
 
-Compile Solid 2 JSX and TSX with Bun. The plugin treats every local `.jsx` and
-`.tsx` file as Solid code. It skips files under `node_modules`. Use it in
-projects that use Solid for all JSX.
+Compile Solid 2 JSX and TSX with Bun. The plugin treats local `.jsx` and `.tsx`
+files as Solid code. Use it in projects that use Solid for all JSX.
 
 ## Build
 
@@ -22,7 +21,29 @@ await Bun.build({
 ```
 
 Use `target: "bun"` or `target: "node"` for server rendering. The plugin
-enables hydration on both sides.
+enables hydration on both sides. In a server build that imports HTML, scripts
+loaded by that HTML compile for the browser. Registering the plugin with
+`Bun.plugin(solid)` in a runtime preload compiles imports for server rendering.
+
+### Dependencies
+
+By default, the plugin skips `node_modules`. Some libraries ship browser code
+as their default export and JSX under the `solid` export condition. For these
+libraries, enable `includeDependencies` in both builds.
+
+```ts
+import { SolidPlugin } from "bun-plugin-solidjs";
+
+await Bun.build({
+  entrypoints: ["./server.tsx"],
+  target: "bun",
+  plugins: [SolidPlugin({ includeDependencies: true })],
+});
+```
+
+This adds `solid` to the export conditions in `Bun.build` and compiles **all**
+JSX and TSX under `node_modules` as Solid. Use it only when those dependencies
+use Solid. Refresh runs only on local browser modules.
 
 ## Development server
 

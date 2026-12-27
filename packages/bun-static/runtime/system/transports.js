@@ -75,6 +75,11 @@ function failLateWrites(transport, isBehindEnd) {
 function endCarried(carrier, shutDown) {
   const { secure } = links.get(carrier);
   if (!secure.writable || carriesHttp2(secure)) return void secure.end();
+  if (!secure.writableLength) {
+    // The next write may be an answer to the peer, so its error must not be uncaught. A pipe would throw what only it listens for.
+    if (!secure.listenerCount("error")) return void secure.end();
+    secure.once("error", () => {});
+  }
   const { bytesWritten } = secure;
   failLateWrites(carrier, () => secure._handle?.bytesWritten >= bytesWritten);
   if (!secure.writableLength) return shutDown();

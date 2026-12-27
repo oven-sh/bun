@@ -223,21 +223,19 @@ function takeOver(raw, options) {
   raw.above.channel.acceptor = $optionsIn(raw).listener;
   return [raw, raw.above];
 }
-/** The like for a plain socket. See CARRY_TLS in network.build.ts. */
-function handOver(raw, socket, handlers) {
-  if (raw?.channel?.isHttp) raw.channel.leaveHttp();
-  if (!raw?.channel || raw.above) return;
-  const { channel } = raw;
-  const handle = (raw.above = channel.owner = new Handle());
-  [handle.channel, handle.data, handle.handlers, handle.isOpen] = [channel, socket, { ...handlers, data, close }, true];
-  function data(_, bytes) {
-    ((raw.bytesRead += bytes.length), handlers.data(handle, bytes));
-  }
-  function close(_, error) {
-    (handlers.close(handle, error), raw.onClose(0));
-  }
-  (channel.hold(true), channel.pause(false));
-  return [raw, handle];
+/** Whether the engine's TLS can do the like for a socket with that handle, once it is connected. See adoption.js. */
+const isAdoptable = handle =>
+  !handle ||
+  (handle instanceof Handle &&
+    !handle.isWriteOnly &&
+    !handle.reader &&
+    (!!handle.above || !handle.channel?.isBorrowed));
+/** Whether it cannot right now. A connection leaves its server of HTTP for that, as in takeOver. */
+function isBusy(handle) {
+  if (!isAdoptable(handle)) return true;
+  if (!handle || handle.above) return false;
+  if (handle.channel?.isHttp && !handle.writeQueueSize) handle.channel.leaveHttp();
+  return !!handle.channel?.isHttp || handle.writeQueueSize > 0;
 }
 function openSoon(handle) {
   const { channel } = handle;
@@ -377,4 +375,4 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, bytesOf, endPlainText, handOver, listen, sendServer, sendSocket };
+module.exports = { Handle, bytesOf, endPlainText, isAdoptable, isBusy, listen, sendServer, sendSocket };

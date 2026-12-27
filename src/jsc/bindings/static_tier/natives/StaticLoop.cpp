@@ -1724,11 +1724,16 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static int closeDescriptor(int fd)
+// Before it is closed or gets another owner.
+static void forgetDescriptor(int fd)
 {
     if (clients && fd >= 0)
         clients->clear(fd);
-    return awaitOutbox(fd), close(fd) && errno != EINTR ? -errno : 0;
+    awaitOutbox(fd);
+}
+static int closeDescriptor(int fd)
+{
+    return forgetDescriptor(fd), close(fd) && errno != EINTR ? -errno : 0;
 }
 static bool postToEngine(int queue);
 static bool engineHasRejections();
@@ -1737,7 +1742,7 @@ static void expectPlainJob();
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(forgetDescriptor),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }

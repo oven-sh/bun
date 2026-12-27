@@ -47,60 +47,19 @@ const forEngine = (name: string, key: string, value: string) =>
 /** The like for a member that the program does not see, and that a trap of its proxies therefore does not find. */
 const onlyForEngine = (name: string, key: string, value: string) =>
   atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
-/**
- * The engine's TLS cannot adopt a descriptor, and a half-open one has to go on writing after the socket that it was given has closed.
- * So another socket adopts it, as in adoptServerTLS, and TLS runs over that.
- */
-const CARRY_TLS = `function (secure, onReadError) {
-  const isAdoptable = !(this.encrypted || this.destroyed || this[kclosed] || !this._handle || this.writableLength);
-  // A client does not hear of an end that came before it.
-  if (!secure.allowHalfOpen || (this[kended] && !secure.isServer)) return void (isAdoptable && require("./transports").link(secure, this, Socket));
-  if (!isAdoptable) return this.once(kReadError, onReadError);
-  const carrier = new Socket({ allowHalfOpen: true });
-  [carrier.connecting, carrier[kupgraded], carrier._parent] = [true, this, this];
-  destroyWhenUpgradedCloses(carrier, this);
-  require("./transports").link(secure, carrier, Socket);
-  // The engine reads this, and would send no close_notify to a peer that has ended its output.
-  Object.defineProperty(carrier._readableState, "ended", { __proto__: null, value: false });
-  // See endsWithoutError.
-  if (this[kHandleClosed]) carrier[kHandleClosed] = noop;
-  // It is no error if close_notify is all that cannot be written.
-  let unsent = 0, isShutDown = false;
-  const { write, _destroy } = carrier;
-  const onWritten = error => void (error || unsent--);
-  carrier.write = bytes => write.call(carrier, bytes, isShutDown || (secure._secureEstablished && secure._writableState.finalCalled) ? noop : (unsent++, onWritten));
-  carrier._destroy = (error, done) => _destroy.call(carrier, error?.syscall === "write" && !unsent ? null : error, done);
-  const pass = bytes => carrier.push(bytes);
-  const close = (handle, error) => {
-    // It is no end of the input if the program has closed the socket below, and a reset behind close_notify is no error.
-    if ((this._handle && this.destroyed) || (error && !carrier[kended] && secure._readableState.ended)) carrier.destroy();
-    // As in onReadEnd, a reset that nothing listens for is no error, unless it cuts off a write or a client's handshake.
-    if (error && !secure.listenerCount("error")) {
-      if (secure._readableState.ended) (secure.writableFinished && !unsent ? carrier : secure).destroy();
-      else if (secure._secureEstablished ? !unsent : secure.isServer) carrier.destroy();
-    }
-    AcceptedHandlers.close(handle, error);
-  };
-  const adopt = () => {
-    if (carrier.destroyed) return;
-    if (this.writableLength && this.writable) return this.write("", () => process.nextTick(adopt));
-    (this.pause().read(this.readableLength), this.off("data", pass).resume());
-    const pair = !this.destroyed && require("./handles").handOver(this._handle, carrier, { ...AcceptedHandlers, close });
-    if (!pair) return carrier.destroy();
-    [pair[0][kAdoptedTLSRaw], carrier._handle] = [carrier, pair[1]];
-    const shutDown = () => void ((isShutDown = true), secure._handle?.shutdown());
-    pair[0].shutdown = () => (secure._secureEstablished ? require("./transports").endCarried(carrier, shutDown) : pair[1].shutdown());
-    secure.once("end", () => carrier[kCloseRawConnection]());
-    onUpgradedConnect(carrier, this);
-    if (this[kended]) finishSocketEnd(carrier);
-    if (this[kUserUnrefed]) carrier.unref();
-  };
-  this.on("data", pass);
-  this.connecting ? this.once("connect", () => process.nextTick(adopt)) : process.nextTick(adopt);
-  // A handshake cannot go on after the end. A client has its own error for that.
-  if (secure.isServer) carrier.once("end", () => void (secure._secureEstablished || secure.writableEnded || carrier.destroy()));
-  // After a failed write, it does not wait until its input has been read.
-  return carrier.once("close", hadError => (hadError || unsent) && secure.bytesWritten && secure.destroy());
+/** See kStaticNet in net.ts. */
+const FOR_TLS = `{
+  isPlain: socket => typeof socket[bunTlsSymbol] !== "function" && !socket.encrypted && require("./handles").isAdoptable(socket._handle),
+  isBusy: socket => socket[kWriteReq] !== undefined || require("./handles").isBusy(socket._handle),
+  hasClosed: socket => socket[kclosed],
+  give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
+  detach: socket => detachSocket(socket),
+  // For a socket that TLS takes as a stream, as it does in Bun while plain text waits and over other TLS.
+  keepHalfOpen(socket, secure, onReadError) {
+    // A client does not hear of an end that came before it.
+    if (!secure.allowHalfOpen || (socket[kended] && !secure.isServer)) return false;
+    return (socket.once(kReadError, onReadError), true);
+  },
 }`;
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Notes what the objects of MIRRORED in protocol.js begin with. */
@@ -155,9 +114,11 @@ export const patches: Area["patches"] = {
     acceptsOthers("net.Server.prototype"),
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
-    onlyForEngine("Socket", "CarryTLS", CARRY_TLS),
-    [/^Socket\.prototype\.end = .*/m, `$& if ($defersEndOfSocket?.(this, data, encoding, callback)) return this;`],
-    [/^Socket\.prototype\._destroy = [^]*?\) \{$/m, `$& $beforeCloseOfSocket?.(this, err);`],
+    onlyForEngine("Socket", "Net", FOR_TLS),
+    [
+      /^function closeWithTLSSocket\(.*\n.*/m,
+      `$& if ($prelude.isHost(tlsSocket)) return require("./adoption").closeWithTLSSocket(self, raw);`,
+    ],
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),

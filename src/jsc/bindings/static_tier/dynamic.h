@@ -982,7 +982,7 @@ static void take_list(Shape* s, const Shape* from) {
 static P blank_dictionary(R proto, u32 count) {
   P o = dyn_object(REALM->empty_shape, proto, 0);
   u64 room = usable_size(8ul * count) / 8;
-  return make_unique(body_of(o)), set_slots(body_of(o), alloc_blank(8 * room), room), o;
+  return make_unique(body_of(o)), set_slots(body_of(o), alloc_blank(8 * room, OF_VALUES), room), o;
 }
 
 // The holder is an object that the program never sees. It keeps a list and its keys for the next rows.

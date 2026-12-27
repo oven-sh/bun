@@ -2137,7 +2137,8 @@ function keepIdentityError(websocket: WebSocket, tls: NativeTlsOptions): NativeT
 
 function connectError(dialled: string, error: NativeError): Error {
   const { code } = error;
-  if (code === undefined) {
+  // The `$detail` of ERR_PROXY_TUNNEL is only the proxy's status line, so keep the native message.
+  if (code === undefined || code === "ERR_PROXY_TUNNEL") {
     return error;
   }
 

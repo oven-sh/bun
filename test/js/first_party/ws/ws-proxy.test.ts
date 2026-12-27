@@ -58,7 +58,7 @@ afterAll(() => {
   if (prevNoProxyLower !== undefined) process.env.no_proxy = prevNoProxyLower;
 });
 
-type ClientEvent = string | { error: unknown; code?: string } | { close: unknown[] };
+type ClientEvent = string | { error: unknown; code?: string; status?: number } | { close: unknown[] };
 
 /** Collects every message, each error's message and code, and the 'close' arguments. Resolves on 'close'. */
 function wsEvents(ws: WebSocket): Promise<ClientEvent[]> {
@@ -68,7 +68,8 @@ function wsEvents(ws: WebSocket): Promise<ClientEvent[]> {
     events.push(data.toString());
   });
   ws.on("error", (err: NodeJS.ErrnoException) => {
-    events.push({ error: err instanceof Error ? err.message : err, code: err.code });
+    const { code, status } = err as NodeJS.ErrnoException & { status?: number };
+    events.push({ error: err instanceof Error ? err.message : err, code, status });
   });
   ws.on("close", (...args) => {
     events.push({ close: args });
@@ -98,7 +99,7 @@ function echoed(message: string): ClientEvent[] {
 }
 
 /** A failed handshake emits one error, then 'close'. */
-function failed(error: { error: unknown; code?: string }): ClientEvent[] {
+function failed(error: { error: unknown; code?: string; status?: number }): ClientEvent[] {
   return [error, { close: [1006, Buffer.alloc(0)] }];
 }
 
@@ -425,7 +426,11 @@ describe("ws package through HTTP CONNECT proxy", () => {
     } as ClientOptions);
     // The proxy answered 407 to a CONNECT without credentials.
     expect({ events: await wsFailingSession(ws), requests: recorded.requests }).toEqual({
-      events: failed({ error: expect.stringMatching(/\b407\b/) }),
+      events: failed({
+        error: `WebSocket connection to 'ws://127.0.0.1:${wsPort}/' failed: Proxy authentication required: 407 Proxy Authentication Required`,
+        code: "ERR_PROXY_TUNNEL",
+        status: 407,
+      }),
       requests: [connectRequest(wsPort)],
     });
     gc();
@@ -438,7 +443,11 @@ describe("ws package through HTTP CONNECT proxy", () => {
     } as ClientOptions);
     // The credentials were sent, and the proxy answered 403.
     expect({ events: await wsFailingSession(ws), requests: recorded.requests }).toEqual({
-      events: failed({ error: expect.stringMatching(/\b403\b/) }),
+      events: failed({
+        error: `WebSocket connection to 'ws://127.0.0.1:${wsPort}/' failed: Proxy connection failed: 403 Forbidden`,
+        code: "ERR_PROXY_TUNNEL",
+        status: 403,
+      }),
       requests: [connectRequest(wsPort, { "proxy-authorization": `Basic ${btoa("wrong_user:wrong_pass")}` })],
     });
     gc();

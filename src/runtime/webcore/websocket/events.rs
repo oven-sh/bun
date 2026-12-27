@@ -41,6 +41,8 @@ pub(super) struct Failure {
     text: &'static str,
     /// `error.code`
     code: BunString,
+    /// `error.status`
+    status: Option<u16>,
     detail: BunString,
     pub is_cancellation: bool,
 }
@@ -57,6 +59,7 @@ impl Failure {
         Self {
             text,
             code: BunString::EMPTY,
+            status: None,
             detail: BunString::EMPTY,
             is_cancellation: false,
         }
@@ -70,6 +73,7 @@ impl Failure {
                 true => BunString::static_(info.code),
                 false => system_code,
             },
+            status: reason.response_status(),
             detail,
             is_cancellation: false,
         }
@@ -744,6 +748,10 @@ impl WebSocket {
                     error.define(&cx.heap, key, value, Enumerable::Yes);
                 }
             }
+        }
+        if let Some((error, status)) = error.downcast::<JSObject>().zip(failure.status) {
+            let status = JsLocal::int32(status.into());
+            error.define(&cx.heap, BuiltinName::status, status, Enumerable::Yes);
         }
         if self.is_ws_mode() {
             // `NO_PROXY` can overrule the option, so script cannot tell.

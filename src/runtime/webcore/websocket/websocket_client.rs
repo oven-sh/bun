@@ -1676,7 +1676,8 @@ impl<const SSL: bool> Drop for Client<SSL> {
 pub(crate) enum ErrorCode {
     Cancel,
     InvalidResponse,
-    Expected101StatusCode,
+    /// With the status of the server's response.
+    Expected101StatusCode(u16),
     MissingUpgradeHeader,
     MissingConnectionHeader,
     MissingWebsocketAcceptHeader,
@@ -1701,7 +1702,8 @@ pub(crate) enum ErrorCode {
     TlsHandshakeFailed,
     MessageTooBig,
     // Proxy error codes
-    ProxyConnectFailed,
+    /// With the status of the proxy's response to CONNECT.
+    ProxyConnectFailed(u16),
     ProxyAuthenticationRequired,
     ProxyTunnelFailed,
     UnexpectedRsv1,
@@ -1723,6 +1725,9 @@ pub(crate) struct ErrorInfo {
     pub close_code: Option<u16>,
 }
 
+/// The server answered with a status other than 101, or with a 101 that fails validation.
+const UPGRADE_FAILED: &str = "ERR_WEBSOCKET_UPGRADE_FAILED";
+
 impl ErrorCode {
     /// Every `code` with a `close_code` needs an entry in `receiverErrors` (src/js/thirdparty/ws.ts),
     /// which replaces the error with npm ws's.
@@ -1731,16 +1736,16 @@ impl ErrorCode {
         let (message, code, close_code) = match self {
             Self::Cancel                        => ("Connection cancelled",                         "",                                       None),
             Self::InvalidResponse               => ("Invalid response",                             "HPE_INVALID_CONSTANT",                   None),
-            Self::Expected101StatusCode         => ("Expected 101 status code",                     "",                                       None),
-            Self::MissingUpgradeHeader          => ("Missing upgrade header",                       "",                                       None),
-            Self::MissingConnectionHeader       => ("Missing connection header",                    "",                                       None),
-            Self::MissingWebsocketAcceptHeader  => ("Missing websocket accept header",              "",                                       None),
-            Self::InvalidUpgradeHeader          => ("Invalid upgrade header",                       "",                                       None),
-            Self::InvalidConnectionHeader       => ("Invalid connection header",                    "",                                       None),
-            Self::InvalidWebsocketVersion       => ("Invalid websocket version",                    "",                                       None),
-            Self::MismatchWebsocketAcceptHeader => ("Mismatch websocket accept header",             "",                                       None),
-            Self::MissingClientProtocol         => ("Missing client protocol",                      "",                                       None),
-            Self::MismatchClientProtocol        => ("Mismatch client protocol",                     "",                                       None),
+            Self::Expected101StatusCode(_)      => ("Expected 101 status code",                     UPGRADE_FAILED,                           None),
+            Self::MissingUpgradeHeader          => ("Missing upgrade header",                       UPGRADE_FAILED,                           None),
+            Self::MissingConnectionHeader       => ("Missing connection header",                    UPGRADE_FAILED,                           None),
+            Self::MissingWebsocketAcceptHeader  => ("Missing websocket accept header",              UPGRADE_FAILED,                           None),
+            Self::InvalidUpgradeHeader          => ("Invalid upgrade header",                       UPGRADE_FAILED,                           None),
+            Self::InvalidConnectionHeader       => ("Invalid connection header",                    UPGRADE_FAILED,                           None),
+            Self::InvalidWebsocketVersion       => ("Invalid websocket version",                    UPGRADE_FAILED,                           None),
+            Self::MismatchWebsocketAcceptHeader => ("Mismatch websocket accept header",             UPGRADE_FAILED,                           None),
+            Self::MissingClientProtocol         => ("Missing client protocol",                      UPGRADE_FAILED,                           None),
+            Self::MismatchClientProtocol        => ("Mismatch client protocol",                     UPGRADE_FAILED,                           None),
             Self::Timeout                       => ("Timeout",                                      "",                                       None),
             Self::FailedToWrite                 => ("Failed to write",                              "",                                       None),
             Self::FailedToConnect               => ("Failed to connect",                            "",                                       None),
@@ -1755,18 +1760,29 @@ impl ErrorCode {
             Self::InvalidUtf8                   => ("Server sent invalid UTF8",                     "WS_ERR_INVALID_UTF8",                    Some(1007)),
             Self::TlsHandshakeFailed            => ("TLS handshake failed",                         "",                                       None),
             Self::MessageTooBig                 => ("Message too big",                              "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH",      Some(1009)),
-            Self::ProxyConnectFailed            => ("Proxy connection failed",                      "",                                       None),
-            Self::ProxyAuthenticationRequired   => ("Proxy authentication required",                "",                                       None),
+            Self::ProxyConnectFailed(_)         => ("Proxy connection failed",                      "ERR_PROXY_TUNNEL",                       None),
+            Self::ProxyAuthenticationRequired   => ("Proxy authentication required",                "ERR_PROXY_TUNNEL",                       None),
             Self::ProxyTunnelFailed             => ("Proxy tunnel failed",                          "",                                       None),
             Self::UnexpectedRsv1                => ("Protocol error - RSV1 must be clear",          "WS_ERR_UNEXPECTED_RSV_1",                Some(1002)),
             Self::InvalidCloseCode              => ("Protocol error - invalid close code",          "WS_ERR_INVALID_CLOSE_CODE",              Some(1002)),
             Self::UnexpectedRsv2Or3             => ("Protocol error - RSV2 and RSV3 must be clear", "WS_ERR_UNEXPECTED_RSV_2_3",              Some(1002)),
-            Self::UnsupportedExtension          => ("Unsupported websocket extension",              "",                                       None),
+            Self::UnsupportedExtension          => ("Unsupported websocket extension",              UPGRADE_FAILED,                           None),
             Self::ResponseHeadersTooLarge       => ("Response headers too large",                   "",                                       None),
             Self::ExpectedMask                  => ("Protocol error - expected mask from client",   "WS_ERR_EXPECTED_MASK",                   Some(1002)),
             Self::UnsupportedPayloadLength      => ("Payload length over 2^53 - 1",                 "WS_ERR_UNSUPPORTED_DATA_PAYLOAD_LENGTH", Some(1009)),
         };
         ErrorInfo { message, code, close_code }
+    }
+
+    /// `error.status`: the HTTP status of the response that failed the handshake. The server sent it,
+    /// or the proxy did if the code is `ERR_PROXY_TUNNEL`.
+    pub(crate) fn response_status(self) -> Option<u16> {
+        match self {
+            Self::Expected101StatusCode(status) | Self::ProxyConnectFailed(status) => Some(status),
+            Self::ProxyAuthenticationRequired => Some(407),
+            _ if self.info().code == UPGRADE_FAILED => Some(101),
+            _ => None,
+        }
     }
 }
 

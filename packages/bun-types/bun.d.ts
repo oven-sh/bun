@@ -5890,7 +5890,10 @@ declare module "bun" {
      * Event handler for error event. Fires when the connection fails, followed by a
      * `close` event with code `1006`. `ev.message` describes the failure. `ev.error` is
      * an `Error` that may have a `code`, such as `"ECONNREFUSED"`, `"ENOTFOUND"`,
-     * `"SELF_SIGNED_CERT_IN_CHAIN"` or `"WS_ERR_INVALID_UTF8"`.
+     * `"SELF_SIGNED_CERT_IN_CHAIN"` or `"WS_ERR_INVALID_UTF8"`. The `code` is
+     * `"ERR_WEBSOCKET_UPGRADE_FAILED"` if the server answered with a status other than `101`,
+     * or with an invalid `101` response. It is `"ERR_PROXY_TUNNEL"` if the proxy answered
+     * `CONNECT` with a status other than 2xx. With either, `status` is that HTTP status.
      */
     onerror: ((this: WebSocket, ev: ErrorEvent) => any) | null;
 

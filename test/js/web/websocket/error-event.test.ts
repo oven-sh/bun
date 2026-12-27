@@ -3,7 +3,8 @@ import { isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
-import { closedPort } from "./raw-peer";
+import { ignoreAmbientNoProxy, startRecordingProxy } from "./proxy-test-utils";
+import { closedPort, createPeer, response101 } from "./raw-peer";
 
 test("WebSocket error event snapshot", async () => {
   const ws = new WebSocket("ws://127.0.0.1:8080");
@@ -55,7 +56,12 @@ async function recordEvents(ws: WebSocket) {
     const { message, error } = event as ErrorEvent;
     expect(error).toBeInstanceOf(Error);
     expect(error.message).toBe(message);
-    events.push({ readyState: ws.readyState, message: message.replace(ws.url, "<url>"), code: error.code });
+    events.push({
+      readyState: ws.readyState,
+      message: message.replace(ws.url, "<url>"),
+      code: error.code,
+      status: error.status,
+    });
   };
   ws.onclose = ({ code, reason, wasClean }) => {
     events.push({ readyState: ws.readyState, code, reason, wasClean });
@@ -143,14 +149,40 @@ describe.concurrent("connection fails before open", () => {
     }
   });
 
-  test("non-101 response", async () => {
-    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("busy", { status: 503 }) });
+  test.each([200, 401, 403, 404, 503])("%d response", async status => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("busy", { status }) });
     expect(await recordEvents(new WebSocket(`ws://127.0.0.1:${server.port}/`))).toEqual([
       "readyState 0",
       {
         readyState: WebSocket.CLOSED,
-        message: "WebSocket connection to '<url>' failed: Expected 101 status code: 503",
-        code: undefined,
+        message: `WebSocket connection to '<url>' failed: Expected 101 status code: ${status}`,
+        code: "ERR_WEBSOCKET_UPGRADE_FAILED",
+        status,
+      },
+      closed1006,
+    ]);
+  });
+
+  test.each<[reason: string, extraHeaders: string[], replace: Record<string, string | null>, protocols?: string[]]>([
+    ["Missing upgrade header", [], { Upgrade: null }],
+    ["Missing connection header", [], { Connection: null }],
+    ["Missing websocket accept header", [], { "Sec-WebSocket-Accept": null }],
+    ["Invalid upgrade header", [], { Upgrade: "h2c" }],
+    ["Invalid connection header", [], { Connection: "close" }],
+    ["Invalid websocket version", ["Sec-WebSocket-Version: 12"], {}],
+    ["Mismatch websocket accept header", [], { "Sec-WebSocket-Accept": "dGhlIHNhbXBsZSBub25jZQ==" }],
+    ["Missing client protocol", [], {}, ["chat"]],
+    ["Mismatch client protocol", ["Sec-WebSocket-Protocol: other"], {}, ["chat"]],
+    ["Unsupported websocket extension", ["Sec-WebSocket-Extensions: foo"], {}],
+  ])("invalid 101 response: %s", async (reason, extraHeaders, replace, protocols = []) => {
+    await using server = await createPeer({ respond: connection => response101(connection, extraHeaders, replace) });
+    expect(await recordEvents(new WebSocket(server.url, protocols))).toEqual([
+      "readyState 0",
+      {
+        readyState: WebSocket.CLOSED,
+        message: `WebSocket connection to '<url>' failed: ${reason}`,
+        code: "ERR_WEBSOCKET_UPGRADE_FAILED",
+        status: 101,
       },
       closed1006,
     ]);
@@ -182,6 +214,52 @@ describe.concurrent("connection fails before open", () => {
       },
       closed1006,
     ]);
+  });
+});
+
+describe("connection through a proxy fails before open", () => {
+  ignoreAmbientNoProxy();
+
+  describe.each(["ws", "wss"])("%s: target", protocol => {
+    test.each([
+      [407, "Proxy Authentication Required", "Proxy authentication required"],
+      [403, "Forbidden", "Proxy connection failed"],
+      [502, "Bad Gateway", "Proxy connection failed"],
+    ])("proxy replies %d to CONNECT", async (status, statusText, reason) => {
+      await using proxy = await createPeer({
+        respond: () => `HTTP/1.1 ${status} ${statusText}\r\nContent-Length: 0\r\n\r\n`,
+      });
+      const ws = new WebSocket(`${protocol}://target.invalid/`, { proxy: `http://127.0.0.1:${proxy.port}` });
+      expect(await recordEvents(ws)).toEqual([
+        "readyState 0",
+        {
+          readyState: WebSocket.CLOSED,
+          message: `WebSocket connection to '<url>' failed: ${reason}: ${status} ${statusText}`,
+          code: "ERR_PROXY_TUNNEL",
+          status,
+        },
+        closed1006,
+      ]);
+    });
+  });
+
+  test("the target's response isn't reported as the proxy's", async () => {
+    using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("no", { status: 407 }) });
+    using proxy = await startRecordingProxy();
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`, { proxy: `http://127.0.0.1:${proxy.port}` });
+    expect({ events: await recordEvents(ws), connections: proxy.connections }).toEqual({
+      events: [
+        "readyState 0",
+        {
+          readyState: WebSocket.CLOSED,
+          message: "WebSocket connection to '<url>' failed: Expected 101 status code: 407",
+          code: "ERR_WEBSOCKET_UPGRADE_FAILED",
+          status: 407,
+        },
+        closed1006,
+      ],
+      connections: 1,
+    });
   });
 });
 

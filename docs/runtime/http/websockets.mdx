@@ -476,6 +476,20 @@ socket.addEventListener("error", event => {});
 
 `socket.close(code, reason)` sends a Close frame and sets `readyState` to `CLOSING`. The `close` event fires once the connection closes. Its `code` and `reason` come from the server's Close frame (`1005` if the frame had no code). If the connection ended without a Close frame, `code` is `1006`. If the server hasn't closed the connection after 30 seconds ([`BUN_CONFIG_WS_CLOSE_TIMEOUT`](/runtime/environment-variables)), Bun closes it. `socket.terminate()` closes it immediately.
 
+When a connection fails, the `error` event fires before `close`. `event.error` may have a `code`, such as `ECONNREFUSED`. With these two codes, it also has the HTTP `status` of the response that failed the handshake:
+
+- `ERR_WEBSOCKET_UPGRADE_FAILED`: the server answered the upgrade request with a status other than `101`, or with an invalid `101` response.
+- `ERR_PROXY_TUNNEL`: the proxy answered `CONNECT` with a status other than 2xx.
+
+```ts
+socket.addEventListener("error", event => {
+  const { code, status } = event.error;
+  if (code === "ERR_WEBSOCKET_UPGRADE_FAILED" && status === 401) {
+    // the server rejected the credentials
+  }
+});
+```
+
 ### Backpressure
 
 The browser `WebSocket` API has no way to slow down a peer that sends faster than you consume: incoming messages are buffered in memory without bound. Bun adds `pause()` and `resume()`, which stop and restart reads from the underlying socket so the sender sees TCP backpressure instead. This is a Bun-specific extension. _It does not work in browsers._

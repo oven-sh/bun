@@ -25,14 +25,18 @@ INLINE B suits_common(P owner, P data, u64 length) {
 // To the engine
 
 // Takes a flat string.
-static B crosses_in_common(P s) {
+static B crosses_in_common(P s, B is_shared_anyway) {
   P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
   u64 bytes = (u64)LEN(s) << IS_WIDE(s);
   if (!suits_common(owner, DATA(s), LEN(s))) {
     // It could go on growing there. With a character taken at both ends, its next sum gets a cell of its own.
     if (EXTRA(owner) & BUFFER && is_picked_for_common(bytes))
       for (u64 before : { 0, 1 }) Growth { s, before, LEN(s), LEN(s) + 1ul, IS_WIDE(s) }.claims_room();
-  } else if (SHARING(owner) > REPORTED_CELL || (has_room_in_common(bytes) && (SHARING(owner) || is_picked_for_common(bytes)))) return true;
+  } else if (SHARING(owner) > REPORTED_CELL || (has_room_in_common(bytes) && (SHARING(owner) || is_picked_for_common(bytes)))) {
+    if (SHARING(owner) || !is_shared_anyway) return true;
+    // No copy is spared yet, so it only gets the mark. The engine does not count it unless it crosses again.
+    SHARING(owner) = COMMON_CELL;
+  }
   // The engine may keep the copy. This heap reuses the gaps between common cells, so it takes no fresh pages that would lead to a check.
   if ((fresh_bytes += bytes) > FIRST_CHECK) check_memory(0);
   return false;

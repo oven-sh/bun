@@ -246,7 +246,7 @@ INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? 
 INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.most_form_entries) || sure_page_limit() > state.used_pages + 2 * LOWER_PAGES; }
 RARE P twin_of(const String&);
 // See common_text.h.
-static B crosses_in_common(P);
+static B crosses_in_common(P, B is_shared_anyway);
 static String common_text(P);
 static P string_in_common(StringView);
 static void release_common(P owner);
@@ -889,7 +889,7 @@ struct Message {
       found--;
       for (auto& entry : all) if (!entry.string) forget_long(*(found = &entry));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW)) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
-      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
+      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
     return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text) : JSC::jsString(BRIDGE.realm->vm(), all->text);

@@ -514,7 +514,7 @@ static void sweep_engine(void) {
 // See joint.h.
 static i64 marking_work(void);
 RARE u64 pace_joint(B has_grown);
-RARE void take_census(B is_on_engine);
+RARE void take_census(B is_on_engine), drop_wrappers(void);
 OUTLINE B provokes_joint(void), is_list_of_pairs(P);
 // See webassembly.h.
 struct Marker;
@@ -1094,6 +1094,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
     RETURN_IF_EXCEPTION(scope, );
   }
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);
+  if (STRESSING && stress.drops && !(flags & IS_QUESTION) && !BRIDGE.start) drop_wrappers();
   if (BRIDGE.turns % 16 == 0) watch_memory(), watch_paging();
   if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
   if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
@@ -2104,6 +2105,7 @@ OUTLINE void forget_released_bytes(void) {
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {
   if (UNLIKELY(!BRIDGE.realm) && lean.is_on) make_room_for_engine();
   if (UNLIKELY(STRESSING || program.inspects)) take_census(false);
+  if (STRESSING && stress.drops) drop_wrappers();
   BRIDGE.jobs = jobs, BRIDGE.ticks = ticks, BRIDGE.flags = flags, BRIDGE.turns++, BRIDGE.is_program_waiting = true;
   if (UNLIKELY(careful_switches)) scrub_engine_stack();
   waiting_frame = AWAITS_ENGINE, switchStack(&programStack, engineStack, serve);

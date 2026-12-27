@@ -461,6 +461,21 @@ RARE void take_census(B is_on_engine) {
   dprintf(1, "\n");
 }
 
+// For BUN_STATIC_DROP. Takes each wrapper that any collection could take here. No program may notice that.
+RARE UNSANITIZED void drop_wrappers(void) {
+  NO_ROOT u32 visits[1 << 14];
+  if (!is_connected() || has_finished || is_collecting || !BRIDGE.wrappers.size() || !can_engine_collect()) return;
+  auto& vm = BRIDGE.realm->vm();
+  B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
+  // The depth of the engine's stack tells its native callers apart. A recursion must not make ever new places.
+  u64 place = (u64)(is_on_engine ? __builtin_frame_address(0) : engineStack) % 61 + (vm.topCallFrame ? (u64)vm.topCallFrame->rawReturnPC() << 6 : 0);
+  each_return(6, [&](u32 pc, u64) { place = (place ^ pc) * 0x9e3779b97f4a7c15; }, is_on_engine ? (u64*)programStack + SAVED_FRAME : nullptr);
+  if (stress.below(++visits[place * 0x9e3779b97f4a7c15 >> 50]) >= stress.drops) return;
+  // First one such as the engine begins by itself.
+  if (is_on_engine && !BRIDGE.may_tie) scrub_stack(), vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+  collect_jointly(OLD_IN_ENGINE | SWEEPING, ON_REQUEST), BRIDGE.releases_left = INT64_MAX;
+}
+
 // For "tidyTables" in host.js. The last of the ids is 1, since only the compiler knows how an inferred Map keeps numbers.
 static void weak_note_tables(P objects, P ids_by_object, P handles, P ids) {
   for (u32 n = 0; P table : { objects, ids_by_object, handles, ids }) bridge_tables[n++] = P_R(table);

@@ -34,6 +34,8 @@ $prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0) && !isPollStale && 
 
 /** When the loop has last looked for input, in milliseconds. */
 let lastLook = 0;
+/** When this turn has first done so. */
+let startOfTurn = 0;
 const [READ_SIZE, READ_SIZE_OF_BUN] = [65536, 524288];
 /** Of a share. The small ones stand for Bun's first read, and the others have its size. */
 const [SMALL_READS, MAX_READS] = [8, 18];
@@ -137,8 +139,10 @@ class Watch {
   }
   #readClient() {
     $prelude.beforeInput();
-    // In Bun, that timeout comes before any more input. It may finish the requests of the last event.
-    if (this.#endOfLarge > 0 && $prelude.hasTimeoutBy(this.#endOfLarge)) return readMuch(this.fd, SIGN_OF_LIFE, true);
+    const end = this.#endOfLarge;
+    // In Bun, such a timeout or immediate comes before any more input. It may finish the requests of the last event.
+    if (end > 0 && ($prelude.hasTimeoutBy(end) || (end > startOfTurn && polling.hasImmediates)))
+      return readMuch(this.fd, SIGN_OF_LIFE, true);
     const result = $sys.readClient(this.fd);
     if (typeof result !== "number" && result.length > SIGN_OF_LIFE) this.#endOfLarge = -1;
     return result;
@@ -150,6 +154,10 @@ class Watch {
   /** Whether the event of a client goes on after a read of that size, which so many have come before. */
   readsAgain(size, count) {
     return size >= NEARLY_WHOLE && this.isOfClient && count < MAX_REPEATS && $sys.sizeOfBatch() < BUSY_BATCH;
+  }
+  /** Whether it is a client that has had its event of this turn. */
+  get hasHadTurn() {
+    return this.isOfClient && this.#servedAt >= startOfTurn;
   }
   /** The kernel has kept it until it had input. Otherwise all of a burst would be accepted before any is answered. */
   static readAccepted(fd) {
@@ -277,6 +285,16 @@ const polling = {
   count: 0,
   hasImmediates: false,
 };
+/** A round makes up for small events. Those of a client are whole, so it only gets a second one as its share before a timeout. */
+function nextOfRound(onlyOfBatch) {
+  for (;;) {
+    let event = $sys.nextEvent(0, true);
+    if (event < 0 && !onlyOfBatch) [event, onlyOfBatch] = [$sys.nextEvent(0, false), true];
+    const watch = event >= 0 && !dueBy && watches[Math.floor(event / 65536)];
+    // What is left out has to come again with the next poll.
+    if (!watch || !watch.hasHadTurn || watch.events & EPOLLONESHOT) return event;
+  }
+}
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
 let isPollDue = false;
 $prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
@@ -289,19 +307,19 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
       [owesMore, polling.round, event] = [false, round, $sys.nextEvent(0, false)];
     if (event >= 0) return serve(event, round);
   }
-  if (!round && !onlyOfBatch) for (isPollStale = hasLeftovers; recent.length;) recent.pop();
+  if (!round && !onlyOfBatch) for ([startOfTurn, isPollStale] = [lastLook, hasLeftovers]; recent.length;) recent.pop();
   if (!round) [hasSent, isPollDue, polling.round] = [hasSent && !!onlyOfBatch, false, 0];
   else if (round !== polling.round) {
-    const event = $sys.nextEvent(0, true);
+    const event = nextOfRound(true);
     if (event >= 0) return serve(event, round);
     isPollDue ? (isPollDue = false) : (polling.round = round);
   } else if (arrivals) {
     // Another batch may only make the burst larger, so that more connections end than their pool keeps.
-    const event = $sys.nextEvent(0, true);
+    const event = nextOfRound(true);
     if (event >= 0 || !othersHaveMore()) return serve(event, round);
   }
   onlyOfBatch ||= (hasSent && hasImmediates) || round === endedRound;
-  const event = $sys.nextEvent(timeout, onlyOfBatch);
+  const event = round ? nextOfRound(onlyOfBatch) : $sys.nextEvent(timeout, onlyOfBatch);
   if (timeout) lastLook = $prelude.clock(1);
   if (!onlyOfBatch && !(round && event >= 0)) polling.count = (polling.count + 1) | 0;
   return serve(event, round);

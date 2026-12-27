@@ -1,7 +1,7 @@
 // Each case prints the order of some events, which has to be that of Bun.
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
-import { writeFileSync } from "node:fs";
+import { writeFileSync, writeSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 
@@ -16,6 +16,15 @@ const peer = source => Bun.spawnSync([bun, "-e", source + "; process.exit()"], {
 const sends = (port, head, size, ending) =>
   peer(`const s = await Bun.connect({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
     s.write(${JSON.stringify(head)} + "a".repeat(${size})), await Bun.sleep(100), s.${ending}()`);
+/** Past the socket, as another process would. */
+const arrive = (socket, bytes) => (writeSync(socket._handle.fd, bytes), Bun.sleepSync(25));
+async function connected() {
+  const server = net.createServer({ noDelay: true });
+  const client = net.connect(await portOf(server), hostname).setNoDelay();
+  const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+  return [client, socket];
+}
+const startEngine = () => new Function("/* bun:jsc */")();
 
 const CASES = {
   async requests() {
@@ -77,6 +86,51 @@ const CASES = {
     );
     (client.write(Buffer.alloc(1e5)), Bun.sleepSync(25));
     console.log((await arrived) < 3e4 ? "timeout first" : "input first");
+  },
+  async immediates() {
+    const servers = [
+      data => portOf(net.createServer(socket => socket.on("data", data))),
+      data => portOf(http.createServer(request => request.on("data", data))),
+      data => Bun.listen({ hostname, port: 0, socket: { data } }).port,
+    ];
+    for (const prepare of [() => {}, startEngine])
+      for (const listen of (prepare(), servers)) {
+        const { promise, resolve } = Promise.withResolvers();
+        let left = 4;
+        const port = await listen(() => {
+          (log.push("data"), setImmediate(note, "turn"));
+          --left ? arrive(client, "a") : setImmediate(resolve);
+        });
+        const client = net.connect(port, hostname).setNoDelay();
+        client.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\na");
+        (await promise, flush());
+      }
+  },
+  async neighbor() {
+    const [[client, socket], [reader, writer]] = [await connected(), await connected()];
+    let size = 0;
+    reader.on("data", bytes => (size += bytes.length));
+    for (writer.write(Buffer.alloc(3e7)); size < 3e7;) await once(reader, "data");
+    await Bun.sleep(5);
+    socket.on("data", () => arrive(client, "a"));
+    (arrive(client, "a"), arrive(writer, Buffer.alloc(14e4)));
+    await once(socket, "data");
+    await new Promise(setImmediate);
+    console.log(size - 3e7);
+  },
+  async overdue() {
+    for (const prepare of [() => {}, startEngine]) {
+      const [client, socket] = (prepare(), await connected());
+      let size = 0;
+      socket.on("data", bytes => (size += bytes.length));
+      await Bun.sleep(5);
+      arrive(client, Buffer.alloc(3e4));
+      await once(socket, "data");
+      size = 0;
+      (setTimeout(() => {}, 1), arrive(client, Buffer.alloc(3e4)));
+      await new Promise(setImmediate);
+      console.log(size < 3e4 ? "immediate first" : "input first");
+    }
   },
   async datagrams() {
     const socket = createSocket("udp4").on("message", () => note("message"));

@@ -175,7 +175,9 @@ struct Joint final : JSC::HeapAnalyzer {
     if (has_changed(o->structure())) return true;
     // Native code holds some callbacks weakly.
     if (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return BRIDGE.keeps_wrappers;
-    if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(o->type()) || o->type() == JSC::JSPromiseType) return false;
+    // The buffer of a detached one may not be the wrapper of the program's buffer.
+    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
+    if (handler_of(o) || o->type() == JSC::JSPromiseType) return false;
     if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
     return o->type() != JSC::JSDateType || may_be_ahead(o);
   }

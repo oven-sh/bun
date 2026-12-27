@@ -260,8 +260,7 @@ function bridge(roots, units, open) {
       SPECIAL.add((runScript ??= (Script ??= module.Script).prototype.runInThisContext));
     if (open && /^(node:)?vm$/.test(name)) SourceTextModule ??= module.SourceTextModule;
     if (open && /^(node:)?worker_threads$/.test(name))
-      for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
-    if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
+      for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addMarker(f);
     if (/^(node:)?(util|v8)$/.test(name)) findReaders(name.replace("node:", ""), module);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     // Nothing tells "observe" of a module that this file loads by its name. These two connect, and need the program's changes.
@@ -2133,19 +2132,11 @@ function bridge(roots, units, open) {
       binding.followGlobal(key, false);
   }
 
-  /** Functions that hold an argument weakly. Its static object then keeps its wrapper, in a cycle that `relieve` can free. */
-  const WEAK_USERS = new Map();
-  const addWeakUser = (f, position = 0) => (WEAK_USERS.set(f, position), SPECIAL.add(f));
+  /** Functions that mark their argument. Static code then leaves it to the engine to clone that. */
+  const MARKERS = new Set();
+  const addMarker = f => (MARKERS.add(f), SPECIAL.add(f));
   const anchor = o => isStatic(o) && request(Op.ANCHOR, o, [o]);
-  if (open) for (const f of [WeakMap.prototype.set, WeakSet.prototype.add]) addWeakUser(f);
-  // An entry must not go when its key's wrapper is collected.
-  const pinned = new Set();
-  const pin = o => (isStatic(o) && !binding.anchorWrapper(o) && pinned.add(o), o);
-  // prettier-ignore
-  const adapters = new Map([
-    [WeakMap, class WeakMap extends globalThis.WeakMap { set(key, value) { return super.set(pin(key), value); } }],
-    [WeakSet, class WeakSet extends globalThis.WeakSet { add(key) { return super.add(pin(key)); } }],
-  ]);
+  const adapters = new Map();
   const adapted = new WeakMap();
   /** A version of a built-in that the engine can call with wrappers. */
   function adapt(f) {
@@ -2174,7 +2165,7 @@ function bridge(roots, units, open) {
     if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
     if (f === runScript && scriptTexts.has(self)) (expectChanges(scriptTexts.get(self)), scriptTexts.delete(self));
-    if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
+    if (MARKERS.has(f)) anchor(args[0]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
       if (isWrapper(args[0])) f(shellOf(args[0]).copy);
@@ -2574,7 +2565,6 @@ function bridge(roots, units, open) {
       const promise = rejections.get(x) ?? x;
       if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
     },
-    reportHandler: ({ promise }) => binding.reportHandler(promise),
     originOf: binding.originOf,
     callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */

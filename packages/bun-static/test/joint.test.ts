@@ -55,7 +55,7 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
 describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
   "a lost wrapper does not show, --without %s",
   without => {
-    test.concurrent.each(["joint/owners.mjs", "spelled/shown-methods.js"])(
+    test.concurrent.each(["joint/tied.mjs", "joint/tied-open.mjs", "joint/owners.mjs", "spelled/shown-methods.js"])(
       "%s",
       async name => {
         using directory = tempDir("bun-static-joint", {});
@@ -74,6 +74,7 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
         if (name === "joint/owners.mjs") expect(expected).toContain("url.searchParams strong 2 true");
         else expect(expected).toBe(await run([bunExe(), source, ...args]));
         expect(await output({ COLLECTS: "jointly" })).toBe(expected);
+        if (name.includes("tied")) expect(await output({ COLLECTS: "young" })).toBe(expected);
         expect(await output({ BUN_STATIC_DROP: name === "joint/owners.mjs" ? "1" : "100" })).toBe(expected);
       },
       600_000,

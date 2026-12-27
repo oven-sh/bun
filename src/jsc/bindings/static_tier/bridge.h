@@ -50,8 +50,8 @@ OUTLINE i32 pair_heir(JSC::JSArrayBufferView*);
 OUTLINE void share_new_buffers(void);
 OUTLINE B may_have_borrower(V view);
 
-// The engine may have a wrapper as a weak key, so one that was sent stays until the turn ends, or until a joint collection finds that nothing is tied to it.
-// Once there is other code than Bun's own, only the latter takes any. See joint.h.
+// A wrapper that was sent stays until the turn ends, or until a joint collection. Once there is other code than Bun's own, only the latter takes any.
+// No collection takes one that is tied while its object is alive, whether or not it is held. See joint.h.
 struct Held final : JSC::HeapObserver {
   JSC::Heap* heap = nullptr;
   WTF::Vector<JSObject*> all;
@@ -66,6 +66,7 @@ struct Held final : JSC::HeapObserver {
   B is_collection_near(void) const { return UNLIKELY(soon) && heap->totalBytesAllocated() > allocated + soon; }
   void connect(JSC::VM&);
   template<typename Visitor> void mark(Visitor&);
+  template<typename Visitor> void mark_tied(Visitor&);
   void willGarbageCollect(void) final {}
   void didGarbageCollect(JSC::CollectionScope) final;
 };
@@ -440,24 +441,26 @@ B& is_analyzing(JSC::AbstractSlotVisitor&);
 template<auto member> struct Analyzing { friend B& is_analyzing(JSC::AbstractSlotVisitor& visitor) { return visitor.*member; } };
 template struct Analyzing<&JSC::AbstractSlotVisitor::m_isAnalyzingHeap>;
 // Visits what the engine's objects hold weakly. Returns about how many there are. If that is over "most", it has left some out.
-static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
+// In the engine's collector, only the objects count that it has marked.
+template<B is_in_collector = false> static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
   auto& heap = BRIDGE.realm->vm().heap;
-  JSC::DeferGCForAWhile deferred(BRIDGE.realm->vm());
-  JSC::HeapIterationScope scope(heap);
+  std::optional<JSC::DeferGCForAWhile> deferred;
+  std::optional<JSC::HeapIterationScope> scope;
+  if (!is_in_collector) deferred.emplace(BRIDGE.realm->vm()), scope.emplace(heap);
   i64 left = most;
   auto each = [&](JSC::IsoSubspace* space, auto read) {
-    if (space) space->forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { if ((left -= 4) >= 0) read(static_cast<JSC::JSCell*>(cell)); });
+    auto take = [&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { if ((left -= 4) >= 0) read(static_cast<JSC::JSCell*>(cell)); };
+    if (space) is_in_collector ? space->forEachMarkedCell(take) : space->forEachLiveCell(take);
   };
-  auto read_table = [&](auto* table, u32 stride) {
+  auto read_table = [&]<typename Bucket>(JSC::WeakMapImpl<Bucket>* table) {
     if (!table->size() || (left -= table->size()) < 0) return;
-    JSC::MarkedArgumentBuffer entries;
-    if (table->takeSnapshot(entries); entries.hasOverflowed()) die("out of memory");
-    for (u32 n = 0; n < entries.size(); n += stride) visit(entries.at(n).asCell());
+    for (Bucket& bucket : std::span(*(Bucket**)((u8*)table + table->offsetOfBuffer()), *(u32*)((u8*)table + table->offsetOfCapacity())))
+      if (!bucket.isEmpty() && !bucket.isDeleted()) visit(bucket.key());
   };
   constexpr auto IF_MADE = JSC::SubspaceAccess::Concurrently;
   each(heap.weakObjectRefSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (auto* target = target_of(static_cast<JSC::JSWeakObjectRef*>(cell))) visit(target); });
-  each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (!std::ranges::count(BRIDGE.own_tables, cell)) read_table(static_cast<JSC::JSWeakMap*>(cell), 2); });
-  each(heap.weakSetSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakSet*>(cell), 1); });
+  each(heap.weakMapSpace<IF_MADE>(), [&](JSC::JSCell* cell) { if (!std::ranges::count(BRIDGE.own_tables, cell)) read_table(static_cast<JSC::JSWeakMap*>(cell)); });
+  each(heap.weakSetSpace<IF_MADE>(), [&](JSC::JSCell* cell) { read_table(static_cast<JSC::JSWeakSet*>(cell)); });
   each(heap.finalizationRegistrySpace<IF_MADE>(), [&](JSC::JSCell* cell) {
     auto* registry = static_cast<JSC::JSFinalizationRegistry*>(cell);
     for (auto& entry : registry->liveRegistrations(Locker { cell->cellLock() }))
@@ -467,6 +470,19 @@ static i64 each_weak_key(auto visit, i64 most = MAX_WEAK_KEYS) {
       if (left--; entry.unregisterToken) visit(entry.unregisterToken);
   });
   return most - left;
+}
+u64 live_atoms(JSC::WeakBlock*);
+template<auto member> struct LiveAtoms { friend u64 live_atoms(JSC::WeakBlock* block) { return (block->*member)(); } };
+template struct LiveAtoms<&JSC::WeakBlock::liveAtoms>;
+// Whether native code has a JSC::Weak of it.
+static B has_weak_handle(JSObject* o) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
+  auto& set = o->cellContainer().weakSet();
+  // Another thread only takes empty blocks away.
+  if (LIKELY(!set.head())) return false;
+  Locker locker { set.weakBlockLock() };
+  for (auto* block = set.head(); block; block = block->next())
+    for (u64 left = live_atoms(block); left; left &= left - 1) if (((JSC::WeakImpl*)block)[std::countr_zero(left)].jsValue() == o) return true;
+  return false;
 }
 // If a URL and its query both have a copy, one is the `searchParams` of the other, and "times" leads back. Their changes are all told as the URL's.
 static JSObject* url_of_query(JSObject* query) { return uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->get(query).getObject(); }
@@ -1815,8 +1831,6 @@ BINDING(offered) { return (*Natives::Handles<Natives::Offer>::all().extract(ARGU
 BINDING(joinLoop) { return Natives::Guest::join(realm, ARGUMENT(0), ARGUMENT(1), ARGUMENT(2).isTrue()), JSC::jsUndefined(); }
 BINDING(addTask) { return Natives::Guest::addTask(realm, ARGUMENT(0), ARGUMENT(1).isTrue()), JSC::jsUndefined(); }
 BINDING(finishJobs) { return Natives::Guest::finishJobs(), JSC::jsUndefined(); }
-extern "C" void Bun__handleHandledPromise(Zig::GlobalObject*, JSC::JSPromise*);
-BINDING(reportHandler) { return Bun__handleHandledPromise(uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm), downcast<JSC::JSPromise>(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(reportRejections) { return uncheckedDowncast<Zig::GlobalObject>(BRIDGE.realm)->handleRejectedPromises(), JSC::jsUndefined(); }
 BINDING(isIdle) { return JSC::jsBoolean(Natives::Guest::isIdle()); }
 // Of a wrapper that has crossed only once. Otherwise null.
@@ -1918,7 +1932,7 @@ BINDING(addedKeys) {
   return JSC::constructArray(realm, (JSC::ArrayAllocationProfile*)nullptr, keys);
 }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
-// See "find_tied".
+// See Held.
 OUTLINE void expect_ties(void) {
   if (std::exchange(BRIDGE.may_tie, true)) return;
   if (!BRIDGE.keeps_wrappers) hold_all();
@@ -1998,14 +2012,7 @@ BINDING(forgetChange) {
   RETURN_IF_EXCEPTION(scope, {});
   return forget_change(JSC::asObject(ARGUMENT(0)), key), JSC::jsUndefined();
 }
-// Takes an object with a static id. False if that is no wrapper.
-BINDING(anchorWrapper) {
-  JSObject* o = JSC::asObject(ARGUMENT(0));
-  anchor_wrapper(o);
-  JSValue id = static_id(o);
-  auto found = id.isNumber() ? BRIDGE.anchored.find(table_key(id.asNumber())) : BRIDGE.anchored.end();
-  return JSC::jsBoolean(found != BRIDGE.anchored.end() && found->value.get() == o);
-}
+BINDING(anchorWrapper) { return anchor_wrapper(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
 BINDING(hasOtherCode) { return JSC::jsBoolean(BRIDGE.may_tie); }
 // Takes `own_tables`, which have to stay alive.
 BINDING(watchSources) {
@@ -2101,7 +2108,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   JSObject* binding = JSC::constructEmptyObject(realm);
 #define X(name) binding->putDirect(vm, JSC::Identifier::fromString(vm, #name ""_s), JSC::JSFunction::create(vm, realm, 0, #name ""_s, bound<Binding::name>, JSC::ImplementationVisibility::Private));
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(collect)
-  X(turns) X(finishJobs) X(reportRejections) X(reportHandler) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
+  X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)

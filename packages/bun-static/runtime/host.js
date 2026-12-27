@@ -972,14 +972,9 @@ function serveThen(o, name, id) {
     else o.$$copyId = numberOnly(id) | 0;
   }
   o.$$handled = handled;
-  if (!isJob) tell();
-  if (!__mentions.lateHandlers || !o.$$isOnlyListed) return;
-  o.$$isOnlyListed = false;
-  // The copy that has reported the rejection is gone, and this one cannot tell that the handler is late.
-  if (handled === true && id !== undefined) engine("reportHandler", name);
+  return void (isJob || tell());
 }
 function handleCopy(promise) {
-  if (__mentions.lateHandlers && promise.$$isOnlyListed) promise.$$handled = true;
   engine("handle", promise);
 }
 /** Whether the engine has got a copy of a pending promise. Only in a closed program does such a promise have a slot for its id. */
@@ -993,8 +988,6 @@ function giveRejections(list) {
     // A listener gets the copy, which comes back as this promise.
     if (__open || __mentions.unhandled) engine("list", promise);
     else engine("reject", rejectionOf(promise), (promise.$$handled = lastRejection = (lastRejection % MAX_ID) + 2));
-    // Unless it goes there again, the engine has it for nothing but that report.
-    if (__mentions.lateHandlers && promise.$$handled === 1) promise.$$isOnlyListed = true;
   }
 }
 /** A closed program does not show the promise to the engine. Its "$$handled" is the number of the copy then. */

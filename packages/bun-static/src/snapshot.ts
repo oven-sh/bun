@@ -207,7 +207,6 @@ const SPELLINGS = {
   keptArguments: /(return|=) arguments[;,]/,
   uncaught: /uncaughtException/i,
   unhandled: /unhandledRejection|\bModuleGraph\b/,
-  lateHandlers: /rejectionHandled/,
   emitterOptions:
     /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|\bsetMaxListeners\([^,)]+\)(?<!\.setMaxListeners\([^,)]+\))|(events|Emitter)\d*\.setMaxListeners|"warning"/,
   weak: MAKES_WEAK_REFERENCES,

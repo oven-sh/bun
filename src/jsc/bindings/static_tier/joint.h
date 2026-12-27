@@ -15,6 +15,8 @@
 NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
 
+// Which wrappers are tied. Each collection of the engine goes by this, joint or not. What is not listed here as replaceable stays, and "drop_wrappers" tests the rest.
+
 // Whether it has a field that a new handler would not get again. See Wrapper in engine.js.
 static B has_own_field(JSObject* handler) {
   static constexpr ASCIILiteral CACHES[] = { "shell"_s, "isClosure"_s, "remade"_s, "closed"_s, "trace"_s, "inspector"_s };
@@ -23,6 +25,44 @@ static B has_own_field(JSObject* handler) {
     if (std::ranges::none_of(CACHES, [&](auto name) { return WTF::equal(s->transitionPropertyName(), name); })) return true;
   }
   return false;
+}
+// Whether a new one could not take its place, even if it is no weak key.
+static B has_own_state(Wrapper& entry) {
+  JSObject* o = entry.object;
+  if (has_changed(o->structure())) return true;
+  // Each of these has a weak handle.
+  if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
+  if (has_weak_handle(o)) return true;
+  // Native code holds some callbacks weakly.
+  if (BRIDGE.keeps_wrappers && (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure())) return true;
+  if (JSObject* handler = handler_of(o)) return has_own_field(handler);
+  // The buffer of a detached one may not be the wrapper of the program's buffer.
+  if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
+  if (o->type() == JSC::JSPromiseType) return false;
+  if (o->type() == JSC::JSDateType) return may_be_ahead(o);
+  if (entry.round == BRIDGE.round) return true;
+  // It is not held, so only Bun's own code has seen it. That has handed back its changes to a pattern, a URL or a query.
+  return o->type() != JSC::ProxyObjectType && !uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o);
+}
+// Visits the entries of at least those that the collection could take, some of them twice.
+template<B is_in_collector> static void each_tied(B is_full, auto visit) {
+  auto tie = [&](JSC::JSCell* o) {
+    // It may be a likeness or a borrower.
+    JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined();
+    Wrapper* entry = id.isNumber() ? BRIDGE.wrappers.find(id.asNumber()) : nullptr;
+    // By the end of the turn, the program has forgotten what it has only shown.
+    if (entry && entry->object && (entry->id > 0 || entry->round == BRIDGE.round)) visit(*entry);
+  };
+  auto& heap = BRIDGE.realm->vm().heap;
+  i64 others = 0;
+  BRIDGE.wrappers.each_at_stake(is_full, [&](Wrapper& entry) {
+    if (is_in_collector && heap.isMarked(entry.object)) return;
+    if (has_own_state(entry)) tie(entry.object);
+    else others++;
+  });
+  // If there are too many keys to read for so few wrappers, those all count as keys.
+  i64 most = MAX_WEAK_KEYS + 8 * others;
+  if (others && each_weak_key<is_in_collector>(tie, most) > most) BRIDGE.wrappers.each_at_stake(is_full, [&](Wrapper& entry) { tie(entry.object); });
 }
 
 struct Joint final : JSC::HeapAnalyzer {
@@ -180,38 +220,11 @@ struct Joint final : JSC::HeapAnalyzer {
 
   // On the engine's stack
 
-  // Whether a new one could not take its place, even if it is no weak key.
-  static B has_own_state(JSObject* o) {
-    if (has_changed(o->structure())) return true;
-    JSObject* handler = handler_of(o);
-    if (handler && has_own_field(handler)) return true;
-    // Native code holds some callbacks weakly.
-    if (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return BRIDGE.keeps_wrappers;
-    // The buffer of a detached one may not be the wrapper of the program's buffer.
-    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
-    if (handler || o->type() == JSC::JSPromiseType) return false;
-    if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
-    return o->type() != JSC::JSDateType || may_be_ahead(o);
-  }
-  std::span<JSObject*> candidates(void) { return BRIDGE.held.all.mutableSubspan(extent & OLD_IN_ENGINE ? 0 : BRIDGE.held.old); }
-  // Sets "is_tied" of their entries.
-  WTF::Vector<Wrapper*> find_tied(void) {
-    WTF::Vector<Wrapper*> tied;
-    // It may be a likeness.
-    auto tie = [&](JSC::JSCell* o) {
-      if (JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined(); id.isNumber())
-        if (auto* entry = entry_of(id.asNumber()); entry && entry->object && !entry->is_tied) entry->is_tied = true, tied.append(entry);
-    };
-    auto all = candidates();
-    B ties_all = all.size() && each_weak_key(tie) > MAX_WEAK_KEYS;
-    for (u64 n = 0; n < all.size(); n++)
-      if (__builtin_prefetch(all[std::min(n + 8, all.size() - 1)]); ties_all || has_own_state(all[n])) tie(all[n]);
-    return tied;
-  }
   // Its frame has addresses, so it ends before the collection.
   NEVER_INLINE void let_go(void) {
     JSC::DeferGCForAWhile deferred(vm);
-    auto tied = find_tied();
+    WTF::Vector<Wrapper*> tied;
+    each_tied<false>(extent & OLD_IN_ENGINE, [&](Wrapper& entry) { if (!entry.is_tied) entry.is_tied = true, tied.append(&entry); });
     if (HAS_PARTS) views->reserveCapacity(pairs[WRAPPERS].all.size());
     pairs[WRAPPERS].all.removeAllMatching([&](Pair& pair) {
       // Until here, a collection that was under way could have taken the wrapper.
@@ -306,7 +319,7 @@ struct Joint final : JSC::HeapAnalyzer {
     for (Pair pair : pairs[HOSTS].all) hosts.slots[pair.id].object = pair.theirs, hosts.occupied[pair.id / Hosts::RUN] = true;
     for (Pair pair : pairs[HOSTS].all.subspan(0, pairs[HOSTS].open)) hosts.clear(pair.id);
     auto& held = BRIDGE.held.all;
-    held.shrink(held.size() - std::ranges::remove_if(candidates(), [&](JSObject* o) { return !vm.heap.isMarked(o); }).size());
+    held.shrink(held.size() - std::ranges::remove_if(held.mutableSubspan(extent & OLD_IN_ENGINE ? 0 : BRIDGE.held.old), [&](JSObject* o) { return !vm.heap.isMarked(o); }).size());
     for (u64 key : unanchored) if (auto* entry = entry_of(key - 1)) hold_wrapper(*entry);
   }
 
@@ -371,10 +384,21 @@ template<typename Visitor> void Held::mark(Visitor& visitor) {
   JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
   for (JSObject* o : all.subspan(from, to - from)) visitor.appendUnbarriered(o);
 }
+// Only a joint collection can tell whether their objects are alive. To any other they are roots, unless all are held anyway.
+template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
+  B is_full = heap->collectionScope() == JSC::CollectionScope::Full;
+  if (!std::same_as<Visitor, JSC::SlotVisitor> || !BRIDGE.wrappers.size() || BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
+  if (BRIDGE.joint && BRIDGE.joint->is_marking && (!is_full || BRIDGE.joint->extent & OLD_IN_ENGINE)) return;
+  JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
+  each_tied<true>(is_full, [&](Wrapper& entry) { visitor.appendUnbarriered(entry.object); });
+}
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
+  // This one comes last, when few wrappers are left unmarked.
+  heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stt"_s, "Static tier's tied wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark_tied(visitor); })),
+    JSC::ConstraintVolatility::SeldomGreyed, JSC::ConstraintConcurrency::Sequential));
 }
 void Held::didGarbageCollect(JSC::CollectionScope scope) {
   B is_full = scope == JSC::CollectionScope::Full;

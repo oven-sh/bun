@@ -360,6 +360,10 @@ To see Prettier's document for a snippet: `prettier --parser babel --debug-print
 - **`--debug-check`** is Prettier's flag: nothing is written, every file that passes is named, and one whose formatted text says something else is an error. Without it nothing is compared.
 - **Adding a feature** that another tool's config file turns on? Give it a flag and a key, and test it in `test/cli/format/bunfig.test.ts`.
 
+## `jsdoc`
+
+What oxfmt prints is kept, but for what means something else, and most of what changes the next time: `(A & B)[]` and `(keyof T)[]` get their parentheses, `2*3*4` and `__dirname` are no emphasis, and the description of every tag keeps its paragraphs and code. One thing that does change the next time is kept: as in oxfmt, the width of a comment is measured from the space before it in the source. A comment that is printed with another indentation, or that moves to a line of its own after a `return` or a `=`, can be wrapped again.
+
 ## `sortTailwindcss`
 
 oxfmt's option, which is made of `prettier-plugin-tailwindcss`: the classes of Tailwind CSS in a text are put in the order of their rules.

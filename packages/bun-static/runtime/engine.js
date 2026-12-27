@@ -710,7 +710,10 @@ function bridge(roots, units, open) {
   /** A request returns this, with a prototype in it, if the static objects on the way there lack the key. */
   const INHERITED = [null];
   const leave = what => ((INHERITED[0] = what), INHERITED);
-  /** bridge.h makes these, with `id`, `proxy`, `prototype` and `reparentings`. `closed` is the target, once it has a copy of every key. Static code may still delete one. */
+  /**
+   * bridge.h makes these, with `id`, `proxy`, `prototype` and `reparentings`. `closed` is the target, once it has a copy of every key. Static code may still delete one.
+   * With a field that `has_own_field` does not list as a cache, a wrapper stays as long as its object. What a cache hands out has to keep the wrapper itself.
+   */
   class Wrapper {
     length() {
       return setKnownLength(this.proxy, request(Op.GET, this.proxy, "length"));
@@ -847,7 +850,7 @@ function bridge(roots, units, open) {
       const flags = !d.enumerable | (d.writable ? 0 : 2) | (d.configurable ? 0 : 4);
       if (Object.keys(d).every(same)) return true;
       if (old?.writable && !old.configurable && this.flags(key) === EXPORT_FLAGS) return false;
-      if (this.isImplicit(key)) return Reflect.defineProperty(target, key, d);
+      if (this.isImplicit(key)) return ((this.hasOwnTarget = true), Reflect.defineProperty(target, key, d));
       if (!("value" in d) && old && "get" in old && same("get") && same("set"))
         request(Op.RESTRICT, this.proxy, keyOf(key), d.set ? flags & ~2 : flags);
       else if (!("value" in d)) {
@@ -865,7 +868,7 @@ function bridge(roots, units, open) {
       return d.configurable || Reflect.defineProperty(target, key, d);
     }
     deleteProperty(target, key) {
-      const flags = this.isImplicit(key) ? -1 : this.flags(key);
+      const flags = this.isImplicit(key) ? ((this.hasOwnTarget = true), -1) : this.flags(key);
       if (flags >= 0 && flags & 4) return false;
       if (flags >= 0) request(Op.DELETE, this.proxy, keyOf(key));
       return Reflect.deleteProperty(target, key);

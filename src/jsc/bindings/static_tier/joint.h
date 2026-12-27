@@ -15,6 +15,16 @@
 NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
 
+// Whether it has a field that a new handler would not get again. See Wrapper in engine.js.
+static B has_own_field(JSObject* handler) {
+  static constexpr ASCIILiteral CACHES[] = { "shell"_s, "isClosure"_s, "remade"_s, "closed"_s, "trace"_s, "inspector"_s };
+  for (auto* s = handler->structure(); s != BRIDGE.handler_structure; s = s->previousID()) {
+    if (!s || s->transitionKind() != JSC::TransitionKind::PropertyAddition) return true;
+    if (std::ranges::none_of(CACHES, [&](auto name) { return WTF::equal(s->transitionPropertyName(), name); })) return true;
+  }
+  return false;
+}
+
 struct Joint final : JSC::HeapAnalyzer {
   // An element of a table.
   struct Taken { R object; u32 at; };
@@ -176,9 +186,13 @@ struct Joint final : JSC::HeapAnalyzer {
   // Whether a new one could not take its place, even if it is no weak key.
   static B has_own_state(JSObject* o) {
     if (has_changed(o->structure())) return true;
+    JSObject* handler = handler_of(o);
+    if (handler && has_own_field(handler)) return true;
     // Native code holds some callbacks weakly.
     if (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return BRIDGE.keeps_wrappers;
-    if (handler_of(o) || JSC::isTypedArrayTypeIncludingDataView(o->type()) || o->type() == JSC::JSPromiseType) return false;
+    // The buffer of a detached one may not be the wrapper of the program's buffer.
+    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
+    if (handler || o->type() == JSC::JSPromiseType) return false;
     if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
     return o->type() != JSC::JSDateType || may_be_ahead(o);
   }
@@ -462,6 +476,21 @@ RARE void take_census(B is_on_engine) {
         if (auto* name = (char*)memmem(cell, page.size, "\xce\xcf\xc4\xc5" "1", 5)) dprintf(1, " %d", atoi(std::string(name + 5, 7).c_str()));
   });
   dprintf(1, "\n");
+}
+
+// For BUN_STATIC_DROP. Takes each wrapper that any collection could take here. No program may notice that.
+RARE UNSANITIZED void drop_wrappers(void) {
+  NO_ROOT u32 visits[1 << 14];
+  if (!is_connected() || has_finished || is_collecting || !BRIDGE.wrappers.size() || !can_engine_collect()) return;
+  auto& vm = BRIDGE.realm->vm();
+  B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
+  // The depth of the engine's stack tells its native callers apart. A recursion must not make ever new places.
+  u64 place = (u64)(is_on_engine ? __builtin_frame_address(0) : engineStack) % 61 + (vm.topCallFrame ? (u64)vm.topCallFrame->rawReturnPC() << 6 : 0);
+  each_return(6, [&](u32 pc, u64) { place = (place ^ pc) * 0x9e3779b97f4a7c15; }, is_on_engine ? (u64*)programStack + SAVED_FRAME : nullptr);
+  if (stress.below(++visits[place * 0x9e3779b97f4a7c15 >> 50]) >= stress.drops) return;
+  // First one such as the engine begins by itself.
+  if (is_on_engine && !BRIDGE.may_tie) scrub_stack(), vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+  collect_jointly(OLD_IN_ENGINE | SWEEPING, ON_REQUEST), BRIDGE.releases_left = INT64_MAX;
 }
 
 // For "tidyTables" in host.js. The last of the ids is 1, since only the compiler knows how an inferred Map keeps numbers.

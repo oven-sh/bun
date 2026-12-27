@@ -52,6 +52,35 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
   }, 600_000);
 });
 
+describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
+  "a lost wrapper does not show, --without %s",
+  without => {
+    test.concurrent.each(["joint/owners.mjs", "spelled/shown-methods.js"])(
+      "%s",
+      async name => {
+        using directory = tempDir("bun-static-joint", {});
+        async function run(cmd: string[], env = {}) {
+          await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+          return stdout;
+        }
+        const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, name)];
+        await run([bunExe(), cli, source, "-o", "main", "--check", "--without", without]);
+        // With these, shown-methods.js prints through the engine.
+        const args = ["2", "wild"];
+        const output = (env = {}) => run(["./main", ...args], { BUN_STATIC_STRESS: "0", ...env });
+        const expected = await output({ BUN_JSC_useGC: "0" });
+        if (name === "joint/owners.mjs") expect(expected).toContain("url.searchParams strong 2 true");
+        else expect(expected).toBe(await run([bunExe(), source, ...args]));
+        expect(await output({ COLLECTS: "jointly" })).toBe(expected);
+        expect(await output({ BUN_STATIC_DROP: name === "joint/owners.mjs" ? "1" : "100" })).toBe(expected);
+      },
+      600_000,
+    );
+  },
+);
+
 test.skipIf(!hasTier || isASAN)(
   "a chain is followed right after a heap snapshot",
   async () => {

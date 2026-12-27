@@ -9,6 +9,8 @@
   B is_on, has_fences;
   // The credit is for collections, in cells that they may look at.
   i64 seed, credit, moving_credit, effort;
+  // See "drop_wrappers".
+  u32 drops;
   u64 random;
   P holder;
   u16 visits[1 << 16];

@@ -328,12 +328,12 @@ function changesQuery(url, href) {
   if (url.$$query.$$isChanged && url !== renewedText) return true;
   return $c_url_part(hrefOf(url), SEARCH, 0, "") !== $c_url_part(textOnly(href), SEARCH, 0, "");
 }
-/** A reference would make a cycle. */
+/** The query keeps the URL, since only the copy of that leads to the query that a script may have taken from it. */
 function linkQuery(url) {
   "use reserve";
   "use shared";
   const id = url.$$query && exposedIds.get(url);
-  if (id) url.$$query.$$idOfURL = id;
+  if (id) [url.$$query.$$idOfURL, url.$$query.$$keptURL] = [id, url];
 }
 function sendChangedTexts(all) {
   "use reserve";

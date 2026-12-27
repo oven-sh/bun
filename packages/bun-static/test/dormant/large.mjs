@@ -1,7 +1,12 @@
 // What happens to dormant pages in a heap that is large, or near one of its ends.
 import assert from "node:assert";
+import { scrypt, scryptSync } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { promisify } from "node:util";
+import { pause } from "./inaccessible.mjs";
 import { asleep, check, resident, row, sleep } from "./resting.mjs";
+import { digest, thing } from "./things.mjs";
 
 /** Enough of it gets old for some full collections. */
 function churn(meanwhile) {
@@ -10,6 +15,12 @@ function churn(meanwhile) {
     recent[n % 50_000] = row(n);
     if (n % 10_000 === 0) meanwhile?.();
   }
+}
+
+/** Has malloc give the memory that would be left if all pages were awake. Each step of "r" is 4 MB. */
+function takeWhatIsLeft(derive) {
+  const r = Math.floor((process.env.BUN_STATIC_MEMORY_MB - resident() - asleep()) / 4);
+  return derive("", "", 1, { N: 2 ** 15, r, maxmem: 2 ** 30 });
 }
 
 const CASES = {
@@ -62,6 +73,35 @@ const CASES = {
       assert(resident() + 0.7 * asleep() < process.env.BUN_STATIC_MEMORY_MB);
       (globalThis.more = more).push(Array.from({ length: 1000 }, (_, n) => row(n)));
     }
+  },
+  async "count against the memory of other threads"() {
+    globalThis.unread = Array.from({ length: 600_000 }, (_, n) => row(n));
+    // Only those of a server ask for memory.
+    const server = createServer().listen(0, "127.0.0.1");
+    await sleep();
+    await takeWhatIsLeft(promisify(scrypt));
+    assert(asleep() < 1);
+    server.close();
+  },
+  async "wake in a collection that malloc starts"() {
+    const things = Array.from({ length: 20_000 }, thing);
+    const before = digest(things);
+    await sleep();
+    takeWhatIsLeft(scryptSync);
+    assert(asleep() < 1);
+    churn();
+    assert(digest(things) === before);
+  },
+  async "stay asleep in a lull"() {
+    await sleep();
+    // They have an eighth of the memory. That calls for a look at all of the heap after 11 seconds.
+    for (const end = performance.now() + 14_000; performance.now() < end; await pause()) assert(asleep() > 10);
+  },
+  async "give up the bytes of dead holders in a lull"() {
+    const holders = Array.from({ length: 20_000 }, (_, n) => ({ bytes: n % 200 ? null : Buffer.alloc(1 << 20, 1) }));
+    await sleep();
+    holders.length = 0;
+    for (const end = performance.now() + 20_000; resident() > 80; await pause()) assert(performance.now() < end);
   },
 };
 await CASES[process.argv[2]]();

@@ -12,6 +12,7 @@ class Secret {
   }
 }
 const notes = new WeakMap();
+let source;
 const list = items => ({
   change: () => (below(2) ? items.push(leaf()) : below(2) ? items.shift() : (items[below(items.length + 1)] = leaf())),
   read: () => items,
@@ -72,6 +73,33 @@ const KINDS = [
   () => {
     let [big, symbol, error] = [BigInt(below(1e6)) ** 9n, Symbol(word()), new Error(word())];
     return { change: () => big++, read: () => [String(big), symbol.description, error.message] };
+  },
+  () => {
+    const numbers = Array.from({ length: below(80) }, () => below(2 ** 23) * 512.5);
+    return { change: () => numbers.push(below(99) / 8), read: () => numbers };
+  },
+  () => {
+    // A collection may give these characters of their own. Other things have pieces of the same text.
+    const piece = () => (source = source && below(3) ? source : leaves(400).join()).substr(below(999), 300);
+    const pieces = [piece(), piece()];
+    return { change: () => (pieces[below(2)] = piece()), read: () => pieces };
+  },
+  () => {
+    // Only the promise leads to what waits for it, and to that leaf.
+    const REACTIONS = [
+      (promise, kept) => promise.then(value => [kept, value]),
+      (promise, kept) => promise.then(value => Promise.reject(value)).catch(value => [kept, value]),
+      (promise, kept) => Promise.all([kept, promise]),
+      (promise, kept) => Promise.allSettled([promise, promise.then(() => kept), promise.finally(() => kept)]),
+      async (promise, kept) => [kept, await promise],
+    ];
+    let resolve, result;
+    function change() {
+      resolve?.(leaf());
+      const promise = new Promise(done => (resolve = done));
+      REACTIONS[below(REACTIONS.length)](promise, leaf()).then(value => (result = value));
+    }
+    return (change(), { change, read: () => [result] });
   },
 ];
 export const thing = () => KINDS[below(KINDS.length)]();

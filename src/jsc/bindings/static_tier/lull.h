@@ -28,7 +28,8 @@ static i64 take_new_bytes(void) {
 }
 OUTLINE i64 until_look(void) {
   i64 more = take_new_bytes();
-  if (lull.size < all_memory() / 8) return lull.soon = lull.late = lull.most = 0, NO_LULL;
+  // A scout would wake all dormant pages, for the sake of memory that they do not have.
+  if (lull.size - Natives::Memory::dormantBytes < all_memory() / 8) return lull.soon = lull.late = lull.most = 0, NO_LULL;
   i64 now = Natives::Loop::coarseTime();
   if (std::exchange(lull.second, now >> 10) != now >> 10) lull.bytes = 0;
   lull.most = i64_max(lull.most, lull.bytes += more);

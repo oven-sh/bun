@@ -90,6 +90,10 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
     "wake at the end of the lower heap": { BUN_STATIC_LOWER_HEAP: "64" },
     "wake when the gap is closed": { BUN_STATIC_BYTES_INSIDE: "1" },
     "count against the memory": { BUN_STATIC_MEMORY_MB: "300" },
+    "count against the memory of other threads": { BUN_STATIC_MEMORY_MB: "300" },
+    "wake in a collection that malloc starts": { BUN_STATIC_MEMORY_MB: "300" },
+    "stay asleep in a lull": { BUN_STATIC_MEMORY_MB: "120" },
+    "give up the bytes of dead holders in a lull": { BUN_STATIC_MEMORY_MB: "500" },
   }))
     test(name, async () => {
       using cwd = tempDir("bun-static-dormant", {});

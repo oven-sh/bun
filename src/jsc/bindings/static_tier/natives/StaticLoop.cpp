@@ -1142,7 +1142,7 @@ void Memory::renewCreditOfThread(int64_t coming)
     int64_t all = recent += coming;
     // To make one for it would call malloc.
     auto* thread = loopOfEngine ? Thread::currentMayBeNull() : nullptr;
-    int64_t room = hasServed && !(thread && thread->gcThreadType() != GCThreadType::None) ? granted - ownBytes() - all : 0;
+    int64_t room = hasServed && !(thread && thread->gcThreadType() != GCThreadType::None) ? granted - ownBytes() - dormantBytes - all : 0;
     if (room < 0) {
         uint32_t end = (overdraft.round + 3) & ~1;
         if (!overdraft.bytes.exchange(all + 1) || !overdraft.isLoopAway) {

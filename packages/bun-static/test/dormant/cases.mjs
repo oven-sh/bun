@@ -127,6 +127,15 @@ const CASES = {
     churn();
     globalThis.unread = owners;
   },
+  async "stays asleep while other pieces of texts get their own characters"() {
+    const text = "abc".repeat(1000).toUpperCase();
+    const pieces = Array.from({ length: 600_000 }, (_, n) => text.substr(n % 1000, 300));
+    rows = [];
+    await sleep();
+    const others = Array.from({ length: 3000 }, (_, n) => (n + "x".repeat(100_000)).toUpperCase().slice(0, 300));
+    assert(resident() < 100 && others.every((it, n) => it === String(n).padEnd(300, "X")));
+    globalThis.unread = pieces;
+  },
   async "stays asleep through another rest"() {
     await sleep();
     await sleepAgain();

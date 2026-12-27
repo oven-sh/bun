@@ -993,21 +993,26 @@ function bridge(roots, units, open) {
     const data = !whole ? collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
     return ((lastTurn = binding.turns()), data || o);
   }
-  /** What "wholeOf" has found for the search for buffers. It holds until static code runs. */
+  /**
+   * What "wholeOf" has found for the search for buffers. It holds until static code runs.
+   * If there is a buffer, the serializer gets another root and does not ask, so this must not keep any data then.
+   */
   let searched;
   /** See BunStaticTierLikeness.h. */
   function wholeOf(o, isForSearch) {
-    const found = searched?.root === o && searched.turn === binding.turns() ? searched : copyToSerialize(o);
-    searched = isForSearch ? found : undefined;
+    if (o === environment) return o;
+    const found = searched?.id === handlerOf(o).id && searched.turn === binding.turns() ? searched : copyToSerialize(o);
+    searched = isForSearch && !found.hasViews ? found : undefined;
     return !found.copy ? o : isForSearch && !found.hasViews ? undefined : found.copy;
   }
   function copyToSerialize(root) {
     if (binding.turns() !== lastTurn) epoch++;
     const hasPlans = open?.postsMessages;
     // Only a plan leaves out what has been marked.
-    const mayBePlain = root !== environment && (hasPlans || !markAsUncloneable);
+    const mayBePlain = hasPlans || !markAsUncloneable;
     const whole = mayBePlain ? copyAtOnce(root, hasPlans ? Copy.SERIALIZED : Copy.SMALL_TREE) : undefined;
-    return { root, turn: (lastTurn = binding.turns()), copy: whole?.[0], hasViews: hasPlans && whole?.[1] };
+    lastTurn = binding.turns();
+    return { id: handlerOf(root).id, turn: lastTurn, copy: whole?.[0], hasViews: hasPlans && whole?.[1] };
   }
   function collectionOfData(o) {
     const kind = typeof o === "object" && (handlerOf(o).shell?.kind ?? request(Op.KIND, o));

@@ -47,6 +47,14 @@ describe.concurrent.skipIf(!hasTier)("what crosses the bridge in one piece", () 
     expect((await compare(name, mode)).length).toBeLessThan(most);
   });
 
+  test.each<Mode>(["open", "parts", "hosted"])("static methods are not passed over, %s", async mode => {
+    await compare("hooks.js", mode);
+  });
+
+  test.each<Mode>(["open", "parts"])("what has been serialized is freed, %s", async mode => {
+    await compare("freed.js", mode);
+  });
+
   test.each<[string, Mode]>([
     ["arguments.js", "closed"],
     ["arguments.js", "open"],

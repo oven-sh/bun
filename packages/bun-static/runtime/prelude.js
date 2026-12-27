@@ -2649,6 +2649,8 @@ function lengthToWrite(list) {
 }
 /** The id of the last element that the engine has left out of the text of its list. It is not asked about that one again. */
 let mixedId = 0;
+/** The engine is not told of that. See "lacksAddition" in open/objects.js. */
+const allHaveToJSON = () => __open && $c_dyn_flags(Object.prototype, "toJSON") >= 0;
 function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   "use shared";
   if (typeof x === "bigint") return throwTypeError("JSON.stringify cannot serialize BigInt.");
@@ -2662,7 +2664,7 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
   // See static_tier/plain.h. That only looks so deep.
-  const mayBePlain = $is(x, "host") && !replacer && !names && depth < 30000 && !gap.includes("\n");
+  const mayBePlain = $is(x, "host") && !replacer && !names && depth < 30000 && !gap.includes("\n") && !allHaveToJSON();
   if ($is(x, "host")) {
     const text =
       mayBePlain && idOf(x) !== mixedId

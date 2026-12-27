@@ -1242,6 +1242,8 @@ function newFromCopies(F, args) {
           ? Argument.RECORD
           : -1;
   if (first < 0 || args.length > 2 || !$is(first === Argument.BODY ? args[1] : args[0], "object")) return;
+  // That is no body, and its members are read.
+  if (__mentions.newRequest && F === Request && $is(args[0], "object")) return;
   const items = [];
   if (pushArgument(items, args[0], first) && (args.length < 2 || pushArgument(items, args[1], Argument.INIT)))
     return engine("newFromCopies", F, ...items);

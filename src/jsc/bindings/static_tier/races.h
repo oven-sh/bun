@@ -109,8 +109,8 @@ INLINE PatternAid* aid_of(P code) {
 }
 // Gives it an automaton with so much credit, or else clues. If it cannot, it returns as how many losses that counts.
 RARE u32 add_aid(P code, i64 credit) {
-  // See "Little memory" in DESIGN.md.
-  if (std::abs(known_level.left) < known_level.reserve) return 1;
+  // About what a graph touches.
+  if (!affords_aid(racing.graph ? 0 : 64 << 10)) return 1;
   if (!racing.graph && !(racing.graph = (PatternGraph*)map_spare_room(sizeof(PatternGraph)))) return 1;
   drop_aids([&](PatternAid& other) { return other.pattern == P_R(code) && other.serial != serial_of(code); });
   if ((!racing.free_aid && racing.aid_count == MAX_AIDS - 1) || (credit && automata_room && std::ranges::count(owners_of_blocks(), 0) < owners_of_blocks().size() / 8))
@@ -239,7 +239,7 @@ OUTLINE i64 re_sample(P code, P s, i64 from, i64 sticky, u32 matcher, B is_same_
   return pattern_gates->counts[gate] = DETOUR - (pattern_gates->first_aids[gate] ? 1 : SEARCHES_PER_SAMPLE << pause), at;
 }
 OUTLINE i64 re_without_clues(P code, P s, i64 from, i64 sticky, u32 matcher, PatternAid* aid) {
-  B is_same_text = (flatten(s), std::exchange(pattern_gates->text, s) == s);
+  B is_same_text = std::exchange(pattern_gates->text, s) == s;
   if (aid && (aid->is_used = true) && aid->clues.count && UNLIKELY(--aid->merit < 0) && !STRESSING) {
     watch_of(aid->pattern, aid->serial).clues.losses++, aid->clues = {};
     if (!aid->automaton) drop_aid(*aid);
@@ -267,7 +267,7 @@ INLINE i64 re_by_clues(P code, P s, i64 from, i64 sticky, u32 matcher, PatternAi
 }
 OUTLINE i64 re_note_text(P code, P s, i64 from, i64 sticky, u32 matcher, PatternAid& aid) {
   NotedText& noted = pattern_gates->noted;
-  if (flatten(s); !noted.is(s)) {
+  if (!noted.is(s)) {
     if (LEN(s) > MAX_NOTED_LENGTH || (aid.luck < 0 && ++aid.luck && !STRESSING)) return re_without_clues(code, s, from, sticky, matcher, &aid);
     i16& luck = pattern_gates->aids[std::exchange(racing.noter, &aid - pattern_gates->aids)].luck;
     if ((luck = i64_min((i64)luck + std::exchange(racing.spared, 0) - 2 - noted.length / 64, 256)) < 0) luck = -64;
@@ -275,11 +275,14 @@ OUTLINE i64 re_note_text(P code, P s, i64 from, i64 sticky, u32 matcher, Pattern
   }
   return re_by_clues(code, s, from, sticky, matcher, aid);
 }
+// A collection may drop any aid. So this comes first: with a flat text, a search only collects under stress, where nothing uses an aid after backtracking.
+OUTLINE i64 re_detour_for_rope(P code, P s, i64 from, i64 sticky, u32 matcher) { return flatten_first(s), re_detour(code, s, from, sticky, matcher); }
 OUTLINE i64 re_detour(P code, P s, i64 from, i64 sticky, u32 matcher) {
+  if (UNLIKELY(is_rope(s))) return re_detour_for_rope(code, s, from, sticky, matcher);
   PatternAid* aid = aid_of(code);
   if (u64 gate = gate_of(P_R(code)); aid || pattern_gates->first_aids[gate]) pattern_gates->counts[gate] = DETOUR - 1;
   if (!aid || !aid->clues.count) return re_without_clues(code, s, from, sticky, matcher, aid);
-  if (UNLIKELY(is_rope(s) || IS_WIDE(s) || !pattern_gates->noted.is(s))) return re_note_text(code, s, from, sticky, matcher, *aid);
+  if (UNLIKELY(IS_WIDE(s) || !pattern_gates->noted.is(s))) return re_note_text(code, s, from, sticky, matcher, *aid);
   return re_by_clues(code, s, from, sticky, matcher, *aid);
 }
 static i64 re_search(P code, P s, i64 from, i64 sticky) {

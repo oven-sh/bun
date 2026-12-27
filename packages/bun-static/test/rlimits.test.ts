@@ -96,6 +96,9 @@ const AT_THE_END = `
 const WITH_ROPES = `
   function main(name, state, size) {
     const text = "x".repeat(size), rope = text + size + "y", ballast = [], kept = [];
+    // This one gets an automaton.
+    const busy = /^x|(.*)(.+)(.?)=$/;
+    for (let n = 0; n < 3000 && name === "automaton"; n++) if (busy.test("a=b ".repeat(9) + n)) return false;
     for (const megabytes of [16, 2])
       try {
         while (true) ballast.push(new Uint8Array(megabytes << 20));
@@ -108,6 +111,7 @@ const WITH_ROPES = `
         case "code": return rope.charCodeAt(n) === 120;
         case "slice": return rope.slice(size - 999 + n).endsWith(size + "y");
         case "pattern": return /^x/.test(rope);
+        case "automaton": return busy.test(rope);
         case "split": return rope.split("y").length === 2;
         case "unread": return kept.push(text + n + text, rope + n) > 0;
       }
@@ -256,7 +260,7 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a rope in a ful
   afterAll(() => cwd[Symbol.dispose]());
 
   test.concurrent.each([
-    ...["find", "same", "code", "slice", "pattern", "split"].map(name => name + " garbage"),
+    ...["find", "same", "code", "slice", "pattern", "automaton", "split"].map(name => name + " garbage"),
     ...["find", "same", "code", "slice", "unread"].map(name => name + " live"),
   ])("%s", async steps => expect(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
 });

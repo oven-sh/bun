@@ -30,7 +30,7 @@ use bun_io::{IoEvent, Owner, PollTag};
 use bun_core::Timespec;
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as EventLoopTimerTag};
 
-use bun_jsc::event_loop::{EventLoop, QueuedImmediate, Stopped};
+use bun_jsc::event_loop::{EmptyTask, EventLoop, QueuedImmediate, Stopped};
 use bun_jsc::task::report_error_or_terminate;
 use bun_jsc::virtual_machine::{
     DeadContextStopAgain, GraphContextStopAgain, GraphContextStopAndFree, VirtualMachine,
@@ -387,6 +387,7 @@ pub(crate) fn run_task(
         }
         task_tag::DeadContextStopAgain => DeadContextStopAgain::run(vm),
         task_tag::DomContext => payload!(task, DomContextTask).run(global)?,
+        task_tag::EmptyTask => {}
         task_tag::AbortSteps => payload!(task, AbortStepsTask).run(global)?,
         task_tag::GraphContextStopAndFree => {
             let context = payload!(task, GraphContextStopAndFree);
@@ -719,7 +720,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 86,
+    task_tag::COUNT == 87,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1517,6 +1518,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::GraphContextStopAgain => release!(GraphContextStopAgain),
         task_tag::DeadContextStopAgain => release!(DeadContextStopAgain),
         task_tag::DomContext => release!(DomContextTask),
+        task_tag::EmptyTask => release!(EmptyTask),
         task_tag::AbortSteps => release!(AbortStepsTask),
         task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
         task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),

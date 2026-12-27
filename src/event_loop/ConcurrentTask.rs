@@ -77,6 +77,7 @@ pub mod task_tag {
         GraphContextStopAndFree,
         DeadContextStopAgain,
         DomContext,
+        EmptyTask,
         H2HeldInput,              // bun_runtime::api::H2FrameParser
         HandledPromise,
         HotReloadTask,

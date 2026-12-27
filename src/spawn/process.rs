@@ -934,7 +934,7 @@ pub mod waiter_thread_posix {
     /// Posted to the JS event loop from the waiter thread in place of the event of a pidfd.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub struct ZombieTask<T: ProcessLike> {
-        zombie: Option<Zombie>,
+        zombie: Zombie,
         subprocess: RefPtr<T>,
     }
 
@@ -949,18 +949,10 @@ pub mod waiter_thread_posix {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     impl<T: ProcessLike> ZombieTask<T> {
-        pub fn run_from_js_thread(mut self: Box<Self>) {
-            let Some(zombie) = self.zombie.take() else {
-                return;
-            };
-            let subprocess = self.subprocess.clone();
-            // Once more with nothing to do, so that a `tick()` follows. It reports what the exit handlers reject.
-            if let OwnerLoop::Js { owner, .. } = subprocess.event_loop() {
-                owner.enqueue_task(bun_event_loop::Task::from_boxed(self));
-            }
+        pub fn run_from_js_thread(self) {
             let mut rusage = rusage_zeroed();
-            let result = zombie.reap(&mut rusage);
-            T::on_wait_pid_from_waiter_thread(subprocess, &result, &mut rusage);
+            let result = self.zombie.reap(&mut rusage);
+            T::on_wait_pid_from_waiter_thread(self.subprocess, &result, &mut rusage);
         }
     }
 
@@ -1071,7 +1063,7 @@ pub mod waiter_thread_posix {
                     {
                         if is_zombie {
                             std::sync::Arc::clone(poster).post_boxed(Box::new(ZombieTask {
-                                zombie: Some(Zombie(pid)),
+                                zombie: Zombie(pid),
                                 subprocess: active.remove(i),
                             }));
                         } else {

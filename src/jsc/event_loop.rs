@@ -120,6 +120,19 @@ pub struct EventLoop {
     pub(crate) signal_handler: Cell<Option<&'static PosixSignalHandle>>,
 }
 
+/// Has a `tick()` follow the tasks that ran after a poll. It reports what they reject.
+pub struct EmptyTask;
+
+impl bun_event_loop::Taskable for EmptyTask {
+    const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::EmptyTask;
+    type Payload = ();
+    fn release_unrun((): ()) {}
+    /// Runs nothing.
+    fn context((): &()) -> bun_event_loop::ContextId {
+        bun_event_loop::ContextId::NONE
+    }
+}
+
 impl EventLoop {
     /// `vm` owns the result.
     pub(crate) fn new(vm: NonNull<VirtualMachine>, uws_loop: &'static uws::Loop) -> Self {
@@ -1045,6 +1058,7 @@ impl EventLoop {
     fn poll_ahead_of_tasks(&self) {
         self.take_after_poll_tasks();
         self.uws_loop.tick_without_idle();
+        self.enqueue_task(Task::new::<EmptyTask>(()));
         while let Some(task) = self.next_after_poll_task() {
             __bun_run_task_after_poll(task, self, self.vm_ref());
         }

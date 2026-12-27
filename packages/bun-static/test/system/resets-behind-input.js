@@ -123,6 +123,24 @@ for (const [kind, input] of Object.entries({
 }
 
 {
+  // Half a body has no end, also if the listener of its error comes late.
+  const [server, seen] = [http2.createServer(), []];
+  server.on("stream", stream => {
+    follow(stream.resume(), "stream", seen, "end", "close");
+    stream.session.on("error", () => follow(stream, "stream", seen, "error"));
+    (stream.respond(), stream.end("answer"));
+  });
+  const [session, [client, reset]] = await Promise.all([event(server, "session"), connect(server)]);
+  const closed = follow(session, "session", seen, "error");
+  client.write(Buffer.from([...REQUEST.subarray(0, 33), ...frame(4, 1, 0)]));
+  let size = 0;
+  await new Promise(resolve => client.on("data", bytes => (size += bytes.length) >= 18 && setImmediate(resolve)));
+  (client.write(Buffer.from([...PING, ...POST, ...frame(0, 0, 1, 97), ...frame(8, 0, 0, 0, 0, 0, 0)])), reset());
+  await closed;
+  (server.close(), log("late listener", seen));
+}
+
+{
   // The write fails before the input seems to end.
   const [server, seen] = [tls.createServer({ key, cert: leaf }), []];
   const [served, [client, reset]] = await Promise.all([event(server, "secureConnection"), connect(server, true)]);

@@ -34,6 +34,13 @@ const latin1 = text => Buffer.from(text, "latin1");
 const withLength = text => String.fromCharCode(text.length >> 8, text.length & 255) + text;
 const afterJobs = f => queueMicrotask(() => process.nextTick(f));
 const releaser = id => () => $sys.h2Free(id);
+/** Its client has gone. The stream gets the error of the session only while its input arrives or is read, and never throws it. */
+function prepareForError(stream) {
+  if (stream.destroyed) return;
+  const listens = stream.listenerCount("error");
+  if (!stream._readableState.ended) listens || stream.on("error", () => {});
+  else if (!listens || stream.readableFlowing === null || stream.readableEnded) stream.destroy();
+}
 function checkId(id, name) {
   if (Number.isInteger(id)) return;
   const { codedError } = require("./errors");
@@ -172,17 +179,11 @@ class H2FrameParser {
     if (typeof callback === "function") this.#call(callback);
   }
   #fail(code, debug) {
-    this.#tellError(code, this.#run(DESCRIBE)[1], debug && latin1(debug), this.#hasRejectedSend);
+    this.#tellError(code, this.#run(DESCRIBE)[1], debug && latin1(debug));
   }
-  /** If the client has gone, a stream gets the error only while its input arrives or is read. "wasGone" is whether that is no news. */
-  #tellError(code, lastId, debug, wasGone) {
-    const keepsError = stream =>
-      stream.listenerCount("error")
-        ? !stream._readableState.ended || (stream.readableFlowing !== null && !stream.readableEnded)
-        : !stream._readableState.ended && !wasGone;
+  #tellError(code, lastId, debug) {
     this.#tell(session => {
-      if (this.#isServer && code < 0 && this.isPeerGone())
-        this.forEachStream(stream => keepsError(stream) || stream.destroyed || stream.destroy());
+      if (this.#isServer && code < 0 && this.isPeerGone()) this.forEachStream(prepareForError);
       this.#handlers.error(session, code, lastId, debug);
     });
   }
@@ -698,10 +699,9 @@ class H2FrameParser {
     const handlers = this.#handlers;
     switch (event) {
       case ON_ERROR:
-        const wasGone = this.#hasRejectedSend;
         // Bun has sent what precedes the GOAWAY by now, which may find the client gone.
         if (this.#isServer && this.#isDirect && this.#run(OUTPUT_SIZE) > EMPTY_GO_AWAY + (x?.length ?? 0)) this.#send();
-        return (a && this.#tellError(a, b, x, wasGone), this.#tell(handlers.end, b, x));
+        return (a && this.#tellError(a, b, x), this.#tell(handlers.end, b, x));
       case ON_INVALID_FRAMES:
         return this.#fail("ERR_HTTP2_TOO_MANY_INVALID_FRAMES");
       case ON_LOCAL_SETTINGS:

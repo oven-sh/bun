@@ -232,6 +232,12 @@ fn set_pathname(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
 
 type Params<'a> = JsWrapper<'a, URLSearchParams>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sets {
+    Query,
+    OtherPart,
+}
+
 #[inline]
 fn changed_params<'a>(url: This<'a>, heap: &JsHeap<'a>) -> Option<Params<'a>> {
     js_URL::search_params(url, heap).filter(|it| it.payload_guard().has_changed.get())
@@ -287,8 +293,14 @@ impl DOMURL {
         this: This<'a>,
         heap: &JsHeap<'a>,
         url: Parsed,
+        sets: Sets,
     ) -> JsResult<core::result::Result<(), AllocError>> {
-        let params = js_URL::search_params(this, heap);
+        // No pairs: the last parse may have failed. A host can move the query: https://github.com/oven-sh/WebKit/pull/724
+        let params = js_URL::search_params(this, heap).filter(|it| {
+            sets == Sets::Query
+                || it.payload_guard().get_size() == 0
+                || !search(&url).eq_code_units(search(&self.url.borrow()))
+        });
         let (pairs, result) = params
             .map(|it| it.payload_guard().set_search(it, search(&url)))
             .unzip();
@@ -306,6 +318,7 @@ impl DOMURL {
         this: This<'a>,
         heap: &JsHeap<'a>,
         value: Text<'a>,
+        sets: Sets,
         change: impl FnOnce(&mut Parsed, EncodedSlice<'_>) -> bool,
     ) -> Result<'a, ()> {
         let value = value.resolve(heap)?;
@@ -315,7 +328,7 @@ impl DOMURL {
         if change(&mut url, value.to_encoded_slice())
             && let Some(url) = parse_alone(url.string())
         {
-            let _ = self.replace(this, heap, url)?;
+            let _ = self.replace(this, heap, url, sets)?;
         }
         Ok(outdated.map_or(Ok(()), |it| heap.release(it))?)
     }
@@ -432,7 +445,9 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        let result = parse(heap, value, None, |url| self.replace(this, heap, url))?;
+        let result = parse(heap, value, None, |url| {
+            self.replace(this, heap, url, Sets::Query)
+        })?;
         Ok(result.ok_or_else(|| invalid_url(heap, value, None))???)
     }
 
@@ -454,7 +469,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::OtherPart, |url, value| {
             url.set_protocol(value);
             true
         })
@@ -474,7 +489,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::OtherPart, |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -497,7 +512,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::OtherPart, |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -516,7 +531,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, set_host_and_port)
+        self.change(this, heap, value, Sets::OtherPart, set_host_and_port)
     }
 
     pub(crate) fn get_hostname<'a>(
@@ -533,7 +548,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, Parsed::set_host)
+        self.change(this, heap, value, Sets::OtherPart, Parsed::set_host)
     }
 
     pub(crate) fn get_port<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -546,7 +561,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::OtherPart, |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -568,7 +583,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, set_pathname)
+        self.change(this, heap, value, Sets::OtherPart, set_pathname)
     }
 
     pub(crate) fn get_hash<'a>(&self, this: This<'a>, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -581,7 +596,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::OtherPart, |url, value| {
             if value.len == 0 {
                 url.remove_fragment_identifier();
             } else {
@@ -602,7 +617,7 @@ impl DOMURL {
         value: Text<'a>,
     ) -> Result<'a, ()> {
         let mut result = Ok(());
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, Sets::Query, |url, value| {
             if value.len == 0 {
                 url.remove_query();
             } else if !value.contains_ascii(b'#') {

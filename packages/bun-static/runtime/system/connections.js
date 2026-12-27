@@ -576,7 +576,7 @@ class NodeHTTPServerSocket {
     const [handle, channel] = [this.#handle, this.#channel];
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();
-    [handle.channel, channel.owner, this.#socket.drainsOnReset] = [channel, handle, true];
+    [handle.channel, channel.owner, this.#socket.drainsOnReset, handle.hasLeftHttp] = [channel, handle, true, true];
     (channel.pause(false), channel.pause(!!(this.#pauses & FOR_SOCKET)), channel.hold(handle.isHeld));
     this.#duplex = this.#current = this.#reader = null;
     return true;

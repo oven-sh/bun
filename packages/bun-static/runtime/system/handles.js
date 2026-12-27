@@ -23,6 +23,7 @@ class Handle {
   isOpen = false;
   isWriting = false;
   isWriteOnly = false;
+  hasLeftHttp = false;
   /** The handle of TLS that has taken over the channel. A RawHandle of adoption.js has itself. */
   above = undefined;
   /** The session of HTTP/2 that takes the input in the place of the handlers. */
@@ -264,6 +265,7 @@ $provide("socket_body.bind.ts:releaseHeldFlight", handle => {
   if (top && channels().has(top, "onDestroy")) top.onDestroy();
 });
 $provide("socket_body.bind.ts:firstFlightBeforeFin", nothing);
+$provide("socket_body.bind.ts:hangupClosesUnsent", nothing);
 $provide("node_http_binding.bind.ts:httpConnectionOf", handle =>
   handle?.channel?.isHttp ? handle.channel : undefined,
 );

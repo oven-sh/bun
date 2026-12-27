@@ -293,6 +293,7 @@ const upgradeDuplexToTLS = $bindgen("socket_body.bind.ts", "upgradeDuplexToTLS")
 // tls.connect({ socket }) upgrade: hostname policy stays with this JS layer.
 const upgradeTLSDeferred = $bindgen("socket_body.bind.ts", "upgradeTLSDeferred");
 const checkServerIdentityInHandshake = $bindgen("socket_body.bind.ts", "checkServerIdentityInHandshake");
+const hangupClosesUnsent = $bindgen("socket_body.bind.ts", "hangupClosesUnsent");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
@@ -543,6 +544,7 @@ function attachTLSEngine(self, connection, options) {
 const forStaticTier = {
   closeWithTLSSocket,
   getBytesRead,
+  hangupClosesUnsent,
   kStaticIsUntimed,
   releaseHeldFlight,
   writeRaw: (handle, bytes) => handle.$write(bytes, "buffer"),

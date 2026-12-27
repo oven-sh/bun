@@ -757,6 +757,8 @@ struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_dec
 struct us_socket_t *us_socket_close_lingering(us_socket_r s) nonnull_fn_decl;
 /* The owner queued the end of the stream and calls us_socket_close_lingering once it is sent. Closing the group before that resets the connection. */
 void us_socket_set_owner_holds_tail(us_socket_r s) nonnull_fn_decl;
+/* A hangup that leaves bytes unsent closes the socket even while it is paused. */
+void us_socket_set_hangup_closes_unsent(us_socket_r s) nonnull_fn_decl;
 
 int us_socket_local_port(us_socket_r s) nonnull_fn_decl;
 int us_socket_remote_port(us_socket_r s) nonnull_fn_decl;

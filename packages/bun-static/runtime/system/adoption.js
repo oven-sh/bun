@@ -91,6 +91,7 @@ function give(plain, own, forStaticTier) {
   channel.forget();
   $sys.forgetDescriptor(fd);
   [plain.channel, plain.isOpen] = [undefined, false];
+  if (plain.hasLeftHttp) engine.hangupClosesUnsent(own);
   if (isDelayed) own.setNoDelay(false);
   if (channel.wantsEnd) own.shutdown();
   if (!plain.isHeld) own.unref();

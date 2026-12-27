@@ -621,6 +621,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         }
     }
 
+    /// See `hangup_closes_unsent` of `us_socket_t`.
+    pub fn set_hangup_closes_unsent(&self) {
+        if let InternalSocket::Connected(s) = self.socket {
+            s.set_hangup_closes_unsent();
+        }
+    }
+
     /// A shutdown before the first handshake step sends its FIN after that step.
     pub fn set_first_flight_before_fin(&self) {
         if let InternalSocket::Connected(s) = self.socket {

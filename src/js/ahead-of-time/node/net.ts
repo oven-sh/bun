@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 38da0f660e33691dfcf9046cbb99c0285b35fc3fa58db803fb4cf6cda7ada3cf.
+// Written against that file with the SHA-256 eb5208650f4ed5e6ca10667403230171dc39a6c991b5c175ff624c122027d783.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -645,6 +645,7 @@ const checkServerIdentityInHandshake: (socket: SocketHandle, inHandshake: boolea
   "socket_body.bind.ts",
   "checkServerIdentityInHandshake",
 );
+const hangupClosesUnsent: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "hangupClosesUnsent");
 // destroy() in the handshake callback: drops the handshake flight that the native layer holds.
 const releaseHeldFlight: (socket: SocketHandle) => void = $bindgen("socket_body.bind.ts", "releaseHeldFlight");
 const usePsk: (socket: SocketHandle, identityHint: string) => boolean = $bindgen("socket_body.bind.ts", "usePsk");
@@ -910,6 +911,7 @@ function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: 
 const forStaticTier = {
   closeWithTLSSocket,
   getBytesRead,
+  hangupClosesUnsent,
   kStaticIsUntimed,
   releaseHeldFlight,
   writeRaw: (handle: any, bytes: Uint8Array) => handle.$write(bytes, "buffer"),

@@ -721,15 +721,21 @@ void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long l
 static struct {
     struct us_loop_t *_Atomic loops[2];
     void (*before_input)(struct us_poll_t *);
+    int (*has_work)(struct us_poll_t *);
 } doorman;
 
-void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *)) {
+void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *), int (*has_work)(struct us_poll_t *)) {
     doorman.before_input = before_input;
+    doorman.has_work = has_work;
     doorman.loops[doorman.loops[0] && doorman.loops[0] != loop] = loop;
 }
 
+__attribute__((always_inline)) static inline int has_doorman(struct us_loop_t *loop) {
+    return UNLIKELY(doorman.loops[0] != NULL) && (loop == doorman.loops[0] || loop == doorman.loops[1]);
+}
+
 __attribute__((always_inline)) void us_internal_before_input(struct us_loop_t *loop, struct us_poll_t *p) {
-    if (UNLIKELY(doorman.loops[0] != NULL) && (loop == doorman.loops[0] || loop == doorman.loops[1])) doorman.before_input(p);
+    if (has_doorman(loop)) doorman.before_input(p);
 }
 
 int us_loop_watch_guest(int fd) {
@@ -1203,6 +1209,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             !us_socket_is_closed(s) && !s->flags.is_paused
                         ) {
                             repeat_recv_count++;
+#ifdef LIBUS_USE_EPOLL
+                            if (has_doorman(loop) && doorman.has_work(&s->p)) break;
+#endif
 
                             // When not hung up, read a limited number of times: a peer that refills the receive buffer
                             // during on_data keeps every read full, and timers only run once we return to the loop.

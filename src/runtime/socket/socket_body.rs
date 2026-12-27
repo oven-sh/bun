@@ -3855,6 +3855,13 @@ pub(crate) fn first_flight_before_fin(socket: SocketHandle<'_>) {
     }
 }
 
+/// For a connection that a server of HTTP in the static tier has had. uWS sets this on its own.
+pub(crate) fn hangup_closes_unsent(socket: SocketHandle<'_>) {
+    if let SocketHandle::Tcp(this) = socket {
+        this.socket.get().set_hangup_closes_unsent();
+    }
+}
+
 /// node:tls with a `pskCallback`, from the `open` handler. False if the hint is refused.
 pub(crate) fn use_psk(socket: SocketHandle<'_>, identity_hint: &[u8]) -> bool {
     let SocketHandle::Tls(this) = socket else {

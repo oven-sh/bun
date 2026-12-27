@@ -109,10 +109,6 @@ pub trait Transport {
     fn write_runs_js(&self) -> bool {
         false
     }
-    /// See [`NewSocketHandler::ssl_spill_pending`]. True owes the owner one `on_writable`.
-    fn has_unsent_records(&self) -> bool {
-        false
-    }
 }
 
 // Variant + pointer-identity equality.
@@ -288,7 +284,6 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(s, IS_SSL);
         }
         self.ssl_spill_len() > 0
-            || matches!(self.socket, InternalSocket::Transport(t) if t.get().has_unsent_records())
     }
 
     /// How many bytes of sealed TLS records wait in user space for the kernel.
@@ -623,6 +618,13 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
     pub fn set_owner_holds_tail(&self) {
         if let InternalSocket::Connected(s) = self.socket {
             s.set_owner_holds_tail();
+        }
+    }
+
+    /// See `hangup_closes_unsent` of `us_socket_t`.
+    pub fn set_hangup_closes_unsent(&self) {
+        if let InternalSocket::Connected(s) = self.socket {
+            s.set_hangup_closes_unsent();
         }
     }
 

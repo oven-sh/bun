@@ -89,16 +89,7 @@ pub(crate) struct UpgradedDuplex {
     paused_origin: Cell<bool>,
     /// Data was written after the peer's close_notify, so a reader waits for ours.
     answered_after_end: Cell<bool>,
-    /// Caches [`Self::origin_is_static_socket`].
-    is_static_socket: Cell<Option<bool>>,
-    /// It is one, and the kernel has not taken all of its last write.
-    origin_is_full: Cell<bool>,
-    /// The origin has unsent bytes, and calls the data listener with null once they are gone.
-    waits_for_room: Cell<bool>,
 }
-
-/// A socket of the static tier has the backpressure of its descriptor: see transports.js in packages/bun-static.
-const STATIC_WRITE: &str = "::bunStaticWrite::";
 
 /// Server-side peer-certificate policy for a duplex TLS upgrade, resolved in
 /// `UpgradeOptions::server_verify` and applied via `SSLWrapper::set_server_verify`.
@@ -318,15 +309,7 @@ impl UpgradedDuplex {
             }
         }
 
-        let is_static_write = match self.origin_is_static_socket(duplex) {
-            Ok(is_one) => is_one && data.is_some(),
-            Err(err) => return self.on_error(global.take_error(err)),
-        };
-        let name = match data {
-            Some(_) if is_static_write => STATIC_WRITE,
-            Some(_) => "write",
-            None => "end",
-        };
+        let name = if data.is_some() { "write" } else { "end" };
         let write_or_end = match duplex.get(&global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
@@ -346,11 +329,8 @@ impl UpgradedDuplex {
             };
             buffer.ensure_still_alive();
 
-            match write_or_end.call(&global, duplex, &[buffer]) {
-                Ok(is_sent) => self
-                    .origin_is_full
-                    .set(is_static_write && is_sent == JSValue::FALSE),
-                Err(err) => self.on_error(global.take_error(err)),
+            if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
+                self.on_error(global.take_error(err));
             }
         } else {
             if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
@@ -375,49 +355,6 @@ impl UpgradedDuplex {
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
         self.call_write_or_end(Some(encoded_data));
-    }
-
-    fn origin_is_static_socket(&self, origin: JSValue) -> JsResult<bool> {
-        if let Some(known) = self.is_static_socket.get() {
-            return Ok(known);
-        }
-        let is_one = bun_jsc::event_loop::Bun__StaticTier__isRunning()
-            && origin.is_static_tier_wrapper()
-            && origin
-                .get(&self.global, STATIC_WRITE)?
-                .is_some_and(|write| write.is_callable());
-        self.is_static_socket.set(Some(is_one));
-        Ok(is_one)
-    }
-
-    fn ask_for_room(&self) {
-        let origin = self.origin.get();
-        if self.waits_for_room.get() || origin.is_empty() {
-            return;
-        }
-        let global = self.global;
-        let listeners = [self.on_data_callback.get(), self.on_end_callback.get()];
-        let answer = match origin.get(&global, "::bunStaticWaitForRoom::") {
-            Ok(Some(wait)) if wait.is_callable() => wait.call(&global, origin, &listeners),
-            Ok(_) => return,
-            Err(err) => Err(err),
-        };
-        match answer {
-            Ok(waits) => self.waits_for_room.set(waits == JSValue::TRUE),
-            Err(err) => self.on_error(global.take_error(err)),
-        }
-    }
-
-    fn on_room(&self) {
-        if !self.waits_for_room.replace(false) || self.is_shutdown() {
-            return;
-        }
-        // A peer that reads on after its FIN waits for our close_notify.
-        match Self::transport_got_eof(self.origin.get(), &self.global) {
-            Ok(got_eof) => self.answered_after_end.update(|was| was || got_eof),
-            Err(err) => return self.on_error(self.global.take_error(err)),
-        }
-        TLSSocket::dispatch_writable(self.listener());
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -557,9 +494,6 @@ impl UpgradedDuplex {
             pending_shutdown: Cell::new(false),
             paused_origin: Cell::new(false),
             answered_after_end: Cell::new(false),
-            is_static_socket: Cell::new(None),
-            origin_is_full: Cell::new(false),
-            waits_for_room: Cell::new(false),
         }));
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the ref it was made with.
@@ -667,13 +601,7 @@ impl Transport for UpgradedDuplex {
         if w.flags.received_ssl_shutdown() {
             self.answered_after_end.set(true);
         }
-        if self.waits_for_room.get() {
-            return (0, 0);
-        }
         let written = w.write_data(&mut &*self, data).unwrap_or(0);
-        if written > 0 && self.origin_is_full.get() {
-            self.ask_for_room();
-        }
         (i32::try_from(written).expect("int cast"), 0)
     }
 
@@ -744,10 +672,6 @@ impl Transport for UpgradedDuplex {
     fn write_runs_js(&self) -> bool {
         true
     }
-
-    fn has_unsent_records(&self) -> bool {
-        self.waits_for_room.get()
-    }
 }
 
 impl Drop for UpgradedDuplex {
@@ -811,7 +735,7 @@ pub(crate) fn on_received_data<'a>(
         let _keep_alive = this.keep_alive();
         if !this.origin.get().is_empty() {
             match data {
-                DuplexChunk::None => this.on_room(),
+                DuplexChunk::None => {}
                 // The bytes are copied before a handler of the socket runs.
                 DuplexChunk::Bytes(buffer) => buffer.with_bytes(&cx.heap, |payload| {
                     this.on_internal_receive_data(payload);

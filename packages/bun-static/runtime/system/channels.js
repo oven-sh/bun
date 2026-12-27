@@ -257,11 +257,16 @@ class Channel {
     this.watch?.hold(isHeld);
   }
   close(resets) {
-    if (this.fd < 0) return;
+    const { fd } = this;
+    if (fd < 0) return;
+    this.forget();
+    if (resets) $sys.socketResetOnClose(fd);
+    if (fd > 2) $sys.closeDescriptor(fd);
+  }
+  /** Leaves the descriptor open. */
+  forget() {
     $optional("./module-graphs")?.disown(this);
     (this.watch.want(0), noteSent());
-    if (resets) $sys.socketResetOnClose(this.fd);
-    if (this.fd > 2) $sys.closeDescriptor(this.fd);
     dropQueue(this, this.unsent);
     [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
     this.unpark();

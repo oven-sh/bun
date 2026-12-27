@@ -421,7 +421,14 @@ export default b.declarations(
   extendAll(
     ["Sockets"],
     "%Listener%",
-    ...nativeBindings("Bindgen", "socket_body.bind.ts", "getBytesRead", "hasPendingRead", "isNamedPipeSocket"),
+    ...nativeBindings(
+      "Bindgen",
+      "socket_body.bind.ts",
+      "getBytesRead",
+      "hangupClosesUnsent",
+      "hasPendingRead",
+      "isNamedPipeSocket",
+    ),
     ...nativeBindings("Bindgen", "node_http_binding.bind.ts", "httpConnectionOf"),
   ),
 

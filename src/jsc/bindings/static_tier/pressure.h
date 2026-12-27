@@ -259,6 +259,32 @@ static B is_idle_after_growth(void) {
 RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
 // Amid a turn, where the engine could have called the program.
 RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
+// A handle keeps its chunk until the next sweep. So those of a fast peer would get old in the engine, and wait for a full collection.
+NO_ROOT struct { i64 least, credit, delay, last_time; } read_chunks;
+constexpr i64 LEAST_CHUNKS = 1 << 20;
+static bool have_chunks_piled_up(void) {
+  if (!is_connected()) return false;
+  read_chunks.least = i64_min(read_chunks.least, BRIDGE.held_bytes);
+  return (i64)BRIDGE.held_bytes - read_chunks.least > LEAST_CHUNKS;
+}
+// Between two reads, where none is in use unless the program keeps it. Takes how many bytes the next read will find.
+RARE void release_chunks(int waiting) {
+  auto& [least, credit, delay, last_time] = read_chunks;
+  i64 before = BRIDGE.held_bytes, piled = before - std::exchange(least, before);
+  // Only input pays for a sweep. If there is little, the bytes have come from elsewhere. The first few sweeps are slow.
+  credit = i64_min(credit + i64_min(piled, 16l * waiting), 32 << 20);
+  if (waiting < 8 << 10 || credit < -8 * LEAST_CHUNKS) return;
+  f64 start = thread_time();
+  if ((u64)__builtin_frame_address(0) >= HEAP && !has_finished && BRIDGE.is_program_waiting && !BRIDGE.start) {
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+    if (!scope.exception()) call_part(PART(Request), { JSC::jsNumber((i32)SWEEP_OP) }), scope.clearExceptionExceptTermination();
+  }
+  // Decrypting 8 bytes takes a few nanoseconds. A single slow sweep has brought on a full collection, which has its own pace.
+  i64 took = 1e6 * (thread_time() - start);
+  least = BRIDGE.held_bytes, credit -= 8 * i64_min(took, std::exchange(last_time, took));
+  // Ever more seldom while it is in vain.
+  delay = 2 * (before - least) < piled ? i64_min(2 * delay + LEAST_CHUNKS, 64 << 20) : 0, credit -= delay;
+}
 // See lull.h.
 constexpr i64 NO_LULL = 1 << 30;
 OUTLINE f64 collect_in_lull(void);
@@ -276,4 +302,4 @@ static f64 sys_lull(void) {
   wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
   return until_end_of_refills(until_end_of_spell(wait));
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads, have_chunks_piled_up, release_chunks };

@@ -124,6 +124,7 @@ static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t st
 namespace Loop {
 
 static void beforeInputOfPoll(us_poll_t*);
+static int needsRelief(us_poll_t*);
 
 static int poller()
 {
@@ -148,7 +149,7 @@ static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
 extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd)
 {
-    us_loop_set_doorman(loop, beforeInputOfPoll);
+    us_loop_set_doorman(loop, beforeInputOfPoll, needsRelief);
     return lodger = fd, loopOfLodger = loop, !us_loop_lodge(loop, poller());
 }
 // Returns how many it has.
@@ -247,10 +248,35 @@ static bool isOfClient(us_poll_t* poll)
         return !(us_poll_events(poll) & LIBUS_SOCKET_WRITABLE);
     return type == POLL_TYPE_SOCKET && (socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket));
 }
+// See adoption.js.
+static bool hasGivenDescriptor;
+// A socket that has been upgraded to TLS has left the group of its server, and nothing tells it from an outgoing one.
+static bool mayBeUpgraded(us_poll_t* poll)
+{
+    return (hasGivenDescriptor || Network::servingInEngine) && us_internal_poll_type(poll) == POLL_TYPE_SOCKET && reinterpret_cast<us_socket_t*>(poll)->ssl;
+}
+static bool isShortFor(us_poll_t* poll)
+{
+    return (isOfClient(poll) || mayBeUpgraded(poll)) && Relief::isDue();
+}
+static bool hasLeftChunks(us_poll_t* poll)
+{
+    return hasGivenDescriptor && !callback && mayBeUpgraded(poll) && Memory::runtime->haveChunksPiledUp();
+}
+NEVER_INLINE static void releaseChunks(us_poll_t* poll)
+{
+    int waiting = 0;
+    ioctl(us_poll_fd(poll), FIONREAD, &waiting);
+    Memory::runtime->releaseChunks(waiting);
+}
+static int needsRelief(us_poll_t* poll)
+{
+    return isShortFor(poll) || hasLeftChunks(poll);
+}
 static void beforeInputOfPoll(us_poll_t* poll)
 {
-    if (!isOfClient(poll) || !Relief::isDue()) [[likely]]
-        return;
+    if (!isShortFor(poll)) [[likely]]
+        return hasLeftChunks(poll) ? releaseChunks(poll) : void();
     // Below a native, only a callback can collect. This is SHORT_OF_MEMORY in serving.js.
     Value event[] = { -1 };
     callback ? void(callBack(event)) : Relief::collect();
@@ -288,7 +314,7 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
     if (!listens(loop))
         return void(hasHadClient = false);
     if (!std::exchange(Network::servingInEngine, loop))
-        us_loop_set_doorman(loop, beforeInputOfPoll);
+        us_loop_set_doorman(loop, beforeInputOfPoll, needsRelief);
     someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
     // The socket of an event may have been freed. So after the first client, outgoing ones count too.
     for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {
@@ -1719,11 +1745,21 @@ static int64_t sendBetween(int fd, StringView before, Bytes bytes, StringView af
     bool isText = bytes.empty() && after.isEmpty();
     return checked([&] { return isText ? send(fd, pieces->iov_base, pieces->iov_len, MSG_NOSIGNAL) : sendmsg(fd, &message, MSG_NOSIGNAL); });
 }
-static int closeDescriptor(int fd)
+// Before it is closed or gets another owner.
+static void forgetDescriptor(int fd)
 {
     if (clients && fd >= 0)
         clients->clear(fd);
-    return awaitOutbox(fd), close(fd) && errno != EINTR ? -errno : 0;
+    awaitOutbox(fd);
+}
+static void leaveDescriptorToEngine(int fd)
+{
+    forgetDescriptor(fd), hasGivenDescriptor = true;
+    us_loop_set_doorman(uws_get_loop(), beforeInputOfPoll, needsRelief);
+}
+static int closeDescriptor(int fd)
+{
+    return forgetDescriptor(fd), close(fd) && errno != EINTR ? -errno : 0;
 }
 static bool postToEngine(int queue);
 static bool engineHasRejections();
@@ -1732,7 +1768,7 @@ static void expectPlainJob();
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }

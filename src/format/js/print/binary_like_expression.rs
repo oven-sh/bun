@@ -241,10 +241,9 @@ impl<'a> BinaryLikeExpression<'a> {
             .last()
             .filter(|_| jsx_element.is_some())
             .and_then(|part| part.without_last_operand(f));
-        let tail_parts = if jsx_element.is_some() {
-            &rest[..rest.len() - 1]
-        } else {
-            rest
+        let tail_parts = match rest {
+            [before @ .., _] if jsx_element.is_some() => before,
+            _ => rest,
         };
 
         let group_id = f.group_id("logicalChain");

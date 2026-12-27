@@ -1,0 +1,81 @@
+warning: this path neither releases nor passes on what `reopen` returned
+  --> $DIR/leaked_on_exit.rs:48:5
+   |
+LL |     os::sync(handle)?;
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:47:18
+   |
+LL |     let handle = reopen()?;
+   |                  ^^^^^^^^
+   = help: give it an owner with a destructor at once
+   = note: `#[warn(leaked_on_exit)]` on by default
+
+warning: the next round can write over what `open` returned
+  --> $DIR/leaked_on_exit.rs:55:9
+   |
+LL |         *slot = Some(os::open()?);
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:55:22
+   |
+LL |         *slot = Some(os::open()?);
+   |                      ^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this path neither releases nor passes on what `open_handed_back` returned
+  --> $DIR/leaked_on_exit.rs:114:5
+   |
+LL |     os::sync(handle)?;
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:113:18
+   |
+LL |     let handle = open_handed_back()?;
+   |                  ^^^^^^^^^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this path neither releases nor passes on what `open` returned
+  --> $DIR/leaked_on_exit.rs:122:5
+   |
+LL |     step()?;
+   |     ^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:120:18
+   |
+LL |     let handle = os::open()?;
+   |                  ^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this path neither releases nor passes on what `create` returned
+  --> $DIR/leaked_on_exit.rs:212:6
+   |
+LL |     }
+   |      ^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:209:16
+   |
+LL |     let sink = Sink::create();
+   |                ^^^^^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: this error skips the release of what `create` returned
+  --> $DIR/leaked_on_exit.rs:219:5
+   |
+LL |     step()?;
+   |     ^^^^^^^
+   |
+note: it is held from here on
+  --> $DIR/leaked_on_exit.rs:217:16
+   |
+LL |     let sink = Sink::create();
+   |                ^^^^^^^^^^^^^^
+   = help: give it an owner with a destructor at once
+
+warning: 6 warnings emitted
+

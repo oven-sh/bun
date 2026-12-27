@@ -324,6 +324,18 @@ export { greet } from "./greet.js";
     );
   });
 
+  test("the helper that decodes bytes has no type errors", async () => {
+    using dir = tempDir("build-dts-bytes", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/a.bin": "a",
+      "src/env.d.ts": `declare module "*.bin" { const bytes: Uint8Array; export default bytes }`,
+      "src/index.ts": `import a from "./a.bin" with { type: "bytes" };\nexport const size: number = a.length;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toContain("__toBinary");
+  });
+
   const noTypedFiles =
     "warn: the .aot.ts files that --aot compiles a package from are left out: they do not support --minify-identifiers yet\n";
 

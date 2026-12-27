@@ -527,7 +527,7 @@ fn start_with_first_script(
     Some(entry_points)
 }
 
-fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn real_file_path(path: &[u8]) -> Option<Vec<u8>> {
     let mut buffer = bun_paths::path_buffer_pool::get();
     let real_path = bun_sys::realpath(&Path::from(path), &mut buffer).ok()?;
     Some(real_path.to_vec())
@@ -678,7 +678,12 @@ pub fn expand_entry_points<T: AsRef<[u8]>>(
         }
         let files = match is_entry_pattern(file_map, entry, &absolute_entry) {
             false => vec![entry.to_vec()],
-            true => glob_matches(entry, working_directory).unwrap_or_default(),
+            true => glob_matches(
+                entry,
+                working_directory,
+                bun_glob::walk::Globstar::FollowsSymlinks,
+            )
+            .unwrap_or_default(),
         };
         if files.is_empty() {
             has_failed = true;

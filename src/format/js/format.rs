@@ -143,9 +143,7 @@ fn format_node_with_comments<'a>(
     let skip_trailing = f.context_mut().take_skip_trailing_comments();
     let owned = f.comments().of_node(node);
     if owned.is_ignored {
-        return format_ignored_node(node, &owned, skip_trailing, f, |f| {
-            write_ignored_node(node, f)
-        });
+        return format_ignored_node(node, &owned, skip_trailing, f, write_ignored_node);
     }
     FormatLeadingComments::Comments(owned.leading).fmt(f);
     f.in_scope(node.span_with_decorators(), write);
@@ -178,7 +176,7 @@ fn format_ignored_node<'a>(
     owned: &OwnedComments<'a>,
     skip_trailing: bool,
     f: &mut Formatter<'a>,
-    write_source_text: impl FnOnce(&mut Formatter<'a>),
+    write_source_text: impl FnOnce(AstNodes<'a>, &mut Formatter<'a>),
 ) {
     let node_start = node.span_with_decorators().start;
     let count_before_node = (owned.leading.iter())
@@ -190,7 +188,7 @@ fn format_ignored_node<'a>(
         .take_while(|comment| comment.span().start < node_start)
         .count();
     FormatLeadingComments::Comments(owned.dangling.slice(0, count_before_node)).fmt(f);
-    write_source_text(f);
+    write_source_text(node, f);
     // This only prints the ones that weren't copied.
     FormatTrailingComments::Comments(in_node).fmt(f);
     if !skip_trailing {
@@ -210,7 +208,7 @@ pub(crate) fn format_node_without_comments<'a>(
         return write(f);
     }
     let owned = f.comments().of_node(node);
-    format_ignored_node(node, &owned, false, f, |f| write_ignored_node(node, f));
+    format_ignored_node(node, &owned, false, f, write_ignored_node);
 }
 
 /// Writes a name or a key, which is a token here and a node for Prettier, with the comments it owns.
@@ -426,7 +424,7 @@ impl<'a> FormatExpr<'a> {
         let skip_trailing = f.context_mut().take_skip_trailing_comments();
         let owned = f.comments().of_node(node);
         if owned.is_ignored {
-            return format_ignored_node(node, &owned, skip_trailing, f, |f| {
+            return format_ignored_node(node, &owned, skip_trailing, f, |_, f| {
                 write_suppressed_expression(expr, is_chain_expression, f)
             });
         }

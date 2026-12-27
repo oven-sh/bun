@@ -198,18 +198,6 @@ impl<D> DimensionPercentage<D> {
         }
     }
 
-    pub(crate) fn deep_clone(&self) -> Self
-    where
-        D: Clone,
-    {
-        match self {
-            // D: Clone covers POD types too — Copy types' clone is a bitwise copy.
-            Self::Dimension(d) => Self::Dimension(d.clone()),
-            Self::Percentage(p) => Self::Percentage(*p),
-            Self::Calc(calc) => Self::Calc(Box::new(calc.deep_clone())),
-        }
-    }
-
     // No explicit `impl Drop` needed — Box<Calc<...>> frees via Drop; D's Drop
     // (if any) runs automatically.
 

@@ -1185,9 +1185,9 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         let _ = IDENTITY.set(identity);
         bun_crash_handler::keep_own_segments();
         use_image_on_this_thread(program);
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(windows)]
         if program.backing_file.is_some() {
-            add_unwind_row(Bun__AOT__imageCode());
+            add_unwind_rows(Bun__AOT__imageCode());
         }
         Bun__AOT__takePagesForTablesOfFirstThread();
         #[cfg(not(bun_hardened))]
@@ -1204,7 +1204,6 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
         program.set_test_of_path_starts(may_hold_module_path_starting_with);
         program.set_module_listing(for_each_module_path_starting_with);
         program.set_test_of_names_left_outside(is_left_to_code_outside_image);
-        bun_crash_handler::report_aborts();
         #[cfg(not(bun_locked_environment))]
         if is_verbose {
             settings_for_debugging::print_image_summary(program.image.len());
@@ -1217,41 +1216,51 @@ pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
 
 /// What `bun_exe_format::pe_unwind` writes into an executable, for code that is mapped from a file.
 /// Without it Windows ends the process before the crash handler runs where a DLL faults under that code.
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(windows)]
 #[cold]
-fn add_unwind_row(code: Bytes) {
-    use bun_exe_format::pe_unwind::RECORD;
+fn add_unwind_rows(code: Bytes) {
+    use bun_exe_format::image::Architecture;
+    use bun_exe_format::pe_unwind::CodeUnwinding;
     use bun_sys::windows::kernel32::{
-        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, RtlAddFunctionTable,
-        VirtualAlloc, VirtualQuery,
+        MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+        RtlAddFunctionTable, VirtualAlloc, VirtualProtect, VirtualQuery,
     };
 
-    #[repr(C)]
-    struct Table {
-        record: [u8; RECORD.len()],
-        row: [u32; 3],
-    }
     const GRANULARITY: usize = 64 * 1024;
 
-    // The row has 32 bits for the way from the code to the record.
+    let Ok(code_size) = u32::try_from(code.len) else {
+        return;
+    };
+    let unwinding = CodeUnwinding {
+        architecture: if cfg!(target_arch = "aarch64") {
+            Architecture::Aarch64
+        } else {
+            Architecture::X86_64
+        },
+        code_size,
+    };
+    let records = unwinding.records();
+    let size = records.len() + unwinding.size_of_rows();
+
+    // A row has 32 bits for the way from the code to its record.
     let start = code.ptr.addr();
     let mut place = (start + code.len).next_multiple_of(GRANULARITY);
-    while let Ok(way_to_record) = u32::try_from(place - start) {
+    while let Ok(way_to_records) = u32::try_from(place - start) {
         let address = core::ptr::without_provenance_mut(place);
         let kind = MEM_RESERVE | MEM_COMMIT;
         // SAFETY: the call fails where anything lies at `address`.
-        let table = unsafe { VirtualAlloc(address, size_of::<Table>(), kind, PAGE_READWRITE) };
+        let table = unsafe { VirtualAlloc(address, size, kind, PAGE_READWRITE) };
         if !table.is_null() {
-            let table = table.cast::<Table>();
-            let row = [0, code.len as u32, way_to_record];
-            // SAFETY: the page is new, writable and never freed.
-            unsafe {
-                table.write(Table {
-                    record: RECORD,
-                    row,
-                });
-                RtlAddFunctionTable((&raw mut (*table).row).cast(), 1, start as u64);
-            }
+            // SAFETY: the `size` bytes are new, writable and never freed.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(table.cast::<u8>(), size) };
+            let (place_of_records, rows) = bytes.split_at_mut(records.len());
+            place_of_records.copy_from_slice(&records);
+            rows.copy_from_slice(&unwinding.rows(0, way_to_records));
+            let (rows, count) = (rows.as_mut_ptr().cast(), unwinding.row_count());
+            // SAFETY: the rows are aligned, as the records are whole words, and stay with their records.
+            unsafe { RtlAddFunctionTable(rows, count, start as u64) };
+            // SAFETY: nothing writes to the table from here on.
+            unsafe { VirtualProtect(table, size, PAGE_READONLY, &mut 0) };
             return;
         }
         let mut region = core::mem::MaybeUninit::<MEMORY_BASIC_INFORMATION>::uninit();

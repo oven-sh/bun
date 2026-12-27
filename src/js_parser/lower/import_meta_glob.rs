@@ -432,7 +432,7 @@ impl<'a> Arguments<'a, '_> {
     #[optimize(size)]
     fn read(&mut self, call: &E::Call, loc: Loc) -> Result<Literals<'a>, Invalid<'a>> {
         let args = call.args.slice();
-        if args.is_empty() || args.len() > 2 {
+        let ([patterns] | [patterns, _]) = *args else {
             return self.invalid(
                 loc,
                 format_args!(
@@ -440,12 +440,12 @@ impl<'a> Arguments<'a, '_> {
                     args.len()
                 ),
             );
-        }
+        };
 
         let mut globs = Vec::<(&'a [u8], Loc)>::new();
-        let items = match args[0].data {
+        let items = match patterns.data {
             ExprData::EArray(array) => array.items.slice().to_vec(),
-            _ => vec![args[0]],
+            _ => vec![patterns],
         };
         for item in &items {
             match item.data {
@@ -975,7 +975,6 @@ impl<'a, const TS: bool> P<'a, '_, TS> {
             self.options.import_meta_glob,
             ImportMetaGlobMode::LeaveAsWritten
         ) && self.import_meta_glob_use != ImportMetaGlobUse::Assigned
-            && !self.is_control_flow_dead
             && call.optional_chain.is_none()
             && is_import_meta_glob(call.target)
     }

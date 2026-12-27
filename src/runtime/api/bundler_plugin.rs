@@ -1,11 +1,15 @@
 //! What `BundlerPlugin.ts` asks about a request, or adds to it, before it answers.
 
 use core::ffi::c_void;
+use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use bun_ast::{Data, ImportKind, Kind, Location, Log, Msg};
+use bun_bundler::bundle_v2::BundleV2;
 use bun_bundler::bundle_v2::api::JSBundler::{Load, Plugin, Resolve, With};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, LogJsc as _};
+use bun_resolver::PluginData;
 
 use crate::api::js_bundler::js_bundler::bv2_ref;
 use crate::generated_bindgen::bundler_plugin::{
@@ -15,11 +19,21 @@ use crate::generated_bindgen::bundler_plugin::{
 unsafe extern "C" {
     /// Null once the request is answered or cancelled.
     safe fn JSBundlerPlugin__heldRequest(plugin: JSValue, id: u64, is_load: bool) -> *mut c_void;
+    safe fn JSBundlerPlugin__releasePluginData(plugin: JSValue, build_id: u32);
 }
 
 enum Request<'r> {
     Resolve(&'r mut Resolve<'static>),
     Load(&'r mut Load<'static>),
+}
+
+impl Request<'_> {
+    fn bundle(&self) -> &BundleV2<'static> {
+        bv2_ref(match self {
+            Request::Resolve(resolve) => resolve.bv2,
+            Request::Load(load) => load.bv2,
+        })
+    }
 }
 
 /// `f` must not run JavaScript, which can answer the request.
@@ -167,20 +181,45 @@ pub(crate) fn suffix(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-/// What `runOnLoadPlugins` calls the importer.
-pub(crate) fn importer_key(plugin: JsLocal<'_>, id: u64) -> Vec<u8> {
-    with_request(plugin, id, |request| match request {
-        Request::Resolve(resolve) => {
-            let record = &resolve.import_record;
-            let namespace = match record.importer_namespace {
-                b"" => b"file",
-                namespace => namespace,
-            };
-            [namespace, b":", record.source_file, record.importer_suffix].concat()
+pub(crate) fn plugin_data_index(plugin: JsLocal<'_>, id: u64) -> Option<u32> {
+    let PluginData(index) = with_request(plugin, id, |request| match request {
+        Request::Resolve(it) => it.plugin_data(&bv2_ref(it.bv2).plugin_data),
+        Request::Load(it) => it.plugin_data(),
+    })??;
+    Some(index)
+}
+
+/// Where the `pluginData` of the answer goes: in a free place, or else at `end`.
+pub(crate) fn place_plugin_data(plugin: JsLocal<'_>, id: u64, end: u32) -> u32 {
+    with_request(plugin, id, |request| {
+        let data = (request.bundle().plugin_data.take_free()).unwrap_or(PluginData(end));
+        match request {
+            Request::Resolve(resolve) => resolve.returned_data = Some(data),
+            Request::Load(load) => load.returned_data = Some(data),
         }
-        Request::Load(_) => Vec::new(),
+        data.0
     })
-    .unwrap_or_default()
+    .unwrap_or(end)
+}
+
+/// Bake runs one bundle at a time.
+pub(crate) const BAKE_BUILD_ID: u32 = 0;
+
+pub(crate) fn next_build_id() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(BAKE_BUILD_ID + 1);
+    // Relaxed: an id only has to be unique, and publishes no other memory.
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn build_id(plugin: JsLocal<'_>, id: u64) -> Option<u32> {
+    with_request(plugin, id, |request| {
+        (request.bundle().completion).map_or(BAKE_BUILD_ID, |it| it.build_id)
+    })
+}
+
+/// For the plugins of a server, which outlast its builds.
+pub(crate) fn release_plugin_data(plugin: NonNull<Plugin>, build_id: u32) {
+    JSBundlerPlugin__releasePluginData(JSValue::from_cell(plugin.as_ptr()), build_id);
 }
 
 pub(crate) fn resolve(

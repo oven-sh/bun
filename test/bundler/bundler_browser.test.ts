@@ -717,6 +717,12 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("browser/UsingNeedsNoAsyncFunction", {
+    files: { "/entry.js": `using resource = f();` },
+    target: "browser",
+    onAfterBundle: api => api.expectFile("/out.js").not.toMatch(/\basync (\(|function)/),
+  });
+
   itBundled("browser/UsingStatement", {
     files: {
       "/entry.js": `

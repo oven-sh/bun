@@ -401,6 +401,40 @@ test.concurrent("the JSON of a Blob or Response is still inlined after a later m
   expect(result).toEqual({ lines: ["4096a,4096b,4096c,4096d,4096e,4096f"], stderr: "", exitCode: 0 });
 });
 
+test.concurrent("a string in the JSON of a Response is folded by its code units", async () => {
+  const result = await run({
+    "m.ts": `export const parts = () => Response.json({ e: "éa", lead: "\\ud83d", trail: "\\ude00" });`,
+    "index.ts": `
+      import { parts } from "./m.ts" with { type: "macro" };
+      const { e, lead, trail } = parts();
+      console.log((e + "!").length, e.charCodeAt(2), lead + trail === "😀");
+    `,
+  });
+  expect(result).toEqual({ lines: ["3 NaN true"], stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a macro gets the string that the program has", async () => {
+  const result = await run({
+    "m.ts": `
+      const json = Buffer.from('{"cut":"a\\xE2\\x82b","end":"\\xE2\\x82","rest":"\\xAC","empty":""}', "latin1");
+      export const parts = () => new Blob([json], { type: "application/json" });
+      export const units = text => escape(text);
+    `,
+    "index.ts": `
+      import { parts, units } from "./m.ts" with { type: "macro" };
+      const { cut, end, rest, empty } = parts();
+      console.log(units(cut), escape(cut));
+      console.log(units(end + rest), escape(end + rest));
+      console.log(units(empty + cut), units(empty + "x"), units(empty + empty) === "");
+    `,
+  });
+  expect(result).toEqual({
+    lines: ["a%uFFFDb a%uFFFDb", "%uFFFD%uFFFD %uFFFD%uFFFD", "a%uFFFDb x true"],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Both parse an empty JSON document. A Worker parses the defines again.
 test.concurrent("a macro that returns an empty JSON Blob doesn't change what an empty --define is", async () => {
   using dir = tempDir("macro-empty-json", {

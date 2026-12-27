@@ -641,7 +641,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn large_piece_of_spent_mapping_is_whole_and_no_longer_resident() {
+    fn large_piece_of_spent_mapping_is_whole_and_hardly_resident() {
         const IS_PRESENT: u64 = 1 << 63;
         let folder = TemporaryFolder::create("spent");
         let held: Vec<u8> = (0..(40u32 << 20) + 13)
@@ -672,7 +672,8 @@ mod tests {
         assert_eq!(size, entries.len());
         let entries = entries.as_chunks::<8>().0.iter();
         let resident = entries.filter(|entry| u64::from_ne_bytes(**entry) & IS_PRESENT != 0);
-        assert_eq!(resident.count(), 0);
+        // Where the kernel reads a page in again, it maps the pages around it too, 64 KB in all. That can happen once for each block.
+        assert!(resident.count() < addresses.len() / page_size / 8);
     }
 
     #[test]

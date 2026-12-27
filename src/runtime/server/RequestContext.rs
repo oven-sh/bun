@@ -294,7 +294,10 @@ fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, val
     if vm.worker_ref().is_some() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
+        // `process.exit()` ends with what it would have without this error.
+        let exit_code = vm.exit_handler.exit_code.get();
         (vm.on_unhandled_rejection.get())(vm, global, value);
+        vm.exit_handler.exit_code.set(exit_code);
     }
 }
 
@@ -1641,7 +1644,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         let global_this = self.server().global_this();
 
-        let (original_size, blob_offset) = (blob.size.get(), blob.offset.get());
+        let (blob_offset, original_size) = crate::webcore::blob::part_of_file(&blob);
+        let is_part = crate::webcore::blob::is_slice_of_its_own(&blob);
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
         let Some(crate::webcore::blob::store::Data::File(file)) =
@@ -1677,7 +1681,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 .saturating_sub(sendfile.offset);
             if opened.is_some() {
                 self.flags
-                    .set_needs_content_range(sendfile.remain != stat_size);
+                    .set_needs_content_range(is_part && sendfile.remain != stat_size);
             }
         }
         self.sendfile.set(sendfile);
@@ -1687,9 +1691,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // Content-Range arithmetic gets ambiguous; the slice path keeps
         // its existing slice-as-range behavior. `offset == 0` alone is
         // insufficient — `Bun.file(p).slice(0, n)` has offset 0 — so we
-        // also check the size: an unsliced blob has either the unset-size
-        // sentinel or, if JS already read `.size`, the stat'd size; a
-        // `.slice(0, n)` blob has `n < stat_size`. Skip if the user
+        // also check the size: an unsliced blob has the unset-size
+        // sentinel; a `.slice(0, n)` blob has `n < stat_size`, or it is
+        // as good as the whole file. Skip if the user
         // already set Content-Range or a non-200 status — they're
         // managing partial responses themselves.
         let user_handles_range = if let Some(r) = self.response() {

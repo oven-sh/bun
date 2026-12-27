@@ -23,6 +23,7 @@ use crate::lazy_transpiler::LazyTranspiler;
 use crate::module_loader::{self as ModuleLoader, FetchFlags};
 use crate::rare_data::RareData;
 use crate::resolved_source::ModuleSystem;
+use crate::resolver_jsc::path_without_query;
 use crate::runtime_transpiler_cache::RuntimeTranspilerCache;
 use crate::saved_source_map::SavedSourceMap;
 use crate::webcore::DomContext;
@@ -1413,11 +1414,13 @@ impl VirtualMachine {
     pub fn source_map_handler<'a>(
         &'a self,
         cache: &'a RuntimeTranspilerCache,
+        system: ModuleSystem,
     ) -> RuntimeSourceMapHandler<'a> {
         RuntimeSourceMapHandler {
             source_mappings: &self.source_mappings,
             debugger: self.debugger.get(),
             cache,
+            system,
         }
     }
 
@@ -1508,6 +1511,12 @@ impl VirtualMachine {
         self.has_queued_work_excluding_immediates() || self.has_immediates()
     }
 
+    fn count_unhandled_error(&self) {
+        self.unhandled_error_counter.update(|n| n + 1);
+        // The run loop polls once more before it checks `is_event_loop_alive`.
+        self.uws_loop.wakeup();
+    }
+
     pub fn is_event_loop_alive_excluding_immediates(&self) -> bool {
         self.unhandled_error_counter.get() == 0
             && (self.uws_loop.is_active() || self.has_queued_work_excluding_immediates())
@@ -1529,12 +1538,7 @@ impl VirtualMachine {
 
     /// Whether it would have without `refs` of its keep-alives.
     pub fn has_work_left_besides(&self, refs: u32) -> bool {
-        // Must be read before the queues: the waiter thread posts a child's exit, then stops counting the child.
-        #[cfg(unix)]
-        if bun_spawn::process::WaiterThread::is_watching() {
-            return true;
-        }
-        if self.has_queued_work() {
+        if self.event_loop().has_awaited_exits() || self.has_queued_work() {
             return true;
         }
         let timers = (runtime_hooks().timers_left)();
@@ -1797,7 +1801,7 @@ impl VirtualMachine {
                     return true;
                 }
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, err);
             return true;
         }
@@ -1845,7 +1849,7 @@ impl VirtualMachine {
                 panic!("made it past process.exit()");
             }
             // TODO maybe we want a separate code path for uncaught exceptions
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             self.exit_handler.exit_code.set(1);
             (self.on_unhandled_rejection.get())(self, global_object, err);
         }
@@ -3261,7 +3265,13 @@ impl VirtualMachine {
                     break;
                 };
                 if p.status() == crate::js_promise::Status::Pending {
-                    self.auto_tick();
+                    if self.hot_reload_deferred.get() && !self.reload_waits_for_entry_point() {
+                        bun_removable_features::removable_body_behind_value!(HotReload, {
+                            self.reload()
+                        });
+                        continue;
+                    }
+                    self.event_loop().auto_tick_asleep();
                 }
             }
         } else {
@@ -3356,6 +3366,7 @@ pub struct RuntimeSourceMapHandler<'a> {
     pub(crate) source_mappings: &'a SavedSourceMap,
     pub(crate) debugger: Option<&'a crate::debugger::Debugger>,
     pub(crate) cache: &'a RuntimeTranspilerCache,
+    pub(crate) system: ModuleSystem,
 }
 
 impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
@@ -3378,7 +3389,8 @@ impl bun_js_printer::OnSourceMapChunk for RuntimeSourceMapHandler<'_> {
             Some(d) if d.mode != crate::debugger::Mode::Connect
         );
         if !wants_inline_source_map {
-            self.source_mappings.put_mappings(source, chunk.buffer);
+            self.source_mappings
+                .put_mappings(source, chunk.buffer, self.system);
             return Ok(());
         }
         self.append_inline_source_map(chunk, source, output)
@@ -3408,7 +3420,8 @@ impl RuntimeSourceMapHandler<'_> {
         let prefix_len =
             SOURCE_MAP_URL_PREFIX_START.len() + SOURCE_MAPPING_URL.len() + source_url_len;
 
-        self.source_mappings.put_mappings(source, chunk.buffer);
+        self.source_mappings
+            .put_mappings(source, chunk.buffer, self.system);
 
         let encode_len = bun_base64::encode_len(temp_json_buffer.list.as_slice());
         output.grow_if_needed(encode_len + prefix_len + 2)?;
@@ -3919,7 +3932,7 @@ impl VirtualMachine {
                 let _ = self.event_loop().drain_microtasks();
                 return;
             }
-            self.unhandled_error_counter.update(|n| n + 1);
+            self.count_unhandled_error();
             (self.on_unhandled_rejection.get())(self, global_object, reason);
             return;
         }
@@ -4007,7 +4020,7 @@ impl VirtualMachine {
                 }
             }
         }
-        self.unhandled_error_counter.update(|n| n + 1);
+        self.count_unhandled_error();
         (self.on_unhandled_rejection.get())(self, global_object, reason);
     }
 
@@ -4031,7 +4044,11 @@ impl VirtualMachine {
     pub fn report_exception_in_hot_reloaded_module_if_needed(&self) {
         while let Some(promise) = self.pending_internal_promise() {
             match promise.status() {
-                crate::js_promise::Status::Pending => break,
+                crate::js_promise::Status::Pending => {
+                    if !self.hot_reload_deferred.get() || self.reload_waits_for_entry_point() {
+                        break;
+                    }
+                }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
                         != self.hot_reload_counter.get()
@@ -4104,7 +4121,18 @@ impl VirtualMachine {
         crate::posix_signal_handle::did_not_restart();
     }
 
-    /// Performs a hot reload: re-evaluates the entry point once any pending entry-point load settles.
+    /// Whether a hot reload waits until the entry point has settled. It does as long as something is left that could settle it:
+    /// of two loads that run at once, the second takes over the servers of the first while that still uses them.
+    fn reload_waits_for_entry_point(&self) -> bool {
+        // The entry point can have thrown just now, and its error is still to be reported.
+        if crate::cpp::Bun__hasJobsForCheckpoint(self.global()) {
+            return true;
+        }
+        let held = u32::from(self.event_loop().holds_forever_poll.get());
+        self.has_work_left_besides(held) || crate::cpp::Bun__FFI__hasThreadsafeCallbacks()
+    }
+
+    /// Performs a hot reload: evaluates the entry point again, once the load before it has settled or can't settle anymore.
     pub(crate) fn reload(&self) {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
@@ -4116,8 +4144,10 @@ impl VirtualMachine {
         if let Some(p) = self.pending_internal_promise() {
             match p.status() {
                 crate::js_promise::Status::Pending => {
-                    self.hot_reload_deferred.set(true);
-                    return;
+                    if self.reload_waits_for_entry_point() {
+                        self.hot_reload_deferred.set(true);
+                        return;
+                    }
                 }
                 crate::js_promise::Status::Rejected => {
                     if self.pending_internal_promise_reported_at.get()
@@ -4467,7 +4497,8 @@ impl VirtualMachine {
         let top_level_dir = self.top_level_dir();
         let source_to_use: &[u8] = if !is_special_source {
             if is_a_file_path {
-                bun_resolver::fs::PathName::init(source).dir_with_trailing_slash()
+                bun_resolver::fs::PathName::init(path_without_query(source))
+                    .dir_with_trailing_slash()
             } else {
                 source
             }
@@ -4493,14 +4524,26 @@ impl VirtualMachine {
         // returning the resolver result; `retry_on_not_found` is consumed on
         // the first miss.
         let mut retry_on_not_found = bun_paths::is_absolute(source_to_use);
-        let bust_dir_cache =
-            |dir: &[u8]| self.transpiler.with_mut(|t| t.resolver.bust_dir_cache(dir));
+        // An executable often asks for packages that nobody installs: optional ones, in a `try`.
+        // A name with `#` is looked up in package.json, whose folder stays the same when it is edited.
+        let busts_only_changed_folders =
+            bun_options_types::standalone_path::is_bun_standalone_file_path(source_to_use)
+                && !normalized_specifier.starts_with(b"#");
+        let bust_dir_cache = |dir: &[u8]| {
+            self.transpiler
+                .with_mut(|t| match busts_only_changed_folders {
+                    true => t.resolver.bust_dir_cache_if_changed(dir),
+                    false => t.resolver.bust_dir_cache(dir),
+                })
+        };
+        let bust_count = bun_resolver::Resolver::dir_cache_bust_count();
         let result: bun_resolver::Result = loop {
             let import_kind = match system {
                 ModuleSystem::Esm => bun_ast::ImportKind::Stmt,
                 ModuleSystem::CommonJs => bun_ast::ImportKind::Require,
             };
             match self.transpiler.with_mut(|t| {
+                t.resolver.esm_failure = None;
                 t.resolver.resolve_and_auto_install(
                     source_to_use,
                     normalized_specifier,
@@ -4531,13 +4574,22 @@ impl VirtualMachine {
 
                     let path = bun_resolver::path_of_specifier(normalized_specifier, import_kind);
                     let bust_parent_from = |base: &[u8]| {
-                        let parts = [top_level_dir, base, &path, b".."];
-                        bust_dir_cache(&bun_paths::Path::resolve(&parts))
+                        if bun_resolver::is_package_path(&path) {
+                            let parts = [top_level_dir, base, &path, b".."];
+                            return bust_dir_cache(&bun_paths::Path::resolve(&parts));
+                        }
+                        let base = bun_paths::Path::resolve(&[top_level_dir, base]);
+                        let requested = bun_paths::Path::resolve(&[top_level_dir, &base, &path]);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_of_new_file(&base, &requested))
                     };
                     let busted = if bun_paths::is_absolute(normalized_specifier) {
                         // `load_as_file` caches the listing under the specifier's own slashes, so bust that key too.
                         let as_spelled = bun_paths::dirname_or_root(normalized_specifier);
-                        bust_dir_cache(as_spelled) | bust_parent_from(source_to_use)
+                        let busted = bust_parent_from(source_to_use);
+                        (self.transpiler)
+                            .with_mut(|t| t.resolver.bust_dir_cache_if_changed(as_spelled))
+                            || busted
                     } else {
                         let mut busted_working_directory = false;
                         // The folder of a module of an executable stands for a folder on disk, and that is where the resolver has looked.
@@ -4565,12 +4617,32 @@ impl VirtualMachine {
                             }
                             _ => None,
                         };
-                        bust_parent_from(folder_on_disk.as_deref().unwrap_or(source_to_use))
-                            || busted_working_directory
+                        let folder = folder_on_disk.as_deref().unwrap_or(source_to_use);
+                        let has_new_package_around = |folder: &[u8]| {
+                            self.transpiler.with_mut(|t| {
+                                t.resolver.bust_dir_cache_of_new_package(
+                                    folder,
+                                    normalized_specifier,
+                                    import_kind,
+                                )
+                            })
+                        };
+                        let has_new_package = has_new_package_around(folder)
+                            || is_in_executable
+                                && !bun_paths::ancestors(folder)
+                                    .any(|it| it == bun_paths::without_trailing_sep(top_level_dir))
+                                && has_new_package_around(top_level_dir);
+                        bust_parent_from(folder) || busted_working_directory || has_new_package
                     };
 
+                    let busted_target =
+                        (self.transpiler).with_mut(|t| t.resolver.bust_dir_cache_of_new_target());
+
                     // Only re-query if we previously had something cached.
-                    if busted {
+                    let was_busted = busted
+                        || busted_target
+                        || bun_resolver::Resolver::dir_cache_bust_count() != bust_count;
+                    if was_busted {
                         continue;
                     }
                     return Err(crate::CrateError::ModuleNotFound);
@@ -4909,7 +4981,8 @@ impl VirtualMachine {
             // The message is that of `bun run`, which finds the file beside the importer. What helps here is another thing.
             let importer = normalize_source(source);
             let folder = match is_a_file_path {
-                true => bun_resolver::fs::PathName::init(importer).dir_with_trailing_slash(),
+                true => bun_resolver::fs::PathName::init(path_without_query(importer))
+                    .dir_with_trailing_slash(),
                 false => importer,
             };
             let resolver = &jsc_vm.transpiler.get().resolver;

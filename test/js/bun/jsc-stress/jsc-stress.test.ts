@@ -195,6 +195,8 @@ const jsFixtures = [
   "array-prototype-flat-trailing-holes-and-empty-arrays.js",
   "big-int-to-string-small.js",
   "typedarray-constructor-iterator-before-length.js",
+  "array-iterator-next-typed-array-detached-or-exhausted.js",
+  "array-iterator-next-in-loop-entered-by-osr.js",
   // Reoptimization: after a watchpoint fires, and after exits at the entry of optimized code
   "recompile-after-watchpoints-fire-one-after-another.js",
   "repeated-entry-exits-accumulate-baseline-time.js",
@@ -319,7 +321,7 @@ describe.concurrent("JSC JIT Stress Tests", () => {
   });
 
   describe("RegExp", () => {
-    // Bytecode for the interpreter is compiled, and with this option printed, only for a match that the JIT's code gave up on.
+    // Bytecode or a flat program for the interpreter is compiled, and with this option printed, only for a match that the JIT's code gave up on.
     test.each([
       { script: `"aa a".match(/(?:a|[ ]?)*/g)`, result: `["aa a",""]`, interpreted: false },
       { script: `"aa a".match(/(?:a|[ ]?)+/g)`, result: `["aa a",""]`, interpreted: false },
@@ -340,7 +342,10 @@ describe.concurrent("JSC JIT Stress Tests", () => {
 
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-      expect({ result: stdout.trim(), interpreted: stderr.includes("BodyAlternativeBegin") }).toEqual({
+      expect({
+        result: stdout.trim(),
+        interpreted: /BodyAlternativeBegin|Runs on a flat program/.test(stderr),
+      }).toEqual({
         result,
         interpreted,
       });

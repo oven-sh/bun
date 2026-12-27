@@ -45,8 +45,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.merge_adjacent_stmts(stmts, kind, 0)
     }
 
-    /// Whether a statement that follows a "throw" or another jump in its list has to stay.
-    fn should_keep_unreachable_stmt(&self, stmt: Stmt) -> bool {
+    /// What has to stay of a statement that follows a "throw" or another jump in its list.
+    fn mangle_stmt_after_jump(&mut self, stmt: Stmt) -> Option<Stmt> {
         // An "export {id}" anywhere in the file can name a declaration of the module scope
         let is_exportable = self.is_in_module_scope()
             && match stmt.data {
@@ -54,7 +54,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 StmtData::SLocal(local) => local.kind != S::Kind::KVar,
                 _ => false,
             };
-        is_exportable || SideEffects::should_keep_stmt_in_dead_control_flow(stmt, self.arena)
+        if is_exportable {
+            return Some(stmt);
+        }
+        self.mangle_unreachable_stmt(stmt)
     }
 
     #[inline(never)]
@@ -81,10 +84,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let mut nestable_tail_len = (nesting > 0).then_some(stmts.len());
         let mut merged_tests = 0;
         let mut rest = stmts.iter();
-        while let Some(&stmt) = rest.next() {
-            if is_control_flow_dead && !self.should_keep_unreachable_stmt(stmt) {
+        while let Some(&(mut stmt)) = rest.next() {
+            if is_control_flow_dead {
                 // Strip unnecessary statements if the control flow is dead here
-                continue;
+                match self.mangle_stmt_after_jump(stmt) {
+                    Some(kept) => stmt = kept,
+                    None => continue,
+                }
             }
 
             let mut did_inline = false;
@@ -209,15 +215,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
 
                 StmtData::SReturn(mut s) => {
-                    if let Some(value) = &mut s.value {
-                        self.absorb_last_expr_stmt(&mut result, value);
-                    }
-                    is_control_flow_dead = true;
+                    let is_merged = (s.value.as_mut())
+                        .is_some_and(|value| self.absorb_last_expr_stmt(&mut result, value));
+                    // Like esbuild, keep what follows "a(); return b": "a" can read a "let" there. Only restructuring removes it.
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SThrow(mut s) => {
-                    self.absorb_last_expr_stmt(&mut result, &mut s.value);
-                    is_control_flow_dead = true;
+                    let is_merged = self.absorb_last_expr_stmt(&mut result, &mut s.value);
+                    is_control_flow_dead = !is_merged || self.should_mangle();
                 }
 
                 StmtData::SBreak(_) | StmtData::SContinue(_) => is_control_flow_dead = true,
@@ -334,6 +340,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             result.last().map(|prev| prev.data),
             s.init.map(|init| init.data),
         ) {
+            (Some(prev), _) if has_bare_arrow_or_pattern(prev) => {}
+
             // "a(); for (b();;) ;" => "for (a(), b();;) ;"
             (_, Some(StmtData::SExpr(mut init))) => {
                 _ = self.absorb_last_expr_stmt(result, &mut init.value)
@@ -895,6 +903,34 @@ fn is_jump_value_too_deep(stmt: Stmt) -> bool {
         StmtData::SThrow(s) => is_nested_too_deep(s.value),
         _ => false,
     }
+}
+
+/// In the initializer of a "for", JavaScriptCore rejects an "in" anywhere inside of these. esbuild moves them there anyway.
+fn has_bare_arrow_or_pattern(stmt: StmtData) -> bool {
+    let mut pending: Vec<Expr> = match stmt {
+        StmtData::SExpr(s) => vec![s.value],
+        StmtData::SLocal(s) => s.decls.iter().filter_map(|decl| decl.value).collect(),
+        _ => return false,
+    };
+    while let Some(expr) = pending.pop() {
+        match expr.data {
+            ExprData::EArrow(_) => return true,
+            ExprData::EBinary(e)
+                if matches!(e.left.data, ExprData::EArray(_) | ExprData::EObject(_)) =>
+            {
+                return true;
+            }
+            ExprData::EBinary(e) => pending.extend([e.left, e.right]),
+            ExprData::EIf(e) => pending.extend([e.yes, e.no]),
+            ExprData::EYield(e) => pending.extend(e.value),
+            // The linker can turn "identity(a)" into "a", and "empty(a, b)" into "a, b"
+            ExprData::ECall(e) if !e.target.has_value_for_this_in_call() => {
+                pending.extend_from_slice(&e.args)
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Putting an operand in front of "a && b && c" copies all of it.

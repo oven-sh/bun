@@ -186,9 +186,7 @@ pub(crate) fn map() -> &'static StringHashMap<FallbackModule> {
 }
 
 pub fn contents_from_path(path: &[u8]) -> Option<&'static [u8]> {
-    debug_assert!(path.starts_with(IMPORT_PATH));
-
-    let module_name = &path[IMPORT_PATH.len()..];
+    let module_name = path.strip_prefix(IMPORT_PATH)?;
     let module_name = &module_name
         [..bun_core::strings::index_of_char_usize(module_name, b'/').unwrap_or(module_name.len())];
 

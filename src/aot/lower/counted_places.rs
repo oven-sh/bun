@@ -12,6 +12,7 @@ use super::class::{
     find_what_is_printed_for_each_object, has_decorators, is_printed_as_getter_and_setter,
     runtime_members,
 };
+use super::function::end_of_function;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::StringId;
 use crate::ir::generated::MethodKind;
@@ -55,15 +56,6 @@ fn find_start_of_field(hir: &hir::File<'_>, member: &hir::Member, initializer: E
     match member.flags.contains(Flags::COMPUTED_NAME) {
         true => hir[initializer].pos - 1,
         false => member.name_pos,
-    }
-}
-
-fn find_end_of_function(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> Option<u32> {
-    match bound.fns[function.idx()].owner {
-        FnOwner::Expr(expression) => Some(hir[expression].end),
-        FnOwner::Stmt(statement) => Some(hir[statement].loc.end),
-        FnOwner::Member(member) => Some(hir[member].loc.end),
-        FnOwner::Type(_) | FnOwner::None => None,
     }
 }
 
@@ -179,7 +171,7 @@ impl Finder<'_, '_> {
                 _ => function.text_start,
             };
             if is_counted
-                && let Some(end) = find_end_of_function(hir, bound, id)
+                && let Some(end) = end_of_function(hir, bound, id)
                 && start < end
             {
                 ranges.push((start, end, Ok(id)));
@@ -371,7 +363,7 @@ impl Finder<'_, '_> {
         for index in 0..hir.fns.len() {
             let id = FnId(index as u32);
             if let FnBody::Block(statements) = hir.fns[index].body
-                && let Some(end) = find_end_of_function(hir, bound, id)
+                && let Some(end) = end_of_function(hir, bound, id)
             {
                 self.find_statements_behind_exits(statements, end);
                 if hir.fns[index].flags.contains(Flags::GENERATOR)

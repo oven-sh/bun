@@ -190,20 +190,35 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     }
 
     fn warn_about_duplicate_jsx_attributes(&self, properties: &[G::Property]) {
+        let names = properties.iter().filter_map(|property| {
+            let key = property.key.as_ref()?;
+            match &key.data {
+                ExprData::EString(name) if name.is_utf8() => Some((name.slice8(), key.loc)),
+                _ => None,
+            }
+        });
+
+        // Nearly every element has no duplicate, which one bit for each name shows. esbuild goes straight to the map.
+        let mut seen = [0u64; 16];
+        let may_have_duplicate = names.clone().any(|(name, _)| {
+            let hash =
+                (name.iter()).fold(0usize, |hash, &c| hash.wrapping_mul(31) ^ usize::from(c));
+            let (word, bit) = (&mut seen[hash / 64 % seen.len()], 1 << (hash % 64));
+            core::mem::replace(word, *word | bit) & bit != 0
+        });
+        if !may_have_duplicate {
+            return;
+        }
+
         let mut keys = bun_collections::HashMap::<&[u8], Loc>::default();
-        for key in properties
-            .iter()
-            .filter_map(|property| property.key.as_ref())
-        {
-            if let ExprData::EString(name) = &key.data
-                && name.is_utf8()
-                && let Some(original) = keys.insert(name.slice8(), key.loc)
+        for (name, loc) in names {
+            if let Some(original) = keys.insert(name, loc)
                 && self.warns_about_weird_code()
             {
-                let name = BStr::new(name.slice8());
+                let name = BStr::new(name);
                 self.log().add_range_warning_fmt_with_note(
                     Some(self.source),
-                    range_of_identifier(self.source, key.loc),
+                    range_of_identifier(self.source, loc),
                     format_args!("Duplicate \"{name}\" attribute in JSX element"),
                     format_args!("The original \"{name}\" attribute is here:"),
                     range_of_identifier(self.source, original),

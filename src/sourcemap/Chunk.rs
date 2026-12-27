@@ -10,7 +10,8 @@ use crate::{
 #[derive(Clone)]
 pub struct Chunk {
     pub buffer: MutableString,
-    pub names: Option<ChunkNames>,
+    /// Boxed so that a chunk without names stays small.
+    pub names: Option<Box<ChunkNames>>,
 
     /// This end state will be used to rewrite the start of the following source
     /// map chunk so that the delta-encoded VLQ numbers are preserved.
@@ -42,7 +43,7 @@ pub(crate) const MAX_NAME_LEN: usize = 256;
 
 #[derive(Default)]
 pub struct NamesBuilder<'a> {
-    names: Option<ChunkNames>,
+    names: Option<Box<ChunkNames>>,
     /// Comparing the names as well would read from all over the source.
     index_by_hash: bun_hash::FxHashMap<u64, i32>,
     /// The name and the index last seen for each `id`, modulo the length, which is a power of two.
@@ -57,11 +58,13 @@ impl<'a> NamesBuilder<'a> {
         if name.is_empty() || name.len() > MAX_NAME_LEN || self.last_name_end == mappings.len() {
             return;
         }
-        let names = self.names.get_or_insert_with(|| ChunkNames {
-            quoted: MutableString::init_empty(),
-            count: 0,
-            first_name_offset: mappings.len(),
-            last_index: 0,
+        let names = self.names.get_or_insert_with(|| {
+            Box::new(ChunkNames {
+                quoted: MutableString::init_empty(),
+                count: 0,
+                first_name_offset: mappings.len(),
+                last_index: 0,
+            })
         });
         if self.recent.len() <= names.count as usize {
             self.recent
@@ -661,6 +664,19 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
         if has_mapping_here {
             self.names
                 .append(mappings, original_name, symbol.inner_index());
+        }
+    }
+
+    /// Repeats the last mapping without its name, if it has one and is on this line.
+    pub fn end_name(&mut self, output: &[u8]) {
+        self.update_generated_line_and_column(output);
+        if self.names.names.is_some()
+            && self.names.last_name_end == self.source_map.ctx.data.list.len()
+        {
+            self.append_mapping_without_remapping(SourceMapState {
+                generated_column: self.generated_column,
+                ..self.prev_state
+            });
         }
     }
 

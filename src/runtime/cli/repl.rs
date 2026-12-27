@@ -1063,7 +1063,10 @@ impl<'a> Repl<'a> {
             if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
-                vm.event_loop().auto_tick();
+                crate::jsc_hooks::auto_tick_within(
+                    vm,
+                    Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS),
+                );
             }
         }
         false
@@ -1484,11 +1487,12 @@ impl<'a> Repl<'a> {
 
         if self.suggestion.is_empty() && ctx.object_expr.is_empty() && !ctx.prefix.is_empty() {
             for &kw in JS_KEYWORDS {
-                if kw.len() > ctx.prefix.len() && kw.starts_with(ctx.prefix) && kw.len() < best_len
+                if let Some(rest @ [_, ..]) = kw.strip_prefix(ctx.prefix)
+                    && kw.len() < best_len
                 {
                     best_len = kw.len();
                     self.suggestion.clear();
-                    self.suggestion.extend_from_slice(&kw[ctx.prefix.len()..]);
+                    self.suggestion.extend_from_slice(rest);
                 }
             }
         }
@@ -2341,7 +2345,7 @@ impl<'a> Repl<'a> {
         }
 
         // Check for REPL commands
-        if !line.is_empty() && line[0] == b'.' {
+        if line.first() == Some(&b'.') {
             let space_idx = strings::index_of_char(&line, b' ');
             let cmd_name = if let Some(idx) = space_idx {
                 &line[..idx as usize]
@@ -2483,7 +2487,7 @@ impl<'a> Repl<'a> {
         let line: Vec<u8> = self.line_editor.get_line().to_vec();
 
         // Complete REPL commands
-        if !line.is_empty() && line[0] == b'.' {
+        if line.first() == Some(&b'.') {
             let mut matches: Vec<&'static [u8]> = Vec::new();
 
             for cmd in &ReplCommand::ALL {
@@ -2687,8 +2691,7 @@ impl<'a> Drop for Repl<'a> {
 
 /// The REPL is waiting on a promise and wants SIGINT to cut the wait short (async-signal-safe: atomics only).
 static SIGINT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A SIGINT arrived during such a wait: stop waiting (the signal itself interrupts the loop's poll). Not a
-/// VM stop — the VM stays usable.
+/// A SIGINT arrived during such a wait: stop waiting. Not a VM stop — the VM stays usable.
 static SIGINT_DURING_WAIT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

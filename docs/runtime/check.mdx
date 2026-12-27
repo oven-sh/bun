@@ -284,7 +284,7 @@ With `--incremental`, `bun check` saves its results. The next run checks only th
 bun check --incremental
 ```
 
-As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` or `composite`, or if you pass `-b`.
+Only this flag, or `-i`, makes a check incremental. Without it, Bun checks every file, even if `tsconfig.json` sets `incremental` or `composite`, or if you pass `-b`.
 
 | What changed                                                             | What Bun checks again                              |
 | ------------------------------------------------------------------------ | -------------------------------------------------- |
@@ -296,11 +296,11 @@ As in `tsc`, a check is also incremental if `tsconfig.json` sets `incremental` o
 
 Pass `--timing` to see how many files Bun checked. Pass `--force` to check all of them.
 
-TypeScript's result for some recursive types depends on which file uses them first. For those, an incremental check can report different errors than a full check, as `tsc --incremental` can. Pass `--force` to get the errors of a full check.
+TypeScript's result for some recursive types depends on which file uses them first. So can the type of an array without a type annotation, such as `const list = []`. For those, an incremental check can report different errors than a full check, as `tsc --incremental` can. Pass `--force` to get the errors of a full check.
 
-Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. With `-b` alone, and no `incremental` or `composite`, it goes on without the file. `bun check -b --incremental false` saves nothing. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
+Bun saves the results in `tsconfig.bun-check.tsbuildinfo`, next to where `tsc` writes `tsconfig.tsbuildinfo`. `outDir` and `tsBuildInfoFile` move both files. If Bun cannot write the file, it reports TS5033, like `tsc`. The file contains absolute paths, so add `*.tsbuildinfo` to `.gitignore` and leave it out of packages that you publish.
 
-A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, or use `--check` with another command. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
+A check is not incremental if you name files or directories, pass `--runExternalCode` or `--aot`, use `--check` with another command, or have `contentMappers` in the project or in one it references. Bun ignores `assumeChangesOnlyAffectDirectDependencies`, and reports the errors that this option makes `tsc` miss.
 
 ### Reuse results in another checkout
 
@@ -322,7 +322,7 @@ Run `bun check` in the package, or name it from anywhere.
 bun check -p packages/web
 ```
 
-If the package has `references`, Bun reads the referenced projects from their source files. You don't have to build them first, and Bun does not write `.d.ts` files. Bun reports the errors of the package only. Compiler options on the command line apply to the package only.
+If the package has `references`, Bun reads the referenced projects from their source files. You don't have to build them first, and Bun does not write `.d.ts` files. A project that needs a [content mapper](#vue-svelte-astro-and-other-file-types) also needs `--runExternalCode` for this. Apart from a mapper that cannot run, Bun reports the errors of the package only. Compiler options on the command line apply to the package only.
 
 ### Every project
 
@@ -733,13 +733,15 @@ src/App.vue(12,7): error TS2322: Type 'string' is not assignable to type 'number
   projects whose `tsconfig.json` and `node_modules` you trust.
 </Warning>
 
-The flag counts only if you type it on the command line, after `check`. It has no effect in `tsconfig.json`, `bunfig.toml`, `BUN_OPTIONS`, or a response file (`@file`). Without the flag, `bun check` starts nothing and reports TS18068:
+The flag counts only if you type it on the command line, after `check`. It has no effect in `bunfig.toml` or `BUN_OPTIONS`, and is an error in `tsconfig.json` or a response file (`@file`). Without the flag, `bun check` starts nothing, and reports TS18068 if the project has a file that needs a mapper:
 
 ```txt
 tsconfig.json(2,3): error TS18068: Content mappers require the '--runExternalCode' command line flag to be enabled.
 ```
 
 Each mapper runs once per check, in its package's directory, and stops when the check ends. A mapper whose command is `node` runs with Bun if `node` is not installed. What it prints to standard error appears in your terminal. `bun check` does not trust what a mapper answers: an answer that is malformed or points outside of the file is an error on that file, and after five such files the mapper is not used again.
+
+A project can import the `.vue` files of a project in its `references` without listing the mapper itself. Without `--runExternalCode`, Bun cannot build the referenced project, so it reads the declaration files from that project's last build, and reports TS18068 if there are none. If the package of a referenced project's mapper is missing or invalid, Bun reports that too.
 
 ### With `--check`
 
@@ -762,7 +764,7 @@ await Bun.build({
 });
 ```
 
-`Bun.build` reads `runExternalCode` from the object you pass, and from nowhere else. With `check: true`, it starts nothing and reports TS18068. The mappers have stopped when the promise settles. If the worker or the process that called `Bun.build` ends during the check, Bun stops the mappers and the check ends.
+`Bun.build` reads `runExternalCode` from the object you pass, and from nowhere else. With `check: true`, it starts nothing, and reports TS18068 if a file needs a mapper. The mappers have stopped when the promise settles. If the worker or the process that called `Bun.build` ends during the check, Bun stops the mappers and the check ends.
 
 With [`--watch`](#watch-mode), every check starts the mappers again.
 
@@ -781,7 +783,8 @@ bun -p process.versions.typescript
 These differences are intentional:
 
 - **`bun check` only checks.** It does not write JavaScript, `.d.ts`, or source map files, even if `declaration` is on. An [incremental check](#incremental-checks) writes its own `.tsbuildinfo` file, and does not read or write the one of `tsc`. Use [`bun build`](/bundler) to produce JavaScript and `tsc` to produce declaration files. As with `tsc --noEmit`, errors about declaration files, such as TS4025 or the TS90xx errors of `isolatedDeclarations`, are reported once there are no other errors. `bun check -b` reports them next to other errors, like `tsc -b`, unless the project has `noEmit`.
-- **Referenced projects don't have to be built.** `tsc` without `-b` reads the `.d.ts` files that an earlier build wrote, and reports TS6305 if there are none. `bun check` reads the source files.
+- **Only `--incremental` makes a check incremental.** `tsc` also [saves its results](#incremental-checks) if `tsconfig.json` sets `incremental` or `composite`, and with `-b`.
+- **Referenced projects don't have to be built.** `tsc` without `-b` reads the `.d.ts` files that an earlier build wrote, and reports TS6305 if there are none. `bun check` reads the source files, so it can also report that a referenced project's [content mapper](#vue-svelte-astro-and-other-file-types) cannot run.
 - **Compiler options work with `-b`.** `tsc -b --strict` reports TS5094. `bun check -b --strict` applies the option to every project.
 - **A `tsconfig.json` with nothing but `references` is followed.** `tsc` without `-b` [checks nothing](#a-tsconfigjson-with-nothing-but-references) there.
 - **Paths work next to a `tsconfig.json`.** `tsc src/index.ts` reports TS5112 if there is a `tsconfig.json`. `bun check src/index.ts` [checks the file with it](#some-files-or-directories).

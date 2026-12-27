@@ -94,8 +94,6 @@ pub(crate) use bun_ast::{Part, Ref};
 pub use bun_js_printer::MangledProps;
 pub use options_impl::PathTemplate;
 
-pub use HTMLImportManifest::html_import_manifest;
-
 /// The two halves of `prefix` + `suffix`, without a doubled separator or a `./` between them.
 pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) -> [&'a [u8]; 2] {
     if prefix.is_empty() {
@@ -109,15 +107,18 @@ pub(crate) fn cheap_prefix_normalizer<'a>(prefix: &'a [u8], suffix: &'a [u8]) ->
             suffix,
         ];
     }
-    if bun_paths::has_trailing_sep(prefix) && bun_paths::has_leading_sep(suffix) {
-        return [prefix, &suffix[1..]];
+    if bun_paths::has_trailing_sep(prefix)
+        && let [first, rest @ ..] = suffix
+        && bun_paths::is_sep(*first)
+    {
+        return [prefix, rest];
     }
     [prefix, bun_paths::without_leading_dot_slash(suffix)]
 }
 
 pub use bundle_v2::{
     CompileResult, ContentHasher, ImportTracker, PartRange, StableRef, WrapKind,
-    generic_path_with_pretty_initialized, target_from_hashbang,
+    generic_path_with_pretty_initialized, loader_from_hashbang, target_from_hashbang,
 };
 pub use chunk::{CrossChunkImportItem, CrossChunkImportItemList, bun_renamer};
 pub use linker_graph::{
@@ -165,6 +166,7 @@ pub(crate) mod input_source_map;
 pub(crate) mod legal_comments;
 pub(crate) mod no_bundle;
 pub(crate) mod overwrite;
+pub mod plugin_data;
 pub mod prelinked_module_graph;
 mod resolve_for_plugin;
 mod resolve_import;
@@ -426,7 +428,7 @@ bun_dispatch::link_interface! {
         fn finalize_bundle(bv2: *mut bundle_v2::BundleV2<'_>, result: bundle_v2::DevServerOutput<'_, '_>, had_sent_hmr_event: &mut bool) -> Result<(), crate::Error>;
         fn handle_parse_task_failure(err: crate::Error, graph: bake_types::Graph, abs_path: &[u8], log: *const bun_ast::Log, bv2: *mut bundle_v2::BundleV2<'_>) -> Result<(), crate::Error>;
         fn put_or_overwrite_asset(path: &bun_paths::fs::Path<'_>, contents: &[u8], content_hash: u64) -> Result<(), crate::Error>;
-        fn track_resolution_failure(import_source: &[u8], specifier: &[u8], renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
+        fn track_resolution_failure(import_source: &[u8], specifier: &[u8], kind: bun_ast::ImportKind, resolved_in: bake_types::Graph, renderer: bake_types::Graph, loader: bun_ast::Loader) -> Result<(), crate::Error>;
         fn is_file_cached(abs_path: &[u8], side: bake_types::Graph) -> Option<bake_types::CacheEntry>;
         fn asset_hash(abs_path: &[u8]) -> Option<u64>;
         /// Drops the bundle, so `bv2` dangles after the call.

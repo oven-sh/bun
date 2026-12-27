@@ -445,6 +445,22 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[allow(clippy::disallowed_types)]
     fn second_count_of_instructions_leaves_out_child_processes() {
+        // Both counts include the threads of other tests, which run on between the two reads.
+        const IS_ALONE: &str = "BUN_AOT_TEST_COUNTS_INSTRUCTIONS_ALONE";
+        if std::env::var_os(IS_ALONE).is_none() {
+            let name = "statistics::tests::second_count_of_instructions_leaves_out_child_processes";
+            let program = std::env::current_exe().expect("a test program knows its path");
+            let output = std::process::Command::new(program)
+                .args([name, "--exact", "--nocapture", "--test-threads=1"])
+                .env(IS_ALONE, "1")
+                .output()
+                .expect("a test program can start itself");
+            let printed = String::from_utf8_lossy(&output.stdout);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{printed}{errors}");
+            assert!(printed.contains("1 passed"), "{printed}{errors}");
+            return;
+        }
         let Some(start) = instructions::so_far() else {
             return;
         };

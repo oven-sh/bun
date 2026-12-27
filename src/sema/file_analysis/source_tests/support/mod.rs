@@ -518,6 +518,9 @@ impl<'s> Workspace<'s> {
 
     fn define_value(&self, value: Defined<'_>) -> DefineValue<'s> {
         match value {
+            Defined::GlobalPath(names @ ["this" | "import.meta"]) => {
+                DefineValue::Syntax(self.intern_all(names))
+            }
             Defined::GlobalPath(names) => DefineValue::GlobalPath(self.intern_all(names)),
             Defined::RuntimeValue(kind) => DefineValue::RuntimeValue(kind),
             Defined::Value(data) => match data {

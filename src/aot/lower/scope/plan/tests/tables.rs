@@ -1,10 +1,11 @@
 use bun_sema::bind::{CodeUnit, CommonJsVariable, ScopeId, SymbolId};
 use bun_sema::hir::{ClassId, Flags, FnId, FnKind, MemberId, StmtKind};
+use bun_sema::util::find_by_key;
 
 use super::{analyze_source, analyze_source_that_runs_again, is_field};
 use crate::ir::FunctionKey;
 use crate::ir::generated::FunctionFlags;
-use crate::lower::scope::analysis::{GroupedList, find_by_key};
+use crate::lower::scope::analysis::GroupedList;
 use crate::lower::scope::lexical_owners::compute_lexical_owners;
 use crate::lower::scope::testing::{source_key, with_scope_input};
 use crate::lower::scope::{

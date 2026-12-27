@@ -946,3 +946,32 @@ describe.concurrent("dns result order applies to fetch() and Bun.connect()", () 
     });
   });
 });
+
+test.concurrent.skipIf(!canBlackhole)(
+  "the event loop wakes for a timeout that a sweep missed because the host was being resolved",
+  async () => {
+    const { out, exitCode, signal } = await run(
+      /* js */ `
+      ${blackholeHelper}
+      const { sweepSocketTimers } = require("bun:internal-for-testing");
+
+      const port = reservePort(AF_INET);
+      blackhole("127.0.0.2", port);
+      blackhole("127.0.0.3", port);
+      const host = "he-missed-" + port + ".test";
+      dnsCacheSeed(host, ["127.0.0.2", "127.0.0.3"]);
+
+      const ws = new WebSocket("ws://" + host + ":" + port);
+      // Before the next loop iteration starts to dial.
+      sweepSocketTimers(1);
+      const { message } = await new Promise(resolve => (ws.onerror = resolve));
+      console.log(JSON.stringify(message.split(" failed: ")[1]));
+      for (const fd of fds) libc.symbols.close(fd);
+      process.exit(0);
+    `,
+      { timeoutMs: 15_000, env: { BUN_CONFIG_WS_HANDSHAKE_TIMEOUT: "5" } },
+    );
+    expect({ out, exitCode, signal }).toEqual({ out: "Timeout", exitCode: 0, signal: null });
+  },
+  20_000,
+);

@@ -456,6 +456,14 @@ pub fn format_json_string_utf8(
     JSONFormatterUTF8 { input: text, opts }
 }
 
+/// Appends `text` as a JSON string, with the quotes.
+pub fn push_json_string(out: &mut Vec<u8>, text: &[u8]) {
+    out.push_fmt(format_args!(
+        "{}",
+        format_json_string_utf8(text, Default::default())
+    ));
+}
+
 /// Replaces each `{[name]s}` placeholder in `template` with the value paired
 /// with `name` in `args`. Anything else, including placeholders whose name is
 /// not in `args`, is copied through unchanged.

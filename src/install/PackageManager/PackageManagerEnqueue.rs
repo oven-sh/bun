@@ -3955,14 +3955,14 @@ fn update_target_declares(this: &mut PackageManager, dependency_id: DependencyID
         return lockfile.is_dependency_of_workspace_in(targets, dependency_id);
     }
     let in_member = this.workspace_name_hash.is_some();
-    let id = match this.root_package_id.id {
+    let id = match this.root_package_id.id.get() {
         Some(id) if id != PackageID::ROOT || !in_member => id,
         _ => {
             let id = lockfile.get_workspace_package_id(this.workspace_name_hash);
             if id == PackageID::ROOT && in_member {
                 return false;
             }
-            this.root_package_id.id = Some(id);
+            this.root_package_id.id = id.into();
             id
         }
     };

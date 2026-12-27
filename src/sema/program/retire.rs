@@ -146,12 +146,17 @@ impl<'s> ModuleCell<'s> {
 
     #[inline(always)]
     pub(crate) fn trees(&self) -> &ModuleTrees<'s> {
-        let trees = self.unwatched.load(Acquire);
-        if trees.is_null() {
-            return self.read_watched();
+        match self.unwatched_trees() {
+            Some(trees) => trees,
+            None => self.read_watched(),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn unwatched_trees(&self) -> Option<&ModuleTrees<'s>> {
+        let trees = self.unwatched.load(Acquire);
         // SAFETY: it points into `module`, or to a copy that never changes. `let_go` writes only while it is null, the `unsafe` methods of `Files` only while nothing reads.
-        unsafe { &*trees }
+        unsafe { trees.as_ref() }
     }
 
     pub(super) fn read_from_now_on(&self, copy: &'s ModuleTrees<'s>) {

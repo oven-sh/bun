@@ -78,7 +78,7 @@ const flags: [string, string][] = [
   ["an-asset-naming", "--asset-naming=[name].[ext]"],
   ["splitting", "--splitting"],
   ["the-react-compiler", "--react-compiler"],
-  ["fast-refresh", "--react-fast-refresh"],
+  ["fast-refresh", "--react-fast-refresh --development"],
   ["dotenv-at-run-time", "--compile-autoload-dotenv"],
   ["bunfig-at-run-time", "--compile-autoload-bunfig"],
   ["no-tsconfig", "--no-compile-autoload-tsconfig"],

@@ -656,6 +656,24 @@ pub fn stat(path: &ZStr) -> Maybe<Stat> {
     map_path_error(stat_path(path, FollowSymlinks::Yes), Tag::stat, path)
 }
 
+/// The `stat` of a file, or of a folder that has new times as soon as an entry is added or removed. `None` where that isn't known: on
+/// FAT it has not, and what a server answers can be old. What the parent lists for it can be old too, so it is asked itself.
+pub fn stat_with_exact_times(path: &ZStr) -> Option<Stat> {
+    let nt_path = resolve_nt_path(path).ok()?;
+    let file = open_synchronous(nt_path.root_and_name(), 0, 0).ok()?;
+    let file = file.as_raw_handle();
+    let device: w::FILE_FS_DEVICE_INFORMATION = nt::query_volume_info(file).ok()?;
+    let volume: w::FILE_FS_ATTRIBUTE_INFORMATION = nt::query_volume_info(file).ok()?;
+    let name = &volume.FileSystemName[..];
+    let is_exact = device.Characteristics & w::FILE_REMOTE_DEVICE == 0
+        && volume.FileSystemNameLength as usize == size_of_val(name)
+        && (name == bun_core::w!("NTFS") || name == bun_core::w!("ReFS"));
+    if !is_exact {
+        return None;
+    }
+    stat_handle(file, FollowSymlinks::Yes).ok()
+}
+
 pub fn lstat(path: &ZStr) -> Maybe<Stat> {
     map_path_error(stat_path(path, FollowSymlinks::No), Tag::lstat, path)
 }
@@ -828,12 +846,14 @@ fn set_delete_pending(file: HANDLE) -> Result<(), NTSTATUS> {
     nt::set_file_info(file, w::FILE_DISPOSITION_INFORMATION { DeleteFile: 1 })
 }
 
-fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
+const DELETE_AT_CLOSE: u32 = super::FILE_DISPOSITION_DELETE
+    | super::FILE_DISPOSITION_POSIX_SEMANTICS
+    | super::FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+
+pub(super) fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     let file = file.as_raw_handle();
     let disposition_ex = w::FILE_DISPOSITION_INFORMATION_EX {
-        Flags: super::FILE_DISPOSITION_DELETE
-            | super::FILE_DISPOSITION_POSIX_SEMANTICS
-            | super::FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE,
+        Flags: DELETE_AT_CLOSE,
     };
     match map_nt_error(nt::set_file_info(file, disposition_ex)) {
         // Not every file system supports `FileDispositionInformationEx`.
@@ -858,6 +878,25 @@ fn delete_by_handle(file: &OwnedHandle) -> Result<(), Win32Error> {
     map_nt_error(nt::set_file_info(reopened, new_info))?;
     map_nt_error(set_delete_pending(file))
         .inspect_err(|_| _ = nt::set_file_info(reopened, new_basic_info(old_attributes)))
+}
+
+/// What [`delete_by_handle`] would answer. Windows refuses the last link of a program that runs or a library that is loaded.
+pub(super) fn can_be_deleted(file: &OwnedHandle) -> bool {
+    let set = |flags| {
+        let disposition = w::FILE_DISPOSITION_INFORMATION_EX { Flags: flags };
+        nt::set_file_info(file.as_raw_handle(), disposition)
+    };
+    // The file goes when the handle is closed, unless this is taken back.
+    set(DELETE_AT_CLOSE).is_ok() && set(0).is_ok()
+}
+
+/// For a handle that doesn't share deletion. The path isn't looked up again.
+pub(super) fn reopen_and_delete(file: OwnedHandle) -> Result<(), Win32Error> {
+    let options = w::FILE_OPEN_REPARSE_POINT;
+    let without_access = open_synchronous((Some(file.as_raw_handle()), &[]), 0, options)?;
+    drop(file);
+    let root = Some(without_access.as_raw_handle());
+    delete_by_handle(&open_synchronous((root, &[]), w::DELETE, options)?)
 }
 
 /// Returns the attributes too: `dir::$INDEX_ALLOCATION` can get past `FILE_NON_DIRECTORY_FILE`.

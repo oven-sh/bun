@@ -448,9 +448,25 @@ describe("decorator metadata", () => {
     }
     class Later {}
 
-    const types = ["a", "b", "c", "d"].map(key => Reflect.getMetadata("design:type", A.prototype, key));
-    expect(types).toEqual([String, Number, Date, undefined]);
+    const types = ["a", "d"].map(key => Reflect.getMetadata("design:type", A.prototype, key));
+    expect(types).toEqual([String, undefined]);
     expect(Reflect.getMetadata("design:type", Merged.Second.prototype, "first")).toBeUndefined();
+  });
+
+  test("a declared field does not hide the type that it narrows", () => {
+    function d1(...args: unknown[]) {}
+    type Size = 10 | 50;
+    class A {
+      @d1 alias: number;
+      @d1 union: number;
+    }
+    class B extends A {
+      @d1 declare alias: Size;
+      @d1 declare union: Size | 0 | 1;
+    }
+
+    const types = ["alias", "union"].map(key => Reflect.getMetadata("design:type", B.prototype, key));
+    expect(types).toEqual([Number, Number]);
   });
 
   test("class with only constructor argument decorators", () => {

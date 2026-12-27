@@ -183,6 +183,12 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     js_ast::StmtOrExpr::Expr(value) => {
                         if let js_ast::ExprData::EIdentifier(id) = value.data {
                             let symbol = &p.symbols[id.ref_.inner_index() as usize];
+                            // The variable of `import * as ns`, which an import cycle binds after the module is declared.
+                            if symbol.kind == js_ast::symbol::Kind::Import {
+                                let name = Some(b"default".into());
+                                self.visit_ref_to_export(p, id.ref_, name, stmt.loc);
+                                return Ok(());
+                            }
                             if symbol.kind != js_ast::symbol::Kind::Unbound
                                 && !can_be_assigned(p, id.ref_)
                             {
@@ -930,10 +936,10 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             // Note: `declared_symbols` already cleared via `mem::take` above.
             part.tag = bun_ast::PartTag::DeadDueToInlining;
             part.dependencies.clear_retaining_capacity();
-            part.dependencies.push(bun_ast::Dependency {
-                part_index: u32::try_from(last_idx).expect("int cast"),
-                source_index: p.source.index,
-            });
+            part.dependencies.push(bun_ast::Dependency::on_part(
+                p.source.index,
+                u32::try_from(last_idx).expect("int cast"),
+            ));
         }
 
         self.last_part

@@ -174,6 +174,47 @@ parentPort.postMessage("of the package " + workerData * 2);
   expect((await seenBy(String(dir), compiledOnly, executable)).seen).toEqual(["SEEN of the package 42"]);
 }, 240_000);
 
+// Babel's lazy imports: each module comes from a function that loads it and then replaces itself.
+test("a Worker of a package starts from a path that functions which replace themselves make", async () => {
+  using dir = tempDir("aot-file-that-may-start-a-worker", {
+    ...project,
+    "main.ts": `import { begin } from "starts-its-own";\nconsole.log("SEEN " + (await begin()));\n`,
+    "node_modules/starts-its-own/package.json": `{ "name": "starts-its-own", "version": "1.0.0", "main": "index.js" }`,
+    "node_modules/starts-its-own/index.js": `function path() {
+  const data = wildcard(require("path"));
+  path = function () { return data; };
+  return data;
+}
+function threads() {
+  const data = require("worker_threads");
+  threads = function () { return data; };
+  return data;
+}
+function wildcard(module) {
+  if (module.__esModule) return module;
+  const copy = {};
+  for (const key in module) copy[key] = module[key];
+  copy.default = module;
+  return copy;
+}
+exports.begin = () => new Promise(resolve => {
+  const worker = new (threads().Worker)(path().resolve(__dirname, "./lib/worker.js"), { workerData: 21 });
+  worker.on("message", data => { resolve(data); worker.terminate(); });
+  worker.on("error", () => resolve("error"));
+});
+`,
+    "node_modules/starts-its-own/lib/worker.js": `const { parentPort, workerData } = require("worker_threads");
+parentPort.postMessage("of the package " + workerData * 2);
+`,
+  });
+  const seen = ["SEEN of the package 42"];
+  expect((await seenBy(String(dir), bunEnv, bunExe(), "main.ts")).seen).toEqual(seen);
+  const { executable, built } = await compile(String(dir));
+  expect({ ...built, taken: [] }).toEqual({ ...nothingSeen, taken: [] });
+  renameSync(join(String(dir), "node_modules"), join(String(dir), "moved-away"));
+  expect((await seenBy(String(dir), compiledOnly, executable)).seen).toEqual(seen);
+}, 240_000);
+
 // A file hands itself to the function of the other file. Each way has a file of its own.
 const itself: [string, string, string][] = [
   ["import.meta.url", "", "start(import.meta.url)"],

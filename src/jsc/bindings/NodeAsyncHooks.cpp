@@ -4,8 +4,11 @@
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/ArrayConstructor.h"
 #include "JavaScriptCore/EntryFrame.h"
+#include "JavaScriptCore/Protect.h"
 #include "JavaScriptCore/VMEntryRecord.h"
 
+#include "ModuleGraph.h"
+#include "NodeAsyncHooks.h"
 #include "ZigGlobalObject.h"
 
 namespace Bun {
@@ -14,8 +17,11 @@ using namespace JSC;
 
 // A job puts back the async context that was in place in front of it if async contexts were tracked when it began. The constructors of
 // AsyncLocalStorage and AsyncResource turn tracking on; in an executable that was compiled ahead of time the first frame that is put in
-// place does, and the constructors only say that one of them has run. So that both come to the same, the jobs that began between the two
-// are finished here: behind each of them no async context is in place, as in front of it.
+// place does, and the constructors only say that one of them has run. The jobs that began before that, as the body of the main module
+// does, are finished here: behind each of them no async context is in place, as in front of it.
+//
+// The files of one import graph can run in several jobs. What such a job leaves goes to the file that the loader runs next in the same
+// microtask checkpoint, and to nothing else.
 
 // An entry into script that is in progress, and where it was made from.
 struct EntryIntoScript {
@@ -29,14 +35,20 @@ struct EntryIntoScript {
 using EntriesIntoScript = Vector<EntryIntoScript, 4>;
 
 struct EntriesWithoutTracking {
-    // In progress since the first constructor ran: a job among them puts nothing back.
+    // In progress since the first constructor ran.
     EntriesIntoScript sinceFirstConstructor;
     // Made after that, and in progress since the first frame was put in place.
     EntriesIntoScript sinceFirstFrame;
+    bool firstConstructorRanInFileOfLoader { false };
 };
 
 static thread_local std::unique_ptr<EntriesWithoutTracking> entriesWithoutTracking;
 static thread_local bool trackingWaitsForFirstFrame;
+static thread_local bool isInFileOfLoader;
+// Protected from the collector.
+static thread_local JSCell* asyncContextOfLoadedFile;
+// The entry below the job in progress that has taken it.
+static thread_local std::optional<EntryFrame*> frameBelowJobThatTookAsyncContext;
 
 static void* calleeOf(CallFrame* callFrame)
 {
@@ -70,22 +82,65 @@ static bool takeEntriesThatReturned(VM& vm, EntriesIntoScript& entries)
 
 bool waitsForMicrotasksThatBeganWithoutAsyncContextTracking()
 {
-    return !!entriesWithoutTracking;
+    return entriesWithoutTracking || frameBelowJobThatTookAsyncContext;
+}
+
+void forgetAsyncContextOfLoadedFile()
+{
+    frameBelowJobThatTookAsyncContext = std::nullopt;
+    if (auto* asyncContext = std::exchange(asyncContextOfLoadedFile, nullptr)) [[unlikely]]
+        gcUnprotect(asyncContext);
 }
 
 void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(VM& vm, Zig::GlobalObject* globalObject)
 {
-    auto* entries = entriesWithoutTracking.get();
-    if (!entries)
-        return;
-    takeEntriesThatReturned(vm, entries->sinceFirstConstructor);
-    if (takeEntriesThatReturned(vm, entries->sinceFirstFrame))
+    bool isJobOfLoader = frameBelowJobThatTookAsyncContext == vm.topEntryFrame;
+    bool isJob = isJobOfLoader;
+    if (auto* entries = entriesWithoutTracking.get()) {
+        if (takeEntriesThatReturned(vm, entries->sinceFirstConstructor)) {
+            isJob = true;
+            isJobOfLoader |= entries->firstConstructorRanInFileOfLoader;
+        }
+        isJob |= takeEntriesThatReturned(vm, entries->sinceFirstFrame);
+        if (entries->sinceFirstConstructor.isEmpty() && entries->sinceFirstFrame.isEmpty())
+            entriesWithoutTracking = nullptr;
+    }
+    if (isJobOfLoader) {
+        forgetAsyncContextOfLoadedFile();
+        if (JSValue asyncContext = globalObject->m_asyncContextData->getInternalField(0); asyncContext.isCell() && !currentModuleGraph(globalObject)) {
+            asyncContextOfLoadedFile = asyncContext.asCell();
+            gcProtect(asyncContextOfLoadedFile);
+        }
+    }
+    if (isJob)
         globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
-    if (entries->sinceFirstConstructor.isEmpty() && entries->sinceFirstFrame.isEmpty())
-        entriesWithoutTracking = nullptr;
 }
 
 void updateOnEachMicrotaskTick(VM&);
+
+FileOfLoaderScope::FileOfLoaderScope(Zig::GlobalObject* globalObject, JSModuleGraph* graph)
+    : m_wasInFileOfLoader(isInFileOfLoader)
+{
+    VM& vm = globalObject->vm();
+    // A graph has a context of its own. require() runs the file as a part of its caller.
+    if (graph || vm.m_synchronousModuleQueue)
+        return;
+    isInFileOfLoader = true;
+    if (!asyncContextOfLoadedFile) [[likely]]
+        return;
+    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    if (!asyncContextData->getInternalField(0).isUndefined())
+        return;
+    asyncContextData->putInternalField(vm, 0, asyncContextOfLoadedFile);
+    forgetAsyncContextOfLoadedFile();
+    frameBelowJobThatTookAsyncContext = vm.topEntryFrame;
+    updateOnEachMicrotaskTick(vm);
+}
+
+FileOfLoaderScope::~FileOfLoaderScope()
+{
+    isInFileOfLoader = m_wasInFileOfLoader;
+}
 
 static void waitForMicrotasksInProgress(VM& vm)
 {
@@ -101,6 +156,7 @@ static void waitForEntriesFromBeforeFirstConstructor(VM& vm)
     ASSERT(!entriesWithoutTracking);
     entriesWithoutTracking = std::make_unique_for_overwrite<EntriesWithoutTracking>();
     entriesWithoutTracking->sinceFirstConstructor = entriesInProgress(vm);
+    entriesWithoutTracking->firstConstructorRanInFileOfLoader = isInFileOfLoader;
     waitForMicrotasksInProgress(vm);
 }
 
@@ -111,8 +167,7 @@ void beginTrackingAsyncContexts(JSC::JSGlobalObject* globalObject)
         return;
     globalObject->setAsyncContextTrackingEnabled(true);
     if (!trackingWaitsForFirstFrame) {
-        if (vm.hasCompiledCode())
-            waitForEntriesFromBeforeFirstConstructor(vm);
+        waitForEntriesFromBeforeFirstConstructor(vm);
         return;
     }
 

@@ -60,6 +60,9 @@ pub(crate) struct Lexer<'a> {
     pub(crate) leading_comments: Vec<(u32, u32)>,
     /// `hir::File::comments`
     pub(crate) comments: Vec<Comment>,
+    /// With `records_literals`: the start and end of each string, template piece, regular expression and JSX text, and of
+    /// each comment that begins with `<!--` or `-->`. Sorted.
+    pub(crate) literals: Vec<(u32, u32)>,
     /// Errors that TypeScript's scanner reports about syntax ECMAScript allows outside strict mode: the message code,
     /// start and end. Only filled in with `is_ecmascript`. Otherwise the text is rejected.
     pub(crate) flagged: Vec<(u32, u32, u32)>,
@@ -94,6 +97,8 @@ pub(crate) struct Lexer<'a> {
     pub(crate) decodes_ill_formed_text: bool,
     /// `Dialect::family`
     pub(crate) family: ParserFamily,
+    /// `Options::compiles`
+    pub(crate) records_literals: bool,
     /// Records `<!--` positions in `html_opens`. The caller may reparse a text that has one as a script.
     pub(crate) records_html_opens: bool,
     /// While scanning the comments between two tokens: true if a line break was seen since the last comment, or since
@@ -302,6 +307,7 @@ impl<'a> Lexer<'a> {
             is_script: false,
             decodes_ill_formed_text: false,
             family: ParserFamily::Tsc,
+            records_literals: false,
             records_html_opens: false,
             html_opens: HtmlOpens::default(),
             private_names: Vec::new(),
@@ -311,6 +317,7 @@ impl<'a> Lexer<'a> {
             ignore_comments: Vec::new(),
             leading_comments: Vec::new(),
             comments: Vec::new(),
+            literals: Vec::new(),
             newline_since_comment: false,
             attach_comments: false,
             max_relevant_node_start: 0,
@@ -361,6 +368,9 @@ impl<'a> Lexer<'a> {
             .is_some_and(|last| last.pos >= mark.end)
         {
             self.discard_comments_from(mark.end);
+        }
+        if self.literals.last().is_some_and(|last| last.0 >= mark.end) {
+            self.discard_literals_from(mark.end);
         }
         if self.flagged.last().is_some_and(|last| last.1 >= mark.end) {
             self.discard_flagged_from(mark.end);
@@ -478,6 +488,62 @@ impl<'a> Lexer<'a> {
     fn discard_comments_from(&mut self, pos: u32) {
         let keep_len = self.comments.partition_point(|comment| comment.pos < pos);
         self.comments.truncate(keep_len);
+    }
+
+    /// Drops the literals from `pos` on, like [`Lexer::discard_comments_from`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn discard_literals_from(&mut self, pos: u32) {
+        let keep_len = self.literals.partition_point(|literal| literal.0 < pos);
+        self.literals.truncate(keep_len);
+    }
+
+    /// Records the literal from `start` to `end`, if that's wanted. A token that is scanned as something else now
+    /// replaces what it was.
+    #[inline(always)]
+    fn note_literal(&mut self, start: usize, end: usize) {
+        if self.records_literals {
+            self.push_literal(start as u32, end as u32);
+        }
+    }
+
+    /// Records that type arguments of an expression begin at the `<` at `less_than`. What stands between them is recorded
+    /// already.
+    pub(crate) fn note_type_arguments(&mut self, less_than: u32) {
+        if self.records_literals {
+            self.insert_literal(less_than, less_than + 1);
+        }
+    }
+
+    /// Records that the type behind an `as` or `satisfies` ends in front of the current token.
+    pub(crate) fn note_end_of_type(&mut self) {
+        if self.records_literals {
+            self.insert_literal(self.start, self.start);
+        }
+    }
+
+    /// Records that the `await` or `yield` at `start` is an operator and not a name.
+    pub(crate) fn note_operator(&mut self, start: u32) {
+        if self.records_literals {
+            self.insert_literal(start, start + b"await".len() as u32);
+        }
+    }
+
+    #[inline(never)]
+    fn insert_literal(&mut self, start: u32, end: u32) {
+        let before = self.literals.partition_point(|it| *it < (start, end));
+        self.literals.insert(before, (start, end));
+    }
+
+    #[inline(never)]
+    fn push_literal(&mut self, start: u32, end: u32) {
+        if self.literals.last().is_some_and(|last| last.0 >= start) {
+            // The end of a type stays.
+            let is_kept = |it: &(u32, u32)| it.0 < start || *it == (start, start);
+            let keep_len = self.literals.partition_point(is_kept);
+            self.literals.truncate(keep_len);
+        }
+        self.literals.push((start, end));
     }
 
     /// Forgets the comments from `pos` on, which is the end of a token.
@@ -828,6 +894,9 @@ impl<'a> Lexer<'a> {
                     Some(end) => {
                         if self.compiles() && self.at(pos) == b'<' && !self.html_open_error(pos) {
                             return;
+                        }
+                        if self.at(pos) != b'#' {
+                            self.note_literal(pos, end);
                         }
                         // A formatter has to print `<!-- comment` and `--> comment` too.
                         if self.attach_comments && self.at(pos) != b'#' {
@@ -1444,6 +1513,7 @@ impl<'a> Lexer<'a> {
         }
         self.atom = self.atom_of_source(start + 1, end);
         self.plain_string = start as u32;
+        self.note_literal(start, end + 1);
         self.set(T::String, start, end + 1);
     }
 
@@ -1667,7 +1737,9 @@ impl<'a> Lexer<'a> {
         }
         self.atom = (self.names).atom(Text::not_in_source(src, &text), self.atoms);
         self.buffer = text;
-        self.set(T::String, start, pos + usize::from(has_end));
+        let end = pos + usize::from(has_end);
+        self.note_literal(start, end);
+        self.set(T::String, start, end);
     }
 
     /// `scanEscapeSequence`, for escapes that `escape` doesn't decode. `reports` is `ReportErrors`.
@@ -1828,6 +1900,7 @@ impl<'a> Lexer<'a> {
         }
         self.atom = (self.names).atom(Text::not_in_source(src, &text), self.atoms);
         self.buffer = text;
+        self.note_literal(start, end);
         self.set(token, start, end);
     }
 
@@ -2292,6 +2365,7 @@ impl<'a> Lexer<'a> {
         if core::str::from_utf8(&src[start..pos]).is_err() && !self.recovers {
             return self.reject(Rejection::NotUtf8);
         }
+        self.note_literal(start, pos);
         self.set(T::Regex, start, pos);
     }
 
@@ -2439,6 +2513,7 @@ impl Lexer<'_> {
             return;
         }
         self.atom = self.atom_of_written(start + 1, start + 1 + len, is_well_formed);
+        self.note_literal(start, start + len + 2);
         self.set(T::String, start, start + len + 2);
     }
 
@@ -2460,10 +2535,12 @@ impl Lexer<'_> {
         self.family == ParserFamily::Estree && !self.is_ecmascript
     }
 
-    /// acorn, Babel and oxc skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
+    /// acorn, Babel, oxc and `bun run` skip a comment between the `=` and the quote, like anywhere else. TypeScript scans a
     /// JavaScript string after one.
     fn skips_comments_before_jsx_strings(&self) -> bool {
-        self.is_ecmascript || matches!(self.family, ParserFamily::Oxc { .. })
+        self.is_ecmascript
+            || self.decodes_ill_formed_text
+            || matches!(self.family, ParserFamily::Oxc { .. })
     }
 
     /// `ScanJsxAttributeValue`: true if the string at `start` is left to `Scan`, which happens after a comment.
@@ -2572,6 +2649,7 @@ impl Lexer<'_> {
             if !needs_fixing {
                 let text = Text::from_source(src, start, start + len);
                 self.atom = self.names.atom(text, self.atoms);
+                self.note_literal(start, start + len);
                 return self.set(T::JsxText, start, start + len);
             }
             let fixed = match core::str::from_utf8(text) {
@@ -2587,6 +2665,7 @@ impl Lexer<'_> {
                 continue;
             }
             self.atom = (self.names).atom(Text::not_in_source(src, &fixed), self.atoms);
+            self.note_literal(start, start + len);
             return self.set(T::JsxText, start, start + len);
         }
     }

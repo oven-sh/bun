@@ -7,6 +7,7 @@ import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
+import { withoutCoreDump } from "../../../aot/harness/without-core-dump";
 import { bytesWrittenUntil, patterned, receive } from "../net/unsent-bytes-helpers";
 
 const skip = !fault.available() || isWindows;
@@ -29,13 +30,13 @@ let port: number;
 beforeAll(async () => {
   if (fault.available()) {
     const proc = Bun.spawn({
-      cmd: [
+      cmd: withoutCoreDump([
         bunExe(),
         // Skip the debug build's symbolized backtrace: it costs seconds and the
         // assertion only needs the crash reason line.
         "--debug-crash-handler-use-trace-string",
         join(import.meta.dir, "tls-loop-buffer-oom-fixture.ts"),
-      ],
+      ]),
       // BUN_CRASH_REPORT_URL="": this OOM is deliberate; uploading it to CI's
       // remap server would pin a spurious "crash reported" error on the next
       // unrelated failing test.
@@ -383,7 +384,8 @@ describe.skipIf(skip)("node:tls under injected syscall faults", () => {
     // That leaves the native reads on. This keeps the input in the kernel until the send is rejected.
     const handle = (p.client as any)._handle;
     handle.pause();
-    await new Promise<void>(resolve => p.serverSock.end(Buffer.alloc(70_000, "r"), resolve));
+    // It has to arrive in one read: the kernel's first receive window can be 64 KB, and the close behind a second read drops what is held, as in Node.
+    await new Promise<void>(resolve => p.serverSock.end(Buffer.alloc(50_000, "r"), resolve));
     fault.set({ syscall: "send", action: "short", bytes: 10, fd: fdOf(p.client) });
     p.client.write("hello");
     fault.set({ syscall: "send", action: "errno", errno: "ECONNRESET", repeat: -1, fd: fdOf(p.client) });
@@ -393,10 +395,12 @@ describe.skipIf(skip)("node:tls under injected syscall faults", () => {
     const held = p.client.readableLength;
     p.client.resume();
     await seen.closed;
-    expect({ held, received: received().length, events: seen.events }).toEqual({
-      held: 70_000,
-      received: 70_000,
+    const errors = seen.errors.map(({ syscall, message }) => ({ syscall, message }));
+    expect({ held, received: received().length, events: seen.events, errors }).toEqual({
+      held: 50_000,
+      received: 50_000,
       events: ["end", "error", "close(hadError=true)"],
+      errors: [{ syscall: "write", message: "write ECONNRESET" }],
     });
   });
 

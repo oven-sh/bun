@@ -195,9 +195,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 _ => {
                     // "@x<y>" / "@x.y<z>"
+                    let less_than = p.lexer.loc();
                     if Self::IS_TYPESCRIPT_ENABLED
                         && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
+                        p.lexer.record_type_arguments(less_than);
                         continue;
                     }
                     break;

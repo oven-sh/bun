@@ -78,9 +78,16 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// JavaScript of a package, where a store that always throws stops no build: it throws where it runs.
+    fn is_javascript_of_package(&self, file: FileId) -> bool {
+        self.hir(file).is_js() && self.files().module(file).is_from_external_library
+    }
+
     pub(super) fn check_constant_assignment_early_errors(&mut self, file: FileId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        let is_bundled = self.p.files.options.builds_executable && !self.is_left_to_loader(file);
+        let is_bundled = self.p.files.options.builds_executable
+            && !self.is_left_to_loader(file)
+            && !self.is_javascript_of_package(file);
         let is_in_text = |decl: &Decl| match *decl {
             Decl::Var(pat) | Decl::Require(pat) => hir[pat].pos != hir[pat].end,
             _ => true,
@@ -115,6 +122,7 @@ impl Checker<'_, '_> {
         let (hir, bound) = (self.hir(file), self.bound(file));
         if self.p.files.options.allows_es_module_mark
             || self.is_left_to_loader(file)
+            || self.is_javascript_of_package(file)
             || !hir.imports.iter().any(|import| import.namespace.is_some())
         {
             return;

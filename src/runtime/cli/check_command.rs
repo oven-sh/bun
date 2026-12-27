@@ -19,7 +19,9 @@ use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
-use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, Transport, check_entry_point_dirs};
+use bun_sema_driver::host::{
+    AlreadyRead, BeforeRead, ContentMappers, Provided, check_entry_point_dirs,
+};
 use bun_sema_driver::{
     Category, CommandLine, CompilerOption, Diagnostic, FlagError, PlanOptions, Progress,
     RejectedFlag, Report, Request, ScriptKind,
@@ -302,15 +304,18 @@ pub(crate) fn command_runs_external_code() -> bool {
     COMMAND_RUNS_EXTERNAL_CODE.load(Ordering::Relaxed)
 }
 
-/// `Provided::content_mapper_transport`. A check starts the programs it needs, and all of them have exited when it ends.
+/// `Provided::content_mappers`. A check starts the programs it needs, and all of them have exited when it ends.
 /// `None`: it isn't allowed to run them.
-fn content_mapper_transport(stopped_by: Option<KillSwitch>) -> Option<Box<dyn Transport>> {
-    stopped_by.map(|switch| Box::new(Programs::stopped_by(switch)) as Box<dyn Transport>)
+fn provided_content_mappers(stopped_by: Option<KillSwitch>) -> ContentMappers {
+    match stopped_by {
+        Some(switch) => ContentMappers::Allowed(Box::new(Programs::stopped_by(switch))),
+        None => ContentMappers::NotAllowed,
+    }
 }
 
-/// `content_mapper_transport` for a command, which nothing stops but the end of the process.
-fn content_mapper_transport_of_command(runs_external_code: bool) -> Option<Box<dyn Transport>> {
-    content_mapper_transport(runs_external_code.then(KillSwitch::default))
+/// `provided_content_mappers` for a command, which nothing stops but the end of the process.
+fn content_mappers_of_command(runs_external_code: bool) -> ContentMappers {
+    provided_content_mappers(runs_external_code.then(KillSwitch::default))
 }
 
 fn reject(rejected: &RejectedFlag) -> ! {
@@ -502,10 +507,14 @@ fn request<'a>(
                 paths: &command_line.paths,
                 ..Default::default()
             };
+            // Neither tsconfig.json nor `--build` makes a check incremental.
+            let is_incremental =
+                bun_sema_driver::tristate(&command_line.compiler_options, b"incremental");
             let plan_options = PlanOptions {
                 reports_only_requested_paths: options.only_named_files,
                 times_files: options.timing,
                 incremental: match options.force {
+                    _ if is_incremental != Some(true) => bun_sema_driver::Incremental::Never,
                     true => bun_sema_driver::Incremental::Afresh,
                     false => bun_sema_driver::Incremental::AsConfigured,
                 },
@@ -654,9 +663,7 @@ impl CheckCommand {
             Provided {
                 // Only set here, because this function never returns.
                 ends_the_process: true,
-                content_mapper_transport: content_mapper_transport_of_command(
-                    options.runs_external_code,
-                ),
+                content_mappers: content_mappers_of_command(options.runs_external_code),
                 ..Default::default()
             },
             |report| (print_report(&report, options, &cwd), report),
@@ -769,7 +776,7 @@ pub(crate) fn check_before(
     let provided = Provided {
         already_read: already_read(&cwd, &mut in_memory),
         before_read,
-        content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     let entries = Entries {
@@ -878,7 +885,7 @@ pub(crate) fn check_for_bun_build_with_external_code(
 
 struct Build {
     shows_progress: bool,
-    /// See `content_mapper_transport`.
+    /// See `provided_content_mappers`.
     content_mappers: Option<KillSwitch>,
 }
 
@@ -930,7 +937,7 @@ fn check_for_build(checked: TypeChecked, log: &bun_ast::Log, build: Build) -> bo
     let provided = Provided {
         already_read: already_read(cwd, &mut sources.iter().copied()),
         build_files,
-        content_mapper_transport: content_mapper_transport(build.content_mappers),
+        content_mappers: provided_content_mappers(build.content_mappers),
         ..Default::default()
     };
     let paths = Paths::EntryPoints(Entries {
@@ -1107,7 +1114,7 @@ pub(crate) fn check_project_before(
     bun_removable_features::removable_definition!(Check, check_project_before);
     let provided = Provided {
         before_read,
-        content_mapper_transport: content_mapper_transport_of_command(command_runs_external_code()),
+        content_mappers: content_mappers_of_command(command_runs_external_code()),
         ..Default::default()
     };
     can_check(&working_directory(), &[])

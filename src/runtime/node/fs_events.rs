@@ -450,7 +450,7 @@ impl FSEventsLoop {
                 };
 
                 // Remove common prefix, unless the watched folder is "/"
-                if !(watcher_path.len() == 1 && watcher_path[0] == b'/') {
+                if !matches!(watcher_path, [b'/']) {
                     path = &path[watcher_path.len()..];
 
                     // Ignore events with path equal to directory itself

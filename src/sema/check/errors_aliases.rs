@@ -1367,7 +1367,7 @@ impl Checker<'_, '_> {
             let mapped_specifier = rewrite_extension(text, rewrites, case_sensitivity);
             let resolved_rewrites = filter_extension_rewrites(
                 &options.content_mapper_extension_rewrites,
-                (options.content_mapper_file_matcher).extension_for_file_name(target.file_name()),
+                options.content_mapper_extension_for_file_name(target.file_name()),
                 case_sensitivity,
             );
             let mapped_source = (target.content_mapped)

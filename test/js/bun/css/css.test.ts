@@ -5936,8 +5936,12 @@ describe("css tests", () => {
 
     error_test(".foo >>> .bar {width: 20px}", "ParserError::SelectorError(SelectorError::DanglingCombinator)");
     error_test(".foo /deep/ .bar {width: 20px}", "ParserError::SelectorError(SelectorError::DanglingCombinator)");
-    minify_test_with_options(".foo >>> .bar {width: 20px}", ".foo>>>.bar{width:20px}", deep_options);
-    minify_test_with_options(".foo /deep/ .bar {width: 20px}", ".foo /deep/ .bar{width:20px}", deep_options);
+    test.each([
+      [".foo >>> .bar {width: 20px}", ".foo>>>.bar{width:20px}"],
+      [".foo /deep/ .bar {width: 20px}", ".foo /deep/ .bar{width:20px}"],
+    ])("%s with DEEP_SELECTOR_COMBINATOR", (source, expected) => {
+      expect(minify_test_with_options(source, expected, deep_options)).toBe(expected);
+    });
 
     let pure_css_module_options: ParserOptions = {
       css_modules: {

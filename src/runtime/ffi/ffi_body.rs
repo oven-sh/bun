@@ -1453,9 +1453,22 @@ impl FFI {
             // can't see the bunfs virtual FS. The helper lives in
             // `crate::jsc_hooks` — same crate, so a direct call.
             let _ = vm;
-            if let Some(path) = crate::jsc_hooks::resolve_embedded_file(name_slice, ext) {
-                extracted = path;
-                break 'brk &extracted;
+            match crate::jsc_hooks::resolve_embedded_file(name_slice, ext) {
+                Ok(Some(path)) => {
+                    extracted = path;
+                    break 'brk &extracted;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let message = crate::jsc_hooks::describe_unwritten_library(&err);
+                    let system_error = SystemError {
+                        code: bun_core::String::clone_utf8(b"ERR_DLOPEN_FAILED"),
+                        message: bun_core::String::clone_utf8(message.as_bytes()),
+                        syscall: bun_core::String::clone_utf8(b"dlopen"),
+                        ..Default::default()
+                    };
+                    return Ok(system_error.to_error_instance(global));
+                }
             }
 
             break 'brk name_slice;

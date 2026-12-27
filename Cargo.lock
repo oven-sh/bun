@@ -503,7 +503,6 @@ dependencies = [
  "bun_removable_features",
  "bun_sys",
  "bun_threading",
- "bun_zlib",
  "const_format",
  "libc",
  "scopeguard",

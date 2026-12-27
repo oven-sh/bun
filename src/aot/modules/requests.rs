@@ -946,7 +946,7 @@ pub(super) fn site_form(site: ImportSiteKind) -> SiteForm {
     }
 }
 
-pub(super) fn is_jsx_site(site: ImportSiteKind) -> bool {
+pub(crate) fn is_jsx_site(site: ImportSiteKind) -> bool {
     matches!(
         site,
         ImportSiteKind::JsxRuntime | ImportSiteKind::JsxPackage

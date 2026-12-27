@@ -691,10 +691,10 @@ pub fn capture_from_context(
     context: Option<&bun_windows_sys::CONTEXT>,
     out: &mut [usize],
 ) -> usize {
-    if out.is_empty() {
+    let Some(first) = out.first_mut() else {
         return 0;
-    }
-    out[0] = pc;
+    };
+    *first = pc;
     let mut n = 1usize;
     if let Some(context) = context {
         use bun_windows_sys::{UNW_FLAG_NHANDLER, ntdll};
@@ -725,7 +725,7 @@ pub fn capture_from_context(
             let rf = unsafe {
                 ntdll::RtlLookupFunctionEntry(control_pc, &mut image_base, core::ptr::null_mut())
             };
-            // The one row that compiled code has passes over its frames without a frame record.
+            // The rows that compiled code has pass over its frames without a frame record.
             let compiled_frame = if rf.is_null()
                 || HOLDS_COMPILED_CODE.load(core::sync::atomic::Ordering::Relaxed)
             {

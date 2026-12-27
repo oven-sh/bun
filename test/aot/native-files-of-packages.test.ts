@@ -1,0 +1,426 @@
+import { expect } from "bun:test";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
+import { chmodSync, cpSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { cCompiler, without } from "./harness/capabilities";
+import { bothWays, run, warnings } from "./harness/embedded-files";
+import { describe, test } from "./supported";
+
+const addonSource = join(import.meta.dir, "addons-named-by-the-platform", "addon.c");
+
+async function compileC(folder: string, output: string, ...args: string[]) {
+  const platform = process.platform === "darwin" ? ["-undefined", "dynamic_lookup"] : [];
+  const headers = "-I" + resolve(import.meta.dir, "../../src/runtime/napi");
+  const { stderr, exitCode } = await run(folder, [
+    cCompiler!,
+    "-shared",
+    "-fPIC",
+    ...platform,
+    headers,
+    ...args,
+    "-o",
+    output,
+  ]);
+  expect({ stderr: exitCode ? stderr : "", exitCode }).toEqual({ stderr: "", exitCode: 0 });
+}
+
+const manifest = (name: string) => JSON.stringify({ name, main: "lib/index.js" });
+
+// A package leaves it to another one to find its addon when the program runs: by a list of paths, or by what a folder holds.
+const loaders = {
+  "app/node_modules/finds-by-list/package.json": manifest("finds-by-list"),
+  "app/node_modules/finds-by-list/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+module.exports = (name, caller) => {
+  let folder = path.dirname(caller);
+  while (!fs.existsSync(path.join(folder, "package.json"))) {
+    if (folder === path.dirname(folder)) throw new Error("no package.json");
+    folder = path.dirname(folder);
+  }
+  for (const below of ["build", "build/Debug", "build/Release", "out"]) {
+    try {
+      return require(path.join(folder, below, name));
+    } catch {}
+  }
+  throw new Error("no addon");
+};
+`,
+  "app/node_modules/finds-for-caller/package.json": manifest("finds-for-caller"),
+  "app/node_modules/finds-for-caller/lib/index.js": `const path = require("node:path");
+module.exports = name => {
+  const { prepareStackTrace } = Error;
+  Error.prepareStackTrace = (_, sites) => sites.map(it => it.getFileName()).find(it => it !== __filename);
+  const caller = new Error().stack;
+  Error.prepareStackTrace = prepareStackTrace;
+  return require(path.join(path.dirname(caller), "../build/Release", name + ".node"));
+};
+`,
+  "app/node_modules/finds-in-folder/package.json": manifest("finds-in-folder"),
+  "app/node_modules/finds-in-folder/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => {
+  const prebuilds = path.join(folder, "prebuilds", [process.platform, process.arch].join("-"));
+  const names = fs.readdirSync(prebuilds).filter(it => it.endsWith(".node"));
+  return require(path.join(prebuilds, names.sort()[0]));
+};
+`,
+};
+
+describe.skipIf(isWindows)("native files of packages", () => {
+  test.skipIf(!!without("C compiler")).each([
+    ["a list of paths", "build/Release/numbers.node", `require("finds-by-list")("numbers.node", __filename)`, ""],
+    [
+      "what a folder holds",
+      `prebuilds/${process.platform}-${process.arch}/numbers.node`,
+      `require("finds-in-folder")(require("node:path").join(__dirname, ".."))`,
+      "",
+    ],
+    ["the name that it's given", "build/Release/numbers.node", `require("finds-for-caller")("numbers")`, ""],
+    [
+      "the longer of two paths",
+      `prebuilds/${process.platform}-${process.arch}/numbers.node`,
+      `require("finds-in-folder")(require("node:path").join(__dirname, ".."))`,
+      "build/numbers.node",
+    ],
+  ])(
+    "an addon that another package finds by %s",
+    async (_, addon, load, copy) => {
+      using dir = tempDir("aot-addon-of-package", {
+        ...loaders,
+        "app/main.cjs": `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = ${load};\n`,
+        "app/node_modules/numbers/build/Release/of-another-machine.node": "not machine code",
+      });
+      const to = join(String(dir), "app/node_modules/numbers", addon);
+      mkdirSync(dirname(to), { recursive: true });
+      await compileC(String(dir), to, addonSource);
+      if (copy) cpSync(to, join(String(dir), "app/node_modules/numbers", copy));
+      const { plain, compiled } = await bothWays(String(dir), "./main.cjs");
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!without("C compiler")).each([
+    ["src/main.cjs", []],
+    ["src/main.cjs", ["--aot-allow-code-from-disk"]],
+    ["src/bin/main.cjs", []],
+    ["packages/program/src/main.cjs", []],
+  ])(
+    "an addon that another package finds lies above the folder of %s %j",
+    async (entryPoint, flags) => {
+      using dir = tempDir("aot-addon-above-entry-point", {
+        ...loaders,
+        [`app/${entryPoint}`]: `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+      });
+      const folder = join(String(dir), "app/node_modules/numbers/build/Release");
+      mkdirSync(folder, { recursive: true });
+      await compileC(String(dir), join(folder, "numbers.node"), addonSource);
+      const { plain, compiled } = await bothWays(String(dir), `./${entryPoint}`, ...flags);
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+
+  test.skipIf(!!without("C compiler")).each([
+    ["in the folder of the build", "app/program", "app/program"],
+    ["in another folder", "outside/program", "outside/program"],
+    ["that was moved", "app/program", "moved/program"],
+  ])(
+    "an addon that is compiled in is loaded from the executable %s",
+    async (_, outfile, program) => {
+      using dir = tempDir("aot-addon-of-executable", {
+        ...loaders,
+        "app/main.mjs": `import { createRequire } from "node:module";
+import numbers from "numbers";
+console.log(numbers.add(40, 2), createRequire(import.meta.url)("./beside.node").add(1, 2));
+`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("finds-by-list")("numbers.node", __filename);\n`,
+      });
+      const at = (path: string) => join(String(dir), path);
+      const addons = ["node_modules/numbers/build/Release/numbers.node", "beside.node"];
+      for (const addon of addons) {
+        mkdirSync(dirname(at(`app/${addon}`)), { recursive: true });
+        await compileC(String(dir), at(`app/${addon}`), addonSource);
+      }
+      for (const folder of ["outside", "moved", "elsewhere"]) mkdirSync(at(folder));
+      const flags = ["--compile", "--aot", "--aot-allow-code-from-disk", "--outfile", at(outfile)];
+      const built = await run(at("app"), [bunExe(), "build", "./main.mjs", ...flags]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      if (outfile !== program) renameSync(at(outfile), at(program));
+      for (const folder of ["app", "outside", "moved", "elsewhere"]) {
+        for (const addon of addons) {
+          mkdirSync(dirname(at(`${folder}/${addon}`)), { recursive: true });
+          writeFileSync(at(`${folder}/${addon}`), "not machine code");
+        }
+      }
+      for (const folder of ["app", "elsewhere"]) {
+        const ran = await run(at(folder), [at(program)]);
+        expect({ folder, ...ran }).toEqual({ folder, stdout: "42 3\n", stderr: "", exitCode: 0 });
+      }
+    },
+    120_000,
+  );
+
+  test.skipIf(!!without("C compiler") || !isLinux)(
+    "a library beside an addon",
+    async () => {
+      using dir = tempDir("aot-library-beside-addon", {
+        "library.c": "int number_of_library(void) { return 2; }\n",
+        "app/main.cjs": `console.log(require("numbers").add(40, 2));\n`,
+        "app/node_modules/numbers/package.json": manifest("numbers"),
+        "app/node_modules/numbers/lib/index.js": `module.exports = require("../build/numbers.node");\n`,
+      });
+      const folder = join(String(dir), "app/node_modules/numbers/build");
+      mkdirSync(folder);
+      const library = join(folder, "libnumber.so.1");
+      await compileC(String(dir), library, "-Wl,-soname,libnumber.so.1", "library.c");
+      const link = ["-Wl,--no-as-needed", library, "-Wl,-rpath,$ORIGIN"];
+      await compileC(String(dir), join(folder, "numbers.node"), addonSource, ...link);
+      const { plain, compiled } = await bothWays(String(dir), "./main.cjs");
+      expect(plain).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
+
+  test("a program that a package starts", async () => {
+    const program = (says: string) => `#!/bin/sh\necho ${says} $1\n`;
+    const files = {
+      "app/own.sh": program("own"),
+      "app/node_modules/tool/bin/tool.sh": program("beside"),
+      "app/node_modules/@tool/cli/bin/cli": program("resolved"),
+    };
+    using dir = tempDir("aot-program-of-package", {
+      ...files,
+      "app/main.cjs": `const { spawnSync } = require("node:child_process"), path = require("node:path"), tool = require("tool");
+console.log(tool.beside(), tool.resolved(), tool.text().length);
+console.log(String(spawnSync(path.join(__dirname, "own.sh"), ["node"]).stdout).trim());
+console.log(String(Bun.spawnSync([path.join(__dirname, "own.sh"), "Bun"]).stdout).trim());
+`,
+      "app/node_modules/tool/package.json": manifest("tool"),
+      "app/node_modules/tool/lib/index.js": `const { execFileSync, spawnSync } = require("node:child_process"), fs = require("node:fs"), path = require("node:path");
+exports.beside = () => String(spawnSync(path.join(__dirname, "../bin/tool.sh"), [1]).stdout).trim();
+exports.resolved = () => String(execFileSync(require.resolve("@tool/cli/bin/cli"), [2])).trim();
+exports.text = () => fs.readFileSync(require.resolve("@tool/cli/bin/cli"), "utf8");
+`,
+      "app/node_modules/@tool/cli/package.json": `{ "name": "@tool/cli" }`,
+    });
+    for (const file in files) chmodSync(join(String(dir), file), 0o755);
+    const { plain, built, compiled } = await bothWays(String(dir), "./main.cjs", "--asset", "./own.sh");
+    expect(plain).toEqual({ stdout: "beside 1 resolved 2 27\nown node\nown Bun\n", stderr: "", exitCode: 0 });
+    expect(warnings(built).filter(it => !it.includes("own.sh"))).toEqual([]);
+    expect(compiled).toEqual(plain);
+  }, 120_000);
+
+  test("a program in an executable that isn't compiled ahead of time", async () => {
+    using dir = tempDir("program-in-executable", {
+      "main.ts": `import tool from "./tool.sh" with { type: "file" };
+console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
+`,
+      "tool.sh": "#!/bin/sh\necho tool $1\n",
+    });
+    const outfile = join(String(dir), "built");
+    const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: String(dir) });
+    expect(ran).toEqual({ stdout: "tool 1\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+
+  test.each([["ahead of time", "--aot"], ["as a bundle"]])(
+    "the code of an executable that is compiled %s is no program, and a script that it embeds is one",
+    async (_, ...flags) => {
+      using dir = tempDir("own-code-is-no-program", {
+        "main.mjs": `import { spawn } from "node:child_process";
+import script from "./script.js" with { type: "file" };
+spawn(process.argv[1]).on("error", error => {
+  console.log(error.code);
+  spawn(script).stdout.on("data", text => console.log(String(text).trim()));
+});
+`,
+        "script.js": "#!/bin/sh\necho script\n",
+      });
+      const [outfile, folder] = ["built", "tmp"].map(name => join(String(dir), name));
+      mkdirSync(folder);
+      const build = [bunExe(), "build", "--compile", ...flags, "./main.mjs", "--outfile", outfile];
+      const built = await run(String(dir), build);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      expect(ran).toEqual({ stdout: "ENOENT\nscript\n", stderr: "", exitCode: 0 });
+      // The script alone was written.
+      expect(readdirSync(folder)).toHaveLength(1);
+    },
+    120_000,
+  );
+
+  test("the error of a program that can't be written names the folder for temporary files", async () => {
+    using dir = tempDir("program-without-tmp", {
+      "main.ts": `import tool from "./tool.sh" with { type: "file" };
+try {
+  Bun.spawnSync([tool]);
+} catch (error) {
+  console.log(error.code, error.dest, error.path === tool);
+  console.log(error.message.split(". ").at(-1));
+}
+const { execFile, spawn } = require("node:child_process");
+execFile(tool, error => {
+  console.log(error.code, error.dest);
+  spawn(tool).on("error", error => console.log(error.code, error.dest));
+});
+`,
+      "tool.sh": "#!/bin/sh\n",
+    });
+    const outfile = join(String(dir), "built");
+    const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    for (const [name, code] of [
+      ["none", "ENOENT"],
+      ["main.ts", "ENOTDIR"],
+    ]) {
+      const folder = join(String(dir), name);
+      const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      const said = `${code} ${folder}`;
+      const advice = "Set BUN_TMPDIR or TMPDIR to another folder";
+      expect(ran).toEqual({ stdout: `${said} true\n${advice}\n${said}\n${said}\n`, stderr: "", exitCode: 0 });
+    }
+  }, 120_000);
+
+  test.each([["ahead of time", "--aot"], ["as a bundle"]])(
+    "a process writes a program once where its usual name is taken, compiled %s",
+    async (_, ...flags) => {
+      using dir = tempDir("program-whose-name-is-taken", {
+        "main.ts": `import { isMainThread, parentPort, Worker } from "node:worker_threads";
+import tool from "./tool.sh" with { type: "file" };
+const starts = (count: number) =>
+  Array.from({ length: count }, () => Bun.spawnSync([tool]).stdout.toString().trim()).join(" ");
+if (isMainThread) {
+  console.log(starts(10));
+  const workers = Array.from({ length: 2 }, () => new Worker(new URL(import.meta.url)));
+  const said = workers.map(worker => new Promise(resolve => worker.once("message", resolve)));
+  console.log((await Promise.all(said)).join(" "));
+} else {
+  parentPort!.postMessage(starts(2));
+}
+`,
+        "tool.sh": "#!/bin/sh\necho tool\n",
+      });
+      const outfile = join(String(dir), "built");
+      const build = [bunExe(), "build", "--compile", ...flags, "./main.ts", "--outfile", outfile];
+      const built = await run(String(dir), build);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const start = (folder: string) => run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+      const said = { stdout: Array(10).fill("tool").join(" ") + "\ntool tool tool tool\n", stderr: "", exitCode: 0 };
+      const [free, taken] = ["free", "taken"].map(name => join(String(dir), name));
+      mkdirSync(free);
+      expect(await start(free)).toEqual(said);
+      const names = readdirSync(free);
+      expect(names).toHaveLength(1);
+      // No file takes the place of a folder.
+      mkdirSync(join(taken, names[0]), { recursive: true });
+      expect(await start(taken)).toEqual(said);
+      expect(readdirSync(taken)).toHaveLength(2);
+    },
+    120_000,
+  );
+
+  // Their clock stands still: names made of the time are the same in all of them.
+  test.skipIf(!!without("C compiler") || !isLinux || isASAN)(
+    "a program that many processes write at once",
+    async () => {
+      using dir = tempDir("program-written-at-once", {
+        "clock.c": `#include <time.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int clock_gettime(clockid_t clock, struct timespec *now) {
+  if (clock != CLOCK_REALTIME) return syscall(SYS_clock_gettime, clock, now);
+  now->tv_sec = 1797000000;
+  now->tv_nsec = 0;
+  return 0;
+}
+`,
+        "main.ts": `import tool from "./tool.sh" with { type: "file" };
+console.log(Bun.spawnSync([tool, "1"]).stdout.toString().trim());
+`,
+        // So long that the others come while it is being written.
+        "tool.sh": "#!/bin/sh\necho tool $1\nexit\n" + Buffer.alloc(8 << 20, "#").toString(),
+      });
+      const outfile = join(String(dir), "built");
+      const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const clock = join(String(dir), "clock.so");
+      await compileC(String(dir), clock, "clock.c");
+      for (let round = 0; round < 5; round++) {
+        const folder = join(String(dir), `tmp-${round}`);
+        mkdirSync(folder);
+        const env = { ...bunEnv, BUN_TMPDIR: folder, LD_PRELOAD: clock };
+        const ran = await Promise.all(Array.from({ length: 8 }, () => run(String(dir), [outfile], env)));
+        expect(ran).toEqual(Array(8).fill({ stdout: "tool 1\n", stderr: "", exitCode: 0 }));
+        expect(readdirSync(folder)).toHaveLength(1);
+      }
+    },
+    120_000,
+  );
+
+  // A child that another thread starts has a copy of the file that is being written until its exec is over.
+  test("programs that are written while other Workers start processes", async () => {
+    const names = Array.from({ length: 64 }, (_, i) => `tool${i}`);
+    using dir = tempDir("programs-beside-workers", {
+      ...Object.fromEntries(names.map(name => [`${name}.sh`, `#!/bin/sh\necho ${name}\n`])),
+      "main.ts": `import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+${names.map(name => `import ${name} from "./${name}.sh" with { type: "file" };`).join("\n")}
+const start = (...cmd: string[]) => Bun.spawnSync(cmd).stdout.toString().trim();
+if (isMainThread) {
+  const stop = new Int32Array(new SharedArrayBuffer(4));
+  const workers = Array.from({ length: 4 }, () => new Worker(new URL(import.meta.url), { workerData: stop }));
+  await Promise.all(workers.map(worker => new Promise(resolve => worker.once("message", resolve))));
+  const said = [${names.join(", ")}].map(tool => {
+    try {
+      return start(tool);
+    } catch (error) {
+      return error.code;
+    }
+  });
+  Atomics.store(stop, 0, 1);
+  await Promise.all(workers.map(worker => new Promise(resolve => worker.once("exit", resolve))));
+  console.log(said.join(" "));
+} else {
+  start("true");
+  parentPort!.postMessage("ready");
+  while (Atomics.load(workerData, 0) === 0) start("true");
+}
+`,
+    });
+    const outfile = join(String(dir), "built");
+    const built = await run(String(dir), [bunExe(), "build", "--compile", "./main.ts", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const folder = join(String(dir), "tmp");
+    mkdirSync(folder);
+    const ran = await run(String(dir), [outfile], { ...bunEnv, BUN_TMPDIR: folder });
+    expect(ran).toEqual({ stdout: names.join(" ") + "\n", stderr: "", exitCode: 0 });
+  }, 120_000);
+});

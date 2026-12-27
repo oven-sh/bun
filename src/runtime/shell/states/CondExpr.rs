@@ -87,7 +87,7 @@ impl<'a> CondExpr<'a> {
             Op::DashZ => {
                 let exit = {
                     let me = interp.as_condexpr(this);
-                    if me.args.is_empty() || me.args[0].is_empty() {
+                    if me.args.first().is_none_or(|it| it.is_empty()) {
                         0
                     } else {
                         1
@@ -109,8 +109,7 @@ impl<'a> CondExpr<'a> {
             Op::EqEq => {
                 let exit = {
                     let me = interp.as_condexpr(this);
-                    let is_eq =
-                        me.args.is_empty() || (me.args.len() >= 2 && me.args[0] == me.args[1]);
+                    let is_eq = me.args.is_empty() || matches!(&me.args[..], [a, b, ..] if a == b);
                     if is_eq { 0 } else { 1 }
                 };
                 interp.child_done(parent, this, exit)
@@ -118,7 +117,7 @@ impl<'a> CondExpr<'a> {
             Op::NotEq => {
                 let exit = {
                     let me = interp.as_condexpr(this);
-                    let is_neq = me.args.len() >= 2 && me.args[0] != me.args[1];
+                    let is_neq = matches!(&me.args[..], [a, b, ..] if a != b);
                     if is_neq { 0 } else { 1 }
                 };
                 interp.child_done(parent, this, exit)

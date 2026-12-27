@@ -1,7 +1,8 @@
 use crate::util_components::Components;
 use crate::util_components_list::{DeclaredPropTypes, DefaultProps, Requirement};
 use crate::util_default_props::defaults;
-use crate::util_prop_types::{declared, is_in_object_prototype};
+use crate::util_prop_types::declared;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use std::borrow::Cow;

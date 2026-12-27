@@ -17,6 +17,7 @@ use super::named_paths::{
     find_paths_created, is_path_kept_for_later, is_relative_path,
 };
 use super::parameters::{find_names_exported_for, find_parameter_named};
+use super::wrapper_variables::redeclares_module;
 use super::{
     Alternatives, CallerRelativeRead, ChangedPath, ExportedFileChanger, ImportSite, ImportSiteKind,
     ImportSpecifier, NamedPath, OwnUrlArgument, PathAccess, ResolvedForm, ResolvedFrom, ScanInputs,
@@ -123,7 +124,11 @@ fn has_fixed_callee(
     let holds_require = || !may_be_modified(hir, bound, CommonJsVariable::Require);
     match kind {
         ImportSiteKind::Require(_) => match follow_to_own_require(text, callee, left) {
-            Some(OwnRequire::OfFile) => holds_require(),
+            Some(OwnRequire::OfFile) => {
+                holds_require()
+                    && (is_free_common_js(hir, bound, callee, CommonJsVariable::Require)
+                        || !redeclares_module(bound))
+            }
             Some(
                 OwnRequire::Made
                 | OwnRequire::MadeForPath(_)

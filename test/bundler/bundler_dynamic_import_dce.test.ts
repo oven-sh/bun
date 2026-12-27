@@ -4657,9 +4657,13 @@ describe("bundler", () => {
       "/node_modules/barrel/b.js": `export const b = "B";`,
       "/node_modules/barrel/c.js": `export const c = "DROPPED";`,
     },
+    metafile: true,
     run: { stdout: "A B" },
     onAfterBundle(api) {
       api.expectFile("/out.js").not.toContain("DROPPED");
+      const { inputs } = JSON.parse(api.readFile("/metafile.json"));
+      expect(inputs).toContainKey("node_modules/barrel/b.js");
+      expect(inputs).not.toContainKey("node_modules/barrel/c.js");
     },
   });
 

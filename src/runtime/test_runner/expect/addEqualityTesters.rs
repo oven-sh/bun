@@ -1,5 +1,5 @@
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::{JSGlobalObject, JSValue, JsClass as _, JsResult};
+use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsClass as _, JsResult};
 
 use super::super::bun_test;
 use super::super::jest::Jest;
@@ -18,24 +18,34 @@ impl Expect {
         if same_file || !utils.testers_of_file.get().contains(&true) {
             return Ok(Some(testers));
         }
+        Self::drop_registered_by_file(global, utils_value, testers, &utils.testers_of_file, js::equality_testers_set_cached)
+    }
 
-        let of_file = utils.testers_of_file.replace(Vec::new());
+    /// Stores and returns what is left of the array `registered` without the items that `of_file` marks.
+    pub(crate) fn drop_registered_by_file(
+        global: &JSGlobalObject,
+        utils_value: JSValue,
+        registered: JSValue,
+        of_file: &JsCell<Vec<bool>>,
+        set_cached: fn(JSValue, &JSGlobalObject, JSValue),
+    ) -> JsResult<Option<JSValue>> {
+        let were_of_file = of_file.replace(Vec::new());
         let kept = JSValue::create_empty_array(global, 0)?;
         let mut count = 0;
-        let mut iter = testers.array_iterator(global)?;
-        for is_of_file in of_file {
-            let Some(tester) = iter.next()? else { break };
+        let mut iter = registered.array_iterator(global)?;
+        for is_of_file in were_of_file {
+            let Some(item) = iter.next()? else { break };
             if !is_of_file {
-                kept.put_index(global, count, tester)?;
+                kept.put_index(global, count, item)?;
                 count += 1;
             }
         }
-        utils.testers_of_file.set(vec![false; count as usize]);
+        of_file.set(vec![false; count as usize]);
         if count == 0 {
-            js::equality_testers_set_cached(utils_value, global, JSValue::ZERO);
+            set_cached(utils_value, global, JSValue::ZERO);
             return Ok(None);
         }
-        js::equality_testers_set_cached(utils_value, global, kept);
+        set_cached(utils_value, global, kept);
         Ok(Some(kept))
     }
 

@@ -1305,10 +1305,6 @@ pub(crate) mod js_bundler {
                         bun_core::copy_lowercase(&slice.slice()[0..len], &mut str_lower[0..len]);
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
-                        if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
-                            this.jsx.development_origin = api::JsxOrigin::Stated;
-                        }
                     } else if slice.slice().eq_ignore_ascii_case(b"preserve") {
                         this.jsx_preserve = true;
                     } else {
@@ -1463,11 +1459,16 @@ pub(crate) mod js_bundler {
                 this.files = file_map_from_js(global_this, files_obj)?;
             }
 
+            let is_aot = asks_for_aot(global_this, config)?;
+            let globstar = match is_aot {
+                true => bun_glob::walk::Globstar::FollowsSymlinks,
+                false => bun_glob::walk::Globstar::StopsAtSymlinks,
+            };
             let mut entry_files = StringSet::default();
             for written in core::mem::take(&mut this.entry_points).keys() {
                 use bun_bundler::entry_point_globs::{expand, is_for_plugins};
                 let stays = plugins.is_some_and(|it| is_for_plugins(written, it));
-                for file in &expand(core::slice::from_ref(written), Some(&this.files)) {
+                for file in &expand(core::slice::from_ref(written), Some(&this.files), globstar) {
                     entry_files.insert(file);
                     (this.entry_points).insert(if stays { written } else { file });
                 }
@@ -1863,7 +1864,6 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            let is_aot = asks_for_aot(global_this, config)?;
             for key in compile_options::keys_refused_beside_compile(is_aot) {
                 if config.get(global_this, key)?.is_some() {
                     let key = key.as_bytes();
@@ -1889,12 +1889,10 @@ pub(crate) mod js_bundler {
                 compile.trim = settings.trim;
             }
 
-            let is_aot = (this.compile.as_ref()).is_some_and(|compile| compile.aot.is_some());
             this.node_env = match config.get_boolean_loose(global_this, "development")? {
                 Some(true) => options::RequestedNodeEnv::Development,
                 Some(false) => options::RequestedNodeEnv::Production,
-                None if is_aot => options::RequestedNodeEnv::ProductionByDefault,
-                None => options::RequestedNodeEnv::Unspecified,
+                None => options::RequestedNodeEnv::ProductionByDefault,
             };
 
             if let Some(compile) = this.compile.as_mut() {

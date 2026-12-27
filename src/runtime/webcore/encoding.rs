@@ -236,11 +236,11 @@ pub(crate) fn bytes_to_js(input: &[u8], global_object: &JSGlobalObject, encoding
 pub(crate) fn to_string(
     input: &[u8],
     global_object: &JSGlobalObject,
-    encoding: impl Into<Encoding>,
+    encoding: Encoding,
 ) -> JsResult<JSValue> {
     // treat buffer as utf8 — callers are expected to check that before
     // constructing `Buffer` objects
-    dispatch_encoding!(encoding.into(), {
+    dispatch_encoding!(encoding, {
         Encoding::Buffer => to_string_comptime::<{ enc::UTF8 }>(input, global_object),
     }, |E| to_string_comptime::<E>(input, global_object))
 }
@@ -328,8 +328,8 @@ fn to_string_comptime<const ENCODING: u8>(
     to_bun_string_comptime::<ENCODING>(input).into_js(global)
 }
 
-pub(crate) fn to_bun_string(input: &[u8], encoding: impl Into<Encoding>) -> BunString {
-    dispatch_encoding!(encoding.into(), |E| to_bun_string_comptime::<E>(input))
+pub(crate) fn to_bun_string(input: &[u8], encoding: Encoding) -> BunString {
+    dispatch_encoding!(encoding, |E| to_bun_string_comptime::<E>(input))
 }
 
 fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {

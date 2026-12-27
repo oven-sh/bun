@@ -136,11 +136,19 @@ function waitForRoom(onRoom, onEnd) {
   return true;
 }
 
+/** See kStaticTellAddress in net.ts. */
+function tellAddress(secure, isOfPeer) {
+  if (!links.has(this)) return;
+  const { family, address, port } = isOfPeer ? this._getpeername() : this._getsockname();
+  if (family) return (secure[isOfPeer ? "_peername" : "_sockname"] = { family, address, port });
+}
+
 let hasLinked = false;
 function link(secure, transport, Socket) {
   if (!hasLinked) {
     hasLinked = true;
     Reflect.defineProperty(Socket.prototype, "::bunStaticWaitForRoom::", method(waitForRoom));
+    $prelude.showToEngine(Socket.prototype, Symbol.for("::bunStaticTellAddress::"), tellAddress);
   }
   links.set(transport, { secure, isHttp2: false, hasWaited: false, afterRoom: undefined });
 }

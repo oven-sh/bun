@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 da737bf98bf65571f8cab08216cc4b9033202f4f358e33c7c0097ffd14c357c9.
+// Written against that file with the SHA-256 46b650b0f72f66679b0c2777da6db54240aed8bc45bdd4457cab2bed07a79630.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -700,6 +700,8 @@ const kupgraded = Symbol("kupgraded");
 const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
 // A method of the static tier's net.Socket, whose fd cannot be adopted. It returns the socket that TLS runs over.
 const kStaticCarryTLS = Symbol.for("::bunStaticCarryTLS::");
+// Likewise. It returns the address of the peer or its own, which the handle of that TLS socket does not know.
+const kStaticTellAddress = Symbol.for("::bunStaticTellAddress::");
 // On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
@@ -2903,7 +2905,7 @@ Socket.prototype._getpeername = function (this: $Node.Socket) {
     return this._peername || {};
   } else if (!this._peername) {
     const family = this._handle.remoteFamily;
-    if (!family) return {};
+    if (!family) return this[kupgraded]?.[kStaticTellAddress]?.(this, true) ?? {};
     this._peername = {
       family,
       address: this._handle.remoteAddress,
@@ -2918,7 +2920,7 @@ Socket.prototype._getsockname = function (this: $Node.Socket) {
     return this._sockname || {};
   } else if (!this._sockname) {
     const family = this._handle.localFamily;
-    if (!family) return {};
+    if (!family) return this[kupgraded]?.[kStaticTellAddress]?.(this, false) ?? {};
     this._sockname = {
       family,
       address: this._handle.localAddress,

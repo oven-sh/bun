@@ -683,6 +683,32 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)("the engine's TLS over a socket has its addresses, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      for (const allowHalfOpen of [false, true]) {
+        const server = other.createServer(keys);
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const socket = net.connect({ host: "127.0.0.1", port: front.address().port, allowHalfOpen });
+        const client = other.connect({ socket, ca: keys.cert });
+        console.log(client.remoteAddress);
+        const [secure] = await once(server, "secureConnection");
+        for (const [a, b] of [[secure, client], [client, secure]])
+          console.log(a.remoteAddress, a.remoteFamily, a.address().address, a.remotePort - b.localPort);
+        await Promise.all([secure, client].map(each => once(each.resume().end(), "close")));
+        console.log(secure.remoteAddress, secure.localAddress);
+        front.close();
+      }`;
+    const files = {
+      "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys), connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    const addresses = "127.0.0.1 IPv4 127.0.0.1 0\n".repeat(2);
+    expect(await program.compare(["/loaded.cjs"])).toBe(`undefined\n${addresses}127.0.0.1 undefined\n`.repeat(2));
+  });
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

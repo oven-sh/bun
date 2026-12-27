@@ -33,7 +33,7 @@ impl<'a> Convert<'a> for Identifier<'a> {
     fn convert(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Self> {
         match value.downcast() {
             Some(object) => Buffer::in_union(&cx.heap, value).map(|_| Self::Object(object)),
-            None => Ok(Self::String(value.to_string(cx)?)),
+            None => to_string(cx, value).map(Self::String),
         }
     }
 }
@@ -46,6 +46,64 @@ enum Name {
     Unknown,
 }
 
+bun_core::comptime_string_map! {
+    /// In lowercase.
+    static NAMES: Name = {
+        b"hmac" => Name::Keyed(Algorithm::Hmac),
+        b"aes-gcm" => Name::Keyed(Algorithm::AesGcm),
+        b"aes-cbc" => Name::Keyed(Algorithm::AesCbc),
+        b"aes-ctr" => Name::Keyed(Algorithm::AesCtr),
+        b"aes-cfb-8" => Name::Keyed(Algorithm::AesCfb8),
+        b"aes-kw" => Name::Keyed(Algorithm::AesKw),
+        b"chacha20-poly1305" => Name::Keyed(Algorithm::ChaCha20Poly1305),
+        b"hkdf" => Name::Keyed(Algorithm::Hkdf),
+        b"pbkdf2" => Name::Keyed(Algorithm::Pbkdf2),
+        b"ecdsa" => Name::Keyed(Algorithm::Ecdsa),
+        b"ecdh" => Name::Keyed(Algorithm::Ecdh),
+        b"ed25519" => Name::Keyed(Algorithm::Ed25519),
+        b"x25519" => Name::Keyed(Algorithm::X25519),
+        b"rsassa-pkcs1-v1_5" => Name::Keyed(Algorithm::RsassaPkcs1),
+        b"rsa-pss" => Name::Keyed(Algorithm::RsaPss),
+        b"rsa-oaep" => Name::Keyed(Algorithm::RsaOaep),
+        b"ml-dsa-44" => Name::Keyed(Algorithm::MlDsa44),
+        b"ml-dsa-65" => Name::Keyed(Algorithm::MlDsa65),
+        b"ml-dsa-87" => Name::Keyed(Algorithm::MlDsa87),
+        b"ml-kem-768" => Name::Keyed(Algorithm::MlKem768),
+        b"ml-kem-1024" => Name::Keyed(Algorithm::MlKem1024),
+        b"sha-256" => Name::Hash(Hash::Sha256),
+        b"sha-1" => Name::Hash(Hash::Sha1),
+        b"sha-512" => Name::Hash(Hash::Sha512),
+        b"sha-384" => Name::Hash(Hash::Sha384),
+        b"sha-224" => Name::Hash(Hash::Sha224),
+        b"sha3-256" => Name::Hash(Hash::Sha3_256),
+        b"sha3-384" => Name::Hash(Hash::Sha3_384),
+        b"sha3-512" => Name::Hash(Hash::Sha3_512),
+        b"rsaes-pkcs1-v1_5" => Name::RsaesPkcs1,
+    };
+}
+
+/// Every algorithm has a row, and the row has its name.
+const _: () = {
+    let mut rows = __ComptimeStringMap_NAMES::ENTRIES;
+    let mut named = 0;
+    while let [(key, name), rest @ ..] = rows {
+        rows = rest;
+        let mut letters = *key;
+        while let [letter, rest @ ..] = letters {
+            assert!(!letter.is_ascii_uppercase());
+            letters = rest;
+        }
+        let name = match name {
+            Name::Keyed(algorithm) => algorithm.name(),
+            Name::Hash(hash) => hash.name(),
+            Name::RsaesPkcs1 | Name::Unknown => continue,
+        };
+        assert!(key.eq_ignore_ascii_case(name.as_bytes()));
+        named += 1;
+    }
+    assert!(named == Algorithm::ALL.len() + Hash::ALL.len());
+};
+
 impl Name {
     #[inline(never)]
     fn of(name: &bun_core::String) -> Self {
@@ -53,16 +111,8 @@ impl Name {
         if name.length() > MAX_NAME_LEN {
             return Self::Unknown;
         }
-        let name = name.to_utf8();
-        let is = |known: &str| name.eq_ignore_ascii_case(known.as_bytes());
-        if let Some(&hash) = Hash::ALL.iter().find(|it| is(it.name())) {
-            return Self::Hash(hash);
-        }
-        match Algorithm::ALL.iter().find(|it| is(it.name())) {
-            Some(&algorithm) => Self::Keyed(algorithm),
-            None if is("RSAES-PKCS1-v1_5") => Self::RsaesPkcs1,
-            None => Self::Unknown,
-        }
+        name.in_map_case_insensitive(&NAMES)
+            .unwrap_or(Self::Unknown)
     }
 
     fn keyed<'a>(self) -> Fallible<'a, Algorithm> {
@@ -387,7 +437,15 @@ fn convert_name<'a>(
     name: Option<JsLocal<'a>>,
 ) -> Result<'a, JsLocal<'a, JSString>> {
     match name {
-        Some(name) => Ok(name.to_string(cx)?),
+        Some(name) => to_string(cx, name),
         None => Err(dictionary.missing(&cx.heap, Member::Name, WTFString::NAME)),
+    }
+}
+
+/// `ToString`, without the call for the usual string. A rope is resolved, or fails, here.
+fn to_string<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, JsLocal<'a, JSString>> {
+    match value.as_string() {
+        Some(string) if string.flat_latin1().is_some() => Ok(string),
+        _ => Ok(value.to_string(cx)?),
     }
 }

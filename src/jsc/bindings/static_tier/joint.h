@@ -453,7 +453,8 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
 }
 OUTLINE B collect_jointly(u32 extent, u32 reason) {
   B is_on_engine = (u64)__builtin_frame_address(0) >= HEAP;
-  if (is_collecting || is_in_malloc || question) return false;
+  // A search for symbols marks the values of their entries last, when the engine has already freed its objects.
+  if (is_collecting || is_in_malloc || question || symbol_search) return false;
   InHeap in_heap;
   if (!is_connected()) return !is_on_engine && (collect(reason | (extent & OLD_IN_PROGRAM ? FULLY : 0)), true);
   B is_complete = extent & WITHOUT_ENGINE || can_engine_collect();

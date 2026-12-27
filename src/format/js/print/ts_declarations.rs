@@ -562,7 +562,12 @@ pub(crate) fn write_ts_module_declaration<'a>(
     }
 
     let Some(span) = body_span else {
-        return write!(f, OptionalSemicolon);
+        if f.options().semicolons.is_always() || super::statements::is_followed_by_block(statement)
+        {
+            // Prettier and oxfmt drop the `;` with `--no-semi`, turning a following `{ .. }` block into the module body.
+            write!(f, ";");
+        }
+        return;
     };
     let body = AstNodes::TSModuleBlock(statement);
     write_space_before_body(body, f);

@@ -34,6 +34,48 @@ pub(crate) fn write_empty_statement<'a>(statement: Stmt<'a>, f: &mut Formatter<'
     }
 }
 
+/// True if the next non-empty statement after `statement` is a `{ .. }` block.
+/// Without a `;`, a bodyless `function` or `declare module` would take that block as its body.
+pub(crate) fn is_followed_by_block(mut statement: Stmt<'_>) -> bool {
+    let statements = loop {
+        match statement.parent() {
+            Node::File(file) => break file.body(),
+            Node::Func(func) => match func.body_statements() {
+                Some(statements) => break statements,
+                None => return false,
+            },
+            Node::Case(case) => break case.body(),
+            Node::Stmt(parent) => match parent.kind() {
+                StmtKind::Block(statements) => break statements,
+                StmtKind::Module(module) => break module.innermost().body(),
+                StmtKind::If { yes, no, .. } if no.unwrap_or(yes) == statement => {
+                    statement = parent;
+                }
+                StmtKind::For { body, .. }
+                | StmtKind::ForIn { body, .. }
+                | StmtKind::ForOf { body, .. }
+                | StmtKind::While { body, .. }
+                | StmtKind::With { body, .. }
+                | StmtKind::Labeled { body, .. }
+                    if body == statement =>
+                {
+                    statement = parent;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        }
+    };
+    let mut next = statements.after(statement.span().start);
+    while let Some(current) = next {
+        if current.tag() != StmtTag::Empty {
+            return matches!(current.kind(), StmtKind::Block(_));
+        }
+        next = statements.after(current.span().start);
+    }
+    false
+}
+
 /// True if `statement` comes after the end of another statement, not after the head of one.
 fn can_follow_a_statement(statement: Stmt<'_>) -> bool {
     !matches!(

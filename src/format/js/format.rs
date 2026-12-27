@@ -945,15 +945,35 @@ fn write_ignored_statement_without_terminator<'a>(
     let needs_leading_semicolon =
         print::statements::ignored_statement_needs_semicolon(statement, content.start, f)
             && !print::statements::follows_type_cast_comment(content.start, f);
+    let needs_trailing_semicolon = ends_with_bodyless_function(statement)
+        && print::statements::is_followed_by_block(statement);
     f.track_cursor(content, |f| {
         write!(
             f,
             [
                 needs_leading_semicolon.then_some(";"),
-                FormatSuppressedNode(content)
+                FormatSuppressedNode(content),
+                needs_trailing_semicolon.then_some(";")
             ]
         )
     });
+}
+
+/// True if `statement` ends in a bodyless `function` declaration whose `;` [`ends_with_terminator`] stripped.
+fn ends_with_bodyless_function(mut statement: Stmt<'_>) -> bool {
+    loop {
+        statement = match statement.kind() {
+            StmtKind::If { yes, no, .. } => no.unwrap_or(yes),
+            StmtKind::For { body, .. }
+            | StmtKind::ForIn { body, .. }
+            | StmtKind::ForOf { body, .. }
+            | StmtKind::While { body, .. }
+            | StmtKind::With { body, .. }
+            | StmtKind::Labeled { body, .. } => body,
+            StmtKind::Fn(func) => return !func.has_body(),
+            _ => return false,
+        };
+    }
 }
 
 /// True if `statement` ends with a `;` when semicolons are enabled.

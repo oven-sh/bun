@@ -727,7 +727,11 @@ impl<'a> Checker<'a, '_> {
             list.measured = measured;
         }
         self.elisions.truncate(first_elision);
-        if node.kind == K::Directive {
+        if node.kind == K::Directive
+            || (node.kind == K::Block
+                && list.elision == OpenElision::None
+                && self.emitter.f.options().semicolons.is_as_needed())
+        {
             return;
         }
         let elision = match (measured, list.elision) {

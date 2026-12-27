@@ -228,24 +228,26 @@ NEVER_INLINE Level measure(int64_t coming)
     static int64_t others, swapped, mostConnections;
     static uint64_t limitFoundAt, othersAreDue;
     SetForScope error(errno, errno);
-    int64_t own = ownBytes();
+    int64_t own = ownBytes(), workers = workerCount ? workerCount->load() : 0;
     // A short run of a small program does not look for the limit.
-    if (!own || (!limit.bytes && own + coming < 16 << 20 && ++count < 8))
+    if (!own || (!limit.bytes && (own + coming) * (workers + 1) < 16 << 20 && ++count < 8))
         return trustFor(own ? 4_ms : 50_ms), level = { 32 << 20, 0, false };
     uint64_t now = us_internal_coarse_ms();
     // A container may be resized.
     if (!limit.bytes || now >= limitFoundAt + (level.left < 2 * level.reserve ? 100 : 1000))
         findLimit(own), limitFoundAt = now;
-    // Thousands of clients can connect before the time is up.
-    if (int64_t connections = Loop::connectionCount(); now >= othersAreDue || connections > mostConnections) {
+    // Thousands of clients can connect before the time is up, and a worker can take 200 MB.
+    if (int64_t connections = Loop::connectionCount(); now >= othersAreDue || connections > mostConnections || level.distance() < workers * (200 << 20)) {
         others = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
         mostConnections = connections + connections / 8 + 128;
     }
     own += swapped + dormantBytes;
     auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
+    // The other threads of the program may be about to take as much as this one, since they see the same room.
+    int64_t contested = std::min(std::max<int64_t>(room - own, 0) / (workers + 1), std::min<int64_t>(own + coming, 16 << 20)) * workers;
     // A small process can do little about a group that others have filled. And an eighth of a busy machine may be all that it ever has.
     int64_t reserve = std::min({ limit.bytes / 8, (own + coming) / 2, std::max<int64_t>(limit.around.first / 8, 128 << 20) });
-    level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, own };
+    level = { room - own - std::min(contested, 2 * rivals), reserve, limit.isFatal && own > rivals, limit.bytes - room, own };
     level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
     noteComing(0);

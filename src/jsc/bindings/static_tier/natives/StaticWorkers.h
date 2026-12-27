@@ -135,7 +135,7 @@ static bool forget(Thread& thread)
         return false;
     {
         Locked locked(shared->workers.lock);
-        shared->workers.remove(&thread);
+        shared->workers.remove(&thread), shared->workerCount--;
     }
     if (thread.notices)
         deallocate(thread.notices);
@@ -304,7 +304,7 @@ NEVER_INLINE void startZygote()
         runZygote();
         // That unit is the zygote's.
         forOthers = {};
-        pidOfProgram = shared->mainPid, findParentOfProgram = parentOfProgram;
+        pidOfProgram = shared->mainPid, findParentOfProgram = parentOfProgram, Memory::workerCount = &shared->workerCount;
         // The channel to the parent process is the main thread's.
         unsetenv("NODE_CHANNEL_FD"), unsetenv("NODE_UNIQUE_ID");
         return dropDescriptors();
@@ -464,8 +464,9 @@ static uint32_t startWorker()
         shared->firstParentPid = getppid();
     {
         Locked locked(shared->workers.lock);
-        shared->workers.append(thread);
+        shared->workers.append(thread), shared->workerCount++;
     }
+    Memory::workerCount = &shared->workerCount;
     return wakeZygote(), handle;
 }
 

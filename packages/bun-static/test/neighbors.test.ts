@@ -31,8 +31,8 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
     expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
     return stdout.trim().split(" ");
   }
-  const build = (name: string, without: string) =>
-    run([bunExe(), here("../cli.ts"), here("scarcity/" + name + ".mjs"), "-o", name, "--without", without]);
+  const build = (name: string, without: string, ...flags: string[]) =>
+    run([bunExe(), here("../cli.ts"), here("scarcity/" + name + ".mjs"), "-o", name, "--without", without, ...flags]);
   beforeAll(async () => {
     directory = tempDir("bun-static-neighbors", {});
     await run(["cc", "-shared", "-fPIC", here("scarcity/group.c"), "-o", "group.so"]);
@@ -55,9 +55,9 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
   });
 
   /** Whether the server finds its memory short by the time it has 70 MB more than "own". The files change when it has that. */
-  async function isShort(files: Files, changes: Files = {}, swap = 0, total = 2000, own = 300) {
+  async function isShort(files: Files, changes: Files = {}, swap = 0, total = 2000, own = 300, exe = "./waiting") {
     using root = rootWith(files);
-    await using proc = spawnWatched(["./waiting", "serve", "0"], String(directory), {
+    await using proc = spawnWatched([exe, "serve", "0"], String(directory), {
       ...bunEnv,
       ...within(root, swap, total),
     });
@@ -106,6 +106,12 @@ describe.skipIf(!hasTier || isASAN || !Bun.which("cc"))("the memory around a pro
       async () => expect(await isShort(...rest)).toBe(expected),
       60_000,
     );
+
+  test("it leaves room for its static workers", async () => {
+    await build("workers", "inference", "--with=workers");
+    const isShortIn = (exe: string) => isShort(limit(1000), use({ anon: 820, active_anon: 820 }), 0, 2000, 300, exe);
+    expect([await isShortIn("./waiting"), await isShortIn("./workers")]).toEqual([false, true]);
+  }, 600_000);
 
   test("it is not short while a quarter of what the others leave is free", async () => {
     expect(await isShort(machine(4000), machine(4000, anonymous(3720)), 0, 4000, 700)).toBe(false);

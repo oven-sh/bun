@@ -40,8 +40,9 @@ static void start_budget(void) {
   static constexpr void (*keeper)(size_t) = renew_credit;
   if (program.prebuilt == PREBUILDS) return;
   Natives::Memory::threadOfProgram = pthread_self(), mi_grant_credit(program.checking || program.inspects ? 0 : FIRST_CHECK), mi_set_gate(&keeper);
+  if (Natives::Memory::workerCount) shorten_first_credit();
 }
-// The first look takes long for a short script. But a server, or a program with the engine, may have a limit below the first credit.
+// The first look takes long for a short script. But a server, a worker, or a program with the engine, may have a limit below the first credit.
 OUTLINE void shorten_first_credit(void) {
   constexpr i64 CREDIT = 1 << 20;
   if (!known_level.own && !program.checking && !program.inspects) fresh_bytes = i64_max(fresh_bytes, FIRST_CHECK - CREDIT), mi_grant_credit(CREDIT);

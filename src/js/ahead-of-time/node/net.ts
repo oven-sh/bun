@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 46b650b0f72f66679b0c2777da6db54240aed8bc45bdd4457cab2bed07a79630.
+// Written against that file with the SHA-256 4f8a88df2110d388d20fa31844c841b6d9c67604ec0c21b2316f64aaf8cd1544.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -846,10 +846,16 @@ function destroyWhenUpgradedCloses(self: $Node.Socket, connection: $Node.Socket)
 // Node's wrap 'error' -> _emitTLSError.
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L65
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L977
-function onUpgradedError(self: $Node.TLSSocket, err: Error) {
+function onUpgradedError(self: $Node.TLSSocket, err: Error & { syscall?: string; errno?: number }) {
   if (self.destroyed || self._hadError) return;
   // The close that follows is no second error.
   self._hadError = true;
+  // A write that waits for a socket of the static tier fails as it would on an adopted fd: its callback hears first.
+  const handle = self[kWriteReq]?.writeHandle;
+  if (handle && self._secureEstablished && self[kupgraded]?.[kStaticCarryTLS] && err?.syscall === "write") {
+    const { errno = 0 } = err;
+    if (errno < 0 && handle === self._handle) return onWriteComplete(self, handle, errno);
+  }
   self._emitTLSError(err);
 }
 // TLSWrap owns the reads of the handle it wraps: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727

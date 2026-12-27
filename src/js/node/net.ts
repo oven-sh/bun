@@ -483,6 +483,12 @@ function onUpgradedError(self, err) {
   if (self.destroyed || self._hadError) return;
   // The close that follows is no second error.
   self._hadError = true;
+  // A write that waits for a socket of the static tier fails as it would on an adopted fd: its callback hears first.
+  const handle = self[kWriteReq]?.writeHandle;
+  if (handle && self._secureEstablished && self[kupgraded]?.[kStaticCarryTLS] && err?.syscall === "write") {
+    const { errno = 0 } = err;
+    if (errno < 0 && handle === self._handle) return onWriteComplete(self, handle, errno);
+  }
   self._emitTLSError(err);
 }
 // TLSWrap owns the reads of the handle it wraps: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727

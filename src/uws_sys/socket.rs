@@ -109,6 +109,10 @@ pub trait Transport {
     fn write_runs_js(&self) -> bool {
         false
     }
+    /// See [`NewSocketHandler::ssl_spill_pending`]. True owes the owner one `on_writable`.
+    fn has_unsent_records(&self) -> bool {
+        false
+    }
 }
 
 // Variant + pointer-identity equality.
@@ -289,6 +293,7 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
             return uws_http::Bun__NodeHTTPServerSocket__hasUnsentBytes(s, IS_SSL);
         }
         self.ssl_spill_len() > 0
+            || matches!(self.socket, InternalSocket::Transport(t) if t.get().has_unsent_records())
     }
 
     /// How many bytes of sealed TLS records wait in user space for the kernel.

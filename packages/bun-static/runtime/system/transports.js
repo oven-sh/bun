@@ -67,7 +67,8 @@ function discardInputAtClose(transport) {
  * What is held back may have to follow the peer's end, so only TLS hears of that, and the program's own end comes after it.
  * Returns what to call when there is room again.
  */
-function outlastEnd(secure, socket, onRoom, onEnd) {
+function outlastEnd(link, socket, onEnd) {
+  const { secure } = link;
   const { allowHalfOpen, end, _destroy } = socket;
   const listeners = socket.rawListeners("end");
   const passEnd = () => void (socket.destroyed || onEnd());
@@ -79,13 +80,10 @@ function outlastEnd(secure, socket, onRoom, onEnd) {
   let writtenBeforeEnd;
   let isOver = false;
   function endUnlessHeld() {
-    const handle = !isOver && secure.writableLength && secure._handle;
-    const held = handle ? handle.writeQueueSize : 0;
-    if (held && handle.bytesWritten - held < writtenBeforeEnd) return;
-    const ends = deferredEnds.splice(0);
-    for (const args of ends) end.apply(socket, args);
-    // What was written after the program's end fails. TLS passes null for its own.
-    if (held && ends.some(args => args[0] !== null)) onRoom(null);
+    const handle = !isOver && link.isWaiting && secure.writableLength && secure._handle;
+    // If TLS has been ended too, its close_notify follows its last write.
+    if (handle && (secure.writableEnded || handle.bytesWritten - handle.writeQueueSize < writtenBeforeEnd)) return;
+    for (const args of deferredEnds.splice(0)) end.apply(socket, args);
   }
   function endLast(...args) {
     writtenBeforeEnd ??= secure.bytesWritten;
@@ -113,7 +111,13 @@ function outlastEnd(secure, socket, onRoom, onEnd) {
 const carriesHttp2 = secure =>
   Object.getOwnPropertySymbols(secure).some(key => key.description === "kCarriesHttp2" && secure[key]);
 
-/** UpgradedDuplex.rs calls this on a transport. Whether TLS has to hold its writes back until `onRoom` is called. */
+/** UpgradedDuplex.rs calls this on a transport, and then `waitForRoom` unless the kernel has taken all. */
+function writeRecords(bytes) {
+  this.write(bytes);
+  return !this.writableLength || (links.get(this)?.isHttp2 ?? true);
+}
+
+/** Whether TLS has to keep its write pending, and hold further ones back, until `onRoom` is called. */
 function waitForRoom(onRoom, onEnd) {
   const link = links.get(this);
   if (!link || link.isHttp2 || !this.writableLength || !this.writable || this.writableCorked) return false;
@@ -126,10 +130,12 @@ function waitForRoom(onRoom, onEnd) {
     ignoreUnheardReset(secure, this);
     discardInputAtClose(this);
     // A carrier, which has a parent, outlasts the end anyway.
-    if (!this._parent) link.afterRoom = outlastEnd(secure, this, onRoom, onEnd);
+    if (!this._parent) link.afterRoom = outlastEnd(link, this, onEnd);
   }
+  link.isWaiting = true;
   Duplex.prototype.write.call(this, "", error => {
-    if (error || !this.writable) return;
+    link.isWaiting = false;
+    if (error || !(this.writable || secure.writableLength)) return;
     link.afterRoom?.();
     onRoom(null);
   });
@@ -147,10 +153,11 @@ let hasLinked = false;
 function link(secure, transport, Socket) {
   if (!hasLinked) {
     hasLinked = true;
+    Reflect.defineProperty(Socket.prototype, "::bunStaticWrite::", method(writeRecords));
     Reflect.defineProperty(Socket.prototype, "::bunStaticWaitForRoom::", method(waitForRoom));
     $prelude.showToEngine(Socket.prototype, Symbol.for("::bunStaticTellAddress::"), tellAddress);
   }
-  links.set(transport, { secure, isHttp2: false, hasWaited: false, afterRoom: undefined });
+  links.set(transport, { secure, isHttp2: false, hasWaited: false, isWaiting: false, afterRoom: undefined });
 }
 
 module.exports = { link };

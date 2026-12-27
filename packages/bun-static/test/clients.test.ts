@@ -709,6 +709,66 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe(`undefined\n${addresses}127.0.0.1 undefined\n`.repeat(2));
   });
 
+  test.each(TWO_TIERS)(
+    "a write of the engine's TLS hears first that the socket below has failed, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      const front = net.createServer({ allowHalfOpen: true }, socket => server.emit("connection", socket));
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+      const [secure] = await once(server, "secureConnection");
+      client.end();
+      await once(secure.resume(), "end");
+      secure.on("error", error => console.log("event", error.code));
+      secure.write(Buffer.alloc(50e6), error => {
+        console.log(/EPIPE|ECONNRESET/.test(error?.code));
+        secure.destroy();
+        front.close();
+      });
+      await once(client, "readable");
+      client.destroy();`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("true\n");
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS over a socket is destroyed once it has written, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket)).listen("server.sock");
+        // With one of the small totals, the socket below is left with less than its high-water mark.
+        const counts = Array.from({ length: 12 }, (_, i) => [3000, 15 + 15 * i]);
+        for (const [size, count] of [[20e6, 1], ...counts]) {
+          const client = tls.connect({ path: "server.sock", ca: keys.cert });
+          let missing = size * count;
+          const closed = once(client.on("data", bytes => (missing -= bytes.length)), "close");
+          const [secure] = await once(server, "secureConnection");
+          for (let i = 0; i < count; i++) await new Promise(done => secure.write(Buffer.alloc(size), done));
+          secure.destroy();
+          await closed;
+          console.log(missing);
+        }
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("0\n".repeat(26));
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

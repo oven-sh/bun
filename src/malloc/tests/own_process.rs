@@ -551,6 +551,7 @@ fn threads_that_share_slabs_share_system_pages_and_no_cache_line() {
     in_own_process(|| {
         const THREADS: usize = 64;
         const SIZES: [usize; 8] = [16, 32, 48, 64, 96, 160, 256, 640];
+        #[expect(clippy::disallowed_types)]
         let blocks = std::sync::Mutex::new(Vec::new());
         let all_have_allocated = std::sync::Barrier::new(THREADS);
         let body = || {

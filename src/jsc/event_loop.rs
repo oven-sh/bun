@@ -256,6 +256,8 @@ pub enum TopLevelWaitError {
     Stopped,
     #[error("the event loop is empty, so nothing can settle it anymore")]
     NothingLeft,
+    #[error("an uncaught error ends the process")]
+    UncaughtError,
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1130,13 +1132,21 @@ impl EventLoop {
     ) -> Result<(), TopLevelWaitError> {
         let vm = self.vm_ref();
         debug_assert!(self.is_at_top_level());
+        // One from before the load, like that of a `--redis-preconnect`, does not keep the entry point from starting.
+        let errors_before = vm.unhandled_error_counter.get();
         while promise.status() == PromiseStatus::Pending {
             if vm.jsc_vm().execution_forbidden() || !vm.script_allowed() {
                 return Err(TopLevelWaitError::Stopped);
             }
+            // The run loop stops on this count, too: `is_event_loop_alive`.
+            if vm.unhandled_error_counter.get() > errors_before {
+                return Err(TopLevelWaitError::UncaughtError);
+            }
             self.tick();
-            if promise.status() != PromiseStatus::Pending {
-                break;
+            if promise.status() != PromiseStatus::Pending
+                || vm.unhandled_error_counter.get() > errors_before
+            {
+                continue;
             }
             // The order spares a program that waits for ref'd work the longer look for unref'd work.
             if vm.is_event_loop_alive_despite_errors()

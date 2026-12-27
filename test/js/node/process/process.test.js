@@ -3119,6 +3119,8 @@ describe.concurrent("process.exit()", () => {
     `;
     const errorOfServer = "await fetch(server.url);";
     const exit = "process.exit();";
+    // The error ends the process, so what the module does behind the await no longer runs. An 'exit' listener still does.
+    const onExit = code => `process.on("exit", () => { ${code} });`;
     it.each([
       ["a rejection", ["index.mjs"], { "index.mjs": rejection + exit }, 1],
       ["a rejection with -e", ["-e", rejection + exit], {}, 1],
@@ -3130,7 +3132,13 @@ describe.concurrent("process.exit()", () => {
       ],
       ["a rejection that is handled too late", ["index.mjs"], { "index.mjs": lateHandler + exit }, 1],
       ["a throw in a timer", ["index.mjs"], { "index.mjs": throwInTimer + exit }, 1],
-      ["a rejection, with an argument", ["index.mjs"], { "index.mjs": rejection + "process.exit(5);" }, 5],
+      ["a rejection, with an argument", ["index.mjs"], { "index.mjs": rejection + "process.exit(5);" }, 1],
+      [
+        "a rejection, with an argument in an 'exit' listener",
+        ["index.mjs"],
+        { "index.mjs": onExit("process.exit(5);") + rejection },
+        5,
+      ],
       [
         "a rejection with --unhandled-rejections=warn",
         ["--unhandled-rejections=warn", "index.mjs"],
@@ -3147,6 +3155,12 @@ describe.concurrent("process.exit()", () => {
         "a rejection that came before process.exitCode = 0",
         ["index.mjs"],
         { "index.mjs": rejection + "process.exitCode = 0;" + exit },
+        1,
+      ],
+      [
+        "a rejection that came before process.exitCode = 0 in an 'exit' listener",
+        ["index.mjs"],
+        { "index.mjs": onExit("process.exitCode = 0;") + rejection },
         0,
       ],
       ["an error in the fetch handler of Bun.serve", ["index.mjs"], { "index.mjs": server + errorOfServer + exit }, 0],
@@ -3154,7 +3168,7 @@ describe.concurrent("process.exit()", () => {
         "an error in the fetch handler of Bun.serve after a rejection and process.exitCode = 0",
         ["index.mjs"],
         { "index.mjs": server + rejection + "process.exitCode = 0;" + errorOfServer + exit },
-        0,
+        1,
       ],
     ])("%s", async (_, args, files, expectedCode) => {
       using dir = tempDir("process-exit-after-error", files);

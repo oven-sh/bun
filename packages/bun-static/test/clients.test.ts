@@ -1307,6 +1307,34 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)(
+    "a client of the engine's TLS that has waited for a plain write may write to a peer that has left, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys, peer => peer.write("last", () => peer.destroy()));
+      const front = net.createServer(socket => socket.once("readable", () => {
+        socket.read(5);
+        server.emit("connection", socket);
+      }));
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect({ port: front.address().port, host: "127.0.0.1", allowHalfOpen: true });
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert }).resume();
+      socket.write("plain");
+      await new Promise(done => secure.on("end", done));
+      await once(front.close(), "close");
+      secure.write(Buffer.alloc(20e6));
+      await new Promise(done => secure.on("close", done));
+      console.log("close");`;
+      const files = {
+        "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("close\n");
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

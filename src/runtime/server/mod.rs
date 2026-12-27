@@ -2534,6 +2534,9 @@ impl AnyServer {
             AnyServerTag::HTTPSServer => HttpScheme::Https,
         };
         AnsweredRequest::begin(self.global_this(), req, resp, scheme, || {
+            if route.is_null() {
+                return b"";
+            }
             let url = req.url();
             let path = bun_core::strings::split(url, b"?").next().unwrap_or(url);
             let mut patterns = (self.config().static_routes.iter())

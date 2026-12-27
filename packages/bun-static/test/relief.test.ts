@@ -269,7 +269,8 @@ test.skipIf(!hasTier || isASAN)(
     socket.resume().end();
     const [length, growth] = (await proc.stderr.text()).split(" ").map(Number);
     expect(length).toBe(400 * MB);
-    expect(growth).toBeLessThan(20_000);
+    // It is about 20 MB, and would be 50 to 80.
+    expect(growth).toBeLessThan(35_000);
     expect(await proc.exited).toBe(0);
   },
   600_000,

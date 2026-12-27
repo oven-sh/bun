@@ -12,7 +12,7 @@ const path = "./file.txt";
 const writer = Bun.file(path).writer();
 
 for await (const chunk of stream) {
-  writer.write(chunk);
+  await writer.write(chunk);
 }
 
 await writer.end();

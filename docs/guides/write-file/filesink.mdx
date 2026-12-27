@@ -12,11 +12,11 @@ Call `.writer()` on a `BunFile` to retrieve a `FileSink` instance. The `FileSink
 const file = Bun.file("/path/to/file.txt");
 const writer = file.writer();
 
-writer.write("lorem");
-writer.write("ipsum");
-writer.write("dolor");
+await writer.write("lorem");
+await writer.write("ipsum");
+await writer.write("dolor");
 
-writer.flush();
+await writer.flush();
 
 // continue writing & flushing
 ```
@@ -26,11 +26,15 @@ writer.flush();
 The `.write()` method accepts strings or binary data.
 
 ```ts
-writer.write("hello");
-writer.write(Buffer.from("there"));
-writer.write(new Uint8Array([0, 255, 128]));
-writer.flush();
+await writer.write("hello");
+await writer.write(Buffer.from("there"));
+await writer.write(new Uint8Array([0, 255, 128]));
+await writer.flush();
 ```
+
+---
+
+`.write()`, `.flush()`, and `.end()` return the number of bytes written when the call completes immediately. While a write is pending, they return a `Promise` that resolves to that number. A process that exits with a pending write drops the remaining bytes. Await each call so the bytes land before your process exits, especially when you write to a pipe or a slow destination.
 
 ---
 
@@ -41,7 +45,7 @@ The `FileSink` also auto-flushes when its internal buffer is full.
 When you're done writing, call `.end()` to flush the buffer and close the file.
 
 ```ts
-writer.end();
+await writer.end();
 ```
 
 ---

@@ -14,7 +14,7 @@ function replace(object, name, value) {
   };
 }
 
-/** For each transport, its TLS socket and what `waitForRoom` keeps. */
+/** For each transport, its TLS socket and its state. */
 const links = new WeakMap();
 
 /** It is not idle while the peer takes what it has written. */
@@ -44,23 +44,15 @@ function ignoreUnheardReset(secure, transport) {
 
 const MAX_DISCARDED = 16 << 20;
 /** A close over unread input is a reset, which drops what the kernel has yet to send. A server leaves a body unread until it has answered. */
-function discardInputAtClose(transport) {
-  const { _destroy } = transport;
-  let isOver = false;
-  const restore = replace(transport, "_destroy", (error, ...args) => {
-    const fd = transport._handle?.fd ?? -1;
-    if (!isOver && !error && !transport.resetAndClosing && $sys.socketHasInput(fd))
-      try {
-        const buffer = Buffer.allocUnsafe(64 << 10);
-        let left = MAX_DISCARDED / buffer.length;
-        while (require("node:fs").readSync(fd, buffer) && --left && $sys.socketHasInput(fd));
-      } catch {
-        // The connection is gone already.
-      }
-    isOver = true;
-    restore();
-    return _destroy.call(transport, error, ...args);
-  });
+function discardInput(fd) {
+  if (!$sys.socketHasInput(fd)) return;
+  try {
+    const buffer = Buffer.allocUnsafe(64 << 10);
+    let left = MAX_DISCARDED / buffer.length;
+    while (require("node:fs").readSync(fd, buffer) && --left && $sys.socketHasInput(fd));
+  } catch {
+    // The connection is gone already.
+  }
 }
 
 /** The program has ended the socket below. From when `isBehindEnd` holds, writes fail as they would on its descriptor. */
@@ -73,8 +65,6 @@ function failLateWrites(transport, isBehindEnd) {
   replace(secure, "_writeGeneric", (writev, chunk, encoding, callback) => {
     const fails = secure.writableLength && !secure.destroyed && isBehindEnd();
     if (!fails) return _writeGeneric.call(secure, writev, chunk, encoding, callback);
-    // After destroySoon(), a descriptor would be closed by now, which is no uncaught error.
-    if (transport.listenerCount("finish", transport.destroy)) secure.once("error", () => {});
     const error = Object.assign(new Error("write EPIPE"), { errno: -32, code: "EPIPE", syscall: "write" });
     // A response of HTTP would emit "finish" if its last write failed before the close.
     secure.once("close", () => callback(error)).destroy(error);
@@ -92,55 +82,65 @@ function endCarried(carrier, shutDown) {
   while (secure.writableCorked) secure.uncork();
 }
 
-/** For each call of a socket's `end`. TLS passes null for its own, and a socket that is not half-open ends itself behind its peer. */
-function noteEnd(socket, data) {
+/**
+ * For each call of a socket's `end`. Returns true if it takes the call over.
+ * The end comes behind what TLS was given before it or in the same turn, which a descriptor would still send.
+ */
+function defersEnd(socket, ...args) {
   const link = links.get(socket);
-  if (!link || data === null || (socket.readableEnded && !socket.allowHalfOpen)) return;
-  if (link.secure.writable || link.secure.writableLength) failLateWrites(socket, () => true);
+  // A carrier has a parent. A socket that is not half-open ends itself behind its peer.
+  if (!link || link.isClosed || socket._parent || (socket.readableEnded && !socket.allowHalfOpen)) return false;
+  const { secure } = link;
+  // TLS passes null for its own end.
+  const cutsWrites = args[0] !== null && (secure.writable || secure.writableLength) && !carriesHttp2(secure);
+  if (!cutsWrites && !link.hasWaited && !link.deferredEnds) return false;
+  if (!link.deferredEnds) {
+    link.deferredEnds = [];
+    link.writtenBeforeEnd = secure.bytesWritten;
+    process.nextTick(ignoreErrorsAfterDestroySoon, secure, socket);
+  }
+  link.deferredEnds.push(args);
+  if (cutsWrites) failLateWrites(socket, () => socket.writableEnded);
+  if (cutsWrites && secure._secureEstablished) setImmediate(endUnlessHeld, link, socket);
+  else endUnlessHeld(link, socket);
+  return true;
+}
+/** A descriptor would be closed at once, so nothing that follows could be an uncaught error. */
+function ignoreErrorsAfterDestroySoon(secure, socket) {
+  if (socket.listenerCount("finish", socket.destroy)) secure.on("error", () => {});
+}
+function endUnlessHeld({ secure, isClosed, isWaiting, writtenBeforeEnd, deferredEnds }, socket) {
+  const handle = !isClosed && isWaiting && secure.writableLength && secure._handle;
+  // If TLS has been ended too, its close_notify follows its last write.
+  if (handle && (secure.writableEnded || handle.bytesWritten - handle.writeQueueSize < writtenBeforeEnd)) return;
+  for (const args of deferredEnds.splice(0)) Duplex.prototype.end.apply(socket, args);
 }
 
-/**
- * What is held back may have to follow the peer's end, so only TLS hears of that, and the program's own end comes after it.
- * Returns what to call when there is room again.
- */
+/** For each call of a socket's `_destroy`. The socket may be connected again. */
+function beforeClose(socket, error) {
+  const link = links.get(socket);
+  if (!link || link.isClosed) return;
+  link.isClosed = true;
+  link.restore?.();
+  if (link.deferredEnds) endUnlessHeld(link, socket);
+  if (link.hasWaited && !error && !socket.resetAndClosing) discardInput(socket._handle?.fd ?? -1);
+}
+
+/** What is held back may have to follow the peer's end, so only TLS hears of that. Returns what takes this back. */
 function outlastEnd(link, socket, onEnd) {
   const { secure } = link;
-  const { allowHalfOpen, end, _destroy } = socket;
-  const listeners = socket.rawListeners("end");
-  const passEnd = () => void (socket.destroyed || onEnd());
+  const { allowHalfOpen, emit } = socket;
   socket.allowHalfOpen = true;
-  socket.removeAllListeners("end").on("end", passEnd);
   socket.prependOnceListener("close", () => void (secure.writableLength && secure.destroy()));
-
-  const deferredEnds = [];
-  let writtenBeforeEnd;
-  let isOver = false;
-  function endUnlessHeld() {
-    const handle = !isOver && link.isWaiting && secure.writableLength && secure._handle;
-    // If TLS has been ended too, its close_notify follows its last write.
-    if (handle && (secure.writableEnded || handle.bytesWritten - handle.writeQueueSize < writtenBeforeEnd)) return;
-    for (const args of deferredEnds.splice(0)) end.apply(socket, args);
-  }
-  function endLast(...args) {
-    writtenBeforeEnd ??= secure.bytesWritten;
-    deferredEnds.push(args);
-    endUnlessHeld();
-    return socket;
-  }
-  // The socket may be connected again.
-  function restoreAndDestroy(...args) {
-    if (!isOver) {
-      isOver = true;
-      socket.allowHalfOpen = allowHalfOpen;
-      socket.off("end", passEnd);
-      for (const listener of listeners.reverse()) socket.prependListener("end", listener);
-      for (const restore of replaced) restore();
-      endUnlessHeld();
-    }
-    return _destroy.apply(socket, args);
-  }
-  const replaced = [replace(socket, "end", endLast), replace(socket, "_destroy", restoreAndDestroy)];
-  return () => void (deferredEnds.length && setImmediate(endUnlessHeld));
+  const restoreEmit = replace(socket, "emit", (name, ...args) => {
+    if (name !== "end" || link.isClosed) return emit.call(socket, name, ...args);
+    onEnd();
+    return true;
+  });
+  return () => {
+    socket.allowHalfOpen = allowHalfOpen;
+    restoreEmit();
+  };
 }
 
 /** A session that closes would drop the frames that are held back. Each tier has such a symbol of its own. */
@@ -164,15 +164,14 @@ function waitForRoom(onRoom, onEnd) {
     link.hasWaited = true;
     countSendingAsActivity(secure, this);
     ignoreUnheardReset(secure, this);
-    discardInputAtClose(this);
     // A carrier, which has a parent, outlasts the end anyway.
-    if (!this._parent) link.afterRoom = outlastEnd(link, this, onEnd);
+    if (!this._parent) link.restore = outlastEnd(link, this, onEnd);
   }
   link.isWaiting = true;
   Duplex.prototype.write.call(this, "", error => {
     link.isWaiting = false;
     if (error || !(this.writable || secure.writableLength)) return;
-    link.afterRoom?.();
+    if (link.deferredEnds?.length) setImmediate(endUnlessHeld, link, this);
     onRoom(null);
   });
   return true;
@@ -189,7 +188,8 @@ let hasLinked = false;
 function link(secure, transport, Socket) {
   if (!hasLinked) {
     hasLinked = true;
-    $noteEndOfSocket = noteEnd;
+    $defersEndOfSocket = defersEnd;
+    $beforeCloseOfSocket = beforeClose;
     Reflect.defineProperty(Socket.prototype, "::bunStaticWrite::", method(writeRecords));
     Reflect.defineProperty(Socket.prototype, "::bunStaticWaitForRoom::", method(waitForRoom));
     $prelude.showToEngine(Socket.prototype, Symbol.for("::bunStaticTellAddress::"), tellAddress);
@@ -200,7 +200,10 @@ function link(secure, transport, Socket) {
     hasWaited: false,
     isWaiting: false,
     failsLateWrites: false,
-    afterRoom: undefined,
+    isClosed: false,
+    writtenBeforeEnd: undefined,
+    deferredEnds: undefined,
+    restore: undefined,
   });
 }
 

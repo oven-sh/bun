@@ -831,6 +831,43 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)(
+    "the end of the socket below the engine's TLS does not overtake its writes, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const [server, block] = [other.createServer(keys), Buffer.alloc(30e6)];
+      const writers = [
+        (secure, below) => (secure.write("a"), secure.write("b"), below.end()),
+        (secure, below) => (secure.write("a"), secure.write("b"), below.destroySoon()),
+        (secure, below, client) => {
+          secure.write(block, () => secure.write(block, () => secure.end().resume()));
+          // The peer's end is not for this listener.
+          below.on("end", () => below.end());
+          client.end("unread");
+        },
+      ];
+      for (const write of writers) {
+        const front = net.createServer(socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        const [[below], [secure]] = await Promise.all([once(front, "connection"), once(server, "secureConnection")]);
+        await Bun.sleep(1);
+        write(secure, below, client);
+        let read = 0;
+        await once(client.on("data", bytes => (read += bytes.length)), "close");
+        console.log(read);
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("2\n2\n60000000\n");
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

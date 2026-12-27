@@ -569,8 +569,9 @@ static void dyn_react(V record);
   u8 last_other_tag = is_stack_low() ? 0xff : CELL_TAG;
   asm("" : "+r"(last_other_tag));
   do {
-    V job = job_loop.job = ELEMENT(jobs, 0);
+    V job = ELEMENT(jobs, 0);
     if (--LEN(jobs)) shift_data(jobs, 8), EXTRA(jobs) = (EXTRA(jobs) - 4) | SHIFTED;
+    job_loop.job = job;
     SHORT_TAG(job) > last_other_tag ? (void)call<0>(job, 0) : LIKELY(last_other_tag == CELL_TAG) ? dyn_react(job) : (void)overflow_counted(0);
     if (keep(job), UNLIKELY(*throwing)) break;
     context_handle = 0, pause_between_jobs(allowance >> 3);
@@ -1032,7 +1033,7 @@ static V dyn_awaits(V o, u64 limit) {
     else {
       // A function may await itself.
       if (!seen.appendIfNotContains(o)) break;
-      if (n) out = out ?: dyn_array(4), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = is_evaluated_frame(o) ? o : i64_V(AWAITS_AT(o) | AWAITS_THERE);
+      if (n) out = out ?: dyn_array(i64_min(limit, 12)), array_reserve(out, LEN(out) + 1, 8), ELEMENT(out, LEN(out)++) = is_evaluated_frame(o) ? o : i64_V(AWAITS_AT(o) | AWAITS_THERE);
       o = CAPTURE(o, FRAME_PROMISE);
     }
   }

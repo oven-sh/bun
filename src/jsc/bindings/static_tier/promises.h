@@ -54,9 +54,15 @@ template<auto f, typename... Arguments> [[clang::preserve_most]] OUTLINE void ca
 #endif
   f(values...);
 }
+// A queue that is never empty wanders through its storage, so a short one would have to move every few jobs.
+INLINE void grow_jobs(P jobs) {
+  u64 count = i64_max(LEN(jobs) + 1, EXTRA(jobs) & SHIFTED ? 128 : 0);
+  // That only blanks what comes behind so many.
+  array_grow(jobs, count, 8), memset(DATA(jobs) + 8ul * LEN(jobs), 0, 8 * (count - LEN(jobs)));
+}
 INLINE void queue_job(V job) {
   P jobs = R_P(program.jobs);
-  if (UNLIKELY(LEN(jobs) >= EXTRA(jobs) >> 2)) clear_spare_registers(), call_preserving<array_grow>(jobs, LEN(jobs) + 1ul, 8u);
+  if (UNLIKELY(LEN(jobs) >= EXTRA(jobs) >> 2)) clear_spare_registers(), call_preserving<grow_jobs>(jobs);
   append_job_to(jobs, job);
 }
 

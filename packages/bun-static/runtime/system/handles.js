@@ -228,7 +228,7 @@ function takeOver(raw, options) {
 function isBusy(handle) {
   if (!(handle instanceof Handle) || handle.isWriteOnly || handle.reader) return true;
   if (!handle.channel || handle.above) return false;
-  if (handle.channel.isHttp && !handle.writeQueueSize) handle.channel.leaveHttp();
+  if (handle.channel.isHttp && !handle.channel.onLeave && !handle.writeQueueSize) handle.channel.leaveHttp();
   return !(handle.channel instanceof channels().Channel) || handle.writeQueueSize > 0;
 }
 function openSoon(handle) {

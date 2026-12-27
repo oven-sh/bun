@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 eb5208650f4ed5e6ca10667403230171dc39a6c991b5c175ff624c122027d783.
+// Written against that file with the SHA-256 99d5a639b7a69ee156a20fe96eb6fecd08e361324b22f9333c689395ee4de50a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -983,6 +983,25 @@ function attachClientTLS(
     self.destroy(error as Error);
   }
 }
+// Goes on connecting until the static tier can give its fd away.
+function attachStaticClientTLS(
+  self: $Node.Socket,
+  connection: $Node.Socket,
+  tls: TLSConnectOptions | undefined,
+  asStream: boolean,
+) {
+  const retry = () => attachStaticClientTLS(self, connection, tls, !connection.writable);
+  if (
+    !self.destroyed &&
+    hasUnflushedWrites(connection) &&
+    (connection as any)[kStaticNet].awaitsIdle(connection, retry)
+  ) {
+    self.connecting = true;
+    return;
+  }
+  attachClientTLS(self, connection, tls, asStream);
+  onUpgradedConnect(self, connection);
+}
 // The socket whose upgradeTLS() is feeding `initialData`.
 let adoptedByUpgrade: $Node.Socket | undefined;
 function adoptServerTLS(
@@ -1002,7 +1021,7 @@ function adoptServerTLS(
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
     if (asStream || hasUnflushedWrites(connection)) {
       const adopt = () => adoptServerTLS(self, connection, options, !connection.writable);
-      if ((connection as any)[kStaticNet]?.awaitsWrites(connection, adopt)) return;
+      if ((connection as any)[kStaticNet]?.awaitsIdle(connection, adopt)) return;
       attachTLSEngine(self, connection, options);
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
@@ -2638,6 +2657,15 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L1126
       this._undestroy();
       linkUpgraded(this as $Node.TLSSocket, connection);
+      if (
+        !upgradeDuplex &&
+        (connection as any)[kStaticNet] !== undefined &&
+        (this.connecting || connection.writableLength === 0)
+      ) {
+        if (this.connecting) connection.once("connect", attachStaticClientTLS.bind(null, this, connection, tls, false));
+        else attachStaticClientTLS(this, connection, tls, false);
+        return this;
+      }
       // upgradeTLS() takes an established socket.
       if (upgradeDuplex || !this.connecting) attachClientTLS(this, connection, tls, upgradeDuplex);
       else connection.once("connect", attachClientTLS.bind(null, this, connection, tls, false));

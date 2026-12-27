@@ -59,6 +59,8 @@ class NodeHTTPServerSocket {
   #notifiesAfterRead = false;
   #detachesAfterRead = false;
   #leavesAfterBody = false;
+  /** Is defined once the server has given the socket away and leaveHttp is due. See awaitsIdle in adoption.js. */
+  onLeave = undefined;
 
   #current = null;
   #waiting = [];
@@ -560,6 +562,7 @@ class NodeHTTPServerSocket {
   detachParser(hasTakenRest) {
     this.#isStopped = this.#passesReads = this.#isDetached = true;
     this.#isTunnel ||= hasTakenRest;
+    if (hasTakenRest) this.onLeave ??= () => {};
     this.#pause(FOR_BODY | FOR_FLOOD, false);
   }
   #detachIfDue() {
@@ -571,9 +574,14 @@ class NodeHTTPServerSocket {
   }
   leaveHttpAfterBody() {
     [this.#passesReads, this.#leavesAfterBody] = [false, true];
+    this.onLeave ??= () => {};
+  }
+  get leavesAfterBody() {
+    return this.#leavesAfterBody;
   }
   leaveHttp() {
     const [handle, channel] = [this.#handle, this.#channel];
+    (this.onLeave?.(), (this.onLeave = undefined));
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();
     [handle.channel, channel.owner, this.#socket.drainsOnReset, handle.hasLeftHttp] = [channel, handle, true, true];

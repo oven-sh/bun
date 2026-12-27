@@ -603,6 +603,16 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
     self.destroy(error);
   }
 }
+// Goes on connecting until the static tier can give its fd away.
+function attachStaticClientTLS(self, connection, tls, asStream) {
+  const retry = () => attachStaticClientTLS(self, connection, tls, !connection.writable);
+  if (!self.destroyed && hasUnflushedWrites(connection) && connection[kStaticNet].awaitsIdle(connection, retry)) {
+    self.connecting = true;
+    return;
+  }
+  attachClientTLS(self, connection, tls, asStream);
+  onUpgradedConnect(self, connection);
+}
 // The socket whose upgradeTLS() is feeding `initialData`.
 let adoptedByUpgrade;
 function adoptServerTLS(self, connection, options, asStream = false) {
@@ -617,7 +627,7 @@ function adoptServerTLS(self, connection, options, asStream = false) {
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
     if (asStream || hasUnflushedWrites(connection)) {
       const adopt = () => adoptServerTLS(self, connection, options, !connection.writable);
-      if (connection[kStaticNet]?.awaitsWrites(connection, adopt)) return;
+      if (connection[kStaticNet]?.awaitsIdle(connection, adopt)) return;
       attachTLSEngine(self, connection, options);
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
@@ -2224,6 +2234,15 @@ Socket.prototype.connect = function connect(...args) {
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L1126
       this._undestroy();
       linkUpgraded(this, connection);
+      if (
+        !upgradeDuplex &&
+        connection[kStaticNet] !== undefined &&
+        (this.connecting || connection.writableLength === 0)
+      ) {
+        if (this.connecting) connection.once("connect", attachStaticClientTLS.bind(null, this, connection, tls, false));
+        else attachStaticClientTLS(this, connection, tls, false);
+        return this;
+      }
       // upgradeTLS() takes an established socket.
       if (upgradeDuplex || !this.connecting) attachClientTLS(this, connection, tls, upgradeDuplex);
       else connection.once("connect", attachClientTLS.bind(null, this, connection, tls, false));

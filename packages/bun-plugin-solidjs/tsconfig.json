@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ESNext",
+    "module": "Preserve",
+    "jsx": "preserve",
+    "jsxImportSource": "@solidjs/web",
+    "strict": true,
+    "allowJs": true,
+    "skipLibCheck": true,
+    "types": ["bun"],
+    "noEmit": true
+  }
+}

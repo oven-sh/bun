@@ -1,0 +1,38 @@
+{
+  "name": "bun-plugin-solidjs",
+  "version": "0.0.1",
+  "description": "Compile Solid 2 JSX and TSX with Bun",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/oven-sh/bun",
+    "directory": "packages/bun-plugin-solidjs"
+  },
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "check:types": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@ampproject/remapping": "^2.3.0",
+    "@solidjs/compiler": "2.0.5"
+  },
+  "peerDependencies": {
+    "@solidjs/web": "^2.0.6",
+    "solid-js": "^2.0.6"
+  },
+  "devDependencies": {
+    "@jridgewell/trace-mapping": "0.3.31",
+    "@solidjs/web": "2.0.6",
+    "@types/bun": "1.5.0",
+    "happy-dom": "21.0.4",
+    "solid-js": "2.0.6",
+    "typescript": "6.0.2"
+  }
+}

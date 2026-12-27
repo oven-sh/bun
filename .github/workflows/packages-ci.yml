@@ -60,3 +60,33 @@ jobs:
       - name: Test
         run: bun test
         working-directory: ./packages/bun-plugin-svelte
+
+  bun-plugin-solidjs:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./packages/bun-plugin-solidjs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+          # The action's default bucket can be many commits behind for canary.
+          download-url: https://github.com/oven-sh/bun/releases/download
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Lint
+        run: |
+          bun lint --format=github --deny-warnings
+          bun fmt --config ../../.prettierrc --check .
+
+      - name: Check types
+        run: bun check:types
+
+      - name: Test
+        run: bun test

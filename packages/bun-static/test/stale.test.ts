@@ -411,6 +411,21 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("0 true");
   }, 600_000);
 
+  test("only keeps the bytes of a small buffer once its caller has returned", async () => {
+    const source = `let collected = 0;
+      const registry = new FinalizationRegistry(() => collected++);
+      function use() {
+        const bytes = make(64);
+        registry.register(bytes, 0);
+        return read.u8(ptr(bytes));
+      }
+      for (let n = 0; n < 100; n++) use();
+      for (let n = 0; n < 5; n++) Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      console.log(collected > 90, typeof registry);`;
+    expect(await outputOf(source)).toBe("true object");
+  }, 600_000);
+
   test("a function that leads to it keeps its variables", async () => {
     const path = join(import.meta.dir, "stale", "held.mjs");
     expect(await outputOf(`import ${JSON.stringify(path)};`)).toBe("lost: none");

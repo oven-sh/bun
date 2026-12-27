@@ -912,6 +912,15 @@ static void keep_recent_bytes(JSObject* o) {
   auto storage = buffer ? Bridge::Storage { buffer, {} } : Bridge::Storage { nullptr, { o->vm(), o } };
   if (BRIDGE.recent_bytes.set((void*)bytes.data(), WTF::move(storage)).isNewEntry) BRIDGE.recent_size += 128 + bytes.size();
 }
+// A borrower also keeps the program's view, which would show if that demands a collection. Only then is it worth a buffer.
+OUTLINE void drop_recent_views(void) {
+  JSC::DeferGCForAWhile deferred(BRIDGE.realm->vm());
+  for (auto* all : { &BRIDGE.recent_bytes, &BRIDGE.earlier_bytes })
+    for (auto& storage : all->values()) {
+      auto* view = static_cast<JSC::JSArrayBufferView*>(storage.view.get());
+      if (view && (view->borrowsVector() || view->hasArrayBuffer()) && (storage.buffer = view->possiblySharedBuffer())) storage.view.clear();
+    }
+}
 OUTLINE void drop_recent_bytes(void) { BRIDGE.recent_bytes.clear(), BRIDGE.earlier_bytes.clear(), BRIDGE.recent_size = 0; }
 OUTLINE void keep_addressed(JSObject* buffer) {
   BRIDGE.has_addresses = true;
@@ -2084,7 +2093,7 @@ BINDING(pinBuffer) {
   auto* buffer = downcast<JSC::JSArrayBuffer>(ARGUMENT(0))->impl();
   return ARGUMENT(1).isTrue() ? buffer->pin() : buffer->unpin(), JSC::jsUndefined();
 }
-BINDING(collect) { return collect_both(ON_REQUEST), BRIDGE.releases_left = INT64_MAX, JSC::jsUndefined(); }
+BINDING(collect) { return drop_recent_views(), collect_both(ON_REQUEST), BRIDGE.releases_left = INT64_MAX, JSC::jsUndefined(); }
 }
 template<auto f> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES bound(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) { return JSValue::encode(f(realm, frame)); }
 static JSObject* new_binding(JSC::JSGlobalObject* realm) {

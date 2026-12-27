@@ -126,6 +126,8 @@ class Dormancy {
   B expand(u64 n, P contents) {
     if (!places[n]) return false;
     auto* sleeper = (Sleeper*)(room + places[n] - 1);
+    // The codec calls malloc, which must neither collect nor change the plans for that: this may come between any two instructions, and a page is half awake.
+    SetForScope skips_budget(is_in_malloc, true);
     if (!sleeper->is_zstd) Echoes(state.pages[n].size).expand(sleeper->bytes, contents);
     else if (!Bun__StaticCodec__expand({ sleeper->bytes, sleeper->size }, { contents, PAGE })) die("out of memory");
     return true;
@@ -339,7 +341,7 @@ public:
     return !(ASAN_ENABLED || program.inspects || program.finds_dangling || FENCING || census || doubts || fact_rows || parts.observations || is_crowded());
   }
 
-  // No other thread has an address in such a page. The fault cannot be in the allocator either, which may therefore be used.
+  // No other thread has an address in such a page. The fault cannot be in the allocator either, except at its gate, so that may be used.
   B take_fault(u64 address) {
     if (address >= page_top * PAGE || !stages[address / PAGE] || !pthread_equal(thread, pthread_self())) return false;
     int error = errno;

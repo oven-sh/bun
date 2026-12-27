@@ -261,7 +261,7 @@ void noteComing(int64_t bytes);
 // Memory of its own that the kernel lists as shared.
 inline int64_t sharedBytes;
 // What dormant pages would take on top of that if they woke, which they may do at any time.
-inline int64_t dormantBytes;
+inline std::atomic<int64_t> dormantBytes;
 // Whether addresses or data have a limit. See lean.h.
 inline bool isLimited;
 int64_t ownBytes();

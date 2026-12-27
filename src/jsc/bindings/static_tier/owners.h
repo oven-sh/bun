@@ -14,9 +14,10 @@ class Owners {
   static inline u64 settled_bytes;
 
   // That has a marked cell of its own, and an owner that is not marked. A stale word may have marked a cell that has never been filled, or has been freed.
+  // The owners of those in dormant pages are marked.
   ALWAYS_INLINE void each_lonely_view(auto visit) {
     for (u64 n = first_own() / PAGE; (n = past_gap(n)) < page_top; n++)
-      if (page_state[n] == USED && m.defers_owner_of(n * PAGE))
+      if (page_state[n] == USED && m.defers_owner_of(n * PAGE) && !is_asleep(n * PAGE))
         for (Address at = n * PAGE, size = state.pages[n].size, end = at + state.pages[n].carved; at < end; at += size)
           if (P view = R_P(at); has_bit(live_bits, at) && EXTRA(view) & VIEW && m.is_dead(OWNER(view))) visit(view);
   }

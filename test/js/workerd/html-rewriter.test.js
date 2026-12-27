@@ -4130,3 +4130,245 @@ describe("GC pressure mid-rewrite", () => {
     });
   });
 });
+
+describe("SVG and MathML namespaces", () => {
+  const namespaces = {
+    "http://www.w3.org/1999/xhtml": "html",
+    "http://www.w3.org/2000/svg": "svg",
+    "http://www.w3.org/1998/Math/MathML": "math",
+  };
+
+  // [input, the elements of its start tags as name:namespace]. Chrome 153 makes the same elements. No input has
+  // `<![CDATA[` directly inside <desc>, <title>, <foreignObject> or a MathML text element: Chrome 153 reads a comment
+  // there and the HTML Standard a CDATA section.
+  const cases = [
+    // A self-closing <svg/> or <math/> has no content: what follows it is HTML.
+    [`<svg/><script>var s = "<a href='x'>";</script>`, "svg:svg script:html"],
+    [`<math/><script>var s = "<a href='x'>";</script>`, "math:math script:html"],
+    [`<svg><svg/></svg><script>var s = "<a href='x'>";</script>`, "svg:svg svg:svg script:html"],
+    [`<svg/><style>a[title="<a href='x'>"]{}</style>`, "svg:svg style:html"],
+    [`<svg/><script><!--</script><img src=x onerror=alert(1)>--></script>`, "svg:svg script:html img:html"],
+    [`<svg/><textarea><!--</textarea><img src=x onerror=alert(1)>`, "svg:svg textarea:html img:html"],
+    [`<svg/><![CDATA[><script>alert(1)</script>]]>`, "svg:svg script:html"],
+    [`<math/><![CDATA[><script>alert(1)</script>]]>`, "math:math script:html"],
+    [`<svg><svg id=inner /><g id=foreign></g></svg><p id=after></p>`, "svg:svg svg:svg g:svg p:html"],
+    // An HTML tag inside nested roots leaves every root, not only the innermost.
+    [`<svg><svg><div><script>var s = "<a href='x'>";</script>`, "svg:svg svg:svg div:html script:html"],
+    [`<svg><svg></p><script>var s = "<a href='x'>";</script>`, "svg:svg svg:svg script:html"],
+    [`<math><math><div><script>var s = "<a href='x'>";</script>`, "math:math math:math div:html script:html"],
+    [`<svg><svg><font color=red><script>var s = "<a href='x'>";</script>`, "svg:svg svg:svg font:html script:html"],
+    [`<svg><svg><div><style><!--</style><img src=x onerror=alert(1)>`, "svg:svg svg:svg div:html style:html img:html"],
+    [`<svg><svg><div><![CDATA[><img id=real>]]>`, "svg:svg svg:svg div:html img:html"],
+    // <desc>, <title>, <foreignObject>, <mi> and <annotation-xml encoding="text/html"> hold HTML until their own end
+    // tag. They are SVG or MathML elements themselves.
+    [
+      `<svg><desc><title>t</title><script>var s = "<a href='x'>";</script></desc></svg>`,
+      "svg:svg desc:svg title:html script:html",
+    ],
+    [
+      `<svg><foreignObject><desc></desc><script>ok();<img id=bridge></script></foreignObject></svg>`,
+      "svg:svg foreignobject:svg desc:html script:html",
+    ],
+    [`<svg><desc><desc></desc><script>x<img id=t></script></desc></svg>`, "svg:svg desc:svg desc:html script:html"],
+    [
+      `<svg><foreignObject><title></title><script>x<img id=t></script></foreignObject></svg>`,
+      "svg:svg foreignobject:svg title:html script:html",
+    ],
+    [`<math><mi><span></span><script>x<img id=t></script></mi></math>`, "math:math mi:math span:html script:html"],
+    [
+      `<math><annotation-xml encoding="text/html"><div></div><script>x<img id=t></script></annotation-xml><mrow></mrow></math>`,
+      "math:math annotation-xml:math div:html script:html mrow:math",
+    ],
+    [`<svg><desc><div></div></desc><g></g></svg><p></p>`, "svg:svg desc:svg div:html g:svg p:html"],
+    // While an HTML element inside one of them is open, its end tag is ignored.
+    [
+      `<svg><foreignObject><div>label</foreignObject><script>var s = "<a href='x'>";</script></svg>`,
+      "svg:svg foreignobject:svg div:html script:html",
+    ],
+    [`<svg><desc><b>x</desc><style>a[title="<a href='x'>"]{}</style></svg>`, "svg:svg desc:svg b:html style:html"],
+    [
+      `<math><mi><span>x</mi><script>var s = "<a href='x'>";</script></math>`,
+      "math:math mi:math span:html script:html",
+    ],
+    // One of these elements after another, or after an end tag.
+    [`<svg><g></g><desc>y</desc></svg>`, "svg:svg g:svg desc:svg"],
+    [`<svg><desc>d</desc><title>t</title></svg>`, "svg:svg desc:svg title:svg"],
+    [`<svg><desc>d</desc> <title>t</title></svg>`, "svg:svg desc:svg title:svg"],
+    [`<svg><desc>d</desc><circle/><title>t</title></svg>`, "svg:svg desc:svg circle:svg title:svg"],
+    [`<math><mi>x</mi><ms>s</ms><mtext>t</mtext></math>`, "math:math mi:math ms:math mtext:math"],
+    [
+      `<svg><desc>d</desc><title>t</title><foreignObject>f</foreignObject></svg>`,
+      "svg:svg desc:svg title:svg foreignobject:svg",
+    ],
+    [`<math><mi>x</mi><mo>+</mo><mn>1</mn></math>`, "math:math mi:math mo:math mn:math"],
+    [
+      `<math><mi>x</mi><annotation-xml encoding="text/html"><span>y</span></annotation-xml></math>`,
+      "math:math mi:math annotation-xml:math span:html",
+    ],
+    [`<p></p><svg onload=x></svg><p></p><math></math>`, "p:html svg:svg p:html math:math"],
+    // Content of a root that is not self-closing is SVG, and a CDATA section is text there.
+    [`<svg></svg><script>var s = "<a href='x'>";</script>`, "svg:svg script:html"],
+    [`<svg><div><script>var s = "<a href='x'>";</script>`, "svg:svg div:html script:html"],
+    [`<svg><![CDATA[<img id=phantom>]]></svg><img id=real>`, "svg:svg img:html"],
+  ];
+
+  function chunked(input, size) {
+    const bytes = new TextEncoder().encode(input);
+    let offset = 0;
+    return new Response(
+      new ReadableStream({
+        pull(controller) {
+          if (offset < bytes.length) controller.enqueue(bytes.subarray(offset, (offset += size)));
+          else controller.close();
+        },
+      }),
+    );
+  }
+
+  const ways = {
+    "a string": (rewriter, input) => rewriter.transform(input),
+    "an ArrayBuffer": (rewriter, input) =>
+      new TextDecoder().decode(rewriter.transform(new TextEncoder().encode(input).buffer)),
+    "a Response": (rewriter, input) => rewriter.transform(new Response(input)).text(),
+    "a Response in chunks of 1 byte": (rewriter, input) => rewriter.transform(chunked(input, 1)).text(),
+    "a Response in chunks of 3 bytes": (rewriter, input) => rewriter.transform(chunked(input, 3)).text(),
+  };
+
+  const handlers = {
+    "an element handler": (rewriter, seen) =>
+      rewriter.on("*", { element: e => void seen.push(`${e.tagName}:${namespaces[e.namespaceURI]}`) }),
+    "element, text and comment handlers": (rewriter, seen) =>
+      rewriter
+        .on("*", { element: e => void seen.push(`${e.tagName}:${namespaces[e.namespaceURI]}`) })
+        .onDocument({ text() {}, comments() {} }),
+    // A promise that settles in a later turn of the event loop suspends the rewriter: in the element handler on the
+    // tag, and in the text handler before the tag that ends the text.
+    "element and text handlers that wait for the event loop": (rewriter, seen) =>
+      rewriter.on("*", {
+        async element(e) {
+          seen.push(`${e.tagName}:${namespaces[e.namespaceURI]}`);
+          await setImmediatePromise();
+        },
+        async text(text) {
+          if (text.lastInTextNode) await setImmediatePromise();
+        },
+      }),
+  };
+
+  describe.each(Object.keys(handlers))("%s", kind => {
+    // A rewriter that suspends needs input that transform() does not finish before it returns.
+    const inputs = kind.includes("wait")
+      ? Object.keys(ways).filter(way => way.includes("Response"))
+      : Object.keys(ways);
+
+    it.each(inputs)("on %s", async way => {
+      for (const [input, elements] of cases) {
+        const seen = [];
+        const output = await ways[way](handlers[kind](new HTMLRewriter(), seen), input);
+        expect({ input, elements: seen.join(" "), output }).toEqual({ input, elements, output: input });
+      }
+    });
+  });
+
+  // A tag that matches no handler is not tokenized in full. The element after it must still reach its handler.
+  it("a handler runs for an element that follows a tag without a handler", () => {
+    const remove = (selector, input) =>
+      new HTMLRewriter().on(selector, { element: e => void e.remove() }).transform(input);
+
+    expect([
+      remove("foreignobject", `<svg><foreignObject><script>evil()</script></foreignObject></svg>`),
+      remove("foreignobject", `<svg><title>x</title><foreignObject><script>evil()</script></foreignObject></svg>`),
+      remove("foreignobject", `<svg><desc>d</desc><foreignObject><script>evil()</script></foreignObject></svg>`),
+      remove("foreignobject", `<svg><g></g><foreignObject><script>evil()</script></foreignObject></svg>`),
+      remove("foreignobject", `<svg><circle/><foreignObject><script>evil()</script></foreignObject></svg>`),
+      remove("annotation-xml", `<math><mi>x</mi><annotation-xml encoding="text/html"><b>y</b></annotation-xml></math>`),
+      remove("svg, math", `<p>a</p><svg onload=x></svg><p>b</p><math></math><p>c</p><svg/>`),
+    ]).toEqual([
+      `<svg></svg>`,
+      `<svg><title>x</title></svg>`,
+      `<svg><desc>d</desc></svg>`,
+      `<svg><g></g></svg>`,
+      `<svg><circle/></svg>`,
+      `<math><mi>x</mi></math>`,
+      `<p>a</p><p>b</p><p>c</p>`,
+    ]);
+  });
+
+  // Some attributes compare their value without case, on HTML elements only.
+  it("an attribute selector reads the namespace of the element", () => {
+    const count = (selector, input) => {
+      let elements = 0;
+      new HTMLRewriter().on(selector, { element: () => void elements++ }).transform(input);
+      return elements;
+    };
+
+    expect({
+      linkAfterSelfClosingRoot: count("link[rel=stylesheet]", `<svg/><link rel="STYLESHEET">`),
+      svgTitle: count("title[lang=en]", `<svg><title lang="EN">t</title></svg>`),
+      svgTitleWithoutCase: count("title[lang=en i]", `<svg><title lang="EN">t</title></svg>`),
+      htmlTitle: count("title[lang=en]", `<title lang="EN">t</title>`),
+    }).toEqual({ linkAfterSelfClosingRoot: 1, svgTitle: 0, svgTitleWithoutCase: 1, htmlTitle: 1 });
+  });
+
+  // Not as a browser yet: the end tag of a root does not close a root of the other kind inside it, so the script is
+  // read as MathML. cloudflare/lol-html#352 changes it. Remove `.failing` with the pin that has it.
+  it.failing("the end tag of a root closes a root of the other kind inside it", () => {
+    const seen = [];
+    new HTMLRewriter()
+      .on("*", { element: e => void seen.push(`${e.tagName}:${namespaces[e.namespaceURI]}`) })
+      .transform(`<svg><math></svg><script>var s = "<a href='x'>";</script>`);
+    expect(seen.join(" ")).toBe("svg:svg math:svg script:html");
+  });
+
+  it("a handler that removes scripts and event attributes sees each element", () => {
+    const sanitize = input =>
+      new HTMLRewriter()
+        .on("script", { element: e => void e.remove() })
+        .on("*", {
+          element(e) {
+            for (const [name] of e.attributes) if (name.startsWith("on")) e.removeAttribute(name);
+          },
+        })
+        .transform(input);
+
+    expect({
+      selfClosingRoot: [
+        sanitize(`<svg/><![CDATA[><script>alert(1)</script>]]>`),
+        sanitize(`<math/><![CDATA[><script>alert(1)</script>]]>`),
+        sanitize(`<svg/><style><!--</style><img src=x onerror=alert(1)>`),
+        sanitize(`<svg/><script><!--</script><img src=x onerror=alert(1)>--></script>`),
+      ],
+      nestedRoots: [
+        sanitize(`<svg><svg><div><style><!--</style><img src=x onerror=alert(1)>`),
+        sanitize(`<svg><svg><div><![CDATA[><script>alert(1)</script>]]>`),
+      ],
+    }).toEqual({
+      selfClosingRoot: [
+        `<svg/><![CDATA[>]]>`,
+        `<math/><![CDATA[>]]>`,
+        `<svg/><style><!--</style><img src=x>`,
+        `<svg/><img src=x>--></script>`,
+      ],
+      nestedRoots: [`<svg><svg><div><style><!--</style><img src=x>`, `<svg><svg><div><![CDATA[>]]>`],
+    });
+  });
+
+  it("a handler does not run for markup in the text of a script or a style", () => {
+    const rewrite = input =>
+      new HTMLRewriter()
+        .on("a[href]", { element: e => void e.setAttribute("href", "REWRITTEN") })
+        .on("img", { element: e => void e.before("</script><img src=x onerror=alert(1)>", { html: true }) })
+        .transform(input);
+
+    for (const input of [
+      `<svg/><script>var s = "<a href='x'>";</script>`,
+      `<svg/><style>a[title="<a href='x'>"]{}</style>`,
+      `<svg><svg><div><script>var s = "<a href='x'>";</script>`,
+      `<svg><desc><title>t</title><script>var s = "<a href='x'>";</script></desc></svg>`,
+      `<svg><foreignObject><desc></desc><script>ok();<img id=bridge></script></foreignObject></svg>`,
+      `<math><mi><mi></mi><script>x<img id=t></script></mi></math>`,
+    ]) {
+      expect(rewrite(input)).toBe(input);
+    }
+  });
+});

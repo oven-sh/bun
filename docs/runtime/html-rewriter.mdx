@@ -390,6 +390,12 @@ to the process-global `unhandledRejection` path.
 
 ---
 
+## Untrusted HTML
+
+`HTMLRewriter` reads HTML as a stream of tokens. It does not build a document tree. For some documents, a browser creates an element that no handler sees. If you filter HTML that you do not trust, add a second layer: a sanitizer that builds a tree, or a Content-Security-Policy.
+
+---
+
 ## See also
 
 You can also read the [Cloudflare documentation](https://developers.cloudflare.com/workers/runtime-apis/html-rewriter/), which this API is intended to be compatible with.

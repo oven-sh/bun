@@ -506,7 +506,9 @@ class Audit extends Terms {
       const slots = bare(access.args[0].args[0].args[0]);
       return (writes || !this.#isFresh(slots) || !this.#matchesSite(slots.args[0], +slots.x - 8, site)) && "a cache";
     }
-    const bytes = take(t => t.op === "Load" && !t.isWord && t.x === "8" && this.#is(t.args[0], TYPED));
+    // A value that cannot get here passes for any kind, and a struct has its first field in that place.
+    const isTyped = (o: Term) => this.#is(o, TYPED) && !this.#is(o, 0);
+    const bytes = take(t => t.op === "Load" && !t.isWord && t.x === "8" && isTyped(t.args[0]));
     if (bytes) return this.#behind(bytes, offset, rest, size, writes, !!float);
     const pointer =
       !rest.some(term => this.#halves.has(term)) &&
@@ -613,7 +615,7 @@ class Audit extends Terms {
       }
       case 12: {
         if (size !== 8 || rest.length > 1) break;
-        if (object.op === "ZExt32" && !this.#halves.has(object))
+        if (object.op === "ZExt32" && !this.#halves.has(object) && this.#kindsOf(object) !== BOOLEAN)
           return (writes || index === undefined || !this.#isInside(index, object)) && "a key";
         if (!rest.length) return !this.#hasSlot(object, offset, writes) && "a slot";
         if (index && bare(index as Term).op === "Load16Z" && bare(index as Term).args[0].op === "Link")

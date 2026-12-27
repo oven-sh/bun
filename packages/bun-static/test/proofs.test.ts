@@ -59,6 +59,33 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     await check({ BUN_STATIC_AUDIT: "1" }, "--profile", saved);
   });
 
+  test.each([
+    [
+      "a field of a struct that tests have ruled out",
+      "n & 1 ? make([n]) : undefined",
+      "v.missing",
+      "globalThis.x = v.q[0]",
+    ],
+    ["a store to a boolean", "{}", "n > 1", "v.key = {}"],
+  ])("the audit accepts %s", async (_, first, second, use) => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        function make(q) { "use struct Holder { q: any }"; return { q }; }
+        let failures = 0;
+        function f(n) {
+          let v = ${first};
+          try { v = ${second}; } catch {}
+          try { ${use}; } catch { failures++; }
+        }
+        for (let n = 0; n < 14; n++) f(n);
+        console.log(failures);`,
+    });
+    const [exe, env] = [`${directory}/main`, { BUN_STATIC_AUDIT: "1", BUN_STATIC_PLAN_ALL: "1" }];
+    const built = await run(env, bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed");
+    expect(built.stderr).not.toContain("has no proof");
+    expect(await run({}, exe)).toEqual({ stdout: "14\n", stderr: "", exitCode: 0 });
+  });
+
   test("doubts accept an owned argument of a function's tail call of itself", async () => {
     using directory = tempDir("bun-static-proofs", {
       "main.mjs": `

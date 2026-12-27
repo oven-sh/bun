@@ -1205,6 +1205,38 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)("a client of TLS adopts the descriptor of the engine's socket, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys, peer => peer.end("answer")).listen("server.sock");
+      const options = { servername: "localhost", ca: keys.cert };
+      const wraps = [
+        socket => tls.connect({ socket, ...options }),
+        socket => tls.connect({ socket, servername: "localhost", secureContext: tls.createSecureContext(options) }),
+        socket => tls.connect({ socket, servername: "localhost" }),
+        socket => tls.connect({ socket, ...options, servername: "other" }),
+        socket => tls.connect({ socket, ...options, checkServerIdentity: () => new Error("refused") }),
+      ];
+      for (const wrap of wraps) {
+        const socket = other.connect("server.sock");
+        await once(socket, "connect");
+        const secure = wrap(socket);
+        console.log(secure._handle.fd === socket._handle.fd, secure instanceof tls.TLSSocket, secure instanceof net.Socket);
+        console.log(await Array.fromAsync(secure).then(String, error => error.code ?? error.message));
+      }
+      server.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: path => require("node:net").connect(path) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe(
+      ["answer", "answer", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_TLS_CERT_ALTNAME_INVALID", "refused"]
+        .map(result => `true true true\n${result}\n`)
+        .join(""),
+    );
+  });
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

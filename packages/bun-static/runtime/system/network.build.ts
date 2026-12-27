@@ -137,18 +137,18 @@ export const patches: Area["patches"] = {
     ],
     [/Bun\.CryptoHasher\.hash\(("sha1"), (.*), ("hex")\)/, `$$sys.digestOf($$sys.digestNamed($1), $2).toString($3)`],
     serverOfEngine("tls", "$leavesTlsServers()"),
-    // Only the engine can take over a socket that it has accepted.
+    // Only the engine can take over a socket that it has made.
     [
       /^function TLSSocket\(.*/m,
-      `$& if (options?.isServer && $prelude.isHost(socket) && socket._handle) return $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket); if ($sharesObjects() && options?.isServer) return require("./handles").endPlainText(socket, () => $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket));`,
+      `$& if (options?.isServer ? $prelude.isHost(socket) && socket._handle : $isAdoptableByEngine(socket)) return $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket); if ($sharesObjects() && options?.isServer) return require("./handles").endPlainText(socket, () => $madeByEngine("node:tls.TLSSocket", arguments, new.target, TLSSocket));`,
     ],
     [/this\.context = newNativeSecureContext.*/, `$& $prelude.crossesAs(this, require("./tls").makeSecureContext);`],
     [/RegExpPrototypeSymbolReplace\.\$call\((\/.*?\/g?), ([\w()]+), /g, "$2.replace($1, "],
     [/set (DEFAULT_(?:M.._VERSION|ECDH_CURVE))\(value\) \{/g, `$& $prelude.setLater("tls", "$1", value);`],
-    // Only the engine can use a context that it has made.
+    // Only the engine can use a context or a socket that it has made.
     [
       /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
-      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkClient(); $&`,
+      `if ($prelude.isHost(connectOptions.secureContext?.context) || $isAdoptableByEngine(connectOptions.socket)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkClient(); $&`,
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),

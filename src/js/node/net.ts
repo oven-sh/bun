@@ -338,7 +338,9 @@ const kupgraded = Symbol("kupgraded");
 const kAdoptedTLSRaw = Symbol.for("::bunAdoptedTLSRaw::");
 // On a socket of the static tier's own node:net: what this module can't do to it by itself. See FOR_TLS in network.build.ts.
 const kStaticNet = Symbol.for("::bunStaticNet::");
-// On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
+// On both native halves of an fd adopted from such a socket: it has no timeout to refresh. Each look at it would be a call into that tier.
+const kStaticIsUntimed = Symbol("kStaticIsUntimed");
+// On the TLS socket that adopted an fd: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
 const kReadError = Symbol("kReadError");
@@ -498,7 +500,7 @@ function isNotConnected(socket) {
 }
 // Of this module or of the static tier.
 function isNetSocket(stream) {
-  return stream instanceof Socket || stream?.[kStaticNet] !== undefined;
+  return stream?.[kStaticNet] !== undefined || stream instanceof Socket;
 }
 function hasClosed(connection) {
   return connection[connection[kStaticNet]?.kclosed ?? kclosed];
@@ -540,6 +542,8 @@ function attachTLSEngine(self, connection, options) {
 // What the static tier's node:net needs of this one once TLS adopts the fd of one of its sockets. See adoption.js.
 const forStaticTier = {
   closeWithTLSSocket,
+  getBytesRead,
+  kStaticIsUntimed,
   releaseHeldFlight,
   writeRaw: (handle, bytes) => handle.$write(bytes, "buffer"),
   openDescriptor(handle, fd, raw) {
@@ -548,7 +552,7 @@ const forStaticTier = {
   },
 };
 const StaticRawHandlers = {
-  data: (handle, records) => void handle.data?.onRecords(records.length),
+  data: handle => void (handle[kStaticIsUntimed] || handle.data?.onRecords()),
   writeComplete: (handle, status) => void handle.data?.onWritten(status),
   close: (handle, err?: NativeSocketError) => void handle.data?.onClose(err?.errno ?? 0),
 };
@@ -562,7 +566,7 @@ function adoptStaticHandle(connection, upgrade, options) {
   if (raw === undefined) return;
   try {
     const pair = upgrade(own, options);
-    raw.onUpgraded(pair[0]);
+    pair[0][kStaticIsUntimed] = pair[1][kStaticIsUntimed] = !raw.onUpgraded(pair[0], pair[1]);
     return [raw, pair[1]];
   } catch (error) {
     // The TLS socket destroys `connection` for this error.
@@ -586,7 +590,7 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
   try {
     if (upgradeDuplex || isNamedPipeSocket(handle) || hasUnflushedWrites(connection)) {
       attachTLSEngine(self, connection, options);
-    } else if (!(connection instanceof Socket)) {
+    } else if (connection[kStaticNet] !== undefined) {
       adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
     } else {
       adoptTLSPair(self, connection, upgradeTLSDeferred(handle, options));
@@ -619,7 +623,7 @@ function adoptServerTLS(self, connection, options) {
       let pair;
       try {
         pair =
-          connection instanceof Socket
+          connection[kStaticNet] === undefined
             ? handle.upgradeTLS(options)
             : adoptStaticHandle(connection, upgradeServerHandle, options);
       } finally {
@@ -2105,8 +2109,7 @@ Socket.prototype[kCloseRawConnection] = function () {
   // Only a destroy the connection's owner started counts as it closing under this socket.
   if (!connection.destroyed) connection.removeListener("close", this[kOnUpgradedClose]);
   connection.connecting = false;
-  if (connection instanceof Socket) detachSocket(connection);
-  else connection[kStaticNet].detach(connection);
+  (connection[kStaticNet]?.detach ?? detachSocket)(connection);
   connection.unref();
   connection.destroy();
 };
@@ -2393,11 +2396,12 @@ Object.defineProperty(Socket.prototype, "pending", {
 // ciphertext queues behind the pending writes (order + callbacks preserved).
 // So does a connection on which node:http still has responses to send.
 function hasUnflushedWrites(connection) {
+  const staticNet = connection[kStaticNet];
+  if (staticNet !== undefined) return staticNet.isBusy(connection) === true;
   return (
     connection.writableLength > 0 ||
     connection[kWriteReq] !== undefined ||
-    httpConnectionOf(connection._handle) !== undefined ||
-    connection[kStaticNet]?.isBusy(connection) === true
+    httpConnectionOf(connection._handle) !== undefined
   );
 }
 
@@ -2736,6 +2740,7 @@ Socket.prototype.setTimeout = {
 Socket.prototype._unrefTimer = function _unrefTimer() {
   for (let s = this; s !== null; s = s._parent) {
     if (s[kTimeout]) s[kTimeout].refresh();
+    if (s._parent !== null && s._handle?.[kStaticIsUntimed]) break;
   }
 };
 

@@ -23,7 +23,7 @@ class Handle {
   isOpen = false;
   isWriting = false;
   isWriteOnly = false;
-  /** The handle of TLS that has taken over the channel. */
+  /** The handle of TLS that has taken over the channel. A RawHandle of adoption.js has itself. */
   above = undefined;
   /** The session of HTTP/2 that takes the input in the place of the handlers. */
   reader = undefined;
@@ -252,7 +252,10 @@ $provide("socket_body.bind.ts:upgradeTLSDeferred", (raw, options) => {
 });
 // That makes node:net treat a socket of the engine as any other stream.
 $provide("socket_body.bind.ts:isNamedPipeSocket", handle => !(handle instanceof Handle));
-$provide("socket_body.bind.ts:getBytesRead", handle => handle.bytesRead ?? 0);
+$provide(
+  "socket_body.bind.ts:getBytesRead",
+  handle => (handle.bytesRead ?? 0) + (handle.above === handle ? handle.bytesReadByEngine : 0),
+);
 $provide("socket_body.bind.ts:hasPendingRead", handle => $sys.socketHasInput(handle?.fd ?? -1));
 $provide("socket_body.bind.ts:checkServerIdentityInHandshake", (handle, checks) => (handle.checksName = checks));
 const nothing = () => {};

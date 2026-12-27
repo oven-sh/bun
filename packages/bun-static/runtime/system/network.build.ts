@@ -52,7 +52,7 @@ const FOR_TLS = `{
   kclosed,
   kReadError,
   kSessionAccepted,
-  isBusy: socket => socket[kWriteReq] !== undefined || require("./handles").isBusy(socket._handle),
+  isBusy: socket => socket.writableLength > 0 || socket[kWriteReq] !== undefined || require("./handles").isBusy(socket._handle),
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
 }`;
@@ -110,6 +110,7 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Socket", "Net", FOR_TLS),
+    ["this[kTimeout] = setTimeout(", "if (this._handle?.above === this._handle) this._handle?.noteTimeout(); $&"],
     [
       /^function closeWithTLSSocket\(.*\n.*/m,
       `$& if ($prelude.isHost(tlsSocket)) return require("./adoption").closeWithTLSSocket(self, raw);`,

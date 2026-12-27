@@ -33,17 +33,27 @@ class Twin {
 
 /** The handle of the socket from then on. */
 class RawHandle extends Handle {
+  /** The raw half and that of TLS. */
+  #pair;
   constructor(plain, own) {
     super();
     [this.channel, this.above, this.isOpen] = [new Twin(own), this, true];
     [this.data, this.handlers] = [plain.data, plain.handlers];
     [this.bytesRead, this.bytesWritten] = [plain.bytesRead, plain.bytesWritten];
   }
-  onUpgraded(twin) {
+  /** Returns whether the socket has a timeout. */
+  onUpgraded(twin, secure) {
+    this.#pair = [twin, secure];
     if (this.channel) this.channel.handle = twin;
+    return !!this.data?.[require("internal/timers").kTimeout];
   }
-  onRecords(size) {
-    this.bytesRead += size;
+  noteTimeout() {
+    for (const half of this.#pair) half[engine.kStaticIsUntimed] = false;
+  }
+  get bytesReadByEngine() {
+    return engine.getBytesRead(this.#pair[0]);
+  }
+  onRecords() {
     this.data?._unrefTimer();
   }
   onWritten(status) {

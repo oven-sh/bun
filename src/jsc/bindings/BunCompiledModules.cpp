@@ -2445,6 +2445,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &requireExtensions,
     &createAsyncModuleRequiredError,
     &createLoadError,
+    nullptr, // findErrorOfLoadByName
     &appendModuleChildren,
     &findModuleWithAttributes,
     &ensureResolveFunction,
@@ -2507,7 +2508,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &mayFactoryRequestModules,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);

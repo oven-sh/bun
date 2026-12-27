@@ -385,7 +385,7 @@ void Held::didGarbageCollect(JSC::CollectionScope scope) {
   // In Bun, this one would have taken the wrappers.
   else if (is_full && (BRIDGE.may_tie || BRIDGE.keeps_wrappers) && BRIDGE.limit != UINT64_MAX)
     if (BRIDGE.weight > 2 * weight_after_full + (256 << 10) + heap->sizeAfterLastFullCollection() / 16) owes_full = true, BRIDGE.limit = 0;
-  old = all.size(), has_collected = true, has_collected_fully |= is_full;
+  old = all.size(), has_collected = true, has_collected_fully |= is_full, BRIDGE.uncounted_bytes = 0;
 }
 
 // Whether the next collection that the engine begins would be full. It never begins one while joint ones keep coming first.

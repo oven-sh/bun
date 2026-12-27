@@ -193,3 +193,27 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(await countCollections("slow-once")).toBeLessThan(23);
   });
 });
+
+describe.concurrent.skipIf(!hasTier).each(["parts", "inference"])("the engine's collections without %s", without => {
+  /** Returns the kind of each. */
+  async function collectionsOf(name: string, prefix: string, ...args: string[]) {
+    const source = await Bun.file(join(import.meta.dir, "bridge", name)).text();
+    using directory = tempDir("bun-static-bridge", { "main.js": prefix + source });
+    const [cli, exe] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    expect(await run(bunExe(), cli, `${exe}.js`, "-o", exe, "--without", without)).toMatchObject({ exitCode: 0 });
+    const { stderr, ...rest } = await run("env", "BUN_JSC_logGC=1", "BUN_GARBAGE_COLLECTOR_LEVEL=0", exe, ...args);
+    expect(rest).toEqual({ stdout: (await run(bunExe(), `${exe}.js`, ...args)).stdout, exitCode: 0 });
+    return Array.from(stderr.matchAll(/=> (Eden|Full)Collection/g), match => match[1]);
+  }
+
+  test.each([
+    ["of the engine", ""],
+    [
+      "of the program",
+      "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 2, 8, 1, 1, 97, 1, 98, 2, 0, 1])), { a: { b: new WebAssembly.Memory({ initial: 1 }) } });",
+    ],
+    ["beside another realm", 'import vm from "node:vm"; vm.runInNewContext("x.y", { x: {} });'],
+  ])("do not come with each view of a memory %s", async (_, prefix) => {
+    expect((await collectionsOf("same-bytes.js", prefix)).length).toBeWithin(1, 80);
+  });
+});

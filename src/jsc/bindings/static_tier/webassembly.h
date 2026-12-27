@@ -73,6 +73,8 @@ struct Memory final : Thing {
   std::optional<u64> maximum;
   // The engine's version of the buffer, and one with the same bytes that is never detached.
   RefPtr<JSC::ArrayBuffer> shared, lasting;
+  // See count_wasm_bytes.
+  u64 counted { 0 };
   void show(Instance& user, u32) {
     UNTYPED(P, user.block + JSInstance::offsetOfCachedMemoryBaseSizePair(0)) = base;
     UNTYPED(u64, user.block + JSInstance::offsetOfCachedMemoryBaseSizePair(0) + 8) = UNTYPED(u64, user.block + JSInstance::offsetOfCachedMemory0Size()) = size;
@@ -608,6 +610,12 @@ RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&& buf
     return memory->shared->makeWasmMemory(), *memory->shared;
   }
   return WTF::move(buffer);
+}
+// Of a buffer that gets a wrapper. Returns how many of its bytes do not count. Of a memory, only the growth does, a quarter or more at a time.
+RARE u64 count_wasm_bytes(P bytes) {
+  for (Memory* memory : world->memories)
+    if (OF_RECORD(memory->record, BYTES) == P_V(bytes)) return LEN(bytes) > memory->counted * 5 / 4 ? std::exchange(memory->counted, +LEN(bytes)) : +LEN(bytes);
+  return 0;
 }
 static JSValue lasting_wasm_buffer(JSC::ArrayBuffer* shared) {
   for (Memory* memory : world ? world->memories.span() : std::span<Memory*>())

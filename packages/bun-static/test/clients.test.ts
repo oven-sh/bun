@@ -1376,6 +1376,32 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)(
+    "the engine's TLS begins behind the response to the request that has asked for it, with %s",
+    async (flags, load) => {
+      const source = `import http from "node:http"; import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const when of [end => end(), process.nextTick, setImmediate]) {
+        const front = http.createServer((request, response) => {
+          server.emit("connection", request.socket);
+          when(() => response.end("body"));
+        }).listen("server.sock");
+        const socket = net.connect("server.sock");
+        socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+        console.log(String(await once(socket, "data")).slice(-4));
+        socket.destroy();
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("body\n".repeat(3));
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

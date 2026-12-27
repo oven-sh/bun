@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4f8a88df2110d388d20fa31844c841b6d9c67604ec0c21b2316f64aaf8cd1544.
+// Written against that file with the SHA-256 c21eae67f954ce4d29ea459b543f53e9aa504da32e1fba7096dee892de7165b6.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3161,7 +3161,7 @@ Socket.prototype._write = function _write(
   return this._writeGeneric(false, chunk, encoding, callback);
 };
 
-function joinChunks(data): { chunk: Chunk; encoding: any } {
+function joinChunks(self: $Node.Socket, data): { chunk: Chunk; encoding: any } {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -3169,8 +3169,11 @@ function joinChunks(data): { chunk: Chunk; encoding: any } {
     if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1 && typeof only.chunk === "string") return only;
+  // The stream keeps these entries while the write waits, and many chunks of the static tier are costly to keep.
+  const dropsChunks = data.length > 64 && self[kupgraded]?.[kStaticCarryTLS];
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
+    if (dropsChunks) data[i].chunk = "";
     data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
   }
   return { chunk: Buffer.concat(data), encoding: "buffer" };
@@ -3186,7 +3189,7 @@ Socket.prototype._writeGeneric = function _writeGeneric(
 ) {
   $debug("Socket.prototype._writeGeneric");
   let chunk: Chunk = data;
-  if (writev) ({ chunk, encoding } = joinChunks(data));
+  if (writev) ({ chunk, encoding } = joinChunks(this, data));
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.

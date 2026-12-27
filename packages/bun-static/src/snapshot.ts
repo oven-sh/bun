@@ -269,6 +269,7 @@ const SPELLINGS = {
   otherCode: (text: ProgramText) => text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
+const makesHashes = (text: ProgramText) => text.has(/\bcreateH(ash|mac)\b/) && text.has("crypto");
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
 const ASYNC_ITERATOR = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
 const STACKS = [DisposableStack, AsyncDisposableStack];
@@ -806,6 +807,8 @@ export class Snapshot {
       : this.text.has(MAKES_WEAK_REFERENCES)
         ? ["open/targets.js"]
         : [];
+    if (open && !this.parts?.hasSystem && makesHashes(this.text) && !this.text.has(SHARES_HASHES))
+      layers.push("open/streamed-hashes.js");
     this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
     const top = read(...layers) + (this.hasEvaluator ? evaluatorPrelude(read) : "");
     const preludeSource = (

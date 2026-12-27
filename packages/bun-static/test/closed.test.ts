@@ -168,3 +168,12 @@ test.concurrent.skipIf(!hasTier)(
     expect((await agrees(body)).isClosed).toBe(true);
   },
 );
+
+test.concurrent.skipIf(!hasTier)("JSON has the inherited value of a key that its replacer has deleted", async () => {
+  const top = "function C() { this.x = 1; this.a = 2; this.b = 4; } C.prototype.a = 3;";
+  const body = `for (const k of [n > 5 ? "x" : "a", "b"]) {
+    const o = new C();
+    show(JSON.stringify(o, (key, v) => (key && delete o[k], v)));
+  }`;
+  expect((await agrees(body, "", top)).isClosed).toBe(true);
+});

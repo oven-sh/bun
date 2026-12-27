@@ -1126,7 +1126,7 @@ struct Marker {
 
   // The stack
 
-  // The cells that it points into, and a table of them.
+  // The cells that it points into, and a table of them. Without one, they are sorted.
   List<Address> pinned, pinned_table;
   std::bitset<4096> may_be_pinned;
   // Half of any number or foreign pointer is likely to hit a huge cell. A true pointer far into one has 64 bits, unless a view of a string starts there.
@@ -1184,12 +1184,14 @@ struct Marker {
   }
   // Each is then in the list once.
   void tabulate_pinned(void) {
+    // A table would take more memory than recursion.h leaves.
+    if (UNLIKELY(pinned.size() > 4096)) return pinned_table.shrink(0), std::ranges::sort(pinned), (void)removeRepeatedElements(pinned);
     pinned_table.resize(std::bit_ceil(2 * pinned.size() + 1)), std::ranges::fill(pinned_table, 0);
     u64 count = 0;
     for (Address cell : pinned) __builtin_prefetch(R_P(cell)), pinned[count] = cell, count += !std::exchange(entry_of_pinned(cell), cell);
     pinned.shrink(count);
   }
-  B is_unfinished(Address cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && entry_of_pinned(cell); }
+  B is_unfinished(Address cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && (LIKELY(pinned_table.size()) ? entry_of_pinned(cell) : std::ranges::binary_search(pinned, cell)); }
   // Guessing would take all of their entries for strong. From here on, the pinned cells stay the same.
   void unpin_weak_tables(void) {
     u64 count = pinned.removeAllMatching([&](Address cell) {

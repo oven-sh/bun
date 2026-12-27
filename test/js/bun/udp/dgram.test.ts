@@ -3,7 +3,16 @@ import { createSocket, type Socket, type SocketOptions } from "dgram";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 
-import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isLinux, isWindows } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  cmdWithLinkLocalInterface,
+  disableAggressiveGCScope,
+  isLinux,
+  isWindows,
+  linkLocalIPv6,
+} from "harness";
 import path from "path";
 import { nodeDataCases } from "./testdata";
 
@@ -795,6 +804,73 @@ test("addMembership() with a non-IP address carries .errno", () => {
     expect(typeof err.errno).toBe("number");
   }
   socket.close();
+});
+
+// UDP#getsockname() prints an address as address() of a socket does: a link-local address has its zone.
+test.skipIf(isWindows || !linkLocalIPv6())("UDP#getsockname() has the zone of a link-local address", async () => {
+  const { UDP } = require("bun:internal-for-testing").exposedInternals["internal/dgram"];
+  const { scoped } = linkLocalIPv6()!;
+  const wrap = new UDP();
+  expect(wrap.bind6("::", 0, 0)).toBe(0);
+  const socket = createSocket("udp6");
+  try {
+    const { promise: listening, resolve: onListening, reject } = Promise.withResolvers<void>();
+    socket.on("error", reject);
+    socket.on("listening", onListening);
+    socket.bind({ fd: wrap.fd });
+    await listening;
+    // The kernel takes the source address for that peer, and with it the interface.
+    await new Promise<void>(resolve => socket.connect(9, scoped, () => resolve()));
+
+    const out = {};
+    expect(wrap.getsockname(out)).toBe(0);
+    expect(out).toEqual({ address: scoped, family: "IPv6", port: socket.address().port });
+  } finally {
+    socket.close();
+    wrap.close();
+  }
+});
+
+// The name of an interface is bytes that the OS chose. os.networkInterfaces() reads them as UTF-8, and so does a
+// zone. Node.js reads a zone as Latin-1: https://github.com/nodejs/node/blob/v26.3.0/src/tcp_wrap.cc#L555
+// As in Node.js, dns.lookup() finds no address in a zone that is not ASCII, so the sockets here name the interface
+// by its index.
+test.skipIf(!cmdWithLinkLocalInterface("vé0", []))("the zone of an interface whose name is not ASCII", async () => {
+  const script = `
+    const dgram = require("node:dgram");
+    const os = require("node:os");
+    const host = "fe80::1%" + os.networkInterfaces()["vé0"].find(entry => entry.address === "fe80::1").scopeid;
+    const server = dgram.createSocket("udp6");
+    server.bind(0, host, () => {
+      const { address, port } = server.address();
+      const client = dgram.createSocket("udp6");
+      client.connect(port, host, error => {
+        console.log(JSON.stringify({
+          address,
+          interfaces: Object.keys(os.networkInterfaces()).sort(),
+          remoteAddress: error ? error.message : client.remoteAddress().address,
+        }));
+        client.close();
+        server.close();
+      });
+    });
+  `;
+  await using proc = Bun.spawn({
+    cmd: cmdWithLinkLocalInterface("vé0", ["-e", script])!,
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: JSON.stringify({
+      address: "fe80::1%vé0",
+      interfaces: ["lo", "peer", "vé0"],
+      remoteAddress: "fe80::1%vé0",
+    }),
+    stderr: "",
+    exitCode: 0,
+  });
 });
 
 // Adopting a bound fd sets SO_REUSEADDR (like libuv's uv_udp_open), so a

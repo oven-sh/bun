@@ -28,3 +28,12 @@ export const SocketAddress = b.class({
     },
   },
 });
+
+/** `bun:internal-for-testing`: `{ address, family, port }` as a `node:*` socket with the descriptor `fd` prints the kernel address `host`:`port`. */
+export const formatSocketAddress = b.fn({
+  args: { host: b.string.utf8, port: b.u16, fd: b.i32.optional },
+  returns: b.any.returning("object"),
+  capability: "js",
+  throws: true,
+  rustPath: "crate::socket::socket_address::testing_apis::format_socket_address",
+});

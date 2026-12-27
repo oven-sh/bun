@@ -1,0 +1,46 @@
+{
+  "src/runtime/dns_jsc/answer_jsc.rs": {
+    "no zone: IpText::new": 2
+  },
+  "src/runtime/dns_jsc/dns.rs": {
+    "no zone: IpText::new": 1
+  },
+  "src/runtime/node/node_os.rs": {
+    "no zone: format_ip": 2
+  },
+  "src/runtime/server/ServerWebSocket.rs": {
+    "no zone: format_ip": 1
+  },
+  "src/runtime/server/server_body.rs": {
+    "Node's rule: node_dto / assign_node_dto / ZonedIpText": 1,
+    "no zone: create_dto / into_dto / create_sock_addr": 3
+  },
+  "src/runtime/socket/Listener.rs": {
+    "Node's rule: node_dto / assign_node_dto / ZonedIpText": 1,
+    "no zone: ip_address_to_js": 1
+  },
+  "src/runtime/socket/SocketAddress.rs": {
+    "Node's rule: node_dto / assign_node_dto / ZonedIpText": 3,
+    "no zone: IpText::new": 1,
+    "no zone: create_dto / into_dto / create_sock_addr": 1
+  },
+  "src/runtime/socket/socket_body.rs": {
+    "Node's rule: node_dto / assign_node_dto / ZonedIpText": 1,
+    "no zone: format_ip": 1,
+    "no zone: ip_address_to_js": 2
+  },
+  "src/runtime/socket/udp_socket.rs": {
+    "Node's rule: node_dto / assign_node_dto / ZonedIpText": 3,
+    "no zone: IpText::new": 1,
+    "no zone: create_dto / into_dto / create_sock_addr": 4
+  },
+  "src/runtime/webcore/fetch/FetchTrace.rs": {
+    "no zone: Display of .ip()": 1
+  },
+  "src/runtime/webcore/websocket/diagnostics.rs": {
+    "no zone: Display of .ip()": 1
+  },
+  "src/runtime/webcore/websocket/for_ws.rs": {
+    "no zone: Display of .ip()": 1
+  }
+}

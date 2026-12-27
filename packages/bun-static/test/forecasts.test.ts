@@ -36,9 +36,21 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     counting(/^(get|set|offer|define|invoke|call|new)/),
   ];
   test("that come true leave nothing to look up", async () => {
+    const flags = ["--without", "inference,stretches"];
     // Stress ends all structs early.
-    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], ...COUNTING);
+    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, flags, ...COUNTING);
     expect(result).toEqual(await inBun("forecasts/right.js"));
+  });
+  // An object that is not made has no shape to check, so a stretch asks a site about its prototype.
+  test("that come true leave nothing to look up, given the sites of stretches", async () => {
+    const [[file, place], ...others] = COUNTING;
+    const sites: Mistake = [file, place, "$& if (!this.#stretch) need(this.#word(0));"];
+    const result = await inParts("forecasts/right.js", { BUN_STATIC_STRESS: "" }, [], sites, ...others);
+    expect(result).toEqual(await inBun("forecasts/right.js"));
+  });
+  test("tell apart the heirs of one class", async () => {
+    const result = await inParts("forecasts/heirs.js", { BUN_STATIC_STRESS: "" }, [], counting(/^(set|offer|define)/));
+    expect(result).toEqual(await inBun("forecasts/heirs.js"));
   });
   test("leave the system library the shapes that its profile knows", async () => {
     const [file, place, text] = COUNTING[2];
@@ -46,8 +58,19 @@ describe.concurrent.skipIf(!hasTier)("forecasts", () => {
     const { stdout } = await inParts("forecasts/trained.js", {}, [], [file, place, counting]);
     expect(stdout).toBe("hits\n");
   });
+  test("hold where a profile has only seen the constructor", async () => {
+    using directory = tempDir("bun-static-forecasts", {});
+    const [file, exe, profile] = ["forecasts/unseen.js", `${directory}/main`, `${directory}/profile`];
+    const [cli, source] = ["../cli.ts", file].map(path => join(import.meta.dir, path));
+    await run({}, bunExe(), cli, source, "-o", exe, "--record", profile);
+    expect(await run({}, exe)).toMatchObject({ exitCode: 0 });
+    const mistakes = [COUNTING[0], counting(/^get/)];
+    const result = await inParts(file, { BUN_STATIC_STRESS: "" }, ["--profile", profile], ...mistakes);
+    expect(result).toEqual(await inBun(file));
+  });
   test("can be turned off", async () => {
-    const { stdout } = await inParts("forecasts/right.js", {}, ["--without", "inference,predictions"], ...COUNTING);
+    const flags = ["--without", "inference,predictions,stretches"];
+    const { stdout } = await inParts("forecasts/right.js", {}, flags, ...COUNTING);
     expect(stdout).toBe((await inBun("forecasts/right.js")).stdout.replaceAll("hits", "misses"));
   });
 

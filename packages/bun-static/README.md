@@ -42,7 +42,7 @@ Otherwise it is **open**: its types are inferred as for a closed one, and only s
 | One of the aborts under [Limits](#limits)                                                                      | **Nowhere: exit code 70**         |
 
 `--strict` allows only a closed program without the engine, so the first four are build errors, or aborts where they depend on the input.
-`--allow-traps` turns most of those errors into aborts. `BUN_STATIC_STATS=1` prints when the engine starts, and the stages of a build. `BUN_STATIC_STATS=requests` prints each trip to the engine, with names, source positions and the types of its values.
+`--allow-traps` turns most of those errors into aborts. `BUN_STATIC_STATS=1` prints when the engine starts, when a server finds its memory short, and the stages of a build. `BUN_STATIC_STATS=requests` prints each trip to the engine, with names, source positions and the types of its values.
 Neither tier loads `.env` or `bunfig.toml`. The build follows `[define]`, `[serve.static.define]` and `[loader]` of the `bunfig.toml` in its working directory. It ignores `jsx*`, `macros`, `external` and the rest of `[serve.static]` there, with a warning. Bun applies the file to the compiler's own sources too. If that stops the compiler, as `".ts" = "tsx"` does, start it with `bun --config=/dev/null`.
 
 An object of the engine is a handle in static code (`runtime/host.js`). A static object is a `Proxy` in the engine
@@ -89,7 +89,7 @@ Most applications cannot be closed, need the system library, and so are [compile
 | `--without closed`       | Open, or in parts above 1.5 MB     |
 | `--without closed,parts` | Open                               |
 
-A profile makes a program in parts faster and smaller:
+A profile makes a program in parts faster, and a large one also smaller:
 
 ```sh
 bun cli.ts app.ts -o app --record app.profile
@@ -97,6 +97,7 @@ bun cli.ts app.ts -o app --record app.profile
 bun cli.ts app.ts -o app --profile app.profile
 ```
 
+- In a small program, code that the runs of a profile have missed keeps most of the fast paths that it has without one. `--without floor` removes them, which makes the executable smaller. `--with floor` gives a large program the fast paths of a small one.
 - `--profile app.profile --save-profile app.saved` also writes a small profile, which `--profile` takes too. That one outlasts edits of the program and new versions of the compiler, so it can be checked in. A damaged file is refused. Without `--sealed`, what it gets wrong only costs speed. With that, it also decides which declarations the build evaluates, so a new profile can change the results of a program that breaks the rule for those. So can an edit, since it knows the declarations that differed by their files and names. If one is gone, it leaves all of that file and all of that name. Test the build that is shipped.
 - `bun cli.ts --rehearse app -- <command>` makes a large program start sooner, most of all from the disk. It runs the command, watches each start of `app` in it, and appends the pages that those have touched. A thread then fetches them ahead, and ends with the start. The command should start it as users do, at a terminal too. It is the last step of each build, ahead of any signing, and its result varies with timing. Any run then copies up to 4 MB that the rehearsed ones have written. If it is killed outright, the executable starts slowly until it is rehearsed again. Without what `--map-by-page` needs, the list is coarser.
 - With `--file-calls threads`, an asynchronous call on a file takes a thread unless the kernel answers it from its caches. Under seccomp, as in most containers, it always does. `BUN_STATIC_TRUST_SECCOMP=1` in the environment says that the filter does not kill for `openat2`, `cachestat`, `preadv2` or `sched_setaffinity`. With `--file-calls inline`, the default, the loop makes most calls on local files itself, except in servers. That takes less CPU time, but a disk that hangs stops the whole program.
@@ -134,7 +135,7 @@ With [the system library](DESIGN.md#the-system-library), files, child processes,
 
 The build compiles each WebAssembly module that it finds in the program's literals, its assets and the files that it names, also a variant that a package never loads. That can add tens of megabytes to the executable. `--without wasm` leaves them to the engine.
 
-Of the static tier's own variables, a finished executable reads `BUN_STATIC_STATS`, `BUN_STATIC_MEMORY_MB`, `BUN_STATIC_KEEP_CLIENTS` and `BUN_STATIC_BYTES_INSIDE`. The others are for the compiler, or for builds that check, record or verify. Otherwise it reads the variables that one from `bun compile` does, such as `BUN_OPTIONS`.
+Of the static tier's own variables, a finished executable reads `BUN_STATIC_STATS`, `BUN_STATIC_MEMORY_MB` and `BUN_STATIC_BYTES_INSIDE`. The others are for the compiler, or for builds that check, record or verify. Otherwise it reads the variables that one from `bun compile` does, such as `BUN_OPTIONS`.
 
 `--exec-argv=<option>` builds in one of Bun's options, as `--compile-exec-argv` does. `runtime/system/options.build.ts` lists those that hold for static code, and the build refuses the rest.
 One of the rest in `BUN_OPTIONS` starts the engine at once and gives it `fetch`, but the library may still ignore it. A preload needs `--allow-code-from-disk`. From the first module of the network that it loads, it is like any other code from the disk. Static code does not see what it has done to built-ins or to `process.env` before. Without the system library, it only runs once the program needs the engine.
@@ -174,11 +175,9 @@ ranges, durations and most `-u-` tags in `Intl`, most members of `Bun`, and the 
   **A TLS client throws if the other tier's code has replaced a method of `TLSSocket.prototype` that `MIRRORED` lacks.** Only the names of Bun's own methods count. It also does if there is a hook that may be handed the socket, and that code spells `constructor === TLSSocket` or `TLSSocket.prototype.isPrototypeOf`, which would be false for it. Use `instanceof` instead. Such a method of `net.Socket.prototype` or `ClientRequest.prototype` is left out with a warning. A setter, a member with a symbol for a key and a new prototype of `TLSSocket.prototype` are left out silently. With `--allow-code-from-disk`, so is any change to `OutgoingMessage.prototype`, for the requests of compiled code.
 - The `timeout` of a socket of `Bun.listen` or `Bun.connect` is exact, where Bun's may be four seconds late. `Bun.dns.prefetch` does nothing without the engine.
 - A body or the output of a child that is collected whole throws a `RangeError` when the heap is nearly full, and `zlib` fails with `Z_MEM_ERROR`. A long queue of a web stream, a `FormData` and a `URLSearchParams` throw one too.
-- **Near the memory limit of its container, a server [lets clients wait](DESIGN.md#little-memory).** If it would still run out, it resets the heaviest of them, also those of the engine, and prints a warning. `BUN_STATIC_MEMORY_MB` in the environment of the executable sets a limit where none can be found.
-- **A server whose heap is within 0.4 GB of its end resets TCP clients,** the [heaviest first](DESIGN.md#a-full-heap), and prints a warning. With many gaps in the heap, that starts sooner. It also happens if the memory is not for those clients, as with a cache that grows. `Bun.serve` answers the other requests of that turn with 503. If that frees too little, a full heap still ends the process.
-  `node:http` then also resets a connection on which more than two pipelined responses wait, and one with more than 131,072 once the heap lacks 2 KB for each. Once the program has accepted a client, this holds for any connection that such a server reads, also one given to `emit("connection")`.
-  A Unix socket has no reset. So it is only closed where the client can tell that a transfer is incomplete: in the HTTP/1 and the WebSockets of a listening `node:http` server or of `Bun.serve`, unless the response has neither a length nor chunks, as a stream for HTTP/1.0.
-  Otherwise, connections that the program has made or adopted stay open, and so do those of workers and of the engine, and those whose `fd` has been read or passed on. `BUN_STATIC_KEEP_CLIENTS=1` in the environment of the executable turns all of this off.
+- Near the memory limit of its container, a server collects more often. As in Bun, no client waits or is reset for that, so a server that needs more than the limit is killed. `BUN_STATIC_MEMORY_MB` in the environment of the executable sets a limit where none can be found.
+- A server that has to read its own code again for lack of memory collects sooner, also where it cannot find its limit. It then splits its executable into up to 8,200 mappings. One that uses the engine for each request may still need a few megabytes more than Bun.
+- **A [full heap](#limits) ends a server like any other program,** with `fatal: out of memory` and exit code 70, even if the machine has more memory and Bun would go on. That is at about 22 GB of live objects and strings, or at 2.5 GB where the process may not patch its own code. No client is turned away before that, so a server has to bound what its clients make it hold.
 - A server's `new tls.TLSSocket(socket)` removes the `data` and `readable` listeners that `socket` has. One that is added later hears the encrypted bytes, and so do all after `server.emit("connection", socket)`.
 - A property such as `get`, `value` or `length` on `Object.prototype` makes calls of the library throw. One that is defined there as not enumerable may be taken for an option.
 - A getter among the arguments of `crypto.subtle` or `node:crypto` may run twice. An error of `crypto.subtle` has an empty stack, and a `Bun.CryptoHasher` prints with `[Getter]` in place of its values.
@@ -271,7 +270,7 @@ a pattern may have that read after the arguments of its call. So may any other o
 The generators of an inner function that is only ever called share a prototype, which is sealed too.
 A promise that has been reported as an unhandled rejection cannot hide what it inherits, or get another prototype.
 The seal is that of static code. Code that runs in the engine, as that of `node:vm` does, may get no error for such a change, and
-static code goes on with the original, with a warning if evaluated text names the built-in or code has been loaded from disk. The gain needs a profile.
+static code goes on with the original, with a warning if evaluated text names the built-in or code has been loaded from disk. Most of the gain needs a profile.
 
 A sealed build also leaves out checks and [unreachable code](DESIGN.md#removal), and frees objects, by [proofs](DESIGN.md#proofs). **A wrong proof is a memory error, and each review so far has found some.** `--without solver,ownership` turns them off.
 `--without trust` keeps both, but [tests the facts](DESIGN.md#guards) of the solver or does without them, so that a wrong one at worst ends the program. With a profile, that costs packages 4% of their CPU time on average, and a tight loop over objects up to 2.6 times its time.
@@ -606,7 +605,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
   `Date` objects, `error.stack`, extending `Array`, replacing a built-in, and classes and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
   which mostly keeps the program from being closed. In a dependency, a statement that only sets variables is postponed alone (`src/postpone.ts`).
-- **A stale word on the stack may keep garbage,** and from a linked queue all that has been added since, until the heap is full. Most such words are known, but not all. Clearing the link of a node that leaves the queue avoids it.
+- **A stale word on the stack may keep garbage,** and from a linked queue all that has been added since, until the heap is full. The words of the program's own frames are known, but not those of a built-in that is at work, such as `sort`. Clearing the link of a node that leaves the queue avoids it.
 - **Aborts when reached:** [a full heap](DESIGN.md#a-full-heap), an array that grows past 2^29 elements, and `JSON.stringify` of an array with a fixed layout that is longer than 2^29. The engine extending a static class, changing the
   prototype of a static object or giving attributes to one element, where the build has not seen it coming. The other `sys_trap` messages of the runtime.
 - **Throws a `TypeError` where Bun does not:** setting the prototype of an array or a function through the computed key `"__proto__"`, and keeping a built-in
@@ -626,7 +625,7 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 - **Differs silently:** the order of the keys of a built-in, patched iteration
   protocols that the source does not spell, `return()` through a `yield*` whose source yields again, and other corners. `test/corpus.ts` lists the programs that differ.
 - Unless the program is closed, an access of a property may keep a prototype that it has met, with all that this leads to. That matters for data that is inherited from, as by `Object.create(config)`.
-- Unless the program is in parts, a weak collection that has never had more than eight entries keeps them.
+- Unless the program is in parts, a weak collection may keep the entries that the build has added.
 - **Unless the program is in parts, some objects that the build has made are never freed**, nor is what they lead to: those that are constants in the code, captured by a closure of the build (unless the build sees that it has the node of a queue and may be dropped, and little initialization follows it), or weak keys, and at times those that an array of the build has had. In a program that spells `WeakRef` or `FinalizationRegistry`, or has an addon or `bun:ffi`, one is only freed if a long chain starts at it. A linked queue that starts with such a node grows without bound, unless it clears the link of a node that it removes.
 - A function that can reach `ptr` of `bun:ffi` keeps its variables longer than other functions do, at most until it returns, so their memory is freed later.
 - A variable that is not read again only keeps its buffer where the build finds the way from its function to `ptr` or to a native function ([held variables](DESIGN.md#held-variables)). It does not follow computed names or tables of functions. A buffer that nothing holds is reused sooner than in Bun, and `transfer` gives a buffer that `ptr` has seen a new address.
@@ -744,7 +743,7 @@ Known bugs:
 - Once the engine has seen a web stream of the program, such as the `stdin` of `Bun.spawn`, its `pull` may come a promise job sooner or later than in Bun.
 - `fetch` compresses a body of less than about 500 KB to other bytes than Bun, which decode to the same. It compresses a large body at a high level of zstd on the main thread, and refuses one of 300 MB at level 0 of gzip.
 - A literal pattern that is nested tens of thousands deep may fail the build, and in parts so may a chain of more than 8,000 operators.
-- Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, or if only dead TypeScript code uses an import that loads them.
+- Bun runs a program's first `process.nextTick` before pending promise jobs unless streams were loaded earlier. The tier differs if the same job first uses a standard stream, if the engine has run a script before, or if only dead TypeScript code uses an import that loads them.
 - Base64 of a large buffer, and hashing a large buffer of the engine, take about twice as long as in AOT.
 - **`process.env.NODE_ENV` is `"production"` unless it is set at run time.** `bun compile` ignores such a value. In both, the variable itself stays unset for children, for code from disk and for other ways to read it. Unlike there, it also does in a worker and in another module that is forked. With `--no-bundle`, the bundler has already chosen.
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.

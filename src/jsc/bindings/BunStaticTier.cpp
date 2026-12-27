@@ -26,6 +26,7 @@
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultController.h"
+#include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/HeapObserver.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <bitset>
@@ -311,14 +312,15 @@ constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
 std::span<uint8_t> Natives::roomForInput() { return { (uint8_t*)DESK.sheets, sizeof DESK.sheets }; }
 
+static void* stackOfNative;
 void Natives::onThreadStack(void (*run)(void*), void* argument)
 {
     static struct {
         void (*run)(void*);
-        void *argument, *stack;
+        void* argument;
     } call;
-    call = { run, argument, nullptr };
-    switchStack(&call.stack, engineStack, [] { return call.run(call.argument), call.stack; });
+    call = { run, argument };
+    switchStack(&stackOfNative, engineStack, [] { return call.run(call.argument), stackOfNative; });
 }
 
 #if ASSERT_ENABLED
@@ -1172,10 +1174,10 @@ extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSVal
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
 extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
-extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
 extern "C" void Bun__StaticTier__beforeWrite() {}
 extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}
 extern "C" bool Bun__StaticTier__isNearLimit() { return false; }
+extern "C" size_t Bun__StaticTier__mostLength() { return 0; }
 extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
 extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }

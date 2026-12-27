@@ -32,21 +32,28 @@ struct Report {
     // Clients may hold all descriptors, and one that was kept for this would be one client less. Since Linux 5.9, a thread can get an empty table of its own.
     NEVER_INLINE bool fillApart()
     {
-        static sem_t done;
-        static bool isRefused = sem_init(&done, 0, 0);
+        static std::atomic<bool> isRefused;
+        // Any thread may get here, from malloc. Each has to wait for its own helper, which writes to its stack.
+        struct Task {
+            Report& report;
+            sem_t done;
+        } task { *this, {} };
+        sem_init(&task.done, 0, 0);
         auto run = [](void* argument) -> void* {
             constexpr unsigned unshare = 2;
-            auto& report = *static_cast<Report*>(argument);
-            if (!(isRefused = bun_close_range(0, ~0u, unshare)))
+            auto& [report, done] = *static_cast<Task*>(argument);
+            if (bun_close_range(0, ~0u, unshare))
+                isRefused = true;
+            else
                 report.fill(open(report.text, O_RDONLY | O_CLOEXEC));
             return sem_post(&done), nullptr;
         };
         // A filter may forbid that call. Bun's own start has made it, and has left a handler for this signal.
         if (struct sigaction action; Bun::setSignalAction(SIGSYS, nullptr, &action) || !(action.sa_flags & SA_SIGINFO))
             return false;
-        if (isRefused || !Loop::startThread(run, this, 512 << 10))
+        if (isRefused || !Loop::startThread(run, &task, 512 << 10))
             return false;
-        while (sem_wait(&done)) {
+        while (sem_wait(&task.done)) {
         }
         return !isRefused;
     }
@@ -90,34 +97,38 @@ static struct {
 } limit;
 
 // Without the pages of files, which the kernel can drop. It is 0 if unknown.
-static int64_t ownBytes()
+int64_t ownBytes()
 {
     Report pages("/proc/self/statm");
     const char* at = pages.after(" ");
     int64_t resident = Report::take(at);
     return (resident - Report::take(at)) * pageSize() + sharedBytes;
 }
+std::pair<int64_t, int64_t> pagedBytes()
+{
+    Report status("/proc/self/status");
+    return { status.number("\nRssFile:\t") << 10, status.number("\nVmSwap:\t") << 10 };
+}
 NEVER_INLINE static int64_t kernelBytes(const char* group) { return Report(group, "/memory.kmem.usage_in_bytes").number(); }
-// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets. The second is that last part.
-NEVER_INLINE static std::pair<int64_t, int64_t> otherBytes(const char* group, int64_t own)
+// What else counts against the limit: other processes, files in memory, and what the kernel has for sockets.
+NEVER_INLINE static int64_t otherBytes(const char* group, int64_t own)
 {
     if (!*group)
-        return {};
+        return 0;
     Report use(group, "/memory.stat");
     // Each has pages that the kernel takes back when it needs them: the first the unmapped rest of huge pages, the second what has been given up with MADV_FREE.
     int64_t listed = limit.isUnified ? use.number("\nactive_anon ") + use.number("\ninactive_anon ") : use.number("\ntotal_active_anon ") + use.number("\ntotal_inactive_anon ");
     // "anon" comes before the other names that end so.
     int64_t mapped = limit.isUnified ? use.number("anon ", listed) + use.number("\nshmem ", listed) : use.number("\ntotal_rss ", listed) + use.number("\ntotal_shmem ", listed);
-    int64_t queued = use.number("\nsock ");
     // Only the sum, of Linux 5.18, has what waits in pipes and Unix sockets.
     int64_t kernel = std::max(use.number("\nslab_unreclaimable "), use.number("\nkernel ") - use.number("\nslab_reclaimable ") - use.number("\npagetables "));
-    int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + kernel + queued : use.number("\ntotal_unevictable "));
+    int64_t all = std::min(listed, mapped) + (limit.isUnified ? use.number("\nunevictable ") + kernel + use.number("\nsock ") : use.number("\ntotal_unevictable "));
     // What the kernel has for each connection is listed along with caches that it could drop.
     int64_t sockets = 0;
     if (int64_t count = Loop::connectionCount(); count > 256)
         sockets = limit.isUnified ? std::min(use.number("\nslab_reclaimable "), 1024 * count) : std::min(kernelBytes(group), 1600 * count);
     // The tables of pages are not listed everywhere.
-    return { std::max<int64_t>(all - own, 0) + sockets + all / 400, queued };
+    return std::max<int64_t>(all - own, 0) + sockets + all / 400;
 }
 // Without these, a process that has outgrown its limit would seem to stay just below it, and keep collecting.
 NEVER_INLINE static int64_t swappedBytes() { return limit.hasSwap ? Report("/proc/self/status").size("\nVmSwap:\t") : 0; }
@@ -175,7 +186,7 @@ static void findLimit(int64_t own)
         if (bytes < limit.bytes || (bytes == limit.bytes && !*limit.group))
             limit.bytes = bytes, limit.isFatal = bytes == most && swap <= 0, memcpy(limit.group, folder, sizeof folder);
         else if (most < machine) {
-            int64_t others = otherBytes(folder, own).first;
+            int64_t others = otherBytes(folder, own);
             limit.around = std::min(limit.around, { most + swap - others, others });
         }
     }
@@ -214,7 +225,7 @@ void noteComing(int64_t bytes)
 NEVER_INLINE Level measure(int64_t coming)
 {
     static unsigned count;
-    static int64_t others, queued, swapped;
+    static int64_t others, swapped, mostConnections;
     static uint64_t limitFoundAt, othersAreDue;
     SetForScope error(errno, errno);
     int64_t own = ownBytes();
@@ -225,13 +236,16 @@ NEVER_INLINE Level measure(int64_t coming)
     // A container may be resized.
     if (!limit.bytes || now >= limitFoundAt + (level.left < 2 * level.reserve ? 100 : 1000))
         findLimit(own), limitFoundAt = now;
-    if (now >= othersAreDue)
-        std::tie(others, queued) = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
+    // Thousands of clients can connect before the time is up.
+    if (int64_t connections = Loop::connectionCount(); now >= othersAreDue || connections > mostConnections) {
+        others = otherBytes(limit.group, own), swapped = own > limit.bytes / 4 ? swappedBytes() : 0, othersAreDue = now + 50;
+        mostConnections = connections + connections / 8 + 128;
+    }
     own += swapped;
     auto [room, rivals] = std::min(limit.around, { limit.bytes - others, others });
     // A small process can do little about a group that others have filled. And an eighth of a busy machine may be all that it ever has.
     int64_t reserve = std::min({ limit.bytes / 8, (own + coming) / 2, std::max<int64_t>(limit.around.first / 8, 128 << 20) });
-    level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, queued, own };
+    level = { room - own, reserve, limit.isFatal && own > rivals, limit.bytes - room, own };
     level.crowding = level.others - others;
     level.beyond = std::max<int64_t>(std::min(limit.around.first, limit.utmost - others) - room, 0);
     noteComing(0);

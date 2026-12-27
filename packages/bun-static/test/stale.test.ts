@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { findAddressings } from "../src/addresses";
-import { readUnlinked } from "../src/stale";
+import { readUnlinked, sizeOfRow } from "../src/stale";
 import { ProgramText } from "../src/text";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -17,7 +17,9 @@ function liveWords(...lines: string[]) {
   const [{ live, saves }] = readUnlinked(stdout);
   const isSave = (word: number) => saves.some((distance, n) => n & 1 && distance === 8 * ((word >> 1) + 1));
   const words = [...Array(live[0] >> 2).keys()].filter(word => !isSave(word));
-  return [...live].filter((_, n) => n && n % 2 === 0).map(bits => words.filter(word => (bits >> word) & 1).length);
+  const size = sizeOfRow(live);
+  const rows = [...live.keys()].filter(n => n % size === 1).map(n => live[n + 1] | live[n + size - 1]);
+  return rows.map(bits => words.filter(word => (bits >> word) & 1).length);
 }
 
 async function runIn(cwd: string, ...cmd: string[]) {
@@ -34,10 +36,10 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
         ...["Parameters", slot, "Const i 4096", ...more, "Call v 1"],
         ...["Store 3 2 0 0", "Call v 1", "Store 3 2 8 0", "Call v 1 2", "Call v 1 2", "Call v 1", "Oops"],
       );
-    expect(around("Slot 16 1")).toEqual([0, 4, 4, 4, 0]);
+    expect(around("Slot 16 1")).toEqual([0, 2, 4, 4, 0]);
     expect(around("Slot 16")).toEqual([0, 4, 4, 4, 4]);
     // Its address may be in a global variable, but nowhere else.
-    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 4, 4, 4, 0]);
+    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 2, 4, 4, 0]);
     expect(around("Slot 16 1", "Load i 3 0 0", "Store 2 4 0 0")).toEqual([4, 4, 4, 4, 4]);
     expect(around("Slot 16 1", "Store 3 2 8 0")).toEqual([4, 4, 4, 4, 4]);
   });
@@ -693,6 +695,32 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=inference", "--witho
       const runs = await Promise.all([1, 2, 3].map(() => run("./main", start)));
       expect(runs, start).toContainEqual([latest, latest, "config,busy", ""]);
     }
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a server keep no buffers",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const [cli, source] = ["../cli.ts", "stale/served.mjs"].map(name => join(import.meta.dir, name));
+    await runIn(`${cwd}`, bunExe(), cli, source, "-o", "main", "--without=inference");
+    await using proc = Bun.spawn({ cmd: ["./main"], cwd: `${cwd}`, env: bunEnv });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    expect(await (await fetch(`http://127.0.0.1:${port}`)).json()).toBeLessThan(120);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a native keep nothing while it calls back",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/callbacks.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
+    // Of 100. The runtime's own frames have a few holes too.
+    expect(parseInt((await run("./main"))[0])).toBeLessThan(25);
   },
   600_000,
 );

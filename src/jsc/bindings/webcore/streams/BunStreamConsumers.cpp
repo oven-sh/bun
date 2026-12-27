@@ -882,6 +882,7 @@ JSValue readableStreamIntoArray(JSGlobalObject* globalObject, WebCore::JSReadabl
                 return promise;
             RELEASE_AND_RETURN(scope, promiseFulfilledWith(globalObject, result));
         }
+        stream->m_isReadWhole = use == ChunkArrayUse::Concatenated;
         // Queue-backed streams: one persistent op {reader, chunks, result promise} carries the
         // pump across every read, so a pending hop costs one reaction registration and nothing else.
         JSPromise* pendingRead = nullptr;

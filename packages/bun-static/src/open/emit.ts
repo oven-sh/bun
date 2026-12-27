@@ -15,6 +15,7 @@ import {
   bitOr,
   call,
   choose,
+  declared,
   eq,
   goto,
   int,
@@ -136,7 +137,7 @@ import { ownerOfSlot, ownersAmong } from "./slots";
 
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));
 const [COUNT, ARGUMENTS] = ENTRY.slice(2);
-const FOUND = variable("dynamic result");
+const FOUND = declared(variable("dynamic result"), "V");
 const BODY = variable("body");
 const HOT_BLOCKS = 16;
 /** The most that a guessed callee may cost for it to be inlined, and in a loop. */
@@ -937,7 +938,7 @@ export class OpenEmitter extends Emitter {
           ? and(this.isKind(callee, "function"), eq(half(f, 20), this.#infoOf(closure)))
           : eq(f, this.image.address(c.singleton)),
       );
-      const list = slot(`guessed ${this.instr.id}`, 8 * Math.max(args.length, 1));
+      const list = this.ownSlot("guessed", 8 * Math.max(args.length, 1));
       return when(
         n ? isIt : likely(isIt),
         [

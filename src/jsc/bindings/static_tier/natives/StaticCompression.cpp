@@ -27,6 +27,8 @@ void Bun__StaticCodec__destroy(void*);
 Outcome Bun__StaticCodec__step(void*, uint32_t flush, const Lent& input, Lent&& output);
 void Bun__StaticCodec__whole(void*, const Lent& input, size_t most, Value*, Taker);
 void Bun__StaticCodec__oneShot(bool isGzip, const Lent& input, int level, Value*, Taker);
+size_t Bun__StaticCodec__lengthOfGzip(void*, const Lent& input);
+bool Bun__StaticCodec__gunzipExactly(const Lent& input, Lent&& output);
 Outcome Bun__StaticCodec__reset(void*);
 Outcome Bun__StaticCodec__change(void*, int level, int strategy);
 uint32_t Bun__StaticCodec__crc32(const Lent&, uint32_t);
@@ -93,6 +95,8 @@ static void takeOutput(Value* to, uint8_t* bytes, size_t count, size_t, void* ow
         return *to = Buffer(std::span(bytes, count)), Bun__StaticCodec__freeOutput(owner);
     *to = Block { { bytes, [owner](uint8_t*) { Bun__StaticCodec__freeOutput(owner); } }, count };
 }
+// The end of a gzip stream can claim any length, and room for that may cost a full collection. After a false claim, so many bytes of real output have to pay for the next try.
+static std::atomic<int64_t> untilTrusted;
 // The output and the input that is left, or nothing if it takes steps. A text has to be in ASCII, or else the result is false.
 static Value codecWhole(uint64_t id, const Argument& given, size_t most)
 {
@@ -104,8 +108,21 @@ static Value codecWhole(uint64_t id, const Argument& given, size_t most)
         // A try that fails takes twice as much. Under a limit, the heap does not get the addresses that the output has had.
         bool isLongGzip = given.bytes.size() > 18 && given.bytes[0] == 0x1f && given.bytes.back() >= 0x40;
         most = std::min<size_t>(most, Memory::isLimited || isLongGzip ? 1 << 28 : 1 << 30);
+        // No stream expands by more than that.
+        if (size_t size = Bun__StaticCodec__lengthOfGzip(codec, input); size <= std::min(most, 1032 * given.bytes.size()) && untilTrusted <= 0) {
+            auto room = Loop::roomForResult(size);
+            if (room && Bun__StaticCodec__gunzipExactly(input, { room.get(), size })) {
+                List pair { Value(), 0 };
+                pair[0] = Block { std::move(room), size, Block::Room };
+                return Value(std::move(pair));
+            }
+            if (room)
+                untilTrusted += 16 * size;
+        }
         auto start = ApproximateTime::now();
         Bun__StaticCodec__whole(codec, input, most, &result, [](Value* to, uint8_t* bytes, size_t count, size_t left, void* owner) {
+            if (untilTrusted > 0)
+                untilTrusted -= count;
             List pair { Value(), left };
             takeOutput(&pair[0], bytes, count, left, owner);
             *to = std::move(pair);

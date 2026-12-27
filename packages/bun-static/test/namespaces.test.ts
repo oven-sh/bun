@@ -343,11 +343,14 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
     },
     TIME,
   );
-  test(
-    "lets the engine see an export in a cycle become undefined",
-    async () => {
+  test.each([
+    ["", ""],
+    [", with collections in between", "Bun.gc(true), "],
+  ])(
+    "lets the engine see an export in a cycle become undefined%s",
+    async (_, first) => {
       const main = `import * as ns from "state"; import { look } from "look";
-      for (const value of [1, undefined, 2]) (ns.set(value), console.log(look(ns, "current")));`;
+      for (const value of [1, undefined, 2]) (${first}ns.set(value), console.log(look(ns, "current")));`;
       const cycle = {
         state: 'import "user"; export let current; export const set = value => (current = value);',
         user: 'import { set } from "state"; globalThis.reset = () => set();',

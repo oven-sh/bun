@@ -36,8 +36,15 @@ OUTLINE UNSANITIZED void scrub_stack(void) {
   for (auto& word : words) word = 0;
 }
 // A place in the program is the likelier to collect the less often it has allocated.
+OUTLINE void provoke_detour(void) {
+  if (!stress.seed || is_collecting) return;
+  u64 *fp = (u64*)__builtin_frame_address(0), place = 0;
+  for (u32 n = 0; n < 7 && (u64)fp < HEAP && has_own_caller(fp); n++, fp = (u64*)*fp) place = (place ^ fp[1]) * 0x9e3779b97f4a7c15;
+  if (u16& visits = stress.visits[place >> 48]; stress.credit > 0 && visits < 4096 && !stress.below(1 + ++visits)) collect_on_return(AMID_OBJECT);
+}
 OUTLINE UNSANITIZED void provoke(void) {
   u64* fp = (u64*)__builtin_frame_address(0);
+  check_in_heap();
   if (!stress.seed || (u64)fp >= HEAP) return;
   // Reading new.target from there after this would mostly work by luck.
   if (new_target() >= HEAP) state.call = argument_count();

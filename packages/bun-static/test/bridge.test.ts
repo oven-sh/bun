@@ -31,6 +31,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["realms", "open"],
     ["realms", "parts"],
     ["namespaces", "parts"],
+    ["missing", "parts"],
     ["network", "parts"],
     ["spelled", "open"],
     ["patches", "open"],
@@ -67,6 +68,37 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(await run(exe)).toEqual({ stdout: (await run(bunExe(), entry)).stdout, stderr: "", exitCode: 0 });
   });
 
+  test.each(["open", "parts"] as const)("joint collections do not put off the engine's full ones, %s", async mode => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge/aging.js"), `${directory}/main`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES[mode].flags);
+    expect(build).toMatchObject({ exitCode: 0 });
+    const { stdout, exitCode } = await run(exe);
+    if (!isASAN) expect(parseInt(stdout)).toBeLessThan(18);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isASAN).each(["closed", "open"] as const)("a small server gathers little old garbage, %s", async mode => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "joint/small-server.js"), `${directory}/main`];
+    const flags = ["--without", mode === "open" ? "closed,parts" : "parts"];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(MODES[mode].note), exitCode: 0 });
+    async function growth() {
+      await using server = Bun.spawn({ cmd: [exe], env: { ...bunEnv, BUN_GARBAGE_COLLECTOR_LEVEL: "0" } });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      const ask = async (path: string) => (await fetch(`http://127.0.0.1:${port}${path}`)).text();
+      const kilobytes: number[] = [];
+      while (kilobytes.length < 200) {
+        for (let n = 0; n < 100; n++) await ask("/?n=" + n);
+        kilobytes.push(+(await ask("/size")));
+      }
+      return Math.max(...kilobytes) - kilobytes[0];
+    }
+    // One collection that comes late makes the peak.
+    expect(Math.min(await growth(), await growth(), await growth())).toBeLessThan(8000);
+  });
+
   test.each(["open", "parts"] as const)("cycles are freed early while the heaps are small, %s", async mode => {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, "bridge/cycles.js"), `${directory}/main`];
@@ -75,10 +107,10 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
     const { stdout, ...rest } = await run(exe);
     expect(rest).toEqual({ stderr: "", exitCode: 0 });
-    const { untraced, small, large } = JSON.parse(stdout);
-    expect(untraced).toBe(40);
-    expect(small).toBeLessThan(3000);
-    expect(large).toBeGreaterThan(3000);
+    const { amongOthers, small, large } = JSON.parse(stdout);
+    expect(amongOthers).toBeLessThan(4);
+    expect(small).toBeLessThan(4000);
+    expect(large).toBeGreaterThan(4000);
   });
 
   async function resultOf(file: string, mode: "open" | "parts") {
@@ -99,8 +131,8 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(kept).toBeLessThan(dead / 100);
   });
 
-  test.each(["open", "parts"] as const)("an early trace is a pause of its own, %s", async mode => {
-    expect(await resultOf("pauses.js", mode)).toBeLessThan(10);
+  test.each(["open", "parts"] as const)("cycles go about as soon as the engine's own garbage, %s", async mode => {
+    expect(await resultOf("pauses.js", mode)).toBeLessThan(3);
   });
 
   test.each(["open", "parts"] as const)("the cycles of a script go without a full collection, %s", async mode => {

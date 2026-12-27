@@ -167,7 +167,6 @@ leastSweep host.js open/parts.js
 lengthOfAny open/arrays.js prelude.js
 lifted open/parts.js prelude.js
 link open/webassembly.js prelude.js
-linkTo open/targets.js open/weak.js
 listOf open/arrays.js prelude.js
 listedBy host.js open/parts.js
 listenersChanged open/events.js open/signals.js
@@ -232,7 +231,6 @@ recentPattern open/parts.js regexp.js
 refuseIfSealed open/host.js open/parts.js
 registeredSymbol host.js open/parts.js
 rejectModule open/system.js prelude.js
-releaseLinks open/targets.js open/weak.js
 removeAbortAlgorithm open/events.js open/signals.js
 removeTimeout loop.js open/system.js
 reparentVersion open/objects.js open/system.js
@@ -298,7 +296,6 @@ toPromise open/library.js prelude.js
 tokenLimit open/system.js spelled/codecs.js
 tokens open/system.js spelled/codecs.js
 traceDetail open/parts.js open/traces.js
-traceTables host.js open/host.js
 unusualView open/parts.js prelude.js
 valueOfStep collections.js open/parts.js
 waitsForScript open/events.js open/signals.js

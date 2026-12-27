@@ -55,7 +55,7 @@ public:
     void clear() { last = first; }
   };
   struct Edge { u32 place, to; };
-  Stack<u32> image_objects, written_cards, pins;
+  Stack<u32> image_objects, written_cards, pins, numbers;
   // Of this collection: what has to survive it, and stay where it is.
   Stack<Edge> roots;
   Run latest_runs[ALL_BINS] {};
@@ -540,7 +540,7 @@ public:
         if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(memo.shape, "a memo has a free shape");
     for (auto recent : std::span(recent_texts, has_recent_texts * std::size(recent_texts))) check(recent.string, "a recent text is free");
     for (u32 s : small_integers) check(s, "the text of an integer is free");
-    for (Mold mold : molds) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");
+    for (Mold mold : all_molds()) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");
     for (Struct s : std::span(structs, struct_count)) for (u32 p : { s.root, s.proto, s.constructor, s.filled }) check(p, "a struct has a free cell");
     auto check_list = [&](auto* v) { for (u32 p : std::span(v->items, v->length)) check(p, "a list of the collector has a free cell"); };
     for (auto* v : { permanent_cells, weak_tables_made, weak_tables_made + 1, &weak_lists, &shapes_of_owned, &retired_shapes }) check_list(v);
@@ -549,7 +549,8 @@ public:
     for (u64 n : std::span(far_symbols.items, far_symbols.length)) check(P_R(numbered_symbol(n)), "a symbol on the heap is free");
     if (outside) check_blocks();
     if (twins) check_twins();
-    if (the_bridge) check_hosts();
+    // In malloc, their index may be amid growing.
+    if (the_bridge && !is_in_malloc) check_hosts();
     for (u32 p : dropped_boxes) need(!p, "a dropped box outlasts a collection", p);
     for (u32 p : state.free) need(!p, "a freed cell outlasts a collection", p);
     for (u32 pile = 0; pile < PILES * HAS_PARTS; pile++) for (u32 p : std::span(piles[pile], limit_of(pile) + 1)) need(!p, "a pile outlasts a collection", p);
@@ -559,24 +560,34 @@ public:
 
   // A collection may give such a slot another value.
   static B is_idle(P o, P at) { u64 n = (u64)(at - o - 24) / 8; return at && n < 32 && idle_slots(o) >> n & 1; }
+  // A collection may end these.
+  static void each_loan(auto visit) {
+    for (auto& member : BRIDGE.members) visit((V)member.handle);
+    for (P p : BRIDGE.shared.values()) visit((V)p);
+    for (auto* view : BRIDGE.heirs.all) visit((V)borrowed_cell(view));
+  }
   void find_roots(P frame) {
     for (u32 cell : pins) put_bit(pinned, cell, false);
     pins.clear(), roots.clear();
+    numbers.clear();
+    each_stale_word<true>([&](P at) { if (cell_with(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at))) numbers.add(P_R(at)); }, 8);
+    std::sort(numbers.begin(), numbers.end());
+    auto is_skipped = [&](P at) { return is_in_canary(at) || std::binary_search(numbers.begin(), numbers.end(), P_R(at)); };
     for (P at = frame; at < first_frame; at += 4, credit--)
-      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !is_in_canary(at) && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
+      if (u32 cell = cell_with(UNTYPED(u32, at)); cell && !is_skipped(at) && !has_bit(pinned, cell) && (size_of_cell(cell) < 8 * HUGE_TEXT || !UNTYPED(u32, at + 4))) put_bit(pinned, cell, true), pins.add(cell), roots.add({ P_R(at), cell });
     for (P at = frame; outside && at + 8 <= first_frame; at += 4)
-      if (u32 cell = is_outside(UNTYPED(P, at)) && !is_in_canary(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
+      if (u32 cell = is_outside(UNTYPED(P, at)) && !is_skipped(at) ? outside->keeper_at(UNTYPED(P, at)) : 0) roots.add({ P_R(at), cell });
     for (u32 o : pins) {
       if (P s = R_P(o); PAGE_OF(o)->bin == bin_of(VIEW_SIZE) && TAG(s) == STRING_TAG && EXTRA(s) & VIEW && is_value(OWNER(s))) roots.add({ o + 16, OWNER(s) });
-      if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)))
-        for (u32 at = o + 4; at < o + PAGE_OF(o)->size; at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
+      if (o >= first_own() && is_unfinished(o) && has_objects(*PAGE_OF(o)) && !is_weak_table(R_P(o)) && !is_list_of_pairs(R_P(o)))
+        each_possible_reference(R_P(o), R_P(o) + PAGE_OF(o)->size, [&](P from, P to) {
+          for (u32 at = P_R(from); at < P_R(to); at += 4) if (u32 word = UNTYPED(u32, R_P(at)); word && cell_with(word) == word && !is_idle(R_P(o), R_P(at))) roots.add({ at, word });
+        });
     }
     auto add = [&](auto p) { if ((V)p >= HEAP && V_is_ref((V)p)) need(cell_with((V)p), "the runtime has a free cell", (V)p), roots.add({ 0, start_of_cell((V)p) }); };
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
     for (auto& entry : BRIDGE.long_strings) add(entry.string);
-    for (auto& member : BRIDGE.members) add(member.handle);
-    for (P p : BRIDGE.shared.values()) add(p);
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }
@@ -692,18 +703,21 @@ public:
     phase = BEFORE, work = lost_keys = 0;
     // Looks come in streaks, since the shadow is only of use to the next collection.
     looks_after = looking_credit > (always_looks ? -16 * looking_cost : has_shadow || reason & (MOVING | COMPLETELY) ? 0 : 4 * looking_cost), looks_before = has_shadow || looks_after;
-    compares = looks_after && HAS_PARTS && !question && chance(reason & MOVING ? 2 : 16);
+    compares = looks_after && HAS_PARTS && !question && !(the_bridge && BRIDGE.joint) && chance(reason & MOVING ? 2 : 16);
+    if (the_bridge) BRIDGE.keeps_tables = compares;
     check_pages(), open_books(), find_roots(frame);
     if (looks_before) check_objects(), check_image();
     if (has_shadow && HAS_PARTS) check_other_storage();
-    if (HAS_PARTS && stale_words && chance(8) && !UNTYPED(u32, frame)) UNTYPED(u32, frame) = forge_storage();
+    if (HAS_PARTS && stale_words && !end_of_native && chance(8) && !UNTYPED(u32, frame)) UNTYPED(u32, frame) = forge_storage();
     if (compares) picture.take();
   }
   [[gnu::noinline]] void after(void) {
     phase = AFTER;
     check_pages(), close_books();
     for (auto [place, cell] : roots) need(has_bit(used, cell), "what a root points at has been freed or moved", cell, place);
-    if (HAS_PARTS) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
+    // The caller of malloc may have their lock.
+    if (!is_in_malloc) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
+    if (the_bridge) each_loan([&](V v) { need(v < HEAP || !V_is_ref(v) || cell_with(v), "the runtime has a free cell", v); });
     if (looks_after) check_objects(), check_caches();
     if (compares) picture.take();
     if ((has_shadow = looks_after)) {
@@ -774,7 +788,8 @@ OUTLINE void inspect_run(u32 bin, u32 reason) {
   if (inspector->chance(reason == NEVER ? 8 : 1) && inspector->wants_collection()) until_collection = -1;
   if (until_collection < 0) wipe_stack<512>();
   program.inspects ^= INSPECTS_RUNS, next_run(bin, reason), program.inspects ^= INSPECTS_RUNS;
-  inspector->shorten_run(bin), wipe_stack<64>();
+  if (has_cell(bin)) inspector->shorten_run(bin);
+  wipe_stack<64>();
 }
 OUTLINE void inspect_large_cell(B may_collect) {
   if (inspector->wants_collection()) may_collect ? (wipe_stack<512>(), collect(AMID_OBJECT)) : (void)(until_collection = -1);
@@ -786,10 +801,13 @@ OUTLINE void inspect_block(P start, u64 size, B zeroed) {
 }
 OUTLINE B inspect_freeing(P p) { return inspector->frees(P_R(p)); }
 OUTLINE void inspect_eviction(P cell) { inspector->frees(P_R(cell)), inspector->count(Inspector::TEXTS_EVICTED), shelf.has_been_full = inspector->below(2); }
+OUTLINE void inspect_copy(P cell) { put_bit(inspector->used, P_R(cell), true), put_bit(inspector->skipped, P_R(cell), false), put_bit(inspector->poisoned, P_R(cell), false); }
 OUTLINE void inspect_collection(u32 reason) {
   volatile u32 stale_words[512] {};
+  // Or the invented words would seldom be searched.
+  SetForScope start(end_of_native, inspector->below(2) ? nullptr : end_of_native);
   poison_stale_words();
-  reason = inspector->choose(reason), inspector->invent_stale_words(stale_words), inspector->before((P)stale_words), wipe_stack<1024>();
+  reason = inspector->choose(reason), inspector->invent_stale_words(stale_words), inspector->before(std::max((P)stale_words, end_of_native)), wipe_stack<1024>();
   mark_and_sweep(reason);
   // "inspect_run" may be further up.
   if (inspector->after(); remains.length) {

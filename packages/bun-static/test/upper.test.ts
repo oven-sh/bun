@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 import { hasTier, targetsASAN } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
@@ -271,13 +272,16 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
   );
 
   test.skipIf(totalmem() < 60 * 2 ** 30)(
-    "does not end a server that fills it with small objects",
+    "ends a server that fills it with small objects, but not before it is full",
     async () => {
       using cwd = tempDir("bun-static-upper", {
         "main.js": `
           const kept = [];
+          let chain = null;
           function fetch({ url }) {
             if (url.endsWith("/count")) return new Response(String(kept.length > 9000));
+            while (url.endsWith("/fill")) chain = { next: chain };
+            if (url.endsWith("/chain")) return new Response(String(chain?.next));
             const rows = [];
             for (let id = 0; id < 4000; id++) {
               const row = [];
@@ -289,13 +293,21 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
           console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
       });
       await build(cwd, "main.js", "parts");
-      await using server = Bun.spawn(["./main"], { cwd: `${cwd}`, env: bunEnv, stderr: "ignore" });
+      await using server = spawnWatched(["./main"], `${cwd}`, bunEnv);
       const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
       // A GET would be sent again after a reset.
       const ask = (path: string) =>
         fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
-      for (let n = 0; n < 15000 && (await ask("")) === "kept";) n++;
+      let n = 0;
+      while (n < 15000 && !server.shortages() && (await ask("")) === "kept") n++;
       expect(await ask("count")).toBe("true");
+      // Bun would go on for as long as the machine has memory.
+      while (n < 15000 && (await ask("")) === "kept") n++;
+      expect(n).toBeLessThan(15000);
+      // If it is an array that has found no room, that has only thrown.
+      await ask("fill");
+      expect(server.errors()).toContain("fatal: out of memory");
+      expect(await server.exited).toBe(70);
     },
     900_000,
   );

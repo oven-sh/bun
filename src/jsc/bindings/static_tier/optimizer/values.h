@@ -3,7 +3,7 @@
 
 #define OPERATIONS(X) \
   X(Const) X(Parameters) X(Mark) X(Get) X(Set) X(Slot) X(Frame) X(Invoke) X(Jump) X(Branch) X(Switch) X(Select) X(Return) X(Oops) \
-  X(Load) X(LoadCell) X(LoadSlots) X(LoadData) X(Load8Z) X(Load8S) X(Load16Z) X(Load16S) X(Store) X(StoreCell) X(Store8) X(Store16) \
+  X(Load) X(LoadCell) X(LoadSlots) X(LoadData) X(Load8Z) X(Load8S) X(Load16Z) X(Load16S) X(Store) X(StoreCell) X(StoreSlots) X(StoreData) X(Store8) X(Store16) \
   X(Equal) X(NotEqual) X(Below) X(LessThan) X(LessEqual) X(GreaterThan) X(GreaterEqual) \
   X(Trunc) X(ZExt32) X(SExt32) X(DToI) X(IToD) X(FloatToDouble) X(DoubleToFloat) X(Floor) X(Ceil) X(FTrunc) \
   X(Add) X(Sub) X(Mul) X(Div) X(Mod) X(BitAnd) X(BitOr) X(BitXor) X(Shl) X(SShr) X(ZShr) X(Clz) X(BitwiseCast) X(Abs) X(Sqrt) \

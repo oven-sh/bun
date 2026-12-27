@@ -45,7 +45,7 @@ function isPlainCall(x: any) {
 }
 /** The number of the string that has the `Members` of a part. */
 const MEMBERS = 1;
-export function newShelf(hasMembers = false) {
+export function newShelf(hasMembers = false, hasClasses = hasMembers) {
   const members: Members = new Map();
   const [strings, numbers, starts] = [["", ""], new Map<unknown, number>(), new Map<number, number>()];
   const addText = (s: string) => strings.push(s) - 1;
@@ -60,7 +60,7 @@ export function newShelf(hasMembers = false) {
   function add(flow: Flow, { name, description }: Pick<Label, "name" | "description">, counts?: Counts) {
     const { lowering, blocks, types, uses, sets, constants, crossesBlocks, slots, resume, ...rest } = flow;
     const { fn } = lowering;
-    if (hasMembers) noteMembers(members, flow);
+    if (hasClasses) noteMembers(members, flow, hasMembers);
     let at = starts.getOrInsert(idOf(fn), end);
     let size = 8 + 3 * types.length;
     for (const b of blocks) size += 4 + b.preds.length + (2 + SKETCH) * b.instrs.length;

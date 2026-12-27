@@ -93,8 +93,9 @@ uint64_t Bun__StaticTier__hash(uint32_t kind, const Units&, uint64_t seed);
 int Bun__StaticTier__semverOrder(const Units&, const Units&);
 bool Bun__StaticTier__semverSatisfies(const Units&, const Units&);
 bool Bun__StaticTier__diff(uint32_t kind, const Units&, const Units&, bool ignoresCase, bool ignoresSpaces, double maxEdits, double context, const Sink&);
-void* Bun__StaticTier__parseData(size_t kind, const Units&, Units& reply, const Sink& aside);
-void Bun__StaticTier__freeReply(void*);
+void* Bun__StaticTier__parseDocument(size_t format, const Units&, bool hasAliases);
+Document::Node Bun__StaticTier__nextNode(void*);
+void Bun__StaticTier__freeDocument(void*);
 void Bun__StaticTier__markdownToHTML(const Units&, uint32_t given, uint32_t on, const Sink&);
 bool Bun__StaticTier__isNameInJSON5(const Units&);
 bool Bun__StaticTier__globMatches(const Units& pattern, const Units& path);
@@ -151,19 +152,20 @@ static std::string documentOf(const Argument& input)
     out.resize(narrow ? simdutf::convert_latin1_to_utf8(narrow, text.length(), out.data()) : simdutf::convert_utf16_to_utf8(text.span16().data(), text.length(), out.data()));
     return out;
 }
-static Value dataTokens(size_t kind, const Argument& input)
+Document::Document(size_t format, const Argument& input)
 {
-    std::string copy;
-    Units text = input.text.length() && input.text.is8Bit() && input.text.containsOnlyASCII() ? unitsOf(input.text) : unitsOf(copy = documentOf(input));
-    Units reply;
-    List aside;
-    void* owner;
-    runParser(text.length, [&] { owner = text.length <= INT32_MAX ? Bun__StaticTier__parseData(kind, text, reply, { &aside }) : nullptr; });
-    if (!owner)
-        return {};
-    aside.emplace_back(Block { { static_cast<uint8_t*>(const_cast<void*>(reply.data)), [owner](uint8_t*) { Bun__StaticTier__freeReply(owner); } }, reply.length });
-    return Value(std::move(aside));
+    constexpr size_t yaml = 0, xml = 4;
+    Units text = input.text.length() && (format == xml || (input.text.is8Bit() && input.text.containsOnlyASCII())) ? unitsOf(input.text) : unitsOf(m_copy = documentOf(input));
+    hasAliases = format == yaml && memchr(text.data, '*', text.length);
+    if (text.length <= INT32_MAX)
+        runParser(text.length, [&] { m_tree = Bun__StaticTier__parseDocument(format, text, hasAliases); });
 }
+Document::~Document()
+{
+    if (m_tree)
+        Bun__StaticTier__freeDocument(m_tree);
+}
+Document::Node Document::next() { return m_tree ? Bun__StaticTier__nextNode(m_tree) : Node {}; }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }
 static List markdownToHTML(std::string text, uint32_t given, uint32_t on)
 {
@@ -476,7 +478,7 @@ std::span<const Native> all()
     static constexpr Native natives[] = { STATIC_NATIVE(setFromBase64), STATIC_NATIVE(bytesFromBase64), STATIC_NATIVE(setFromHex), STATIC_NATIVE(imageRun), STATIC_NATIVE(bytesMask),
         STATIC_NATIVE(textWidth), STATIC_NATIVE(textStrip), STATIC_NATIVE(textWrap), STATIC_NATIVE(textSlice),
         STATIC_NATIVE(bytesAreText), STATIC_NATIVE(bytesOrder), STATIC_NATIVE(semverCompare), STATIC_NATIVE(textDiff),
-        STATIC_NATIVE(dataTokens), STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(jsonEndOfValue), STATIC_NATIVE(globMatches),
+        STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(jsonEndOfValue), STATIC_NATIVE(globMatches),
         STATIC_NATIVE(yamlNeedsQuotes), STATIC_NATIVE(windowsPath), STATIC_NATIVE(icuCanonicalLocale), STATIC_NATIVE(icuHasLocale),
         STATIC_NATIVE(icuZoneNamed), STATIC_NATIVE(icuHostZone), STATIC_NATIVE(icuZoneAt), STATIC_NATIVE(icuDatePattern), STATIC_NATIVE(icuFormatDate),
         STATIC_NATIVE(icuFormatNumber), STATIC_NATIVE(icuFormatRelative), STATIC_NATIVE(icuFormatList), STATIC_NATIVE(icuBreaks), STATIC_NATIVE(icuLowerCase) };

@@ -127,27 +127,14 @@ static int socketAdopt(int fd, bool listens)
     int flags = fcntl(fd, F_GETFL);
     return flags < 0 || (listens && listen(fd, 512)) || fcntl(fd, F_SETFL, flags | O_NONBLOCK) ? -errno : fd;
 }
-// The clients whose protocol shows both sides if a transfer is cut short. See StaticClients.h.
-static BitVector* framed;
-static void markFramed(int fd, bool isFramed)
-{
-    if (framed && fd >= 0 && std::cmp_less(fd, framed->size()))
-        framed->quickSet(fd, isFramed);
-}
 static int socketAccept(int listener)
 {
-    if (!Loop::admitsClient(listener))
-        return -EAGAIN;
     int fd = checked([&] { return accept4(listener, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK); });
     if (fd < 0)
         return fd;
     fd = aboveStdio(fd);
     bsd_socket_nodelay(fd, 1);
-    if (!std::exchange(hasAccepted, true))
-        accepted = new BitVector, framed = new BitVector;
-    accepted->ensureSize(std::bit_ceil(fd + 1u)), accepted->quickSet(fd);
-    framed->ensureSize(accepted->size()), framed->quickClear(fd);
-    Loop::noteClient(fd);
+    hasAccepted = true, Loop::noteClient(fd);
     return fd;
 }
 static bool socketHasInput(int fd)
@@ -220,16 +207,6 @@ static void socketDeliverOnClose(int fd)
     for (ssize_t total = 0, count; total < LIBUS_LINGER_MAX_BYTES && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT)) > 0;)
         total += count;
 }
-// Bun takes more in one read, and so would not close over this input. Another process may want that of any but an own client.
-static void socketSkipRestOfRead(int fd, int taken)
-{
-    int left = 0;
-    if (!accepted || !accepted->get(fd) || ioctl(fd, FIONREAD, &left) || left > LIBUS_RECV_BUFFER_LENGTH - taken)
-        return;
-    char discarded[16 * 1024];
-    for (ssize_t count; left > 0 && (count = bsd_recv(fd, discarded, sizeof discarded, MSG_DONTWAIT | MSG_TRUNC)) > 0;)
-        left -= count;
-}
 static Value socketName(int fd, bool ofPeer)
 {
     sockaddr_storage name {};
@@ -254,13 +231,23 @@ struct Session {
     // Each is whether it is a session and not a line of the key log, then its bytes.
     List events;
     bool hasEvents;
-    bssl::UniquePtr<SSL> ssl;
-    Buffer input {};
+    // A server only makes it when it is needed, which is usually when the client has sent something.
+    bssl::UniquePtr<SSL> ssl {};
+    bssl::UniquePtr<SSL_CTX> servedContext {};
+    // Until then, the one that the context had when it accepted the client. It decides which sessions can be resumed.
+    Buffer sessionIdContext {};
+    // The records that wait. Neither keeps any memory when it is empty, since a connection may be idle for long.
+    Buffer input {}, output {};
+    // How much of the input has been read.
+    size_t taken { 0 };
+    size_t unread() const { return input.size() - taken; }
+    // One that a server has got after its handshake, only to be asked for it.
+    bssl::UniquePtr<X509> lateCertificate {};
     // Those that a server takes. Without a list, it refuses every offer.
     std::optional<std::string> protocols {};
     // JavaScript may be asked during a handshake, and may then neither drive nor free the session.
     bool mayAsk { false }, isAsking { false }, isFreed { false };
-    bool isRenegotiating { false };
+    bool isRenegotiating { false }, asksProtocol { false };
     // Where its answer about a pre-shared key goes.
     Bytes key {}, identity {};
 };
@@ -271,9 +258,12 @@ static int sessionIndex()
 }
 // Null if uSockets drives it.
 static Session* sessionOf(const SSL* ssl) { return static_cast<Session*>(SSL_get_ex_data(ssl, sessionIndex())); }
+static void beginToServe(Session&);
 static SSL* sslOf(uint64_t id)
 {
     auto* session = Handles<Session>::get(id);
+    if (session && !session->ssl)
+        beginToServe(*session);
     if (ERR_peek_error())
         ERR_clear_error();
     return session && !session->isFreed ? session->ssl.get() : nullptr;
@@ -360,12 +350,42 @@ static bool hasName(SSL* ssl, const std::string& name)
     auto* chain = SSL_get_peer_cert_chain(ssl);
     return sk_X509_num(chain) && Bun__X509__checkServerIdentity(sk_X509_value(chain, 0), name.c_str(), name.size());
 }
-static uint64_t addSession(SSL* ssl, std::string name, bool hasEvents)
+static int readRecords(BIO* bio, char* to, int room)
 {
-    std::unique_ptr<Session> session(new Session { std::move(name), {}, hasEvents, bssl::UniquePtr<SSL>(ssl) });
-    RELEASE_ASSERT(SSL_set_ex_data(ssl, sessionIndex(), session.get()));
-    SSL_set_bio(ssl, BIO_new(BIO_s_mem()), BIO_new(BIO_s_mem()));
-    return Handles<Session>::add(std::move(session));
+    auto& session = *static_cast<Session*>(BIO_get_data(bio));
+    size_t size = std::min<size_t>(room, session.unread());
+    BIO_clear_retry_flags(bio);
+    if (!size)
+        return BIO_set_retry_read(bio), -1;
+    memcpy(to, &session.input[session.taken], size);
+    if (session.taken += size; !session.unread())
+        session.input.clear(), session.taken = 0;
+    return size;
+}
+static int writeRecords(BIO* bio, const char* from, int size)
+{
+    static_cast<Session*>(BIO_get_data(bio))->output.append(std::span(reinterpret_cast<const uint8_t*>(from), size));
+    return size;
+}
+static BIO* bioFor(Session& session)
+{
+    static const BIO_METHOD* method = [] {
+        BIO_METHOD* made = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK, "records");
+        RELEASE_ASSERT(made);
+        BIO_meth_set_read(made, readRecords), BIO_meth_set_write(made, writeRecords);
+        BIO_meth_set_ctrl(made, [](BIO*, int command, long, void*) -> long { return command == BIO_CTRL_FLUSH; });
+        return made;
+    }();
+    BIO* bio = BIO_new(method);
+    RELEASE_ASSERT(bio);
+    return BIO_set_data(bio, &session), BIO_set_init(bio, true), bio;
+}
+static void setSSL(Session& session, SSL* ssl)
+{
+    session.ssl.reset(ssl);
+    RELEASE_ASSERT(SSL_set_ex_data(ssl, sessionIndex(), &session));
+    BIO* bio = bioFor(session);
+    SSL_set_bio(ssl, bio, bio);
 }
 // With "rejects", a bad chain ends the handshake before the client says who it is, and so does a server that is not "name".
 static uint64_t tlsOpen(uint64_t context, std::string serverName, std::string protocols, Bytes session, bool rejects, std::string name, bool isForNode)
@@ -387,7 +407,9 @@ static uint64_t tlsOpen(uint64_t context, std::string serverName, std::string pr
         us_ssl_set_inline_reject(ssl);
     if (rejects && !name.empty())
         us_ssl_set_identity_check(ssl, [](void*, SSL* ssl) -> int { return hasName(ssl, sessionOf(ssl)->name); }, nullptr);
-    return addSession(ssl, std::move(name), isForNode);
+    std::unique_ptr<Session> made(new Session { std::move(name), {}, isForNode });
+    setSSL(*made, ssl);
+    return Handles<Session>::add(std::move(made));
 }
 static void tlsFree(uint64_t id)
 {
@@ -398,35 +420,29 @@ static void tlsFree(uint64_t id)
 }
 static void tlsFeed(uint64_t id, Bytes bytes)
 {
-    SSL* ssl = sslOf(id);
-    if (!ssl || bytes.empty())
+    SSL* ssl = bytes.empty() ? nullptr : sslOf(id);
+    if (!ssl)
         return;
-    // A BIO that can be written to moves all of the rest after each read.
-    auto& input = Handles<Session>::get(id)->input;
-    input.removeAt(0, input.size() - BIO_pending(SSL_get_rbio(ssl)));
-    input.append(bytes);
-    BIO* reader = BIO_new_mem_buf(input.span().data(), input.size());
-    RELEASE_ASSERT(reader);
-    BIO_set_mem_eof_return(reader, -1);
-    SSL_set0_rbio(ssl, reader);
+    auto& session = *sessionOf(ssl);
+    if (session.taken)
+        session.input.removeAt(0, std::exchange(session.taken, 0));
+    session.input.append(bytes);
 }
 // Writes it to the descriptor, unless that is negative. Returns the bytes that are left, or else as "write" does.
 static Value tlsOutput(uint64_t id, int fd, bool posts)
 {
-    const uint8_t* data;
-    size_t size;
-    SSL* ssl = sslOf(id);
-    if (!ssl || !BIO_mem_contents(SSL_get_wbio(ssl), &data, &size) || !size)
+    auto* session = Handles<Session>::get(id);
+    if (!session || session->isFreed || session->output.isEmpty())
         return {};
+    Buffer output = std::exchange(session->output, {});
+    const uint8_t* data = output.span().data();
+    size_t size = output.size();
     int64_t sent = fd < 0 ? 0 : size;
     if (fd >= 0 && !(posts && Loop::sendBehind(fd, { data, size })))
         Loop::awaitOutbox(fd), sent = checked([&] { return write(fd, data, size); });
     if (sent == -EAGAIN)
         sent = 0;
-    Value out = sent < 0 || static_cast<size_t>(sent) == size ? Value(sent) : Value(copyOf(data + sent, size - sent));
-    // Only a small block stays with a connection, which may be idle for long.
-    size <= 512 ? (void)BIO_reset(SSL_get_wbio(ssl)) : SSL_set0_wbio(ssl, BIO_new(BIO_s_mem()));
-    return out;
+    return sent < 0 || static_cast<size_t>(sent) == size ? Value(sent) : Value(copyOf(data + sent, size - sent));
 }
 static String failureReason()
 {
@@ -438,6 +454,8 @@ static List outcome(bool isComplete, us_bun_verify_error_t error) { return List 
 // Undefined while it goes on. Then whether it was completed, and the code and the reason of what is wrong.
 static Value tlsHandshake(uint64_t id, bool mayAsk)
 {
+    if (auto* session = Handles<Session>::get(id); session && !session->ssl)
+        return {};
     SSL* ssl = sslToDrive(id);
     int error = SSL_ERROR_ZERO_RETURN;
     if (ssl) {
@@ -447,10 +465,10 @@ static Value tlsHandshake(uint64_t id, bool mayAsk)
     if (ssl && sessionOf(ssl)->isFreed)
         return tlsFree(id), Value();
     // A server that refuses a name sends no alert, and one that has yet to decide takes only so much.
-    if (ssl && (us_ssl_sni_refused(ssl) || (us_ssl_sni_waiting(ssl) && BIO_pending(SSL_get_rbio(ssl)) > us_ssl_sni_held_max())))
-        return BIO_reset(SSL_get_wbio(ssl)), ERR_clear_error(), outcome(false, us_ssl_peer_disconnected_error());
+    if (ssl && (us_ssl_sni_refused(ssl) || (us_ssl_sni_waiting(ssl) && sessionOf(ssl)->unread() > us_ssl_sni_held_max())))
+        return sessionOf(ssl)->output.clear(), ERR_clear_error(), outcome(false, us_ssl_peer_disconnected_error());
     if (ssl && us_ssl_inline_reject_tripped(ssl))
-        return BIO_reset(SSL_get_wbio(ssl)), ERR_clear_error(), outcome(false, us_ssl_socket_verify_error_from_ssl(ssl));
+        return sessionOf(ssl)->output.clear(), ERR_clear_error(), outcome(false, us_ssl_socket_verify_error_from_ssl(ssl));
     if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_PENDING_CERTIFICATE)
         return {};
     if (error == SSL_ERROR_ZERO_RETURN)
@@ -471,10 +489,10 @@ static Value tlsRead(uint64_t id)
         if (session->isRenegotiating && SSL_is_init_finished(ssl))
             session->isRenegotiating = false, renegotiation = outcome(true, us_ssl_socket_verify_error_from_ssl(ssl));
         if (count > 0 && out.isEmpty())
-            out.reserveCapacity(count + BIO_pending(SSL_get_rbio(ssl)));
+            out.reserveCapacity(count + session->unread());
         if (count > 0) {
             out.append(std::span<const uint8_t>(chunk.first(count)));
-            if (!SSL_has_pending(ssl) && !BIO_pending(SSL_get_rbio(ssl)))
+            if (!SSL_has_pending(ssl) && !session->unread())
                 break;
         } else if (error == SSL_ERROR_WANT_RENEGOTIATE && SSL_get_shutdown(ssl) & SSL_SENT_SHUTDOWN) {
             // There can be no answer, so nothing more will come.
@@ -488,9 +506,6 @@ static Value tlsRead(uint64_t id)
             break;
         }
     }
-    // There may be many connections, most of them idle.
-    if (ssl && sessionOf(ssl)->input.capacity() > 1024 && !BIO_pending(SSL_get_rbio(ssl)))
-        SSL_set0_rbio(ssl, BIO_new(BIO_s_mem())), sessionOf(ssl)->input.clear();
     List result(3);
     result[0] = std::move(out), result[1] = std::move(end), result[2] = std::move(renegotiation);
     return result;
@@ -508,8 +523,8 @@ static int tlsWrite(uint64_t id, Bytes bytes, size_t from)
         return -EINVAL;
     size_t size = std::min<size_t>(bytes.size() - from, 81920);
     // It would otherwise be copied to a larger block for most records.
-    if (BUF_MEM* output; BIO_get_mem_ptr(SSL_get_wbio(ssl), &output))
-        BUF_MEM_reserve(output, output->length + size + size / 256);
+    if (auto& output = sessionOf(ssl)->output; output.isEmpty())
+        output.reserveCapacity(size + (size / SSL3_RT_MAX_PLAIN_LENGTH + 1) * SSL_max_seal_overhead(ssl));
     int count = SSL_write(ssl, &bytes[from], size);
     if (count > 0)
         return count;
@@ -552,6 +567,8 @@ static List tlsChain(uint64_t id, bool isWhole)
 extern "C" const char* Bun__StaticHTTP__nameOfCertificateError(int error, size_t* length);
 static Value tlsAsk(uint64_t id, std::string what, int number, std::string label, Argument extra)
 {
+    if (auto* session = what == "needs certificate" ? Handles<Session>::get(id) : nullptr)
+        return session->servedContext && (SSL_CTX_get_verify_mode(session->servedContext.get()) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
     ncrypto::ClearErrorOnReturn clears;
     SSL* ssl = sslOf(id);
     const uint8_t* data;
@@ -583,12 +600,10 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
             SSL_SESSION_get0_ticket(session.get(), &data, &size);
         return size ? Value(copyOf(data, size)) : Value();
     }
-    if (what == "certificate" && us_ssl_get_certificate(ssl))
-        return encoded(i2d_X509, us_ssl_get_certificate(ssl));
+    if (X509* own = what == "certificate" ? sessionOf(ssl)->lateCertificate.get() ?: us_ssl_get_certificate(ssl) : nullptr)
+        return encoded(i2d_X509, own);
     if (what == "name")
         return textOrNothing(SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name));
-    if (what == "needs certificate")
-        return !!(SSL_get_verify_mode(ssl) & SSL_VERIFY_FAIL_IF_NO_PEER_CERT);
     if (uint8_t message[EVP_MAX_MD_SIZE]; what == "finished") {
         size_t size = (number ? SSL_get_peer_finished : SSL_get_finished)(ssl, message, sizeof message);
         return size ? Value(copyOf(message, std::min(size, sizeof message))) : Value();
@@ -606,7 +621,6 @@ static Value tlsAsk(uint64_t id, std::string what, int number, std::string label
 }
 
 #include "StaticBacklogs.h"
-#include "StaticClients.h"
 #include "StaticFrames.h"
 #include "StaticResults.h"
 #include "StaticHTTP2.h"
@@ -671,9 +685,6 @@ std::span<const Native> all()
         STATIC_NATIVE(socketListen),
         STATIC_NATIVE(socketAdopt),
         STATIC_NATIVE(socketAccept),
-        STATIC_NATIVE(disownClient),
-        STATIC_NATIVE(markFramed),
-        STATIC_NATIVE(mayResetClients),
         STATIC_NATIVE(socketUnlink),
         STATIC_NATIVE(socketShutDown),
         STATIC_NATIVE(socketShutDownInput),
@@ -686,7 +697,6 @@ std::span<const Native> all()
         STATIC_NATIVE(socketPair),
         STATIC_NATIVE(socketResetOnClose),
         STATIC_NATIVE(socketDeliverOnClose),
-        STATIC_NATIVE(socketSkipRestOfRead),
         STATIC_NATIVE(socketName),
         STATIC_NATIVE(socketHasInput),
         STATIC_NATIVE(socketHasData),

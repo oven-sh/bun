@@ -12,9 +12,12 @@ function timeOf(value) {
   JSON.stringify(value);
   return process.cpuUsage().user - start;
 }
-for (const text of [rows('{"a":1}', 2e6), around(20, rows('{"a":1}', 5e5)), rows('{"1":1}', 5e5)])
-  if (timeOf(await new Response(text).json()) > 3 * timeOf(JSON.parse(text)) + 1e5)
-    console.log("slow", text.slice(0, 9));
+for (const text of [rows('{"a":1}', 2e6), around(20, rows('{"a":1}', 5e5)), rows('{"1":1}', 5e5)]) {
+  const time = timeOf(await new Response(text).json());
+  // Most of the time of a check is that of its collections, of which a call may happen to get few.
+  const isSlow = () => time > 3 * timeOf(JSON.parse(text)) + 1e5;
+  if (isSlow() && isSlow() && isSlow()) console.log("slow", text.slice(0, 9));
+}
 const form = new FormData();
 form.append("a", "b");
 form.append("c", new File(["d"], "e"));

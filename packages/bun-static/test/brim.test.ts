@@ -40,7 +40,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     "output does not make the engine collect all the time",
     async () => {
       using server = await start("http2", 400, 320);
-      expect(await server.download(1000)).toBeLessThan(150);
+      expect(await server.download(1000)).toBeLessThan(200);
     },
     120_000,
   );

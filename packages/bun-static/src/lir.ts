@@ -1,5 +1,7 @@
 // The low-level IR: trees of machine operations with structured control flow. Equal trees are one object.
 
+import { masksOfValues } from "./stale";
+
 /** No value, 32 bits, 64 bits, float, double, or the words of a value class. */
 export type Kind = "v" | "w" | "i" | "f" | "d" | "tuple";
 /** An `op` that begins with a capital is the back end's. */
@@ -123,8 +125,15 @@ export const wordsOf = (a: Node) => (a.kind === "tuple" ? a.args : [a]);
 export const variable = (name: string, kind: Kind = "i") => node("variable", kind, [], name);
 export const parameter = (name: string, kind: Kind = "i") => node("bound", kind, [], name);
 export const slot = (name: string, size: number) => node("slot", "i", [], [size, name]);
+/** One that the collector skips, unless the latest `using` has its id. */
+export const slotOf = (id: number, name: string, size: number, wholes: number, numbers: number) =>
+  node("slot", "i", [], [size, name, 0, wholes, numbers, id]);
+export const using = (ids: number[]) => node("using", "v", [], ids);
 /** One that is filled from its start, for calls that are given its address and do not keep it. At other times the collector skips it. */
-export const listSlot = (name: string, size: number) => node("slot", "i", [], [size, name, 1]);
+export const listSlot = (name: string, size: number) => node("slot", "i", [], [size, name, 1, ...masksOfValues(size)]);
+/** What a variable is sure to have: a number, or a whole value. See AOTStaticCode.h. Any other may have anything. */
+export const CONTENTS = new Map<Node, "N" | "V">();
+export const declared = (variable: Node, content: "N" | "V") => (CONTENTS.set(variable, content), variable);
 /** A condition that is decided once the whole program has been emitted. */
 export const flag = (name: string) => node("flag", "w", [], name);
 export const set = (to: Node, value: Operand): Node =>

@@ -13,7 +13,6 @@ function memberOfHttp(key) {
 }
 const serverClass = options => ($sharesObjects() && $leavesHttpClasses(!needsEngine(options)), memberOfHttp("Server"));
 
-const [IPPROTO_TCP, TCP_DEFER_ACCEPT] = [6, 9];
 /** What the module needs of the result of Bun.serve. */
 class Listening {
   #listener;
@@ -34,8 +33,7 @@ class Listening {
     try {
       const hostname = place.hostname && `${place.hostname}`.replace(/^\[(.*:.*)\]$/, "$1");
       this.#listener = require("./handles").listen({ ...place, hostname, exclusive: !place.reusePort });
-      // As in uWS, a connection only counts once it has sent something, or after a second.
-      if (!place.unix) $sys.socketOption(this.#listener.fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, 1);
+      if (!place.unix) require("./acceptors").Acceptor.defer(this.#listener);
     } catch (error) {
       throw error.syscall === "listen" ? Object.assign(error, { address: place.hostname }) : error;
     }

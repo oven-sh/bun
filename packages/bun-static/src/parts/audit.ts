@@ -32,6 +32,10 @@ export class Claims {
   halves = new Set<number>();
   /** The calls that make a guessed struct. */
   packed = new Map<number, Struct>();
+  /** The cells that are taken in line, each with the size that it has at least. */
+  cells = new Map<number, number>();
+  /** The lines that do the runtime's work for those. See cells.ts. */
+  allocator = new Set<number>();
   /** The lines that it has made an iterator of. */
   iterators = new Set<number>();
   /** The link of a shape, a position and whether that is written. shapes.ts checks these. */
@@ -208,6 +212,8 @@ class Audit extends Terms {
   /** By line, the stores to the slot that a site names. */
   #filled = new Map<number, { object: Term; site: Term }>();
   #halves = new Set<Term>();
+  /** The line of each cell that is taken in line. */
+  #cells = new Map<Term, number>();
   #proven: Map<Term, Claims["known"]>;
   /** For each line, how many before it may change any object. */
   #changes = [0];
@@ -482,6 +488,11 @@ class Audit extends Terms {
         "an address"
       );
 
+    const taken = rest.length === 1 && writes ? this.#cells.get(rest[0]) : undefined;
+    if (taken) {
+      const isNew = this.#calls[taken] === this.#calls[this.#line];
+      return !(isNew && offset >= 0 && offset + size <= this.#claims.cells.get(taken)!) && "a place in a new cell";
+    }
     if (rest.length === 1 && rest[0].op === "Mul" && isConstant(rest[0].args[1], 20) && !writes) {
       const isLetter = (a: Term, b: Term, [code]: Term[]) => a === code && isConstant(b, 256);
       const isInside = offset >= RUNTIME.IMAGE && offset + size <= RUNTIME.IMAGE + 20;
@@ -491,7 +502,11 @@ class Audit extends Terms {
       return !(offset >= 0 && offset + size <= +rest[0].args[1].x) && "a place in a box";
     const fixed = take(({ op }) => op === "Link" || op === "Slot");
     if (fixed?.op === "Slot" && (size === 8 ? offset % 4 === 0 : writes))
-      return (!!rest.length || offset + size > +fixed.x) && !this.#isMistaken(fixed) && "a place in the frame";
+      return (
+        (!!rest.length || (offset + size > +fixed.x && !this.#passesForLarger(fixed, offset, size, writes))) &&
+        !this.#isMistaken(fixed) &&
+        "a place in the frame"
+      );
     // What closure_at of parts.h reads.
     if (fixed?.x[0] === "i" && !rest.length && !writes) return offset + size > INFO.name && "a description";
     if (fixed && rest.length) {
@@ -662,6 +677,16 @@ class Audit extends Terms {
     const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
     return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
   }
+  /** Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out. */
+  #passesForLarger(slot: Term, offset: number, size: number, writes: boolean) {
+    const [shape, room] = [4, 16].map(at => {
+      const store = new RegExp(`^Store \\d+ ${slot.line} ${at} `);
+      return this.lines.flatMap((text, n) => (store.test(text) ? bare(this.at(n).args[1]) : []))[0];
+    });
+    const isLiteral = shape?.op === "Link" && shape.x[0] === "o";
+    const hasRoom = room?.op === "Const" && 20 + 8 * (Number(room.x) >> 1) <= +slot.x;
+    return isLiteral && hasRoom && this.#isInStruct(slot, offset, size, writes);
+  }
   /** What is claimed of the runtime's result has to be shown of its fast paths. */
   #hasType(phi: Term, kinds: number) {
     return this.proves(this.#line, [phi], ALL & ~kinds, {
@@ -677,6 +702,8 @@ class Audit extends Terms {
   #check(text: string) {
     const op = text.slice(0, text.indexOf(" "));
     const first = () => this.at(parseInt(text.slice(op.length)));
+    if (this.#claims.allocator.has(this.#line)) return false;
+    if (this.#claims.cells.has(this.#line)) this.#cells.set(this.at(this.#line), this.#line);
     for (const [line, f, id] of this.#claims.guesses)
       if (line === this.#line && !this.#isFunction(this.at(f), id)) return "its callee";
     if (

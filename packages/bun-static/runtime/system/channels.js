@@ -6,7 +6,6 @@
 // An owner may also have onLoss(size), which hears of output that has waited and is dropped, even by closing.
 
 const { Backlog, discard, isCrowded } = require("./backlogs");
-const { MAX_UNSHARED, copiesOf } = require("./copies");
 const { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, afterWholeTurn, noteSent } = require("./loop");
 
 const [EBADF, EAGAIN, EPIPE, EPROTO, ENOTSOCK, ECONNRESET] = [-9, -11, -32, -71, -88, -104];
@@ -20,31 +19,21 @@ const has = (o, key) => o[key] !== undefined && o[key] !== PLAIN[key];
 
 /** After a write that returned false: the program may change its buffer before the rest is sent. */
 function copyLast(channel, bytes) {
-  const { queue } = channel;
-  if (queue?.at(-1) !== bytes) return;
-  const isFirst = queue.length === 1;
-  const [pieces, offset] = copiesOf(queue.pop(), isFirst ? channel.offset : 0);
-  if (isFirst) channel.offset = offset;
-  for (const piece of pieces) queue.push(piece);
+  if (channel.queue?.at(-1) === bytes) moveLast(channel, bytes);
 }
-
-const [MAX_SMALL, MAX_LOOSE] = [512, 512];
-/** A buffer takes more memory than a few bytes do, and a peer that does not read can cause any number of those. */
-function enqueue(channel, bytes) {
-  const { queue } = channel;
-  channel.loose = bytes.length > MAX_SMALL ? 0 : Math.min(channel.loose, queue.length) + 1;
-  queue.push(bytes);
-  if (channel.loose === MAX_LOOSE) (queue.push(Buffer.concat(queue.splice(-MAX_LOOSE))), (channel.loose = 0));
-}
+/** So much may exist twice for a moment. */
+const MAX_MOVED = 2 ** 20;
 /** After a write that has to wait. */
 function relieveHeap(channel) {
+  const bytes = channel.queue.at(-1);
+  if (bytes && !(bytes instanceof Backlog) && (bytes.length <= MAX_MOVED || isCrowded(bytes))) moveLast(channel, bytes);
+}
+/** In a backlog, the bytes take their own size and are freed when they are sent, as in uWebSockets. */
+function moveLast(channel, bytes) {
   const { queue } = channel;
-  const bytes = queue.at(-1);
-  if (!bytes || bytes instanceof Backlog || !isCrowded(bytes)) return;
   if (queue.length === 1) [queue[0], channel.offset] = [new Backlog().add(bytes, channel.offset), 0];
   else if (queue.at(-2) instanceof Backlog) (queue.at(-2).add(bytes, 0), queue.pop());
   else queue[queue.length - 1] = new Backlog().add(bytes, 0);
-  ((channel.loose = 0), $prelude.shedLoad());
 }
 /** So much more of the first part has been sent. Returns whether that was the rest of it. */
 function advance(channel, count) {
@@ -56,16 +45,6 @@ function dropQueue(channel, size) {
   for (const part of channel.queue) discard(part);
   [channel.queue, channel.offset] = [[], 0];
   if (size && has(channel.owner, "onLoss")) channel.owner.onLoss(size);
-}
-/** Saves a call of the kernel for each of many small writes. */
-function joinFirst(queue) {
-  let [count, size] = [0, 0];
-  while (count < queue.length && !(queue[count] instanceof Backlog) && (size += queue[count].length) <= MAX_UNSHARED)
-    count++;
-  if (count < 2) return;
-  const joined = Buffer.concat(queue.slice(0, count));
-  while (--count) queue.shift();
-  queue[0] = joined;
 }
 
 /** As in uSockets, so many steps in each turn. Otherwise all the connections of a burst begin their work at once. */
@@ -93,8 +72,6 @@ class Channel {
   /** How much of the first has been sent, and how much of all has not. */
   offset = 0;
   unsent = 0;
-  /** How many of the last ones are small. */
-  loose = 0;
   isPaused = false;
   hasEnded = false;
   wantsEnd = false;
@@ -149,9 +126,8 @@ class Channel {
     this.close();
     this.owner.onClose(errno);
   }
-  #flush(hasRoom = true) {
-    for (noteSent(); this.unsent; hasRoom = true) {
-      if (hasRoom && this.queue.length > 1) joinFirst(this.queue);
+  #flush() {
+    for (noteSent(); this.unsent;) {
       const first = this.queue[0];
       const count =
         first instanceof Backlog
@@ -190,6 +166,7 @@ class Channel {
       if (!this.unsent) this.#flush();
       return (this.#update(), this.owner.onOpen());
     }
+    if (this.watch?.isOfClient) return this.#onEventsOfClient(events);
     if (this.drainsOnReset && events & FAILED) return this.#onReset();
     if (this.isPaused && this.watchesInPause && !this.hasEnded && events & (FAILED | HUNG_UP)) {
       if (events & FAILED) return this.#finish(pendingError(this.fd));
@@ -210,6 +187,31 @@ class Channel {
     }
     if (this.hasEnded && events & (FAILED | HUNG_UP)) this.#finish(pendingError(this.fd));
   }
+  /** As us_internal_dispatch_ready_poll, so that the same input leaves the connections of a server in the same states. */
+  #onEventsOfClient(events) {
+    if (events & FAILED) {
+      while (this.fd >= 0) (this.#onReset(), $prelude.runJobs());
+      return;
+    }
+    const status = events !== READABLE && this.unsent && this.#flush();
+    if (status) (this.#update(), this.owner.onDrain(status === true ? 0 : status));
+    if (events === WRITABLE) return;
+    if (status) $prelude.runJobs();
+    const hasHungUp = events & HUNG_UP;
+    for (let count = 0; this.fd >= 0 && !this.hasEnded && !this.isPaused; count++) {
+      const { watch } = this;
+      const bytes = watch.read(true);
+      if (typeof bytes === "number") return bytes === EAGAIN || this.#finish(bytes);
+      const goesOn = hasHungUp || watch.readsAgain(bytes.length, count);
+      $sys.setContext(watch.context);
+      bytes.length ? this.owner.onData(bytes, true) : this.#onEnd();
+      if (!goesOn) return;
+      $prelude.runJobs();
+    }
+    if (this.fd < 0 || !hasHungUp) return;
+    // Both sides have ended, and the input can still be read.
+    this.hasEnded ? this.#finish(pendingError(this.fd)) : ((this.watchesInPause = false), this.#update());
+  }
   /** "offered" is how many of them have just been sent that way. */
   write(bytes, offered) {
     if (this.fd < 0 || this.wantsEnd) return this.fd < 0 ? EBADF : EPIPE;
@@ -219,7 +221,7 @@ class Channel {
     if (count === bytes.length) return true;
     if (count < 0 && count !== EAGAIN) return count;
     if (count > 0) this.offset = count;
-    enqueue(this, bytes);
+    this.queue.push(bytes);
     this.unsent += bytes.length - Math.max(count, 0);
     return (relieveHeap(this), this.#update(), false);
   }
@@ -231,7 +233,7 @@ class Channel {
   }
   /** Sends what waits, if there is room by now. onDrain still follows. */
   retry() {
-    const status = this.#flush(false);
+    const status = this.#flush();
     if (status)
       (this.#update(), $prelude.soon(() => this.fd < 0 || this.unsent || this.owner.onDrain(Math.min(status, 0))));
   }
@@ -242,11 +244,6 @@ class Channel {
   /** Reads once, if that brings data. */
   readWaiting() {
     if (this.fd >= 0 && !this.isConnecting && $sys.socketHasData(this.fd)) this.#onEvents(READABLE);
-  }
-  /** During onData, and even in a pause. Returns more of what Bun would have had in the same read, if there is any. */
-  readOn() {
-    const bytes = this.watch?.isAmidRead && $sys.queuedInput(this.fd) > 0 ? this.watch.read(this.isSocket) : EAGAIN;
-    return typeof bytes === "number" ? undefined : bytes;
   }
   end() {
     if (this.wantsEnd || this.fd < 0) return;
@@ -264,7 +261,6 @@ class Channel {
     $optional("./module-graphs")?.disown(this);
     (this.watch.want(0), noteSent());
     if (resets) $sys.socketResetOnClose(this.fd);
-    else this.watch.skipRestOfRead();
     if (this.fd > 2) $sys.closeDescriptor(this.fd);
     dropQueue(this, this.unsent);
     [this.fd, this.watch, this.unsent] = [-1, undefined, 0];
@@ -285,7 +281,6 @@ class SecureChannel {
   queue = [];
   offset = 0;
   waiting = 0;
-  loose = 0;
   /** Of the handshake. An end then has to wait for its last message. */
   hasOutcome = false;
   /** That has taken the error of a reset, and the next read looks like an end. */
@@ -356,7 +351,6 @@ class SecureChannel {
     if (!this.isEstablished || this.hasFailed) return !this.waiting;
     // A slow peer does not make all of a large write exist twice. But a stream may end before it asks for more.
     for (let held = 0; this.waiting && (!this.below.unsent || this.below.stream);) {
-      if (!this.offset && this.queue.length > 1) joinFirst(this.queue);
       const first = this.queue[0];
       const count = first instanceof Backlog ? first.encrypt(this.id) : $sys.tlsWrite(this.id, first, this.offset);
       if (count > 0) ((this.waiting -= count), advance(this, count));
@@ -486,7 +480,7 @@ class SecureChannel {
   write(bytes) {
     if (this.isClosed || this.wantsEnd) return this.isClosed ? EBADF : EPIPE;
     if (bytes.length)
-      (enqueue(this, bytes),
+      (this.queue.push(bytes),
         (this.waiting += bytes.length),
         (this.hasWrittenAfterEnd = this.hasEnded || this.hasReadGoodbye));
     let status = this.#flush();
@@ -517,13 +511,6 @@ class SecureChannel {
   }
   catchUp() {
     if (has(this.below, "catchUp")) this.below.catchUp();
-  }
-  readOn() {
-    const input = this.hasReadGoodbye || this.hasFailed ? undefined : this.below.readOn();
-    if (!input) return;
-    // Another round of onData finds what else these records have.
-    ($sys.tlsFeed(this.id, input), this.feeds++);
-    return $sys.tlsRead(this.id)[0];
   }
   readAfterReset() {
     return this.below.readAfterReset();

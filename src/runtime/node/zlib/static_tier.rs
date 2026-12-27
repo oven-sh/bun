@@ -166,6 +166,25 @@ extern "C" fn Bun__StaticCodec__whole(
     }
 }
 
+/// What the end of a gzip stream claims, if the codec would take all of it at once. Otherwise 0.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__lengthOfGzip(codec: &Codec, input: &Lent<u8>) -> usize {
+    match codec {
+        Codec::Zlib(it) if it.can_do_all_work(input.1) => it.announced_len(input.get()),
+        _ => 0,
+    }
+}
+
+/// Whether the input is a single gzip stream, which has filled `out`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__gunzipExactly(input: &Lent<u8>, out: &mut Lent<u8>) -> bool {
+    use bun_zlib::inflate::{Container, Inflater, Status};
+    let (mut input, mut out) = (input.get(), BorrowedBuf::from(out.get_mut()));
+    let mut inflater = Box::new(Inflater::new(Container::Gzip));
+    let status = inflater.inflate(&mut input, out.unfilled());
+    status == Ok(Status::StreamEnd) && input.is_empty() && out.len() == out.capacity()
+}
+
 /// What `library: "libdeflate"` selects.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__oneShot(

@@ -6,8 +6,8 @@
 static R dropped_boxes[BINS];
 INLINE P new_box(u64 size) {
   R& first = dropped_boxes[bin_of(size)];
-  if (UNLIKELY(!first)) return part_alloc(size);
   P cell = R_P(first);
+  if (UNLIKELY(!cell)) return cell = part_alloc(size), awaited_cell = 0, cell;
   // It may be old.
   return first = UNTYPED(R, cell + 8), note_store(cell), cell;
 }

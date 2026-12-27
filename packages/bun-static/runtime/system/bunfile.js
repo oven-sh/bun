@@ -323,6 +323,8 @@ function piecesOfFile(fd, size, at, limit) {
     const bytes = (undelivered = $sys.roomFor(wanted) ?? Buffer.allocUnsafe(wanted));
     const call = OPERATIONS.read(fd, bytes, 0, bytes.length, at);
     call.use |= EVEN_IN_SERVERS;
+    // As in Bun, a stream goes on until its reader waits. If many took turns, each would have pieces under way.
+    call.isPrompt = true;
     reading = new Promise((resolve, reject) => start("read", call, resolve, reject, "read")).then(
       count => {
         undelivered = undefined;

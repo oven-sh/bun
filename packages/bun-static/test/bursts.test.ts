@@ -41,7 +41,7 @@ describe.skipIf(!hasTier || isASAN)("bursts", () => {
     ["spaces", 150, 150],
     ["sort", 220, 220],
     ["sums", 300, 290],
-    ["branches", 300, 290],
+    ["branches", 300, 245],
     ["prefix", 300, 200],
     ["prefixes", 300, 290],
   ])("the peak of %s", async (name, limit, most) => expect(await peakOf(name, limit)).toBeLessThan(most), 60_000);

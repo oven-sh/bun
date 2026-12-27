@@ -720,16 +720,16 @@ void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long l
 
 static struct {
     struct us_loop_t *_Atomic loops[2];
-    int (*admits)(struct us_poll_t *, int);
+    void (*before_input)(struct us_poll_t *);
 } doorman;
 
-void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int)) {
-    doorman.admits = admits;
+void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *)) {
+    doorman.before_input = before_input;
     doorman.loops[doorman.loops[0] && doorman.loops[0] != loop] = loop;
 }
 
-__attribute__((always_inline)) int us_internal_admits(struct us_loop_t *loop, struct us_poll_t *p, int is_broken) {
-    return LIKELY(!doorman.loops[0]) || (loop != doorman.loops[0] && loop != doorman.loops[1]) || doorman.admits(p, is_broken);
+__attribute__((always_inline)) void us_internal_before_input(struct us_loop_t *loop, struct us_poll_t *p) {
+    if (UNLIKELY(doorman.loops[0] != NULL) && (loop == doorman.loops[0] || loop == doorman.loops[1])) doorman.before_input(p);
 }
 
 int us_loop_watch_guest(int fd) {
@@ -844,10 +844,6 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
     return 1;
 }
 
-int us_socket_holds_frames(struct us_socket_t *s, int has_opened) {
-    return !us_socket_is_closed(s) && !us_internal_admits(s->group->loop, &s->p, LIBUS_ABOUT_FRAMES + has_opened);
-}
-
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
     switch (us_internal_poll_type(p)) {
     case POLL_TYPE_CALLBACK:
@@ -951,6 +947,8 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             us_internal_dispatch_ready_poll((struct us_poll_t *) s, 0, 0, LIBUS_SOCKET_READABLE);
                         }
 
+                        us_internal_before_input(loop, p);
+
                         /* Exit accept loop if listen socket was closed in on_open or the request handler */
                         if (us_socket_is_closed(&listen_socket->s)) {
                             break;
@@ -962,7 +960,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                             if (queued >= 0) last = accepted + queued;
                         }
 
-                    } while (++accepted <= last && us_internal_admits(loop, p, 0) &&
+                    } while (++accepted <= last &&
                              (client_fd = bsd_accept_socket(us_poll_fd(p), &addr, listen_socket->shared)) != LIBUS_SOCKET_ERROR);
                 }
             }

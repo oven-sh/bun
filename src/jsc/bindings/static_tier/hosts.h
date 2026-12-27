@@ -45,8 +45,15 @@ struct Hosts final : JSC::HeapObserver {
   WTF::Vector<i32> index;
   u64 indexed = 0, most_indexed = 0;
 
+  // A native may go on using these objects, although the program is done with their handles.
+  mutable u32 latest[2] {};
+
   Hosts() { grow_index(); }
-  const Slot& operator[](u64 id) const { return slots[id]; }
+  i32 use(u32 id) const {
+    if (latest[0] != id) latest[1] = std::exchange(latest[0], id);
+    return id;
+  }
+  const Slot& operator[](u64 id) const { return slots[use(id)]; }
   u64 size(void) const { return slots.size(); }
   JSObject* object_of(i32 entry) const { return entry > 0 ? slots[entry].object : builtins[~entry].object; }
   // In a large index, neighbors follow each other. Otherwise each new one would miss the caches twice.

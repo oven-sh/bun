@@ -624,18 +624,10 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
 /* With epoll, one loop of the process can have a guest: another event loop on its thread.
  * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
-/* With epoll, two loops of one thread can have a doorman, which is the same for both. It is asked before a poll is read or accepts.
- * If it returns 0, the next tick finds that poll ready again. It must not change any poll.
- * With no poll, it is asked whether a tick is to go on after a full batch. */
+/* With epoll, two loops of one thread can have a doorman, which is the same for both. It is called before a poll is read or accepts.
+ * It may collect garbage, and so close any poll. */
 struct us_poll_t;
-void us_loop_set_doorman(struct us_loop_t *loop, int (*admits)(struct us_poll_t *, int is_broken));
-/* The doorman gets this in the place of is_broken, for us_socket_holds_frames, plus has_opened. */
-#define LIBUS_ABOUT_FRAMES 2
-/* And this before the last data of TLS, of which nothing is held back. If it returns 0, that is delivered even if empty. */
-#define LIBUS_INPUT_ENDS 4
-/* Whether HTTP/2 is to hold back the requests and the data that it has read. If so, it gets empty data later.
- * has_opened is 1 if the peer has opened a stream since the last call, otherwise 0. */
-int us_socket_holds_frames(struct us_socket_t *s, int has_opened);
+void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.

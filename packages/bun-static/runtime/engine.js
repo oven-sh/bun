@@ -6,7 +6,7 @@ function bridge(roots, units, open) {
   // Preloads come first. See HeldEntry in BunStaticTier.cpp.
   if (typeof binding === "function") return binding(__start);
   let isInPreload = binding.isInPreload();
-  const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect, weight } = binding;
+  const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
   const { Function, Promise, fetch, performance, structuredClone } = globalThis;
@@ -243,7 +243,6 @@ function bridge(roots, units, open) {
     nameAll();
     if (open) expectCode(true);
     hasRealms = true;
-    if (open) binding.allowScripts(ALLOWANCE);
     binding.expectRealms();
   }
   let markAsUncloneable;
@@ -494,7 +493,6 @@ function bridge(roots, units, open) {
     }
     keptLimit = 2 * keptByJobs.size + 1024;
   }
-  const beforeCollection = () => keptByJobs.size > 1024 && findLateChanges();
   function resume() {
     // With an empty loan, it calls `reclaim` first.
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
@@ -569,237 +567,9 @@ function bridge(roots, units, open) {
   const shownOn = real => shownProperties.getOrInsertComputed(real, () => ({ __proto__: null }));
   const adopt = real => request(Op.RENEW, real, "properties");
 
-  // The engine's collector does not know what wrappers and handles keep alive, so it is run when their weight has grown.
-
-  const ALLOWANCE = 4 << 20;
-  /** As in bridge.h. */
-  const ISOLATED = 1;
-  let [fullLimit, lastingWeight] = [ALLOWANCE, 0];
-  /** Copies the edges among the static objects that only the bridge holds, and leaves their handles to those edges. */
-  function mirror(words, edges, linked, keepsAll) {
-    const [exposed, handles] = words;
-    const addresses = 3 + exposed + handles;
-    // The first is for all that static code holds itself.
-    const nodes = new Array(2 + words.length - addresses - 2 * exposed - handles);
-    const nodeAt = at => (nodes[words[at]] ??= []);
-    for (let at = addresses + 2 * exposed + handles; at < words.length; at += 2)
-      if (words[at + 1] > 0) nodeAt(at).push(nodeAt(at + 1));
-    for (let n = 0; n < exposed + handles; n++) {
-      const address = words[addresses + n];
-      const id = words[2 + n];
-      if (n >= exposed && address) binding.weaken(id, address === ISOLATED);
-      const isAnchored = n < exposed && address && binding.loosen(id);
-      if (address === ISOLATED) continue;
-      const isHeld = !address;
-      const o = n < exposed ? (keepsAll || !isHeld) && wrapperAt(id) : !isHeld && hostAt(id);
-      if (!o) continue;
-      const node = nodeAt(addresses + n);
-      // A long chain of weak entries takes the collector quadratic time.
-      const handler = !isHeld && n < exposed && node.length && binding.handlerOf(o);
-      if (handler) ((handler.edges = node), linked.push(id));
-      else if (!isHeld && node.length) edges.set(o, node);
-      if (keepsAll || isAnchored || n >= exposed) node.push(o);
-    }
-    (edges.set(edges, nodes[0]), nodes.fill(undefined));
-    return 64 * words[addresses - 1];
-  }
-  /** After the collection. Clears the WeakRefs to what is gone, and returns about how many bytes of static objects only the engine still holds. */
-  function endTrace(words) {
-    const [exposed, handles] = words;
-    const addresses = 3 + exposed + handles;
-    const isAlive = new Uint8Array(words.length);
-    for (let n = 0; n < exposed + handles; n++)
-      if (words[addresses + n] > ISOLATED && (n < exposed ? wrapperAt : hostAt)(words[2 + n]))
-        isAlive[words[addresses + n]] = 1;
-    let count = 0;
-    // The edges to a node are behind those from it.
-    for (let at = words.length - 2; at >= addresses + 2 * exposed + handles; at -= 2)
-      if (isAlive[words[at]]) words[at + 1] > 0 ? (isAlive[words[at + 1]] = 1) : (count -= words[at + 1]);
-    binding.dropTargets(isAlive);
-    return 64 * count;
-  }
   const { nanoseconds } = Bun;
-  /** Whether only `relieveJointly` takes wrappers. */
-  const { keepsWrappers } = binding;
-  /** When the program will have run for long enough to pay for the last full or early collection. */
+  /** When the program will have run for long enough to pay for the last collection for a lock. */
   let paidAt = 0;
-  /** How many early ones in a row have freed little. */
-  let misses = 0;
-  /** A closed program only collects early once a trace has freed much. */
-  let isEager = !!open;
-  /** The least size of both heaps since the last trace, and the fewest wrappers. Each cycle has one. */
-  let [tracedSize, tracedWrappers] = [Infinity, Infinity];
-  /** What the engine had after the last full collection of the static heap. Only that finds the handles that have died old. */
-  let settledBytes = 0;
-  /** A trace goes through the whole static heap. Without a sign of cycles, it waits until they could have doubled the heaps. */
-  function doesWithoutTrace() {
-    if (tracedSize === Infinity && request(Op.SWEEP) < 1024) return false;
-    let visited = collect(true);
-    const pages = request(Op.SWEEP);
-    if (pages >= 1024 && visited > 2 * settledBytes + 2048 * pages) {
-      const before = weight();
-      (request(Op.SWEEP, true), request(Op.SWEEP));
-      settledBytes = visited = 2 * weight() < before ? collect(true) : visited;
-    } else if (visited < settledBytes) settledBytes = visited;
-    const [size, wrappers] = [binding.sizeOfBoth(), binding.wrapperCount()];
-    if (size < tracedSize) tracedSize = size;
-    if (size > 2 ** 31) return false;
-    if (wrappers <= tracedWrappers) tracedWrappers = wrappers;
-    else if (size > 2 * tracedSize || size > tracedSize + 2 ** 29) return false;
-    fullLimit = (lastingWeight = weight()) + ALLOWANCE + visited / 2;
-    return true;
-  }
-  /** This also frees cycles through both heaps. Their static half goes at once, or with the next collection. */
-  function collectBoth(atOnce, keepsKeys = false) {
-    const isOnSuspicion = !isEager && fullLimit > 0;
-    if (isOnSuspicion && doesWithoutTrace()) return;
-    const [edges, linked, untraced] = [new WeakMap(), [], weight()];
-    if (open) binding.anchorTied();
-    // A copy, since the original has a weight.
-    const words = new Int32Array(request(Op.TRACE) ?? binding.takeTrace());
-    // Light wrappers that outlast young collections are in cycles, which take about twice their weight.
-    const hasLightCycles = !keepsWrappers() && weight() < 2048 * words[0];
-    const visited = mirror(words, edges, linked, keepsKeys || keepsWrappers()) + collect(true, edges, !atOnce);
-    // They may be weak keys, so they stay for the rest of the turn.
-    for (let n = 0; keepsKeys && n < words[0]; n++) wrapperAt(words[2 + n]);
-    const loose = endTrace(words);
-    for (const id of linked) if (wrapperAt(id)) binding.handlerOf(wrapperAt(id)).edges = undefined;
-    const before = weight();
-    if (isOnSuspicion) request(Op.SWEEP);
-    if (!isOnSuspicion || weight() < untraced) request(Op.SWEEP, atOnce);
-    ((tracedSize = binding.sizeOfBoth()), (tracedWrappers = binding.wrapperCount()));
-    isEager ||= linked.length > 0 && before - weight() > EARLY_ALLOWANCE;
-    fullLimit = (lastingWeight = weight()) + ALLOWANCE + (visited + loose) / (hasLightCycles ? 4 : 2);
-    // A megabyte that stays takes about a millisecond. The more there are, the longer the pause, and the less some garbage matters.
-    // Loose objects are visited twice to find them, and twice to mark them.
-    const megabytes = 1 + (visited + 4 * loose + lastingWeight) / 1e6;
-    paidAt = nanoseconds() + 1e6 * megabytes * (10 + megabytes);
-  }
-  /** Signs that the heap grows for other reasons: wrappers were dropped on the way, or collecting it has freed little. */
-  let doubts = 0;
-  /** About the bytes of the engine and the tables, after the last collection that was full there, and the last that was full in both heaps. */
-  let [afterFull, afterWhole] = [0, 0];
-  /** A full collection of the engine alone has freed little, so this many are full in both. */
-  let wholesLeft = 0;
-  let [youngTime, jointLimit] = [0, 0];
-  const jointSize = () => binding.survivingSize() + lastingWeight / 4;
-  /** See joint.h. Returns the weight at which to do this again. */
-  function relieveJointly(atOnce) {
-    if (isSweepNext && !atOnce) return ((isSweepNext = false), binding.sweep(), jointLimit);
-    const [start, before, work] = [binding.threadTime(), jointSize(), binding.markingWork()];
-    if (!jointLimit) afterFull = afterWhole = binding.survivingSize();
-    const takesWhole = wholesLeft > 0 || afterFull + 8 * (afterFull - afterWhole) > work;
-    // The engine's own collections make wrappers old.
-    const hasOldWrappers = lastingWeight > 6 * afterFull + work / 4;
-    const isFull = atOnce || hasOldWrappers || before > 1.5 * afterFull + ALLOWANCE + (takesWhole ? work / 16 : 0);
-    const isWhole = atOnce || (isFull && takesWhole);
-    request(Op.JOINT, atOnce ? Joint.EXACT : isWhole ? Joint.FULL : Joint.YOUNG);
-    const looseBytes = binding.collectJointly(isFull, atOnce);
-    if (atOnce) binding.sweep();
-    const heapBytes = 32768 * request(Op.JOINT, Joint.END);
-    // The next limit of the static heap must not count what has been let go of.
-    if (atOnce) request(Op.SWEEP, 8 * looseBytes > heapBytes);
-    [lastingWeight, fullLimit, isSweepNext] = [weight(), ALLOWANCE, isFull && !atOnce];
-    const after = jointSize();
-    if (isWhole) ((afterWhole = after), wholesLeft--);
-    else if (isFull && 4 * (before - after) < before - afterFull) wholesLeft = 8;
-    if (isFull) afterFull = after;
-    // Even a young collection reads each weak table, and all of a dictionary that has changed. A single slow one must not raise the peak.
-    // Waiting for a processor does not count, or on a busy machine each would make the next one longer.
-    const took = isFull ? youngTime : binding.threadTime() - start;
-    const allowance = ALLOWANCE / 2 + lastingWeight / 8 + (took < youngTime ? took : youngTime) / 3;
-    youngTime = took;
-    binding.allowScripts(2 * allowance);
-    jointLimit = lastingWeight + allowance;
-    return isSweepNext ? lastingWeight + ALLOWANCE / 32 : jointLimit;
-  }
-  /** Returns the weight at which to do this again. */
-  function relieve(hasHeapGrown) {
-    // The limit is 0 if the program has asked for it.
-    if (keepsWrappers()) return relieveJointly(hasHeapGrown || !fullLimit);
-    const [pagesBefore, before] = [request(Op.SWEEP), weight()];
-    // A single new weak key may be why it has grown, and only `collectBoth` takes one that has survived a collection.
-    const mayHaveKeys = hasHeapGrown && binding.anchorTied();
-    const hasKeys = mayHaveKeys && before !== lastingWeight;
-    if (!mayHaveKeys) collect(hasHeapGrown);
-    const pages = request(Op.SWEEP);
-    // Each of the collections to come would mark all of a large heap.
-    if (!hasHeapGrown && fullLimit && weight() > fullLimit && binding.markingWork() > LONG_MARKING) {
-      (binding.watchSources(copyIds, originals, times, decorations), binding.keepWrappers());
-      return ((isSweepNext = false), relieveJointly(false));
-    }
-    // A few dozen new objects in the tables may be why the heap has grown.
-    // A heavy one that has gone since the last time would hide thousands.
-    const mayHideSome = hasHeapGrown && weight() < lastingWeight - ALLOWANCE / 128;
-    if (hasKeys || mayHideSome || weight() > (hasHeapGrown ? lastingWeight + ALLOWANCE / 128 : fullLimit)) {
-      collectBoth(true);
-    } else if (hasHeapGrown && 8 * pages > 5 * pagesBefore && weight() < before - ALLOWANCE / 128) {
-      // Otherwise the cycles that wrappers have held would count for the next limit.
-      doubts = doubts > 1 || request(Op.SWEEP, true) ? 0 : 2;
-    }
-    if (!hasHeapGrown) doubts++;
-    return 1.25 * weight() + ALLOWANCE;
-  }
-  const EARLY_ALLOWANCE = 3 << 19;
-  const SMALL_HEAPS = 64 << 20;
-  /** About ten milliseconds. */
-  const LONG_MARKING = 24 << 20;
-  let reliefLimit = ALLOWANCE;
-  let lastWait = 0;
-  /** The last young collection has left enough for a full one. */
-  let isFullNext = false;
-  /** The last full collection has not swept the engine's heap. */
-  let isSweepNext = false;
-  /** Whether half of what the tables have gained outlasts a sweep, or in large heaps any of it. Without cycles, the handles go. */
-  function sweepsLittle(sizeOfHeaps) {
-    const before = weight();
-    return (request(Op.SWEEP), (sizeOfHeaps < SMALL_HEAPS ? 2 : 1) * (before - weight()) < before - lastingWeight);
-  }
-  /** Small heaps are collected together long before `relieve` would. By then, most of both would be garbage that the other one holds. */
-  function pace(hasHeapGrown, sizeOfHeaps, haveSurvivorsGrown) {
-    beforeCollection();
-    // See relieve_both in static_tier/pressure.h.
-    if (sizeOfHeaps === undefined)
-      return (request(Op.SWEEP), (fullLimit = 0), keepsWrappers() ? relieveJointly(true) : collectBoth(true));
-    if (keepsWrappers()) return haveSurvivorsGrown && !hasHeapGrown ? jointLimit || reliefLimit : relieve(hasHeapGrown);
-    // The heap of the engine may be held by a few light cycles.
-    if (haveSurvivorsGrown && !keepsWrappers() && sweepsLittle(sizeOfHeaps)) {
-      (collectBoth(true, true), (isFullNext = isSweepNext = false));
-      return lastingWeight + EARLY_ALLOWANCE;
-    }
-    if (isSweepNext) {
-      ((isSweepNext = false), binding.sweep());
-      if (!hasHeapGrown) return lastingWeight + EARLY_ALLOWANCE;
-    }
-    // Once garbage has made the heaps large, they would stay so without early collections.
-    const mayBeEarly = isEager && !keepsWrappers() && sizeOfHeaps < (tracedSize < SMALL_HEAPS ? 4 : 1) * SMALL_HEAPS;
-    const start = nanoseconds();
-    if (mayBeEarly && !hasHeapGrown && (isFullNext || start > paidAt)) {
-      // Without cycles, this is enough.
-      if (!isFullNext) {
-        collect(false);
-        // Even that reads each weak table of the engine, and all of an array or a Map that has changed. Half a millisecond is usual.
-        const wait = 16 * (nanoseconds() - start - 5e5);
-        // A single slow one, such as the first, must not raise the peak.
-        paidAt = start + (wait < lastWait ? wait : lastWait);
-        lastWait = wait < 1e8 ? wait : 1e8;
-        request(Op.SWEEP);
-      }
-      const [before, growth] = [weight(), weight() - lastingWeight];
-      const isDue = growth > (EARLY_ALLOWANCE / 2) * 2 ** misses || before > fullLimit;
-      // The program goes on a little between the steps, so that nobody waits for all of them. That must not make the heaps large.
-      isFullNext = isDue && !isFullNext && sizeOfHeaps < SMALL_HEAPS / 2;
-      if (isDue && !isFullNext) {
-        (collectBoth(false), (isSweepNext = true));
-        misses = before - weight() < growth / 4 ? misses + 1 : 0;
-      }
-      reliefLimit = 1.25 * weight() + ALLOWANCE;
-      return weight() + EARLY_ALLOWANCE / (isFullNext || isSweepNext ? 8 : 1);
-    }
-    if (hasHeapGrown || weight() > reliefLimit) reliefLimit = relieve(hasHeapGrown);
-    const next = weight() + EARLY_ALLOWANCE / 4;
-    return mayBeEarly && next < reliefLimit ? next : reliefLimit;
-  }
   let eachTick;
   /** For how many ticks in a row a database of the engine has had a lock, and after how many to collect fully. */
   let [lockedTicks, lockedLimit] = [0, 2];
@@ -813,11 +583,11 @@ function bridge(roots, units, open) {
     tick(hasLock) {
       eachTick?.();
       if (!hasLock) return void ((lockedTicks = 0), (lockedLimit = 2));
-      beforeCollection();
       request(Op.SWEEP);
       if (++lockedTicks < lockedLimit || nanoseconds() < paidAt) return;
       lockedLimit = lockedTicks + (lockedTicks < 64 ? lockedTicks : 64);
-      (collectBoth(true), collect(true));
+      const start = nanoseconds();
+      (collect(), (paidAt = start + 20 * (nanoseconds() - start)));
     },
   };
   const isTooLong = x => typeof x === "string" && x.length >= 2 ** 19 && binding.isTooLong(x);
@@ -985,6 +755,8 @@ function bridge(roots, units, open) {
       // An export in a cycle passes for a getter while it is undefined, and the target may have it as data by then.
       if (!Reflect.defineProperty(target, key, d) && flags & 8)
         Reflect.defineProperty(target, key, { __proto__: null, value: undefined });
+      // The target of a new wrapper would not.
+      if (flags === EXPORT_FLAGS) binding.anchorWrapper(this.proxy);
       return Reflect.getOwnPropertyDescriptor(target, key);
     }
     has(target, key) {
@@ -2546,7 +2318,7 @@ function bridge(roots, units, open) {
   const QUESTIONS = {
     "this use of Intl": (setup, kind, name, x) =>
       callOriginal(kind === "Date" ? new Date(x) : x, name, fromSetup(setup)),
-    "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b).toString(16),
+    "arithmetic on a BigInt": (op, a, b) => OPERATORS[op](a, b),
     "encoding text": (text, from, to) => Buffer.from(text, from).toString(to),
     "this input to a host API": (module, name, ...args) => callOriginal(MODULES[module](), name, args),
     "this access to a Buffer": (length, name, ...args) => Buffer.allocUnsafe(length)[name](...args),
@@ -2555,7 +2327,7 @@ function bridge(roots, units, open) {
     "making a date": (how, ...args) => (how === "new" ? +new Date(...args) : callOriginal(Date, how, args)),
     "this method of a date": (time, name, ...args) =>
       callOriginal(new Date(time), name, name.startsWith("toLocale") && isInLaterZone(name) ? [[]] : args),
-    "converting to a BigInt": x => BigInt(x).toString(16),
+    "converting to a BigInt": x => BigInt(x),
     "this method of a primitive": (x, name, ...args) => x[name](...args),
     "a format string in console.log": (fd, ...items) => callOriginal(console, fd === 1 ? "log" : "error", items),
     "this pattern"(source, flags, text, lastIndex) {
@@ -2672,7 +2444,7 @@ function bridge(roots, units, open) {
     call(f, self, ...args) {
       if (GIVERS.has(f)) return give(f, Reflect.apply(f, self, args));
       if (READERS.has(f)) return callReader(f, self, args);
-      if (finisher && f === finisher && args[0]) (beforeCollection(), (fullLimit = 0), relieve(false));
+      if (finisher && f === finisher && args[0]) collect();
       return knowsStatements && BINDERS.has(f) ? Reflect.apply(f, self, args) : call(f, self, ...args);
     },
     read: open
@@ -3376,7 +3148,7 @@ function bridge(roots, units, open) {
             },
           });
       },
-      collect: () => void (beforeCollection(), (fullLimit = 0), relieve(false)),
+      collect,
       weaken: o => WeakRef.prototype.deref.bind(new WeakRef(o)),
       makeError: binding.makeError,
       native: nativeAt,
@@ -3814,7 +3586,11 @@ function bridge(roots, units, open) {
   function answer(name, ...values) {
     if (isTracing) trace(name, values);
     try {
-      return `${QUESTIONS[name](...values)}`;
+      const reply = QUESTIONS[name](...values);
+      // That arrives as the string of its words.
+      return typeof reply === "bigint" && (name === "arithmetic on a BigInt" || name === "converting to a BigInt")
+        ? reply
+        : `${reply}`;
     } catch (error) {
       throw `${error.name}${Object.hasOwn(error, "code") ? "!" : ""} ${error.code ?? ""} ${error.message}`;
     }
@@ -3843,13 +3619,13 @@ function bridge(roots, units, open) {
   const traps = Object.defineProperties(structuredClone({}), Object.getOwnPropertyDescriptors(Wrapper.prototype));
   // No lookup is cached that gets as far as the guard, where the traps move. So these have other names too, and fields have defaults.
   [traps.getPrototypeOf, traps.getOwnPropertyDescriptor] = [traps.parent, traps.describe];
-  traps.isClosure = traps.closed = traps.edges = traps.shell = traps.trace = undefined;
+  traps.isClosure = traps.closed = traps.shell = traps.trace = undefined;
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
-  binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow, pace,
+  binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, open ? EARLY_ALLOWANCE : ALLOWANCE, isTracing);
-  if (open) binding.watchSources(copyIds, originals, times, decorations);
+    SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+  binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());
   /** What the entry awaits. */

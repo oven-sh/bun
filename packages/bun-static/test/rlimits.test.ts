@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 import { hasTier } from "./tier";
 
 const PROGRAM = `
@@ -266,27 +267,34 @@ test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
     expect(await within(cwd, "-v", megabytes)).toEqual(prints(true));
 });
 
-test.skipIf(!hasTier || isASAN).each(["inference", "parts"])("a crowd waits for room, --without %s", async without => {
-  using cwd = await build(
-    `async function fetch(request) {
+test.skipIf(!hasTier || isASAN).each(["inference", "parts"])(
+  "each crowd gets the room of the last, --without %s",
+  async without => {
+    using cwd = await build(
+      `async function fetch(request) {
       const list = await request.json();
       return await new Promise(resolve => setTimeout(resolve, 300)), new Response(String(list.length));
     }
     console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
-    "--without=" + without,
-  );
-  await using server = Bun.spawn(["sh", "-c", "ulimit -v 700000 && exec ./main"], { cwd: String(cwd), env: bunEnv });
-  const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
-  const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
-  const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
-  expect(new Set(await Promise.all(Array.from({ length: 250 }, ask)))).toEqual(new Set(["3000"]));
-});
+      "--without=" + without,
+    );
+    await using server = Bun.spawn(["sh", "-c", "ulimit -v 700000 && exec ./main"], { cwd: String(cwd), env: bunEnv });
+    const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+    const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
+    const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
+    for (let n = 0; n < 5; n++)
+      expect(new Set(await Promise.all(Array.from({ length: 50 }, ask)))).toEqual(new Set(["3000"]));
+  },
+);
 
-test.skipIf(!hasTier || isASAN)("a server that has filled its heap has room to search for cycles", async () => {
+test.skipIf(!hasTier || isASAN)("a server has room to search for cycles until a full heap ends it", async () => {
   using cwd = await build(
     `const kept = [];
+    let chain = null;
     function fetch({ url }) {
       if (url.endsWith("/count")) return new Response(String(kept.length > 600));
+      while (url.endsWith("/fill")) chain = { next: chain };
+      if (url.endsWith("/chain")) return new Response(String(chain?.next));
       const rows = [];
       for (let id = 0; id < 4000; id++) {
         const row = [];
@@ -299,13 +307,20 @@ test.skipIf(!hasTier || isASAN)("a server that has filled its heap has room to s
     "--without=parts",
   );
   const cmd = ["sh", "-c", "ulimit -d 2400000 && exec ./main"];
-  await using server = Bun.spawn(cmd, { cwd: String(cwd), env: bunEnv, stderr: "ignore" });
+  await using server = spawnWatched(cmd, String(cwd), bunEnv);
   const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
   // A GET would be sent again after a reset.
   const ask = (path: string) =>
     fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
-  for (let n = 0; n < 2000 && (await ask("")) === "kept";) n++;
+  let n = 0;
+  while (n < 2000 && !server.shortages() && (await ask("")) === "kept") n++;
   expect(await ask("count")).toBe("true");
+  while (n < 2000 && (await ask("")) === "kept") n++;
+  expect(n).toBeLessThan(2000);
+  // If it is an array that has found no room, that has only thrown.
+  await ask("fill");
+  expect(server.errors()).toContain("fatal: out of memory");
+  expect(await server.exited).toBe(70);
 });
 
 test.skipIf(!hasTier || isASAN)("under a distant limit, the search for cycles is as frugal as ever", async () => {

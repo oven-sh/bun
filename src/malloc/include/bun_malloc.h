@@ -56,6 +56,8 @@ void mi_option_set_default(mi_option_t option, long value);
 void mi_on_thread_idle(void) BUN_MALLOC_NOEXCEPT;
 bool mi_on_thread_idle_start(void) BUN_MALLOC_NOEXCEPT;
 void mi_on_thread_idle_end(void) BUN_MALLOC_NOEXCEPT;
+void mi_grant_credit(size_t bytes) BUN_MALLOC_NOEXCEPT;
+void mi_set_gate(void (*const* keeper)(size_t)) BUN_MALLOC_NOEXCEPT;
 bool mi_os_has_overcommit(void) BUN_MALLOC_NOEXCEPT;
 void mi_let_exclusive_arenas_fail(bool (*const* on_low_memory)(void)) BUN_MALLOC_NOEXCEPT;
 

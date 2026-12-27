@@ -37,12 +37,19 @@ export class Storage {
   takers = new Set<RegInstr>();
   /** By the id of a block, a bit for each box that it drops. */
   drops = new Map<number, number>();
+  /** The lines of the slots that a site owns. Each with the first note that a call has while it is in use. */
+  slots: [line: number, site: Site, since: number][] = [];
+  /** The index of each instruction that is emitted, with the notes of its calls. */
+  steps: [index: number, from: number, to: number][] = [];
+  /** The indices of the instructions that stretches lead to. */
+  exits: number[] = [];
   #repeated?: Set<Block>;
 
   /** The blocks are in reverse postorder. */
   constructor(
     public blocks: Block[],
     public sites: Map<number, Site>,
+    public firstNote = 0,
   ) {
     for (const { box } of sites.values())
       for (const id of box?.drops ?? []) this.drops.set(id, this.drops.get(id)! | (1 << box!.slot));
@@ -50,6 +57,19 @@ export class Storage {
   siteOf(i: RegInstr) {
     const site = this.sites.get(i.dst);
     return site?.index === (i as IrInstr).index ? site : undefined;
+  }
+  /** The bounds of the ranges of notes in which a slot is in use. Those of this copy end at "end". See AOTStaticCode.h. */
+  lifetimeOf({ needed, index: maker }: Site, since: number, end: number) {
+    const bounds = [this.firstNote];
+    for (let [index, from, to] of this.steps) {
+      if (index === maker && from < since && since <= to) to = since;
+      else if (needed!.some(([first, last]) => !(index < first || index >= last))) continue;
+      bounds.at(-1) === from ? (bounds[bounds.length - 1] = to) : bounds.push(from, to);
+    }
+    return [...bounds, end];
+  }
+  isNeededAtExit({ needed, index: maker }: Site) {
+    return this.exits.some(exit => exit !== maker && needed?.some(([first, last]) => first <= exit && exit < last));
   }
   /** It errs on the side of yes. */
   isRepeated(b: Block) {

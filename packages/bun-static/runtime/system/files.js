@@ -323,7 +323,8 @@ function deliverFirst(reply) {
 const deliver = (callback, reply) =>
   $prelude.soon(answered++ ? callback : ((firstCallback = callback), deliverFirst), reply);
 const listOf = (name, reply) => (typeof reply === "number" ? [name, "", "", reply] : reply);
-/** Calls back with the reply, in a later turn. */
+const ignore = () => {};
+/** Calls back with the reply. That is in a later turn, unless the call is prompt and needs no thread. */
 function request(name, call, callback) {
   // A thread would hardly get there before what a FileSink has kept.
   $flushFileSinks?.();
@@ -338,6 +339,8 @@ function request(name, call, callback) {
     (answered + pending > 1 ? BESIDE_OTHERS : 0) |
     (!areInline && isAmongMany() ? AMONG_MANY : 0);
   const reply = !follows && $sys.fileTry(use | news, name, file, other, a, b, c, d);
+  // The task still ends the burst.
+  if (reply && call.isPrompt) return (deliver(ignore), queueMicrotask(() => callback(reply)));
   if (reply) return deliver(callback, reply);
   let changes;
   function finish(reply) {

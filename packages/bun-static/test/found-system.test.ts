@@ -36,6 +36,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     ["promise-order-closed.js", ["--without", "system"]],
     ["slow-peers.js", ["--without", "inference"]],
     ["added-names.js", ["--without", "inference"]],
+    ["established.js", ["--without", "inference"]],
     ["descriptors.js", ["--without", "inference"]],
     ["native-environment.js", ["--without", "inference"]],
     ["native-environment.js", ["--without", "parts"]],
@@ -54,8 +55,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     for (const name of (await run(bunExe(), source)).stdout.trim().split(",")) {
       const expected = await run(bunExe(), source, name);
       expect({ name, ...expected }).toEqual({ name, stdout: expect.stringMatching(/./), stderr: "", exitCode: 0 });
-      // Its connections alone take a fifth of the room that it leaves, and such growth costs clients.
-      const setting = name === "moreThanTheHeapHolds" ? [...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1"] : [];
+      const setting = name === "moreThanTheHeapHolds" ? FILLABLE : [];
       expect({ name, ...(await run(...setting, output, name)) }).toEqual({ name, ...expected });
     }
   });
@@ -212,18 +212,19 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     });
   });
 
-  test.skipIf(isASAN)("a server outlasts clients that need more than the heap holds", async () => {
+  test.skipIf(isASAN)("a server keeps clients that need much, and those of a heap that is nearly full", async () => {
     using directory = tempDir("bun-static-found", {});
     const [source, output] = [join(import.meta.dir, "found/system/overload.js"), `${directory}/main`];
     const built = await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--without=inference");
     expect(built).toMatchObject({ exitCode: 0 });
     for (const name of (await run(output)).stdout.trim().split(","))
-      expect({ name, ...(await run(...FILLABLE, output, name)) }).toEqual({
+      expect({
+        name,
+        ...(await run(...(/steady|gaps|others|unframed/.test(name) ? FILLABLE : []), output, name)),
+      }).toEqual({
         name,
         stdout: "goes on\n",
-        stderr: /steady|gaps|unanswered/.test(name)
-          ? ""
-          : expect.stringMatching(/^(warn: the (heap|memory) is nearly full.*\n)*$/),
+        stderr: "",
         exitCode: 0,
       });
   });
@@ -244,7 +245,7 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     const names = ["response", "output", "unreadOutput"];
     const stdout = names.map(name => `${name} RangeError\n`).join("");
     expect(await run(output, "output")).toEqual({ stdout: "output RangeError\n", stderr: "", exitCode: 0 });
-    expect(await run(...FILLABLE, "BUN_STATIC_KEEP_CLIENTS=1", output, ...names)).toEqual({
+    expect(await run(...FILLABLE, output, ...names)).toEqual({
       stdout,
       stderr: "",
       exitCode: 0,

@@ -217,7 +217,9 @@ try { if (process.argv[2]) deep(0); } catch (e) { console.log(e.name); }`;
       (await build(source, "perf.map", ...flags))
         .match(/\w+(?= f\d+@)/g)!
         .reduce((sum, size) => sum + parseInt(size, 16), 0);
-    expect(await sizeOf()).toBeLessThan(0.85 * (await sizeOf("--without", "leads")));
+    // With the floor, most of the code is fast paths.
+    expect(await sizeOf()).toBeLessThan(0.95 * (await sizeOf("--without", "leads")));
+    expect(await sizeOf("--without", "floor")).toBeLessThan(0.85 * (await sizeOf("--without", "floor,leads")));
   });
 
   test("have columns that overlap", async () => {

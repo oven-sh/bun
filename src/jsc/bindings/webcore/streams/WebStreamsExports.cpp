@@ -227,6 +227,7 @@ static constexpr uint8_t HasController = 1 << 5;
 static constexpr uint8_t Failing = 1 << 6;
 static constexpr uint8_t Idle = 1 << 7;
 static constexpr uint16_t Full = 1 << 8;
+static constexpr uint16_t ReadWhole = 1 << 9;
 }
 // Any more chunks wait in the static queue, where they take far less memory.
 static constexpr size_t maxChunksOfStaticSource = 256;
@@ -248,7 +249,7 @@ extern "C" uint16_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStr
         controller->m_started = true;
         controller->m_pulling = false;
         controller->m_pullAgain = false;
-        return flags | HasController | (shouldCallPull(controller) ? WantsMore : 0) | (controller->m_queue.size() >= maxChunksOfStaticSource ? Full : 0);
+        return flags | HasController | (shouldCallPull(controller) ? WantsMore : 0) | (controller->m_queue.size() >= maxChunksOfStaticSource ? Full : 0) | (stream->m_isReadWhole ? ReadWhole : 0);
     };
     if (stream->m_controllerKind == ControllerKind::Default)
         return poll(uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get()), readableStreamDefaultControllerShouldCallPull);

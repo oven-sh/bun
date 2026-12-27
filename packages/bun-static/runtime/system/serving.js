@@ -7,6 +7,8 @@ const { tag } = require("./interfaces");
 // prettier-ignore
 const [REQUEST, DRAINED, DATE, DATA, WRITABLE, ENDED, ABORTED, TIMEOUT, WATCH, OPEN, MESSAGE, PING, PONG, CLOSE, CORKED] =
   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+/** Of beforeInputOfPoll in StaticLoop.cpp. */
+const SHORT_OF_MEMORY = -1;
 
 /** The listeners, exchanges and peers that can get an event, by their native numbers. Routes have negative ones. */
 const receivers = new Map();
@@ -16,8 +18,6 @@ const pipes = new Map();
 const unflushed = new Set();
 /** Whether nothing of the program is below the native code on the stack, so that an event is a turn of its own. */
 let isAtTop = false;
-/** At the start of the tick, which goes on accepting before it would notice a reset. */
-let sheddings = 0;
 let isFlushDue = false;
 let hasWarned = false;
 let corked;
@@ -37,10 +37,10 @@ function onEvent(event, id, a, b, c, d, e, f, g, h) {
   if (event === WATCH) return watchPipe(id, a);
   if (event === CORKED) return corked();
   if (event === DATE) return parseDate(a);
+  if (event === SHORT_OF_MEMORY) return $prelude.beforeInput();
   const outer = $sys.context();
-  const isOverloaded = isAtTop && $prelude.shedLoad() !== sheddings;
   try {
-    if (event === REQUEST) receivers.get(a).receive(id, b, c, d, e, f, g, h, isAtTop, isOverloaded);
+    if (event === REQUEST) receivers.get(a).receive(id, b, c, d, e, f, g, h, isAtTop);
     else deliver(event, receivers.get(id), a, b);
   } catch (error) {
     $prelude.report(error);
@@ -106,10 +106,7 @@ function start() {
   const timer = $sys.serverLoop();
   if (!(timer >= 0)) return false;
   // A tick serves every socket that is ready, so timers and immediates come before the next.
-  const tick = isDue => {
-    sheddings = $prelude.shedLoad();
-    (call($sys.serverTick, [isDue], true), (watch.turns = Infinity));
-  };
+  const tick = isDue => (call($sys.serverTick, [isDue], true), (watch.turns = Infinity));
   const watch = new Watch(timer, tick).inBackground();
   ((watch.context = undefined), watch.want(READABLE));
   const { uncork } = $prelude.hooks;

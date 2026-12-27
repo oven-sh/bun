@@ -827,7 +827,7 @@ static P wasm_signature(u32 id) {
 }
 static V wasm_new_function(P record, u32 index, u32 type) {
   Row row = row_of(record, index, type);
-  return closure_of(parts.wasm_export, P_V(record), row.index + AS_NUMBER, (V)row.block + AS_NUMBER, (V)row.code + AS_NUMBER, (V)row.type + AS_NUMBER);
+  return new_closure(parts.wasm_export, 5, with(P_V(record), row.index + AS_NUMBER, (V)row.block + AS_NUMBER, (V)row.code + AS_NUMBER, (V)row.type + AS_NUMBER));
 }
 }
 }

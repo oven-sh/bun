@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { Duplex } from "node:stream";
 import { connect as connectTLS } from "node:tls";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 const hasDescriptors = hasTier && !(+Bun.spawnSync(["sh", "-c", "ulimit -Hn"]).stdout.toString() < 20000);
@@ -76,8 +77,8 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
-  async function start(kind: string, env: object = { BUN_STATIC_MEMORY_MB: "400" }) {
-    const proc = Bun.spawn(["./server", kind], { cwd: String(directory), env: { ...bunEnv, ...env } });
+  async function start(kind: string, env: object = { BUN_STATIC_MEMORY_MB: "400" }, program = ["./server"]) {
+    const proc = spawnWatched([...program, kind], String(directory), { ...bunEnv, ...env });
     const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
     const connect = () => net.connect({ port, host: "127.0.0.1", noDelay: true }).on("error", () => {});
     async function askOn(socket: net.Socket, path: string) {
@@ -94,21 +95,27 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     async function fill(size: number) {
       for (const step of [100, 200, 280, 335, size]) await ask("/fill/" + step);
     }
-    return { proc, connect, wrap, ask, askByQuic, fill, [Symbol.dispose]: () => proc.kill(9) };
+    const idle: net.Socket[] = [];
+    async function crowd(count: number) {
+      while (idle.length < count)
+        (await times(300, () => once((idle[idle.length] = connect()), "connect")), await ask("/"));
+    }
+    function stop() {
+      // Without a reset, a firewall remembers them for minutes, and lets nobody connect once its table is full.
+      for (const socket of idle) socket.resetAndDestroy();
+      proc.kill(9);
+    }
+    return { proc, connect, wrap, ask, askByQuic, fill, crowd, [Symbol.dispose]: stop };
   }
 
   describe.each(["http2", "serve"])("HTTP/2 of %s", kind => {
-    test(
-      kind === "serve" ? "goes on with a client that keeps up" : "lets requests wait",
-      async () => {
-        using server = await start(kind);
-        await server.fill(370);
-        expect(await waits(() => server.ask("/"))).toBe(kind !== "serve");
-      },
-      60_000,
-    );
+    test("lets no request wait", async () => {
+      using server = await start(kind);
+      await server.fill(370);
+      expect(await waits(() => server.ask("/"))).toBe(false);
+    }, 60_000);
     test.each([1, 4])(
-      "lets an upload wait, with %d of 4 frames to come",
+      "lets no upload wait, with %d of 4 frames to come",
       async left => {
         using server = await start(kind);
         const socket = server.connect();
@@ -117,11 +124,11 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         const frames = [0, 0, 0, 1].map(flags => frame(DATA, flags, id, Array(12000).fill(1)));
         await (socket.write(Buffer.concat(frames.slice(0, -left))), client.ask("/"));
         await server.fill(370);
-        expect(await waits(() => (socket.write(Buffer.concat(frames.slice(-left))), client.until(id, 1)))).toBe(true);
+        expect(await waits(() => (socket.write(Buffer.concat(frames.slice(-left))), client.until(id, 1)))).toBe(false);
       },
       60_000,
     );
-    test("lets an answer go on during a pause, but not what its client asks for next", async () => {
+    test("lets an answer go on, and what its client asks for next", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);
       const id = client.send("/bytes/1");
@@ -134,16 +141,16 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
         expect(await waits(download)).toBe(false);
         for (let n = 0; n < 2; n++) await client.ask("/");
       }
-      expect(await waits(askForMore)).toBe(true);
+      expect(await waits(askForMore)).toBe(false);
     }, 60_000);
-    test("takes a message on an open stream for a further request", async () => {
+    test("takes a message on an open stream at once", async () => {
       using server = await start(kind);
       const socket = server.connect();
       const client = sessionOn(socket, 1000);
       const id = client.send("/whole/post");
       await client.until(client.send("/bytes/1"), 1000);
       await server.fill(370);
-      expect(await waits(() => (socket.write(frame(DATA, 1, id, [1])), client.until(id, 1)))).toBe(true);
+      expect(await waits(() => (socket.write(frame(DATA, 1, id, [1])), client.until(id, 1)))).toBe(false);
     }, 60_000);
     async function startBehind(env?: object, filled = 370) {
       const server = await start(kind, env);
@@ -165,7 +172,7 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       }
       return { ...server, below, socket, client, answers, keepAsking, countBegun };
     }
-    test("lets windows overtake the requests that wait", async () => {
+    test("takes windows and requests as they come", async () => {
       using server = await startBehind();
       expect(await waits(server.keepAsking)).toBe(false);
       const answers = await Promise.all(server.answers.map(id => server.client.until(id, 1)));
@@ -195,8 +202,10 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     );
     test("lets one of them close a connection that has been reset", async () => {
       using server = await startBehind();
-      await (server.client.send("/close"), server.keepAsking());
+      (server.proc.kill("SIGSTOP"), server.client.send("/close"));
+      await new Promise(resolve => server.socket.write("", resolve));
       await once(server.socket.resetAndDestroy(), "close");
+      server.proc.kill("SIGCONT");
       expect(await Promise.race([server.ask("/").then(() => "answer"), server.proc.exited])).toBe("answer");
     }, 60_000);
     test("runs the jobs of each before the next, also after a reset", async () => {
@@ -205,59 +214,54 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       await once(server.socket.resetAndDestroy(), "close");
       expect(await server.ask("/overlaps")).toBe(0);
     }, 60_000);
-    test("does not begin all at once what has piled up in a pause", async () => {
+    test("begins all the requests of one read at once", async () => {
       using server = await startBehind();
-      expect(await server.client.ask(...Array(60).fill("/together"))).toBeLessThan(30);
+      expect(await server.client.ask(...Array(60).fill("/together"))).toBe(60);
     }, 60_000);
-    test("does not pace requests that are soon answered and take little", async () => {
+    test("does not pace requests", async () => {
       using server = await startBehind(undefined, 360);
       await server.client.ask("/");
       const before = performance.now();
       for (let n = 0; n < 50; n++) await server.client.ask(...Array(30).fill("/"));
-      // At the pace, they take two seconds.
       expect(performance.now() - before).toBeLessThan(1600);
     }, 60_000);
-    test("takes only as many requests of one read as there is room for", async () => {
+    test("frees garbage for the requests of one read", async () => {
       using server = await start(kind);
       const client = sessionOn(server.connect(), 1000);
       for (const size of [100, 200, 280]) await server.ask("/fill/" + size);
+      await server.ask("/drop");
       for (let id = 1, last = client.send(...Array(90).fill("/bytes/2")); id <= last; id += 2) {
         await client.until(id, 1000);
         await (client.allow(id, 2 * MB), client.until(id, 2 * MB));
       }
       expect(await server.ask("/peak")).toBeLessThanOrEqual(400);
     }, 60_000);
-    test("does not let each of many clients ask for more", async () => {
+    test("lets each of many clients ask for more", async () => {
       using server = await start(kind);
       const clients = await times(8, () => sessionOn(server.connect(), 1000));
       for (const client of clients) await client.until(client.send("/bytes/1"), 1000);
       await server.fill(370);
-      expect(await waits(() => Promise.all(clients.map(client => client.ask("/keep/2"))))).toBe(true);
+      expect(await waits(() => Promise.all(clients.map(client => client.ask("/keep/2"))))).toBe(false);
     }, 60_000);
   });
-  test.each([
-    ["nothing", false],
-    ["a request of a session", true],
-    ["an answer that is not read", true],
-    ["a request of HTTP/1", true],
-  ])(
-    "with %s under way, a new client of Bun.serve waits: %p",
-    async (what, expected) => {
+  test.each(["nothing", "a request of a session", "an answer that is not read", "a request of HTTP/1"])(
+    "with %s under way, a new client of Bun.serve does not wait",
+    async what => {
       using server = await start("serve");
       const [session, socket] = [sessionOn(server.connect(), 1000), server.connect()];
       const next = what.includes("HTTP/1") ? "PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\n\r\n" : "";
       await (socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n" + next), once(socket, "data"));
       await session.ask(what.includes("session") ? "/whole/post" : what.includes("answer") ? "/bytes/1" : "/", "/");
       await server.fill(370);
-      expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(expected);
+      expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(false);
     },
     60_000,
   );
-  test("it also waits if the one before it has left much behind", async () => {
+  test("nor does it if the one before it has left much behind", async () => {
     using server = await start("serve");
     await server.fill(360);
     await sessionOn(server.connect(), 1000).ask("/fill/380");
-    expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(true);
+    expect(await waits(() => sessionOn(server.connect(), 1000).ask("/"))).toBe(false);
   }, 60_000);
 
   test("node:http2 frees what it has sent of an answer", async () => {
@@ -353,8 +357,8 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     expect(await proc.stdout.text()).toBe("120 true\n");
   }, 60_000);
 
-  test("uploads that break together are not in memory together", async () => {
-    using server = await start("http");
+  async function peakOfBrokenUploads(program?: string[]) {
+    using server = await start("http", undefined, program);
     const sockets = await times(400, server.connect);
     for (const socket of sockets) socket.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 99999\r\n\r\n");
     while ((await server.ask("/open")) < sockets.length);
@@ -364,7 +368,13 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     await Promise.all(sockets.map(socket => once(socket.resetAndDestroy(), "close")));
     server.proc.kill("SIGCONT");
     while (await server.ask("/open"));
-    expect(await server.ask("/peak")).toBeLessThanOrEqual(400);
+    return await server.ask("/peak");
+  }
+  test("uploads that break together are only in memory together where they are in Bun", async () => {
+    // The engine's node:http, which is Bun's, closes none of them before the end of the turn.
+    const plain = [bunExe(), join(import.meta.dir, "scarcity/crowds.mjs")];
+    const most = without === "inference" ? 400 : await peakOfBrokenUploads(plain);
+    expect(await peakOfBrokenUploads()).toBeLessThanOrEqual(most);
   }, 60_000);
   test.skipIf(!hasDescriptors)(
     "thousands of those cost little more than with enough memory",
@@ -413,19 +423,30 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
       [300, false],
       [15000, true],
     ])(
-      "what the kernel has for %d connections makes clients wait: %p",
+      "what the kernel has for %d connections makes memory short: %p",
       async (count, expected) => {
         using root = tempDir("bun-static-group", groups[name]);
         using server = await start("http", { LD_PRELOAD: "./group.so", ROOT: String(root) });
-        for (let n = 0; n < count; n += 300)
-          (await times(300, () => once(server.connect(), "connect")), await server.ask("/"));
+        await server.crowd(count);
         await server.fill(380);
         // The group is read at most every 50 ms.
         await Bun.sleep(70);
         await server.ask("/fill/414");
-        expect(await waits(() => server.ask("/"))).toBe(expected);
+        expect(await waits(() => server.ask("/"))).toBe(false);
+        expect(server.proc.shortages() > 0).toBe(expected);
       },
       60_000,
     );
+    test("it does so however fast they come", async () => {
+      using root = tempDir("bun-static-group", groups[name]);
+      await run("cc", "-shared", "-fPIC", join(import.meta.dir, "scarcity/instant.c"), "-o", "instant.so");
+      using server = await start("http", { LD_PRELOAD: "./group.so ./instant.so", ROOT: String(root) });
+      await server.ask("/fill/100");
+      await server.crowd(15000);
+      await server.fill(380);
+      await server.ask("/fill/414");
+      await server.ask("/");
+      expect(server.proc.shortages()).toBeGreaterThan(0);
+    }, 60_000);
   });
 });

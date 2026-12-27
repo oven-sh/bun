@@ -13,12 +13,17 @@ async function run(cwd: string, ...cmd: string[]) {
   return stdout;
 }
 const FLAGS = { closed: "--without=parts", open: "--without=closed,parts", parts: "--without=inference" };
-type Program = { start?: string; step: string; count: number; end?: string; rules?: string };
+type Program = { start?: string; step: string; count: number; end?: string; rules?: string; size?: string[] };
+const [PEAK, TOUCHED] = [
+  ["status", "VmHWM"],
+  ["smaps_rollup", "Referenced"],
+];
 /** The peak grows by less than that many megabytes, and "sum" and the end are as in Bun. */
-function lasts(title: string, modes: string, most: number, { start = "", step, count, end = "", rules = "" }: Program) {
+function lasts(title: string, modes: string, most: number, program: Program) {
+  const { start = "", step, count, end = "", rules = "", size = PEAK } = program;
   const awaits = step.includes("await");
   const text = `import { readFileSync } from "node:fs";
-    const peak = () => parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10;
+    const peak = () => parseInt(readFileSync("/proc/self/${size[0]}", "utf8").split("${size[1]}:")[1]) >> 10;
     let sum = 0;
     ${start}
     ${awaits ? "async" : ""} function step(n) { ${step} }
@@ -83,13 +88,15 @@ describe.concurrent.skipIf(!hasTier)("cycles through both heaps", () => {
     end: "live.at(-1).list[0], latest[0].text.slice(-9)",
   });
   lasts("after the heap has been large for a while", "open", 55, {
+    // Up to 64 MB of free pages may stay resident, so only those count that are used again.
+    size: TOUCHED,
     start: `import { writeFileSync } from "node:fs";
       const large = [];`,
     step: `const [owner, list] = [new HTMLRewriter(), new Array(1300).fill(n + 0.5)];
       owner.read = () => owner.n + list[0];
       if (n === 2e4) for (let k = 0; k < 800; k++) large.push(new Array(1e4).fill(k + 0.5));
       if (n === 4e4) sum += large.splice(0).length;
-      if (n === 15e4) writeFileSync("/proc/self/clear_refs", "5");
+      if (n === 22e4) writeFileSync("/proc/self/clear_refs", "1");
       if (n % 500 === 0) await new Promise(resolve => void setTimeout(resolve, 4));`,
     count: 25e4,
   });

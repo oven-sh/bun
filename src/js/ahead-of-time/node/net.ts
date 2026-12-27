@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c21eae67f954ce4d29ea459b543f53e9aa504da32e1fba7096dee892de7165b6.
+// Written against that file with the SHA-256 44b31916d0a22c351dba1cf1f433d5090ebcf596131fb9f8a7fce0c25a0cb919.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -653,8 +653,6 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
-// Only in the static tier, which leaves the input of clients unread while memory is short.
-const wasKeptWaiting = $newCppFunction("ObjectBindings.cpp", "jsFunctionWasKeptWaiting", 2);
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -1834,8 +1832,7 @@ function onSocketTLSClose(this: $Node.TLSSocket, hadError: boolean) {
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1056-L1058
-function onHandshakeDeadline(socket: $Node.TLSSocket, timeout: number) {
-  if (wasKeptWaiting(socket._handle?.fd, timeout)) return void socket[khandshakeTimer]?.refresh();
+function onHandshakeDeadline(socket: $Node.TLSSocket) {
   socket[khandshakeTimer] = undefined;
   if (socket.destroyed) return;
   socket._emitTLSError($ERR_TLS_HANDSHAKE_TIMEOUT());
@@ -1862,7 +1859,7 @@ function armHandshakeDeadline(server: $Node.NetServer, socket: $Node.TLSSocket) 
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout! > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.
-  const timer: Timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket, handshakeTimeout!);
+  const timer: Timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket);
   // Node's handshake timer is unref'd: a fully-unref'd server (the
   // graceful-shutdown pattern) must not be held open by a client that
   // stalls mid-handshake.
@@ -3089,8 +3086,7 @@ Socket.prototype.getTypeOfService = function getTypeOfService(this: $Node.Socket
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/stream_base_commons.js
 function onStreamTimeout(stream) {
-  if (wasKeptWaiting(stream._handle?.fd, stream.timeout)) (stream[kTimeout] as Timer | null)?.refresh();
-  else stream._onTimeout();
+  stream._onTimeout();
 }
 
 Socket.prototype.setTimeout = {

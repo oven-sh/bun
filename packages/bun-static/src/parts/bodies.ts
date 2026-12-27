@@ -108,6 +108,25 @@ export class Body {
       return (this.spend(live.size >> 2), live);
     });
   }
+  /** The indices of the instructions during which what this one has made may be in a register that is live, of those that can hold it. */
+  rangesWith(holders: Reg[], maker: IrInstr) {
+    const first = this.blockOf[maker.index];
+    const [live, ends] = [new Set<IrBlock>(), new Map([[first, maker.index + 1]])];
+    for (const r of holders) {
+      for (const b of this.liveAt(r)) live.add(b);
+      for (const { index } of this.usersOf(r))
+        ends.set(this.blockOf[index], Math.max(ends.get(this.blockOf[index]) ?? 0, index + 1));
+    }
+    const [starts, ranges] = [new Map([[first, maker.index]]), [] as [number, number][]];
+    for (const b of starts.keys())
+      for (const to of b.handler ? [...b.succs, b.handler] : b.succs)
+        if (live.has(to)) (starts.set(to, to.instrs[0].index), ends.set(b, b.instrs.at(-1)!.index + 1));
+    for (const [b, start] of [...starts].sort((a, b) => a[1] - b[1])) {
+      const [last, end] = [ranges.at(-1), ends.get(b) ?? b.instrs.at(-1)!.index + 1];
+      last?.[1] === start ? (last[1] = end) : ranges.push([start, end]);
+    }
+    return ranges;
+  }
   isLiveInSuspension(r: Reg) {
     if (this.resumptions.length && this.credit < 0) return true;
     const live = this.resumptions.length ? this.liveAt(r) : undefined;

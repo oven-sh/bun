@@ -18,7 +18,6 @@
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
  * - urgeArrivals() tells that a timeout is due. It returns whether events wait for their tasks, and no other descriptor needs a poll.
- * - hasDatagrams is true once there is a UDP socket. As with a server, anyone can keep that busy.
  * - hasLeftOutAfter(time) tells whether an event has been left for later, since it came after timeouts were due by that time.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
@@ -1136,9 +1135,13 @@ function pollOnce(timeout, round, onlyOfBatch) {
 /** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
 let isAlone = false;
 let isUndisturbed = false;
+/** Whether static code has found itself alone again after a request. */
+let owesCheckpoint = false;
 /** As finishTurn, for as long as the order is the same without the engine. That reports the rejections, and knows whether a tick is the first. */
 function finishAlone() {
   "use shared";
+  // Most requests leave nothing behind, and a pause costs more than they do.
+  if (!isAlone && isInLoop && !announcedJobs && !announcedTicks && $c_host_is_quiet()) isAlone = owesCheckpoint = true;
   const wasDraining = isDraining;
   try {
     while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
@@ -1155,12 +1158,15 @@ function finishAlone() {
 const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
 function finishEngineTurn(isAmongJobs = finishAlone()) {
   "use shared";
-  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
+  // The engine takes those in the pause. Otherwise they would come behind its own of the next event.
+  const owesRejections = owesCheckpoint && rejections.length > 0;
+  if (ticks.length || jobs.length || owesRejections || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
     const context = $c_dyn_context();
     $c_dyn_enter(undefined);
     noteIdle(!!(isInLoop && $c_host_may_pause() ? pauseTurn(isAmongJobs) : engine("finishTurn", isAmongJobs)));
     $c_dyn_enter(context);
-  }
+  } else if (owesCheckpoint && isAlone) $c_host_pass_checkpoint();
+  owesCheckpoint = false;
 }
 /** Returns to the engine's loop for the ticks and the jobs, so that they have no request below them. */
 function pauseTurn(isAmongJobs) {
@@ -1416,8 +1422,7 @@ function putsArrivalsFirst(time, needsPoll) {
 }
 let dueInEngineBy = 0;
 /** Before a timeout of the engine's own. */
-function takeArrivalsForEngine(step, hasPolled, isForFetch) {
-  if (!isForFetch && SYSTEM_HOOKS.hasDatagrams) return;
+function takeArrivalsForEngine(step, hasPolled) {
   // As in Bun, it need not wait for what has come during the poll.
   if (!step) dueInEngineBy = hasPolled ? startOfPoll : $c_sys_clock(1);
   if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = dueBy = 0;
@@ -1522,7 +1527,7 @@ function takeTurn(turn, detail) {
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
-  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1, detail & 2);
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
@@ -1628,6 +1633,8 @@ const SYSTEM = {
   noteError,
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
+  timeoutsWait: () => dueBy > 0,
+  hasTimeoutBy: time => timeouts.length > 0 && $at(timeouts, 0).$$due <= numberOnly(time),
   /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
   isSureToPoll: jobCount =>
     hasHadImmediates || immediates.length > 0 || heldTimers + holds > numberOnly(jobCount) || hasTasks(),
@@ -1864,11 +1871,10 @@ const SYSTEM = {
   noteFileTask: () => void ((fileTasks = (fileTasks + 1) & 7) || (quietUntil = 0)),
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
-  /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
-  shedLoad: () => $c_shed_load(),
+  /** Before a client of a server is read or accepted. It may collect. */
+  beforeInput: () => void $c_sys_before_input(),
   shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),
   countCopy: count => void $c_count_copy(numberOnly(count) >>> 0),
-  hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Takes how many members the record has with this one. */

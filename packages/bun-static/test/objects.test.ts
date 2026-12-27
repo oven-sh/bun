@@ -67,7 +67,7 @@ test.concurrent.skipIf(!hasTier)(
     const parts = readdirSync(kept).filter(name => /^part.*\.ir$/.test(name));
     const code = parts.map(name => readFileSync(join(kept, name), "utf8")).join("");
     for (const stub of ["part_get_by_symbol", "part_set_by_symbol"])
-      expect(new RegExp(`(Invoke|Call) i ${FUNCTIONS.get(stub)!.index + 1} `).test(code)).toBe(true);
+      expect(new RegExp(`(Invoke|Call) i\\w? ${FUNCTIONS.get(stub)!.index + 1} `).test(code)).toBe(true);
   },
   900_000,
 );

@@ -141,7 +141,7 @@ OUTLINE V delegate_to_generator(SIX) {
   auto [value, is_done] = resume_generator(a, d);
   if (is_done) {
     PROPAGATE;
-  } else if (self && !CAPTURE(self, FRAME_RESULT)) RELAYS_AT(self) = (u64)__builtin_return_address(0), OF_RUNNING(self, FRAME_RESULT) = a;
+  } else if (self && !CAPTURE(self, FRAME_RESULT)) RELAYS_AT(self) = OWN_RETURN_ADDRESS, OF_RUNNING(self, FRAME_RESULT) = a;
   return lend_result(value, is_done);
 }
 INLINE V throw_sent(SIX) { return throw_counted(d); }
@@ -317,6 +317,10 @@ OUTLINE V call_next(V steps, V) {
 OUTLINE V step_stage(V stage);
 // A hole at the end, which the helper tells by returning its second argument.
 COUNTED(next, V steps, V n) {
+  if (V names = SHORT_TAG(steps) == ARRAY_TAG ? names_behind_positions(V_P(steps)) : 0) {
+    u64 count = dyn_length(V_P(steps));
+    return n < count ? P_V(str_integer(n)) : n - count < LEN(names) ? +ELEMENT(names, n - count) : HOLE;
+  }
   if (SHORT_TAG(steps) == ARRAY_TAG) return n < LEN(steps) && ELEMENT(steps, n) != HOLE ? +ELEMENT(steps, n) : (i64)n < dyn_length(V_P(steps)) ? dyn_get(steps, f64_V(n)) : HOLE;
   if (has_shape(steps, shapes.cursor)) return step_cursor(steps);
   if (can_resume(steps)) return step_generator(steps, n);
@@ -362,6 +366,9 @@ OUTLINE V next_of_view(V steps, V n) {
   if (V view = FIELD(steps, 0); is_tagged(view, I8_TAG, BYTES_TAG) && n < LEN(view) && FIELD(steps, 2) == i64_V((i64)n - 1) && *DATA(FIELD(steps, 1)) == 'v')
     return UNTYPED(V, &FIELD(steps, 2)) = i64_V(n), typed_get(V_P(view), n);
   if (V value = next_element(steps); value != HOLE) return value;
+  if (V list = FIELD(steps, STEPS_LIST); is_plainly_sparse(list) && BODY(steps)->proto == parts.index_prototype && *DATA(FIELD(steps, STEPS_KIND)) == 'v')
+    if (u64 at = V_i64(FIELD(steps, STEPS_INDEX)) + 1ul; at < (u64)dyn_length(V_P(list)))
+      if (V value = get_far(V_P(list), at); value != HOLE) return pass_element(steps), value;
   TAIL counted<next_counted>(steps, n);
 }
 RARE V next_of_detached(V view, V n) { return next_item(steps_of_view(view, n)); }
@@ -926,12 +933,12 @@ constexpr auto part_promise_any = combinator<GATHERS_ERRORS>, part_promise_race 
 // A frame is its own reaction. It keeps its context as its result, and as its value the promise or what needed none.
 COUNTED(await, V frame, V value) {
   if (value == frame && AWAITS_AT(frame) != HAS_PROMISE) {
-    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = (u64)__builtin_return_address(0) : (queue_job(frame), 0);
+    AWAITS_AT(frame) == IS_CALLING ? AWAITS_AT(frame) = OWN_RETURN_ADDRESS : (queue_job(frame), 0);
     return set_capture(frame, FRAME_RESULT, context_handle);
   }
   if (value == frame) value = CAPTURE(frame, FRAME_VALUE);
   B is_promise = can_subscribe(value);
-  AWAITS_AT(frame) = (u64)__builtin_return_address(0);
+  AWAITS_AT(frame) = OWN_RETURN_ADDRESS;
   if (!is_promise && !has_no_then(value)) return set_capture(frame, FRAME_VALUE, helper(AWAIT, value, frame));
   if (!is_promise) AWAITS_AT(frame) = HAS_VALUE;
   if (set_capture(frame, FRAME_RESULT, current_context()), *throwing) return 0;
@@ -961,11 +968,11 @@ INLINE B awaits_quickly(V frame, V value, u32 place) {
   return OF_RUNNING(frame, FRAME_RESULT) = context_handle, true;
 }
 [[gnu::aligned(32)]] static V part_await(V frame, V value) {
-  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0)))) return 0;
+  if (LIKELY(awaits_quickly(frame, value, OWN_RETURN_ADDRESS))) return 0;
   TAIL counted<await_counted>(frame, value);
 }
 static V part_await_step(V frame, V value, V is_direct) {
-  if (LIKELY(awaits_quickly(frame, value, (u64)__builtin_return_address(0) | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
+  if (LIKELY(awaits_quickly(frame, value, OWN_RETURN_ADDRESS | (is_direct == 3 ? FOLLOWS_CONTEXT : 0)))) return 0;
   TAIL counted<await_step_counted>(frame, value, is_direct);
 }
 static void pass_context_to_first(V promise) {

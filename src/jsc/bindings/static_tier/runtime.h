@@ -77,7 +77,7 @@ static f64 math_hypot(f64 x, f64 y) { return hypot(x, y); }
 [[noreturn]] RARE void dead_code(void) { die("reached code that was inferred to be dead"); }
 
 // See prebuilt.h.
-static B is_prebuilding;
+static B is_prebuilding, has_finished;
 [[noreturn]] RARE void leave_step(const char* reason, u64 subject);
 
 // For tracing.h, in bytes: the pages that may be taken between two collections, what is left of those, and how far the heap may outgrow what is live.
@@ -88,6 +88,7 @@ static i64 marked_bytes;
 KEPT_VARIABLES
 #include "heap.h"
 #include "region.h"
+#include "returns.h"
 #include "text.h"
 
 // Values whose type is not known at compile time
@@ -142,7 +143,7 @@ KEPT_VARIABLES
 #include "patterns.h"
 #include "json_tokens.h"
 #include "wording.h"
-#include "shedding.h"
+#include "headroom.h"
 #include "pressure.h"
 #include "rest.h"
 
@@ -543,6 +544,7 @@ static void verify_exit(void);
 #include "web.h"
 #include "files.h"
 #include "rows.h"
+#include "documents.h"
 PROCESS_VARIABLES
 // All that follows is of the process.
 #undef KEPT_VARIABLES
@@ -558,6 +560,7 @@ BEGIN_UNSANITIZED
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "reviews.h"
 #include "scout.h"
 #include "lull.h"
 #include "census.h"
@@ -565,6 +568,7 @@ BEGIN_UNSANITIZED
 #include "fences.h"
 #include "dangling.h"
 END_UNSANITIZED
+#include "borrowers.h"
 #include "joint.h"
 #include "webassembly.h"
 

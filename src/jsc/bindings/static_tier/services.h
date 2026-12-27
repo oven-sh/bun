@@ -71,8 +71,7 @@ static void native_take_status(void) {
 static void native_take_bytes(u64 n, P to) {
   auto x = native_result_bytes(n);
   if (!x) return;
-  if (LEN(to) >= x->size() && crowds_memory(native_state().results[n], x->size())) copy_for_good(BYTES_OF(to), (P)x->data(), x->size());
-  else if (LEN(to) >= 64 * MB && LEN(to) >= x->size()) copy_result(BYTES_OF(to), *x);
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size());
   else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
   native_state().results[n] = Natives::Buffer();
 }
@@ -169,7 +168,7 @@ static i64 host_method(u64 id, P key) {
   JSValue x = member.above ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
   if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
-  return member.id;
+  return BRIDGE.hosts.use(member.id);
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
   auto* view = real_view_at(id);

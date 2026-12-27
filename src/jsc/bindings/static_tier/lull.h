@@ -77,11 +77,7 @@ OUTLINE f64 collect_in_lull(void) {
   if ((u64)__builtin_frame_address(0) < HEAP) scrub_stack();
   if (tests_scouts()) return NO_LULL;
   if (collects && quiet_for_rest()) is_touring ? void() : begin_tour();
-  else if (collects) {
-    // What was dropped may hang on a dead object of the image or the build.
-    if (is_image_search_due = true; is_build_worth_reading()) complete_at = 0;
-    if (sys_wipe(), relieve_for_clients(); has_cleared_pieces) relieve_for_clients();
-  }
+  else if (collects) doubt_build(), sys_wipe(), relieve_for_clients();
   if (minds_looks && !scout) tell_of_look();
   time_look(true);
   return scout ? 0 : (plan_next_look(), minds_looks ? 0 : until_look());

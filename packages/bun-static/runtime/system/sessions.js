@@ -46,9 +46,6 @@ const flushing = [];
 let pass = 1;
 /** Since the last turn of the event loop. Streams of the program need no such turn to answer, so the third pass waits for one. */
 let passesInRow = 0;
-/** The sessions with frames that wait for the end of a pause. See admitsWindow in StaticAdmission.h. */
-const postponing = new Set();
-const MAX_POSTPONED = 64 * 1024;
 
 class Stream {
   /** The stream of the module. Until there is one, its handlers get the id. */
@@ -87,7 +84,6 @@ class H2FrameParser {
   #hasNewWindows = false;
   #queuedFrames = 0;
   #queuedSize = 0;
-  #notedShare = 0;
   #isSendingQueues = false;
   /** Weak references to released streams that have unread data, and the length at which to look for dead ones. */
   #unread = [];
@@ -102,11 +98,6 @@ class H2FrameParser {
   #askedInPass = 0;
   #holdsInput = false;
   #hasHeldInput = false;
-  /** The size of the input that waits for the end of a pause, and for how much of that it has its turn. */
-  #postponed = 0;
-  #owed = 0;
-  /** Whether the peer has opened a stream since the last call of holdsFrames. */
-  #hasOpened = false;
 
   /** The handle of node:net, unless the output goes through the session's stream. */
   #handle;
@@ -200,9 +191,9 @@ class H2FrameParser {
   get #isDirect() {
     return this.#handle?.channel?.fd >= 0;
   }
-  #fromSocket(f, isOutermost = this.#isDirect) {
+  #fromSocket(f) {
     const before = this.#isOutermost;
-    this.#isOutermost = isOutermost;
+    this.#isOutermost = this.#isDirect;
     try {
       f();
     } finally {
@@ -210,15 +201,7 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
-    (this.#fromSocket(() => this.read(bytes)), this.#noteBehind());
-  }
-  #noteBehind() {
-    if (!this.#isServer) return;
-    if (postponing.size && this.#isDirect) $sys.noteStreams(this.#handle.channel.fd, this.#streams.size, false);
-    const most = Math.min(this.#queuedSize >>> 6, MAX_POSTPONED);
-    const share = this.#postponed >= MAX_POSTPONED ? -1 : this.#queuedFrames && Math.max(most - this.#postponed, 1);
-    if (share !== this.#notedShare && this.#isDirect)
-      $sys.noteBehind(this.#handle.channel.fd, (this.#notedShare = share));
+    this.#fromSocket(() => this.read(bytes));
   }
   onDrain(errno) {
     if (errno) return this.#reject();
@@ -236,7 +219,7 @@ class H2FrameParser {
       // A peer that refuses the rest of a request may have said why. TLS has already waited for that.
       const channel = readsOn && handle === this.#handle && handle.channel;
       if (channel instanceof require("./channels").Channel) channel.readWaiting();
-      if ((this.readRest(), handle === this.#handle)) handle.close();
+      if (handle === this.#handle) handle.close();
     });
   }
   hasRejectedSend() {
@@ -272,7 +255,6 @@ class H2FrameParser {
     if (this.#hasUntried) this.#catchUp();
     // The jobs of each callback run there, and its frames still go out together.
     if (!this.#isSendingQueues || !this.#isDirect) this.#flushAll();
-    this.#noteBehind();
   }
   /** One read may bring many requests. Their answers would pile up until the next turn, however fast the peer is. */
   #catchUp() {
@@ -640,8 +622,7 @@ class H2FrameParser {
   read(bytes) {
     if (!this.#session) return;
     this.#run(FEED, 0, 0, 0, bytesOf(bytes));
-    // A large read is mostly data, which takes more memory here than it would with its streams.
-    if (this.#askedInPass !== pass || this.#isDirect) return this.#receive(bytes.length >= MAX_POSTPONED);
+    if (this.#askedInPass !== pass || this.#isDirect) return this.#receive();
     if (this.#holdsInput) return;
     // It comes before the immediates, unless one answer leads to the next.
     if (!this.#hasHeldInput) {
@@ -653,49 +634,11 @@ class H2FrameParser {
   readHeldInput() {
     if (this.#holdsInput) ((this.#holdsInput = false), this.#receive());
   }
-  /** One read may bring more requests than there is room to answer. */
-  #mustWait() {
-    const hasOpened = this.#hasOpened;
-    this.#hasOpened = false;
-    return this.#isServer && this.#isDirect && $sys.holdsFrames(this.#handle.channel.fd, this.#streams.size, hasOpened);
-  }
-  /** As resumeFrames in StaticLoop.cpp. */
-  #resume() {
-    const before = this.#postponed;
-    (this.#fromSocket(() => this.#receive()), this.#noteBehind());
-    this.#owed = Math.max(Math.min(this.#owed || before, before) - (before - this.#postponed), 0);
-    if (!this.#owed) (postponing.delete(this), postponing.add(this));
-  }
-  static #retrySoon() {
-    $prelude.outsideContexts(() => setImmediate(H2FrameParser.#retry));
-  }
-  static #retry() {
-    try {
-      let hasWaited = false;
-      for (const parser of [...postponing]) {
-        if (parser.#session && parser.#handle && parser.#postponed)
-          (hasWaited = parser.#mustWait() || hasWaited) || parser.#resume();
-        if (!parser.#session || !parser.#handle || !parser.#postponed) postponing.delete(parser);
-      }
-    } finally {
-      if (postponing.size) H2FrameParser.#retrySoon();
-    }
-  }
-  /** Before the end of the input. Returns whether any has waited. */
-  readRest() {
-    if (!this.#postponed || !this.#session) return false;
-    // After a reset the socket is gone, but the jobs of each frame still come before the next.
-    return (this.#fromSocket(() => this.#receive(true), !this.#reads), true);
-  }
-  #receive(takesAll) {
+  #receive() {
     (this.#prepare(), this.#run(BEGIN_READ, 0, +!!this.#unsent), this.#reads++);
     try {
-      for (let status = 1, waits = false; this.#takeEvents(), status > 0 && this.#session;) {
-        if (!takesAll && (waits || this.#hasOpened || this.#queuedFrames || this.#postponed)) waits = this.#mustWait();
-        [this.#events, this.#nextEvent] = [this.#run(RECEIVE, 0, clamped(this.bufferSize()), +waits), 0];
-        if ((status = this.#events.pop()) <= 0) this.#postponed = 0 - status;
-        if (status < 0) (postponing.size || H2FrameParser.#retrySoon(), postponing.add(this));
-      }
+      for (let goesOn = true; this.#takeEvents(), goesOn && this.#session; goesOn = this.#events.pop())
+        [this.#events, this.#nextEvent] = [this.#run(RECEIVE, 0, clamped(this.bufferSize())), 0];
     } finally {
       this.#run(END_READ);
       if (!--this.#reads) while (this.#finished.length) this.#forgetIfDone(this.#finished.pop());
@@ -748,7 +691,7 @@ class H2FrameParser {
     const [handlers, stream] = [this.#handlers, this.#streams.get(id)];
     switch (event) {
       case ON_OPEN:
-        return ((this.#hasOpened = true), this.#announce(this.#add(id)));
+        return this.#announce(this.#add(id));
       case ON_PROMISE:
         return ((this.#add(id).isPromised = true), this.#forgetIfDone(this.#streams.get(id)));
       case ON_HEADERS:

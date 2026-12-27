@@ -29,6 +29,7 @@ import {
   says,
   symbolOfMethod,
   syncedImport,
+  valueIn,
   type Fn,
   type Node,
   type PrivateName,
@@ -83,6 +84,9 @@ export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: bo
   // What emit.ts computes in line.
   ..."abs ceil clz32 floor fround imul max min pow round sqrt trunc".split(" ").map(name => "Math." + name),
   "isFinite",
+  // A stretch asks these about the properties of a number, and of an array that it has not made.
+  "Number.prototype",
+  "Array.prototype",
   ...(system ? [...KEPT_GLOBALS, "namespaceOf", "addImporter", "runImporter", "lastSynced"] : []),
   ...(hasSloppyCode ? ["addCallee", "deleteQuietly", "sloppyThis", "storeQuietlyFor"] : []),
   ...(sealed ? [...SEALED_VALUES, "sealBuiltins"] : []),
@@ -98,6 +102,7 @@ const OF_RUNTIME: Record<string, string> = {
   context: "context",
   setContext: "set_context",
   copyOfBytes: "copy_of_bytes",
+  copyAsBuffer: "copy_as_buffer",
   takeInput: "take_input",
   discardBytes: "discard_bytes",
   freeBytes: "free_bytes",
@@ -109,6 +114,7 @@ const OF_RUNTIME: Record<string, string> = {
   roomFor: "room_for",
   putChunk: "put_chunk",
   putRange: "put_range",
+  moveRange: "move_range",
   plainPairs: "plain_pairs",
   plainHead: "plain_head",
   areUsualBytes: "are_usual_bytes",
@@ -118,6 +124,7 @@ const OF_RUNTIME: Record<string, string> = {
   tryFulfill: "try_fulfill",
   tryReact: "try_react",
   objectOfFields: "object_of_fields",
+  readDocument: "read_document",
   fileStatus: "file_status",
   fileContent: "file_content",
   fileLink: "file_link",
@@ -1001,7 +1008,7 @@ export class PartLowering extends OpenLowering {
   override binaryExpression(n: Node): Reg {
     if (n.operator === "+") return this.#joinedSum(n) ?? super.binaryExpression(n);
     // As a minifier writes it.
-    if (n.left.operator !== "typeof" || n.right.value !== "u" || !/^[<>]$/.test(n.operator))
+    if (n.left.operator !== "typeof" || valueIn(n.right) !== "u" || !/^[<>]$/.test(n.operator))
       return super.binaryExpression(n);
     const isUndefined = this.is(this.typeofOperand(n.left.argument), "undefined");
     return n.operator === ">" ? isUndefined : this.emit("not", [isUndefined]);

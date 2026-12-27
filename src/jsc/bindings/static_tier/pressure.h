@@ -8,14 +8,23 @@ NO_ROOT i64 pressure_bar;
 NO_ROOT i64 ceiling_bytes;
 // Whether the pressure leaves no time to wait for anything.
 NO_ROOT B is_pressed_hard;
+// The bytes that were about to be touched when it began.
+NO_ROOT i64 pressing_bytes;
 // Half of what is left may be used until the next time. The steps grow again beyond a limit that turns out to be none.
 INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(level.distance() / 2, level.reserve / 16); }
-static void plan_check(i64 left) { fresh_bytes = FIRST_CHECK - i64_max((left - pressure_bar) / 4, 256 << 10); }
-// Neither this heap nor malloc can use what the other has freed.
-static MemoryLevel give_back(i64 coming) {
+static void plan_credit(MemoryLevel level, i64 coming) {
+  i64 room = level.left - pressure_bar, credit = i64_max((room - coming) / 4, 256 << 10);
+  fresh_bytes = FIRST_CHECK - credit, Natives::Memory::granted = level.own + room, Natives::Memory::mi_grant_credit(STRESSING || program.inspects ? 0 : credit);
+}
+// Neither this heap nor malloc can use what the other has freed. The runtime itself may call malloc amid a change of the pages.
+static MemoryLevel give_back(i64 coming, B has_collected = false) {
   int error = errno;
-  if (outside) outside->purge();
-  refilled_pages = 0, purge(), purge_spans(), mi_collect(true), errno = error;
+  if (!is_in_malloc || waiting_frame || has_collected) {
+    InHeap in_heap;
+    if (outside) outside->purge();
+    returned_pages = refilled_pages = 0, purge(), purge_spans();
+  }
+  mi_collect(true), errno = error;
   return Natives::Memory::measure(coming);
 }
 // The latest one, and how many bytes have been asked about since.
@@ -52,16 +61,18 @@ RARE void check_memory(i64 coming) {
   if (level.left > 2 * level.reserve || level.left < -level.reserve) ceiling_bytes = 0;
   memory_ends_first = level.reserve && level.room() > 0 && !is_short_of(level.room());
   has_little_memory = level.reserve && level.left < 256 << 20;
+  if (level.reserve) fit_outside_to(level.own + level.left);
   if (level.reserve && !level.hasMoreThan(PLENTY) && is_connected()) consider_scavenger();
   if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
     is_pressed = true, is_precaution = false, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
+    pressing_bytes = coming;
     if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
   }
-  plan_check(level.left - coming);
+  plan_credit(level, coming);
 }
 // For code that takes memory elsewhere, and cannot collect meanwhile.
 RARE void expect_memory(i64 coming) { if (check_memory(coming); is_pressed) collect(AMID_OBJECT); }
@@ -100,48 +111,59 @@ RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   while (most > room && lacks_pages_for(3 * (length + most) << wide)) most = most / 4 * 3;
   return most > room ? (has_lasting_room = true, most) : room;
 }
-// From storage that is about to be freed. If memory is short, the bytes are never there twice.
-RARE void copy_for_good(P to, P from, u64 bytes) {
-  if ((u64)from < first_own_page * PAGE || has_memory_for(bytes)) return (void)memcpy(to, from, bytes);
-  int error = errno;
-  for (u64 count; bytes; to += count, from += count, bytes -= count) {
-    memcpy(to, from, count = std::min(bytes, HUGE_PAGE - (u64)from % HUGE_PAGE));
-    if (count == HUGE_PAGE) madvise(from, count, MADV_DONTNEED);
-  }
-  errno = error;
+RARE void review_engine_pressure(void) {
+  mi_on_thread_idle();
+  auto level = give_back(0);
+  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
 }
-// On the engine's stack, for static code that takes long to send its next message. It runs no code of either side.
+// On the engine's stack, in the middle of a gift. It runs no code of either side.
 RARE void collect_engine(void) {
   auto& vm = BRIDGE.realm->vm();
   if (!vm.currentThreadIsHoldingAPILock() || !vm.heap.hasAccess() || vm.heap.isDeferred() || vm.heap.currentThreadIsDoingGCWork()) return;
   for (auto& entry : BRIDGE.long_strings) forget_long(entry);
   vm.heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
   if (twins) free_spent_texts();
-  mi_on_thread_idle();
-  auto level = give_back(0);
-  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+  review_engine_pressure();
 }
-// After a collection of the program's heap.
+// The number of collections after the last "collect_engine_too".
+NO_ROOT u64 collected_too_at;
+// After a collection of the program's heap, for static code that takes long to send its next message.
 RARE void collect_engine_too(void) {
-  // A message that is being read may point at the engine's bytes.
-  NO_ROOT u64 last_turn;
-  if (!is_relieving_both && (u64)__builtin_frame_address(0) < HEAP && BRIDGE.taken == BRIDGE.incoming.size() && std::exchange(last_turn, BRIDGE.turns) != BRIDGE.turns)
-    switchStack(&programStack, engineStack, [] { return collect_engine(), programStack; });
+  if (is_relieving_both || is_in_malloc || (u64)__builtin_frame_address(0) >= HEAP) return;
+  B was_pressed = std::exchange(is_pressed, false), has_collected = collect_both();
+  if (is_pressed = was_pressed; has_collected) collected_too_at = collections, review_engine_pressure();
 }
+#include "ration.h"
 // After the collection.
 RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
-  rest_tracing(), purge_common_room(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
-  auto level = give_back(0);
+  if (!is_in_malloc) purge_common_room(), Bun__StaticCodec__freeSpare();
+  rest_tracing(), mi_on_thread_idle();
+  auto level = give_back(0, true);
+  if (is_in_malloc) known_level = level;
+  else own_after_relief = level.own, is_over_ration = false;
   least_own = i64_min(least_own, level.own);
-  is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);
+  is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_credit(level, 0);
+}
+RARE B may_relieve_later(void);
+OUTLINE B doubt_build(void);
+static B awaits_marks(void);
+// If that has not helped, what was dropped may hang on a dead object of the build. Returns whether to collect again for those.
+RARE B suspects_build(B has_looked) {
+  // Before the next time, half of what was left after this one has to go.
+  NO_ROOT i64 bar;
+  auto level = Natives::Memory::measure(0);
+  i64 left = level.left - pressing_bytes;
+  bar = i64_min(level.reserve, i64_max(bar ?: level.reserve, left / 2));
+  if (has_looked || !level.reserve || level.left < 0 || left >= bar || awaits_marks() || may_relieve_later() || !doubt_build()) return pressing_bytes = 0, false;
+  return bar = i64_max(left / 2, 1), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
 static void consider_parking(auto&& ids, u64 least, auto park) {
   Hosts& hosts = BRIDGE.hosts;
   auto* global = defaultGlobalObject(BRIDGE.realm);
   u64 count = 0;
-  if (hosts.indexed < least || BRIDGE.has_realms || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
+  if (hosts.indexed < least || BRIDGE.has_addresses || global->m_napiEnvs.size()) return;
   if (global->internalModuleRegistry()->internalField(InternalModuleRegistry::Field::BunFFI).get().isObject()) return;
   hosts.structures[0] = BRIDGE.realm->typedArrayStructure(JSC::TypeUint8, false), hosts.structures[1] = global->JSBufferSubclassStructure();
   if (!Hosts::look_alikes) Hosts::look_alikes = new JSC::JSUint8Array*[2 * Hosts::MAX_PARKED + 2] {};
@@ -168,6 +190,7 @@ RARE void park_newcomers(void) {
   // Those that came first or were missed take a full collection.
   if ((hosts.parked_young += parked) > hosts.size() / 2 + engine_size() / 64 && hosts.indexed > 1 << 15) hosts.parked_young = 0, park_hosts();
 }
+INLINE B is_marking_long(void);
 // On the engine's stack, between two messages. Each heap may be holding the garbage of the other.
 RARE void relieve_both(void) {
   if (BRIDGE.page_limit == UINT64_MAX || BRIDGE.start) return;
@@ -175,8 +198,9 @@ RARE void relieve_both(void) {
   B was_precaution = std::exchange(is_precaution, false) && is_engine_pressed;
   i64 engine_before = engine_size(), pages_before = pages_in_use();
   BRIDGE.page_limit = UINT64_MAX, is_relieving_both = true;
-  for (auto& entry : BRIDGE.long_strings) forget_long(entry);
-  park_hosts(), call_part(PART(Relieve), {});
+  // The pressure outlasts "collect_engine_too" if the data is alive. But all of a large heap is not marked twice in a row.
+  B is_repeated = is_marking_long() && collected_too_at == collections;
+  park_hosts(), collect_jointly(!is_repeated * OLD_IN_PROGRAM | OLD_IN_ENGINE | SWEEPING, ON_REQUEST), BRIDGE.releases_left = INT64_MAX;
   BRIDGE.limit = limit, BRIDGE.page_limit = next_page_limit(), is_relieving_both = is_engine_pressed = false, most_left = least_engine_size = 0;
   if (twins) free_spent_texts();
   // The garbage was the engine's, which has gathered too little to need more than is left. It would only fault the same memory in again.
@@ -190,13 +214,13 @@ RARE void relieve_both(void) {
 
 RARE void run_parser(size_t length, const std::function<void()>&);
 RARE MemoryLevel level_under_limit(void);
-// In parts, shedding.h has the last of it.
 static MemoryLevel level_of_heap(void) {
   if (UNLIKELY(lean.is_on)) if (auto level = level_under_limit(); last_heap_end() < HEAP_END || level.left < level.reserve) return level;
-  return { room_in_heap() - (i64)(HAS_PARTS ? WANTED_ROOM * 3 / 4 : WANTED_ROOM / 8), STRESSING ? 0 : (i64)WANTED_ROOM / 2, !HAS_PARTS };
+  return { room_in_heap() - (i64)WANTED_ROOM / 8, STRESSING ? 0 : (i64)WANTED_ROOM / 2, true };
 }
-// While clients wait.
+// Between two events. See StaticRelief.h.
 RARE void relieve_for_clients(void) {
+  InHeap in_heap;
   if ((u64)__builtin_frame_address(0) < HEAP) is_pressed = true, is_engine_pressed = is_connected(), collect(AMID_OBJECT);
   else {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
@@ -227,5 +251,15 @@ OUTLINE f64 collect_in_lull(void);
 NO_ROOT struct Scout* scout;
 // Then each turn has a tiny slice, and nothing comes of them.
 static B tests_scouts(void) { return STRESSING && stress.seed % 4 == 3; }
-static f64 sys_lull(void) { return (known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL; }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { check_memory(0); }, relieve_for_clients, lend_room, check_and_collect, collect_if_pressed, run_parser, sys_lull };
+using Natives::Memory::mi_grant_credit, Natives::Memory::mi_set_gate;
+static void sys_wipe(void);
+#include "budget.h"
+static f64 sys_lull(void) {
+  InHeap in_heap;
+  NO_ROOT f64 wait;
+  if (watch_paging(); UNLIKELY(is_over_ration) && !has_finished) relieve_for_clients(), is_over_ration = false;
+  wait = collect_by_clock();
+  wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
+  return until_end_of_refills(wait);
+}
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };

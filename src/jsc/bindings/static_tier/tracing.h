@@ -4,7 +4,24 @@
 //
 // A cell is old once two collections have marked it, or one while most survivors go on living. Its mark then stays until the next full collection.
 // The others start from the cards that "note_store" has set.
-// A collection may start where an object, a string or the large storage of an array is allocated, but not in "alloc".
+//
+// These are all the places where a collection may start. Each kind has its own test under BUN_STATIC_STRESS.
+// 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
+//    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
+//    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
+// 2. On the way back to generated code, from whatever may call "flatten" or returns a cell that it has just taken. See returns.h. That includes functions
+//    that only "read". No frame of the runtime is left, so all that is still needed has to be in the result, in a root or in "state.pair".
+//    Only the result may be unfinished, and only in a program with a realm.
+// 3. In malloc, while "waiting_frame" says that a native or the engine runs. See budget.h. Their frames are not searched, so they only
+//    have what their caller or the bridge keeps, and change this heap within an "InHeap". They may be amid any change of their own data,
+//    and hold any lock. So such a collection is never joint, lets go of nothing of the engine's, and leaves each view with its owner.
+// 4. For the engine, wherever it could send a request. It switches to the program's stack, which is as in 1. See "host_switch".
+// 5. Between jobs. Only here do cells move, other than those that a root or another thread has. See moving.h.
+//
+// In all but 3, the engine may collect too, if "can_engine_collect". See joint.h. It then frees any of its objects that has no root, but no script runs.
+// In all but 3, a full collection may give a view other characters, unless the stack or a root of the runtime's own has the view or an address in its owner. See owners.h.
+// In all of them, a word in a frame of generated code is no root if the table of that call takes it for dead or for a number. See stale.h.
+// None starts within another. One that is asked for on the engine's stack in any other way is left out.
 
 // A bit for each GRANULE. After "settle", the second has the cells that it has reached only once.
 static u64 *live_bits, *lone_bits;
@@ -173,12 +190,37 @@ OUTLINE void search_run(u32 bin) {
   NO_ROOT u8 searches;
   if (UNLIKELY(++searches == 61)) searches = 0, scrub_stack();
 }
-// Its frame is small, since the stale words in it would be roots of every collection.
 static B is_marked_cell(Address cell) { return cell < first_own() || has_bit(live_bits, cell); }
-OUTLINE void collect_for_run(u32 bin, u32 reason) { collect(reason), search_run(bin); }
+// Returns whether the collection waits for the operation to return. It does so for a few runs at most.
+OUTLINE B waits_for_return(u32 bin, u32 reason) {
+  constexpr u32 MAX_WAITS = 4;
+  NO_ROOT u64 waits, counted_at;
+  if (std::exchange(counted_at, collections) != collections) waits = (STRESSING || program.inspects) && collections % 2 ? MAX_WAITS : 0;
+  if (reason & AT_ONCE || is_prebuilding || is_collecting || census || may_be_unmapped((page_top + 2 * ROUND_PAGES + shunned_count + 2) * PAGE)) return false;
+  if (reason & BEFORE_CELL) return collect_on_return(reason);
+  if (waits++ >= MAX_WAITS || !collect_on_return(reason | IF_NEW)) return false;
+  Run& run = (search_run(bin), state.runs[bin]);
+  return awaited_cell = run.first + std::countr_zero(run.free) * run.size, true;
+}
+// Its frame is small, since the stale words in it would be roots of every collection.
+OUTLINE void collect_for_run(u32 bin, u32 reason) {
+  if (!waits_for_return(bin, reason)) collect(reason & ~(AT_ONCE | BEFORE_CELL)), search_run(bin);
+}
+OUTLINE void collect_in_detour(DetourFrame* frame) {
+  u32 reason = detour_reason;
+  // The arguments of a tail call that is on its way to the loop may have no root.
+  if (detoured_address = 0; collections == collections_at_detour && !waiting_call.many && (!(reason & IF_NEW) || frame->result == awaited_cell)) {
+    SetForScope start(end_of_native, (P)frame);
+    SetForScope registers(detour_frame, frame);
+    collect(reason & ~(IF_NEW | BEFORE_CELL));
+  }
+  if (!(reason & BEFORE_CELL)) return;
+  if (!has_cell(frame->result)) next_run(frame->result, AMID_OBJECT | AT_ONCE);
+  frame->result = P_V(take_from_run(frame->result));
+}
 OUTLINE void next_run(u32 bin, u32 reason) {
   if (INSPECTS(RUNS)) TAIL Fast::inspect_run(bin, reason);
-  if (STRESSING && reason != NEVER) provoke();
+  if (check_in_heap(); STRESSING && reason != NEVER) provoke();
   if (UNLIKELY(until_collection < 0) && reason != NEVER) TAIL collect_for_run(bin, reason);
   if (UNLIKELY(until_collection < 0)) postpone_collection();
   Run& run = state.runs[bin];
@@ -328,6 +370,24 @@ INLINE void each_upper_reading(P at, auto visit, u64 size = upper_size) {
   if (is_upper(upper_data(0, word)) && (u64)at - IMAGE >= 8)
     if (Address data = upper_data(UNTYPED(u32, at - 8), word); may_be_data(at, data)) visit(data);
 }
+// Its data is then the start of the next cell.
+INLINE B is_array_without_room(P o, P end) {
+  B is_array = end - o >= (i64)sizeof(Sequence) && is_indexed(o) && (!is_dynamic(o) || TAG(o) == ARRAY_TAG);
+  return is_array && !LEN(o) && !(EXTRA(o) & ~SHIFTED) && ((Sequence*)o)->tested_data() == P_R(end);
+}
+// Visits the stretches of an unfinished object where its class may have references. They may still have anything.
+// Its header, and the data of an array, are stored before anything else is allocated.
+INLINE void each_possible_reference(P o, P end, auto visit) {
+  if (HAS_PARTS || TAG(o) <= ZERO_TAG || TAG(o) >= program.tags || OUTLINE_OF(o).is_typed) return visit(o + (is_array_without_room(o, end) ? sizeof(Sequence) : 4), end);
+  const Outline& outline = OUTLINE_OF(o);
+  auto visit_word = [&](u32 offset) { if (o + offset < end) visit(o + offset, o + offset + 4); };
+  for (auto step : std::span((Outline::Step*)R_P(outline.steps), outline.fields))
+    visit_word(step.offset);
+  for (u32 offset : outline.tables) if (offset) visit_word(offset);
+  if (!outline.element_size || end - o < (i64)sizeof(Sequence)) return;
+  if (DATA(o) <= o || DATA(o) > end || EXTRA(o) & OWNS_DATA) visit_word(8);
+  else if (outline.element_steps) visit(DATA(o), end);
+}
 static B has_only_numbers(P p) { return is_indexed(p) && (is_dynamic(p) ? TAG(p) >= I8_TAG : !OUTLINE_OF(p).element_steps); }
 template<B may_be_upper = true> INLINE V follow(P p, Outline::Step step) {
   return may_be_upper && step.shift ? +UNTYPED(R, p + step.offset) : UNTYPED(V, p + step.offset) << step.shift >> step.shift;
@@ -404,6 +464,8 @@ INLINE void read_frame_in_slice(Marker&, P);
 // See mortal.h.
 OUTLINE void clear_dead_pieces(void);
 static B was_full, has_cleared_pieces;
+// Whether the caller of "collect" has asked the marker something, which a second one would answer again.
+static B awaits_marks(void);
 struct Marker {
   // What is collected. All else counts as marked.
   u64 low, size;
@@ -424,6 +486,8 @@ struct Marker {
   List<WeakEdge> weak_edges;
   List<u32> weak_heads;
   u32& weak_head(Address key) { return weak_heads[(key / 16 + key_hash(key / PAGE)) & (weak_heads.size() - 1)]; }
+  // See "follow_chains" in joint.h.
+  void (*on_visit)(Address) = nullptr;
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
@@ -473,6 +537,14 @@ struct Marker {
   }
   void set(Address p) { pin(p), set_loosely(p); }
   void mark(V v) { pin(v), mark_loosely(v); }
+  // See owners.h.
+  B defers_owners = false;
+  B defers_owner_of(Address view) { return defers_owners && view >= first_own() && PAGE_OF(view)->bin == bin_of(VIEW_SIZE); }
+  // Once the stack and the runtime's own roots have been read. Whatever has a view there may have the address of its characters too.
+  void defer_owners(void) {
+    for (u64 n = 0; n < unowned.size(); n++) if (PAGE_OF(unowned[n])->bin == bin_of(VIEW_SIZE)) guess(OWNER(R_P(unowned[n]))), set(unowned[n]);
+    defers_owners = true;
+  }
   // Takes where a reference into the heap is, and returns that. Only the page tells the mover what a cell is, so it has to agree.
   u32 list_place(u32 place, B is_storage) {
     u32 p = UNTYPED(u32, R_P(place));
@@ -684,6 +756,7 @@ struct Marker {
       auto fetch = [&](u64 n) { for (u32 offset : { 0, 56, 120 }) if (is_large || offset < 64) __builtin_prefetch(R_P(batch[n]) + offset); };
       for (u64 n = 0; n < std::min(length, AHEAD); n++) batch[n] = top[n], fetch(n);
       if (length > AHEAD) copy_chunks((P)(batch + AHEAD), (P)(top + AHEAD), 4 * (length - AHEAD));
+      for (u64 n = 0; UNLIKELY(on_visit) && n < length; n++) on_visit(batch[n]);
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
       for (u64 n = 0; n < length; n++) {
@@ -716,7 +789,7 @@ struct Marker {
           if (in_slice && UNLIKELY(idle_slots(p))) { add_body((Body*)(p + 4)), read_frame_in_slice(*this, p); continue; }
           if (!in_slice && UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_later(p + 24, &INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose && views.size() < room_for_lists / 32 ? views.append(P_R(p)) : set(OWNER(p));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : UNLIKELY(is_rope(p)) ? (add_at((P)&ROPE(p)->left), add_at((P)&ROPE(p)->right), out >= full ? (void)(out = flush(out)) : (void)0) : moves && OWNER(p) >= first_own() && PAGE_OF(p)->is_loose && views.size() < room_for_lists / 32 ? views.append(P_R(p)) : !moves && !in_slice && defers_owner_of(P_R(p)) ? (void)0 : set(OWNER(p));
         else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
           set_loosely(storage_of(p)), add_body((Body*)(p + 16));
           if (UNLIKELY(is_weak_table(p))) weak_tables.append(P_R(p));
@@ -806,6 +879,7 @@ struct Marker {
       auto fetch = [&](u64 n) { __builtin_prefetch(R_P(batch[n])), __builtin_prefetch(R_P(batch[n]) + 56); };
       if (std::transform(top, top + length, batch, widen); reason & MOVING) objects.append(std::span(top, length));
       for (u64 n = 0; n < std::min(length, AHEAD); n++) fetch(n);
+      for (u64 n = 0; UNLIKELY(on_visit) && n < length; n++) on_visit(batch[n]);
       for (u64 n = 0; UNLIKELY(weak_edges.size()) && n < length; n++)
         for (u32 at = weak_head(batch[n]); at--; at = weak_edges[at].next) if (weak_edges[at].key == batch[n]) mark(weak_edges[at].value);
       for (u64 n = 0; n < length; n++, make_room()) {
@@ -835,7 +909,7 @@ struct Marker {
         } else if (tag - FUNCTION_TAG < 2) {
           if (UNLIKELY(((Body*)(p + 4))->slots.word - 1 < idle_limit)) hide_idle(p);
           add_all(o + 24, INFO(p)->captures), add_body((Body*)(p + 4));
-        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : set_loosely(widen(OWNER(p).word));
+        } else if (tag == STRING_TAG) !(EXTRA(p) & VIEW) ? (void)0 : is_rope(p) ? (add(ROPE(p)->left), add(ROPE(p)->right)) : defers_owner_of(o) ? (void)0 : set_loosely(widen(OWNER(p).word));
         else if (tag - ARRAY_TAG < I8_TAG - ARRAY_TAG) {
           Address data = ((Sequence*)p)->tested_data();
           if (add_body((Body*)(p + 16)); EXTRA(p) & OWNS_DATA) set_loosely(UNLIKELY(EXTRA(p) & SHIFTED) ? storage_of(p) : data);
@@ -914,7 +988,7 @@ struct Marker {
     for (Address cell : unowned.span().subspan(first)) {
       if (!is_dead(cell)) continue;
       B waits = !PAGE_OF(cell)->size;
-      if (!waits) each_word(R_P(cell), R_P(cell) + size_of_cell(cell), [&](Address word, P) { waits |= word % 4 == 0 && (reason & FOR_OWNERS || is_dead(word)) && cell_at(word) == word; });
+      if (!waits && !defers_owner_of(cell)) each_word(R_P(cell), R_P(cell) + size_of_cell(cell), [&](Address word, P) { waits |= word % 4 == 0 && (reason & FOR_OWNERS || is_dead(word)) && cell_at(word) == word; });
       waits ? (void)(unowned[first++] = cell) : set(cell);
     }
     unowned.shrink(first);
@@ -940,7 +1014,7 @@ struct Marker {
         Address cell = unowned[n];
         u64 known = unowned.size();
         if (work += 64 * HAS_PARTS; n >= AHEAD) __builtin_prefetch(R_P(unowned[n - AHEAD]));
-        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), guess_and_drain(p, end);
+        if (P p = R_P(cell), end = p + size_of_cell(cell); is_dead(cell)) set(cell), defers_owner_of(cell) ? (void)0 : guess_and_drain(p, end);
         // A view that a stale word has marked may be alive all the same, and is not looked at again.
         if (!HAS_PARTS && depth + 1 >= MAX_UNOWNED_DEPTH && PAGE_OF(cell)->bin != bin_of(VIEW_SIZE)) unowned.shrink(known);
       }
@@ -961,10 +1035,13 @@ struct Marker {
     // A site loads all 64 bits of the data, so no compiler can keep less. That leaves an array in a frame that has been shifted, of whichever class.
     return RUNTIME_HAS_SITES && HAS_PARTS && frames_of_callers && at >= frames_of_callers && at < first_frame && !(UNTYPED(u32, at + 4) & SHIFTED && is_indexed(at - 8));
   }
+  // Code that has a view by way of the heap may keep nothing but the end of its characters. See owners.h.
+  List<Address> texts_before_words;
   // An owned array that "shift" has emptied may point at the end of its storage. The high half of an address may look like its flags.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
     each_word(from, to, [&](Address word, P at) {
       if (Address cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
+      if (Address cell = reason & FULLY && word % 4 == 0 && has_no_references(*PAGE_OF(word - 1)) ? cell_at(word - 1) : 0; cell && cell + size_of_cell(cell) == word && (UNTYPED(u64, at) == word || !is_stray(cell, word - 1, at)) && is_dead(cell)) texts_before_words.append(cell);
       if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) && UNTYPED(u64, at) != word ? cell_at(word - 1) : 0) visit(cell);
     });
   }
@@ -995,7 +1072,7 @@ struct Marker {
     if (HAS_PARTS) each_packed_target(from, keep);
     SkippedWords skipped { from };
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word<true>([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
     skipped.each_range_between([&](P start, P end) { each_pointee(start, end, keep); });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned), cells_on_stack = pinned.size();
@@ -1018,7 +1095,7 @@ struct Marker {
       if (data) keep_cell(data);
       if (data >= first_own() && TAG(R_P(cell)) < I8_TAG && program.realm) note_store(R_P(data));
       if (idle_limit) hide_idle(R_P(cell));
-      guess_all(R_P(cell) + 4, R_P(cell) + size_of_cell(cell));
+      each_possible_reference(R_P(cell), R_P(cell) + size_of_cell(cell), [&](P from, P to) { guess_all(from, to); });
     }
   }
 
@@ -1173,13 +1250,20 @@ struct Marker {
   }
 };
 
+// A joint collection marks shared bytes last, since the engine may let go of some.
+static B is_joint;
+// How many the engine has taken part in.
+NO_ROOT u64 joint_collections;
+// The least allowance that pays for the share of the engine in this collection.
+NO_ROOT i64 joint_allowance;
+OUTLINE void mark_heirs(Marker&);
 static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
   for (auto& entry : BRIDGE.long_strings) guess(entry.string);
   for (auto& member : BRIDGE.members) m.mark(member.handle);
-  for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
+  if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }
 static void mark_prebuild(Marker& m) {
@@ -1194,7 +1278,7 @@ static void mark_prebuild(Marker& m) {
 static void each_stretch_of_roots(Marker& m, void visit(Marker&, P from, P to)) {
   auto span_of = [](auto& variable) { return std::pair((P)&variable, (P)(&variable + 1)); };
   static std::pair<P, P> skipped[] = { span_of(zone_offsets), span_of(small_integers), span_of(partial), span_of(memos), span_of(buckets), span_of(json_steps), span_of(json_leaps), span_of(json_leap_numbers),
-    span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name), span_of(molds),
+    span_of(latest_match.registers), span_of(recent_frames), span_of(recent_handlers), span_of(copy_plans), span_of(structs), span_of(structs_by_name),
     span_of(structs_of_declared), span_of(recent_fields), span_of(unset_variables), span_of(descents),
     span_of(frames_of_build), span_of(retired_shapes), span_of(permanent_cells), span_of(unique_bodies), span_of(cards_of_build), span_of(shapes_of_owned), span_of(arena_chunks), span_of(arena_owners),
     span_of(outer_arenas), span_of(relied_keys), span_of(struct_shapes), span_of(unused_symbols), span_of(refusals), span_of(weak_tables_made), span_of(transitions),
@@ -1238,21 +1322,25 @@ static void mark_fixed_objects(Marker& m) {
   for (u64 at = 0; at < symbol_bytes; at += 16) if (*m.top++ = P_R(NEW_SYMBOLS + at); at % PAGE == 0) m.drain();
 }
 // The stack is searched from that frame on. The collector's own variables are below it, among words that the program has left there.
-static void mark_roots(Marker& m, P frame) {
+static void mark_roots(Marker& m, P frame, B defers_owners = false) {
   if (!has_finished) m.search_stack(frame);
   m.scan_fixed_cards(IMAGE, (u64)NEW_SYMBOLS + symbol_bytes);
   if (m.reason & COMPLETELY) for (Address at : std::span(cards_of_build.items, cards_of_build.length)) was_written(at) ? (void)0 : m.scan_card(at);
   else m.scan_fixed_cards(HEAP, HEAP + program.heap_size);
   m.scan_own_cards(), m.unpin_weak_tables(), m.skip_old_storage(), m.keep_pinned();
-  for (Address word : m.found) m.guess(word);
-  for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   HAS_PARTS ? m.guess(UNTYPED(V, R_P(parts.thrown))) : mark_regions(m);
   if (m.is_young()) for (Address p : recent_prototypes) m.mark(p);
   mark_variables(m);
+  if (detour_frame && detour_frame->result == (V)state.pair) m.guess_all((P)state.pair, (P)std::end(state.pair));
   if (has_lent_rooms) for (drop_unused_rooms(); auto& room : *lent_rooms) m.guess(is_outside(room.cell) ? outside->keeper_at(room.cell) : P_R(room.cell));
   if (the_bridge) mark_bridge(m);
+  if (the_bridge && !is_joint) mark_heirs(m);
   if (HAS_WASM) mark_running_wasm(m);
   if (prebuild && !has_finished) mark_prebuild(m);
+  // Before anything drains, which would mark most owners. The rest is the program's own data, which has no address of characters.
+  if (defers_owners) m.defer_owners();
+  for (Address word : m.found) m.guess(word);
+  for (auto [from, to] : m.found_in_large) m.guess_and_drain(R_P(from), R_P(to));
   // In a young collection of a check, this would hide a missing barrier.
   if (!HAS_PARTS && !m.is_young() && m.is_thorough() && !(m.reason & FOR_OWNERS)) mark_fixed_objects(m);
 }
@@ -1305,6 +1393,7 @@ static void sweep_build(void) {
 }
 #include "cold.h"
 #include "moving.h"
+#include "owners.h"
 #include "upper_moving.h"
 // In parts, before a young collection: the survivors that are not old either lose their marks, or are taken for old.
 static void review_survivors(B again) {
@@ -1366,7 +1455,7 @@ static u32 break_span(u64 first, Usage& usage) {
 // Purging gives no addresses back, and hardly any memory if the pages of the system are large.
 OUTLINE void break_spans(Usage& usage) {
   i64 growth = std::exchange(sparse_spans.growth, 0), holes = sparse_spans.free_pages;
-  // That is well before shedding.h would refuse anything.
+  // That is well before the heap is full.
   u64 limit = upper_size ? last_page_limit() : last_heap_end() / PAGE;
   i64 lacking = std::max(first_own_page, FIRST_PAGE) + state.used_pages + (limit - FIRST_PAGE) / 3 - limit, freed = 0;
   if ((STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_BREAK_SPANS)) lacking = i64_max(lacking, holes / 2);
@@ -1521,12 +1610,12 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
   else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
-  if (!m.is_young() && is_marking_long() && start) note_long_collection(before + usage.newcomers, m.reason, start);
+  if (!m.is_young() && is_marking_long() && start) note_long_collection(before + usage.newcomers, m.reason, start, was_full && young <= 0);
   if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
   allowance = HAS_PARTS ? pace_parts(m, usage, before, young, room) : pace(m, usage, before, young, room);
   // What waits for calls on files would be marked again and again, while their results die at once.
-  if (i64 least = i64_min(Natives::Loop::pacedJobs * 8192l, i64_min(6 << 20, room / 16)); least > allowance && !STRESSING) allowance = least;
+  if (i64 least = i64_min(i64_max(Natives::Loop::pacedJobs * 8192l, std::exchange(joint_allowance, 0)), i64_min(rationed(6 << 20), room / 16)); least > allowance && !STRESSING) allowance = least;
   if (HAS_PARTS && upper_size && !m.is_young()) is_move_overdue = !(m.reason & MOVING) && is_upper_move_due();
   if (is_launching) pace_launch(m);
   else if (program.tours) allowance = pace_pauses(m, usage, before, allocated, start);
@@ -1568,13 +1657,17 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   m.idle_frames = 64 + (gain /= 2) / 128 + (m.is_young() ? 0 : 2 * state.used_pages);
   if (program.realm && !(reason & (COMPLETELY | FOR_OWNERS)) && !is_prebuilding && !has_finished && !doubts && (!debt || reason & TIGHTLY || STRESSING || program.inspects)) m.idle_limit = ALL_IDLE;
 
-  hide_weak_lists(m), mark_roots(m, frame);
+  frame = std::max(frame, end_of_native);
+  // The mover has its own way. Foreign code that calls malloc may have the address of any characters.
+  B may_copy_views = (reason & (FULLY | MOVING | TOURED)) == FULLY && !is_in_malloc && !is_prebuilding && !has_finished && !doubts && !census && !FENCING && !FINDS_DANGLING;
+  hide_weak_lists(m), mark_roots(m, frame, may_copy_views && (Owners::is_due() || STRESSING || program.inspects));
   if (UNLIKELY(is_shunning_due()) && !(reason & MOVING) && !has_finished) shun_pages(m, frame);
   for (u32 n = 0; n <= !!(reason & COMPLETELY); n++) for (u64 k = old.permanent; k < permanent_cells[n].length; k++) m.set(permanent_cells[n].items[k]);
   for (u64 k = old.symbols; k < far_symbols.length; k++) if (m.mark(P_V(numbered_symbol(far_symbols.items[k]))); k % 512 == 0) m.drain();
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
+  if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};
   for (Address p : std::span(retired_shapes.items, retired_shapes.length)) m.set(p);
@@ -1608,7 +1701,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (is_prebuilding || has_finished) frames_of_build.length -= std::ranges::remove_if(frames, [&](Address frame) { return m.is_dead(frame); }).size();
   else for (Address frame : frames) note_store(R_P(frame));
   if (HAS_PARTS && !m.is_young()) bytes_to_wipe = 4 * m.work, m.work += 128 * state.used_pages;
-  u64 used_before = state.used_pages;
+  u64 used_before = pages_in_use();
   Usage usage = sweep_pages(m);
   usage.used -= windows, usage.live -= windows;
   if (outside) count_outside(usage, new_outside);
@@ -1619,10 +1712,11 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (reason & TIGHTLY && HAS_PARTS) forget_ages(m), usage.young = 0;
   plan_collection(m, usage, start), debt = i64_max(debt - (i64)m.work / 16, 0);
   is_collecting = false, full_collections += was_full = !m.is_young(), collected_at = start, loop_turns = 0;
+  if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();
   Scratch::release();
-  if (HAS_PARTS && !is_prebuilding && !has_finished) purge_surplus(used_before, reason);
-  else if (is_purge_due()) purge();
+  if (reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST) stop_refilling();
+  purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
   if (UNLIKELY(lean.is_on)) vacate_surplus();
   review_reads_if_due();
@@ -1638,6 +1732,7 @@ RARE void stay_below_ceiling(i64 before) {
 OUTLINE void collect(u32 reason) {
   // The frames on the engine's stack are not searched.
   if (is_collecting || (u64)__builtin_frame_address(0) >= HEAP) return;
+  InHeap in_heap;
   __builtin_unwind_init();
   // Or the address of errno would stay in a register. ARM64 saves that where the stack is searched, and half of it may spell the address of a cell.
   auto find_errno = __errno_location;
@@ -1645,17 +1740,23 @@ OUTLINE void collect(u32 reason) {
   int error = *find_errno();
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
-  is_descending = follow_descent(reason);
+  is_descending = follow_descent(reason), awaited_cell = 0;
   // In pages, since it is on the stack.
   u32 before = i64_max(marked_bytes + allowance - until_collection, 0) / PAGE;
   // Giving a huge cell back leaves its address in the ended frames, and the next one is likely to get the same.
   B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
-  INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
-  if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
-  if (program.piece_count && !has_finished) clear_dead_pieces();
-  if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4)) collect_engine_too();
-  if (UNLIKELY(is_pressed)) end_pressure();
-  else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
+  // If memory is short, what dead pieces have kept cannot wait for the next allocation.
+  for (B may_repeat = is_pressed && !awaits_marks();; may_repeat = false, reason |= FULLY) {
+    INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
+    if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
+    if (program.piece_count && !has_finished) clear_dead_pieces();
+    if (!may_repeat || !has_cleared_pieces) break;
+  }
+  if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
+  if (UNLIKELY(is_pressed)) {
+    end_pressure();
+    if (suspects_build(!!(reason & ON_SUSPICION))) is_pressed = true, collect(AMID_OBJECT | FULLY | ON_SUSPICION);
+  } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
   if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
@@ -1732,7 +1833,7 @@ OUTLINE void pace_large_cell(i64 bytes) {
   else if (until_collection < bytes && 2 * until_collection < allowance + bytes / 4) collect(AMID_OBJECT | (bytes > 2 * full_work && bytes > headroom / 2 ? FULLY : 0));
 }
 static void start_tracing(void) {
-  Natives::Memory::runtime = &MEMORY_RUNTIME, state.sure_elements = MAX_SMALL / 8;
+  Natives::Memory::runtime = &MEMORY_RUNTIME, state.sure_elements = MAX_SMALL / 8, start_budget();
   scratch_size = lean.is_on ? std::clamp(still_allowed().least() / 256, SEGMENT, SCRATCH_SIZE) : SCRATCH_SIZE;
   if (lean.is_on) scratch = map_room(scratch_size), place_marks(place_for_tables(), CARDED), start_growth();
   else scratch = map_room(SCRATCH_SIZE + size_of_marks(UPPER)), place_marks(scratch + SCRATCH_SIZE, UPPER);

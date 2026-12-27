@@ -3,7 +3,7 @@
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
 // - Flattening makes it a view, at least until the job ends. That does not collect, and leaves the runs alone, so it can happen wherever a string is read.
-//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat".
+//   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back. See returns.h.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
 
@@ -83,7 +83,11 @@ static u64 repeated_length(P s, Growth sum) {
 }
 // A rope that gets no room to grow, and that stays one unless a copy fits or it needs none.
 static struct { P rope; B fits; } cramped;
+// A loop may read and drop one rope after another, and allocate nothing else.
+INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
+  InHeap in_heap;
+  if (is_collection_overdue() && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
   if (is_compressed(s)) return expand(s);
   u64 length = LEN(s), wide = IS_WIDE(s);
   Spine main { s };
@@ -118,8 +122,6 @@ static B flattens_in_place(P rope) {
   if (!is_draft(rope)) cramped = { rope, false }, flatten_rope(rope), cramped = {};
   return !is_rope(rope);
 }
-// A loop may read and drop one rope after another, and allocate nothing else.
-INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
 // Before a copy of so many bytes.
 static B is_collection_urgent(u64 bytes) {
   if (!is_collection_overdue() && fresh_bytes + (i64)bytes > FIRST_CHECK) check_memory(bytes);

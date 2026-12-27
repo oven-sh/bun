@@ -10,20 +10,16 @@ const [FOR_BODY, FOR_FLOOD, FOR_SOCKET] = [1, 2, 4];
 /** The events of static_http_parser.rs. */
 const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
-/** With these, a read is as long as one of Bun. */
-const MORE_READS = 7;
-/** Of connections that have made those for a body that nothing reads yet. It stays for as long as the response waits. */
-const MAX_STORING = 8;
-let storing = 0;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
-/** Of requests that wait. Closing makes an error for each at once, and those have to fit into the heap. That always has room for some. */
-const areTooMany = count => count > 2 ** 17 && !$prelude.hasFreeKilobytes(2 * count);
 const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
 const corkable = new Set();
 $prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
 $prelude.hooks.mayCork?.();
+
+/** The first way does not clear the bytes that it is about to fill. */
+const copyOfBody = (input, from, to) => $sys.copyAsBuffer(input, from, to) ?? $copyOfRange(input, from, to);
 
 class NodeHTTPServerSocket {
   #server;
@@ -47,9 +43,6 @@ class NodeHTTPServerSocket {
   /** The response whose request is getting its body. */
   #reader;
   #isParsing = false;
-  /** A listener that sends the last response at once still gets the body that has come with the head. */
-  #readsLeft = 0;
-  #isStoring = false;
   #isStopped = false;
   #isDetached = false;
   #isTunnel = false;
@@ -69,8 +62,6 @@ class NodeHTTPServerSocket {
 
   #current = null;
   #waiting = [];
-  /** From before it got crowded. */
-  #sheddings = 0;
   #isResponding = false;
   #isIdle = true;
   /** Output in Latin-1 that waits for the end of the read, or for a tick. */
@@ -97,11 +88,7 @@ class NodeHTTPServerSocket {
     this.#socket.watch.context = $optional("./module-graphs")?.contextOfOwner(this.#socket);
     this.#socket.drainsOnReset = false;
     this.#parser = $sys.requestParser(require("./http").defaultHeaderSize());
-    (channel.hold(false), this.updateHold(), corkable.add(this), $sys.markFramed(channel.fd, true));
-  }
-  /** From now on, the end of the connection may pass for that of a transfer. So a full heap spares it if it is a Unix socket. */
-  loseFraming() {
-    $sys.markFramed(this.fd, false);
+    (channel.hold(false), this.updateHold(), corkable.add(this));
   }
 
   // TLS
@@ -157,13 +144,11 @@ class NodeHTTPServerSocket {
     [this.#isParsing, this.#isIdle] = [true, false];
     try {
       outcome = this.#parse(bytes);
-      for (let more; this.#readsLeft && outcome === true && (more = this.#readOn());)
-        outcome = this.#parse((bytes = more));
     } catch (error) {
       // The rest of the read is lost, so the next one would start in the middle of a message.
       throw (this.#finish(0), error);
     } finally {
-      [this.#isParsing, this.#readsLeft] = [false, 0];
+      this.#isParsing = false;
     }
     if (this.closed) return;
     if (typeof outcome === "object") return this.#leaveBehindBody(outcome);
@@ -184,14 +169,6 @@ class NodeHTTPServerSocket {
     } else if (outcome && wasIdle && this.#owesNothing && !this.#hasPartialBody) this.#isIdle = true;
     this.uncork();
     if (outcome || (this.#parseError && !this.#isShutDown)) this.#closeIfDone();
-  }
-  #readOn() {
-    const isWanted = this.#hasPartialBody && this.#readsBehindShutdown && !this.#isStopped && !this.#passesReads;
-    const stores = !this.#isStoring && this.unsent && this.#duplex?._httpMessage?.req?.readableFlowing === null;
-    const bytes = isWanted && !(stores && storing >= MAX_STORING) ? this.#channel?.readOn() : undefined;
-    if (bytes) (this.#readsLeft--, (this.#handle.bytesRead += bytes.length));
-    if (bytes && stores) ((this.#isStoring = true), storing++);
-    return bytes;
   }
   #reportParseError(bytes) {
     guarded(this.#server.context, () => this.#server.onClientError(this, this.#parseError, bytes));
@@ -237,15 +214,13 @@ class NodeHTTPServerSocket {
   }
   #onHead(list, at, end, input) {
     if (this.#isDrainingBeforeClose) return (this.uncork(), this.#closeIfDone(), false);
-    if (this.#isStopped || this.#isShutDown || this.resetIfOverloaded()) return false;
+    if (this.#isStopped || this.#isShutDown) return false;
     const [bits, isAncient, isLast, hasLength] = [list[at], list[at + 1], list[at + 2], list[at + 3]];
     const [hasEncoding, after, method, target] = [list[at + 4], list[at + 5], list[at + 6], list[at + 7]];
     const isConnect = method === "CONNECT";
     const hasBody = !isConnect && !!(hasLength || hasEncoding);
     this.#since ||= $prelude.clock(1);
     this.#isTunnel ||= isConnect;
-    // A lenient parser may read such a body until the end of the input.
-    if (isConnect || (hasEncoding && this.#server.leniency)) this.loseFraming();
     [this.#hasHead, this.#hasPartialHead, this.#hasPartialBody, this.#isIdle] = [true, false, hasLength, false];
 
     const awaitsDrain = !!this.#current?.awaitsDrain;
@@ -261,12 +236,11 @@ class NodeHTTPServerSocket {
       onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
     );
     if (!this.closed) this.#hasPartialBody = hasBody;
-    if (hasBody && (this.#isDrainingBeforeClose || this.#closesAfterMessage)) this.#readsLeft = MORE_READS;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #onBody(from, to, isLast, input) {
     if (isLast) this.#noteMessageEnd();
-    this.#reader?.onBody(to - from === input.length ? input : $copyOfRange(input, from, to), isLast);
+    this.#reader?.onBody(to - from === input.length ? input : copyOfBody(input, from, to), isLast);
     return isLast || (!this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }
   #noteMessageEnd() {
@@ -310,7 +284,10 @@ class NodeHTTPServerSocket {
     if (isOn && reason !== FOR_SOCKET && this.#isDetached) return;
     const before = this.#pauses;
     this.#pauses = isOn ? before | reason : before & ~reason;
-    if (!before !== !this.#pauses) (this.#channel?.pause(!!this.#pauses && !this.#lost), this.updateHold());
+    if (!before === !this.#pauses) return;
+    (this.#channel?.pause(!!this.#pauses), this.updateHold());
+    // No read is going to tell.
+    if (this.#pauses && this.#lost) $prelude.soon(() => this.#pauses && this.#finish(0));
   }
 
   // Output
@@ -399,7 +376,6 @@ class NodeHTTPServerSocket {
     const responses = [...(this.#current ? [this.#current] : []), ...this.#waiting];
     [this.#channel, this.#waiting, this.#corked, this.#lost] = [undefined, [], "", 0];
     ($sys.requestParserFree(this.#parser), clearTimeout(this.#timer), corkable.delete(this));
-    if (this.#isStoring) storing--;
     for (const response of responses) response.onClosed();
     return (this.updateHold(), this.#server.forget(this), responses);
   }
@@ -454,7 +430,6 @@ class NodeHTTPServerSocket {
   }
   write(bytes) {
     if (this.closed || (this.#isShutDown && bytes.length)) return this.closed ? EBADF : EPIPE;
-    if (bytes.length) this.loseFraming();
     if (!this.#hasEnded) (this.uncork(), this.#transmit(bytes, true));
     this.#hasLongWrite ||= !!this.#hasPartialBody && bytes.length > 0 && this.unsent > 0;
     return !this.unsent;
@@ -509,14 +484,6 @@ class NodeHTTPServerSocket {
   /** Whether too many responses wait for each to have a copy of its output. */
   get isCrowded() {
     return this.#waiting.length > 2;
-  }
-  /** The requests of one read may fill the heap before the loop would notice a reset. Returns whether it has closed. */
-  resetIfOverloaded() {
-    if (!this.#waiting.length) return false;
-    const sheddings = $prelude.shedLoad();
-    if (!this.isCrowded) this.#sheddings = sheddings;
-    const isOverloaded = sheddings !== this.#sheddings || areTooMany(this.#waiting.length);
-    return isOverloaded && $sys.mayResetClients() && (this.#finish(0, true), true);
   }
   pauseBody(isPaused) {
     this.#pause(FOR_BODY, isPaused);
@@ -576,8 +543,7 @@ class NodeHTTPServerSocket {
   isRequestTimedOut(forHead, forAll) {
     if (this.closed || this.#isDetached || this.#hasTimedOut || !this.#since) return false;
     const age = $prelude.clock(1) - this.#since;
-    const isOver = timeout => timeout >= 1 && age > timeout && !$sys.wasKeptWaiting(this.fd, timeout);
-    return (this.#hasTimedOut = (!this.#hasHead && isOver(forHead)) || isOver(forAll));
+    return (this.#hasTimedOut = (forHead >= 1 && !this.#hasHead && age > forHead) || (forAll >= 1 && age > forAll));
   }
   setRawReads(isOn) {
     this.#passesReads = isOn;
@@ -592,7 +558,6 @@ class NodeHTTPServerSocket {
     return (this.#isStopped = !this.closed && !!(this.#hasPartialHead || this.#hasPartialBody));
   }
   detachParser(hasTakenRest) {
-    this.loseFraming();
     this.#isStopped = this.#passesReads = this.#isDetached = true;
     this.#isTunnel ||= hasTakenRest;
     this.#pause(FOR_BODY | FOR_FLOOD, false);
@@ -605,11 +570,9 @@ class NodeHTTPServerSocket {
     else this.detachParser(false);
   }
   leaveHttpAfterBody() {
-    this.loseFraming();
     [this.#passesReads, this.#leavesAfterBody] = [false, true];
   }
   leaveHttp() {
-    this.loseFraming();
     const [handle, channel] = [this.#handle, this.#channel];
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();
@@ -618,13 +581,6 @@ class NodeHTTPServerSocket {
     this.#duplex = this.#current = this.#reader = null;
     return true;
   }
-}
-
-/** As resetIfOverloaded, for a connection that the module parses itself: one of allowHTTP1, or of emit("connection"). */
-function isQueueOverloaded(state) {
-  const [count, sheddings] = [state.outgoing.length, $prelude.shedLoad()];
-  if (count <= 2) state.sheddings = sheddings;
-  return (sheddings !== state.sheddings || areTooMany(count)) && $sys.mayResetClients();
 }
 
 const isolated = callback => error => {
@@ -644,4 +600,4 @@ function isolateCallbacks(socket) {
   };
 }
 
-module.exports = { NodeHTTPServerSocket, corkable, isQueueOverloaded, isolateCallbacks };
+module.exports = { NodeHTTPServerSocket, corkable, isolateCallbacks };

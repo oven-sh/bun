@@ -71,6 +71,29 @@ describe.skipIf(!hasTier)("room", () => {
     300_000,
   );
 
+  test.skipIf(isASAN || isDebug).each(["parts", "closed,parts"])(
+    "garbage gets the pages of the last garbage after a peak, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/swells.mjs"), "-o", "main", "--without", without]);
+      for (const how of ["alone", "engine"]) expect(+(await run(cwd, ["./main", how]))[0]).toBeLessThan(6);
+    },
+    300_000,
+  );
+
+  test.skipIf(isASAN || isDebug)(
+    "a closed program gives those pages back once it waits",
+    async () => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/refilled.mjs"), "-o", "main", "--without=parts"]);
+      const [total, faults, left] = (await run(cwd, ["./main", "10000000", "30"]))[0].split(" ").map(Number);
+      expect(total).toBe(435);
+      expect(faults).toBeLessThan(150_000);
+      expect(left).toBeLessThan(22);
+    },
+    300_000,
+  );
+
   test.concurrent.skipIf(isASAN || isDebug)(
     "large buffers that are hardly used stay untouched",
     async () => {

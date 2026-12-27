@@ -285,9 +285,7 @@ describe.concurrent.skipIf(!hasTier)("a tour", () => {
         });`,
       });
       await build(cwd, "main", "--with=tours");
-      expect((await run(cwd, ["./main"], { BUN_STATIC_KEEP_CLIENTS: "1", BUN_STATIC_BYTES_INSIDE: "1" })).stdout).toBe(
-        "1000000 2097152\n",
-      );
+      expect((await run(cwd, ["./main"], { BUN_STATIC_BYTES_INSIDE: "1" })).stdout).toBe("1000000 2097152\n");
     },
     300_000,
   );

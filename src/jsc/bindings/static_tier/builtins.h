@@ -714,11 +714,21 @@ SHORTCUT(lend_keys) {
   return known = { BODY(a)->shape, list }, list;
 }
 #include "for_in.h"
-SHORTCUT(names_of) {
+INLINE V list_names(SIX) {
   if (b == 3 && UNLIKELY(is_plain_list(a)) && !dyn_inherits_keys(V_P(a))) TAIL list_positions<IN_HEAP>(f, self, a, b, c, d);
   NEED(b == 3 && is_record(with_same_keys(a)));
   if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
   TAIL part_lend_keys(f, self, a, b, c, d);
+}
+OUTLINE V list_many_names(SIX) {
+  if (V names = b == 3 ? positions_and_names(V_P(a)) : 0) return names;
+  TAIL list_names(f, self, a, b, c, d);
+}
+SHORTCUT(names_of) {
+  B is_long = is_tagged(a, OBJECT_TAG, OBJECT_TAG) ? !is_packed(V_P(a)) && SHAPE(BODY(a))->count > MAX_LISTED_POSITIONS
+    : (is_tagged(a, ARRAY_TAG, ARRAY_TAG) || is_tagged(a, I8_TAG, BUFFER_TAG)) && LEN(a) > MAX_LISTED_POSITIONS;
+  if (UNLIKELY(is_long)) TAIL list_many_names(f, self, a, b, c, d);
+  TAIL list_names(f, self, a, b, c, d);
 }
 // The search may make an index, and a pointer to the shape does not keep its object.
 INLINE B has_key(V o, Key key) {
@@ -1389,13 +1399,27 @@ static V encode_hopefully(P s) {
   }
   return buffer_with(data, size);
 }
+static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding);
+// The prelude goes through a string of the bytes. 0 for any other encoding, or if much of the text is not digits.
+OUTLINE V buffer_of_digits(P s, P name) {
+  StringView known = view_of(name);
+  u64 encoding = known == "base64"_s ? 5 : known == "base64url"_s ? 6 : known == "hex"_s ? 7 : 0, room = encoding == 7 ? LEN(s) / 2 : (LEN(s) + 3ul) / 4 * 3;
+  if (keep(P_V(name)); !encoding || room >= MAX_BYTES || (flatten(s), !has_room_for_bytes(room))) return 0;
+  P data = try_outside(room, false) ?: alloc_text(room, false);
+  Typed all { {}, (u32)room, data };
+  u64 size = bytes_encode((P)&all, 0, room, s, encoding);
+  return size < room - room / 8 ? dealloc_bytes(data), 0 : buffer_with(data, size);
+}
 SHORTCUT(buffer_from) {
+  if (is_text(b) && is_text(a) && UNLIKELY(LEN(a) > 4 * MAX_SMALL))
+    if (V bytes = buffer_of_digits(V_P(a), V_P(b))) return bytes;
   if (is_text(a) && IS_WIDE(a) && !is_rope(a) && LEN(a) >= 128 << 10 && LEN(a) < MAX_LENGTH / 2 && (!b || b == parts.utf8_text))
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);
   NEED(size > 0 && size < MAX_BYTES);
   if (!has_room_for_bytes(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = try_outside(size, false) ?: alloc_packed_text(size, false);
+  // Only strings are among the views. See owners.h.
+  P data = try_outside(size, false) ?: alloc_packed_text(size + 4 * (VIEW_SIZE - size < 4), false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);

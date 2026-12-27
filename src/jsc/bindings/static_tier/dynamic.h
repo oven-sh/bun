@@ -516,6 +516,7 @@ static i64 plain_position(Shape* s, Key key, B writes, u32 guess = 0) {
   return n < 0 ? ABSENT : PROPERTIES(s)[n].flags & (writes ? ~0u : +ACCESSOR | LAZY) ? -1 : n;
 }
 static B lives_up_to(Shape*, R claims), may_have_shape(const Body*, const Shape*);
+static u32 expected_after(const Shape* above, u32 outgrown);
 static Shape* settle_shape(Shape);
 static void changes_above_struct(Body*, Key);
 // A mask, then a hash table of the places where generated code expects shapes. An empty one has claims in place of properties.
@@ -706,7 +707,7 @@ OUTLINE void grow_slots(Body* b) {
   Shape* s = SHAPE(b);
   u64 capacity = s->count + i64_max(s->count / 2, 3);
   P slots = alloc_slots(b, capacity);
-  UNLIKELY(s->count > 1 << 20) && b->room & 1 ? copy_for_good(slots, R_P(b->slots), 8ul * s->count) : (void)copy_bytes(slots, R_P(b->slots), 8ul * s->count);
+  UNLIKELY(s->count > MAX_SMALL / 8) && b->room & 1 ? hand_over(slots, R_P(b->slots), 8ul * s->count) : copy_bytes(slots, R_P(b->slots), 8ul * s->count);
   if (b->room & 1) dealloc(R_P(b->slots));
   set_slots(b, slots, capacity);
   forget_keys(s);
@@ -714,7 +715,7 @@ OUTLINE void grow_slots(Body* b) {
   if (Shape* above = b->proto && b->proto != REALM->object && !(s->flags & UNIQUE) && !s->has_heap_keys ? shape_of(R_P(b->proto)) : 0; above && above->flags & UNIQUE) {
     // A few large objects are no reason to make all of them large.
     if (above->credit >= 4) above->credit -= 4;
-    else above->expected = i64_max(above->expected, i64_min(s->count + 1, MAX_EXPECTED));
+    else above->expected = expected_after(above, s->count);
   }
 }
 INLINE void own_slots(Body* b) {
@@ -741,7 +742,7 @@ OUTLINE void grow_properties(Body* b) {
   }
   s->count = live, forget_tally(s), note_store(&s->properties);
   P moved = alloc_blank(8ul * (s->capacity = std::min(capacity, MAX_PROPERTIES)));
-  UNLIKELY(live > 1 << 20) ? copy_for_good(moved, R_P(s->properties), 8ul * live) : (void)memcpy(moved, PROPERTIES(s), 8ul * live);
+  hand_over(moved, R_P(s->properties), 8ul * live);
   dealloc_unless_image(std::exchange(s->properties, P_R(moved)));
   dealloc_unless_image(std::exchange(s->index, 0));
 }
@@ -766,19 +767,6 @@ INLINE void check_guard(Body* b, Key key) {
   for (R* pair = (R*)R_P(REALM->guards); *pair; pair += 2)
     if (pair[1] == key && body_of(R_P(*pair)) == b) disturb_arrays();
 }
-// A name often outlives the long text that it was sliced from. Like the storage of its object, the copy never collects.
-OUTLINE P name_without_owner(P s) {
-  u64 size = 16 + ((u64)LEN(s) << IS_WIDE(s));
-  // Each lookup by the slice has to compare it with the copy, so a long name stays.
-  if (is_rope(s) || LEN(s) > MAX_COPIED || OWNER(s) < HEAP + program.heap_size) return s;
-  // Each row of a table may get the same slices. So the copies from one text take an eighth of its length at most.
-  Page* pages = PAGE_OF(OWNER(s));
-  if (size_of_cell(OWNER(s)) <= MAX_SMALL || (is_span(*pages) ? pages->free - PAGE : pages[1].copied) + size > LEN(R_P(OWNER(s))) / 8) return s;
-  is_span(*pages) ? pages->free += size : pages[1].copied += size;
-  if (u32 bin = bin_of(with_fence(size)); !has_cell(bin)) next_run(bin, NEVER);
-  P copy = str_new(LEN(s), IS_WIDE(s));
-  return str_copy(copy, 0, s), EXTRA(copy) = EXTRA(s) & ~VIEW, copy;
-}
 INLINE B ascends(Key before, Key key) { return before && (!(before & 1) || (key & 1 && key > before)); }
 static void add_property(Body* b, Key key, V value, u32 flags) {
   Shape* s = SHAPE(b);
@@ -787,7 +775,6 @@ static void add_property(Body* b, Key key, V value, u32 flags) {
   if (b->room >> 1 <= s->count) grow_slots(b);
   SLOT(b, s->count) = value;
   if (next) return set_shape(b, P_R((P)next));
-  if (key_on_heap(key) && TAG(R_P(key)) == STRING_TAG && UNLIKELY(EXTRA(R_P(key)) & VIEW)) key = P_R(name_without_owner(R_P(key)));
   if (s->ascends && !goes_on_ascending(s, s->count, key)) s->ascends = false;
   note_store(&(PROPERTIES(s)[s->count++] = Property { key, flags }));
   s->has_heap_keys |= key_on_heap(key);
@@ -887,7 +874,7 @@ OUTLINE P fitted_object(R shape, R proto, u64 caller) {
   P o = dyn_object(shape, proto, room - f.is_on_trial);
   return last_fitting = &f, last_fitted = (Body*)(o + 4), o;
 }
-static P dyn_empty_object(R shape, R proto) { return UNLIKELY(fits_objects) ? fitted_object(shape, proto, (u64)__builtin_return_address(0)) : dyn_object(shape, proto, 4); }
+static P dyn_empty_object(R shape, R proto) { return UNLIKELY(fits_objects) ? fitted_object(shape, proto, OWN_RETURN_ADDRESS) : dyn_object(shape, proto, 4); }
 static P dyn_create(V proto) {
   if (!is_object(proto)) return dyn_object(REALM->empty_shape, 0, 4);
   Shape* above = shape_of(V_P(proto));
@@ -1026,6 +1013,13 @@ RARE void spill(P a) {
   else add_property(b, REALM->length_key, f64_V(LEN(a)), length_flags(a));
   add_shape_flags(b, IRREGULAR | SPILLED);
 }
+// For a loop over the keys "0", "1" and so on, and then some names. It is a sparse array, which no program gets hold of.
+static V positions_before(u64 count, V names) {
+  P a = dyn_array(0);
+  return spill(a), SLOT(body_of(a), 0) = i64_V(count), add_property(body_of(a), REALM->bound_key, names, 0), P_V(a);
+}
+// Undefined for any other array.
+INLINE V names_behind_positions(P a) { return is_sparse(a) && shape_of(a)->count == 2 && PROPERTIES(shape_of(a))[1].key == REALM->bound_key ? +SLOT(body_of(a), 1) : 0; }
 // For one that has no property left. The shortest ways of parts are only for an array with that shape. The collector frees the other.
 RARE void restore_empty_shape(Body* b) {
   auto& all = unique_bodies[0];
@@ -1052,11 +1046,33 @@ static void gather_elements(P a) {
   if (HAS_PARTS && length > FREELY_PADDED && s->flags == UNIQUE && !s->count) restore_empty_shape(b);
 }
 // The opposite.
-OUTLINE void thin_out(P a) {
-  if (TAG(a) != ARRAY_TAG || shape_of(a)->flags & ~(+UNIQUE | WATCHED | IRREGULAR | SPILLED) || !is_thin<V>(a, HOLE)) return;
+INLINE B may_spread(P a) { return TAG(a) == ARRAY_TAG && !(shape_of(a)->flags & ~(+UNIQUE | WATCHED | IRREGULAR | SPILLED)); }
+static void spread_elements(P a) {
   spill(a);
   for (u64 n = MIN_FAR + 1; n < LEN(a); n++) if (ELEMENT(a, n) != HOLE) add_property(body_of(a), 2 * n + 1, ELEMENT(a, n), 0), ELEMENT(a, n) = HOLE;
   cut_thin(a, 8);
+}
+OUTLINE void thin_out(P a) { if (may_spread(a) && is_thin<V>(a, HOLE)) spread_elements(a); }
+// Before a store behind a gap. Narrow gaps add up, so an array that has to grow for one is counted. It needs some more elements to be dense again.
+INLINE B outgrows_by_gap(P a, u64 index) { return index >= EXTRA(a) >> 2 && index > LEN(a) && LEN(a) > 2 * MIN_FAR && HAS_PARTS; }
+// Whether the long arrays of the heap have so few holes, even with so many more, that speed matters more than their memory. It goes by samples.
+RARE UNSANITIZED B affords_holes(u64 more) {
+  // In bytes, since the last samples.
+  NO_ROOT i64 left;
+  if ((left -= 8 * more) >= 0) return true;
+  constexpr u64 samples = 128;
+  u64 step = i64_max(page_top - first_own_page, 1) * PAGE / samples;
+  left = tolerated_pages() * PAGE + (2 << 20) - 8 * more;
+  for (u64 n = 0; n < samples; n++)
+    if (u64 at = first_own_page * PAGE + n * step + (n * 0x9e3779b1 % step & -8); page_state[at / PAGE] == USED && !PAGE_OF(at)->size && state.pages[PAGE_OF(at)->head].bin == OF_VALUES)
+      left -= *(V*)at == HOLE ? step : 0;
+  return left >= 0;
+}
+RARE void spread_if_thin(P a) {
+  if (!may_spread(a) || is_sparse(a) || is_prebuilding || (!CHECKING && !STRESSING && affords_holes(LEN(a)))) return;
+  u64 count = 0, most = LEN(a) / SPARSE_COST;
+  for (u64 n = 0; n < LEN(a) && count < most; n++) count += ELEMENT(a, n) != HOLE;
+  if (count < most && (skipped_elements += LEN(a) / 2, is_far(LEN(a), MIN_FAR + 1, count + count / 4))) spread_elements(a);
 }
 // It stops at an element that cannot be deleted.
 static void set_length(P a, u64 length) {
@@ -1092,6 +1108,7 @@ static B put_element(P a, Key key, V value, u32 flags) {
   if (index == UINT32_MAX || shape_find(SHAPE(b), key) >= 0) return false;
   if (index >= LEN(a)) {
     if (TAG(a) != ARRAY_TAG || is_far_index(index, LEN(a))) spill(a);
+    else if (outgrows_by_gap(a, index)) spread_if_thin(a);
     if (is_sparse(a)) FAR_LENGTH(a) = f64_V(i64_max(dyn_length(a), index + 1)), gather_elements(a);
     if (SHAPE(b)->flags & SPILLED && index > LEN(a)) return false;
     if (index >= LEN(a)) resize(a, index + 1);
@@ -1423,12 +1440,16 @@ INLINE B goes_without_memo(Access access, Shape* s, Key key) {
   }
   return s->flags & UNIQUE && s->uses < uses_until_watched(s) && ++s->uses;
 }
+// See reviews.h.
+NO_ROOT B are_sites_doubted;
+OUTLINE void review_sites(void);
 static B is_cacheable(P o, Key key) {
   Shape* s = shape_of(o);
   if (!is_atom(key) || (s->flags & UNIQUE && !(s->flags & WATCHED) && ++s->uses < uses_until_watched(s))) return false;
   // See "is_own".
   if (UNLIKELY(s->count >= IMAGE / 8)) return false;
   limit_retired_shapes();
+  if (UNLIKELY(are_sites_doubted)) review_sites();
   if (s->flags & UNIQUE) s->flags |= WATCHED;
   return true;
 }
@@ -1895,10 +1916,15 @@ OUTLINE void set_computed(V v, V name, V value, B defines) {
       if (n < LEN(a)) return replace_at(DATA(a) + 8 * n, value);
       return list_takes(a, 1) ? (void)(ELEMENT(a, LEN(a)++) = value) : (void)refuse(REFUSED_ROOM, 0, 0);
     }
-  } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))))
+  } else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && n - LEN(V_P(v)) < 64 && i64_V(n) == name && !list_flags(V_P(v)) && !is_far_index(n, LEN(V_P(v))) && !outgrows_by_gap(V_P(v), n))
     return list_takes(V_P(v), n + 1 - LEN(V_P(v))) ? (resize(V_P(v), n + 1), (void)(ELEMENT(V_P(v), n) = value)) : (void)refuse(REFUSED_ROOM, 0, 0);
   else if (has_tag(v, ARRAY_TAG, ARRAY_TAG) && i64_V(n) == name && append_far(V_P(v), n, value)) return;
-  if (V_is_number(name) && UNLIKELY(is_plainly_sparse(v)) && !sparse_list_takes(V_P(v), V_i64(name))) return (void)refuse(REFUSED_ROOM, 0, 0);
+  if (V_is_number(name) && UNLIKELY(is_plainly_sparse(v))) {
+    P a = V_P(v);
+    u64 index = V_i64(name);
+    if (i64 n = i64_V(index) == name && index < 1 << 30 ? find_far(a, index) : -1; n >= 0 && !PROPERTIES(shape_of(a))[n].flags) return replace_at(R_P(body_of(a)->slots) + 8 * n, value);
+    if (!sparse_list_takes(a, index)) return (void)refuse(REFUSED_ROOM, 0, 0);
+  }
   if (V_is_number(name) && has_tag(v, OBJECT_TAG, OBJECT_TAG) && V_i64(name) == V_f64(name) && !dyn_state(v))
     if (i64 n = find_index(V_P(v), V_i64(name)); n >= 0) return replace_at(R_P(body_of(V_P(v))->slots) + 8 * n, value);
   Key atom = 0;

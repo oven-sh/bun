@@ -43,6 +43,11 @@ impl Gauge {
         }
     }
 
+    #[inline]
+    pub(crate) fn total(&self) -> usize {
+        self.total.get()
+    }
+
     pub(crate) fn current(&self) -> usize {
         self.total.get().saturating_sub(self.removed.get())
     }

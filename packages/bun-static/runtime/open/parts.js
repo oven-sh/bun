@@ -291,7 +291,7 @@ class WeakSet {
 }
 /** It takes a collection. */
 const leastSweep = () => 512 + $c_dyn_used_pages();
-const noteTables = () => $c_weak_note_tables(exposed, exposedIds, handles);
+const noteTables = () => $c_weak_note_tables(exposed, exposedIds, handles, exposed);
 /** The image may have the same text, and then a long one need not be flattened, or stay on the heap. */
 const sourceInImage = (source, flags) => source;
 /** For further flags of the recent sources. All have to fit in the first "yarr_room" of patterns.h, or they would make it grow. */
@@ -341,7 +341,7 @@ const checkTrap = (name, target, key, value, result) =>
   );
 const PATH = HOST["node:path"];
 /** Its shortcut parses JSON, or else gives undefined too. */
-const parseBytes = (buffer, from, to, mayBeHuge) => undefined;
+const parseBytes = (buffer, from, to) => undefined;
 
 /** It takes the place of its getter. */
 function watchedEnvironment(variables) {

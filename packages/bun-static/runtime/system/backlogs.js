@@ -3,7 +3,7 @@
 /** As in facts.js. */
 const HEAP_SIZE = 3;
 const CROWDED = 2 ** 28;
-/** Whether these bytes should wait in a backlog. They and what they are made from do not count, so one large write is not copied. */
+/** Whether a large write should wait in a backlog. It and what it is made from do not count, so a single one is not copied. */
 const isCrowded = bytes => $sys.processFact(HEAP_SIZE) > CROWDED + 3 * bytes.length;
 
 const releaser = id => () => $sys.backlogFree(id);

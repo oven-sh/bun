@@ -13,7 +13,7 @@ use crate::report::{self, Misuse, misuse};
 use crate::shard::Shard;
 use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bits, domain, free, huge, meta, os, sample};
+use crate::{bits, domain, free, gate, huge, meta, os, sample};
 
 pub(crate) const ENOMEM: i32 = 12;
 pub(crate) const EINVAL: i32 = 22;
@@ -166,6 +166,7 @@ fn allocate_slowly(
     align: usize,
     on_failure: fn(usize, bool, Target, usize) -> *mut c_void,
 ) -> *mut c_void {
+    gate::pass(size, true);
     let block = Thread::current().and_then(|me| {
         if me.inbox.is_pressing() {
             me.read_inbox();
@@ -404,6 +405,7 @@ unsafe fn reallocate_slowly(
         return allocate::<false>(heap, size, align);
     }
     let found = Page::find_block(address);
+    gate::pass(size.saturating_sub(found.size), false);
     let heap = heap.or_else(|| domain_of(found.page));
     // SAFETY: the caller's block is live, and has `old_size` bytes.
     unsafe {

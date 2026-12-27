@@ -21,6 +21,7 @@ import {
   needsCell,
   originalNames,
   privateMembers,
+  valueIn,
 } from "./scope";
 import { UNREACHED } from "./signatures";
 import type { Closure, Global, Key, Snapshot } from "./snapshot";
@@ -1927,10 +1928,11 @@ export class Lowering {
       }
       case "SwitchStatement": {
         const isByType =
-          n.discriminant.operator === "typeof" && n.cases.every((c: Node) => !c.test || TYPEOF.includes(c.test.value));
+          n.discriminant.operator === "typeof" &&
+          n.cases.every((c: Node) => !c.test || TYPEOF.includes(valueIn(c.test)));
         const value = isByType ? this.typeofOperand(n.discriminant.argument) : this.expr(n.discriminant);
         const matches = (test: Node) =>
-          isByType ? this.is(value, test.value) : this.emit("seq", [value, this.expr(test)]);
+          isByType ? this.is(value, valueIn(test)) : this.emit("seq", [value, this.expr(test)]);
         this.enter(n.scope);
         for (const f of n.scope.functions) this.initialize(f.id.v, this.closure(f));
         const bodies: RegBlock[] = n.cases.map(() => this.newBlock());
@@ -2061,7 +2063,7 @@ export class Lowering {
     if (name === "has") return this.hasItem(regs[0], regs[1]);
     if (name === "item") return this.item(regs[0], regs[1]);
     // This only throws if the length is read-only.
-    if (name === "changes") return this.emit("truncate", regs, name);
+    if (name === "changes" || name === "shrink") return this.emit("truncate", regs, name);
     if (name === "rotate" || name === "sink") return this.emit("swap", regs, name);
     if (name === "define") return this.emit("set", regs, "define");
     if (name === "keys") return this.emit("keys", regs.slice(0, 2), nodes[2].value);
@@ -2271,8 +2273,8 @@ export class Lowering {
         [left, right],
         [right, left],
       ]) {
-        if (a.operator === "typeof" && TYPEOF.includes(b.value))
-          return this.is(this.typeofOperand(a.argument), b.value);
+        if (a.operator === "typeof" && TYPEOF.includes(valueIn(b)))
+          return this.is(this.typeofOperand(a.argument), valueIn(b));
         const wraps = a.callee?.name === "Object" && !a.callee.v && a.arguments.length === 1;
         if (op === "===" && wraps && b.v && a.arguments[0].v === b.v) return this.is(this.expr(b), "%object");
         if (op === "==" && (b.raw === "null" || (b.name === "undefined" && !b.v)))

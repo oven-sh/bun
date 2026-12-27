@@ -1224,6 +1224,15 @@ fn search(source: Source, least: usize, most: usize) -> Option<Taken> {
     })
 }
 
+/// Whether a claim of so many slices would most likely take no more memory. A dirty slice may never have been touched.
+#[cold]
+pub(crate) fn has_resident(slices: usize) -> bool {
+    let find = |it: &Arena| Some(it.start + it.find(slices, Want::Dirty)? * SLICE);
+    let start = all().filter(|it| !it.is_exclusive).find_map(find);
+    let samples = [slices / 4, slices / 2, slices - 1];
+    start.is_some_and(|start| samples.iter().all(|it| is_resident(start + it * SLICE)))
+}
+
 #[cold]
 fn search_again_or_grow(source: Source, slices: usize) -> Option<Taken> {
     let _growing = GROW_LOCK.lock();

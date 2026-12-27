@@ -49,6 +49,8 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
+  /** Give a large program the fast paths of a small one. */
+  withFloor?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** See static_tier/pages.h. */
@@ -135,14 +137,22 @@ export class Front {
     this.planner = count > 4 ? new Helper("") : this.helpers[0];
     this.#startPrelude([]);
   }
+  get isSmall() {
+    return !!this.options.withFloor || this.source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE;
+  }
+  /** Whether a profile only adds fast paths to those that the program would have without it. */
+  get hasFloor() {
+    const { profile, record, without } = this.options;
+    return !!profile && !record && this.isSmall && !without?.includes("heat") && !without?.includes("floor");
+  }
   /** Otherwise the functions that have never run are emitted without facts, while the solver is at work. */
   get provesAll() {
     const { profile, record, check, without } = this.options;
-    return !profile || !!(record || check || DOUBTS === 1 || CENSUS || without?.includes("overlap"));
+    return !profile || this.hasFloor || !!(record || check || DOUBTS === 1 || CENSUS || without?.includes("overlap"));
   }
   get guessesHeat() {
     const { profile, record, without } = this.options;
-    return !profile && !record && !without?.includes("heat");
+    return (!profile || this.hasFloor) && !record && !without?.includes("heat");
   }
   /** Otherwise the solver's facts have guards. See guards.ts. */
   get trusts() {
@@ -151,7 +161,7 @@ export class Front {
   /** See predict/index.ts. */
   get predicts() {
     const { profile, record, without } = this.options;
-    return !profile && !record && !without?.includes("predictions");
+    return (!profile || this.hasFloor) && !record && !without?.includes("predictions");
   }
   [Symbol.dispose]() {
     for (const helper of [...this.helpers, this.assistant, this.planner, this.#predictor, this.prelude]) helper?.stop();
@@ -193,7 +203,8 @@ export class Front {
     const { source, options, helpers } = this;
     const reading = options.profile ? this.assistant.ask("readProfile", options.profile) : undefined;
     reading?.catch(() => {});
-    const isTrained = this.system && !reading && !options.record && !options.without?.includes("training");
+    const isTrained =
+      this.system && (!reading || this.hasFloor) && !options.record && !options.without?.includes("training");
     const training = isTrained ? this.assistant.ask("readTraining") : undefined;
     training?.catch(() => {});
 
@@ -262,7 +273,8 @@ export class Front {
       runsScripts: runsScripts(source.slice(this.system?.source.length)),
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
-      isSmall: source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE,
+      isSmall: this.isSmall,
+      hasFloor: this.hasFloor,
       guessesHeat: this.guessesHeat,
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,

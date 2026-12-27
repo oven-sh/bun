@@ -96,7 +96,7 @@ static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
   choose_thrift(took, gap);
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
-  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, 8 << 20)) : took * 12 > gap ? haste - haste / 16 : haste / 2;
+  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, rationed(8 << 20))) : took * 12 > gap ? haste - haste / 16 : haste / 2;
 }
 // Before each collection, when the fewest pages are free. Those that stay free for many, up to a full one, are given back.
 static void purge_unneeded(MonotonicTime now, u32 reason) {
@@ -108,17 +108,6 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
   // If they are needed after all, the faults take under 1% of that time.
   if (rounds < 16 || !(reason & FULLY) || now < since + 500_us * least) return;
   if (rounds = 0; least > (768 << 10) / PAGE + state.used_pages / 32) purge(least);
-}
-// After each collection, with the pages that were in use before it. A few large buffers die together, and the next few would fault all of their pages in again.
-// So those stay for as long as the heap keeps coming back at once.
-static void purge_surplus(u64 used, u32 reason) {
-  static u64 trough, surplus;
-  constexpr u64 most = (48 << 20) / PAGE;
-  // After that, the faults would take under 5% of the time.
-  auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * i64_min(surplus, most); };
-  if (surplus && (reason & (ON_REQUEST | TIGHTLY) || MonotonicTime::now() > refill_deadline)) surplus = 0, stop_refilling();
-  if (surplus && used > trough + surplus * 3 / 4) refilled_pages = i64_min(surplus, most), wait();
-  if (is_purge_due()) trough = state.used_pages, surplus = dirty_pages, refilled_pages = 0, wait(), purge();
 }
 // See "grace".
 static void sys_hurry(B is_awaited) {

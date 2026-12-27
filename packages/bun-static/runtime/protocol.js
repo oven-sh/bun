@@ -28,6 +28,8 @@ const Tag = {
   LIST: 41,
   /** A copy of a small chunk. See static_tier/stepping.h. */
   BYTES: 42,
+  /** Only static_tier/borrowers.h writes this. */
+  BORROWER: 43,
 };
 const Gift = {
   LIST: 0,
@@ -77,14 +79,12 @@ const Op = {
   /** These two follow the static prototypes. If that does not settle it, the reply is the first prototype that is the engine's. */
   LOOKUP: 27,
   STORE: 28,
-  TRACE: 29,
   SWEEP: 30,
   TICK: 31,
   /** With -2, it only tells of a look for dropped data. See tell_of_look in static_tier/targets.h. */
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,
-  JOINT: 71,
   /** Which of the engine's classes an object would have, and what that would hold. */
   KIND: 50,
   CONTENTS: 51,
@@ -135,8 +135,6 @@ const Member = { CHANGED: 0, ORIGINAL: 1, OF_LIBRARY: 2 };
 /** What static code has made of it. After the last, each tier has its own value again. */
 const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
 const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
-/** The steps of a joint collection, for Op.JOINT. */
-const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
 /**
  * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
  * A line has the paths of objects and then their keys. No keys stand for all.

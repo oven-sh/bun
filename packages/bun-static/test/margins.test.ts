@@ -105,6 +105,17 @@ describe.skipIf(!hasTier).each(Object.keys(OWN_LIMITS))("no more memory than Bun
     );
   });
 
+  test.if(without === "inference" && !isASAN)(
+    "the next long text counts as fresh memory too",
+    async () => {
+      await build("regrown", "regrown");
+      const [isRight, kept] = await run(["./regrown"]);
+      expect(isRight).toBe("true");
+      expect(+kept).toBeLessThan(100);
+    },
+    300_000,
+  );
+
   describe.if(without === "inference" && !isASAN)("with the engine", () => {
     beforeAll(() => build("engine", "engine"), 300_000);
     const within = (limit: number, name: string) => run(["./engine", name], { BUN_STATIC_MEMORY_MB: String(limit) });

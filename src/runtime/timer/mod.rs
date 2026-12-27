@@ -810,6 +810,23 @@ extern "C" fn Bun__StaticTier__runJobs() {
     VirtualMachine::get().drain_microtasks();
 }
 
+/// Whether a checkpoint may have more to run than ticks and jobs.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__hasDeferredWork() -> bool {
+    let vm = VirtualMachine::get();
+    !vm.event_loop().deferred_tasks.is_empty() || vm.uws_loop().has_quic()
+}
+
+/// What is left of a checkpoint that has nothing to run.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__passCheckpoint() {
+    let vm = VirtualMachine::get();
+    vm.jsc_vm().release_weak_refs();
+    if vm.event_loop().deferred_tasks.is_empty() {
+        vm.event_loop().deferred_tasks.run();
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__holdLoop(is_held: bool) {
     let vm = VirtualMachine::get();

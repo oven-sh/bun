@@ -218,8 +218,8 @@ struct Level {
     int64_t left, reserve;
     // Whether this process ends if nothing is left.
     bool isFatal;
-    // Of what is used: the part that is not this process's, the part of that in the buffers of sockets, and this process's.
-    int64_t others { 0 }, queued { 0 }, own { 0 };
+    // Of what is used: the part that is not this process's, and this process's.
+    int64_t others { 0 }, own { 0 };
     // How much more it gets once nothing is left, but slowly, as from swap.
     int64_t beyond { 0 };
     // How much more would be left if nothing ran outside of its group.
@@ -240,32 +240,49 @@ void noteComing(int64_t bytes);
 inline int64_t sharedBytes;
 // Whether addresses or data have a limit. See lean.h.
 inline bool isLimited;
+int64_t ownBytes();
+// Those of files that are resident, and those that are swapped out.
+std::pair<int64_t, int64_t> pagedBytes();
 // Whether it is time to measure again.
 bool isStale();
 // Far beyond the limit, that is evidently none.
 inline bool isNearLimit(const Level& level) { return level.left < 2 * level.reserve && level.left > -level.reserve; }
+// See budget.h.
+extern "C" void mi_grant_credit(size_t) noexcept;
+extern "C" void mi_set_gate(void (*const*)(size_t)) noexcept;
+inline pthread_t threadOfProgram;
+inline std::atomic<bool> hasServed;
+// Other threads may let the process grow to this many bytes without asking.
+inline std::atomic<int64_t> granted;
+void renewCreditOfThread(int64_t coming);
 // See pressure.h.
 inline const struct Runtime {
     Level (*levelOfHeap)();
+    // Of a text or of bytes.
+    size_t (*mostLength)();
     void (*check)();
     void (*relieve)();
     std::shared_ptr<uint8_t> (*lendRoom)(size_t, bool isForText);
+    // See handover.h.
+    void (*handOver)(char* to, char* from, size_t bytes, size_t all);
     void (*checkAndCollect)();
     void (*collectIfPressed)();
     void (*runParser)(size_t length, const std::function<void()>&);
     double (*collectInLull)();
+    void (*makeRoomForThreads)(int64_t coming);
 }* runtime;
 }
 namespace Loop {
 void start();
 // In milliseconds.
 uint64_t coarseTime();
-// See StaticAdmission.h. The second is for each turn of the loop, and may collect.
-bool admitsClient(int listener);
-void reviewAdmission();
+// See StaticRelief.h. Both may collect.
+void beforeInput();
+void reviewTurn();
 // Whether clients would wait for a slow call. A listening socket, this thread's own or the engine's, counts for 100 ms after traffic.
 // Without unref(), it always does after its first second. So does a worker of node:cluster.
 bool isServing();
+bool isHeldByServer();
 // Whether the files that threads read could pile up. That includes a server that is new, or whose clients are silent.
 bool hasServer();
 // How many calls on files are on their way, outside servers.
@@ -277,6 +294,8 @@ inline bool readsMayWait() { return pacedJobs || hasHeldReads.load(std::memory_o
 void finishReadsBefore(Arguments call);
 // For a job that is about to read a large file. Null unless the loop answers soon.
 std::shared_ptr<uint8_t> askForRoom(size_t, bool isForText);
+// The same for any native that knows how many bytes it is going to make, whether or not it runs as a job. It may collect. Null if they are few.
+std::shared_ptr<uint8_t> roomForResult(size_t);
 // For a job that has found no descriptor. Returns whether another may have closed one since.
 bool awaitDescriptor(MonotonicTime lastTry);
 // At an exit without the engine.
@@ -298,37 +317,8 @@ bool someJobMayHave(Bytes);
 namespace Network {
 // Whether the program has had a client.
 inline bool hasAccepted;
-// The descriptors of its clients, and the loop that has those of Bun.serve.
-inline BitVector* accepted;
-inline us_loop_t* serving;
-// The engine's, once that has listened.
+// The loop of the engine, once that has listened.
 inline us_loop_t* servingInEngine;
-bool isClient(us_socket_t*);
-size_t waitingBytes(us_socket_t*, bool isInput);
-int openStreams(us_socket_t*);
-// Before it is closed, or something else may use it.
-inline int disownClient(int fd)
-{
-    if (accepted && fd >= 0)
-        accepted->clear(fd);
-    return fd;
-}
-inline bool mayResetClients() { return (hasAccepted || serving || servingInEngine) && strcmp(getenv("BUN_STATIC_KEEP_CLIENTS") ?: "", "1"); }
-enum class Clients {
-    // Those whose output waits, and those that have sent most.
-    Heaviest,
-    // Also those that have sent more than a few requests, or whose input waits.
-    Busy,
-    All,
-};
-void resetClients(Clients);
-// Those that a listener has not accepted yet.
-unsigned queuedClients(int listener);
-// Roughly what a client has sent since it last got something, including the bytes that are unread.
-uint64_t unansweredBytes(int fd, unsigned unread);
-// An eighth of those that have sent much without an answer or whose output waits, also of the engine's. Returns whether there were any.
-// HTTP/2 answers each part of an upload, so at the very end an answer does not spare a client.
-bool resetSomeClients(bool sparesAnswered);
 }
 namespace Files {
 // For "--file-calls inline", in parts.
@@ -355,6 +345,38 @@ bool readCached(int fd, Bytes);
 }
 namespace Utilities {
 uint64_t quickHash(uint32_t kind, const Argument& input, uint64_t seed);
+// The tree of one of Bun's parsers, for documents.h. The characters of a text have to stay where they are.
+class Document {
+    WTF_MAKE_NONCOPYABLE(Document);
+
+public:
+    // As in static_tier_formats.rs.
+    struct Node {
+        enum Kind : uint8_t {
+            Unknown,
+            Error,
+            Null,
+            Boolean,
+            Number,
+            Latin1,
+            UTF8,
+            UTF16,
+            Alias,
+            Sequence,
+            Mapping,
+        } kind;
+        uint64_t size;
+        const uint8_t* text;
+    };
+    Document(size_t format, const Argument&);
+    ~Document();
+    Node next();
+    bool hasAliases;
+
+private:
+    std::string m_copy;
+    void* m_tree { nullptr };
+};
 }
 namespace Processes {
 // What Bun does to the process when the engine starts and when it exits.
@@ -450,6 +472,9 @@ void finishJobs();
 bool isDraining();
 // Whether the engine has nothing that could come between the ticks and jobs of the program.
 bool isIdle();
+// Whether it also has nothing to do at the end of a turn, except for "passCheckpoint". Neither runs any script.
+bool isQuiet();
+void passCheckpoint();
 }
 
 } // namespace Bun::StaticTier::Natives

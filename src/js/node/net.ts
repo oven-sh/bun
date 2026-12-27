@@ -299,8 +299,6 @@ const usePsk = $bindgen("socket_body.bind.ts", "usePsk");
 const isNamedPipeSocket = $bindgen("socket_body.bind.ts", "isNamedPipeSocket");
 const httpConnectionOf = $bindgen("node_http_binding.bind.ts", "httpConnectionOf");
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
-// Only in the static tier, which leaves the input of clients unread while memory is short.
-const wasKeptWaiting = $newCppFunction("ObjectBindings.cpp", "jsFunctionWasKeptWaiting", 2);
 
 const bunTlsSymbol = Symbol.for("::buntls::");
 const bunSocketServerOptions = Symbol.for("::bunnetserveroptions::");
@@ -1446,8 +1444,7 @@ function onSocketTLSClose(hadError) {
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1056-L1058
-function onHandshakeDeadline(socket, timeout) {
-  if (wasKeptWaiting(socket._handle?.fd, timeout)) return void socket[khandshakeTimer]?.refresh();
+function onHandshakeDeadline(socket) {
   socket[khandshakeTimer] = undefined;
   if (socket.destroyed) return;
   socket._emitTLSError($ERR_TLS_HANDSHAKE_TIMEOUT());
@@ -1474,7 +1471,7 @@ function armHandshakeDeadline(server, socket) {
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.
-  const timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket, handshakeTimeout);
+  const timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket);
   // Node's handshake timer is unref'd: a fully-unref'd server (the
   // graceful-shutdown pattern) must not be held open by a client that
   // stalls mid-handshake.
@@ -2671,8 +2668,7 @@ Socket.prototype.getTypeOfService = function getTypeOfService() {
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/stream_base_commons.js
 function onStreamTimeout(stream) {
-  if (wasKeptWaiting(stream._handle?.fd, stream.timeout)) stream[kTimeout]?.refresh();
-  else stream._onTimeout();
+  stream._onTimeout();
 }
 
 Socket.prototype.setTimeout = {

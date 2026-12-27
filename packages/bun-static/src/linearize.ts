@@ -1,9 +1,9 @@
 // Trees to the lines that AOTStaticCode.cpp reads. The back end has no inliner and does not split stack slots, so both happen here.
 
-import { NO, NOTHING, VOLATILE, YES, int, wordsOf, type Node, type Procedure } from "./lir";
+import { CONTENTS, NO, NOTHING, VOLATILE, YES, int, wordsOf, type Node, type Procedure } from "./lir";
 import { sanitized } from "./runtime";
 import { unsetReads } from "./verify";
-import { WORD_OPERATION } from "./words";
+import { BOX, WORD_OPERATION } from "./words";
 
 export type Line = (string | number | bigint | Line)[];
 /** A procedure, or one inlined copy of it. */
@@ -18,7 +18,14 @@ interface Frame {
   /** The operand of the last `atFrame`. */
   at?: number;
 }
+/** The ids of the slots that a frame is using, and the same for the frames around it. */
+interface Use {
+  frame: Frame;
+  ids: number[];
+  outer?: Use;
+}
 const [TINY, SHORT, CALLED_ONCE] = [8, 30, 1500];
+const BOXING = BigInt(BOX);
 const MAX_LINES = 20000;
 const LINES_PER_SIZE = 6;
 const rare = (block: number) => -Math.abs(block);
@@ -148,6 +155,11 @@ export function linearize(
     let blocks = 1;
     let variables = root.params.length;
     let cold = 0;
+    /** The lines that variables with a known content get. And the variables that serve several purposes, or have that. */
+    const [declarations, named] = [[] as Declaration[], new Set<number>()];
+    let use: Use | undefined;
+    const [uses, owners] = [new Map<Line, Use>(), new Map<Line, [Frame, id: number]>()];
+    const called = (line: Line) => (use && uses.set(line, use), line);
     let lastExit: Frame["exit"];
     let frame: Frame = { numbers: new Map(), bound: new Map(root.params.map((p, n) => [p, emit("Get", p.kind, n)])) };
     function numberOf(key: Node | string) {
@@ -206,7 +218,7 @@ export function linearize(
         !litters &&
         (sizes.get(callee)! < TINY ? !sprawling.has(callee) : !cold && lines.length + omitted < lastLineFor(callee))
       ) {
-        const outer = frame;
+        const [outer, outerUse] = [frame, use];
         const start = lines.length;
         const exit = { block: blocks++, results: results.map(numberOf), threw: variables++, throws: 0 };
         frame = { numbers: new Map(), bound: new Map(callee.params.map((p, at) => [p, args[at]])), exit, outer };
@@ -214,7 +226,7 @@ export function linearize(
         frame.hasTurns = outer.hasTurns || callee.hasTurns;
         value(callee.body);
         if (sizes.get(callee)! < TINY && lines.length - start > MAX_LINES) sprawling.add(callee);
-        frame = outer;
+        [frame, use] = [outer, outerUse];
         lastExit = exit;
         leave(["Oops"]);
         return emit("Block", exit.block);
@@ -224,7 +236,7 @@ export function linearize(
       callees.getOrInsertComputed(root.name, () => new Set()).add(n.x);
       const [kind, id] = [results[0]?.kind ?? "v", indices.get(n.x)! + 1];
       const noted = (traced.has(callee) || (callee.isOutlined && frame.at! & 1)) && note();
-      const first = noted ? emit("Invoke", kind, id, noted, 0, 0, ...args) : emit("Call", kind, id, ...args);
+      const first = called(noted ? emit("Invoke", kind, id, noted, 0, 0, ...args) : emit("Call", kind, id, ...args));
       results.forEach((r, at) =>
         emit("Set", at ? emit("Load", r.kind, value(int(scratch)), 8 * at, 0) : first, numberOf(r)),
       );
@@ -239,11 +251,19 @@ export function linearize(
           return value(flags.has(x) ? YES : NO);
         case "variable":
           return emit("Get", kind, numberOf(n));
-        case "set":
-          return emit("Set", value(args[1]), numberOf(args[0]));
+        case "set": {
+          const [given, number, content] = [value(args[1]), numberOf(args[0]), CONTENTS.get(args[0])];
+          if (content) declarations.push([given, content]);
+          return (named.add(number), emit("Set", given, number));
+        }
         case "slot":
-          if (!frame.bound.has(n)) frame.bound.set(n, (slots[slots.length] = ["Slot", x[0], ...x.slice(2)]));
+          if (!frame.bound.has(n)) frame.bound.set(n, (slots[slots.length] = ["Slot", x[0], ...x.slice(2, 5)]));
+          if (x.length > 5) owners.set(frame.bound.get(n)!, [frame, x[5]]);
           return frame.bound.get(n)!;
+        case "using":
+          if (use?.frame === frame) use = use.outer;
+          if (x.length) use = { frame, ids: x, outer: use };
+          return [];
         case "bound":
           return frame.bound.get(n)!;
         case "let":
@@ -324,7 +344,9 @@ export function linearize(
           return ((frame.at = x), []);
         case "CCall": {
           const [operands, noted] = [args.map(value), x === "writes" && frame.at! & 1 && note()];
-          return noted ? emit("Invoke", kind, 0, noted, 0, 0, ...operands) : emit(op, kind, x, ...operands);
+          // No function of the runtime returns an address in 32 bits.
+          const type = kind === "w" ? "wN" : kind;
+          return called(noted ? emit("Invoke", type, 0, noted, 0, 0, ...operands) : emit(op, type, x, ...operands));
         }
         case "Load":
           return emit(op, kind, value(args[0]), ...x);
@@ -338,11 +360,11 @@ export function linearize(
     value(root.body);
     emit("Oops");
     const used = slots.length ? splitSlots(lines, variables) : new Set<Line>();
-    const head: Line[] = [
-      ["Block", 0],
-      ["Parameters", ...root.params.map(p => p.kind)],
-      ...slots.filter(s => used.has(s)),
-    ];
+    for (const slot of owners.keys()) if (!used.has(slot)) owners.delete(slot);
+    const parameters: string[] = root.params.map(p => p.kind);
+    declare(lines, declarations, named, parameters);
+    if (owners.size) addLifetimes(lines, uses, owners);
+    const head: Line[] = [["Block", 0], ["Parameters", ...parameters], ...slots.filter(s => used.has(s))];
     // A line only mentions earlier ones, so once it is printed its first word can give way to its number.
     let count = 0;
     const print = (...line: Line) => (out.line(line), [count++] as Line);
@@ -365,6 +387,49 @@ export function linearize(
       if (!last!.has(name) && placed.size < placed.add(name).size) pending.push(...(callees.get(name) ?? []));
   const order = [...placed.union(indices)].map(name => indices.get(name)!);
   return { text: out.finish(), names: [...indices.keys()], order, notes };
+}
+
+type Declaration = [Line, content: "N" | "V"];
+/** Tells the loads, calls and parameters what their results become. The back end derives the rest. */
+function declare(lines: Line[], declarations: Declaration[], named: Set<number>, parameters: string[]) {
+  const [sets, seen] = [[] as Line[][], [] as string[]];
+  for (const [op, given, to] of lines as [string, Line, number][])
+    if (op === "Set" && !named.has(to)) (sets[to] ??= []).push(given);
+  const withContent = (kind: string, content: string) => (kind[1] === "V" ? kind : kind[0] + content);
+  for (const [line, content] of declarations) {
+    const [op, a, b] = line as [string, any, any];
+    if (op === "Load" || op === "Call" || op === "CCall" || op === "Invoke") line[1] = withContent(a, content);
+    else if (op === "ZExt32" || op === "SExt32" || op === "BitwiseCast") declarations.push([a, content]);
+    else if (op === "Add" && a[0] === "BitwiseCast" && b[2] === BOXING) declarations.push([a, "V"]);
+    else if (op === "Sub" && b[2] === BOXING) declarations.push([a, "V"]);
+    else if (op === "IToD" || op === "DToI") declarations.push([a, op === "IToD" ? "N" : "V"]);
+    else if (op === "Get" && seen[b] !== "V" && seen[b] !== content) {
+      seen[b] = content;
+      if (b < parameters.length) parameters[b] = withContent(parameters[b], content);
+      for (const given of sets[b] ?? []) declarations.push([given, content]);
+    }
+  }
+}
+
+/** Gives each call a moment, and each of these slots the moments at which it is in use. See AOTStaticCode.h. */
+function addLifetimes(lines: Line[], uses: Map<Line, Use>, owners: Map<Line, [Frame, id: number]>) {
+  const slots = Array.from(owners, ([line, [frame, id]], index) => ({ line, frame, id, index }));
+  const [byFrame, moments] = [Map.groupBy(slots, slot => slot.frame), new Map<string, number>()];
+  for (const { line } of slots) line.push(0, 0);
+  const inUse = (use?: Use): typeof slots =>
+    use ? inUse(use.outer).concat(byFrame.get(use.frame)?.filter(({ id }) => use.ids.includes(id)) ?? []) : [];
+  // The back end only merges calls that have the same one.
+  function momentOf(use?: Use) {
+    const all = inUse(use);
+    return moments.getOrInsertComputed(all.map(slot => slot.index).join(), () => {
+      for (const { line } of all) line.push(moments.size + 1, moments.size + 2);
+      return moments.size + 1;
+    });
+  }
+  const known = new Map<Use | undefined, number>();
+  for (const line of lines)
+    if (line[0] === "Call" || line[0] === "CCall" || line[0] === "Invoke")
+      line[1] += "@" + known.getOrInsertComputed(uses.get(line), momentOf);
 }
 
 /** Turns the fields of a stack slot into variables if its address is only ever loaded from and stored to. Returns the other slots in use. */

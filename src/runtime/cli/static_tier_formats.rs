@@ -1,235 +1,183 @@
 //! The parsers of data formats without the engine, for `packages/bun-static/runtime/system/formats.js`.
 
-use core::ptr::NonNull;
-use std::io::Write as _;
-
 use bun_alloc::Arena;
-use bun_ast::{E, Expr, Log, Source, expr::Data};
+use bun_alloc::ast_alloc::{self, AstAllocState};
+use bun_ast::{E, Expr, Log, Source, StoreRef, expr::Data};
 use bun_collections::{HashMap, VecExt};
-use bun_core::{StackCheck, strings};
+use bun_core::strings;
 use bun_parsers::{json, json5, toml, xml, yaml};
 
 use super::{Sink, Units};
 
-/// As in `formats.js`. It is the first byte of a reply.
-enum Reply {
-    Error,
-    Json,
-    /// A flat list in JSON, for what that cannot express otherwise.
-    Tokens,
+/// As in `Natives.h`. The members of a collection follow it, each key before its value.
+#[repr(C)]
+struct Node {
+    kind: Kind,
+    /// Of a text or a collection. An alias has the position of its collection among all of them, and a number its bits.
+    size: u64,
+    /// Until the next node is asked for.
+    text: *const u8,
 }
-/// Likewise. Each follows a null, and other scalars stand for themselves.
-enum Token {
-    Constant,
+#[repr(u8)]
+enum Kind {
+    /// Only the engine can make it.
+    Unknown,
+    Error,
+    Null,
+    Boolean,
+    Number,
+    Latin1,
+    Utf8,
+    Utf16,
     Alias,
     Sequence,
     Mapping,
 }
-/// It has to fit a string, and its tokens an array.
-const MAX_REPLY: usize = 1 << 30;
-/// The operands of `Token::Constant`. The last stands for the next value that has gone aside.
-const NULL: usize = 0;
-const NAN: usize = 1;
-const ASIDE: usize = 2;
-
-/// Each method returns `None` for what it cannot write.
-struct Writer<'a> {
-    has_aliases: bool,
-    /// The position of each collection by its address.
-    seen: HashMap<usize, usize>,
-    stack: StackCheck,
-    json: Vec<u8>,
-    /// For the fractions and the strings among tokens. That is quicker, but takes more memory unless they are long.
-    aside: &'a Sink,
-    room_aside: usize,
-    /// How many more characters may take six bytes.
-    long_escapes: usize,
+impl Kind {
+    fn with(self, size: usize) -> Node {
+        Node {
+            kind: self,
+            size: size as u64,
+            text: core::ptr::null(),
+        }
+    }
+    fn of<T>(self, text: &[T]) -> Node {
+        Node {
+            text: text.as_ptr().cast(),
+            ..self.with(text.len())
+        }
+    }
 }
 
-impl Writer<'_> {
-    fn alias_of(&mut self, expr: Expr) -> Option<usize> {
-        let address = match expr.data {
-            _ if !self.has_aliases => return None,
-            Data::EArray(list) => list.as_ptr().addr(),
-            Data::EObject(object) => object.as_ptr().addr(),
-            _ => return None,
+#[derive(Clone, Copy)]
+enum Collection {
+    Array(StoreRef<E::Array>),
+    Object(StoreRef<E::Object>),
+    ArrayOfRows(StoreRef<E::ArrayJSON>),
+    ObjectOfRows(StoreRef<E::ObjectJSON>),
+}
+
+/// A tree, which points into its text, and how far it has been read.
+#[derive(Default)]
+struct Document {
+    root: Option<Expr>,
+    message: Option<Vec<u8>>,
+    /// Each with the members that are left. A property counts as two.
+    open: Vec<(Collection, core::ops::Range<usize>)>,
+    /// The position of each collection by its address, if there may be aliases.
+    seen: Option<HashMap<usize, usize>>,
+    units: Vec<u16>,
+    // These own the tree.
+    texts: Texts,
+    state: Option<Box<AstAllocState>>,
+    arena: Arena,
+}
+
+/// What the texts of a tree may point into, besides the source and the arena.
+#[derive(Default)]
+struct Texts {
+    /// Unless it is UTF-8.
+    encoding: Option<E::StrEncoding>,
+    rows: Option<json::ParsedJson>,
+    copy: Vec<u8>,
+}
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        if let Some(state) = self.state.take() {
+            ast_alloc::release_state(state);
+        }
+    }
+}
+
+impl Document {
+    #[inline(always)]
+    fn text(&mut self, text: &[u8]) -> Node {
+        if matches!(self.texts.encoding, Some(E::StrEncoding::Utf16)) {
+            return Node {
+                text: text.as_ptr(),
+                ..Kind::Utf16.with(text.len() / 2)
+            };
+        }
+        if self.texts.encoding.is_some() || strings::is_all_ascii(text) {
+            return Kind::Latin1.of(text);
+        }
+        if strings::is_valid_utf8(text) {
+            return Kind::Utf8.of(text);
+        }
+        // An escape can make a lone surrogate.
+        self.units.clear();
+        self.units.reserve(text.len());
+        self.units.extend(strings::wtf8_decoded_units(text));
+        Kind::Utf16.of(&self.units)
+    }
+    fn collection(&mut self, collection: Collection) -> Node {
+        use Collection::{Array, ArrayOfRows, Object, ObjectOfRows};
+        use Kind::{Mapping, Sequence};
+        let (kind, count, address) = match collection {
+            Array(it) => (Sequence, it.slice().len(), it.as_ptr().addr()),
+            Object(it) => (Mapping, 2 * it.properties.slice().len(), it.as_ptr().addr()),
+            ArrayOfRows(it) => (Sequence, it.items().len(), it.as_ptr().addr()),
+            ObjectOfRows(it) => (Mapping, 2 * it.properties().len(), it.as_ptr().addr()),
         };
-        let position = self.seen.get(&address).copied();
-        if position.is_none() {
-            self.seen.put(address, self.seen.len());
-        }
-        position
-    }
-
-    fn token(&mut self, token: Token, operand: usize) -> Option<()> {
-        self.json.extend(*b"null,");
-        match 4 * operand + token as usize {
-            n @ ..10 => self.json.write_all(&[b'0' + n as u8]),
-            n => write!(self.json, "{n}"),
-        }
-        .ok()
-    }
-    fn takes_room_aside(&mut self) -> bool {
-        self.room_aside = self.room_aside.saturating_sub(1);
-        self.room_aside > 0
-    }
-    fn tokens(&mut self, expr: Expr) -> Option<()> {
-        self.stack.is_safe_to_recurse().then_some(())?;
-        if let Some(position) = self.alias_of(expr) {
-            return self.token(Token::Alias, position);
-        }
-        match expr.data {
-            Data::ENull(_) => self.token(Token::Constant, NULL),
-            Data::ENumber(x) if x.value().is_nan() => self.token(Token::Constant, NAN),
-            Data::ENumber(x) if x.value() as i32 as f64 != x.value() && self.takes_room_aside() => {
-                (self.aside.number)(self.aside.list, x.value());
-                self.token(Token::Constant, ASIDE)
+        if let Some(seen) = &mut self.seen {
+            if let Some(&position) = seen.get(&address) {
+                return Kind::Alias.with(position);
             }
-            Data::EBoolean(_) | Data::ENumber(_) => self.expr(&expr),
-            Data::EString(x) if x.next.is_none() && x.toml_datetime().is_none() => {
-                let length = x.data.slice().len();
-                let goes_aside = length >= 256 || (length >= 48 && self.takes_room_aside());
-                // An escape can make a lone surrogate.
-                if x.is_utf8() && !strings::is_valid_utf8(&x.data) {
-                    let units = strings::wtf8_decoded_units(&x.data);
-                    if !goes_aside {
-                        return self.units(units);
-                    }
-                    self.aside.text::<u16>(&Vec::from_iter(units));
-                } else if !goes_aside {
-                    return self.expr(&expr);
-                } else if x.is_utf8() {
-                    self.aside.text(x.data.slice());
-                } else {
-                    self.aside.text(&x.code_units());
-                }
-                self.token(Token::Constant, ASIDE)
-            }
-            Data::EArray(list) => {
-                self.token(Token::Sequence, list.slice().len())?;
-                list.slice().iter().try_for_each(|&it| self.more_tokens(it))
-            }
-            Data::EObject(object) => {
-                self.token(Token::Mapping, object.properties.slice().len())?;
-                object.properties.slice().iter().try_for_each(|it| {
-                    self.more_tokens(it.key?)?;
-                    self.more_tokens(it.value?)
-                })
-            }
-            _ => None,
+            seen.put(address, seen.len());
         }
+        self.open.push((collection, 0..count));
+        kind.with(count)
     }
-    fn more_tokens(&mut self, expr: Expr) -> Option<()> {
-        self.json.push(b',');
-        self.tokens(expr)
-    }
-    fn units(&mut self, units: impl Iterator<Item = u16>) -> Option<()> {
-        self.json.push(b'"');
-        for decoded in char::decode_utf16(units) {
-            match decoded {
-                Ok(c) => self.characters(c.encode_utf8(&mut [0; 4]).as_bytes()),
-                Err(it) => write!(self.json, "\\u{:x}", it.unpaired_surrogate()).ok(),
-            }?;
-        }
-        self.json.push(b'"');
-        Some(())
-    }
-
-    // JSON.parse makes objects much faster than anything in JavaScript.
-
-    fn number(&mut self, x: f64) -> Option<()> {
-        match x {
-            f64::INFINITY => write!(self.json, "1e999"),
-            f64::NEG_INFINITY => write!(self.json, "-1e999"),
-            _ if x.is_nan() => return None,
-            _ if (x as i32 as f64).to_bits() == x.to_bits() => write!(self.json, "{}", x as i32),
-            _ if (1e-6..1e15).contains(&x.abs()) => write!(self.json, "{x}"),
-            _ => write!(self.json, "{x:e}"),
-        }
-        .ok()
-    }
-    fn characters(&mut self, text: &[u8]) -> Option<()> {
-        (self.json.len() + text.len() < MAX_REPLY).then_some(())?;
-        let mut rest = text;
-        while let Some(at) = rest
-            .iter()
-            .position(|it| matches!(it, b'"' | b'\\' | ..b' '))
-        {
-            self.json.extend_from_slice(&rest[..at]);
-            match rest[at] {
-                c @ (b'"' | b'\\') => self.json.extend([b'\\', c]),
-                b'\n' => self.json.extend(*b"\\n"),
-                b'\t' => self.json.extend(*b"\\t"),
-                b'\r' => self.json.extend(*b"\\r"),
-                8 => self.json.extend(*b"\\b"),
-                12 => self.json.extend(*b"\\f"),
-                c => {
-                    self.long_escapes = self.long_escapes.checked_sub(1)?;
-                    let [high, low] = [c >> 4, c & 15].map(|it| b"0123456789abcdef"[it as usize]);
-                    self.json.extend([b'\\', b'u', b'0', b'0', high, low]);
-                }
-            }
-            rest = &rest[at + 1..];
-        }
-        self.json.extend_from_slice(rest);
-        Some(())
-    }
-    fn string(&mut self, text: &[u8]) -> Option<()> {
-        self.json.push(b'"');
-        self.characters(text)?;
-        self.json.push(b'"');
-        Some(())
-    }
-    fn list<T>(
-        &mut self,
-        [open, close]: [u8; 2],
-        items: &[T],
-        write: impl Fn(&mut Self, &T) -> Option<()>,
-    ) -> Option<()> {
-        self.stack.is_safe_to_recurse().then_some(())?;
-        self.json.push(open);
-        for (n, item) in items.iter().enumerate() {
-            self.json.extend((n > 0).then_some(b','));
-            write(self, item)?;
-        }
-        self.json.push(close);
-        Some(())
-    }
-    fn members(&mut self, object: &E::ObjectJSON) -> Option<()> {
-        self.list(*b"{}", object.properties(), |this, property| {
-            this.string(&property.key)?;
-            this.json.push(b':');
-            this.value(&property.value)
-        })
-    }
-    fn value(&mut self, value: &E::JsonValue) -> Option<()> {
+    fn value(&mut self, value: &E::JsonValue) -> Node {
         match value {
-            E::JsonValue::Null => write!(self.json, "null").ok(),
-            E::JsonValue::Boolean(x) => write!(self.json, "{x}").ok(),
-            E::JsonValue::Number(x) => self.number(x.value()),
-            E::JsonValue::String(x) => self.string(x),
-            E::JsonValue::Object(object) => self.members(object),
-            E::JsonValue::Array(list) => self.list(*b"[]", list.items(), Self::value),
+            E::JsonValue::Null => Kind::Null.with(0),
+            E::JsonValue::Boolean(x) => Kind::Boolean.with(usize::from(*x)),
+            E::JsonValue::Number(x) => Kind::Number.with(x.value().to_bits() as usize),
+            E::JsonValue::String(x) => self.text(x),
+            E::JsonValue::Array(it) => self.collection(Collection::ArrayOfRows(*it)),
+            E::JsonValue::Object(it) => self.collection(Collection::ObjectOfRows(*it)),
         }
     }
-    fn expr(&mut self, expr: &Expr) -> Option<()> {
-        match expr.data {
-            _ if self.alias_of(*expr).is_some() => None,
+    #[inline(always)]
+    fn expr(&mut self, expr: &Expr) -> Option<Node> {
+        Some(match expr.data {
             Data::ENull(_) => self.value(&E::JsonValue::Null),
             Data::EBoolean(x) => self.value(&E::JsonValue::Boolean(x.value)),
-            Data::ENumber(x) => self.number(x.value()),
-            Data::EString(x) if x.next.is_some() || x.toml_datetime().is_some() => None,
-            Data::EString(x) if x.is_utf8() => self.string(&x.data),
-            Data::EString(x) => self.units(x.code_units().iter().copied()),
-            Data::EArray(list) => self.list(*b"[]", list.slice(), Self::expr),
-            Data::EObject(object) => self.list(*b"{}", object.properties.slice(), |this, it| {
-                this.expr(&it.key.filter(|key| matches!(key.data, Data::EString(_)))?)?;
-                this.json.push(b':');
-                this.expr(&it.value?)
-            }),
-            Data::EArrayJSON(list) => self.list(*b"[]", list.items(), Self::value),
-            Data::EObjectJSON(object) => self.members(&object),
-            _ => None,
+            Data::ENumber(x) => self.value(&E::JsonValue::Number(x)),
+            Data::EString(x) if x.next.is_some() || x.toml_datetime().is_some() => return None,
+            Data::EString(x) if x.is_utf8() => self.text(&x.data),
+            Data::EString(x) => Kind::Utf16.of(x.slice16()),
+            Data::EArray(it) => self.collection(Collection::Array(it)),
+            Data::EObject(it) => self.collection(Collection::Object(it)),
+            Data::EArrayJSON(it) => self.collection(Collection::ArrayOfRows(it)),
+            Data::EObjectJSON(it) => self.collection(Collection::ObjectOfRows(it)),
+            _ => return None,
+        })
+    }
+    fn next(&mut self) -> Option<Node> {
+        while let Some((collection, left)) = self.open.last_mut() {
+            let Some(n) = left.next() else {
+                self.open.pop();
+                continue;
+            };
+            let is_key = n % 2 == 0;
+            return match *collection {
+                Collection::Array(it) => self.expr(&it.slice()[n]),
+                Collection::Object(it) if is_key => {
+                    self.expr(it.properties.slice()[n / 2].key.as_ref()?)
+                }
+                Collection::Object(it) => self.expr(it.properties.slice()[n / 2].value.as_ref()?),
+                Collection::ArrayOfRows(it) => Some(self.value(&it.items()[n])),
+                Collection::ObjectOfRows(it) if is_key => {
+                    Some(self.text(&it.properties()[n / 2].key))
+                }
+                Collection::ObjectOfRows(it) => Some(self.value(&it.properties()[n / 2].value)),
+            };
+        }
+        match self.root.take() {
+            Some(root) => self.expr(&root),
+            None => Some(Kind::Error.of(self.message.as_ref()?)),
         }
     }
 }
@@ -251,111 +199,97 @@ impl From<bun_parsers::Error> for Failure {
     }
 }
 
-type Outcome = Result<Vec<u8>, Failure>;
-
-fn reply(root: Expr, has_aliases: bool, source: &Source, aside: &Sink) -> Outcome {
-    let length = source.contents().len();
-    // Room takes no memory until it is used, but growing does.
-    let start = |kind: Reply| {
-        let mut json = Vec::new();
-        let _ = json.try_reserve(MAX_REPLY.min(length / 2 * 3 + 16));
-        json.push(kind as u8);
-        json
-    };
-    let mut writer = Writer {
-        has_aliases,
-        seen: HashMap::default(),
-        stack: StackCheck::init(),
-        json: start(Reply::Json),
-        aside,
-        room_aside: 1 << 16,
-        long_escapes: match root.data {
-            // These have no tokens.
-            Data::EArrayJSON(_) | Data::EObjectJSON(_) => usize::MAX,
-            _ => 1024 + length / 16,
-        },
-    };
-    if writer.expr(&root).is_none()
-        || writer.json.len() >= MAX_REPLY
-        || !strings::is_valid_utf8(&writer.json)
-    {
-        (writer.seen, writer.json) = Default::default();
-        (writer.json, writer.long_escapes) = (start(Reply::Tokens), usize::MAX);
-        writer.json.push(b'[');
-        writer.tokens(root).ok_or(Failure::Other)?;
-        writer.json.push(b']');
-    }
-    let fits = writer.json.len() < MAX_REPLY;
-    fits.then_some(writer.json).ok_or(Failure::Other)
-}
-
-type Parse = fn(&Source, &Log, &Arena, &Sink) -> Outcome;
-
-fn parse_yaml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
-    let root = yaml::YAML::parse(source, log, arena, yaml::CyclicAliases::Allow)
-        .map_err(|it| Failure::new(matches!(it, yaml::YamlParseError::SyntaxError)))?;
-    let has_aliases = strings::contains_char(source.contents(), b'*');
-    reply(root, has_aliases, source, aside)
-}
-fn parse_toml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
-    let root = toml::TOML::parse(source, log, arena, false)?;
-    reply(root, false, source, aside)
-}
-fn parse_json5(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
-    let root = json5::JSON5Parser::parse(source, log, arena)
-        .map_err(|it| Failure::new(matches!(it, json5::ExternalError::SyntaxError)))?;
-    reply(root, false, source, aside)
-}
-fn parse_jsonc(source: &Source, log: &Log, _: &Arena, aside: &Sink) -> Outcome {
-    let parsed = json::ParsedJson::parse_jsonc(source, log)?;
-    reply(parsed.root, false, source, aside)
-}
-fn parse_xml(source: &Source, log: &Log, arena: &Arena, aside: &Sink) -> Outcome {
-    let options = xml::Options {
-        compact: true,
-        encoding: xml::InputEncoding::Text,
-    };
-    let root = xml::XML::parse(source, log, arena, options)?;
-    reply(root, false, source, aside)
-}
-
-struct OwnedReply(Vec<u8>);
-
-#[unsafe(no_mangle)]
-extern "C" fn Bun__StaticTier__freeReply(_: Box<OwnedReply>) {}
-
-/// The kinds are in `formats.js`. The result owns the bytes in `out`, and `None` leaves the text to the engine.
-#[unsafe(no_mangle)]
-extern "C" fn Bun__StaticTier__parseData(
-    kind: usize,
+/// This parser reads a string as it is, and its tree has the same encoding. As in `XMLObject.rs`.
+fn parse_xml(
     text: &Units,
-    out: &mut Units,
-    aside: &Sink,
-) -> Option<Box<OwnedReply>> {
-    let parse: Parse = match kind {
-        0 => parse_yaml,
-        1 => parse_toml,
-        2 => parse_json5,
-        3 => parse_jsonc,
-        _ => parse_xml,
+    log: &mut Log,
+    arena: &Arena,
+    texts: &mut Texts,
+) -> Result<Expr, bun_parsers::Error> {
+    use xml::InputEncoding::{Latin1, Text};
+    let options = |encoding| xml::Options {
+        compact: true,
+        encoding,
     };
-    let arena = Arena::default();
-    let mut allocator = bun_ast::ASTMemoryAllocator::borrowing(&arena);
-    let _scope = allocator.enter();
-    let mut log = Log::init();
-    let source = Source::init_path_string(&b"input"[..], text.bytes());
-    let mut owner = Box::new(OwnedReply(match parse(&source, &log, &arena, aside) {
-        Ok(reply) => reply,
-        Err(Failure::Other) => return None,
-        Err(Failure::Syntax) => {
-            let mut messages = log.msgs.get_mut().iter();
-            let message = messages.find(|it| it.kind == bun_ast::Kind::Err)?;
-            [&[Reply::Error as u8], &message.data.text[..]].concat()
-        }
-    }));
-    (out.length, out.data) = (owner.0.len(), NonNull::from(&mut owner.0[..]).cast());
-    Some(owner)
+    if let strings::CodeUnits::U16(units) = text.units() {
+        texts.encoding = Some(E::StrEncoding::Utf16);
+        let source = source_of(bun_core::slice_as_bytes(units));
+        return xml::XML::parse_utf16(&source, units, log, arena, options(Text));
+    }
+    let result = xml::XML::parse(&source_of(text.bytes()), log, arena, options(Latin1));
+    if !matches!(result, Err(bun_parsers::Error::NeedsWiderEncoding)) {
+        texts.encoding = Some(E::StrEncoding::Latin1);
+        return result;
+    }
+    texts.copy = strings::allocate_latin1_into_utf8(text.bytes());
+    *log = Log::init();
+    xml::XML::parse(&source_of(&texts.copy), log, arena, options(Text))
 }
+
+fn source_of(text: &[u8]) -> Source<'_> {
+    Source::init_path_string(&b"input"[..], text)
+}
+
+/// The formats are in `formats.js`.
+fn parse(
+    format: usize,
+    text: &Units,
+    log: &mut Log,
+    arena: &Arena,
+    texts: &mut Texts,
+) -> Result<Expr, Failure> {
+    let source = &source_of(text.bytes());
+    Ok(match format {
+        0 => yaml::YAML::parse(source, log, arena, yaml::CyclicAliases::Allow)
+            .map_err(|it| Failure::new(matches!(it, yaml::YamlParseError::SyntaxError)))?,
+        1 => toml::TOML::parse(source, log, arena, false)?,
+        2 => json5::JSON5Parser::parse(source, log, arena)
+            .map_err(|it| Failure::new(matches!(it, json5::ExternalError::SyntaxError)))?,
+        3 => {
+            texts
+                .rows
+                .insert(json::ParsedJson::parse_jsonc(source, log)?)
+                .root
+        }
+        _ => parse_xml(text, log, arena, texts)?,
+    })
+}
+
+/// The text has to outlast the result.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__parseDocument(
+    format: usize,
+    text: &Units,
+    has_aliases: bool,
+) -> Box<Document> {
+    let mut document = Box::<Document>::default();
+    let it = &mut *document;
+    it.seen = has_aliases.then(HashMap::default);
+    let mut allocator = bun_ast::ASTMemoryAllocator::borrowing(&it.arena);
+    {
+        let _scope = allocator.enter();
+        let mut log = Log::init();
+        match parse(format, text, &mut log, &it.arena, &mut it.texts) {
+            Ok(root) => it.root = Some(root),
+            Err(Failure::Other) => {}
+            Err(Failure::Syntax) => {
+                let mut messages = log.msgs.get_mut().iter();
+                let message = messages.find(|it| it.kind == bun_ast::Kind::Err);
+                it.message = message.map(|it| it.data.text.to_vec());
+            }
+        }
+    }
+    it.state = allocator.into_ast_state();
+    document
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__nextNode(document: &mut Document) -> Node {
+    document.next().unwrap_or_else(|| Kind::Unknown.with(0))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__freeDocument(_: Box<Document>) {}
 
 /// The bits are in `markdown.js`. No reply leaves the text to the engine.
 #[unsafe(no_mangle)]

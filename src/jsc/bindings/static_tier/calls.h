@@ -9,14 +9,16 @@ static V new_bytes(u32 tag, R prototype, u64 count) {
   return array_typed(bytes, count, 1, false), P_V(bytes);
 }
 INLINE B is_bytes(V v) { return V_is_ref(v) && (SHORT_TAG(v) == U8_TAG || SHORT_TAG(v) == BUFFER_TAG); }
-// These two make a Uint8Array, or give undefined.
-static V part_copy_of_bytes(V bytes, V start, V end) {
+static V copy_of_range(u32 tag, R prototype, V bytes, V start, V end) {
   if (!is_bytes(bytes) || !V_is_number(start) || !V_is_number(end)) return 0;
   i64 to = clamped(end, LEN(bytes), 0), from = clamped(start, to, 0);
   if (!has_room_for_bytes(to - from)) return 0;
-  V copy = new_bytes(U8_TAG, parts.bytes_prototype, to - from);
+  V copy = new_bytes(tag, prototype, to - from);
   return memcpy(BYTES_OF(copy), BYTES_OF(bytes) + from, to - from), keep(bytes), copy;
 }
+static V part_copy_as_buffer(V bytes, V start, V end) { return copy_of_range(BUFFER_TAG, parts.buffer_prototype, bytes, start, end); }
+// These two make a Uint8Array, or give undefined.
+static V part_copy_of_bytes(V bytes, V start, V end) { return copy_of_range(U8_TAG, parts.bytes_prototype, bytes, start, end); }
 // Bytes, or the UTF-8 of a short text.
 INLINE P bytes_of_chunk(V v) { return is_bytes(v) ? V_P(v) : is_text(v) && LEN(v) <= 1 << 14 ? str_utf8(V_P(v)) : nullptr; }
 static V part_join_bytes(V list) {
@@ -41,14 +43,18 @@ static V part_discard_bytes(V bytes, V start, V end) {
 }
 // The arguments of the natives that may call back and have not returned.
 static struct Lending { Natives::Arguments given; Lending* outer; }* lending;
-// Empties a long array that the library is done with, so that its pages need not wait for a collection. One that has had a view does not own them.
-static V part_free_bytes(V bytes) {
-  if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || !owns_bytes(V_P(bytes)) || is_prebuilding) return 0;
-  P data = BYTES_OF(bytes);
+// From a long array that the library is done with. One that has had a view does not own them.
+static B may_take_bytes(V bytes) {
+  if (!is_bytes(bytes) || LEN(bytes) <= MAX_SMALL || !owns_bytes(V_P(bytes)) || is_prebuilding) return false;
   // A program that observes a prototype may have got the array, and given it to a native.
-  Natives::Bytes all((u8*)data, +LEN(bytes));
-  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return 0;
-  if (Natives::Loop::someJobMayHave(all)) return 0;
+  Natives::Bytes all((u8*)BYTES_OF(bytes), +LEN(bytes));
+  for (Lending* to = lending; to; to = to->outer) if (Natives::has(to->given, all)) return false;
+  return !Natives::Loop::someJobMayHave(all);
+}
+// Empties it, so that its pages need not wait for a collection.
+static V part_free_bytes(V bytes) {
+  if (!may_take_bytes(bytes)) return 0;
+  P data = BYTES_OF(bytes);
   return set_bytes(V_P(bytes), 0, V_P(bytes) + 32, 0), dealloc_bytes(data), 0;
 }
 // Fills the bytes with the UTF-8 of a well-formed text from "start" on, and leaves a rope as it is. Returns where it has got to in both.
@@ -72,33 +78,18 @@ static V part_encode_piece(V text, V start, V bytes) {
   V both = new_list(4);
   return part_push(both, i64_V(at)), part_push(both, i64_V(size)), both;
 }
-// It uses up the bytes.
-static void copy_result(P to, std::span<const u8> given) {
-  // A huge result would be in memory twice. But if one follows another, the allocator needs those pages again.
-  NO_ROOT MonotonicTime last_huge;
-  B drops = given.size() >= 64 * MB && !is_prebuilding && std::exchange(last_huge, MonotonicTime::now()) + Seconds(given.size() / 250e6) < MonotonicTime::now();
-  drops = drops || (given.size() >= 64 * MB && is_much(given.size()));
-  for (u64 at = 0, step = 8 * MB; at < given.size(); at += step) {
-    const u8* from = given.data() + at;
-    if (memcpy(to + at, from, std::min(step, given.size() - at)); drops && at + step <= given.size()) advise((u64)from, (u64)from + step, MADV_DONTNEED);
-  }
-}
-// For a smaller result: whether its bytes are about to be freed, and there may be no memory for a copy beside them.
-INLINE B crowds_memory(const Natives::Value& value, u64 size) {
+// As opposed to those that a native only lends.
+INLINE B has_own_bytes(const Natives::Value& value) {
   auto* block = std::get_if<Natives::Block>(&value.held);
-  return UNLIKELY(size >= 2 * HUGE_PAGE) && size < 64 * MB && (!block || (block->kind == Natives::Block::Foreign && block->start.use_count() == 1)) && is_much(size);
+  return !block || block->start.use_count() == 1;
 }
-RARE V buffer_for_good(std::span<const u8> given) {
-  V bytes = new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
-  return copy_for_good(BYTES_OF(bytes), (P)given.data(), given.size()), bytes;
-}
-static V buffer_with(std::span<const u8> given, B is_plain = false) {
+static V buffer_with(std::span<const u8> given, B is_plain, B is_spent) {
   V bytes = is_plain ? new_bytes(U8_TAG, parts.bytes_prototype, given.size()) : new_bytes(BUFFER_TAG, parts.buffer_prototype, given.size());
-  return copy_result(BYTES_OF(bytes), given), bytes;
+  return is_spent ? hand_over(BYTES_OF(bytes), (P)given.data(), given.size()) : copy_bytes(BYTES_OF(bytes), (P)given.data(), given.size()), bytes;
 }
 // What "readInput" has read without being given room, as a Buffer or a Uint8Array.
 static V part_take_input(V wants_buffer) {
-  V bytes = buffer_with(Natives::Input::untaken(), wants_buffer != boolean(true));
+  V bytes = buffer_with(Natives::Input::untaken(), wants_buffer != boolean(true), true);
   return Natives::Input::dropUntaken(), bytes;
 }
 // The headers of a request, from its names and values. Undefined if one of them is unusual, comes twice or becomes an array.
@@ -141,7 +132,7 @@ static V value_of(const Natives::Value& value) {
   if (auto* x = std::get_if<bool>(&value.held)) return boolean(*x);
   if (auto* x = std::get_if<String>(&value.held)) return P_V(str_of(*x));
   if (auto* x = room_in(value)) return value_of_room(*x);
-  if (auto x = value.bytes()) return crowds_memory(value, x->size()) ? buffer_for_good(*x) : buffer_with(*x);
+  if (auto x = value.bytes()) return buffer_with(*x, false, has_own_bytes(value));
   if (auto* x = std::get_if<Natives::Items>(&value.held)) return list_of_items(x->words.span());
   auto* items = std::get_if<Natives::List>(&value.held);
   if (!items) return 0;
@@ -186,7 +177,7 @@ INLINE B may_lack_room(const Natives::Value& value) {
 }
 // A large result is only refused where that leaves nothing half done, as it would on a connection. Returns whether to throw.
 OUTLINE B refuses_result(u32 number, Natives::Value& value) {
-  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "dataTokens", "variablesIn", "markdownToHTML", "escapedHTML" };
+  static constexpr std::string_view throwers[] = { "fileCall", "codecOneShot", "bytesCopy", "bytesFromBase64", "formPairs", "formParts", "textStrip", "textWrap", "textSlice", "variablesIn", "markdownToHTML", "escapedHTML" };
   u64 size = room_for(value);
   if (LIKELY(has_room(size))) return false;
   auto name = Natives::nameOf(number);
@@ -226,12 +217,17 @@ static V call_native(V number, u64 count, P values) {
   union Made {
     Natives::Value value;
     ~Made() { if (!std::holds_alternative<double>(value.held)) std::destroy_at(&value); }
-  } made { Natives::call(number, { given, count }) };
+  } made { (__builtin_unwind_init(), waiting_frame = (u64)currentStackPointer() << 32 | (u64)__builtin_frame_address(0), Natives::call(number, { given, count })) };
+  waiting_frame = 0;
   if (UNLIKELY(may_lack_room(made.value)) && refuses_result(number, made.value)) return std::destroy_n(given, count), too_long();
   V result = !std::holds_alternative<double>(made.value.held) && UNLIKELY(exceeds_lengths(made.value)) ? too_long() : take_value(made.value);
   return std::destroy_n(given, count), result;
 }
-OUTLINE V apply_native(V number, V list) { return call_native(number, LEN(list), DATA(list)); }
+OUTLINE V apply_native(V number, V list) {
+  volatile V root = list;
+  V result = call_native(number, LEN(list), DATA(list));
+  return keep(+root), result;
+}
 ONLY_COUNTED(native, V number, V list) { return apply_native(number, list); }
 ONLY_COUNTED(native_with, V number, V count, V values) {
   V result = call_native(number, count, V_P(values));
@@ -254,6 +250,7 @@ struct Callback {
 };
 static double call_from_native(std::span<const Natives::Value> values, Natives::Arguments lent) {
   Callback* own = callback_of_native;
+  InHeap in_heap;
   if (!is_callable(own->f) || *throwing) return NAN;
   V args[Natives::maxArguments];
   u64 count = 0;
@@ -262,8 +259,11 @@ static double call_from_native(std::span<const Natives::Value> values, Natives::
   auto* link = (volatile u64*)__builtin_frame_address(0);
   u64 caller = *link;
   *link = own->frame;
+  // On ARM64, up to ten more words of this frame lie above its link.
+  NativeFrames frames { (P)(link + (JSC::isARM64() ? 12 : 2)), (P)(in_heap.outer >> 32), native_frames };
+  SetForScope innermost(native_frames, &frames);
   for (auto& value : values) args[count++] = value_or_number(value);
-  for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0) : f64_V(purify(number));
+  for (auto& [number, text, bytes] : lent) args[count++] = !text.isNull() ? P_V(str_of(text)) : bytes.data() ? buffer_with(bytes, number != 0, false) : f64_V(purify(number));
   allow_callback(nullptr);
   P outer = std::exchange(frames_of_callers, (P)args);
 #if CPU(ARM64)

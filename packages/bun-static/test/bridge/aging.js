@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const own = () => +/RssAnon:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))[1] >> 10;
-const keep = vm.runInThisContext("(recent => (n, o) => void (recent[n % 4] = new Array(6000).fill(n)))([])");
+const length = process.argv[2] ?? 6000;
+const keep = vm.runInThisContext(`(recent => (n, o) => void (recent[n % 4] = new Array(${length}).fill(n)))([])`);
 keep(0, {});
 const before = own();
 let most = 0;

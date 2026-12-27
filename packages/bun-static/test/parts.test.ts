@@ -131,6 +131,12 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
   test("beside the engine", async () =>
     agrees({ "main.js": await Bun.file(join(import.meta.dir, "parts/engine.js")).text() }));
 
+  test("the engine's requests inherit no elements", async () => {
+    const files = { "main.js": await Bun.file(join(import.meta.dir, "parts/inherited.js")).text() };
+    await agrees(files);
+    await agrees(files, "--without", "inference,system");
+  });
+
   test.each(["views", "imports"])("%s start the engine only for what is unusual", async name => {
     using directory = tempDir("bun-static-parts", {
       "main.js": await Bun.file(join(import.meta.dir, `parts/${name}.js`)).text(),

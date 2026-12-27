@@ -534,7 +534,12 @@ const viewOnly = x => ($is(x, "typed") ? x : throwTypeError($is(x, "object") ? N
 /** Whether it is one of the proxies of system/views.js. */
 const hasWords = x => __inParts && $is(x, "object") && $hasOwn(x, "$$words");
 const hasBigInts = x => hasWords(x) && x.$$handler.name !== "Float16Array";
-const callOnWords = (f, name, view, ...args) => view.$$handler.callMember(f, name, view, args);
+function callOnWords(f, name, view, ...args) {
+  // If a list of arguments became dynamic, the prelude's others would too, and inherit the elements of Array.prototype.
+  const list = [];
+  for (let n = 0; n < args.length; n++) $push(list, $any($at(args, n)));
+  return view.$$handler.callMember(f, name, view, list);
+}
 const attachedView = x => (checkAttached(viewOnly(x)), viewOnly(x));
 const copyOfView = view => new VIEWS[view.$$kindOfArray](view);
 function binarySpecies(o, otherwise) {

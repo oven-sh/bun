@@ -12,7 +12,7 @@
 #include "JavaScriptCore/Completion.h"
 #include "JavaScriptCore/JSWeakMap.h"
 #include "JavaScriptCore/JSWeakMapInlines.h"
-#include "JavaScriptCore/MicrotaskQueue.h"
+#include "JavaScriptCore/MicrotaskQueueInlines.h"
 #include "JavaScriptCore/ProgramCodeBlock.h"
 #include "JavaScriptCore/SourceCodeKey.h"
 

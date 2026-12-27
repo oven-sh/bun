@@ -152,6 +152,40 @@ impl Room {
     }
 }
 
+/// `sequence<T>`, which fails where a `WTF::Vector` of elements of that size would.
+pub(super) fn for_each_in_sequence<'a>(
+    cx: &mut JsScope<'a>,
+    sequence: JsLocal<'a>,
+    element_size: usize,
+    mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
+) -> JsResult<()> {
+    if sequence.downcast::<JSObject>().is_none() {
+        let message = format_args!("Value is not a sequence");
+        let error = (cx.heap).error_with_code(ErrorCode::ERR_INVALID_ARG_TYPE, message);
+        return Err(error.into_js_error(cx.global()));
+    }
+    let mut room = Room::for_elements_of(element_size);
+    sequence.try_for_each(cx, |cx, element| {
+        each(cx, element).map_err(|error| error.into_js_error(cx.global()))?;
+        room.take(cx)
+    })
+}
+
+/// As [`for_each_in_sequence`], once `sequence[Symbol.iterator]` has been read.
+pub(super) fn for_each_in_sequence_with<'a>(
+    cx: &mut JsScope<'a>,
+    sequence: JsLocal<'a, JSObject>,
+    iterator_method: JsLocal<'a, Callable>,
+    element_size: usize,
+    mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
+) -> JsResult<()> {
+    let mut room = Room::for_elements_of(element_size);
+    sequence.try_for_each_with(cx, iterator_method, |cx, element| {
+        each(cx, element).map_err(|error| error.into_js_error(cx.global()))?;
+        room.take(cx)
+    })
+}
+
 fn convert_pair<'a>(
     cx: &mut JsScope<'a>,
     item: JsLocal<'a>,

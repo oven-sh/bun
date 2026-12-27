@@ -36,11 +36,30 @@ inline bool loadSQLite(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope
     return true;
 }
 
+inline WTF::StringView skipToFirstKeyword(WTF::StringView sql)
+{
+    for (;;) {
+        sql = sql.trim([](char16_t c) { return c == ';' || isUnicodeCompatibleASCIIWhitespace(c); });
+        if (sql.startsWith(WTF::StringView::fromLatin1("\xEF\xBB\xBF"))) {
+            sql = sql.substring(3);
+            continue;
+        }
+        bool isLineComment = sql.startsWith("--"_s);
+        if (!isLineComment && !sql.startsWith("/*"_s))
+            return sql;
+        auto terminator = isLineComment ? "\n"_s : "*/"_s;
+        size_t end = sql.find(terminator, 2);
+        if (end == WTF::notFound)
+            return {};
+        sql = sql.substring(end + terminator.length());
+    }
+}
+
 inline bool isVacuuming(sqlite3* db)
 {
     for (auto* statement = sqlite3_next_stmt(db, nullptr); statement; statement = sqlite3_next_stmt(db, statement)) {
         const char* sql = sqlite3_sql(statement);
-        if (sql && sqlite3_stmt_busy(statement) && WTF::StringView::fromLatin1(sql).trim(isASCIIWhitespace<char16_t>).startsWithIgnoringASCIICase("vacuum"_s))
+        if (sql && sqlite3_stmt_busy(statement) && skipToFirstKeyword(WTF::StringView::fromLatin1(sql)).startsWithIgnoringASCIICase("vacuum"_s))
             return true;
     }
     return false;

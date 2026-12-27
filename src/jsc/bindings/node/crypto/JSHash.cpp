@@ -14,7 +14,7 @@
 #include <JavaScriptCore/Error.h>
 #include "NodeValidator.h"
 #include <JavaScriptCore/FunctionPrototype.h>
-#include "OpenSSLCryptoUniquePtr.h"
+#include <wtf/Scope.h>
 #include "UpdateWithUTF8.h"
 
 namespace Bun {
@@ -337,12 +337,15 @@ JSC_DEFINE_HOST_FUNCTION(jsHashProtoFuncDigest, (JSC::JSGlobalObject * lexicalGl
 static bool digestConvertedUTF8(const EVP_MD* md, StringView text, std::span<uint8_t, EVP_MAX_MD_SIZE> output)
 {
     struct {
-        WebCore::OpenSSLCryptoScoped<EVP_MD_CTX, EVP_MD_CTX_init, EVP_MD_CTX_cleanup> context;
-        bool update(std::span<const uint8_t> bytes) { return EVP_DigestUpdate(context.get(), bytes.data(), bytes.size()); }
+        EVP_MD_CTX context;
+        bool update(std::span<const uint8_t> bytes) { return EVP_DigestUpdate(&context, bytes.data(), bytes.size()); }
     } digest;
-    return EVP_DigestInit_ex(digest.context.get(), md, nullptr)
+    // bssl::ScopedEVP_MD_CTX is unavailable on Windows (BORINGSSL_NO_CXX).
+    EVP_MD_CTX_init(&digest.context);
+    auto cleanup = makeScopeExit([&] { EVP_MD_CTX_cleanup(&digest.context); });
+    return EVP_DigestInit_ex(&digest.context, md, nullptr)
         && updateWithConvertedUTF8(digest, text)
-        && EVP_DigestFinal_ex(digest.context.get(), output.data(), nullptr);
+        && EVP_DigestFinal_ex(&digest.context, output.data(), nullptr);
 }
 
 // oneShotDigest(algorithm, input, outputEncoding, outputLength, hasDigestOptions), which crypto.hash() has validated.

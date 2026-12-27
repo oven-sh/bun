@@ -4020,7 +4020,7 @@ void JSNodeSqliteTagStoreConstructor::finishCreation(VM& vm, JSGlobalObject*, JS
 // synchronously on the JS thread — the returned Promise is resolved before
 // this function returns and the event loop is blocked for the duration.
 // Matching Node's contract would mean dispatching each step to Bun's
-// WorkPool (webcrypto's PhonyWorkQueue is the in-tree precedent).
+// WorkPool.
 //
 // The `progress` callback still fires between each batch of `rate` pages.
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsNodeSqliteBackup, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))

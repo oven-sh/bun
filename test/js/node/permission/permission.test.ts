@@ -559,6 +559,10 @@ describe.concurrent("grants", () => {
          ["CREATE TABLE a (b)"],
          ["VACUUM"],
          ["\\n vacuum main;"],
+         ["/*/ a */ VACUUM"],
+         ["-- a\\n; /**/VACUUM"],
+         ["\\uFEFF \\vVACUUM"],
+         ["/* a */ VACUUM INTO 'x'"],
          ["ATTACH 'x' AS a"],
          ["ATTACH x AS a"],
          ["ATTACH 'x' || 'y' AS a"],
@@ -574,7 +578,7 @@ describe.concurrent("grants", () => {
        ]) ${attempt("!!db.prepare(sql).run(...parameters)")}
        ${attempt(`db.exec("VACUUM; ATTACH '' AS a")`)}`,
     ]);
-    expect(stdout.split("\n"), stderr).toEqual([...Array(3).fill("allowed true"), ...Array(13).fill(code)]);
+    expect(stdout.split("\n"), stderr).toEqual([...Array(6).fill("allowed true"), ...Array(14).fill(code)]);
     expect(readdirSync(String(dir))).toEqual(["rw"]);
     expect(exitCode).toBe(0);
   });

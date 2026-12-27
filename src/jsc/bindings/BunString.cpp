@@ -28,9 +28,7 @@
 #include <wtf/unicode/UTF8Conversion.h>
 
 #include "JSDOMWrapperCache.h"
-#include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
-#include "JSDOMConvertAny.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertBoolean.h"
 #include "JSDOMConvertInterface.h"

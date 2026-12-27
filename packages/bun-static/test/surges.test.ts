@@ -18,7 +18,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     directory = tempDir("bun-static-surges", {});
     const [cli, source] = ["../cli.ts", "scarcity/surges.mjs"].map(name => join(import.meta.dir, name));
     await run([bunExe(), cli, source, "-o", "surges", "--without", "inference"]);
-    await run([bunExe(), cli, join(source, "../unfinished.mjs"), "-o", "unfinished", "--without", "inference"]);
+    for (const name of ["unfinished", "forgotten"])
+      await run([bunExe(), cli, join(source, "..", name + ".mjs"), "-o", name, "--without", "inference"]);
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -75,6 +76,39 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
         });
         const command = `ulimit -n 900 && exec ./unfinished http://127.0.0.1:${server.port}/ ${kind} ${tier}`;
         expect(await run(["sh", "-c", command])).toBe(30);
+      },
+      60_000,
+    );
+    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed"])(
+      "forgotten requests go on unless they are in the way: %s",
+      async kind => {
+        /** Until when each has to last. */
+        const waiting = new Map<Bun.Socket<unknown>, number>();
+        const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`;
+        let cuts = 0;
+        using server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            data(socket, bytes) {
+              if (waiting.has(socket)) return void (socket.pause(), setTimeout(() => socket.resume(), 30));
+              const [method, path] = bytes.toString("latin1", 0, 40).split(/ \/?/);
+              const begin = (text: unknown, rest = "") =>
+                void socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(`${text}`) + rest);
+              if (path === "end") (waiting.forEach((_, other) => other.write(chunk("b") + chunk(""))), waiting.clear());
+              if (!["", "large", "spare"].includes(path))
+                return begin(path === "cuts" ? cuts : path === "open" ? waiting.size : path, chunk(""));
+              waiting.set(socket, method === "POST" ? Infinity : path === "spare" ? 0 : performance.now() + 900);
+              begin(Buffer.alloc(path === "large" ? 100_000 : 1, "a"));
+            },
+            close(socket) {
+              if (performance.now() < (waiting.get(socket) ?? 0)) cuts++;
+              waiting.delete(socket);
+            },
+          },
+        });
+        const command = `ulimit -n 900 && exec ./forgotten http://127.0.0.1:${server.port}/ ${kind} ${tier}`;
+        expect(await run(["sh", "-c", command])).toBe(0);
       },
       60_000,
     );

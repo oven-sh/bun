@@ -357,14 +357,22 @@ function request(name, call, callback) {
   if (CHANGES.test(name)) (changes = changing.getOrInsert(file, { count: 0 })).count++;
 }
 const closeUnclaimed = fd => $sys.closeDescriptor(fd);
+const EMFILE = -24;
+/** Of many calls that fail together, the first makes room for others. */
+const hasHadRelief = before => before !== $prelude.hooks.reliefs || !!$prelude.hooks.relieve?.();
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;
   resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
   reject = $unlessDisposed(reject);
-  request(name, call, reply => {
+  let { reliefs } = $prelude.hooks;
+  request(name, call, function finish(reply) {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
+    if (errno === EMFILE && name !== "cp" && !call.signal?.aborted && hasHadRelief(reliefs)) {
+      (({ reliefs } = $prelude.hooks), request(name, call, finish));
+      return void (call.views && holdViews(call));
+    }
     if (call.signal?.aborted) {
       // See contentsOf.
       if (!errno && name === "readFile" && reply.length > 1) $sys.closeDescriptor(reply[1]);

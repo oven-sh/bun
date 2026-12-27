@@ -889,7 +889,7 @@ function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: 
     connection.removeListener("close", self[kOnUpgradedClose]!);
     self[kupgraded] = connection = carrier;
     destroyWhenUpgradedCloses(self, carrier);
-    carrier.on("error", onUpgradedError.bind(null, self));
+    carrier.on("error", onUpgradedError.bind(null, self as $Node.TLSSocket));
   }
   // Unlike Node, not over a Duplex with allowHalfOpen, which is its default: programs count on the close there.
   const halfOpen = connection instanceof Socket || !!carrier || !self.allowHalfOpen;

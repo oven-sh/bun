@@ -95,3 +95,37 @@ describe.concurrent.skipIf(!hasTier || isASAN)("a queue is not kept by", () => {
     300_000,
   );
 });
+
+test.concurrent.skipIf(!hasTier || isASAN).each([
+  ["parts", [MODES.parts]],
+  ["sealed", [MODES.parts, "--sealed"]],
+])(
+  "stretches that run rarely do not keep the classes of earlier jobs in a turn, %s",
+  async (_, flags) => {
+    const uses = Array.from({ length: 8 }, (_, n) => `if (id === ${n}) sum += new Model(rows[0]).rank;`);
+    using directory = tempDir("bun-static-reviews", {
+      "main.mjs": `const sizes = [];
+        function job(id) {
+          const rows = [], text = ("n" + id).padEnd(32 << 20, "x").toUpperCase();
+          for (let n = 0; n < 2000; n++) rows.push({ id: id + n });
+          class Model {
+            constructor(row) { this.row = row; }
+            get rank() { return this.row.id % text.length; }
+          }
+          let sum = 0;
+          for (const row of rows) sum += new Model(row).rank;
+          ${uses.join("")}
+          return sum;
+        }
+        setImmediate(() => {
+          for (let id = 0; id < 12; id++) if (job(id)) (Bun.gc(true), sizes.push(process.memoryUsage().heapUsed));
+          console.log(Math.max(...sizes) / sizes[0]);
+        });`,
+    });
+    const exe = `${directory}/main`;
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), exe + ".mjs", "-o", exe, ...flags]);
+    // The first class has a struct, and the sites have the last.
+    expect(Number((await run([exe])).stdout)).toBeLessThan(2.5);
+  },
+  300_000,
+);

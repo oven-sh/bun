@@ -1440,12 +1440,16 @@ INLINE B goes_without_memo(Access access, Shape* s, Key key) {
   }
   return s->flags & UNIQUE && s->uses < uses_until_watched(s) && ++s->uses;
 }
+// See reviews.h.
+NO_ROOT B are_sites_doubted;
+OUTLINE void review_sites(void);
 static B is_cacheable(P o, Key key) {
   Shape* s = shape_of(o);
   if (!is_atom(key) || (s->flags & UNIQUE && !(s->flags & WATCHED) && ++s->uses < uses_until_watched(s))) return false;
   // See "is_own".
   if (UNLIKELY(s->count >= IMAGE / 8)) return false;
   limit_retired_shapes();
+  if (UNLIKELY(are_sites_doubted)) review_sites();
   if (s->flags & UNIQUE) s->flags |= WATCHED;
   return true;
 }

@@ -12,13 +12,14 @@ OUTLINE void plan_review(void) {
   i64 live = marked_bytes + marked_bulk, least = since_review.least_bytes = i64_min(since_review.least_bytes, live);
   i64 usual = ++since_review.full_collections >= MOST_COLLECTIONS ? 0 : least + (is_pressed || ceiling_bytes ? least / 8 : least / 2);
   is_review_due = !is_prebuilding && (live > least_for_review() + usual || STRESSING || program.inspects);
+  // If each job makes a class, the sites that run rarely would each keep that of another job. So they are also reviewed before the next new memo.
+  are_sites_doubted = is_review_due || (!is_prebuilding && live > least_for_review());
 }
 static void end_review(void) { since_review = { marked_bytes + marked_bulk, 0 }, is_review_due = false; }
 
 // A site keeps its prototype, and may never run again. Those whose prototype can die learn their answers anew.
-static void review_sites(void) {
-  // The heap of the build is only traced once that is little beside the rest.
-  if (program.heap_size && since_review.least_bytes + 2l * program.heap_size < marked_bytes) complete_at = 0;
+OUTLINE void review_sites(void) {
+  are_sites_doubted = false;
   Address first = program.piece_count ? IMAGE : marked_bytes > complete_at ? HEAP : first_own();
   for (auto& bucket : buckets)
     for (u32* link = &bucket.sites; *link > 1;) {
@@ -28,6 +29,8 @@ static void review_sites(void) {
     }
 }
 OUTLINE void review_roots(void) {
+  // The heap of the build is only traced once that is little beside the rest.
+  if (program.realm && program.heap_size && since_review.least_bytes + 2l * program.heap_size < marked_bytes) complete_at = 0;
   if (program.realm) review_sites();
   end_review();
 }

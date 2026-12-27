@@ -5,7 +5,7 @@ import http2 from "node:http2";
 import net from "node:net";
 import { join } from "node:path";
 import tls from "node:tls";
-import { bunEnv, bunExe, isASAN, tempDir, tls as keys } from "../../../test/harness";
+import { bunEnv, bunExe, isASAN, tls as keys, tempDir } from "../../../test/harness";
 import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");

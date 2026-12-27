@@ -39,18 +39,21 @@ pub(crate) fn parse<'a>(
         );
     };
 
+    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
+    // defined and not set. What throws returns without reading `input` again.
+    let global = unsafe { cx.heap.global() };
+
     // Bytes (TypedArray, ArrayBuffer, DataView, Blob) go through BOM /
     // UTF-16 / declared-encoding detection. A string is already-decoded text
     // whose encoding declaration must not be acted upon: a Latin-1 string is
     // parsed byte-per-character as is, a UTF-16 one by its code units.
     let text;
-    let mut copy = Vec::new();
+    let stable;
     let mut utf16 = None;
     let (bytes, encoding): (&[u8], _) = match input {
         StringOrJsBytes::Bytes(bytes) => {
-            // The parser reads a byte more than once, and the result's strings are made from the input.
-            let bytes = bytes.get_or_copy_if_shared(&cx.heap, &mut copy)?;
-            (bytes, xml::InputEncoding::Bytes)
+            stable = super::text_format_bytes(global, &cx.heap, bytes)?;
+            (&stable, xml::InputEncoding::Bytes)
         }
         StringOrJsBytes::String(string) => {
             text = string;
@@ -63,9 +66,6 @@ pub(crate) fn parse<'a>(
             }
         }
     };
-    // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are primitives, and its properties are
-    // defined and not set. What throws returns without reading `input` again.
-    let global = unsafe { cx.heap.global() };
 
     super::with_text_format_source(global, bytes, b"input.xml", |arena, log, source| {
         bun_core::analytics::Features::xml_parse_inc();

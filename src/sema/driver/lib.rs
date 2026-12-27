@@ -5136,15 +5136,17 @@ fn content_mapper_option_diagnostics(
 }
 
 /// Checks `project`, which is read through `host`. `report` holds the errors found so far, since `started`.
+/// `run` holds the files that it shares with other programs.
 pub fn check_project(
     host: &dyn Host,
     project: config::Project,
     request: &Request,
     report: Report,
     started: Instant,
+    run: Option<&Run<'_>>,
 ) -> Report {
     check_named_files(
-        host, project, request, report, started, None, None, None, None, None, None,
+        host, project, request, report, started, None, None, None, run, None, None,
     )
 }
 

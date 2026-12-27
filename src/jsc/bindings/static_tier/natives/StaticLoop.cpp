@@ -786,11 +786,11 @@ static void unlockAndWake(std::unique_lock<std::mutex>& locker)
 
 void awaitFileJobs()
 {
-    auto isOpen = [](const Job& job) { return !job.suspended && isFileJob(job); };
+    auto isOpen = [](const Job& job) { return !job.suspended && isFileJob(job) && !isRead(job); };
     // One may wait for a pipe or a terminal for ever.
     for (int tries = 0; tries < 5000; tries++, usleep(200)) {
         std::lock_guard locker(pool().lock);
-        if (std::ranges::none_of(pool().running, isOpen) && std::ranges::none_of(pool().waiting, isOpen))
+        if (emptyInbox(); std::ranges::none_of(pool().running, isOpen) && std::ranges::none_of(pool().waiting, isOpen))
             return;
     }
 }

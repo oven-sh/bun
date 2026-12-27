@@ -1,7 +1,7 @@
 // A case runs in the main thread, and a job in a worker. Only those that start with "engine" may need that.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
-import { openSync, readFileSync } from "node:fs";
+import { openSync, readFile, readFileSync, writeFile, writeFileSync } from "node:fs";
 import threads, { Worker as NodeWorker, parentPort, receiveMessageOnPort } from "node:worker_threads";
 import { describe, ofEngine, plain } from "./values.mjs";
 
@@ -169,6 +169,11 @@ export const jobs = {
       (receiveMessageOnPort(port), Atomics.notify(cells, 1), new BroadcastChannel("name").close());
     }
   },
+  leaveReads([long, last]) {
+    for (let n = 0; n < 10000; n++) readFile(long, () => {});
+    writeFile(last, String(Date.now()), () => {});
+    process.exit();
+  },
   flood() {
     for (let n = 0; n < 20000; n++) post(n);
   },
@@ -197,6 +202,16 @@ export const special = {
       while (receiveMessageOnPort(slow.port2)?.message === count * (text ? 1 : 1000)) count++;
       console.log(count, kilobytes < 4000);
     }
+  },
+  async pendingReads() {
+    const long = `${process.argv[3]}/long`;
+    writeFileSync(long, Buffer.alloc(100000));
+    let least = Infinity;
+    for (let n = 0; n < 5; n++) {
+      await once(start("leaveReads", [long, long + n]), "exit");
+      least = Math.min(least, Date.now() - readFileSync(long + n, "utf8"));
+    }
+    console.log(least < 1000 ? "left" : "awaited");
   },
   async lasting() {
     await Promise.all(Object.keys(BUSY).map(name => once(start("busy", [name]), "message")));
@@ -310,6 +325,18 @@ export const cases = {
       sum += receiveMessageOnPort(port2).message[0][99];
     }
     console.log(sum);
+  },
+
+  async engineKeepsBytes() {
+    const code = `
+      const { parentPort, workerData } = require("node:worker_threads");
+      parentPort.once("message", () => parentPort.postMessage(workerData.map(bytes => bytes[7999]++).join()));`;
+    const filled = (_, n) => new Uint8Array(new SharedArrayBuffer(n % 2 ? 8000 : 100000)).fill(n + 1);
+    const worker = new NodeWorker(code, { eval: !!code, workerData: Array.from({ length: 20 }, filled) });
+    await once(worker, "online");
+    for (let n = 0; n < 5; n++) (Bun.gc(true), await Bun.sleep(1));
+    worker.postMessage(0);
+    console.log(await once(worker, "message"));
   },
 
   async random() {

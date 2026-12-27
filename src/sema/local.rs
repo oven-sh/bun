@@ -151,7 +151,7 @@ impl MarkedSlots {
         };
     }
 
-    #[inline]
+    #[inline(always)]
     fn find_or_vacancy(
         &self,
         spread: u64,
@@ -229,7 +229,7 @@ pub struct Vacancy {
 
 impl Vacancy {
     /// No search was done.
-    const UNKNOWN: Vacancy = Vacancy {
+    pub(crate) const UNKNOWN: Vacancy = Vacancy {
         at: 0,
         table_len: 0,
     };
@@ -243,7 +243,7 @@ impl HashIndex {
     }
 
     /// Like `find`, but a miss returns the `Vacancy` to pass to `fill`.
-    #[inline]
+    #[inline(always)]
     pub fn find_or_vacancy(
         &self,
         spread: u64,
@@ -397,7 +397,7 @@ fn grow_cells<C: Copy + Default>(cells: &mut Vec<C>, index: usize) {
 }
 
 #[inline]
-fn cell_mut<C: Copy + Default>(cells: &mut Vec<C>, index: u32) -> &mut C {
+pub(crate) fn cell_mut<C: Copy + Default>(cells: &mut Vec<C>, index: u32) -> &mut C {
     cell_at(cells, index as usize)
 }
 
@@ -423,75 +423,75 @@ fn clear_cells<C>(cells: &mut Vec<C>) {
 
 // ───────────────────────────── pages ─────────────────────────────
 
-/// The number of cells in a page, and of page numbers in a list of pages.
-const PAGE: usize = 64;
+/// The number of cells in a page, which is one cache line.
+pub(crate) const PAGE: usize = 16;
+/// The number of page numbers in a list of pages.
+const LIST: usize = 32;
+
+#[derive(Default)]
+#[repr(align(64))]
+struct Page([u32; PAGE]);
 
 /// Sparse cells over a large range of numbers. A cell is 0 until it's written. All of a task's tables allocate their
-/// pages here, so a task pays for what it touches, 256 bytes at a time, rather than for the size of the program.
+/// pages here, so a task pays for what it touches, a page at a time, rather than for the size of the program.
 ///
-/// Each table has a directory, a `Vec<u32>`. Cell `at` is found in three steps: `directory[at / PAGE / PAGE]` is the
-/// number of a list, entry `at / PAGE % PAGE` of that list is the number of a page, and entry `at % PAGE` of that page
-/// is the cell. A number is 0 where nothing was written, which ends the search.
+/// Each table has a directory, a `Vec<u32>`. Cell `at` is found in three steps: `directory[at / PAGE / LIST]` is the
+/// number of a list, entry `at / PAGE % LIST` of that list is the number of a page, and entry `at % PAGE` of that page
+/// is the cell. A number is one more than an index, or 0 where nothing was written, which ends the search.
 #[derive(Default)]
-struct Pages {
-    /// The lists and the pages. Entry 0 is unused, because the number 0 means "nothing written".
-    pool: Vec<[u32; PAGE]>,
+pub(crate) struct Pages {
+    lists: Vec<[u32; LIST]>,
+    pages: Vec<Page>,
 }
 
 impl Pages {
-    const MOST_KEPT: usize = (4 << 20) / size_of::<[u32; PAGE]>();
+    const MOST_KEPT: usize = (4 << 20) / size_of::<Page>();
 
-    #[inline]
-    fn get(&self, directory: &[u32], at: usize) -> u32 {
-        let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0);
-        if list == 0 {
-            return 0;
-        }
-        let page = self.pool[list as usize][at / PAGE % PAGE];
-        if page == 0 {
-            return 0;
-        }
-        self.pool[page as usize][at % PAGE]
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.pages.len()
     }
 
-    #[cold]
-    #[inline(never)]
-    fn add(&mut self) -> u32 {
-        if self.pool.is_empty() {
-            self.pool.reserve_exact(Self::MOST_KEPT);
-            self.pool.push([0; PAGE]);
+    /// Returns the index of the page of cell `at`, which is out of range if there is none.
+    #[inline]
+    fn page_of(&self, directory: &[u32], at: usize) -> usize {
+        let list = directory.get(at / PAGE / LIST).copied().unwrap_or(0) as usize;
+        match list.wrapping_sub(1) {
+            list if list < self.lists.len() => {
+                (self.lists[list][at / PAGE % LIST] as usize).wrapping_sub(1)
+            }
+            _ => usize::MAX,
         }
-        self.pool.push([0; PAGE]);
-        (self.pool.len() - 1) as u32
     }
 
     #[inline]
-    fn cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
-        let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0) as usize;
-        let page = match list {
-            0 => 0,
-            _ => self.pool[list][at / PAGE % PAGE] as usize,
-        };
-        match page {
-            0 => self.add_cell(directory, at),
-            _ => &mut self.pool[page][at % PAGE],
+    pub(crate) fn get(&self, directory: &[u32], at: usize) -> u32 {
+        match self.page_of(directory, at) {
+            page if page < self.pages.len() => self.pages[page].0[at % PAGE],
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
+        match self.page_of(directory, at) {
+            page if page < self.pages.len() => &mut self.pages[page].0[at % PAGE],
+            _ => self.add_page(directory, at),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn add_cell(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
-        let list = cell_at(directory, at / PAGE / PAGE);
+    fn add_page(&mut self, directory: &mut Vec<u32>, at: usize) -> &mut u32 {
+        let list = cell_at(directory, at / PAGE / LIST);
         if *list == 0 {
-            *list = self.add();
+            self.lists.push([0; LIST]);
+            *list = self.lists.len() as u32;
         }
-        let list = *list as usize;
-        let mut page = self.pool[list][at / PAGE % PAGE];
-        if page == 0 {
-            page = self.add();
-            self.pool[list][at / PAGE % PAGE] = page;
-        }
-        &mut self.pool[page as usize][at % PAGE]
+        let page = self.pages.len();
+        self.pages.push(Page::default());
+        self.lists[*list as usize - 1][at / PAGE % LIST] = page as u32 + 1;
+        &mut self.pages[page].0[at % PAGE]
     }
 
     /// Calls `take` for each nonzero cell in `range` and resets those cells to 0.
@@ -503,16 +503,16 @@ impl Pages {
     ) {
         let mut at = range.start;
         while at < range.end {
-            let list = directory.get(at / PAGE / PAGE).copied().unwrap_or(0);
+            let list = directory.get(at / PAGE / LIST).copied().unwrap_or(0) as usize;
             if list == 0 {
-                at = (at / PAGE / PAGE + 1) * PAGE * PAGE;
+                at = (at / PAGE / LIST + 1) * PAGE * LIST;
                 continue;
             }
-            let page = self.pool[list as usize][at / PAGE % PAGE] as usize;
+            let page = self.lists[list - 1][at / PAGE % LIST] as usize;
             let end = ((at / PAGE + 1) * PAGE).min(range.end);
             if page != 0 {
                 for at in at..end {
-                    let raw = std::mem::take(&mut self.pool[page][at % PAGE]);
+                    let raw = std::mem::take(&mut self.pages[page - 1].0[at % PAGE]);
                     if raw != 0 {
                         take(at, raw);
                     }
@@ -522,12 +522,12 @@ impl Pages {
         }
     }
 
-    fn clear(&mut self) {
-        if self.pool.capacity() > Self::MOST_KEPT {
-            self.pool = Vec::new();
-        } else {
-            self.pool.clear();
+    pub(crate) fn clear(&mut self) {
+        if self.pages.capacity() > Self::MOST_KEPT {
+            *self = Pages::default();
         }
+        self.lists.clear();
+        self.pages.clear();
     }
 }
 
@@ -796,10 +796,8 @@ impl<'s> Half<'s> {
             true => self.nodes as usize,
             false => (index as usize + 1).next_power_of_two().max(64),
         };
-        match self.dense.is_empty() {
-            true => self.dense = vec![0; cells],
-            false => self.dense.resize(cells, 0),
-        }
+        // Not `vec![0; cells]`: a cell is read before it's written. See `MarkedSlots::grow`.
+        self.dense.resize(cells, 0);
     }
 
     /// True if `earlier` has the row of `file`. `ordinal` is the file's ordinal, or 0 if it has none.
@@ -1006,7 +1004,8 @@ impl<'s> Buffer<'s> {
             && !*is_imported
             && log.is_none()
             && ordinals.is_empty()
-            && pages.pool.is_empty()
+            && pages.lists.is_empty()
+            && pages.len() == 0
             && halves.iter().all(Half::is_like_new)
     }
 

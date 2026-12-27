@@ -2690,7 +2690,22 @@ pub(crate) fn inject(
         CompileTargetOs::Windows => {
             let code = find_code_range(payload);
             let bytes = payload.joined();
-            let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
+            let read = || {
+                let template = bun_sys::File::openat(Fd::cwd(), self_exe, bun_sys::O::RDONLY, 0)?;
+                // What goes behind the payload is at most a copy of the unwind table, a small part of the file.
+                const PARTS: usize = 8;
+                let size = template.get_end_pos()?;
+                let mut input_bytes = Vec::new();
+                input_bytes
+                    .try_reserve_exact(size + bytes.len() + size / PARTS)
+                    .map_err(|_| bun_sys::Error::oom())?;
+                template.read_to_end_with_array_list(
+                    &mut input_bytes,
+                    bun_sys::SizeHint::ProbablySmall,
+                )?;
+                bun_sys::Result::Ok(input_bytes)
+            };
+            let mut input_bytes = match read() {
                 Ok(b) => b,
                 Err(err) => {
                     bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
@@ -2706,7 +2721,7 @@ pub(crate) fn inject(
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }
-            let mut pe_file = match bun_pe::PEFile::init(&input_bytes) {
+            let mut pe_file = match bun_pe::PEFile::from_vec(input_bytes) {
                 Ok(f) => f,
                 Err(e) => {
                     bun_core::pretty_errorln!("Error initializing PE file: {}", e);
@@ -2724,7 +2739,6 @@ pub(crate) fn inject(
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }
-            drop(input_bytes);
 
             if let Err(err) = Syscall::set_file_offset(cloned_executable_fd, 0) {
                 bun_core::pretty_errorln!("Error seeking to start of temporary file: {}", err);
@@ -3210,7 +3224,7 @@ fn place_of_image(
 fn write_unwind_rows(executable: &path::Path, rows: &PayloadRows) -> bool {
     let read = || {
         let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
-        bun_pe::PEFile::init(&bytes).ok()
+        bun_pe::PEFile::from_vec(bytes).ok()
     };
     let Some(mut file) = read() else {
         return false;

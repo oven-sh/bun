@@ -9449,6 +9449,41 @@ it("write() completes its callback on a later turn, not inside write()", async (
   }
 });
 
+it.each([
+  ["one of several", { "x-a": ["a", "b\nc"], "x-b": "b\0c", "x-c": "c" }, ["x-a", "a", "x-c", "c"]],
+  ["the only one", { "x-a": "b\rc" }, []],
+])("an invalid trailer value (%s): addTrailers() omits it, sendTrailers() throws", async (_, trailers, expected) => {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  const seen = { request: undefined, response: [] };
+  const server = http2.createServer((req, res) => {
+    req.stream.on("error", reject);
+    req.resume().on("end", () => {
+      seen.request = req.rawTrailers;
+      res.addTrailers(trailers);
+      res.end("ok");
+    });
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = http2.connect(`http://127.0.0.1:${server.address().port}`).on("error", reject);
+  try {
+    const req = client.request({ ":method": "POST" }, { waitForTrailers: true });
+    req.on("trailers", (headers, flags, raw) => (seen.response = raw));
+    req.on("error", reject).on("close", resolve).resume();
+    const sent = once(req, "wantTrailers").then(() => {
+      expect(() => req.sendTrailers(trailers)).toThrow(
+        expect.objectContaining({ code: "ERR_HTTP2_INVALID_HEADER_VALUE" }),
+      );
+      req.sendTrailers({ "x-retry": "1" });
+    });
+    req.end("ok");
+    await Promise.all([sent, promise]);
+    expect({ ...seen, rstCode: req.rstCode }).toEqual({ request: ["x-retry", "1"], response: expected, rstCode: 0 });
+  } finally {
+    client.destroy();
+    server.close();
+  }
+});
+
 it("sendTrailers({}) ends the stream without a trailer block", async () => {
   // An empty trailer object ends the stream with an empty END_STREAM DATA frame rather than a
   // HEADERS frame: the peer sees the body end and no 'trailers' event, and the stream closes

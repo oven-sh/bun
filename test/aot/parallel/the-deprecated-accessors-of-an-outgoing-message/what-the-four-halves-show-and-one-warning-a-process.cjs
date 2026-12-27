@@ -41,6 +41,12 @@ message._headers = { "X-Two": "2" };
 console.log("stored", JSON.stringify(message.getHeaders()), JSON.stringify(message._headerNames));
 message._headerNames = { "x-two": "X-TWO" };
 console.log("names stored", JSON.stringify(message._headerNames), message.getRawHeaderNames().join());
+message.setHeader("X-Other", "2");
+try {
+  message._headerNames = { "x-two": "x-two", "x-other": "x other" };
+} catch (error) {
+  console.log("names refused", error.code, message.getRawHeaderNames().join());
+}
 message._headers = null;
 console.log("cleared", JSON.stringify(message._headers), JSON.stringify(message._headerNames));
 

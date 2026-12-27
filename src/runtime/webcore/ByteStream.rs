@@ -540,6 +540,8 @@ impl ByteStream {
 
     /// Sink closed early: detach and drive the NewSource cancel path.
     pub fn cancel_from_sink(self: &Source, _err: Option<SysError>) {
+        // As in `resume`: the producer can run script.
+        let _wrapper = jsc::EnsureStillAlive(self.this_jsvalue.get_or_undefined());
         self.detach_sink(None);
         if self.done.get() {
             return;

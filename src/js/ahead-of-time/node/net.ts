@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2b097a0d5969b6c7fb311206df2281cec315698a56e87f05d818bd9a8e9c7b26.
+// Written against that file with the SHA-256 d6ffda98c2f5ecb791c08dabf35cc3a1b3635ee923321dd6591ffd0034e99f87.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -702,9 +702,6 @@ const kAdoptedTLSRaw = Symbol.for("::bunAdoptedTLSRaw::");
 const kStaticNet = Symbol.for("::bunStaticNet::");
 // On both native halves of an fd adopted from such a socket: it has no timeout to refresh. Each look at it would be a call into that tier.
 const kStaticIsUntimed = Symbol("kStaticIsUntimed");
-// On a TLS socket that has waited to adopt such an fd. Over a socket of this module it would run as a stream, and often close with it before a read or a write could fail.
-// So such a failure is no uncaught error.
-const kStaticHasWaited = Symbol("kStaticHasWaited");
 // On the TLS socket that adopted an fd: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
@@ -779,7 +776,6 @@ function onWriteComplete(self: $Node.Socket, handle: SocketHandle, status) {
     const reason =
       waitsForHandshake && status === uv().UV_ECANCELED ? "Canceled because of SSL destruction" : undefined;
     err = new ErrnoException(status, "write", reason);
-    if ((self as any)[kStaticHasWaited] && !self.destroyed) self.once("error", noop);
   } else if (!self.destroyed) {
     self._unrefTimer();
     self[kLastBytesSent] = 0;
@@ -987,33 +983,9 @@ function attachClientTLS(
     self.destroy(error as Error);
   }
 }
-// Goes on connecting until the static tier can give its fd away.
-function attachStaticClientTLS(
-  self: $Node.Socket,
-  connection: $Node.Socket,
-  tls: TLSConnectOptions | undefined,
-  asStream: boolean,
-) {
-  const retry = () => attachStaticClientTLS(self, connection, tls, !connection.writable);
-  if (
-    !self.destroyed &&
-    hasUnflushedWrites(connection) &&
-    (connection as any)[kStaticNet].awaitsIdle(connection, retry)
-  ) {
-    self.connecting = (self as any)[kStaticHasWaited] = true;
-    return;
-  }
-  attachClientTLS(self, connection, tls, asStream);
-  onUpgradedConnect(self, connection);
-}
 // The socket whose upgradeTLS() is feeding `initialData`.
 let adoptedByUpgrade: $Node.Socket | undefined;
-function adoptServerTLS(
-  self: $Node.Socket,
-  connection: $Node.Socket,
-  options: $Node.TLSUpgradeOptions<$Node.Socket>,
-  asStream = false,
-) {
+function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
   if (self.destroyed) return;
   const handle = connection._handle;
   if (connection.destroyed || hasClosed(connection) || !handle) {
@@ -1023,10 +995,7 @@ function adoptServerTLS(
   const adopter = handle[kAdoptedTLSRaw];
   try {
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
-    if (asStream || hasUnflushedWrites(connection)) {
-      const adopt = () => adoptServerTLS(self, connection, options, !connection.writable);
-      if ((connection as any)[kStaticNet]?.awaitsIdle(connection, adopt))
-        return void ((self as any)[kStaticHasWaited] = true);
+    if (hasUnflushedWrites(connection)) {
       attachTLSEngine(self, connection, options);
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
@@ -1393,7 +1362,7 @@ function onReadEnd(self: $Node.Socket, err?: NativeSocketError) {
     // Its TLS socket reports the error. The handle is gone, so this socket closes with nothing to report.
     if (self.emit(kReadError, err)) return void self.destroy();
     // The listener can be gone by the tick that emits 'error' (a request that finished as the reset arrived).
-    if (hasErrorListener || (self as any)[kStaticHasWaited]) self.once("error", noop);
+    if (hasErrorListener) self.once("error", noop);
     return void self.destroy(new ErrnoException(err.errno!, err.syscall!));
   }
   if (!self[kended]) {
@@ -2662,15 +2631,6 @@ Socket.prototype.connect = function connect(this: $Node.Socket, ...args) {
       // https://github.com/nodejs/node/blob/c5cfdd48497fe9bd8dbd55fd1fca84b321f48ec1/lib/net.js#L1126
       this._undestroy();
       linkUpgraded(this as $Node.TLSSocket, connection);
-      if (
-        !upgradeDuplex &&
-        (connection as any)[kStaticNet] !== undefined &&
-        (this.connecting || connection.writableLength === 0)
-      ) {
-        if (this.connecting) connection.once("connect", attachStaticClientTLS.bind(null, this, connection, tls, false));
-        else attachStaticClientTLS(this, connection, tls, false);
-        return this;
-      }
       // upgradeTLS() takes an established socket.
       if (upgradeDuplex || !this.connecting) attachClientTLS(this, connection, tls, upgradeDuplex);
       else connection.once("connect", attachClientTLS.bind(null, this, connection, tls, false));
@@ -2941,7 +2901,7 @@ Socket.prototype[
     !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    ((connection as any)[kStaticNet] === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
+    hasUnflushedWrites(connection)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.
@@ -3322,7 +3282,6 @@ Socket.prototype._writeGeneric = function _writeGeneric(
     // https://github.com/nodejs/node/blob/v26.5.0/lib/internal/stream_base_commons.js#L158-L159
     // Node still holds the descriptor of a peer that hung up, so its write fails with EPIPE.
     const err = new ErrnoException(this[kHungUp] && status === uv().UV_EBADF ? uv().UV_EPIPE : status, "write");
-    if (this[kStaticHasWaited] && status !== uv().UV_ENOMEM) this.once("error", noop);
     // The connection has not failed where memory ran out.
     if (status !== uv().UV_ENOMEM && endsWithoutError(this)) process.nextTick(callback, err);
     else callback(err);

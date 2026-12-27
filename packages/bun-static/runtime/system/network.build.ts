@@ -54,7 +54,6 @@ const FOR_TLS = `{
   kSessionAccepted,
   isBusy: socket => socket.writableLength > 0 || socket[kWriteReq] !== undefined || require("./handles").isBusy(socket._handle),
   hasEnded: socket => !!socket[kended] && !socket[kclosed],
-  awaitsIdle: (socket, adopt) => require("./adoption").awaitsIdle(socket, adopt),
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
 }`;

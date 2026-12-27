@@ -98,28 +98,6 @@ function give(plain, own, forStaticTier) {
   return raw;
 }
 
-/**
- * If plain writes or the last messages of HTTP are pending, calls `adopt` behind them and returns true.
- * The socket reads nothing until then.
- */
-function awaitsIdle(socket, adopt) {
-  const handle = socket._handle;
-  if (!(handle instanceof Handle) || handle.isWriteOnly || !socket.writable) return false;
-  const http = handle.channel?.isHttp && handle.channel.onLeave ? handle.channel : undefined;
-  if (!http && !socket.writableLength && !handle.writeQueueSize) return false;
-  const early = socket.read(socket.readableLength);
-  if (http?.leavesAfterBody) socket.pause();
-  else (handle.pause(), (handle.isWriteOnly = true));
-  function proceed() {
-    ((handle.isWriteOnly = false), handle.resume());
-    if (early && !socket.readableEnded) socket.pause().unshift(early);
-    adopt();
-  }
-  if (http) http.onLeave = () => process.nextTick(proceed);
-  else socket.write("", error => error || process.nextTick(proceed));
-  return true;
-}
-
 const closeWithTLSSocket = (socket, raw) => engine.closeWithTLSSocket(socket, raw);
 
-module.exports = { awaitsIdle, closeWithTLSSocket, give };
+module.exports = { closeWithTLSSocket, give };

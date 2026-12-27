@@ -1322,7 +1322,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
   );
 
   test.each(TWO_TIERS)(
-    "a client of the engine's TLS that has waited for a plain write may write to a peer that has left, with %s",
+    "a client of the engine's TLS behind a plain write may write to a peer that has left, with %s",
     async (flags, load) => {
       const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
       const [other, keys] = [${load}, await Bun.file("keys.json").json()];
@@ -1346,6 +1346,33 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       };
       using program = await built(source, flags.split(" "), files);
       expect(await program.compare(["/loaded.cjs"])).toBe("close\n");
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS in a tunnel does not wait for an earlier response, with %s",
+    async (flags, load) => {
+      const source = `import http from "node:http"; import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys).on("secureConnection", secure => secure.resume().end("secure"));
+      const front = http.createServer(() => {}).listen("server.sock");
+      const socket = net.connect("server.sock");
+      socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\nCONNECT a:1 HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+      const [, below] = await once(front, "connect");
+      const closed = once(below, "close");
+      below.write("plain");
+      server.emit("connection", below);
+      console.log(String(await once(socket, "data")));
+      const client = tls.connect({ socket, servername: "localhost", ca: keys.cert });
+      console.log(String(await once(client, "data")));
+      await closed;
+      front.close();`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("plain\nsecure\n");
     },
   );
 

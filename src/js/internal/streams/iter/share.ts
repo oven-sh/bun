@@ -96,7 +96,6 @@ class ShareImpl {
   #cancelled = false;
   #pulling = false;
   #pullWaiters: Array<() => void> = [];
-  #cancelPromise;
   #resolveCancel;
   #cancelError: unknown = kNoShareError;
   #cachedMinCursor = 0;
@@ -108,9 +107,6 @@ class ShareImpl {
   constructor(source, options: ResolvedShareOptions) {
     this.#source = source;
     this.#options = options;
-    const { promise, resolve } = Promise.withResolvers();
-    this.#cancelPromise = promise;
-    this.#resolveCancel = resolve;
   }
 
   get consumerCount() {
@@ -284,7 +280,7 @@ class ShareImpl {
       this.#cancelError = reason;
     }
 
-    this.#resolveCancel(kShareCancelled);
+    this.#resolveCancel?.(kShareCancelled);
     this.#resolveCancel = null;
 
     try {
@@ -387,6 +383,9 @@ class ShareImpl {
       return promise;
     }
 
+    // One per pull: a pending promise keeps the result of every race it has lost.
+    const { promise: cancelled, resolve } = Promise.withResolvers<typeof kShareCancelled>();
+    this.#resolveCancel = resolve;
     this.#pulling = true;
 
     return (async () => {
@@ -410,7 +409,7 @@ class ShareImpl {
           }
         }
 
-        const result = await Promise.race([this.#sourceIterator.next(), this.#cancelPromise]);
+        const result = await Promise.race([this.#sourceIterator.next(), cancelled]);
 
         if (this.#cancelled || result === kShareCancelled) return;
 
@@ -428,6 +427,7 @@ class ShareImpl {
           this.#cleanupFactorySignal();
         }
         this.#pulling = false;
+        this.#resolveCancel = null;
         for (let i = 0; i < this.#pullWaiters.length; i++) {
           this.#pullWaiters[i]();
         }

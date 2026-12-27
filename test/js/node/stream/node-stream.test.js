@@ -2862,3 +2862,39 @@ it("a Writable behind a Proxy that prints its keys writes a batch", () => {
   proxy.uncork();
   expect(sizes).toEqual([2]);
 });
+
+it.concurrent("stream/iter: share() lets go of what was read, and cancel() ends a later pending read", async () => {
+  const script = `
+    import { Readable } from "node:stream";
+    import { share } from "node:stream/iter";
+    const chunks = [];
+    const source = new Readable({ objectMode: true, read() {} });
+    const shared = share(source);
+    const iterator = shared.pull()[Symbol.asyncIterator]();
+    for (let i = 0; i < 200; i++) {
+      const chunk = new Uint8Array(16);
+      chunks.push(new WeakRef(chunk));
+      source.push(chunk);
+      await iterator.next();
+    }
+    // The source's return() can't interrupt the wait for this.
+    source.push(new Promise(() => {}));
+    const pending = iterator.next();
+    await new Promise(setImmediate);
+    Bun.gc(true);
+    const kept = chunks.filter(chunk => chunk.deref()).length;
+    shared.cancel();
+    console.log(JSON.stringify({ kept, done: (await pending).done }));
+  `;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--experimental-stream-iter", "--no-warnings", "-e", script],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  const { kept, done } = JSON.parse(stdout);
+  expect(done).toBe(true);
+  expect(kept).toBeLessThan(20);
+  expect(exitCode).toBe(0);
+});

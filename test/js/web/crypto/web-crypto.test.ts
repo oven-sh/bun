@@ -620,6 +620,8 @@ describe("oversized inputs", () => {
         results[call] = await Promise.resolve(eval(call)).catch(e => e.name + ": " + e.message);
       console.log(JSON.stringify(results));
     `;
+    // glibc reserves 64 MiB for each thread, and that build starts with less than 1 GiB of the limit left.
+    const limitedEnv = hasAllocationHeadroom ? { ...bunEnv, MALLOC_ARENA_MAX: "1" } : bunEnv;
     const launcher = isASAN ? [] : ["sh", "-c", 'ulimit -c 0 && ulimit -v 4194304 && exec "$0" "$@"'];
     await using proc = Bun.spawn({
       cmd: [...launcher, bunExe(), "-e", script],
@@ -634,7 +636,7 @@ describe("oversized inputs", () => {
               .filter(Boolean)
               .join(":"),
           }
-        : bunEnv,
+        : limitedEnv,
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);

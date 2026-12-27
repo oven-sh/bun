@@ -1665,15 +1665,6 @@ impl EString {
             Self::init_utf16(arena_slice)
         }
     }
-    /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
-    pub fn to_utf8(&mut self, bump: &Bump) {
-        if !self.is_utf16() {
-            return;
-        }
-        let v = strings::to_utf8_alloc(self.slice16());
-        self.data = Str::new(bump.alloc_slice_copy(&v));
-        self.content = StringContent::Utf8;
-    }
 }
 
 // ── live EString accessor surface ──────────────────────────────────────────

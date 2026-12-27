@@ -290,15 +290,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 .any(|&arm| self.is_name_for_transpiler_alone(arm))
     }
 
-    fn find_name_printed_by_transpiler(&self, arm: ExprId, joins_texts: bool) -> Option<&[u8]> {
-        let is_one_text = match self.hir[arm].kind {
-            ExprKind::String(_) => true,
-            ExprKind::Template { exprs } => exprs.len() == 0,
-            _ => false,
-        };
-        if !(joins_texts || is_one_text)
-            || !(self.decisions()).is_constant_under_minify_syntax(self.hir, arm)
-        {
+    fn find_name_printed_by_transpiler(&self, arm: ExprId) -> Option<&[u8]> {
+        if !(self.decisions()).is_constant_under_minify_syntax(self.hir, arm) {
             return None;
         }
         Alias::bun_prefixed_builtin(self.queries.atom_bytes(self.find_constant_text(arm)?))
@@ -471,7 +464,7 @@ fn lower_written_import(
             let mut arguments = hir.ids(args);
             let node = arguments.next().unwrap_or(ExprId::NONE);
             let specifier = if lowering.file.has_arm_for_transpiler_alone(node) {
-                lowering.lower_name_as_transpiler_prints_it(node, true)
+                lowering.lower_name_as_transpiler_prints_it(node)
             } else if node.is_some() {
                 lowering.lower_expression(node)
             } else {
@@ -3165,8 +3158,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let first = (arguments.len() > 0).then(|| hir.id_at(arguments, 0));
         let specifier = match first {
             Some(name) if site.form == SiteCall::ArmReadByTranspiler => {
-                let joins_texts = !matches!(operation, ModuleOperation::RequireResolve);
-                Some(self.lower_name_as_transpiler_prints_it(name, joins_texts))
+                Some(self.lower_name_as_transpiler_prints_it(name))
             }
             _ => self.lower_computed_specifier(site.answer, first),
         };
@@ -3175,10 +3167,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.emit_operation(operation, site, specifier)
     }
 
-    fn lower_name_as_transpiler_prints_it(&mut self, name: ExprId, joins_texts: bool) -> ValueId {
+    fn lower_name_as_transpiler_prints_it(&mut self, name: ExprId) -> ValueId {
         let printed = self.builder.create_variable(None);
         let done = self.create_block();
-        self.lower_arms_as_transpiler_prints_them(name, joins_texts, printed, done);
+        self.lower_arms_as_transpiler_prints_them(name, printed, done);
         self.continue_in(done);
         self.builder.read_variable(printed)
     }
@@ -3186,7 +3178,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     fn lower_arms_as_transpiler_prints_them(
         &mut self,
         name: ExprId,
-        joins_texts: bool,
         printed: LocalVariable,
         done: BlockId,
     ) {
@@ -3194,20 +3185,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.lower_conditional_arms(name, false, &mut |this, arm| {
             let inner = this.file.hir.skip_type_assertions(arm);
             let is_choice = matches!(this.file.hir[inner].kind, ExprKind::Cond { .. });
-            if let Some(text) = this
-                .file
-                .find_name_printed_by_transpiler(inner, joins_texts)
-            {
+            if let Some(text) = this.file.find_name_printed_by_transpiler(inner) {
                 let text = text.to_vec();
                 let text = this.emit_text(&text);
                 this.builder.write_variable(printed, text);
             } else if is_choice && inner != name && !this.file.is_statically_resolved(inner) {
-                return this.lower_arms_as_transpiler_prints_them(
-                    inner,
-                    joins_texts,
-                    printed,
-                    done,
-                );
+                return this.lower_arms_as_transpiler_prints_them(inner, printed, done);
             } else {
                 let value = this.lower_expression(arm);
                 this.builder.write_variable(printed, value);
@@ -3346,8 +3329,7 @@ fn lower_tested_call(
         SiteCall::ArmReadByTranspiler => {
             let mut arguments = hir.ids(hir[id].args);
             let name = arguments.next().expect("the name has arms");
-            let joins_texts = !matches!(operation, ModuleOperation::RequireResolve);
-            let name = lowering.lower_name_as_transpiler_prints_it(name, joins_texts);
+            let name = lowering.lower_name_as_transpiler_prints_it(name);
             let others = arguments.map(|argument| lowering.lower_expression(argument));
             Arguments::Values(std::iter::once(name).chain(others).collect())
         }

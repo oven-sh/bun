@@ -580,7 +580,7 @@ impl Expr {
         let Data::EString(s) = &self.data else {
             return None;
         };
-        Some(s.string(bump))
+        Some(s.flattened(bump).string(bump))
     }
 
     /// `as_string_hash` for JSON-parsed trees (always UTF-8, no rope) where no
@@ -2154,13 +2154,7 @@ impl Data {
                 hasher.update(&e.value);
             }
             Data::EString(e) => {
-                // Only the *first* rope segment is hashed.
-                let current: &E::String = e;
-                if current.is_utf8() {
-                    hasher.update(&current.data);
-                } else {
-                    hasher.update(bun_core::slice_as_bytes(current.slice16()));
-                }
+                hasher.update(&e.wtf8());
                 hasher.update(b"\x00");
             }
             Data::ERequireString(e) => {

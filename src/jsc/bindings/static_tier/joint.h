@@ -15,6 +15,16 @@
 NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
 
+// Whether it has a field that a new handler would not get again. See Wrapper in engine.js.
+static B has_own_field(JSObject* handler) {
+  static constexpr ASCIILiteral CACHES[] = { "shell"_s, "isClosure"_s, "remade"_s, "closed"_s, "trace"_s, "inspector"_s };
+  for (auto* s = handler->structure(); s != BRIDGE.handler_structure; s = s->previousID()) {
+    if (!s || s->transitionKind() != JSC::TransitionKind::PropertyAddition) return true;
+    if (std::ranges::none_of(CACHES, [&](auto name) { return WTF::equal(s->transitionPropertyName(), name); })) return true;
+  }
+  return false;
+}
+
 struct Joint final : JSC::HeapAnalyzer {
   // An element of a table.
   struct Taken { R object; u32 at; };
@@ -173,11 +183,13 @@ struct Joint final : JSC::HeapAnalyzer {
   // Whether a new one could not take its place, even if it is no weak key.
   static B has_own_state(JSObject* o) {
     if (has_changed(o->structure())) return true;
+    JSObject* handler = handler_of(o);
+    if (handler && has_own_field(handler)) return true;
     // Native code holds some callbacks weakly.
     if (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return BRIDGE.keeps_wrappers;
     // The buffer of a detached one may not be the wrapper of the program's buffer.
     if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
-    if (handler_of(o) || o->type() == JSC::JSPromiseType) return false;
+    if (handler || o->type() == JSC::JSPromiseType) return false;
     if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
     return o->type() != JSC::JSDateType || may_be_ahead(o);
   }

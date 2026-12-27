@@ -405,6 +405,118 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)("the engine's TLS over a half-open socket, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const length = async stream => {
+        let count = 0;
+        return (await once(stream.on("data", bytes => (count += bytes.length)), "close"), count);
+      };
+      const answerLate = socket => socket.resume().on("end", () => setImmediate(() => socket.end(Buffer.alloc(3e6))));
+      const listen = async server => (await once(server.listen(0, "127.0.0.1"), "listening"), { host: "127.0.0.1", port: server.address().port });
+      for (const module of [tls, other]) {
+        const secure = module.createServer(keys, answerLate);
+        const front = net.createServer({ allowHalfOpen: true }, socket => secure.emit("connection", socket));
+        const address = await listen(front);
+        const client = tls.connect({ ...address, ca: keys.cert }, () => client.end("request"));
+        console.log(await length(client));
+        // It leaves before the handshake.
+        console.log(await length(net.connect(address).end()));
+        await once(front.close(), "close");
+
+        // The socket below closes at the end of the input, though the output goes on.
+        let accepted;
+        const silent = module.createServer(keys, socket => (accepted = socket.resume()));
+        const plain = net.createServer({ allowHalfOpen: true }, socket => silent.emit("connection", socket));
+        const answer = length(tls.connect({ ...(await listen(plain)), ca: keys.cert }).end("request"));
+        await once(silent, "secureConnection");
+        await once(plain.close(), "close");
+        accepted.end("answers");
+        console.log(await answer);
+
+        // Nothing listens for errors, so a reset is none.
+        const resetting = net.createServer(socket => new tls.TLSSocket(socket, { ...keys, isServer: true }).once("data", () => socket.resetAndDestroy()));
+        const unheard = module.connect({ socket: net.connect({ ...(await listen(resetting)), allowHalfOpen: true }), ca: keys.cert });
+        await new Promise(done => unheard.on("end", () => unheard.end()).on("close", done).resume().write("request"));
+        resetting.close();
+
+        const { promise, resolve } = Promise.withResolvers();
+        const server = tls.createServer(keys, socket => resolve(length(socket.end("request"))));
+        const socket = net.connect({ ...(await listen(server)), allowHalfOpen: true });
+        answerLate(module.connect({ socket, ca: keys.cert, allowHalfOpen: true }));
+        console.log(await promise);
+        server.close();
+      }`;
+    const files = {
+      "loaded.cjs": `module.exports = { createServer: (...args) => require("node:tls").createServer(...args), connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("3000000\n0\n7\n3000000\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)("the socket below the engine's TLS over a half-open socket, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys, socket => socket.unref().pipe(socket)).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const socket = net.connect({ host: "127.0.0.1", port: server.address().port, allowHalfOpen: true });
+      await once(socket, "connect");
+      const secure = other.connect({ socket: socket.unref(), ca: keys.cert, allowHalfOpen: true });
+      await once(secure, "secureConnect");
+      let isBusy = true;
+      const timeout = once(socket.setTimeout(1500), "timeout").then(() => isBusy);
+      for (const end = Date.now() + 2000; Date.now() < end; await once(secure, "data")) secure.write("request");
+      isBusy = false;
+      console.log(await timeout, socket.bytesRead > secure.bytesRead);
+      server.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("false true\n");
+  });
+
+  test.each(TWO_TIERS)("the peer of the engine's TLS over a half-open socket is gone, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const event = (emitter, name) => new Promise(done => emitter.once(name, done));
+      const connect = to => other.connect({ socket: net.connect({ ...to, allowHalfOpen: true }), ca: keys.cert, allowHalfOpen: true });
+      const server = net.createServer().listen("server.sock");
+      async function withUnreadInput() {
+        const secure = connect({ path: "server.sock" });
+        const [socket] = await once(server, "connection");
+        const peer = new tls.TLSSocket(socket, { ...keys, isServer: true });
+        peer.write("answer");
+        await once(secure, "readable");
+        await event(peer.destroy(), "close");
+        while (!secure._readableState.ended) await new Promise(setImmediate);
+        return secure;
+      }
+      const ending = await withUnreadInput();
+      await event(ending.end(), "finish");
+      for (let i = 0; i < 3; i++) await new Promise(setImmediate);
+      console.log(String(ending.read()));
+
+      const writing = await withUnreadInput();
+      writing.on("error", error => console.log(error.code)).write("request");
+      await event(writing, "close");
+      server.close();
+
+      const resetting = net.createServer(socket => socket.once("data", () => socket.resetAndDestroy())).listen(0, "127.0.0.1");
+      await once(resetting, "listening");
+      connect({ host: "127.0.0.1", port: resetting.address().port });
+      console.log((await event(process, "uncaughtException")).code);
+      resetting.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("answer\nEPIPE\nECONNRESET\n");
+  });
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

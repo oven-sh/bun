@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2cafe6c612fd7ea6140372a27e1a4eb4c560edd5d844402eb34352e3e72b2553.
+// Written against that file with the SHA-256 da737bf98bf65571f8cab08216cc4b9033202f4f358e33c7c0097ffd14c357c9.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -698,6 +698,8 @@ const kOnUpgradedClose = Symbol("kOnUpgradedClose");
 const kupgraded = Symbol("kupgraded");
 // On the raw handle of an adopted fd: the TLS socket that adopted it.
 const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
+// A method of the static tier's net.Socket, whose fd cannot be adopted. It returns the socket that TLS runs over.
+const kStaticCarryTLS = Symbol.for("::bunStaticCarryTLS::");
 // On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
@@ -882,8 +884,15 @@ function onUpgradedEnd(connection: $Node.Socket, eof: () => void) {
   if (!connection.destroyed) eof();
 }
 function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
+  const carrier = (connection as any)[kStaticCarryTLS]?.(self, onUpgradedReadError.bind(null, self));
+  if (carrier && carrier !== connection) {
+    connection.removeListener("close", self[kOnUpgradedClose]!);
+    self[kupgraded] = connection = carrier;
+    destroyWhenUpgradedCloses(self, carrier);
+    carrier.on("error", onUpgradedError.bind(null, self));
+  }
   // Unlike Node, not over a Duplex with allowHalfOpen, which is its default: programs count on the close there.
-  const halfOpen = connection instanceof Socket || !self.allowHalfOpen;
+  const halfOpen = connection instanceof Socket || !!carrier || !self.allowHalfOpen;
   const [handle, events] = upgradeDuplexToTLS(connection, options, halfOpen);
   connection.on("data", events[0]);
   connection.on("end", onUpgradedEnd.bind(null, connection, events[1]));

@@ -337,6 +337,8 @@ const kOnUpgradedClose = Symbol("kOnUpgradedClose");
 const kupgraded = Symbol("kupgraded");
 // On the raw handle of an adopted fd: the TLS socket that adopted it.
 const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
+// A method of the static tier's net.Socket, whose fd cannot be adopted. It returns the socket that TLS runs over.
+const kStaticCarryTLS = Symbol.for("::bunStaticCarryTLS::");
 // On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
@@ -515,8 +517,15 @@ function onUpgradedEnd(connection, eof) {
   if (!connection.destroyed) eof();
 }
 function attachTLSEngine(self, connection, options) {
+  const carrier = connection[kStaticCarryTLS]?.(self, onUpgradedReadError.bind(null, self));
+  if (carrier && carrier !== connection) {
+    connection.removeListener("close", self[kOnUpgradedClose]);
+    self[kupgraded] = connection = carrier;
+    destroyWhenUpgradedCloses(self, carrier);
+    carrier.on("error", onUpgradedError.bind(null, self));
+  }
   // Unlike Node, not over a Duplex with allowHalfOpen, which is its default: programs count on the close there.
-  const halfOpen = connection instanceof Socket || !self.allowHalfOpen;
+  const halfOpen = connection instanceof Socket || !!carrier || !self.allowHalfOpen;
   const [handle, events] = upgradeDuplexToTLS(connection, options, halfOpen);
   connection.on("data", events[0]);
   connection.on("end", onUpgradedEnd.bind(null, connection, events[1]));

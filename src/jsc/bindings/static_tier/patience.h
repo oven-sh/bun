@@ -16,10 +16,10 @@ RARE B has_time_to_wait(void) {
   return !is_pressed_hard && (!level.reserve || level.left > level.reserve / 4) && !lean.is_on && heap.left > heap.reserve;
 }
 INLINE u64 engine_survivors(void) { return is_connected() ? BRIDGE.realm->vm().heap.sizeAfterLastCollection() : 0; }
-// Takes the bytes that a young one would have left, and the reason.
-RARE void note_long_collection(i64 before, u32 reason, MonotonicTime start) {
+// Takes the bytes that a young one would have left, and the reason. That one frees little right after another says nothing about the next.
+RARE void note_long_collection(i64 before, u32 reason, MonotonicTime start, B is_repeated) {
   auto now = MonotonicTime::now();
-  patience.vain_until = marked_bytes > before - before / 64 ? now + 4 * (now - start) : MonotonicTime();
+  if (!is_repeated || patience.vain_until) patience.vain_until = marked_bytes > before - before / 64 ? now + 4 * (now - start) : MonotonicTime();
   if (reason & FOR_OWNERS) patience.settled_until = now + 16 * (now - start), patience.engine_bytes = engine_survivors();
 }
 // Otherwise each other full collection would be followed by one for the handles.

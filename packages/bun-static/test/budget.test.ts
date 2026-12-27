@@ -136,3 +136,20 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(MODES)("%s", flags => {
     expect(await outputOf(source, flags, { BUN_STATIC_MEMORY_MB: "120" })).toBeLessThan(19);
   }, 300_000);
 });
+
+test.skipIf(!hasTier || isASAN)(
+  "the joint collection after a full one of a large heap does not delay the next",
+  async () => {
+    // The garbage is spread over all pages, so none that the heap has grown by becomes free again.
+    const source = `const make = id => ({ id, large: BigInt(id) << 70n, list: Array.from({ length: id % 9 }, (_, n) => BigInt(id + n) << 40n) });
+      setImmediate(() => {
+        inEngine("")();
+        while (state.held.length < 30_000) state.held.push([]);
+        for (let id = 0; id % 1000 || megabytes("RssAnon") < 300; id++) state.held[(id * 7919) % 30_000].push({ id, data: make(id) });
+        for (const rows of state.held) for (const row of rows) for (let n = 0; n < 2; n++) row.data = make(row.id);
+        console.log(megabytes("VmHWM") - megabytes("RssFile"));
+      });`;
+    expect(await outputOf(source, "--without=closed,parts", { BUN_STATIC_MEMORY_MB: "440" })).toBeLessThan(420);
+  },
+  300_000,
+);

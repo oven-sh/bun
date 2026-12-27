@@ -17,7 +17,18 @@
 // release paths are also checked for use-after-free and leaks. Builds with
 // debug assertions only (debug, ASAN): the gate does not exist in release.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isAndroid, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isAndroid,
+  isASAN,
+  isDebug,
+  isGlibcVersionAtLeast,
+  isLinux,
+  isMacOS,
+  isWindows,
+  tempDir,
+} from "harness";
 import { mkfifo } from "mkfifo";
 import fs from "node:fs";
 import path from "node:path";
@@ -103,20 +114,9 @@ const ROWS: Row[] = [
     ticket: "node_crypto_binding.rs",
   },
   {
-    // WebCrypto's work queue: a C++ closure on the pool, carried (with a
-    // ticket) by ConcurrentCppTask; its *result* comes back by context id —
-    // WebCore's postTaskTo(), a weak post — and because the ticket kept the
-    // worker draining rather than closed, that post is delivered and its
-    // promise/callback refs are released on the worker's thread.
     name: "crypto.subtle.digest",
     worker: `crypto.subtle.digest("SHA-256", Buffer.alloc(65536));`,
-    // A context that is going takes no post. The pool thread is awake from digest() until the gate holds it.
-    untilPosted: isLinux
-      ? `const fs = require("node:fs");
-        const isAwake = id => { try { return !fs.readFileSync("/proc/self/task/" + id + "/stat", "utf8").includes(") S "); } catch {} };
-        while (fs.readdirSync("/proc/self/task").filter(isAwake).length > 1) Bun.sleepSync(1);`
-      : undefined,
-    weak: "CppTask",
+    ticket: "settle.rs",
   },
   {
     name: "Bun.password.hash",
@@ -227,6 +227,27 @@ const ROWS: Row[] = [
     env: { BUN_GARBAGE_COLLECTOR_LEVEL: "0", BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1" },
     // The flag is honoured on Linux/Android only (kqueue platforms always have EVFILT_PROC).
     skip: !isLinux && !isAndroid,
+  },
+  {
+    name: "threadsafe JSCallback called by another thread",
+    prelude: `data.thread = new BigUint64Array(new SharedArrayBuffer(8));
+      require("node:child_process").execFileSync("mkfifo", [data.dir + "/fifo"]);`,
+    // The read holds a ticket, so the callback's code is not freed before the thread has returned from it.
+    worker: `require("node:fs").readFile(workerData.dir + "/fifo", () => {});
+      const { dlopen, JSCallback } = require("bun:ffi");
+      const libc = dlopen("libc.so.6", { pthread_create: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "int" } });
+      globalThis.callback = new JSCallback(() => {}, { threadsafe: true });
+      libc.symbols.pthread_create(workerData.thread, null, callback.ptr, null);`,
+    parent: `const libc = require("bun:ffi").dlopen("libc.so.6", { pthread_join: { args: ["u64", "ptr"], returns: "int" } });
+      libc.symbols.pthread_join(data.thread[0], null);
+      require("node:fs").writeFileSync(data.dir + "/fifo", "x");`,
+    // A context that is going takes no post. The thread is awake from its start until the gate holds it.
+    untilPosted: `const fs = require("node:fs");
+      const isAwake = id => { try { return !fs.readFileSync("/proc/self/task/" + id + "/stat", "utf8").includes(") S "); } catch {} };
+      while (fs.readdirSync("/proc/self/task").filter(isAwake).length > 1) Bun.sleepSync(1);`,
+    weak: "CppTask",
+    // It reads /proc, and libc.so.6 has had the pthread functions since 2.34.
+    skip: !isGlibcVersionAtLeast("2.34.0"),
   },
   {
     name: "BroadcastChannel message from another thread",

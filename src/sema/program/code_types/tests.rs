@@ -5,7 +5,7 @@ use crate::program::code_file::{LoadInputs, load_code_file};
 use crate::program::code_test_host::{
     StatementsHost, TEXT_LOADER, TestBuild, with_compile_context,
 };
-use crate::resolve::{ProjectFile, ProjectFiles};
+use crate::resolve::{CaseSensitivity, ProjectFile, ProjectFiles};
 
 const LINK: &[u8] = b"/linked/";
 const LINK_TARGET: &[u8] = b"/real/";
@@ -32,15 +32,15 @@ const PROJECTS: &[(&str, &str)] = &[
 ];
 
 struct LinkedDirectory {
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 const CASE_SENSITIVE: LinkedDirectory = LinkedDirectory {
-    is_case_sensitive: true,
+    case_sensitivity: CaseSensitivity::Sensitive,
 };
 
 const CASE_INSENSITIVE: LinkedDirectory = LinkedDirectory {
-    is_case_sensitive: false,
+    case_sensitivity: CaseSensitivity::Insensitive,
 };
 
 impl Host for LinkedDirectory {
@@ -67,8 +67,8 @@ impl Host for LinkedDirectory {
         Vec::new()
     }
 
-    fn is_case_sensitive(&self) -> bool {
-        self.is_case_sensitive
+    fn case_sensitivity(&self) -> CaseSensitivity {
+        self.case_sensitivity
     }
 
     fn script_kind(&self, _path: &[u8]) -> Option<ScriptKind> {
@@ -155,7 +155,7 @@ fn options_with_referenced_project() -> Options {
         })),
         referenced_projects: [(0, 0)].into_iter().collect(),
         referenced_options: vec![referenced],
-        use_case_sensitive_file_names: true,
+        case_sensitivity: CaseSensitivity::Sensitive,
         ..Options::default()
     }
 }
@@ -241,7 +241,7 @@ fn finish_modules<'q, 's, 'r>(
         let current = program_question(context, path);
         let question = context.types_question(entry.role, path, code.as_deref(), current);
         drop(code);
-        module.path = file_path(slice_in(path, arena), true, arena);
+        module.path = file_path(slice_in(path, arena), CaseSensitivity::Sensitive, arena);
         code_files.finish_module(file, &mut module, arena);
         finished.push(FinishedModule { module, question });
     }
@@ -355,7 +355,11 @@ fn only_inferred_file_answers_types_from_code() {
     let host = host_of(&[("/p/a.js", "import \"./b.js\""), ("/p/b.js", "")]);
     with_context(&host, |context| {
         let mut code = load(context, "/p/a.js").code;
-        let names = [(context.atoms.intern(b"./b.js"), ResolutionMode::None, true)];
+        let names = [(
+            context.atoms.intern(b"./b.js"),
+            ResolutionMode::None,
+            NameUse::Import,
+        )];
         for role in [FileRole::Checked, FileRole::TypesOnly] {
             assert!(!code.answer_types_from_code(role, &names), "{role:?}");
             assert!(code.types_answers.is_empty(), "{role:?}");
@@ -379,10 +383,10 @@ fn inferred_file_answers_each_name_and_mode_once() {
             context.atoms.intern(b"./missing"),
         );
         let names = [
-            (x, ResolutionMode::Import, true),
-            (missing, ResolutionMode::Import, true),
-            (x, ResolutionMode::Require, true),
-            (x, ResolutionMode::Import, false),
+            (x, ResolutionMode::Import, NameUse::Import),
+            (missing, ResolutionMode::Import, NameUse::Import),
+            (x, ResolutionMode::Require, NameUse::Import),
+            (x, ResolutionMode::Import, NameUse::Augmentation),
         ];
         assert!(code.answer_types_from_code(FileRole::Inferred, &names));
         let expected = [

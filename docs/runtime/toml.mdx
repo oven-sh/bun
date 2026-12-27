@@ -107,7 +107,7 @@ doc.opens; // Temporal.PlainTime
 ```ts
 try {
   Bun.TOML.parse("invalid = = =");
-} catch (error) {
+} catch (error: any) {
   console.error("Failed to parse TOML:", error.message);
   // Failed to parse TOML: TOML Parse error: Expected a value but found '='
 }

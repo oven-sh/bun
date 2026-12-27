@@ -188,11 +188,11 @@ describe("glob.match", async () => {
 
   test("bad options", async () => {
     const glob = new Glob("lmaowtf");
-    expect(returnError(() => glob.scan())).toBeUndefined();
+    expect(await Array.fromAsync(glob.scan())).toEqual([]);
     // @ts-expect-error
     expect(returnError(() => glob.scan(123456))).toBeDefined();
-    expect(returnError(() => glob.scan({}))).toBeUndefined();
-    expect(returnError(() => glob.scan({ cwd: "" }))).toBeUndefined();
+    expect(await Array.fromAsync(glob.scan({}))).toEqual([]);
+    expect(await Array.fromAsync(glob.scan({ cwd: "" }))).toEqual([]);
     // @ts-expect-error
     expect(returnError(() => glob.scan({ cwd: true }))).toBeDefined();
     // @ts-expect-error

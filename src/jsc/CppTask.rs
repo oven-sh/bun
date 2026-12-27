@@ -9,7 +9,7 @@ use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 unsafe extern "C" {
     safe fn Bun__performTask(global: &JSGlobalObject, task: CppTask);
     fn Bun__deleteEventLoopTask(task: NonNull<c_void>);
-    fn Bun__EventLoopTaskNoContext__performTask(task: *mut EventLoopTaskNoContext);
+    safe fn Bun__EventLoopTaskNoContext__performTask(task: EventLoopTaskNoContext);
 }
 
 /// A `WebCore::EventLoopTask`. Deleted on drop.
@@ -47,22 +47,16 @@ impl CppTask {
     }
 }
 
-bun_opaque::opaque_handle! { pub struct EventLoopTaskNoContext; }
-
-impl EventLoopTaskNoContext {
-    /// Deallocates `this`
-    pub unsafe fn run(this: *mut EventLoopTaskNoContext) {
-        // SAFETY: caller guarantees `this` is a valid C++ EventLoopTaskNoContext; performTask consumes/frees it.
-        unsafe { Bun__EventLoopTaskNoContext__performTask(this) }
-    }
-}
+/// Owns a `Bun::EventLoopTaskNoContext`: `performTask` frees it, a drop leaks it.
+#[repr(transparent)]
+struct EventLoopTaskNoContext(NonNull<c_void>);
 
 /// A task created from C++ code that runs inside the workpool (WebCrypto's
 /// `PhonyWorkQueue`). Holds the creating VM's ticket: the C++ closure captures
 /// context-affine objects and posts its result back by context id.
 #[repr(C)]
 pub struct ConcurrentCppTask {
-    pub(crate) cpp_task: *mut EventLoopTaskNoContext,
+    cpp_task: EventLoopTaskNoContext,
     _ticket: KeepAliveTicket,
     pub(crate) workpool_task: WorkPoolTask,
 }
@@ -72,9 +66,7 @@ bun_threading::owned_task!(ConcurrentCppTask, workpool_task);
 impl ConcurrentCppTask {
     #[allow(clippy::boxed_local)] // `owned_task!`'s required signature
     fn run_owned(self: Box<Self>) {
-        // SAFETY: `cpp_task` is the valid C++ handle stored by `ConcurrentCppTask__createAndRun`;
-        // `run` consumes it here.
-        unsafe { EventLoopTaskNoContext::run(self.cpp_task) };
+        Bun__EventLoopTaskNoContext__performTask(self.cpp_task);
     }
 }
 
@@ -82,7 +74,7 @@ impl ConcurrentCppTask {
 #[unsafe(no_mangle)]
 extern "C" fn ConcurrentCppTask__createAndRun(
     global: &JSGlobalObject,
-    cpp_task: *mut EventLoopTaskNoContext,
+    cpp_task: EventLoopTaskNoContext,
 ) {
     crate::mark_binding!();
     WorkPool::schedule_new(ConcurrentCppTask {

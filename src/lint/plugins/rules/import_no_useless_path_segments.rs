@@ -60,7 +60,7 @@ impl Context<'_> {
     /// `checkSourceValue`. Returns the path it passes to `reportWithProposedPath`.
     fn check_source_value(&self, source: &Visited<'_>) -> Option<Vec<u8>> {
         let import_path = source.specifier;
-        let resolve = |path: &[u8]| self.resolvers.resolve(self.file, path, source.is_require);
+        let resolve = |path: &[u8]| self.resolvers.resolve(self.file, path, source.module_system);
 
         let mut resolved_path = None;
         // `normalize`

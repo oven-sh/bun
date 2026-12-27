@@ -164,7 +164,7 @@ extern "C" bool Bun__Node__ProcessTraceDeprecation;
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" BunString Bun__Node__getRedirectWarnings();
 extern "C" bool Bun__Node__appendToFile(const uint8_t* path, size_t pathLength, const uint8_t* bytes, size_t length);
-extern "C" size_t Bun__Node__getDisabledWarnings(const uint8_t** bufs, size_t* lens, size_t cap);
+extern "C" JSC::EncodedJSValue Bun__Node__getDisabledWarnings(JSC::JSGlobalObject*);
 extern "C" bool Bun__getEnvValue(JSC::JSGlobalObject* globalObject, const EncodedSlice* name, EncodedSlice* value);
 extern "C" bool Bun__Node__ProcessThrowDeprecation;
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
@@ -301,8 +301,8 @@ static JSValue constructVersions(VM& vm, JSObject* processObject)
         // https://github.com/oven-sh/bun/issues/7921
         // BoringSSL is a fork of OpenSSL 1.1.0, so we can report OpenSSL 1.1.0
         { "openssl", "1.1.0" },
-        // Not linked: src/http1/message parses in its place.
-        { "llhttp", "9.4.2" },
+        // Not linked: src/http1/message (HTTPParser) is modeled on this version. A node:http server that listens parses with src/http1/request.
+        { "llhttp", "9.4.4" },
         // Not linked: src/malloc has its interface.
         { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
@@ -403,6 +403,9 @@ static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* pro
 extern "C" BunString Bun__resolveEmbeddedNodeFile(const BunString*);
 #if OS(WINDOWS)
 extern "C" HMODULE Bun__LoadLibraryBunString(BunString*);
+#else
+extern "C" BunString Bun__describeUnusableTmpdir(const BunString*, bool isWritten);
+extern "C" bool Bun__loadLibrariesBesideAddon(const BunString* name, const BunString* writtenPath);
 #endif
 
 static std::unique_ptr<char[]> toFileURI(std::string_view path)
@@ -556,9 +559,11 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
 #define StandaloneModuleGraph__base_path "/$bunfs/"_s
 #endif
     [[maybe_unused]] bool fromEmbedded = false;
+    [[maybe_unused]] WTF::String embeddedName;
     if (filename.startsWith(StandaloneModuleGraph__base_path) || Bun::hasCompiledModules()) {
         BunString bunStr = Bun::toString(filename);
         auto resolved = Bun::OwnedString::adopt(Bun__resolveEmbeddedNodeFile(&bunStr));
+        embeddedName = filename;
         if (!resolved.isDead()) {
             filename = resolved.transferToWTFString();
             // The extracted file is content-hashed and shared across dlopens
@@ -638,6 +643,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     // Keep the addon's name in crash reports until this call returns, because its init functions run after dlopen().
     std::unique_ptr<DlOpenAction> dlOpenAction { CrashHandler__beginDlOpenAction(utf8.legacyCStringPointer()) };
     Library library { dlopen(utf8.legacyCStringPointer(), RTLD_LAZY) };
+    if (!library && fromEmbedded) {
+        BunString name = Bun::toString(embeddedName);
+        BunString writtenPath = Bun::toString(filename);
+        if (Bun__loadLibrariesBesideAddon(&name, &writtenPath))
+            library.reset(dlopen(utf8.legacyCStringPointer(), RTLD_LAZY));
+    }
 #endif
 
     if (!library) {
@@ -672,6 +683,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
         WTF::String msg = errorBuilder.toString();
 #else
         WTF::String msg = WTF::String::fromUTF8(dlerror());
+        if (!embeddedName.isNull()) {
+            BunString name = Bun::toString(embeddedName);
+            auto reason = Bun::OwnedString::adopt(Bun__describeUnusableTmpdir(&name, fromEmbedded));
+            if (!reason.isDead())
+                msg = makeString(msg, reason.transferToWTFString());
+        }
 #endif
         return throwError(globalObject, scope, ErrorCode::ERR_DLOPEN_FAILED, msg);
     }
@@ -1301,6 +1318,25 @@ static void loadSignalNumberToNamesMap()
     });
 }
 
+JSValue Process::asyncContextOfSignal(int signalNumber) const
+{
+    if (!m_asyncContextsOfSignals || static_cast<size_t>(signalNumber) >= signalCount) [[likely]]
+        return jsUndefined();
+    return (*m_asyncContextsOfSignals)[signalNumber].get();
+}
+
+void Process::setAsyncContextOfSignal(VM& vm, int signalNumber, JSValue asyncContext)
+{
+    if (static_cast<size_t>(signalNumber) >= signalCount || (!m_asyncContextsOfSignals && asyncContext.isUndefined()))
+        return;
+    if (!m_asyncContextsOfSignals) {
+        auto asyncContexts = std::make_unique<std::array<WriteBarrier<Unknown>, signalCount>>();
+        Locker locker { cellLock() };
+        m_asyncContextsOfSignals = WTF::move(asyncContexts);
+    }
+    (*m_asyncContextsOfSignals)[signalNumber].set(vm, this, asyncContext);
+}
+
 extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalObject)
 {
     Process* process = globalObject->processObject();
@@ -1319,6 +1355,7 @@ extern "C" bool Bun__onSignalForJS(int signalNumber, Zig::GlobalObject* globalOb
             eventNames.append(eventName);
     }
 
+    AsyncContextScope inContextOfFirstListener(globalObject, process->asyncContextOfSignal(signalNumber));
     bool fired = false;
     for (const Identifier& eventName : eventNames) {
         MarkedArgumentBuffer args;
@@ -1701,6 +1738,9 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
 
                 if (isAdded) {
                     if (signalsWithListeners->add(signalNumber).isNewEntry) {
+                        auto* globalObject = defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
+                        JSValue asyncContext = Bun::asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, asyncContext);
                         Bun__ensureSignalHandler();
 #if !OS(WINDOWS)
                         installForwardSignalHandler(signalNumber);
@@ -1710,6 +1750,8 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
                     }
                 } else {
                     if (listenerCount == 0 && signalsWithListeners->remove(signalNumber)) {
+                        auto* globalObject = defaultGlobalObject(eventEmitter.scriptExecutionContext()->globalObject());
+                        globalObject->processObject()->setAsyncContextOfSignal(globalObject->vm(), signalNumber, jsUndefined());
                         // The watch-mode sticky signal keeps its OS handler installed; only the
                         // handler teardown is skipped. The set entry is still removed — it is the
                         // "has JS listeners" source of truth that e.g. self-kill flush consults.
@@ -1734,11 +1776,11 @@ extern "C" bool Bun__NODE_NO_WARNINGS();
 
 // All of the bytes, to a descriptor that the process has had from its start. Zero, or the number of the error.
 #if OS(WINDOWS)
-extern "C" bool Bun__Process__writeAllToStdio(int descriptor, const char* bytes, size_t length);
+extern "C" bool Bun__Process__writeAllToStdio(int descriptor, FfiSlice<char> bytes);
 
 static int writeToStandardDescriptor(int descriptor, std::span<const char> bytes)
 {
-    return Bun__Process__writeAllToStdio(descriptor, bytes.data(), bytes.size()) ? 0 : EIO;
+    return Bun__Process__writeAllToStdio(descriptor, { bytes.data(), bytes.size() }) ? 0 : EIO;
 }
 #else
 static bool waitUntilWritable(int descriptor)
@@ -1919,23 +1961,8 @@ JSObject* Process::ensureOnWarning(Zig::GlobalObject* globalObject)
     args.append(redirectPath);
     // --disable-warning entries as a JS array (write-once at CLI parse), so
     // onWarning builds a Set once instead of an FFI + utf8() + mutex per emit.
-    JSValue disabled = jsUndefined();
-    size_t nDisabled = Bun__Node__getDisabledWarnings(nullptr, nullptr, 0);
-    if (nDisabled > 0) {
-        Vector<const uint8_t*, 8> bufs;
-        Vector<size_t, 8> lens;
-        bufs.grow(nDisabled);
-        lens.grow(nDisabled);
-        Bun__Node__getDisabledWarnings(bufs.begin(), lens.begin(), nDisabled);
-        auto* array = JSC::constructEmptyArray(globalObject, nullptr, static_cast<unsigned>(nDisabled));
-        RETURN_IF_EXCEPTION(scope, nullptr);
-        for (size_t i = 0; i < nDisabled; i++) {
-            array->putDirectIndex(globalObject, static_cast<unsigned>(i),
-                jsString(vm, WTF::String::fromUTF8(std::span { bufs[i], lens[i] })));
-            RETURN_IF_EXCEPTION(scope, nullptr);
-        }
-        disabled = array;
-    }
+    JSValue disabled = JSValue::decode(Bun__Node__getDisabledWarnings(globalObject));
+    RETURN_IF_EXCEPTION(scope, nullptr);
     args.append(disabled);
     args.append(JSFunction::create(vm, globalObject, 2, ""_s, Process_functionWriteWarning, JSC::ImplementationVisibility::Private));
     JSValue onWarning = JSC::profiledCall(globalObject, ProfilingReason::API, factory, JSC::getCallData(factory), jsUndefined(), args);
@@ -4885,6 +4912,10 @@ void Process::visitChildrenImpl(JSCell* cell, Visitor& visitor)
         Locker locker { thisObject->cellLock() };
         for (auto& held : thisObject->m_heldChannelMessages)
             visitor.append(held.value);
+        if (thisObject->m_asyncContextsOfSignals) {
+            for (auto& asyncContext : *thisObject->m_asyncContextsOfSignals)
+                visitor.append(asyncContext);
+        }
     }
 
     thisObject->m_cpuUsageStructure.visit(visitor);

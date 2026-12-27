@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::builder::Edge;
+use crate::ir::builder::{Edge, HandlerRole};
 use crate::ir::generated::{BlockFrequency, TerminatorKind};
 use crate::ir::ids::{ABSENT_WORD, BlockId, VariableId};
 use crate::ir::program::Program;
@@ -164,9 +164,9 @@ function f0 module=m0 thisType={type=anything} parameters=[{type=anything}] resu
 fn block_attributes_in_order() {
     assert_graph(&[TypeTable::ANYTHING], BLOCK_ATTRIBUTES, |builder| {
         let iterator = builder.parameter(0);
-        let outer = builder.create_handler(BlockRole::CatchHandler, None, None);
-        let role = BlockRole::IterationCleanup;
-        let cleanup = builder.create_handler(role, Some(iterator), Some(outer));
+        let outer = builder.create_handler(HandlerRole::Catch, None);
+        let role = HandlerRole::IterationCleanup(iterator);
+        let cleanup = builder.create_handler(role, Some(outer));
         let covered = builder.create_block(Some(cleanup));
         builder.jump(Edge::to(covered));
         for block in [covered, cleanup.block(), outer.block()] {

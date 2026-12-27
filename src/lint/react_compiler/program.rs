@@ -21,9 +21,9 @@ use crate::suppression::{
 };
 use bun_core::strings;
 use bun_lint::ast::{
-    Call, Chain, Class, Expr, ExprKind, ExprTag, File, Flags, FnBody, FnKind, Func, Ident, Jsx,
-    Key, KeyKind, Keyword, List, MemberKind, Name, Node, Param, Pat, PatKind, Prop, PropKind, Stmt,
-    StmtKind, StmtTag, TypeKind, TypeNode, UnOp, VarDecl, VarKind,
+    Call, Chain, Class, Expr, ExprKind, ExprTag, File, Flags, FnBody, FnKind, Func, Ident,
+    ImportPhase, Jsx, Key, KeyKind, Keyword, List, MemberKind, Name, Node, Param, Pat, PatKind,
+    Prop, PropKind, Stmt, StmtKind, StmtTag, TypeKind, TypeNode, UnOp, VarDecl, VarKind,
 };
 use bun_lint::span::Span;
 use bun_react_compiler::Categories;
@@ -1177,7 +1177,7 @@ fn second_parser_rejects<'a>(file: &'a File<'a>) -> bool {
             .is_some_and(|attributes| file.slice(attributes.keyword_span()) == rejected_keyword)
             || match stmt.kind() {
                 StmtKind::Import(import) => {
-                    import.phase().is_some()
+                    import.phase() != ImportPhase::Evaluation
                         || (import.named().iter()).any(|it| is_rejected_name(it.imported()))
                 }
                 StmtKind::ExportNamed(export) => (export.items().iter())

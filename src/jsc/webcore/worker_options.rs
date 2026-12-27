@@ -16,8 +16,15 @@ pub(super) struct Requested<'a> {
     pub(super) is_unrefed: bool,
     pub(super) preloads: Vec<BunString>,
     pub(super) worker_data: Option<JsLocal<'a>>,
-    pub(super) shares_env: bool,
-    pub(super) env: Option<Vec<[SharedString; 2]>>,
+    pub(super) env: RequestedEnv,
+}
+
+#[derive(Default)]
+pub(super) enum RequestedEnv {
+    #[default]
+    OfParent,
+    Given(Vec<[SharedString; 2]>),
+    Shared,
 }
 
 fn try_push<T>(list: &mut Vec<T>, item: T) -> JsResult<()> {
@@ -111,13 +118,15 @@ impl<'a> Requested<'a> {
             transfer_list::read_sequence(cx, list, transfer_list)?;
         }
 
-        this.shares_env = get(cx, "shareEnv")?.is_some_and(JsLocal::to_boolean);
+        let mut shares_env = get(cx, "shareEnv")?.is_some_and(JsLocal::to_boolean);
         let env = get(cx, "env")?.filter(|it| !it.is_undefined_or_null());
         if let Some(symbol) = env.map(JsLocal::to_js).filter(|it| it.is_symbol()) {
             let key = b"nodejs.worker_threads.SHARE_ENV";
-            this.shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
+            shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
         }
-        if !this.shares_env {
+        if shares_env {
+            this.env = RequestedEnv::Shared;
+        } else {
             let env = match env.map(|it| it.downcast().ok_or(it)) {
                 Some(Ok(env)) => Some(env),
                 Some(Err(other)) => {
@@ -127,7 +136,9 @@ impl<'a> Requested<'a> {
                 }
                 None => cx.heap.process_env_if_created(),
             };
-            this.env = env.map(|it| read_env(cx, it)).transpose()?;
+            if let Some(env) = env {
+                this.env = RequestedEnv::Given(read_env(cx, env)?);
+            }
         }
 
         let argv = get(cx, "argv")?;

@@ -103,8 +103,8 @@ impl Style {
     ) -> crate::Result<Option<ParsedPattern<'bump>>> {
         let mut file_path = &file_path_raw[0..file_path_raw.len() - ext.len()];
         let mut kind = ParsedPatternKind::Page;
-        if file_path.ends_with(b"/index") {
-            file_path = &file_path[..file_path.len() - b"/index".len()];
+        if let Some(rest) = file_path.strip_suffix(b"/index") {
+            file_path = rest;
         } else if allow_layouts && file_path.ends_with(b"/_layout") {
             file_path = &file_path[..file_path.len() - b"/_layout".len()];
             kind = ParsedPatternKind::Layout;

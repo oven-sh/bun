@@ -478,7 +478,6 @@ pub(crate) struct BorderImageHandler<'bump> {
     pub repeat: Option<BorderImageRepeat>,
     pub vendor_prefix: VendorPrefix,
     pub flushed_properties: BorderImageProperty,
-    pub has_any: bool,
 }
 
 impl<'bump> BorderImageHandler<'bump> {
@@ -500,7 +499,6 @@ impl<'bump> BorderImageHandler<'bump> {
             ($field:ident, $val:expr) => {{
                 self.vendor_prefix = VendorPrefix::NONE;
                 self.$field = Some($val.deep_clone(arena));
-                self.has_any = true;
             }};
         }
 
@@ -520,10 +518,11 @@ impl<'bump> BorderImageHandler<'bump> {
                 self.outset = Some(val.outset.deep_clone(arena));
                 self.repeat = Some(val.repeat.deep_clone(arena));
                 self.vendor_prefix |= vp;
-                self.has_any = true;
             }
             Property::Unparsed(unparsed) => {
-                if is_border_image_property(unparsed.property_id.tag()) {
+                if let Some(flag) =
+                    BorderImageProperty::try_from_property_id(unparsed.property_id.tag())
+                {
                     // Even if we weren't able to parse the value (e.g. due to var() references),
                     // we can still add vendor prefixes to the property itself.
                     let mut unparsed_clone =
@@ -538,10 +537,7 @@ impl<'bump> BorderImageHandler<'bump> {
                         };
 
                     context.add_unparsed_fallbacks(arena, &mut unparsed_clone, dest.len());
-                    self.flushed_properties.insert(
-                        BorderImageProperty::try_from_property_id(unparsed_clone.property_id.tag())
-                            .unwrap(),
-                    );
+                    self.flushed_properties.insert(flag);
                     dest.push(Property::Unparsed(unparsed_clone));
                 } else {
                     return false;
@@ -623,12 +619,7 @@ impl<'bump> BorderImageHandler<'bump> {
         dest: &mut css::DeclarationList<'bump>,
         context: &mut css::PropertyHandlerContext<'_, 'bump>,
     ) {
-        if !self.has_any {
-            return;
-        }
         let arena = dest.bump();
-
-        self.has_any = false;
 
         match (
             self.source.take(),

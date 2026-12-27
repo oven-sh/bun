@@ -1507,6 +1507,25 @@ describe("CryptoKey.usages ordering", () => {
   });
 });
 
+describe("crypto.getRandomValues", () => {
+  it("never gives the same bytes twice", () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 1000; i++) seen.add(crypto.getRandomValues(new BigUint64Array(2)).join());
+    expect(seen.size).toBe(1000);
+  });
+
+  it.each([0, 1, 16, 255, 256, 257, 2048, 2049, 65536])("fills a view of %d bytes and nothing beside it", length => {
+    const bytes = new Uint8Array(length + 2);
+    const isFilled = new Uint8Array(length);
+    for (let i = 0; i < 20; i++) {
+      crypto.getRandomValues(bytes.subarray(1, length + 1));
+      for (let k = 0; k < length; k++) isFilled[k] |= bytes[k + 1];
+    }
+    expect(isFilled.indexOf(0)).toBe(-1);
+    expect([bytes[0], bytes[length + 1]]).toEqual([0, 0]);
+  });
+});
+
 // getRandomValues takes integer-typed views only; every other ArrayBufferView
 // raises TypeMismatchError rather than being filled.
 describe("crypto.getRandomValues argument types", () => {

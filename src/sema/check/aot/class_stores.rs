@@ -7,8 +7,8 @@ use crate::bind::{Binding, BindingInitializer, Bound, Decl, FnOwner, Parent, Pat
 use crate::check::shared_indexes::SharedIndexes;
 use crate::check::{Checker, Program};
 use crate::hir::{
-    self, BinOp, CallId, ClassId, ExprId, ExprKind, ExprTag, Flags, FnId, FnKind, MemberKey,
-    PatKind, PropKey, PropKind, StmtId, StmtKind,
+    self, BinOp, CallId, ClassId, ClassSide, ExprId, ExprKind, ExprTag, Flags, FnId, FnKind,
+    MemberKey, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use crate::program::FileId;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
@@ -29,8 +29,16 @@ pub(in crate::check) struct StoreIndex<'s> {
 pub(super) struct DefinedName {
     pub(super) owner: ThisOwner,
     pub(super) name: Atom,
-    pub(super) is_accessor: bool,
-    pub(super) setter: Option<FnId>,
+    pub(super) definition: Definition,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Definition {
+    Accessor {
+        setter: Option<FnId>,
+    },
+    /// The descriptor isn't written in place.
+    Unknown,
 }
 
 struct FirstExits {
@@ -107,6 +115,13 @@ pub(super) enum StoreForm {
     Compound,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum StoredBy {
+    Owner,
+    OwnerInEveryConstruction,
+    Callee,
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct ThisStore {
     pub(super) owner: ThisOwner,
@@ -114,9 +129,8 @@ pub(super) struct ThisStore {
     pub(super) assign: ExprId,
     pub(super) value: ExprId,
     pub(super) form: StoreForm,
-    pub(super) is_in_every_construction: bool,
+    pub(super) stored_by: StoredBy,
     pub(super) defined: MemberForm,
-    pub(super) is_stored_by_callee: bool,
     pub(super) birth: u32,
 }
 
@@ -346,15 +360,12 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         &self,
         file: FileId,
         function: FnId,
-    ) -> Option<(ClassId, bool)> {
+    ) -> Option<(ClassId, ClassSide)> {
         let class = self.c.class_of_member_fn(file, function)?;
         let FnOwner::Member(member) = self.c.bound(file).fns[function.idx()].owner else {
             return None;
         };
-        Some((
-            class,
-            self.c.hir(file)[member].flags.contains(hir::Flags::STATIC),
-        ))
+        Some((class, ClassSide::of(self.c.hir(file)[member].flags)))
     }
 
     pub(super) fn store_index(&mut self, file: FileId) -> StoreIndex<'c> {
@@ -460,30 +471,29 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                         assign,
                         value,
                         form,
-                        is_in_every_construction: false,
+                        stored_by: StoredBy::Callee,
                         defined: MemberForm::default(),
-                        is_stored_by_callee: true,
                         birth,
                     });
                 }
                 if let Some(this) = find_this_held_by(hir, bound, object)
                     && let Some(owner) = self.this_owner(file, this)
                 {
-                    let is_in_every_construction = form == StoreForm::Plain
-                        && self.is_in_every_construction(file, owner, assign, &mut first_exits);
+                    let (stored_by, birth) = match form == StoreForm::Plain
+                        && self.is_in_every_construction(file, owner, assign, &mut first_exits)
+                    {
+                        true => (StoredBy::OwnerInEveryConstruction, hir[assign].pos),
+                        false => (StoredBy::Owner, u32::MAX),
+                    };
                     this_stores.push(ThisStore {
                         owner,
                         name,
                         assign,
                         value,
                         form,
-                        is_in_every_construction,
+                        stored_by,
                         defined: MemberForm::default(),
-                        is_stored_by_callee: false,
-                        birth: match is_in_every_construction {
-                            true => hir[assign].pos,
-                            false => u32::MAX,
-                        },
+                        birth,
                     });
                 }
             }
@@ -749,17 +759,29 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 let fills_new_object = helper.is_none()
                     && birth != u32::MAX
                     && matches!(owner, ThisOwner::Instance(class) if hir[class].extends.is_none());
-                let listed = (definitions.iter()).filter(|it| !it.is_accessor || fills_new_object);
-                this_stores.extend(listed.map(|it| ThisStore {
-                    owner,
-                    name: it.name,
-                    assign: it.descriptor.unwrap_or(site),
-                    value: it.value,
-                    form: StoreForm::Plain,
-                    is_in_every_construction: false,
-                    defined: it.form,
-                    is_stored_by_callee: helper.is_some(),
-                    birth,
+                this_stores.extend(definitions.iter().filter_map(|it| {
+                    let (assign, value, defined) = match it.descriptor {
+                        Descriptor::Data { entry, form, value } => {
+                            (entry.unwrap_or(site), value, form)
+                        }
+                        Descriptor::Accessor if fills_new_object => {
+                            (site, ExprId::NONE, MemberForm::default())
+                        }
+                        Descriptor::Accessor => return None,
+                    };
+                    Some(ThisStore {
+                        owner,
+                        name: it.name,
+                        assign,
+                        value,
+                        form: StoreForm::Plain,
+                        stored_by: match helper {
+                            Some(_) => StoredBy::Callee,
+                            None => StoredBy::Owner,
+                        },
+                        defined,
+                        birth,
+                    })
                 }));
             }
         }
@@ -785,8 +807,11 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let Some(owner) = owner.filter(|_| !self.is_never_evaluated(file, site)) else {
             return;
         };
-        let is_in_every_construction =
-            self.is_in_every_construction(file, owner, site, first_exits);
+        let (stored_by, birth) = match self.is_in_every_construction(file, owner, site, first_exits)
+        {
+            true => (StoredBy::OwnerInEveryConstruction, hir[site].pos),
+            false => (StoredBy::Owner, u32::MAX),
+        };
         for source in hir.ids(hir[call].args).skip(target as usize + 1) {
             let ExprKind::Object(properties) = hir[hir.skip_type_assertions(source)].kind else {
                 continue;
@@ -810,13 +835,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 assign: value,
                 value,
                 form: StoreForm::Plain,
-                is_in_every_construction,
+                stored_by,
                 defined: MemberForm::default(),
-                is_stored_by_callee: false,
-                birth: match is_in_every_construction {
-                    true => hir[site].pos,
-                    false => u32::MAX,
-                },
+                birth,
             }));
         }
     }
@@ -848,28 +869,27 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if !owner.is_constructed_by(hir, constructor) {
             return None;
         }
-        let is_in_every_construction =
-            self.is_in_every_construction(file, owner, site, first_exits);
+        let (stored_by, birth) = match self.is_in_every_construction(file, owner, site, first_exits)
+        {
+            true => (StoredBy::OwnerInEveryConstruction, hir[site].pos),
+            false => (StoredBy::Owner, u32::MAX),
+        };
         Some(ThisStore {
             owner,
             name,
             assign: site,
             value: value.unwrap_or(ExprId::NONE),
             form: StoreForm::Plain,
-            is_in_every_construction,
+            stored_by,
             defined: MemberForm::default(),
-            is_stored_by_callee: false,
-            birth: match is_in_every_construction {
-                true => hir[site].pos,
-                false => u32::MAX,
-            },
+            birth,
         })
     }
 
     fn this_owner(&self, file: FileId, this: ExprId) -> Option<ThisOwner> {
         let function = match self.c.this_container(file, this)? {
-            Err((class, false)) => return Some(ThisOwner::Instance(class)),
-            Err((class, true)) => return Some(ThisOwner::Static(class)),
+            Err((class, ClassSide::Instance)) => return Some(ThisOwner::Instance(class)),
+            Err((class, ClassSide::Static)) => return Some(ThisOwner::Static(class)),
             Ok(function) => function,
         };
         match self.c.hir(file)[function].kind {
@@ -884,10 +904,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 Some(ThisOwner::Function(function))
             }
             FnKind::Method | FnKind::Getter | FnKind::Setter | FnKind::Constructor => {
-                let (class, is_static) = self.class_and_side_of_member_fn(file, function)?;
-                Some(match is_static {
-                    true => ThisOwner::Static(class),
-                    false => ThisOwner::Instance(class),
+                let (class, side) = self.class_and_side_of_member_fn(file, function)?;
+                Some(match side {
+                    ClassSide::Static => ThisOwner::Static(class),
+                    ClassSide::Instance => ThisOwner::Instance(class),
                 })
             }
             _ => None,
@@ -1068,10 +1088,16 @@ fn find_statement_always_evaluating(
             Parent::Expr(parent) => parent.some()?,
             Parent::Stmt(statement) => {
                 let statement = statement.some()?;
-                let is_evaluated =
-                    matches!(hir[statement].kind, StmtKind::Expr(_) | StmtKind::Return(_));
+                let is_evaluated = matches!(
+                    hir[statement].kind,
+                    StmtKind::Expr(_)
+                        | StmtKind::Return(_)
+                        | StmtKind::If { .. }
+                        | StmtKind::Switch { .. }
+                );
                 return is_evaluated.then_some(statement);
             }
+            Parent::VarInit(declaration) => return bound.var_stmt[declaration.idx()].some(),
             _ => return None,
         };
         let is_stored_value = matches!(
@@ -1348,11 +1374,17 @@ fn find_operand_at(hir: &hir::File<'_>, call: CallId, index: u32) -> Option<Expr
 
 struct WrittenDefinition {
     name: Atom,
-    is_accessor: bool,
-    /// The entry of a map of descriptors.
-    descriptor: Option<ExprId>,
-    form: MemberForm,
-    value: ExprId,
+    descriptor: Descriptor,
+}
+
+enum Descriptor {
+    Accessor,
+    Data {
+        /// The entry of a map of descriptors.
+        entry: Option<ExprId>,
+        form: MemberForm,
+        value: ExprId,
+    },
 }
 
 /// `Object.defineProperty(object, "name", { value: v })` and `Object.defineProperties(object, { name: { value: v } })`.
@@ -1378,19 +1410,16 @@ fn find_written_definitions(
             if name == known::__proto__ {
                 return None;
             }
-            let written = find_written_data_descriptor(hir, bound, descriptor);
-            let is_accessor = written.is_none() && is_written_accessor_descriptor(hir, descriptor);
-            let (form, value) = match is_accessor {
-                true => (MemberForm::default(), ExprId::NONE),
-                false => written?,
+            let descriptor = match find_written_data_descriptor(hir, bound, descriptor) {
+                Some((form, value)) => Descriptor::Data {
+                    entry: None,
+                    form,
+                    value,
+                },
+                None if is_written_accessor_descriptor(hir, descriptor) => Descriptor::Accessor,
+                None => return None,
             };
-            let definition = WrittenDefinition {
-                name,
-                is_accessor,
-                descriptor: None,
-                form,
-                value,
-            };
+            let definition = WrittenDefinition { name, descriptor };
             Some((object, SmallVec::from_buf([definition])))
         }
         Some(NamedValue::PrototypeOperation(PrototypeOperation::DefineProperties {
@@ -1418,14 +1447,30 @@ fn find_written_definitions(
                 let (form, value) = find_written_data_descriptor(hir, bound, descriptor)?;
                 Some(WrittenDefinition {
                     name,
-                    is_accessor: false,
-                    descriptor: Some(descriptor),
-                    form,
-                    value,
+                    descriptor: Descriptor::Data {
+                        entry: Some(descriptor),
+                        form,
+                        value,
+                    },
                 })
             });
             Some((object, definitions.collect()))
         }
+        _ => None,
+    }
+}
+
+fn find_written_boolean(hir: &hir::File<'_>, value: ExprId) -> Option<bool> {
+    match hir[hir.skip_type_assertions(value)].kind {
+        ExprKind::True => Some(true),
+        ExprKind::False => Some(false),
+        ExprKind::Unary {
+            op: UnOp::Not,
+            operand,
+        } => match hir[operand].kind {
+            ExprKind::Number(number) => Some(hir.numbers[number as usize] == 0.0),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1453,7 +1498,7 @@ fn is_written_accessor_descriptor(hir: &hir::File<'_>, descriptor: ExprId) -> bo
             }
             known::enumerable | known::configurable => {
                 if property.kind != PropKind::Init
-                    || !matches!(value, ExprKind::True | ExprKind::False)
+                    || find_written_boolean(hir, property.value).is_none()
                 {
                     return false;
                 }
@@ -1502,11 +1547,7 @@ fn find_written_data_descriptor(
             value = property.value;
             continue;
         }
-        let is_set = match hir[hir.skip_type_assertions(property.value)].kind {
-            ExprKind::True => true,
-            ExprKind::False => false,
-            _ => return None,
-        };
+        let is_set = find_written_boolean(hir, property.value)?;
         if name == known::writable {
             form.is_read_only = !is_set;
         } else if name == known::enumerable {
@@ -1781,8 +1822,7 @@ fn find_name_defined_on_prototype(
         return Some(DefinedName {
             owner,
             name,
-            is_accessor: false,
-            setter: None,
+            definition: Definition::Unknown,
         });
     };
     if !is_written_accessor_descriptor(hir, descriptor) {
@@ -1798,8 +1838,7 @@ fn find_name_defined_on_prototype(
     Some(DefinedName {
         owner,
         name,
-        is_accessor: true,
-        setter,
+        definition: Definition::Accessor { setter },
     })
 }
 

@@ -78,7 +78,12 @@ export function modulesInCycles(n: number) {
 
 /** Calls `run` for each of `items`, a few at a time. */
 export async function inBatches<T>(items: T[], run: (item: T) => Promise<void>) {
-  for (let at = 0; at < items.length; at += 6) await Promise.all(items.slice(at, at + 6).map(run));
+  const rest = items.values();
+  await Promise.all(
+    Array.from({ length: 6 }, async () => {
+      for (const item of rest) await run(item);
+    }),
+  );
 }
 
 /** `deep`: nested too deeply for an unoptimized build's stack, or too slow in one. */
@@ -111,10 +116,10 @@ export async function writtenCases(root: string, isWanted: (it: Case, index: num
 
 /**
  * Small programs on which `bun check` and tsc once disagreed, each named after where it was found.
- * A program takes two processes, and a test file has three minutes, so each file tests one of `parts` parts.
+ * A program takes three processes, and a test file has three minutes, so each file tests one of `parts` parts.
  */
 export function programsThatOnceDiffered(part: number, parts: number) {
-  const tests = 4;
+  const tests = 2;
   for (let nth = 0; nth < tests; nth++) {
     test.skipIf(!tsc)(
       `matches tsc on programs where the two once disagreed, ${part * tests + nth + 1} of ${parts * tests}`,
@@ -131,9 +136,12 @@ export function programsThatOnceDiffered(part: number, parts: number) {
         await inBatches(cases, async ([name, it]) => {
           const cwd = join(root, name);
           const build = it.build ? ["-b"] : [];
+          const first = linesOf([bunExe(), "check", ...build], cwd, root);
+          // Both would create the folder for their results. Up to Windows Server 2022, one cannot rename into it meanwhile.
+          if (it.build || /incremental|composite/i.test(JSON.stringify(it.files))) await first;
           // One thread splits the files up differently.
           const [ours, onOneThread] = await Promise.all([
-            linesOf([bunExe(), "check", ...build], cwd, root),
+            first,
             linesOf([bunExe(), "check", ...build, "--threads=1"], cwd, root),
           ]);
           // tsc runs last, because `tsc -b` writes files.

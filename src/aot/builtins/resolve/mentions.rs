@@ -141,7 +141,7 @@ fn implicit_reference_path(
 
 impl Resolver<'_, '_> {
     pub(super) fn collect_exported_symbols(&mut self) {
-        if self.facts.is_some() {
+        if self.facts().is_some() {
             return;
         }
         let input = self.input;
@@ -233,14 +233,14 @@ impl Resolver<'_, '_> {
 
     pub(super) fn may_be_global_object(&self, this: ExprId) -> bool {
         let hir = self.input.hir;
-        let is_strict = hir.is_strict && hir.known_evaluations.is_empty();
+        let is_strict = hir.is_strict() && hir.known_evaluations.is_empty();
         if is_strict || self.input.dialect != SourceDialect::Program {
             return false;
         }
         match self.find_whose_this(this) {
-            WhoseThis::OfFunction(function) => !hir[function].is_strict,
+            WhoseThis::OfFunction(function) => !hir[function].is_strict(),
             WhoseThis::OfFileOrMember => false,
-            WhoseThis::Unknown => !hir.is_strict,
+            WhoseThis::Unknown => !hir.is_strict(),
         }
     }
 

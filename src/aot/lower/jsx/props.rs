@@ -2,7 +2,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::check::aot::ObjectMemberKind;
 use bun_sema::fold::Constant;
 use bun_sema::hir::{self, ExprId, ExprKind, JsxId, PropId, PropKey, PropKind};
-use bun_sema::import_sites::{has_static_children, is_ignored_key, jsx_children};
+use bun_sema::import_sites::{has_static_children, is_ignored_key, is_named_key, jsx_children};
 use smallvec::SmallVec;
 
 use super::Element;
@@ -11,15 +11,11 @@ use crate::lower::member::PropertyName;
 use crate::lower::object::{self, ObjectBuilder};
 use crate::lower::{CheckerTypeId, FileLowering, FunctionLowering};
 
-fn collect_attributes(
-    hir: &hir::File<'_>,
-    jsx: JsxId,
-    excluded: Option<PropId>,
-) -> SmallVec<[PropId; 8]> {
+fn collect_attributes(hir: &hir::File<'_>, jsx: JsxId) -> SmallVec<[PropId; 8]> {
     hir[jsx]
         .attrs
         .iter()
-        .filter(|&attribute| Some(attribute) != excluded && !is_ignored_key(hir, attribute))
+        .filter(|&attribute| !is_ignored_key(hir, attribute))
         .collect()
 }
 
@@ -157,7 +153,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     pub(super) fn lower_runtime_props(&mut self, element: Element) -> ValueId {
         let hir = self.file.hir;
-        let attributes = collect_attributes(hir, element.jsx, element.key);
+        let mut attributes = collect_attributes(hir, element.jsx);
+        attributes.retain(|attribute| !is_named_key(&hir[*attribute]));
         if let Some(literal) = find_props_literal(hir, &attributes) {
             let props = self.lower_expression(literal);
             if let Some((children, _)) = self.lower_children(element) {
@@ -183,7 +180,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     pub(super) fn lower_create_element_props(&mut self, element: Element) -> ValueId {
-        let attributes = collect_attributes(self.file.hir, element.jsx, None);
+        let attributes = collect_attributes(self.file.hir, element.jsx);
         if attributes.is_empty() {
             self.set_position(element.position);
             return self.builder.null();

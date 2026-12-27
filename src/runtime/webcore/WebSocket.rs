@@ -9,12 +9,12 @@ use bun_core::String as BunString;
 use bun_jsc::bindgen::{
     Callable, JsHeap, JsLocal, JsNewTarget, JsScope, JsStructure, JsWrapper, Result,
 };
-use bun_jsc::js_ref::JsCellRefExt as _;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::event_target::Overrides;
 use bun_jsc::webcore::{ActiveObject, EventName, EventTarget, OwnerContext};
-use bun_jsc::{DOMExceptionCode, JSObject, JSString, JsCell, JsRef, JsResult, WeakDomContext};
+use bun_jsc::{DOMExceptionCode, JSObject, JSString, JsRef, JsResult, WeakDomContext};
 use bun_ptr::{CellExt as _, RefPtr};
+use bun_url::HttpScheme;
 use bun_websocket::frame::{MAX_CONTROL_PAYLOAD, Opcode, is_valid_close_code};
 
 use crate::generated_bindgen::web_socket::{WebSocketBinaryType as BinaryType, js_WebSocket as js};
@@ -160,7 +160,7 @@ pub(crate) struct WebSocket {
     this: Weak<WebSocket>,
     context: OwnerContext,
     /// Strong while it can still have something to say.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     state: Cell<State>,
     flags: Cell<Flags>,
     binary_type: Cell<BinaryType>,
@@ -196,6 +196,11 @@ struct Handlers<'a> {
     table: JsLocal<'a, JSObject>,
 }
 
+enum CreatedBy<'a> {
+    Constructor(JsStructure<'a, WebSocketRef>),
+    Ws(Handlers<'a>),
+}
+
 fn saturating_add(sum: u32, more: usize) -> u32 {
     sum.saturating_add(u32::try_from(more).unwrap_or(u32::MAX))
 }
@@ -212,7 +217,7 @@ impl WebSocket {
         context.create_active_object(|this, context| Self {
             this,
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             state: Cell::new(state),
             flags: Cell::new(flags),
             binary_type: Cell::new(BinaryType::NodeBuffer),
@@ -236,11 +241,11 @@ impl WebSocket {
     }
 
     fn new_for(context: &WeakDomContext, request: &Request, options: ConnectedOptions) -> Rc<Self> {
-        let route = match &request.proxy {
-            Some(proxy) if proxy.is_secure => Route::ProxyTls,
-            Some(_) => Route::ProxyPlain,
-            None if request.is_secure => Route::Tls,
-            None => Route::Plain,
+        let route = match (request.proxy.as_ref().map(|it| it.scheme), request.scheme) {
+            (Some(HttpScheme::Https), _) => Route::ProxyTls,
+            (Some(HttpScheme::Http), _) => Route::ProxyPlain,
+            (None, HttpScheme::Https) => Route::Tls,
+            (None, HttpScheme::Http) => Route::Plain,
         };
         let mut flags = Flags::empty();
         flags.set(Flags::REJECTS_UNAUTHORIZED, request.rejects_unauthorized);
@@ -253,14 +258,13 @@ impl WebSocket {
     fn create_object<'a>(
         self: &Rc<Self>,
         cx: &mut JsScope<'a>,
-        structure: Option<JsStructure<'a, WebSocketRef>>,
-        handlers: Option<Handlers<'a>>,
+        created_by: CreatedBy<'a>,
     ) -> Object<'a> {
         let target = EventTarget::new(WeakDomContext::clone(&self.context), &Overrides::NONE);
         let (heap, socket) = (&cx.heap, WebSocketRef(Rc::clone(self)));
-        let this = match structure {
-            Some(structure) => structure.create(heap, (target, socket)),
-            None => js::create(heap, target, socket),
+        let (this, handlers) = match created_by {
+            CreatedBy::Constructor(structure) => (structure.create(heap, (target, socket)), None),
+            CreatedBy::Ws(handlers) => (js::create(heap, target, socket), Some(handlers)),
         };
         this.set_js_ref_weak();
         self.keep_object_if_needed();
@@ -279,14 +283,13 @@ impl WebSocket {
     fn open<'a>(
         cx: &mut JsScope<'a>,
         context: &WeakDomContext,
-        structure: Option<JsStructure<'a, WebSocketRef>>,
+        created_by: CreatedBy<'a>,
         url: &BunString,
         options: Options<'a>,
         tracer: Option<JsLocal<'a, Callable>>,
-        handlers: Option<Handlers<'a>>,
     ) -> Result<'a, Object<'a>> {
         if context.has_stopped_active_objects() {
-            return Ok(Self::new_closed(context).create_object(cx, structure, handlers));
+            return Ok(Self::new_closed(context).create_object(cx, created_by));
         }
         let proxy = options.proxy.map(|it| it.validate(cx)).transpose()?;
         let validates_protocols = !options.connected.ws_mode;
@@ -302,7 +305,7 @@ impl WebSocket {
         let href = cx.heap.create_string(url.href())?;
         let origin = cx.heap.create_string(url.protocol_host_and_port())?;
         let socket = Self::new_for(context, &request, options.connected);
-        let this = socket.create_object(cx, structure, handlers);
+        let this = socket.create_object(cx, created_by);
         let heap = &cx.heap;
         js::set_url(this, heap, href);
         js::set_origin(this, heap, origin);
@@ -447,7 +450,7 @@ impl WebSocket {
                 "The data size must not be greater than {MAX_CONTROL_PAYLOAD} bytes. Received {length} bytes."
             )));
         }
-        let mut inline = None;
+        let mut inline = [const { core::mem::MaybeUninit::uninit() }; _];
         with_client!(self, client => {
             let encoded = payload.read(&cx.heap, |it| client.encode(it, frame, &mut inline));
             client.write(encoded);
@@ -527,7 +530,7 @@ impl ActiveObject for WebSocket {
         self.state.set(State::Closed);
         self.set(Flags::IS_TRACED, false);
         self.drop_connection();
-        self.this_value.release_object();
+        self.this_value.downgrade();
         self.native.release_socket();
     }
 }
@@ -568,9 +571,9 @@ impl WebSocket {
     ) -> Result<'a, Object<'a>> {
         let context = WeakDomContext::current(&cx.heap);
         let options = Options::from_argument(cx, options)?;
-        let structure = new_target.structure(cx)?;
+        let created_by = CreatedBy::Constructor(new_target.structure(cx)?);
         let tracer = diagnostics::create_request_tracer(cx, &context)?;
-        Self::open(cx, &context, Some(structure), url, options, tracer, None)
+        Self::open(cx, &context, created_by, url, options, tracer)
     }
 
     pub(crate) fn get_ready_state(&self) -> u16 {

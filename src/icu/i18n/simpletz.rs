@@ -3,7 +3,7 @@
 use crate::common::bytes::I32s;
 use crate::common::utypes::{U_ILLEGAL_ARGUMENT_ERROR, UErrorCode};
 use crate::i18n::gregoimp::{U_MILLIS_PER_DAY, U_MILLIS_PER_SECOND, UDate, grego};
-use crate::i18n::timezone::LocalOptions;
+use crate::i18n::timezone::{LocalOption, LocalOptions};
 use crate::i18n::tzrule::{
     AnnualTimeZoneRule, DateRuleType, DateTimeRule, TimeRuleType, TimeZoneRule, TimeZoneTransition,
 };
@@ -175,7 +175,12 @@ impl SimpleRules {
         options: LocalOptions,
     ) -> Result<TimeZoneRule, UErrorCode> {
         let mut savings = self.savings_at(date)?;
-        if !options.picks_latter(savings > 0) {
+        let option = if savings > 0 {
+            options.skipped
+        } else {
+            options.repeated
+        };
+        if option == LocalOption::Former {
             savings = self.savings_at(date - f64::from(self.dst_savings))?;
         }
         Ok(self.offsets_with(savings))

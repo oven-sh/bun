@@ -249,8 +249,8 @@ pub(super) fn create_fields<'a, 'h>(
 }
 
 fn create_blob<'a>(cx: &mut JsScope<'a>, bytes: &[u8]) -> Result<'a, JsLocal<'a>> {
-    let (copy, global) = (RacyBytes::from(bytes).try_to_vec()?, cx.global());
-    let blob = Blob::create_with_bytes_and_allocator(copy, global, false).into_js(global);
+    let copy = RacyBytes::from(bytes).try_to_vec()?;
+    let blob = Blob::create_with_bytes_and_allocator(copy, false).into_js(cx.global());
     Ok(JsLocal::new(&cx.heap, blob))
 }
 

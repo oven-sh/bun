@@ -36,7 +36,7 @@ const CONSTANT_RELATIONAL_COMPARISON: &Message = &Message::new(
 
 #[inline]
 fn is_oxlint(e: Expr<'_>) -> bool {
-    e.file().language().is_oxlint
+    e.file().language().is_oxlint()
 }
 
 /// True if `e` refers to a global variable. oxlint finds the reference wherever it is.
@@ -258,14 +258,22 @@ fn is_always_new(e: Expr<'_>) -> bool {
     true
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Equality {
+    /// `==`, `!=`
+    Loose,
+    /// `===`, `!==`
+    Strict,
+}
+
 /// ESLint's `findBinaryExpressionConstantOperand`: `b` makes the result of comparing it with `a`
 /// constant.
-fn is_constant_operand(a: Expr<'_>, b: Expr<'_>, is_strict: bool) -> bool {
+fn is_constant_operand(a: Expr<'_>, b: Expr<'_>, equality: Equality) -> bool {
     (is_null_or_undefined(a) && has_constant_nullishness(b, false))
         || (is_static_boolean(a)
-            && match is_strict {
-                true => has_constant_strict_boolean_comparison(b),
-                false => has_constant_loose_boolean_comparison(b),
+            && match equality {
+                Equality::Strict => has_constant_strict_boolean_comparison(b),
+                Equality::Loose => has_constant_loose_boolean_comparison(b),
             })
 }
 
@@ -325,7 +333,7 @@ impl Rule for NoConstantBinaryExpression {
             BinOp::NotEqEq,
         ]);
         // It's on by default in oxlint.
-        match self.check_relational_comparisons.unwrap_or_else(|| file.language().is_oxlint) {
+        match self.check_relational_comparisons.unwrap_or_else(|| file.language().is_oxlint()) {
             true => on.binaries(&[BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge]),
             false => on,
         }
@@ -421,7 +429,7 @@ impl NoConstantBinaryExpression {
     #[inline(never)]
     fn check<'a>(e: Expr<'a>, (op, left, right): (BinOp, Expr<'a>, Expr<'a>), cx: &mut Cx<'a, Self>) {
         // oxlint reports the whole expression.
-        let (left_target, right_target) = if cx.language().is_oxlint { (e, e) } else { (left, right) };
+        let (left_target, right_target) = if cx.language().is_oxlint() { (e, e) } else { (left, right) };
         match op {
             BinOp::And | BinOp::Or => {
                 cx.report(left_target, CONSTANT_SHORT_CIRCUIT)
@@ -438,18 +446,21 @@ impl NoConstantBinaryExpression {
                 }
             }
             BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => {
-                let is_strict = matches!(op, BinOp::EqEqEq | BinOp::NotEqEq);
-                if is_constant_operand(left, right, is_strict) {
+                let equality = match op {
+                    BinOp::EqEqEq | BinOp::NotEqEq => Equality::Strict,
+                    _ => Equality::Loose,
+                };
+                if is_constant_operand(left, right, equality) {
                     cx.report(right_target, CONSTANT_BINARY_OPERAND)
                         .data("operator", bin_op_text(op))
                         .data("otherSide", "left")
                         .hint(SAME_RESULT);
-                } else if is_constant_operand(right, left, is_strict) {
+                } else if is_constant_operand(right, left, equality) {
                     cx.report(left_target, CONSTANT_BINARY_OPERAND)
                         .data("operator", bin_op_text(op))
                         .data("otherSide", "right")
                         .hint(SAME_RESULT);
-                } else if is_strict {
+                } else if equality == Equality::Strict {
                     if is_always_new(left) {
                         cx.report(left_target, ALWAYS_NEW);
                     } else if is_always_new(right) {

@@ -233,7 +233,7 @@ impl Rule for NoElseReturn {
             }
         }
         // oxlint reports at the statement that returns. Disable comments apply to the span between the branches.
-        let report = match returning_statement(consequent).filter(|_| cx.language().is_oxlint) {
+        let report = match returning_statement(consequent).filter(|_| cx.language().is_oxlint()) {
             Some(returning) => {
                 let (start, end) = (consequent.span().end, else_node.span().start);
                 cx.report(returning, UNEXPECTED)
@@ -247,9 +247,9 @@ impl Rule for NoElseReturn {
             }
             None => cx.report(else_node, UNEXPECTED),
         };
-        report.fix(|fixer| match fixer.file().language().is_oxlint {
-            true => fix_as_oxlint(fixer, else_node, consequent),
-            false => fix(fixer, else_node, consequent),
+        report.fix(|fixer| match fixer.file().language().tool() {
+            Tool::Oxlint => fix_as_oxlint(fixer, else_node, consequent),
+            Tool::Eslint => fix(fixer, else_node, consequent),
         });
     }
 }

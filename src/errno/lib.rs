@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 
 // Shared by Linux/Darwin/FreeBSD: libc syscall wrappers signal failure with the

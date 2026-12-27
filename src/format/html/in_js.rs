@@ -6,7 +6,7 @@
 use super::Parser;
 use super::ast::{Flags, Kind, Tree};
 use super::js::write_string;
-use super::map_strings::{MapString, write_mapped};
+use super::map_strings::{LineBreaks, MapString, write_mapped};
 pub(crate) use super::utilities::is_placeholder_in_js;
 use crate::css::embed::is_blank;
 use crate::ir::element::{Group, Interned, LineMode};
@@ -235,7 +235,7 @@ impl Substitutions<'_> {
     }
 
     /// Writes `text`, which is between placeholders: `uncookTemplateElementValue`.
-    fn write_text(&self, text: &[u8], is_one_string: bool, f: &mut Formatter<'_>) {
+    fn write_text(&self, text: &[u8], line_breaks: LineBreaks, f: &mut Formatter<'_>) {
         if text.is_empty() {
             return;
         }
@@ -262,9 +262,9 @@ impl Substitutions<'_> {
                 &escaped[..]
             }
         };
-        match is_one_string {
-            true => write_string(text, f),
-            false => f.write_text(text, None),
+        match line_breaks {
+            LineBreaks::Characters => write_string(text, f),
+            LineBreaks::None | LineBreaks::LiteralLines => f.write_text(text, None),
         }
     }
 }
@@ -274,16 +274,16 @@ impl MapString for Substitutions<'_> {
         self.needs_escapes(text) || strings::contains(text, PLACEHOLDER_START)
     }
 
-    fn write(&mut self, text: &[u8], is_one_string: bool, f: &mut Formatter<'_>) {
+    fn write(&mut self, text: &[u8], line_breaks: LineBreaks, f: &mut Formatter<'_>) {
         let mut rest = text;
         while let Some((start, end, number)) = self.find_placeholder(rest) {
-            self.write_text(&rest[..start], is_one_string, f);
+            self.write_text(&rest[..start], line_breaks, f);
             if let Some(&expression) = self.expressions.get(number) {
                 f.write_element(FormatElement::Interned(expression));
             }
             rest = &rest[end..];
         }
-        self.write_text(rest, is_one_string, f);
+        self.write_text(rest, line_breaks, f);
     }
 }
 

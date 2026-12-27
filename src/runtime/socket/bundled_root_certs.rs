@@ -2,6 +2,8 @@
 //! `root_certs.cpp` hands them to BoringSSL as an `X509_LAZY_CERT_SET`, so a root is parsed only when a chain names
 //! it, and `NodeTLS.cpp` re-encodes them for `tls.rootCertificates`.
 
+use bun_core::bytes_at;
+
 /// `u32 count`, `u32 offsets[count + 1]`, then the certificates back to back; little-endian.
 fn blob() -> &'static [u8] {
     bun_removable_features::call_removable_or!(
@@ -21,7 +23,7 @@ fn embedded_blob() -> &'static [u8] {
 }
 
 fn u32_at(blob: &[u8], i: usize) -> usize {
-    u32::from_le_bytes(blob[i * 4..i * 4 + 4].try_into().unwrap()) as usize
+    u32::from_le_bytes(bytes_at(blob, i * 4)) as usize
 }
 
 #[unsafe(no_mangle)]

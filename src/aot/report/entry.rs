@@ -132,6 +132,7 @@ mod tests {
     use super::super::source_texts::ModuleSource;
     use super::*;
     use crate::ir::ids::{Id, ModuleId};
+    use crate::report::message::LineFormat;
 
     const KINDS: [(ExplainSet, bool, bool, bool); 8] = [
         (ExplainSet::TEXT, false, true, false),
@@ -155,13 +156,13 @@ mod tests {
         to_messages(&texts(), entries)
     }
 
-    fn lines(entries: &[(ExplainSet, &str)], is_json: bool) -> BString {
+    fn lines(entries: &[(ExplainSet, &str)], format: LineFormat) -> BString {
         let entries: Vec<ReportEntry> = entries
             .iter()
             .map(|&(kind, text)| ReportEntry::line(kind, text.as_bytes().to_vec()))
             .collect();
         let mut out = Vec::new();
-        write_lines(&messages_of(&entries), is_json, &mut out);
+        write_lines(&messages_of(&entries), format, &mut out);
         BString::from(out)
     }
 
@@ -181,7 +182,7 @@ mod tests {
             (ExplainSet::STATISTICS, "TypesInterned 3"),
         ];
         assert_eq!(
-            lines(&entries, false),
+            lines(&entries, LineFormat::Text),
             "aot: allocations: none\nTypesInterned 3\n"
         );
     }
@@ -194,12 +195,12 @@ mod tests {
             (ExplainSet::CHECKS_JSON, r#"{"aot":"type-check"}"#),
             (ExplainSet::FORMS, "1 function"),
         ];
-        assert_eq!(lines(&entries, false), "aot: 1 function\n");
+        assert_eq!(lines(&entries, LineFormat::Text), "aot: 1 function\n");
         assert_eq!(
-            lines(&entries, true),
+            lines(&entries, LineFormat::Json),
             "{\"rank\":1}\n{\"aot\":\"type-check\"}\n"
         );
-        assert_eq!(lines(&[], false), "");
+        assert_eq!(lines(&[], LineFormat::Text), "");
     }
 
     fn at(offset: u32) -> Option<Position> {
@@ -328,7 +329,7 @@ mod tests {
     fn json_has_only_escapes_of_json() {
         let text = "{\"function\":\"ö\\n\x7f\u{9b}\u{202e}\"}";
         assert_eq!(
-            lines(&[(ExplainSet::JSON, text)], true),
+            lines(&[(ExplainSet::JSON, text)], LineFormat::Json),
             "{\"function\":\"ö\\n\x7f\\u009b\\u202e\"}\n"
         );
     }

@@ -4,8 +4,8 @@
 
 use crate::js::ast_nodes::{AsAstNodes, AstNodes as N};
 use crate::js::print::flow::{
-    as_declared_predicate, as_match_expression, head_of_match_statement, is_braces_of_match,
-    is_directly_in_function_type, is_function_type_param, is_inexact_mark,
+    FunctionKeyword, as_declared_predicate, as_match_expression, head_of_match_statement,
+    is_braces_of_match, is_directly_in_function_type, is_function_type_param, is_inexact_mark,
     is_match_expression_case, is_unknown_members_mark, is_variance, keyword_of_function_type,
 };
 use bun_lint::ast::comments::NodeOrName;
@@ -152,14 +152,14 @@ pub(super) fn is_hook_or_component_declaration(func: Func<'_>) -> bool {
     func.has_body() && keyword_of_declaration(func).is_some()
 }
 
-/// Returns `hook` or `component` if `func`'s declaration starts with that keyword.
-fn keyword_of_declaration(func: Func<'_>) -> Option<&[u8]> {
+/// The keyword that `func`'s declaration starts with.
+fn keyword_of_declaration(func: Func<'_>) -> Option<FunctionKeyword> {
     let Node::Stmt(statement) = func.owner() else {
         return None;
     };
     (statement.modifiers().iter())
         .map(|modifier| statement.file().slice(modifier.token_span()))
-        .find(|word| matches!(*word, b"hook" | b"component"))
+        .find_map(FunctionKeyword::of)
 }
 
 /// Returns the argument and the first case of a match expression or statement.
@@ -197,8 +197,8 @@ pub(super) enum FunctionType {
 
 /// Returns `None` if `func` is a function, a method of a class or an object, a hook or a component.
 pub(super) fn function_type(func: Func<'_>) -> Option<FunctionType> {
-    let keyword: Option<&[u8]> = match func.owner() {
-        Node::Type(ty) => keyword_of_function_type(ty, func).map(str::as_bytes),
+    let keyword = match func.owner() {
+        Node::Type(ty) => keyword_of_function_type(ty, func),
         Node::Member(member)
             if matches!(
                 member.as_ast_nodes(),
@@ -211,8 +211,8 @@ pub(super) fn function_type(func: Func<'_>) -> Option<FunctionType> {
         _ => return None,
     };
     Some(match keyword {
-        Some(b"hook") => FunctionType::HookTypeAnnotation,
-        Some(_) => FunctionType::ComponentTypeAnnotation,
+        Some(FunctionKeyword::Hook) => FunctionType::HookTypeAnnotation,
+        Some(FunctionKeyword::Component) => FunctionType::ComponentTypeAnnotation,
         None => FunctionType::FunctionTypeAnnotation,
     })
 }
@@ -222,7 +222,7 @@ pub(super) fn start_of_hook_type(ty: TypeNode<'_>) -> Option<u32> {
     let TypeKind::Fn(func) = ty.kind() else {
         return None;
     };
-    if keyword_of_function_type(ty, func) != Some("hook") {
+    if keyword_of_function_type(ty, func) != Some(FunctionKeyword::Hook) {
         return None;
     }
     match func.type_params().angle_brackets_span() {

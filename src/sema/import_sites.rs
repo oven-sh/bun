@@ -31,7 +31,8 @@ pub(crate) use call_sites::{
 };
 pub use call_sites::{is_load_found_late, is_site_of_handed_url};
 pub use changed_files::{
-    TextsOfFile, find_texts_of_exports, write_from_other_folder, write_start_from_other_folder,
+    FoundPath, TextsOfFile, find_texts_of_exports, write_from_other_folder,
+    write_start_from_other_folder,
 };
 pub use encoders::{ENCODERS, Encoder};
 pub use exported_paths::ExportedPath;
@@ -71,7 +72,7 @@ use crate::atom::{Atom, Interner};
 use crate::bind::{Bound, SymbolId};
 use crate::file_analysis::FileInputs;
 use crate::fold::{Decisions, FoldError, FoldInputs};
-use crate::hir::{ExportId, ExprId, File, ImportEqualsId, ImportId, StmtId};
+use crate::hir::{ExportId, ExprId, ExprKind, File, ImportEqualsId, ImportId, ImportPhase, StmtId};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum ImportSiteKind {
@@ -100,6 +101,22 @@ impl ImportSiteKind {
                 | ImportSiteKind::ImportMetaResolve(_)
                 | ImportSiteKind::MockModule(_)
         )
+    }
+
+    /// The phase of a site that loads a module of `CodeHost::create_module_of_phase`. An `import defer` statement needs none.
+    pub fn phase_of_written_module(self, hir: &File<'_>) -> Option<ImportPhase> {
+        match self {
+            ImportSiteKind::Import(import) if hir[import].phase == ImportPhase::Source => {
+                Some(ImportPhase::Source)
+            }
+            ImportSiteKind::ImportCall(call) => match hir[call].kind {
+                ExprKind::ImportCall { phase, .. } if phase != ImportPhase::Evaluation => {
+                    Some(phase)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn call(self) -> Option<ExprId> {
@@ -143,6 +160,14 @@ pub struct ExportedFileChanger {
     pub starts_at_own_directory: bool,
 }
 
+/// What a call does with the file at a path.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PathAccess {
+    Contents,
+    /// It only asks about the file: `FileAnalysis::path_queries`.
+    Query,
+}
+
 /// `function` reads `path` relative to the module whose `import.meta.url` is passed as argument `place`, or as `property` of that argument.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CallerRelativeRead {
@@ -150,8 +175,16 @@ pub struct CallerRelativeRead {
     pub place: u32,
     pub property: Option<Atom>,
     pub path: Atom,
-    /// `FileAnalysis::path_queries`.
-    pub is_query: bool,
+    pub access: PathAccess,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum DiskUse {
+    Path,
+    /// A process is started from it, and an executable that holds the file writes it to the disk for that.
+    Program,
+    /// A process starts in it.
+    WorkingFolder,
 }
 
 /// A path that the file names relative to its own folder, whoever reads it: `load(path.join(__dirname, "a.txt"))`, `load("a.txt", import.meta.url)`.
@@ -164,9 +197,7 @@ pub struct NamedPath {
     /// A function of an installed package is called with it: `express.static(path.join(__dirname, "public"))`.
     pub is_passed_to_package: bool,
     /// Another program gets it, or is it, or it is found on the disk alone: `spawn("python3", [path.join(__dirname, "a.py")])`.
-    pub is_needed_on_disk: bool,
-    /// A process starts in it.
-    pub becomes_working_folder: bool,
+    pub needed_on_disk: Option<DiskUse>,
 }
 
 /// A call that passes the module's own URL: `function(import.meta.url)` or `function({ property: import.meta.url })`.
@@ -212,6 +243,18 @@ pub struct ImportSite {
     pub attributes: ExprId,
     pub consults_resolver: bool,
     pub is_host_value: bool,
+}
+
+impl ImportSite {
+    pub fn specifier_of_re_export(&self) -> Option<Atom> {
+        match (self.kind, self.specifier) {
+            (
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_),
+                ImportSpecifier::Constant(specifier),
+            ) => Some(specifier),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct ScanInputs<'a, 's> {

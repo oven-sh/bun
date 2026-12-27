@@ -32,6 +32,23 @@ impl NestingLimit {
     }
 }
 
+// Not inlined, because the code that builds JSON calls these two over a hundred times.
+
+#[inline(never)]
+pub fn text(text: &[u8]) -> Json {
+    Json::String(text.to_vec())
+}
+
+#[inline(never)]
+pub fn object(entries: Vec<(&[u8], Json)>) -> Json {
+    Json::Object(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_vec(), value))
+            .collect(),
+    )
+}
+
 /// Returns `None` if `text` isn't JSON.
 pub fn parse(text: &[u8]) -> Option<Json> {
     // The parser treats empty input as `{}`.
@@ -235,7 +252,7 @@ fn from_expr(expr: &Expr, room: NestingLimit) -> Option<Json> {
         // Infinity stays a number: YAML's `.inf`, TOML's `inf`, JSON5's `Infinity`. NaN becomes `null`, as in
         // `JSON.stringify`.
         Data::ENumber(it) if !it.value().is_nan() => Json::Number(it.value()),
-        Data::EString(it) if it.is_utf16 => Json::String(string_from_code_points(
+        Data::EString(it) if it.is_utf16() => Json::String(string_from_code_points(
             it.slice16().iter().map(|unit| u32::from(*unit)),
         )),
         Data::EString(it) => Json::String(it.slice8().to_vec()),

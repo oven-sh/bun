@@ -406,14 +406,14 @@ pub(crate) fn deal(
                 found[at] = started.join().expect("dealing does not panic");
             }
         });
-        let Some(at) = found.iter().position(Option::is_some) else {
+        let mut found = found.into_iter().enumerate();
+        let Some((at, shard_of)) = found.find_map(|(at, deal)| Some((at, deal?))) else {
             too_short = limits.last().copied().unwrap_or(reached);
             continue;
         };
         if at > 0 {
             too_short = limits[at - 1];
         }
-        let shard_of = found[at].take().expect("found above");
         keep_if_better(&mut best, dealer.weigh(shard_of));
         reached = limits[at].min(best.longest);
     }

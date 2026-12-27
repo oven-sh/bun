@@ -26,9 +26,8 @@ pub(crate) use bun_core::form_data::Encoding;
 pub(crate) struct Field<'a> {
     /// Borrows into the caller-owned input buffer (binary body slice).
     pub value: &'a [u8],
-    pub(crate) filename: bun_semver::String,
+    pub(crate) filename: Option<bun_semver::String>,
     pub(crate) content_type: bun_semver::String,
-    pub(crate) is_file: bool,
     pub(crate) zero_count: u8,
 }
 
@@ -36,9 +35,8 @@ impl Default for Field<'_> {
     fn default() -> Self {
         Field {
             value: b"",
-            filename: bun_semver::String::default(),
+            filename: None,
             content_type: bun_semver::String::default(),
-            is_file: false,
             zero_count: 0,
         }
     }
@@ -218,10 +216,10 @@ pub(crate) fn to_js_from_multipart_data(
             let value_str: &[u8] = field.value;
             let key = decode_utf8(wrap.global, name.slice(buf))?;
 
-            let value = if field.is_file {
-                let filename_str = field.filename.slice(buf);
+            let value = if let Some(filename) = &field.filename {
+                let filename_str = filename.slice(buf);
 
-                let blob = Blob::try_create(value_str, wrap.global, false)
+                let blob = Blob::try_create(value_str, false)
                     .map_err(|_| wrap.global.throw_out_of_memory())?;
 
                 let mut declared = field.content_type.slice(buf).to_ascii_lowercase();
@@ -315,7 +313,6 @@ pub(crate) fn for_each_multipart_entry<C>(
         let mut name = bun_semver::String::default();
         let mut filename: Option<bun_semver::String> = None;
         let mut header_chunk = header;
-        let mut is_file = false;
         while !header_chunk.is_empty() {
             let line_end = strings::index_of(header_chunk, b"\r\n")
                 .ok_or(crate::Error::IsMissingHeaderLineEnd)?;
@@ -371,7 +368,6 @@ pub(crate) fn for_each_multipart_entry<C>(
                         name = subslicer.sub(field_value).value();
                     } else if strings::eql_case_insensitive_ascii(eql_key, b"filename", true) {
                         filename = Some(subslicer.sub(field_value).value());
-                        is_file = true;
                     }
 
                     if !name.is_empty() && filename.is_some() {
@@ -413,8 +409,7 @@ pub(crate) fn for_each_multipart_entry<C>(
             body = &body[..body.len() - 2];
         }
         field.value = body;
-        field.filename = filename.unwrap_or_default();
-        field.is_file = is_file;
+        field.filename = filename;
 
         iterator(ctx, name, &field, input).map_err(|_| crate::Error::JSError)?;
     }

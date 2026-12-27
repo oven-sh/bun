@@ -890,6 +890,15 @@ function directEntryOfMethod(type: ClassType, fn: FunctionDefinition): DirectEnt
   };
 }
 
+/** What the property table of the class has for the method. */
+function declareSymbol(type: ClassType, member: ClassMember, path: BuiltinPath): Declaration[] {
+  if (!(member instanceof FunctionDefinition)) return [];
+  if ((member.signatures as readonly Method[]).some(method => method.privateSymbol !== undefined)) return [];
+  return [
+    { declares: "Extension", path, columns: { symbolsInPropertyTables: [methodHostFunctionName(type, member)] } },
+  ];
+}
+
 function collectClassMember(
   type: ClassType,
   member: ClassMember,
@@ -994,7 +1003,11 @@ function completeWrittenClass(type: ClassType, name: BuiltinPath, joins: Joins):
     members.toSorted(byName).flatMap(member => {
       const path = pathOfMember(name, side, member.name);
       const isCollected = isLeft(path) && member.name !== "@@inspectCustom";
-      return isCollected ? collectClassMember(type, member, name, side) : [];
+      if (member.name === "@@inspectCustom") return [];
+      return [
+        ...(isCollected ? collectClassMember(type, member, name, side) : []),
+        ...declareSymbol(type, member, path),
+      ];
     });
   const tag = pathOfMember(name, "proto", "@@toStringTag");
   return [
@@ -1012,7 +1025,12 @@ function completeWrittenClass(type: ClassType, name: BuiltinPath, joins: Joins):
 function collectClass(type: ClassType, joins: Joins): Declaration[] {
   const { construct, name, cpp } = type;
   const { path, constructorPath } = pathOfClass(type, joins);
-  const written = [name, path, constructorPath].find(path => path !== undefined && joins.writtenClasses.has(path));
+  const written =
+    [name, path, constructorPath].find(path => path !== undefined && joins.writtenClasses.has(path)) ??
+    // No property table places the class of a native module.
+    [...joins.writtenClasses].find(
+      ([path, { instanceCppClass }]) => instanceCppClass?.name === cpp && parsePath(path).at(-1) === name,
+    )?.[0];
   if (written !== undefined) return completeWrittenClass(type, written, joins);
   const prototypeBase = prototypeBaseOf(type);
   const ofInstances = hasInstanceReceiver(type);
@@ -1042,8 +1060,18 @@ function collectClass(type: ClassType, joins: Joins): Declaration[] {
       .map(member => pathOfMember(path, "proto", member))
       .filter(member => !joins.writtenMembers.has(member))
       .flatMap(member => b.method(member, b.property(b.string))),
-    ...type.protoMembers.toSorted(byName).flatMap(member => collectClassMember(type, member, path, "proto")),
-    ...type.staticMembers.toSorted(byName).flatMap(member => collectClassMember(type, member, path, "static")),
+    ...type.protoMembers
+      .toSorted(byName)
+      .flatMap(member => [
+        ...collectClassMember(type, member, path, "proto"),
+        ...declareSymbol(type, member, pathOfMember(path, "proto", member.name)),
+      ]),
+    ...type.staticMembers
+      .toSorted(byName)
+      .flatMap(member => [
+        ...collectClassMember(type, member, path, "static"),
+        ...declareSymbol(type, member, pathOfMember(path, "static", member.name)),
+      ]),
   ];
 }
 

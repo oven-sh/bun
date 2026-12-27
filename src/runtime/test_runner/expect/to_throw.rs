@@ -78,7 +78,7 @@ fn expected_argument(m: &Matcher<'_>, value: JSValue) -> JsResult<Option<JSValue
 
 /// A thrown primitive is its own message.
 fn message_of(global: &JSGlobalObject, thrown: JSValue) -> JsResult<Option<JSValue>> {
-    if thrown.is_object() {
+    if let Some(thrown) = thrown.get_object() {
         thrown.fast_get(global, BuiltinName::Message)
     } else {
         Ok(Some(JSValue::from_cell(thrown.to_js_string(global)?)))

@@ -263,7 +263,7 @@ test.skipIf(isWindows).concurrent.each(["http", "https"])(
         data: socket => void socket.end("HTTP/1.1 200 OK\\r\\nContent-Length: 2\\r\\nConnection: close\\r\\n\\r\\nok"),
       },
     });
-    const url = "${scheme}://localhost:" + origin.port + "/";
+    const url = "${scheme}://127.0.0.1:" + origin.port + "/";
     tls.setDefaultCACertificates([good]);
     fetch.preconnect(url);
     await opened.promise;

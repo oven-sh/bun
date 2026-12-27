@@ -11,7 +11,7 @@ export const TranspilerExternal = b.union({
 });
 
 export const TranspilerMinifyOptions = b.dictionary(
-  { whitespace: flag, syntax: flag, identifiers: flag },
+  { whitespace: flag, syntax: flag, identifiers: flag, restructure: flag },
   { allowArray: true },
 );
 

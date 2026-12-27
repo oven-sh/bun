@@ -90,6 +90,13 @@ pub struct Descriptor {
     flags: u8,
 }
 
+/// As the child sees it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StreamDirection {
+    Output,
+    Input,
+}
+
 impl Descriptor {
     pub fn from_pipe(handle: OwnedHandle) -> Result<Descriptor, Win32Error> {
         super::make_inheritable(handle.as_raw_handle())?;
@@ -108,11 +115,10 @@ impl Descriptor {
     }
 
     /// Not cached: duplicates of a synchronous handle share one lock.
-    pub fn open_null_device(is_input: bool) -> Result<Descriptor, Win32Error> {
-        let access = if is_input {
-            externs::GENERIC_READ
-        } else {
-            externs::GENERIC_WRITE | externs::FILE_READ_ATTRIBUTES
+    pub fn open_null_device(direction: StreamDirection) -> Result<Descriptor, Win32Error> {
+        let access = match direction {
+            StreamDirection::Input => externs::GENERIC_READ,
+            StreamDirection::Output => externs::GENERIC_WRITE | externs::FILE_READ_ATTRIBUTES,
         };
         let share = externs::FILE_SHARE_READ | externs::FILE_SHARE_WRITE;
         let name = bun_core::wstr!("\\\\.\\NUL");
@@ -134,6 +140,7 @@ pub enum Console<'a> {
 /// Inheritable handles that the child gets besides its descriptors. They have the same values in the child.
 #[derive(Copy, Clone)]
 pub enum InheritedHandles {
+    /// The caller tells the child the value.
     Explicit(Option<HANDLE>),
     /// For a child that replaces this process, as with `exec`.
     All,
@@ -339,6 +346,7 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
             InheritedHandles::Explicit(handle) => handles.extend(handle),
             InheritedHandles::All => should_inherit_all = true,
         }
+        handles.extend(super::private_folder::handles_for_children());
         let entries = options
             .descriptors
             .iter()
@@ -390,6 +398,9 @@ pub fn spawn(mut command: Command, options: &Options<'_>) -> Result<Child, E> {
     };
     let global_job = (!options.is_detached).then(global_job).flatten();
     let child = create_process().map_err(Win32Error::to_node_errno)?;
+    if let Console::Pseudo(_) = options.console {
+        super::private_folder::duplicate_handles_for_child(child.handle.as_raw_handle());
+    }
     // Not at creation: a packaged app has to join the job that the processes of its package share first.
     for job in [global_job, options.job].into_iter().flatten() {
         let _ = super::AssignProcessToJobObject(&job, child.handle.as_raw_handle());

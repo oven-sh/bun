@@ -1,4 +1,5 @@
 use crate::util_ast::{Property, get_key_value, get_property_name_node};
+use crate::util_components_list::Requirement;
 use crate::util_is_create_element::is_member_called;
 use crate::util_prop_wrapper::is_prop_wrapper_function;
 use crate::util_props::{is_prop_types_declaration, is_required_prop_type};
@@ -55,7 +56,8 @@ struct Checked<'a> {
     node: Property<'a>,
     /// Lowercased with `ignoreCase`.
     name: PropName<'a>,
-    is_required: bool,
+    /// `Unspecified` without `requiredFirst`.
+    requirement: Requirement,
     is_callback: bool,
     /// `callbackPropsLastSeen`
     is_reported: bool,
@@ -243,9 +245,9 @@ impl SortPropTypes {
                 prev = Some(curr);
                 continue;
             };
-            prev = Some(match (previous.is_required, curr.is_required, previous.is_callback, curr.is_callback) {
-                (true, false, ..) => curr,
-                (false, true, ..) => {
+            prev = Some(match (previous.requirement, curr.requirement, previous.is_callback, curr.is_callback) {
+                (Requirement::Required, Requirement::Optional, ..) => curr,
+                (Requirement::Optional, Requirement::Required, ..) => {
                     report(node, REQUIRED_PROPS_FIRST);
                     curr
                 }
@@ -494,7 +496,10 @@ impl<'a> Checked<'a> {
         let name = PropName::new(node);
         Checked {
             node,
-            is_required: rule.required_first && node.value().is_some_and(is_required_prop_type),
+            requirement: match rule.required_first {
+                true => node.value().map_or(Requirement::Optional, Requirement::of),
+                false => Requirement::Unspecified,
+            },
             is_callback: rule.callbacks_last && is_callback_prop_name(&name.string),
             name: if rule.ignore_case { name.into_lower_case() } else { name },
             is_reported: false,

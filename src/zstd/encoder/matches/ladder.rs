@@ -98,6 +98,15 @@ fn period(history: &History<'_>) -> Option<u32> {
     (period + history.match_len(period, 0) == history.end()).then_some(period)
 }
 
+/// How far the searches in a frame have got.
+#[derive(Clone, Copy)]
+enum Stage {
+    Unsearched,
+    /// No search has needed counts yet.
+    Uncounted,
+    Counted,
+}
+
 pub(super) struct State {
     ladder: Ladder,
     rungs: [Rung; 16],
@@ -106,8 +115,7 @@ pub(super) struct State {
     reach_log: u32,
     work: Work,
     counts: Counts,
-    has_counts: bool,
-    has_searched: bool,
+    stage: Stage,
     /// What the tables have room for.
     seen_log: u32,
     hints: Vec<[u32; 3]>,
@@ -132,8 +140,7 @@ impl State {
                 match_lens: [0; _],
                 offsets: [0; _],
             },
-            has_counts: false,
-            has_searched: false,
+            stage: Stage::Unsearched,
             seen_log: 0,
             hints: Vec::new(),
             bias: 0,
@@ -168,7 +175,7 @@ impl State {
         let rungs = self.rungs.get(..self.rung_count).unwrap_or_default();
         self.ladder.reset(rungs, reach_log, room, 1);
         self.bias = 1u32.wrapping_sub(first_index);
-        (self.has_counts, self.has_searched) = (false, false);
+        self.stage = Stage::Unsearched;
         (self.seen, self.seen_log) = (0, 0);
     }
 
@@ -238,7 +245,7 @@ impl State {
     }
 
     fn guess_counts(&mut self, block: &[u8], dictionary: Option<&Entropy>) {
-        self.has_counts = true;
+        self.stage = Stage::Counted;
         let counts = &mut self.counts;
         let codes = [
             counts.literal_lens.get_mut(..=MAX_LITERAL_LENGTH_CODE),
@@ -292,12 +299,17 @@ impl State {
             _ => 12,
         };
         let is_brief = history.block().len() < brief_below;
-        // Only the tables of a dictionary will do, so it cannot wait.
-        let has_tables = !core::mem::replace(&mut self.has_searched, true)
-            && search.entropy.literals.complete().is_some();
         let period = period(history);
-        if has_tables || !(self.has_counts || is_brief || period.is_some()) {
-            self.guess_counts(history.block(), has_tables.then_some(search.entropy));
+        match self.stage {
+            // Only the tables of a dictionary will do, so it cannot wait.
+            Stage::Unsearched if search.entropy.literals.complete().is_some() => {
+                self.guess_counts(history.block(), Some(search.entropy));
+            }
+            Stage::Unsearched | Stage::Uncounted if is_brief || period.is_some() => {
+                self.stage = Stage::Uncounted;
+            }
+            Stage::Unsearched | Stage::Uncounted => self.guess_counts(history.block(), None),
+            Stage::Counted => {}
         }
         if let Some(period) = period {
             let (offset, len) = (OffsetValue::new(period), history.end() - history.start);

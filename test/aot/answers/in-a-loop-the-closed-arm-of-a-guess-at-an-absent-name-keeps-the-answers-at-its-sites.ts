@@ -13,7 +13,7 @@
 // # CHECK-NEXT: exited with 0
 declare function report(value: unknown): void;
 var define = Object.defineProperty;
-var fill = (target: any, all: any) => { for (var name in all) define(target, name, { get: all[name], enumerable: true, configurable: true }); };
+var fill = (target: any, all: any) => { for (var name in all) define(target, name, { get: all[name], configurable: true, enumerable: true }); };
 var rate = 3, step = 5;
 var shelf: any = {};
 fill(shelf, { rate: () => rate, step: () => step });

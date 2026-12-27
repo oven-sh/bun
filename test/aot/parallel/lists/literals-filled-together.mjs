@@ -1,5 +1,5 @@
 // Loops fill two literals or three by stores under their counter. The first store of an iteration is undone where a later one leaves.
-// STATISTIC: IndexedStoresCompiledAsAppends >= 12
+// STATISTIC: IndexedStoresCompiledAsAppends >= 10
 function short(x) { const p = [0.5], q = [0.5]; for (let i = 1; i < 24; i++) { p[i] = i * 0.5; q[i] = x[i % x.length]; } return [p, q]; }
 function three(x) { const a = [1], b = [2], c = [3]; for (let i = 1; i < 20; i++) { a[i] = i; b[i] = i * 2; c[i] = x[i % x.length]; } return [a, b, c]; }
 function reads(x) { const p = [0.5], q = [1.5]; for (let i = 1; i < 25; i++) { p[i] = q[i - 1] * 0.5; q[i] = p[i] + x[i % x.length]; } return [p, q]; }

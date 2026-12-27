@@ -1,7 +1,16 @@
 //! The React Compiler's diagnostics for a function, with spans into the file's text.
 
 use bun_lint::span::Span;
-use bun_react_compiler::diagnostics::{CompilerSuggestionOperation, ErrorCategory};
+use bun_react_compiler::diagnostics::{CompilerSuggestionKind, ErrorCategory};
+
+/// Which of the compiler's two types a [`Finding`] was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingKind {
+    /// `CompilerDiagnostic`
+    Diagnostic,
+    /// `CompilerErrorDetail`, which has one span and no separate message.
+    ErrorDetail,
+}
 
 /// One of the compiler's `CompilerDiagnostic`s or `CompilerErrorDetail`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -13,8 +22,7 @@ pub struct Finding {
     /// [`Detail::Error`] without a message.
     pub details: Vec<Detail>,
     pub suggestions: Vec<Suggestion>,
-    /// True if it was a `CompilerErrorDetail`, which has one span and no separate message.
-    pub is_error_detail: bool,
+    pub kind: FindingKind,
     /// oxc's `FunctionNode::diagnostic_span()` for the compiled function. A diagnostic without a
     /// span is reported there.
     pub function_span: Option<Span>,
@@ -33,9 +41,6 @@ pub enum Detail {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
-    pub op: CompilerSuggestionOperation,
     pub range: Span,
-    pub description: String,
-    /// `None` for `Remove`.
-    pub text: Option<String>,
+    pub kind: CompilerSuggestionKind,
 }

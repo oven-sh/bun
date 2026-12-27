@@ -11,11 +11,11 @@ use bun_zstd_decoder::{Error, Result};
 use super::bit_writer::WordWriter;
 use super::fse;
 use super::histogram::Histogram;
-use crate::bytes::{highest_bit, likely, put};
+use crate::bytes::{highest_bit, likely};
 
 /// In front of four streams.
 pub(super) const JUMP_TABLE_LEN: usize = 6;
-const DESCRIPTION_LEN_MAX: usize = 128;
+pub(super) const DESCRIPTION_LEN_MAX: usize = 128;
 const CODE_LEN_MAX: u32 = 11;
 const RANKS: usize = 16;
 
@@ -365,6 +365,13 @@ fn compress_4_streams(
     Some(JUMP_TABLE_LEN + position)
 }
 
+/// How many streams the literals are coded in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Streams {
+    Four,
+    One,
+}
+
 impl Table {
     pub(super) const EMPTY: Self = Self {
         codes: [0; _],
@@ -617,9 +624,9 @@ impl Table {
         &self,
         symbols: &[u8],
         out: &mut [u8],
-        is_single_stream: bool,
+        streams: Streams,
     ) -> Option<usize> {
-        if is_single_stream {
+        if streams == Streams::One {
             self.compress_1_stream(symbols, out)
         } else if are_quicker_for(symbols.len()) {
             self.compress_in_vectors(symbols, out)
@@ -632,29 +639,6 @@ impl Table {
                 self.compress_1_stream(symbols, out)
             })
         }
-    }
-}
-
-/// The description of a table that is yet to be written.
-pub(crate) struct Description {
-    bytes: [u8; DESCRIPTION_LEN_MAX],
-    pub(super) len: usize,
-}
-
-impl Description {
-    pub(super) const EMPTY: Self = Self {
-        bytes: [0; DESCRIPTION_LEN_MAX],
-        len: 0,
-    };
-
-    pub(super) fn of(table: &Table) -> Result<Self> {
-        let mut description = Self::EMPTY;
-        description.len = table.describe(&mut description.bytes)?;
-        Ok(description)
-    }
-
-    pub(super) fn write(&self, out: &mut [u8]) -> Option<()> {
-        put(out, self.bytes.get(..self.len)?)
     }
 }
 
@@ -689,11 +673,17 @@ mod tests {
     fn what_the_kernel_refuses_is_written_without_it() {
         let (table, symbols) = with_all_lengths();
         let mut expected = [0; 400];
-        assert_eq!(table.compress(&symbols, &mut expected, false), Some(268));
+        assert_eq!(
+            table.compress(&symbols, &mut expected, Streams::Four),
+            Some(268)
+        );
         for room in 260..400 {
             let mut out = vec![0; room];
             let len = table.compress_in_vectors(&symbols, &mut out);
-            assert_eq!(len, table.compress(&symbols, &mut vec![0; room], false));
+            assert_eq!(
+                len,
+                table.compress(&symbols, &mut vec![0; room], Streams::Four)
+            );
             assert!(len.is_none_or(|len| out.get(..len) == expected.get(..len)));
         }
     }
@@ -708,7 +698,7 @@ mod tests {
             for more in 0..12 {
                 let out = out.split_at_mut(written.len as usize + more).0;
                 let mut expected = vec![0; out.len()];
-                let len = table.compress(symbols, &mut expected, true);
+                let len = table.compress(symbols, &mut expected, Streams::One);
                 assert_eq!(finish_written(&written, out), len);
                 assert!(len.is_none_or(|len| out.get(..len) == expected.get(..len)));
             }
@@ -718,7 +708,7 @@ mod tests {
     #[test]
     fn four_streams_take_12_symbols_and_18_bytes() {
         let (table, _) = with_all_lengths();
-        let len = |count, room| table.compress(&vec![1; count], &mut vec![0; room], false);
+        let len = |count, room| table.compress(&vec![1; count], &mut vec![0; room], Streams::Four);
         assert_eq!([len(11, 99), len(12, 99)], [None, Some(10)]);
         assert_eq!([len(12, 17), len(12, 18)], [None, Some(10)]);
     }
@@ -726,7 +716,7 @@ mod tests {
     #[test]
     fn the_length_of_a_stream_fits_in_16_bits() {
         let (table, _) = with_all_lengths();
-        let len = |count| table.compress(&vec![0; count], &mut vec![0; 1 << 19], false);
+        let len = |count| table.compress(&vec![0; count], &mut vec![0; 1 << 19], Streams::Four);
         assert_eq!(len(4 * 43_689), Some(JUMP_TABLE_LEN + 4 * 65_534));
         assert_eq!(len(4 * 43_690), None);
     }

@@ -46,7 +46,7 @@ using namespace WebViewProto;
 extern "C" int32_t Bun__WebViewHost__ensure(Zig::GlobalObject*, bool stdoutInherit, bool stderrInherit);
 // Unpublishes and kills the host without reporting its exit back here.
 extern "C" void Bun__WebViewHost__retire();
-extern "C" void* Blob__fromMmapWithType(JSC::JSGlobalObject*, uint8_t* ptr, size_t len, const char* mime);
+extern "C" void* Blob__fromMmapWithType(uint8_t* ptr, size_t len, const char* mime);
 extern "C" JSC::EncodedJSValue JSBuffer__fromMmap(Zig::GlobalObject*, void* ptr, size_t length);
 // Bracket the whole onData batch. exit() drains microtasks when outermost,
 // so all the promise reactions from this batch run before we return to usockets.
@@ -271,7 +271,7 @@ static JSValue openShmScreenshot(JSGlobalObject* g, const char* name, uint32_t n
     case ScreenshotEncoding::Blob: {
         // Blob adopts the mapping — no copy. Its store munmap's when dropped.
         // `await blob.bytes()` reads directly from these pages.
-        void* impl = Blob__fromMmapWithType(g, map.leakSpan().data(), byteLen, mime);
+        void* impl = Blob__fromMmapWithType(map.leakSpan().data(), byteLen, mime);
         ok = true;
         return Bun::Bindgen::createWrapper<Bun::Bindgen::Generated::JSBlob>(g, impl);
     }

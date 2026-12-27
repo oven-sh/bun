@@ -129,8 +129,8 @@ impl Rule for NoExtraBind {
             return;
         };
         // oxlint looks through `as T` and the like.
-        let is_oxlint = cx.language().is_oxlint;
-        let Some(func) = (if is_oxlint { get_inner_expression(function) } else { function }).as_fn() else {
+        let tool = cx.language().tool();
+        let Some(func) = (if tool == Tool::Oxlint { get_inner_expression(function) } else { function }).as_fn() else {
             return;
         };
         let property = match (member.member_name(), member.index()) {
@@ -141,9 +141,9 @@ impl Rule for NoExtraBind {
         let (Some(argument), 1) = (call.args().first(), call.args().len()) else {
             return;
         };
-        let uses_this = || match is_oxlint {
-            true => body_contains_this_for_oxlint(func),
-            false => own_keywords(func, true).this,
+        let uses_this = || match tool {
+            Tool::Oxlint => body_contains_this_for_oxlint(func),
+            Tool::Eslint => own_keywords(func, true).this,
         };
         if argument.tag() == ExprTag::Spread
             || !ast_utils::is_specific_member_access(member, None, Some("bind"))

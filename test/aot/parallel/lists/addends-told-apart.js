@@ -1,5 +1,5 @@
 // Loops that add a value nobody knows to elements, or hand it to Math; values and lists of every kind.
-// STATISTIC: AddendsDistinguished >= 2
+// STATISTIC: LoopsVersionedForAnyArray >= 8
 const said = []; let digest = 0, cases = 0, calls = 0;
 function keep(text) { cases++; for (let i = 0; i < text.length; i++) digest = (digest * 31 + text.charCodeAt(i)) | 0; if (cases % 89 === 1) said.push(text.slice(0, 150)); }
 function show(x) { try { return typeof x === "number" ? Object.is(x, -0) ? "-0" : String(x) : typeof x === "string" ? JSON.stringify(x) : typeof x === "bigint" ? x + "n" : x === undefined ? "u" : x === null ? "n" : Array.isArray(x) ? "[" + Array.from({ length: Math.min(x.length, 12) }, (_, i) => i in x ? show(x[i]) : "_").join() + "]#" + x.length : ArrayBuffer.isView(x) ? x.constructor.name + Array.from(x, y => show(y)).join() : typeof x; } catch (e) { return "!" + e.constructor.name; } }

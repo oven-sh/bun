@@ -73,7 +73,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let end = copies.partition_point(|copy| copy.function <= source);
         for copy in &copies[start..end] {
             let name = bound.symbol(copy.variable).name;
-            let value = self.get_binding(Binding::Symbol(copy.parameter), name);
+            let copied = match copy.parameter.some() {
+                Some(parameter) => Binding::Symbol(parameter),
+                None => Binding::Arguments(unit),
+            };
+            let value = self.get_binding(copied, name);
             scope::initialize_binding(self, Binding::Symbol(copy.variable), name, value);
         }
         self.instantiate_functions(top);

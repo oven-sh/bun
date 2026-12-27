@@ -1,25 +1,33 @@
 use super::super::emit::operand_needs_parentheses;
+use super::super::tree::Side;
 use super::*;
-
-const COMPARE: u8 = 8;
+use crate::js::utils::operators::Precedence;
 
 #[inline]
-fn precedence(token: T) -> u8 {
-    match token {
-        T::QuestionQuestion => 1,
-        T::BarBar => 2,
-        T::AmpAmp => 3,
-        T::Bar => 4,
-        T::Caret => 5,
-        T::Amp => 6,
-        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => 7,
-        T::Lt | T::Gt | T::LtEq | T::GtEq | T::In | T::Instanceof | T::As | T::Satisfies => COMPARE,
-        T::Shl | T::Shr | T::UShr => 9,
-        T::Plus | T::Minus => 10,
-        T::Star | T::Slash | T::Percent => 11,
-        T::StarStar => 12,
-        _ => 0,
-    }
+fn precedence(token: T) -> Option<Precedence> {
+    Some(match token {
+        T::QuestionQuestion => Precedence::NullishCoalescing,
+        T::BarBar => Precedence::LogicalOr,
+        T::AmpAmp => Precedence::LogicalAnd,
+        T::Bar => Precedence::BitwiseOr,
+        T::Caret => Precedence::BitwiseXor,
+        T::Amp => Precedence::BitwiseAnd,
+        T::EqEq | T::BangEq | T::EqEqEq | T::BangEqEq => Precedence::Equals,
+        T::Lt | T::Gt | T::LtEq | T::GtEq | T::In | T::Instanceof | T::As | T::Satisfies => {
+            Precedence::Compare
+        }
+        T::Shl | T::Shr | T::UShr => Precedence::Shift,
+        T::Plus | T::Minus => Precedence::Add,
+        T::Star | T::Slash | T::Percent => Precedence::Multiply,
+        T::StarStar => Precedence::Exponentiation,
+        _ => return None,
+    })
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum MetaProperty {
+    ImportMeta,
+    NewTarget,
 }
 
 /// Whose parameters are being parsed.
@@ -83,7 +91,7 @@ impl Parser<'_> {
         }
         self.enter()?;
         let e = self.postfix(start, e)?;
-        let e = self.binary_rest(start, e, 0)?;
+        let e = self.binary_rest(start, e, Precedence::Comma)?;
         let e = self.assignment_rest(start, e)?;
         self.leave();
         Some(e)
@@ -99,7 +107,7 @@ impl Parser<'_> {
         let e = match arrow {
             Some(arrow) => arrow,
             None => {
-                let left = self.binary(0)?;
+                let left = self.binary(Precedence::Comma)?;
                 self.assignment_rest(start, left)?
             }
         };
@@ -234,12 +242,14 @@ impl Parser<'_> {
         self.to_target(id)
     }
 
-    fn binary(&mut self, min: u8) -> P {
+    fn binary(&mut self, min: Precedence) -> P {
         let start = self.start();
         let left = match self.token() {
             T::PrivateName => {
                 let name = self.private_name_use()?;
-                require(self.token() == T::In && min < COMPARE && !self.has(ctx::NO_IN))?;
+                require(
+                    self.token() == T::In && min < Precedence::Compare && !self.has(ctx::NO_IN),
+                )?;
                 name
             }
             _ => self.unary()?,
@@ -247,15 +257,17 @@ impl Parser<'_> {
         self.binary_rest(start, left, min)
     }
 
-    fn binary_rest(&mut self, start: u32, mut left: Id, min: u8) -> P {
+    fn binary_rest(&mut self, start: u32, mut left: Id, min: Precedence) -> P {
         let mut count = 0;
         loop {
             if self.token() == T::Gt {
                 self.lx.rescan_greater_than();
             }
             let op = self.token();
-            let level = precedence(op);
-            if level <= min && (level == 0 || op != T::StarStar) {
+            let Some(level) = precedence(op) else {
+                return Some(left);
+            };
+            if level <= min && op != T::StarStar {
                 return Some(left);
             }
             self.add_link(&mut count)?;
@@ -288,18 +300,21 @@ impl Parser<'_> {
             self.enter()?;
             let right = self.binary(level)?;
             self.leave();
-            let gets_parentheses = |node: &Node, is_right: bool| match node.kind {
-                K::Binary | K::Logical => operand_needs_parentheses(op, node.op, is_right),
+            let gets_parentheses = |node: &Node, side: Side| match node.kind {
+                K::Binary | K::Logical => operand_needs_parentheses(op, node.op, side),
                 K::As | K::Satisfies | K::Await => true,
-                K::Unary => !is_right && matches!(op, T::In | T::Instanceof),
+                K::Unary => side == Side::Left && matches!(op, T::In | T::Instanceof),
                 _ => false,
             };
             self.odd_if(
-                gets_parentheses(self.node(left), false)
-                    || gets_parentheses(self.node(right), true)
+                gets_parentheses(self.node(left), Side::Left)
+                    || gets_parentheses(self.node(right), Side::Right)
                     || op == T::StarStar,
             );
-            let kind = if level <= 3 { K::Logical } else { K::Binary };
+            let kind = match level <= Precedence::LogicalAnd {
+                true => K::Logical,
+                false => K::Binary,
+            };
             if op == T::QuestionQuestion {
                 let is_mixed = |node: &Node| {
                     node.kind == K::Logical && node.op != op && !node.has(flag::PARENS)
@@ -698,7 +713,7 @@ impl Parser<'_> {
             }
             T::Class => self.class(start, 0),
             T::New => self.new_expression(start),
-            T::Lt if self.language.has_jsx => self.jsx_expression(),
+            T::Lt if self.language.has_jsx() => self.jsx_expression(),
             T::Super => {
                 let id = self.leaf(K::Super);
                 let is_allowed = match self.token() {
@@ -733,22 +748,26 @@ impl Parser<'_> {
         Some(e)
     }
 
-    fn meta_property(&mut self, start: u32, name: &[u8]) -> P {
+    fn meta_property(&mut self, start: u32, meta: MetaProperty) -> P {
+        let (name, len) = match meta {
+            MetaProperty::ImportMeta => ("meta", "import.meta".len()),
+            MetaProperty::NewTarget => ("target", "new.target".len()),
+        };
         require(self.eat_between(Gap::None, T::Dot, Gap::None))?;
-        require(self.slice((self.start(), self.lx.at.end)) == name)?;
+        require(self.slice((self.start(), self.lx.at.end)) == name.as_bytes())?;
         self.next();
-        self.is_module_without_module_syntax |= !self.has_module_syntax && name == b"meta";
+        self.is_module_without_module_syntax |=
+            !self.has_module_syntax && meta == MetaProperty::ImportMeta;
         let id = self.add1(K::Meta, start, NONE);
-        let len = self.node(id).end - start;
-        require(matches!((name, len), (b"meta", 11) | (b"target", 10)))?;
+        require((self.node(id).end - start) as usize == len)?;
         Some(id)
     }
 
     fn import_expression(&mut self, start: u32) -> P {
         self.next();
         if self.token() != T::OpenParen {
-            require(self.language.allows_module_syntax)?;
-            return self.meta_property(start, b"meta");
+            require(self.language.allows_module_syntax())?;
+            return self.meta_property(start, MetaProperty::ImportMeta);
         }
         let args = self.arguments()?;
         let list = self.tree.list(args);
@@ -767,7 +786,7 @@ impl Parser<'_> {
         self.pass_keyword();
         if self.token() == T::Dot {
             require(self.has(ctx::NEW_TARGET))?;
-            return self.meta_property(start, b"target");
+            return self.meta_property(start, MetaProperty::NewTarget);
         }
         require(!matches!(self.token(), T::Import | T::Super | T::Lt))?;
         self.enter()?;
@@ -1004,7 +1023,7 @@ impl Parser<'_> {
                 let param = self.node(only);
                 !param.has(flag::REST | flag::OPTIONAL)
                     && self.kind(param.a) != K::This
-                    && (param.c == NONE || !self.language.is_typescript)
+                    && (param.c == NONE || !self.language.is_typescript())
                     && node.b == NONE
                     && node.c == NONE
             }
@@ -1118,7 +1137,7 @@ impl Parser<'_> {
             decorators = self.decorators()?;
             require(self.token() != T::This)?;
         }
-        if owner == Owner::Constructor && self.language.is_typescript {
+        if owner == Owner::Constructor && self.language.is_typescript() {
             flags = self.modifiers()?;
             self.odd_if(flags != 0);
             require(flags & !(flag::ACCESSIBILITY | flag::READONLY | flag::OVERRIDE) == 0)?;
@@ -1275,14 +1294,14 @@ impl Parser<'_> {
                         || !self.has(ctx::BEFORE_COLON)
                         || (head.0 == NONE && self.can_only_be_parameters(head.1)),
                 )?;
-                if self.style.avoids_arrow_parentheses && self.node(head.1).len == 1 {
+                if self.style.arrow_parentheses.is_as_needed() && self.node(head.1).len == 1 {
                     self.odd_if(self.tree.can_avoid_parentheses(head));
                 }
                 self.odd_if(self.kind(head.2) == K::FnType);
                 self.arrow_body(start, flags, head).map(Some)
             }
             _ => {
-                require(!is_generic || !self.language.has_jsx)?;
+                require(!is_generic || !self.language.has_jsx())?;
                 require(head.is_none() || self.token() != T::OpenBrace)?;
                 self.rewind(&snapshot);
                 self.unsure_if(flags != 0);
@@ -1303,10 +1322,10 @@ impl Parser<'_> {
 
     fn can_be_type_parameters_of_arrow(&mut self) -> P<bool> {
         let language = self.language;
-        if !language.is_typescript {
+        if !language.is_typescript() {
             return Some(false);
         }
-        if !language.has_jsx && !language.reserves_angle_brackets {
+        if !language.has_jsx() && !language.reserves_angle_brackets() {
             return Some(true);
         }
         self.look_ahead(|p| {
@@ -1336,7 +1355,7 @@ impl Parser<'_> {
         self.push(param);
         let params = self.add(K::Params, T::Ident, 0, node.start, [NONE; 4]);
         self.take_list(params, base)?;
-        self.odd_if(!self.style.avoids_arrow_parentheses);
+        self.odd_if(self.style.arrow_parentheses == ArrowParentheses::Always);
         self.arrow_body(start, flags, (NONE, params, NONE))
     }
 
@@ -1361,7 +1380,7 @@ impl Parser<'_> {
                             | T::Eof
                     ) || (self.newline_before()
                         && self.token().is_word()
-                        && precedence(self.token()) == 0),
+                        && precedence(self.token()).is_none()),
                 )?;
                 body
             }

@@ -1,6 +1,6 @@
 use crate::{ThreadCaches, for_each_parallel_while, region_pool};
-use bun_threading::Guarded;
 use bun_threading::thread_pool::{Batch, Node, Task};
+use bun_threading::{Guarded, WorkPool};
 use core::ffi::c_void;
 
 pub fn drop_thread_caches(caches: &ThreadCaches) {
@@ -69,6 +69,10 @@ pub unsafe extern "C" fn run_on_region_thread(
     }));
     // SAFETY: the first field of the box above, which `call` takes back.
     region_pool().schedule(unsafe { Batch::from(call.cast::<Task>()) });
+}
+
+pub fn drop_on_region_thread<T: Send + 'static>(value: T) {
+    WorkPool::go_in(region_pool(), value, drop);
 }
 
 pub fn wake_idle_region_threads() {
@@ -640,6 +644,147 @@ mod tests {
             || ARRIVED.load(Ordering::SeqCst) == 8,
             "a task has no thread",
         );
+    }
+
+    /// If a task is left in a queue while threads sleep, the next task brings a thread that takes it too. So here the
+    /// tasks of a round wait for each other, and none comes after them.
+    fn run_tasks_that_wait_for_each_other(pool: bun_threading::ThreadPool) {
+        const ROUNDS: usize = 1_000;
+        let pool: &'static bun_threading::ThreadPool = Box::leak(Box::new(pool));
+        let mut random = Random(0x9E37_79B9_7F4A_7C15);
+        for round in 0..ROUNDS {
+            let count = 2 + random.below(pool.max_threads() - 1);
+            let arrived = std::sync::Arc::new(AtomicUsize::new(0));
+            let all_have_arrived = {
+                let arrived = std::sync::Arc::clone(&arrived);
+                move || arrived.load(Ordering::SeqCst) == count
+            };
+            let meet = {
+                let all_have_arrived = all_have_arrived.clone();
+                move || {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    wait_until(&all_have_arrived, "a task has no thread");
+                }
+            };
+            if random.below(2) == 0 {
+                for _ in 0..count {
+                    schedule_on(pool, meet.clone());
+                }
+            } else {
+                schedule_on(pool, move || {
+                    for _ in 1..count {
+                        pool.schedule_inside_thread_pool(task_that_calls(meet.clone()));
+                    }
+                    meet();
+                });
+            }
+            wait_until(
+                &all_have_arrived,
+                &format!("a task of round {round} has no thread"),
+            );
+            // The threads may still look for work, fall asleep or sleep when the next round begins.
+            for _ in 0..random.below(2_000) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % limit
+        }
+    }
+
+    /// Lets three threads go one by one, so that the second one takes a notification that stands for two tasks, and the
+    /// third one has found nothing and isn't idle yet.
+    #[test]
+    fn thread_that_takes_a_notification_passes_it_on_while_a_task_waits() {
+        static THREADS_AT_GATE: AtomicUsize = AtomicUsize::new(0);
+        static THREADS_LET_THROUGH: AtomicUsize = AtomicUsize::new(0);
+        static RUNNING_TASKS: AtomicUsize = AtomicUsize::new(0);
+        fn wait_at_gate() {
+            let place = THREADS_AT_GATE.fetch_add(1, Ordering::SeqCst);
+            wait_until(
+                || place < THREADS_LET_THROUGH.load(Ordering::SeqCst),
+                "the gate stayed closed",
+            );
+        }
+        fn wait_for_running_tasks(count: usize) {
+            wait_until(
+                || RUNNING_TASKS.load(Ordering::SeqCst) == count,
+                "a task has no thread",
+            );
+        }
+        fn run_until_all_tasks_run() {
+            RUNNING_TASKS.fetch_add(1, Ordering::SeqCst);
+            wait_for_running_tasks(3);
+        }
+
+        set_up_output();
+        let config = bun_threading::thread_pool::Config {
+            max_threads: 3,
+            ..Default::default()
+        };
+        let pool = bun_threading::ThreadPool::init(config).named("Test");
+        let pool: &'static bun_threading::ThreadPool =
+            Box::leak(Box::new(pool.with_pause_before_wait(wait_at_gate)));
+        pool.warm(3);
+        wait_until(
+            || THREADS_AT_GATE.load(Ordering::SeqCst) == 3,
+            "a thread never started",
+        );
+
+        schedule_on(pool, || {
+            pool.schedule_inside_thread_pool(task_that_calls(run_until_all_tasks_run));
+            run_until_all_tasks_run();
+        });
+        THREADS_LET_THROUGH.store(1, Ordering::SeqCst);
+        wait_for_running_tasks(1);
+
+        schedule_on(pool, run_until_all_tasks_run);
+        THREADS_LET_THROUGH.store(2, Ordering::SeqCst);
+        wait_for_running_tasks(2);
+
+        THREADS_LET_THROUGH.store(3, Ordering::SeqCst);
+        wait_for_running_tasks(3);
+        THREADS_LET_THROUGH.store(usize::MAX, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn tasks_that_wait_for_each_other_all_get_threads() {
+        std::thread_local! {
+            static PAUSES: std::cell::RefCell<Random> =
+                const { std::cell::RefCell::new(Random(0x2545_F491_4F6C_DD1D)) };
+        }
+        fn pause() {
+            let nanoseconds = PAUSES.with_borrow_mut(|random| match random.below(4) {
+                0 => random.below(20_000),
+                _ => 0,
+            });
+            let end =
+                std::time::Instant::now() + std::time::Duration::from_nanos(nanoseconds as u64);
+            while std::time::Instant::now() < end {
+                std::hint::spin_loop();
+            }
+        }
+
+        set_up_output();
+        let pool = || {
+            let config = bun_threading::thread_pool::Config {
+                max_threads: 4,
+                ..Default::default()
+            };
+            bun_threading::ThreadPool::init(config)
+                .named("Test")
+                .with_pause_before_wait(pause)
+        };
+        run_tasks_that_wait_for_each_other(pool());
+        run_tasks_that_wait_for_each_other(pool().without_spare_threads());
     }
 
     #[test]

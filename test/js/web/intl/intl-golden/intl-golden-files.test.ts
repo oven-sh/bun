@@ -1,6 +1,7 @@
 // See intl-golden.test.ts. These cases replace or add data with ICU_DATA.
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { canObserveIn, differencesFrom, fewerIfDebug, hasVersion, loadCases, observeIn } from "./observe";
 
@@ -24,5 +25,27 @@ describe.skipIf(!hasVersion).concurrent("with files", () => {
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout.trim()).toBe("31. Dezember 1969");
     expect(exitCode).toBe(0);
+  });
+
+  test("time zone data with a name that has no canonical form", async () => {
+    const data = readFileSync(join(import.meta.dir, "zone-files/zoneinfo64.res"));
+    data.write("AA", data.indexOf("US/Central", 0, "utf16le"), "utf16le");
+    using dir = tempDir("intl-golden", { "zoneinfo64.res": data });
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `console.log(Intl.DateTimeFormat().resolvedOptions().timeZone);
+         try { Intl.DateTimeFormat("en", { timeZone: "US/Central" }); } catch (error) { console.log(error.name); }`,
+      ],
+      env: { ...bunEnv, TZ: "Asia/Seoul", ICU_TIMEZONE_FILES_DIR: String(dir) },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim().split(/\r?\n/), stderr, exitCode }).toEqual({
+      stdout: ["Asia/Seoul", "RangeError"],
+      stderr: "",
+      exitCode: 0,
+    });
   });
 });

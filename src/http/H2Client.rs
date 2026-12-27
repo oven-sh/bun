@@ -6,7 +6,7 @@
 //! SETTINGS — and a map of active `Stream`s, each bound to one `HTTPClient`.
 //! Response frames are parsed into per-stream buffers and then handed to the
 //! same `Response` / `handleResponseBody` machinery the HTTP/1.1
-//! path uses, so redirects, decompression and the result callback are shared.
+//! path uses, so redirects, decompression and result delivery are shared.
 
 use core::sync::atomic::AtomicI32;
 

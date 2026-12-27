@@ -35,7 +35,7 @@ fn report_invalid_value<'a>(at: Expr<'a>, value: &[u8], cx: &Cx<'a, ValidTypeof>
             None => "typeof never returns this string.".to_owned(),
         })
     });
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         report.help_with(|| match best_match(value, &VALID_TYPES, 2) {
             Some(suggestion) => format!("Did you mean `\"{suggestion}\"`?"),
             None => String::new(),
@@ -91,7 +91,7 @@ impl Rule for ValidTypeof {
             | ExprKind::Null
             | ExprKind::Regex(_)
                 // oxlint treats them like any other expression.
-                if !cx.language().is_oxlint =>
+                if !cx.language().is_oxlint() =>
             {
                 cx.report(sibling, INVALID_VALUE).hint("typeof always returns a string.");
             }
@@ -99,7 +99,7 @@ impl Rule for ValidTypeof {
                 let message = if self.require_string_literals { NOT_STRING } else { INVALID_VALUE };
                 let report = cx.report(sibling, message).hint("typeof returns the string \"undefined\".");
                 // ESLint's suggestion is a fix in oxlint.
-                if cx.language().is_oxlint {
+                if cx.language().is_oxlint() {
                     report
                         .help("Use `\"undefined\"` instead of `undefined`.")
                         .fix(|fixer| fixer.replace(sibling, "\"undefined\""));

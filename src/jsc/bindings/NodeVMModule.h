@@ -11,13 +11,15 @@ class NodeVMSourceTextModule;
 
 class NodeVMModuleRequest final {
 public:
-    NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes = {});
+    NodeVMModuleRequest(WTF::String specifier, WTF::HashMap<WTF::String, WTF::String> importAttributes = {}, JSC::ModulePhase phase = JSC::ModulePhase::Evaluation);
 
+    // [specifier, attributes, phase name]
     JSArray* toJS(JSGlobalObject* globalObject) const;
 
 private:
     WTF::String m_specifier;
     WTF::HashMap<WTF::String, WTF::String> m_importAttributes;
+    JSC::ModulePhase m_phase;
 };
 
 class NodeVMModule : public JSC::JSDestructibleObject {
@@ -36,9 +38,10 @@ public:
     static NodeVMModule* create(JSC::VM& vm, JSC::JSGlobalObject* globalObject, ArgList args);
 
     const WTF::String& identifier() const { return m_identifier; }
-    // The context's own module loader (its global object's), or `globalObject`'s without a context: the
-    // loader this module's record is created against.
-    JSC::JSModuleLoader* moduleLoader(JSC::JSGlobalObject*);
+    // The vm.Module that this is the native module of.
+    JSValue moduleWrapper() const { return m_moduleWrapper.get(); }
+    // The context's global object, or `globalObject` without a context. This module's record is created against its loader.
+    JSC::JSGlobalObject* moduleRealm(JSC::JSGlobalObject*);
 
     Status status() const { return m_status; }
     void status(Status value) { m_status = value; }

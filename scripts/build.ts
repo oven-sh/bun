@@ -450,7 +450,6 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   pgoUse: "string",
   asan: "boolean",
   assertions: "boolean",
-  logs: "boolean",
   baseline: "boolean",
   canary: "boolean",
   staticSqlite: "boolean",
@@ -677,7 +676,7 @@ Options:
                                     from a non-Windows host)
   --<field>=<value>       Override a config field. Boolean fields take
                           on/off/true/false/yes/no/1/0.
-                          Fields: asan, lto, relr, assertions, logs, baseline,
+                          Fields: asan, lto, relr, assertions, baseline,
                                   canary, valgrind, hardened, requireMdwe,
                                   lockEnvironment, guardedPages, hardenedMalloc,
                                   executeOnlyStart,

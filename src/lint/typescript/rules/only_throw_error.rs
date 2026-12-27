@@ -134,7 +134,7 @@ impl OnlyThrowError {
         let StmtKind::Throw(node) = statement.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !is_oxlint && self.allow_rethrowing && is_rethrown_error(node) {
             return;
         }

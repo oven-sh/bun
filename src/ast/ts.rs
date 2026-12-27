@@ -125,7 +125,6 @@ pub enum Data {
     /// "namespace ns { export let it }"
     Property,
     /// "namespace ns { export namespace it {} }"
-    // LIFETIMES.tsv: ARENA — assigned from ts_namespace.exported_members (parser-arena alloc)
     Namespace(crate::nodes::StoreRef<TSNamespaceMemberMap>),
     /// "enum ns { it }"
     EnumNumber(f64),

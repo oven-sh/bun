@@ -230,7 +230,7 @@ mod tests {
     use bun_sema::erasure::find_type_ranges_beside;
     use bun_sema::import_sites::AutomaticJsx;
     use bun_sema::session::Session;
-    use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+    use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
     use super::*;
 
@@ -242,7 +242,7 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };

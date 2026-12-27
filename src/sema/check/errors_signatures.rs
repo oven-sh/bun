@@ -10,6 +10,12 @@
 use super::*;
 use crate::bind::{FnOwner, MemberOwner};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TypeParameterOwner {
+    ClassOrInterface,
+    TypeAlias,
+}
+
 impl Checker<'_, '_> {
     // ───────────────────────────── type parameters ─────────────────────────────
 
@@ -59,7 +65,7 @@ impl Checker<'_, '_> {
         file: FileId,
         symbol: crate::bind::SymbolId,
         params: Span<TypeParamId>,
-        is_alias: bool,
+        owner: TypeParameterOwner,
     ) {
         let (hir, bound) = (self.hir(file), self.bound(file));
         let is_annotated = |tp: TypeParamId| hir[tp].flags.intersects(Flags::IN | Flags::OUT);
@@ -74,10 +80,9 @@ impl Checker<'_, '_> {
         let sym = self.files().sym(file, symbol);
         let declared = self.declared_type(sym);
         // A reference to a class or an interface lists the outer type parameters first.
-        let all = if is_alias {
-            self.type_params_of_symbol(sym)
-        } else {
-            self.all_type_params_of_symbol(sym)
+        let all = match owner {
+            TypeParameterOwner::TypeAlias => self.type_params_of_symbol(sym),
+            TypeParameterOwner::ClassOrInterface => self.all_type_params_of_symbol(sym),
         };
         for tp in params.iter() {
             let decl = &hir[tp];
@@ -94,7 +99,7 @@ impl Checker<'_, '_> {
             }
             let start = decl.start;
             // `ObjectFlagsAnonymous | ObjectFlagsMapped`
-            if is_alias
+            if owner == TypeParameterOwner::TypeAlias
                 && !matches!(
                     self.data(declared),
                     TypeData::Anon { .. } | TypeData::Fns { .. } | TypeData::Synth(_)

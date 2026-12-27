@@ -32,7 +32,7 @@ fn is_less_than_length_expression<'a>(test: Expr<'a>, name: Name<'a>) -> Option<
     let object = match right.kind() {
         ExprKind::Dot { obj, name, .. } if name.name().is("length") => obj,
         // oxlint also accepts `a["length"]`, but not `a[length]`.
-        ExprKind::Index { obj, index, .. } if test.file().language().is_oxlint => {
+        ExprKind::Index { obj, index, .. } if test.file().language().is_oxlint() => {
             match index.kind() {
                 ExprKind::String(key) if key.is("length") => obj,
                 ExprKind::Template(key) if key.as_static().is_some_and(|it| it.is("length")) => obj,
@@ -84,39 +84,49 @@ enum ParentKind {
     Assignment,
     /// `ArrayAssignmentTarget`, `ObjectAssignmentTarget`
     Pattern,
+    /// A default, a rest element or a property of a pattern, with the node as its target.
+    TargetWrapper,
     Member,
     Other,
 }
 
-/// Returns the kind of `at`'s oxc parent, the parent itself, and whether `at` is assigned to there. `at` is an
-/// expression or a property of a pattern.
-fn oxc_parent(at: Node<'_>) -> Option<(ParentKind, Node<'_>, bool)> {
+impl ParentKind {
+    /// True if the node is assigned to there.
+    fn assigns(self) -> bool {
+        match self {
+            ParentKind::Update | ParentKind::Assignment | ParentKind::Pattern | ParentKind::TargetWrapper => true,
+            ParentKind::Delete | ParentKind::Member | ParentKind::Other => false,
+        }
+    }
+}
+
+/// Returns the kind of `at`'s oxc parent, and the parent itself. `at` is an expression or a property of a pattern.
+fn oxc_parent(at: Node<'_>) -> Option<(ParentKind, Node<'_>)> {
     let is_pattern = |it: Node| matches!(it, Node::Expr(it) if it.is_assignment_target());
     let parent = at.parent();
     Some(match (at, parent) {
         (Node::Expr(e), Node::Expr(parent_expr)) => match parent_expr.kind() {
             ExprKind::Unary {
                 op: UnOp::Delete, ..
-            } => (ParentKind::Delete, parent, false),
+            } => (ParentKind::Delete, parent),
             ExprKind::Unary {
                 op: UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec,
                 ..
-            } => (ParentKind::Update, parent, true),
-            ExprKind::Assign { target, .. } if target == e && !is_pattern(parent) => {
-                (ParentKind::Assignment, parent, true)
-            }
-            ExprKind::Assign { target, .. } => (ParentKind::Other, parent, target == e),
-            ExprKind::Array(_) if is_pattern(parent) => (ParentKind::Pattern, parent, true),
-            ExprKind::Spread(_) => (ParentKind::Other, parent, is_pattern(parent)),
-            ExprKind::Dot { .. } | ExprKind::Index { .. } => (ParentKind::Member, parent, false),
-            _ => (ParentKind::Other, parent, false),
+            } => (ParentKind::Update, parent),
+            ExprKind::Assign { target, .. } if target == e && !is_pattern(parent) => (ParentKind::Assignment, parent),
+            ExprKind::Assign { target, .. } if target == e => (ParentKind::TargetWrapper, parent),
+            ExprKind::Array(_) if is_pattern(parent) => (ParentKind::Pattern, parent),
+            ExprKind::Spread(_) if is_pattern(parent) => (ParentKind::TargetWrapper, parent),
+            ExprKind::Dot { .. } | ExprKind::Index { .. } => (ParentKind::Member, parent),
+            _ => (ParentKind::Other, parent),
         },
         (Node::Expr(e), Node::Prop(prop)) if is_pattern(prop.parent()) => match prop.kind() {
             // In oxc a shorthand property and its default are one node.
-            PropKind::Shorthand => (ParentKind::Pattern, prop.parent(), true),
-            _ => (ParentKind::Other, parent, prop.value() == Some(e)),
+            PropKind::Shorthand => (ParentKind::Pattern, prop.parent()),
+            _ if prop.value() == Some(e) => (ParentKind::TargetWrapper, parent),
+            _ => (ParentKind::Other, parent),
         },
-        (Node::Prop(_), _) => (ParentKind::Pattern, parent, true),
+        (Node::Prop(_), _) => (ParentKind::Pattern, parent),
         _ => return None,
     })
 }
@@ -127,17 +137,17 @@ fn oxlint_is_assignee(member: Expr) -> bool {
     let mut ancestor_kinds = [ParentKind::Other; 2];
     let (mut at, mut parentheses) = (Node::Expr(member), 0);
     for it in &mut ancestor_kinds {
-        let Some((kind, parent, is_assigned_to)) = oxc_parent(at) else {
+        let Some((kind, parent)) = oxc_parent(at) else {
             break;
         };
-        if !is_assigned_to && matches!(at, Node::Expr(e) if e.parens().len() > parentheses) {
+        if !kind.assigns() && matches!(at, Node::Expr(e) if e.parens().len() > parentheses) {
             parentheses += 1;
             continue;
         }
         (*it, at, parentheses) = (kind, parent, 0);
     }
     let [first, second] = ancestor_kinds;
-    !matches!(first, ParentKind::Member | ParentKind::Other)
+    !matches!(first, ParentKind::Member | ParentKind::Other | ParentKind::TargetWrapper)
         || second == ParentKind::Pattern && first != ParentKind::Member
 }
 
@@ -174,7 +184,7 @@ fn is_index_only_used_with_array<'a>(
     array: Expr<'a>,
 ) -> bool {
     let (body, array_text) = (body.span(), array.text());
-    let is_oxlint = array.file().language().is_oxlint;
+    let tool = array.file().language().tool();
     index_var.references().all(|reference| {
         if !body.contains(reference.span()) {
             return true;
@@ -187,9 +197,9 @@ fn is_index_only_used_with_array<'a>(
         };
         matches!(node.kind(), ExprKind::Index { obj, index, .. }
             if index == id && obj.tag() != ExprTag::This && obj.text() == array_text)
-            && match is_oxlint {
-                true => !id.is_parenthesized() && !oxlint_is_assignee(node),
-                false => !ts_utils::is_assignee(node),
+            && match tool {
+                Tool::Oxlint => !id.is_parenthesized() && !oxlint_is_assignee(node),
+                Tool::Eslint => !ts_utils::is_assignee(node),
             }
     })
 }
@@ -233,7 +243,7 @@ impl Rule for PreferForOf {
         let Some(array) = is_less_than_length_expression(test, index_name) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if !is_increment(update, index_name) {
             return;
         }

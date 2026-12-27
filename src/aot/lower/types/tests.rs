@@ -343,7 +343,7 @@ fn look_at_files<R: Send>(
     look: &(dyn Fn(&mut FileLowering<'_, '_, '_, '_>) -> R + Sync),
 ) -> Vec<R> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
-        let bound = build.bind_modules(loaded).expect("the modules are bound");
+        let bound = build.bind_modules(loaded);
         let project = loaded.project(ProjectId::Application);
         let compiled_files = project.loaded.files().compiled_files();
         let roles = decide_roles(

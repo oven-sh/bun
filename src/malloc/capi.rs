@@ -32,7 +32,7 @@ pub mod inlined {
     /// `slowly` takes over wherever the fast path does not apply.
     #[inline(always)]
     pub fn malloc_or_else(size: usize, slowly: fn(usize) -> *mut c_void) -> *mut c_void {
-        block::allocate_if_quick(size).unwrap_or_else(|| {
+        block::allocate_if_quick::<false>(None, size, 1).unwrap_or_else(|| {
             core::hint::cold_path();
             slowly(size)
         })
@@ -265,11 +265,11 @@ pub extern "C" fn mi_heap_new_in_arena(arena: Option<&'static Arena>) -> Option<
 #[cfg_attr(mordant, allow(unused_pub))] // Only that build calls them.
 mod domains {
     use super::*;
-    use crate::domain;
+    use crate::domain::{self, HeapKind};
 
-    fn new(domain: usize, is_typed: bool) -> Option<&'static Heap> {
+    fn new(domain: usize, kind: HeapKind) -> Option<&'static Heap> {
         let heap = domain::ENABLED.then(|| Heap::new(None))??;
-        if domain::enter(heap, domain, is_typed).is_none() {
+        if domain::enter(heap, domain, kind).is_none() {
             // SAFETY: nobody else has it.
             unsafe { heap.destroy() };
             return None;
@@ -280,14 +280,14 @@ mod domains {
     /// A block of the heap is never at an address where one of another domain was. `None` where there is no such domain.
     #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_heap_new_in_domain(domain: usize) -> Option<&'static Heap> {
-        new(domain, false)
+        new(domain, HeapKind::Ordinary)
     }
 
     /// Like `mi_heap_new_in_domain`. Nor is it where a block of another heap or another size class was. Has no blocks
     /// that are aligned to more than 64 KiB, and cannot be destroyed.
     #[cfg_attr(bun_hardened_malloc, unsafe(no_mangle))]
     pub extern "C" fn mi_heap_new_typed(domain: usize) -> Option<&'static Heap> {
-        new(domain, true)
+        new(domain, HeapKind::Typed)
     }
 
     /// For a heap that lives as long as the process. Returns whether that makes it quicker to find.
@@ -458,6 +458,7 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         is_pinned,
         is_zero,
         is_exclusive,
+        has_objects: false,
         sparse_in: None,
     };
     // SAFETY: caller contract.

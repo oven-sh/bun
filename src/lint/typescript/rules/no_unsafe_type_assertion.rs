@@ -48,7 +48,7 @@ impl NoUnsafeTypeAssertion {
         let expression_type = expression.ty();
         let asserted_type = type_annotation.ty();
         // oxlint points at the expression: `<A>b`.
-        let report_span = if cx.language().is_oxlint { expression.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { expression.outer_span() } else { node.span() };
         // `as A`, `<A>`
         let (operand, annotation) = (expression.outer_span(), type_annotation.outer_span());
         let assertion = match node.span().start < operand.start {

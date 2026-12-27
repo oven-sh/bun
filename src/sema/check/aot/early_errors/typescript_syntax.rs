@@ -5,9 +5,17 @@ use crate::check::spans::{line_end, skip_trivia};
 use crate::check::*;
 use smallvec::SmallVec;
 
+/// What a signature without a body is written in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SignatureOwner {
+    Class,
+    Type,
+    Code,
+}
+
 impl Checker<'_, '_> {
     pub(super) fn check_typescript_syntax_early_errors(&mut self, file: FileId) {
-        if self.hir(file).is_js {
+        if self.hir(file).is_js() {
             return;
         }
         self.check_parameter_early_errors(file);
@@ -99,9 +107,15 @@ impl Checker<'_, '_> {
             if has_body_node(function) || function.kind == FnKind::IndexSignature {
                 continue;
             }
-            let owner = bound.fns[index].owner;
-            let is_in_class = matches!(owner, FnOwner::Member(m) if matches!(bound.member_owner[m.idx()], MemberOwner::Class(_)));
-            let is_in_type = matches!(owner, FnOwner::Type(_) | FnOwner::Member(_)) && !is_in_class;
+            let owner = match bound.fns[index].owner {
+                FnOwner::Member(m)
+                    if matches!(bound.member_owner[m.idx()], MemberOwner::Class(_)) =>
+                {
+                    SignatureOwner::Class
+                }
+                FnOwner::Member(_) | FnOwner::Type(_) => SignatureOwner::Type,
+                FnOwner::Expr(_) | FnOwner::Stmt(_) | FnOwner::None => SignatureOwner::Code,
+            };
             let last = function.params.len().saturating_sub(1);
             for (place, p) in function.params.iter().enumerate() {
                 let parameter = &hir[p];
@@ -110,20 +124,22 @@ impl Checker<'_, '_> {
                 let has_keyword = modifiers
                     .clone()
                     .any(|it| matches!(it, ModifierKind::Keyword(_)));
-                let code = if has_keyword && (is_in_type || function.kind != FnKind::Constructor) {
+                let code = if has_keyword
+                    && (owner == SignatureOwner::Type || function.kind != FnKind::Constructor)
+                {
                     2369
-                } else if !is_in_class
+                } else if owner != SignatureOwner::Class
                     && modifiers.any(|it| matches!(it, ModifierKind::Decorator(_)))
                 {
                     1206
                 } else if parameter.default.is_some() && is_rest {
                     1048
-                } else if parameter.default.is_some() && is_in_type {
+                } else if parameter.default.is_some() && owner == SignatureOwner::Type {
                     match parameter.flags.contains(Flags::OPTIONAL) {
                         true => 1015,
                         false => 2371,
                     }
-                } else if is_rest && place != last && !is_in_type {
+                } else if is_rest && place != last && owner != SignatureOwner::Type {
                     1014
                 } else {
                     continue;
@@ -141,14 +157,11 @@ impl Checker<'_, '_> {
             return;
         }
         for (index, node) in hir.types.iter().enumerate() {
-            let TypeNodeKind::JSDoc {
-                kind, is_postfix, ..
-            } = node.kind
-            else {
+            let TypeNodeKind::JSDoc { kind, fixity, .. } = node.kind else {
                 continue;
             };
             let ty = TypeNodeId(index as u32);
-            let is_read_over = is_postfix
+            let is_read_over = fixity == Fixity::Postfix
                 && (kind != JSDocTypeKind::Nullable
                     || hir.tuple_elems.iter().any(|element| element.written == ty));
             if !is_read_over {
@@ -215,7 +228,7 @@ impl Checker<'_, '_> {
         let index = self.exprs_by_kind(file);
         for &this in index.of(ExprTag::This) {
             let node = hir.node(this);
-            let code = match hir.kind(hir.get_this_container(node, false, false)) {
+            let code = match hir.kind(hir.get_this_container(node)) {
                 Kind::ModuleDeclaration => 2331,
                 Kind::EnumDeclaration => 2332,
                 _ => continue,

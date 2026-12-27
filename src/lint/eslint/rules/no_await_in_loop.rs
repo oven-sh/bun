@@ -30,7 +30,7 @@ fn is_looped<'a>(node: Node<'a>, parent: Node<'a>) -> bool {
     }
     // oxlint only recognizes a body that's a block or an expression, and misses a test that's a member access or is
     // wrapped in a type.
-    let is_oxlint = parent.file().language().is_oxlint;
+    let is_oxlint = parent.file().language().is_oxlint();
     let is_known = |e: Expr<'a>| {
         let tags = [
             ExprTag::Dot,
@@ -70,10 +70,12 @@ impl NoAwaitInLoop {
         if is_in_loop == Some(true) {
             let whole = await_node.span();
             // oxlint reports at the keyword, which it assumes is four bytes after the start of a `for`.
-            let report_span = match (cx.language().is_oxlint, await_node) {
-                (false, _) => whole,
-                (true, Node::Stmt(it)) if it.tag() == StmtTag::ForOf => Span::new(whole.start + 4, whole.start + 9),
-                (true, _) => Span::new(whole.start, whole.start + 5),
+            let report_span = match (cx.language().tool(), await_node) {
+                (Tool::Eslint, _) => whole,
+                (Tool::Oxlint, Node::Stmt(it)) if it.tag() == StmtTag::ForOf => {
+                    Span::new(whole.start + 4, whole.start + 9)
+                }
+                (Tool::Oxlint, _) => Span::new(whole.start, whole.start + 5),
             };
             cx.report(report_span, UNEXPECTED_AWAIT);
         }

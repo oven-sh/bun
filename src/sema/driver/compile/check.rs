@@ -1,12 +1,14 @@
 use super::effects::{can_lose_trust, requested_diagnostics};
 use super::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
-use super::{CheckedProgram, CompileRequest, FileWork, LoadedProgram, PartsOfVisit, RoleDecision};
+use super::{
+    CheckedProgram, CompileRequest, FileWork, LoadedProgram, PartsOfVisit, Questions, RoleDecision,
+};
 use crate::{Diagnostic, MIN_TASKS, cost_of_file, equal_diagnostics};
 use bun_sema::check::aot::{FileOrigin, LeftOutBodies};
 use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Requested};
 use bun_sema::hir::FileKind;
-use bun_sema::program::{FileId, FileRole, Files};
+use bun_sema::program::{FileId, FileRole, Files, TreeReaders};
 use bun_sema::resolve::Host;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -55,11 +57,10 @@ pub fn check_whole_files<'s>(
         to_check,
         &FileWork {
             requested: &|_| Requested::All,
-            after_file: None,
+            questions: None,
             after_commit: &|_| {},
             frees_tree: &|_| false,
             is_last_pass: &|| false,
-            note_cycles_entered: None,
             cycles_entered_before: &Default::default,
             first_round: ROLE_ROUNDS,
             left_out_bodies: request.left_out_bodies,
@@ -122,17 +123,22 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let read_by_every_task: Vec<FileId> = to_check
         .iter()
         .copied()
-        .filter(|&file| files.module(file).is_read_by_every_task)
+        .filter(|&file| files.module(file).tree_readers == TreeReaders::EveryTask)
         .collect();
     let passes_left = AtomicUsize::new(usize::MAX);
     let work = FileWork {
         requested: &requested,
-        after_file: Some(&|checker, file, parts| {
-            if let Some(slot) = slots[file.idx()]
-                && let Some(product) = lower(checker, file, parts)
-            {
-                *products[slot as usize].lock() = Some(product);
-            }
+        questions: Some(Questions {
+            after_file: &|checker, file, parts| {
+                if let Some(slot) = slots[file.idx()]
+                    && let Some(product) = lower(checker, file, parts)
+                {
+                    *products[slot as usize].lock() = Some(product);
+                }
+            },
+            note_cycles_entered: Some(&|file, cycles| {
+                loaded.note_cycles_entered(LOWERING_ROUNDS, file, cycles);
+            }),
         }),
         after_commit: &|file| {
             if let Some(slot) = slots[file.idx()]
@@ -143,9 +149,6 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
         },
         frees_tree: &|_| true,
         is_last_pass: &|| passes_left.load(Ordering::Relaxed) == 0,
-        note_cycles_entered: Some(&|file, cycles| {
-            loaded.note_cycles_entered(LOWERING_ROUNDS, file, cycles);
-        }),
         cycles_entered_before: &|| match is_checker_renewed.load(Ordering::Relaxed) {
             true => loaded.cycles_entered(),
             false => CyclesEntered::default(),
@@ -253,7 +256,7 @@ fn cut_into_passes(files: &Files<'_>, mut to_check: Vec<FileId>, count: usize) -
     let least_cost = to_check.iter().map(|&file| cost_of(file)).sum::<usize>() / MIN_TASKS;
     // The types of a JavaScript file come out of its code. A check begins with the large ones, so that others find their types.
     let is_large_script =
-        |file: &mut FileId| files.hir(*file).is_js && cost_of(*file) >= least_cost;
+        |file: &mut FileId| files.hir(*file).is_js() && cost_of(*file) >= least_cost;
     let large_scripts: Vec<FileId> = to_check.extract_if(.., is_large_script).collect();
     let text_size = |file: FileId| files.hir(file).text.len();
     let mut position_of = vec![u32::MAX; files.modules.len()];
@@ -378,8 +381,8 @@ fn is_checked_by_kind(files: &Files<'_>, file: FileId) -> bool {
     match module.facts.kind {
         FileKind::Json => files.hir(file).has_parse_diagnostics,
         FileKind::Declaration => {
-            !options.skip_lib_check && !(options.skip_default_lib_check && module.is_lib)
+            !options.skip_lib_check && !(options.skip_default_lib_check && module.is_lib())
         }
-        FileKind::Ts | FileKind::Tsx => files.is_compiled(file),
+        FileKind::Code(_) => files.is_compiled(file),
     }
 }

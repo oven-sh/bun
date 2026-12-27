@@ -21,6 +21,8 @@
 //! `None`/`.Normal` rather than an error. EXIF is advisory; we never fail
 //! decode over it.
 
+use super::codecs::Mirror;
+
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub(crate) enum Orientation {
@@ -35,8 +37,7 @@ pub(crate) enum Orientation {
 }
 
 pub(crate) struct Transform {
-    pub(crate) flop: bool,
-    pub(crate) flip: bool,
+    pub(crate) mirror: Option<Mirror>,
     pub(crate) rotate: u16,
 }
 
@@ -45,46 +46,38 @@ impl Orientation {
     pub(crate) fn transform(self) -> Transform {
         match self {
             Orientation::Normal => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 0,
             },
             Orientation::Flop => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 0,
             },
             Orientation::Rotate180 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 180,
             },
             Orientation::Flip => Transform {
-                flop: false,
-                flip: true,
+                mirror: Some(Mirror::Vertical),
                 rotate: 0,
             },
             // 5 = transpose, 7 = transverse. With flop applied BEFORE a CW
             // rotate (Image.applyOrientation order), flop∘rot270 = transpose
             // and flop∘rot90 = transverse.
             Orientation::FlopRotate90 => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 270,
             },
             Orientation::Rotate90 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 90,
             },
             Orientation::FlopRotate270 => Transform {
-                flop: true,
-                flip: false,
+                mirror: Some(Mirror::Horizontal),
                 rotate: 90,
             },
             Orientation::Rotate270 => Transform {
-                flop: false,
-                flip: false,
+                mirror: None,
                 rotate: 270,
             },
         }

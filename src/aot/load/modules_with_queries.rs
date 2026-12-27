@@ -14,6 +14,7 @@ pub(crate) struct ModuleWithQuery {
 #[derive(Default)]
 pub(crate) struct ModulesWithQueries {
     modules: ShardedMap<Vec<u8>, ModuleWithQuery>,
+    targets_of_phases: ShardedMap<Vec<u8>, Option<Vec<u8>>>,
 }
 
 impl ModulesWithQueries {
@@ -45,6 +46,27 @@ impl ModulesWithQueries {
             };
             self.modules.insert_ref(path, module);
         }
+    }
+
+    pub(crate) fn add_module_of_phase(
+        &self,
+        file: &[u8],
+        name: &[u8],
+        text: Vec<u8>,
+        target: Option<&[u8]>,
+    ) -> Vec<u8> {
+        self.add_text(file, name, text);
+        let (_, path) = create_path_of_text(file, name);
+        (self.targets_of_phases).insert_ref(path.clone(), target.map(<[u8]>::to_vec));
+        path
+    }
+
+    pub(crate) fn is_module_of_phase(&self, path: &[u8]) -> bool {
+        self.find(path).is_some() && self.targets_of_phases.get_ref(path).is_some()
+    }
+
+    pub(crate) fn target_of_phase(&self, path: &[u8]) -> Option<&[u8]> {
+        self.targets_of_phases.get_ref(path)?.as_deref()
     }
 
     pub(crate) fn find_text(&self, file: &[u8], specifier: &[u8]) -> Option<Vec<u8>> {

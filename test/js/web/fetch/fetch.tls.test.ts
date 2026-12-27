@@ -1587,7 +1587,8 @@ describe.concurrent("fetch-tls", () => {
     });
   }
 
-  it("fetch timeout works on tls", async () => {
+  // Alone: the others keep the event loop busy for longer than the threshold.
+  it.serial("fetch timeout works on tls", async () => {
     const over = Promise.withResolvers<void>();
     using server = Bun.serve({
       tls: validTls,
@@ -1609,19 +1610,15 @@ describe.concurrent("fetch-tls", () => {
     const TIMEOUT = 200;
     const THRESHOLD = 150 * (isASAN ? 2 : 1); // ASAN can be very slow, so we need to increase the threshold for it
 
-    // A busy machine makes a request end late, so the fastest counts.
-    let fastest = Infinity;
-    for (let attempt = 0; attempt < 5 && fastest > TIMEOUT + THRESHOLD; attempt++) {
-      const start = performance.now();
-      const error = await fetch(server.url, { signal: AbortSignal.timeout(TIMEOUT), tls: { ca: validTls.cert } })
-        .then(res => res.text())
-        .catch(error => error);
-      fastest = Math.min(fastest, performance.now() - start);
-      expect(error.name).toBe("TimeoutError");
-    }
+    const start = performance.now();
+    const error = await fetch(server.url, { signal: AbortSignal.timeout(TIMEOUT), tls: { ca: validTls.cert } })
+      .then(res => res.text())
+      .catch(error => error);
+    const total = performance.now() - start;
     over.resolve();
-    expect(fastest).toBeGreaterThanOrEqual(TIMEOUT - THRESHOLD);
-    expect(fastest).toBeLessThanOrEqual(TIMEOUT + THRESHOLD);
+    expect(error.name).toBe("TimeoutError");
+    expect(total).toBeGreaterThanOrEqual(TIMEOUT - THRESHOLD);
+    expect(total).toBeLessThanOrEqual(TIMEOUT + THRESHOLD);
   });
 
   it("fetch should use NODE_EXTRA_CA_CERTS", async () => {

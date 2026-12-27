@@ -20,14 +20,38 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
-// ─── Identity / sentinel ──────────────────────────────────────────────────
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
 
-pub type PackageID = u32;
-pub type DependencyID = u32;
+// ─── Identity ─────────────────────────────────────────────────────────────
+
+bun_collections::define_id! {
+    /// A row of `Lockfile::packages`.
+    pub struct PackageID;
+}
+bun_collections::define_id! {
+    /// A row of `Buffers::dependencies` and of `Buffers::resolutions`.
+    pub struct DependencyID;
+}
+bun_collections::define_optional_id! {
+    /// What a dependency resolved to.
+    pub struct OptionalPackageID(PackageID);
+}
+bun_collections::define_optional_id! {
+    pub struct OptionalDependencyID(DependencyID);
+}
+impl PackageID {
+    pub const ROOT: Self = Self::new(0);
+}
 pub type PackageNameHash = u64;
 pub type TruncatedPackageNameHash = u32;
-pub const INVALID_PACKAGE_ID: PackageID = PackageID::MAX;
-pub const INVALID_DEPENDENCY_ID: DependencyID = DependencyID::MAX;
 
 // ─── ExternalSlice ────────────────────────────────────────────────────────
 // An `(off, len)` index pair into a
@@ -106,11 +130,6 @@ impl<T> ExternalSlice<T> {
         self.off == u32::MAX && self.len == u32::MAX
     }
 
-    #[inline]
-    pub fn contains(self, id: u32) -> bool {
-        id >= self.off && (id as u64) < self.len as u64 + self.off as u64
-    }
-
     /// Checks an offset and length that were read from a file. Call it before calling `get`.
     #[inline]
     pub fn is_within(self, in_: &[T]) -> bool {
@@ -157,6 +176,38 @@ impl<T> ExternalSlice<T> {
     }
 }
 
+/// What a table with one row for each [`DependencyID`] holds.
+pub trait DependencyColumn {}
+impl DependencyColumn for Dependency {}
+impl DependencyColumn for OptionalPackageID {}
+
+impl<T: DependencyColumn> ExternalSlice<T> {
+    #[inline]
+    pub fn contains(self, id: DependencyID) -> bool {
+        id.get() >= self.off && (id.get() as u64) < self.len as u64 + self.off as u64
+    }
+
+    #[inline]
+    pub fn ids(self) -> impl DoubleEndedIterator<Item = DependencyID> + ExactSizeIterator + Clone {
+        (self.begin()..self.end()).map(DependencyID::new)
+    }
+
+    /// This slice's rows of another table, with their ids.
+    #[inline]
+    pub fn rows_of<U>(
+        self,
+        table: &bun_collections::IdSlice<DependencyID, U>,
+    ) -> impl Iterator<Item = (DependencyID, &U)> {
+        (self.ids()).zip(&table.raw()[self.begin() as usize..self.end() as usize])
+    }
+
+    /// The id of the row at `index` in this slice.
+    #[inline]
+    pub fn at(self, index: usize) -> DependencyID {
+        DependencyID::new(self.off + index as u32)
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Default, Debug)]
 pub struct ExternalStringMap {
@@ -168,7 +219,7 @@ pub type ExternalStringList = ExternalSlice<ExternalString>;
 pub type ExternalPackageNameHashList = ExternalSlice<PackageNameHash>;
 pub type VersionSlice = ExternalSlice<SemverVersion>;
 pub type DependencySlice = ExternalSlice<Dependency>;
-pub type ResolutionSlice = ExternalSlice<PackageID>;
+pub type ResolutionSlice = ExternalSlice<OptionalPackageID>;
 
 // ─── Dependency / Behavior ────────────────────────────────────────────────
 
@@ -241,6 +292,14 @@ impl Behavior {
     #[inline]
     pub fn is_required(self) -> bool {
         !self.is_optional()
+    }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
     }
 
     #[inline]
@@ -1071,9 +1130,6 @@ pub enum PreinstallState {
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub is_main: bool,
-    pub is_workspace: bool,
-    pub is_folder: bool,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1088,9 +1144,6 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1112,9 +1165,6 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1128,7 +1178,6 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        is_main: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1138,14 +1187,12 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        is_folder: true,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        is_workspace: true,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()
@@ -1165,82 +1212,61 @@ impl Features {
 
 // ─── DependencyGroup (lockfile::Package::DependencyGroup) ─────────────────
 //
-// Canonical {package.json key, snake_case field, Behavior bit} triple for the
-// four dependency sections. Callers that iterate sections build their OWN
-// ordered slice from the named constants below — there is intentionally no
-// single `ALL` array because iteration order is load-bearing and diverges per
-// caller (PackageJSONEditor precedence ≠ migration.rs scan order ≠ `bun pack`
-// edit order). `FOUR` is provided only as an *unordered set* for callers that
-// genuinely do not care about precedence.
+// Callers that iterate sections build their OWN ordered slice from the
+// variants below — there is intentionally no single `ALL` array because
+// iteration order is load-bearing and diverges per caller (PackageJSONEditor
+// precedence ≠ migration.rs scan order ≠ `bun pack` edit order).
 
-#[derive(Clone, Copy)]
-pub struct DependencyGroup {
-    pub prop: &'static [u8],
-    pub field: &'static [u8],
-    pub behavior: Behavior,
-}
-impl Default for DependencyGroup {
-    fn default() -> Self {
-        Self::DEPENDENCIES
-    }
+/// A section of package.json, ordered the way `bun update --interactive` lists them.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DependencyGroup {
+    #[default]
+    Dependencies,
+    Dev,
+    Peer,
+    Optional,
+    Workspaces,
 }
 impl DependencyGroup {
-    pub const DEPENDENCIES: Self = Self {
-        prop: b"dependencies",
-        field: b"dependencies",
-        behavior: Behavior::PROD,
-    };
-    pub const DEV: Self = Self {
-        prop: b"devDependencies",
-        field: b"dev_dependencies",
-        behavior: Behavior::DEV,
-    };
-    pub const OPTIONAL: Self = Self {
-        prop: b"optionalDependencies",
-        field: b"optional_dependencies",
-        behavior: Behavior::OPTIONAL,
-    };
-    pub const PEER: Self = Self {
-        prop: b"peerDependencies",
-        field: b"peer_dependencies",
-        behavior: Behavior::PEER,
-    };
-    pub const WORKSPACES: Self = Self {
-        prop: b"workspaces",
-        field: b"workspaces",
-        behavior: Behavior::WORKSPACE,
-    };
+    /// The four dependency sections, in the order `bun add` looks for an existing entry.
+    pub const FOUR: [Self; 4] = [Self::Dependencies, Self::Dev, Self::Optional, Self::Peer];
 
-    /// Unordered set of the four package.json dependency sections. Use the
-    /// named constants and build your own ordered array when iteration order
-    /// matters (it usually does — see module comment).
-    pub const FOUR: [Self; 4] = [Self::DEPENDENCIES, Self::DEV, Self::OPTIONAL, Self::PEER];
-
-    /// Reverse map a [`Behavior`] back to the package.json section key. Tests
-    /// dev → optional → peer → prod; falls through to `"dependencies"` for
-    /// PROD/WORKSPACE/BUNDLED/empty.
+    /// The key in package.json.
     #[inline]
-    pub fn prop_for_behavior(b: Behavior) -> &'static [u8] {
-        if b.is_dev() {
-            Self::DEV.prop
-        } else if b.is_optional() {
-            Self::OPTIONAL.prop
-        } else if b.is_peer() {
-            Self::PEER.prop
-        } else {
-            Self::DEPENDENCIES.prop
+    pub const fn prop(self) -> &'static [u8] {
+        match self {
+            Self::Dependencies => b"dependencies",
+            Self::Dev => b"devDependencies",
+            Self::Peer => b"peerDependencies",
+            Self::Optional => b"optionalDependencies",
+            Self::Workspaces => b"workspaces",
         }
     }
 
-    /// Exact-match a package.json section key back to its group.
     #[inline]
-    pub fn from_prop(prop: &[u8]) -> Option<Self> {
-        match prop {
-            b"dependencies" => Some(Self::DEPENDENCIES),
-            b"devDependencies" => Some(Self::DEV),
-            b"optionalDependencies" => Some(Self::OPTIONAL),
-            b"peerDependencies" => Some(Self::PEER),
-            _ => None,
+    pub const fn behavior(self) -> Behavior {
+        match self {
+            Self::Dependencies => Behavior::PROD,
+            Self::Dev => Behavior::DEV,
+            Self::Peer => Behavior::PEER,
+            Self::Optional => Behavior::OPTIONAL,
+            Self::Workspaces => Behavior::WORKSPACE,
+        }
+    }
+
+    /// Reverse map a [`Behavior`] back to the package.json section. Tests
+    /// dev → optional → peer → prod; falls through to `Dependencies` for
+    /// PROD/WORKSPACE/BUNDLED/empty.
+    #[inline]
+    pub fn for_behavior(b: Behavior) -> Self {
+        if b.is_dev() {
+            Self::Dev
+        } else if b.is_optional() {
+            Self::Optional
+        } else if b.is_peer() {
+            Self::Peer
+        } else {
+            Self::Dependencies
         }
     }
 }
@@ -1273,7 +1299,7 @@ pub trait AutoInstaller {
     fn lockfile_package_resolutions(&self, id: PackageID) -> ResolutionSlice;
     fn lockfile_package_resolution(&self, id: PackageID) -> Resolution;
     fn lockfile_dependencies_buf(&self) -> &[Dependency];
-    fn lockfile_resolutions_buf(&self) -> &[PackageID];
+    fn lockfile_resolutions_buf(&self) -> &[OptionalPackageID];
     fn lockfile_string_bytes(&self) -> &[u8];
     /// `version_buf` holds the strings `version` was parsed against.
     fn lockfile_resolve(

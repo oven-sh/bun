@@ -111,8 +111,8 @@ pub(crate) mod fallbacks_gated {
 
         // Legacy -webkit-gradient()
         if prefixes.contains(css::VendorPrefix::WEBKIT)
-            && targets.browsers.is_some()
-            && css::prefixes::Feature::is_webkit_gradient(&targets.browsers.unwrap())
+            && let Some(browsers) = &targets.browsers
+            && css::prefixes::Feature::is_webkit_gradient(browsers)
         {
             let images = 'images: {
                 let mut images = SmallList::<T, 1>::default();
@@ -128,30 +128,20 @@ pub(crate) mod fallbacks_gated {
             }
         }
 
-        #[inline]
-        fn prefix_helper<'bump, T: ImageFallback<'bump>>(
-            prefix: &'static str,
-            pfs: css::VendorPrefix,
-            pfi: &SmallList<T, 1>,
-            r: &mut Vec<SmallList<T, 1>>,
-            alloc: &bun_alloc::Arena,
-        ) {
-            if pfs.contains(css::VendorPrefix::from_name_str(prefix)) {
-                let mut images = SmallList::<T, 1>::init_capacity(pfi.len());
-                for i in 0..pfi.len() {
-                    let in_ = pfi.at(i);
-                    let image = in_
-                        .get_image()
-                        .get_prefixed(alloc, css::VendorPrefix::from_name_str(prefix));
-                    images.append(in_.with_image(alloc, image));
+        for prefix in [
+            css::VendorPrefix::WEBKIT,
+            css::VendorPrefix::MOZ,
+            css::VendorPrefix::O,
+        ] {
+            if prefixes.contains(prefix) {
+                let mut images = SmallList::<T, 1>::init_capacity(prefix_images.len());
+                for item in prefix_images.slice() {
+                    let image = item.get_image().get_prefixed(arena, prefix);
+                    images.append(item.with_image(arena, image));
                 }
-                r.push(images);
+                res.push(images);
             }
         }
-
-        prefix_helper("webkit", prefixes, prefix_images, &mut res, arena);
-        prefix_helper("moz", prefixes, prefix_images, &mut res, arena);
-        prefix_helper("o", prefixes, prefix_images, &mut res, arena);
 
         if prefixes.contains(css::VendorPrefix::NONE) {
             if let Some(r) = rgb {

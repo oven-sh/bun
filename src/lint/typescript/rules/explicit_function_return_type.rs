@@ -145,7 +145,7 @@ impl ExplicitFunctionReturnType {
             return;
         }
         // oxlint also checks functions and class methods that have no body.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_only_declared = is_oxlint
             && !func.has_body()
             && match func.owner() {

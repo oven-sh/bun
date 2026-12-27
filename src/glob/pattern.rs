@@ -46,14 +46,26 @@ impl<'p> Candidate<'p> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Form {
+    /// The pattern starts with an odd number of `!`.
+    Negated,
+    /// [`Pattern::names`] covers the whole pattern.
+    Names,
+    /// `**/name`, so only the last segment of a path matters.
+    LastName,
+    /// The same for `**/*` followed by the tail, so a file name that ends with a tail is a match.
+    StarAndTail,
+    General,
+}
+
 /// A compiled pattern. `Send + Sync`.
 pub struct Pattern {
     pattern: Box<[u8]>,
     /// Shapes of the whole pattern and of the part after a leading `**/`.
     shapes: Box<[Shape; 2]>,
     dots: Dots,
-    /// The pattern starts with an odd number of `!`.
-    is_negated: bool,
+    form: Form,
     /// Every match starts with one of these, followed by `/` or the end of the path. Empty if unknown.
     heads: Box<[Box<[u8]>]>,
     /// Every match starts with this many bytes of the pattern and ends with this many.
@@ -61,16 +73,10 @@ pub struct Pattern {
     tail_len: u32,
     /// Every match ends with one of these. Set instead of `tail_len` for a pattern that ends like `.{js,ts}`.
     tails: Box<[Box<[u8]>]>,
-    /// The pattern is `**/*` followed by the tail, so a file name that ends with a tail is a match.
-    is_star_and_tail: bool,
     /// Every match contains this range of the pattern.
     inner: Range<u32>,
-    /// The pattern is `**/name`, so only the last segment of a path matters.
-    is_for_name: bool,
     /// The leading segments that each match exactly one path segment.
     names: Box<[Range<u32>]>,
-    /// `names` covers the whole pattern.
-    is_names_only: bool,
 }
 
 /// Returns true for a class of letters and digits like `[jt]` or `[a-z]`, which can't match `/`.
@@ -115,20 +121,19 @@ impl Pattern {
                 Shape::of(pattern.strip_prefix(b"**/").unwrap_or_default()),
             ]),
             dots: Dots::Match,
-            is_negated: false,
+            form: Form::General,
             heads: Box::default(),
             start_len: 0,
             tail_len: 0,
             tails: Box::default(),
-            is_star_and_tail: false,
             inner: 0..0,
-            is_for_name: false,
             names: Box::default(),
-            is_names_only: false,
         };
         let bangs = matcher::negations(pattern);
         if bangs > 0 {
-            read.is_negated = bangs % 2 == 1;
+            if bangs % 2 == 1 {
+                read.form = Form::Negated;
+            }
             return read;
         }
         let shape = Shape::of(pattern);
@@ -187,13 +192,19 @@ impl Pattern {
         let parts = starts.iter().zip(ends).map(|(start, end)| *start..end);
         let names = parts.take_while(stays);
         read.names = names.map(|it| it.start as u32..it.end as u32).collect();
-        read.is_names_only = read.names.len() == starts.len();
-        read.is_for_name = pattern.starts_with(b"**/") && stays(&(3..pattern.len()));
         let (tails, tail_start) = tails(pattern, &shape);
-        read.is_star_and_tail = read.is_for_name
-            && tail_start == 4
+        read.form = if read.names.len() == starts.len() {
+            Form::Names
+        } else if !(pattern.starts_with(b"**/") && stays(&(3..pattern.len()))) {
+            Form::General
+        } else if tail_start == 4
             && pattern.is_ascii()
-            && matcher::token_at(pattern, 3, &shape) == (Token::Star, 4);
+            && matcher::token_at(pattern, 3, &shape) == (Token::Star, 4)
+        {
+            Form::StarAndTail
+        } else {
+            Form::LastName
+        };
         if tails.len() > 1 || tails[0].len() != read.tail_len as usize {
             read.tail_len = 0;
             read.tails = tails.into_iter().map(Vec::into_boxed_slice).collect();
@@ -229,11 +240,16 @@ impl Pattern {
     }
 
     #[inline]
+    fn is_for_name(&self) -> bool {
+        matches!(self.form, Form::LastName | Form::StarAndTail)
+    }
+
+    #[inline]
     fn asks(&self, pattern: &[u8], path: &[u8]) -> matcher::MatchResult {
         let of_part;
         let shape = match self.pattern.len() - pattern.len() {
             0 => &self.shapes[0],
-            3 if self.is_for_name => &self.shapes[1],
+            3 if self.is_for_name() => &self.shapes[1],
             _ => {
                 of_part = Shape::of(pattern);
                 &of_part
@@ -244,7 +260,7 @@ impl Pattern {
 
     /// `path` uses `/` as its separator.
     pub fn matches(&self, path: &[u8]) -> bool {
-        match self.is_for_name {
+        match self.is_for_name() {
             true => self.matches_candidate(&Candidate::new(path)),
             false => self.matches_candidate(&Candidate { path, name_at: 0 }),
         }
@@ -271,9 +287,9 @@ impl Pattern {
         }
         match path.last() {
             // `**` can't cross some dot segments. Ask the full pattern if the directory has one.
-            Some(last) if self.is_for_name && *last != b'/' => {
+            Some(last) if self.is_for_name() && *last != b'/' => {
                 let (before, name) = path.split_at(candidate.name_at);
-                let is_name_match = match self.is_star_and_tail {
+                let is_name_match = match self.form == Form::StarAndTail {
                     true => match self.dots {
                         Dots::Match => true,
                         Dots::SkipTraversal => !matches!(name, b"." | b".."),
@@ -292,7 +308,7 @@ impl Pattern {
 
     /// Returns false only if nothing inside `directory` can match.
     pub fn may_match_inside(&self, directory: &[u8]) -> bool {
-        if self.is_negated || directory.is_empty() {
+        if self.form == Form::Negated || directory.is_empty() {
             return true;
         }
         let mut names = self.names.iter();
@@ -304,11 +320,11 @@ impl Pattern {
                         return false;
                     }
                 }
-                None => return !self.is_names_only,
+                None => return self.form != Form::Names,
             }
         }
         // Anything inside has at least one more segment.
-        !self.is_names_only || names.next().is_some()
+        self.form != Form::Names || names.next().is_some()
     }
 
     /// Every match starts with one of these, followed by `/` or the end of the path. `None` if unknown.

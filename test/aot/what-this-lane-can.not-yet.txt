@@ -7,6 +7,7 @@ a-proxy-above-a-prototype.test.ts
 a-truncated-executable-says-so.test.ts
 absolute-path-missing-at-build.test.ts
 addons-named-by-the-platform.test.ts
+addons-without-a-temporary-folder.test.ts
 an-executable-that-cannot-read-its-own-file-does-not-start.test.ts
 an-object-of-an-earlier-test-file-is-an-instance-of-no-class-of-this-realm.test.ts
 analysis-scaling/analysis-scaling.test.ts

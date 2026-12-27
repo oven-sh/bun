@@ -15,6 +15,7 @@
 use super::errors_names_and_exports::is_valid_type_only_alias_use_site;
 use super::*;
 use crate::bind::{Decl, ScopeId, ScopeKind};
+use crate::check::errors_jsx::JsxFactory;
 use crate::program::SymbolTable;
 
 /// `isInRightSideOfImportOrExportAssignment`
@@ -64,6 +65,19 @@ impl Checker<'_, '_> {
             return;
         };
         // `resolveName(node, GetFirstIdentifier(node).Text(), SymbolFlagsAlias, nil, false, true)`
+        // FOR SPEED: nearly always it's the `E` of `E.A`, which needs no table of parents.
+        let options = self.module_options(file);
+        if let crate::bind::Parent::Expr(parent) = self.bound(file).parent_of_expr(e)
+            && parent.is_some()
+            && matches!(hir[e].kind, ExprKind::Ident(_))
+            && matches!(hir[parent].kind, ExprKind::Dot { .. })
+            && !self.bound(file).is_in_type_query(e)
+            && !is_parenthesized(hir, e)
+            && !((options.isolated_modules_reported || options.verbatim_module_syntax)
+                && self.aliases_is_ambient_const_enum(symbol))
+        {
+            return;
+        }
         let first = first_identifier(hir, e);
         let resolves_to_import = match hir[first].kind {
             ExprKind::Ident(name) if self.module_options(file).verbatim_module_syntax => {
@@ -318,8 +332,8 @@ impl Checker<'_, '_> {
             return;
         }
         let (factory, fragment_factory) = (
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, false),
-            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, true),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Element),
+            super::errors_jsx::jsx_namespace(options, self.atoms(), hir, JsxFactory::Fragment),
         );
         let looks_up_fragment_factory =
             fragment_factory != factory && self.atoms().bytes(fragment_factory) != b"null";

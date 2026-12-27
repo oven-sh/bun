@@ -4705,6 +4705,40 @@ test_napi_create_string_utf16_unaligned(const Napi::CallbackInfo &info) {
   return ok(env);
 }
 
+static napi_value
+test_napi_create_string_utf16_too_long(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  void *reserved = reserve_address_space();
+  NODE_API_ASSERT(env, reserved);
+  napi_value string;
+  report_status(env, "napi_create_string_utf16(INT_MAX)",
+                napi_create_string_utf16(env, static_cast<char16_t *>(reserved),
+                                         INT_MAX, &string));
+  bool copied;
+  report_status(env, "node_api_create_external_string_utf16(INT_MAX)",
+                node_api_create_external_string_utf16(
+                    env, static_cast<char16_t *>(reserved), INT_MAX, NULL, NULL,
+                    &string, &copied));
+  release_address_space(reserved);
+  return ok(env);
+}
+
+static napi_value
+test_napi_create_string_latin1_too_long(const Napi::CallbackInfo &info) {
+  napi_env env = info.Env();
+  std::string text(size_t{INT_MAX} + 1, 'a');
+  napi_value string;
+  report_status(
+      env, "napi_create_string_latin1(NAPI_AUTO_LENGTH)",
+      napi_create_string_latin1(env, text.c_str(), NAPI_AUTO_LENGTH, &string));
+  bool copied;
+  report_status(env, "node_api_create_external_string_latin1(NAPI_AUTO_LENGTH)",
+                node_api_create_external_string_latin1(
+                    env, text.data(), NAPI_AUTO_LENGTH, NULL, NULL, &string,
+                    &copied));
+  return ok(env);
+}
+
 static napi_value test_napi_get_boolean_bytes(const Napi::CallbackInfo &info) {
   napi_env env = info.Env();
   auto get_boolean =
@@ -4915,6 +4949,8 @@ void register_standalone_tests(Napi::Env env, Napi::Object exports) {
   REGISTER_FUNCTION(env, exports, test_napi_symbol_key_result_ordering);
   REGISTER_FUNCTION(env, exports, test_napi_external_string_args);
   REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_unaligned);
+  REGISTER_FUNCTION(env, exports, test_napi_create_string_utf16_too_long);
+  REGISTER_FUNCTION(env, exports, test_napi_create_string_latin1_too_long);
   REGISTER_FUNCTION(env, exports, test_napi_get_boolean_bytes);
   REGISTER_FUNCTION(env, exports, test_napi_get_buffer_info_gate);
   REGISTER_FUNCTION(env, exports, test_create_weak_ref_for_gc);

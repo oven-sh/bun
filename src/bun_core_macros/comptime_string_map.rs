@@ -37,7 +37,13 @@ fn parse_key(lit: Lit) -> syn::Result<(Vec<u8>, Span)> {
     }
 }
 
-fn parse_input(input: ParseStream, is_set: bool) -> syn::Result<Input> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Map,
+    Set,
+}
+
+fn parse_input(input: ParseStream, form: Form) -> syn::Result<Input> {
     // `@crate_path($crate)` — injected by the `macro_rules!` wrapper in
     // `bun_core` so generated code can name `bun_core` items hygienically.
     input.parse::<Token![@]>()?;
@@ -53,11 +59,12 @@ fn parse_input(input: ParseStream, is_set: bool) -> syn::Result<Input> {
     let vis: Visibility = input.parse()?;
     input.parse::<Token![static]>()?;
     let name: Ident = input.parse()?;
-    let value_ty = if is_set {
-        None
-    } else {
-        input.parse::<Token![:]>()?;
-        Some(input.parse::<Type>()?)
+    let value_ty = match form {
+        Form::Set => None,
+        Form::Map => {
+            input.parse::<Token![:]>()?;
+            Some(input.parse::<Type>()?)
+        }
     };
     input.parse::<Token![=]>()?;
 
@@ -67,7 +74,7 @@ fn parse_input(input: ParseStream, is_set: bool) -> syn::Result<Input> {
     let mut values = Vec::new();
     while !content.is_empty() {
         keys.push(parse_key(content.parse::<Lit>()?)?);
-        if !is_set {
+        if form == Form::Map {
             content.parse::<Token![=>]>()?;
             values.push(content.parse::<Expr>()?);
         }
@@ -113,13 +120,13 @@ fn parse_input(input: ParseStream, is_set: bool) -> syn::Result<Input> {
 struct MapParse(Input);
 impl Parse for MapParse {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        parse_input(input, false).map(MapParse)
+        parse_input(input, Form::Map).map(MapParse)
     }
 }
 struct SetParse(Input);
 impl Parse for SetParse {
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        parse_input(input, true).map(SetParse)
+        parse_input(input, Form::Set).map(SetParse)
     }
 }
 

@@ -65,9 +65,15 @@ pub enum State {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Auth {
-    plugin: Option<AuthMethod>,
+    plugin: Option<Plugin>,
     nonce: Nonce,
     switches: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Plugin {
+    method: AuthMethod,
+    /// Of this plugin, or of one that it was switched from.
     full_authentication_requested: bool,
 }
 
@@ -404,11 +410,13 @@ impl Session {
         let auth = Auth {
             plugin: match handshake.auth_plugin_name {
                 b"" => None,
-                name => Some(plugin_named(name)?),
+                name => Some(Plugin {
+                    method: plugin_named(name)?,
+                    full_authentication_requested: false,
+                }),
             },
             nonce: handshake.auth_plugin_data,
             switches: 0,
-            full_authentication_requested: false,
         };
         if self.capabilities.CLIENT_SSL {
             write_ssl_request(self.capabilities, self.mariadb_capabilities, out);
@@ -432,8 +440,10 @@ impl Session {
         reader: PacketReader<'p>,
         out: &mut Vec<u8>,
     ) -> Result<Event, Failure<'p>> {
-        let Some(plugin @ (AuthMethod::Sha256Password | AuthMethod::CachingSha2Password)) =
-            auth.plugin
+        let Some(Plugin {
+            method: method @ (AuthMethod::Sha256Password | AuthMethod::CachingSha2Password),
+            full_authentication_requested,
+        }) = &mut auth.plugin
         else {
             return Err(Error::UnexpectedPacket.into());
         };
@@ -442,10 +452,10 @@ impl Session {
             // The OK or ERR follows.
             caching_sha2_password::FAST_AUTH_SUCCESS => Ok(Event::None),
             caching_sha2_password::PERFORM_FULL_AUTHENTICATION => {
-                if core::mem::replace(&mut auth.full_authentication_requested, true) {
+                if core::mem::replace(full_authentication_requested, true) {
                     return Err(Error::UnexpectedPacket.into());
                 }
-                let response = plugin.full_authentication(&self.login.password, self.transport);
+                let response = method.full_authentication(&self.login.password, self.transport);
                 self.state = self.send_auth_response(auth, &response, out)?;
                 Ok(Event::Flush)
             }
@@ -461,17 +471,23 @@ impl Session {
     ) -> Result<Event, Failure<'p>> {
         let mut request = AuthSwitchRequest::default();
         request.decode_internal(reader)?;
-        let plugin = plugin_named(request.plugin_name)?;
+        let method = plugin_named(request.plugin_name)?;
+        let previous = auth.plugin;
         // Bound a hostile server's auth ping-pong.
-        if auth.switches >= 2 || (auth.switches > 0 && auth.plugin == Some(plugin)) {
+        if auth.switches >= 2 || (auth.switches > 0 && previous.map(|it| it.method) == Some(method))
+        {
             return Err(Error::UnexpectedPacket.into());
         }
         auth.switches += 1;
-        auth.plugin = Some(plugin);
+        auth.plugin = Some(Plugin {
+            method,
+            full_authentication_requested: previous
+                .is_some_and(|it| it.full_authentication_requested),
+        });
         auth.nonce = auth::nonce(request.plugin_data)?;
 
         let mut scramble = [0u8; 32];
-        let response = plugin.first_response(
+        let response = method.first_response(
             &self.login.password,
             &auth.nonce,
             self.transport,
@@ -484,7 +500,7 @@ impl Session {
     fn send_handshake_response(&mut self, auth: Auth, out: &mut Vec<u8>) -> Result<(), Error> {
         let mut scramble = [0u8; 32];
         let auth_response = match auth.plugin {
-            Some(plugin) => plugin.first_response(
+            Some(plugin) => plugin.method.first_response(
                 &self.login.password,
                 &auth.nonce,
                 self.transport,
@@ -498,7 +514,7 @@ impl Session {
             mariadb_capability_flags: self.mariadb_capabilities,
             username: &self.login.user,
             database: &self.login.database,
-            auth_plugin_name: auth.plugin.map_or(&b""[..], AuthMethod::name),
+            auth_plugin_name: auth.plugin.map_or(&b""[..], |it| it.method.name()),
             auth_response,
             sequence_id: self.sequence_id,
         }

@@ -1,9 +1,6 @@
-import { serialize } from "bun:jsc";
+import { jscInternals } from "bun:internal-for-testing";
 import { expect, test } from "bun:test";
 import { posix, win32 } from "node:path";
-
-// A string is serialized with one byte or two for each character, as it is held.
-const isWide = (text: string) => serialize(text).byteLength > serialize("x".repeat(text.length)).byteLength;
 
 // An answer is held in 16 bits if and only if one of its characters is outside ASCII, whatever else the operands hold.
 // A string of one character is one that all share.
@@ -13,7 +10,7 @@ test.each([
 ])("%s: one character outside ASCII at every position of a name of every length up to 100", (_, path) => {
   const wrong: string[] = [];
   function check(call: string, answer: string) {
-    if (answer.length > 1 && isWide(answer) !== /[^\x00-\x7f]/.test(answer))
+    if (answer.length > 1 && jscInternals.isUTF16String(answer) !== /[^\x00-\x7f]/.test(answer))
       wrong.push(`${call}: ${JSON.stringify(answer)}`);
   }
   for (let length = 1; length <= 100; length++) {

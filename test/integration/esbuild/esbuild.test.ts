@@ -3,6 +3,7 @@ import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { cp } from "fs/promises";
 import { bunExe, bunEnv as env, isArm64, isWindows, tempDir } from "harness";
 import { join } from "path";
+import { npmAtOneMoment } from "../../_util/npm-at-one-moment";
 
 // esbuild@0.19.8 does not support win32-arm64 at runtime
 const isWindowsArm64 = isWindows && isArm64;
@@ -67,7 +68,7 @@ describe.concurrent("esbuild integration test", () => {
       stdout: "pipe",
       stdin: "pipe",
       stderr: "pipe",
-      env,
+      env: { ...env, ...npmAtOneMoment() },
     });
     let exitCode = 0;
     let err = "";
@@ -126,7 +127,7 @@ describe.concurrent("esbuild integration test", () => {
       stdout: "pipe",
       stdin: "pipe",
       stderr: "pipe",
-      env,
+      env: { ...env, ...npmAtOneMoment() },
     }));
 
     [err, out, exitCode] = await Promise.all([stderr.text(), stdout.text(), exited]);

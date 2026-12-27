@@ -4902,7 +4902,8 @@ describe("inbound stream lifecycle", () => {
           await new Promise(resolve => client.ping(resolve));
           expect(requests.map(req => req.closed)).toEqual(Array(32).fill(true));
           if (when === "after") listen();
-          refs.push(...requests.map(req => new WeakRef(req)));
+          // The listeners are in the scope of this array, through which one straggler would hold all the others.
+          refs.push(...requests.splice(0).map(req => new WeakRef(req)));
         }
         await openAll();
         expect(await liveCount(refs)).toBe(32);

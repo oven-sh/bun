@@ -8,6 +8,7 @@ use super::call::{CallLike, CallOutcome, ExpectsReturn, ResolvedCall};
 use super::errors_statements::is_binder_diagnostic;
 use super::*;
 use crate::bind::MemberOwner;
+use crate::check::services::SignatureKind;
 
 /// The source span of a decorator.
 #[derive(Copy, Clone)]
@@ -38,6 +39,28 @@ pub(super) struct DecoratorInProgress {
     resolved: Option<ResolvedCall>,
     /// What the resolutions of it behind its own have reported. `None` if there was none.
     reported_by_nested: Option<Vec<Reported>>,
+}
+
+fn read_of_hoisted_import(hir: &File, callee: ExprId) -> Option<ExprId> {
+    let ExprKind::Binary {
+        op: crate::hir::BinOp::Comma,
+        left,
+        right,
+    } = hir[callee].kind
+    else {
+        return None;
+    };
+    (hir[left].pos == hir[left].end).then_some(right)
+}
+
+/// `getDiagnosticHeadMessageForDecoratorResolution`
+pub(super) fn head_message_for_decorator_resolution(hir: &File, owner: DecoratorOwner) -> u32 {
+    match owner {
+        DecoratorOwner::Class(_) => 1238,
+        DecoratorOwner::Param(_) => 1239,
+        DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
+        DecoratorOwner::Member(_) => 1241,
+    }
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -72,8 +95,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: self.atoms().intern(name),
             ty,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         });
         self.types().intern_synth_sig(SynthSig {
@@ -82,7 +104,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -94,7 +116,7 @@ impl<'p, 's> Checker<'p, 's> {
         ret: TypeId,
     ) -> TypeId {
         let signature = self.synthetic_signature(this, params, ret);
-        self.type_of_signature(signature, false)
+        self.type_of_signature(signature, SignatureKind::Call)
     }
 
     /// `tryCreateTypeReference` for the global type `name`, whose resolver has `reportErrors`.
@@ -382,13 +404,13 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         name_type: TypeId,
         is_private: bool,
-        is_static: bool,
+        side: ClassSide,
     ) -> TypeId {
         let boolean = |b: bool| if b { TypeId::TRUE } else { TypeId::FALSE };
         let members = [
             (&b"name"[..], name_type),
             (b"private", boolean(is_private)),
-            (b"static", boolean(is_static)),
+            (b"static", boolean(side == ClassSide::Static)),
         ]
         .into_iter()
         .map(|(name, ty)| Prop {
@@ -415,7 +437,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let hir = self.hir(file);
         let member = hir[node];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = ClassSide::of(member.flags);
         let (key, name_kind) = hir.key_of(hir.node(node));
         let is_private = matches!(key, PropKey::Private(_));
         let name_type = match key {
@@ -437,7 +459,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let context_type = self.try_create_type_reference(context, &[this_type, value_type]);
         let override_type =
-            self.get_class_member_decorator_context_override_type(name_type, is_private, is_static);
+            self.get_class_member_decorator_context_override_type(name_type, is_private, side);
         self.intersection(&[context_type, override_type])
     }
 
@@ -560,6 +582,9 @@ impl<'p, 's> Checker<'p, 's> {
                 );
                 diagnostic.add_related_info(Reported::bare((file, invalid.from, invalid.to), 1498));
             }
+            if self.accepted_decorators.remove(&(file, e)) {
+                continue;
+            }
             // The errors of a visit that isn't kept are lost, and the class isn't visited again if a nested visit was kept.
             let since = self.reported.len();
             self.check_decorator(file, owner, e);
@@ -597,6 +622,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let (mut node, mut can_have_call, mut found) = (e, true, None);
         loop {
+            if let Some(read) = read_of_hoisted_import(hir, node) {
+                node = read;
+                continue;
+            }
             if node != e && is_parenthesized(hir, node) {
                 return Some(whole(node));
             }
@@ -644,6 +673,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let at = outer.unwrap_or(self.decorators_in_progress.len() - 1);
         let (serial, since) = (self.work, self.reported.len());
+        let before = (self.non_cacheable_mark(), self.interruptions());
         let DecoratorInProgress {
             height,
             resolved: known,
@@ -694,6 +724,14 @@ impl<'p, 's> Checker<'p, 's> {
         let is_in_cycle = nested.is_some()
             || !self.decorators_in_progress.is_empty()
             || (self.frames.last()).is_some_and(|frame| frame.marks.tainted());
+        if !is_in_cycle
+            && self.stack.is_empty()
+            && self.reported.len() == since
+            && self.assigns_links_since(serial)
+            && before == (self.non_cacheable_mark(), self.interruptions())
+        {
+            self.accepted_decorators.insert((file, e));
+        }
         if !is_in_cycle || !self.assigns_links_since(serial) {
             return;
         }
@@ -711,6 +749,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `links.resolvedSignature` of a decorator is assigned in a cycle as well, and its errors aren't reported again.
     #[cold]
     fn store_decorator(&mut self, file: FileId, e: ExprId, since: usize, nested: Vec<Reported>) {
+        self.accepted_decorators.remove(&(file, e));
         self.task.stop_writing_immediately();
         for diagnostic in nested {
             if !self.reported[since..].contains(&diagnostic) {
@@ -770,17 +809,11 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_error_type(apparent) {
             return any_signature;
         }
-        let sigs = self.signatures(apparent, false);
-        let constructs = self.signatures(apparent, true).len();
+        let sigs = self.signatures(apparent, SignatureKind::Call);
+        let constructs = self.signatures(apparent, SignatureKind::Construct).len();
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }
-        let head = match owner {
-            DecoratorOwner::Class(_) => 1238,
-            DecoratorOwner::Param(_) => 1239,
-            DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
-            DecoratorOwner::Member(_) => 1241,
-        };
         if self
             .decorator_signatures_in_progress
             .contains(&(file, owner))
@@ -803,7 +836,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => self.sig_params_with_first(sig, 0),
                 };
                 Self::min_args(&params) == 0
-                    && !params.last().is_some_and(|p| p.rest)
+                    && !params.last().is_some_and(|p| p.is_rest())
                     && params.len() < self.decorator_argument_count(file, owner, &params)
             })
         {
@@ -820,8 +853,8 @@ impl<'p, 's> Checker<'p, 's> {
                 2349,
                 e,
                 apparent,
-                (false, false),
-                Some(head),
+                (SignatureKind::Call, false),
+                Some(head_message_for_decorator_resolution(hir, owner)),
             );
             return any_signature;
         }
@@ -840,7 +873,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             ExpectsReturn::Yes,
-            Some(head),
         );
         // A decorator has no entry in `calls`.
         if let Some(reported) = self.call_resolution_errors.take() {

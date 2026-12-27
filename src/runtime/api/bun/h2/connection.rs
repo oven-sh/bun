@@ -1,7 +1,9 @@
 //! The protocol state of one `node:http2` session. Methods take `&self`, because JS run by a callback or a write can call back in.
 
-use super::field_checks::{BlockKind, FieldChecks};
-use super::stream::{PaddingStrategy, RequestMethod, ResetBy, Stream, StreamTable, update};
+use super::field_checks::{BlockKind, FieldChecks, Section};
+use super::stream::{
+    OpenedBy, PaddingStrategy, RequestMethod, ResetBy, Stream, StreamTable, update,
+};
 use bun_hpack::{Decoder, Encoder};
 use bun_http_types::h2::flow_control::{DEFAULT_WINDOW_SIZE, RecvWindow, SendWindow};
 use bun_http_types::h2::frame::{
@@ -11,10 +13,9 @@ use bun_http_types::h2::frame::{
 use bun_http_types::h2::header_block::{HeaderBlockAssembler, HeaderBlockError};
 use bun_http_types::h2::settings::{Entries, SettingId, Settings};
 use bun_http_types::h2::stream::{self, State};
-use bun_ptr::JsCell;
+use bun_ptr::{JsCell, VecCellExt as _};
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
 use std::rc::Rc;
 
 /// nghttp2's negative library error codes. JS builds node's `NghttpError` from them.
@@ -66,17 +67,23 @@ struct DataInFlight {
 struct HeaderBlockMeta {
     /// The stream id the block belongs to (the promised id for a PUSH_PROMISE).
     target: u32,
-    /// The parent stream id when the block arrived in a PUSH_PROMISE; `None` for a HEADERS block.
-    push_parent: Option<NonZeroU32>,
+    origin: BlockOrigin,
     /// The original HEADERS frame flags (passed to on_headers_complete; 0 for PUSH_PROMISE).
     flags: u8,
     end_stream: bool,
-    /// The block opens a new inbound stream (a request block on the server, a PUSH_PROMISE request
-    /// block on the client). False for a later HEADERS on the same stream (a trailer section),
-    /// which RFC 9113 §8.1 forbids from carrying pseudo-headers and which must not be held to the
-    /// request pseudo-header requirements of §8.3.1.
-    is_request: bool,
     disposition: BlockDisposition,
+}
+
+/// The frame that opened a header block.
+#[derive(Clone, Copy)]
+enum BlockOrigin {
+    PushPromise {
+        parent: u32,
+    },
+    /// HEADERS that open an inbound stream on the server.
+    NewStream,
+    /// Any other HEADERS, which must not be held to the request pseudo-header requirements of §8.3.1.
+    KnownStream,
 }
 
 /// What becomes of a header block once it is complete. Every variant still decodes the whole
@@ -205,7 +212,7 @@ pub(crate) trait Sink {
     /// The block is refused, so the fields `on_header` got for it are dropped.
     fn on_headers_refused(&self);
     /// The header block for `stream_id` is complete. `flags` are those of its HEADERS frame.
-    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool);
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, section: Section);
     /// The payload of a DATA frame, or a part of it, without padding.
     fn on_data(&self, stream_id: u32, data: &[u8]);
     /// The peer's END_STREAM arrived. The owner applies it to the table once JS has seen what came before it.
@@ -216,8 +223,15 @@ pub(crate) trait Sink {
     fn on_stream_rejected(&self);
 }
 
+/// The end of the connection that this session is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Client,
+    Server,
+}
+
 pub(crate) struct Connection {
-    pub is_server: Cell<bool>,
+    pub role: Cell<Role>,
     /// Frames accepted from the peer, for the perf_hooks session entry.
     pub frames_received: Cell<u64>,
 
@@ -275,7 +289,7 @@ pub(crate) struct Connection {
     glitch_limit: Cell<RateLimit>,
 
     /// The streams whose receive window got half used since `replenish_windows` last ran, so it doesn't have to walk the table.
-    half_used_windows: JsCell<Vec<u32>>,
+    half_used_windows: Cell<Vec<u32>>,
 
     preface_received: Cell<usize>,
     /// The id the next stream we open follows: the highest we have opened, or that a server has accepted.
@@ -292,7 +306,7 @@ impl Default for Connection {
     fn default() -> Self {
         let reset_limit = RateLimit::new(DEFAULT_STREAM_RESET_BURST, DEFAULT_STREAM_RESET_RATE);
         Connection {
-            is_server: Cell::new(false),
+            role: Cell::new(Role::Client),
             local_settings: Cell::new(Settings::default()),
             remote_settings: Cell::new(Settings::default()),
             max_header_list_pairs: Cell::new(128),
@@ -322,7 +336,7 @@ impl Default for Connection {
             sent_reset_limit: Cell::new(reset_limit),
             reset_flood: Cell::new(false),
             glitch_limit: Cell::new(RateLimit::new(GLITCH_BURST, GLITCH_RATE)),
-            half_used_windows: JsCell::new(Vec::new()),
+            half_used_windows: Cell::new(Vec::new()),
             preface_received: Cell::new(0),
             last_stream_id: Cell::new(0),
             last_peer_id: Cell::new(0),
@@ -337,7 +351,11 @@ impl Connection {
     pub(crate) fn insert_stream(&self, stream_id: u32, state: State) -> Rc<Stream> {
         let stream = Stream::new(
             stream_id,
-            stream_id.is_multiple_of(2) == self.is_server.get(),
+            if stream_id.is_multiple_of(2) == (self.role.get() == Role::Server) {
+                OpenedBy::Us
+            } else {
+                OpenedBy::Peer
+            },
             state,
             self.remote_settings.get().initial_window_size,
             self.acked_local_initial_window.get(),
@@ -475,7 +493,7 @@ impl Connection {
 
         // §3.4: server validates the 24-octet client preface before any frame.
         let preface_received = self.preface_received.get();
-        if self.is_server.get() && preface_received < CONNECTION_PREFACE.len() {
+        if self.role.get() == Role::Server && preface_received < CONNECTION_PREFACE.len() {
             let need = CONNECTION_PREFACE.len() - preface_received;
             let avail = need.min(bytes.len());
             let expect = &CONNECTION_PREFACE[preface_received..preface_received + avail];
@@ -633,17 +651,15 @@ impl Connection {
             }
         }
         // Keeps the capacity, unless a write above queued something.
-        self.half_used_windows.with_mut(|queued| {
-            if queued.is_empty() {
-                *queued = ids;
-            }
-        });
+        if self.half_used_windows.is_empty() {
+            self.half_used_windows.set(ids);
+        }
     }
 
     /// Call it after anything that uses up or shrinks the receive window of `s`, and when its reader resumes inside a batch.
     pub(crate) fn queue_replenish(&self, s: &Stream) {
         if s.recv_window.get().needs_update() && !s.replenish_queued.replace(true) {
-            self.half_used_windows.with_mut(|queued| queued.push(s.id));
+            self.half_used_windows.extend_from_slice(&[s.id]);
         }
     }
 
@@ -834,7 +850,7 @@ impl Connection {
 
     /// Servers only. The callers charge a reset only when it cancels a live stream.
     fn note_reset(&self, by: ResetBy) {
-        if !self.is_server.get() || self.reset_flood.get() {
+        if self.role.get() == Role::Client || self.reset_flood.get() {
             return;
         }
         let limit = match by {
@@ -925,7 +941,7 @@ impl Connection {
         // nghttp2 (nghttp2_session_on_goaway_received): the Last-Stream-ID must refer to a stream
         // the *receiver* initiated (or 0) — for a server that means an even id, for a client an
         // odd id. Anything else is a connection PROTOCOL_ERROR.
-        let initiated_locally = if self.is_server.get() {
+        let initiated_locally = if self.role.get() == Role::Server {
             last_stream_id.is_multiple_of(2)
         } else {
             !last_stream_id.is_multiple_of(2)
@@ -978,11 +994,11 @@ impl Connection {
         end_stream: bool,
         end_headers: bool,
     ) -> bool {
-        let is_server = self.is_server.get();
+        let role = self.role.get();
         let existing = self.streams.inbound(hdr.stream_id);
         let is_new = existing.is_none();
         // §5.1.1: a client opens odd ids, and it never sends HEADERS on a stream we pushed.
-        if is_server && hdr.stream_id.is_multiple_of(2) {
+        if role == Role::Server && hdr.stream_id.is_multiple_of(2) {
             self.send_go_away(
                 sink,
                 ErrorCode::PROTOCOL_ERROR,
@@ -991,7 +1007,8 @@ impl Connection {
             return true;
         }
         // An id with no entry is a new request if it's above the peer's last one. Otherwise it's closed or idle.
-        let opens_stream = is_new && is_server && hdr.stream_id > self.last_peer_id.get();
+        let opens_stream =
+            is_new && role == Role::Server && hdr.stream_id > self.last_peer_id.get();
         let closed = is_new && !opens_stream;
         if closed && !self.has_existed(hdr.stream_id) {
             self.send_go_away(sink, ErrorCode::PROTOCOL_ERROR, b"HEADERS on idle stream");
@@ -1061,10 +1078,13 @@ impl Connection {
 
         let meta = HeaderBlockMeta {
             target: hdr.stream_id,
-            push_parent: None,
+            origin: if opens_stream {
+                BlockOrigin::NewStream
+            } else {
+                BlockOrigin::KnownStream
+            },
             flags: hdr.flags,
             end_stream,
-            is_request: opens_stream,
             disposition,
         };
         self.begin_header_block(sink, hdr.stream_id, fragment, end_headers, meta)
@@ -1127,38 +1147,42 @@ impl Connection {
     fn finish_header_block(&self, sink: &impl Sink, meta: &HeaderBlockMeta) -> bool {
         let HeaderBlockMeta {
             target,
-            push_parent,
+            origin,
             flags,
             end_stream,
-            is_request,
             disposition,
         } = *meta;
         let deliver = disposition == BlockDisposition::Deliver;
         // The embedder creates the pushed stream before it gets the promised request's fields.
-        if let Some(parent) = push_parent
+        if let BlockOrigin::PushPromise { parent } = origin
             && deliver
         {
-            sink.on_push_promise(parent.get(), target);
+            sink.on_push_promise(parent, target);
         }
-        let is_server = self.is_server.get();
+        let role = self.role.get();
         let stream = self.streams.inbound(target);
-        // §8.1: a trailer section ends the stream and has no pseudo-header fields.
-        let is_trailer = push_parent.is_none()
-            && deliver
-            && stream.as_ref().is_some_and(|s| s.recv_final_headers.get());
+        let section = match origin {
+            BlockOrigin::PushPromise { .. } => Section::PromisedRequest,
+            BlockOrigin::NewStream => Section::Request,
+            BlockOrigin::KnownStream
+                if deliver && stream.as_ref().is_some_and(|s| s.recv_final_headers.get()) =>
+            {
+                Section::Trailers
+            }
+            BlockOrigin::KnownStream => Section::Response,
+        };
         let mut checks = FieldChecks::new(
             BlockKind {
-                is_server,
-                is_push: push_parent.is_some(),
-                is_request,
-                is_trailer,
+                role,
+                section,
                 connect_protocol_enabled: self.local_settings.get().enable_connect_protocol,
                 strict_whitespace: self.strict_field_whitespace.get(),
                 max_list_size: self.enforced_max_header_list_size.get() as usize,
                 max_fields: self.max_header_list_pairs.get() as usize,
             },
             stream.as_ref().is_some_and(|s| s.recv_host.get()),
-            is_trailer && !end_stream,
+            // §8.1: a trailer section ends the stream and has no pseudo-header fields.
+            section == Section::Trailers && !end_stream,
         );
         let block = self.header_block.with_mut(HeaderBlockAssembler::take);
         let decoded = self.decoder.with_mut(|decoder| {
@@ -1191,7 +1215,7 @@ impl Connection {
             BlockDisposition::StreamClosed => return self.note_glitch(sink),
             BlockDisposition::Deliver => {}
         }
-        if is_request && target > self.goaway_last_id.get() {
+        if section.opens_stream() && target > self.goaway_last_id.get() {
             sink.on_headers_refused();
             if self.note_glitch(sink) {
                 return true;
@@ -1200,12 +1224,12 @@ impl Connection {
             return false;
         }
         checks.finish();
-        if push_parent.is_none()
+        if section != Section::PromisedRequest
             && !checks.malformed
             && !checks.rejected
             && let Some(s) = stream.as_ref()
         {
-            if is_server {
+            if role == Role::Server {
                 s.recv_host.set(checks.saw_host);
                 if !checks.saw_connect && s.content_length.get().is_none() {
                     s.content_length.set(checks.content_length);
@@ -1239,22 +1263,22 @@ impl Connection {
                 ErrorCode::PROTOCOL_ERROR
             };
             self.reset_stream(sink, target, code);
-            if is_request {
+            if section.opens_stream() {
                 sink.on_stream_rejected();
             }
             return false;
         }
         if let Some(s) = stream.as_ref() {
-            if is_request {
+            if section.opens_stream() {
                 self.streams.note_request(s, checks.list_size);
             }
-            if push_parent.is_some() {
+            if section == Section::PromisedRequest {
                 s.request_method.set(Some(checks.method));
             } else if !checks.informational {
                 s.recv_final_headers.set(true);
             }
         }
-        sink.on_headers_complete(target, flags, is_request);
+        sink.on_headers_complete(target, flags, section);
         if end_stream && let Some(s) = stream.as_ref() {
             sink.on_stream_end(s);
         }
@@ -1300,7 +1324,7 @@ impl Connection {
             None if self.note_glitch(sink) => return DataAdmission::Fatal,
             None => Verdict::Reset(ErrorCode::STREAM_CLOSED),
             Some(s) => {
-                if let Some(code) = s.data_refusal(self.is_server.get()) {
+                if let Some(code) = s.data_refusal(self.role.get()) {
                     Verdict::Reset(code)
                 } else {
                     update(&s.recv_window, |w| w.on_data(frame_len));
@@ -1453,7 +1477,7 @@ impl Connection {
         end_headers: bool,
     ) -> bool {
         // 8.4: a server must never receive PUSH_PROMISE.
-        if self.is_server.get() {
+        if self.role.get() == Role::Server {
             self.send_go_away(
                 sink,
                 ErrorCode::PROTOCOL_ERROR,
@@ -1494,11 +1518,11 @@ impl Connection {
 
         let meta = HeaderBlockMeta {
             target: promised,
-            // Always Some: Frame::parse refuses PUSH_PROMISE on stream 0.
-            push_parent: NonZeroU32::new(hdr.stream_id),
+            origin: BlockOrigin::PushPromise {
+                parent: hdr.stream_id,
+            },
             flags: 0,
             end_stream: false, // PUSH_PROMISE carries a request; it never ends the stream
-            is_request: true,
             disposition: if discard {
                 BlockDisposition::StreamClosed
             } else {
@@ -1510,18 +1534,16 @@ impl Connection {
 
     /// RFC 7838 §4 ALTSVC: optional 2-byte origin-length + origin, then the Alt-Svc field value.
     fn handle_altsvc(&self, sink: &impl Sink, hdr: &FrameHeader, payload: &[u8]) -> bool {
-        if self.is_server.get() {
+        if self.role.get() == Role::Server {
             return self.note_glitch(sink);
         }
-        if payload.len() < 2 {
+        let [hi, lo, rest @ ..] = payload else {
             return false; // malformed ALTSVC is ignored (§4)
-        }
-        let origin_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        if 2 + origin_len > payload.len() {
+        };
+        let origin_len = u16::from_be_bytes([*hi, *lo]) as usize;
+        let Some((origin, value)) = rest.split_at_checked(origin_len) else {
             return false;
-        }
-        let origin = &payload[2..2 + origin_len];
-        let value = &payload[2 + origin_len..];
+        };
         // RFC 7838 §4: the origin must be present on stream 0 and empty on a request stream.
         if (hdr.stream_id == 0 && origin.is_empty()) || (hdr.stream_id != 0 && !origin.is_empty()) {
             return false;
@@ -1535,7 +1557,7 @@ impl Connection {
         // §2.1: ORIGIN on a non-zero stream is ignored, and like ALTSVC it is server-to-client
         // only - a server receiving it must ignore it. The whole payload is delivered once; the
         // embedder iterates the (2-byte length, origin) entries and surfaces a single event.
-        if hdr.stream_id != 0 || self.is_server.get() || hdr.flags & 0xf0 != 0 {
+        if hdr.stream_id != 0 || self.role.get() == Role::Server || hdr.flags & 0xf0 != 0 {
             return self.note_glitch(sink);
         }
         sink.on_origin(payload);

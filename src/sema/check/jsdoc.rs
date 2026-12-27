@@ -15,6 +15,7 @@ use self::syntax::{
     Template, TypeArguments, TypeExpr, TypeParameter, TypeShape, Typedef,
 };
 use super::spans::{end_of_brackets, skip_trivia, token_end};
+use crate::check::spans::LanguageVariant;
 use crate::hir::Flags;
 use bstr::ByteSlice;
 use bun_core::{lexer, strings};
@@ -344,11 +345,11 @@ fn is_object_or_object_array_type_reference(text: &[u8]) -> bool {
     let token_after = |at: usize| {
         let mut start = skip_trivia(text, at);
         if text.get(start) == Some(&b'*')
-            && (at..start).any(|i| super::spans::line_break_len(text, i) != 0)
+            && (at..start).any(|i| super::spans::is_line_break_at(text, i))
         {
             start = skip_trivia(text, start + 1);
         }
-        (start, token_end(text, start, false))
+        (start, token_end(text, start, LanguageVariant::Standard))
     };
     let (start, mut end) = token_after(0);
     if !matches!(&text[start..end], b"Object" | b"object") {
@@ -652,11 +653,17 @@ impl<'a, 's> Reader<'a, 's> {
         self.error(1223, start, end, &[&*tag_name.text]);
     }
 
-    /// Reports that a `@template` tag, whose name is at `name_pos`, can't follow a `@typedef`,
-    /// `@callback` or `@overload` tag.
-    fn report_misplaced_template_tag(&mut self, name_pos: u32) {
-        let start = name_pos as usize;
+    /// Reports that a `@template` tag can't follow a `@typedef`, `@callback` or `@overload` tag.
+    fn report_misplaced_template_tag(&mut self, tag: &syntax::Tag<'_>) {
+        let start = tag.name_pos as usize;
         self.error(8039, start, start + b"template".len(), &[]);
+        self.drop_tag(tag);
+    }
+
+    fn drop_tag(&mut self, tag: &syntax::Tag<'_>) {
+        if let Some(syntax) = self.syntax.as_deref_mut() {
+            syntax.drop_tag(tag);
+        }
     }
 
     /// True if no more tags should be parsed inside another tag. All recursion in this parser goes
@@ -814,7 +821,7 @@ impl<'a, 's> Reader<'a, 's> {
         }
         let (text, full_start) = (self.text, self.scanner.pos);
         let start = skip_trivia(text, full_start);
-        let pos = token_end(text, start, false);
+        let pos = token_end(text, start, LanguageVariant::Standard);
         let token = match text.get(start) {
             None => JSDocToken::EndOfFile,
             Some(b'@') => JSDocToken::At,
@@ -837,7 +844,7 @@ impl<'a, 's> Reader<'a, 's> {
             stale_start: start,
             pos,
             has_preceding_line_break: (full_start..start)
-                .any(|at| super::spans::line_break_len(text, at) != 0),
+                .any(|at| super::spans::is_line_break_at(text, at)),
             is_from_scan: true,
         };
         token
@@ -1528,7 +1535,7 @@ impl<'a, 's> Reader<'a, 's> {
                 TagKind::Param(_) | TagKind::Property(_) if self.syntax.is_some() => {
                     properties.push(child);
                 }
-                TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                 _ => {}
             }
         }
@@ -1720,11 +1727,14 @@ impl<'a, 's> Reader<'a, 's> {
             {
                 has_children = true;
                 match child.kind {
-                    TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                    TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                     TagKind::Type(type_expr) if child_type_tag.is_none() => {
                         child_type_tag = Some((type_expr, child.end as usize));
                     }
-                    TagKind::Type(_) => self.error_at_token(8033, &[]),
+                    TagKind::Type(_) => {
+                        self.error_at_token(8033, &[]);
+                        self.drop_tag(&child);
+                    }
                     _ if self.syntax.is_some() => properties.push(child),
                     _ => {}
                 }
@@ -1758,7 +1768,7 @@ impl<'a, 's> Reader<'a, 's> {
             self.parse_child_parameter_or_property_tag(CALLBACK_PARAMETER, indent, None)
         {
             match child.kind {
-                TagKind::Template(_) => self.report_misplaced_template_tag(child.name_pos),
+                TagKind::Template(_) => self.report_misplaced_template_tag(&child),
                 _ if self.syntax.is_some() => params.push(child),
                 _ => {}
             }
@@ -2291,6 +2301,9 @@ pub mod syntax {
 
         /// The matching part of `rewind`.
         fn rewind(&mut self, mark: usize);
+
+        /// `tag` was parsed, but doesn't become a node of the comment.
+        fn drop_tag(&mut self, tag: &Tag<'_>);
     }
 
     /// `parseJSDocComment` for the closed comment at `start..end` in `source`. `syntax` parses

@@ -37,6 +37,7 @@ enum Composition {
 #[derive(Copy, Clone)]
 struct TypeWithLabel<'a> {
     node: TypeNode<'a>,
+    /// `None` at the top level.
     composition_type: Option<Composition>,
 }
 
@@ -85,36 +86,36 @@ fn get_types<'a>(node: TypeNode<'a>, types: &mut SmallVec<[TypeWithLabel<'a>; 8]
     }
 }
 
-fn report_error<'a>(cx: &Cx<'a, NoTypeAlias>, ty: TypeWithLabel<'a>, is_root: bool, label: &'static str) {
-    if is_root {
+fn report_error<'a>(cx: &Cx<'a, NoTypeAlias>, ty: TypeWithLabel<'a>, label: &'static str) {
+    let Some(composition_type) = ty.composition_type else {
         cx.report(ty.node, NO_TYPE_ALIAS).data("alias", label.to_ascii_lowercase());
         return;
-    }
+    };
     cx.report(ty.node, NO_COMPOSITION_ALIAS)
         .data(
             "compositionType",
-            match ty.composition_type {
-                Some(Composition::Union) => "union",
-                _ => "intersection",
+            match composition_type {
+                Composition::Union => "union",
+                Composition::Intersection => "intersection",
             },
         )
         .data("typeName", label);
 }
 
 /// True if `allowed` permits a type in that position.
-fn is_allowed(allowed: Values, is_top_level: bool, composition_type: Option<Composition>) -> bool {
+fn is_allowed(allowed: Values, composition_type: Option<Composition>) -> bool {
     match allowed {
         Values::Always => true,
         Values::Never => false,
-        Values::InUnions => !is_top_level && composition_type == Some(Composition::Union),
-        Values::InIntersections => !is_top_level && composition_type == Some(Composition::Intersection),
-        Values::InUnionsAndIntersections => !is_top_level && composition_type.is_some(),
+        Values::InUnions => composition_type == Some(Composition::Union),
+        Values::InIntersections => composition_type == Some(Composition::Intersection),
+        Values::InUnionsAndIntersections => composition_type.is_some(),
     }
 }
 
 impl NoTypeAlias {
-    fn validate_type_aliases<'a>(&self, cx: &Cx<'a, Self>, ty: TypeWithLabel<'a>, is_top_level: bool) {
-        let in_place = |allowed: Values| is_allowed(allowed, is_top_level, ty.composition_type);
+    fn validate_type_aliases<'a>(&self, cx: &Cx<'a, Self>, ty: TypeWithLabel<'a>) {
+        let in_place = |allowed: Values| is_allowed(allowed, ty.composition_type);
         let (allowed, label) = match ty.node.kind() {
             TypeKind::Fn(func) if func.kind() == FnKind::ConstructorType => {
                 (self.allow_constructors, "Constructors")
@@ -135,7 +136,7 @@ impl NoTypeAlias {
             _ => (false, "Unhandled"),
         };
         if !allowed {
-            report_error(cx, ty, is_top_level, label);
+            report_error(cx, ty, label);
         }
     }
 }
@@ -173,9 +174,12 @@ impl Rule for NoTypeAlias {
         };
         let mut types = SmallVec::new();
         get_types(alias.ty(), &mut types);
-        let is_top_level = types.len() == 1;
+        // The `B` in `type A = | B` is at the top level too.
+        if let [only] = &mut types[..] {
+            only.composition_type = None;
+        }
         for ty in types {
-            self.validate_type_aliases(cx, ty, is_top_level);
+            self.validate_type_aliases(cx, ty);
         }
     }
 }

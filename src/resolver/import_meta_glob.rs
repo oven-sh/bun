@@ -1,9 +1,7 @@
-use bun_ast::Log;
 use bun_core::strings;
-use bun_js_parser::ImportMetaGlobHost;
 use bun_paths::Path;
 
-use crate::dir_info::DirInfo;
+use crate::dir_info::{DirInfo, DirInfoRef};
 use crate::package_json::{ESModule, Status};
 use crate::resolver::Resolver;
 use crate::tsconfig_json::TSConfigJSON;
@@ -12,23 +10,6 @@ use crate::tsconfig_json::TSConfigJSON;
 type GlobInDir = (Vec<u8>, Vec<u8>);
 
 impl Resolver<'_> {
-    /// # Safety
-    /// `this` must outlive the parse, which may only call it from this thread.
-    pub unsafe fn import_meta_glob_host(this: *mut Self, log: &Log) -> ImportMetaGlobHost<'_> {
-        unsafe fn resolve_alias(
-            resolver: *mut (),
-            log: &Log,
-            importer_dir: &[u8],
-            glob: &[u8],
-        ) -> Option<GlobInDir> {
-            // SAFETY: `resolver` is the `this` below.
-            let resolver = unsafe { &mut *resolver.cast::<Resolver<'_>>() };
-            (resolver.log).redirect_to(log, || resolver.import_meta_glob_alias(importer_dir, glob))
-        }
-        // SAFETY: the caller's contract.
-        unsafe { ImportMetaGlobHost::new(this.cast(), log, resolve_alias) }
-    }
-
     /// Resolves a pattern like `@/pages/*.tsx` or `#pages/*.tsx`, in the same order as an import path.
     pub fn import_meta_glob_alias(
         &mut self,
@@ -36,6 +17,20 @@ impl Resolver<'_> {
         glob: &[u8],
     ) -> Option<GlobInDir> {
         let dir_info = self.read_dir_info_ignore_error(importer_dir)?;
+        if let Some(real_dir) = self.real_dir_of_preserved_link(dir_info)
+            && let Some((dir, glob)) = self.import_meta_glob_alias_in(real_dir, glob)
+        {
+            let linked = crate::resolver::path_through_link(dir_info, &dir);
+            return Some((linked.map_or(dir, |it| it.to_vec()), glob));
+        }
+        self.import_meta_glob_alias_in(dir_info, glob)
+    }
+
+    fn import_meta_glob_alias_in(
+        &mut self,
+        dir_info: DirInfoRef,
+        glob: &[u8],
+    ) -> Option<GlobInDir> {
         let tsconfig = self.enclosing_tsconfig_json(dir_info);
         if let Some(tsconfig) = &tsconfig
             && let Some(found) = self.import_meta_glob_in_tsconfig_paths(tsconfig, glob)

@@ -1,4 +1,4 @@
-use crate::{Options, Parsed, Scratch};
+use crate::{JsDocComments, Language, Options, Parsed, Scratch};
 use bun_sema::atom::Interner;
 use bun_sema::hir::ExprKind;
 use bun_sema::session::Session;
@@ -35,7 +35,7 @@ fn assert_same(shared: &Parsed, alone: &Parsed) {
     );
     values!(
         kind check_directive has_module_syntax has_errors ran_out_of_stack may_bind_a_parameter_twice rare_syntax
-        has_parse_diagnostics syntax_errors error_pos source_len body is_strict is_strict_by_syntax
+        has_parse_diagnostics syntax_errors error_pos source_len body strictness
     );
     let rest = |parsed: &Parsed| {
         let type_arguments = parsed.file.exprs.iter().filter_map(|it| match it.kind {
@@ -57,8 +57,8 @@ fn compare(text: &[u8], share: usize) -> Option<usize> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
     let options = Options {
-        is_declaration_file: true,
-        reads_jsdoc: true,
+        language: Language::Declaration,
+        jsdoc: JsDocComments::Read,
         ..Options::default()
     };
     let before = TAKEN.get();

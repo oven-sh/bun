@@ -142,11 +142,20 @@ fn visit_user(threads: usize, asked: usize) -> Vec<Visit> {
             if file == user {
                 let visit = checker.with_queries(file, &inputs, |queries| {
                     let gadget = queries.return_type(FnId(0)).unwrap();
-                    let members = queries.listed_members(gadget).unwrap();
+                    let members = queries.listed_members(gadget);
                     if takes_turns {
                         turns.reach(HAS_LISTED);
                         turns.wait_for(HAS_COMMITTED);
                     }
+                    let members = match members {
+                        Ok(members) => members,
+                        Err(reason) => {
+                            return Visit {
+                                types: vec![format!("{reason:?}")],
+                                is_discarded: queries.is_discarded(),
+                            };
+                        }
+                    };
                     for other in 1..=OTHER_TYPES {
                         let other = queries.return_type(FnId(other)).unwrap();
                         queries.listed_members(other).unwrap();

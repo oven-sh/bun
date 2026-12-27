@@ -2,7 +2,9 @@ use super::line_end_pos;
 use bun_core::{lexer, strings};
 use bun_sema::atom::Atom;
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::hir::{Comment, ExprKind, FileBuilder, JsxPragmas, PropKind};
+use bun_sema::hir::{
+    Comment, CommentForm, ExprKind, FileBuilder, JsxPragmas, JsxRuntimePragma, PropKind,
+};
 
 #[cfg(test)]
 mod tests;
@@ -19,7 +21,7 @@ pub(crate) fn comment_marks<'t>(
     text: &'t [u8],
     comment: &Comment,
 ) -> impl Iterator<Item = CommentMark<'t>> {
-    let is_block = comment.is_block;
+    let is_block = comment.form != CommentForm::Line;
     let closing = if is_block { 2 } else { 0 };
     let (from, to) = (comment.pos as usize + 2, comment.end as usize);
     let mut rest = text
@@ -75,16 +77,16 @@ pub(super) fn code_jsx_pragmas(
         true => Atom::NONE,
         false => intern(argument),
     };
-    let (classic, is_development) = match runtime {
-        b"classic" | b"react" => (Some(true), None),
-        b"automatic" => (Some(false), None),
-        b"react-jsx" => (Some(false), Some(false)),
-        b"react-jsxdev" => (Some(false), Some(true)),
-        _ => (None, None),
+    let automatic = |is_development| Some(JsxRuntimePragma::Automatic { is_development });
+    let runtime = match runtime {
+        b"classic" | b"react" => Some(JsxRuntimePragma::Classic),
+        b"automatic" => automatic(None),
+        b"react-jsx" => automatic(Some(false)),
+        b"react-jsxdev" => automatic(Some(true)),
+        _ => None,
     };
     JsxPragmas {
-        classic,
-        is_development,
+        runtime,
         factory: atom_of(code_factory(factory)),
         fragment_factory: atom_of(code_factory(fragment_factory)),
         import_source: atom_of(import_source),
@@ -136,11 +138,11 @@ fn code_pragma_argument(rest: &[u8]) -> Option<&[u8]> {
         return None;
     }
     let end = lexer::end_of_run(rest, start, |c| !lexer::is_whitespace(c));
-    Some(&rest[start..end])
+    let argument = &rest[start..end];
+    Some(&argument[..line_end_pos(argument, 0)])
 }
 
-fn code_factory(argument: &[u8]) -> &[u8] {
-    let name = &argument[..line_end_pos(argument, 0)];
+fn code_factory(name: &[u8]) -> &[u8] {
     match name.iter().all(|&c| c == b'.') {
         true => b"",
         false => name,

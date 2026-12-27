@@ -327,11 +327,18 @@ impl Drop for ResolvedString<'_, '_> {
     }
 }
 
+/// How a string's characters are stored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf16,
+    Latin1,
+}
+
 /// Latin-1, or UTF-16 at any alignment.
 #[derive(Clone, Copy)]
 pub struct RacyText<'t> {
     pub bytes: RacyBytes<'t>,
-    pub is_8bit: bool,
+    pub encoding: TextEncoding,
 }
 
 unsafe extern "C" {
@@ -551,7 +558,12 @@ impl<'a> JsHeap<'a> {
         let (start, length) = (text.bytes.as_ptr(), text.bytes.len());
         // SAFETY: C++ only copies them.
         self.empty_is_throw(|| unsafe {
-            JSC__JSString__createByCopying(self, start, length, text.is_8bit)
+            JSC__JSString__createByCopying(
+                self,
+                start,
+                length,
+                text.encoding == TextEncoding::Latin1,
+            )
         })
     }
 

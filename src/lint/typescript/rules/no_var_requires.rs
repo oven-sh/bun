@@ -19,12 +19,12 @@ impl NoVarRequires {
             return;
         }
         // For oxc `(require)` isn't an identifier.
-        if cx.language().is_oxlint && callee.is_parenthesized() {
+        if cx.language().is_oxlint() && callee.is_parenthesized() {
             return;
         }
         let is_used = match e.parent() {
             // For oxlint it's used wherever it isn't a statement, as long as it has one argument.
-            parent if cx.language().is_oxlint => {
+            parent if cx.language().is_oxlint() => {
                 let is_statement = matches!(parent, Node::Stmt(it) if it.tag() == StmtTag::Expr);
                 call.args().len() == 1 && (!is_statement || e.is_parenthesized())
             }

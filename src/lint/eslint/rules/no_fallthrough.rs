@@ -97,10 +97,10 @@ fn never_completes(statement: Stmt) -> bool {
 
 impl NoFallthrough {
     /// Returns the comment if it's a fallthrough comment and not an ESLint directive.
-    fn fallthrough_comment<'a>(&self, comment: Option<Token<'a>>, is_oxlint: bool) -> Option<Token<'a>> {
+    fn fallthrough_comment<'a>(&self, comment: Option<Token<'a>>, tool: Tool) -> Option<Token<'a>> {
         comment.filter(|comment| {
             let value = comment.comment_value();
-            if is_oxlint {
+            if tool == Tool::Oxlint {
                 let value = strings::trim_js_whitespace(value);
                 let is_directive = value.starts_with(b"oxlint-") || value.starts_with(b"eslint-");
                 return match (&self.oxlint_pattern, &self.comment_pattern) {
@@ -120,7 +120,7 @@ impl NoFallthrough {
         subsequent_case: Case<'a>,
     ) -> Option<Token<'a>> {
         let file = subsequent_case.file();
-        let is_oxlint = file.language().is_oxlint;
+        let tool = file.language().tool();
         let consequent = case_which_falls_through.body();
         if consequent.len() == 1
             && let Some(block) = consequent.first()
@@ -129,11 +129,11 @@ impl NoFallthrough {
             let end = block.span().end;
             let trailing_close_brace = Span::new(end.saturating_sub(1), end);
             let in_block = file.comments_before(trailing_close_brace).next_back();
-            if let Some(comment) = self.fallthrough_comment(in_block, is_oxlint) {
+            if let Some(comment) = self.fallthrough_comment(in_block, tool) {
                 return Some(comment);
             }
         }
-        self.fallthrough_comment(file.comments_before(subsequent_case).next_back(), is_oxlint)
+        self.fallthrough_comment(file.comments_before(subsequent_case).next_back(), tool)
     }
 
     /// Checks `previous`, which `case` follows.
@@ -154,7 +154,7 @@ impl NoFallthrough {
             return;
         }
         // With an ESLint or oxlint config, only what those tools treat as the end of a case counts.
-        let exits = || cx.language().has_no_foreign_config && previous.body().iter().any(never_completes);
+        let exits = || cx.language().has_no_foreign_config() && previous.body().iter().any(never_completes);
         let is_switch_exit_reachable = !ends_with_jump && previous.is_end_reachable() && !exits();
         let is_fallthrough = is_switch_exit_reachable && may_fall_through;
         if !is_fallthrough && (is_switch_exit_reachable || !self.report_unused_fallthrough_comment) {
@@ -168,9 +168,9 @@ impl NoFallthrough {
                 }
             }
             Some(comment) if !is_fallthrough => {
-                let report_span = match cx.language().is_oxlint {
-                    true => oxlint_span(previous, case, comment.span()),
-                    false => comment.span(),
+                let report_span = match cx.language().tool() {
+                    Tool::Oxlint => oxlint_span(previous, case, comment.span()),
+                    Tool::Eslint => comment.span(),
                 };
                 cx.report(report_span, UNUSED_FALLTHROUGH_COMMENT);
             }

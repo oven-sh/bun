@@ -173,7 +173,7 @@ pub fn dump_stack_trace(trace: &[usize], limits: DumpStackTraceOptions) {
         }
         // Direct fd write: this can run on threads (or pre-init contexts)
         // where the thread-local Output Source was never initialized.
-        let _ = crate::output::File::stderr().write_fmt(format_args!("    at 0x{addr:x}\n"));
+        crate::output::File::stderr().write_fmt(format_args!("    at 0x{addr:x}\n"));
     }
 }
 
@@ -743,6 +743,9 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
                 let _ = kernel32::SetUnhandledExceptionFilter(None);
             }
         }
+        // The `abort()` below is no crash.
+        // SAFETY: the default action is valid for this signal.
+        unsafe { libc::signal(libc::SIGABRT, libc::SIG_DFL) };
     }
 
     #[cfg(not(windows))]

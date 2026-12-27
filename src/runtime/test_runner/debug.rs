@@ -13,7 +13,7 @@ fn dump_sub(buntest: &BunTest, current: TestScheduleEntry) -> JsResult<()> {
     }
     match current {
         TestScheduleEntry::Describe(describe) => dump_describe(buntest, buntest.scope(describe))?,
-        TestScheduleEntry::TestCallback(test_callback) => dump_test(buntest.entry(test_callback), b"test")?,
+        TestScheduleEntry::TestCallback(test_callback) => dump_test(buntest.entry(test_callback), b"test"),
     }
     Ok(())
 }
@@ -34,25 +34,25 @@ pub(crate) fn dump_describe(buntest: &BunTest, describe: &DescribeScope) -> JsRe
 
     describe.hooks.with_taken(|hooks| {
         for &entry in &hooks.before_all {
-            dump_test(buntest.entry(entry), b"beforeAll")?;
+            dump_test(buntest.entry(entry), b"beforeAll");
         }
         for &entry in &hooks.before_each {
-            dump_test(buntest.entry(entry), b"beforeEach")?;
+            dump_test(buntest.entry(entry), b"beforeEach");
         }
         describe.entries.with_taken(|entries| entries.iter().try_for_each(|&entry| dump_sub(buntest, entry)))?;
         for &entry in &hooks.after_each {
-            dump_test(buntest.entry(entry), b"afterEach")?;
+            dump_test(buntest.entry(entry), b"afterEach");
         }
         for &entry in &hooks.after_all {
-            dump_test(buntest.entry(entry), b"afterAll")?;
+            dump_test(buntest.entry(entry), b"afterAll");
         }
         Ok(())
     })
 }
 
-fn dump_test(current: &ExecutionEntry, label: &[u8]) -> JsResult<()> {
+fn dump_test(current: &ExecutionEntry, label: &[u8]) {
     if !group::get_log_enabled() {
-        return Ok(());
+        return;
     }
     let _guard = group::begin_msg(format_args!(
         "{} {:?} (concurrent={}, only={})",
@@ -61,12 +61,11 @@ fn dump_test(current: &ExecutionEntry, label: &[u8]) -> JsResult<()> {
         current.base.concurrent,
         current.base.only.get().tag_name(),
     ));
-    Ok(())
 }
 
-pub(crate) fn dump_order(buntest: &BunTest) -> JsResult<()> {
+pub(crate) fn dump_order(buntest: &BunTest) {
     if !group::get_log_enabled() {
-        return Ok(());
+        return;
     }
     let _guard = group::begin_msg(format_args!("dumpOrder"));
 
@@ -95,7 +94,6 @@ pub(crate) fn dump_order(buntest: &BunTest) -> JsResult<()> {
             }
         }
     }
-    Ok(())
 }
 
 pub(crate) mod group {
@@ -162,7 +160,7 @@ pub(crate) mod group {
             print_indent(&mut buf);
             let _ = write!(&mut buf, "\x1b[32m++ \x1b[0m");
             let _ = writeln!(&mut buf, "{}", args);
-            let _ = bun_core::Output::writer().write_all(buf.as_slice());
+            bun_core::Output::writer().write_all(buf.as_slice());
             bun_core::Output::flush();
 
             INDENT.fetch_add(1, Ordering::Relaxed);
@@ -191,7 +189,7 @@ pub(crate) mod group {
             "\x1b[32m{}\x1b[m",
             if last_was_start { "+-" } else { "--" },
         );
-        let _ = bun_core::Output::writer().write_all(buf.as_slice());
+        bun_core::Output::writer().write_all(buf.as_slice());
         bun_core::Output::flush();
     }
 
@@ -204,7 +202,7 @@ pub(crate) mod group {
         let mut buf: Vec<u8> = Vec::new();
         print_indent(&mut buf);
         let _ = writeln!(&mut buf, "{}", args);
-        let _ = bun_core::Output::writer().write_all(buf.as_slice());
+        bun_core::Output::writer().write_all(buf.as_slice());
         bun_core::Output::flush();
         LAST_WAS_START.store(false, Ordering::Relaxed);
     }

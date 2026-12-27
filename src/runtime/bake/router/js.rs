@@ -70,7 +70,7 @@ impl JSFrameworkRouter {
         }]);
 
         let mut jsfr = JSFrameworkRouter {
-            router: FrameworkRouter::init_empty(&abs_root, types)?,
+            router: FrameworkRouter::init_empty(&abs_root, types),
             files: Vec::new(),
             stored_parse_errors: Vec::new(),
         };

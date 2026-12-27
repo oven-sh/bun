@@ -77,6 +77,15 @@ struct State {
     outcome: Outcome,
 }
 
+/// The platform whose separators the path uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathStyle {
+    /// Only `/`.
+    Posix,
+    /// `/` and `\`.
+    Windows,
+}
+
 impl State {
     #[inline(always)]
     fn at(glob_index: u32, path_index: u32, seen: Seen) -> State {
@@ -109,8 +118,8 @@ impl State {
     }
 
     #[inline(always)]
-    fn skip_to_separator(&mut self, path: &[u8], is_end_invalid: bool, is_windows: bool) {
-        let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    fn skip_to_separator(&mut self, path: &[u8], is_end_invalid: bool, style: PathStyle) {
+        let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
         if self.path_index as usize == path.len() {
             self.wildcard.path_index += 1;
             self.globstar = self.wildcard;
@@ -287,36 +296,43 @@ fn match_written(pattern: &[u8], text: &[u8], mode: Mode) -> bool {
 struct Mode {
     dots: Dots,
     #[cfg(any(windows, debug_assertions))]
-    is_windows: bool,
+    style: PathStyle,
 }
 
 impl Mode {
     #[inline(always)]
     fn new<const WINDOWS: bool>(dots: Dots) -> Mode {
         const { assert!(!WINDOWS || cfg!(any(windows, debug_assertions))) }
-        Mode::on(dots, WINDOWS)
+        Mode::on(
+            dots,
+            if WINDOWS {
+                PathStyle::Windows
+            } else {
+                PathStyle::Posix
+            },
+        )
     }
 
     #[inline(always)]
-    fn on(dots: Dots, is_windows: bool) -> Mode {
-        _ = is_windows;
+    fn on(dots: Dots, style: PathStyle) -> Mode {
+        _ = style;
         Mode {
             dots,
             #[cfg(any(windows, debug_assertions))]
-            is_windows,
+            style,
         }
     }
 
     #[cfg(any(windows, debug_assertions))]
     #[inline(always)]
-    fn is_windows(self) -> bool {
-        self.is_windows
+    fn style(self) -> PathStyle {
+        self.style
     }
 
     #[cfg(not(any(windows, debug_assertions)))]
     #[inline(always)]
-    fn is_windows(self) -> bool {
-        false
+    fn style(self) -> PathStyle {
+        PathStyle::Posix
     }
 }
 
@@ -348,12 +364,12 @@ impl Start {
 /// Takes the literal bytes that the pattern starts with. They need nothing of what follows.
 #[inline(never)]
 fn match_literal(glob: &[u8], shape: Option<&Shape>, path: &[u8], mode: Mode) -> MatchResult {
-    let is_windows = mode.is_windows();
+    let style = mode.style();
     let mut taken = 0;
     while let Some(&wanted) = glob.get(taken) {
         let is_same = match path.get(taken) {
             Some(&found) if IS_PLAIN[wanted as usize] => found == wanted,
-            Some(&found) if wanted == b'/' => is_separator(found, is_windows),
+            Some(&found) if wanted == b'/' => is_separator(found, style),
             None if IS_PLAIN[wanted as usize] || wanted == b'/' => false,
             _ => break,
         };
@@ -436,12 +452,12 @@ fn plain_segments(tail: &[u8]) -> (usize, usize, bool) {
 
 /// Returns how much of `text` the [`plain_segments`] `wanted` take, if it starts with them.
 #[inline(always)]
-fn take_plain_segments(wanted: &[u8], text: &[u8], is_windows: bool) -> Option<usize> {
+fn take_plain_segments(wanted: &[u8], text: &[u8], style: PathStyle) -> Option<usize> {
     let (mut at, mut taken) = (0, 0);
     while let Some(&ch) = wanted.get(at) {
         if ch != b'{' {
             let found = *text.get(taken)?;
-            if found != ch && !(ch == b'/' && is_separator(found, is_windows)) {
+            if found != ch && !(ch == b'/' && is_separator(found, style)) {
                 return None;
             }
             at += 1;
@@ -459,7 +475,7 @@ fn take_plain_segments(wanted: &[u8], text: &[u8], is_windows: bool) -> Option<u
             let fits = !IS_TEXT[wanted[at] as usize]
                 && text
                     .get(taken + len)
-                    .is_some_and(|it| is_separator(*it, is_windows));
+                    .is_some_and(|it| is_separator(*it, style));
             while fits && wanted[at] != b'}' || IS_TEXT[wanted[at] as usize] {
                 at += 1;
             }
@@ -485,7 +501,7 @@ fn match_after_globstar(
     path: &[u8],
     mut start: Start,
 ) -> MatchResult {
-    let is_windows = start.mode.is_windows();
+    let style = start.mode.style();
     #[cfg(debug_assertions)]
     let expected = match_more(glob, None, path, start, None);
     let matched = loop {
@@ -498,8 +514,8 @@ fn match_after_globstar(
         if literal == tail.len() && literal > segments && !has_group {
             let before = rest.len().checked_sub(literal);
             break before.is_some_and(|before| {
-                take_plain_segments(tail, &rest[before..], is_windows).is_some()
-                    && (before == 0 || is_separator(rest[before - 1], is_windows))
+                take_plain_segments(tail, &rest[before..], style).is_some()
+                    && (before == 0 || is_separator(rest[before - 1], style))
             });
         }
         if segments == 0 || !matches!(tail[segments..], [b'*', b'*'] | [b'*', b'*', b'/', ..]) {
@@ -507,11 +523,11 @@ fn match_after_globstar(
         }
         let mut from = 0;
         let taken = loop {
-            if let Some(taken) = take_plain_segments(&tail[..segments], &rest[from..], is_windows) {
+            if let Some(taken) = take_plain_segments(&tail[..segments], &rest[from..], style) {
                 break Some(from + taken);
             }
             while let Some(&found) = rest.get(from)
-                && !is_separator(found, is_windows)
+                && !is_separator(found, style)
             {
                 from += 1;
             }
@@ -584,11 +600,8 @@ fn match_last_star(
     if !is_fixed || !rest[before..].is_ascii() {
         return match_more(glob, shape, path, start, None);
     }
-    let is_windows = start.mode.is_windows();
-    let fits = rest.len() >= width
-        && !rest[..before]
-            .iter()
-            .any(|it| is_separator(*it, is_windows));
+    let style = start.mode.style();
+    let fits = rest.len() >= width && !rest[..before].iter().any(|it| is_separator(*it, style));
     let result = if !fits || width == 0 {
         let negated = start.glob_start % 2 == 1;
         MatchResult {
@@ -656,7 +669,7 @@ fn match_branches(glob: &[u8], path: &[u8], start: &Start) -> Option<bool> {
         return None;
     }
     let rest = &path[start.path_index as usize..];
-    let mode = Mode::on(Dots::Match, start.mode.is_windows());
+    let mode = Mode::on(Dots::Match, start.mode.style());
     let mut written = [0; 64];
     let mut from = open + 1;
     let mut matched = false;
@@ -691,10 +704,8 @@ fn match_branches(glob: &[u8], path: &[u8], start: &Start) -> Option<bool> {
     {
         let mut parsed = Parsed::new();
         parsed.read(glob);
-        let (top, is_windows) = (start.glob_start, start.mode.is_windows());
-        debug_assert!(
-            matched == match_groups(glob, top, path, &parsed, Dots::Match, false, is_windows)
-        );
+        let (top, style) = (start.glob_start, start.mode.style());
+        debug_assert!(matched == match_groups(glob, top, path, &parsed, Dots::Match, false, style));
     }
     Some(matched)
 }
@@ -702,7 +713,7 @@ fn match_branches(glob: &[u8], path: &[u8], start: &Start) -> Option<bool> {
 /// `start` is at a `{`. Takes groups that are for [`take_plain_choice`], and the literals between them.
 #[inline(never)]
 fn match_choices(glob: &[u8], shape: Option<&Shape>, path: &[u8], mut start: Start) -> MatchResult {
-    let is_windows = start.mode.is_windows();
+    let style = start.mode.style();
     let negated = start.glob_start % 2 == 1;
     let found = |matched: bool| MatchResult {
         matches: matched != negated,
@@ -720,7 +731,7 @@ fn match_choices(glob: &[u8], shape: Option<&Shape>, path: &[u8], mut start: Sta
                 start.glob_index,
                 path,
                 start.path_index,
-                is_windows,
+                style,
                 Pending::Nothing,
             ),
         };
@@ -744,7 +755,7 @@ fn match_choices(glob: &[u8], shape: Option<&Shape>, path: &[u8], mut start: Sta
         while let Some(&wanted) = glob.get(index) {
             let is_same = match path.get(path_index) {
                 Some(&found) if IS_PLAIN[wanted as usize] => found == wanted,
-                Some(&found) if wanted == b'/' => is_separator(found, is_windows),
+                Some(&found) if wanted == b'/' => is_separator(found, style),
                 None if IS_PLAIN[wanted as usize] || wanted == b'/' => false,
                 _ => break,
             };
@@ -770,14 +781,14 @@ fn match_choices(glob: &[u8], shape: Option<&Shape>, path: &[u8], mut start: Sta
 /// [`match_literal`] for a pattern that starts with `!`.
 #[inline(never)]
 fn match_negated(glob: &[u8], shape: Option<&Shape>, path: &[u8], mode: Mode) -> MatchResult {
-    let is_windows = mode.is_windows();
+    let style = mode.style();
     let glob_start = negations(glob);
     let negated = glob_start % 2 == 1;
     let mut taken = 0;
     while let Some(&wanted) = glob.get(glob_start + taken) {
         let is_same = match path.get(taken) {
             Some(&found) if IS_PLAIN[wanted as usize] => found == wanted,
-            Some(&found) if wanted == b'/' => is_separator(found, is_windows),
+            Some(&found) if wanted == b'/' => is_separator(found, style),
             None if IS_PLAIN[wanted as usize] || wanted == b'/' => false,
             _ => break,
         };
@@ -841,7 +852,7 @@ fn match_escapes_from<const IS_AT_START: bool>(
     path: &[u8],
     start: Start,
 ) -> MatchResult {
-    let (dots, is_windows) = (start.mode.dots, start.mode.is_windows());
+    let (dots, style) = (start.mode.dots, start.mode.style());
     let glob_start = match glob[0] {
         b'!' if !IS_AT_START => negations(glob),
         _ => 0,
@@ -858,7 +869,7 @@ fn match_escapes_from<const IS_AT_START: bool>(
         let is_same = if IS_PLAIN[wanted as usize] {
             found == Some(wanted)
         } else if wanted == b'/' {
-            found.is_some_and(|it| is_separator(it, is_windows))
+            found.is_some_and(|it| is_separator(it, style))
         } else if wanted >= 128 {
             // The loop compares as many bytes as the first one announces. That's the same unless they go on into something else.
             let len = usize::from(strings::wtf8_byte_sequence_length(wanted));
@@ -886,7 +897,7 @@ fn match_escapes_from<const IS_AT_START: bool>(
         } else if dots != Dots::Match || found.is_some_and(|it| it >= 128) {
             break;
         } else if wanted == b'?' && glob.get(index + 1) != Some(&b'(') {
-            found.is_some_and(|it| !is_separator(it, is_windows))
+            found.is_some_and(|it| !is_separator(it, style))
         } else if wanted == b'['
             && let Some((has, close, _)) = ascii_class::<false>(glob, index, found.unwrap_or(0))
         {
@@ -1001,7 +1012,7 @@ enum Answer {
 /// Matches a pattern that has been matched often. This is where such a pattern spends its time.
 #[inline(never)]
 fn match_warm(glob: &[u8], shape: &Shape, path: &[u8], mode: Mode) -> MatchResult {
-    let (dots, is_windows) = (mode.dots, mode.is_windows());
+    let (dots, style) = (mode.dots, mode.style());
     let parsed = shape.parsed(glob);
     let negated = parsed.top % 2 == 1;
     let found = |matched: bool| MatchResult {
@@ -1009,26 +1020,22 @@ fn match_warm(glob: &[u8], shape: &Shape, path: &[u8], mode: Mode) -> MatchResul
         negated,
     };
     if let Some(text) = &parsed.text {
-        let is_same = match is_windows {
-            true => {
+        let is_same = match style {
+            PathStyle::Windows => {
                 text.len() == path.len()
                     && std::iter::zip(&**text, path).all(|(wanted, found)| {
                         wanted == found || *wanted == b'/' && *found == b'\\'
                     })
             }
-            false => **text == *path,
+            PathStyle::Posix => **text == *path,
         };
         return found(is_same);
     }
     let mut is_ascii = true;
-    let Some(first) = parsed.take_front(glob, parsed.top, path, is_windows) else {
+    let Some(first) = parsed.take_front(glob, parsed.top, path, style) else {
         return found(false);
     };
-    if let Some(cache) = parsed
-        .program
-        .get()
-        .and_then(|it| it.warm_cache(is_windows))
-    {
+    if let Some(cache) = parsed.program.get().and_then(|it| it.warm_cache(style)) {
         let answer = match dots {
             Dots::Match => cache.answer(&path[first as usize..]),
             _ => cache.answer_without_dots(path, first as usize),
@@ -1041,7 +1048,7 @@ fn match_warm(glob: &[u8], shape: &Shape, path: &[u8], mode: Mode) -> MatchResul
         }
     }
     let walked = match is_ascii || path.len() >= Program::IS_LONG {
-        true => match_at_once(glob, parsed.top, Some(shape), path, dots, is_windows),
+        true => match_at_once(glob, parsed.top, Some(shape), path, dots, style),
         false => None,
     };
     match walked {
@@ -1068,7 +1075,7 @@ fn match_more(
     resumed: Option<&mut State>,
 ) -> MatchResult {
     let glob_start = start.glob_start;
-    let (dots, is_windows) = (start.mode.dots, start.mode.is_windows());
+    let (dots, style) = (start.mode.dots, start.mode.style());
     let negated = glob_start % 2 == 1;
     let found = |matched: bool| MatchResult {
         matches: matched != negated,
@@ -1079,14 +1086,13 @@ fn match_more(
         Some(it) => state = **it,
         None => {
             if path.len() >= Program::IS_LONG
-                && let Some(matched) =
-                    match_at_once(glob, glob_start, shape, path, dots, is_windows)
+                && let Some(matched) = match_at_once(glob, glob_start, shape, path, dots, style)
             {
                 return found(matched);
             }
         }
     }
-    let outcome = run::<false>(glob, glob_start, path, dots, &mut state, is_windows);
+    let outcome = run::<false>(glob, glob_start, path, dots, &mut state, style);
     if let Some(it) = resumed {
         state.outcome = outcome;
         *it = state;
@@ -1119,9 +1125,8 @@ fn match_more(
         let mut parsed = Parsed::new();
         parsed.read(glob);
         debug_assert!(
-            !(parsed.is_regular || parsed.is_fixed && dots == Dots::Match)
-                || matched
-                    == match_groups(glob, glob_start, path, &parsed, dots, false, is_windows),
+            !(parsed.is_regular() || parsed.regularity == Regularity::Fixed && dots == Dots::Match)
+                || matched == match_groups(glob, glob_start, path, &parsed, dots, false, style),
             "the loop and the walk differ"
         );
     }
@@ -1137,22 +1142,13 @@ fn match_at_once(
     shape: Option<&Shape>,
     path: &[u8],
     dots: Dots,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Option<bool> {
-    let mut groups = Groups::new(shape);
+    let mut unprepared = Unprepared::default();
+    let mut groups = Groups::new(shape, &mut unprepared);
     let parsed = groups.parsed(glob);
     let walks = parsed.may_walk(dots);
-    walks.then(|| {
-        match_groups(
-            glob,
-            glob_start,
-            path,
-            parsed,
-            dots,
-            shape.is_some(),
-            is_windows,
-        )
-    })
+    walks.then(|| match_groups(glob, glob_start, path, parsed, dots, shape.is_some(), style))
 }
 
 /// Goes on where the loop has stopped. What's found out about the pattern is kept in `shape`.
@@ -1166,8 +1162,9 @@ fn match_slowly(
     mode: Mode,
     mut state: State,
 ) -> bool {
-    let (dots, is_windows) = (mode.dots, mode.is_windows());
-    let mut groups = Groups::new(shape);
+    let (dots, style) = (mode.dots, mode.style());
+    let mut unprepared = Unprepared::default();
+    let mut groups = Groups::new(shape, &mut unprepared);
     let mut is_strict = false;
     let start = Start {
         glob_start,
@@ -1178,10 +1175,7 @@ fn match_slowly(
             Outcome::No => return false,
             // The loop ignores the rules for dot segments. Rerun with them only if the path has such a segment.
             Outcome::Yes => {
-                if is_strict
-                    || dots == Dots::Match
-                    || !has_closed_segment_on(path, dots, is_windows)
-                {
+                if is_strict || dots == Dots::Match || !has_closed_segment_on(path, dots, style) {
                     return true;
                 }
                 is_strict = true;
@@ -1189,7 +1183,7 @@ fn match_slowly(
                 true
             }
             Outcome::Odd => {
-                if !groups.parsed(glob).is_regular {
+                if !groups.parsed(glob).is_regular() {
                     break;
                 }
                 state.seen = Seen::Odd;
@@ -1205,7 +1199,7 @@ fn match_slowly(
                     seen: state.seen,
                 };
                 let (index, path_index) = (state.glob_index, state.path_index);
-                let tried = try_group(glob, index, path, path_index, at, &mut groups, is_windows);
+                let tried = try_group(glob, index, path, path_index, at, &mut groups, style);
                 // Once the pattern has been read, the loop doesn't take anything for a `Choice` by itself.
                 if groups.is_parsed() {
                     state.seen = Seen::Odd;
@@ -1238,21 +1232,18 @@ fn match_slowly(
             return false;
         }
         match is_strict {
-            true => {
-                state.outcome = run_strictly(glob, glob_start, path, dots, &mut state, is_windows)
-            }
+            true => state.outcome = run_strictly(glob, glob_start, path, dots, &mut state, style),
             false => _ = match_more(glob, None, path, start, Some(&mut state)),
         }
     }
-    let is_kept = groups.prepared.is_some();
     match_groups(
         glob,
         glob_start,
         path,
         groups.parsed(glob),
         dots,
-        is_kept,
-        is_windows,
+        shape.is_some(),
+        style,
     )
 }
 
@@ -1265,10 +1256,10 @@ fn match_groups(
     parsed: &Parsed,
     dots: Dots,
     is_kept: bool,
-    is_windows: bool,
+    style: PathStyle,
 ) -> bool {
     // Most paths that don't match differ in their first bytes, which a walk from the end would see last.
-    let Some(after_front) = parsed.take_front(glob, glob_start, path, is_windows) else {
+    let Some(after_front) = parsed.take_front(glob, glob_start, path, style) else {
         return false;
     };
     if parsed.first_group != u32::MAX
@@ -1296,14 +1287,14 @@ fn match_groups(
             program
         }
     };
-    let dots = match dots != Dots::Match && has_closed_segment_on(path, dots, is_windows) {
+    let dots = match dots != Dots::Match && has_closed_segment_on(path, dots, style) {
         true => dots,
         false => Dots::Match,
     };
-    match program.cache(glob, is_windows, path.len()) {
+    match program.cache(glob, style, path.len()) {
         Some(cache) => cache.matches(program, glob, path, after_front as usize, dots),
         None => program
-            .on(glob, path, after_front as usize, is_windows, dots)
+            .on(glob, path, after_front as usize, style, dots)
             .walk(),
     }
 }
@@ -1311,14 +1302,22 @@ fn match_groups(
 /// Returns true if `path` has a `.` or `..` segment or, with [`Dots::Hide`], a segment that starts with `.`.
 #[inline]
 pub(crate) fn has_closed_segment<const WINDOWS: bool>(path: &[u8], dots: Dots) -> bool {
-    has_closed_segment_on(path, dots, WINDOWS)
+    has_closed_segment_on(
+        path,
+        dots,
+        if WINDOWS {
+            PathStyle::Windows
+        } else {
+            PathStyle::Posix
+        },
+    )
 }
 
 #[inline(never)]
-fn has_closed_segment_on(path: &[u8], dots: Dots, is_windows: bool) -> bool {
+fn has_closed_segment_on(path: &[u8], dots: Dots, style: PathStyle) -> bool {
     let mut from = 0;
     while let Some(dot) = strings::index_of_char_pos(path, b'.', from) {
-        if is_closed_segment_at(path, dot as u32, dots, is_windows) {
+        if is_closed_segment_at(path, dot as u32, dots, style) {
             return true;
         }
         from = dot + 1;
@@ -1328,9 +1327,9 @@ fn has_closed_segment_on(path: &[u8], dots: Dots, is_windows: bool) -> bool {
 
 /// Returns true if no wildcard may match at `index`. That's the case inside or right after a `.` or `..` segment and,
 /// with [`Dots::Hide`], at the start of a segment that starts with `.`.
-fn is_closed_segment_at(path: &[u8], index: u32, dots: Dots, is_windows: bool) -> bool {
+fn is_closed_segment_at(path: &[u8], index: u32, dots: Dots, style: PathStyle) -> bool {
     let index = index as usize;
-    let is_separator = |c: u8| c == b'/' || is_windows && c == b'\\';
+    let is_separator = |c: u8| c == b'/' || style == PathStyle::Windows && c == b'\\';
     let is_start = |at: usize| at == 0 || is_separator(path[at - 1]);
     if dots == Dots::Hide && path.get(index) == Some(&b'.') && is_start(index) {
         return true;
@@ -1373,16 +1372,16 @@ fn run_strictly(
     path: &[u8],
     dots: Dots,
     state: &mut State,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Outcome {
-    run::<true>(glob, glob_start, path, dots, state, is_windows)
+    run::<true>(glob, glob_start, path, dots, state, style)
 }
 
 /// After the last `**/` of a pattern, `tail` is what's left of the pattern and `rest` what's left of the path. If `tail` matches as
 /// many segments as it has itself, returns where in `rest` it has to start, or `None` if `rest` has fewer segments.
 /// Returns `Err` if it can't tell.
 #[inline(never)]
-fn last_segments(tail: &[u8], rest: &[u8], is_windows: bool) -> Result<Option<usize>, ()> {
+fn last_segments(tail: &[u8], rest: &[u8], style: PathStyle) -> Result<Option<usize>, ()> {
     // `**/*` has a rule of its own.
     if tail == b"*" {
         return Err(());
@@ -1415,7 +1414,7 @@ fn last_segments(tail: &[u8], rest: &[u8], is_windows: bool) -> Result<Option<us
         }
     }
     for (index, &found) in rest.iter().enumerate().rev() {
-        if found == b'/' || is_windows && found == b'\\' {
+        if found == b'/' || style == PathStyle::Windows && found == b'\\' {
             if slashes == 0 {
                 return Ok(Some(index + 1));
             }
@@ -1447,9 +1446,9 @@ fn run<const STRICT: bool>(
     path: &[u8],
     dots: Dots,
     state: &mut State,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Outcome {
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     let (no_class_from, not_group_at) = (state.no_class_from, state.not_group_at);
     let mut kept = Kept::NOTHING;
     // Stops at the current token.
@@ -1578,7 +1577,7 @@ fn run<const STRICT: bool>(
                 // `**` can still match nothing, so it's handled below.
                 if STRICT
                     && matches!(ch, b'*' | b'?' | b'[')
-                    && is_closed_segment_at(path, state.path_index, dots, is_windows)
+                    && is_closed_segment_at(path, state.path_index, dots, style)
                     && !glob[state.glob_index as usize..].starts_with(b"**")
                     && glob.get(state.glob_index as usize + 1) != Some(&b'(')
                 {
@@ -1599,7 +1598,7 @@ fn run<const STRICT: bool>(
                                     state.glob_index,
                                     path,
                                     state.path_index,
-                                    is_windows,
+                                    style,
                                     if state.wildcard.path_index == 0 {
                                         Pending::Nothing
                                     } else if state.wildcard.path_index == state.globstar.path_index
@@ -1634,13 +1633,13 @@ fn run<const STRICT: bool>(
                                         path,
                                         path_index: state.path_index as usize,
                                         is_committed: state.wildcard.path_index == 0,
-                                        is_windows,
+                                        style,
                                     },
                                     &mut kept.layout,
                                 )
                             {
                                 #[cfg(debug_assertions)]
-                                written.check(glob, state.glob_index as usize, path, is_windows);
+                                written.check(glob, state.glob_index as usize, path, style);
                                 state.seen = Seen::Choice;
                                 // A `*` before the group was part of the segment.
                                 state.wildcard = state.globstar;
@@ -1683,7 +1682,7 @@ fn run<const STRICT: bool>(
                                     && let Ok(start) = last_segments(
                                         tail,
                                         &path[state.path_index as usize..],
-                                        is_windows,
+                                        style,
                                     )
                                 {
                                     let Some(start) = start else {
@@ -1696,8 +1695,8 @@ fn run<const STRICT: bool>(
                                     continue 'main_loop;
                                 }
                             }
-                            let is_closed = STRICT
-                                && is_closed_segment_at(path, state.path_index, dots, is_windows);
+                            let is_closed =
+                                STRICT && is_closed_segment_at(path, state.path_index, dots, style);
                             let before = state.wildcard;
 
                             // False if the group after the wildcard can't start where the wildcard stops.
@@ -1737,7 +1736,7 @@ fn run<const STRICT: bool>(
                                     before.path_index == 0 || before.glob_index != state.glob_index,
                                     state.seen == Seen::Odd,
                                     &mut kept,
-                                    is_windows,
+                                    style,
                                 );
                                 state.path_index = skipped.path_index;
                                 can_start = skipped.can_start;
@@ -1783,7 +1782,7 @@ fn run<const STRICT: bool>(
                                     }
 
                                     // skip to separator
-                                    state.skip_to_separator(path, is_end_invalid, is_windows);
+                                    state.skip_to_separator(path, is_end_invalid, style);
                                     in_globstar = true;
 
                                     // Skip segments that don't start with the literal after `**/`.
@@ -1797,11 +1796,7 @@ fn run<const STRICT: bool>(
                                         {
                                             state.path_index = state.wildcard.path_index;
                                             state.wildcard.path_index += 1;
-                                            state.skip_to_separator(
-                                                path,
-                                                is_end_invalid,
-                                                is_windows,
-                                            );
+                                            state.skip_to_separator(path, is_end_invalid, style);
                                         }
                                     }
                                     if is_closed {
@@ -2124,25 +2119,33 @@ enum Seen {
 }
 
 /// What a match has found out about the groups of its pattern.
-struct Groups<'s> {
+enum Groups<'s> {
     /// What's found out about the pattern is kept here, if the caller passed a shape in and this isn't its first match.
-    prepared: Option<&'s Shape>,
-    unprepared: Option<Parsed>,
-    unprepared_segment: Option<Option<Box<Segment>>>,
+    Prepared(&'s Shape),
+    Unprepared(&'s mut Unprepared),
+}
+
+/// [`Known`] for a single match.
+#[derive(Default)]
+struct Unprepared {
+    parsed: Option<Parsed>,
+    segment: Option<Option<Box<Segment>>>,
 }
 
 impl<'s> Groups<'s> {
     #[inline(always)]
-    fn new(prepared: Option<&'s Shape>) -> Groups<'s> {
-        Groups {
-            prepared,
-            unprepared: None,
-            unprepared_segment: None,
+    fn new(prepared: Option<&'s Shape>, unprepared: &'s mut Unprepared) -> Groups<'s> {
+        match prepared {
+            Some(shape) => Groups::Prepared(shape),
+            None => Groups::Unprepared(unprepared),
         }
     }
 
     fn is_parsed(&self) -> bool {
-        self.unprepared.is_some() || self.prepared.is_some_and(|it| it.parsed_so_far().is_some())
+        match self {
+            Groups::Prepared(shape) => shape.parsed_so_far().is_some(),
+            Groups::Unprepared(it) => it.parsed.is_some(),
+        }
     }
 
     /// Returns the segment of the pattern that `index` is in, read by itself, if it's a [`Segment`] as far as that shows without
@@ -2150,9 +2153,9 @@ impl<'s> Groups<'s> {
     /// Only one such segment is kept per pattern.
     fn segment_at(&mut self, glob: &[u8], index: u32) -> Option<&Segment> {
         let read = || Segment::of(glob, index as usize);
-        let it = match self.prepared {
-            Some(shape) => shape.known().segment.get_or_init(read),
-            None => self.unprepared_segment.get_or_insert_with(read),
+        let it = match self {
+            Groups::Prepared(shape) => shape.known().segment.get_or_init(read),
+            Groups::Unprepared(it) => it.segment.get_or_insert_with(read),
         };
         it.as_deref()
             .filter(|it| it.start <= index && index < it.end)
@@ -2161,14 +2164,16 @@ impl<'s> Groups<'s> {
     /// The pattern's groups. They are read when the loop gets to something that it can't judge by itself.
     #[inline(always)]
     fn parsed(&mut self, glob: &[u8]) -> &Parsed {
-        match (self.prepared, &mut self.unprepared) {
-            (Some(shape), _) => shape.parsed(glob),
-            (None, Some(parsed)) => parsed,
-            (None, unprepared) => {
-                let parsed = unprepared.insert(Parsed::new());
-                parsed.read(glob);
-                parsed
-            }
+        match self {
+            Groups::Prepared(shape) => shape.parsed(glob),
+            Groups::Unprepared(it) => match &mut it.parsed {
+                Some(parsed) => parsed,
+                unread => {
+                    let parsed = unread.insert(Parsed::new());
+                    parsed.read(glob);
+                    parsed
+                }
+            },
         }
     }
 }
@@ -2220,9 +2225,9 @@ fn try_group(
     path_index: u32,
     at: At,
     groups: &mut Groups<'_>,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Option<Tried> {
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     // As long as the pattern looks regular, the loop goes on without reading all of it.
     if !at.is_strict && at.seen != Seen::Odd && !groups.is_parsed() {
         // The segment of the path that the loop is in.
@@ -2232,7 +2237,7 @@ fn try_group(
         let to = before.len() + after.iter().take_while(is_inside).count();
         let walks = |it: &Segment| {
             let pattern = &glob[it.start as usize..it.end as usize];
-            let on = (it.program).on(pattern, &path[..to], from, is_windows, Dots::Match);
+            let on = (it.program).on(pattern, &path[..to], from, style, Dots::Match);
             may_end_with(pattern, &path[from..to]) && on.walk()
         };
         let found = groups.segment_at(glob, index).map(|it| (walks(it), it.end));
@@ -2245,7 +2250,7 @@ fn try_group(
     }
     let start = index + if glob[index as usize] == b'{' { 1 } else { 2 };
     let shape = groups.parsed(glob);
-    if at.seen == Seen::Choice && !shape.is_regular {
+    if at.seen == Seen::Choice && !shape.is_regular() {
         return Some(Tried::IsGroup);
     }
     let first = shape.group_at(start)?;
@@ -2256,14 +2261,7 @@ fn try_group(
         });
     }
     Some(
-        match take_choice(
-            &shape.alternatives,
-            first,
-            glob,
-            path,
-            path_index,
-            is_windows,
-        ) {
+        match take_choice(&shape.alternatives, first, glob, path, path_index, style) {
             Some((glob_index, path_index)) => Tried::Took(glob_index, path_index),
             None => Tried::Failed,
         },
@@ -2277,7 +2275,7 @@ struct Text<'a> {
     path_index: usize,
     /// The loop has no `*` or `**` to go back to.
     is_committed: bool,
-    is_windows: bool,
+    style: PathStyle,
 }
 
 /// Result of [`match_written_out`]: whether the segment of the pattern that the group is in matches the segment of the path that
@@ -2292,8 +2290,8 @@ struct Written {
 #[cfg(debug_assertions)]
 impl Written {
     /// A walk has to come to the same.
-    fn check(self, glob: &[u8], open: usize, path: &[u8], is_windows: bool) {
-        let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    fn check(self, glob: &[u8], open: usize, path: &[u8], style: PathStyle) {
+        let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
         // A segment that starts with `!` can't be read on its own.
         let Some(it) = Segment::of(glob, open) else {
             return;
@@ -2302,7 +2300,7 @@ impl Written {
         let to = self.path_index as usize;
         let inside = path[..to].iter().rev();
         let from = to - inside.take_while(|it| !is_separator(**it)).count();
-        let on = (it.program).on(pattern, &path[..to], from, is_windows, Dots::Match);
+        let on = (it.program).on(pattern, &path[..to], from, style, Dots::Match);
         let walked = may_end_with(pattern, &path[from..to]) && on.walk();
         debug_assert!((self.is_match, self.glob_index) == (walked, it.end));
     }
@@ -2432,7 +2430,7 @@ fn match_written_out(
         return None;
     }
     // The segment of the path that the loop is in.
-    let is_inside = |it: &&u8| **it != b'/' && !(text.is_windows && **it == b'\\');
+    let is_inside = |it: &&u8| **it != b'/' && !(text.style == PathStyle::Windows && **it == b'\\');
     let (left, right) = text.path.split_at(text.path_index);
     // What the loop has taken for good doesn't have to be matched again.
     let (start, path_start) = match text.is_committed {
@@ -2506,7 +2504,7 @@ fn match_written_out(
         if pattern.first() == Some(&b'!') {
             return None;
         }
-        let mode = Mode::on(Dots::Match, text.is_windows);
+        let mode = Mode::on(Dots::Match, text.style);
         if match_written(pattern, path, mode) {
             return Some(found(true));
         }
@@ -2615,9 +2613,9 @@ fn skip_ahead(
     is_first_time: bool,
     has_seen_odd_token: bool,
     kept: &mut Kept,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Skipped {
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     let next = glob[index as usize];
     if matches!(next, b'{' | b'@' | b'+') {
         // The loop may have missed a way to get here. It has to get to the group, where a walk takes over.
@@ -2627,7 +2625,7 @@ fn skip_ahead(
                 can_start: true,
             };
         }
-        return skip_to_start(glob, index, path, path_index, &mut kept.firsts, is_windows);
+        return skip_to_start(glob, index, path, path_index, &mut kept.firsts, style);
     }
     let mut at = path_index as usize;
     if !ignores_dots {
@@ -2859,9 +2857,9 @@ fn skip_to_start(
     path: &[u8],
     mut path_index: u32,
     firsts: &mut Firsts,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Skipped {
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     if firsts.index != index {
         firsts.read(glob, index);
     }
@@ -3224,7 +3222,7 @@ fn take_plain_choice(
     open: u32,
     path: &[u8],
     path_index: u32,
-    is_windows: bool,
+    style: PathStyle,
     pending: Pending,
 ) -> Option<Taken> {
     let Brackets {
@@ -3233,7 +3231,7 @@ fn take_plain_choice(
         closer,
     } = brackets_at(glob, open as usize)?;
     let is_optional = glob[open as usize] == b'?';
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     let rest = &path[path_index as usize..];
     // The lengths of the alternatives that `rest` starts with, one bit for each. `?(a)` has an empty one.
     let mut lens = u64::from(is_optional);
@@ -3275,7 +3273,7 @@ fn take_plain_choice(
                 && matches!(pending, Pending::Nothing | Pending::Globstar)
             {
                 let is_committed = pending == Pending::Nothing;
-                return take_fixed_choice(glob, open, path, path_index, is_windows, is_committed);
+                return take_fixed_choice(glob, open, path, path_index, style, is_committed);
             } else {
                 return None;
             }
@@ -3381,7 +3379,7 @@ fn take_fixed_choice(
     open: u32,
     path: &[u8],
     path_index: u32,
-    is_windows: bool,
+    style: PathStyle,
     is_committed: bool,
 ) -> Option<Taken> {
     let Brackets {
@@ -3389,7 +3387,7 @@ fn take_fixed_choice(
         separator,
         closer,
     } = brackets_at(glob, open as usize)?;
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     let rest = &path[path_index as usize..];
     // Each set is a u64 with one bit per byte offset from 0 to 63, so a token can only match within the first 63 bytes.
     let window = &rest[..rest.len().min(u64::BITS as usize - 1)];
@@ -3584,7 +3582,7 @@ impl Segment {
         }
         let mut parsed = Parsed::new();
         parsed.read(pattern);
-        if !parsed.is_regular || !parsed.is_one_segment {
+        if !parsed.is_regular() || !parsed.is_one_segment {
             return None;
         }
         let mut it = Box::new(Segment {
@@ -3597,18 +3595,23 @@ impl Segment {
     }
 }
 
+/// See [`Parsed::is_regular`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Regularity {
+    /// It has only literal bytes that need no second look, which nothing compares faster than the loop.
+    PlainText,
+    Regular,
+    /// All that keeps it from being regular are classes that can match a separator. It has neither `*` nor groups, so there's only
+    /// one way to match it, and the loop finds that.
+    Fixed,
+    Irregular,
+}
+
 /// The groups of a pattern.
 struct Parsed {
     /// The alternatives of every group, sorted by start index.
     alternatives: SmallVec<[Alternative; 8]>,
-    /// The loop finds every match of each stretch of the pattern that has no groups. It doesn't if a class or an escape can match
-    /// a separator, if a class starts with `(`, if a `**` isn't a whole segment, or if a bracket isn't closed.
-    is_regular: bool,
-    /// All that keeps it from being regular are classes that can match a separator. It has neither `*` nor groups, so there's only
-    /// one way to match it, and the loop finds that.
-    is_fixed: bool,
-    /// It has only literal bytes that need no second look, which nothing compares faster than the loop.
-    is_plain_text: bool,
+    regularity: Regularity,
     /// If all of it is literal, the one text that it matches.
     text: Option<Box<[u8]>>,
     /// The pattern has a group that isn't a [`Choice`].
@@ -3633,9 +3636,26 @@ struct Parsed {
     program: Once<Box<Program>>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum GroupKind {
+    Paren,
+    Brace,
+}
+
+impl GroupKind {
+    /// The kind of group that `ch` opens, closes or separates the alternatives of.
+    #[inline(always)]
+    fn of(ch: u8) -> GroupKind {
+        match ch {
+            b'{' | b',' | b'}' => GroupKind::Brace,
+            _ => GroupKind::Paren,
+        }
+    }
+}
+
 /// A group that [`Parsed::read`] hasn't seen the end of.
 struct Open {
-    is_brace: bool,
+    kind: GroupKind,
     /// All it has had so far are plain literals, and they have one length.
     is_plain: bool,
     has_one_length: bool,
@@ -3665,9 +3685,7 @@ impl Parsed {
     fn new() -> Parsed {
         Parsed {
             alternatives: SmallVec::new(),
-            is_regular: false,
-            is_fixed: false,
-            is_plain_text: false,
+            regularity: Regularity::Irregular,
             text: None,
             has_group: false,
             has_choice: false,
@@ -3682,9 +3700,19 @@ impl Parsed {
         }
     }
 
+    /// The loop finds every match of each stretch of the pattern that has no groups. It doesn't if a class or an escape can match
+    /// a separator, if a class starts with `(`, if a `**` isn't a whole segment, or if a bracket isn't closed.
+    #[inline(always)]
+    fn is_regular(&self) -> bool {
+        matches!(self.regularity, Regularity::PlainText | Regularity::Regular)
+    }
+
     fn text_of(&self, glob: &[u8]) -> Option<Box<[u8]>> {
-        let is_literal = self.is_regular && self.wildcards == 0 && self.alternatives.is_empty();
-        if !is_literal || self.is_plain_text || std::str::from_utf8(glob).is_err() {
+        let is_literal = self.wildcards == 0 && self.alternatives.is_empty();
+        if self.regularity != Regularity::Regular
+            || !is_literal
+            || std::str::from_utf8(glob).is_err()
+        {
             return None;
         }
         let mut text = Vec::with_capacity(glob.len());
@@ -3700,9 +3728,12 @@ impl Parsed {
 
     /// Returns true if a [`Walk`] gives the same answers as the loop, and is faster once it has a [`Cache`].
     fn may_walk(&self, dots: Dots) -> bool {
-        (self.is_regular || self.is_fixed && dots == Dots::Match)
-            && !self.is_decided_at_once
-            && !self.is_plain_text
+        !self.is_decided_at_once
+            && match self.regularity {
+                Regularity::Regular => true,
+                Regularity::Fixed => dots == Dots::Match,
+                Regularity::PlainText | Regularity::Irregular => false,
+            }
     }
 
     /// Finds all groups in one pass over `glob`.
@@ -3711,7 +3742,7 @@ impl Parsed {
         let found = &mut self.alternatives;
         // The innermost open group, if `depth` isn't 0, and the ones around it.
         let mut group = Open {
-            is_brace: false,
+            kind: GroupKind::Paren,
             is_plain: false,
             has_one_length: false,
             first: 0,
@@ -3737,7 +3768,7 @@ impl Parsed {
             i += 1;
         }
         let mut front_end = i;
-        self.is_plain_text = i == glob.len();
+        let is_plain_text = i == glob.len();
         let (mut has_star, mut has_separator_class) = (false, false);
         let mut is_one_segment = !strings::contains_char(&glob[top..i], b'/');
         while let Some(&ch) = glob.get(i) {
@@ -3765,7 +3796,7 @@ impl Parsed {
                 b'/' => is_one_segment = false,
                 b'?' | b'!' | b'+' | b'@' => {}
                 b',' | b'|' => {
-                    if depth > 0 && group.is_brace == (ch == b',') {
+                    if depth > 0 && group.kind == GroupKind::of(ch) {
                         let next = found.len() as u32;
                         let ended = &mut found[group.last as usize];
                         (ended.end, ended.next) = (i as u32, next);
@@ -3787,7 +3818,7 @@ impl Parsed {
                     let at = if ch == b'(' { i - 1 } else { i };
                     is_one_segment &= glob[at] != b'!';
                     let inner = Open {
-                        is_brace: ch == b'{',
+                        kind: GroupKind::of(ch),
                         is_plain: ch == b'{' || matches!(glob[i - 1], b'@' | b'?'),
                         has_one_length: true,
                         first: found.len() as u32,
@@ -3802,20 +3833,20 @@ impl Parsed {
                         group = inner;
                     }
                     depth += 1;
-                    count[usize::from(ch == b'{')] += 1;
+                    count[group.kind as usize] += 1;
                     found.push(alternative());
                 }
-                b'}' | b')' if count[usize::from(ch == b'}')] > 0 => {
+                b'}' | b')' if count[GroupKind::of(ch) as usize] > 0 => {
                     // Groups of the other kind that are still open inside it stay unclosed.
-                    while group.is_brace != (ch == b'}') {
-                        count[usize::from(group.is_brace)] -= 1;
+                    while group.kind != GroupKind::of(ch) {
+                        count[group.kind as usize] -= 1;
                         is_regular = false;
                         depth -= 1;
                         if let Some(it) = outer.pop() {
                             group = it;
                         }
                     }
-                    count[usize::from(group.is_brace)] -= 1;
+                    count[group.kind as usize] -= 1;
                     depth -= 1;
                     found[group.last as usize].end = i as u32;
                     let is_innermost = group.first as usize + 1 == found.len();
@@ -3841,7 +3872,7 @@ impl Parsed {
                     has_group |= it.choice == Choice::No;
                     has_choice |= it.choice != Choice::No;
                     // A group inside it rules out a sequence. Not reading those keeps this pass linear.
-                    if group.is_brace
+                    if group.kind == GroupKind::Brace
                         && is_innermost
                         && Sequence::read(&glob[it.start as usize..i]).is_some()
                     {
@@ -3887,9 +3918,19 @@ impl Parsed {
             }
             i += 1;
         }
-        self.is_fixed = is_regular && depth == 0 && !has_star && found.is_empty();
-        self.is_regular = is_regular && depth == 0 && !has_separator_class;
-        self.has_group = has_group || has_choice && !self.is_regular;
+        self.regularity = if is_plain_text {
+            Regularity::PlainText
+        } else if !is_regular || depth > 0 {
+            Regularity::Irregular
+        } else if !has_separator_class {
+            Regularity::Regular
+        } else if !has_star && found.is_empty() {
+            Regularity::Fixed
+        } else {
+            Regularity::Irregular
+        };
+        let found = &self.alternatives;
+        self.has_group = has_group || has_choice && !self.is_regular();
         self.is_one_segment = is_one_segment;
         self.has_choice = has_choice;
         self.wildcards = wildcards.min(2) as u8;
@@ -3908,7 +3949,7 @@ impl Parsed {
                 }
                 == front_end
         {
-            if it.choice == Choice::No || !self.is_regular {
+            if it.choice == Choice::No || !self.is_regular() {
                 self.first_group = group as u32;
                 break;
             }
@@ -3936,23 +3977,17 @@ impl Parsed {
         glob: &[u8],
         glob_start: u32,
         path: &[u8],
-        is_windows: bool,
+        style: PathStyle,
     ) -> Option<u32> {
-        let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+        let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
         let (mut i, mut path_index) = (glob_start, 0);
         while i < self.front_end {
             let wanted = glob[i as usize];
             if !IS_PLAIN[wanted as usize] && wanted != b'/' {
                 let start = i + if wanted == b'{' { 1 } else { 2 };
                 let first = self.group_at(start)?;
-                (i, path_index) = take_choice(
-                    &self.alternatives,
-                    first,
-                    glob,
-                    path,
-                    path_index,
-                    is_windows,
-                )?;
+                (i, path_index) =
+                    take_choice(&self.alternatives, first, glob, path, path_index, style)?;
                 continue;
             }
             let found = *path.get(path_index as usize)?;
@@ -4037,9 +4072,9 @@ fn take_choice(
     glob: &[u8],
     path: &[u8],
     path_index: u32,
-    is_windows: bool,
+    style: PathStyle,
 ) -> Option<(u32, u32)> {
-    let is_separator = |it: u8| it == b'/' || is_windows && it == b'\\';
+    let is_separator = |it: u8| it == b'/' || style == PathStyle::Windows && it == b'\\';
     let group = alternatives[first as usize];
     let rest = &path[path_index as usize..];
     let taken = match group.choice {
@@ -4062,8 +4097,8 @@ fn take_choice(
 
 /// Returns true if `c` is a path separator.
 #[inline(always)]
-fn is_separator(c: u8, is_windows: bool) -> bool {
-    c == b'/' || is_windows && c == b'\\'
+fn is_separator(c: u8, style: PathStyle) -> bool {
+    c == b'/' || style == PathStyle::Windows && c == b'\\'
 }
 
 #[inline(always)]
@@ -4430,6 +4465,13 @@ impl Reader<'_> {
     }
 }
 
+/// Index in `Program::caches`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CacheSize {
+    Small,
+    Large,
+}
+
 impl Program {
     #[inline(always)]
     fn new() -> Program {
@@ -4454,7 +4496,7 @@ impl Program {
         // Where the loop would have started its current run: after the leading `!`s, at the start of an alternative, or at
         // the end of a group.
         let mut part_start = match start.checked_sub(1).map(|it| glob[it]) {
-            Some(b'}' | b')') if parsed.is_regular => start - 1,
+            Some(b'}' | b')') if parsed.is_regular() => start - 1,
             _ => negations(glob),
         };
         self.start = start as u32;
@@ -4766,7 +4808,7 @@ impl Program {
         glob: &'a [u8],
         path: &'a [u8],
         first: usize,
-        is_windows: bool,
+        style: PathStyle,
         dots: Dots,
     ) -> On<'a> {
         On {
@@ -4776,7 +4818,7 @@ impl Program {
             pattern: &glob[self.start as usize..],
             path,
             first,
-            is_windows,
+            style,
             dots,
         }
     }
@@ -4788,7 +4830,7 @@ impl Program {
 
     /// Returns the cache in use, if there's one.
     #[inline(always)]
-    fn warm_cache(&self, is_windows: bool) -> Option<&Cache> {
+    fn warm_cache(&self, style: PathStyle) -> Option<&Cache> {
         let cache = match (self.caches[0].get(), self.caches[1].get()) {
             (_, Some(large)) => large.as_deref(),
             (Some(small), None) => small
@@ -4796,20 +4838,29 @@ impl Program {
                 .filter(|it| !it.is_full.load(Ordering::Relaxed)),
             (None, None) => None,
         };
-        cache.filter(|it| it.is_windows == is_windows)
+        cache.filter(|it| it.style == style)
     }
 
     /// A pattern gets a cache when it has been matched often enough to make up for the cost, or on a long path.
     #[inline(always)]
-    fn cache(&self, glob: &[u8], is_windows: bool, path_len: usize) -> Option<&Cache> {
+    fn cache(&self, glob: &[u8], style: PathStyle, path_len: usize) -> Option<&Cache> {
         let cache = match (self.caches[0].get(), self.caches[1].get()) {
             (_, Some(large)) => large,
             (Some(Some(small)), None) if !small.is_full.load(Ordering::Relaxed) => {
-                return Some(&**small).filter(|it| it.is_windows == is_windows);
+                return Some(&**small).filter(|it| it.style == style);
             }
-            (small, None) => self.add_cache(glob, is_windows, path_len, small.is_some())?,
+            (small, None) => self.add_cache(
+                glob,
+                style,
+                path_len,
+                if small.is_some() {
+                    CacheSize::Large
+                } else {
+                    CacheSize::Small
+                },
+            )?,
         };
-        cache.as_deref().filter(|it| it.is_windows == is_windows)
+        cache.as_deref().filter(|it| it.style == style)
     }
 
     #[cold]
@@ -4817,9 +4868,9 @@ impl Program {
     fn add_cache(
         &self,
         glob: &[u8],
-        is_windows: bool,
+        style: PathStyle,
         path_len: usize,
-        is_large: bool,
+        size: CacheSize,
     ) -> Option<&Option<Box<Cache>>> {
         let walks = self.walks.load(Ordering::Relaxed);
         if walks < Program::CACHES_AFTER && path_len < Program::IS_LONG {
@@ -4827,11 +4878,11 @@ impl Program {
             return None;
         }
         // Few patterns get to more than 40 states on the paths of a real tree. A small cache is about 4 KB, a large one 35.
-        let states = if is_large { 320 } else { 40 };
-        Some(
-            self.caches[usize::from(is_large)]
-                .get_or_init(|| Cache::of(self, glob, is_windows, states)),
-        )
+        let states = match size {
+            CacheSize::Large => 320,
+            CacheSize::Small => 40,
+        };
+        Some(self.caches[size as usize].get_or_init(|| Cache::of(self, glob, style, states)))
     }
 }
 
@@ -4852,7 +4903,7 @@ struct On<'a> {
     path: &'a [u8],
     /// The index of the path where the first node has to match.
     first: usize,
-    is_windows: bool,
+    style: PathStyle,
     /// `Dots::Match` unless the path has a closed segment.
     dots: Dots,
 }
@@ -4861,7 +4912,7 @@ impl On<'_> {
     #[inline(always)]
     fn is_closed_at(&self, index: usize) -> bool {
         self.dots != Dots::Match
-            && is_closed_segment_at(self.path, index as u32, self.dots, self.is_windows)
+            && is_closed_segment_at(self.path, index as u32, self.dots, self.style)
     }
 
     /// Matches without a [`Cache`].
@@ -4965,7 +5016,7 @@ fn take_simple_steps(on: &On<'_>, set: &mut u64, index: &mut usize) -> bool {
         if byte >= 128 || before & not_simple != 0 {
             break;
         }
-        let mut now = match byte == b'/' || on.is_windows && byte == b'\\' {
+        let mut now = match byte == b'/' || on.style == PathStyle::Windows && byte == b'\\' {
             true => before & masks.separators | (*set << 1) & masks.skips,
             false => before & masks.anys | *set & (masks.skips | masks.loops),
         };
@@ -5052,7 +5103,7 @@ impl<S: Set> Walk<S> {
     /// Turns `set`, which is for the index after an ASCII `byte`, into the nodes that take the byte.
     #[inline(always)]
     fn take_byte(on: &On<'_>, byte: u8, is_closed: bool, set: &mut [u64]) {
-        let is_separator = byte == b'/' || on.is_windows && byte == b'\\';
+        let is_separator = byte == b'/' || on.style == PathStyle::Windows && byte == b'\\';
         let mut below = 0;
         for (word, masks) in S::masks(on).iter().enumerate() {
             let after = set[word];
@@ -5300,7 +5351,7 @@ impl<S: Set> Walk<S> {
 /// Threads share it without a lock. Each entry of `steps` is complete in itself, and a state is never changed or removed.
 /// Two threads may add the same set as two states, which does no harm. When `states` is full, new steps are worked out each time.
 struct Cache {
-    is_windows: bool,
+    style: PathStyle,
     /// It has steps for characters that aren't ASCII.
     has_characters: bool,
     /// For each byte, where its entry is in the part of `steps` that belongs to a state.
@@ -5332,11 +5383,11 @@ impl Cache {
 
     #[cold]
     #[inline(never)]
-    fn of(program: &Program, glob: &[u8], is_windows: bool, states: u32) -> Option<Box<Cache>> {
+    fn of(program: &Program, glob: &[u8], style: PathStyle, states: u32) -> Option<Box<Cache>> {
         if !program.sequences.is_empty() || program.masks.len() > 4 {
             return None;
         }
-        let on = program.on(glob, b"", 0, is_windows, Dots::Match);
+        let on = program.on(glob, b"", 0, style, Dots::Match);
         // All characters that aren't ASCII are alike to a class or an escape that has none of them.
         let has_characters = on.pattern.iter().enumerate().all(|(node, _)| {
             let (masks, bit) = (&program.masks[node / 64], 1 << (node % 64));
@@ -5390,7 +5441,7 @@ impl Cache {
             }
             Some(())
         };
-        split(&|byte| byte == b'/' || is_windows && byte == b'\\')?;
+        split(&|byte| byte == b'/' || style == PathStyle::Windows && byte == b'\\')?;
         let mut seen = [false; 256];
         for (node, &wanted) in on.pattern.iter().enumerate() {
             let (masks, bit) = (&program.masks[node / 64], 1 << (node % 64));
@@ -5403,7 +5454,7 @@ impl Cache {
         }
         let stride = u32::from(count) + 1;
         let mut cache = Box::new(Cache {
-            is_windows,
+            style,
             has_characters,
             columns,
             steps: (0..states * stride).map(|_| AtomicU32::new(0)).collect(),
@@ -5475,7 +5526,7 @@ impl Cache {
         let mut state = self.end;
         for index in (first..path.len()).rev() {
             let byte = path[index];
-            if byte == b'.' && (index == 0 || is_separator(path[index - 1], self.is_windows)) {
+            if byte == b'.' && (index == 0 || is_separator(path[index - 1], self.style)) {
                 return Answer::Unknown;
             }
             state = self.steps[state as usize + self.columns[byte as usize] as usize]
@@ -5528,7 +5579,7 @@ impl Cache {
             }
         }
         self.go_on(
-            &program.on(glob, path, first, self.is_windows, dots),
+            &program.on(glob, path, first, self.style, dots),
             state,
             index,
         )

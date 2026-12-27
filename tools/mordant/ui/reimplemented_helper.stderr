@@ -1,0 +1,159 @@
+warning: `reimplemented_helper::bounded_sum` has the same signature and the same body as `reimplemented_helper::clamp_add`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:10:8
+   |
+LL | pub fn bounded_sum(a: u32, b: u32, max: u32) -> u32 {
+   |        ^^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:4:8
+   |
+LL | pub fn clamp_add(base: u32, delta: u32, limit: u32) -> u32 {
+   |        ^^^^^^^^^
+   = help: delete this function and call the other one
+   = note: `#[warn(reimplemented_helper)]` on by default
+
+warning: `reimplemented_helper::Row::footprint` has the same signature and the same body as `reimplemented_helper::Row::extent`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:43:12
+   |
+LL |     pub fn footprint(&self) -> u32 {
+   |            ^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:38:12
+   |
+LL |     pub fn extent(&self) -> u32 {
+   |            ^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::first_third` has the same signature and the same body as `reimplemented_helper::low_third`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:105:8
+   |
+LL | pub fn first_third((first, _): (u32, u32), k: u32) -> u32 {
+   |        ^^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:92:8
+   |
+LL | pub fn low_third((lo, _): (u32, u32), bias: u32) -> u32 {
+   |        ^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::twice_the_evens` has the same signature and the same body as `reimplemented_helper::doubled_evens`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:150:8
+   |
+LL | pub fn twice_the_evens(values: &[u32]) -> Vec<u32> {
+   |        ^^^^^^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:145:8
+   |
+LL | pub fn doubled_evens(xs: &[u32]) -> Vec<u32> {
+   |        ^^^^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::second::indent` has the same signature and the same body as `reimplemented_helper::first::indent`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:181:12
+   |
+LL |     pub fn indent(width: u32, limit: u32) -> Indent {
+   |            ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:169:12
+   |
+LL |     pub fn indent(width: u32, limit: u32) -> Indent {
+   |            ^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::height` has the same signature and the same body as `reimplemented_helper::depth`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:216:8
+   |
+LL | pub fn height(n: u32) -> u32 {
+   |        ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:211:8
+   |
+LL | pub fn depth(n: u32) -> u32 {
+   |        ^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::widen` has the same signature and the same body as `<reimplemented_helper::Row as reimplemented_helper::Resize>::grow`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:221:8
+   |
+LL | pub fn widen(row: &Row, from: u32, to: u32) -> u32 {
+   |        ^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:84:8
+   |
+LL |     fn grow(&self, from: u32, to: u32) -> u32 {
+   |        ^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::same_text_2` has the same signature and the same body as `reimplemented_helper::same_text_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:320:8
+   |
+LL | pub fn same_text_2(y: u32) -> u32 { mix!(y, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+   |        ^^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:319:8
+   |
+LL | pub fn same_text_1(x: u32) -> u32 { mix!(x, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+   |        ^^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::same_dyn_2` has the same signature and the same body as `reimplemented_helper::same_dyn_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:322:8
+   |
+LL | pub fn same_dyn_2(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+   |        ^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:321:8
+   |
+LL | pub fn same_dyn_1(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+   |        ^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::same_cfg_2` has the same signature and the same body as `reimplemented_helper::same_cfg_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:324:8
+   |
+LL | pub fn same_cfg_2(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+   |        ^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:323:8
+   |
+LL | pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+   |        ^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::pick_2` has the same signature and the same body as `reimplemented_helper::pick_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:337:8
+   |
+LL | pub fn pick_2(y: u32) -> u32 { let b = if y > 3 { LOW } else { HIGH }; mix!(y, 23) + b }
+   |        ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:336:8
+   |
+LL | pub fn pick_1(x: u32) -> u32 { let a = if x > 3 { LOW } else { HIGH }; mix!(x, 23) + a }
+   |        ^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::outer_2::unwrap` has the same signature and the same body as `reimplemented_helper::outer_1::unwrap`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:349:12
+   |
+LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+   |            ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:342:12
+   |
+LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+   |            ^^^^^^
+   = help: delete this function and call the other one
+
+warning: 12 warnings emitted
+

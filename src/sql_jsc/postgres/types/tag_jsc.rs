@@ -16,8 +16,8 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Tag> 
         return Ok(Tag::int4);
     }
 
-    if value.is_number() {
-        return Ok(from_double(value.as_double()));
+    if let Some(double) = value.get_double() {
+        return Ok(from_double(double));
     }
 
     if value.is_boolean() {

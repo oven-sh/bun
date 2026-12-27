@@ -1,10 +1,11 @@
 //! Moves archives to and from the disk. The formats themselves are `bun_tar`'s and `bun_zip`'s.
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 // `#[optimize(size)]` is for what is large, and not where the time goes.
 
 use bun_alloc::AllocError;
 use bun_collections::StringArrayHashMap;
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_core::{Output, slice_as_bytes};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, PATH_MAX_WIDE, Path, SEP};
 #[cfg(unix)]
@@ -275,7 +276,7 @@ fn folder_of_entry(path: &[u8]) -> &[u8] {
 #[cfg(unix)]
 pub fn is_symlink_target_safe(symlink_path: &[u8], link_target_bytes: &[u8]) -> bool {
     // Absolute symlink targets are never safe - they could point anywhere
-    if link_target_bytes.is_empty() || link_target_bytes[0] == b'/' {
+    if matches!(link_target_bytes.first(), None | Some(b'/')) {
         return false;
     }
 
@@ -314,13 +315,35 @@ impl DeferredSymlink {
     }
 }
 
+/// The disk or the process has failed, so it is not about what the entry says or what the file system supports.
+#[cfg(unix)]
+fn is_resource_failure(errno: bun_sys::E) -> bool {
+    use bun_sys::E;
+    matches!(
+        errno,
+        E::ENOSPC | E::EDQUOT | E::EIO | E::ENOMEM | E::EMFILE | E::ENFILE
+    )
+}
+
+#[cfg(unix)]
+fn only_resource_failure(result: bun_sys::Result<()>) -> bun_sys::Result<()> {
+    result.or_else(|err| match is_resource_failure(err.get_errno()) {
+        true => Err(err),
+        false => Ok(()),
+    })
+}
+
 /// `is_symlink_target_safe` takes a symlink to be where its path says, so it is asked again about one that symlinks lead to.
 #[cfg(unix)]
-pub fn create_deferred_symlinks(dir_fd: Fd, symlinks: &[DeferredSymlink], log: bool) -> u32 {
+pub fn create_deferred_symlinks(
+    dir_fd: Fd,
+    symlinks: &[DeferredSymlink],
+    on_skipped: &mut dyn FnMut(&[u8], &[u8]),
+) -> bun_sys::Result<u32> {
     for symlink in symlinks {
         let dirname = folder_of_entry(symlink.path.as_bytes());
         if !dirname.is_empty() {
-            let _ = beneath::make_path(dir_fd, dirname, Symlinks::FollowInside);
+            only_resource_failure(beneath::make_path(dir_fd, dirname, Symlinks::FollowInside))?;
         }
     }
 
@@ -330,18 +353,11 @@ pub fn create_deferred_symlinks(dir_fd: Fd, symlinks: &[DeferredSymlink], log: b
         let is_safe = |path: &[u8]| is_symlink_target_safe(path, target.as_bytes());
         match beneath::symlinkat_where_safe(target, dir_fd, path, &is_safe) {
             Ok(()) => created += 1,
-            Err(_) => {
-                if log {
-                    bun_core::warn!(
-                        "Skipping symlink that could not be created: {} -> {}\n",
-                        bun_core::fmt::escape_control_chars(symlink.path.as_bytes()),
-                        bun_core::fmt::escape_control_chars(symlink.target.as_bytes()),
-                    );
-                }
-            }
+            Err(err) if is_resource_failure(err.get_errno()) => return Err(err),
+            Err(_) => on_skipped(path, target.as_bytes()),
         }
     }
-    created
+    Ok(created)
 }
 
 #[cfg(windows)]
@@ -369,17 +385,17 @@ pub mod archiver {
     pub struct Plucker {
         pub contents: MutableString,
         pub(crate) filename_hash: u64,
-        /// The file `contents` would have been written to.
+        /// The file `contents` has been written to.
         pub file: Option<File>,
     }
 
     impl Plucker {
-        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> crate::Result<Plucker> {
-            Ok(Plucker {
-                contents: MutableString::init(estimated_size)?,
+        pub fn init(filepath: &[OSPathChar], estimated_size: usize) -> Plucker {
+            Plucker {
+                contents: MutableString::init(estimated_size),
                 filename_hash: hash(slice_as_bytes(filepath)),
                 file: None,
-            })
+            }
         }
     }
 
@@ -408,28 +424,23 @@ pub trait ArchiveAppender {
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
 
-    fn append(&mut self, path: &[u8]) -> crate::Result<&[u8]> {
-        let _ = path;
-        unreachable!()
-    }
+    fn on_skipped_symlink(&mut self, _path: &[OSPathChar], _target: &[u8]) {}
 }
 
 impl ArchiveAppender for () {}
 
 impl Archiver {
-    pub fn get_overwriting_file_list<A: ArchiveAppender, const DEPTH_TO_SKIP: usize>(
+    pub fn get_overwriting_file_list<const DEPTH_TO_SKIP: usize>(
         file_buffer: &[u8],
         root: &[u8],
         ctx: &mut Context,
-        appender: &mut A,
-        // Called with the path of every entry below `root`. If it returns true, the entry is listed
-        // whatever its size.
-        leaves_root: &mut dyn FnMut(&[u8]) -> bun_sys::Result<bool>,
+        // Called with every entry that `extract_to_dir` makes below `root`.
+        is_in_the_way: &mut dyn FnMut(&[u8], bun_sys::FileKind) -> bun_sys::Result<bool>,
     ) -> crate::Result<()> {
         // if the destination doesn't exist, we skip the whole thing since nothing can overwrite it.
-        let Ok(dir) = bun_sys::Dir::open(root) else {
+        if bun_sys::Dir::open(root).is_err() {
             return Ok(());
-        };
+        }
 
         let mut reader = open_memory(file_buffer, Dialect::General)?;
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
@@ -445,23 +456,19 @@ impl Archiver {
             let pathname: &[u8] = &Path::from(&destination);
             let first_sep = strings::index_of_char_usize(pathname, SEP);
 
-            let size: usize = usize::try_from(entry.size().max(0)).unwrap();
-            let in_the_way = leaves_root(pathname)?
-                || (size > 0
-                    && match bun_sys::openat_a(&dir, pathname, bun_sys::O::WRONLY, 0)
-                        .map(bun_sys::CloseOnDrop::new)
-                    {
-                        Ok(opened) => opened.get_end_pos()? > 0,
-                        Err(_) => false,
-                    });
+            let is_made = match entry.kind() {
+                bun_sys::FileKind::File | bun_sys::FileKind::Directory => true,
+                #[cfg(unix)]
+                bun_sys::FileKind::SymLink => {
+                    is_symlink_target_safe(pathname, entry.symlink().unwrap_or_default())
+                }
+                _ => false,
+            };
 
-            if in_the_way {
+            if is_made && is_in_the_way(pathname, entry.kind())? {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                let overwrite_entry = ctx.overwrite_list.get_or_put(path_to_use)?;
-                if !overwrite_entry.found_existing {
-                    *overwrite_entry.key_ptr = Box::from(appender.append(path_to_use)?);
-                }
+                ctx.overwrite_list.insert(path_to_use, ());
             }
         }
 
@@ -597,8 +604,9 @@ impl Archiver {
                                 if dirname.is_empty() {
                                     return Err(err.into());
                                 }
-                                let _ = beneath::make_path(dir, dirname, symlinks);
-                                let _ = beneath::mkdirat(dir_fd, path_slice, 0o777, symlinks);
+                                only_resource_failure(beneath::make_path(dir, dirname, symlinks))?;
+                                let made = beneath::mkdirat(dir_fd, path_slice, 0o777, symlinks);
+                                only_resource_failure(made)?;
                             }
                         }
                     }
@@ -622,14 +630,13 @@ impl Archiver {
                                     bun_core::fmt::escape_control_chars(link_target),
                                 );
                             }
+                            appender.on_skipped_symlink(path_slice, link_target);
                             continue;
                         }
                         deferred_symlinks.push(DeferredSymlink::new(path_slice, link_target));
                     }
                     #[cfg(not(unix))]
-                    {
-                        let _ = link_target;
-                    }
+                    appender.on_skipped_symlink(path_slice, link_target);
                 }
                 bun_sys::FileKind::File => {
                     // first https://github.com/npm/cli/blob/feb54f7e9a39bd52519221bae4fafc8bc70f235e/node_modules/pacote/lib/fetcher.js#L65-L66
@@ -671,7 +678,8 @@ impl Archiver {
                                     if dirname.is_empty() {
                                         return Err(err.into());
                                     }
-                                    let _ = beneath::make_path(dir, dirname, symlinks);
+                                    let made = beneath::make_path(dir, dirname, symlinks);
+                                    only_resource_failure(made)?;
                                     beneath::openat(dir_fd, &path, flags, mode, symlinks)?
                                 }
                                 _ => return Err(err.into()),
@@ -681,7 +689,7 @@ impl Archiver {
 
                     let output = File::from_fd(file_handle_native);
 
-                    let size: usize = usize::try_from(entry.size().max(0)).unwrap();
+                    let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
                     if size > 0 {
                         if let Some(ctx_) = ctx.as_deref_mut() {
@@ -702,6 +710,7 @@ impl Archiver {
                                         }
                                         return Err(err.into());
                                     }
+                                    output.write_all(&plucker_.contents.list)?;
                                     plucker_.file =
                                         (!plucker_.contents.list.is_empty()).then_some(output);
                                     continue 'loop_;
@@ -710,9 +719,9 @@ impl Archiver {
                         }
                         if let Err(err) = read_data_into(&mut reader, output, &mut write_strategy) {
                             if options.log {
-                                log_archive_error(path_slice, err);
+                                log_archive_error(path_slice, &err);
                             }
-                            return Err(crate::Error::Fail);
+                            return Err(err.into());
                         }
                     }
                 }
@@ -725,7 +734,16 @@ impl Archiver {
         }
 
         #[cfg(unix)]
-        create_deferred_symlinks(dir_fd, &deferred_symlinks, options.log);
+        create_deferred_symlinks(dir_fd, &deferred_symlinks, &mut |path, target| {
+            if options.log {
+                bun_core::warn!(
+                    "Skipping symlink that could not be created: {} -> {}\n",
+                    bun_core::fmt::escape_control_chars(path),
+                    bun_core::fmt::escape_control_chars(target),
+                );
+            }
+            appender.on_skipped_symlink(path, target);
+        })?;
 
         Ok(count)
     }

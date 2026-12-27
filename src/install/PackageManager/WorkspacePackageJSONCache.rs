@@ -176,17 +176,12 @@ impl WorkspacePackageJSONCache {
         #[cfg(windows)]
         let path: &[u8] = &bun_paths::Path::join(&[abs_package_json_path]).into_portable();
 
-        // reshaped for borrowck — we cannot hold an entry borrow across
-        // `self.map.remove`, so check
-        // membership up front and only insert into the map after a successful
-        // read+parse. Net map state is identical on every path.
-        if self.map.contains_key(path) {
-            let entry = self.map.get_mut(path).unwrap();
+        if let Some(entry) = self.map.get_mut(path) {
             if opts.guess_indentation && !entry.indentation_guessed {
                 entry.indentation = json::guess_indentation(&entry.source.contents);
                 entry.indentation_guessed = true;
             }
-            return GetResult::Entry(self.map.get_mut(path).unwrap());
+            return GetResult::Entry(entry);
         }
 
         // Owned NUL-terminated copy reused
@@ -238,7 +233,7 @@ impl WorkspacePackageJSONCache {
             stale_contents: Vec::new(),
         };
 
-        bun_core::handle_oom(self.map.put(path, value));
+        self.map.put(path, value);
         GetResult::Entry(self.map.get_mut(path).unwrap())
     }
 }

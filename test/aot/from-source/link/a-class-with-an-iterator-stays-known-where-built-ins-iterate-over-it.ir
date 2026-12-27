@@ -1,0 +1,13 @@
+# Array.from(), new Set() and Promise.all() call the method under Symbol.iterator of `Range`, next() of what it answers, and read `done` and `value` of each step. All of that is in this file, so the class, the iterator and the steps stay known. Before, what a built-in iterated over was handed to unseen code.
+# The control stands beside this file: class-with-an-unknown-iterator-escapes-when-iterated.ir
+# L0 = Range
+# -- source: a-class-with-an-iterator-stays-known-where-built-ins-iterate-over-it.js
+# class Range {
+#   constructor(first, end) { this.first = first; this.end = end; }
+#   [Symbol.iterator]() { let next = this.first; const end = this.end; return { next: () => (next < end ? { value: next++, done: false } : { value: undefined, done: true }) }; }
+# }
+# console.log(Array.from(new Range(0, 3), x => x * 2).length, new Set(new Range(0, 3)).size, Array.from(new Range(0, 3)).length);
+# Promise.all(new Range(0, 3));
+# -- end of source
+# RUN: link layouts mechanisms=all
+# CHECK: layout L0 changes=[]

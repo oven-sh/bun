@@ -22,9 +22,7 @@ const server = http.createServer(options, (req, res) => {
 });
 server.listen(0, "127.0.0.1", async () => {
   for (const path of Object.keys(rows)) {
-    const stop = new AbortController(), timer = setTimeout(() => stop.abort(), 1500);
-    try { const answer = await fetch("http://127.0.0.1:" + server.address().port + path, { signal: stop.signal }); console.log(kind + " " + path + " | answered " + answer.status + " " + (await answer.text())); } catch (error) { console.log(kind + " " + path + " | NO ANSWER: " + error.name); }
-    clearTimeout(timer);
+    try { const answer = await fetch("http://127.0.0.1:" + server.address().port + path); console.log(kind + " " + path + " | answered " + answer.status + " " + (await answer.text())); } catch (error) { console.log(kind + " " + path + " | NO ANSWER: " + error.name); }
   }
   server.close(done);
   server.closeAllConnections();

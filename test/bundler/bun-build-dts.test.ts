@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { dirname, join, relative } from "path";
 
 async function bun(cwd: string, ...args: string[]) {
@@ -148,6 +148,13 @@ describe.concurrent("bun build --dts", () => {
         : "",
     );
     expect(readdirSync(join(String(dir), "out"))).toContain("index.aot.ts");
+  });
+
+  test("--no-bundle: an entry point that is data gets no declaration file", async () => {
+    using dir = tempDir("build-dts-no-bundle-data", { "a.json": `{ "a": 1 }`, "b.yaml": `a: 1` });
+    const built = await bun(String(dir), "build", "a.json", "b.yaml", "--outdir", "out", "--dts", "--no-bundle");
+    expect(readdirSync(join(String(dir), "out")).sort()).toEqual(["a.js", "b.js"]);
+    expect(built.exitCode).toBe(0);
   });
 
   test("--no-bundle: a source outside the root directory that the types import gets a declaration file", async () => {
@@ -315,6 +322,18 @@ export { greet } from "./greet.js";
     expect(readFileSync(join(String(dir), "out/esm/globals.globals.d.ts"), "utf8")).toBe(
       `export declare const size: number;\nexport interface Size { a: 1 }\n`,
     );
+  });
+
+  test("the helper that decodes bytes has no type errors", async () => {
+    using dir = tempDir("build-dts-bytes", {
+      "tsconfig.json": project["tsconfig.json"],
+      "src/a.bin": "a",
+      "src/env.d.ts": `declare module "*.bin" { const bytes: Uint8Array; export default bytes }`,
+      "src/index.ts": `import a from "./a.bin" with { type: "bytes" };\nexport const size: number = a.length;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/index.ts", "--outdir", "out", "--dts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toContain("__toBinary");
   });
 
   const noTypedFiles =
@@ -622,6 +641,27 @@ export declare const removed: Removed;
     const built = await bun(String(dir), "build", "./src/index.html", "--outdir", "out", "--dts");
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
     expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a: number;\n`);
+  });
+
+  // Only Linux sizes the stack of the main thread from `ulimit -s`.
+  test.skipIf(!isLinux)("does not type check on the main thread, which may have little stack", async () => {
+    using dir = tempDir("build-dts-stack", { "index.ts": `class Raw {}\nexport type X = Raw;\n` });
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -s 2048 && exec "$0" build ./index.ts --outdir out --dts`, bunExe()],
+      cwd: String(dir),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: expect.stringContaining("index.aot.ts"),
+      stderr: "",
+      exitCode: 0,
+    });
+    expect(readFileSync(join(String(dir), "out/index.aot.ts"), "utf8")).toBe(
+      `type X = Raw;\ndeclare class Raw {\n}\nexport type { X };\nexport {};\n`,
+    );
   });
 
   test("a type error fails the build", async () => {

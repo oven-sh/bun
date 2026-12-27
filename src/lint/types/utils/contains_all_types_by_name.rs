@@ -5,33 +5,26 @@ use super::{Names, has_room_on_the_stack, is_type_flag_set};
 use crate::types::tsutils::{is_type_reference, is_union_or_intersection_type};
 use crate::types::{Type, TypeFlags};
 
-/// `containsAllTypesByName(type, allowAny, allowedNames, matchAnyInstead)`: true if the type is, extends, or consists
-/// only of types with one of the names.
-///
-/// - `allow_any`: `any` and `unknown` don't count as a match. A type the checker gave up on never does.
-/// - `match_any_instead`: one matching constituent or base type is enough.
+/// `containsAllTypesByName(type, true, allowedNames, matchAnyInstead)`: true if the type is, extends, or consists only
+/// of types with one of the names. `any` and `unknown` never match. With `match_any_instead`, one matching constituent
+/// or base type is enough.
 pub fn contains_all_types_by_name(
     ty: Type,
-    allow_any: bool,
     allowed_names: impl Names,
     match_any_instead: bool,
 ) -> bool {
     let mut known = BaseTypeAnswers::default();
-    contains(ty, allow_any, allowed_names, match_any_instead, &mut known)
+    contains(ty, allowed_names, match_any_instead, &mut known)
 }
 
 fn contains<'a>(
     mut ty: Type<'a>,
-    allow_any: bool,
     allowed_names: impl Names,
     match_any_instead: bool,
     known: &mut BaseTypeAnswers<'a>,
 ) -> bool {
-    if !has_room_on_the_stack() {
+    if !has_room_on_the_stack() || is_type_flag_set(ty, TypeFlags::ANY | TypeFlags::UNKNOWN) {
         return false;
-    }
-    if is_type_flag_set(ty, TypeFlags::ANY | TypeFlags::UNKNOWN) {
-        return !allow_any && !ty.is_unresolved();
     }
     if is_type_reference(ty) {
         ty = ty.target().unwrap_or(ty);
@@ -48,8 +41,7 @@ fn contains<'a>(
         false => ty.get_base_types(),
     };
     let ask = |known: &mut BaseTypeAnswers<'a>| {
-        let predicate =
-            |t: Type<'a>| contains(t, allow_any, allowed_names, match_any_instead, known);
+        let predicate = |t: Type<'a>| contains(t, allowed_names, match_any_instead, known);
         match match_any_instead {
             true => types.iter().any(predicate),
             false => (is_constituents || !types.is_empty()) && types.iter().all(predicate),

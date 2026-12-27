@@ -284,17 +284,18 @@ describe.concurrent("require.cache", () => {
             delete require.cache[path];
           }
 
-          for (let i = 0; i < ${isASAN ? 40 : 50}; i++) {
-            await import(path);
-            bust();
+          // Each import leaves 1.5 MB that the collector does not count, and ASAN gives back what is freed every 5 s.
+          async function load(count) {
+            for (let i = 1; i <= count; i++) {
+              await import(path);
+              bust();
+              if (i % 10 === 0) gc(true);
+            }
           }
-          gc(true);
+
+          await load(${isASAN ? 40 : 50});
           const baseline = rss();
-          for (let i = 0; i < ${isASAN ? 60 : 250}; i++) {
-            await import(path);
-            bust(path);
-          }
-          gc(true);
+          await load(${isASAN ? 60 : 250});
           const after = rss();
           const diff = after - baseline;
           console.log("RSS diff", (diff / 1024 / 1024) | 0, "MB");

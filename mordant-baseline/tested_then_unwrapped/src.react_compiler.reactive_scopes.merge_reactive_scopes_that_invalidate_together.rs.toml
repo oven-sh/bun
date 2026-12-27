@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_unwrapped:src/react_compiler/reactive_scopes/merge_reactive_scopes_that_invalidate_together.rs" = 3

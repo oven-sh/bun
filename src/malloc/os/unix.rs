@@ -18,7 +18,7 @@ static PAGE_SIZE: AtomicUsize = AtomicUsize::new(4096);
 /// One more than the key.
 static EXIT_KEY: AtomicUsize = AtomicUsize::new(0);
 
-fn errno() -> &'static core::cell::Cell<c_int> {
+pub(super) fn errno() -> &'static core::cell::Cell<c_int> {
     // SAFETY: the C library keeps this for the thread, and a `&Cell` cannot leave the thread.
     unsafe {
         let location = cfg_select! {
@@ -31,9 +31,9 @@ fn errno() -> &'static core::cell::Cell<c_int> {
 }
 
 /// `free`, and a `malloc` that succeeds, leave `errno` alone.
-struct KeepErrno(c_int);
+pub(super) struct KeepErrno(c_int);
 
-fn keep_errno() -> KeepErrno {
+pub(super) fn keep_errno() -> KeepErrno {
     KeepErrno(errno().get())
 }
 
@@ -64,6 +64,28 @@ unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
         );
     }
     result
+}
+
+/// Not a [`system_call`]: PRoot (Termux) leaves the number and the arguments of one with a path changed.
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn open_directly(path: *const c_char, flags: c_int, mode: usize) -> c_int {
+    let result: isize;
+    let (dir, flags) = (libc::AT_FDCWD as isize, flags as usize);
+    // SAFETY: the caller's path is a C string.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") libc::SYS_openat as isize => result, inlateout("rdi") dir => _,
+            inlateout("rsi") path => _, inlateout("rdx") flags => _, inlateout("r10") mode => _, lateout("r8") _,
+            lateout("r9") _, lateout("rcx") _, lateout("r11") _, options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", inlateout("x8") libc::SYS_openat => _, inlateout("x0") dir => result, inlateout("x1") path => _,
+            inlateout("x2") flags => _, inlateout("x3") mode => _, lateout("x4") _, lateout("x5") _, options(nostack),
+        );
+    }
+    result as c_int
 }
 
 #[cfg(target_env = "gnu")]
@@ -188,7 +210,7 @@ pub(crate) fn has_overcommit() -> bool {
 }
 
 /// macOS takes a tag for the memory in place of the file.
-fn tag() -> c_int {
+pub(super) fn tag() -> c_int {
     match Opt::OsTag.get() {
         _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
         tag @ 100..=255 => (tag as c_int) << 24,
@@ -243,6 +265,19 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
     }
 }
 
+/// `RLIMIT_AS` and `RLIMIT_DATA`, or `None` for one that cannot be read.
+#[cfg(any(target_os = "linux", all(target_os = "macos", not(miri))))]
+pub(super) fn limits() -> [Option<libc::rlim_t>; 2] {
+    [libc::RLIMIT_AS, libc::RLIMIT_DATA].map(|resource| {
+        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
+        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
+        unsafe {
+            (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
+                .then(|| limit.assume_init().rlim_cur)
+        }
+    })
+}
+
 /// Address space that a limit leaves, after what stays for stacks, files and other code: most of that cannot cope with a
 /// failure, and the caller of `malloc` may. A domain that has a lot leaves more, for the others.
 #[cfg(target_os = "linux")]
@@ -250,17 +285,10 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
     const USUAL: usize = 128 << 20;
     /// For each field of `/proc/self/statm`, what was in no domain when it was last read.
     static OUTSIDE: [AtomicUsize; 6] = [const { AtomicUsize::new(0) }; 6];
-    let limit = |resource| {
-        let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
-        // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
-        let (is_known, limit) = unsafe {
-            let is_known = libc::getrlimit(resource, limit.as_mut_ptr()) == 0;
-            (is_known, limit.assume_init().rlim_cur)
-        };
-        (is_known && limit != libc::RLIM_INFINITY).then_some(limit as usize)
-    };
+    let finite = |limit| (limit != libc::RLIM_INFINITY).then_some(limit as usize);
+    let [all, data] = limits().map(|it| it.and_then(finite));
     // With the fields of `/proc/self/statm` that count towards them.
-    let limits = [(limit(libc::RLIMIT_AS), 0), (limit(libc::RLIMIT_DATA), 5)];
+    let limits = [(all, 0), (data, 5)];
     if limits.iter().all(|(limit, _)| limit.is_none()) {
         return usize::MAX;
     }
@@ -457,7 +485,7 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
     unsafe { set_access(start, size, libc::PROT_NONE) }
 }
 
-unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
+pub(super) unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     let _errno = keep_errno();
     // SAFETY: the caller can do without the contents, unless the advice keeps them.
     let call = || unsafe {
@@ -483,9 +511,14 @@ pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
 pub(crate) fn populate(start: usize, size: usize) {
     /// Since Linux 5.14.
     const MADV_POPULATE_WRITE: c_int = 23;
-    static WORKS: AtomicBool = AtomicBool::new(IS_LINUX);
+    static WORKS: AtomicBool = AtomicBool::new(IS_LINUX || super::IS_MACH);
+    let advice = if IS_LINUX {
+        MADV_POPULATE_WRITE
+    } else {
+        libc::MADV_WILLNEED
+    };
     // SAFETY: this advice does not change what the memory holds.
-    if WORKS.get() && !unsafe { advise(start, size, MADV_POPULATE_WRITE) } {
+    if WORKS.get() && !unsafe { advise(start, size, advice) } {
         WORKS.set(false);
     }
 }
@@ -615,8 +648,13 @@ pub(crate) fn were_other_threads_killed() -> bool {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    safe fn __ulock_wait(operation: u32, word: &AtomicU32, value: u64, microseconds: u32) -> c_int;
-    safe fn __ulock_wake(operation: u32, word: &AtomicU32, value: u64) -> c_int;
+    pub(super) safe fn __ulock_wait(
+        operation: u32,
+        word: &AtomicU32,
+        value: u64,
+        microseconds: u32,
+    ) -> c_int;
+    pub(super) safe fn __ulock_wake(operation: u32, word: &AtomicU32, value: u64) -> c_int;
 }
 #[cfg(target_os = "macos")]
 const UL_COMPARE_AND_WAIT: u32 = 1;
@@ -835,15 +873,7 @@ impl File {
         // SAFETY: the path is a C string.
         let fd = unsafe {
             cfg_select! {
-                all(target_os = "linux", not(miri)) => system_call(
-                    libc::SYS_openat,
-                    [
-                        libc::AT_FDCWD as usize,
-                        path.expose_provenance(),
-                        flags as usize,
-                        0o600,
-                    ],
-                ) as c_int,
+                all(target_os = "linux", not(miri)) => open_directly(path, flags, 0o600),
                 _ => libc::open(path, flags, 0o600),
             }
         };

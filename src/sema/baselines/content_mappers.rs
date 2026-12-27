@@ -2,7 +2,7 @@
 //! `internal/testutil/contentmappertest`. They run in this process. No test starts a program.
 
 use bun_core::strings;
-use bun_sema::content_mapper::{Call, CallError, Mapper, Transport};
+use bun_sema::content_mapper::{Call, CallError, Mapper, Method, Transport};
 use bun_sema::json::Json;
 use bun_threading::Guarded;
 
@@ -103,21 +103,21 @@ impl Transport for TestMappers {
         let text_of = |name: &[u8]| call.params.get(name).and_then(Json::as_str);
         let handle = text_of(b"projectHandle").unwrap_or_default();
         let result = match call.method {
-            "initialize" => object(vec![
+            Method::Initialize => object(vec![
                 ("positionEncoding", string(b"utf-8")),
                 ("diagnosticSource", string(source)),
             ]),
-            "openProject" => {
+            Method::OpenProject => {
                 let options = call.params.get(b"compilerOptions").cloned();
                 let opened = (handle.to_vec(), options.unwrap_or(Json::Null));
                 self.compiler_options.lock().push(opened);
                 object(Vec::new())
             }
-            "closeProject" => {
+            Method::CloseProject => {
                 self.compiler_options.lock().retain(|it| it.0 != handle);
                 Json::Null
             }
-            _ => {
+            Method::Transform => {
                 let content = text_of(b"content").unwrap_or_default();
                 let file_name = text_of(b"fileName").unwrap_or_default();
                 self.transform(command, handle, file_name, content)?

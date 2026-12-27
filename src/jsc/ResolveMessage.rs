@@ -21,27 +21,6 @@ pub struct ResolveMessage {
     pub(crate) logged: Cell<bool>,
 }
 
-/// `ImportKind.label()` — the canonical table lives in
-/// `bun_ast::ImportKind::label`, but
-/// `bun_ast::MetadataResolve.import_kind` is the type-only `bun_ast::ImportKind`.
-/// Replicate the table here verbatim.
-fn import_kind_label(kind: ImportKind) -> &'static [u8] {
-    match kind {
-        ImportKind::EntryPointRun => b"entry-point-run",
-        ImportKind::EntryPointBuild => b"entry-point-build",
-        ImportKind::Stmt => b"import-statement",
-        ImportKind::Require => b"require-call",
-        ImportKind::Dynamic => b"dynamic-import",
-        ImportKind::RequireResolve => b"require-resolve",
-        ImportKind::At => b"import-rule",
-        ImportKind::AtConditional => b"",
-        ImportKind::Url => b"url-token",
-        ImportKind::Composes => b"composes",
-        ImportKind::Internal => b"internal",
-        ImportKind::HtmlManifest => b"html_manifest",
-    }
-}
-
 /// Host-agnostic bare-specifier check for Node ESM error shaping. Must not vary by host:
 /// relative, separator-led, and ASCII-letter drive forms are path-like; everything else is a
 /// package. Unlike `bun_paths::is_absolute`, the drive byte must be alphabetic.
@@ -221,13 +200,7 @@ impl ResolveMessage {
         // Keep `String(err)` consistent with `err.message`/`err.stack`, which
         // route through `node_message()` for the reshaped module-not-found
         // cases.
-        let mut text = Vec::new();
-        write!(
-            &mut text,
-            "ResolveMessage: {}",
-            bstr::BStr::new(&self.get_message())
-        )
-        .expect("infallible: in-memory write");
+        let text = format!("ResolveMessage: {}", bstr::BStr::new(&self.get_message())).into_bytes();
         bun_string_jsc::owned_utf8_into_js(global, text)
     }
 
@@ -272,17 +245,13 @@ impl ResolveMessage {
         Ok(object)
     }
 
-    pub fn create(
-        global: &JSGlobalObject,
-        msg: &bun_ast::Msg,
-        referrer: &[u8],
-    ) -> JsResult<JSValue> {
+    pub fn create(global: &JSGlobalObject, msg: &bun_ast::Msg, referrer: &[u8]) -> JSValue {
         let resolve_error = ResolveMessage {
             msg: msg.clone(),
             referrer: Box::<[u8]>::from(referrer),
             logged: Cell::new(false),
         };
-        Ok(resolve_error.to_js(global))
+        resolve_error.to_js(global)
     }
 
     /// What a failed resolution of `specifier` from `referrer` throws.
@@ -291,7 +260,7 @@ impl ResolveMessage {
         specifier: &[u8],
         referrer: &[u8],
         import_kind: ImportKind,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let text = Self::fmt(
             specifier,
             referrer,
@@ -427,7 +396,7 @@ impl ResolveMessage {
     fn import_kind_to_js(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
         Ok(match &self.msg.metadata {
             bun_ast::Metadata::Resolve(resolve) => {
-                bun_core::String::static_(import_kind_label(resolve.import_kind)).to_js(global)?
+                bun_core::String::static_(resolve.import_kind.label()).to_js(global)?
             }
             _ => JSValue::js_empty_string(global),
         })
@@ -456,5 +425,4 @@ pub(crate) extern "C" fn ResolveMessage__createModuleNotFound(
         referrer.slice(),
         import_kind,
     )
-    .unwrap_or_else(|error| global.take_exception(error))
 }

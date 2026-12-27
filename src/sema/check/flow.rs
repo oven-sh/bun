@@ -3,7 +3,6 @@
 
 use super::decl::Predicate;
 use super::errors::Container;
-use super::expr::TargetKind;
 use super::related::FileSpan;
 use super::shape::UntypedProperty;
 use super::unions::Growth;
@@ -12,6 +11,9 @@ use crate::bind::{
     Decl, Flow, FlowId, FlowTarget, FnOwner, MAX_FLOW_DEPTH, MemberOwner, Parent, PatParent,
     SymbolId, UNREACHABLE, entered_clauses,
 };
+use crate::check::relate::RelationSide;
+use crate::check::services::SignatureKind;
+use crate::program::TransientKind;
 use crate::util::{FxHashSet, SharedSort};
 use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
@@ -19,6 +21,15 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 mod dominators;
+
+/// What `getExplicitTypeOfSymbol` is called with.
+#[derive(Copy, Clone)]
+pub(super) enum SymbolInDottedName<'p> {
+    Declared(Sym),
+    /// With the mapper of the type that has it. Each instantiation of a member is another symbol.
+    Property(&'p Prop<'p>, MapperId),
+    ThisParameter(FileId, FnId),
+}
 
 /// See `Checker::access_key`.
 #[derive(Copy, Clone)]
@@ -111,9 +122,6 @@ pub(super) struct Reference {
     /// Without an expression: the pattern, function or name it is, or the parent of the node
     /// synthesized for it.
     node: Node,
-    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
-    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
-    has_key: bool,
     /// How many steps of `path` are inside the outermost comma, `satisfies` or assignment in the
     /// reference, which is where `writeFlowCacheKey` fails. `usize::MAX` if there's none.
     unkeyed: usize,
@@ -132,6 +140,16 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
+    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
+    fn has_key(&self) -> bool {
+        self.unkeyed == usize::MAX
+            && !matches!(
+                self.root,
+                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
+            )
+    }
+
     /// A hash of `path` that agrees with `==`.
     fn path_key(&self) -> u64 {
         self.path.iter().fold(0, |key: u64, step| {
@@ -147,7 +165,6 @@ impl Reference {
     /// `x`, `this`, `x.a.b`: two of them that are equal match the same expressions.
     fn is_plain_chain(&self) -> bool {
         matches!(self.root, Root::Symbol(_) | Root::This)
-            && self.has_key
             && self.unresolved.get() == 0
             && (self.unkeyed, self.satisfies, self.assigned) == (usize::MAX, usize::MAX, usize::MAX)
             && self.accesses == self.path.len()
@@ -173,7 +190,6 @@ impl Reference {
             unresolved: std::cell::Cell::new(0),
             at: ExprId::NONE,
             node,
-            has_key: true,
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
@@ -257,6 +273,9 @@ pub(super) struct FlowMemo {
     types_with_facts: instantiate::Recent,
     /// `getNarrowedType`, keyed by type, candidate, `assumeTrue` and `checkDerived`.
     narrowed_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
+    /// `getAssignmentReducedType`, keyed by the declared and the assigned type. Cleared when the result of a comparison
+    /// is replaced.
+    pub(super) assignment_reduced_types: FxHashMap<(TypeId, TypeId), TypeId>,
     /// `narrowTypeByEquality`, keyed by the type, the unmodified type of the other operand, whether
     /// the operator is `==`, and whether the operands are equal.
     equal_types: FxHashMap<(TypeId, TypeId, bool, bool), TypeId>,
@@ -278,10 +297,7 @@ pub(super) struct FlowMemo {
     unions_of_non_nullable_members: FxHashSet<TypeId>,
     /// `switchStatementLinks`
     switch_statement_links: FxHashMap<(FileId, StmtId), SwitchStatementLinks>,
-    /// `contextFreeTypes`, for the results that depend on the incomplete type of a loop in
-    /// progress. The others are in `Program::context_free_expr_types`.
-    context_free_types_in_loops: FxHashMap<(FileId, ExprId), TypeId>,
-    /// How many times one of them was read.
+    /// How many times one of `Program::context_free_types_in_loops` was read.
     reads_of_types_in_loops: u64,
     /// How many times `getNarrowableTypeForReference` may have returned another type than it was given.
     narrowable_types_not_as_given: u64,
@@ -711,6 +727,24 @@ enum ExhaustiveState {
     Computing,
     False,
     True,
+}
+
+/// How much of the type of a `switch` expression the cases cover.
+#[derive(Copy, Clone)]
+enum SwitchCoverage {
+    Partial,
+    Exhaustive,
+    /// A query was rejected, which never happens in tsgo.
+    Unresolved,
+}
+
+impl SwitchCoverage {
+    fn exhaustive_if(is_exhaustive: bool) -> SwitchCoverage {
+        match is_exhaustive {
+            true => SwitchCoverage::Exhaustive,
+            false => SwitchCoverage::Partial,
+        }
+    }
 }
 
 impl FlowMemo {
@@ -1200,6 +1234,8 @@ fn fill_with_zeros(list: &mut Vec<(u32, u64)>, len: usize) {
     const FEW: usize = 1 << 16;
     if list.capacity() < len || len > FEW {
         *list = Vec::new();
+    }
+    if len > FEW {
         *list = vec![(0, 0); len];
         return;
     }
@@ -1662,17 +1698,6 @@ fn branch_label_edges(bound: &Bound, flow: FlowId, reduced: &[(FlowId, FlowId)])
     }
 }
 
-#[inline]
-fn is_shared(bound: &Bound, flow: FlowId) -> bool {
-    let word = bound.flow_shared.get(flow.idx() / 64);
-    word.is_some_and(|word| word >> (flow.idx() % 64) & 1 != 0)
-}
-
-#[inline]
-fn edges_of<'b>(bound: &'b Bound, start: u32, len: u32) -> &'b [FlowId] {
-    &bound.flow_edges[start as usize..(start + len) as usize]
-}
-
 #[derive(Copy, Clone)]
 struct Trees<'p, 's> {
     file: FileId,
@@ -1913,7 +1938,7 @@ fn declares_function_expression(hir: &File, target: FlowTarget) -> bool {
     };
     let (declaration, init) = (&hir[d], hir[d].init);
     init.is_some()
-        && (hir.is_js
+        && (hir.is_js()
             || matches!(
                 declaration.kind,
                 VarKind::Const | VarKind::Using | VarKind::AwaitUsing
@@ -1976,6 +2001,31 @@ impl<'p, 's> Checker<'p, 's> {
         let begun = self.begin_memoizable();
         let result = work(self);
         (result, self.end_memoizable(begun))
+    }
+
+    /// `run_memoizable` for work whose result tsgo doesn't cache. It also requires that nothing `work` read was only
+    /// valid for the queries in progress, or depended on how deep they are.
+    pub(super) fn run_undisturbed<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> (T, Option<Stored>) {
+        let marks = |c: &Self| {
+            let cuts = (
+                c.constraint_cuts.get(),
+                c.comparisons_of_deeply_nested_types,
+            );
+            (
+                c.taints,
+                c.untainting_events.get(),
+                c.in_progress_variance_reads,
+                c.interruptions(),
+                cuts,
+            )
+        };
+        let before = marks(self);
+        let (result, stored) = self.run_memoizable(work);
+        let is_undisturbed = marks(self) == before && !self.is_innermost_tainted();
+        (result, stored.filter(|_| is_undisturbed))
     }
 
     /// `run_memoizable` split in two, for work that isn't a single call. Pairs can nest.
@@ -2563,7 +2613,6 @@ impl<'p, 's> Checker<'p, 's> {
                 unresolved: std::cell::Cell::new(0),
                 at: e,
                 node: Node::NONE,
-                has_key: true,
                 unkeyed: usize::MAX,
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
@@ -2630,11 +2679,6 @@ impl<'p, 's> Checker<'p, 's> {
         let inside = |outside: usize| path.len().checked_sub(outside).unwrap_or(usize::MAX);
         let (unkeyed, satisfies, assigned) =
             (inside(keyed), inside(unsatisfied), inside(unassigned));
-        let has_key = unkeyed == usize::MAX
-            && !matches!(
-                root,
-                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
-            );
         Reference {
             file,
             root,
@@ -2643,7 +2687,6 @@ impl<'p, 's> Checker<'p, 's> {
             unresolved: std::cell::Cell::new(unresolved),
             at: e,
             node: Node::NONE,
-            has_key,
             unkeyed,
             satisfies,
             assigned,
@@ -2917,17 +2960,16 @@ impl<'p, 's> Checker<'p, 's> {
                 return false;
             }
         }
-        reference.has_key
+        reference.has_key()
     }
 
-    /// `isMatchingReference` of `e` and the first `len` steps of `reference`. The source is the
-    /// reference, or `e` if `is_source`.
+    /// `isMatchingReference` of `e` and the first `len` steps of `reference`. `side` is that of `e`.
     fn matches_prefix(
         &mut self,
         reference: &Reference,
         len: usize,
         e: ExprId,
-        is_source: bool,
+        side: RelationSide,
     ) -> bool {
         let file = reference.file;
         let hir = self.hir(file);
@@ -2935,16 +2977,17 @@ impl<'p, 's> Checker<'p, 's> {
         loop {
             // At this point the reference is an assignment, which is only looked through in the
             // target.
-            if !is_source && remaining == reference.assigned {
+            if side == RelationSide::Target && remaining == reference.assigned {
                 return false;
             }
             // At this point it's an access, not a `satisfies`, which is only looked through in the
             // source.
-            let is_access = remaining != 0 && !(is_source && remaining == reference.satisfies);
+            let is_access = remaining != 0
+                && !(side == RelationSide::Source && remaining == reference.satisfies);
             match hir.checked_kind(at) {
                 ExprKind::NonNull(x) => at = x,
-                ExprKind::Assign { target, .. } if !is_source => at = target,
-                ExprKind::Satisfies { expr, .. } if is_source => at = expr,
+                ExprKind::Assign { target, .. } if side == RelationSide::Target => at = target,
+                ExprKind::Satisfies { expr, .. } if side == RelationSide::Source => at = expr,
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     right,
@@ -2964,14 +3007,15 @@ impl<'p, 's> Checker<'p, 's> {
                     if !is_access {
                         return false;
                     }
-                    let source = if is_source {
-                        self.literal_key(file, index)
-                    } else {
-                        self.name_of_step(reference, remaining - 1)
+                    let source = match side {
+                        RelationSide::Source => self.literal_key(file, index),
+                        RelationSide::Target => self.name_of_step(reference, remaining - 1),
                     };
                     let target = match source {
                         None => None,
-                        Some(_) if is_source => self.name_of_step(reference, remaining - 1),
+                        Some(_) if side == RelationSide::Source => {
+                            self.name_of_step(reference, remaining - 1)
+                        }
                         Some(_) => self.literal_key(file, index),
                     };
                     let is_same_key = if target.is_some() {
@@ -2990,7 +3034,7 @@ impl<'p, 's> Checker<'p, 's> {
                     at = obj;
                 }
                 _ if remaining != 0 => return false,
-                _ if is_source && reference.satisfies == 0 => return false,
+                _ if side == RelationSide::Source && reference.satisfies == 0 => return false,
                 ExprKind::Ident(name) => {
                     return reference.root == self.root_of_identifier(file, at, name);
                 }
@@ -3005,7 +3049,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `isMatchingReference(reference, e)`
     pub(super) fn matches(&mut self, reference: &Reference, e: ExprId) -> bool {
-        self.matches_prefix(reference, reference.path.len(), e, false)
+        self.matches_prefix(reference, reference.path.len(), e, RelationSide::Target)
     }
 
     /// True if an entry of `flow_loops` pushed when `stack` had `depth` frames is on
@@ -3125,7 +3169,7 @@ impl<'p, 's> Checker<'p, 's> {
         let shortest = len - reference.accesses;
         while len > shortest {
             len -= 1;
-            if self.matches_prefix(reference, len, e, false) {
+            if self.matches_prefix(reference, len, e, RelationSide::Target) {
                 return true;
             }
         }
@@ -3140,8 +3184,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `optionalChainContainsReference(source, reference)`, where `source` is `e` without its
     /// parentheses. True if `e` is `reference?.a.b`, so if `e` has a value, so does the reference.
     fn optional_chain_contains(&mut self, reference: &Reference, e: ExprId) -> bool {
-        optional_chain_links(self.hir(reference.file), e)
-            .any(|link| self.matches_prefix(reference, reference.path.len(), link, true))
+        optional_chain_links(self.hir(reference.file), e).any(|link| {
+            self.matches_prefix(reference, reference.path.len(), link, RelationSide::Source)
+        })
     }
 
     /// Returns `e` as an access to a discriminant property of the reference, if it is one.
@@ -3756,7 +3801,7 @@ impl<'p, 's> Checker<'p, 's> {
         let [rest] = &sig_params[..] else {
             return declared;
         };
-        if !rest.rest {
+        if !rest.is_rest() {
             return declared;
         }
         let declared_rest = rest.ty;
@@ -4934,9 +4979,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let constructor = self.get_type_of_expression(file, identifier);
         // `isFunctionType`, `isConstructorType`
-        let is_function =
-            self.is_object_type(constructor) && !self.signatures(constructor, false).is_empty();
-        if !is_function && self.signatures(constructor, true).is_empty() {
+        let is_function = self.is_object_type(constructor)
+            && !self.signatures(constructor, SignatureKind::Call).is_empty();
+        if !is_function
+            && self
+                .signatures(constructor, SignatureKind::Construct)
+                .is_empty()
+        {
             return ty;
         }
         let Some(candidate) = self.type_of_property(constructor, known::prototype) else {
@@ -5344,7 +5393,7 @@ impl<'p, 's> Checker<'p, 's> {
             return prototype;
         }
         let returns: Vec<TypeId> = self
-            .signatures(constructor, true)
+            .signatures(constructor, SignatureKind::Construct)
             .into_iter()
             .map(|s| {
                 let s = self.erased_sig(s);
@@ -5621,7 +5670,12 @@ impl<'p, 's> Checker<'p, 's> {
         // (`containsMissingType`).
         if reference.accesses != 0
             && self.contains_missing_type(ty)
-            && self.matches_prefix(reference, reference.path.len() - 1, right, false)
+            && self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                right,
+                RelationSide::Target,
+            )
         {
             let key = self.get_type_of_expression(file, left);
             if let Some(key) = self.property_name_of_type(key)
@@ -5709,8 +5763,12 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, hir[c].callee)
         {
             let obj = self.reference_candidate(file, obj);
-            if self.matches_prefix(reference, reference.path.len() - 1, obj, false)
-                && self.atoms().bytes(name) == b"hasOwnProperty"
+            if self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                obj,
+                RelationSide::Target,
+            ) && self.atoms().bytes(name) == b"hasOwnProperty"
                 && hir[c].args.len() == 1
                 && let Some(last) = self.name_of_step(reference, reference.path.len() - 1)
                 && let ExprKind::String(text) = hir[hir.id_at(hir[c].args, 0)].kind
@@ -6502,7 +6560,22 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNarrowableTypeForReference`
+    #[inline]
     fn get_narrowable_type_for_reference(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        declared: TypeId,
+        check_mode: CheckMode,
+    ) -> TypeId {
+        match self.maybe_type_of_kind(declared, tf::INSTANTIABLE) {
+            true => self.narrowable_type_of_instantiable(file, e, declared, check_mode),
+            false => declared,
+        }
+    }
+
+    #[inline(never)]
+    fn narrowable_type_of_instantiable(
         &mut self,
         file: FileId,
         e: ExprId,
@@ -6618,9 +6691,9 @@ impl<'p, 's> Checker<'p, 's> {
         prop: Option<&Prop>,
         prop_type: TypeId,
         error_node: FileSpan,
-        target: TargetKind,
+        target: AssignmentKind,
     ) -> TypeId {
-        if target.definite {
+        if target == AssignmentKind::Definite {
             cold_path();
             let is_optional = prop.is_some_and(|prop| prop.flags.contains(PropFlags::OPTIONAL));
             return self.remove_missing_type(prop_type, is_optional);
@@ -6651,7 +6724,7 @@ impl<'p, 's> Checker<'p, 's> {
             // "Return the declared type to reduce follow-on errors"
             return prop_type;
         }
-        if target.written {
+        if target != AssignmentKind::None {
             self.base_of_literal(flow_type)
         } else {
             flow_type
@@ -7685,7 +7758,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.flow_invocation_count += 1;
         let outer = std::mem::replace(&mut self.walk_declared, declared);
-        let is_name = walk.reference.path.is_empty() && walk.reference.has_key;
+        let is_name = walk.reference.path.is_empty() && walk.reference.has_key();
         let begun = (is_name && self.is_automatic_type(declared)).then(|| self.begin_memoizable());
         let is_kept = self.reads_types_alone
             && self.flow_memo.far_walk != Some(u32::MAX)
@@ -8337,16 +8410,45 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
+            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
+        })
+    }
+
+    /// The type that `e` would have in a place where `contextual_type` is expected, computed as if nothing had resolved
+    /// the calls in `e`. None of it is cached. A function in `e` keeps the parameter types that it already has.
+    pub(super) fn type_of_expression_in_context(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        contextual_type: Option<TypeId>,
+    ) -> TypeId {
+        self.check_afresh(file, e, |c| {
+            c.push_contextual_type(file, e, contextual_type, false);
+            let expected = contextual_type.unwrap_or(TypeId::ANY);
+            let mode = CheckMode::empty();
+            let ty = c.check_with_inference_context(file, e, expected, None, mode, |c, mode| {
+                c.check_expression_ex(file, e, mode)
+            });
+            c.pop_contextual_type();
+            ty
+        })
+    }
+
+    fn check_afresh(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        check: impl FnOnce(&mut Self) -> TypeId,
+    ) -> TypeId {
         let reported = self.reported.len();
         let level = self.inference_contexts.len() + 1;
         let outer = std::mem::replace(&mut self.context_free_level, level);
         let range = (file, self.hir(file)[e].pos, self.end_of_expr(file, e));
         let outer_range = self.calls_to_resolve_afresh.replace(range);
         let outer_resolved = std::mem::take(&mut self.calls_resolved_afresh);
-        let (ty, _) = self.run_memoizable(|c| {
-            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
-            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
-        });
+        let (ty, _) = self.run_memoizable(check);
         self.calls_to_resolve_afresh = outer_range;
         self.calls_resolved_afresh = outer_resolved;
         self.context_free_level = outer;
@@ -8355,16 +8457,15 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getContextFreeTypeOfExpression`. tsgo caches the first result, even one that depends on a
-    /// loop's incomplete type (`FlowMemo::context_free_types_in_loops`).
+    /// loop's incomplete type (`Program::context_free_types_in_loops`).
     pub(super) fn context_free_type_of_expression(&mut self, file: FileId, e: ExprId) -> TypeId {
         if let Some(cached_type) = self.p.context_free_expr_types.get(&self.task, &(file, e)) {
             return cached_type;
         }
-        let in_loops = &self.flow_memo.context_free_types_in_loops;
-        if !in_loops.is_empty()
-            && let Some(&cached_type) = in_loops.get(&(file, e))
-        {
+        let node = (file, self.hir(file).node(e));
+        if let Some(cached_type) = self.p.context_free_types_in_loops.get(&self.task, &node) {
             self.flow_memo.reads_of_types_in_loops += 1;
+            self.note_type_of_unfinished_loop(file, e);
             return cached_type;
         }
         let depth = self.flow_type_cache.depth;
@@ -8383,8 +8484,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             (self.p.context_free_expr_types).rewrite(&self.task, (file, e), ty, stored);
         } else if is_in_back_edge && ty != TypeId::UNRESOLVED {
-            let in_loops = &mut self.flow_memo.context_free_types_in_loops;
-            in_loops.insert((file, e), ty);
+            let in_loops = &self.p.context_free_types_in_loops;
+            in_loops.rewrite(&self.task, node, ty, Stored::new());
+            self.note_type_of_unfinished_loop(file, e);
         }
         ty
     }
@@ -8928,7 +9030,7 @@ impl<'p, 's> Checker<'p, 's> {
                 flow = arrived_at;
                 continue;
             }
-            if is_shared(bound, flow) {
+            if bound.is_shared(flow) {
                 above_shared_node = pending.len();
                 if let Some((known, invocations)) = walk.shared_flows.get(flow) {
                     if !walk.is_exact {
@@ -9144,7 +9246,7 @@ impl<'p, 's> Checker<'p, 's> {
                         false => walk.instead_of.get(&flow).copied().unwrap_or(flow),
                     };
                     let (first_edge, len) = branch_label_edges(bound, instead, &[]);
-                    let antecedents = edges_of(bound, first_edge, len);
+                    let antecedents = bound.edges(first_edge, len);
                     if let [only] = *antecedents {
                         flow = only;
                         continue;
@@ -9230,16 +9332,15 @@ impl<'p, 's> Checker<'p, 's> {
                     break FlowType::new(self.union_or_evolving(&types, walk), incomplete).ty;
                 }
                 Flow::Loop { start, len } => {
-                    let edges = bound.edges(start, len);
-                    match *edges {
+                    let (entry_edge, back_edges) = match *bound.edges(start, len) {
                         // A loop label without antecedents: it follows `while (true) {}`.
                         [] => break self.convert_auto_to_any(walk.declared),
                         [only] => {
                             flow = only;
                             continue;
                         }
-                        _ => {}
-                    }
+                        [ref first, ref others @ ..] => (first, others),
+                    };
                     walk.has_passed_join = true;
                     // `getTypeAtFlowLoopLabel`: a reference without a key has its declared type at
                     // a loop label.
@@ -9295,7 +9396,7 @@ impl<'p, 's> Checker<'p, 's> {
                             break FlowType::new(so_far, true).ty;
                         }
                     }
-                    let entry = self.flow_type(walk, edges[0]);
+                    let entry = self.flow_type(walk, *entry_edge);
                     // The result is incomplete only if the first antecedent is.
                     incomplete = entry.incomplete;
                     let entry = entry.ty;
@@ -9320,7 +9421,7 @@ impl<'p, 's> Checker<'p, 's> {
                             self.stack.len(),
                         ));
                         let mut restarted = None;
-                        for &edge in &edges[1..] {
+                        for &edge in back_edges {
                             let cache = FlowTypeCache::empty(self.stack.len());
                             let cache = std::mem::replace(&mut self.flow_type_cache, cache);
                             let t = self.flow_type(walk, edge).ty;
@@ -9402,7 +9503,7 @@ impl<'p, 's> Checker<'p, 's> {
             && self.reads_types_alone
             && !walk.is_exact
             && steps > LONG_WALK
-            && !is_shared(bound, start)
+            && !bound.is_shared(start)
             && !self.is_automatic_type(walk.declared);
         let record = |c: &mut Self, node: FlowId, at: usize, ty, unmade, steps_before| {
             let passes_shared_node = at < above_shared_node || records_start && node == start;
@@ -9579,6 +9680,25 @@ impl<'p, 's> Checker<'p, 's> {
         if assigned.is_never() {
             return assigned;
         }
+        // A small union isn't worth the memory.
+        const MIN_MEMBERS: usize = 8;
+        if self.parts(declared).len() < MIN_MEMBERS || self.in_variance_computation {
+            return self.assignment_reduced_type_uncached(declared, assigned);
+        }
+        let key = (declared, assigned);
+        if let Some(&known) = self.flow_memo.assignment_reduced_types.get(&key) {
+            return known;
+        }
+        let (reduced, stored) =
+            self.run_undisturbed(|c| c.assignment_reduced_type_uncached(declared, assigned));
+        if stored.is_some() && self.is_all_settled() && self.has_no_partial_types() {
+            self.flow_memo.assignment_reduced_types.insert(key, reduced);
+        }
+        reduced
+    }
+
+    /// `getAssignmentReducedTypeWorker`
+    fn assignment_reduced_type_uncached(&mut self, declared: TypeId, assigned: TypeId) -> TypeId {
         // A fresh `true` or `false` narrows to fresh types: `var n = s` then widens it.
         let is_fresh_boolean =
             matches!(*self.data(assigned), TypeData::BoolLit { fresh: true, .. });
@@ -10267,11 +10387,21 @@ impl<'p, 's> Checker<'p, 's> {
             if self.task.was_discarded() {
                 return ty;
             }
-            if self.task.is_trusted_about_every_cycle() {
+            let is_resolved = !self.task.is_trusted_about_every_cycle()
+                || self.is_resolving_array_mutation && self.has_added_before(file, expr);
+            // In a loop, the check of `a.push(x)` asks for `a` first, and the walk of `a` gets back to `x`.
+            let depth = self.flow_type_cache.depth;
+            let is_added_first = depth != usize::MAX
+                && self.is_flow_loop_visible(depth)
+                && adds_only_variables(self.hir(file), expr);
+            if !is_resolved && !is_added_first {
                 self.resolve_array_mutation(file, expr);
             }
             let before = self.type_arguments_from_any;
             let ty = self.add_mutation(file, ty, expr, unmade, delays_union);
+            if !is_resolved && is_added_first {
+                self.resolve_array_mutation(file, expr);
+            }
             if self.type_arguments_from_any != before {
                 self.task.discard_unless_first(|| false);
             }
@@ -10284,6 +10414,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn resolve_array_mutation(&mut self, file: FileId, expr: ExprId) {
         let hir = self.hir(file);
+        let is_for_another = std::mem::replace(&mut self.is_resolving_array_mutation, true);
         match hir[expr].kind {
             ExprKind::Call(_) if !self.is_in_flight(Query::Call(file, expr)) => {
                 self.resolved_signature(file, expr);
@@ -10292,6 +10423,33 @@ impl<'p, 's> Checker<'p, 's> {
                 self.type_of_expr(file, value);
             }
             _ => {}
+        }
+        self.is_resolving_array_mutation = is_for_another;
+    }
+
+    /// True if `add_mutation` has added the values of `expr` before, and finds their types in `contextFreeTypes`.
+    ///
+    /// Nothing that's resolved in a loop is stored, and resolving `a.push(x)` asks for `a`, which asks for every mutation of
+    /// it in the loop. A mutation that has been added before isn't resolved again for another one. It's still resolved for
+    /// its own sake: that decides what comes first when `x` has a function that calls the one around the loop.
+    fn has_added_before(&self, file: FileId, expr: ExprId) -> bool {
+        let hir = self.hir(file);
+        let has_type = |value: ExprId| {
+            let value = match hir[value].kind {
+                ExprKind::Spread(inner) => inner,
+                _ => value,
+            };
+            (self.p.context_free_types_in_loops)
+                .get(&self.task, &(file, hir.node(value)))
+                .is_some()
+                || (self.p.context_free_expr_types)
+                    .get(&self.task, &(file, value))
+                    .is_some()
+        };
+        match hir[expr].kind {
+            ExprKind::Call(c) => hir.ids(hir[c].args).all(has_type),
+            ExprKind::Assign { value, .. } => has_type(value),
+            _ => true,
         }
     }
 
@@ -10401,12 +10559,72 @@ impl<'p, 's> Checker<'p, 's> {
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
         let (prop, mapper) = self.get_property_of_type(obj, name)?;
+        // `createDefaultPropertyWrapperForModule` makes it an alias of the module.
+        if name == known::default
+            && let TypeData::Anon { origin, .. } = *self.data(obj)
+            && let Origin::Namespace {
+                module,
+                default: SyntheticDefault::Overrides | SyntheticDefault::Only,
+                ..
+            } = origin
+        {
+            return self.explicit_type_of_symbol(module, diagnostic);
+        }
         if let PropSource::Symbol(sym) = prop.source
             && let Some(listed) = self.members_that_narrow_of_any(sym)
         {
             return Some(listed);
         }
-        (self.has_explicit_type(prop, diagnostic)).then(|| self.type_of_prop(prop, mapper))
+        self.explicit_type_of_prop(prop, mapper, diagnostic)
+    }
+
+    /// `getExplicitTypeOfSymbol` for a property of a type whose members have `mapper`.
+    fn explicit_type_of_prop(
+        &mut self,
+        prop: &'p Prop<'p>,
+        mapper: MapperId,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
+        self.resolve_explicit_type(SymbolInDottedName::Property(prop, mapper), |c| {
+            (c.has_explicit_type(prop, diagnostic)).then(|| c.type_of_prop(prop, mapper))
+        })
+    }
+
+    /// `resolvingExplicitTypeOfSymbol`: `symbol` has no explicit type while `resolve` runs, and that isn't an error.
+    #[inline]
+    fn resolve_explicit_type(
+        &mut self,
+        symbol: SymbolInDottedName<'p>,
+        resolve: impl FnOnce(&mut Self) -> Option<TypeId>,
+    ) -> Option<TypeId> {
+        if !self.explicit_types_in_progress.is_empty() && self.is_resolving_explicit_type(symbol) {
+            return None;
+        }
+        (self.explicit_types_in_progress).push((symbol, self.stack.len()));
+        let ty = resolve(self);
+        self.explicit_types_in_progress.pop();
+        ty
+    }
+
+    #[inline(never)]
+    fn is_resolving_explicit_type(&mut self, symbol: SymbolInDottedName<'p>) -> bool {
+        use SymbolInDottedName::{Declared, Property, ThisParameter};
+        for i in 0..self.explicit_types_in_progress.len() {
+            let (resolving, height) = self.explicit_types_in_progress[i];
+            let is_same = match (resolving, symbol) {
+                (Declared(a), Declared(b)) => a == b,
+                (Property(a, of_a), Property(b, of_b)) => {
+                    a.name == b.name && self.is_same_property_symbol((a, of_a), (b, of_b))
+                }
+                (ThisParameter(of_a, a), ThisParameter(of_b, b)) => (of_a, a) == (of_b, b),
+                _ => false,
+            };
+            if is_same {
+                self.close_cycle_above(height);
+                return true;
+            }
+        }
+        false
     }
 
     /// `Options::declarations_of_last_resort` has `any` for a variable. `any & { .. }` is `any` too, and what stands behind
@@ -10448,7 +10666,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     fn says_what_its_argument_is(&mut self, function: TypeId) -> bool {
-        let [only] = self.signatures(function, false)[..] else {
+        let [only] = self.signatures(function, SignatureKind::Call)[..] else {
             return false;
         };
         (self.sig_predicate(only)).is_some_and(|predicate| !predicate.asserts)
@@ -10490,8 +10708,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let is_annotated = match &prop.source {
             // `Arg::Prop` prints the name of a member.
-            PropSource::Symbol(sym) if diagnostic.is_some() && self.is_member_symbol(*sym) => {
-                self.explicit_type_of_symbol(*sym, None).is_some()
+            PropSource::Symbol(sym) if self.is_member_symbol(*sym) => {
+                let sym = self.files().canonical(*sym);
+                self.explicit_type_of_resolved_symbol(sym, None).is_some()
             }
             PropSource::Symbol(sym) => {
                 return self.explicit_type_of_symbol(*sym, diagnostic).is_some();
@@ -10501,7 +10720,9 @@ impl<'p, 's> Checker<'p, 's> {
             // No `ValueDeclaration`.
             PropSource::Mapped(mapped_type, ..) => {
                 let origin = self.synthetic_origin(*mapped_type, prop);
-                return origin.is_some_and(|origin| self.has_explicit_type(origin, diagnostic));
+                return origin.is_some_and(|(origin, mapper)| {
+                    (self.explicit_type_of_prop(origin, mapper, diagnostic)).is_some()
+                });
             }
             // It has the first one's `ValueDeclaration` and flags.
             PropSource::Copy(_, copied, true) => {
@@ -10567,24 +10788,41 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         diagnostic: Option<&mut Reported>,
     ) -> Option<TypeId> {
-        // `for (var a of b) for (var b of a)`
+        // `for (var b of a); for (var c of b); ..`
         if self.is_stack_low() {
             return None;
         }
-        // `resolveSymbol`
-        let sym = match self.files().is_non_local_alias(sym) {
-            true => match self.files().resolve_alias_if_needed(sym) {
-                Some(target) => target,
-                // A target that isn't in the symbol tables is a property.
-                None => {
-                    let AliasTarget::Property(obj, name, _) = self.resolve_alias(sym) else {
-                        return None;
-                    };
-                    return self.explicit_type_of_property(obj, name, diagnostic);
-                }
-            },
-            false => self.files().canonical(sym),
+        let sym = match self.resolve_symbol(sym) {
+            AliasTarget::Symbol(target) => self.files().canonical(target),
+            // `cloneTypeAsModuleType` of a property has that property's flags and declaration.
+            AliasTarget::Property(TypeId::NEVER, _, Some(ty))
+                if let TypeData::Anon { origin, .. } = *self.data(ty)
+                    && let Origin::Namespace { module, .. } = origin =>
+            {
+                return self.explicit_type_of_symbol(module, diagnostic).map(|_| ty);
+            }
+            AliasTarget::Property(obj, name, _) => {
+                return self.explicit_type_of_property(obj, name, diagnostic);
+            }
+            AliasTarget::Unknown => return None,
         };
+        // `combineValueAndTypeSymbols`: the value is a property.
+        if let Some((alias, TransientKind::Combined)) = self.files().alias_of_transient_symbol(sym)
+            && let Some((obj, name)) = self.symbol_from_variable(alias)
+        {
+            return self.explicit_type_of_property(obj, name, diagnostic);
+        }
+        self.resolve_explicit_type(SymbolInDottedName::Declared(sym), |c| {
+            c.explicit_type_of_resolved_symbol(sym, diagnostic)
+        })
+    }
+
+    /// The rest of `getExplicitTypeOfSymbol`, for `sym` or an instantiation of it.
+    fn explicit_type_of_resolved_symbol(
+        &mut self,
+        sym: Sym,
+        diagnostic: Option<&mut Reported>,
+    ) -> Option<TypeId> {
         if let Some(listed) = self.members_that_narrow_of_any(sym) {
             return Some(listed);
         }
@@ -10640,12 +10878,20 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getExplicitThisType`: the declared type of `this`. Nothing is narrowed.
     fn explicit_this_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
-        let (class, is_static) = match self.this_container(file, e)? {
+        if let Some(function) = self.function_directly_around(file, e)
+            && let Some(this) = self.instance_this_type_in(file, function)
+        {
+            return Some(this);
+        }
+        let (class, side) = match self.this_container(file, e)? {
             Err(class_container) => class_container,
             Ok(func) => {
                 let this_ty = self.hir(file)[func].this_ty(self.hir(file));
                 if this_ty.is_some() {
-                    return Some(self.type_from_node(file, this_ty));
+                    let this = SymbolInDottedName::ThisParameter(file, func);
+                    return self.resolve_explicit_type(this, |c| {
+                        Some(c.type_of_this_parameter(file, func))
+                    });
                 }
                 // `getExplicitTypeOfSymbol(signature.thisParameter)`: a `this` parameter without a
                 // type annotation has no explicit type, and the class isn't consulted.
@@ -10668,14 +10914,13 @@ impl<'p, 's> Checker<'p, 's> {
                 let MemberOwner::Class(class) = self.bound(file).member_owner[m.idx()] else {
                     return None;
                 };
-                (class, self.hir(file)[m].flags.contains(Flags::STATIC))
+                (class, ClassSide::of(self.hir(file)[m].flags))
             }
         };
         let sym = self.class_sym(file, class);
-        Some(if is_static {
-            self.type_of_symbol(sym)
-        } else {
-            self.intern(TypeData::ThisParam(sym))
+        Some(match side {
+            ClassSide::Static => self.type_of_symbol(sym),
+            ClassSide::Instance => self.intern(TypeData::ThisParam(sym)),
         })
     }
 
@@ -11280,7 +11525,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         for at in (0..nodes.len()).rev() {
-            nodes[at].next_shared = if is_shared(bound, FlowId(nodes[at].flow)) {
+            nodes[at].next_shared = if bound.is_shared(FlowId(nodes[at].flow)) {
                 at as u32
             } else {
                 match nodes.get(at + 1) {
@@ -11452,7 +11697,7 @@ impl<'p, 's> Checker<'p, 's> {
         func_type: TypeId,
         required_resolution: &mut bool,
     ) -> Option<SigId> {
-        let sigs = self.signatures(func_type, false);
+        let sigs = self.signatures(func_type, SignatureKind::Call);
         let sig = match sigs[..] {
             [only] if self.sig_type_params(only).is_empty() => only,
             _ => {
@@ -11558,7 +11803,7 @@ impl<'p, 's> Checker<'p, 's> {
             if (file, flow) == (self.last_flow_node.0, self.last_flow_node.1) {
                 break self.last_flow_node.2;
             }
-            let is_in_row = !is_shared(bound, flow)
+            let is_in_row = !bound.is_shared(flow)
                 && match bound.flow[flow.idx()] {
                     Flow::Assign { .. } | Flow::Cond { .. } | Flow::ArrayMutation { .. } => true,
                     Flow::Call { .. } => self.flow_memo.is_idle_call(file, flow),
@@ -11580,7 +11825,7 @@ impl<'p, 's> Checker<'p, 's> {
                 row_len += 1;
             }
             // With a label reduced, the answer isn't the one for the node by itself.
-            if flow.0 < first_label || is_shared(bound, flow) && reduced.is_empty() {
+            if flow.0 < first_label || bound.is_shared(flow) && reduced.is_empty() {
                 if let Some(cached_reachable) =
                     self.p.flow_node_reachable.get(&self.task, &(file, flow))
                 {
@@ -11832,26 +12077,29 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let depth = self.stack.len();
         self.flow_memo.exhaustive_states_computing.push(depth);
-        let is_exhaustive = self.compute_exhaustive_switch_statement(file, stmt);
+        let coverage = self.compute_exhaustive_switch_statement(file, stmt);
         self.flow_memo.exhaustive_states_computing.pop();
         let links = self.flow_memo.switch_statement_links.entry((file, stmt));
         let links = links.or_default();
         if links.exhaustive_state == ExhaustiveState::Computing {
-            links.exhaustive_state = match is_exhaustive {
-                Some(true) => ExhaustiveState::True,
-                Some(false) => ExhaustiveState::False,
-                None => ExhaustiveState::Unknown,
+            links.exhaustive_state = match coverage {
+                SwitchCoverage::Exhaustive => ExhaustiveState::True,
+                SwitchCoverage::Partial => ExhaustiveState::False,
+                SwitchCoverage::Unresolved => ExhaustiveState::Unknown,
             };
         }
         links.exhaustive_state == ExhaustiveState::True
     }
 
-    /// `computeExhaustiveSwitchStatement`. True if the cases cover every possible value of the
-    /// `switch` expression. Returns `None` if a query was rejected, which never happens in tsgo.
-    fn compute_exhaustive_switch_statement(&mut self, file: FileId, stmt: StmtId) -> Option<bool> {
+    /// `computeExhaustiveSwitchStatement`
+    fn compute_exhaustive_switch_statement(
+        &mut self,
+        file: FileId,
+        stmt: StmtId,
+    ) -> SwitchCoverage {
         let hir = self.hir(file);
         let StmtKind::Switch { expr, cases } = hir[stmt].kind else {
-            return Some(false);
+            return SwitchCoverage::Partial;
         };
         if let ExprKind::Unary {
             op: UnOp::Typeof,
@@ -11860,50 +12108,54 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, expr)
         {
             let Some(witnesses) = self.switch_typeof_witnesses(file, cases) else {
-                return Some(false);
+                return SwitchCoverage::Partial;
             };
             let ty = self.type_of_expr_outside_loops(file, operand);
             let ty = self.base_constraint_of(ty).unwrap_or(ty);
             if ty == TypeId::UNRESOLVED {
-                return None;
+                return SwitchCoverage::Unresolved;
             }
             let not_equal = not_equal_facts_from_typeof_switch(&witnesses, 0, 0);
             // A type that can be anything is covered by all possible `typeof` results.
             if self.has_any_flag(ty) || ty == TypeId::UNKNOWN {
-                return Some(facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE);
+                return SwitchCoverage::exhaustive_if(
+                    facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE,
+                );
             }
             // `someType` tests `never` itself, which has no facts: the condition holds vacuously.
             if ty.is_never() {
-                return Some(not_equal != 0);
+                return SwitchCoverage::exhaustive_if(not_equal != 0);
             }
             let parts = self.parts(ty);
-            return Some(!(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal));
+            return SwitchCoverage::exhaustive_if(
+                !(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal),
+            );
         }
         let ty = self.type_of_expr_outside_loops(file, expr);
         if ty == TypeId::UNRESOLVED {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let ty = self.base_constraint_of(ty).unwrap_or(ty);
         // `isLiteralType`
         if !self.is_every_type_unit(ty) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         let switch_types = self.get_switch_clause_types(file, stmt);
         if switch_types.contains(&TypeId::UNRESOLVED) {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let is_neither_unit_type_nor_never = |&t: &TypeId| !self.is_unit(t) && !t.is_never();
         if switch_types.is_empty() || switch_types.iter().any(is_neither_unit_type_nor_never) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         // `eachTypeContainedIn`: by type identity, not by comparability.
         if switch_types.len() < 16 {
-            return Some(self.every_type(ty, |c, m| {
+            return SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
                 switch_types.contains(&c.with_freshness(m, false))
             }));
         }
         let switch_types: crate::util::FxHashSet<TypeId> = switch_types.iter().copied().collect();
-        Some(self.every_type(ty, |c, m| {
+        SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
             switch_types.contains(&c.with_freshness(m, false))
         }))
     }
@@ -12217,7 +12469,12 @@ impl<'p, 's> Checker<'p, 's> {
             && walk
                 .declared
                 .is_some_and(|declared| self.contains_missing_type(declared))
-            && self.matches_prefix(reference, reference.path.len() - 1, object, false)
+            && self.matches_prefix(
+                reference,
+                reference.path.len() - 1,
+                object,
+                RelationSide::Target,
+            )
     }
 
     /// `narrowType` by the test `e` for the access of `walk`, which nothing has narrowed: true if
@@ -12821,5 +13078,52 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.narrow(reference, start, test, sense)
         }
+    }
+}
+
+/// True if the values that the array mutation `expr` adds are made of variables and literals, and the array isn't one of
+/// them. A function or call may ask for the array again, or for the function around the loop, so it's resolved first.
+fn adds_only_variables(hir: &File, expr: ExprId) -> bool {
+    let array = Checker::array_of_mutation(hir, expr).map(|array| hir[array].kind);
+    let Some(ExprKind::Ident(array)) = array else {
+        return false;
+    };
+    match hir[expr].kind {
+        ExprKind::Call(c) => hir
+            .ids(hir[c].args)
+            .all(|arg| is_made_of_variables(hir, arg, array)),
+        ExprKind::Assign { value, .. } => is_made_of_variables(hir, value, array),
+        _ => false,
+    }
+}
+
+fn is_made_of_variables(hir: &File, value: ExprId, array: Atom) -> bool {
+    let is_part = |value: ExprId| is_made_of_variables(hir, value, array);
+    match hir[value].kind {
+        ExprKind::Ident(name) => name != array,
+        ExprKind::Null
+        | ExprKind::True
+        | ExprKind::False
+        | ExprKind::Number(_)
+        | ExprKind::String(_)
+        | ExprKind::BigInt(_) => true,
+        ExprKind::Spread(it) | ExprKind::NonNull(it) | ExprKind::AsConst(it) => is_part(it),
+        ExprKind::As { expr, .. } | ExprKind::Satisfies { expr, .. } => is_part(expr),
+        ExprKind::Unary { operand, .. } => is_part(operand),
+        ExprKind::Binary { left, right, .. } => is_part(left) && is_part(right),
+        ExprKind::Cond { test, branches } => {
+            let branches = hir.branches(branches);
+            is_part(test) && is_part(branches.yes) && is_part(branches.no)
+        }
+        ExprKind::Template { exprs } => hir.ids(exprs).all(is_part),
+        ExprKind::Array(elements) => hir.ids(elements).all(is_part),
+        ExprKind::Object(props) => props.iter().all(|it| {
+            let prop = &hir[it];
+            matches!(
+                prop.kind,
+                PropKind::Init | PropKind::Shorthand | PropKind::Spread
+            ) && is_part(prop.value)
+        }),
+        _ => false,
     }
 }

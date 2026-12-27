@@ -20,7 +20,7 @@ const guard = setTimeout(() => { console.log("did not end by itself"); process.e
 const cases = [["later", "second write", "strictContentLength", "response"], ["later", "end", "sendDate", "response"]];
 for (const where of ["amid", "in front"]) for (const one of cases) {
   row = [where, ...one];
-  try { await (await fetch("http://127.0.0.1:" + server.address().port, { signal: AbortSignal.timeout(3000) })).text(); } catch {}
+  try { await (await fetch("http://127.0.0.1:" + server.address().port)).text(); } catch {}
   await new Promise(resolve => setImmediate(resolve));
   console.log(row.join(" ") + ": " + line);
 }

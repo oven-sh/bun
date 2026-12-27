@@ -22,16 +22,43 @@ async function collectGarbage() {
 // across an await. So a registry that is only registered with is kept here.
 const registries = [];
 
+// A word on the stack that looks like an address keeps what lies there, and any cell of a context keeps all of it.
+// A snapshot has no such word. It has all else that can hold a context: a path from a root, or a weak owner, a WeakMap
+// or a listener that kept the first of the cells that lead to it. The ids are in the order of marking, and these have
+// their turn when all that the roots and the stack reach is marked.
+class Sandbox {}
+function holderOfSandbox() {
+  const { nodes, nodeClassNames, edges, roots, labels } = require("bun:jsc").generateHeapSnapshotForDebugging();
+  const classOf = new Map();
+  for (let i = 0; i < nodes.length; i += 7) classOf.set(nodes[i], nodeClassNames[nodes[i + 2]]);
+  const reasonOf = new Map();
+  for (let i = 0; i < roots.length; i += 3) reasonOf.set(roots[i], labels[roots[i + 1]]);
+  const follow = (ids, from, to) => {
+    const next = new Map();
+    for (let i = 0; i < edges.length; i += 4) if (edges[i]) next.getOrInsert(edges[i + from], []).push(edges[i + to]);
+    const found = new Set(ids);
+    for (const id of found) for (const it of next.get(id) ?? []) found.add(it);
+    return found;
+  };
+  const sandboxes = classOf.keys().filter(id => classOf.get(id) === "Sandbox");
+  const strongRoots = reasonOf.keys().filter(id => /^(Strong|Protected)/.test(reasonOf.get(id)));
+  const first = Math.min(...follow(sandboxes, 1, 0));
+  if (reasonOf.has(first) && first > Math.max(...follow(strongRoots, 0, 1)))
+    return `root(${reasonOf.get(first)}) ${classOf.get(first)}`;
+  const { Heap } = require("harness");
+  return new Heap({ followers: false }).pathsTo("Sandbox")[0];
+}
+
 const N = 20;
 async function countAlive(build) {
   let finalized = 0;
   const registry = new FinalizationRegistry(() => finalized++);
   registries.push(registry);
-  for (let i = 0; i < N; i++) registry.register(await build(i), undefined);
+  for (let i = 0; i < N; i++) registry.register(await build(vm.createContext(new Sandbox())), undefined);
   // The most recently used context stays alive until another one is used.
   vm.runInContext("1", vm.createContext({}));
   await collect(() => finalized === N);
-  return N - finalized;
+  return N - finalized === 1 && globalThis.Bun ? (holderOfSandbox() ?? 0) : N - finalized;
 }
 
 function kindOf(referrer) {
@@ -71,22 +98,19 @@ const inContextHook = c => vm.runInContext("() => { throw new Error('no import')
 const scenarios = {
   // The callback reaches its context, and code compiled with it is left on that context.
   "leak-script": async () => ({
-    alive: await countAlive(() => {
-      const c = vm.createContext({});
+    alive: await countAlive(c => {
       vm.runInContext("globalThis.f = () => 1", c, { importModuleDynamically: inContextHook(c) });
       return c;
     }),
   }),
   "leak-compileFunction": async () => ({
-    alive: await countAlive(() => {
-      const c = vm.createContext({});
+    alive: await countAlive(c => {
       c.f = vm.compileFunction("return 1", [], { parsingContext: c, importModuleDynamically: inContextHook(c) });
       return c;
     }),
   }),
   "leak-module": async () => ({
-    alive: await countAlive(async () => {
-      const c = vm.createContext({});
+    alive: await countAlive(async c => {
       await evaluated(
         new vm.SourceTextModule("globalThis.f = () => 1", { context: c, importModuleDynamically: inContextHook(c) }),
       );

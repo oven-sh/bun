@@ -35,7 +35,7 @@ pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) 
     let stdin = core::mem::replace(stdin, BuiltinInput::Ignore);
     let input = match &stdin {
         BuiltinInput::ArrayBuf { buf } => buf.slice(),
-        BuiltinInput::Blob(blob) => blob.blob.shared_view(),
+        BuiltinInput::Blob(blob) => blob.shared_view(),
         BuiltinInput::Fd(_) | BuiltinInput::Ignore => b"",
     };
     let next = Builtin::finish(interp, cmd, IoKind::Stdout, input, 0);

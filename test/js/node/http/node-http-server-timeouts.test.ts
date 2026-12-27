@@ -329,13 +329,14 @@ describe("node:http server timeout enforcement", () => {
       expect(await responses(1)).toBe(1);
       idle.write("\r\n");
       expect(await responses(2)).toBe(2);
-      server.headersTimeout = server.requestTimeout = 100;
 
       // The sweep that closes this stalled upload has also checked the idle connection, whose last request is older.
       stalled = net.connect(port, "127.0.0.1");
       stalled.on("error", () => {});
       stalled.resume();
       stalled.write("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 50\r\n\r\nab");
+      await once(server, "request");
+      server.headersTimeout = server.requestTimeout = 100;
       await once(stalled, "close");
 
       idle.write("GET /3 HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -984,28 +985,31 @@ describe("node:http server timeout enforcement", () => {
         expect(cut).toEqual({ early: false, onTime: true });
       });
 
-      // The first look finds what the kernel took at once. An added chunk can push in a few more bytes, and each time that earns the peer another 60 s.
-      test.each([
-        ["res.end(big)", 2],
-        ["res.write(big), and more every 60 s", 9],
-      ] as const)("server.timeout cuts %s when the peer reads nothing", async (how, atMost) => {
-        let periods = 0;
-        let timeouts = 0;
-        await exchange("server.timeout", get, async (req, res, client) => {
-          req.socket.on("timeout", () => timeouts++);
-          sendBig(how, req, res, client);
-          while (!req.socket.destroyed && periods <= atMost) {
-            jest.advanceTimersByTime(60_000);
-            periods++;
-            if (how !== "res.end(big)") res.write("more");
-          }
-          req.socket.destroy();
-          client.resume();
-        });
-        expect(timeouts).toBe(1);
-        expect(periods).toBeGreaterThanOrEqual(2);
-        expect(periods).toBeLessThanOrEqual(atMost);
-      });
+      test.each(["res.end(big)", "res.write(big), and more every 60 s"])(
+        "server.timeout cuts %s when the peer reads nothing",
+        async how => {
+          // Since the kernel last took bytes, which the first look finds. An added chunk can push in a few more.
+          let periods = 0;
+          let timeouts = 0;
+          await exchange("server.timeout", get, async (req, res, client) => {
+            req.socket.on("timeout", () => timeouts++);
+            sendBig(how, req, res, client);
+            const handle = (req.socket as any)._handle;
+            for (let i = 0; i < 10_000 && periods <= 2; i++) {
+              jest.advanceTimersByTime(60_000);
+              periods++;
+              if (req.socket.destroyed) break;
+              if (how === "res.end(big)") continue;
+              const queued = handle.writeQueueSize;
+              res.write("more");
+              if (handle.writeQueueSize !== queued + "more".length) periods = 0;
+            }
+            req.socket.destroy();
+            client.resume();
+          });
+          expect({ timeouts, periods }).toEqual({ timeouts: 1, periods: 2 });
+        },
+      );
 
       test.each([undefined, "late"])(
         "'timeout' fires once when its listener calls res.end(%p) behind a write that the peer doesn't take",

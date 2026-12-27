@@ -2,6 +2,7 @@
 
 use crate::paths;
 use bun_core::ZBox;
+pub(crate) use bun_lint::paths::PathKind as Kind;
 use bun_paths::{Path, path_buffer_pool};
 use bun_sema::util::FxHashSet;
 use bun_sys::{EntryKind, Fd, File, O, Tmpfile};
@@ -21,12 +22,6 @@ fn to_syscall_path(path: &[u8]) -> Path {
     };
     // Callers take ENOENT, and not ENAMETOOLONG, to mean that nothing is there.
     path.check_len().unwrap_or_default()
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum Kind {
-    File,
-    Directory,
 }
 
 /// Uniquely identifies a file: device and inode, or volume and file index on Windows.
@@ -60,15 +55,21 @@ pub(crate) enum LinkKind {
     Link,
 }
 
+impl LinkKind {
+    fn of(kind: EntryKind) -> Option<LinkKind> {
+        match kind {
+            EntryKind::File => Some(LinkKind::File),
+            EntryKind::Directory => Some(LinkKind::Directory),
+            EntryKind::SymLink => Some(LinkKind::Link),
+            _ => None,
+        }
+    }
+}
+
 /// Like [`stat`], but doesn't follow a symlink at `path`.
 pub(crate) fn lstat(path: &[u8]) -> Option<(LinkKind, u64, Option<Identity>)> {
     let found = bun_sys::lstat(&to_syscall_path(path)).ok()?;
-    let kind = match bun_sys::kind_from_mode(found.st_mode as _) {
-        EntryKind::File => LinkKind::File,
-        EntryKind::Directory => LinkKind::Directory,
-        EntryKind::SymLink => LinkKind::Link,
-        _ => return None,
-    };
+    let kind = LinkKind::of(bun_sys::kind_from_mode(found.st_mode as _))?;
     Some((kind, found.st_size as u64, identity_if_linked(&found)))
 }
 
@@ -201,9 +202,22 @@ pub(crate) fn read_stdin() -> bun_sys::Result<Vec<u8>> {
 
 pub(crate) struct Entry {
     pub(crate) name: Vec<u8>,
+    pub(crate) kind: LinkKind,
+}
+
+impl Entry {
     /// False for a symlink to a directory, like `fs.Dirent.isDirectory()`.
-    pub(crate) is_directory: bool,
-    pub(crate) is_link: bool,
+    pub(crate) fn is_directory(&self) -> bool {
+        self.kind == LinkKind::Directory
+    }
+
+    /// A symlink counts as a file.
+    pub(crate) fn path_kind(&self) -> Kind {
+        match self.kind {
+            LinkKind::Directory => Kind::Directory,
+            LinkKind::File | LinkKind::Link => Kind::File,
+        }
+    }
 }
 
 /// A listed directory that's still open.
@@ -242,7 +256,7 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
     let mut entries = bun_sys::iterate_dir(directory.fd());
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        let kind = match entry.kind {
+        let kind = match entry.kind() {
             // This file system doesn't report the kind along with the name.
             EntryKind::Unknown => match bun_sys::lstatat(directory.fd(), entry.name.as_zstr()) {
                 Ok(found) => bun_sys::kind_from_mode(found.st_mode as _),
@@ -251,16 +265,12 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
             kind => kind,
         };
         // Opening a pipe can block forever, and pipes, sockets and devices aren't files to read anyway.
-        if !matches!(
-            kind,
-            EntryKind::File | EntryKind::Directory | EntryKind::SymLink
-        ) {
+        let Some(kind) = LinkKind::of(kind) else {
             continue;
-        }
+        };
         found.push(Entry {
             name: name.to_vec(),
-            is_directory: kind == EntryKind::Directory,
-            is_link: kind == EntryKind::SymLink,
+            kind,
         });
     }
     Some(Listing {

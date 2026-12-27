@@ -1324,6 +1324,45 @@ test("imports a data: URL", async () => {
   expect(exitCode).toBe(0);
 });
 
+test("decorators on #private members add no functions that a test has to call", async () => {
+  using dir = tempDir("cov-private-decorators", {
+    "lib.js": `const keep = () => {};
+export class Box {
+  @keep #field = 1;
+  @keep accessor #accessor = 2;
+  @keep static #shared = 3;
+  @keep #method() {
+    return this.#field + this.#accessor;
+  }
+  @keep get #getter() {
+    return Box.#shared;
+  }
+  @keep set #setter(value) {}
+  constructor() {
+    this.#setter = this.#method() + this.#getter;
+  }
+}
+`,
+    "uncalled.js": `const keep = () => {};
+export class Box {
+  @keep static #method() {}
+}
+`,
+    "lib.test.js": `import { Box } from "./lib.js"; import "./uncalled.js"; test("box", () => void new Box());`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/ lib\.js +\| +100\.00 \| +100\.00 \|/);
+  expect(stderr).toMatch(/ uncalled\.js +\| +50\.00 \|/);
+  expect(exitCode).toBe(0);
+});
+
 test("reports an uncalled function on the last line of a // @bun file without a final newline", async () => {
   using dir = tempDir("cov-no-final-newline", {
     "prebuilt.js": "// @bun\nexport function first() {\n  return 1;\n}\nexport const second = () => 2;",
@@ -1598,5 +1637,52 @@ test("reports an error for a coverage directory longer than the path buffer", as
 
   expect(stderr).toContain("(pass) covered");
   expect(stderr).toContain("ENAMETOOLONG: File name too long: Failed to write lcov.info");
+  expect(exitCode).toBe(1);
+});
+
+// The file has no exports, so an import takes it for an ES module. A .cjs or .cts file has run as CommonJS by then and doesn't run again.
+test.concurrent.each([
+  ["s.cjs", "in one test", { "a.test.mjs": `require("./s.cjs"); await import("./s.cjs");` }],
+  ["s.cjs", "in two test files", { "a.test.mjs": `require("./s.cjs");`, "b.test.mjs": `await import("./s.cjs");` }],
+  [
+    "s.cjs",
+    "by another file",
+    { "a.test.mjs": `require("./r.cjs"); await import("./s.cjs");`, "r.cjs": `require("./s.cjs");` },
+  ],
+  ["s.cts", "in one test", { "a.test.mjs": `require("./s.cts"); await import("./s.cts");` }],
+  // require() takes it for an ES module too, so both load the same module.
+  ["s.js", "in one test", { "a.test.mjs": `require("./s.js"); await import("./s.js");` }],
+])("reports %s, which is required and then imported %s", async (file, _, files) => {
+  using dir = tempDir("coverage-require-then-import", {
+    "bunfig.toml": `[test]\ncoverageSkipTestFiles = true\ncoverageThreshold = 0.99\n`,
+    [file]: `globalThis.f = a => {
+  if (a) return 1;
+  return 2;
+};
+f(1);
+`,
+    ...Object.fromEntries(
+      Object.entries(files).map(([name, body]) => [
+        name,
+        name.includes(".test.") ? `import { test } from "bun:test"; test("loads", async () => { ${body} });` : body,
+      ]),
+    ),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=text", "--coverage-reporter=lcov"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+  const row = (stdout + stderr).split("\n").find(line => line.trim().startsWith(file));
+  expect(row?.split("|").map(cell => cell.trim())).toEqual([file, "100.00", "75.00", "3"]);
+  const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
+  expect(lcov.split("end_of_record").find(record => record.includes(`SF:${file}\n`))).toContain(
+    "DA:3,0\nDA:5,1\nLF:4\nLH:3",
+  );
+  // Below the threshold.
   expect(exitCode).toBe(1);
 });

@@ -35,16 +35,16 @@ impl Rule for NoNamespace {
         let (Some(local), Some(node)) = (import.namespace(), import.namespace_span()) else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         // oxlint only checks the top level.
-        if is_oxlint && !matches!(stmt.parent(), Node::File(_)) {
+        if tool == Tool::Oxlint && !matches!(stmt.parent(), Node::File(_)) {
             return;
         }
-        if self.ignores(import.spec().bytes(), is_oxlint) {
+        if self.ignores(import.spec().bytes(), tool) {
             return;
         }
         // oxlint reports the name, and has no fix.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             cx.report(local, OXLINT);
         } else {
             cx.report(node, NO_NAMESPACE).fix(|fixer| fix(fixer, stmt, local, node));
@@ -53,8 +53,8 @@ impl Rule for NoNamespace {
 }
 
 impl NoNamespace {
-    fn ignores(&self, source: &[u8], is_oxlint: bool) -> bool {
-        if !is_oxlint {
+    fn ignores(&self, source: &[u8], tool: Tool) -> bool {
+        if tool == Tool::Eslint {
             // Upstream tests the value that `find` returns, and an empty pattern is falsy.
             return self.ignore.iter().find(|it| it.1.matches(source)).is_some_and(|it| !it.0.is_empty());
         }

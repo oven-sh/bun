@@ -15,8 +15,8 @@ use crate::i18n::gregoimp::{U_MILLIS_PER_HOUR, U_MILLIS_PER_MINUTE, U_MILLIS_PER
 use crate::i18n::numsys::NumberingSystem;
 use crate::i18n::timezone::{TimeZone, UNKNOWN_ZONE_ID};
 use crate::i18n::tzgnames::TimeZoneGenericNames;
-use crate::i18n::tznames::{NameType, TimeZoneNames};
-use crate::i18n::tzrule::TimeZoneRule;
+use crate::i18n::tznames::{NameLength, NameType, TimeZoneNames};
+use crate::i18n::tzrule::{TimeType, TimeZoneRule};
 use crate::i18n::zonemeta;
 use std::sync::{Arc, OnceLock};
 
@@ -236,7 +236,7 @@ impl TimeZoneFormat {
     pub(crate) fn format(
         &self,
         style: ZoneStyle,
-        is_long: bool,
+        length: NameLength,
         tz: &TimeZone,
         date: UDate,
         name: &mut Vec<u16>,
@@ -246,15 +246,15 @@ impl TimeZoneFormat {
         };
         let start = name.len();
         match style {
-            ZoneStyle::Generic => self.format_generic(tz, is_long, date, name),
+            ZoneStyle::Generic => self.format_generic(tz, length, date, name),
             ZoneStyle::Specific => {
-                self.format_specific(tz, is_long, offsets.dst_savings != 0, date, name)
+                self.format_specific(tz, length, offsets.time_type(), date, name)
             }
             ZoneStyle::LocalizedGmt => {}
             ZoneStyle::GenericLocation => self.format_generic_location(tz, name),
         }
         if name.len() == start {
-            self.format_offset_localized_gmt(offsets.total_offset(), is_long, name);
+            self.format_offset_localized_gmt(offsets.total_offset(), length, name);
         }
     }
 
@@ -264,9 +264,9 @@ impl TimeZoneFormat {
         })
     }
 
-    fn format_generic(&self, tz: &TimeZone, is_long: bool, date: UDate, name: &mut Vec<u16>) {
+    fn format_generic(&self, tz: &TimeZone, length: NameLength, date: UDate, name: &mut Vec<u16>) {
         if let Ok(names) = self.generic_names() {
-            names.display_name(tz, is_long, date, name);
+            names.display_name(tz, length, date, name);
         }
     }
 
@@ -291,29 +291,25 @@ impl TimeZoneFormat {
     fn format_specific(
         &self,
         tz: &TimeZone,
-        is_long: bool,
-        is_daylight: bool,
+        length: NameLength,
+        time_type: TimeType,
         date: UDate,
         name: &mut Vec<u16>,
     ) {
-        let name_type = match (is_long, is_daylight) {
-            (true, false) => NameType::LongStandard,
-            (true, true) => NameType::LongDaylight,
-            (false, false) => NameType::ShortStandard,
-            (false, true) => NameType::ShortDaylight,
-        };
+        let name_type = NameType::specific(length, time_type);
         if let Some(tzid) = zonemeta::get_canonical_cldr_id_of(tz) {
             let names = &self.time_zone_names;
             name.add_each(names.display_name(tzid, name_type, date).iter());
         }
     }
 
-    /// Appends "GMT-08:00" if `is_long`, else "GMT-8".
+    /// Appends the long "GMT-08:00" or the short "GMT-8".
     #[cfg_attr(mordant, allow(error_collapsed_to_bool))] // The flag stays set.
-    fn format_offset_localized_gmt(&self, offset: i32, is_long: bool, name: &mut Vec<u16>) {
+    fn format_offset_localized_gmt(&self, offset: i32, length: NameLength, name: &mut Vec<u16>) {
         let Some([hours, minutes, seconds]) = offset_fields(offset) else {
             return;
         };
+        let pads_hours = length == NameLength::Long;
         let patterns = if offset >= 0 {
             &self.positive_patterns
         } else {
@@ -321,7 +317,7 @@ impl TimeZoneFormat {
         };
         let pattern = if seconds != 0 {
             &patterns.hms
-        } else if minutes != 0 || is_long {
+        } else if minutes != 0 || length == NameLength::Long {
             &patterns.hm
         } else {
             &patterns.h
@@ -335,7 +331,7 @@ impl TimeZoneFormat {
         for item in items {
             match item {
                 PatternItem::Text(text) => name.add_all(text),
-                PatternItem::Hour => self.append_offset_digits(name, hours, is_long),
+                PatternItem::Hour => self.append_offset_digits(name, hours, pads_hours),
                 PatternItem::Minute => self.append_offset_digits(name, minutes, true),
                 PatternItem::Second => self.append_offset_digits(name, seconds, true),
             }
@@ -389,24 +385,21 @@ pub(crate) fn format_short_id(tz: &TimeZone, name: &mut Vec<u16>) {
 }
 
 /// Returns the long name at the current time. ICU4C: timezone.cpp, TimeZone::getDisplayName
-pub(crate) fn display_name(tz: &TimeZone, is_daylight: bool, locale: &Locale) -> Vec<u16> {
+pub(crate) fn display_name(tz: &TimeZone, time_type: TimeType, locale: &Locale) -> Vec<u16> {
     let mut name = Vec::new();
     let Ok(names) = TimeZoneNames::create_instance(locale) else {
         return name;
     };
     // A missing canonical ID is the empty ID, which can have a meta zone.
     let tzid = zonemeta::get_canonical_cldr_id_of(tz).unwrap_or_default();
-    let name_type = if is_daylight {
-        NameType::LongDaylight
-    } else {
-        NameType::LongStandard
-    };
+    let name_type = NameType::specific(NameLength::Long, time_type);
     let now = uprv_get_utc_time();
     name.add_each(names.display_name(tzid, name_type, now).iter());
     if name.is_empty()
         && let Ok(format) = TimeZoneFormat::create_instance(locale)
     {
-        format.format_offset_localized_gmt(tz.current_offset(is_daylight), true, &mut name);
+        let offset = tz.current_offset(time_type);
+        format.format_offset_localized_gmt(offset, NameLength::Long, &mut name);
     }
     name
 }

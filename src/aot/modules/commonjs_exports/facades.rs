@@ -1,13 +1,16 @@
 use super::{CommonJsExports, CommonJsImport, CommonJsInput, Target};
 use crate::ir::for_each_mut;
-use crate::modules::bindings::{ExportBinding, ImportBinding, ModuleExport, SyntheticExportId};
+use crate::ir::generated::ModuleRequestKind;
+use crate::modules::bindings::{
+    ExportBinding, ExportOrigin, ImportBinding, ModuleExport, SyntheticExportId,
+};
 use crate::modules::exports::ExportTables;
 use crate::modules::failures::{FailureOrder, ModuleFailureId, NumberedFailures};
 use crate::modules::graph::{FindExportUse, retain_used_exports};
 use crate::modules::imports::{FileImports, PendingBinding};
 use crate::modules::interop::{ImportPhase, ModuleKind};
 use crate::modules::module_set::ModuleSet;
-use crate::modules::plan::Shape;
+use crate::modules::plan::{KnownMarker, Shape};
 use crate::modules::requests::{FileScan, Scans};
 use crate::modules::{ModuleRef, compare_code_units};
 use bun_sema::atom::{Atom, known};
@@ -152,7 +155,7 @@ fn collect_names_read(
         let hir = files.hir(importer);
         let members = file_imports.members.iter().zip(&file_imports.accessed);
         for (&(member, binding), &(_, accessed)) in members {
-            if accessed.is_imported
+            if accessed.request_kind == ModuleRequestKind::Import
                 && let Some((_, MemberKey::Name(name))) = hir.member_key(member)
             {
                 add(binding, accessed.module, name);
@@ -308,7 +311,7 @@ fn is_known_only_at_run_time(exports: &CommonJsExports, owner: ModuleRef, name: 
             || text.is_half
             || match name == known::default {
                 true => {
-                    exports.marker_for_imports(owner) != Some(false)
+                    exports.marker_for_imports(owner) != Some(KnownMarker::Absent)
                         && !exports.has_default_of_its_own(owner)
                 }
                 false => !text.is_always_found_by_statements(name),
@@ -464,8 +467,7 @@ impl Facades {
         Some(ModuleExport {
             name,
             binding,
-            is_from_star_export: false,
-            can_be_ambiguous: false,
+            origin: ExportOrigin::Own,
             is_read_from_object: true,
         })
     }

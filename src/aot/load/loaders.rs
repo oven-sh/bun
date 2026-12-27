@@ -71,6 +71,11 @@ define_host_numbers! {
     Json5 = 20,
     Md = 21,
     Xml = 22,
+    Binary = 23,
+    Empty = 24,
+    Copy = 25,
+    LocalCss = 26,
+    GlobalCss = 27,
 }
 
 pub(crate) fn to_host_loader(loader: Loader, path: &[u8]) -> HostLoader {
@@ -108,6 +113,8 @@ pub(crate) fn gives_data(loader: Loader) -> bool {
         | Loader::Md
         | Loader::Html
         | Loader::Css
+        | Loader::LocalCss
+        | Loader::GlobalCss
         | Loader::File
         | Loader::Json
         | Loader::Jsonc
@@ -119,6 +126,9 @@ pub(crate) fn gives_data(loader: Loader) -> bool {
         | Loader::SqliteEmbedded
         | Loader::Yaml
         | Loader::Json5
+        | Loader::Binary
+        | Loader::Empty
+        | Loader::Copy
         | Loader::Xml => true,
     }
 }
@@ -129,21 +139,9 @@ pub(crate) fn is_taken_by_written_type(own: Loader, written: Loader) -> bool {
             matches!(own, Loader::Json | Loader::Jsonc | Loader::Json5)
         }
         Loader::Text => matches!(own, Loader::Text | Loader::File),
+        Loader::Binary => matches!(own, Loader::Binary | Loader::File),
         _ => own == written,
     }
-}
-
-pub(crate) fn reads_raw_bytes(loader: Loader) -> bool {
-    matches!(
-        loader,
-        Loader::File
-            | Loader::Wasm
-            | Loader::Napi
-            | Loader::Base64
-            | Loader::Dataurl
-            | Loader::Sqlite
-            | Loader::SqliteEmbedded
-    )
 }
 
 #[cfg(test)]
@@ -219,10 +217,10 @@ mod tests {
 
     #[test]
     fn host_loader_kind_rejects_unassigned_numbers() {
-        let xml = HostLoaderKind::Loader(Loader::Xml);
+        let last = HostLoaderKind::Loader(Loader::GlobalCss);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
-        assert_eq!(host_loader_kind(HostLoader(22)), Some(xml));
-        for number in 23..=u8::MAX {
+        assert_eq!(host_loader_kind(HostLoader(27)), Some(last));
+        for number in 28..=u8::MAX {
             assert_eq!(host_loader_kind(HostLoader(number)), None);
         }
     }
@@ -291,12 +289,12 @@ mod tests {
 
     #[test]
     fn no_script_loader_reads_raw_bytes() {
-        assert!(reads_raw_bytes(Loader::Wasm));
-        assert!(reads_raw_bytes(Loader::SqliteEmbedded));
-        assert!(!reads_raw_bytes(Loader::Text));
-        assert!(!reads_raw_bytes(Loader::Json));
+        assert!(Loader::Wasm.reads_raw_bytes());
+        assert!(Loader::SqliteEmbedded.reads_raw_bytes());
+        assert!(!Loader::Text.reads_raw_bytes());
+        assert!(!Loader::Json.reads_raw_bytes());
         for &loader in ALL_LOADERS {
-            assert!(script_kind_of(loader).is_none() || !reads_raw_bytes(loader));
+            assert!(script_kind_of(loader).is_none() || !loader.reads_raw_bytes());
         }
     }
 

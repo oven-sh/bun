@@ -715,6 +715,7 @@ const disconnected = new Promise(function poll(resolve) {
 // The end of the channel and the end of the process reach a busy primary in either order, in Node too.
 const exitBehindDisconnect = `
 process.on("exit", () => {
+  if (process.connected) return;
   const deadline = Date.now() + 120_000;
   while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
 });`;
@@ -1556,12 +1557,15 @@ test.skipIf(isWindows)("dgram worker releases a shared fd it failed to adopt", a
     "main.ts": `
 const cluster = require("node:cluster");
 const dgram = require("node:dgram");
+const { once } = require("node:events");
 const fs = require("node:fs");
 
 if (cluster.isPrimary) {
+  const parentClosed = once(process.stdin.resume(), "end");
   const worker = cluster.fork();
-  worker.on("message", m => {
+  worker.on("message", async m => {
     console.log("worker error code:", m.code);
+    await parentClosed;
     // The port is free once both processes have closed their copy.
     const probe = dgram.createSocket("udp4");
     probe.on("listening", () => { console.log("probe: listening"); probe.close(finish); });
@@ -1593,10 +1597,11 @@ if (cluster.isPrimary) {
     env: { ...bunEnv, PORT: String(udp.port) },
     cwd: String(dir),
     // Becomes fd 3 in the primary.
-    stdio: ["ignore", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
+    stdio: ["pipe", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
   });
   // Close this process's copy, which would otherwise keep the port bound.
   udp.close();
+  await proc.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({
     stdout: "worker error code: ENOTSOCK\nprobe: listening",
@@ -1698,7 +1703,8 @@ if (cluster.isPrimary) {
     await new Promise(resolve => server.close(resolve));
     console.log("a file opened before the primary's close() is a file:", fs.fstatSync(file).isFile());
     console.log("client after the primary's close():", await get(port));
-    worker.kill();
+    // One that disconnected ends by itself, and LeakSanitizer complains if it is killed on the way.
+    if (worker.isConnected()) worker.kill();
   });
 } else {
   const server = http.createServer((req, res) => res.end("worker"));
@@ -2693,7 +2699,8 @@ test.skipIf(isWindows).concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
 });
 
-test.skipIf(!isIPv6()).concurrent.each([
+// Not concurrent: the server of another test can have the same port on IPv4.
+test.skipIf(!isIPv6()).serial.each([
   ["the primary binds for it", {}],
   ["it binds for itself", { exclusive: true }],
 ])("an http worker's listen({ ipv6Only: true }) takes no IPv4 connection when %s", async (_, extra) => {
@@ -2884,4 +2891,104 @@ test.concurrent.skipIf(isWindows).each(
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: `reply ${by}\naccepted by ${by}\n`, stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a worker that is gone can be collected", async () => {
+  using dir = tempDir("cluster-worker-collected", {
+    "index.mjs": `
+      import { ChildProcess } from "node:child_process";
+      import cluster from "node:cluster";
+      import { once } from "node:events";
+
+      if (cluster.isPrimary) {
+        const kHandle = Object.getOwnPropertySymbols(ChildProcess.prototype).find(it => it.description === "kHandle");
+        const refs = [];
+        await Promise.all(
+          Array.from({ length: 6 }, () => {
+            const worker = cluster.fork();
+            refs.push(new WeakRef(worker), new WeakRef(worker.process), new WeakRef(worker.process[kHandle]));
+            return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
+          }),
+        );
+        let alive = refs.length;
+        for (let i = 0; i < 20 && alive > 0; i++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          alive = refs.filter(ref => ref.deref()).length;
+        }
+        console.log(alive);
+      } else {
+        process.exit(0);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "index.mjs"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+});
+
+// A worker on Windows binds port 0 itself.
+test.skipIf(isWindows)("an http server on port 0 keeps its port when bun --hot reloads the worker", async () => {
+  const worker = (version: number | string) => `
+    import { createServer } from "node:http";
+    const listen = name =>
+      new Promise(resolve => {
+        const server = createServer((req, res) => res.end(name + " ${version}"));
+        server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+      });
+    process.send({ version: "${version}", ports: [await listen("first"), await listen("second")] });
+  `;
+  using dir = tempDir("cluster-hot-reload", {
+    "worker.mjs": worker(1),
+    "primary.mjs": `
+      import cluster from "node:cluster";
+      import { once } from "node:events";
+      import { writeFileSync } from "node:fs";
+      cluster.setupPrimary({ exec: "worker.mjs", execArgv: ["--hot"] });
+      const listening = [];
+      cluster.on("listening", (_, { port }) => listening.push(port));
+      const worker = cluster.fork();
+      const ask = async port => (await fetch("http://127.0.0.1:" + port, { keepalive: false })).text();
+      // One write can reload the worker twice, so a message of the version before can come late.
+      const portsOf = version =>
+        new Promise(resolve => {
+          worker.on("message", function listener(message) {
+            if (message.version !== version) return;
+            worker.off("message", listener);
+            resolve(message.ports);
+          });
+        });
+      const ports = await portsOf("1");
+      console.log(await ask(ports[0]), await ask(ports[1]));
+      for (const version of ["2", "3"]) {
+        const reloaded = portsOf(version);
+        writeFileSync("worker.mjs", process.env.WORKER.replaceAll("VERSION", version));
+        const portsNow = await reloaded;
+        console.log(await ask(ports[0]), await ask(ports[1]), Bun.deepEquals(portsNow, ports));
+      }
+      while (listening.length < 6) await once(cluster, "listening");
+      console.log(listening.every(port => ports.includes(port)));
+      worker.process.kill("SIGKILL");
+      process.exit(0);
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "primary.mjs"],
+    env: { ...bunEnv, WORKER: worker("VERSION") },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: ["first 1 second 1", "first 2 second 2 true", "first 3 second 3 true", "true"],
+    stderr: "",
+    exitCode: 0,
+  });
 });

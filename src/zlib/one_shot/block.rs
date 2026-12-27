@@ -1,7 +1,7 @@
 //! Writes a block in the form that is the shortest.
 
 use bun_core::vec::BorrowedCursor;
-use bun_deflate::encoder::{Block, Scratch};
+use bun_deflate::encoder::{AllowedCodes, Block, Scratch};
 use bun_deflate::format::STORED;
 use bun_deflate::{Error, Result};
 
@@ -70,7 +70,7 @@ impl<'s, 'o> Stream<'s, 'o> {
         scratch: &mut Scratch,
         is_final: bool,
     ) -> Result<()> {
-        let plan = block.plan(false, scratch);
+        let plan = block.plan(AllowedCodes::FixedOrDynamic, scratch);
         if 3 + self.stored_cost(data) <= plan.bits as usize {
             self.write_stored(data, is_final)?;
         } else {

@@ -5,7 +5,7 @@ use bun_core::String;
 use bun_core::strings::{CodeUnits, copy_u16_into_u8};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
-    ErrorCode, JSArray, JSArrayIterator, JSGlobalObject, JSMap, JSValue, JsResult,
+    ErrorCode, JSArray, JSArrayIterator, JSGlobalObject, JSMap, JSString, JSValue, JsResult,
     MarkedArgumentBuffer,
 };
 use bun_text_diff::patch;
@@ -161,11 +161,11 @@ struct Run {
 
 /// `kept_at_end` counts the tokens from the end of the last edit to `new_length`.
 fn runs(
-    edits: impl Iterator<Item = Edit>,
+    edits: impl ExactSizeIterator<Item = Edit>,
     new_length: usize,
     kept_at_end: impl FnOnce(usize) -> usize,
 ) -> Vec<Run> {
-    let mut runs = Vec::new();
+    let mut runs = Vec::with_capacity(3 * edits.len() + 1);
     let mut push = |kind, range: Range<usize>, count| {
         if count > 0 {
             runs.push(Run { kind, range, count });
@@ -262,45 +262,89 @@ fn text_runs(split: Split, old: &String, new: &String, compare: Compare) -> Opti
     Some(runs(edits.into_iter(), new.length(), kept_at_end))
 }
 
-#[inline(always)]
-fn changes<'s>(
-    split: Split,
-    texts: Texts<'s>,
-    compare: Compare,
-) -> Option<impl Iterator<Item = Change> + use<'s>> {
-    let [old, new] = texts.get();
-    let runs = text_runs(split, old, new, compare);
-    let change = move |Run { kind, range, count }| Change {
-        value: texts.get()[usize::from(kind != Kind::Removed)].shared_substring(range),
-        added: kind == Kind::Added,
-        removed: kind == Kind::Removed,
-        count,
-    };
-    Some(runs?.into_iter().map(change))
+/// A text that the values of changes are parts of.
+struct Source<'a, 's> {
+    text: &'s String,
+    whole: Option<JsLocal<'a, JSString>>,
 }
 
-pub(crate) fn lines<'a, 's>(
+impl<'a> Source<'a, '_> {
+    /// Parts of fewer units are copied, so that they do not keep the text alive.
+    const SHARED_FROM: usize = 13;
+
+    #[inline]
+    fn part(
+        &mut self,
+        heap: &JsHeap<'a>,
+        range: Range<usize>,
+    ) -> bindgen::Result<'a, JsLocal<'a, JSString>> {
+        if range.len() == self.text.length() {
+            return heap.create_string(self.text.clone());
+        }
+        match (range.len(), units(self.text)) {
+            (..Self::SHARED_FROM, CodeUnits::U8(text)) => {
+                heap.try_create_latin1_string(&text[range])
+            }
+            (2..Self::SHARED_FROM, CodeUnits::U16(text)) => {
+                heap.create_string(String::clone_utf16(&text[range]))
+            }
+            // One cell, or a cached one for one character. A part of a `String` is an allocation more.
+            _ => {
+                let whole = match self.whole {
+                    Some(whole) => whole,
+                    None => *self.whole.insert(heap.create_string(self.text.clone())?),
+                };
+                Ok(whole.flat_substring(heap, range.start, range.end))
+            }
+        }
+    }
+}
+
+fn changes<'a>(
     heap: &JsHeap<'a>,
-    old: &'s String,
-    new: &'s String,
+    split: Split,
+    texts: &Texts<'_>,
+    compare: Compare,
+) -> bindgen::Result<'a, Option<JsLocal<'a, JSArray>>> {
+    let [old, new] = texts.get();
+    let Some(runs) = text_runs(split, old, new, compare) else {
+        return Ok(None);
+    };
+    let mut sources = [old, new].map(|text| Source { text, whole: None });
+    let changes = heap.create_array(runs, |heap, Run { kind, range, count }| {
+        let change = Change {
+            value: sources[usize::from(kind != Kind::Removed)].part(heap, range)?,
+            added: kind == Kind::Added,
+            removed: kind == Kind::Removed,
+            count,
+        };
+        change.into_js(heap)
+    })?;
+    Ok(Some(changes))
+}
+
+pub(crate) fn lines<'a>(
+    heap: &JsHeap<'a>,
+    old: &String,
+    new: &String,
     options: &LinesOptions,
-) -> bindgen::Result<'a, Option<impl Iterator<Item = Change> + use<'s>>> {
+) -> bindgen::Result<'a, Option<JsLocal<'a, JSArray>>> {
     let compare = compare_lines!(heap, options);
     let texts = Texts::new(heap, [old, new], options.strip_trailing_cr)?;
-    Ok(changes(Split::Lines, texts, compare))
+    changes(heap, Split::Lines, &texts, compare)
 }
 
 macro_rules! split_by {
     ($($name:ident: $split:expr;)*) => {$(
-        pub(crate) fn $name<'a, 's>(
+        pub(crate) fn $name<'a>(
             heap: &JsHeap<'a>,
-            old: &'s String,
-            new: &'s String,
+            old: &String,
+            new: &String,
             options: &TextOptions,
-        ) -> bindgen::Result<'a, Option<impl Iterator<Item = Change> + use<'s>>> {
+        ) -> bindgen::Result<'a, Option<JsLocal<'a, JSArray>>> {
             let ignore = Ignore { case: options.ignore_case, whitespace: false };
             let max_edits = max_edits!(heap, options, "intlSegmenter": options.intl_segmenter);
-            Ok(changes($split, Texts::new(heap, [old, new], false)?, Compare { ignore, max_edits }))
+            changes(heap, $split, &Texts::new(heap, [old, new], false)?, Compare { ignore, max_edits })
         }
     )*};
 }
@@ -340,11 +384,11 @@ impl ValueIds {
                 return Err(global.throw_out_of_memory());
             }
             // To a `Map`, NaN is the same as NaN.
-            let is_nan = element.is_number() && element.as_number().is_nan();
+            let is_nan = element.get_number().is_some_and(f64::is_nan);
             if !is_nan {
                 let known = map.get(global, element)?;
-                if known.is_number() {
-                    ids.push(known.as_number() as u32);
+                if let Some(id) = known.get_number() {
+                    ids.push(id as u32);
                     continue;
                 }
                 map.set(global, element, JSValue::js_number(self.distinct.into()))?;
@@ -577,21 +621,25 @@ pub(crate) fn parse_patch<'a>(
     let name = |name: Option<patch::Name>| name.map(|name| String::clone_utf16(&name));
     let flag = |is_set: bool| is_set.then_some(true);
     let hunk = move |hunk| hunk_with(hunk, |line| text.shared_substring(line));
-    Ok(files.into_iter().map(move |file| FilePatch {
-        index: name(file.index),
-        old_file_name: name(file.old_file_name),
-        old_header: name(file.old_header),
-        new_file_name: name(file.new_file_name),
-        new_header: name(file.new_header),
-        old_mode: name(file.old_mode),
-        new_mode: name(file.new_mode),
-        is_git: flag(file.is_git),
-        is_rename: flag(file.is_rename),
-        is_copy: flag(file.is_copy),
-        is_create: flag(file.is_create),
-        is_delete: flag(file.is_delete),
-        is_binary: flag(file.is_binary),
-        hunks: file.hunks.into_iter().map(&hunk).collect(),
+    Ok(files.into_iter().map(move |file| {
+        let is_git = file.git.is_some();
+        let git = file.git.unwrap_or_default();
+        FilePatch {
+            index: name(file.index),
+            old_file_name: name(file.old_file_name),
+            old_header: name(file.old_header),
+            new_file_name: name(file.new_file_name),
+            new_header: name(file.new_header),
+            old_mode: name(git.old_mode),
+            new_mode: name(git.new_mode),
+            is_git: flag(is_git),
+            is_rename: flag(git.is_rename),
+            is_copy: flag(git.is_copy),
+            is_create: flag(git.is_create),
+            is_delete: flag(git.is_delete),
+            is_binary: flag(git.is_binary),
+            hunks: file.hunks.into_iter().map(&hunk).collect(),
+        }
     }))
 }
 
@@ -641,7 +689,7 @@ fn apply_text<'a, T: JsUnit>(
         ));
     }
     let file = files.first();
-    if file.is_some_and(|file| file.is_binary) {
+    if file.is_some_and(patch::FilePatch::is_binary) {
         return Err(binary_patch(heap));
     }
     let hunks = file.map_or(&[][..], |file| &file.hunks);

@@ -2894,6 +2894,8 @@ config:
       expect(YAML.stringify(-17)).toBe("-17");
       expect(YAML.stringify(0)).toBe("0");
       expect(YAML.stringify(-0)).toBe("-0");
+      // A zero that is held as a double
+      expect(YAML.stringify([new Float64Array(1)[0], 0.5 - 0.5])).toBe("[0,0]");
       expect(YAML.stringify(Infinity)).toBe(".inf");
       expect(YAML.stringify(-Infinity)).toBe("-.inf");
       expect(YAML.stringify(NaN)).toBe(".nan");

@@ -143,9 +143,7 @@ fn format_node_with_comments<'a>(
     let skip_trailing = f.context_mut().take_skip_trailing_comments();
     let owned = f.comments().of_node(node);
     if owned.is_ignored {
-        return format_ignored_node(node, &owned, skip_trailing, f, |f| {
-            write_ignored_node(node, f)
-        });
+        return format_ignored_node(node, &owned, skip_trailing, f, write_ignored_node);
     }
     FormatLeadingComments::Comments(owned.leading).fmt(f);
     f.in_scope(node.span_with_decorators(), write);
@@ -178,7 +176,7 @@ fn format_ignored_node<'a>(
     owned: &OwnedComments<'a>,
     skip_trailing: bool,
     f: &mut Formatter<'a>,
-    write_source_text: impl FnOnce(&mut Formatter<'a>),
+    write_source_text: impl FnOnce(AstNodes<'a>, &mut Formatter<'a>),
 ) {
     let node_start = node.span_with_decorators().start;
     let count_before_node = (owned.leading.iter())
@@ -190,7 +188,7 @@ fn format_ignored_node<'a>(
         .take_while(|comment| comment.span().start < node_start)
         .count();
     FormatLeadingComments::Comments(owned.dangling.slice(0, count_before_node)).fmt(f);
-    write_source_text(f);
+    write_source_text(node, f);
     // This only prints the ones that weren't copied.
     FormatTrailingComments::Comments(in_node).fmt(f);
     if !skip_trailing {
@@ -210,7 +208,7 @@ pub(crate) fn format_node_without_comments<'a>(
         return write(f);
     }
     let owned = f.comments().of_node(node);
-    format_ignored_node(node, &owned, false, f, |f| write_ignored_node(node, f));
+    format_ignored_node(node, &owned, false, f, write_ignored_node);
 }
 
 /// Writes a name or a key, which is a token here and a node for Prettier, with the comments it owns.
@@ -426,7 +424,7 @@ impl<'a> FormatExpr<'a> {
         let skip_trailing = f.context_mut().take_skip_trailing_comments();
         let owned = f.comments().of_node(node);
         if owned.is_ignored {
-            return format_ignored_node(node, &owned, skip_trailing, f, |f| {
+            return format_ignored_node(node, &owned, skip_trailing, f, |_, f| {
                 write_suppressed_expression(expr, is_chain_expression, f)
             });
         }
@@ -1256,10 +1254,27 @@ pub(crate) fn write_type<'a>(ty: TypeNode<'a>, f: &mut Formatter<'a>) {
     }
 }
 
+/// The token that a type annotation starts with.
+#[derive(Copy, Clone)]
+enum Mark {
+    Colon,
+    Arrow,
+}
+
+impl Mark {
+    fn as_str(self) -> &'static str {
+        match self {
+            Mark::Colon => ":",
+            Mark::Arrow => "=>",
+        }
+    }
+}
+
 /// ESTree's `TSTypeAnnotation` around `ty`, which is written after `mark` and a space.
 #[inline]
-fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
-    let write = |f: &mut Formatter<'a>| write!(f, [mark, mark.map(|_| space()), ty]);
+fn format_type_annotation<'a>(mark: Option<Mark>, ty: TypeNode<'a>, f: &mut Formatter<'a>) {
+    let write =
+        |f: &mut Formatter<'a>| write!(f, [mark.map(Mark::as_str), mark.map(|_| space()), ty]);
     if f.is_quiet() {
         // These start with text, so the space is always printed.
         let starts_with_text = matches!(
@@ -1273,8 +1288,8 @@ fn format_type_annotation<'a>(mark: Option<&'static str>, ty: TypeNode<'a>, f: &
                 | TypeTag::Tuple
         );
         return match (mark, starts_with_text) {
-            (Some(":"), true) => write!(f, [": ", ty]),
-            _ => write(f),
+            (Some(Mark::Colon), true) => write!(f, [": ", ty]),
+            (Some(Mark::Colon), false) | (Some(Mark::Arrow) | None, _) => write(f),
         };
     }
     if f.file().is_flow() && print::flow::is_directly_in_function_type(ty) {
@@ -1330,9 +1345,9 @@ macro_rules! type_annotations {
 
 type_annotations! {
     /// `: T`
-    FormatTypeAnnotation => Some(":"),
+    FormatTypeAnnotation => Some(Mark::Colon),
     /// `=> T`: the return type of a function type or a constructor type.
-    FormatReturnTypeOfFunctionType => Some("=>"),
+    FormatReturnTypeOfFunctionType => Some(Mark::Arrow),
     /// The `T` of `a is T`.
     FormatTypeOfPredicate => None,
 }

@@ -41,6 +41,7 @@ public:
         if constexpr (shouldThrow == CastedThisErrorBehavior::Assert) {
             ASSERT(castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue)));
             auto* thisObject = uncheckedDowncast<JSClass>(JSC::JSValue::decode(thisValue));
+            JSC::EnsureStillAliveScope keepsThisObject { thisObject };
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         } else {
             auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
@@ -52,6 +53,7 @@ public:
                 else
                     return JSC::JSValue::encode(JSC::jsUndefined());
             }
+            JSC::EnsureStillAliveScope keepsThisObject { thisObject };
 
             RELEASE_AND_RETURN(throwScope, (JSC::JSValue::encode(getter(lexicalGlobalObject, *thisObject))));
         }

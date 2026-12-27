@@ -3,6 +3,7 @@
 use bun_core::handle_oom;
 use bun_zlib::{Deflater, Inflater, deflate, inflate};
 
+use super::client::Role;
 pub(crate) use bun_websocket::deflate::Params;
 use bun_websocket::deflate::{
     InflateError, MIN_RAW_DEFLATE_WINDOW_BITS, deflate_message, inflate_message,
@@ -29,7 +30,7 @@ const INFLATE_BUFFER_SIZE: usize = 128 * 1024;
 impl PerMessageDeflate {
     /// RFC 7692 names each parameter after the side whose compressor it limits: `server_*`
     /// configures the server's compressor and the client's decompressor.
-    pub(crate) fn init(params: Params, is_server: bool) -> Box<Self> {
+    pub(crate) fn init(params: Params, role: Role) -> Box<Self> {
         let server = (
             params.server_max_window_bits,
             params.server_no_context_takeover == 1,
@@ -38,10 +39,9 @@ impl PerMessageDeflate {
             params.client_max_window_bits,
             params.client_no_context_takeover == 1,
         );
-        let (ours, theirs) = if is_server {
-            (server, client)
-        } else {
-            (client, server)
+        let (ours, theirs) = match role {
+            Role::Server => (server, client),
+            Role::Client => (client, server),
         };
 
         let compress_window_bits = ours

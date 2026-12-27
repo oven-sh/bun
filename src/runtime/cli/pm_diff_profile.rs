@@ -6,22 +6,28 @@ use bun_ast::binding::Data as B;
 use bun_ast::expr::Data as E;
 use bun_ast::stmt::Data as S;
 use bun_ast::{Binding, Expr, Stmt};
+use bun_core::StackCheck;
 
 /// One order-independent hash per symbol (indexed by `Ref::inner_index`); 0 when the symbol is never used.
-pub(crate) fn profiles(ast: &bun_ast::Ast<'_>, symbol_count: usize) -> Vec<u64> {
+/// `None` if the tree is too deep to walk.
+pub(crate) fn profiles(ast: &bun_ast::Ast<'_>, symbol_count: usize) -> Option<Vec<u64>> {
     let mut w = Walker {
         acc: vec![0u64; symbol_count],
+        stack: StackCheck::init(),
+        is_complete: true,
     };
     for part in ast.parts.iter() {
         for stmt in part.stmts.slice() {
             w.stmt(stmt);
         }
     }
-    w.acc
+    w.is_complete.then_some(w.acc)
 }
 
 struct Walker {
     acc: Vec<u64>,
+    stack: StackCheck,
+    is_complete: bool,
 }
 
 fn mix(tag: u8, bytes: &[u8], n: u64) -> u64 {
@@ -35,6 +41,15 @@ fn mix(tag: u8, bytes: &[u8], n: u64) -> u64 {
 }
 
 impl Walker {
+    /// The parser inlines a variable that is used once, so the tree can be deeper than what it recursed into.
+    fn has_stack(&mut self) -> bool {
+        let has_stack = self.stack.is_safe_to_recurse();
+        if !has_stack {
+            self.is_complete = false;
+        }
+        has_stack
+    }
+
     fn note(&mut self, target: &Expr, tag: u8, bytes: &[u8], n: u64) {
         if let E::EIdentifier(id) = &target.data {
             if let Some(slot) = self.acc.get_mut(id.ref_.inner_index() as usize) {
@@ -78,6 +93,8 @@ impl Walker {
 
     fn binding(&mut self, b: &Binding) {
         match &b.data {
+            B::BIdentifier(_) | B::BMissing(_) => {}
+            _ if !self.has_stack() => {}
             B::BArray(a) => {
                 for item in a.items.slice() {
                     self.binding(&item.binding);
@@ -91,12 +108,12 @@ impl Walker {
                     self.opt_expr(&p.default_value);
                 }
             }
-            B::BIdentifier(_) | B::BMissing(_) => {}
         }
     }
 
     fn stmt(&mut self, s: &Stmt) {
         match &s.data {
+            _ if !self.has_stack() => {}
             S::SBlock(b) => self.stmts(b.stmts.slice()),
             S::SClass(c) => self.class(&c.class),
             S::SDoWhile(x) => {
@@ -176,6 +193,8 @@ impl Walker {
 
     fn expr(&mut self, e: &Expr) {
         match &e.data {
+            E::EIdentifier(_) | E::ENumber(_) | E::EString(_) => {}
+            _ if !self.has_stack() => {}
             E::EArray(x) => {
                 for i in x.items.iter() {
                     self.expr(i);

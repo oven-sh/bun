@@ -5,10 +5,10 @@ use core::mem::MaybeUninit;
 use scopeguard::ScopeGuard;
 
 #[cfg(not(windows))]
-use crate::webcore::blob::MAX_SIZE;
-#[cfg(not(windows))]
 use crate::webcore::blob::fd_job::{self, FdJob, FdOp, Step};
 use crate::webcore::blob::{Blob, SizeType, Store};
+#[cfg(not(windows))]
+use crate::webcore::blob::{MAX_SIZE, part_of_file, part_of_pipe};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::String as BunString;
 #[cfg(not(windows))]
@@ -113,10 +113,6 @@ impl PendingReadFileCompletion {
     }
 }
 
-// SAFETY: it holds JS-thread state (promise, Blob); it is only ever completed or cancelled on
-// the JS thread, as a Job's `Js` side.
-unsafe impl bun_jsc::job::JsAffine for PendingReadFileCompletion {}
-
 pub(crate) type ReadFileResult = Result<Box<[u8]>, Box<SystemError>>;
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -130,6 +126,8 @@ pub(crate) struct ReadFile {
     cached_mode: bun_sys::Mode,
     offset: SizeType,
     max_length: SizeType,
+    /// `part_of_pipe`
+    max_length_of_pipe: SizeType,
     buffer: Vec<u8>,
     could_block: bool,
 }
@@ -142,11 +140,13 @@ impl ReadFile {
         cx: &bun_jsc::JsThread<'_>,
     ) {
         let store = blob.store().expect("infallible: store present").clone();
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
             cached_mode: store.data.as_file().mode(),
             store,
-            offset: blob.offset.get(),
-            max_length: blob.size.get(),
+            offset,
+            max_length,
+            max_length_of_pipe: part_of_pipe(blob),
             buffer: Vec::new(),
             could_block: false,
         };
@@ -156,6 +156,51 @@ impl ReadFile {
     /// The descriptor of stdin, for one, blocks in read().
     fn must_wait(&self, fd: Fd) -> bool {
         self.could_block && bun_core::is_readable(fd) == bun_core::Pollable::NotReady
+    }
+
+    #[inline]
+    fn reserve(&mut self, expected: usize) -> bun_sys::Result<()> {
+        // The extra bytes avoid a resize for a little trailing data.
+        (self.buffer.try_reserve_exact(expected.saturating_add(16)))
+            .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENOMEM, bun_sys::Tag::read))
+    }
+
+    /// Reads a slice of a regular file at its own offset: others of the same descriptor may be read at the same time. Not inlined, so that a
+    /// whole file pays nothing for it.
+    #[inline(never)]
+    fn read_slice(&mut self, fd: Fd, size: SizeType) -> Result<(), Box<SystemError>> {
+        let expected = size.saturating_sub(self.offset).min(self.max_length);
+        self.reserve(expected as usize)?;
+        loop {
+            let max = (self.max_length as usize).saturating_sub(self.buffer.len());
+            if max == 0 {
+                break;
+            }
+            if self.buffer.len() == self.buffer.capacity() {
+                self.buffer.reserve(64 * 1024);
+            }
+            let position = self.offset as i64 + self.buffer.len() as i64;
+            let read = |spare: BorrowedCursor<'_, u8>| {
+                crate::node::fs::pread_descriptor(fd, spare, position)
+            };
+            match append_with(&mut self.buffer, max, read) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) => {
+                    let mut err = Box::<SystemError>::from(err);
+                    err.path = path_for_error(&self.store.data.as_file().pathlike);
+                    return Err(err);
+                }
+            }
+        }
+        if self.store.data.as_file().pathlike.is_fd() {
+            // Where read() would have left the descriptor of the program.
+            let _ = bun_sys::set_file_offset(fd, self.offset + self.buffer.len() as u64);
+        }
+        if self.buffer.len() + 16_000 < self.buffer.capacity() {
+            self.buffer.shrink_to_fit();
+        }
+        Ok(())
     }
 
     /// One read of up to `max` bytes, appended to `buffer`.
@@ -208,6 +253,9 @@ impl FdOp for ReadFile {
         }
 
         self.could_block = !bun_sys::is_regular_file(stat.st_mode as _);
+        if self.could_block {
+            self.max_length = self.max_length_of_pipe;
+        }
         let expected = match (self.could_block, stat.st_size as i64) {
             (false, size @ 1..) => (size as SizeType).min(MAX_SIZE).min(self.max_length),
             (true, 0) => self.max_length.min(4096),
@@ -215,12 +263,17 @@ impl FdOp for ReadFile {
         };
 
         if self.offset > 0 {
+            if !self.could_block {
+                self.read_slice(fd.get(), stat.st_size.max(0) as SizeType)?;
+                return Ok((fd, Step::Done));
+            }
             // A pipe cannot seek, and is read anyway.
             let _ = bun_sys::set_file_offset(fd.get(), self.offset);
         }
 
-        // procfs reports 0 for files that have content, so fstat() alone does not make it empty.
-        if expected == 0 && bun_sys::is_regular_file(self.cached_mode) {
+        // Not if `expected` is 0: procfs reports 0 for files that have content. A pipe in the place of an empty file isn't waited for.
+        if self.max_length == 0 && (!self.could_block || bun_sys::is_regular_file(self.cached_mode))
+        {
             return Ok((fd, Step::Done));
         }
         // Opening a FIFO lets its writer go on, and closing it at once would break that pipe.
@@ -232,10 +285,7 @@ impl FdOp for ReadFile {
             return Ok((fd, Step::Wait));
         }
         if !self.could_block || expected > 0 {
-            // The extra bytes avoid a resize for a little trailing data.
-            self.buffer
-                .try_reserve_exact((expected as usize).saturating_add(16))
-                .map_err(|_| bun_sys::Error::from_code(bun_sys::E::ENOMEM, bun_sys::Tag::read))?;
+            self.reserve(expected as usize)?;
         }
         let step = self.step(fd.get(), false)?;
         Ok((fd, step))

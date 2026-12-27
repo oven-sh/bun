@@ -1,6 +1,7 @@
-// `bun build --minify` renames the private names of classes. An executable built with --aot shows one in `name`, in a stack trace, in a
-// message and in the `context` of a decorator: with --minify or --obfuscate it shows a short one, and it does not hold what was written.
-// What a direct eval can ask for stays. The map that is written beside an obfuscated executable has the names as they are written.
+// `bun build --minify` renames the private names of classes. An executable built with --aot shows one in `name`, in a stack trace and in
+// a message: with --minify or --obfuscate it shows a short one, and it does not hold what was written. A decorator is told the written
+// name with --minify, as `bun build --minify` tells it, and a short one with --obfuscate. What a direct eval can ask for stays. The map
+// that is written beside an obfuscated executable has the names as they are written.
 import { expect } from "bun:test";
 import { readFileSync, rmSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
@@ -387,6 +388,13 @@ const written = [
 ];
 // The text of a function has the names of its variables.
 const variables = ["_Counter_countV30", "_Counter_stepV31"];
+const toldToDecorators = [
+  "decoratedFieldQ24",
+  "decoratedStaticFieldQ25",
+  "decoratedMethodQ26",
+  "decoratedGetterQ27",
+  "decoratedAccessorQ28",
+];
 const seenByEval = ["seenByEvalK01", "seenByEvalK02", "seenByEvalK03", "besideEvalK04"];
 
 const folder = String(tempDir("aot-private-names", sources));
@@ -451,8 +459,8 @@ describe("compile/aot/private names", () => {
       expect(short.printed).toEqual((flags === "--minify" ? plainWithText : plain).printed);
     });
 
-    test("the executable holds none of them but what a direct eval can see", () => {
-      expect(short.held(written)).toEqual([]);
+    test("the executable holds none of them but what a direct eval can see and a decorator is told", () => {
+      expect(short.held(written)).toEqual(shown === "short" ? toldToDecorators : []);
       expect(short.held(variables)).toEqual(flags === "--minify" ? variables : []);
       expect(short.held(seenByEval)).toEqual(seenByEval);
     });
@@ -464,6 +472,21 @@ describe("compile/aot/private names", () => {
       expect(ofFunctions).toHaveLength(6);
       for (const name of ofFunctions) expect(name).toMatch(shown === "short" ? /^#[A-Za-z_$][\w$]{0,4}$/ : /^$/);
       expect(new Set(ofFunctions).size).toBe(shown === "short" ? 6 : 1);
+    });
+
+    test("a decorator is told the written name unless the build is obfuscated", () => {
+      const told = (names: string[]) =>
+        names
+          .find(line => line.startsWith("names of contexts "))!
+          .split(" ")[3]!
+          .split(",");
+      if (shown === "short") {
+        expect(told(short.names)).toEqual(told(plain.names));
+      } else {
+        const names = told(short.names);
+        expect(new Set(names).size).toBe(toldToDecorators.length);
+        for (const name of names) expect(name).toMatch(/^#[A-Za-z_$][\w$]{0,4}$/);
+      }
     });
 
     if (flags === "--minify" || flags === "--minify-identifiers") return;

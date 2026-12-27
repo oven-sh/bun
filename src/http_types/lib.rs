@@ -13,6 +13,7 @@ pub mod mime_type_list_enum;
 mod mime_type_list_sorted;
 
 use bun_core::strings::ByteSet;
+pub use bun_url::HttpScheme;
 
 // `mime_type_list_enum::MimeTypeList` is a hand-generated `&'static str`
 // newtype (PERF: stand-in for a packed-u14 table), so

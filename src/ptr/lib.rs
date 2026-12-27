@@ -7,6 +7,7 @@
 // Tests lock std's Mutex: bun_threading depends on this crate.
 #![cfg_attr(test, allow(clippy::disallowed_types))]
 #![warn(unused_must_use)]
+#![feature(derive_coerce_pointee)]
 //! The `ptr` module contains smart pointer types that are used throughout Bun.
 //!
 //! Per PORTING.md §Pointers, most consumers of `bun.ptr.*` map directly to std
@@ -34,7 +35,7 @@ mod aliasable_box;
 pub use aliasable_box::AliasableBox;
 
 mod intrusive_ptr;
-pub use intrusive_ptr::{IntrusivePtr, Unique};
+pub use intrusive_ptr::{IntrusivePtr, Unique, UniqueMut};
 
 pub mod weak_ptr;
 
@@ -126,37 +127,6 @@ impl<T: ?Sized> BackRef<T, Mut> {
         BackRef(core::ptr::NonNull::from(r), core::marker::PhantomData)
     }
 
-    /// Wrap a write-capable raw pointer.
-    ///
-    /// # Safety
-    /// Same contract as [`BackRef::from_raw`]; additionally `p` must have been
-    /// derived with mutable provenance (`ptr::from_mut`, `&raw mut`,
-    /// `Box::into_raw`, ...).
-    #[inline]
-    pub const unsafe fn from_raw_mut(p: *mut T) -> Self {
-        // SAFETY: caller contract — `p` is non-null.
-        BackRef(
-            unsafe { core::ptr::NonNull::new_unchecked(p) },
-            core::marker::PhantomData,
-        )
-    }
-
-    /// Mutably borrow the pointee.
-    ///
-    /// # Safety
-    /// Caller must guarantee no other `&` or `&mut` to the pointee is live for
-    /// the returned borrow's duration (same uniqueness rule as
-    /// `NonNull::as_mut`). The `BackRef` invariant guarantees liveness and
-    /// alignment but *not* exclusivity — that is a per-call-site obligation.
-    #[inline]
-    pub unsafe fn get_mut(&mut self) -> &mut T {
-        // SAFETY: caller guarantees exclusivity; BackRef invariant guarantees
-        // liveness/alignment; `Mut` records write provenance.
-        unsafe { self.0.as_mut() }
-    }
-}
-
-impl<T: ?Sized> BackRef<T, Mut> {
     #[inline]
     pub const fn as_ptr(self) -> *mut T {
         self.0.as_ptr()
@@ -197,13 +167,6 @@ impl<T: ?Sized, P> core::ops::Deref for BackRef<T, P> {
     #[inline]
     fn deref(&self) -> &T {
         self.get()
-    }
-}
-
-impl<T: ?Sized> From<core::ptr::NonNull<T>> for BackRef<T, Shared> {
-    #[inline]
-    fn from(p: core::ptr::NonNull<T>) -> Self {
-        BackRef(p, core::marker::PhantomData)
     }
 }
 
@@ -283,10 +246,6 @@ pub unsafe fn detach_lifetime_mut<'a, T: ?Sized>(r: &mut T) -> &'a mut T {
     // SAFETY: caller contract — `r` is live and exclusively held for `'a`.
     unsafe { &mut *core::ptr::from_mut::<T>(r) }
 }
-
-/// Shorter alias for [`detach_lifetime_ref`] — two workstreams converged on
-/// slightly different names; both are kept so callers from either land cleanly.
-pub use detach_lifetime_ref as detach_ref;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Interned — process-lifetime byte-slice proof type.

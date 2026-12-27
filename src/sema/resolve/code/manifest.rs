@@ -164,14 +164,8 @@ impl<'h> Resolver<'h> {
         if declared == DeclaredSideEffects::Unspecified {
             return declared;
         }
-        let lists = |declared: &DeclaredSideEffects<'h>, file: &[u8]| match *declared {
-            DeclaredSideEffects::Listed { directory, entries } => {
-                let host = self.code_host();
-                let mut entries = entries.iter();
-                entries.any(|entry| host.names_file_with_side_effects(directory, entry, file))
-            }
-            DeclaredSideEffects::Unspecified | DeclaredSideEffects::None => false,
-        };
+        let lists =
+            |declared: &DeclaredSideEffects<'h>, file: &[u8]| self.lists_file(*declared, file);
         let folders_below_node_modules =
             || ancestors(directory).take_while(|&ancestor| basename(ancestor) != b"node_modules");
         let installed_package = folders_below_node_modules()
@@ -196,6 +190,24 @@ impl<'h> Resolver<'h> {
             .map(|manifest| manifest.side_effects)
             .find(|declared| lists(declared, path))
             .unwrap_or(declared)
+    }
+
+    pub fn is_free_of_side_effects(&self, path: &[u8]) -> bool {
+        let declared = self.declared_side_effects(path);
+        declared != DeclaredSideEffects::Unspecified
+            && !self.lists_file(declared, path)
+            && !self.is_found_with_side_effects(path)
+    }
+
+    fn lists_file(&self, declared: DeclaredSideEffects<'h>, file: &[u8]) -> bool {
+        match declared {
+            DeclaredSideEffects::Listed { directory, entries } => {
+                let host = self.code_host();
+                let mut entries = entries.iter();
+                entries.any(|entry| host.names_file_with_side_effects(directory, entry, file))
+            }
+            DeclaredSideEffects::Unspecified | DeclaredSideEffects::None => false,
+        }
     }
 
     /// The file that "main" names in `manifest`, if an import of its directory takes `module` for "module".
@@ -1124,6 +1136,7 @@ mod tests {
                     directory: b"/p",
                     kind: CodeImportKind::Import,
                     form: CodeImportForm::Static,
+                    attributes: &[],
                 })
             };
             let noted = || {

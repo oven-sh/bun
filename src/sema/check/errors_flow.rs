@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::bind::{FnOwner, Parent, UNREACHABLE};
+use crate::check::symbols::IterationProtocol;
 
 impl Checker<'_, '_> {
     /// `IsPotentiallyExecutableNode`
@@ -296,8 +297,8 @@ impl Checker<'_, '_> {
         if declared == TypeId::VOID {
             return None;
         }
-        let is_async = f.flags.contains(Flags::ASYNC);
-        let generator = self.generator_instantiation_of_return_type(declared, is_async);
+        let protocol = IterationProtocol::of(f.flags);
+        let generator = self.generator_instantiation_of_return_type(declared, protocol);
         Some((generator, declared))
     }
 

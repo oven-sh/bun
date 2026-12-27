@@ -126,7 +126,7 @@ fn exports_type(hir: &File<'_>, bound: &BoundBuilder, statement: StmtId) -> bool
         return false;
     };
     let scope = bound.stmt_scope[statement.idx()];
-    if hir.is_js || scope.is_none() {
+    if hir.is_js() || scope.is_none() {
         return false;
     }
     let locals = bound.scopes[bound.container_scope(scope).idx()].locals;

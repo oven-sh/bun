@@ -3,6 +3,7 @@ import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { existsSync, readFileSync } from "node:fs";
 import { constants } from "node:os";
 import path from "node:path";
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import source from "./uv-stub-stuff/uv_impl.c";
 
 // On Windows libuv defines its own error numbers, while os.constants.errno holds the C runtime's.
@@ -62,7 +63,9 @@ describe("uv stubs", () => {
     const flags = isWindows ? ["--bun"] : [];
     // --ignore-scripts skips the implicit `node-gyp rebuild` bun install runs for a
     // root binding.gyp package; build:napi below is the single, explicit gyp build.
-    await Bun.$`${bunExe()} i --ignore-scripts && ${bunExe()} ${flags} build:napi`.env(bunEnv).cwd(tempdir);
+    await Bun.$`${bunExe()} i --ignore-scripts && ${bunExe()} ${flags} build:napi`
+      .env({ ...bunEnv, ...npmAtOneMoment() })
+      .cwd(tempdir);
 
     // Forward slashes, because some scripts embed the path in a nested template literal.
     addonPath = path.join(tempdir, "./build/Release/uv_test.node").replaceAll("\\", "/");

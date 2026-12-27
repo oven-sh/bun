@@ -3,10 +3,11 @@ use bun_sema::bind::{Binding, CodeUnit, Parent};
 use bun_sema::check::aot::{IndexKey, IndexSignature, MemberLookup, PositionTypes, ShapeKind};
 use bun_sema::hir::{
     BinOp, Branches, ExprId, ExprKind, File, FnId, MemberKey, PatKind, Prop, PropId, PropKey,
-    PropKind, VarKind, is_proto_setter,
+    PropKind, Span, VarKind, is_proto_setter,
 };
 use rustc_hash::FxHashSet;
 use smallvec::{SmallVec, smallvec};
+use std::collections::hash_map::Entry;
 
 use super::{ObjectBuilder, builder};
 use crate::builtins::id::BuiltinId;
@@ -14,6 +15,10 @@ use crate::ir::ValueId;
 use crate::ir::generated::LimitId;
 use crate::lower::member::PropertyName;
 use crate::lower::{CheckerTypeId, FileLowering, FunctionLowering, captures};
+
+/// A literal that begins with a spread of unknown names and writes this many names itself has a layout of its own:
+/// its own names are read faster, and the spread's other names are copied more slowly.
+const MIN_NAMES_FOR_OWN_LAYOUT: usize = 5;
 
 #[derive(Copy, Clone)]
 struct Dictionary {
@@ -107,7 +112,47 @@ impl FileLowering<'_, '_, '_, '_> {
         if names_are_unknown {
             return true;
         }
-        matches!(self.queries.expression_type(source), Ok(ty) if self.is_dictionary_type(ty))
+        let Ok(ty) = self.queries.expression_type(source) else {
+            return false;
+        };
+        self.is_dictionary_type(ty)
+            || (self.is_dictionary_with_optional_members(ty) && !self.may_be_builtin(source))
+    }
+
+    fn may_be_builtin(&self, value: ExprId) -> bool {
+        let hir = self.hir;
+        let mut pending: SmallVec<[ExprId; 4]> = smallvec![value];
+        while let Some(value) = pending.pop() {
+            let value = self.skip_type_syntax(value);
+            if self.builtins.builtin_of_expression(value).is_some() {
+                return true;
+            }
+            match hir[value].kind {
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Nullish,
+                    left,
+                    right,
+                } => pending.extend([left, right]),
+                ExprKind::Cond { branches, .. } => {
+                    let Branches { yes, no } = hir.branches(branches);
+                    pending.extend([yes, no]);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn is_dictionary_with_optional_members(&mut self, ty: CheckerTypeId) -> bool {
+        matches!(self.queries.type_shape(ty), Ok(shape) if matches!(shape.kind, ShapeKind::Object))
+            && matches!(
+                self.queries.index_signatures(ty),
+                Ok(signatures) if find_signature(signatures, IndexKey::String).is_some()
+            )
+            && matches!(
+                self.queries.member_presence(ty),
+                Ok(members) if members.iter().all(|member| member.is_optional)
+            )
     }
 
     fn begins_as_copy(&mut self, literal: ExprId) -> bool {
@@ -118,7 +163,16 @@ impl FileLowering<'_, '_, '_, '_> {
         let Some(first) = properties.iter().next().map(|first| hir[first]) else {
             return false;
         };
-        if first.kind != PropKind::Spread {
+        if first.kind != PropKind::Spread
+            || self.find_names_of_namespace_spread(first.value).is_some()
+        {
+            return false;
+        }
+        let named = properties.iter().filter(|&property| {
+            matches!(hir[property].kind, PropKind::Init | PropKind::Shorthand)
+                && matches!(hir.runtime_property_key(property), PropKey::Name(_))
+        });
+        if named.count() >= MIN_NAMES_FOR_OWN_LAYOUT {
             return false;
         }
         if self.adds_names_to_literal_expected_of_parameter(literal) {
@@ -404,6 +458,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         position: u32,
     ) {
         let hir = self.file.hir;
+        if let Some(names) = self.file.find_names_of_namespace_spread(source) {
+            for (name, variable) in names {
+                self.set_position(position);
+                let variable_name = self.file.bound.symbol(variable).name;
+                let value = self.get_binding(Binding::Symbol(variable), variable_name);
+                let key = PropertyName::Constant(self.file.name_key(name));
+                self.add_property(object, key, value, None);
+            }
+            return;
+        }
         if !ends_in_literal_of_plain_members(self.file, source) {
             let value = self.lower_expression(source);
             self.set_position(position);
@@ -540,6 +604,12 @@ fn get_method_function(hir: &File<'_>, prop: &Prop) -> FnId {
     function
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Enter,
+    Leave,
+}
+
 pub(in crate::lower) fn is_born_level_by_level(
     lowering: &FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
@@ -553,18 +623,20 @@ pub(in crate::lower) fn is_born_level_by_level(
     }
     let literal = hir.skip_type_assertions(literal);
     let mut known = lowering.lists_inside_literals.borrow_mut();
-    if !known.contains_key(&literal) && is_laid_out_in_line_by_the_walk(hir, literal) {
-        known.insert(literal, ListsInside::None);
+    if let Entry::Vacant(entry) = known.entry(literal)
+        && is_laid_out_in_line_by_the_walk(hir, literal)
+    {
+        entry.insert(ListsInside::None);
     }
-    let mut pending: SmallVec<[(ExprId, bool); 8]> = smallvec![(literal, false)];
-    while let Some((expression, is_left)) = pending.pop() {
+    let mut pending: SmallVec<[(ExprId, Step); 8]> = smallvec![(literal, Step::Enter)];
+    while let Some((expression, step)) = pending.pop() {
         if known.contains_key(&expression) {
             continue;
         }
         let inside = find_literals_inside(hir, expression);
-        if !is_left && !inside.is_empty() {
-            pending.push((expression, true));
-            pending.extend(inside.iter().map(|&inner| (inner, false)));
+        if step == Step::Enter && !inside.is_empty() {
+            pending.push((expression, Step::Leave));
+            pending.extend(inside.iter().map(|&inner| (inner, Step::Enter)));
             continue;
         }
         let is_filled_list =
@@ -651,11 +723,9 @@ pub(in crate::lower) fn is_empty_without_prototype(hir: &File<'_>, literal: Expr
 pub(crate) fn lower_object_literal(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
+    props: Span<PropId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::Object(props) = hir[literal].kind else {
-        unreachable!("lower_object_literal takes an Object expression");
-    };
     if is_empty_without_prototype(hir, literal) {
         lowering.set_position(hir[literal].pos);
         if let Some(made) = lowering.lower_literal_below_null_for_maker(literal) {

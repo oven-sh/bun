@@ -183,7 +183,8 @@ impl FileLowering<'_, '_, '_, '_> {
                 ClassSlot::DecoratorState => by_number(class.class.idx(), 6),
                 ClassSlot::ComputedKey(member)
                 | ClassSlot::StaticField(member)
-                | ClassSlot::PrivateMethod(member) => by_number(member.idx(), 7),
+                | ClassSlot::PrivateMethod(member)
+                | ClassSlot::TokenOfMorePrivateNames(member) => by_number(member.idx(), 7),
             },
             VariableKey::SyntheticExport(_)
             | VariableKey::Copy(_)

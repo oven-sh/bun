@@ -44,7 +44,8 @@ impl Rule for PreferSpread {
             Some(expected_this) => ast_utils::equal_tokens(cx.file(), expected_this, this_arg),
             // For oxlint, only calling an identifier has no `this`.
             None => {
-                ast_utils::is_null_or_undefined(this_arg) && (!cx.language().is_oxlint || applied.tag() == ExprTag::Ident)
+                ast_utils::is_null_or_undefined(this_arg)
+                    && (!cx.language().is_oxlint() || applied.tag() == ExprTag::Ident)
             }
         };
         if is_valid_this_arg {

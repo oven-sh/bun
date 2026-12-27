@@ -1,7 +1,6 @@
 use crate::bind::Parent;
 use crate::check::errors::operator_text;
 use crate::check::*;
-use crate::hir::ImportPhase;
 
 pub(super) fn is_reached(bound: &Bound<'_>, e: ExprId) -> bool {
     !matches!(bound.parent_of_expr(e), Parent::None)
@@ -62,14 +61,17 @@ fn may_have_object_literal_early_errors(hir: &File) -> bool {
     proto_setters > 1
 }
 
-fn is_in_parameter_decorator(hir: &File, node: Node) -> bool {
+/// Whether `node` is code of a static block. The decorators and the key of a method belong to
+/// the code around its class.
+fn runs_in_static_block(hir: &File, node: Node) -> bool {
     let (mut below, mut above) = (node, hir.parent(node));
     loop {
         let kind = hir.kind(above);
+        let is_in_body = hir.kind(below) == Kind::Block || kind == Kind::ArrowFunction;
         match kind {
-            Kind::Parameter => return matches!(hir.data(below), NodeData::Modifier(_)),
-            Kind::SourceFile | Kind::Unknown | Kind::ClassStaticBlockDeclaration => return false,
-            _ if kind.is_function_like() => return false,
+            Kind::ClassStaticBlockDeclaration => return true,
+            Kind::SourceFile | Kind::Unknown => return false,
+            _ if kind.is_function_like() && is_in_body => return false,
             _ => (below, above) = (above, hir.parent(above)),
         }
     }
@@ -80,7 +82,15 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         self.is_in_compile_build(file)
             && hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
-            && is_in_parameter_decorator(hir, node)
+            && runs_in_static_block(hir, node)
+    }
+
+    /// An arrow function's parameters have no `await` expression.
+    pub(in crate::check) fn awaits_in_arrow_parameters(&self, file: FileId, node: Node) -> bool {
+        let hir = self.hir(file);
+        self.is_in_compile_build(file)
+            && hir.rare_syntax & rare::SUSPENDS_IN_PARAMETERS != 0
+            && hir.is_in_parameters_of_arrow_function(node)
     }
 
     pub(super) fn check_expression_early_errors(&mut self, file: FileId) {
@@ -346,23 +356,13 @@ impl Checker<'_, '_> {
 
     fn check_import_call_early_errors(&mut self, file: FileId, e: ExprId) {
         let hir = self.hir(file);
-        let ExprKind::ImportCall { args, phase } = hir[e].kind else {
+        let ExprKind::ImportCall { args, .. } = hir[e].kind else {
             return;
         };
         if is_operand_of_new(hir, e) {
             self.early_grammar_error_at((file, hir[e].pos, 0), 1109, &[]);
         }
         let specifier = hir.id_at(args, 0);
-        let written = match phase {
-            ImportPhase::Evaluation => None,
-            ImportPhase::Defer => Some(b"defer".as_slice()),
-            ImportPhase::Source => Some(b"source".as_slice()),
-        };
-        if let Some(written) = written {
-            let name = hir.node(e).with(Part::Name);
-            let words = [written, b"import", b"meta"].map(Arg::Bytes);
-            self.early_grammar_error_on_node(file, name, 17012, &words);
-        }
         if args.len() > 2 || matches!(hir[specifier].kind, ExprKind::Missing) {
             self.early_grammar_error_on_node(file, e, 1450, &[]);
             return;

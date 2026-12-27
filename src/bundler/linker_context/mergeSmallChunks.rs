@@ -71,7 +71,12 @@ impl LinkerContext<'_, '_> {
             record.flags.contains(ImportRecordFlags::IS_UNUSED)
                 || match record.kind {
                     ImportKind::Stmt => {
-                        if record.source_index.is_valid() {
+                        // Outside of a wrapper, a disabled module counts as an external one.
+                        if record.source_index.is_valid()
+                            && (wrapped
+                                || self.get_source(record.source_index.get()).path.namespace
+                                    != crate::resolve_import::DISABLED_NAMESPACE)
+                        {
                             wrapped
                                 || flags[record.source_index.get() as usize].wrap == WrapKind::None
                                 || match inits.as_deref_mut() {
@@ -786,6 +791,7 @@ pub(crate) fn merge_small_chunks(
     let is_live_js = |source_index: u32| {
         this.graph.files_live.is_set(source_index as usize)
             && css_asts[source_index as usize].is_none()
+            && !this.is_copied_css_stub(source_index)
     };
 
     // Which entries statically contain a live `import()` of each dynamic entry.
@@ -1062,8 +1068,8 @@ pub(crate) fn merge_small_chunks(
                         e.insert((class, vec![group_index]));
                     }
                 }
-                let pinned = bits.count() == 1
-                    && pin_entry_chunk(bits.find_first_set().expect("one bit set"));
+                let pinned =
+                    bits.count() == 1 && bits.find_first_set().is_some_and(pin_entry_chunk);
                 entry.insert(Group::new(target, bits, pinned, source_index)?)
             }
         };
@@ -1087,10 +1093,12 @@ pub(crate) fn merge_small_chunks(
     for class_index in 0..classes.count() {
         let key = classes.keys()[class_index];
         let class = &classes.values()[class_index].0;
-        if class.count() != 1 || groups.contains(&key) {
+        let (1, Some(entry_id)) = (class.count(), class.find_first_set()) else {
+            continue;
+        };
+        if groups.contains(&key) {
             continue;
         }
-        let entry_id = class.find_first_set().expect("one bit set");
         let source_index = entry_source_indices[entry_id];
         if !is_live_js(source_index) {
             continue;
@@ -1103,7 +1111,7 @@ pub(crate) fn merge_small_chunks(
         )?;
         group.pure = false;
         classes.values_mut()[class_index].1.push(groups.count());
-        groups.put(key, group)?;
+        groups.put(key, group);
     }
 
     for (group, loads) in entries_loaded_mid_evaluation(

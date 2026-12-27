@@ -33,11 +33,11 @@ impl Rule for NoSetState {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Call]);
         // For upstream, what counts as a component depends on what comes before it.
-        if file.language().is_oxlint { on } else { on.finish() }
+        if file.language().is_oxlint() { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        let is_candidate = if file.language().is_oxlint {
+        let is_candidate = if file.language().is_oxlint() {
             is_jsx(file) && file.mentions("setState")
         } else {
             // upstream treats a private name like the plain name.
@@ -49,7 +49,7 @@ impl Rule for NoSetState {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             // Also `this[setState]()` and `(this).setState()`, not `this["setState"]()`.
             if let Some(callee) = e.callee()
                 && is_member_called(callee, "setState")

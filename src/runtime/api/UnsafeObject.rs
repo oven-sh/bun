@@ -70,7 +70,7 @@ pub(crate) fn set_jit_policy(cx: &mut JsScope<'_>, scale: f64) -> JsResult<()> {
 
 pub(crate) fn mimalloc_dump() {
     let stats = bun_alloc::mimalloc::mi_stats().to_string();
-    let _ = bun_core::Output::error_writer().write_all(stats.as_bytes());
+    bun_core::Output::error_writer().write_all(stats.as_bytes());
     bun_core::Output::flush();
     if bun_alloc::heap_breakdown::ENABLED {
         dump_zone_malloc_stats();

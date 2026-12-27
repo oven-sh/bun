@@ -67,7 +67,7 @@ pub(in crate::lower) fn holds_registry(
             }
             let registry = BuiltinClassIndex(BuiltinClass::FinalizationRegistry.to_wire());
             let answer = queries.is_binding_of_builtin(pattern, registry);
-            answer.unwrap_or(true)
+            answer.unwrap_or_else(|_| !queries.is_discarded())
         }
         _ => false,
     })

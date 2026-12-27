@@ -28,22 +28,14 @@ impl Default for ObjectURLRegistry {
     }
 }
 
-/// Holds no VM-affine state: `blob.global_this` is `None` and `blob.name` is a
-/// shared impl (pre-hashed, never atomized in place), so dupes may clone it
-/// into any VM.
+/// `blob.name` is a shared impl (pre-hashed, never atomized in place), so dupes may clone it into any VM.
 pub(crate) struct Entry {
     blob: Blob,
 }
 
-const _: fn() = || {
-    fn assert_send<T: Send>() {}
-    assert_send::<Entry>();
-};
-
 impl Entry {
     pub(crate) fn init(blob: &Blob) -> Box<Entry> {
         let blob = blob.dupe();
-        blob.global_this.set(None);
         blob.name.with_mut(|name| {
             if name.borrows_characters() {
                 *name = name.thread_isolated_copy();
@@ -68,17 +60,10 @@ impl ObjectURLRegistry {
         REGISTRY.get_or_init(ObjectURLRegistry::default)
     }
 
-    pub(crate) fn resolve_and_dupe(
-        &self,
-        pathname: &[u8],
-        global_object: &JSGlobalObject,
-    ) -> Option<Blob> {
+    pub(crate) fn resolve_and_dupe(&self, pathname: &[u8]) -> Option<Blob> {
         let uuid = uuid_from_pathname(pathname)?;
         let map = self.map.lock();
-        let entry = map.get(&uuid.bytes)?;
-        let blob = entry.blob.dupe();
-        blob.set_global_this(global_object);
-        Some(blob)
+        Some(map.get(&uuid.bytes)?.blob.dupe())
     }
 
     pub(crate) fn resolve_and_dupe_to_js(
@@ -86,10 +71,7 @@ impl ObjectURLRegistry {
         pathname: &[u8],
         global_object: &JSGlobalObject,
     ) -> Option<JSValue> {
-        Some(
-            self.resolve_and_dupe(pathname, global_object)?
-                .into_js(global_object),
-        )
+        Some(self.resolve_and_dupe(pathname)?.into_js(global_object))
     }
 
     pub(crate) fn revoke(&self, pathname: &[u8]) {

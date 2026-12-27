@@ -1,4 +1,3 @@
-// @bun
 // A greedy group without a maximum, whose body can always match the empty string, matches the same text
 // with and without a minimum. YarrPattern drops the minimum where nothing else can be observed.
 // [source, flags, input, exec() as [index, ...captures], match() with "g", replace() with "g"]

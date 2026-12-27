@@ -60,7 +60,7 @@ pub(crate) fn decode_js_escape_sequences<'a>(
 
                     // Legacy octal literals.
                     c if ('0' as CodePoint..='7' as CodePoint).contains(&c) => {
-                        let mut value: i64 = (c2 - '0' as CodePoint) as i64;
+                        let mut value: CodePoint = c2 - '0' as CodePoint;
                         let mut restore = iter;
 
                         if !iterator.next(&mut iter) {
@@ -74,7 +74,7 @@ pub(crate) fn decode_js_escape_sequences<'a>(
                         let c3: CodePoint = iter.c;
                         match c3 {
                             c if ('0' as CodePoint..='7' as CodePoint).contains(&c) => {
-                                value = value * 8 + (c3 - '0' as CodePoint) as i64;
+                                value = value * 8 + (c3 - '0' as CodePoint);
                                 restore = iter;
                                 if !iterator.next(&mut iter) {
                                     return Err(syntax_error());
@@ -83,7 +83,7 @@ pub(crate) fn decode_js_escape_sequences<'a>(
                                 let c4 = iter.c;
                                 match c4 {
                                     c if ('0' as CodePoint..='7' as CodePoint).contains(&c) => {
-                                        let temp = value * 8 + (c4 - '0' as CodePoint) as i64;
+                                        let temp = value * 8 + (c4 - '0' as CodePoint);
                                         if temp < 256 {
                                             value = temp;
                                         } else {
@@ -104,7 +104,7 @@ pub(crate) fn decode_js_escape_sequences<'a>(
                             }
                         }
 
-                        iter.c = i32::try_from(value).expect("octal value is at most 255");
+                        iter.c = value;
                     }
                     c if c == '8' as CodePoint || c == '9' as CodePoint => {
                         iter.c = c2;
@@ -205,9 +205,7 @@ pub(crate) fn decode_js_escape_sequences<'a>(
 
         match iter.c {
             -1 => return Err(syntax_error()),
-            0..=127 => {
-                buf.push(u8::try_from(iter.c).expect("checked range"));
-            }
+            c if let Ok(ascii @ ..=127) = u8::try_from(c) => buf.push(ascii),
             _ => {
                 let mut part: [u8; 4] = [0; 4];
                 let len = strings::encode_wtf8_rune(&mut part, iter.c as u32);

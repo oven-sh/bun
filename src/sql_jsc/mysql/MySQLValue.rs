@@ -5,6 +5,7 @@ use crate::jsc::{
     MarkedArgumentBuffer, js_error_to_mysql,
 };
 use bun_core::Utf8Bytes;
+use bun_core::bytes_at;
 
 use bun_sql::mysql::mysql_types::FieldType;
 use bun_sql::mysql::protocol::any_mysql_error;
@@ -152,8 +153,7 @@ impl<'a> Value<'a> {
             return Ok(Value::String(json.into_utf8()));
         }
 
-        if value.is_number() {
-            let number = value.as_number();
+        if let Some(number) = value.get_number() {
             let is_safe_integer =
                 number.trunc() == number && number.abs() <= bun_jsc::MAX_SAFE_INTEGER as f64;
             // -0 stays a double, an integer type would drop its sign
@@ -188,22 +188,20 @@ pub struct DateTime {
 impl DateTime {
     /// `val` is 4, 7 or 11 bytes long.
     pub(crate) fn from_binary(val: &[u8]) -> DateTime {
-        match val.len() {
-            4 => {
+        match *val {
+            [y0, y1, month, day] => {
                 // Byte 1: [year LSB]     (8 bits of year)
                 // Byte 2: [year MSB]     (8 bits of year)
                 // Byte 3: [month]        (8-bit unsigned integer, 1-12)
                 // Byte 4: [day]          (8-bit unsigned integer, 1-31)
                 DateTime {
-                    year: u16::from_le_bytes(
-                        val[0..2].try_into().expect("infallible: size matches"),
-                    ),
-                    month: val[2],
-                    day: val[3],
+                    year: u16::from_le_bytes([y0, y1]),
+                    month,
+                    day,
                     ..Default::default()
                 }
             }
-            7 => {
+            [y0, y1, month, day, hour, minute, second] => {
                 //                     Byte 1: [year LSB]     (8 bits of year)
                 // Byte 2: [year MSB]     (8 bits of year)
                 // Byte 3: [month]        (8-bit unsigned integer, 1-12)
@@ -212,18 +210,16 @@ impl DateTime {
                 // Byte 6: [minute]       (8-bit unsigned integer, 0-59)
                 // Byte 7: [second]       (8-bit unsigned integer, 0-59)
                 DateTime {
-                    year: u16::from_le_bytes(
-                        val[0..2].try_into().expect("infallible: size matches"),
-                    ),
-                    month: val[2],
-                    day: val[3],
-                    hour: val[4],
-                    minute: val[5],
-                    second: val[6],
+                    year: u16::from_le_bytes([y0, y1]),
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
                     ..Default::default()
                 }
             }
-            11 => {
+            [y0, y1, month, day, hour, minute, second, m0, m1, m2, m3] => {
                 //                     Byte 1:    [year LSB]      (8 bits of year)
                 // Byte 2:    [year MSB]      (8 bits of year)
                 // Byte 3:    [month]         (8-bit unsigned integer, 1-12)
@@ -233,17 +229,13 @@ impl DateTime {
                 // Byte 7:    [second]        (8-bit unsigned integer, 0-59)
                 // Byte 8-11: [microseconds]  (32-bit little-endian unsigned integer
                 DateTime {
-                    year: u16::from_le_bytes(
-                        val[0..2].try_into().expect("infallible: size matches"),
-                    ),
-                    month: val[2],
-                    day: val[3],
-                    hour: val[4],
-                    minute: val[5],
-                    second: val[6],
-                    microsecond: u32::from_le_bytes(
-                        val[7..11].try_into().expect("infallible: size matches"),
-                    ),
+                    year: u16::from_le_bytes([y0, y1]),
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
+                    microsecond: u32::from_le_bytes([m0, m1, m2, m3]),
                 }
             }
             _ => panic!("Invalid datetime length: {}", val.len()),
@@ -374,17 +366,16 @@ impl Time {
         }
 
         let mut time = Time::default();
-        if val.len() >= 8 {
-            time.negative = val[0] != 0;
-            time.days = u32::from_le_bytes(val[1..5].try_into().expect("infallible: size matches"));
-            time.hours = val[5];
-            time.minutes = val[6];
-            time.seconds = val[7];
+        if let [negative, d0, d1, d2, d3, hours, minutes, seconds, ..] = *val {
+            time.negative = negative != 0;
+            time.days = u32::from_le_bytes([d0, d1, d2, d3]);
+            time.hours = hours;
+            time.minutes = minutes;
+            time.seconds = seconds;
         }
 
         if val.len() > 8 {
-            time.microseconds =
-                u32::from_le_bytes(val[8..12].try_into().expect("infallible: size matches"));
+            time.microseconds = u32::from_le_bytes(bytes_at(val, 8));
         }
 
         time

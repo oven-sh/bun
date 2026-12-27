@@ -36,3 +36,4 @@ ALWAYS_INLINE std::invoke_result_t<decltype(function), Realm> createRemovableBin
 extern "C" bool Bun__throwIfModuleIsRemoved(JSC::JSGlobalObject*, uint16_t feature, const char* specifier, size_t length, Bun::ErrorCode = Bun::ErrorCode::ERR_MODULE_NOT_FOUND);
 extern "C" void Bun__prepareTrimmedExecutable();
 extern "C" [[noreturn]] void Bun__abortForRemovedLocaleData();
+extern "C" [[noreturn]] void Bun__abortForRemovedICUData(uint16_t feature, const char* item, size_t itemLength);

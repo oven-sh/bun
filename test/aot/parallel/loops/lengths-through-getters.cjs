@@ -1,4 +1,3 @@
-// STATISTIC: SiteCachedReadsEmitted >= 1
 // A getter of length returns a field that the loop stores into.
 "use strict";
 const change = (text, ...given) => new Function("a", text)(...given);

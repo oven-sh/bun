@@ -108,18 +108,6 @@ macro_rules! removable_body_behind_value {
 }
 
 #[macro_export]
-macro_rules! removable_body_of_either {
-    ($first:ident, $second:ident, $body:block) => {
-        $crate::entry_point::run_body_of_either::<
-            { $crate::Feature::$first.index() },
-            { $crate::Feature::$second.index() },
-            _,
-            _,
-        >(|| $body)
-    };
-}
-
-#[macro_export]
 macro_rules! removable_definition {
     ($feature:ident, $function:path) => {
         $crate::record_removable_entry_point!(
@@ -195,25 +183,6 @@ pub fn run_removable_body<
         return stub();
     }
     crate::record_removable_entry_point!(FEATURE, STUB, removable_body_entry_point::<R, B>);
-    removable_body_entry_point::<R, B>(body)
-}
-
-#[doc(hidden)]
-#[inline(always)]
-pub fn run_body_of_either<const FIRST: u16, const SECOND: u16, R, B: FnOnce() -> R>(body: B) -> R {
-    const {
-        assert!((FIRST as usize) < Feature::INDEX_LIMIT && (SECOND as usize) < Feature::INDEX_LIMIT)
-    };
-    crate::record_removable_entry_point!(
-        FIRST,
-        crate::StubKind::Abort as u8,
-        removable_body_entry_point::<R, B>
-    );
-    crate::record_removable_entry_point!(
-        SECOND,
-        crate::StubKind::Abort as u8,
-        removable_body_entry_point::<R, B>
-    );
     removable_body_entry_point::<R, B>(body)
 }
 
@@ -315,15 +284,6 @@ mod tests {
             left,
             right
         ))
-    }
-
-    fn doubled(value: u32) -> u32 {
-        removable_body_of_either!(Tools, Install, { value * 2 })
-    }
-
-    #[test]
-    fn body_of_either_feature_runs() {
-        assert_eq!(doubled(21), 42);
     }
 
     fn tripled_unless_zero(value: u32) -> u32 {

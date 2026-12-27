@@ -23,10 +23,6 @@ type CSSInteger = i32;
 
 /// Any type that can appear as a node in a query-condition tree.
 pub trait QueryCondition<'bump>: Sized + ToCss {
-    /// Leaf payload: `QueryFeature<_>` for media/container, `Property` for
-    /// `StyleQuery`.
-    type Feature;
-
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self>;
     /// `parse_feature` with `ParserOptions` threaded — needed for the
     /// `env()` arm of `MediaFeatureValue::parse_unknown`. Default impl
@@ -75,41 +71,6 @@ pub trait QueryCondition<'bump>: Sized + ToCss {
 
     /// Makes a `<general-enclosed>` condition from its source text. `None`: no such variant.
     const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = None;
-
-    // ─── variant-walk accessors (drive `condition_to_css`) ───
-    fn as_feature(&self) -> Option<&Self::Feature>;
-    fn as_not(&self) -> Option<&Self>;
-    fn as_operation(&self) -> Option<(Operator, &[Self])>;
-
-    /// Serialize the leaf feature. Not defaulted: `Property::to_css` takes an
-    /// extra `important` flag, and `QueryFeature::to_css` is inherent
-    /// (not the `ToCss` trait), so callers must spell the dispatch.
-    fn feature_to_css(f: &Self::Feature, dest: &mut Printer) -> core::result::Result<(), PrintErr>;
-
-    /// Serialize a variant that isn't `Feature`/`Not`/`Operation`
-    /// (e.g. `ContainerCondition::Style`). Implementors with no extra
-    /// variants leave the default.
-    fn extra_to_css(&self, _dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        unreachable!("QueryCondition: no extra variants")
-    }
-
-    /// Provided: shared `ToCss` body for the `Feature`/`Not`/`Operation`
-    /// lattice (+ `extra_to_css` fallback). Mirrors the three hand-rolled
-    /// `match`es this replaced.
-    fn condition_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        if let Some(f) = self.as_feature() {
-            return Self::feature_to_css(f, dest);
-        }
-        if let Some(c) = self.as_not() {
-            dest.write_str("not ")?;
-            let needs = c.needs_parens(None, &dest.targets);
-            return to_css_with_parens_if_needed(c, dest, needs);
-        }
-        if let Some((op, conds)) = self.as_operation() {
-            return operation_to_css(op, conds, dest);
-        }
-        self.extra_to_css(dest)
-    }
 }
 
 /// `to_css` protocol used by the generic query-condition serializers.
@@ -727,8 +688,17 @@ fn to_css_with_parens_if_needed<T: ToCss + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn negation_to_css<'bump, C: QueryCondition<'bump>>(
+    condition: &C,
+    dest: &mut Printer,
+) -> core::result::Result<(), PrintErr> {
+    dest.write_str("not ")?;
+    let needs_parens = condition.needs_parens(None, &dest.targets);
+    to_css_with_parens_if_needed(condition, dest, needs_parens)
+}
+
 /// Serialize `a OP b OP c ...` with per-child parens.
-fn operation_to_css<'bump, C: QueryCondition<'bump>>(
+pub(crate) fn operation_to_css<'bump, C: QueryCondition<'bump>>(
     operator: Operator,
     conditions: &[C],
     dest: &mut Printer,
@@ -753,48 +723,20 @@ fn operation_to_css<'bump, C: QueryCondition<'bump>>(
 
 impl ToCss for MediaCondition<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        self.condition_to_css(dest)
+        match self {
+            Self::Feature(feature) => feature.to_css(dest),
+            Self::Not(condition) => negation_to_css(&**condition, dest),
+            Self::Operation {
+                operator,
+                conditions,
+            } => operation_to_css(*operator, conditions, dest),
+            Self::Unknown(raw) => dest.write_bytes(raw),
+        }
     }
 }
 
 impl<'bump> QueryCondition<'bump> for MediaCondition<'bump> {
-    type Feature = MediaFeature<'bump>;
-
-    fn as_feature(&self) -> Option<&MediaFeature<'bump>> {
-        if let Self::Feature(f) = self {
-            Some(&**f)
-        } else {
-            None
-        }
-    }
-    fn as_not(&self) -> Option<&Self> {
-        if let Self::Not(c) = self {
-            Some(c)
-        } else {
-            None
-        }
-    }
-    fn as_operation(&self) -> Option<(Operator, &[Self])> {
-        if let Self::Operation {
-            operator,
-            conditions,
-        } = self
-        {
-            Some((*operator, conditions))
-        } else {
-            None
-        }
-    }
-    fn feature_to_css(f: &MediaFeature, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        f.to_css(dest)
-    }
     const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(MediaCondition::Unknown);
-    fn extra_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        let Self::Unknown(raw) = self else {
-            unreachable!()
-        };
-        dest.write_bytes(raw)
-    }
 
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         let feature = MediaFeature::parse(input)?;
@@ -1630,7 +1572,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
     ) -> Result<'bump, Self> {
         let (name, legacy_op) = MediaFeatureName::<FeatureId>::parse(input)?;
 
-        let operator = match input.try_parse(|i| consume_operation_or_colon(i, true)) {
+        let operator = match input.try_parse(consume_operation_or_colon) {
             Ok(operator) => operator,
             Err(_) => return Ok(QueryFeature::Boolean { name }),
         };
@@ -1684,7 +1626,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
 
         // Now we can parse the first value.
         let value = MediaFeatureValue::parse(input, name.value_type(), options)?;
-        let operator = consume_operation_or_colon(input, false)?;
+        let start_operator = consume_operation(input)?;
 
         // Skip over the feature name again.
         {
@@ -1696,9 +1638,7 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
             return Err(input.new_custom_error(css::ParserError::invalid_media_query));
         }
 
-        if let Ok(end_operator_) = input.try_parse(|i| consume_operation_or_colon(i, false)) {
-            let start_operator = operator.unwrap();
-            let end_operator = end_operator_.unwrap();
+        if let Ok(end_operator) = input.try_parse(consume_operation) {
             // Start and end operators must be matching.
             // Discriminants are bitflags (1/2/4/8/16) — see the
             // comment on `MediaFeatureComparison`.
@@ -1733,48 +1673,58 @@ impl<'bump, FeatureId: FeatureIdTrait> QueryFeature<'bump, FeatureId> {
                 end_operator,
             })
         } else {
-            let final_operator = operator.unwrap().opposite();
             Ok(QueryFeature::Range {
                 name,
-                operator: final_operator,
+                operator: start_operator.opposite(),
                 value,
             })
         }
     }
 }
 
-/// Consumes an operation or a colon, or returns an error.
-///
-/// Returns `Ok(None)`
-/// when a colon was consumed (and `allow_colon`); `Ok(Some(op))` for `<`/`>`/`=`.
+/// `Ok(None)` for a colon.
 fn consume_operation_or_colon<'bump>(
     input: &mut Parser<'_, 'bump>,
-    allow_colon: bool,
 ) -> Result<'bump, Option<MediaFeatureComparison>> {
     let location = input.current_source_location();
-    let first_delim: u32 = {
-        let loc = input.current_source_location();
-        let next_token = *input.next()?;
-        match next_token {
-            css::Token::Colon if allow_colon => return Ok(None),
-            css::Token::Delim(oper) => oper,
-            _ => return Err(loc.new_unexpected_token_error(next_token)),
-        }
+    let token = *input.next()?;
+    if matches!(token, css::Token::Colon) {
+        return Ok(None);
+    }
+    finish_operation(input, location, token).map(Some)
+}
+
+/// Consumes `<`, `<=`, `>`, `>=` or `=`, or returns an error.
+fn consume_operation<'bump>(
+    input: &mut Parser<'_, 'bump>,
+) -> Result<'bump, MediaFeatureComparison> {
+    let location = input.current_source_location();
+    let token = *input.next()?;
+    finish_operation(input, location, token)
+}
+
+fn finish_operation<'bump>(
+    input: &mut Parser<'_, 'bump>,
+    location: css::SourceLocation,
+    token: css::Token<'bump>,
+) -> Result<'bump, MediaFeatureComparison> {
+    let css::Token::Delim(first_delim) = token else {
+        return Err(location.new_unexpected_token_error(token));
     };
 
     match first_delim {
-        d if d == u32::from(b'=') => Ok(Some(MediaFeatureComparison::Equal)),
+        d if d == u32::from(b'=') => Ok(MediaFeatureComparison::Equal),
         d if d == u32::from(b'>') => {
             if input.try_parse(|i| i.expect_delim(b'=')).is_ok() {
-                return Ok(Some(MediaFeatureComparison::GreaterThanEqual));
+                return Ok(MediaFeatureComparison::GreaterThanEqual);
             }
-            Ok(Some(MediaFeatureComparison::GreaterThan))
+            Ok(MediaFeatureComparison::GreaterThan)
         }
         d if d == u32::from(b'<') => {
             if input.try_parse(|i| i.expect_delim(b'=')).is_ok() {
-                return Ok(Some(MediaFeatureComparison::LessThanEqual));
+                return Ok(MediaFeatureComparison::LessThanEqual);
             }
-            Ok(Some(MediaFeatureComparison::LessThan))
+            Ok(MediaFeatureComparison::LessThan)
         }
         _ => Err(location.new_unexpected_token_error(css::Token::Delim(first_delim))),
     }

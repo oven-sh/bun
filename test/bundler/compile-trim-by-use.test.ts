@@ -4,7 +4,7 @@ import { bunEnv, bunExe, isMacOS, isWindows } from "harness";
 import { readFileSync } from "node:fs";
 import { unsupported } from "../aot/harness/compiler";
 import { run } from "../aot/harness/run";
-import { sharedBuilds, sizeOf, type Build } from "../aot/harness/shared-builds";
+import { sharedBuilds, type Build } from "../aot/harness/shared-builds";
 import { readRemovedFeatures } from "../aot/trimmed-against-whole/removed-features";
 import {
   atLeastOnLinux,
@@ -13,6 +13,7 @@ import {
   featureOf,
   model,
   saysFeatureWasRemoved,
+  sizeLeftIn,
   withoutFeatures,
 } from "./compile-trim-features";
 
@@ -263,7 +264,7 @@ const files = {
         const kept = await trimmed(`uses-${name}.ts`);
         const forcedOut = await without(`uses-${name}.ts`, featureOf(feature.implements));
         expect(removedFrom(kept)).not.toContain(featureOf(feature.implements));
-        expect(sizeOf(forcedOut)).toBeLessThan(sizeOf(kept));
+        expect(sizeLeftIn(forcedOut.file)).toBeLessThan(sizeLeftIn(kept.file));
         expect(await started(kept)).toEqual({ stdout: feature.prints, stderr: "", exitCode: 0 });
         const failed = await started(forcedOut);
         expect({

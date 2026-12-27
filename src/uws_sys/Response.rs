@@ -23,6 +23,21 @@ use crate::{UsIoVec, us_socket_t};
 use bun_core::Fd;
 use bun_core::ip_address::IpText;
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum AddressFamily {
+    Ipv4,
+    Ipv6,
+}
+
+impl AddressFamily {
+    pub fn upper(self) -> &'static str {
+        match self {
+            Self::Ipv4 => "IPv4",
+            Self::Ipv6 => "IPv6",
+        }
+    }
+}
+
 // ─── Forward-declared opaques (cycle-break: were `bun_uws::*`, tier > 0) ───
 /// Remote socket address, with the IP address stored inline as text.
 ///
@@ -32,7 +47,7 @@ use bun_core::ip_address::IpText;
 pub struct SocketAddress {
     ip: IpText,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 impl From<SocketAddr> for SocketAddress {
@@ -40,7 +55,10 @@ impl From<SocketAddr> for SocketAddress {
         SocketAddress {
             ip: IpText::new(address.ip()),
             port: address.port().into(),
-            is_ipv6: address.is_ipv6(),
+            family: match address {
+                SocketAddr::V4(_) => AddressFamily::Ipv4,
+                SocketAddr::V6(_) => AddressFamily::Ipv6,
+            },
         }
     }
 }

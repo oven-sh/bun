@@ -1,5 +1,7 @@
 //! <https://urlpattern.spec.whatwg.org/#canon-encoding-callbacks>
 
+use core::iter;
+
 use bun_core::fmt::{ItoaBuf, itoa};
 use bun_core::{BoundedArray, EncodedSlice, String, strings};
 use bun_url::whatwg::{Parsed, URL};
@@ -135,6 +137,29 @@ fn without_suffix(value: EncodedSlice<'_>, suffix: u8) -> EncodedSlice<'_> {
     }
 }
 
+/// The query state of the URL parser, with a state override, does not end at a `#`.
+fn set_query(url: &mut Parsed, value: EncodedSlice<'_>) -> Result<(), PatternError> {
+    if !value.starts_with_ascii(b"?") && value.index_of_any(b"#").is_none() {
+        url.set_query(value);
+        return Ok(());
+    }
+    let mut rest = Some(value);
+    let pieces = iter::once(EncodedSlice::latin1(b"?")).chain(iter::from_fn(move || {
+        let value = rest.take()?;
+        let Some(index) = value.index_of_any(b"#") else {
+            return Some(value);
+        };
+        rest = Some(value.substring(index.max(1)));
+        Some(match index {
+            0 => EncodedSlice::latin1(b"%23"),
+            _ => value.substring_with_len(0, index),
+        })
+    }));
+    check_length(pieces.clone().map(|piece| piece.len).sum())?;
+    url.set_query(concat(pieces)?.to_encoded_slice());
+    Ok(())
+}
+
 /// The port state of the URL parser, with a state override. `None` if there is no digit.
 fn parse_port(value: EncodedSlice<'_>) -> Result<Option<u16>, PatternError> {
     const INVALID: PatternError =
@@ -195,7 +220,6 @@ impl Encoding {
         if value.is_empty() {
             return Ok(Text::EMPTY);
         }
-        let value = self.without_delimiter(value);
         match self {
             Self::Protocol => {
                 let url = concat_within_limit(value, EncodedSlice::latin1(b"://w/"))?;
@@ -260,7 +284,7 @@ impl Encoding {
             }
             Self::Search => {
                 let mut url = dummy_url();
-                url.set_query(value);
+                set_query(&mut url, value)?;
                 Ok(Text::PartOf(url, URL::query))
             }
             Self::Hash => {

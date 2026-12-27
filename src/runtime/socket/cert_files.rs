@@ -1,17 +1,31 @@
 //! File reads for the native CA loaders in `packages/bun-usockets/src/crypto/root_certs*.cpp`, which keep to the
 //! BoringSSL side (PEM, X509) and take bytes from here rather than opening files themselves.
 
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 
+use bun_core::ffi::FfiSlice;
 use bun_core::{CStrRef, ZBox, ZStr, env_var, strings};
 use bun_sys::O;
 
+bun_opaque::opaque_handle! {
+    /// `us_cert_file_bio`.
+    struct CertFileBio;
+    /// `lookups_t`.
+    struct CertLookups;
+}
+
 /// Receives the whole contents of one file.
-pub(crate) type OnFile = unsafe extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize);
+type OnFile<Ctx> = extern "C" fn(ctx: &Ctx, bytes: FfiSlice<'_>);
 
 /// Reads all of `path` (which may be a pipe or device) and hands it to `on_file`. Returns 0, or the errno of the
 /// failed open/read without calling `on_file`.
-pub(crate) fn read_file_for(path: &ZStr, ctx: *mut c_void, on_file: OnFile) -> c_int {
+#[unsafe(no_mangle)]
+extern "C" fn Bun__readCertificateFile(
+    path: CStrRef<'_>,
+    ctx: &CertFileBio,
+    on_file: OnFile<CertFileBio>,
+) -> c_int {
+    let path = ZStr::from_cstr(path.to_cstr());
     let file = match bun_sys::File::open(path, O::RDONLY | O::CLOEXEC, 0) {
         Ok(file) => file,
         Err(err) => return err.get_errno() as c_int,
@@ -20,26 +34,8 @@ pub(crate) fn read_file_for(path: &ZStr, ctx: *mut c_void, on_file: OnFile) -> c
     if let Err(err) = file.read_to_end_into(&mut bytes) {
         return err.get_errno() as c_int;
     }
-    hand_over(&bytes, ctx, on_file);
+    on_file(ctx, bytes.as_slice().into());
     0
-}
-
-fn hand_over(bytes: &[u8], ctx: *mut c_void, on_file: OnFile) {
-    // SAFETY: the C++ caller keeps `ctx` valid for the duration of this call.
-    unsafe { on_file(ctx, bytes.as_ptr(), bytes.len()) };
-}
-
-/// `NODE_EXTRA_CA_CERTS` and friends: one named file.
-///
-/// # Safety
-/// `ctx` must be whatever `on_file` expects.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__readCertificateFile(
-    path: CStrRef<'_>,
-    ctx: *mut c_void,
-    on_file: OnFile,
-) -> c_int {
-    read_file_for(ZStr::from_cstr(path.to_cstr()), ctx, on_file)
 }
 
 /// A pipe or FIFO reads only once, so the first loader keeps its bytes for the other. Locked across `open(2)`.
@@ -87,28 +83,22 @@ pub(crate) fn read_openssl_default_cert_file(
 }
 
 /// The file half of OpenSSL's `X509_STORE_set_default_paths`, for the default store.
-///
-/// # Safety
-/// `ctx` must be whatever `on_file` expects.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__readOpenSSLDefaultCertFile(
+extern "C" fn Bun__readOpenSSLDefaultCertFile(
     default_path: CStrRef<'_>,
-    ctx: *mut c_void,
-    on_file: OnFile,
+    ctx: &CertFileBio,
+    on_file: OnFile<CertFileBio>,
 ) {
     let default_path = ZStr::from_cstr(default_path.to_cstr());
-    read_openssl_default_cert_file(default_path, |bytes, _| hand_over(bytes, ctx, on_file));
+    read_openssl_default_cert_file(default_path, |bytes, _| on_file(ctx, bytes.into()));
 }
 
 /// The files of the directory half of OpenSSL's `X509_STORE_set_default_paths` that are named `<subject hash>.<n>`.
-///
-/// # Safety
-/// `ctx` must be whatever `on_file` expects.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__readOpenSSLDefaultCertDir(
+extern "C" fn Bun__readOpenSSLDefaultCertDir(
     default_path: CStrRef<'_>,
-    ctx: *mut c_void,
-    on_file: OnFile,
+    ctx: &CertLookups,
+    on_file: OnFile<CertLookups>,
 ) {
     let dirs = env_var::SSL_CERT_DIR::get().unwrap_or_else(|| default_path.to_cstr().to_bytes());
     let without_waiting = if cfg!(unix) { O::NONBLOCK } else { 0 };
@@ -130,7 +120,7 @@ unsafe extern "C" fn Bun__readOpenSSLDefaultCertDir(
             {
                 bytes.clear();
                 if file.read_to_end_into(&mut bytes).is_ok() {
-                    hand_over(&bytes, ctx, on_file);
+                    on_file(ctx, bytes.as_slice().into());
                 }
             }
         }

@@ -22,7 +22,7 @@ use crate::pipes::{FileType, PipeHandle};
 use crate::source::{Pipe, ReadSource};
 use crate::{EventLoopHandle, IoEvent, Owner};
 #[cfg(unix)]
-use crate::{FilePoll, FilePollFlag, PipeReadScratchGuard};
+use crate::{FilePoll, PipeReadScratchGuard, PollKind};
 #[cfg(windows)]
 use bun_ptr::OptionCellExt as _;
 use bun_ptr::{CellExt as _, RefPtr};
@@ -416,6 +416,13 @@ impl PosixBufferedReader {
         self.handle.get_fd()
     }
 
+    /// `None` once the file has been closed.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        Some(self.get_fd())
+            .filter(|fd| *fd != Fd::INVALID)
+            .and_then(|fd| sys::fstat(fd).ok())
+    }
+
     pub fn pause(&self) {
         if self.has_flag(ReaderFlags::IS_PAUSED) {
             return;
@@ -489,7 +496,7 @@ impl PosixBufferedReader {
                 .with_poll(FilePoll::enable_keeping_process_alive);
         }
 
-        match self.handle.register(FilePollFlag::Readable) {
+        match self.handle.register(PollKind::Readable) {
             sys::Result::Err(err) => ReadResult::Err(err),
             sys::Result::Ok(()) => ReadResult::Pending,
         }
@@ -991,6 +998,11 @@ impl WindowsBufferedReader {
 
     pub fn has_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// `None` if this reads no file on a disk.
+    pub fn stat(&self) -> Option<sys::Stat> {
+        self.with_source(ReadSource::stat)?
     }
 
     /// Both keep their owner.

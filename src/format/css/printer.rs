@@ -12,8 +12,9 @@ use super::parse::{Context, CssNode, Params, Parsed, Value};
 use super::postcss::{Kind, Node, NodeId, Tree};
 use super::selector_parser::{Namespace, SelectorId, SelectorKind, Selectors};
 use super::sink::Sink;
-use super::value_parser::{Before, ValueId, ValueKind, ValueRef, Values};
+use super::value_parser::{Before, HashPrefix, ValueId, ValueKind, ValueRef, Values};
 use crate::FormatError;
+use crate::options::{Flavor, QuoteStyle};
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::{self, has_newline_backwards, is_next_line_empty};
 use std::borrow::Cow;
@@ -100,11 +101,11 @@ impl<'s, 'a> Statement<'s, 'a> {
 
 pub(crate) struct Printer<'a, 'o> {
     pub(crate) context: Context<'a>,
-    pub(crate) single_quote: bool,
+    pub(crate) quote_style: QuoteStyle,
     /// `trailingComma` is `"es5"` or `"all"`.
     pub(crate) trailing_comma: bool,
     /// Part of the memo key, so output cached for one flavor is never reused for the other.
-    pub(crate) is_oxfmt: bool,
+    pub(crate) flavor: Flavor,
     /// Prettier's `__isHTMLStyleAttribute`: the declarations go on one line if they fit. It isn't part of the memo key
     /// because it requires `Sink::to_document()`, which never caches.
     pub(crate) is_html_style_attribute: bool,
@@ -348,6 +349,13 @@ fn normalize_bang(text: &[u8], word: &[u8], allows_space: bool) -> Vec<u8> {
     text.to_vec()
 }
 
+/// The line break after the `{` and before the `}` of a block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockLine {
+    Soft,
+    Hard,
+}
+
 impl<'a> Printer<'a, '_> {
     pub(crate) fn syntax(&self) -> Syntax {
         self.context.syntax
@@ -430,14 +438,15 @@ impl<'a> Printer<'a, '_> {
         if matches!(parent.value, Value::Rule(_)) || !self.context.is_original_text {
             return None;
         }
+        let new_line = self.sink.literal_new_line()?;
         let (selectors, values) = Default::default();
         let statement = Statement::new(scope, &selectors, &values);
         let flags = [
             self.syntax() == Syntax::Less,
             self.syntax() == Syntax::Scss,
-            self.single_quote,
+            self.quote_style == QuoteStyle::Single,
             self.trailing_comma,
-            self.is_oxfmt,
+            self.flavor == Flavor::Oxfmt,
             statement.inside_icss_rule(),
             parent.kind == Kind::AtRule && parent.variable,
             statement
@@ -450,7 +459,7 @@ impl<'a> Printer<'a, '_> {
             .fold(0, |flags, &flag| flags << 1 | u32::from(flag));
         Some(
             self.memo
-                .context(flags, statement.at_rule.map_or(b"", |it| it.name)),
+                .context(flags, new_line, statement.at_rule.map_or(b"", |it| it.name)),
         )
     }
 
@@ -569,7 +578,7 @@ impl<'a> Printer<'a, '_> {
                     while id != end {
                         let raw = &tree.nodes[id as usize];
                         // oxfmt ignores a trailing `//` comment when it measures whether the line fits.
-                        let is_line_suffix = printer.is_oxfmt
+                        let is_line_suffix = printer.flavor == Flavor::Oxfmt
                             && id != first
                             && raw.kind == Kind::Comment
                             && (raw.inline || raw.raw_inline)
@@ -640,7 +649,7 @@ impl<'a> Printer<'a, '_> {
             it.kind == Kind::Comment
                 && match bun_core::strings::trim_js_whitespace(self.context.of(it.text)) {
                     b"prettier-ignore" => true,
-                    b"oxfmt-ignore" => self.is_oxfmt,
+                    b"oxfmt-ignore" => self.flavor == Flavor::Oxfmt,
                     _ => false,
                 }
         }) {
@@ -700,13 +709,12 @@ impl<'a> Printer<'a, '_> {
         &mut self,
         scope: &Scope<'_, 'a>,
         block: &Node,
-        is_hard_line: bool,
+        block_line: BlockLine,
         parsed: &mut Parsed,
     ) {
-        let line = if is_hard_line {
-            Sink::hard_line
-        } else {
-            Sink::soft_line
+        let line = match block_line {
+            BlockLine::Hard => Sink::hard_line,
+            BlockLine::Soft => Sink::soft_line,
         };
         if block.first_child != 0 {
             self.sink.start_indent();
@@ -732,7 +740,9 @@ impl<'a> Printer<'a, '_> {
                 && bun_core::strings::index_of_char_pos(value, b':', 2).is_some()
         });
         self.unit(false, |printer| {
-            if printer.is_oxfmt && has_placeholder_in_first_selector(&node.raw_selector) {
+            if printer.flavor == Flavor::Oxfmt
+                && has_placeholder_in_first_selector(&node.raw_selector)
+            {
                 printer.print_lines_of_selector(&node.raw_selector);
             } else if let Some(selector) = node.selector {
                 printer.print_selector(statement, selector, None, None);
@@ -751,7 +761,7 @@ impl<'a> Printer<'a, '_> {
             }
             printer.sink.token("{");
         });
-        self.print_block(scope, raw, true, parsed);
+        self.print_block(scope, raw, BlockLine::Hard, parsed);
         if is_detached_ruleset {
             self.sink.token(";");
         }
@@ -791,7 +801,7 @@ impl<'a> Printer<'a, '_> {
                 printer.print_block(
                     &scope,
                     &tree.nodes[tree.nodes[0].first_child as usize],
-                    true,
+                    BlockLine::Hard,
                     parsed,
                 );
                 if is_on_its_own_line {
@@ -808,7 +818,7 @@ impl<'a> Printer<'a, '_> {
                 Value::None | Value::Rule(_) => {}
                 Value::Text(value) => printer.sink.text(value),
                 Value::Parsed(_)
-                    if printer.is_oxfmt
+                    if printer.flavor == Flavor::Oxfmt
                         && node.prop.starts_with(b"--")
                         // The raw text includes `!default` and `!global`, which are also printed after the value.
                         && !(node.scss_default || node.scss_global)
@@ -830,7 +840,7 @@ impl<'a> Printer<'a, '_> {
                         printer.sink.end_without_lines();
                     }
                     // `$a: 1,` is a one-item list in SCSS, and oxfmt keeps the comma.
-                    if printer.is_oxfmt
+                    if printer.flavor == Flavor::Oxfmt
                         && node.prop.starts_with(b"$")
                         && bun_core::strings::trim_js_whitespace_end(printer.context.of(raw.value))
                             .ends_with(b",")
@@ -859,7 +869,7 @@ impl<'a> Printer<'a, '_> {
             false => write(self),
             true => {
                 self.unit(false, write);
-                self.print_block(scope, raw, false, parsed);
+                self.print_block(scope, raw, BlockLine::Soft, parsed);
             }
         }
     }
@@ -951,7 +961,7 @@ impl<'a> Printer<'a, '_> {
 
         // `path.call(() => shouldBreakList(path), "value", "group", "group")`
         let should_break_top_level_list = matches!(node.value, Value::Parsed(value)
-            if top_level_group(statement.values, value).is_some_and(|group| is_list_with_comma_group(statement.values, group, self.is_oxfmt)))
+            if top_level_group(statement.values, value).is_some_and(|group| is_list_with_comma_group(statement.values, group, self.flavor == Flavor::Oxfmt)))
             && !node.prop.starts_with(b"--");
         let is_on_its_own_line = !is_colon
             && last_line_has_inline_comment(trimmed_between)
@@ -969,13 +979,13 @@ impl<'a> Printer<'a, '_> {
         let node = scope.node;
         // `!default /* comment */ ;`: oxfmt trims the whitespace before the `;`. Prettier prints the text from
         // `postcss` as is.
-        let is_oxfmt = self.is_oxfmt;
+        let flavor = self.flavor;
         let mut bang =
             |raw: Option<&[u8]>, is_set: bool, word: &'static str, allows_space: bool| match raw {
                 Some(raw) => self.sink.text(&normalize_bang(
-                    match is_oxfmt {
-                        true => bun_core::strings::trim_js_whitespace_end(raw),
-                        false => raw,
+                    match flavor {
+                        Flavor::Oxfmt => bun_core::strings::trim_js_whitespace_end(raw),
+                        Flavor::Prettier => raw,
                     },
                     word.as_bytes(),
                     allows_space,
@@ -1015,7 +1025,7 @@ impl<'a> Printer<'a, '_> {
             ));
         }
         // oxfmt always treats it as a separate statement.
-        (self.is_oxfmt || parent.is_some_and(|parent| !parent.semicolon))
+        (self.flavor == Flavor::Oxfmt || parent.is_some_and(|parent| !parent.semicolon))
             && scope
                 .node
                 .end
@@ -1032,7 +1042,7 @@ impl<'a> Printer<'a, '_> {
         self.unit(false, |printer| {
             printer.print_at_rule_up_to_block(statement)
         });
-        self.print_block(scope, raw, false, parsed);
+        self.print_block(scope, raw, BlockLine::Soft, parsed);
         if self.syntax() == Syntax::Less && scope.node.variable {
             let semicolon = self.semicolon_of_at_rule(scope);
             self.sink.token(semicolon);
@@ -1123,25 +1133,25 @@ impl<'a> Printer<'a, '_> {
                 // oxfmt normalizes the quotes in a `@keyframes` name and in `@error` and `@warn` messages like
                 // everywhere else.
                 Params::Text(params) | Params::Unknown(params)
-                    if self.is_oxfmt
+                    if self.flavor == Flavor::Oxfmt
                         && (statement.is_in_keyframes()
                             || matches!(node.name, b"error" | b"warn")) =>
                 {
-                    self.sink.text(&adjust_strings(params, self.single_quote));
+                    self.sink.text(&adjust_strings(params, self.quote_style));
                 }
                 // `${a}-b > c,⏎ .d {` is a rule whose selectors start with a `${}`.
                 Params::Text(params) | Params::Unknown(params)
-                    if self.is_oxfmt && is_placeholder && node.has_block =>
+                    if self.flavor == Flavor::Oxfmt && is_placeholder && node.has_block =>
                 {
                     self.print_lines_of_selector(params);
                 }
                 // `prettier-plugin-tailwindcss` makes Prettier parse these params like the params of `@import`.
                 Params::Text(params) | Params::Unknown(params)
-                    if !self.is_oxfmt
+                    if self.flavor == Flavor::Prettier
                         && self.tailwind.is_some()
                         && matches!(node.name, b"plugin" | b"config" | b"source") =>
                 {
-                    self.sink.text(&adjust_strings(params, self.single_quote));
+                    self.sink.text(&adjust_strings(params, self.quote_style));
                 }
                 Params::Text(params) | Params::Unknown(params) => {
                     let is_sorted = node.name == b"apply" && !node.has_block;
@@ -1160,6 +1170,13 @@ impl<'a> Printer<'a, '_> {
         if let Some(selector) = node.selector {
             self.sink.start_indent();
             self.sink.token(" ");
+            // Prettier prints `@custom-selector :--a :is(b));` without the `:--a`.
+            if let Some(name) = &node.custom_selector
+                && statement.selectors.node(selector).kind == SelectorKind::Unknown
+            {
+                self.sink.text(name);
+                self.sink.token(" ");
+            }
             self.print_selector(statement, selector, None, None);
             self.sink.end_indent();
         }
@@ -1244,7 +1261,7 @@ impl<'a> Printer<'a, '_> {
     ) -> Option<&'s CssNode<'a>> {
         statement
             .at_rule
-            .filter(|_| !self.is_oxfmt || statement.node().kind == Kind::AtRule)
+            .filter(|_| self.flavor == Flavor::Prettier || statement.node().kind == Kind::AtRule)
     }
 
     /// `isSCSSControlDirectiveNode`
@@ -1287,23 +1304,24 @@ impl<'a> Printer<'a, '_> {
                 }
             }
             MediaKind::Type | MediaKind::Value => {
-                let is_expression =
-                    node.kind == MediaKind::Value && self.is_oxfmt && self.syntax() == Syntax::Scss;
+                let is_expression = node.kind == MediaKind::Value
+                    && self.flavor == Flavor::Oxfmt
+                    && self.syntax() == Syntax::Scss;
                 let value = match is_expression {
                     true => with_spaces_around_operators(node.value),
                     false => Cow::Borrowed(node.value),
                 };
                 self.sink
-                    .text(&adjust_numbers(&adjust_strings(&value, self.single_quote)));
+                    .text(&adjust_numbers(&adjust_strings(&value, self.quote_style)));
             }
             MediaKind::FeatureExpression => match &node.nodes {
                 None => self.sink.text(node.value),
-                Some(_) if self.is_oxfmt && is_range_or_condition(node.value) => {
+                Some(_) if self.flavor == Flavor::Oxfmt && is_range_or_condition(node.value) => {
                     let text = with_spaces_in_media_feature(node.value);
                     self.sink
                         .text(&adjust_numbers(&maybe_to_lower_case(&adjust_strings(
                             &text,
-                            self.single_quote,
+                            self.quote_style,
                         ))));
                 }
                 Some(children) => {
@@ -1331,7 +1349,7 @@ impl<'a> Printer<'a, '_> {
                 }
                 self.sink.text(&maybe_to_lower_case(&adjust_strings(
                     &value,
-                    self.single_quote,
+                    self.quote_style,
                 )));
             }
             MediaKind::Colon => {
@@ -1340,7 +1358,7 @@ impl<'a> Printer<'a, '_> {
             }
             MediaKind::Keyword => self
                 .sink
-                .text(&adjust_strings(node.value, self.single_quote)),
+                .text(&adjust_strings(node.value, self.quote_style)),
             MediaKind::Url => {
                 // `.replaceAll(/^url\(\s+/gi, "url(").replaceAll(/\s+\)$/g, ")")`
                 let mut value = node.value.to_vec();
@@ -1359,7 +1377,7 @@ impl<'a> Printer<'a, '_> {
                 {
                     value = [bun_core::strings::trim_js_whitespace_end(rest), b")"].concat();
                 }
-                self.sink.text(&adjust_strings(&value, self.single_quote));
+                self.sink.text(&adjust_strings(&value, self.quote_style));
             }
             MediaKind::Unknown => self.sink.text(node.value),
         }
@@ -1390,7 +1408,7 @@ impl<'a> Printer<'a, '_> {
         let selectors = statement.selectors;
         let node = selectors.node(id);
         let value = selectors.text(node.value);
-        let single_quote = self.single_quote;
+        let quote_style = self.quote_style;
         match node.kind {
             SelectorKind::Root | SelectorKind::Pseudo if !self.context.stack.has_room() => {}
             SelectorKind::Root => {
@@ -1441,7 +1459,7 @@ impl<'a> Printer<'a, '_> {
                 self.sink.end_group();
             }
             SelectorKind::Comment | SelectorKind::Nesting => self.sink.text(value),
-            SelectorKind::String => self.sink.text(&adjust_strings(value, single_quote)),
+            SelectorKind::String => self.sink.text(&adjust_strings(value, quote_style)),
             SelectorKind::Tag => {
                 self.print_namespace(selectors, node.namespace);
                 if previous.is_some_and(|it| selectors.node(it).kind == SelectorKind::Nesting) {
@@ -1462,7 +1480,7 @@ impl<'a> Printer<'a, '_> {
                 .text(selectors.text((node.value.0.saturating_sub(1), node.value.1))),
             // oxfmt treats `.50%` in `@keyframes` as a number.
             SelectorKind::Class
-                if self.is_oxfmt
+                if self.flavor == Flavor::Oxfmt
                     && previous.is_none()
                     && value.first().is_some_and(u8::is_ascii_digit)
                     && statement.is_in_keyframes() =>
@@ -1471,7 +1489,7 @@ impl<'a> Printer<'a, '_> {
                 self.sink.text(&adjust_numbers(number));
             }
             SelectorKind::Class => {
-                match (adjust_strings(value, single_quote), adjust_numbers(value)) {
+                match (adjust_strings(value, quote_style), adjust_numbers(value)) {
                     // Include the `.` before it.
                     (Cow::Borrowed(_), Cow::Borrowed(_)) => self
                         .sink
@@ -1499,10 +1517,10 @@ impl<'a> Printer<'a, '_> {
                     if len < value.len() && ends_with_unescaped_backslash(&value[..len]) {
                         len += 1;
                     }
-                    let adjusted = adjust_strings(&value[..len], single_quote);
+                    let adjusted = adjust_strings(&value[..len], quote_style);
                     // `replaceEndOfLine(.., literallineWithoutBreakParent)`
                     for (index, line) in bun_core::strings::split(
-                        &quote_attribute_value(adjusted, single_quote),
+                        &quote_attribute_value(adjusted, quote_style),
                         b"\n",
                     )
                     .enumerate()
@@ -1562,7 +1580,7 @@ impl<'a> Printer<'a, '_> {
                     self.sink.line();
                 }
                 let adjusted =
-                    adjust_strings(bun_core::strings::trim_js_whitespace(value), single_quote);
+                    adjust_strings(bun_core::strings::trim_js_whitespace(value), quote_style);
                 let adjusted = adjust_numbers(&adjusted);
                 match adjusted.is_empty() {
                     true => self.sink.line(),
@@ -1609,7 +1627,7 @@ impl<'a> Printer<'a, '_> {
             let value = maybe_to_lower_case(value);
             return self
                 .sink
-                .text(&adjust_numbers(&adjust_strings(&value, self.single_quote)));
+                .text(&adjust_numbers(&adjust_strings(&value, self.quote_style)));
         }
         let values = statement.values;
         // Inside the parentheses of `selector()`.
@@ -1686,7 +1704,7 @@ impl<'a> Printer<'a, '_> {
             | ValueKind::CommaGroup
             | ValueKind::ParenGroup
             | ValueKind::Func
-            | ValueKind::Selector
+            | ValueKind::Selector(_)
                 if !self.context.stack.has_room() => {}
             ValueKind::Root | ValueKind::Value => self.print_child_value(statement, id, node.group),
             ValueKind::Comment => {
@@ -1745,7 +1763,7 @@ impl<'a> Printer<'a, '_> {
                 let is_wide_keyword = ["initial", "inherit", "unset", "revert"]
                     .iter()
                     .any(|it| value.eq_ignore_ascii_case(it.as_bytes()));
-                match ((node.is_color && node.is_hex) || is_wide_keyword)
+                match (node.hash == HashPrefix::Color || is_wide_keyword)
                     && !statement.is_custom_property()
                 {
                     true => self.sink.text(&to_lower_case(value)),
@@ -1768,7 +1786,7 @@ impl<'a> Printer<'a, '_> {
             // `@import "a" source('b')`: oxfmt only normalizes quotes inside `url()`. A string in any other function
             // keeps its quotes.
             ValueKind::String
-                if self.is_oxfmt
+                if self.flavor == Flavor::Oxfmt
                     && statement.inside_at_rule(&[b"import"])
                     && self
                         .value_function(values)
@@ -1781,14 +1799,16 @@ impl<'a> Printer<'a, '_> {
             }
             ValueKind::String => {
                 self.scratch.clear();
-                print_string(values.raw_string(id), self.single_quote, &mut self.scratch);
+                print_string(values.raw_string(id), self.quote_style, &mut self.scratch);
                 self.sink.text(&self.scratch);
             }
             ValueKind::AtWord => {
                 self.sink.token("@");
                 // oxfmt prints `@a!important` as `@a !important`.
                 match value.len().checked_sub(b"!important".len()).filter(|&at| {
-                    self.is_oxfmt && at > 0 && value[at..].eq_ignore_ascii_case(b"!important")
+                    self.flavor == Flavor::Oxfmt
+                        && at > 0
+                        && value[at..].eq_ignore_ascii_case(b"!important")
                 }) {
                     Some(at) => {
                         self.sink.text(&value[..at]);
@@ -1797,7 +1817,7 @@ impl<'a> Printer<'a, '_> {
                     None => self.sink.text(value),
                 }
             }
-            ValueKind::Selector => self.print_selector(statement, node.selector, None, None),
+            ValueKind::Selector(selector) => self.print_selector(statement, selector, None, None),
         }
     }
 

@@ -367,6 +367,24 @@ struct Fields {
     gregorian_date: grego::Fields,
 }
 
+#[derive(Clone, Copy)]
+enum LastSet {
+    /// The fields must be computed before one of them is set.
+    Time,
+    Field,
+}
+
+// ICU4C: calendar.h, fIsTimeSet, fAreFieldsSet and fAreFieldsVirtuallySet
+#[derive(Clone, Copy)]
+enum State {
+    /// `time` must be computed from the fields.
+    Untimed,
+    /// The fields must be computed from `time`.
+    Timed(LastSet),
+    /// The fields were computed from `time`.
+    Complete(LastSet),
+}
+
 /// Cloning does not allocate.
 #[derive(Clone)]
 pub(crate) struct Calendar {
@@ -378,11 +396,7 @@ pub(crate) struct Calendar {
     pub(crate) cutover: gregocal::Cutover,
     calendar_type: CalendarType,
     next_stamp: i8,
-    is_time_set: bool,
-    /// The fields were computed from `time`. Implies `is_time_set`.
-    are_fields_set: bool,
-    /// The time was set last. The fields must be computed before one of them is set.
-    are_fields_virtually_set: bool,
+    state: State,
 }
 
 /// A calendar to which C has a pointer. `const` functions compute on a copy and publish it, so threads can share it.
@@ -397,7 +411,7 @@ impl SharedCalendar {
     #[inline]
     pub(crate) fn timed(&self) -> Result<&Calendar, UErrorCode> {
         let newest = &**self;
-        if newest.is_time_set {
+        if newest.is_time_set() {
             Ok(newest)
         } else {
             publish(newest, |copy| copy.time().map(drop), &self.timed)
@@ -408,7 +422,7 @@ impl SharedCalendar {
     #[inline]
     pub(crate) fn completed(&self) -> Result<&Calendar, UErrorCode> {
         let newest = &**self;
-        if newest.are_fields_set {
+        if let State::Complete(_) = newest.state {
             Ok(newest)
         } else {
             publish(newest, Calendar::complete, &self.complete)
@@ -419,7 +433,7 @@ impl SharedCalendar {
     pub(crate) fn get(&self, field: Field) -> Result<i32, UErrorCode> {
         let newest = &**self;
         let is_offset = matches!(field, Field::ZoneOffset | Field::DstOffset);
-        if is_offset && newest.is_time_set && newest.calendar_type == Gregorian {
+        if is_offset && newest.is_time_set() && newest.calendar_type == Gregorian {
             let offsets = newest.time_zone()?.get_offset(newest.time, false)?;
             return Ok(if let Field::ZoneOffset = field {
                 offsets.raw_offset
@@ -666,7 +680,7 @@ impl Calendar {
         work.cutover = gregocal::Cutover::PAPAL;
         work.set_time(date)?;
         self.cutover = gregocal::Cutover::new(date, work.get(Field::ExtendedYear)?);
-        self.are_fields_set = false;
+        self.outdate_fields();
         Ok(())
     }
 }
@@ -683,9 +697,7 @@ impl Calendar {
             next_stamp: MINIMUM_USER_STAMP,
             time: uprv_get_utc_time(),
             zone: zone.map(try_shared).transpose()?,
-            is_time_set: true,
-            are_fields_set: false,
-            are_fields_virtually_set: true,
+            state: State::Timed(LastSet::Time),
             week: data.week,
             cutover: gregocal::Cutover::PAPAL,
         })
@@ -696,10 +708,15 @@ impl Calendar {
     }
 
     #[inline]
+    fn is_time_set(&self) -> bool {
+        matches!(self.state, State::Timed(_) | State::Complete(_))
+    }
+
+    #[inline]
     fn time(&mut self) -> Result<UDate, UErrorCode> {
-        if !self.is_time_set {
+        if !self.is_time_set() {
             self.time = self.compute_time()?;
-            self.is_time_set = true;
+            self.state = State::Timed(LastSet::Field);
         }
         Ok(self.time)
     }
@@ -710,8 +727,7 @@ impl Calendar {
         }
         self.clear();
         self.time = millis.clamp(MIN_MILLIS, MAX_MILLIS);
-        self.is_time_set = true;
-        self.are_fields_virtually_set = true;
+        self.state = State::Timed(LastSet::Time);
         Ok(())
     }
 
@@ -722,12 +738,10 @@ impl Calendar {
     }
 
     pub(crate) fn set(&mut self, field: Field, value: i32) {
-        if self.are_fields_virtually_set && !self.are_fields_set {
+        if let State::Timed(LastSet::Time) = self.state {
             _ = self.compute_fields();
         }
-        self.is_time_set = false;
-        self.are_fields_set = false;
-        self.are_fields_virtually_set = false;
+        self.state = State::Untimed;
         self.set_field(field, value);
         debug_assert!(self.next_stamp < i8::MAX);
         self.set_stamp(field, self.next_stamp);
@@ -738,30 +752,39 @@ impl Calendar {
         self.fields.values = [0; FIELD_COUNT];
         self.fields.stamps = [UNSET; FIELD_COUNT];
         self.next_stamp = MINIMUM_USER_STAMP;
-        self.is_time_set = false;
-        self.are_fields_set = false;
-        self.are_fields_virtually_set = false;
+        self.state = State::Untimed;
     }
 
     #[inline]
     pub(crate) fn complete(&mut self) -> Result<(), UErrorCode> {
-        if !self.are_fields_set {
-            self.time()?;
-            self.compute_fields()?;
-            self.are_fields_set = true;
-        }
+        let last_set = match self.state {
+            State::Untimed => {
+                self.time()?;
+                LastSet::Field
+            }
+            State::Timed(last_set) => last_set,
+            State::Complete(_) => return Ok(()),
+        };
+        self.compute_fields()?;
+        self.state = State::Complete(last_set);
         Ok(())
+    }
+
+    fn outdate_fields(&mut self) {
+        if let State::Complete(last_set) = self.state {
+            self.state = State::Timed(last_set);
+        }
     }
 
     pub(crate) fn set_time_zone(&mut self, zone: TimeZone) -> Result<(), UErrorCode> {
         self.zone = Some(try_shared(zone)?);
-        self.are_fields_set = false;
+        self.outdate_fields();
         Ok(())
     }
 
     pub(crate) fn share_time_zone_of(&mut self, other: &Calendar) {
         self.zone = other.zone.as_ref().map(Arc::clone);
-        self.are_fields_set = false;
+        self.outdate_fields();
     }
 
     #[inline]

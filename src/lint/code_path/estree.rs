@@ -27,7 +27,7 @@
 //! ESLint visits twice.
 
 use super::analyzer::Builder;
-use super::state::{ChoiceKind, Cx, LoopKind, State};
+use super::state::{ChoiceKind, Cx, Logical, LoopKind, State};
 use super::{Event, Store};
 use crate::ast::{File, Node};
 use crate::estree::{Field, NodeType, VNode, Value};
@@ -85,11 +85,11 @@ fn boolean_value_if_simple_constant(node: VNode) -> Option<bool> {
 }
 
 /// The choice context for `&&`, `||`, `??` and their assignment forms.
-fn choice_kind(node: VNode) -> Option<ChoiceKind> {
+fn choice_kind(node: VNode) -> Option<Logical> {
     match node.field(Field::Operator) {
-        Value::Str(b"&&" | b"&&=") => Some(ChoiceKind::And),
-        Value::Str(b"||" | b"||=") => Some(ChoiceKind::Or),
-        Value::Str(b"??" | b"??=") => Some(ChoiceKind::Nullish),
+        Value::Str(b"&&" | b"&&=") => Some(Logical::And),
+        Value::Str(b"||" | b"||=") => Some(Logical::Or),
+        Value::Str(b"??" | b"??=") => Some(Logical::Nullish),
         _ => None,
     }
 }
@@ -387,9 +387,12 @@ impl<'a> Walker<'_, '_, 'a> {
             _ if is_function(node_type) => self.start_code_path(id, Origin::Function),
             NodeType::StaticBlock => self.start_code_path(id, Origin::ClassStaticBlock),
             NodeType::LogicalExpression | NodeType::AssignmentExpression => {
-                if let Some(kind) = choice_kind(node) {
-                    let is_forking = self.is_forking_by_true_or_false(id);
-                    self.with_state(id, |state, _| state.push_choice_context(kind, is_forking));
+                if let Some(operator) = choice_kind(node) {
+                    let kind = ChoiceKind::Logical {
+                        operator,
+                        is_forking_as_result: self.is_forking_by_true_or_false(id),
+                    };
+                    self.with_state(id, |state, _| state.push_choice_context(kind));
                 }
             }
             NodeType::SwitchStatement => {
@@ -424,7 +427,7 @@ impl<'a> Walker<'_, '_, 'a> {
                     }
                 }
                 NodeType::ConditionalExpression | NodeType::IfStatement => {
-                    state.push_choice_context(ChoiceKind::Test, false);
+                    state.push_choice_context(ChoiceKind::Test);
                 }
                 NodeType::TryStatement => state.push_try_context(has_node(node, Field::Finalizer)),
                 NodeType::LabeledStatement => {

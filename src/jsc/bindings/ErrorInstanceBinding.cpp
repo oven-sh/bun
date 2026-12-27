@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/ErrorInstance.h>
 #include <JavaScriptCore/JSCInlines.h>
 
@@ -14,6 +15,7 @@ extern "C" void JSC__ErrorInstance__materialize(ErrorInstance* error, JSGlobalOb
 extern "C" void JSC__JSObject__addErrorInfo(JSObject* object, JSGlobalObject* globalObject)
 {
     RELEASE_ASSERT(object->type() != WebAssemblyGCObjectType);
+    DeferGC deferGC(globalObject->vm());
     addErrorInfo(globalObject, object, true);
 }
 

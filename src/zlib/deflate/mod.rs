@@ -5,7 +5,9 @@ mod stored;
 
 use bun_core::round_trip::{Failure, RoundTrip, Written};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
-use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
+use bun_deflate::encoder::{
+    AllowedCodes, Block, Effort, InputEnd, Method, Parser, Scratch, Window,
+};
 use bun_deflate::gzip;
 use bun_highway::adler32;
 use core::mem::take;
@@ -67,6 +69,17 @@ pub enum Strategy {
     Rle,
     /// No dynamic blocks.
     Fixed,
+}
+
+impl Strategy {
+    fn allowed_codes(self) -> AllowedCodes {
+        match self {
+            Self::Fixed => AllowedCodes::Fixed,
+            Self::Default | Self::Filtered | Self::HuffmanOnly | Self::Rle => {
+                AllowedCodes::FixedOrDynamic
+            }
+        }
+    }
 }
 
 impl TryFrom<i32> for Strategy {
@@ -548,11 +561,15 @@ impl Deflater {
                 self.window.drop_what_is_too_far();
             }
             let wanted = Parser::wanted(&self.window);
-            let has_enough = wanted <= io.input.len();
+            let input_end = if wanted <= io.input.len() {
+                InputEnd::Ahead
+            } else {
+                InputEnd::Reached
+            };
             if !io.input.is_empty() {
                 self.read_into_window(io, wanted);
             }
-            if !has_enough && flush == Flush::None {
+            if input_end == InputEnd::Reached && flush == Flush::None {
                 return Ok(Progress::NeedsMore);
             }
             let start = self.window.position;
@@ -560,10 +577,10 @@ impl Deflater {
                 return Ok(self.flush_rest(io, flush, scratch));
             }
             if self.block.has_room(self.window.lookahead()) {
-                let is_fixed = self.strategy == Strategy::Fixed;
+                let codes = self.strategy.allowed_codes();
                 let (window, block) = (&mut self.window, &mut self.block);
                 (self.parser)
-                    .parse(method, window, !has_enough, is_fixed, scratch, block)
+                    .parse(method, window, input_end, codes, scratch, block)
                     .ok_or(Error::Internal)?;
                 if !self.block.has_ended() {
                     continue;
@@ -621,10 +638,13 @@ impl Deflater {
     }
 
     /// If the block ends there.
-    fn has_fixed_codes(&self, end: u32) -> bool {
-        self.strategy == Strategy::Fixed
-            || method(self.level, self.strategy)
-                .is_some_and(|it| self.parser.has_no_time_for_codes(it, &self.window, end))
+    fn allowed_codes(&self, end: u32) -> AllowedCodes {
+        match method(self.level, self.strategy) {
+            Some(it) if self.parser.has_no_time_for_codes(it, &self.window, end) => {
+                AllowedCodes::Fixed
+            }
+            _ => self.strategy.allowed_codes(),
+        }
     }
 
     /// In whichever way is shortest. It covers the window up to `end`. Returns whether there is room left.
@@ -637,7 +657,7 @@ impl Deflater {
     ) -> bool {
         let mut is_open = true;
         while take(&mut is_open) {
-            let plan = self.block.plan(self.has_fixed_codes(end), scratch);
+            let plan = self.block.plan(self.allowed_codes(end), scratch);
             let len = plan.bits.div_ceil(8) as usize;
             match self.window.block(end) {
                 Some(source) if source.len() + 4 < len && source.len() <= MAX_STORED_LEN => {

@@ -61,6 +61,7 @@ export function sayOnce(line: string) {
 
 export type Measured = {
   instructions?: number;
+  processorMicroseconds?: number;
   /** On Linux never less than the most that this process has had resident: see `measureCommandWithMemory` of ./measure-check.ts. */
   peakBytes: number;
   stdout: string;
@@ -79,7 +80,12 @@ function fileOf(path: string) {
   const stats = statSync(path, { throwIfNoEntry: false });
   return stats ? `${stats.dev}:${stats.ino}:${stats.mtimeMs}` : path;
 }
-async function runOnceUnmeasured(cwd: string, cmd: string[], timeout: number, env: Record<string, string | undefined>) {
+export async function runOnceUnmeasured(
+  cwd: string,
+  cmd: string[],
+  timeout: number,
+  env: Record<string, string | undefined>,
+) {
   const file = fileOf(cmd[0]);
   if (filesThatHaveRun.has(file)) return;
   filesThatHaveRun.add(file);
@@ -120,14 +126,17 @@ export async function measureHere(
   });
   // Several commands are measured at once. On Linux the shell becomes the command, so the child is what holds the memory.
   using held = endAtMemoryLimit(child);
-  const readInstructions = isDarwin || isWindows ? undefined : openInstructionCounter(child.pid);
-  child.stdin.write("\n");
+  const waitsForLine = !isDarwin && !isWindows;
+  const readInstructions = waitsForLine ? openInstructionCounter(child.pid) : undefined;
+  // Any other child can be gone by now.
+  if (waitsForLine) child.stdin.write("\n");
   child.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
   return {
     instructions: isDarwin
       ? Number(/(\d+)\s+instructions retired/.exec(stderr)?.[1]) || undefined
       : readInstructions?.(),
+    processorMicroseconds: Number(child.resourceUsage()!.cpuTime.total),
     peakBytes: isDarwin ? Number(/(\d+)\s+maximum resident set size/.exec(stderr)?.[1]) : child.resourceUsage()!.maxRSS,
     stdout,
     stderr,

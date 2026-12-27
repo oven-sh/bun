@@ -24,11 +24,10 @@ use crate::generated_bindgen::message_port::{
     BroadcastChannelForInspect, js_BroadcastChannel as js,
 };
 use crate::js_object::Inherited;
-use crate::js_ref::JsCellRefExt as _;
 use crate::virtual_machine::VirtualMachine;
 use crate::vm_handle::VmBound;
 use crate::{
-    DOMExceptionCode, JSGlobalObject, JSString, JsCell, JsRef, JsResult, Stopped, StringBuilder,
+    DOMExceptionCode, JSGlobalObject, JSString, JsRef, JsResult, Stopped, StringBuilder,
     WeakDomContext,
 };
 
@@ -162,7 +161,7 @@ impl BroadcastTask {
 pub struct BroadcastChannel {
     context: OwnerContext,
     /// Strong while it is open and has a listener for `message`.
-    pub(crate) this_value: JsCell<JsRef>,
+    pub(crate) this_value: JsRef,
     membership: Membership,
     is_closed: Cell<bool>,
     keep_alive: EventLoopKeepAlive,
@@ -201,7 +200,8 @@ impl BroadcastChannel {
         mut message: Arc<Message>,
     ) -> core::result::Result<(), Stopped> {
         let object = self.this_value.try_get();
-        let Some(object) = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper()) else {
+        let object = object.and_then(|it| JsLocal::new(&cx.heap, it).as_wrapper());
+        let Some(object): Option<Object<'_>> = object else {
             return Ok(());
         };
         let data = match Arc::get_mut(&mut message) {
@@ -210,14 +210,15 @@ impl BroadcastChannel {
         };
         drop(message);
         let event = event_for(cx, data)?;
-        EventTarget::fire(object, cx, event)
+        let stores = js::async_context(object, &cx.heap);
+        cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))
     }
 
     pub(crate) fn do_close(&self) {
         if !self.is_closed.replace(true) {
             self.membership.leave();
             self.keep_alive.set_active(false);
-            self.this_value.release_object();
+            self.this_value.downgrade();
         }
     }
 }
@@ -251,7 +252,7 @@ impl BroadcastChannel {
         let (context, characters) = (WeakDomContext::current(heap), name.resolve(heap)?);
         let channel = context.create_active_object(|this, context| Self {
             context,
-            this_value: JsCell::new(JsRef::empty()),
+            this_value: JsRef::empty(),
             membership: Membership::new(&characters, this),
             is_closed: Cell::new(false),
             keep_alive: EventLoopKeepAlive::default(),
@@ -262,6 +263,9 @@ impl BroadcastChannel {
         let this = structure.create(heap, (target, BroadcastChannelRef(channel)));
         this.set_js_ref_weak();
         js::set_name(this, heap, name);
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(this, heap, stores);
+        }
         Ok(this)
     }
 

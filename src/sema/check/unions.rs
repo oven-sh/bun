@@ -1,6 +1,7 @@
 //! Construction of union and intersection types.
 
 use super::*;
+use crate::check::services::SignatureKind;
 use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
 use bun_sort::{SharedSort, SortByNumber};
 
@@ -139,19 +140,25 @@ struct Ranked<'p> {
     ty: TypeId,
     /// `sort_order_flags`
     flags: u32,
-    /// `sort_name`, once `has_name` is set. Most members are never compared with a member of another run that has the
-    /// same flags.
-    name: Option<&'p [u8]>,
-    name_start: u64,
-    has_name: bool,
+    /// `None` until `look_up_name`. Most members are never compared with a member of another run that has the same
+    /// flags.
+    name: Option<SortName<'p>>,
 }
 
-impl Ranked<'_> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct SortName<'p> {
+    /// `start_of_name`
+    start: u64,
+    /// `sort_name`
+    text: Option<&'p [u8]>,
+}
+
+impl SortName<'_> {
     #[inline]
-    fn compare_names(&self, other: &Self) -> std::cmp::Ordering {
-        self.name_start
-            .cmp(&other.name_start)
-            .then_with(|| some_first(self.name, other.name))
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.start
+            .cmp(&other.start)
+            .then_with(|| some_first(self.text, other.text))
     }
 }
 
@@ -179,6 +186,9 @@ const MUCH_LONGER: usize = 8;
 /// More runs than this are sorted as one list. Every member then takes part in a comparison anyway, so every name is
 /// looked up, and the standard library's sort exploits runs too.
 const MAX_RUNS_TO_MERGE: usize = 8;
+
+/// From this many types on, a sort is worth a hash table that saves comparisons.
+const LONG_SORT: usize = 24;
 
 /// See `join_by_position`.
 const MAX_STEPS_PER_POSITION: usize = 32;
@@ -360,20 +370,20 @@ struct ConstrainedTypeVariable {
 /// literal type if it starts with the template's first text, which is the first test in
 /// `inferFromLiteralPartsToTemplateLiteral`. With thousands of literals and patterns, testing every pair dominates the
 /// check time.
-struct PatternsByPrefix<'p> {
+pub(super) struct PatternsByPrefix<'p> {
     /// Each template literal type's first text and index, sorted.
     sorted: Vec<(&'p [u8], u32)>,
     /// For each entry of `sorted`, the nearest earlier entry whose text is a prefix of its text.
     parent: Vec<u32>,
-    /// Indices of the other patterns, which are string mappings.
+    /// Indices of the patterns that aren't template literal types.
     others: Vec<u32>,
 }
 
 impl<'p> PatternsByPrefix<'p> {
-    const MIN_PATTERNS: usize = 16;
+    pub(super) const MIN_PATTERNS: usize = 16;
     const NONE: u32 = u32::MAX;
 
-    fn new(c: &Checker<'p, '_>, patterns: &[TypeId]) -> Self {
+    pub(super) fn new(c: &Checker<'p, '_>, patterns: &[TypeId]) -> Self {
         let atoms = c.atoms();
         let (mut sorted, mut others) = (Vec::with_capacity(patterns.len()), Vec::new());
         for (at, &pattern) in patterns.iter().enumerate() {
@@ -407,7 +417,7 @@ impl<'p> PatternsByPrefix<'p> {
     }
 
     /// Collects the indices of the patterns that `value` may match, in ascending order.
-    fn candidates(&self, value: &[u8], into: &mut Vec<u32>) {
+    pub(super) fn candidates(&self, value: &[u8], into: &mut Vec<u32>) {
         into.clear();
         into.extend_from_slice(&self.others);
         // A text that `value` starts with sorts before `value`, and every text between the two starts with it too. So
@@ -596,11 +606,46 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(known) = self.union_calls.get(hash, &call) {
             return (known, true);
         }
+        if merge_constrained && self.is_huge_union_of_strings(types) {
+            let create = &mut |c: &mut Self| c.create_union(types, true).0;
+            return (self.create_huge_union_once(types, false, create), false);
+        }
         let (union, inspected) = self.create_union(types, merge_constrained);
         if inspected == Inspected::Members {
             self.union_calls.put(hash, &call, union);
         }
         (union, inspected == Inspected::Members)
+    }
+
+    /// True if `types` have only string literal and template literal types as members, and far more than there are `types`.
+    pub(super) fn is_huge_union_of_strings(&self, types: &[TypeId]) -> bool {
+        const STRINGS: u32 = tf::STRING_LITERAL | tf::TEMPLATE_LITERAL | tf::NEVER;
+        const MIN_MEMBERS: usize = 256;
+        let members = types.iter().map(|&it| self.parts(it).len());
+        (types.iter()).all(|&it| self.types().member_flags(it) & !STRINGS == 0)
+            && members.sum::<usize>() >= MIN_MEMBERS.max(4 * types.len())
+    }
+
+    /// FOR SPEED: the constraint of each clone of a type parameter is made from the same unions, and the keys of a
+    /// program's translations are tens of thousands. `create` returns the union of `types`, or if `is_template`, the template
+    /// literal type that they make in a row.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn create_huge_union_once(
+        &mut self,
+        types: &[TypeId],
+        is_template: bool,
+        create: &mut dyn FnMut(&mut Self) -> TypeId,
+    ) -> TypeId {
+        let key: IntersectionKey = (Box::from(types), is_template, None);
+        if let Some(known) = self.p.huge_unions.get(&self.task, &key) {
+            return known;
+        }
+        let (union, stored) = self.run_undisturbed(create);
+        if let Some(stored) = stored {
+            self.p.huge_unions.insert(&self.task, key, union, stored);
+        }
+        union
     }
 
     /// `getUnionType(types, UnionReductionNone)`: `A | B | ...` with every member preserved,
@@ -655,9 +700,22 @@ impl<'p, 's> Checker<'p, 's> {
         self.union_of_type_set(types, members, is_sorted, FirstRequest::NONE)
     }
 
+    /// FOR SPEED: a long list with only the first occurrence of each union. The elements of a union of 50,000 tuples can
+    /// be the same few unions, each with thousands of members.
+    #[inline]
+    fn without_repeated_unions<'a>(&self, types: &'a [TypeId]) -> std::borrow::Cow<'a, [TypeId]> {
+        if types.len() < 64 {
+            return types.into();
+        }
+        cold_path();
+        let mut seen = crate::util::FxHashSet::default();
+        let is_kept = |ty: &TypeId| !self.is_union(*ty) || seen.insert(*ty);
+        types.iter().copied().filter(is_kept).collect()
+    }
+
     /// Adds the members of `types`, deduplicated and sorted by id.
     fn add_in_id_order(&self, members: &mut Flat, types: &[TypeId]) {
-        for &ty in types {
+        for &ty in self.without_repeated_unions(types).iter() {
             self.add_to_union(members, ty);
         }
         sort_by_id(members);
@@ -881,6 +939,32 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Returns those of the sorted `members` that none of the unions `named` has.
+    fn members_outside(&self, members: &[TypeId], named: &[TypeId]) -> Flat {
+        if named.len() <= MAX_STEPS_PER_POSITION
+            && let Some(inside) = self.positions_in(members, named)
+        {
+            let outside = (0..members.len()).filter(|&at| !inside.contains(at));
+            return outside.map(|at| members[at]).collect();
+        }
+        // `containsType` tests identity.
+        let mut in_named: Vec<TypeId> = Vec::new();
+        for &u in named {
+            in_named.extend_from_slice(self.parts(u));
+        }
+        in_named.sort_short_by_number(|m| m.arrival_order());
+        let is_in_named = |m: &TypeId| {
+            in_named
+                .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
+                .is_ok()
+        };
+        members
+            .iter()
+            .copied()
+            .filter(|m| !is_in_named(m))
+            .collect()
+    }
+
     /// The end of `getUnionTypeWorker`. Returns the union of `members`, which are sorted, non-empty, and built from
     /// `actual`. The union gets a denormalized `origin` if some of `actual` are named unions, or were built from named
     /// unions, and no member belongs to two of them. If one named union contains all the members, it's the result, even
@@ -902,22 +986,7 @@ impl<'p, 's> Checker<'p, 's> {
                 None => self.intern_key(TypeKey::Union(members)),
             };
         }
-        // `containsType` tests identity.
-        let mut in_named: Vec<TypeId> = Vec::new();
-        for &u in &named {
-            in_named.extend_from_slice(self.parts(u));
-        }
-        in_named.sort_short_by_number(|m| m.arrival_order());
-        let is_in_named = |m: &TypeId| {
-            in_named
-                .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
-                .is_ok()
-        };
-        let mut origin: Flat = members
-            .iter()
-            .copied()
-            .filter(|m| !is_in_named(m))
-            .collect();
+        let mut origin = self.members_outside(members, &named);
         if let [only] = named[..]
             && origin.is_empty()
         {
@@ -927,7 +996,8 @@ impl<'p, 's> Checker<'p, 's> {
         if let [only] = members {
             return *only;
         }
-        let origin = if in_named.len() + origin.len() == members.len() {
+        let in_named: usize = named.iter().map(|&u| self.parts(u).len()).sum();
+        let origin = if in_named + origin.len() == members.len() {
             for &union in &named {
                 self.insert_type(&mut origin, union);
             }
@@ -942,8 +1012,7 @@ impl<'p, 's> Checker<'p, 's> {
                 origin,
                 is_enum: false,
                 stored_under: None,
-                is_array_literal: false,
-                is_array_pattern: false,
+                array_clone: ArrayClone::No,
                 has_other_instantiation: false,
             },
         )
@@ -1019,6 +1088,8 @@ impl<'p, 's> Checker<'p, 's> {
             // value. `isMemberOfStringMapping` requires that applying the mapping to the type
             // yields the type itself, and the mapping yields the plain literal.
             let mut is_matched_by = |pattern: TypeId| match self.data(pattern) {
+                // FOR SPEED: `string` matches whatever is between the first and the last text.
+                TypeData::Template { types, .. } if types[..] == [TypeId::STRING] => true,
                 TypeData::Template { texts, types } => self
                     .is_type_matched_by_template_literal_type(
                         literal,
@@ -1032,8 +1103,8 @@ impl<'p, 's> Checker<'p, 's> {
             let mut is_matched_at = |at: usize| {
                 let [start, end] = ends[at];
                 text.len() >= start.len() + end.len()
-                    && text.starts_with(start)
-                    && text.ends_with(end)
+                    && (start.is_empty() || text.starts_with(start))
+                    && (end.is_empty() || text.ends_with(end))
                     && is_matched_by(patterns[at])
             };
             let matched = match &by_prefix {
@@ -1285,12 +1356,17 @@ impl<'p, 's> Checker<'p, 's> {
         // all the pairs of that union again to find that they were compared takes the cube of the number of joins.
         let not_compared: Vec<usize> = (0..len).filter(|&j| !was_compared[j]).collect();
         let literals = self.literals_of_union(&members);
+        let json_forms = self.forms_of_json_objects(&members);
+        // By form: the last member that was found not to be a subtype of an object of that form.
+        let mut last_unrelated = vec![usize::MAX; json_forms.len()];
         // The places of the members that are removed here, descending: the members are gone through from the last.
         let mut removed_places: Vec<usize> = Vec::new();
         let mut units_behind_results = UnitsBehindResults {
             ways: Vec::new(),
             of_members: vec![(UnitsBehindResults::NOT_ASKED, TypeId::NEVER); len],
         };
+        // For each member, the last name that `unit_type_of_property` has answered for good, and the answer.
+        let mut units: Vec<Option<(Atom, Option<TypeId>)>> = Vec::new();
         let mut keep = vec![true; len];
         let mut count = 0usize;
         for i in (0..len).rev() {
@@ -1322,6 +1398,9 @@ impl<'p, 's> Checker<'p, 's> {
             } else {
                 None
             };
+            if key_property.is_some() {
+                units.resize(len, None);
+            }
             let mut next = 0usize;
             // The members that this one is held against. Every other member counts, and nothing else is done for it: it was
             // compared with this one earlier, or it is a literal that requires a name that this literal lacks.
@@ -1345,7 +1424,7 @@ impl<'p, 's> Checker<'p, 's> {
                         && 100_000 < count + passed
                         && (100_000 / (len - i)) * len > 1_000_000
                     {
-                        self.error_at_current_node(2590);
+                        self.refuse_subtype_reduction(&members, !json_forms.is_empty());
                         return TypeId::ERROR;
                     }
                     count += passed;
@@ -1364,19 +1443,24 @@ impl<'p, 's> Checker<'p, 's> {
                 // result is the error type.
                 if count == 100_000 && (count / (len - i)) * len > 1_000_000 {
                     cold_path();
-                    self.error_at_current_node(2590);
+                    self.refuse_subtype_reduction(&members, !json_forms.is_empty());
                     return TypeId::ERROR;
                 }
                 count += 1;
                 self.union_members_compared += 1;
-                if units_behind_results.are_known_to_differ(i, j) {
+                let form = json_forms.get(j).copied();
+                if units_behind_results.are_known_to_differ(i, j)
+                    || form.is_some_and(|form| last_unrelated[form] == i)
+                {
                     continue;
                 }
                 if let Some((name, unit)) = key_property
-                    && self.flags(target) & HAS_PROPERTIES != 0
-                    && let Some(other) = self.type_of_property(target, name)
-                    && self.is_unit(other)
-                    && self.with_freshness(other, false) != unit
+                    && let Some(other) = match units[j] {
+                        Some((known, other)) if known == name && self.is_all_settled() => other,
+                        _ if self.flags(target) & HAS_PROPERTIES == 0 => None,
+                        _ => self.unit_type_of_property(target, name, &mut units[j]),
+                    }
+                    && other != unit
                 {
                     continue;
                 }
@@ -1419,6 +1503,9 @@ impl<'p, 's> Checker<'p, 's> {
                     removed_places.push(i);
                     break;
                 }
+                if let Some(form) = form {
+                    last_unrelated[form] = i;
+                }
             }
         }
         let number_kept = keep.iter().filter(|&&k| k).count();
@@ -1442,6 +1529,66 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         reduced
+    }
+
+    /// Error 2590 of `removeSubtypes`. For a list in a JSON file it's a limit for every caller (`note_limit_for_every_caller`). If
+    /// no other file's check can get to the list, the visited file needn't wait for any, nor for the last round.
+    #[cold]
+    fn refuse_subtype_reduction(&mut self, members: &[TypeId], are_json_objects: bool) {
+        let files = self.files();
+        if are_json_objects
+            && let TypeData::Anon {
+                origin: Origin::ObjectLiteral(json, ..),
+                ..
+            } = *self.data(members[0])
+            && matches!(self.stack.last(), Some(&Query::Expr(file, _)) if file == json)
+            && let Some(visited) = self.task.file.filter(|&it| files.module(it).is_closed())
+            && !files.order.iter().any(|&it| {
+                let module = files.module(it);
+                let mut imported = module
+                    .edges
+                    .iter()
+                    .chain(module.code_edges)
+                    .chain(module.imports.values());
+                it != visited && imported.any(|&file| file == json || file == visited)
+            })
+            && self.keeps_bodies_private
+            && self.span_to_report_limit_at().is_some()
+        {
+            self.note_state_was_read();
+            self.task.commit_only_between_files();
+            return self.report_limit_at_current_node(2590, sink::Args::default());
+        }
+        self.error_at_current_node(2590);
+    }
+
+    /// FOR SPEED: a list in a JSON file has thousands of objects, each with a type of its own, in a few forms: the same names with
+    /// the same kinds of values. Returns for each of `members` the place of the first one with its form. Empty unless they are many,
+    /// and all of them objects in JSON files.
+    fn forms_of_json_objects(&self, members: &[TypeId]) -> Vec<usize> {
+        const FEW: usize = 32;
+        if members.len() <= FEW {
+            return Vec::new();
+        }
+        let mut first_with_form: FxHashMap<_, usize> = FxHashMap::default();
+        let mut forms = Vec::new();
+        for (place, &member) in members.iter().enumerate() {
+            let (hir, object, flags) = match *self.data(member) {
+                TypeData::Anon {
+                    origin: Origin::ObjectLiteral(file, object, is_js, false, _, _, is_fresh),
+                    mapper: MapperId::IDENTITY,
+                } if self.hir(file).kind == FileKind::Json => {
+                    (self.hir(file), object, [is_js, is_fresh])
+                }
+                _ => return Vec::new(),
+            };
+            let mut form = flags.map(u32::from).to_vec();
+            forms.push(match write_json_form(hir, object, 0, &mut form) {
+                true => *first_with_form.entry(form).or_insert(place),
+                false => place,
+            });
+        }
+        forms
     }
 
     /// True if the members of the union of `types`, `members`, are primitives and classes none of which stands above another
@@ -1557,6 +1704,24 @@ impl<'p, 's> Checker<'p, 's> {
         (self.unrelated_classes.classes).extend(joining.iter().map(|it| it.1));
         self.unrelated_classes.above.extend(above);
         true
+    }
+
+    /// The regular type of `ty.name`, if that's a unit type. Stores it in `memo` if asking again would have no effect.
+    fn unit_type_of_property(
+        &mut self,
+        ty: TypeId,
+        name: Atom,
+        memo: &mut Option<(Atom, Option<TypeId>)>,
+    ) -> Option<TypeId> {
+        let state = |c: &Self| (c.work, c.instantiation_count, c.non_cacheable_mark());
+        let before = state(self);
+        let unit = (self.type_of_property(ty, name))
+            .filter(|&it| self.is_unit(it))
+            .map(|it| self.with_freshness(it, false));
+        if state(self) == before && self.has_no_partial_types() {
+            *memo = Some((name, unit));
+        }
+        unit
     }
 
     /// `removeSubtypes`, keyProperty: returns the first property of `ty` whose type is a unit type, and that type.
@@ -1728,10 +1893,16 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut new_origin = OriginKey::None;
                 let left: Vec<TypeId>;
                 if let UnionOrigin::Union(origin) = self.origin(ty) {
+                    let kept_set: Option<FxHashSet<TypeId>> =
+                        (origin.len() > 64).then(|| kept.iter().copied().collect());
+                    let is_kept = |u: &TypeId| match &kept_set {
+                        Some(set) => set.contains(u),
+                        None => kept.contains(u),
+                    };
                     left = origin
                         .iter()
                         .copied()
-                        .filter(|u| self.is_union(*u) || kept.contains(u))
+                        .filter(|u| self.is_union(*u) || is_kept(u))
                         .collect();
                     if origin.len() - left.len() == members.len() - kept.len() {
                         if let [only] = left[..] {
@@ -1754,8 +1925,7 @@ impl<'p, 's> Checker<'p, 's> {
                             origin: new_origin,
                             is_enum: false,
                             stored_under: None,
-                            is_array_literal: false,
-                            is_array_pattern: false,
+                            array_clone: ArrayClone::No,
                             has_other_instantiation: false,
                         },
                     )
@@ -2478,6 +2648,17 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `X & (A | B) & (C | D)` is `X & A & C | X & A & D | X & B & C | X & B & D`.
         let size = self.checked_size_of_distribution(&set)?;
+        // FOR SPEED: `"a" & keyof T`. Every combination of two different literals is never.
+        if let [a, b] = set[..]
+            && self.has_only_regular_string_literals(a)
+            && self.has_only_regular_string_literals(b)
+            && let (&[literal], members) | (members, &[literal]) = (self.parts(a), self.parts(b))
+        {
+            return Some(match members.contains(&literal) {
+                true => literal,
+                false => TypeId::NEVER,
+            });
+        }
         // `getCrossProductIntersections`
         let mut intersections: Vec<TypeId> = Vec::with_capacity(size);
         let mut constituents = set.to_vec();
@@ -2607,7 +2788,12 @@ impl<'p, 's> Checker<'p, 's> {
         if self.types().is_without_primitive_union(ty) {
             return false;
         }
-        parts.iter().all(|&p| self.is_member_of_primitive_union(p))
+        self.has_only_regular_string_literals(ty)
+            || parts.iter().all(|&p| self.is_member_of_primitive_union(p))
+    }
+
+    fn has_only_regular_string_literals(&self, ty: TypeId) -> bool {
+        self.types().member_flags(ty) == tf::STRING_LITERAL && self.has_no_fresh_literal(ty)
     }
 
     /// It has no `TypeFlagsNotPrimitiveUnion`.
@@ -2627,12 +2813,18 @@ impl<'p, 's> Checker<'p, 's> {
             .copied()
             .filter(|&t| self.is_primitive_union(t))
             .collect();
-        if unions.len() < 2 {
+        let [first, _, ..] = &unions[..] else {
             return false;
-        }
+        };
         let mut common: Vec<TypeId> = Vec::new();
         let mut checked = crate::util::FxHashSet::default();
-        for &union in &unions {
+        // FOR SPEED: a string literal only matches itself there, so the shortest union has all the common members.
+        let are_literals = (unions.iter()).all(|&it| self.has_only_regular_string_literals(it));
+        let candidates = match unions.iter().min_by_key(|&&it| self.parts(it).len()) {
+            Some(shortest) if are_literals => std::slice::from_ref(shortest),
+            _ => &unions[..],
+        };
+        for &union in candidates {
             for &t in self.parts(union) {
                 if !checked.insert(t) || !self.each_union_contains(&unions, t) {
                     continue;
@@ -2651,9 +2843,8 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let common = self.union(&common);
-        let first = unions[0];
-        set.retain(|t| *t == first || !unions.contains(t));
-        if let Some(at) = set.iter().position(|&t| t == first) {
+        set.retain(|t| t == first || !unions.contains(t));
+        if let Some(at) = set.iter().position(|t| t == first) {
             set[at] = common;
         }
         true
@@ -2754,13 +2945,13 @@ impl<'p, 's> Checker<'p, 's> {
             (sym.file, files.symbol(sym).decls.first().copied()?)
         };
         let pos = self.files().start_of_declaration(file, decl);
-        Some((!files.module(file).is_lib, file, pos))
+        Some((!files.module(file).is_lib(), file, pos))
     }
 
     /// The declaration position of `ty`'s symbol, or of the syntax it's the type of. A synthesized type has none here.
     fn sort_position(&self, ty: TypeId) -> Option<DeclarationPosition> {
         let at = |file: FileId, pos: u32| -> Option<DeclarationPosition> {
-            Some((!self.files().module(file).is_lib, file, pos))
+            Some((!self.files().module(file).is_lib(), file, pos))
         };
         match *self.data(self.non_distributed(ty)) {
             TypeData::Ref { target: sym, .. }
@@ -2845,7 +3036,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn position_in_program_order(&self, file: FileId, pos: u32) -> (bool, u32, u32) {
         let files = self.files();
         (
-            !files.module(file).is_lib,
+            !files.module(file).is_lib(),
             files.index_in_program(file),
             pos,
         )
@@ -2946,17 +3137,6 @@ impl<'p, 's> Checker<'p, 's> {
         orders.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Where the check is now: between two places that `note_signatures_resolved` notes. A task that visits no file runs
-    /// before the first file is checked, and a checker that is no task after the last one.
-    fn place_in_check(&self) -> PlaceInCheck {
-        let rank = |file: FileId| self.files().rank_of_file(file);
-        match (self.task.commits(), self.task.file) {
-            (true, Some(file)) => (rank(file), 2 * self.signatures_resolved_by_walk),
-            (true, None) => (0, 0),
-            (false, _) => (u32::MAX, u32::MAX),
-        }
-    }
-
     /// True for a function type inside an instantiated type: its signatures have clones of their type parameters.
     fn is_function_type_of_instantiation(&self, ty: TypeId) -> bool {
         matches!(*self.data(ty), TypeData::Fns { mapper, .. } if mapper != MapperId::IDENTITY)
@@ -2986,77 +3166,62 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return;
         }
-        let (rank, between) = self.place_in_check();
-        let place = (rank, between + 1);
         self.signatures_resolved_by_walk += 1;
+        let place = self.signatures_resolved_by_walk;
         for &function_type in self.parts(ty) {
             if !self.is_function_type_of_instantiation(function_type)
                 || !self.function_types_resolved_by_walk.insert(function_type)
             {
                 continue;
             }
-            for construct in [false, true] {
-                for &signature in self.signatures(function_type, construct).iter() {
+            for kind in [SignatureKind::Call, SignatureKind::Construct] {
+                for &signature in self.signatures(function_type, kind).iter() {
                     for &type_parameter in self.sig_type_params(signature).iter() {
                         let is_clone = matches!(*self.data(type_parameter), TypeData::TypeParam(_, _, mapper) if mapper != MapperId::IDENTITY);
                         if !is_clone {
                             continue;
                         }
-                        let created = self.clones_created.get_mut();
-                        let known = created.entry(type_parameter).or_insert((place, false));
-                        if !known.1 {
-                            known.0 = place.min(known.0);
-                        }
+                        self.clones_created.entry(type_parameter).or_insert(place);
                     }
                 }
             }
         }
     }
 
-    /// Where tsgo is taken to have created the cloned type parameter `clone`: where `note_signatures_resolved` first got
-    /// to its function type, and at the latest here, where the check first compares it with another clone.
-    ///
-    /// Not for a task that isn't first. For any other checker the places that the checks of all earlier files have noted
-    /// are known, and what a check notes from here on is later. So a place that is returned once never changes.
-    fn place_created(&self, clone: TypeId) -> PlaceInCheck {
-        let mut created = self.clones_created.borrow_mut();
-        let known = created.get(&clone).copied();
-        if let Some((place, true)) = known {
-            return place;
-        }
-        let now = self.place_in_check();
-        let mut place = known.map_or(now, |known| now.min(known.0));
-        if !clone.is_local()
-            && let Some(&noted) = self.p.clones_created.lock().get(&clone)
-        {
-            place = place.min(noted);
-        }
-        created.insert(clone, (place, true));
-        place
-    }
-
-    /// tsgo orders two clones of a type parameter by id, so the one it created first comes first. Here that's the order
-    /// of `place_created`, and clones of one place are ordered by what their mappers map to. Without
-    /// `orders_clones_as_created` all of them are.
-    ///
-    /// What the checks of earlier files create is only known once they're done, so a task that isn't first is discarded.
+    /// tsgo orders a type parameter and its clones by id: first the declared one, then the clones in the order in which
+    /// the same checker met them, which is only known once all earlier files are checked. So unions are sorted by what
+    /// the clones' mappers map to, and `members_as_met` puts them in the order in which the visited file met them.
     fn compare_clones_of_type_parameter(
         &self,
         (a, x): (TypeId, MapperId),
         (b, y): (TypeId, MapperId),
     ) -> std::cmp::Ordering {
         let by_targets = self.compare_targets_of_type_mappers(x, y);
-        if x == MapperId::IDENTITY || y == MapperId::IDENTITY || !self.orders_clones_as_created() {
+        if !self.sorts_clones_as_met.get() || x == MapperId::IDENTITY || y == MapperId::IDENTITY {
             return by_targets;
         }
-        cold_path();
-        if self.task.commits() {
-            self.task.discard_unless_first(|| false);
-            if self.task.was_discarded() {
-                return by_targets;
-            }
+        let met = |clone: TypeId| self.clones_created.get(&clone).copied().unwrap_or(u32::MAX);
+        met(a).cmp(&met(b)).then(by_targets)
+    }
+
+    /// True if a message that is made here names the members of unions in the order in which the walk of the visited file
+    /// has met clones of type parameters. Not in the check of anything that another file's check may report too, because
+    /// the message would then depend on which of them does.
+    #[inline]
+    pub(super) fn names_members_as_met(&self) -> bool {
+        !self.clones_created.is_empty() && self.stack.is_empty() && self.task.commits()
+    }
+
+    /// The members of a union in the order in which a message names them, if `names_members_as_met` changes it.
+    pub(super) fn members_as_met(&self, members: &[TypeId]) -> Option<Vec<TypeId>> {
+        if !self.names_members_as_met() {
+            return None;
         }
-        (self.place_created(a).cmp(&self.place_created(b))).then(by_targets)
+        let mut sorted = members.to_vec();
+        self.sorts_clones_as_met.set(true);
+        self.sort_types(&mut sorted);
+        self.sorts_clones_as_met.set(false);
+        (sorted != members).then_some(sorted)
     }
 
     /// `compareTypeMappers` for a `SimpleTypeMapper` or an `ArrayTypeMapper` of instantiations of the same declaration,
@@ -3213,7 +3378,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => 0,
         };
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun && self.differ_only_by_id(a, b) {
+        if self.questions.have_begun() && self.differ_only_by_id(a, b) {
             return self.compare_ids(a, b);
         }
         let by_structure = match (self.data(a), self.data(b)) {
@@ -3405,7 +3570,6 @@ impl<'p, 's> Checker<'p, 's> {
                     ..
                 },
             ) => self.compare_type_mappers_of_conditional_types((*x, *m), (*y, *n)),
-            // tsgo orders a type parameter and its clones by id. The declared one comes first.
             (TypeData::TypeParam(_, _, x), TypeData::TypeParam(_, _, y)) => {
                 self.compare_clones_of_type_parameter((a, *x), (b, *y))
             }
@@ -3415,15 +3579,32 @@ impl<'p, 's> Checker<'p, 's> {
                     source: s,
                     mapped: m,
                     of: c,
+                    ..
                 },
                 TypeData::ReverseMapped {
                     source: t,
                     mapped: n,
                     of: d,
+                    ..
                 },
             ) => types(*s, *t)
                 .then_with(|| types(*m, *n))
                 .then_with(|| types(*c, *d)),
+            // `compareTypeNames`: the alias of `a.B` is named `B`. The path stands in for the symbol ids, which order `a.B`
+            // and `c.B`.
+            (
+                TypeData::UnresolvedName { name: s, args: x },
+                TypeData::UnresolvedName { name: t, args: y },
+            ) => {
+                let name_and_path = |path: Atom| {
+                    let path = atoms.bytes(path);
+                    let split = bun_core::strings::rsplit_once_char(path, b'.');
+                    (split.map_or(path, |it| it.1), path)
+                };
+                (name_and_path(*s).cmp(&name_and_path(*t))).then_with(|| lists(x, y))
+            }
+            (TypeData::UnresolvedName { .. }, _) => std::cmp::Ordering::Less,
+            (_, TypeData::UnresolvedName { .. }) => std::cmp::Ordering::Greater,
             // `ObjectFlagsObjectTypeKindMask`, then `compareTypeMappers`, where a type without a mapper comes last.
             (x, y) => {
                 let kind = |data: &TypeData| match data {
@@ -3518,8 +3699,8 @@ impl<'p, 's> Checker<'p, 's> {
     fn compare_creation_of_accesses(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         let order = self.types().serial(a).cmp(&self.types().serial(b));
         // A file that isn't checked can still have a task, for its declarations, and then the serials depend on timing.
-        let mut sources = (self.files().modules.iter())
-            .filter(|it| matches!(it.facts.kind, FileKind::Ts | FileKind::Tsx));
+        let mut sources =
+            (self.files().modules.iter()).filter(|it| matches!(it.facts.kind, FileKind::Code(_)));
         match order.is_ne() && sources.nth(1).is_none() {
             true => order,
             false => std::cmp::Ordering::Equal,
@@ -3577,18 +3758,25 @@ impl<'p, 's> Checker<'p, 's> {
             ty,
             flags: self.sort_order_flags(ty),
             name: None,
-            name_start: u64::MAX,
-            has_name: false,
+        }
+    }
+
+    fn find_name(&self, ty: TypeId, flags: u32) -> SortName<'p> {
+        let text = self.sort_name(ty, flags);
+        SortName {
+            start: start_of_name(text),
+            text,
         }
     }
 
     #[inline]
-    fn look_up_name(&self, ranked: &mut Ranked<'p>) {
-        if !ranked.has_name {
-            ranked.name = self.sort_name(ranked.ty, ranked.flags);
-            ranked.name_start = start_of_name(ranked.name);
-            ranked.has_name = true;
-        }
+    fn name_of_ranked(&self, ranked: &Ranked<'p>) -> SortName<'p> {
+        (ranked.name).unwrap_or_else(|| self.find_name(ranked.ty, ranked.flags))
+    }
+
+    #[inline]
+    fn look_up_name(&self, ranked: &mut Ranked<'p>) -> SortName<'p> {
+        *(ranked.name).get_or_insert_with(|| self.find_name(ranked.ty, ranked.flags))
     }
 
     /// Sorts by `CompareTypes`. Duplicates end up next to each other.
@@ -3599,13 +3787,13 @@ impl<'p, 's> Checker<'p, 's> {
         for ranked in types.iter_mut() {
             self.look_up_name(ranked);
         }
-        types.sort_short_by_number(|it| (it.flags, it.name_start));
+        let start = |it: &Ranked<'p>| (it.flags, self.name_of_ranked(it).start);
+        types.sort_short_by_number(start);
         let mut buffer = Vec::new();
-        let start = |it: &Ranked<'p>| (it.flags, it.name_start);
         for same_start in types.chunk_by_mut(|a, b| start(a) == start(b)) {
             if same_start.len() > 1 && same_start.iter().any(|it| it.name != same_start[0].name) {
                 let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| -> std::cmp::Ordering {
-                    some_first(a.name, b.name)
+                    some_first(self.name_of_ranked(a).text, self.name_of_ranked(b).text)
                 };
                 merge_sort_by(same_start, &mut compare, &mut buffer);
             }
@@ -3614,12 +3802,41 @@ impl<'p, 's> Checker<'p, 's> {
             if same_name_group.len() < 2 {
                 continue;
             }
+            let is_cached = same_name_group.len() >= LONG_SORT && !self.sorts_clones_as_met.get();
             let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| match a.ty == b.ty {
                 true => std::cmp::Ordering::Equal,
+                false if is_cached => self.compare_types_cached(a.ty, b.ty),
                 false => self.compare_types(a.ty, b.ty),
             };
             merge_sort_by(same_name_group, &mut compare, &mut buffer);
         }
+    }
+
+    /// `compare_types` for two different types. FOR SPEED: narrowing a large union by another sorts much the same
+    /// members for each member of that one.
+    fn compare_types_cached(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
+        #[cfg(feature = "baselines")]
+        if self.questions.have_begun() {
+            return self.compare_types(a, b);
+        }
+        let known = self.recent_orders.borrow().get(a.0, b.0);
+        if let Some(known) = known {
+            return (known as i32).cmp(&0);
+        }
+        let order = self.compare_types(a, b);
+        self.recent_orders.borrow_mut().put(a.0, b.0, order as u32);
+        order
+    }
+
+    /// Sorts by `CompareTypes` and removes the duplicates. FOR SPEED: from a long list, first.
+    fn sort_and_dedup_ranked(&self, types: &mut Run<'p>) {
+        if types.len() >= LONG_SORT {
+            let mut seen = crate::util::FxHashSet::default();
+            seen.reserve(types.len());
+            types.retain(|it| seen.insert(it.ty));
+        }
+        self.sort_ranked(types);
+        types.dedup_by_key(|it| it.ty);
     }
 
     /// FOR SPEED: fills the empty `members` with the deduplicated members of `actual` in `CompareTypes` order, without
@@ -3628,6 +3845,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Most of the types a union is built from are unions, whose members are sorted. The caller also has to look at
     /// the members if one of them is `any` or `unknown`, which absorb the whole union.
     fn add_in_order(&self, members: &mut Flat, actual: &[TypeId]) -> bool {
+        let actual = &*self.without_repeated_unions(actual);
         let mut runs = 0;
         for &ty in actual {
             // `any` and `unknown` have the lowest flags, so they come first.
@@ -3708,8 +3926,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if !are_in_order {
-            self.sort_ranked(&mut singles);
-            singles.dedup_by_key(|it| it.ty);
+            self.sort_and_dedup_ranked(&mut singles);
         }
         match unions[..] {
             [] => members.extend(singles.iter().map(|it| it.ty)),
@@ -3768,8 +3985,7 @@ impl<'p, 's> Checker<'p, 's> {
             ends.push(runs.len());
         }
         if ends.len() > MAX_RUNS_TO_MERGE {
-            self.sort_ranked(&mut runs);
-            runs.dedup_by_key(|it| it.ty);
+            self.sort_and_dedup_ranked(&mut runs);
             return runs;
         }
         // So far no run begins after the end of the previous one.
@@ -3865,10 +4081,8 @@ impl<'p, 's> Checker<'p, 's> {
         if a.flags != b.flags {
             return a.flags.cmp(&b.flags);
         }
-        self.look_up_name(a);
-        self.look_up_name(b);
-        a.compare_names(b)
-            .then_with(|| self.compare_types(a.ty, b.ty))
+        let (name_of_a, name_of_b) = (self.look_up_name(a), self.look_up_name(b));
+        (name_of_a.compare(&name_of_b)).then_with(|| self.compare_types(a.ty, b.ty))
     }
 
     /// `containsType` for the members of a union. It tests identity, and comparing two types costs more than a linear
@@ -3879,6 +4093,30 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.binary_search_types(types, t).is_ok()
     }
+}
+
+/// Appends all that the type of the JSON value `e` depends on. False if there's an array in it or anything unusual.
+fn write_json_form(hir: &hir::File, e: ExprId, depth: u32, form: &mut Vec<u32>) -> bool {
+    const MOST_LEVELS: u32 = 8;
+    let kind = match hir[e].kind {
+        ExprKind::Null => 0,
+        ExprKind::True | ExprKind::False => 1,
+        ExprKind::Number(_) => 2,
+        ExprKind::String(_) => 3,
+        ExprKind::Object(props) if depth < MOST_LEVELS => {
+            form.push(4 + props.len() as u32);
+            return props.iter().all(|prop| match hir[prop].key {
+                PropKey::Name(name) if hir[prop].value.is_some() => {
+                    form.push(name.0);
+                    write_json_form(hir, hir[prop].value, depth + 1, form)
+                }
+                _ => false,
+            });
+        }
+        _ => return false,
+    };
+    form.push(kind);
+    true
 }
 
 #[cfg(test)]

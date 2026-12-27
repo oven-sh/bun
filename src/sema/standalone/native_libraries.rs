@@ -413,7 +413,6 @@ macro_rules! not_asked_by_the_front_end {
 
 not_asked_by_the_front_end! {
     "URL__getFileURLString"
-    "bun_js_parser.__bun_macro_context_call"
 }
 
 #[cfg(test)]

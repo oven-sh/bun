@@ -141,6 +141,24 @@ impl RangesInProgress {
     }
 }
 
+/// Which of the files before the one that a task visits are final, or checked by that task.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum Precedence {
+    Behind,
+    /// The earlier files in the file's import cycle.
+    FirstInComponent,
+    /// Every earlier file in program order.
+    FirstInOrder,
+}
+
+/// Whether a visit has kept the results of a cycle without being first when it began. See `commit::Contenders`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum AssumedFirst {
+    No,
+    Unconfirmed,
+    Confirmed,
+}
+
 /// One per `Checker`.
 pub struct Task<'s> {
     /// The round, and an index that's unique within the round. `None` until `begin`.
@@ -173,10 +191,12 @@ pub struct Task<'s> {
     /// See `discard_until_imports_are_checked`.
     waits_for_imports: Cell<bool>,
     /// See `close_cycle`.
-    is_first_in_order: Cell<bool>,
-    is_first_in_component: Cell<bool>,
+    precedence: Cell<Precedence>,
     is_first_in_round: Cell<bool>,
     has_unshared_variances: Cell<bool>,
+    /// See `assume_first_at_cycles`.
+    assumes_first_at_cycles: Cell<bool>,
+    assumed_first: Cell<AssumedFirst>,
     /// See `take_cycle_members`.
     cycle_members: RefCell<Vec<u64>>,
     members_in_progress: RefCell<RangesInProgress>,
@@ -231,10 +251,11 @@ impl<'s> Task<'s> {
             can_recheck_early: Cell::new(false),
             commits_after_file_only: Cell::new(false),
             waits_for_imports: Cell::new(false),
-            is_first_in_order: Cell::new(false),
-            is_first_in_component: Cell::new(false),
+            precedence: Cell::new(Precedence::Behind),
             is_first_in_round: Cell::new(false),
             has_unshared_variances: Cell::new(false),
+            assumes_first_at_cycles: Cell::new(false),
+            assumed_first: Cell::new(AssumedFirst::No),
             cycle_members: RefCell::default(),
             members_in_progress: RefCell::default(),
             cycle_members_added: Cell::new(0),
@@ -318,6 +339,12 @@ impl<'s> Task<'s> {
         }
     }
 
+    /// True if the task publishes nothing before its next commit.
+    #[inline]
+    pub(super) fn has_stopped_writing_immediately(&self) -> bool {
+        self.immediate_tables.get() == 0
+    }
+
     /// Call at the start and after a commit. By then the task's notes are known to be valid and its deferred entries
     /// are published.
     pub(super) fn resume_writing_immediately(&self) {
@@ -370,6 +397,10 @@ impl<'s> Task<'s> {
     /// `Checker::rejects_every_query`.
     pub(super) fn discard(&self) {
         if self.commits() && !self.is_trusted {
+            // Only a visit that's first from its beginning finds out whether the file has to wait for the last round.
+            if !self.was_discarded() && self.assumed_first.get() != AssumedFirst::No {
+                self.can_recheck_early.set(true);
+            }
             self.was_discarded.set(true);
             self.work_trap.set(0);
         }
@@ -405,15 +436,13 @@ impl<'s> Task<'s> {
         self.was_discarded.get()
     }
 
-    /// Call before the task visits a file. `is_first`: every earlier file in program order is final, or this task has
-    /// checked it. `is_first_in_component`: the same, counting only the earlier files in that file's import cycle.
-    pub(super) fn set_first_in_order(&self, is_first: bool, is_first_in_component: bool) {
-        self.is_first_in_order.set(is_first);
-        (self.is_first_in_component).set(is_first_in_component);
+    /// Call before the task visits a file.
+    pub(super) fn set_precedence(&self, precedence: Precedence) {
+        self.precedence.set(precedence);
     }
 
     pub(super) fn is_trusted_about_every_cycle(&self) -> bool {
-        self.is_first_in_order.get() || self.is_trusted
+        self.precedence.get() == Precedence::FirstInOrder || self.is_trusted
     }
 
     /// `is_first`: every earlier file in program order is final or waits for the last round.
@@ -472,7 +501,8 @@ impl<'s> Task<'s> {
         from: usize,
     ) {
         let is_reachable_by_others = Cell::new(false);
-        let is_in_doubt = !self.is_trusted_about_every_cycle() && self.is_first_in_component.get();
+        let is_in_doubt = !self.is_trusted_about_every_cycle()
+            && self.precedence.get() == Precedence::FirstInComponent;
         let add_members = |all: &mut Vec<u64>| {
             let mut in_progress = self.members_in_progress.borrow_mut();
             in_progress.add_from(frames, from, |new| {
@@ -507,12 +537,35 @@ impl<'s> Task<'s> {
         }
         if self.is_first(is_reachable_only_by_importers) {
             self.keep_results_of_cycle(from);
+        } else if self.assumes_first_at_cycles.get() {
+            self.assumed_first.set(AssumedFirst::Unconfirmed);
+            self.keep_results_of_cycle(from);
         } else {
-            self.discard_until_recheck();
-            if let Some(view) = self.view() {
-                view.hide_commits_of_later_files_under_pinned();
-            }
+            self.discard_at_cycle();
         }
+    }
+
+    pub(super) fn discard_at_cycle(&self) {
+        self.discard_until_recheck();
+        if let Some(view) = self.view() {
+            view.hide_commits_of_later_files_under_pinned();
+        }
+    }
+
+    /// While it's set, `close_cycle` doesn't discard the task. Before the task is idle again, the caller has to `confirm_first`
+    /// or to `discard_at_cycle` if it `has_assumed_first`.
+    pub(super) fn assume_first_at_cycles(&self, assumes: bool) {
+        self.assumes_first_at_cycles.set(assumes);
+    }
+
+    pub(super) fn has_assumed_first(&self) -> bool {
+        self.assumed_first.get() == AssumedFirst::Unconfirmed
+    }
+
+    /// See `Checker::turns_out_to_be_first`.
+    pub(super) fn confirm_first(&self) {
+        self.assumed_first.set(AssumedFirst::Confirmed);
+        self.is_first_in_round.set(true);
     }
 
     /// Like `close_cycle`, for a ring that reports nothing from where the task entered it. Its members are `stack[from..]`
@@ -535,6 +588,14 @@ impl<'s> Task<'s> {
         } else {
             self.cycle_members.borrow_mut().extend(members);
             self.discard_until_recheck();
+        }
+    }
+
+    /// Like `close_cycle` in a task that's first, for a ring that every check enters at the same place.
+    pub(super) fn resolve_ring(&self, from: usize, members: impl Iterator<Item = u64>) {
+        if !self.was_discarded() {
+            self.cycle_members.borrow_mut().extend(members);
+            self.keep_results_of_cycle(from);
         }
     }
 
@@ -573,19 +634,20 @@ impl<'s> Task<'s> {
     /// `is_reachable_only_by_importers`: only files that import the current file can refer to it. Then unrelated earlier
     /// files don't matter.
     pub(super) fn wait_for_earlier_files(&self, is_reachable_only_by_importers: bool) {
-        if !self.is_first_in_order.get()
-            && !(self.is_first_in_component.get() && is_reachable_only_by_importers)
-        {
-            self.discard_until_recheck();
+        match self.precedence.get() {
+            Precedence::FirstInOrder => {}
+            Precedence::FirstInComponent if is_reachable_only_by_importers => {}
+            Precedence::FirstInComponent | Precedence::Behind => self.discard_until_recheck(),
         }
     }
 
     /// True if no check of an earlier file can still get to where the task is. For `is_reachable_only_by_importers`, see
     /// `close_cycle`.
     pub(super) fn is_first(&self, is_reachable_only_by_importers: impl FnOnce() -> bool) -> bool {
-        self.is_first_in_order.get()
+        self.precedence.get() == Precedence::FirstInOrder
             || self.is_trusted
-            || self.is_first_in_component.get() && is_reachable_only_by_importers()
+            || self.precedence.get() == Precedence::FirstInComponent
+                && is_reachable_only_by_importers()
     }
 
     /// For what is different if the check of an earlier file gets there first. Another task rechecks the file once the
@@ -753,6 +815,7 @@ impl<'s> Task<'s> {
         self.file = Some(file);
         self.uncommitted_files.push(file);
         self.commits_after_file_only.set(false);
+        self.assumed_first.set(AssumedFirst::No);
         self.note_idle();
         self.own.add_visited_file(file);
         if !is_imported {
@@ -783,10 +846,11 @@ impl<'s> Task<'s> {
             can_recheck_early,
             commits_after_file_only,
             waits_for_imports,
-            is_first_in_order,
-            is_first_in_component,
+            precedence,
             is_first_in_round,
             has_unshared_variances,
+            assumes_first_at_cycles,
+            assumed_first,
             cycle_members,
             members_in_progress,
             cycle_members_added,
@@ -815,10 +879,11 @@ impl<'s> Task<'s> {
         can_recheck_early.set(false);
         commits_after_file_only.set(false);
         waits_for_imports.set(false);
-        is_first_in_order.set(false);
-        is_first_in_component.set(false);
+        precedence.set(Precedence::Behind);
         is_first_in_round.set(false);
         has_unshared_variances.set(false);
+        assumes_first_at_cycles.set(false);
+        assumed_first.set(AssumedFirst::No);
         cycle_members.get_mut().clear();
         members_in_progress.get_mut().clear();
         cycle_members_added.set(0);
@@ -894,7 +959,7 @@ impl OrderDependent<'_> {
 /// `constraints` isn't in the list. A task shares the base constraints of its own file's types (`store_constraint`) but
 /// keeps the comparisons it made while it resolved them. An immediate write outlives a discard, so the recheck would
 /// find those constraints resolved without the comparisons, and would compare in a different order than `tsc`.
-const RECORD_KEYED_TABLES: [&str; 30] = [
+const RECORD_KEYED_TABLES: [&str; 35] = [
     "shapes",
     "members",
     "sig_params",
@@ -904,10 +969,15 @@ const RECORD_KEYED_TABLES: [&str; 30] = [
     "candidate_orders",
     "resolved_type_arguments",
     "key_properties",
+    "optional_discriminants",
+    "discriminated_unions",
+    "contextual_properties_of_unions",
+    "apparent_contextual_unions",
     "instantiations",
     "alias_instantiations",
     "composed",
     "distributed_intersections",
+    "huge_unions",
     "mapped_prop_types",
     "reverse_mapped_cache",
     "reverse_mapped_prop_types",

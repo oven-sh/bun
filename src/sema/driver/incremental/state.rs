@@ -51,6 +51,8 @@ pub(super) struct Edge {
     pub(super) specifier: Name,
     /// An index into `State::files`.
     pub(super) target: u32,
+    /// A specifier can resolve for an import and not for a `require`, or the other way around.
+    pub(super) mode: u8,
 }
 bun_core::impl_pod!(Edge);
 
@@ -64,6 +66,8 @@ pub(super) struct File<'a> {
     /// The targets that stand in for the file that the import resolves to.
     pub(super) redirects: Vec<u32>,
     pub(super) surface: Cow<'a, [u8]>,
+    /// Those of `Found::variances` that this file declares, since the last check of all files.
+    pub(super) variances: Vec<[u64; 2]>,
     pub(super) results: Results<'a>,
 }
 
@@ -73,8 +77,8 @@ pub(super) struct Results<'a> {
     pub(super) declaration: Cow<'a, [u8]>,
     /// Hashes of the paths that the diagnostics' related information points into.
     pub(super) related: Vec<u64>,
-    /// Those of `Found::cycles` that are in this file.
-    pub(super) cycles: Vec<u64>,
+    /// A hash for each `Encounter` of this file's check.
+    pub(super) encounters: Vec<u64>,
     pub(super) declaration_file: Option<Cow<'a, [u8]>>,
 }
 
@@ -98,6 +102,7 @@ impl File<'_> {
             edges: Cow::Borrowed(&self.edges),
             redirects: self.redirects.clone(),
             surface: Cow::Borrowed(&self.surface),
+            variances: self.variances.clone(),
             results: self.results.clone(),
         }
     }
@@ -134,6 +139,7 @@ impl File<'_> {
 
 #[derive(Default)]
 pub(super) struct State<'a> {
+    pub(super) config_path: &'a [u8],
     /// Hash of the root files, those of the referenced projects, and the text of the configuration file.
     pub(super) roots: u64,
     /// `Files::hash_of_disputed_synthetic_defaults`
@@ -161,6 +167,7 @@ impl<'a> State<'a> {
         bun_sema::util::prefault(out.0.spare_capacity_mut());
         out.0.extend_from_slice(MAGIC);
         let block = out.start_block();
+        out.list(self.config_path);
         out.value(&self.roots);
         out.value(&self.disputed);
         out.number(usize::from(self.has_bun_types_installed));
@@ -193,6 +200,7 @@ impl<'a> State<'a> {
         let (mut blocks, mut checksum) = (Reader(bytes.strip_prefix(MAGIC)?), key);
         let mut from = blocks.block(&mut checksum)?;
         let has_room = blocks.0.len() < from.0.len() / 2;
+        let config_path = from.bytes()?;
         let (roots, disputed) = (from.value()?, from.value()?);
         let has_bun_types_installed = from.number()? != 0;
         let queries = from.many(|from| {
@@ -216,6 +224,7 @@ impl<'a> State<'a> {
                 .all(|it| (it.target as usize) < files.len())
         };
         files.iter().all(is_in_range).then(|| State {
+            config_path,
             roots,
             disputed,
             has_bun_types_installed,
@@ -302,10 +311,11 @@ impl Writer {
         self.list(&file.edges);
         self.list(&file.redirects);
         self.list(&file.surface);
+        self.list(&file.variances);
         self.list(&file.results.semantic);
         self.list(&file.results.declaration);
         self.list(&file.results.related);
-        self.list(&file.results.cycles);
+        self.list(&file.results.encounters);
         self.number(usize::from(file.results.declaration_file.is_some()));
         (file.results.declaration_file.iter()).for_each(|text| self.list(text));
     }
@@ -410,11 +420,12 @@ impl<'a> Reader<'a> {
             edges: Cow::Borrowed(bun_core::try_cast_slice(self.bytes()?)?),
             redirects: self.list()?,
             surface: self.bytes()?.into(),
+            variances: self.list()?,
             results: Results {
                 semantic: self.bytes()?.into(),
                 declaration: self.bytes()?.into(),
                 related: self.list()?,
-                cycles: self.list()?,
+                encounters: self.list()?,
                 declaration_file: match self.number()? {
                     0 => None,
                     _ => Some(self.bytes()?.into()),

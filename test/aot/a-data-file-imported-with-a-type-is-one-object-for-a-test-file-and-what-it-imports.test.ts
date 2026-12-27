@@ -108,35 +108,40 @@ for (const [form, words] of [["over two layers", "TestRunLayers:0"]] as const)
   );
 
 // `export { default as near } from "./depth.toml" with { type: "yaml" }` hands the loader its type as an import statement does, so it too decides what a file loaded later gets,
-// however the run is cut into layers. Plain drops the type of an export statement: what is expected is what it prints for `import near from ".."; export { near }`.
+// however the run is cut into layers. Only a type that the extension implies is dropped from an export statement.
 // below.mjs is loaded by a call: of two files that load side by side, plain lets the one that is read first decide.
 const passedOn = (statements: string) => ({
   "package.json": `{}`,
   "depth.toml": `a = 1\n`,
   "other.toml": `a = 1\n`,
-  "star.toml": `a = 1\n`,
+  "star.txt": `a = 1\n`,
+  "implied.toml": `a = 1\n`,
   "below.mjs": `
     import held from "./depth.toml" with { type: "text" };
     import parsed from "./other.toml" with { type: "toml" };
-    import * as star from "./star.toml" with { type: "text" };
-    export { held, parsed, star };`,
+    import * as star from "./star.txt" with { type: "text" };
+    import source from "./implied.toml" with { type: "text" };
+    export { held, parsed, star, source };`,
   "passes-on.mjs": statements,
   "a.test.mjs": testFile(`
-    import { near, text, all } from "./passes-on.mjs";
-    const { held, parsed, star } = await import("./below.mjs");
+    import { near, text, all, table } from "./passes-on.mjs";
+    const { held, parsed, star, source } = await import("./below.mjs");
     console.log("yaml before text:", JSON.stringify(near), held === near);
     console.log("text before toml:", JSON.stringify(text), parsed === text);
-    console.log("toml before text:", JSON.stringify(all.default), all === star);`),
+    console.log("toml before text:", JSON.stringify(all.default), all === star);
+    console.log("implied before text:", typeof table.default, typeof source);`),
 });
 const imported = passedOn(`
   import near from "./depth.toml" with { type: "yaml" };
   import text from "./other.toml" with { type: "text" };
-  import * as all from "./star.toml" with { type: "toml" };
-  export { near, text, all };`);
+  import * as all from "./star.txt" with { type: "toml" };
+  import * as table from "./implied.toml";
+  export { near, text, all, table };`);
 const exported = passedOn(`
   export { default as near } from "./depth.toml" with { type: "yaml" };
   export { default as text } from "./other.toml" with { type: "text" };
-  export * as all from "./star.toml" with { type: "toml" };`);
+  export * as all from "./star.txt" with { type: "toml" };
+  export * as table from "./implied.toml" with { type: "toml" };`);
 for (const [form, words] of [["as one program", "TestRunLayers:0"]] as const)
   test.concurrent(
     `an export statement asks for a type, ${form}`,
@@ -148,10 +153,12 @@ for (const [form, words] of [["as one program", "TestRunLayers:0"]] as const)
           'yaml before text: "a = 1" true',
           'text before toml: "a = 1\\n" true',
           'toml before text: {"a":1} true',
+          "implied before text: object string",
         ],
         exitCode: 0,
       };
       expect(await runTests(String(withImports), ["--isolate"])).toEqual(expected);
+      expect(await runTests(String(withExports), ["--isolate"])).toEqual(expected);
       expect(await runTests(String(withExports), ["--aot", "--isolate"], words)).toEqual(expected);
     },
     240_000,

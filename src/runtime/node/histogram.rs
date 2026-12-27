@@ -313,8 +313,7 @@ impl Histogram {
             }
             big_int.to_int64() as u64
         } else {
-            validators::validate_integer(cx.global(), val, "val", Some(1), Some(MAX_SAFE_INTEGER))?
-                as u64
+            validators::validate_integer(cx.global(), val, "val", 1..=MAX_SAFE_INTEGER)? as u64
         };
         let (_, grown) = self.with(|state| state.histogram.record(value));
         Self::report_growth(&cx.heap, this_value, grown);

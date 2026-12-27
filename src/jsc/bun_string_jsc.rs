@@ -222,7 +222,7 @@ pub(crate) fn to_utf16_alloc_sentinel<'a>(
     heap: &JsHeap<'a>,
     bytes: &[u8],
 ) -> bindgen::Result<'a, String> {
-    let result = match strings::to_utf16_alloc_for_real(bytes, false, true) {
+    let result = match strings::to_utf16_alloc_for_real(bytes, true) {
         Ok(r) => r,
         Err(err) => {
             return Err(heap.error(format_args!("{err:?} toUTF16AllocForReal failed")));

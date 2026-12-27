@@ -22,6 +22,7 @@ use crate::language::{Parser, SourceType};
 use crate::span::Span;
 use crate::tokens::{skip_trivia, token_len};
 use bun_sema::hir::{Diagnostic, DiagnosticKind, StmtKind, rare};
+use oxc::OxcTool;
 use std::borrow::Cow;
 
 /// Why a parser throws, and where.
@@ -341,27 +342,37 @@ pub fn parse_errors<'a>(file: &'a File<'a>) -> Vec<LintMessage> {
     parse_errors_and_stage(file).0
 }
 
-/// [`parse_errors`], and true if they come from a parser. False means oxc parsed the file and its semantic pass
-/// reported them.
-pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage>, bool) {
+/// What reported a file's [`parse_errors`].
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Rejecter {
+    Parser,
+    /// oxc's, after its parser accepted the file.
+    SemanticPass,
+}
+
+/// [`parse_errors`], and where they come from.
+pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage>, Rejecter) {
     let parser = file.language().parser;
     // This error has no position.
     if parser == Parser::Espree
         && let Some(message) = espree::editions::invalid_parser_options(file)
     {
         let options_error = LintMessage {
-            message: [b"Parsing error: ", &message[..]].concat(),
+            message: [b"Parsing error: ", &message[..]].concat().into(),
             is_fatal: true,
             ..LintMessage::default()
         };
-        return (vec![options_error], true);
+        return (vec![options_error], Rejecter::Parser);
     }
     if !file.language().rejects_what_parser_rejects {
         let (parser_errors, stop) = parser_errors_for_oxc(file);
-        let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), false);
-        let is_from_parser = all.iter().any(|it| it.oxc_details.stage != Stage::Semantic);
+        let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), OxcTool::Oxlint);
+        let rejecter = match all.iter().any(|it| it.oxc_details.stage != Stage::Semantic) {
+            true => Rejecter::Parser,
+            false => Rejecter::SemanticPass,
+        };
         let messages = all.into_iter().map(|it| message_of(file, it)).collect();
-        return (messages, is_from_parser);
+        return (messages, rejecter);
     }
     let parser_error = first_parser_error(file).map(|diagnostic| {
         let mut message = Vec::new();
@@ -392,7 +403,7 @@ pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage
     let messages = (errors.into_iter())
         .map(|it| message_of(file, it))
         .collect();
-    (messages, true)
+    (messages, Rejecter::Parser)
 }
 
 fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
@@ -439,18 +450,15 @@ fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
     LintMessage {
         rule_id: None,
         severity: Severity::Error,
-        message: [b"Parsing error: ", &error.message[..]].concat(),
+        message: [b"Parsing error: ", &error.message[..]].concat().into(),
         message_id: None,
         line: at.line,
         // typescript-estree counts the column of an error from 0, espree from 1.
         column: at.column + u32::from(parser != Parser::TypeScript),
         end,
         is_fatal: true,
-        claim: None,
         fix: None,
-        suggestions: Vec::new(),
-        suppressions: Vec::new(),
-        comments_apply_at: None,
+        extras: None,
         not_numbers: NotNumbers::default(),
         details,
         constant_help: None,
@@ -540,7 +548,7 @@ pub fn prettier_rejection<'a>(file: &'a File<'a>, types: TypesInJavaScript) -> O
 /// parsed with oxlint's settings. oxfmt doesn't run the semantic pass or parse regular expressions.
 pub fn oxfmt_rejection<'a>(file: &'a File<'a>) -> Option<Rejection> {
     let (parser_errors, stop) = parser_errors_for_oxc(file);
-    let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), true);
+    let all = oxc::errors(file, parser_errors, stop.map(|it| it.0), OxcTool::Oxfmt);
     all.into_iter().next().map(|it| Rejection {
         message: it.message,
         at: it.at,

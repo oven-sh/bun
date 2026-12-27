@@ -2,29 +2,39 @@
 //! `default` format.
 
 use super::Meta;
-use super::info::Source;
-use super::oxlint::is_error;
+use super::info::{Level, Source};
 use super::stylish::plural;
 use crate::results::FileResult;
+use crate::suppressions::Saved;
 use std::io::Write;
 
-/// `escape_data`, or `escape_property` with `is_property`. Unlike `bun_core::fmt::github_action`, it doesn't strip
-/// terminal escape sequences.
-fn write_escaped(out: &mut Vec<u8>, text: &[u8], is_property: bool) {
+/// The part of a workflow command that a text goes into.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Data,
+    Property,
+}
+
+/// `escape_data` or `escape_property`. Unlike `bun_core::fmt::github_action`, it doesn't strip terminal escape
+/// sequences.
+fn write_escaped(out: &mut Vec<u8>, text: &[u8], part: Part) {
     for byte in text {
         match byte {
             b'%' => out.extend_from_slice(b"%25"),
             b'\r' => out.extend_from_slice(b"%0D"),
             b'\n' => out.extend_from_slice(b"%0A"),
-            b':' if is_property => out.extend_from_slice(b"%3A"),
-            b',' if is_property => out.extend_from_slice(b"%2C"),
+            b':' if part == Part::Property => out.extend_from_slice(b"%3A"),
+            b',' if part == Part::Property => out.extend_from_slice(b"%2C"),
             byte => out.push(*byte),
         }
     }
 }
 
-fn severity(is_error: bool) -> &'static [u8] {
-    if is_error { b"::error" } else { b"::warning" }
+fn severity(level: Level) -> &'static [u8] {
+    match level {
+        Level::Error => b"::error",
+        Level::Warning => b"::warning",
+    }
 }
 
 /// `get_diagnostic_result_output`
@@ -46,11 +56,11 @@ fn write_found(out: &mut Vec<u8>, meta: &Meta) {
 
 /// `LintCommandInfo::format_execution_summary`
 fn write_finished(out: &mut Vec<u8>, meta: &Meta) {
-    match meta.updated_suppressions {
-        Some(false) => {
+    match meta.saved_suppressions {
+        Some(Saved::Created) => {
             out.extend_from_slice(b"Created 'oxlint-suppressions.json' in the root folder.\n");
         }
-        Some(true) => out.extend_from_slice(b"Updated 'oxlint-suppressions.json'.\n"),
+        Some(Saved::Updated) => out.extend_from_slice(b"Updated 'oxlint-suppressions.json'.\n"),
         None => {}
     }
     let run = &meta.run;
@@ -72,32 +82,33 @@ pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
         let source = Source::new(result, meta);
         for message in &result.messages {
+            meta.make_room(out);
             let info = source.info(message);
             let title = info.code.as_deref().unwrap_or(b"oxlint");
             if info.filename.is_empty() {
-                out.extend_from_slice(severity(is_error(message)));
+                out.extend_from_slice(severity(Level::of(message)));
                 out.extend_from_slice(b" title=");
-                write_escaped(out, title, true);
+                write_escaped(out, title, Part::Property);
                 out.extend_from_slice(b"::");
-                write_escaped(out, &message.message, false);
+                write_escaped(out, &message.message, Part::Data);
                 out.push(b'\n');
                 continue;
             }
             let (start, end) = (info.start, info.end);
-            out.extend_from_slice(severity(info.is_error));
+            out.extend_from_slice(severity(info.level));
             out.extend_from_slice(b" file=");
-            write_escaped(out, info.filename, true);
+            write_escaped(out, info.filename, Part::Property);
             let _ = write!(
                 out,
                 ",line={},endLine={},col={},endColumn={},title=",
                 start.line, end.line, start.column, end.column,
             );
             // oxlint prints a rule's name unescaped, but a plugin's rule name could then end the command early.
-            write_escaped(out, title, true);
+            write_escaped(out, title, Part::Property);
             out.extend_from_slice(b"::");
-            write_escaped(out, info.filename, false);
+            write_escaped(out, info.filename, Part::Data);
             let _ = write!(out, ":{}:{}: ", start.line, start.column);
-            write_escaped(out, info.message, false);
+            write_escaped(out, info.message, Part::Data);
             out.push(b'\n');
         }
     }

@@ -52,10 +52,12 @@ const rows: Row[] = [
   ["matrices.cjs", "in a field", "products of rows", 3],
   ["matrices.cjs", "a nest of loops", "a callback that calls a function of a table", 7],
   ["heirs.cjs", "statics of a class", "statics of a class that extends Array", 1.2],
-  ["heirs.cjs", "statics of a class", "statics of a class that the loop does not name", 1.25],
+  // Its twin takes 32 instructions, 80 where 1.25 was written: 81 over 32, 74 over 80 then. The method is called, and its twin's is copied into the loop.
+  gap("2.6 times", ["heirs.cjs", "statics of a class", "statics of a class that the loop does not name", 1.25]),
   ["heirs.cjs", "statics of a class", "species of a class", 1.3],
   ["heirs.cjs", "statics of a class", "species of a class that extends Array", 1.2],
-  ["heirs.cjs", "statics of a class", "statics of a class below a mixin", 2.3],
+  // 145 over 32, 143 over 80 when 2.3 was written: nothing tells the class of what the list holds.
+  gap("4.6 times", ["heirs.cjs", "statics of a class", "statics of a class below a mixin", 2.3]),
   ["heirs.cjs", "another instance, by a name of its own", "another instance, by a name that built-ins have", 1.5],
   ["heirs.cjs", "a property of a function", "a property of the function above", 1.6],
   ["namespaces.cjs", "a constructor of the file", "a constructor in a namespace, its fields in a method", 1.5],

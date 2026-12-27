@@ -5,7 +5,8 @@ use super::misc::{ends_with_hex_escape, ends_with_unescaped_backslash};
 use super::postcss::Kind;
 use super::printer::{Printer, Statement};
 use super::sink::Separator;
-use super::value_parser::{Before, ValueId, ValueKind, ValueRef};
+use super::value_parser::{Before, HashPrefix, ValueId, ValueKind, ValueRef};
+use crate::options::Flavor;
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::{self, has_newline_backwards, is_next_line_empty};
 
@@ -128,7 +129,7 @@ fn ends_with_escaped_whitespace(node: ValueRef<'_>) -> bool {
 }
 
 fn ends_where_starts(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
-    a.node().loc.end_offset().is_some() && a.node().loc.end_offset() == b.node().loc.start_offset()
+    (a.node().loc.end_offset()).is_some_and(|end| Some(end) == b.node().loc.start_offset())
 }
 
 /// `isColorAdjusterFuncNode`
@@ -273,7 +274,7 @@ impl<'a> Printer<'a, '_> {
         // oxfmt lays out a declaration's value the same way with or without line comments before it. Prettier puts the
         // comments and the value into one indented `fill` as separate items.
         let count = node.groups().len();
-        if self.is_oxfmt
+        if self.flavor == Flavor::Oxfmt
             && is_in_paren_group
             && at_rule.is_none()
             && count > 1
@@ -306,7 +307,8 @@ impl<'a> Printer<'a, '_> {
         let mut did_break = false;
         // oxfmt treats `$a * 2` in SCSS as one expression. Next to other values it's a single item of the `fill`, and
         // it's a nested `fill` itself.
-        let has_expressions = self.is_oxfmt && self.syntax() == Syntax::Scss && !inside_calc;
+        let has_expressions =
+            self.flavor == Flavor::Oxfmt && self.syntax() == Syntax::Scss && !inside_calc;
         let mut is_in_expression = false;
 
         let comments_printed_above = match self.comments_above_item {
@@ -481,7 +483,7 @@ impl<'a> Printer<'a, '_> {
                 continue;
             }
             // oxfmt prints `[ a ]` as `[a]`, Prettier as `[ a]`.
-            if self.is_oxfmt && word(i_node).is_some_and(|it| it.ends_with(b"[")) {
+            if self.flavor == Flavor::Oxfmt && word(i_node).is_some_and(|it| it.ends_with(b"[")) {
                 continue;
             }
             // `~"escaped"` in Less.
@@ -605,7 +607,7 @@ impl<'a> Printer<'a, '_> {
             }
             // oxfmt keeps the whitespace around every operator in `calc()` as written, and can break the line after an
             // operator that's followed by whitespace.
-            if self.is_oxfmt && inside_calc && (is_math || is_next_math) {
+            if self.flavor == Flavor::Oxfmt && inside_calc && (is_math || is_next_math) {
                 match (has_empty_raw_before(next_node), is_next_math) {
                     (true, _) => {}
                     (false, true) => self.sink.token(" "),
@@ -631,9 +633,9 @@ impl<'a> Printer<'a, '_> {
                 && !ends_where_starts(i_node, next_node)
             {
                 // oxfmt treats it like any other operator, so the line can break after it.
-                match self.is_oxfmt {
-                    true => self.sink.fill_separator(Separator::Line),
-                    false => self.sink.token(" "),
+                match self.flavor {
+                    Flavor::Oxfmt => self.sink.fill_separator(Separator::Line),
+                    Flavor::Prettier => self.sink.token(" "),
                 }
                 continue;
             }
@@ -653,7 +655,7 @@ impl<'a> Printer<'a, '_> {
                             .flatten()
                             .any(|it| it.kind() == ValueKind::AtWord)
                 };
-            if self.is_oxfmt
+            if self.flavor == Flavor::Oxfmt
                 && self.syntax() != Syntax::Scss
                 && (is_glued_division(next_node, Some(i_node), next_next_node)
                     || is_glued_division(i_node, prev_node, Some(next_node)))
@@ -665,7 +667,8 @@ impl<'a> Printer<'a, '_> {
             let is_color_adjuster = (is_addition(i_node) || is_subtraction(i_node))
                 && i == 0
                 && (next_node.kind() == ValueKind::Number
-                    || (next_node.kind() == ValueKind::Word && next_node.node().is_hex))
+                    || (next_node.kind() == ValueKind::Word
+                        && next_node.node().hash != HashPrefix::None))
                 && grandparent.is_some_and(is_color_adjuster_func)
                 && !has_empty_raw_before(next_node);
             let is_func_or_word = |node: ValueRef<'_>| is_func(node) || is_word_or_at_word(node);
@@ -727,9 +730,9 @@ impl<'a> Printer<'a, '_> {
 
             if is_grid_value {
                 // oxfmt checks for a line break between the two nodes, not between their starts.
-                let line = match self.is_oxfmt {
-                    true => line_of_closing_parenthesis(i_node),
-                    false => None,
+                let line = match self.flavor {
+                    Flavor::Oxfmt => line_of_closing_parenthesis(i_node),
+                    Flavor::Prettier => None,
                 };
                 if i_node.node().has_source()
                     && next_node.node().has_source()
@@ -764,11 +767,11 @@ impl<'a> Printer<'a, '_> {
             }
 
             // oxfmt puts no space before a `;` here either.
-            if self.is_oxfmt && next_node.value() == Some(b";") {
+            if self.flavor == Flavor::Oxfmt && next_node.value() == Some(b";") {
                 continue;
             }
             // oxfmt treats `-600px` after whitespace as one word, and the line can break before it.
-            if self.is_oxfmt
+            if self.flavor == Flavor::Oxfmt
                 && self.syntax() == Syntax::Css
                 && !inside_calc
                 && (is_addition(next_node) || is_subtraction(next_node))
@@ -883,7 +886,7 @@ impl<'a> Printer<'a, '_> {
         list: ValueId,
         item: ValueRef<'_>,
     ) -> bool {
-        if !self.is_oxfmt
+        if self.flavor == Flavor::Prettier
             || item.kind() != ValueKind::CommaGroup
             || !item.group(0).is_some_and(is_comment)
             || self.enclosing_at_rule(statement).is_some()
@@ -919,7 +922,7 @@ impl<'a> Printer<'a, '_> {
         statement: Statement<'_, 'a>,
         next: Option<ValueRef<'_>>,
     ) -> bool {
-        if !self.is_oxfmt {
+        if self.flavor == Flavor::Prettier {
             return false;
         }
         let Some(comment) = next
@@ -969,8 +972,8 @@ impl<'a> Printer<'a, '_> {
         }
         let grandparent = self.value_ancestor(statement, 1);
         // oxfmt still recognizes a map when a comment comes before its first key.
-        let starts_with_pair = |it: ValueRef<'_>| match self.is_oxfmt {
-            true => {
+        let starts_with_pair = |it: ValueRef<'_>| match self.flavor {
+            Flavor::Oxfmt => {
                 it.kind() == ValueKind::ParenGroup
                     && it.group(0).is_some_and(|first| {
                         let key = first.groups().take_while(|it| is_comment(*it)).count();
@@ -978,7 +981,7 @@ impl<'a> Printer<'a, '_> {
                             && first.group(key + 1).is_some_and(is_colon)
                     })
             }
-            false => is_key_value_pair_in_paren_group(it),
+            Flavor::Prettier => is_key_value_pair_in_paren_group(it),
         };
         let is_in_pair = grandparent.is_some_and(starts_with_pair);
         if !starts_with_pair(node) && !is_in_pair {
@@ -1001,7 +1004,7 @@ impl<'a> Printer<'a, '_> {
 
     /// `shouldBreakList` for `node`, whose ancestors are in `self.value_stack`.
     fn should_break_list(&self, statement: Statement<'_, 'a>, node: ValueRef<'_>) -> bool {
-        super::printer::is_list_with_comma_group(node.values, node.id, self.is_oxfmt)
+        super::printer::is_list_with_comma_group(node.values, node.id, self.flavor == Flavor::Oxfmt)
             && self.is_top_level_of_value(statement)
             && match statement.node().kind {
                 Kind::Decl => !statement.node().prop.starts_with(b"--"),
@@ -1141,8 +1144,9 @@ impl<'a> Printer<'a, '_> {
             });
         // oxfmt only puts each item on its own line, and adds a trailing comma, for a map or a list with several items.
         // `($a + $b,)` isn't the same as `($a + $b)`. It's a one-item list, so it keeps its comma.
-        let is_one_value =
-            self.is_oxfmt && count == 1 && !node.group(0).is_some_and(is_key_value_pair);
+        let is_one_value = self.flavor == Flavor::Oxfmt
+            && count == 1
+            && !node.group(0).is_some_and(is_key_value_pair);
         let is_scss_map_item = is_scss_map_item && !is_one_value;
         let is_list_of_one = is_one_value
             && self.syntax() == Syntax::Scss
@@ -1215,10 +1219,10 @@ impl<'a> Printer<'a, '_> {
             if !is_last
                 && child.kind() == ValueKind::CommaGroup
                 && let Some(last) = child.groups().next_back()
-                && let Some(end) = match self.is_oxfmt {
+                && let Some(end) = match self.flavor {
                     // oxfmt does this no matter what kind of node the item ends with.
-                    true => end_of_closing_parenthesis(last),
-                    false => None,
+                    Flavor::Oxfmt => end_of_closing_parenthesis(last),
+                    Flavor::Prettier => None,
                 }
                 .or_else(|| {
                     last.node()

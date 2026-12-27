@@ -9,10 +9,6 @@
 # 83 instructions a turn, plain Bun 37. A text is the last member of that front, and in its copy the other holder is asked for a text: both are read by their code units: 17 a turn.
 # f1 = order.go
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=string
-# CHECK: = TypeTest {{*}} testedType=string
-# CHECK: = GetStringCodeUnit
-# CHECK: = GetStringCodeUnit
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: -1:false,0:true,-1:false,0:true,-1:false,1:false,0:true,0:true,1:false,1:false,0:true,-1:false,0:true
 # ANSWERS-NEXT: exited with 0

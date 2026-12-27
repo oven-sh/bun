@@ -42,11 +42,11 @@ impl Rule for NoRelativePackages {
         let context = OnceCell::new();
         for visited in self.visitor.visit(file) {
             let import_path = visited.specifier;
-            let import_type = types.of_name(import_path, visited.is_require);
+            let import_type = types.of_name(import_path, visited.module_system);
             if !matches!(import_type, ImportType::Parent | ImportType::Index | ImportType::Sibling) {
                 continue;
             }
-            let resolved = types.resolvers().resolve(file, import_path, visited.is_require);
+            let resolved = types.resolvers().resolve(file, import_path, visited.module_system);
             let Some(resolved_import) = resolved.file() else {
                 continue;
             };

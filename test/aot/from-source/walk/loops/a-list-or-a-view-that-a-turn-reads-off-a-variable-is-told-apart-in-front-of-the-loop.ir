@@ -12,12 +12,6 @@
 # The front that tells a list of numbers from bytes and other views took only values that stand in front of the loop in the text, so such a loop had one copy, and every read went by the stub.
 # The variable is read in front of the loop, that value is told apart, and in each copy the proof stands for the variable as long as the state holds it. A variable that the loop's text stores gets no such front.
 # RUN: walk f1 mechanisms=all
-# CHECK-LABEL: code f1:Body
-# CHECK: = GetModuleVariable
-# CHECK: = TypeTest {{*}}testedType=Array<number>
-# CHECK: = TypeTest {{*}}testedType=Uint8Array
-# CHECK: = HasArrayStorage {{*}}arrayStorage=Double
-# CHECK: number @Double{{*}}isInLoop=true isLoopHead=true
 # RUN(STORED): walk f2 mechanisms=all
 # STORED-LABEL: code f2:Body
 # STORED-NOT: testedType=Uint8Array

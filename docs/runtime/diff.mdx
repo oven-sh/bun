@@ -129,7 +129,7 @@ Entries from `git diff` have `isGit: true`. They also have `isRename`, `isCopy`,
 ```ts
 try {
   await Bun.write(path, Bun.diff.applyPatch(source, patch));
-} catch (error) {
+} catch (error: any) {
   console.error(error.message); // Hunk 2 does not apply: expected "  return a;" at line 14, found "  return b;"
 }
 ```

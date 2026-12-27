@@ -311,7 +311,7 @@ pub(crate) fn parse_unparsed<'bump>(
     options: &css::ParserOptions,
 ) -> css::Result<'bump, Property<'bump>> {
     let mut unparsed = UnparsedProperty::parse(property_id, input, options)?;
-    if input.flags.css_modules() {
+    if input.flags.local_scope() {
         for token in unparsed.value.v.iter_mut() {
             if let TokenOrValue::Token(Token::Ident(ident)) = *token
                 && !is_keyword(ident)

@@ -1,6 +1,6 @@
 use crate::jsc::{
-    JSArrayIterator, JSGlobalObject, JSType, JSValue, JsError, JsResult, StringJsc as _,
-    VirtualMachineSqlExt as _,
+    JSArrayIterator, JSGlobalObject, JSType, JSValue, JsError, JsResult, SqlCallback,
+    StringJsc as _, realm_callback,
 };
 use bun_core::String as BunString;
 use bun_core::fmt as bun_fmt;
@@ -141,14 +141,7 @@ fn array_literal(global: &JSGlobalObject, list: JSValue, tag: types::Tag) -> JsR
         _ if tag.array_delimiter() == b';' => 2,
         _ => 0,
     };
-    let function = global
-        .bun_vm()
-        .sql_state()
-        .postgresql_context
-        .get()
-        .array_literal_fn
-        .get()
-        .unwrap();
+    let function = realm_callback(global, SqlCallback::PostgresArrayLiteral)?;
     let literal = function.call(
         global,
         JSValue::UNDEFINED,
@@ -243,12 +236,12 @@ fn write_binary_parameter(
     value: JSValue,
 ) -> bool {
     match tag {
-        types::Tag::bool if value.is_boolean() => out.push(value.as_boolean() as u8),
-        types::Tag::int4 if value.is_int32() => {
-            out.extend_from_slice(&value.as_int32().to_be_bytes())
+        types::Tag::bool if let Some(boolean) = value.get_boolean() => out.push(boolean as u8),
+        types::Tag::int4 if let Some(int) = value.get_int32() => {
+            out.extend_from_slice(&int.to_be_bytes())
         }
-        types::Tag::float8 if value.is_number() => {
-            out.extend_from_slice(&value.as_number().to_be_bytes())
+        types::Tag::float8 if let Some(number) = value.get_number() => {
+            out.extend_from_slice(&number.to_be_bytes())
         }
         types::Tag::bytea => {
             let Some(buffer) = value.as_array_buffer(global) else {

@@ -11,7 +11,8 @@
 # print(fold(turns(0)), fold(turns(1)), fold(turns(2)));
 # print(rows[0]![0], rows[0]![1], rows[3]![2], rows[7]![3]);
 # -- end of source
-# RUN: emit f1:Body mechanisms=all
+# A build that checks proofs asks (testing=CheckBoundsInEmittersOnly); a released executable takes the claim as it is.
+# RUN: emit f1:Body mechanisms=all testing=CheckBoundsInEmittersOnly
 # CHECK-LABEL: unit f1:Body
 # CHECK: = EqualOrUnordered(
 # CHECK: = Check({{*}}FailsWhenPredicateIsZero

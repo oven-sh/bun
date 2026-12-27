@@ -100,5 +100,5 @@ impl<'a> fmt::Display for DiffFormatter<'a> {
 // HOST_EXPORT(zig__renderDiff, c)
 pub(crate) fn render_diff(expected: &[u8], received: &[u8]) {
     let formatter = DiffFormatter::from_strings(received, expected, false);
-    let _ = bun_core::output::error_writer().print(format_args!("DIFF:\n{}\n", formatter));
+    bun_core::output::error_writer().print(format_args!("DIFF:\n{}\n", formatter));
 }

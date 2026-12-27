@@ -115,17 +115,10 @@ impl<Ts: TypeList> TaggedPtrUnion<Ts> {
     #[inline]
     pub fn get<Type: UnionMember<Ts>>(self) -> Option<*mut Type> {
         if self.is::<Type>() {
-            Some(self.as_unchecked::<Type>())
+            Some(self.repr.get::<Type>())
         } else {
             None
         }
-    }
-
-    /// unsafely cast a tagged pointer to a specific type, without checking that it's really that type
-    // `as` is a Rust keyword, hence `as_unchecked`.
-    #[inline]
-    pub fn as_unchecked<Type: UnionMember<Ts>>(self) -> *mut Type {
-        self.repr.get::<Type>()
     }
 
     #[inline]

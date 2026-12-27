@@ -803,6 +803,26 @@ it("install saves the row of a member that has a backslash", async () => {
   expect(await run(cwd, "install", "--frozen-lockfile")).toMatchObject({ exitCode: 0 });
 });
 
+it("install links a member again when its row has no package", async () => {
+  using dir = tempDir("lockb-unresolved-member", {
+    "package.json": JSON.stringify({ name: "p", workspaces: ["packages/*"] }),
+    "packages/library/package.json": JSON.stringify({ name: "library", version: "1.0.0" }),
+    "bunfig.toml": "[install]\nsaveTextLockfile = false\n",
+  });
+  const cwd = String(dir);
+  expect(await run(cwd, "install", "--lockfile-only")).toMatchObject({ exitCode: 0 });
+  const saved = readFileSync(join(cwd, "bun.lockb"));
+  const lockb = Buffer.from(saved);
+  lockb.writeUInt32LE(0xffffffff, layout(lockb).array.resolutions.start);
+  await write(join(cwd, "bun.lockb"), lockb);
+
+  expect(await run(cwd, "install", "--lockfile-only")).toMatchObject({
+    stderr: expect.stringContaining("Saved lockfile"),
+    exitCode: 0,
+  });
+  expect(readFileSync(join(cwd, "bun.lockb"))).toEqual(saved);
+});
+
 it("the path of an override that has backslashes is stored once", async () => {
   using dir = tempDir("lockb-backslash-override", {
     "package.json": JSON.stringify({

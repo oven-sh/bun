@@ -24,7 +24,7 @@ const allowed: Record<string, Record<string, string>> = {
   "src/lint/tokens/scan.rs": { "list.sort()": ownMethod },
   "src/react_compiler/pipeline.rs": { "v.sort_unstable_by_key(|(_, (ns, _))|": "a release build leaves it out" },
   "src/runtime/image/quantize.rs": {
-    "slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch as usize])": "a list of all pixels is sorted in place",
+    "slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch])": "a list of all pixels is sorted in place",
   },
   "src/sema/bind/runtime/declarations.rs": { "self.bound.runtime.sort()": ownMethod },
   "src/sema/bind/runtime/namespace_exports.rs": { "declarations.sort()": ownMethod },

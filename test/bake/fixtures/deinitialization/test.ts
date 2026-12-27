@@ -14,6 +14,7 @@ async function run({ closeActiveConnections = false, sendAnyRequests = true, web
     globalThis.pluginLoaded = undefined;
 
     const server = Bun.serve({
+      development: true,
       routes: {
         "/": html,
       },

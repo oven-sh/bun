@@ -1,4 +1,4 @@
-// STATISTIC: OrdinaryObjectStorageReadsHoisted >= 3
+// STATISTIC: UnrolledLoopsForIndexingType >= 10
 // A plain object that a loop reads under numbers: where its elements lie, and how many, is asked in front of the loop.
 const out = [];
 const whole = {}, halves = {}, holes = {}, named = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 }, below = Object.create({ 12: 100 }), sparse = {}, grown = {}, texts = {};

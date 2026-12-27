@@ -6,7 +6,9 @@ mod output;
 mod wrapping;
 
 use bun_core::round_trip::Written;
-use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
+use bun_deflate::encoder::{
+    AllowedCodes, Block, Effort, InputEnd, Method, Parser, Scratch, Window,
+};
 pub use bun_deflate::{Error, Result};
 use bun_deflate::{copy_prefix, gzip};
 
@@ -146,6 +148,7 @@ impl Compressor {
         };
         let min_len = if level == 1 { 4 } else { 3 };
         let method = Method::Matches { effort, min_len };
+        let codes = AllowedCodes::FixedOrDynamic;
         let (window, block) = (&mut self.window, &mut self.block);
         window.size = 1 << 15;
         window.clear();
@@ -157,10 +160,11 @@ impl Compressor {
             if Scratch::has_memory_for(method, input.len()) {
                 scratch.lend_memory(window, parser, block);
                 copy_prefix(window.extend(input.len()), input);
-                let result = match parser.parse(method, window, true, false, scratch, block) {
-                    Some(()) => stream.write_tokens(input, block, scratch, true),
-                    None => Err(Error::InsufficientSpace),
-                };
+                let result =
+                    match parser.parse(method, window, InputEnd::Reached, codes, scratch, block) {
+                        Some(()) => stream.write_tokens(input, block, scratch, true),
+                        None => Err(Error::InsufficientSpace),
+                    };
                 scratch.take_memory(window, parser, block);
                 return result;
             }
@@ -180,8 +184,12 @@ impl Compressor {
                     return stream.write_tokens(unwritten, block, scratch, true);
                 }
                 if block.has_room(window.lookahead()) {
+                    let input_end = match unread {
+                        [] => InputEnd::Reached,
+                        _ => InputEnd::Ahead,
+                    };
                     parser
-                        .parse(method, window, unread.is_empty(), false, scratch, block)
+                        .parse(method, window, input_end, codes, scratch, block)
                         .ok_or(Error::InsufficientSpace)?;
                     if !block.has_ended() {
                         continue;

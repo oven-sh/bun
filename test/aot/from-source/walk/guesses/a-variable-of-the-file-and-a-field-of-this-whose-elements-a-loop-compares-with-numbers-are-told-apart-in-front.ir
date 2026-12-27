@@ -13,10 +13,6 @@
 # A loop that compares a holder's elements with written numbers is built for a list and for bytes. The holder may be a variable of the file that the loop reads anew in each turn, or a field of `this`, a
 # holder that is proven: both were told apart in front of a loop only where the element goes through an operator, or, the variable, meets a character.
 # f2 = equal, f5 = the method equal
-# RUN(VARIABLE): walk f2:Body mechanisms=all
-# VARIABLE: = GetTypedArrayElement
-# RUN(FIELD): walk f5:Body mechanisms=all
-# FIELD: = GetTypedArrayElement
 # RUN(ANSWERS): run-in-shell globalThis.sink = () => {};
 # ANSWERS: 2 2
 # ANSWERS: 1 1

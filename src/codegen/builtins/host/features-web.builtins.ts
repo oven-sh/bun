@@ -28,7 +28,15 @@ const fetchFeatures = [
   "LibdeflateCompressor",
 ];
 const webSocketFeatures = ["WebSocket", "HttpClient", "Events", "Bodies", ...secureConnectionFeatures, "Buffer"];
-const workerFeatures = ["WorkerConstructor", "Worker", "MessageChannel", "StructuredClone", "Events", "Buffer"];
+const workerFeatures = [
+  "WorkerConstructor",
+  "Worker",
+  "MessageChannel",
+  "StructuredClone",
+  "Events",
+  "Buffer",
+  "FileResolution",
+];
 const codecStreamFeatures = ["CompressionStreams", "WebStreams"];
 const serverFeatures = ["Bodies", "Headers", "Url", ...abortSignalFeatures, "WebStreams"];
 
@@ -134,6 +142,8 @@ export default b.declarations(
 
   extendAll(["WebStreams", "Bodies", "FileSink"], "ReadableStream"),
   extendAll(["WebStreams", "Bodies"], "Bun.readableStreamToBlob"),
+  extendAll(["WebStreams", "JSONParse"], "Bun.readableStreamToJSON"),
+  extendAll(["JSONParse"], "ReadableStream.prototype.json"),
   extendAll(["WebStreams", ...abortSignalFeatures], "WritableStream", "WritableStreamDefaultController"),
   extendAll(["S3Client", "WebStreams"], "%NetworkSink%"),
   extendAll(
@@ -146,7 +156,6 @@ export default b.declarations(
     "Bun.readableStreamToArray",
     "Bun.readableStreamToArrayBuffer",
     "Bun.readableStreamToBytes",
-    "Bun.readableStreamToJSON",
     "Bun.readableStreamToText",
     "ByteLengthQueuingStrategy",
     "CountQueuingStrategy",

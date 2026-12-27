@@ -1,5 +1,5 @@
 // TypeScript allows 5,000,000 instantiations in a statement. The type of a property that needs more is cut short and, as in TypeScript, stays that way
-// for the rest of the file. It used to be computed again in each statement that reads the property, up to the limit.
+// for the rest of the check. It used to be computed again in each statement that reads the property, up to the limit.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -11,6 +11,38 @@ interface Wrapper<T> { value: T }
 interface Box<T> { each: Each<T, T, T>; one: Wrapper<T>; two: Wrapper<T> }
 declare const box: Box<Numbers>;
 `;
+
+// The errors are those of TypeScript 7.1. Each list of statements is a file. A debug build takes too long for these.
+test.concurrent.skipIf(isDebug || isASAN).each([
+  [
+    "a later file finds the properties that were cut short",
+    [
+      ["const both: { each: 1; one: object } = box;"],
+      ["box.each;", "const one: string = box.one;", "const two: string = box.two;"],
+    ],
+    ["0.ts(6,7) TS2589", "1.ts(3,7) TS2322"],
+  ],
+  [
+    "each argument starts a new count",
+    [
+      [
+        "type D = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;",
+        "declare function both<T, U>(t: T[], u: U[], a: Each<T, T, T>, b: Each<U, U, U>): void;",
+        "declare const a: `a${D}${D}`[], b: `b${D}${D}`[], one: 1;",
+        "const none: string = both(a, b, one, one);",
+      ],
+    ],
+    ["0.ts(9,7) TS2322"],
+  ],
+] as [string, string[][], string[]][])("the limit of instantiations: %s", async (_, files, expected) => {
+  using dir = tempDir("check-too-many-instantiations", {
+    "tsconfig.json": JSON.stringify({ compilerOptions: { strict: true, noEmit: true, lib: ["esnext"], types: [] } }),
+    ...Object.fromEntries(files.map((statements, i) => [`${i}.ts`, (i ? "" : library) + statements.join("\n")])),
+  });
+  const { stdout } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), { ...bunEnv, NO_COLOR: "1" });
+  const errors = stdout.matchAll(/^(\S+): error (TS\d+)/gm);
+  expect([...errors].map(([, at, code]) => `${at} ${code}`)).toEqual(expected);
+});
 
 // The errors are those of TypeScript 7.0.2. A debug build takes too long for so many instantiations.
 test.concurrent.skipIf(isDebug || isASAN).each([

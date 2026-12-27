@@ -43,9 +43,9 @@ public:
     {
     }
 
-    const VariantType& variant() const { return m_variant; }
+    const VariantType& variant() const LIFETIME_BOUND { return m_variant; }
 
-    const uint8_t* data() const
+    const uint8_t* data() const LIFETIME_BOUND
     {
         return std::visit([](auto& buffer) -> const uint8_t* {
             return buffer ? static_cast<const uint8_t*>(buffer->data()) : nullptr;

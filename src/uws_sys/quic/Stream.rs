@@ -25,7 +25,7 @@ unsafe extern "C" {
     safe fn us_quic_stream_header(s: &mut Stream, i: c_uint) -> Option<&Header>;
     safe fn us_quic_stream_headers_too_large(s: &mut Stream) -> c_int;
     safe fn us_quic_stream_ext(s: &mut Stream) -> &mut Option<NonNull<c_void>>;
-    fn us_quic_stream_write(s: *mut Stream, data: *const u8, len: c_uint) -> c_int;
+    fn us_quic_stream_write(s: *mut Stream, data: *const u8, len: usize) -> c_int;
     safe fn us_quic_stream_want_write(s: &mut Stream) -> c_int;
     safe fn us_quic_stream_hold_window(s: &mut Stream, hold: c_int);
     fn us_quic_stream_send_headers(
@@ -97,13 +97,7 @@ impl Stream {
 
     pub fn write(&mut self, data: &[u8]) -> c_int {
         // SAFETY: self is a valid us_quic_stream_t; data.ptr valid for data.len() bytes.
-        unsafe {
-            us_quic_stream_write(
-                self,
-                data.as_ptr(),
-                c_uint::try_from(data.len()).expect("int cast"),
-            )
-        }
+        unsafe { us_quic_stream_write(self, data.as_ptr(), data.len()) }
     }
 
     pub fn want_write(&mut self) {

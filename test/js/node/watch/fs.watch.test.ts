@@ -685,6 +685,9 @@ describe("fs.watch", () => {
       expect(err.path).toBe(filepath);
       expect(err.code).toBe("EACCES");
       expect(err.syscall).toBe("watch");
+    } finally {
+      // Nobody can remove a directory that cannot be read.
+      fs.chmodSync(filepath, 0o700);
     }
   });
 

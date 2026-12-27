@@ -182,6 +182,7 @@ struct Http2Response {
     Http2Response *writeStatus(std::string_view status) {
         if (data.state & Http2ResponseData::HTTP_STATUS_CALLED) return this;
         data.state |= Http2ResponseData::HTTP_STATUS_CALLED;
+        data.statusWithoutBody = isStatusWithoutBody(status);
         std::string_view code = status.size() >= 3 ? status.substr(0, 3) : std::string_view{"200"};
         data.appendHeader(":status", 7, code.data(), (unsigned) code.size());
         return this;
@@ -202,7 +203,10 @@ struct Http2Response {
     /* As content-length it declares the length of the body. */
     Http2Response *writeHeader(std::string_view key, uint64_t value) {
         writeStatus("200");
-        if (key.size() == 14 && asciiIEquals(key, "content-length")) data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+        if (key.size() == 14 && asciiIEquals(key, "content-length")) {
+            data.state |= Http2ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+            if (data.statusWithoutBody) return this;
+        }
         char buf[utils::U64_MAX_DIGITS];
         auto r = std::to_chars(buf, buf + sizeof(buf), value);
         data.appendHeader(key.data(), (unsigned) key.size(), buf, (unsigned) (r.ptr - buf));
@@ -1140,6 +1144,9 @@ inline void Http2Connection::onData(const char *data, size_t length) {
 }
 
 inline bool Http2Connection::parse(const char *data, size_t length) {
+    /* While a TLS close waits for unsent records, the socket still delivers reads and is neither closed nor shut down. */
+    if (us_socket_ssl_close_waits_for_spill(s)) return false;
+
     if (prefaceOffset < http2::CLIENT_PREFACE_LEN) {
         size_t n = std::min<size_t>(http2::CLIENT_PREFACE_LEN - prefaceOffset, length);
         if (memcmp(data, http2::CLIENT_PREFACE + prefaceOffset, n) != 0) return connectionError(http2::ERR_PROTOCOL_ERROR);
@@ -1520,7 +1527,7 @@ inline bool Http2Connection::handleHeaderBlock(uint32_t streamId, uint8_t flags,
 inline void Http2Response::writeMark() {
     if (data.state & Http2ResponseData::HTTP_WROTE_DATE_HEADER) return;
     LoopData *ld = (LoopData *) us_loop_ext(us_socket_group_loop(us_socket_group(conn->s)));
-    writeHeader("date", std::string_view{ld->date, 29});
+    writeHeader("date", ld->dateHeader());
 }
 
 inline Http2Response *Http2Response::writeContinue() {

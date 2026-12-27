@@ -35,8 +35,8 @@ const imports = `
 async function runTests(directory: string, ...flags: string[]) {
   const { stdout, stderr, exitCode } = await run([bunExe(), "test", "--timeout=60000", ...flags], directory, bunEnv);
   const results = [...stderr.matchAll(/^\((pass|fail)\) (.*?)(?: \[.*\])?$/gm)].map(match => `${match[1]} ${match[2]}`);
-  // A crash prints only there, and the comparison below would hide it.
-  if (exitCode !== 0 && exitCode !== 1) console.error(stderr);
+  // Why a test failed, or the program crashed, stands only there, and the comparisons below would hide it.
+  if (exitCode !== 0) console.error(stderr);
   return { stdout, results, exitCode };
 }
 

@@ -21,7 +21,7 @@ const FORBID_ELEMENTS: &Message = &Message::new("", "<{{element}}> is forbidden.
 
 /// True if the file can contain a `createElement` call. For upstream `a.#createElement()` is one.
 fn mentions_create_element(file: &File) -> bool {
-    file.mentions("createElement") || (!file.language().is_oxlint && file.mentions("#createElement"))
+    file.mentions("createElement") || (!file.language().is_oxlint() && file.mentions("#createElement"))
 }
 
 impl Rule for ForbidElements {
@@ -52,7 +52,7 @@ impl Rule for ForbidElements {
             return None;
         }
         // oxlint only checks files that can contain JSX, and its only pragma is `React`.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return is_jsx(file).then_some(&b"React"[..]);
         }
         Some(if mentions_create_element(file) { get_from_context(file) } else { &b"React"[..] })
@@ -65,9 +65,9 @@ impl Rule for ForbidElements {
                     && let Some(name) = jsx.tag()
                 {
                     // oxlint gets the element type from the jsx-a11y settings.
-                    let element = match cx.language().is_oxlint {
-                        true => get_element_type(cx.file(), jsx),
-                        false => Cow::Borrowed(name.text()),
+                    let element = match cx.language().tool() {
+                        Tool::Oxlint => get_element_type(cx.file(), jsx),
+                        Tool::Eslint => Cow::Borrowed(name.text()),
                     };
                     self.add_diagnostic_if_invalid_element(&element, name.span(), cx);
                 }
@@ -80,27 +80,27 @@ impl Rule for ForbidElements {
 
 impl ForbidElements {
     fn call<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let Some(call) = e.as_call() else {
             return;
         };
         // oxlint treats every `createElement(..)` as React's.
-        let creates_element = match is_oxlint {
-            true => is_react_function_call(call, "createElement"),
-            false => is_create_element(e, cx.state),
+        let creates_element = match tool {
+            Tool::Oxlint => is_react_function_call(call, "createElement"),
+            Tool::Eslint => is_create_element(e, cx.state),
         };
         if !creates_element {
             return;
         }
         // oxlint's AST keeps parentheses as nodes.
-        let is_plain = |it: &Expr<'a>| !it.is_chain_root() && !(is_oxlint && it.is_parenthesized());
+        let is_plain = |it: &Expr<'a>| !it.is_chain_root() && !(tool == Tool::Oxlint && it.is_parenthesized());
         let Some(argument) = call.args().first().filter(is_plain) else {
             return;
         };
         let first_char = |name: Name| strings::wtf8_first_codepoint(name.bytes()).and_then(char::from_u32);
         // oxlint checks Unicode case.
-        let is_uppercase = |c: char| if is_oxlint { c.is_uppercase() } else { c.is_ascii_uppercase() };
-        let is_lowercase = |c: char| if is_oxlint { c.is_lowercase() } else { c.is_ascii_lowercase() };
+        let is_uppercase = |c: char| if tool == Tool::Oxlint { c.is_uppercase() } else { c.is_ascii_uppercase() };
+        let is_lowercase = |c: char| if tool == Tool::Oxlint { c.is_lowercase() } else { c.is_ascii_lowercase() };
         match argument.kind() {
             // `/^[A-Z_]/`
             ExprKind::Ident(name) if first_char(name).is_some_and(|c| is_uppercase(c) || c == '_') => {
@@ -114,7 +114,7 @@ impl ForbidElements {
             }
             // upstream tests `String(value)` of every `Literal`, and uses a member expression's source text.
             ExprKind::True | ExprKind::False | ExprKind::Null | ExprKind::Dot { .. } | ExprKind::Index { .. }
-                if !is_oxlint =>
+                if tool == Tool::Eslint =>
             {
                 self.add_diagnostic_if_invalid_element(argument.text(), argument.span(), cx);
             }
@@ -136,7 +136,7 @@ impl ForbidElements {
             return;
         };
         // oxlint shows the message as the help text.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             cx.report(span, FORBID_ELEMENTS)
                 .data("element", name.to_vec())
                 .help_with(|| message.clone().unwrap_or_default());

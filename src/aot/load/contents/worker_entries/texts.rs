@@ -16,13 +16,13 @@ use super::{
 use crate::builtins::{BuiltinId, RuntimeModule, table};
 use crate::load::contents::FileContents;
 use crate::load::is_host_path;
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::module_keys::is_url_with_text;
 
-fn without_separators_of_run(path: Vec<u8>, sees_backslashes: bool) -> Vec<u8> {
-    match sees_backslashes {
-        true => with_forward_slashes(path),
-        false => path,
+fn without_separators_of_run(path: Vec<u8>, style: PathStyle) -> Vec<u8> {
+    match style {
+        PathStyle::Windows => with_forward_slashes(path),
+        PathStyle::Posix => path,
     }
 }
 
@@ -398,7 +398,7 @@ impl ContentsScan<'_, '_> {
     fn find_separator(&self, expression: ExprId) -> Option<Vec<u8>> {
         let export = self.find_export_of(worker_builtins().paths, expression)?;
         match export == b"sep" {
-            true => Some(with_separators_of_host(b"/", self.input.sees_backslashes?)),
+            true => Some(with_separators_of_host(b"/", self.input.path_style?)),
             false => None,
         }
     }
@@ -436,10 +436,10 @@ impl ContentsScan<'_, '_> {
         names: &mut Vec<SymbolId>,
     ) -> Option<Vec<u8>> {
         let hir = self.request.hir;
-        let sees_backslashes = self.input.sees_backslashes?;
+        let style = self.input.path_style?;
         let parts = hir.ids(hir[call].args).map(|part| {
             let part = self.find_text(part, names)?;
-            Some(without_separators_of_run(part, sees_backslashes))
+            Some(without_separators_of_run(part, style))
         });
         let parts: Vec<Vec<u8>> = parts.collect::<Option<_>>()?;
         let path = match (function, &parts[..]) {
@@ -448,7 +448,7 @@ impl ContentsScan<'_, '_> {
             (b"dirname", [path]) => find_folder(path)?.to_vec(),
             _ => return None,
         };
-        Some(with_separators_of_host(&path, sees_backslashes))
+        Some(with_separators_of_host(&path, style))
     }
 
     fn find_text_made_of_url(
@@ -458,14 +458,14 @@ impl ContentsScan<'_, '_> {
         names: &mut Vec<SymbolId>,
     ) -> Option<Vec<u8>> {
         let hir = self.request.hir;
-        let sees_backslashes = self.input.sees_backslashes?;
+        let style = self.input.path_style?;
         let given = self.find_text(hir.ids(hir[call].args).next()?, names)?;
         match function {
             b"fileURLToPath" => {
                 let path = read_file_url(&given)?;
-                Some(with_separators_of_host(&path, sees_backslashes))
+                Some(with_separators_of_host(&path, style))
             }
-            b"pathToFileURL" => write_file_url(&without_separators_of_run(given, sees_backslashes)),
+            b"pathToFileURL" => write_file_url(&without_separators_of_run(given, style)),
             _ => None,
         }
     }
@@ -544,12 +544,15 @@ impl ContentsScan<'_, '_> {
         }
         let path = (self.input.find_path_at_run_time)(self.levels_above_root).ok()?;
         let with_slashes = with_separators_of_program(&path);
-        let sees_backslashes = with_slashes != path;
+        let style = match with_slashes == path {
+            true => PathStyle::Posix,
+            false => PathStyle::Windows,
+        };
         match name {
             b"path" | b"filename" => Some(path),
             b"dir" | b"dirname" => {
                 let folder = parent_directory(&with_slashes);
-                Some(with_separators_of_host(folder, sees_backslashes))
+                Some(with_separators_of_host(folder, style))
             }
             b"url" => write_file_url(&with_slashes),
             _ => None,

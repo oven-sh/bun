@@ -1,8 +1,9 @@
-// What stands in a function runs when somebody calls it, and that may be ahead of the variable's statement, where each test goes the other way.
+// These classes are handed out ahead of the statements of the variables, so their methods may run there, where each test goes the other way.
 // So the other arm is followed. Its file is not there, and the build says so.
 // RUN: lower
 // DIAGNOSTIC: TS100150 44
 
+exports.classes = () => [C0, C1, C2, C3, C4, C5, C6, C7, C8, C9, C10, C11, C12, C13, C14, C15, C16, C17, C18, C19, C20, C21, C22, C23, C24, C25, C26, C27, C28, C29, C30, C31, C32, C33, C34, C35, C36, C37, C38, C39, C40, C41, C42, C43];
 var c0 = typeof Bun !== "undefined";
 class C0 {
   m() {

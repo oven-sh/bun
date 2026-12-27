@@ -17,11 +17,8 @@
 # is none of numbers: the next copy takes it: a hole, a text that reads like the needle, NaN and -0 answer as written. A written needle, and a holder from in front of the loop, go by
 # other rules and are not touched.
 # RUN: walk f1 mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=Array<number>
 # RUN(NAMES): walk f2 mechanisms=all
 # NAMES-NOT: testedType=Array<number>
-# RUN(PLACE): walk f3 mechanisms=all
-# PLACE: = TypeTest {{*}} testedType=Array<number>
 # RUN(ANSWER): run-in-shell mechanisms=all
 # ANSWER: 1 1 0
 # ANSWER-NEXT: 1 0

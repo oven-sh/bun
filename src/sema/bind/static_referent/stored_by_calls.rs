@@ -4,7 +4,9 @@ use super::walk::{
 use crate::atom::Atom;
 use crate::bind::{Binding, BindingInitializer, BindingKind, Bound, FnOwner, Parent, SymbolId};
 use crate::hir::*;
+use crate::util::FxHashMap;
 use smallvec::SmallVec;
+use std::hash::Hash;
 use std::rc::Rc;
 
 #[derive(Clone, Default)]
@@ -25,9 +27,10 @@ struct Closure {
 
 type Values = SmallVec<[(ExprId, Calls); 2]>;
 
-struct Search<'a, 's> {
+struct Search<'a, 's, O> {
     hir: &'a File<'s>,
     bound: &'a Bound<'s>,
+    find_owner_of_exports: &'a dyn Fn(ExprId) -> Option<O>,
     open: Vec<(ExprId, Option<CallId>)>,
 }
 
@@ -36,27 +39,19 @@ pub(super) fn find_value_stored_in_exports_by_call<'s>(
     bound: &Bound<'s>,
     name: Atom,
 ) -> Option<ExprId> {
+    let find_owner_of_exports = |expr: ExprId| reads_exports_object(hir, bound, expr).then_some(());
     let mut search = Search {
         hir,
         bound,
+        find_owner_of_exports: &find_owner_of_exports,
         open: Vec::new(),
     };
     let mut stored = None;
-    for node in (0..hir.exprs.len() as u32).map(ExprId) {
-        let ExprKind::Call(call) = hir[node].kind else {
+    for call in calls_of(hir) {
+        let Some((key, value)) = find_name_and_value(hir, call) else {
             continue;
         };
-        let mut arguments = hir.ids(hir[call].args);
-        let (Some(key), Some(value)) = (arguments.next(), arguments.next()) else {
-            continue;
-        };
-        if !matches!(hir[hir.skip_type_assertions(key)].kind, ExprKind::String(text) if text == name)
-            || matches!(hir[value].kind, ExprKind::Spread(_))
-        {
-            continue;
-        }
-        let callees = search.find_closures(hir[call].callee, &Calls::default());
-        if !(callees.iter()).any(|callee| search.stores_second_under_first_in_exports(callee)) {
+        if key != name || search.find_owner_of_stores(hir[call].callee).is_none() {
             continue;
         }
         if stored.replace(value).is_some() {
@@ -66,7 +61,64 @@ pub(super) fn find_value_stored_in_exports_by_call<'s>(
     stored
 }
 
-impl Search<'_, '_> {
+pub fn collect_exports_stored_by_calls<'s, O: Copy + Eq + Hash>(
+    hir: &File<'s>,
+    bound: &Bound<'s>,
+    find_owner_of_exports: &dyn Fn(ExprId) -> Option<O>,
+) -> FxHashMap<(O, Atom), Option<ExprId>> {
+    let mut search = Search {
+        hir,
+        bound,
+        find_owner_of_exports,
+        open: Vec::new(),
+    };
+    let mut owners = FxHashMap::default();
+    let mut stored = FxHashMap::default();
+    for call in calls_of(hir) {
+        let callee = hir[call].callee;
+        let (Some((name, value)), Some(symbol)) = (
+            find_name_and_value(hir, call),
+            search.symbol_named_by(callee),
+        ) else {
+            continue;
+        };
+        let owner = *owners
+            .entry(symbol)
+            .or_insert_with(|| search.find_owner_of_stores(callee));
+        if let Some(owner) = owner {
+            stored
+                .entry((owner, name))
+                .and_modify(|known| *known = None)
+                .or_insert(Some(value));
+        }
+    }
+    stored
+}
+
+fn calls_of(hir: &File<'_>) -> impl Iterator<Item = CallId> {
+    (0..hir.exprs.len() as u32).filter_map(move |node| match hir[ExprId(node)].kind {
+        ExprKind::Call(call) => Some(call),
+        _ => None,
+    })
+}
+
+fn find_name_and_value(hir: &File<'_>, call: CallId) -> Option<(Atom, ExprId)> {
+    let mut arguments = hir.ids(hir[call].args);
+    let (key, value) = (arguments.next()?, arguments.next()?);
+    match hir[hir.skip_type_assertions(key)].kind {
+        ExprKind::String(name) if !matches!(hir[value].kind, ExprKind::Spread(_)) => {
+            Some((name, value))
+        }
+        _ => None,
+    }
+}
+
+impl<O: Copy> Search<'_, '_, O> {
+    fn find_owner_of_stores(&mut self, callee: ExprId) -> Option<O> {
+        let callees = self.find_closures(callee, &Calls::default());
+        (callees.iter()).find_map(|callee| self.stores_second_under_first_in_exports(callee))
+    }
+
     fn symbol_named_by(&self, expr: ExprId) -> Option<SymbolId> {
         let expr = self.hir.skip_type_assertions(expr);
         match (self.hir[expr].kind, self.bound.binding(expr)) {
@@ -78,6 +130,9 @@ impl Search<'_, '_> {
     fn symbol_of_parameter(&self, function: FnId, index: usize) -> Option<SymbolId> {
         let parameter = self.hir[function].params.iter().nth(index)?;
         let symbol = self.bound.pat_symbol[self.hir[parameter].pat.idx()];
+        if symbol == SymbolId::NONE {
+            return None;
+        }
         let place = find_place_of_plain_parameter(self.hir, self.bound, symbol)?;
         (place == (function, index) && self.bound.is_stable_binding(symbol)).then_some(symbol)
     }
@@ -216,38 +271,34 @@ impl Search<'_, '_> {
         found
     }
 
-    fn is_exports_object(&mut self, expr: ExprId, around: &Calls) -> bool {
+    fn find_owner_of_object(&mut self, expr: ExprId, around: &Calls) -> Option<O> {
         let expr = self.hir.skip_type_assertions(expr);
-        if reads_exports_object(self.hir, self.bound, expr) {
-            return true;
+        if let Some(owner) = (self.find_owner_of_exports)(expr) {
+            return Some(owner);
         }
-        let Some(symbol) = self.symbol_named_by(expr) else {
-            return false;
-        };
+        let symbol = self.symbol_named_by(expr)?;
         if self.bound.binding_kind(symbol) != BindingKind::Parameter || !self.enter(expr, around) {
-            return false;
+            return None;
         }
         let values = self.find_values_of_parameter(symbol, around);
-        let is_exports =
-            (values.iter()).any(|(value, around)| self.is_exports_object(*value, around));
+        let owner =
+            (values.iter()).find_map(|(value, around)| self.find_owner_of_object(*value, around));
         self.open.pop();
-        is_exports
+        owner
     }
 
-    fn stores_second_under_first_in_exports(&mut self, closure: &Closure) -> bool {
+    fn stores_second_under_first_in_exports(&mut self, closure: &Closure) -> Option<O> {
         let (hir, bound) = (self.hir, self.bound);
         let function = closure.function;
         let (Some(key), Some(value)) = (
             self.symbol_of_parameter(function, 0),
             self.symbol_of_parameter(function, 1),
         ) else {
-            return false;
+            return None;
         };
-        let Some(returned) = find_only_returned_value(hir, bound, function) else {
-            return false;
-        };
+        let returned = find_only_returned_value(hir, bound, function)?;
         if !self.enter(returned, &closure.around) {
-            return false;
+            return None;
         }
         let stores = self.returned_store_reaches_exports(closure, returned, key, value);
         self.open.pop();
@@ -260,7 +311,7 @@ impl Search<'_, '_> {
         returned: ExprId,
         key: SymbolId,
         value: SymbolId,
-    ) -> bool {
+    ) -> Option<O> {
         let hir = self.hir;
         let ExprKind::Assign {
             op: None,
@@ -268,13 +319,13 @@ impl Search<'_, '_> {
             value: stored,
         } = hir[hir.skip_type_assertions(returned)].kind
         else {
-            return false;
+            return None;
         };
         let Some((holder, MemberKey::Computed(under))) = hir.member_key(target) else {
-            return false;
+            return None;
         };
         if self.symbol_named_by(under) != Some(key) {
-            return false;
+            return None;
         }
         let stored = hir.skip_type_assertions(stored);
         let arms: SmallVec<[ExprId; 2]> = match hir[stored].kind {
@@ -291,22 +342,22 @@ impl Search<'_, '_> {
                 continue;
             }
             let ExprKind::Call(next) = hir[arm].kind else {
-                return false;
+                return None;
             };
             let passed: SmallVec<[Option<SymbolId>; 2]> = (hir.ids(hir[next].args))
                 .map(|it| self.symbol_named_by(it))
                 .collect();
             if passed[..] != [Some(key), Some(value)] {
-                return false;
+                return None;
             }
             handed_on.push(hir[next].callee);
         }
-        if self.is_exports_object(holder, &closure.around) {
-            return true;
+        if let Some(owner) = self.find_owner_of_object(holder, &closure.around) {
+            return Some(owner);
         }
-        handed_on.into_iter().any(|callee| {
+        handed_on.into_iter().find_map(|callee| {
             let next = self.find_closures(callee, &closure.around);
-            (next.iter()).any(|next| self.stores_second_under_first_in_exports(next))
+            (next.iter()).find_map(|next| self.stores_second_under_first_in_exports(next))
         })
     }
 }

@@ -10,6 +10,9 @@ pub struct Mmap {
     len: usize,
 }
 
+// SAFETY: `Mmap` owns the pages, which any thread can unmap.
+unsafe impl Send for Mmap {}
+
 impl Mmap {
     /// `offset` need not be a multiple of the page size. Panics if `flags` has `MAP_FIXED`.
     #[cfg(unix)]

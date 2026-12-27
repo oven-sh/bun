@@ -1,0 +1,17 @@
+--- a/src/liblsquic/lsquic_full_conn_ietf.c
++++ b/src/liblsquic/lsquic_full_conn_ietf.c
+@@ -3240,6 +3240,14 @@ ietf_full_conn_ci_destroy (struct lsquic_conn *lconn)
+             if (*streamp)
+                 lsquic_stream_destroy(*streamp);
+     }
++    /* bun: non-critical streams are done before any of them is destroyed */
++    for (el = lsquic_hash_first(conn->ifc_pub.all_streams); el;
++                             el = lsquic_hash_next(conn->ifc_pub.all_streams))
++    {
++        stream = lsquic_hashelem_getdata(el);
++        if (!lsquic_stream_is_critical(stream))
++            stream->stream_flags |= STREAM_U_WRITE_DONE|STREAM_U_READ_DONE;
++    }
+     while ((el = lsquic_hash_first(conn->ifc_pub.all_streams)))
+     {
+         stream = lsquic_hashelem_getdata(el);

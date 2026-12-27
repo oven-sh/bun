@@ -42,6 +42,9 @@ const server = net.createServer((connection) => {
   connection.write(body);
   connection.write(body);
   n += 2;
+  // Bun: one read takes up to 512 KiB, and all of the above can be less.
+  connection.write(body.repeat(512));
+  n += 512;
   totalLength = n * body.length;
   assert.ok(connection.bufferSize >= 0, `bufferSize: ${connection.bufferSize}`);
   assert.ok(

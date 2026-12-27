@@ -1,6 +1,6 @@
 use bun_ast::Kind;
 use bun_core::fmt::{QuotedFormatter, escape_control_chars};
-use bun_sema::atom::Interner;
+use bun_sema::atom::{Atom, Interner};
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::fold::{FoldError, FoldErrorKind};
 use bun_sema::hir::{self, File, StmtKind};
@@ -11,7 +11,9 @@ use bun_sema::program::FileId;
 use bun_sema::resolve::CodeFailure;
 use bun_sema_driver::format::plural;
 use bun_sema_driver::host::to_native;
-use bun_sema_driver::{BuildDiagnostic, EntryPointFailure, Incomplete, LoadFailure, log_message};
+use bun_sema_driver::{
+    BuildDiagnostic, EntryPointFailure, Incomplete, IncompleteBecause, LoadFailure, log_message,
+};
 use bun_sort::SharedSort;
 
 use super::sink::{append_location, to_driver_diagnostic, to_log_message};
@@ -25,7 +27,7 @@ use crate::link::LinkError;
 use crate::load::installed_packages::InstalledPackages;
 use crate::load::sources::parsed_source;
 use crate::module_keys::type_attribute_of;
-use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef};
+use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef, is_jsx_site};
 use crate::statistics::{LimitValues, Stage};
 
 impl Diagnostics {
@@ -118,7 +120,12 @@ impl Diagnostics {
         }
     }
 
-    pub(crate) fn add_module_failures(&mut self, view: ProgramView<'_, '_>, modules: &ModuleGraph) {
+    pub(crate) fn add_module_failures(
+        &mut self,
+        view: ProgramView<'_, '_>,
+        modules: &ModuleGraph,
+        can_read: &dyn Fn(&[u8]) -> bool,
+    ) {
         let atoms = &view.files().atoms;
         let mut locator = SpanLocator::new(view);
         let mut files_with_syntax_errors = Vec::new();
@@ -142,6 +149,16 @@ impl Diagnostics {
                 }
                 continue;
             }
+            if let ModuleFailureKind::ExportNotFound { exporter, .. } = failure.kind
+                && let ModuleRef::File(exporter) = exporter
+                && failure.effect() == FailureEffect::StopsBuild
+                && is_empty_file_on_disk(view, exporter)
+                && let path = view.files().module(exporter).file_name()
+                && !can_read(path)
+            {
+                self.add_unreadable_file(path);
+                continue;
+            }
             if failure.effect() == FailureEffect::ThrowsAtSite
                 && view.origin(failure.importer) == FileOrigin::EvaluatedText
             {
@@ -155,7 +172,14 @@ impl Diagnostics {
             let mut diagnostic = match failure.kind {
                 ModuleFailureKind::Unresolved { specifier, reason }
                 | ModuleFailureKind::UnresolvedAtLoad { specifier, reason } => {
-                    Diagnostic::new(code_of_failure(reason), span, &[atoms.bytes(specifier)])
+                    let code = match reason {
+                        CodeFailure::ModuleNotFound if is_jsx_site(failure.site) => {
+                            Code::PackageNotFound
+                        }
+                        reason => code_of_failure(reason),
+                    };
+                    let span = span.map(|span| at_specifier(view, span, specifier));
+                    Diagnostic::new(code, span, &[atoms.bytes(specifier)])
                 }
                 ModuleFailureKind::NotAProgram {
                     is_silent: true, ..
@@ -202,6 +226,17 @@ impl Diagnostics {
         }
     }
 
+    fn add_unreadable_file(&mut self, path: &[u8]) {
+        const CANNOT_READ_FILE: u32 = 5083;
+        let mut text = Vec::new();
+        if let Some((_, template)) = messages::message(CANNOT_READ_FILE) {
+            messages::format(&mut text, template, &[to_native(path)]);
+        }
+        let reported = new_driver_diagnostic(CANNOT_READ_FILE, Category::Error, text, &[]);
+        let message = to_log_message(&reported, Severity::Error);
+        self.add_message(CANNOT_READ_FILE, message);
+    }
+
     fn add_syntax_errors(&mut self, locator: &mut SpanLocator<'_, '_>, file: FileId) {
         let view = locator.view();
         for error in syntax_errors_of(view.files().hir(file)) {
@@ -224,23 +259,31 @@ impl Diagnostics {
         const DEEPEST_THAT_MUST_BE_WALKED: u32 = 2000;
         for file in incomplete {
             let path = to_native(&file.path);
-            if file.is_nested_too_deeply || file.deepest_nesting > DEEPEST_THAT_MUST_BE_WALKED {
-                let diagnostic = Diagnostic::new(Code::FileNestedTooDeeply, None, &[path]);
-                match file.nested_too_deeply_at {
-                    Some((line, column)) => {
-                        let mut reported = to_driver_diagnostic(None, &diagnostic);
-                        reported.path.clone_from(&file.path);
-                        reported.has_undefined_range = false;
-                        (reported.line, reported.column) = (line, column);
-                        (reported.end_line, reported.end_column) = (line, column);
-                        let message = to_log_message(&reported, Severity::Error);
-                        self.add_message(diagnostic.code.number(), message);
-                    }
-                    None => self.add(None, diagnostic),
+            let at = match file.because {
+                IncompleteBecause::NestedTooDeeply { at } => at,
+                IncompleteBecause::OutOfStack { deepest_nesting }
+                    if deepest_nesting > DEEPEST_THAT_MUST_BE_WALKED =>
+                {
+                    None
                 }
-            } else {
-                let message = file.message(path);
-                self.report_internal_error(Stage::Check, message);
+                IncompleteBecause::OutOfStack { .. } => {
+                    let message = file.message(path);
+                    self.report_internal_error(Stage::Check, message);
+                    continue;
+                }
+            };
+            let diagnostic = Diagnostic::new(Code::FileNestedTooDeeply, None, &[path]);
+            match at {
+                Some((line, column)) => {
+                    let mut reported = to_driver_diagnostic(None, &diagnostic);
+                    reported.path.clone_from(&file.path);
+                    reported.has_undefined_range = false;
+                    (reported.line, reported.column) = (line, column);
+                    (reported.end_line, reported.end_column) = (line, column);
+                    let message = to_log_message(&reported, Severity::Error);
+                    self.add_message(diagnostic.code.number(), message);
+                }
+                None => self.add(None, diagnostic),
             }
         }
     }
@@ -270,6 +313,26 @@ impl Diagnostics {
                 self.add(None, diagnostic);
             }
         }
+    }
+}
+
+fn is_empty_file_on_disk(view: ProgramView<'_, '_>, file: FileId) -> bool {
+    parsed_source(view.files(), file).is_some_and(|source| {
+        source.byte_count == 0 && source.plugin_module.is_none() && source.file_with_query.is_none()
+    })
+}
+
+fn at_specifier(view: ProgramView<'_, '_>, statement: Span, specifier: Atom) -> Span {
+    let uses = view.files().hir(statement.file).specifier_uses.iter();
+    let mut written = uses.filter(|it| !it.kind.is_dynamic() && it.spec == specifier);
+    let start = written.find_map(|it| {
+        (statement.start..statement.end)
+            .contains(&it.pos)
+            .then_some(it.pos)
+    });
+    Span {
+        start: start.unwrap_or(statement.start),
+        ..statement
     }
 }
 
@@ -357,7 +420,7 @@ fn commonjs_notes(
     quoted_specifier: &[u8],
     evidence: CommonJsEvidence,
 ) -> Vec<Diagnostic> {
-    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 3] = [
+    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 4] = [
         (
             CommonJsEvidence::MODULE,
             Code::CommonJsBecauseModule,
@@ -367,6 +430,11 @@ fn commonjs_notes(
             CommonJsEvidence::EXPORTS,
             Code::CommonJsBecauseExports,
             &[b"exports"],
+        ),
+        (
+            CommonJsEvidence::TOP_LEVEL_RETURN,
+            Code::CommonJsBecauseReturn,
+            &[],
         ),
         (
             CommonJsEvidence::WITH_STATEMENT,

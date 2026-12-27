@@ -68,16 +68,12 @@ pub enum Error {
     HTTPError,
     #[error("Failed")]
     Failed,
-    #[error("UnrecognizedDependencyFormat")]
-    UnrecognizedDependencyFormat,
     #[error("InvalidDependencyName")]
     InvalidDependencyName,
     #[error("No global directory found")]
     NoGlobalDirectoryFound,
     #[error("$BUN_INSTALL is not an absolute path")]
     RelativeBunInstall,
-    #[error("InvalidPackageID")]
-    InvalidPackageID,
     #[error("PartialInstallFailed")]
     PartialInstallFailed,
     #[error("NoPackagesInstalled")]
@@ -202,8 +198,6 @@ pub enum Error {
     NotSameFileSystem,
     #[error("FailedToCopyFile")]
     FailedToCopyFile,
-    #[error("InvalidBinCount")]
-    InvalidBinCount,
     #[error("InvalidBinContent")]
     InvalidBinContent,
 
@@ -269,11 +263,9 @@ impl Error {
             Self::InstallFailed => "InstallFailed",
             Self::HTTPError => "HTTPError",
             Self::Failed => "Failed",
-            Self::UnrecognizedDependencyFormat => "UnrecognizedDependencyFormat",
             Self::InvalidDependencyName => "InvalidDependencyName",
             Self::NoGlobalDirectoryFound => "No global directory found",
             Self::RelativeBunInstall => "$BUN_INSTALL is not an absolute path",
-            Self::InvalidPackageID => "InvalidPackageID",
             Self::PartialInstallFailed => "PartialInstallFailed",
             Self::NoPackagesInstalled => "NoPackagesInstalled",
             Self::SecurityScannerInWorkspace => "SecurityScannerInWorkspace",
@@ -358,7 +350,6 @@ impl Error {
             Self::Unexpected => "Unexpected",
             Self::NotSameFileSystem => "NotSameFileSystem",
             Self::FailedToCopyFile => "FailedToCopyFile",
-            Self::InvalidBinCount => "InvalidBinCount",
             Self::InvalidBinContent => "InvalidBinContent",
             Self::Sys(e) => <&'static str>::from(e),
             Self::Alloc(_) => "OutOfMemory",

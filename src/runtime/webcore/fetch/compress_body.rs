@@ -25,8 +25,8 @@ pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Optio
     if value.is_undefined_or_null() {
         return Ok(None);
     }
-    if value.is_boolean() {
-        return Ok(if value.as_boolean() {
+    if let Some(enabled) = value.get_boolean() {
+        return Ok(if enabled {
             Some(CompressOption {
                 encoding: CompressEncoding::Gzip,
                 level: None,

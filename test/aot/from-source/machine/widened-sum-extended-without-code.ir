@@ -1,7 +1,7 @@
 # -- source: main.js
 # const thirds = new Map();
 # for (const x of JSON.parse("[0,1,-1,5,-2147483648,2147483647]")) {
-#   let i = x | 0;
+#   let i = parseInt(x) | 0;
 #   if (--i >= 0) continue;
 #   thirds.set(i, i / 3);
 # }

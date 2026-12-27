@@ -321,8 +321,10 @@ fn decode_frame(
         let first: u8;
         if code < avail {
             first = dict.emit(code, clear, &mut idx, npix, &mut scratch);
-        } else if code == avail && prev.is_some() {
-            first = dict.emit(prev.unwrap(), clear, &mut idx, npix, &mut scratch);
+        } else if code == avail
+            && let Some(prev) = prev
+        {
+            first = dict.emit(prev, clear, &mut idx, npix, &mut scratch);
             if idx.len() < npix {
                 idx.push(first);
             }

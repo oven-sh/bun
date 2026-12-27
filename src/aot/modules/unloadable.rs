@@ -1,5 +1,5 @@
 use super::BindInput;
-use super::bindings::{ExportStatement, NO_STAR_PLACE, RequiredName};
+use super::bindings::{AskingExport, ExportStatement, NO_STAR_PLACE, RequiredName};
 use super::failures::{
     FailureEffect, FailureOrder, ModuleFailureKind, PendingFailure, SitePart, WrittenPart,
 };
@@ -67,7 +67,7 @@ fn find_failing_export_statement(
         (ImportSiteKind::ExportFrom(export), SitePart::Name(place)) => {
             ExportSpecId(hir[export].items.start + place)
         }
-        (ImportSiteKind::Import(_), _) if input.typescript_drops_absent_exports && !hir.is_js => {
+        (ImportSiteKind::Import(_), _) if input.typescript_drops_absent_exports && !hir.is_js() => {
             return None;
         }
         (ImportSiteKind::Import(import), part) => {
@@ -149,6 +149,14 @@ fn is_found_late(input: &BindInput<'_, '_>, file: FileId, site: &ImportSite) -> 
     is_load_found_late(files.hir(file), files.bound(file), decisions, call)
 }
 
+/// Who asks where a file lies may read it as a text.
+fn answers_path_alone(site: &ImportSite) -> bool {
+    matches!(
+        site.kind,
+        ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_)
+    )
+}
+
 fn written_files<'a>(
     input: &'a BindInput<'_, '_>,
     scans: &'a Scans,
@@ -159,7 +167,9 @@ fn written_files<'a>(
     let written = scan.map_or(&[][..], |_| input.files.analysis(file).import_sites);
     let sites = answers.iter().zip(written);
     sites.filter_map(move |(answer, site)| match *answer {
-        ScannedSite::Module(ModuleRef::File(target)) if !is_found_late(input, file, site) => {
+        ScannedSite::Module(ModuleRef::File(target))
+            if !answers_path_alone(site) && !is_found_late(input, file, site) =>
+        {
             Some(target)
         }
         _ => None,
@@ -689,7 +699,13 @@ pub(super) fn let_unlinkable_modules_fail_at_load(
         };
         let asked_by = find_failing_export_statement(input, scans.of(file), first);
         let missing = find_missing_name(first.failure.kind);
-        (imports.required_names).extend(missing.map(|it| RequiredName { asked_by, ..it }));
+        (imports.required_names).extend(missing.map(|it| RequiredName {
+            asked_by: asked_by.map(|statement| AskingExport::Named {
+                statement,
+                drops_if_absent: false,
+            }),
+            ..it
+        }));
         first.failure.kind = kind_thrown_at_load(first.failure.kind, true, asked_by);
         found.push(UnloadableModule {
             file,

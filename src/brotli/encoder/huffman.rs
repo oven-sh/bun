@@ -400,8 +400,8 @@ fn write_simple(lengths: &[u8], symbols: &mut [usize], symbol_bits: u32, writer:
     for &symbol in &*symbols {
         writer.write(symbol_bits, symbol as u64);
     }
-    if symbols.len() == 4 {
-        writer.write(1, u64::from(lengths[symbols[0]] == 1));
+    if let [first, _, _, _] = symbols[..] {
+        writer.write(1, u64::from(lengths[first] == 1));
     }
 }
 

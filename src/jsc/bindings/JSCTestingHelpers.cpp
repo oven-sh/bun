@@ -8,6 +8,11 @@
 
 #include <JavaScriptCore/JSBigInt.h>
 #include <JavaScriptCore/JSBigIntInlines.h>
+#include <JavaScriptCore/CodeBlock.h>
+#include <JavaScriptCore/FunctionCodeBlock.h>
+#include <JavaScriptCore/FunctionExecutable.h>
+#include <JavaScriptCore/JITCode.h>
+#include <JavaScriptCore/TestRunnerUtils.h>
 #if OS(WINDOWS)
 #include <JavaScriptCore/ExecutableAllocator.h>
 #endif
@@ -69,7 +74,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStartOfFixedExecutableMemoryPool,
 }
 #endif
 
-// Test-only stand-in for JsRef::Weak; the address is only meaningful until that cell is swept.
+// Test-only stand-in for a weak JsRef; the address is only meaningful until that cell is swept.
 JSC_DEFINE_HOST_FUNCTION(jsFunctionRawCellAddress, (JSGlobalObject * globalObject, CallFrame* callframe))
 {
     auto& vm = JSC::getVM(globalObject);
@@ -93,6 +98,19 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCollectSyncWithoutSweep, (JSGlobalObject * gl
 {
     JSC::getVM(globalObject).heap.collectSync(JSC::CollectionScope::Full);
     return JSValue::encode(jsUndefined());
+}
+
+// The tier of the code that a call of a function enters: "LLInt", "Baseline", "DFG" or "FTL". undefined for what has no
+// code of its own yet. The counters of bun:jsc do not tell a function that has optimized code from one whose optimized
+// code JSC threw away.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionJITTierOf, (JSGlobalObject * globalObject, CallFrame* callframe))
+{
+    auto& vm = JSC::getVM(globalObject);
+    FunctionExecutable* executable = getExecutableForFunction(callframe->argument(0));
+    CodeBlock* codeBlock = executable ? executable->codeBlockForCall() : nullptr;
+    if (!codeBlock)
+        return JSValue::encode(jsUndefined());
+    return JSValue::encode(jsNontrivialString(vm, String(JITCode::typeName(codeBlock->jitType()))));
 }
 
 JSC::JSValue createJSCTestingHelpers(Zig::GlobalObject* globalObject)
@@ -124,6 +142,11 @@ JSC::JSValue createJSCTestingHelpers(Zig::GlobalObject* globalObject)
     object->putDirectNativeFunction(
         vm, globalObject, JSC::Identifier::fromString(vm, "isLiveCellAtRawAddress"_s), 1,
         jsFunctionIsLiveCellAtRawAddress, ImplementationVisibility::Public, NoIntrinsic,
+        JSC::PropertyAttribute::DontDelete | 0);
+
+    object->putDirectNativeFunction(
+        vm, globalObject, JSC::Identifier::fromString(vm, "jitTierOf"_s), 1,
+        jsFunctionJITTierOf, ImplementationVisibility::Public, NoIntrinsic,
         JSC::PropertyAttribute::DontDelete | 0);
 
 #if OS(WINDOWS)

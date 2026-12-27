@@ -9,23 +9,19 @@ test("remix works", async () => {
   const originalListen = http.Server.prototype.listen;
   let { promise, resolve, reject } = Promise.withResolvers<any>();
   http.Server.prototype.listen = function listen(...args) {
-    setTimeout(() => {
-      resolve(this.address());
-    }, 10);
+    this.once("listening", () => resolve(this.address())).once("error", reject);
     return originalListen.apply(this, args);
   };
 
   require("@remix-run/serve/dist/cli.js");
 
-  // Wait long enough for the server's setTimeout to run.
-  await Bun.sleep(10);
-
-  const port = (await promise).port;
+  // Not the name: the server has one of its addresses, and a request gives it 250 ms before it turns to the other.
+  const { address: host, port } = await promise;
 
   ({ promise, resolve, reject } = Promise.withResolvers());
   let chunks: Buffer[] = [];
   const req = http
-    .request(`http://localhost:${port}`, res => {
+    .request({ host, port }, res => {
       res
         .on("data", data => {
           chunks.push(data);
@@ -35,6 +31,7 @@ test("remix works", async () => {
         })
         .on("error", reject);
     })
+    .on("error", reject)
     .end();
 
   await promise;

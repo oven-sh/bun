@@ -9600,5 +9600,33 @@
   "regexp-namespace-interface.ts:10:21+2 typescript(restrict-template-expressions)",
   "sentinel.ts:3:29+14 typescript(restrict-template-expressions)",
   "sentinel.ts:4:29+7 typescript(restrict-template-expressions)"
+ ],
+ "prefer-optional-chain/what-follows-a-strict-null-check": [
+  "a.ts:18:1+65 typescript(prefer-optional-chain)",
+  "a.ts:20:1+67 typescript(prefer-optional-chain)",
+  "a.ts:21:1+67 typescript(prefer-optional-chain)",
+  "a.ts:25:1+39 typescript(prefer-optional-chain)",
+  "a.ts:26:1+63 typescript(prefer-optional-chain)",
+  "a.ts:28:1+52 typescript(prefer-optional-chain)",
+  "b.ts:10:1+53 typescript(prefer-optional-chain)",
+  "b.ts:11:1+57 typescript(prefer-optional-chain)",
+  "b.ts:13:1+53 typescript(prefer-optional-chain)",
+  "b.ts:14:1+54 typescript(prefer-optional-chain)",
+  "b.ts:15:1+53 typescript(prefer-optional-chain)",
+  "b.ts:19:1+53 typescript(prefer-optional-chain)",
+  "b.ts:20:1+61 typescript(prefer-optional-chain)",
+  "b.ts:22:1+56 typescript(prefer-optional-chain)",
+  "b.ts:23:1+44 typescript(prefer-optional-chain)",
+  "b.ts:24:1+36 typescript(prefer-optional-chain)",
+  "b.ts:25:1+44 typescript(prefer-optional-chain)",
+  "b.ts:26:1+43 typescript(prefer-optional-chain)",
+  "b.ts:8:1+45 typescript(prefer-optional-chain)",
+  "b.ts:9:1+52 typescript(prefer-optional-chain)"
+ ],
+ "prefer-optional-chain/what-follows-a-strict-null-check-with-unsafe-fixes": [
+  "a.ts:10:1+42 typescript(prefer-optional-chain)",
+  "a.ts:11:1+64 typescript(prefer-optional-chain)",
+  "a.ts:8:1+52 typescript(prefer-optional-chain)",
+  "a.ts:9:1+41 typescript(prefer-optional-chain)"
  ]
 }

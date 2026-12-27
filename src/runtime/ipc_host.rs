@@ -1,6 +1,6 @@
 //! Child-side IPC channel state and JS host entry points for `crate::ipc`.
 //!
-//! The VM records only a `PendingIpc { fd, advanced }` at env load; the
+//! The VM records only a `PendingIpc { fd, mode }` at env load; the
 //! channel itself (one per JS thread) lives here.
 
 use crate::ipc::{
@@ -88,8 +88,7 @@ pub(crate) fn do_send(
         }
     }
 
-    let connected = ipc.as_ref().is_some_and(|i| i.is_connected());
-    if !connected {
+    let Some(ipc_data) = ipc.filter(|i| i.is_connected()) else {
         let msg = match from {
             FromEnum::Process => "Channel closed",
             FromEnum::Subprocess => "Subprocess.send() can only be used if an IPC channel is open.",
@@ -104,12 +103,10 @@ pub(crate) fn do_send(
             )
             .to_js();
         return do_send_err(global_object, callback, ex, from);
-    }
-
-    let ipc_data = ipc.unwrap();
+    };
 
     if message.is_undefined() {
-        return Err(global_object.throw_missing_arguments_value(&["message"]));
+        return Err(global_object.throw_missing_argument("message"));
     }
     if !message.is_string()
         && !message.is_object()
@@ -429,15 +426,8 @@ pub(crate) fn get_ipc_instance(
         return None;
     }
     let pending = vm.pending_ipc.take()?;
-    let fd = pending.fd;
-    let mode = if pending.advanced {
-        IPC::Mode::Advanced
-    } else {
-        IPC::Mode::Json
-    };
+    let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
-
-    vm.event_loop().ensure_waker();
 
     #[cfg(not(windows))]
     let data = {

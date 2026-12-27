@@ -1,12 +1,27 @@
 //! JSC bridges for S3 signing errors. The pure error-code/message tables
 //! stay in `s3_signing/`; the `*JSGlobalObject`-taking variants live here.
 
+use bstr::BStr;
 use bun_core::{String as BunString, StringView};
+use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSPromise, JSValue, JsError};
 use bun_s3_signing::Error as SignError;
-use bun_s3_signing::error::{self as s3_error, get_sign_error_message};
+use bun_s3_signing::error::{
+    self as s3_error, ErrorCodeAndMessage, get_sign_error_code_and_message, get_sign_error_message,
+};
 
 pub(crate) use s3_error::S3Error;
+
+/// The code and the message of `err`. An endpoint without a host has the message that the environment loader made.
+pub(crate) fn sign_error_code_and_message(err: SignError) -> ErrorCodeAndMessage {
+    let mut error = get_sign_error_code_and_message(err);
+    if err == SignError::EndpointHasNoHost
+        && let Some(message) = VirtualMachine::get().env_loader().s3_endpoint_error()
+    {
+        error.message = message;
+    }
+    error
+}
 
 pub(crate) fn get_js_sign_error(err: SignError, global_this: &JSGlobalObject) -> JSValue {
     match err {
@@ -28,10 +43,10 @@ pub(crate) fn get_js_sign_error(err: SignError, global_this: &JSGlobalObject) ->
                 format_args!("{}", get_sign_error_message(SignError::InvalidPath)),
             )
             .to_js(),
-        SignError::InvalidEndpoint => global_this
+        SignError::InvalidEndpoint | SignError::EndpointHasNoHost => global_this
             .err(
                 ErrorCode::S3_INVALID_ENDPOINT,
-                format_args!("{}", get_sign_error_message(SignError::InvalidEndpoint)),
+                format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
             )
             .to_js(),
         SignError::InvalidSessionToken => global_this
@@ -69,10 +84,10 @@ pub(crate) fn throw_sign_error(err: SignError, global_this: &JSGlobalObject) -> 
                 format_args!("{}", get_sign_error_message(SignError::InvalidPath)),
             )
             .throw(),
-        SignError::InvalidEndpoint => global_this
+        SignError::InvalidEndpoint | SignError::EndpointHasNoHost => global_this
             .err(
                 ErrorCode::S3_INVALID_ENDPOINT,
-                format_args!("{}", get_sign_error_message(SignError::InvalidEndpoint)),
+                format_args!("{}", BStr::new(sign_error_code_and_message(err).message)),
             )
             .throw(),
         SignError::InvalidSessionToken => global_this

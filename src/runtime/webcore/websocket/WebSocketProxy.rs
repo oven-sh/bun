@@ -1,4 +1,5 @@
 use bun_ptr::RefPtr;
+use bun_url::HttpScheme;
 
 use super::proxy_tunnel::WebSocketProxyTunnel;
 
@@ -9,8 +10,7 @@ use super::proxy_tunnel::WebSocketProxyTunnel;
 pub(crate) struct WebSocketProxy {
     /// Target hostname for SNI during TLS handshake
     target_host: Box<[u8]>,
-    /// Whether target uses TLS (wss://)
-    target_is_https: bool,
+    target_scheme: HttpScheme,
     /// WebSocket upgrade request to send after CONNECT succeeds
     websocket_request_buf: Box<[u8]>,
     /// TLS tunnel for wss:// through HTTP proxy.
@@ -22,12 +22,12 @@ impl WebSocketProxy {
     // params are owned (caller transfers ownership; freed in deinit)
     pub(crate) fn init(
         target_host: Box<[u8]>,
-        target_is_https: bool,
+        target_scheme: HttpScheme,
         websocket_request_buf: Box<[u8]>,
     ) -> WebSocketProxy {
         WebSocketProxy {
             target_host,
-            target_is_https,
+            target_scheme,
             websocket_request_buf,
             tunnel: None,
         }
@@ -40,7 +40,7 @@ impl WebSocketProxy {
 
     /// Check if the target uses HTTPS (wss://)
     pub(crate) fn is_target_https(&self) -> bool {
-        self.target_is_https
+        self.target_scheme == HttpScheme::Https
     }
 
     /// Get the TLS tunnel for wss:// through HTTP proxy

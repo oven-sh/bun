@@ -128,7 +128,7 @@ impl ShellLsTask {
                     Ok(Some(current)) => {
                         let name = current.name.slice_u8();
                         this.add_entry(name, fd);
-                        if matches!(current.kind, bun_sys::EntryKind::Directory)
+                        if matches!(current.kind(), bun_sys::EntryKind::Directory)
                             && this.opts.recursive
                         {
                             this.enqueue(task, name);

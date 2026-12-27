@@ -38,7 +38,7 @@ impl FieldDescription {
 
         // Data type size (2 bytes) The data type size (see pg_type.typlen). Note that negative values denote variable-width types.
         // Type modifier (4 bytes) The type modifier (see pg_attribute.atttypmod). The meaning of the modifier is type-specific.
-        reader.skip(6)?;
+        reader.skip(6);
 
         // Format code (2 bytes)
         // The format code being used for the field. Currently will be zero (text) or one (binary). In a RowDescription returned from the statement variant of Describe, the format code is not yet known and will always be zero.

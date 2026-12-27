@@ -19,7 +19,7 @@ function withoutRepr(source: string): string[] {
   const lines = source.replace(/^\s*\/\/.*\n/gm, "").split("\n");
   const names = [...lines.join("\n").matchAll(/\bimpl_(?:pod|no_uninit|any_bit_pattern)!\s*\(([^)]*)\)/g)]
     .flatMap(([, list]) => list.split(","))
-    .map(name => name.trim())
+    .map(name => name.trim().replace(/<[ui]\d+>$/, ""))
     .filter(Boolean);
   return names.filter(name => {
     const definition = new RegExp(
@@ -40,6 +40,9 @@ test("finds a type without a repr", () => {
   expect(withoutRepr(`#[derive(Clone, Copy)]\npub struct S ${fields}`)).toEqual(["S"]);
   expect(withoutRepr(`#[repr(C)]\nstruct Other;\n\n#[derive(Clone, Copy)]\nstruct S ${fields}`)).toEqual(["S"]);
   expect(withoutRepr(`use other::S;\nbun_core::impl_pod!(S);\n`)).toEqual(["S"]);
+  expect(withoutRepr(`struct S<T> { a: T }\nbun_core::impl_pod!(S<u8>);\n`)).toEqual(["S"]);
+  expect(withoutRepr(`#[repr(C)]\nstruct S<T> { a: T }\nbun_core::impl_pod!(S<u8>);\n`)).toEqual([]);
+  expect(withoutRepr(`#[repr(C)]\nstruct S<T> { a: T }\nbun_core::impl_pod!(S<Inner>);\n`)).toEqual(["S<Inner>"]);
   expect(
     withoutRepr(`#[repr(C)]\n/// Docs.\n#[derive(\n    Clone,\n    Copy,\n)]\npub(crate) struct S ${fields}`),
   ).toEqual([]);

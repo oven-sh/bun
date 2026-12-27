@@ -3,8 +3,8 @@ use core::ptr;
 
 use crate::exception_list;
 use bun_core::{String, StringOrView};
-use bun_url::URL as ZigURL;
 
+use crate::zig_stack_trace::{FRAME_COUNT, SourceLines};
 use crate::{JSErrorCode, JSGlobalObject, JSRuntimeType, JSValue, ZigStackFrame, ZigStackTrace};
 
 // SAFETY (safe fn): `JSValue` is a by-value scalar; `JSGlobalObject` is an
@@ -55,12 +55,11 @@ impl ZigException<'_> {
         &mut self,
         error_list: &mut Vec<exception_list::JsException>,
         root_path: &[u8],
-        origin: Option<&ZigURL>,
     ) {
         let name = self.name.to_utf8();
         let message = self.message.to_utf8();
 
-        if name.slice().is_empty() && message.slice().is_empty() && self.stack.frames_len == 0 {
+        if name.slice().is_empty() && message.slice().is_empty() && self.stack.frames().is_empty() {
             return;
         }
 
@@ -69,54 +68,33 @@ impl ZigException<'_> {
             message: Box::from(message.slice()),
             runtime_type: self.runtime_type,
             code: self.r#type,
-            stack: self.stack.snapshot(root_path, origin),
+            stack: self.stack.snapshot(root_path),
         });
     }
 }
 
-const FRAME_COUNT: usize = 32;
-pub(crate) const SOURCE_LINES_COUNT: usize = 6;
-
-/// Backing storage for a `ZigException`'s stack; C++ fills `source_lines` /
-/// `frames` through the pointers in `zig_exception.stack`.
+/// Backing storage for a `ZigException`'s stack.
 pub struct Holder<'a> {
-    pub(crate) source_line_numbers: [i32; SOURCE_LINES_COUNT],
-    source_lines: [StringOrView<'a>; SOURCE_LINES_COUNT],
+    source_lines: SourceLines<'a>,
     frames: [ZigStackFrame<'a>; FRAME_COUNT],
-    pub(crate) zig_exception: Option<ZigException<'a>>,
 }
 
 impl<'a> Holder<'a> {
-    pub(crate) fn zero() -> Self {
+    pub fn init() -> Self {
         Self {
             frames: core::array::from_fn(|_| ZigStackFrame::ZERO),
-            source_line_numbers: [-1; SOURCE_LINES_COUNT],
-            source_lines: core::array::from_fn(|_| StringOrView::EMPTY),
-            zig_exception: None,
+            source_lines: SourceLines::default(),
         }
     }
 
-    pub fn init() -> Self {
-        Self::zero()
-    }
-
-    pub fn zig_exception(&mut self) -> &mut ZigException<'a> {
-        self.zig_exception.get_or_insert_with(|| ZigException {
+    pub fn zig_exception(&'a mut self) -> ZigException<'a> {
+        ZigException {
             r#type: JSErrorCode(255),
             runtime_type: JSRuntimeType::NOTHING,
             name: StringOrView::EMPTY,
             message: StringOrView::EMPTY,
             exception: ptr::null_mut(),
-            stack: ZigStackTrace {
-                source_lines_ptr: self.source_lines.as_mut_ptr(),
-                source_lines_numbers: self.source_line_numbers.as_mut_ptr(),
-                source_lines_len: SOURCE_LINES_COUNT as u8,
-                source_lines_to_collect: SOURCE_LINES_COUNT as u8,
-                frames_ptr: self.frames.as_mut_ptr(),
-                frames_len: 0,
-                frames_cap: FRAME_COUNT as u8,
-                referenced_source_provider: None,
-            },
+            stack: ZigStackTrace::empty(&mut self.frames, &mut self.source_lines),
             errno: 0,
             syscall: String::EMPTY,
             system_code: String::EMPTY,
@@ -124,6 +102,6 @@ impl<'a> Holder<'a> {
             remapped: false,
             fd: -1,
             browser_url: StringOrView::EMPTY,
-        })
+        }
     }
 }

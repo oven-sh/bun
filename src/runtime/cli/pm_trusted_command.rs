@@ -81,9 +81,8 @@ impl Blocked {
         let lockfile: &Lockfile = &pm.lockfile;
         let buf = lockfile.buffers.string_bytes.as_slice();
         let packages = &lockfile.packages;
-        let package_id = package_id as usize;
         // called alias because a dependency name is not always the package name
-        let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[dep_id]
             .name
             .slice(buf);
         let resolution = &packages.items_resolution()[package_id];
@@ -131,12 +130,12 @@ impl Blocked {
         let mut link_buf = bun_paths::path_buffer_pool::get();
         for folder in bun_install::isolated_install::store_folders(pm, lockfile)? {
             let entry_dir = top_level_dir.push_scoped(&folder.entry_dir);
-            let is_link = lockfile.packages.items_resolution()[folder.pkg_id as usize].tag
-                == ResolutionTag::Symlink;
+            let is_link =
+                lockfile.packages.items_resolution()[folder.pkg_id].tag == ResolutionTag::Symlink;
             let name = if is_link {
-                lockfile.buffers.dependencies.as_slice()[folder.dep_id as usize].name
+                lockfile.buffers.dependencies.as_slice()[folder.dep_id].name
             } else {
-                lockfile.packages.items_name()[folder.pkg_id as usize]
+                lockfile.packages.items_name()[folder.pkg_id]
             };
             let path = Path::from_parts(&[&entry_dir, b"node_modules", name.slice(buf)]);
             let Some(scripts_list) = Self::scripts_at(pm, folder.dep_id, folder.pkg_id, &path)?
@@ -167,20 +166,21 @@ impl Blocked {
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
-        while let Some(node_modules) = tree_iterator.next(None) {
+        while let Some(node_modules) = tree_iterator.next() {
             let mut path = top_level_dir.push_scoped(node_modules.relative_path);
             if !bun_sys::exists_z(&path) {
                 continue;
             }
 
             for &dep_id in node_modules.dependencies {
-                let package_id = resolutions[dep_id as usize];
-                if package_id as usize >= lockfile.packages.len()
-                    || lockfile.is_folder_inside_declarer(dep_id)
-                {
+                let Some(package_id) = resolutions[dep_id].within(lockfile.packages.items_name())
+                else {
+                    continue;
+                };
+                if lockfile.is_folder_inside_declarer(dep_id) {
                     continue;
                 }
-                let alias = &lockfile.buffers.dependencies.as_slice()[dep_id as usize].name;
+                let alias = &lockfile.buffers.dependencies.as_slice()[dep_id].name;
                 let folder = path.push_scoped(alias.slice(buf));
                 if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)? {
                     blocked.push(Blocked {
@@ -223,12 +223,12 @@ impl Blocked {
     /// (dependency name, the name `trustedDependencies` knows the package by)
     fn names<'a>(&self, lockfile: &'a Lockfile) -> (&'a [u8], &'a [u8]) {
         let buf = lockfile.buffers.string_bytes.as_slice();
-        let alias = lockfile.buffers.dependencies.as_slice()[self.dep_id as usize]
+        let alias = lockfile.buffers.dependencies.as_slice()[self.dep_id]
             .name
             .slice(buf);
-        let pkg_name = lockfile.packages.items_name()[self.package_id as usize].slice(buf);
-        let trusted_name = lockfile.packages.items_resolution()[self.package_id as usize]
-            .trusted_name(alias, pkg_name);
+        let pkg_name = lockfile.packages.items_name()[self.package_id].slice(buf);
+        let trusted_name =
+            lockfile.packages.items_resolution()[self.package_id].trusted_name(alias, pkg_name);
         (alias, trusted_name)
     }
 
@@ -237,13 +237,13 @@ impl Blocked {
     fn can_trust(&self, lockfile: &Lockfile) -> bool {
         lockfile.can_trust_by_name(
             self.names(lockfile).0,
-            &lockfile.packages.items_resolution()[self.package_id as usize],
+            &lockfile.packages.items_resolution()[self.package_id],
         )
     }
 
     fn print(&self, lockfile: &Lockfile, format: PrintFormat) {
         self.scripts_list.print_scripts(
-            &lockfile.packages.items_resolution()[self.package_id as usize],
+            &lockfile.packages.items_resolution()[self.package_id],
             lockfile.buffers.string_bytes.as_slice(),
             format,
         );
@@ -262,7 +262,7 @@ impl Blocked {
 pub(crate) struct DefaultTrustedCommand;
 
 impl DefaultTrustedCommand {
-    pub(crate) fn exec() -> crate::Result<()> {
+    pub(crate) fn exec() {
         Output::print(format_args!(
             "Default trusted dependencies ({}):\n",
             DEFAULT_TRUSTED_DEPENDENCIES_LIST.len()
@@ -270,8 +270,6 @@ impl DefaultTrustedCommand {
         for name in DEFAULT_TRUSTED_DEPENDENCIES_LIST.iter() {
             bun_core::pretty!(" <d>-<r> {}\n", bstr::BStr::new(name));
         }
-
-        Ok(())
     }
 }
 
@@ -289,7 +287,7 @@ impl UntrustedCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "list");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
 
         read_trusted_dependencies(pm);
 
@@ -433,7 +431,7 @@ impl TrustCommand {
         let load_lockfile = pm.load_lockfile_from_cwd::<true>();
         PackageManagerCommand::handle_load_lockfile_errors_for(&load_lockfile, log_level, "trust");
         let linker = load_lockfile.node_linker(&pm.lockfile, pm.options.node_linker);
-        update_lockfile_if_needed(pm, &load_lockfile)?;
+        update_lockfile_if_needed(pm, &load_lockfile);
         let recorded = read_trusted_dependencies(pm);
 
         let mut blocked = Blocked::find_all(pm, linker)?;
@@ -456,15 +454,15 @@ impl TrustCommand {
             let (alias, trusted_name) = info.names(lockfile);
             if !trust_all && !named(trusted_name) {
                 if trusted_name != alias && named(alias) {
-                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name))?;
+                    aliased_args.put(alias, Box::<[u8]>::from(trusted_name));
                 }
                 continue;
             }
             if !info.can_trust(lockfile) {
-                undeclared_args.put(trusted_name, ())?;
+                undeclared_args.put(trusted_name, ());
                 continue;
             }
-            package_names_to_add.put(trusted_name, ())?;
+            package_names_to_add.put(trusted_name, ());
             if info.in_global_store {
                 info.action = Action::Defer;
             } else {
@@ -610,7 +608,7 @@ impl TrustCommand {
                         bun_semver::string::Builder::string_hash(trusted_name)
                             as install::TruncatedPackageNameHash,
                         Box::<[u8]>::from(trusted_name),
-                    )?;
+                    );
                 }
             }
             info.print(
@@ -626,7 +624,7 @@ impl TrustCommand {
         PackageJSONEditor::edit_trusted_dependencies(
             &mut package_json,
             package_names_to_add.keys_mut(),
-        )?;
+        );
 
         if total_scripts_ran > 0 {
             pm.lockfile.trusted_dependencies = Some(ran);
@@ -637,8 +635,7 @@ impl TrustCommand {
         buffer_writer.buffer.list.reserve(
             (package_json_contents.len() + 1).saturating_sub(buffer_writer.buffer.list.len()),
         );
-        buffer_writer.append_newline = !package_json_contents.is_empty()
-            && package_json_contents[package_json_contents.len() - 1] == b'\n';
+        buffer_writer.append_newline = package_json_contents.last() == Some(&b'\n');
         let mut package_json_writer = bun_js_printer::BufferPrinter::init(buffer_writer);
 
         if let Err(err) = bun_js_printer::print_json(

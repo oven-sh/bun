@@ -48,9 +48,6 @@ pub struct BoundedArrayAligned<T, const BUFFER_CAPACITY: usize> {
     len: usize,
 }
 
-// See the `len` field note above; collapsed to `usize`.
-type Length = usize;
-
 impl<T, const BUFFER_CAPACITY: usize> Default for BoundedArrayAligned<T, BUFFER_CAPACITY> {
     fn default() -> Self {
         Self::new()
@@ -78,7 +75,7 @@ impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
             return Err(OverflowError::Overflow);
         }
         let mut s = Self::default();
-        s.len = Length::try_from(len).expect("int cast");
+        s.len = len;
         Ok(s)
     }
 
@@ -199,7 +196,7 @@ impl<T, const BUFFER_CAPACITY: usize> BoundedArrayAligned<T, BUFFER_CAPACITY> {
     {
         let old_len = self.len;
         let new_len: usize = old_len + items.len();
-        self.len = Length::try_from(new_len).expect("int cast");
+        self.len = new_len;
         self.buffer[old_len..new_len].write_copy_of_slice(items);
     }
 }

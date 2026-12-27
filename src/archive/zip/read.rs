@@ -190,7 +190,7 @@ fn settle_shared_paths(
                 continue;
             };
             let (_, name) = by.names_of(&entry, encoding)?;
-            entries.push((destination_of(&name, false)?, by, index, entry));
+            entries.push((destination_of(&name, EntryKind::File)?, by, index, entry));
         }
         sort_by(&mut entries, |a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)))?;
         for same in entries.chunk_by(|a, b| a.0 == b.0) {
@@ -203,7 +203,9 @@ fn settle_shared_paths(
             let mut is_free = true;
             for (here, .., entry) in files {
                 let (local, name) = Claimant::Respelled(0).names_of(entry, encoding)?;
-                is_free = is_free && !local.is_empty() && destination_of(&name, false)? != *here;
+                is_free = is_free
+                    && !local.is_empty()
+                    && destination_of(&name, EntryKind::File)? != *here;
             }
             let others = || (others.iter()).filter(|it| !is_free || it.1 != Claimant::Respelled(0));
             let make_way = others().all(|it| it.1 == Claimant::Directory)
@@ -264,11 +266,11 @@ fn may_select(filter: Filter<'_>, name: &[u8]) -> Result<bool> {
     if let Some(dots @ (b"." | b"..")) = strings::tokenize_any(name, b"/\\").last() {
         dropped.extend(dots.iter().map(|_| b'_'));
     }
-    if destination_of(&dropped, true)?.is_none() {
+    if destination_of(&dropped, EntryKind::Directory)?.is_none() {
         return Ok(true);
     }
     for name in [name, &dropped[..len], &dropped] {
-        if let Some(directory) = destination_of(name, true)?
+        if let Some(directory) = destination_of(name, EntryKind::Directory)?
             && (selects(filter, &directory) || selects(filter, &directory[..directory.len() - 1]))
         {
             return Ok(true);
@@ -290,7 +292,7 @@ fn claim_for_others(
     if turns_back(raw_name) {
         return Err(entry.error(Problem::NameTurnsBack).into());
     }
-    match destination_of(&name, entry.kind() == EntryKind::Directory)? {
+    match destination_of(&name, entry.kind())? {
         Some(other) if Some(&*other) != destination => claim(claims, &other, index, by),
         _ => Ok(()),
     }
@@ -303,7 +305,13 @@ fn claim(claims: &mut ByHash, destination: &[u8], index: usize, by: Claimant) ->
     )
 }
 
-/// Where an entry goes, and whether it is selected. Of those that are not, only the directories are of interest.
+enum Place {
+    Nowhere,
+    PassedOver(Vec<u8>),
+    Selected(Vec<u8>),
+}
+
+/// Of the entries that are not selected, only the directories are of interest.
 #[inline(never)]
 fn place_of(
     entry: &Entry<'_>,
@@ -311,7 +319,7 @@ fn place_of(
     filter: Option<Filter<'_>>,
     encoding: Option<Decode<'_>>,
     claims: &mut ByHash,
-) -> Result<Option<(Vec<u8>, bool)>> {
+) -> Result<Place> {
     let (name, raw_name) = (entry.header.name()?, entry.header.raw_name());
     if strings::contains_char(&name, 0) {
         return Err(entry.error(Problem::NulInName).into());
@@ -337,15 +345,15 @@ fn place_of(
                     && !may_select(filter, &Claimant::Renamed.names_of(entry, encoding)?.1)?
                     && !may_select(filter, &Claimant::Undecoded.names_of(entry, encoding)?.1)? =>
             {
-                Ok(None)
+                Ok(Place::Nowhere)
             }
             _ => Err(entry.error(problem).into()),
         };
     }
-    let is_directory = entry.kind() == EntryKind::Directory;
+    let kind = entry.kind();
     let destination = match is_nameless {
         true => Some(Vec::new()),
-        false => destination_of(&name, is_directory)?,
+        false => destination_of(&name, kind)?,
     };
     if *name != *raw_name {
         let (entry, destination) = ((entry, index), destination.as_deref());
@@ -356,15 +364,20 @@ fn place_of(
         }
     }
     let Some(destination) = destination else {
-        return Ok(None);
+        return Ok(Place::Nowhere);
     };
     let is_selected = filter.is_none_or(|filter| selects(filter, &destination));
-    match (is_directory, is_selected) {
-        (true, _) => claim(claims, &destination, index, Claimant::Directory)?,
-        (false, true) => claim(claims, &destination, index, Claimant::FileOrSymlink)?,
-        (false, false) => return Ok(None),
+    match kind {
+        EntryKind::Directory => claim(claims, &destination, index, Claimant::Directory)?,
+        EntryKind::File | EntryKind::Symlink if is_selected => {
+            claim(claims, &destination, index, Claimant::FileOrSymlink)?;
+        }
+        EntryKind::File | EntryKind::Symlink => return Ok(Place::Nowhere),
     }
-    Ok(Some((destination, is_selected)))
+    Ok(match is_selected {
+        true => Place::Selected(destination),
+        false => Place::PassedOver(destination),
+    })
 }
 
 #[inline(never)]
@@ -376,8 +389,7 @@ fn claim_for_local_names(
     for (index, entry) in archive.entries().enumerate() {
         let names = entry.local_names().into_iter().enumerate();
         for (nth, _) in names.filter(|(_, name)| !name.is_empty()) {
-            let is_directory = entry.kind() == EntryKind::Directory;
-            let destination = destination_of(&entry.header.name()?, is_directory)?;
+            let destination = destination_of(&entry.header.name()?, entry.kind())?;
             let (by, destination) = (Claimant::Respelled(nth), destination.as_deref());
             claim_for_others(claims, (&entry, index), by, destination, encoding)?;
         }
@@ -445,17 +457,17 @@ fn choose(
     let mut passed_over = Vec::new();
     let mut is_picked = DynamicBitSet::init_empty(archive.entry_count())?;
     for (index, entry) in archive.entries().enumerate() {
-        let place = place_of(&entry, index, filter, encoding, &mut claims)?;
-        let Some((destination, is_selected)) = place else {
-            continue;
-        };
-        if !is_selected {
-            if let Ok(Some(with)) = pick(&entry, destination) {
-                passed_over.try_reserve(1)?;
-                passed_over.push(with);
+        let destination = match place_of(&entry, index, filter, encoding, &mut claims)? {
+            Place::Nowhere => continue,
+            Place::PassedOver(destination) => {
+                if let Ok(Some(with)) = pick(&entry, destination) {
+                    passed_over.try_reserve(1)?;
+                    passed_over.push(with);
+                }
+                continue;
             }
-            continue;
-        }
+            Place::Selected(destination) => destination,
+        };
         let directories = strings::count_char(&destination, b'/') as u64;
         if let Some(with) = pick(&entry, destination)? {
             total += directories * DIRECTORY_LEN;
@@ -697,11 +709,7 @@ fn follow_symlinks(
             with.is_left_out = match &real {
                 Ok(real) => {
                     let name = Path::from(&path[folder.len()..]);
-                    is_excluded(
-                        filter,
-                        &Path::join(&[real, &name]),
-                        *kind == EntryKind::File,
-                    )
+                    is_excluded(filter, &Path::join(&[real, &name]), *kind)
                 }
                 Err(_) if *kind == EntryKind::Symlink => true,
                 Err(err) => return Err(Failure::Write(with_path(err, &path))),

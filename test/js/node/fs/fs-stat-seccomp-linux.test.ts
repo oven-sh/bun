@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, tempDir, tempDirWithFiles, tls } from "harness";
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 
 // Seccomp helper: installs a filter that makes one syscall (`BLOCK_SYSCALL`,
@@ -99,23 +99,27 @@ const TRAP = 0;
 const EPERM = 1;
 const EACCES = 13;
 const EINVAL = 22;
+const ENOSPC = 28;
 const ENOSYS = 38;
 // Driver-internal code that leaks to userspace; above EHWPOISON (133), the
 // last errno bun's SystemErrno table declares.
 const ENOTSUPP = 524;
 
 // Compile the seccomp helper for one syscall (and, with `arg1`, one value of
-// its second argument). Returns the binary path, or null if the host
-// genuinely can't build it (no cc, missing kernel headers). Any other compile
-// failure throws so a source regression isn't silently hidden as a skip.
+// its second argument).
 function tryBuildHelper(syscall: string, arg1?: string): string | null {
   const dir = tempDirWithFiles("seccomp-helper", {
     "block.c": helperSrc,
   });
-  const src = join(dir, "block.c");
-  const bin = join(dir, "block");
   const defines = [`-DBLOCK_SYSCALL=${syscall}`];
   if (arg1 !== undefined) defines.push(`-DBLOCK_ARG1=${arg1}`);
+  return tryCompile(join(dir, "block.c"), join(dir, "block"), defines);
+}
+
+// Returns the binary path, or null if the host genuinely can't build it (no
+// cc, missing kernel headers). Any other compile failure throws so a source
+// regression isn't silently hidden as a skip.
+function tryCompile(src: string, bin: string, defines: string[] = []): string | null {
   const compile = spawnSync("cc", ["-O0", ...defines, "-o", bin, src], { stdio: "pipe" });
 
   // compiler not on PATH — expected skip
@@ -370,6 +374,40 @@ describe.skipIf(!isLinux)("bun install when faccessat2 is blocked by seccomp", (
   }
 });
 
+describe.skipIf(!isLinux)("bun create when a link of the template cannot be made", () => {
+  const symlinkFails = tryBuildHelper("__NR_symlinkat");
+  const mkdirFails = tryBuildHelper("__NR_mkdirat");
+  const diskFull = /^error: could not write the template into .*\/dest: ENOSPC$/m;
+
+  test.concurrent.skipIf(!symlinkFails).each([
+    ["fails on a full disk", symlinkFails!, ENOSPC, diskFull, 1],
+    ["fails if the disk has no room for its folder", mkdirFails!, ENOSPC, diskFull, 1],
+    ["warns where the file system has no links", symlinkFails!, EPERM, /^warn: .* link bin\/link -> \.\.\/a\.txt$/m, 0],
+  ])("%s", async (_, helperBin, errno, stderr, exitCode) => {
+    using dir = tempDir("create-symlinkat-fails", { "template/a.txt": "template", "template/bin": {}, "dest": {} });
+    const cwd = String(dir);
+    symlinkSync("../a.txt", join(cwd, "template", "bin", "link"));
+    const tar = spawnSync("tar", ["-cz", "template/a.txt", "template/bin/link"], { cwd });
+    expect(tar.status).toBe(0);
+    using github = Bun.serve({
+      tls,
+      port: 0,
+      fetch: () => new Response(tar.stdout, { headers: { "content-type": "application/x-gzip" } }),
+    });
+
+    const out = await runBunUnderSeccomp(helperBin, errno, ["create", "a/b", "dest", "--no-git", "--no-install"], {
+      cwd,
+      env: { ...bunEnv, NODE_TLS_REJECT_UNAUTHORIZED: "0", GITHUB_API_DOMAIN: github.url.host },
+    });
+    if (out == null) {
+      console.warn("SKIP symlinkat seccomp: seccomp not permitted in this environment");
+      return;
+    }
+    expect(readFileSync(join(cwd, "dest", "a.txt"), "utf8")).toBe("template");
+    expect(out).toMatchObject({ stderr: expect.stringMatching(stderr), exitCode });
+  });
+});
+
 // glibc implements getrlimit() with prlimit64. bun raises RLIMIT_NOFILE at
 // startup and used to panic ("unreachable: Sys(EPERM)") when it could not read
 // the limit. Node ignores that failure. This filter matches RLIMIT_NOFILE
@@ -602,5 +640,124 @@ describe.skipIf(!isLinux).each([
       syscall,
       message: `EACCES: permission denied, ${syscall}`,
     });
+  });
+});
+
+// Termux runs the Linux build under PRoot, which points the path register of a syscall at a copy of the path and
+// leaves it there. An optimized build went on using the register: it freed the copy, or tried again with it.
+describe("a tracer leaves the path register of a syscall changed, like PRoot", () => {
+  const helperBin = isLinux
+    ? tryCompile(
+        join(import.meta.dir, "rewrite-path-register.c"),
+        join(tempDirWithFiles("rewrite-path-register", {}), "rewrite-path-register"),
+      )
+    : null;
+  const it = test.concurrent.skipIf(helperBin == null || spawnSync(helperBin, ["/dev/null", "true"]).status === 77);
+  const files = { "system/bin/linker64": "" };
+
+  /** `missing` has those of `expected` that were not both interrupted and tried again. */
+  async function run(cwd: string, argv: string[], expected: string[], env: Record<string, string | undefined> = {}) {
+    const log = join(cwd, "calls.log");
+    await using proc = Bun.spawn({
+      cmd: [helperBin!, log, bunExe(), ...argv],
+      cwd,
+      env: {
+        ...bunEnv,
+        BUN_INSTALL_CACHE_DIR: join(cwd, ".bun-cache"),
+        BUN_FEATURE_FLAG_DISABLE_RESOLVE_BENEATH: undefined,
+        // LeakSanitizer does not work under ptrace.
+        ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
+        LSAN_OPTIONS: "detect_leaks=0",
+        ...env,
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const calls = readFileSync(log, "utf8")
+      .replaceAll(cwd + "/", "")
+      .split("\n");
+    return {
+      stdout,
+      stderr,
+      missing: expected.filter(call => calls.filter(line => line === call).length < 2),
+      staleRetries: calls.filter(call => call.endsWith(" ./overwritten")),
+      exitCode,
+    };
+  }
+
+  describe.each(["linux", "android"])("%s kernel", kernel => {
+    const env = (cwd: string) => ({ ANDROID_ROOT: kernel === "android" ? join(cwd, "system") : undefined });
+
+    it.each(["hoisted", "isolated"])("bun install --linker=%s of a tarball with a bin", async linker => {
+      using dir = tempDir("path-register-install", {
+        ...files,
+        "package.json": JSON.stringify({ name: "app", dependencies: { dep: "file:./dep.tgz" } }),
+        "dep.tgz": Buffer.from(
+          await new Bun.Archive(
+            {
+              "package/package.json": JSON.stringify({ name: "dep", version: "1.0.0", bin: { dep: "bin/dep.js" } }),
+              "package/bin/dep.js": "#!/usr/bin/env node\n",
+            },
+            { compress: "gzip" },
+          ).bytes(),
+        ),
+      });
+      const cwd = String(dir);
+      const expected = ["openat node_modules", kernel === "android" ? "faccessat system/bin/linker64" : "openat2 bin"];
+      expect(await run(cwd, ["install", `--linker=${linker}`], expected, env(cwd))).toEqual({
+        stdout: expect.stringContaining("1 package installed"),
+        stderr: expect.stringContaining("Saved lockfile"),
+        missing: [],
+        staleRetries: [],
+        exitCode: 0,
+      });
+      expect(readlinkSync(join(cwd, "node_modules/.bin/dep"))).toBe("../dep/bin/dep.js");
+      expect(statSync(join(cwd, "node_modules/.bin/dep")).mode & 0o100).toBe(0o100);
+    });
+
+    it("Bun.Archive.extract()", async () => {
+      using dir = tempDir("path-register-extract", {
+        ...files,
+        "a.zip": Buffer.from(await new Bun.Archive({ "a.txt": "a" }, { format: "zip" }).bytes()),
+      });
+      const cwd = String(dir);
+      const script = `console.log(await new Bun.Archive(Bun.file("a.zip")).extract("out"))`;
+      const expected = ["newfstatat a.zip", kernel === "android" ? "faccessat system/bin/linker64" : "openat2 a.txt"];
+      expect(await run(cwd, ["-e", script], expected, env(cwd))).toEqual({
+        stdout: "1\n",
+        stderr: expect.any(String),
+        missing: [],
+        staleRetries: [],
+        exitCode: 0,
+      });
+      expect(readFileSync(join(cwd, "out", "a.txt"), "utf8")).toBe("a");
+    });
+  });
+
+  it("bun pm pack", async () => {
+    using dir = tempDir("path-register-pack", { "package.json": JSON.stringify({ name: "app", version: "1.0.0" }) });
+    expect(await run(String(dir), ["pm", "pack", "--quiet"], ["newfstatat package.json"])).toEqual({
+      stdout: expect.stringContaining("app-1.0.0.tgz"),
+      stderr: expect.any(String),
+      missing: [],
+      staleRetries: [],
+      exitCode: 0,
+    });
+  });
+
+  it("the shell's cp", async () => {
+    using dir = tempDir("path-register-cp", { "from.txt": "text" });
+    const argv = ["exec", "cp from.txt to.txt"];
+    expect(
+      await run(String(dir), argv, ["newfstatat from.txt"], { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" }),
+    ).toEqual({
+      stdout: "",
+      stderr: expect.any(String),
+      missing: [],
+      staleRetries: [],
+      exitCode: 0,
+    });
+    expect(readFileSync(join(String(dir), "to.txt"), "utf8")).toBe("text");
   });
 });

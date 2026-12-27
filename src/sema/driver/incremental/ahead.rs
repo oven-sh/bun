@@ -7,6 +7,7 @@ use bun_sema::program::surface::{EVERYTHING, Import, Name, STAR, Surface};
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use std::cell::OnceCell;
+use std::collections::hash_map::Entry;
 
 /// A file's index, and one of its `Surface::parts`.
 type Part = (u32, u32);
@@ -94,8 +95,10 @@ pub(super) fn declarations_to_infer(
                 let height = below.unwrap_or(&0) + u32::from(!inferred.is_empty());
                 found.extend(inferred.iter().map(|it| (height, part.0, it.name)));
                 heights.insert(part, height);
-            } else if !is_affected[part.0 as usize] && !heights.contains_key(&part) {
-                heights.insert(part, 0);
+            } else if !is_affected[part.0 as usize]
+                && let Entry::Vacant(entry) = heights.entry(part)
+            {
+                entry.insert(0);
                 let used = graph.used_by(part);
                 pending.push((part, Some(used.clone())));
                 pending.extend(used.into_iter().map(|it| (it, None)));

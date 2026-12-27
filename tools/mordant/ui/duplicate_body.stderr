@@ -1,0 +1,21 @@
+warning: `duplicate_body::Parser::plus` is written 3 times, the same but for a few constants, fields or callees, which adds 674 bytes of source
+  --> $DIR/duplicate_body.rs:34:12
+   |
+LL |     pub fn plus(&mut self, level: Level, left: &mut usize) -> Result<bool, u8> {
+   |            ^^^^
+   |
+note: a copy
+  --> $DIR/duplicate_body.rs:45:12
+   |
+LL |     pub fn minus(&mut self, level: Level, left: &mut usize) -> Result<bool, u8> {
+   |            ^^^^^
+note: a copy
+  --> $DIR/duplicate_body.rs:56:12
+   |
+LL |     pub fn times(&mut self, level: Level, left: &mut usize) -> Result<bool, u8> {
+   |            ^^^^^
+   = help: write it once, with what differs as parameters
+   = note: `#[warn(duplicate_body)]` on by default
+
+warning: 1 warning emitted
+

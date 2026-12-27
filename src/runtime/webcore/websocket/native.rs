@@ -72,7 +72,7 @@ impl NativeWebSocket {
         if self.0.state.get() != State::Open {
             return;
         }
-        let mut inline = None;
+        let mut inline = [const { core::mem::MaybeUninit::uninit() }; _];
         with_client!(self.0, client => {
             let encoded = client.encode(Copy::from(text), Frame::whole(Opcode::Text), &mut inline);
             client.write(encoded);

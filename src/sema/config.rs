@@ -7,12 +7,12 @@ use crate::config_options::{Declaration, In, converted, is_enum, is_file_path, i
 use crate::content_mapper::{self, Mapper};
 use crate::json::{Json, TsConfigSourceFile};
 use crate::resolve::{
-    Host, Options, ancestors, basename, combine_paths, contains_path, displayed_path,
-    equate_string_case_insensitive, extra_supported_extensions, file_extension_is_one_of,
-    get_base_file_name, get_path_components, get_relative_path_from_directory,
-    is_refused_network_path, is_rooted_disk_path, is_same_path, join, known_extension,
-    parent_directory, remove_file_extension, root_length, supported_extensions, to_path,
-    typescript_path,
+    CaseSensitivity, Host, Options, ancestors, basename, combine_paths, contains_path,
+    displayed_path, equate_string_case_insensitive, extra_supported_extensions,
+    file_extension_is_one_of, get_base_file_name, get_path_components,
+    get_relative_path_from_directory, is_refused_network_path, is_rooted_disk_path, is_same_path,
+    join, known_extension, output_declaration_file_name, parent_directory, remove_file_extension,
+    root_length, supported_extensions, to_path, typescript_path,
 };
 use crate::session::Session;
 use crate::util::{FxHashSet, SharedSort};
@@ -30,6 +30,17 @@ pub use self::build_options::{
     load_options_for_build, load_referenced_projects_for_build,
 };
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum ConfigErrorKind {
+    /// `GetConfigFileParsingDiagnostics`
+    Parsing,
+    /// `Parsing`, and the file, or one it extends, is missing, is not JSON, or extends itself: what was read is not what
+    /// was written.
+    Unreadable,
+    /// `GetProgramDiagnostics`: the file could be read, but its options are inconsistent.
+    Options,
+}
+
 /// A configuration file error: TypeScript's message code and the message arguments.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConfigError {
@@ -39,14 +50,10 @@ pub struct ConfigError {
     pub at: Option<(Vec<u8>, u32, u32)>,
     /// The message chain below it: indentation level, code, message arguments.
     pub chain: Vec<(u32, u32, Vec<Vec<u8>>)>,
-    /// `GetProgramDiagnostics`, not `GetConfigFileParsingDiagnostics`: the file could be read, but its options are
-    /// inconsistent.
-    pub is_about_options: bool,
+    pub kind: ConfigErrorKind,
     /// `RelatedInformation`: span, code and message arguments. It's in the same file as `at`, or in the project's
     /// configuration file if `at` is `None`.
     pub related: Vec<(u32, u32, u32, Vec<Vec<u8>>)>,
-    /// The file, or one it extends, is missing, is not JSON, or extends itself: what was read is not what was written.
-    pub is_unreadable: bool,
 }
 
 impl ConfigError {
@@ -56,9 +63,8 @@ impl ConfigError {
             args: args.iter().map(|&a| a.to_vec()).collect(),
             at: None,
             chain: Vec::new(),
-            is_about_options: false,
+            kind: ConfigErrorKind::Parsing,
             related: Vec::new(),
-            is_unreadable: false,
         }
     }
 
@@ -96,14 +102,13 @@ impl ConfigError {
             args: problem.args.clone(),
             at,
             chain: problem.chain.clone(),
-            is_about_options: true,
+            kind: ConfigErrorKind::Options,
             // Only a problem that's itself reported in a program file (`Files::include_problems_in`) has related
             // information in one, and those don't come through here.
             related: (problem.related.iter())
                 .filter(|it| it.0 == crate::program::IN_CONFIGURATION)
                 .map(|&(_, from, to, code)| (from, to, code, Vec::new()))
                 .collect(),
-            is_unreadable: false,
         }
     }
 }
@@ -132,6 +137,8 @@ pub struct Project {
     /// `ProjectReferences() != nil`: `references` is an array, whatever it contains.
     pub has_references: bool,
     pub errors: Vec<ConfigError>,
+    /// The `errors` about `contentMappers` and their packages, if they leave a mapper unusable.
+    pub content_mapper_errors: Vec<ConfigError>,
     /// The merged `compilerOptions` of all the files that were read, which `options` is built from. `paths` is omitted,
     /// because there can be thousands and `options.paths` has them.
     pub raw_compiler_options: Vec<(Vec<u8>, Json)>,
@@ -153,7 +160,7 @@ pub struct RootFileSpecs {
 
 impl RootFileSpecs {
     /// `on_match` gets each file that `include` matches as soon as its directory is listed. A few of them aren't in the result.
-    pub fn list(&self, host: &dyn Host, on_match: &mut dyn FnMut(&[u8])) -> Vec<Vec<u8>> {
+    pub fn list(&self, host: &dyn Host, on_match: &(dyn Fn(&[u8]) + Sync)) -> Vec<Vec<u8>> {
         let options = Options {
             allow_js: self.allow_js,
             resolve_json_module: self.resolve_json_module,
@@ -199,12 +206,12 @@ impl Project {
     }
 
     fn roots_less(&self, host: &dyn Host, exclude: &[Vec<u8>]) -> Roots {
-        let case_sensitive = host.is_case_sensitive();
+        let case_sensitivity = host.case_sensitivity();
         let specs = self.options.include_specs.iter();
         let include: Vec<Vec<u8>> = specs.map(|it| it.1.clone()).collect();
         let base = join(b"", &self.base);
         let extra_extensions = extra_supported_extensions(host, &self.options);
-        let patterns = GlobMatcher::new(&include, exclude, &base, case_sensitive, Usage::Files);
+        let patterns = GlobMatcher::new(&include, exclude, &base, case_sensitivity, Usage::Files);
         let base: Vec<Vec<u8>> = (PathParts::split_directory(typescript_path(&base)).iter())
             .map(|it| it.to_vec())
             .collect();
@@ -225,8 +232,46 @@ impl Project {
             extension_groups: supported_extensions(&self.options),
             extra_extensions: extra_extensions.map(<[u8]>::to_vec).collect(),
             mapper_files: self.options.content_mapper_file_matcher.clone(),
-            case_sensitive,
+            case_sensitivity,
         }
+    }
+
+    /// The output directory of the declaration files, and the source directory it mirrors. `None`: they're next to the
+    /// sources.
+    pub fn declaration_output_dir_and_root_dir(&self) -> Option<(&[u8], &[u8])> {
+        let options = &self.options;
+        let output_dir = [&options.declaration_dir, &options.out_dir]
+            .into_iter()
+            .find(|dir| !dir.is_empty())?;
+        let root_dir = match options.root_dir.as_slice() {
+            b"" => parent_directory(&self.config_path),
+            root_dir => root_dir,
+        };
+        Some((output_dir, root_dir))
+    }
+
+    /// `getOutputDeclarationAndSourceFileNames`: the `OutputDts` of `source`, which is one of `files`.
+    pub fn output_dts(&self, host: &dyn Host, source: &[u8]) -> Option<Vec<u8>> {
+        let (options, case_sensitivity) = (&self.options, self.options.case_sensitivity);
+        let dirs = self.declaration_output_dir_and_root_dir();
+        let has_language =
+            !known_extension(source).is_empty() || host.script_kind(source).is_some();
+        if has_language && !options.is_content_mapped(source) {
+            let output =
+                dirs.map(|(output_dir, root_dir)| (output_dir, root_dir, case_sensitivity));
+            return output_declaration_file_name(source, output);
+        }
+        let moved = dirs.map(|(output_dir, root_dir)| {
+            let relative = get_relative_path_from_directory(root_dir, source, case_sensitivity);
+            join(output_dir, &relative)
+        });
+        let output = moved.as_deref().unwrap_or(source);
+        Some(crate::program::change_to_declaration_extension_for_source(
+            options,
+            output,
+            source,
+            case_sensitivity,
+        ))
     }
 
     /// `GetBuildInfoFileName` under `tsc -b` (`options.Build`), where every project has one, incremental or not.
@@ -247,9 +292,9 @@ impl Project {
         } else if options.root_dir.is_empty() {
             join(&options.out_dir, basename(config))
         } else {
-            let is_case_sensitive = options.use_case_sensitive_file_names;
+            let case_sensitivity = options.case_sensitivity;
             let relative =
-                get_relative_path_from_directory(&options.root_dir, config, is_case_sensitive);
+                get_relative_path_from_directory(&options.root_dir, config, case_sensitivity);
             join(&options.out_dir, &relative)
         };
         name.extend_from_slice(b".tsbuildinfo");
@@ -275,7 +320,7 @@ pub struct Roots {
     extra_extensions: Vec<Vec<u8>>,
     /// `Options::content_mapper_file_matcher`
     mapper_files: content_mapper::FileMatcher,
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 /// A path split into its components. It's split once for all the projects it's tested against.
@@ -300,7 +345,7 @@ impl Roots {
             return false;
         }
         let is_literal = |path: &[u8]| {
-            (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitive))
+            (self.literal.iter()).any(|it| is_same_path(it, path, self.case_sensitivity))
         };
         if is_literal(path) {
             return true;
@@ -343,7 +388,9 @@ impl Roots {
             return false;
         }
         let equal = |a: &[u8], b: &[u8]| {
-            a == b || !self.case_sensitive && equate_string_case_insensitive(a, b)
+            a == b
+                || self.case_sensitivity == CaseSensitivity::Insensitive
+                    && equate_string_case_insensitive(a, b)
         };
         let count = self.base.len();
         let is_below_base =
@@ -437,13 +484,20 @@ struct Raw {
     leaves_root_files_unlisted: bool,
 }
 
+/// `rawConfig.Has` is true unless it's `Absent`.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Written {
+    #[default]
+    Absent,
+    NotArray,
+    /// `propOfRaw.wrongValue` isn't `"no-prop"`.
+    Array,
+}
+
 /// `files`, `include`, `exclude` or `references`.
 #[derive(Default, Clone)]
 struct List {
-    /// `rawConfig.Has`: the property exists, whatever its value.
-    is_specified: bool,
-    /// `propOfRaw.wrongValue` isn't `"no-prop"`: the value is an array.
-    is_array: bool,
+    written: Written,
     /// `propOfRaw.sliceValue`. `convertArrayLiteralElementsToJson` drops `null` elements, and a list of only `null`s is
     /// nil. Elements of the wrong type stay in it.
     items: Option<Vec<Json>>,
@@ -462,8 +516,11 @@ impl List {
             (items.is_empty() || !non_null.is_empty()).then_some(non_null)
         });
         List {
-            is_specified: value.is_some(),
-            is_array: array.is_some(),
+            written: match (value, array) {
+                (_, Some(_)) => Written::Array,
+                (Some(_), None) => Written::NotArray,
+                (None, None) => Written::Absent,
+            },
             verbatim: items.clone(),
             items,
         }
@@ -613,7 +670,7 @@ fn parse_config(
             } else if errors.len() == reported {
                 host.cache_extended_config(&path, &|| std::sync::Arc::new(extended.clone()));
             }
-            innermost.inherit(&path, extended, host.is_case_sensitive());
+            innermost.inherit(&path, extended, host.case_sensitivity());
         }
         while let Some(path) = innermost.extended.as_mut().and_then(Iterator::next) {
             let in_cycle = extends_cycles.cached.iter().find(|it| it.0 == path);
@@ -621,7 +678,7 @@ fn parse_config(
                 extends_cycles.hits += 1;
                 // `getExtendedConfig` adds the errors of a cached entry each time a file extends it.
                 errors.extend_from_slice(its_errors);
-                innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive());
+                innermost.inherit(&path, cached_config.clone(), host.case_sensitivity());
                 continue;
             }
             let cached_config = host.extended_config(&path);
@@ -630,7 +687,7 @@ fn parse_config(
                 .and_then(|it| it.downcast_ref::<Raw>())
             {
                 Some(cached_config) => {
-                    innermost.inherit(&path, cached_config.clone(), host.is_case_sensitive())
+                    innermost.inherit(&path, cached_config.clone(), host.case_sensitivity())
                 }
                 None => {
                     innermost.being_read = Some((path.clone(), errors.len(), extends_cycles.hits));
@@ -726,8 +783,8 @@ fn open_config(
     if !stack.is_empty() && errors.len() > reported {
         return None;
     }
-    let is_case_sensitive = host.is_case_sensitive();
-    let resolved_path = to_path(path, is_case_sensitive).into_owned();
+    let case_sensitivity = host.case_sensitivity();
+    let resolved_path = to_path(path, case_sensitivity).into_owned();
     if stack.contains(&resolved_path) {
         extends_cycles.hits += 1;
         // The cycle: `resolutionStack` from `resolvedPath` on, then `resolvedPath` again. These are path keys, so
@@ -891,7 +948,12 @@ fn open_config(
 
 impl PendingConfig {
     /// `extended`: the file at `extended_path`, which is the next of the files this one extends.
-    fn inherit(&mut self, extended_path: &[u8], mut extended: Raw, is_case_sensitive: bool) {
+    fn inherit(
+        &mut self,
+        extended_path: &[u8],
+        mut extended: Raw,
+        case_sensitivity: CaseSensitivity,
+    ) {
         let (own, inherited) = (&self.own, &mut self.inherited);
         merge_parsed_compiler_options(&mut inherited.compiler, &mut extended);
         // A property that the extending file doesn't specify itself takes its value from the last extended file,
@@ -902,7 +964,7 @@ impl PendingConfig {
             parent_directory(extended_path),
         );
         let relative_difference =
-            get_relative_path_from_directory(base, extended_dir, is_case_sensitive);
+            get_relative_path_from_directory(base, extended_dir, case_sensitivity);
         let rebase = |specs: Vec<Json>| -> Vec<Json> {
             specs
                 .into_iter()
@@ -920,12 +982,11 @@ impl PendingConfig {
         };
         // `setPropertyValue`
         let inherit = |own: &List, inherited: &mut List, extended: List| {
-            if !own.is_specified
+            if own.written == Written::Absent
                 && let Some(items) = extended.items
             {
                 *inherited = List {
-                    is_specified: true,
-                    is_array: true,
+                    written: Written::Array,
                     items: Some(rebase(items)),
                     verbatim: extended.verbatim,
                 };
@@ -935,7 +996,7 @@ impl PendingConfig {
         inherit(&own.exclude, &mut inherited.exclude, extended.exclude);
         inherit(&own.files, &mut inherited.files, extended.files);
         // The last extended file that has the property wins, even if its value isn't a list.
-        if extended.content_mappers.is_specified {
+        if extended.content_mappers.written != Written::Absent {
             inherited.content_mappers = extended.content_mappers;
             inherited.content_mappers_config_file = extended.content_mappers_config_file;
             // The specs of a mapper's `include` are relative to the file that writes them, like those of `include`.
@@ -955,16 +1016,18 @@ impl PendingConfig {
     /// Returns the file merged with everything it has inherited.
     fn merged(self) -> Raw {
         let (mut own, mut inherited) = (self.own, self.inherited);
-        if inherited.include.is_specified {
+        if inherited.include.written != Written::Absent {
             own.include = inherited.include;
         }
-        if inherited.exclude.is_specified {
+        if inherited.exclude.written != Written::Absent {
             own.exclude = inherited.exclude;
         }
-        if inherited.files.is_specified {
+        if inherited.files.written != Written::Absent {
             own.files = inherited.files;
         }
-        if inherited.content_mappers.items.is_some() && !own.content_mappers.is_specified {
+        if inherited.content_mappers.items.is_some()
+            && own.content_mappers.written == Written::Absent
+        {
             own.content_mappers = inherited.content_mappers;
             own.content_mappers_config_file = inherited.content_mappers_config_file;
         }
@@ -1035,14 +1098,30 @@ fn invalid_dot_dot_after_recursive_wildcard(s: &[u8]) -> bool {
     last_dot.is_some_and(|dot| dot > wildcard)
 }
 
+/// The list of a configuration file that a spec is written in.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum SpecList {
+    Include,
+    Exclude,
+}
+
+impl SpecList {
+    fn key(self) -> &'static [u8] {
+        match self {
+            SpecList::Include => b"include",
+            SpecList::Exclude => b"exclude",
+        }
+    }
+}
+
 /// `specToDiagnostic`: the code of the error in `spec`, which is relative to `base`.
-fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u8]) -> Option<u32> {
+fn spec_to_diagnostic(spec: &[u8], list: SpecList, base: &[u8]) -> Option<u32> {
     // `?` is a wildcard in a spec, so `/??/` isn't a network path here.
     let path = join(base, spec);
     let path = displayed_path(&path);
     if path.starts_with(b"//") && is_refused_network_path(&path, &displayed_path(base)) {
         Some(5116)
-    } else if disallows_trailing_recursion && invalid_trailing_recursion(spec) {
+    } else if list == SpecList::Include && invalid_trailing_recursion(spec) {
         Some(5010)
     } else if invalid_dot_dot_after_recursive_wildcard(spec) {
         Some(5065)
@@ -1054,20 +1133,20 @@ fn spec_to_diagnostic(spec: &[u8], disallows_trailing_recursion: bool, base: &[u
 /// `validateSpecs`
 fn validate_specs(
     specs: Vec<Vec<u8>>,
-    key: &'static [u8],
+    list: SpecList,
     base: &[u8],
     problems: &mut Vec<Problem>,
 ) -> Vec<Vec<u8>> {
     specs
         .into_iter()
         .filter(|spec| {
-            let Some(code) = spec_to_diagnostic(spec, key == b"include", base) else {
+            let Some(code) = spec_to_diagnostic(spec, list, base) else {
                 return true;
             };
             problems.push(Problem::new(
                 code,
                 &[spec],
-                ConfigLocation::TopElement(key, spec.clone()),
+                ConfigLocation::TopElement(list.key(), spec.clone()),
             ));
             false
         })
@@ -1105,8 +1184,10 @@ pub fn without_config(host: &dyn Host, dir: &[u8], compiler: Json, files: Vec<Ve
     let raw = Raw {
         compiler: compiler.into_object().unwrap_or_default(),
         files: List {
-            is_specified: !files.is_empty(),
-            is_array: !files.is_empty(),
+            written: match files.is_empty() {
+                true => Written::Absent,
+                false => Written::Array,
+            },
             items: (!files.is_empty()).then(|| files.into_iter().map(Json::String).collect()),
             verbatim: None,
         },
@@ -1202,7 +1283,7 @@ fn project_from_raw(
     if !options.paths.is_empty() {
         options.paths = host.shared_paths(std::mem::take(&mut options.paths));
     }
-    options.use_case_sensitive_file_names = host.is_case_sensitive();
+    options.case_sensitivity = host.case_sensitivity();
     options.verify(&compiler, config_path);
     let about_options = &options.problems;
     errors.extend(ConfigError::from_problems(
@@ -1225,7 +1306,7 @@ fn project_from_raw(
         ));
     }
     // Emitted files aren't read back in as input.
-    if !raw.exclude.is_array {
+    if raw.exclude.written != Written::Array {
         let output_dirs: Vec<Json> = [b"outDir".as_slice(), b"declarationDir"]
             .iter()
             .filter_map(|key| compiler.get(key).and_then(Json::as_str))
@@ -1237,7 +1318,8 @@ fn project_from_raw(
         }
     }
     // `canJsonReportNoInputFiles`
-    let can_report_no_inputs = !raw.files.is_specified && !raw.references.is_specified;
+    let can_report_no_inputs =
+        raw.files.written == Written::Absent && raw.references.written == Written::Absent;
     options.is_default_include_spec = raw.files.items.is_none() && raw.include.items.is_none();
     if options.is_default_include_spec {
         raw.include.items = Some(vec![Json::String(b"**/*".to_vec())]);
@@ -1248,7 +1330,12 @@ fn project_from_raw(
             .map(|spec| substitute_if_template(&spec, base).unwrap_or(spec))
             .collect()
     };
-    let validated_include = validate_specs(raw.include.strings(), b"include", base, &mut problems);
+    let validated_include = validate_specs(
+        raw.include.strings(),
+        SpecList::Include,
+        base,
+        &mut problems,
+    );
     let include = substitute_all(validated_include.clone());
     options.include_specs = validated_include
         .into_iter()
@@ -1256,7 +1343,7 @@ fn project_from_raw(
         .collect();
     let exclude = substitute_all(validate_specs(
         raw.exclude.strings(),
-        b"exclude",
+        SpecList::Exclude,
         base,
         &mut problems,
     ));
@@ -1272,7 +1359,7 @@ fn project_from_raw(
     let references = get_project_references(&raw.references, base, &mut problems);
     let outside_options = ConfigError::from_problems(host, session, config_path, &problems);
     errors.extend(outside_options.into_iter().map(|error| ConfigError {
-        is_about_options: false,
+        kind: ConfigErrorKind::Parsing,
         ..error
     }));
     let mut problems = Vec::new();
@@ -1295,17 +1382,22 @@ fn project_from_raw(
         b"" => config_path,
         declaring => declaring,
     };
-    let about_mappers = ConfigError::from_problems(host, session, source_file, &problems);
-    errors.extend(about_mappers.into_iter().map(|error| ConfigError {
-        is_about_options: false,
-        ..error
-    }));
+    let mut content_mapper_errors =
+        ConfigError::from_problems(host, session, source_file, &problems);
+    for error in &mut content_mapper_errors {
+        error.kind = ConfigErrorKind::Parsing;
+    }
+    errors.extend_from_slice(&content_mapper_errors);
+    let usable = (options.content_mappers.iter()).filter(|it| !it.extensions.is_empty());
+    if usable.count() == raw.content_mappers.items.as_ref().map_or(0, Vec::len) {
+        content_mapper_errors.clear();
+    }
     if !options.content_mappers.is_empty() {
-        let (mappers, is_case_sensitive) = (&options.content_mappers, host.is_case_sensitive());
+        let (mappers, case_sensitivity) = (&options.content_mappers, host.case_sensitivity());
         options.content_mapper_extension_rewrites =
-            content_mapper::extension_rewrites(mappers, is_case_sensitive);
+            content_mapper::extension_rewrites(mappers, case_sensitivity);
         options.content_mapper_file_matcher =
-            content_mapper::FileMatcher::new(mappers, base, is_case_sensitive);
+            content_mapper::FileMatcher::new(mappers, base, case_sensitivity);
         options.compiler_options_for_content_mappers =
             Some(marshal_compiler_options(&compiler, config_path));
     }
@@ -1348,6 +1440,7 @@ fn project_from_raw(
         has_references: references.is_some(),
         references: references.unwrap_or_default(),
         errors,
+        content_mapper_errors,
         written: VerbatimSpecs {
             files: raw.files.verbatim_strings(),
             include: raw.include.verbatim_strings(),
@@ -1431,9 +1524,8 @@ fn content_mappers(
     (containing_file, base): (&[u8], &[u8]),
     problems: &mut Vec<Problem>,
 ) -> Vec<Mapper> {
-    let is_case_sensitive = host.is_case_sensitive();
-    // Without permission to run the mappers, no package is looked up.
-    let runs_external_code = host.content_mapper_processes().is_some();
+    let case_sensitivity = host.case_sensitivity();
+    let is_registered = host.registers_content_mappers();
     // `rawMapper.Has`
     let writes = |index: usize, property: &[u8]| {
         let element = list.items.iter().flatten().nth(index);
@@ -1446,7 +1538,7 @@ fn content_mappers(
             continue;
         };
         let at_package = ConfigLocation::ContentMapper(index, b"package");
-        if runs_external_code {
+        if is_registered {
             let package = &mapper.package;
             match resolve_content_mapper_manifest(host, session, containing_file, package) {
                 // The mapper stays without a name, and isn't used.
@@ -1476,7 +1568,7 @@ fn content_mappers(
         }
         // A spec with an error stays in the list.
         for spec in mapper.include.iter_mut().flatten() {
-            if let Some(code) = spec_to_diagnostic(spec, true, base) {
+            if let Some(code) = spec_to_diagnostic(spec, SpecList::Include, base) {
                 let at = ConfigLocation::ContentMapper(index, b"include");
                 problems.push(Problem::new(code, &[spec], at));
             }
@@ -1486,7 +1578,7 @@ fn content_mappers(
         }
         mappers.push((index, mapper));
     }
-    let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    let canonical = |extension: &[u8]| to_path(extension, case_sensitivity).into_owned();
     // The extensions of the mappers without an `include`. Two of those can't register the same one.
     let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
     for (index, mapper) in &mut mappers {
@@ -1544,17 +1636,18 @@ fn content_mappers(
     if mappers.is_empty() {
         return Vec::new();
     }
-    // Without permission to run them, their extensions aren't registered and their files are unknown files.
-    if !runs_external_code {
+    if !is_registered {
         problems.push(Problem::new(18068, &[], ConfigLocation::ContentMappersKey));
         return Vec::new();
     }
     mappers.retain(|(_, mapper)| !mapper.name.is_empty());
     for (index, mapper) in &mappers {
         for source in &mapper.extensions {
-            let target = content_mapper::output_extension(mapper, source, is_case_sensitive);
+            let target = content_mapper::output_extension(mapper, source, case_sensitivity);
             let is_identity = |target: &[u8]| {
-                target == &source[..] || !is_case_sensitive && target.eq_ignore_ascii_case(source)
+                target == &source[..]
+                    || case_sensitivity == CaseSensitivity::Insensitive
+                        && target.eq_ignore_ascii_case(source)
             };
             if let Some(target) = target.filter(|target| !is_identity(target))
                 && !options.rewrite_relative_import_extensions
@@ -1576,7 +1669,7 @@ fn content_mappers(
     let mut extension_outputs: Vec<ExtensionOutput> = Vec::new();
     for (at, (_, mapper)) in mappers.iter().enumerate() {
         for extension in &mapper.extensions {
-            let output = content_mapper::output_extension(mapper, extension, is_case_sensitive);
+            let output = content_mapper::output_extension(mapper, extension, case_sensitivity);
             extension_outputs.push(ExtensionOutput {
                 mapper: at,
                 extension: canonical(extension),
@@ -1651,6 +1744,10 @@ fn resolve_content_mapper_manifest(
     package: &[u8],
 ) -> Result<Manifest, Box<Problem>> {
     let error = |code: u32| Box::new(Problem::new(code, &[package], ConfigLocation::Nowhere));
+    // The original's file system refuses it. On Windows, looking for it would send the user's credentials to the server.
+    if is_network_path_value(package, parent_directory(containing_file)) {
+        return Err(error(18075));
+    }
     let directory =
         crate::resolve::resolve_package_directory(host, session, package, containing_file);
     let directory = directory.ok_or_else(|| error(18075))?;
@@ -1832,7 +1929,10 @@ pub(crate) fn change_extension(path: &[u8], extension: &[u8]) -> Vec<u8> {
     }
 }
 
-fn extension_group(file: &[u8], extensions: &[&[&'static [u8]]]) -> Vec<&'static [u8]> {
+fn extension_group(
+    file: &[u8],
+    extensions: &[&[&'static [u8]]],
+) -> smallvec::SmallVec<[&'static [u8]; 8]> {
     extensions
         .iter()
         .filter(|group| group.iter().any(|e| file.ends_with(e)))
@@ -1849,12 +1949,12 @@ pub fn matched_include_spec<'s>(
     specs: &'s [(Vec<u8>, Vec<u8>)],
     base: &[u8],
     path: &[u8],
-    case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<&'s [u8]> {
     specs
         .iter()
         .find(|spec| {
-            GlobPattern::compile(&spec.1, base, Usage::Files, case_sensitive)
+            GlobPattern::compile(&spec.1, base, Usage::Files, case_sensitivity)
                 .is_some_and(|pattern| pattern.matches_path(typescript_path(path)))
         })
         .map(|spec| spec.0.as_slice())
@@ -1869,13 +1969,7 @@ fn file_names_from_specs(
     include: &[Vec<u8>],
     exclude: &[Vec<u8>],
 ) -> Vec<Vec<u8>> {
-    file_names_from_specs_noting(
-        host,
-        base,
-        options,
-        (literal, include, exclude),
-        &mut |_| {},
-    )
+    file_names_from_specs_noting(host, base, options, (literal, include, exclude), &|_| {})
 }
 
 /// `getFileNamesFromConfigSpecs`. See `RootFileSpecs::list`.
@@ -1884,17 +1978,13 @@ fn file_names_from_specs_noting(
     base: &[u8],
     options: &Options,
     (literal, include, exclude): (&[Vec<u8>], &[Vec<u8>], &[Vec<u8>]),
-    on_match: &mut dyn FnMut(&[u8]),
+    on_match: &(dyn Fn(&[u8]) + Sync),
 ) -> Vec<Vec<u8>> {
-    let case_sensitive = host.is_case_sensitive();
-    let key = |file: &[u8]| to_path(file, case_sensitive).into_owned();
+    let case_sensitivity = host.case_sensitivity();
+    let key = |file: &[u8]| to_path(file, case_sensitivity).into_owned();
     let supported = supported_extensions(options);
     let mut literal_files = OrderedFiles::default();
-    // The files in insertion order, with `None` for a removed one, and each file's index by key.
-    // `ArrayHashMap::ordered_remove` moves every later entry, and a folder of demos that each exist as `.js` and `.tsx`
-    // removes every other file.
-    let mut wildcard_files: Vec<Option<Vec<u8>>> = Vec::new();
-    let mut wildcard_indices = crate::util::FxHashMap::<Vec<u8>, usize>::default();
+    let mut wildcard_files: Vec<Vec<u8>> = Vec::new();
     let mut wildcard_json_files = OrderedFiles::default();
     // A file with a content mapper's extension that no mapper reads isn't a file of the project.
     let mapper_files = &options.content_mapper_file_matcher;
@@ -1912,20 +2002,27 @@ fn file_names_from_specs_noting(
             extensions.push(b".json");
         }
         let mut json_only: Option<Vec<GlobPattern>> = None;
-        let matched = match_files(
+        wildcard_files = match_files(
             host,
             base,
             &extensions,
             exclude,
             include,
-            case_sensitive,
+            case_sensitivity,
             on_match,
         );
-        wildcard_indices.reserve(matched.len());
+        // Which of `wildcard_files` stay, and the index of each of those by key. `ArrayHashMap::ordered_remove` moves
+        // every later entry, and a folder of demos that each exist as `.js` and `.tsx` removes every other file.
+        let mut is_listed = vec![false; wildcard_files.len()];
+        let mut wildcard_indices =
+            crate::util::FxHashMap::<std::borrow::Cow<'_, [u8]>, usize>::default();
+        wildcard_indices.reserve(wildcard_files.len());
         // FOR SPEED: a file is only looked up under the extensions that some file has.
         let mut unused = extensions.clone();
-        for file in matched {
-            if mapper_files.is_unclaimed(&file) {
+        let literal_keys: FxHashSet<&[u8]> =
+            (literal_files.keys().iter()).map(Vec::as_slice).collect();
+        for (index, file) in wildcard_files.iter().enumerate() {
+            if mapper_files.is_unclaimed(file) {
                 continue;
             }
             if file.ends_with(b".json") {
@@ -1934,31 +2031,32 @@ fn file_names_from_specs_noting(
                         .iter()
                         .filter(|spec| spec.ends_with(b".json"))
                         .filter_map(|spec| {
-                            GlobPattern::compile(spec, base, Usage::Files, case_sensitive)
+                            GlobPattern::compile(spec, base, Usage::Files, case_sensitivity)
                         })
                         .collect()
                 });
                 if patterns
                     .iter()
-                    .any(|p| p.matches_path(typescript_path(&file)))
+                    .any(|p| p.matches_path(typescript_path(file)))
                 {
-                    let key = key(&file);
-                    if !literal_files.contains_key(&key) && !wildcard_json_files.contains_key(&key)
-                    {
-                        wildcard_json_files.insert(key, file);
+                    let key = key(file);
+                    if !literal_files.contains_key(&key) {
+                        wildcard_json_files
+                            .entry(key)
+                            .or_insert_with(|| file.clone());
                     }
                 }
                 continue;
             }
-            let group = extension_group(&file, supported);
+            let group = extension_group(file, supported);
             // `hasFileWithHigherPriorityExtension`
             let mut has_higher = false;
             for &extension in &group {
                 if file.ends_with(extension) && (extension != b".ts" || !file.ends_with(b".d.ts")) {
                     break;
                 }
-                let other = key(&change_extension(&file, extension));
-                if literal_files.contains_key(&other) || wildcard_indices.contains_key(&other) {
+                let other = key(&change_extension(file, extension));
+                if literal_keys.contains(&other[..]) || wildcard_indices.contains_key(&other[..]) {
                     // A declaration file has always been loaded alongside its JavaScript.
                     if extension == b".d.ts" && (file.ends_with(b".js") || file.ends_with(b".jsx"))
                     {
@@ -1979,29 +2077,33 @@ fn file_names_from_specs_noting(
                 if unused.contains(&extension) {
                     continue;
                 }
-                let lower = key(&change_extension(&file, extension));
-                let listed = wildcard_indices.remove(&lower);
-                if let Some(listed) = listed.and_then(|at| wildcard_files.get_mut(at)) {
-                    *listed = None;
+                let lower = key(&change_extension(file, extension));
+                if let Some(at) = wildcard_indices.remove(&lower[..]) {
+                    is_listed[at] = false;
                 }
             }
-            let key = key(&file);
-            if !literal_files.contains_key(&key) && !wildcard_indices.contains_key(&key) {
-                unused.retain(|it| !key.ends_with(it));
-                wildcard_indices.insert(key, wildcard_files.len());
-                wildcard_files.push(Some(file));
+            let key = to_path(file, case_sensitivity);
+            if !literal_keys.contains(&key[..])
+                && let std::collections::hash_map::Entry::Vacant(free) = wildcard_indices.entry(key)
+            {
+                unused.retain(|it| !free.key().ends_with(it));
+                free.insert(index);
+                is_listed[index] = true;
             }
         }
+        drop(wildcard_indices);
+        let mut is_listed = is_listed.into_iter();
+        wildcard_files.retain(|_| is_listed.next() == Some(true));
     }
     (literal_files.into_entries().1.into_iter())
-        .chain(wildcard_files.into_iter().flatten())
+        .chain(wildcard_files)
         .chain(wildcard_json_files.into_entries().1)
         .collect()
 }
 
 // ───────────────────────────── vfsmatch ─────────────────────────────
 
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Usage {
     Files,
     Directories,
@@ -2032,11 +2134,8 @@ enum Component {
 #[derive(Clone, Debug)]
 struct GlobPattern {
     components: Vec<Component>,
-    is_exclude: bool,
-    case_sensitive: bool,
-    exclude_min_js: bool,
-    /// `matchAllNames`: see `Usage::ContentMapperInclude`.
-    match_all_names: bool,
+    usage: Usage,
+    case_sensitivity: CaseSensitivity,
 }
 
 /// `vfsmatch.SpecMatcher` for the `include` of a content mapper.
@@ -2050,10 +2149,10 @@ impl SpecMatcher {
     pub(crate) fn of_include(
         specs: &[Vec<u8>],
         base: &[u8],
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> Option<SpecMatcher> {
         let compile =
-            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitive);
+            |spec| GlobPattern::compile(spec, base, Usage::ContentMapperInclude, case_sensitivity);
         let patterns: Vec<GlobPattern> = specs.iter().filter_map(|spec| compile(spec)).collect();
         (!patterns.is_empty()).then_some(SpecMatcher { patterns })
     }
@@ -2118,7 +2217,7 @@ impl GlobPattern {
         spec: &[u8],
         base: &[u8],
         usage: Usage,
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
     ) -> Option<GlobPattern> {
         let absolute = join(base, spec);
         let mut parts = get_path_components(typescript_path(&absolute));
@@ -2147,10 +2246,8 @@ impl GlobPattern {
                     }
                 })
                 .collect(),
-            is_exclude: usage == Usage::Exclude,
-            case_sensitive,
-            exclude_min_js: usage == Usage::Files,
-            match_all_names: usage == Usage::ContentMapperInclude,
+            usage,
+            case_sensitivity,
         })
     }
 
@@ -2158,7 +2255,7 @@ impl GlobPattern {
     /// `node_modules` or the like.
     #[inline]
     fn skips_special_names(&self) -> bool {
-        !self.is_exclude && !self.match_all_names
+        matches!(self.usage, Usage::Files | Usage::Directories)
     }
 
     fn matches_path(&self, path: &[u8]) -> bool {
@@ -2233,21 +2330,19 @@ impl GlobPattern {
             next.clear();
         }
         let is_whole = |&from: &usize| path.get(from).is_none();
-        reached.iter().any(is_whole) || self.is_exclude && !prefix_only
+        reached.iter().any(is_whole) || self.usage == Usage::Exclude && !prefix_only
     }
 
     /// How many parts of `directory` the literal components at the start match, one each: `match_parts` can start behind them, for every name in the directory.
     fn match_start(&self, directory: &[&[u8]]) -> Option<usize> {
-        let mut matched = 0;
-        while let (Some(Component::Literal(literal)), Some(part)) =
-            (self.components.get(matched), directory.get(matched))
-        {
-            if !self.equal(literal, part) {
-                return None;
-            }
-            matched += 1;
-        }
-        Some(matched)
+        let pairs = self.components.iter().zip(directory);
+        let count = pairs
+            .clone()
+            .take_while(|it| matches!(it.0, Component::Literal(_)))
+            .count();
+        // Backwards, because the first are the project's directory.
+        let is_equal = |(component, part): (&Component, &&[u8])| matches!(component, Component::Literal(it) if self.equal(it, part));
+        pairs.take(count).rev().all(is_equal).then_some(count)
     }
 
     /// Matches the parts of `directory`, so that a name in it can be matched by itself.
@@ -2315,14 +2410,16 @@ impl GlobPattern {
             std::mem::swap(&mut reached, &mut next);
             next.clear();
         }
-        entered.matches_everything = self.is_exclude;
+        entered.matches_everything = self.usage == Usage::Exclude;
         entered
     }
 
     /// `stringsEqual`
     #[inline]
     fn equal(&self, a: &[u8], b: &[u8]) -> bool {
-        a == b || !self.case_sensitive && equate_string_case_insensitive(a, b)
+        a == b
+            || self.case_sensitivity == CaseSensitivity::Insensitive
+                && equate_string_case_insensitive(a, b)
     }
 
     /// `matchWildcard`
@@ -2392,18 +2489,19 @@ impl GlobPattern {
 
     /// `shouldIncludeMinJs`: `*` doesn't match `.min.js` files unless the pattern mentions `.min.`.
     fn should_include_min_js(&self, name: &[u8], segments: &[Segment]) -> bool {
-        if !self.exclude_min_js {
+        if self.usage != Usage::Files {
             return true;
         }
-        let is_min_js = if self.case_sensitive {
-            name.ends_with(b".min.js")
-        } else {
-            name.to_ascii_lowercase().ends_with(b".min.js")
+        let is_min_js = match self.case_sensitivity {
+            CaseSensitivity::Sensitive => name.ends_with(b".min.js"),
+            CaseSensitivity::Insensitive => name.to_ascii_lowercase().ends_with(b".min.js"),
         };
         // `patternMentionsMinSuffix`
         !is_min_js
             || segments.iter().any(|segment| match segment {
-                Segment::Literal(literal) if self.case_sensitive => {
+                Segment::Literal(literal)
+                    if self.case_sensitivity == CaseSensitivity::Sensitive =>
+                {
                     strings::contains(literal, b".min.")
                 }
                 Segment::Literal(literal) => {
@@ -2467,18 +2565,20 @@ impl GlobMatcher {
         includes: &[Vec<u8>],
         excludes: &[Vec<u8>],
         base: &[u8],
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
         usage: Usage,
     ) -> GlobMatcher {
         GlobMatcher {
             had_includes: !includes.is_empty(),
             includes: includes
                 .iter()
-                .filter_map(|spec| GlobPattern::compile(spec, base, usage, case_sensitive))
+                .filter_map(|spec| GlobPattern::compile(spec, base, usage, case_sensitivity))
                 .collect(),
             excludes: excludes
                 .iter()
-                .filter_map(|spec| GlobPattern::compile(spec, base, Usage::Exclude, case_sensitive))
+                .filter_map(|spec| {
+                    GlobPattern::compile(spec, base, Usage::Exclude, case_sensitivity)
+                })
                 .collect(),
         }
     }
@@ -2568,19 +2668,26 @@ fn include_base_path(absolute: &[u8]) -> Vec<u8> {
 }
 
 /// `getBasePaths`: the directories to start the search from, none nested in another.
-fn base_paths(path: &[u8], includes: &[Vec<u8>], case_sensitive: bool) -> Vec<Vec<u8>> {
+fn base_paths(
+    path: &[u8],
+    includes: &[Vec<u8>],
+    case_sensitivity: CaseSensitivity,
+) -> Vec<Vec<u8>> {
     let mut out = vec![path.to_vec()];
     let mut include_bases: Vec<Vec<u8>> = includes
         .iter()
         .map(|include| include_base_path(&join(path, include)))
         .collect();
-    if case_sensitive {
-        include_bases.shared_sort();
-    } else {
-        include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
+    match case_sensitivity {
+        CaseSensitivity::Sensitive => {
+            include_bases.shared_sort();
+        }
+        CaseSensitivity::Insensitive => {
+            include_bases.shared_sort_by_as_go(|a, b| compare_strings_case_insensitive(a, b));
+        }
     }
     for base in include_bases {
-        if (out.iter()).all(|known| !contains_path(known, &base, case_sensitive)) {
+        if (out.iter()).all(|known| !contains_path(known, &base, case_sensitivity)) {
             out.push(base);
         }
     }
@@ -2596,14 +2703,19 @@ fn match_files(
     extensions: &[&[u8]],
     excludes: &[Vec<u8>],
     includes: &[Vec<u8>],
-    case_sensitive: bool,
-    on_match: &mut dyn FnMut(&[u8]),
+    case_sensitivity: CaseSensitivity,
+    on_match: &(dyn Fn(&[u8]) + Sync),
 ) -> Vec<Vec<u8>> {
-    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories, each with
-    /// its real path.
+    struct Directory {
+        path: Vec<u8>,
+        real: Vec<u8>,
+        /// Set if it was listed ahead of the traversal.
+        listed: std::sync::OnceLock<Listed>,
+    }
+    /// A directory's matching entries: the files, each with the include pattern it matches, and the subdirectories.
     struct Listed {
         files: Vec<(usize, Vec<u8>)>,
-        directories: Vec<(Vec<u8>, Vec<u8>)>,
+        directories: Vec<Directory>,
     }
     struct Matchers<'a> {
         host: &'a dyn Host,
@@ -2634,49 +2746,108 @@ fn match_files(
                 directories: directories
                     .into_iter()
                     .filter(|name| directories_here.matches_directory(name))
-                    .map(|name| {
-                        let path = [&prefix[..], &name[..]].concat();
-                        let real = self.host.realpath(&path);
-                        (path, real)
-                    })
+                    .map(|name| self.directory([&prefix[..], &name[..]].concat()))
                     .collect(),
             }
+        }
+
+        fn directory(&self, path: Vec<u8>) -> Directory {
+            Directory {
+                real: self.host.realpath(&path),
+                path,
+                listed: Default::default(),
+            }
+        }
+
+        /// Lists `bases` and the directories below them, on all threads. Returns how many those are.
+        fn list_ahead(&self, bases: &[Directory], on_match: &(dyn Fn(&[u8]) + Sync)) -> usize {
+            /// Listing this many directories takes about as long as waking the threads.
+            const LISTED_ALONE: usize = 4;
+            struct State<'d> {
+                pending: Vec<&'d Directory>,
+                /// The real paths of the directories so far. A symlink can form a cycle.
+                found: FxHashSet<&'d [u8]>,
+                in_progress: usize,
+                /// Number of threads that wait for `has_changed`.
+                idle: usize,
+            }
+            let shared = bun_threading::Guarded::new(State {
+                pending: bases.iter().rev().collect(),
+                found: bases.iter().map(|it| &it.real[..]).collect(),
+                in_progress: 0,
+                idle: 0,
+            });
+            let has_changed = bun_threading::Condvar::new();
+            let list_pending = |mut most: usize| {
+                let mut state = shared.lock();
+                while most != 0 {
+                    let Some(directory) = state.pending.pop() else {
+                        if state.in_progress == 0 {
+                            return has_changed.notify_all();
+                        }
+                        state.idle += 1;
+                        has_changed.wait_guarded(&mut state);
+                        state.idle -= 1;
+                        continue;
+                    };
+                    most -= 1;
+                    state.in_progress += 1;
+                    let to_wake = state.idle.min(state.pending.len());
+                    drop(state);
+                    has_changed.notify_many(to_wake);
+                    let listed = directory.listed.get_or_init(|| self.list(&directory.path));
+                    listed.files.iter().for_each(|file| on_match(&file.1));
+                    state = shared.lock();
+                    state.in_progress -= 1;
+                    for below in listed.directories.iter().rev() {
+                        if state.found.insert(&below.real) {
+                            state.pending.push(below);
+                        }
+                    }
+                }
+            };
+            list_pending(LISTED_ALONE);
+            if !shared.lock().pending.is_empty() {
+                (self.host).parallel(self.host.threads(), &|_| list_pending(usize::MAX));
+            }
+            shared.lock().found.len()
         }
     }
     struct Visitor<'a> {
         matchers: Matchers<'a>,
-        case_sensitive: bool,
+        case_sensitivity: CaseSensitivity,
         visited: FxHashSet<Vec<u8>>,
-        /// Listings computed ahead of the traversal.
-        listed: crate::util::FxHashMap<Vec<u8>, Listed>,
         results: Vec<Vec<Vec<u8>>>,
     }
     impl Visitor<'_> {
-        fn visit(&mut self, path: &[u8], real: &[u8]) {
+        fn visit(&mut self, directory: Directory) {
             // A symlink can form a cycle.
-            let canonical = to_path(real, self.case_sensitive).into_owned();
+            let canonical = match self.case_sensitivity {
+                CaseSensitivity::Sensitive => directory.real,
+                insensitive => to_path(&directory.real, insensitive).into_owned(),
+            };
             if !self.visited.insert(canonical) {
                 return;
             }
-            let listed = match self.listed.remove(path) {
+            let listed = match directory.listed.into_inner() {
                 Some(listed) => listed,
-                None => self.matchers.list(path),
+                None => self.matchers.list(&directory.path),
             };
             for (index, file) in listed.files {
                 self.results[index].push(file);
             }
-            for (directory, real) in listed.directories {
-                self.visit(&directory, &real);
+            for below in listed.directories {
+                self.visit(below);
             }
         }
     }
     let path = join(b"", path);
-    let files = GlobMatcher::new(includes, excludes, &path, case_sensitive, Usage::Files);
+    let files = GlobMatcher::new(includes, excludes, &path, case_sensitivity, Usage::Files);
     let directories = GlobMatcher::new(
         includes,
         excludes,
         &path,
-        case_sensitive,
+        case_sensitivity,
         Usage::Directories,
     );
     let buckets = files.includes.len().max(1);
@@ -2687,39 +2858,15 @@ fn match_files(
             directories,
             extensions,
         },
-        case_sensitive,
+        case_sensitivity,
         visited: Default::default(),
-        listed: Default::default(),
         results: (0..buckets).map(|_| Vec::new()).collect(),
     };
-    let bases = base_paths(&path, includes, case_sensitive);
-    // The traversal visits the directories sequentially, in the order that determines the file order. Before that, this
-    // loop lists each directory and matches its entries, many directories at a time.
-    let mut level: Vec<Vec<u8>> = bases.clone();
-    let mut requested: FxHashSet<Vec<u8>> = Default::default();
-    while !level.is_empty() {
-        let found: Vec<bun_threading::Guarded<Option<Listed>>> =
-            level.iter().map(|_| Default::default()).collect();
-        host.parallel(level.len(), &|i| {
-            *found[i].lock() = Some(visitor.matchers.list(&level[i]));
-        });
-        let mut next = Vec::new();
-        for (path, listed) in level.into_iter().zip(found) {
-            let listed = listed.lock().take().unwrap();
-            for (_, file) in &listed.files {
-                on_match(file);
-            }
-            for (directory, real) in &listed.directories {
-                if requested.insert(real.clone()) {
-                    next.push(directory.clone());
-                }
-            }
-            visitor.listed.insert(path, listed);
-        }
-        level = next;
-    }
-    for base in bases {
-        visitor.visit(&base, &host.realpath(&base));
-    }
+    let bases = base_paths(&path, includes, case_sensitivity).into_iter();
+    let bases: Vec<Directory> = bases.map(|it| visitor.matchers.directory(it)).collect();
+    // The traversal visits the directories sequentially, in the order that determines the file order.
+    let count = visitor.matchers.list_ahead(&bases, on_match);
+    visitor.visited.reserve(count);
+    bases.into_iter().for_each(|base| visitor.visit(base));
     visitor.results.into_iter().flatten().collect()
 }

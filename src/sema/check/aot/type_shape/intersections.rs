@@ -6,23 +6,33 @@ use crate::check::aot::queries::Queries;
 use crate::types::{Origin, TypeData, TypeId};
 use smallvec::SmallVec;
 
+struct ObjectParts<'c> {
+    first: TypeShape<'c>,
+    count: usize,
+    has_composite_part: bool,
+    exact_builtin: Option<TypeShape<'c>>,
+}
+
 #[derive(Default)]
 struct IntersectionSummary<'c> {
     has_generic_part: bool,
     has_any_part: bool,
     has_never_part: bool,
-    has_composite_part: bool,
     narrow_primitive: Option<TypeShape<'c>>,
     wide_primitive: Option<TypeShape<'c>>,
-    first_object: Option<TypeShape<'c>>,
-    exact_builtin: Option<TypeShape<'c>>,
-    object_count: usize,
+    objects: Option<ObjectParts<'c>>,
 }
 
 impl<'c> IntersectionSummary<'c> {
-    fn add_object(&mut self, shape: TypeShape<'c>) {
-        self.first_object.get_or_insert(shape);
-        self.object_count += 1;
+    fn add_object(&mut self, shape: TypeShape<'c>) -> &mut ObjectParts<'c> {
+        let objects = self.objects.get_or_insert(ObjectParts {
+            first: shape,
+            count: 0,
+            has_composite_part: false,
+            exact_builtin: None,
+        });
+        objects.count += 1;
+        objects
     }
 
     fn add(&mut self, shape: TypeShape<'c>) {
@@ -46,21 +56,22 @@ impl<'c> IntersectionSummary<'c> {
                 self.narrow_primitive.get_or_insert(shape);
             }
             ShapeKind::Union(_) | ShapeKind::Int32 { .. } => {
-                self.has_composite_part = true;
-                self.add_object(shape);
+                self.add_object(shape).has_composite_part = true;
             }
             ShapeKind::Array { .. } | ShapeKind::Tuple { .. } | ShapeKind::Builtin { .. } => {
+                let objects = self.add_object(shape);
                 if shape.builtin_denotation() == Some(Denotation::Exact) {
-                    self.exact_builtin.get_or_insert(shape);
+                    objects.exact_builtin.get_or_insert(shape);
                 }
-                self.add_object(shape);
             }
             ShapeKind::AnyObject
             | ShapeKind::Function(_)
             | ShapeKind::ClassConstructor(_)
             | ShapeKind::Class(_)
             | ShapeKind::ConstructorFunctionInstance(_)
-            | ShapeKind::Object => self.add_object(shape),
+            | ShapeKind::Object => {
+                self.add_object(shape);
+            }
             _ => {
                 self.wide_primitive.get_or_insert(shape);
             }
@@ -139,18 +150,18 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if let Some(primitive) = summary.narrow_primitive.or(summary.wide_primitive) {
             return Ok(primitive);
         }
-        let Some(first_object) = summary.first_object else {
+        let Some(objects) = summary.objects else {
             return Ok(TypeShape::undeclared(ShapeKind::Anything(
                 AnythingReason::EmptyObjectType,
             )));
         };
-        if summary.object_count == 1 {
-            return Ok(first_object);
+        if objects.count == 1 {
+            return Ok(objects.first);
         }
-        if let Some(builtin) = summary.exact_builtin {
+        if let Some(builtin) = objects.exact_builtin {
             return Ok(builtin);
         }
-        if summary.has_composite_part {
+        if objects.has_composite_part {
             return Ok(TypeShape::undeclared(ShapeKind::TypeVariable {
                 constraint: None,
             }));

@@ -7,8 +7,10 @@ pub(crate) use code_pragmas::{CommentMark, comment_marks};
 
 use bun_sema::atom::Atom;
 use bun_sema::hir::{
-    Diagnostic, DiagnosticKind, FileBuilder, FileKind, JsxPragmas, ReferenceKind, ResolutionMode,
+    Diagnostic, DiagnosticKind, FileBuilder, FileKind, JsxPragmas, JsxRuntimePragma, ReferenceKind,
+    ResolutionMode,
 };
+use bun_sema::resolve::ScriptKind;
 
 /// `getCommentPragmas` and `processPragmasIntoFields`. `leading`: the comments before the first
 /// token. `error_kind`: the kind of the diagnostic for TypeScript's error about one of them, `None` for none and a false result. `compiles`: the JSX pragmas are those `bun run` reads.
@@ -20,6 +22,7 @@ pub(crate) fn process_pragmas_into_fields(
     intern: &mut dyn FnMut(&[u8]) -> Atom,
     file: &mut FileBuilder,
 ) -> bool {
+    let has_jsx = matches!(file.kind, FileKind::Code(ScriptKind::Jsx | ScriptKind::Tsx));
     for &(start, end) in leading {
         let comment = &text[start as usize..end as usize];
         match comment.get(..2) {
@@ -29,13 +32,13 @@ pub(crate) fn process_pragmas_into_fields(
                 }
             }
             // Only read for files that can contain JSX.
-            Some(b"/*") if file.kind == FileKind::Tsx && !compiles => {
+            Some(b"/*") if has_jsx && !compiles => {
                 multi_line_pragmas(comment, intern, &mut file.jsx_pragmas);
             }
             _ => {}
         }
     }
-    if file.kind == FileKind::Tsx && compiles {
+    if has_jsx && compiles {
         file.jsx_pragmas = code_pragmas::code_jsx_pragmas(text, file, intern);
     }
     true
@@ -183,9 +186,11 @@ fn multi_line_pragmas(
             pragmas.import_source = intern(argument);
         } else if is(b"jsxRuntime") {
             // `GetJSXImplicitImportBase`
-            pragmas.classic = match argument {
-                b"classic" => Some(true),
-                b"automatic" => Some(false),
+            pragmas.runtime = match argument {
+                b"classic" => Some(JsxRuntimePragma::Classic),
+                b"automatic" => Some(JsxRuntimePragma::Automatic {
+                    is_development: None,
+                }),
                 _ => None,
             };
         }

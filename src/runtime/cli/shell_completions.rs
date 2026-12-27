@@ -65,34 +65,20 @@ impl ShellCompletions {
             b"\n"
         };
 
-        if writer.write_all(self.commands[0]).is_err() {
-            return;
-        }
+        writer.write_all(self.commands[0]);
 
         if !self.descriptions.is_empty() {
-            if writer.write_all(b"\t").is_err() {
-                return;
-            }
-            if writer.write_all(self.descriptions[0]).is_err() {
-                return;
-            }
+            writer.write_all(b"\t");
+            writer.write_all(self.descriptions[0]);
         }
 
         for (i, cmd) in self.commands[1..].iter().enumerate() {
-            if writer.write_all(delimiter).is_err() {
-                return;
-            }
+            writer.write_all(delimiter);
 
-            if writer.write_all(cmd).is_err() {
-                return;
-            }
+            writer.write_all(cmd);
             if !self.descriptions.is_empty() {
-                if writer.write_all(b"\t").is_err() {
-                    return;
-                }
-                if writer.write_all(self.descriptions[i]).is_err() {
-                    return;
-                }
+                writer.write_all(b"\t");
+                writer.write_all(self.descriptions[i]);
             }
         }
     }

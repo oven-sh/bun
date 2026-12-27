@@ -11,7 +11,7 @@ use super::builder::{
     ENTRY_BLOCK, Edge, FunctionBuilder, ListInArena, LocalVariable, PendingBlock, PendingTarget,
     Place, TargetsByBlock, recycle_vector,
 };
-use super::generated::{BlockRole, Opcode, TerminatorKind};
+use super::generated::{Opcode, TerminatorKind};
 use super::ids::{ABSENT_WORD, BlockId, Id, TypeId, ValueId};
 
 const MAX_SPARE_DEFINITIONS: usize = 1 << 10;
@@ -197,6 +197,11 @@ impl SsaState {
     #[inline]
     pub(super) fn is_sealed(&self, block: BlockId) -> bool {
         self.states[block.index()].is_sealed
+    }
+
+    #[inline]
+    pub(super) fn is_loop_header(&self, block: BlockId) -> bool {
+        self.states[block.index()].is_loop_header
     }
 
     #[inline]
@@ -729,10 +734,10 @@ fn for_each_edge_target(
             }
         }
     }
-    if let Some(handler) = &mut predecessor.handler
-        && handler.block == block
+    if let Some(covering) = &mut predecessor.covering
+        && covering.edge.block == block
     {
-        visit(handler);
+        visit(&mut covering.edge);
     }
 }
 
@@ -758,7 +763,7 @@ impl FunctionBuilder {
     }
 
     pub fn write_variable_kept_in_field(&mut self, variable: LocalVariable, value: ValueId) {
-        let covering = self.blocks[self.current_block.index()].covering;
+        let covering = self.handler_of(self.current_block);
         if !covering.is_some_and(|covering| covering.reads_fields)
             && self.must_split_before_store(variable)
         {
@@ -792,7 +797,7 @@ impl FunctionBuilder {
     }
 
     pub fn write_variable_at(&mut self, place: Place, variable: LocalVariable, value: ValueId) {
-        let covering = self.blocks[place.block.index()].covering;
+        let covering = self.handler_of(place.block);
         assert!(
             covering.is_none_or(|covering| variable.0 >= covering.visible_variable_count),
             "a store that a handler sees begins a block"
@@ -880,7 +885,7 @@ impl FunctionBuilder {
 
     fn must_split_before_store(&self, variable: LocalVariable) -> bool {
         let block = &self.blocks[self.current_block.index()];
-        let Some(covering) = block.covering else {
+        let Some(covering) = block.handler() else {
             return false;
         };
         let is_visible = variable.0 < covering.visible_variable_count;
@@ -1174,7 +1179,7 @@ impl FunctionBuilder {
     fn add_variable_parameter(&mut self, variable: LocalVariable, block: BlockId) -> ValueId {
         let pending = &self.blocks[block.index()];
         debug_assert!(
-            pending.role == BlockRole::Ordinary || variable.0 < pending.visible_variable_count,
+            (pending.landing).is_none_or(|it| variable.0 < it.visible_variable_count),
             "a handler reads only variables created before it"
         );
         let declared = self.ssa.variables[variable.0 as usize].declared;

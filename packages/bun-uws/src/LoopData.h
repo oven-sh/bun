@@ -23,6 +23,7 @@
 #include <ctime>
 #include <map>
 #include <memory>
+#include <string_view>
 #include <utility>
 
 #include <wtf/Assertions.h>
@@ -34,6 +35,9 @@
 struct SharedDeflate;
 extern "C" SharedDeflate *Bun__SharedDeflate__create();
 extern "C" void Bun__SharedDeflate__destroy(SharedDeflate *);
+
+/* src/runtime/timer/DateHeaderTimer.rs */
+extern "C" void Bun__DateHeaderTimer__start();
 
 struct us_socket_t;
 
@@ -79,7 +83,6 @@ public:
     LoopData() {
         corkSlots[0].buffer = allocateCorkBuffer();
         corkSlots[1].buffer = allocateCorkBuffer();
-        updateDate();
     }
 
     /* Returns the slot index this socket is corked in, or INVALID_CORK_SLOT. */
@@ -156,12 +159,11 @@ public:
         return nullptr;
     }
 
-    void updateDate() {
+    NEVER_INLINE void updateDate() {
+        dateExpired = false;
+        Bun__DateHeaderTimer__start();
+
         time_t now = time(0);
-        /* Every connection that finds the server idle gets here. */
-        if (std::exchange(dateSecond, now) == now) {
-            return;
-        }
         struct tm tstruct = {};
 #ifdef _WIN32
         gmtime_s(&tstruct, &now);
@@ -185,8 +187,16 @@ public:
             tstruct.tm_sec % 99);
     }
 
+    /* A timer expires the text a second after it was formatted, so that a response doesn't have to read the clock. */
+    ALWAYS_INLINE std::string_view dateHeader() {
+        if (dateExpired) [[unlikely]] {
+            updateDate();
+        }
+        return std::string_view(date, 29);
+    }
+
     char date[32];
-    time_t dateSecond = -1;
+    bool dateExpired = true;
 
     /* Good 16k for SSL perf. */
     static constexpr unsigned int CORK_BUFFER_SIZE = 128 * 1024;

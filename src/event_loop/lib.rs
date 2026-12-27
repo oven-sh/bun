@@ -55,7 +55,7 @@ bun_dispatch::link_interface! {
         fn enqueue_task(task: Task);
         fn enqueue_task_after_yield(task: Task);
         fn js_poster() -> any_event_loop::JsPoster;
-        fn env() -> *mut bun_dotenv::Loader;
+        fn add_awaited_exits(delta: i32);
     }
 }
 

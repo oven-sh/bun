@@ -31,7 +31,7 @@ impl NoEmpty {
                 true => "Handle the error, or add a comment saying why it's ignored.",
                 false => "Remove it, or add a comment saying why it's empty.",
             });
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             report.fix(|fixer| removed().map(|it| fixer.remove(it)));
             return;
         }
@@ -67,7 +67,7 @@ impl NoEmpty {
         let close_paren = skip_trivia(source, expr.outer_span().end);
         let open_brace = skip_trivia(source, close_paren + 1);
         let braces = Span::new(open_brace, stmt.span().end);
-        if !cx.language().is_oxlint {
+        if !cx.language().is_oxlint() {
             return Self::check(braces, braces, "switch", (&|| None, &|| false), cx);
         }
         // oxlint reports the whole statement, even if it contains a comment.

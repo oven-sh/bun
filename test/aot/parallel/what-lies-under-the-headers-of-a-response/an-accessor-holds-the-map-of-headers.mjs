@@ -8,6 +8,9 @@ const places = {
   "on OutgoingMessage.prototype": () => http.OutgoingMessage.prototype,
 };
 
+// What throws ahead of the handler is not answered.
+let expectNoAnswer;
+
 function run(place, when, hasSetter) {
   return new Promise(resolve => {
     const log = [];
@@ -56,7 +59,8 @@ function run(place, when, hasSetter) {
     });
     server.listen(0, "127.0.0.1", () => {
       const client = net.connect(server.address().port, "127.0.0.1");
-      const limit = setTimeout(() => client.destroy(), 500);
+      let limit;
+      expectNoAnswer = () => (limit ??= setTimeout(() => client.destroy(), 500));
       let text = "";
       let sent = 1;
       client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -86,7 +90,10 @@ function run(place, when, hasSetter) {
   });
 }
 
-process.on("uncaughtException", error => console.log("uncaught", error.constructor.name));
+process.on("uncaughtException", error => {
+  console.log("uncaught", error.constructor.name);
+  expectNoAnswer();
+});
 for (const [label, place] of Object.entries(places)) {
   for (const when of ["ahead of the birth", "in the handler", "behind one header"]) {
     if (label === "on the response" && when === "ahead of the birth") continue;

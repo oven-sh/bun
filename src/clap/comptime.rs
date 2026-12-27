@@ -562,20 +562,10 @@ impl<Id> ComptimeClap<Id> {
             if param.names.long.is_none() && param.names.short.is_none() {
                 pos.push(arg.value.unwrap());
                 if opt.stop_after_positional_at > 0 && pos.len() >= opt.stop_after_positional_at {
-                    let mut remaining_ = stream.iter.remain();
-                    let first: &[u8] = if !remaining_.is_empty() {
-                        remaining_[0]
-                    } else {
-                        b""
-                    };
-                    if !first.is_empty() && first == b"--" {
-                        remaining_ = &remaining_[1..];
-                    }
-
-                    passthrough_positionals.reserve_exact(remaining_.len());
-                    for arg_ in remaining_ {
-                        passthrough_positionals.push(*arg_);
-                    }
+                    let mut remaining = stream.iter.remain().peekable();
+                    remaining.next_if(|&first| first == b"--");
+                    passthrough_positionals.reserve_exact(remaining.len());
+                    passthrough_positionals.extend(remaining);
                     break;
                 }
             } else if param.takes_value == Values::One || param.takes_value == Values::OneOptional {

@@ -160,8 +160,8 @@ describe("bundler", () => {
         expect(output).not.toContain("ternary1");
         expect(output).not.toContain("ternary2");
 
-        // Nested call was also optimized away
-        expect(output).not.toContain("nested");
+        // A symbol cannot become a string, so this throws
+        expect(output).toContain('Symbol.for(Symbol.for("nested"))');
 
         // Used in spread - should keep
         expect(output).toContain('Symbol.for("spread")');

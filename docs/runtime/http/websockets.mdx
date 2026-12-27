@@ -330,6 +330,10 @@ Bun checks `backpressureLimit` before queueing a message, so a connection can bu
 To slow down a client that sends faster than you can consume, call `ws.pause()`. Bun stops reading from the socket, so the client sees TCP backpressure. `ws.resume()` starts reading again, and `ws.isPaused` reports the current state. The idle timeout is suspended while a socket is paused. Messages already read from the socket are still delivered.
 
 ```ts
+import { createWriteStream } from "node:fs";
+
+const file = createWriteStream("messages.log");
+
 Bun.serve({
   fetch(req, server) {}, // upgrade logic
   websocket: {
@@ -477,6 +481,9 @@ socket.addEventListener("error", event => {});
 The browser `WebSocket` API has no way to slow down a peer that sends faster than you consume: incoming messages are buffered in memory without bound. Bun adds `pause()` and `resume()`, which stop and restart reads from the underlying socket so the sender sees TCP backpressure instead. This is a Bun-specific extension. _It does not work in browsers._
 
 ```ts
+import { createWriteStream } from "node:fs";
+
+const file = createWriteStream("messages.log");
 const socket = new WebSocket("ws://localhost:3000");
 
 socket.addEventListener("message", event => {

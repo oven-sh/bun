@@ -1607,6 +1607,10 @@ export class BufferSourceType extends Type {
   get parameterType(): ParameterType {
     return strictType(bufferTypes(this.#allowShared));
   }
+  /** `TypedArray` has no instances of its own: a view that a function makes is a `Uint8Array`, and any other is one that it was given. */
+  get resultType(): TypeSpec {
+    return unionType(bufferTypes(this.#allowShared), instanceType("Uint8Array"));
+  }
   get refuses() {
     return this.#allowShared ? null : sharedBuffers;
   }
@@ -3640,7 +3644,7 @@ export interface ClassOptions extends ClassTableColumns {
   refCounted?: boolean;
   /** With `refCounted`: call `fn finalize(&self)` when the object is collected, before its ref is dropped. */
   finalize?: boolean;
-  /** The struct's `JsCell<JsRef>` field that refers back to the object. It is finalized when the object is collected. */
+  /** The struct's `JsRef` field that refers back to the object. It is finalized when the object is collected. */
   thisValue?: string;
   /** `false`: a class with `extends` or hand-written C++ can subclass `JSName`, and an instance of the subclass is an instance of this class. Without `structSize` the subclass adds no fields. */
   final?: boolean;
@@ -3670,8 +3674,8 @@ export interface ClassOptions extends ClassTableColumns {
   estimatedSize?: boolean;
   /** Absent: JavaScript cannot construct one, and there is no constructor object. `"illegal"`: there is one, and `new` on it throws `Illegal constructor`. With `webIDL`, several are overloads. */
   construct?: ConstructOptions | readonly ConstructOptions[] | "illegal";
-  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. */
-  call?: Omit<SignatureOptions, "rustPath">;
+  /** `Name(..)` without `new`, which otherwise throws. The Rust function is `call`. With `invalidThis: "accept"` it gets `this`. */
+  call?: Omit<SignatureOptions, "rustPath"> & { invalidThis?: "accept" };
   /** `instance(..)`, which makes `typeof instance` `"function"`. The Rust function is `call_instance`. */
   callInstance?: Omit<SignatureOptions, "rustPath">;
   /**

@@ -75,13 +75,14 @@ impl RuleSetting {
             Json::Array(items) => items,
             value => std::slice::from_ref(value),
         };
+        let (severity, options) = value.split_first()?;
         Some(RuleSetting {
             id: id.into(),
             plugin: Box::default(),
             builtin_plugin: None,
-            severity: severity_of(value.first()?)?,
-            options: value[1..].to_vec(),
-            has_only_severity: value.len() == 1,
+            severity: severity_of(severity)?,
+            options: options.to_vec(),
+            has_only_severity: options.is_empty(),
             yields: false,
             defaults: Vec::new(),
             written: None,

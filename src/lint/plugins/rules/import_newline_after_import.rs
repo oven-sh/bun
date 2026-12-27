@@ -27,7 +27,7 @@ enum After<'a> {
 
 #[derive(Default)]
 pub struct State<'a> {
-    is_oxlint: bool,
+    tool: Tool,
     /// Each `require("a")` that counts, with the start of its top-level statement.
     requires: Vec<(u32, Expr<'a>)>,
     /// Caches whether a node is inside a function, block, object literal or decorator.
@@ -63,13 +63,13 @@ impl Rule for NewlineAfterImport {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
         Some(State {
-            is_oxlint: file.language().is_oxlint,
+            tool: file.language().tool(),
             ..State::default()
         })
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if is_top_level_static_require_call(e, cx.state.is_oxlint, &mut cx.state.hidden)
+        if is_top_level_static_require_call(e, cx.state.tool, &mut cx.state.hidden)
             && let Some(stmt) = cx.file().body().around(e.span().start)
         {
             cx.state.requires.push((stmt.span().start, e));
@@ -84,7 +84,7 @@ impl Rule for NewlineAfterImport {
         let (siblings, comments_from) = match stmt.parent() {
             Node::File(file) => (file.body(), Some(stmt.span().end)),
             // oxlint only checks top-level statements.
-            Node::Stmt(parent) if !cx.state.is_oxlint => match parent.kind() {
+            Node::Stmt(parent) if cx.state.tool == Tool::Eslint => match parent.kind() {
                 StmtKind::Module(module) => (module.innermost().body(), None),
                 _ => return,
             },
@@ -121,7 +121,7 @@ impl Rule for NewlineAfterImport {
                 .get(index + 1)
                 .is_some_and(|it| it.0 == next.span().start);
             // oxlint still looks for a comment between two `require` statements.
-            if !next_is_same_kind || cx.state.is_oxlint {
+            if !next_is_same_kind || cx.state.tool == Tool::Oxlint {
                 let call_end = Some(call.span().end);
                 self.check(
                     stmt,
@@ -143,7 +143,7 @@ fn is_import_statement(stmt: Stmt) -> bool {
 /// `require("a")` that isn't inside a function, block, object literal or decorator.
 fn is_top_level_static_require_call<'a>(
     e: Expr<'a>,
-    is_oxlint: bool,
+    tool: Tool,
     hidden: &mut AncestorMemo<'a, ()>,
 ) -> bool {
     let Some((call, argument)) = e
@@ -153,14 +153,14 @@ fn is_top_level_static_require_call<'a>(
         return false;
     };
     // oxlint rejects a parenthesized argument, and (below) a `require` that's declared in the file.
-    if is_oxlint && argument.is_parenthesized() {
+    if tool == Tool::Oxlint && argument.is_parenthesized() {
         return false;
     }
     // oxlint also counts a function without a body and an object pattern that's assigned to.
     let hides = |child: Node<'a>, parent: Node<'a>| match parent {
-        Node::Func(func) => func.kind() != FnKind::StaticBlock && (is_oxlint || func.has_body()),
+        Node::Func(func) => func.kind() != FnKind::StaticBlock && (tool == Tool::Oxlint || func.has_body()),
         Node::Stmt(stmt) => matches!(stmt.kind(), StmtKind::Block(_)),
-        Node::Expr(e) => e.tag() == ExprTag::Object && (is_oxlint || !e.is_assignment_target()),
+        Node::Expr(e) => e.tag() == ExprTag::Object && (tool == Tool::Oxlint || !e.is_assignment_target()),
         Node::Class(_) | Node::Member(_) => {
             matches!(child, Node::Expr(e) if is_decorator_expression(e))
         }
@@ -171,7 +171,7 @@ fn is_top_level_static_require_call<'a>(
             hides(child, parent).then_some(())
         })
         .is_none()
-        && (!is_oxlint || is_global_reference_name(call.callee(), "require"))
+        && (tool == Tool::Eslint || is_global_reference_name(call.callee(), "require"))
 }
 
 /// Returns where `stmt` starts for this rule: at its first decorator, which can come after the `export`.
@@ -194,24 +194,24 @@ impl NewlineAfterImport {
         comments_from: Option<u32>,
         cx: &Cx<'a, Self>,
     ) {
-        let (file, is_oxlint) = (cx.file(), cx.state.is_oxlint);
+        let (file, tool) = (cx.file(), cx.state.tool);
         // ESLint's node starts at the `export`, after the decorators.
         let node = stmt
             .export_span()
-            .filter(|_| !is_oxlint)
+            .filter(|_| tool == Tool::Eslint)
             .unwrap_or_else(|| stmt.span());
         let next_start = next.map(next_statement_start);
-        let line_difference = |to: u32| match is_oxlint {
+        let line_difference = |to: u32| match tool {
             // oxlint counts `\n` characters.
-            true => strings::count_char(file.slice(Span::after(node, to)), b'\n') as i64,
-            false => i64::from(file.line_of(to)) - i64::from(file.line_of(node.end)),
+            Tool::Oxlint => strings::count_char(file.slice(Span::after(node, to)), b'\n') as i64,
+            Tool::Eslint => i64::from(file.line_of(to)) - i64::from(file.line_of(node.end)),
         };
         let expected_line_diff = (self.count as i64).saturating_add(1);
         // Only the first comment matters, because the others are further away.
         let comment = comments_from
             .filter(|_| self.consider_comments)
             .and_then(|from| {
-                if is_oxlint {
+                if tool == Tool::Oxlint {
                     // oxlint searches between the two statements.
                     let first = file
                         .comments_in(Span::after(node, next_start?))
@@ -238,11 +238,11 @@ impl NewlineAfterImport {
             After::Import => "import",
             After::Require(_) => "require",
         };
-        let report = match (is_oxlint, after) {
-            (true, After::Import) => cx.report(node, NEWLINE_AFTER_IMPORT),
-            (true, After::Require(call)) => cx.report(node, NEWLINE_AFTER_IMPORT).called_with(call),
+        let report = match (tool, after) {
+            (Tool::Oxlint, After::Import) => cx.report(node, NEWLINE_AFTER_IMPORT),
+            (Tool::Oxlint, After::Require(call)) => cx.report(node, NEWLINE_AFTER_IMPORT).called_with(call),
             // ESLint gets the line the node ends on, and the node's start column if it starts on that line, else 0.
-            (false, _) => cx.report_at(
+            (Tool::Eslint, _) => cx.report_at(
                 node.start.max(file.line_span(file.line_of(node.end)).start),
                 NEWLINE_AFTER_IMPORT,
             ),
@@ -254,7 +254,7 @@ impl NewlineAfterImport {
         if line_diff >= expected_line_diff {
             return;
         }
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             // oxlint's label for its fix.
             report = report.help(match after {
                 After::Import => "Add empty line(s) after import",

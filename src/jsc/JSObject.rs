@@ -22,6 +22,7 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         obj: &JSObject,
     ) -> JSValue;
+    safe fn JSC__JSValue__createEmptyObject(global: &JSGlobalObject, len: usize) -> &JSObject;
     fn JSC__createStructure(
         global: *mut JSGlobalObject,
         owner: *mut JSCell,
@@ -43,6 +44,20 @@ impl JSObject {
 
     pub fn to_js(&self) -> JSValue {
         JSValue::from_cell(self)
+    }
+
+    /// [`JSValue::fast_get`], which is only for objects.
+    #[inline]
+    pub fn fast_get(
+        &self,
+        global: &JSGlobalObject,
+        builtin_name: BuiltinName,
+    ) -> JsResult<Option<JSValue>> {
+        self.to_js().fast_get(global, builtin_name)
+    }
+
+    pub fn create_empty(global: &JSGlobalObject, len: usize) -> &JSObject {
+        JSC__JSValue__createEmptyObject(global, len)
     }
 
     /// Marshall a struct instance into a JSObject, copying its properties.
@@ -340,6 +355,13 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         key: BuiltinName,
     ) -> Maybe<'a>;
+    safe fn JSC__JSObject__defineOwnByBuiltinName(
+        object: JsLocal<'_, JSObject>,
+        global: &JSGlobalObject,
+        key: BuiltinName,
+        value: JsLocal<'_>,
+        enumerable: Enumerable,
+    );
     safe fn JSC__JSObject__putDirectByBuiltinName(
         object: JsLocal<'_, JSObject>,
         heap: &JsHeap<'_>,
@@ -602,6 +624,20 @@ impl<'a> JsLocal<'a, JSObject> {
         enumerable: Enumerable,
     ) {
         JSC__JSObject__putDirectByBuiltinName(self, heap, key, value.as_value(), enumerable);
+    }
+
+    /// As [`define`](Self::define), with `[[DefineOwnProperty]]`: an object that refuses throws, but a proxy ignores a private name.
+    pub fn define_or_throw<T>(
+        self,
+        cx: &mut JsScope<'a>,
+        key: BuiltinName,
+        value: JsLocal<'a, T>,
+        enumerable: Enumerable,
+    ) -> JsResult<()> {
+        let global = cx.global();
+        crate::call_check_slow(global, || {
+            JSC__JSObject__defineOwnByBuiltinName(self, global, key, value.as_value(), enumerable)
+        })
     }
 
     /// `line`, `column`, `sourceURL` and `stack`, from the frames that are running. Aborts as `define` does.

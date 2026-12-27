@@ -20,9 +20,12 @@
 # CHECK-NOT: CheckedIntegers
 # CHECK: @Double = Increment [[s1]] form=Numbers
 # CHECK: @Double = Increment [[i1]] form=Numbers
-# the tally of some turns meets itself as a double
+# the tally of some turns meets itself as a double, and is handed back as the integer that it is proven to be
 # CHECK-LABEL: code f2:Body
 # CHECK: ([[s2]]: int[0, 9007199254740992] @Double, [[i2]]: int[0, 9007199254740992] @Double) {{*}}isLoopHead=true
+# CHECK-NOT: NumberToInteger
+# CHECK: [[counted2]]: {{*}} @Int64 = NumberToInteger [[s2]]
+# CHECK-NEXT: Return [[counted2]]
 # CHECK-NOT: NumberToInteger
 # CHECK: [[more2]]: {{*}} @Double = Increment [[s2]] form=Numbers
 # CHECK: ({{*}}: int[0, 9007199254740992] @Double) isInLoop=true

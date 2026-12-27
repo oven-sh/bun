@@ -86,7 +86,7 @@ fn is_syntax_error_in_bun_run(hir: &File<'_>, location: Node, code: u32) -> bool
         }
         NodeData::Param(_) => matches!(code, 1090 | 1187 | 1317),
         NodeData::Member(m) => match hir.kind(location) {
-            Kind::ClassStaticBlockDeclaration => is_decorator_error || hir.is_js,
+            Kind::ClassStaticBlockDeclaration => is_decorator_error || hir.is_js(),
             Kind::Constructor if is_decorator_error => {
                 hir.fns.get(hir[m].func.idx()).is_some_and(has_body)
             }

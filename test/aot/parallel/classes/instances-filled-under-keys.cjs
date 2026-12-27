@@ -1,5 +1,5 @@
 // Instances of a class whose constructor fills its fields, some of which computed keys fill too: one test of an instance answers for its fields.
-// STATISTIC: IterationRestartsEmitted <= 73
+// STATISTIC: IterationRestartsEmitted <= 74
 (function () {
 const box = {}, SLOT = JSON.parse('"slot"');
 const unknown = s => { box[SLOT] = s; return box[SLOT]; };

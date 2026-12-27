@@ -14,7 +14,7 @@
 use super::ast::{self, STRINGS};
 use super::wire;
 use crate::code_path::estree::Tree;
-use crate::estree::{Field, NodeType, Value};
+use crate::estree::{Dialect, Field, NodeType, Role, Value};
 use crate::utils::sort;
 use bun_core::strings;
 use bun_sort::SharedSort;
@@ -129,8 +129,14 @@ impl Layout {
         Layout::TypeScriptWithStartEnd,
     ];
 
-    fn is_espree(self) -> bool {
-        self == Layout::Espree
+    fn dialect(self) -> Dialect {
+        match self {
+            Layout::Espree => Dialect::Espree,
+            Layout::TypeScript
+            | Layout::Oxlint
+            | Layout::OxlintJavaScript
+            | Layout::TypeScriptWithStartEnd => Dialect::TypeScript,
+        }
     }
 
     fn is_typescript(self) -> bool {
@@ -180,13 +186,13 @@ impl Names {
 
 /// True if a node omits the field entirely when it has no value, where other fields are `undefined`. Rules check
 /// whether a `Literal` has a `regex`. espree also omits `directive` on a statement that isn't a directive.
-fn can_be_omitted(node_type: NodeType, field: Field, is_espree: bool) -> bool {
+fn can_be_omitted(node_type: NodeType, field: Field, dialect: Dialect) -> bool {
     matches!(
         (node_type, field),
         (NodeType::Literal, Field::Regex | Field::Bigint)
             | (NodeType::JSXText, Field::Bigint)
             | (NodeType::TSModuleDeclaration, Field::Body)
-    ) || (is_espree && field == Field::Directive)
+    ) || (dialect == Dialect::Espree && field == Field::Directive)
 }
 
 /// The properties between `type` and the ones that every node ends with, each as a name and content. `fields` are the
@@ -282,7 +288,7 @@ fn oxlint_visitor_key_order(mut all: Vec<(&'static [u8], u32)>) -> Vec<(&'static
     let has_keys = |number: u32| match NodeType::ALL.get(number as usize) {
         Some(it) => {
             let mut fields = it.fields().iter();
-            fields.any(|it| it.is_child && !it.is_hidden && !it.is_espree_only)
+            fields.any(|it| it.is_child() && it.is_in(Dialect::TypeScript))
         }
         None => number != u32::MAX - NO_KEYS,
     };
@@ -323,27 +329,22 @@ pub(super) fn write(out: &mut Vec<u8>) {
     for &node_type in NodeType::ALL {
         words.push(names.add(node_type.name().as_bytes()));
         for (layout, exceptions) in Layout::ALL.into_iter().zip(&exceptions) {
-            let is_espree = layout.is_espree();
+            let dialect = layout.dialect();
             let is_short = layout == Layout::OxlintJavaScript && ast::is_short(node_type);
             let (mut fields, mut hidden, mut shown) = (Vec::new(), Vec::new(), Vec::new());
             let (mut children, mut omittable) = (0, 0);
             for it in node_type.fields() {
-                if it.is_hidden {
+                if it.role == Role::Hidden {
                     hidden.push(it.field.name().as_bytes());
                 }
-                let is_shown = !it.is_hidden
-                    && !(if is_espree {
-                        it.is_typescript_only
-                    } else {
-                        it.is_espree_only
-                    });
+                let is_shown = it.role != Role::Hidden && it.is_in(dialect);
                 if is_shown {
                     shown.push(it.field.name().as_bytes());
                 }
-                if is_shown && !(is_short && it.is_typescript_only) {
+                if is_shown && !(is_short && it.only_in == Some(Dialect::TypeScript)) {
                     let bit = 1 << fields.len();
-                    children |= u32::from(it.is_child) * bit;
-                    omittable |= u32::from(can_be_omitted(node_type, it.field, is_espree)) * bit;
+                    children |= u32::from(it.is_child()) * bit;
+                    omittable |= u32::from(can_be_omitted(node_type, it.field, dialect)) * bit;
                     fields.push(it.field.name().as_bytes());
                 }
             }

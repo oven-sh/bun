@@ -1,15 +1,14 @@
+use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void};
+use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-use bun_core::ZStr;
+use bun_core::{CStrRef, ZStr};
+use bun_ptr::CellExt as _;
 
 pub use State as TCCState;
 
-/// Raw C error callback signature: `void (*)(void *opaque, const char *msg)`
-pub type TCCErrorFunc = Option<unsafe extern "C" fn(opaque: *mut c_void, msg: *const c_char)>;
-
-/// Typed error callback signature for a given context type.
-pub type ErrorFunc<Ctx> = unsafe extern "C" fn(ctx: *mut Ctx, msg: *const c_char);
+type TCCErrorFunc = extern "C" fn(messages: &ErrorMessages, msg: CStrRef<'_>);
 
 // `libtcc.a` is only built where `cfg.tinycc` is true (`scripts/build/config.ts`):
 // not Android, not FreeBSD (the vendored fork doesn't support those targets).
@@ -64,7 +63,8 @@ static LIBTCC_LOCK: bun_core::Mutex<()> = bun_core::Mutex::new(());
 tcc_externs! {
     fn tcc_new() -> Option<OwnedState>;
     fn tcc_delete(s: *mut TCCState);
-    fn tcc_set_error_func(s: &TCCState, error_opaque: *mut c_void, error_func: TCCErrorFunc);
+    #[expect(improper_ctypes, reason = "C only passes `error_opaque` back to `error_func`")]
+    fn tcc_set_error_func(s: &TCCState, error_opaque: &ErrorMessages, error_func: TCCErrorFunc);
     // NOTE: tcc_get_error_func / tcc_get_error_opaque were removed from the libtcc public API
     // (not present in vendor/tinycc/libtcc.h). Do not declare them here —
     // referencing them would fail to link.
@@ -135,35 +135,61 @@ pub enum OutputFormat {
 }
 
 bun_opaque::opaque_handle! {
-    /// Opaque TinyCC compilation state, owned by [`OwnedState`].
+    /// Opaque TinyCC compilation state, owned by a [`CompilationContext`], then by [`CompiledCode`].
     pub struct State;
 }
 
-pub struct ConfigErr<ErrCtx> {
-    pub ctx: Option<*mut ErrCtx>,
-    pub handler: unsafe extern "C" fn(*mut ErrCtx, *const c_char),
+/// The errors and warnings of a [`CompilationContext`], oldest first.
+pub type ErrorMessages = Cell<Vec<Box<[u8]>>>;
+
+extern "C" fn on_tcc_error(messages: &ErrorMessages, msg: CStrRef<'_>) {
+    let msg = msg.to_cstr().to_bytes();
+    // TinyCC sometimes puts garbage in front of the message.
+    let start = msg.iter().position(u8::is_ascii_graphic);
+    messages.with_taken(|messages| messages.push(msg[start.unwrap_or(msg.len())..].into()));
 }
 
-pub struct Config<'a, ErrCtx> {
+pub struct Config<'a> {
     pub options: Option<&'a ZStr>,
     pub output_type: OutputFormat,
-    pub err: ConfigErr<ErrCtx>,
 }
 
 bun_opaque::owned_handle! {
-    /// Owns a compilation context and the code it relocated.
-    pub OwnedState(State) => tcc_delete;
+    OwnedState(State) => tcc_delete;
 }
 
-impl OwnedState {
+/// Owns the [`State`] that holds the relocated code.
+pub struct CompiledCode(OwnedState);
+
+impl CompiledCode {
     /// Keeps the compiled code mapped for the life of the process.
     pub fn leak(self) {
-        let _ = core::mem::ManuallyDrop::new(self);
+        let _ = core::mem::ManuallyDrop::new(self.0);
+    }
+}
+
+/// Reports to the `ErrorMessages` it borrows.
+pub struct CompilationContext<'a> {
+    state: OwnedState,
+    _marker: PhantomData<&'a ErrorMessages>,
+}
+
+impl core::ops::Deref for CompilationContext<'_> {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl<'a> CompilationContext<'a> {
+    pub fn into_compiled_code(self) -> CompiledCode {
+        CompiledCode(self.state)
     }
 
     /// Create and initialize a new TCC compilation context
-    pub fn init<ErrCtx, const VALIDATE_OPTIONS: bool>(
-        config: &Config<'_, ErrCtx>,
+    pub fn init<const VALIDATE_OPTIONS: bool>(
+        config: &Config<'_>,
+        messages: &'a ErrorMessages,
     ) -> Result<Self, Error> {
         // SAFETY: tcc_new has no preconditions.
         let state = unsafe { tcc_new() }.ok_or(bun_alloc::AllocError)?;
@@ -184,8 +210,9 @@ impl OwnedState {
         }
 
         // register error handler first so that other methods can stick error
-        // data in the context
-        state.set_error_func(config.err.ctx, config.err.handler);
+        // data in `messages`
+        // SAFETY: only `init` and `Self`, which borrow `messages`, call what can report. `tcc_delete` reports nothing.
+        unsafe { tcc_set_error_func(&state, messages, on_tcc_error) };
 
         if VALIDATE_OPTIONS {
             if let Some(options) = config.options {
@@ -195,31 +222,14 @@ impl OwnedState {
 
         state.set_output_type(config.output_type)?;
 
-        Ok(state)
+        Ok(Self {
+            state,
+            _marker: PhantomData,
+        })
     }
 }
 
 impl State {
-    /// Set error/warning display callback
-    pub(crate) fn set_error_func<Context>(
-        &self,
-        error_opaque: Option<*mut Context>,
-        error_func: ErrorFunc<Context>,
-    ) {
-        // SAFETY: ErrorFunc<Context> is ABI-identical to the untyped TCCErrorFunc inner fn
-        // (both `extern "C" fn(*mut _, *const c_char)`, differing only in the opaque
-        // pointee type).
-        let erased: TCCErrorFunc = Some(unsafe {
-            bun_ptr::cast_fn_ptr::<
-                ErrorFunc<Context>,
-                unsafe extern "C" fn(*mut c_void, *const c_char),
-            >(error_func)
-        });
-        let opaque = error_opaque.map_or(core::ptr::null_mut(), |p| p.cast::<c_void>());
-        // SAFETY: self is a valid *mut TCCState.
-        unsafe { tcc_set_error_func(self, opaque, erased) }
-    }
-
     // NOTE: get_error_func / get_error_opaque wrappers removed — the underlying
     // tcc_get_error_func / tcc_get_error_opaque symbols were dropped from the vendored
     // libtcc.h and would fail to link if referenced.

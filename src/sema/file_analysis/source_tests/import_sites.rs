@@ -3560,6 +3560,31 @@ const MODULE_RELATIVE_READS: &[(&str, &str, &[&str])] = &[
     ),
     (
         "a.cjs",
+        "function path() { const data = require('path'); path = function () { return data; }; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &["./a.txt"],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = wildcard(require('path')); path = function () { return data; }; return data; } require('fs').readFileSync(path().resolve(__dirname, './a.txt'));",
+        &["./a.txt"],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = require('path'); path = function () { return other; }; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = require('path'); if (other) return other; return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "function path() { const data = path(); return data; } require('fs').readFileSync(path().join(__dirname, 'a.txt'));",
+        &[],
+    ),
+    (
+        "a.cjs",
         "const { promisify } = require('util'); const read = promisify(require('fs').readFile); const path = require('path'); read(path.join(__dirname, 'a.txt'));",
         &["./a.txt"],
     ),
@@ -4625,7 +4650,18 @@ fn finds_paths_passed_to_packages() {
 
 #[test]
 fn finds_paths_needed_on_disk() {
-    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.is_needed_on_disk);
+    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.needed_on_disk.is_some());
+}
+
+#[test]
+fn finds_programs_started() {
+    let cases: &[(&str, &[&str])] = &[(
+        "const { spawn, execFileSync, exec } = require('child_process'), path = require('path'); spawn(path.join(__dirname, 'a'), [path.join(__dirname, 'b')]); execFileSync(path.join(__dirname, 'c')); exec(path.join(__dirname, 'd')); spawn('sh', [path.join(__dirname, 'e')]);",
+        &["./a", "./c"],
+    )];
+    check_named_paths(cases, |it| {
+        it.needed_on_disk == Some(bun_sema::import_sites::DiskUse::Program)
+    });
 }
 
 #[test]

@@ -25,12 +25,7 @@ pub(crate) struct PerThread {
     /// Indexed by entry point index (OpaqueFileId)
     pub(crate) loaded_files: AutoBitSet,
     /// JSArray of JSString, indexed by entry point index (OpaqueFileId)
-    // Strong is required for JSValue struct fields. `None` is the pre-init
-    // state; `PerThread::init` fills it. Strong's Drop releases the GC root.
-    pub(crate) all_server_files: Option<bun_jsc::Strong>,
-    /// `attach()` was called and Drop should detach. The placeholder created in
-    /// `build_command` before `init` must not call into C++ on drop.
-    attached: bool,
+    pub(crate) all_server_files: bun_jsc::Strong,
 }
 
 // C++ treats `PerThread` as an opaque pointer (Bake::ProductionPerThread*); the Rust
@@ -50,21 +45,6 @@ impl PerThread {
         self.vm.global()
     }
 
-    /// Empty placeholder used in `build_command` before `build_with_vm` fills it.
-    pub(super) fn placeholder(vm: &'static VirtualMachine) -> PerThread {
-        PerThread {
-            entry_points: EntryPointMap::default(),
-            bundled_outputs: Vec::new(),
-            module_keys: Vec::new(),
-            module_map: StringArrayHashMap::default(),
-            source_maps: StringArrayHashMap::default(),
-            vm,
-            loaded_files: AutoBitSet::init_empty(0).expect("unreachable"),
-            all_server_files: None,
-            attached: false,
-        }
-    }
-
     /// After initializing, call `attach`
     pub(crate) fn init(
         vm: &'static VirtualMachine,
@@ -79,10 +59,10 @@ impl PerThread {
         // errdefer loaded_files.deinit() — handled by Drop on error path
 
         let global = vm.global();
-        let all_server_files = Some(bun_jsc::Strong::create(
+        let all_server_files = bun_jsc::Strong::create(
             JSValue::create_empty_array(global, n).map_err(js_err)?,
             global,
-        ));
+        );
 
         let mut module_map = StringArrayHashMap::with_capacity(module_indexes.count());
         for (key, index) in module_indexes.keys().iter().zip(module_indexes.values()) {
@@ -105,7 +85,6 @@ impl PerThread {
             vm,
             loaded_files,
             all_server_files,
-            attached: false,
         })
     }
 
@@ -116,15 +95,14 @@ impl PerThread {
         // detached in Drop.
         let global = self.global();
         BakeGlobalObject__attachPerThreadData(global, std::ptr::from_mut::<PerThread>(self));
-        self.attached = true;
     }
 
     pub(crate) fn output_index(&self, id: OpaqueFileId) -> OutputFileIndex {
         self.entry_points.files.values()[id.get() as usize]
     }
 
-    pub(crate) fn input_file(&self, id: OpaqueFileId) -> InputFile {
-        self.entry_points.files.keys()[id.get() as usize]
+    pub(crate) fn input_file(&self, id: OpaqueFileId) -> &InputFile {
+        &self.entry_points.files.keys()[id.get() as usize]
     }
 
     pub(crate) fn output_file(&self, id: OpaqueFileId) -> &OutputFile {
@@ -154,7 +132,7 @@ impl PerThread {
         let global = self.global();
         if !self.loaded_files.is_set(id.get() as usize) {
             self.loaded_files.set(id.get() as usize);
-            self.all_server_files.as_ref().unwrap().get().put_index(
+            self.all_server_files.get().put_index(
                 global,
                 id.get(),
                 self.module_keys[id.get() as usize].to_js(global)?,
@@ -169,11 +147,9 @@ impl PerThread {
 
 impl Drop for PerThread {
     fn drop(&mut self) {
-        if self.attached {
-            // Passing null detaches the previously-attached pointer; `global()`
-            // goes through the safe `vm()` accessor (VM outlives PerThread).
-            BakeGlobalObject__attachPerThreadData(self.global(), core::ptr::null_mut());
-        }
+        // Passing null detaches the previously-attached pointer; `global()`
+        // goes through the safe `vm()` accessor (VM outlives PerThread).
+        BakeGlobalObject__attachPerThreadData(self.global(), core::ptr::null_mut());
         // `all_server_files: Strong` is dropped automatically, releasing the GC root.
     }
 }

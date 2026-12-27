@@ -15,8 +15,8 @@ use crate::table::{
     Handle, Id as _, OfExpressions,
 };
 use crate::types::{
-    ElemFlags, List, MapperId, OriginKey, Provenance, ProvenanceKey, Sharing, ShortList,
-    TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types, UnionOrigin,
+    ArrayClone, ElemFlags, List, MapperId, OriginKey, Provenance, ProvenanceKey, Sharing,
+    ShortList, TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types, UnionOrigin,
 };
 use crate::util::{ShardedMap, WindowedMap, shard_among, spread_in_window};
 use bun_sema_standalone as _;
@@ -249,7 +249,9 @@ fn reference_to_stored_value_survives_later_inserts() {
     let mut of = first;
     for _ in 0..5000 {
         of = tables.keyof(&task, of);
-        tables.shapes.insert(&task, of, Box::new([of]), stored());
+        tables
+            .shapes
+            .insert_ref(&task, of, Box::new([of]), stored());
     }
     assert_eq!(**in_table, [first]);
     assert!(std::ptr::eq(in_table, tables.shapes.at(&task, handle)));
@@ -374,7 +376,10 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
             (
                 TypeData::Tuple {
                     elems: TypeArguments::given_in(&members, arena),
-                    flags: List::copy_from_slice_in(&flags, arena),
+                    flags: crate::types::PackedList::new_in(
+                        List::copy_from_slice_in(&flags, arena),
+                        arena,
+                    ),
                     readonly: true,
                 },
                 TypeKey::Tuple {
@@ -421,8 +426,7 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
         origin: OriginKey::Union(&members),
         is_enum: true,
         stored_under: None,
-        is_array_literal: false,
-        is_array_pattern: false,
+        array_clone: ArrayClone::No,
         has_other_instantiation: false,
     };
     let id = types.intern_key_with(TypeKey::Union(&members), &borrowed);
@@ -431,8 +435,7 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
         origin: UnionOrigin::Union(list()),
         is_enum: true,
         stored_under: None,
-        is_array_literal: false,
-        is_array_pattern: false,
+        array_clone: ArrayClone::No,
         has_other_instantiation: false,
     };
     let union = TypeData::Union(ShortList::copy_from_slice_in(&members, arena));
@@ -578,20 +581,20 @@ fn threads_fill_and_read_a_windowed_map() {
                 let i = (i * 7 + thread as u32) % KEYS;
                 let key = key_of(i);
                 map.add_if_absent(spread_in_window(&key), &key, i);
-                assert_eq!(map.get_acquire(spread_in_window(&key), &key), Some(&i));
+                assert_eq!(map.get(spread_in_window(&key), &key), Some(i));
                 let other = key_of((i + 11) % KEYS);
-                if let Some(value) = map.get_acquire(spread_in_window(&other), &other) {
-                    assert_eq!(*value, (i + 11) % KEYS);
+                if let Some(value) = map.get(spread_in_window(&other), &other) {
+                    assert_eq!(value, (i + 11) % KEYS);
                 }
             }
         });
         assert_eq!(map.entries(), KEYS as usize);
         for i in 0..KEYS {
             let key = key_of(i);
-            assert_eq!(map.get_frozen(spread_in_window(&key), &key), Some(&i));
+            assert_eq!(map.get(spread_in_window(&key), &key), Some(i));
         }
         let absent = (TypeId(1), TypeId(1));
-        assert_eq!(map.get_frozen(spread_in_window(&absent), &absent), None);
+        assert_eq!(map.get(spread_in_window(&absent), &absent), None);
     }
 }
 
@@ -681,7 +684,7 @@ fn store<'s>(
     prepared: &PreparedLog,
     number: u32,
 ) -> u64 {
-    let stored = commits.store(&tables.all(), prepared, number);
+    let stored = commits.store(&tables.all(), task, prepared, number);
     task.view().unwrap().has_committed(number);
     task.resume_writing_immediately();
     stored.iter().sum()
@@ -707,7 +710,7 @@ fn commit_publishes_every_kind_of_entry() {
     assert!(shape.local_number().is_none());
     (tables.indirect_by_node).insert_ref(&first, (A, 4), Box::new([STRING]), stored());
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&first, STRING, holder, stored());
+    tables.members.insert_ref(&first, STRING, holder, stored());
     (tables.by_key).insert(&first, (STRING, NUMBER), STRING, stored());
     assert_eq!(tables.by_node.get(&second, &(A, 1)), None);
     assert_eq!(tables.by_id.get(&second, &STRING), None);
@@ -725,7 +728,7 @@ fn commit_publishes_every_kind_of_entry() {
         assert_eq!(tables.shapes.at(task, shape)[..], [NUMBER]);
         let in_table = tables.indirect_by_node.get_ref(task, &(A, 4));
         assert_eq!(in_table.map(|it| &it[..]), Some(&[STRING][..]));
-        assert_eq!(tables.members.get(task, &STRING), Some(holder));
+        assert_eq!(tables.members.get_ref(task, &STRING), Some(&holder));
         assert_eq!(tables.by_key.get(task, &(STRING, NUMBER)), Some(STRING));
     }
     assert_eq!(first.buffer().logged(), 0);
@@ -777,10 +780,11 @@ fn is_like_new(task: &mut Task) -> bool {
         can_recheck_early,
         commits_after_file_only,
         waits_for_imports,
-        is_first_in_order,
-        is_first_in_component,
+        precedence,
         is_first_in_round,
         has_unshared_variances,
+        assumes_first_at_cycles,
+        assumed_first,
         cycle_members,
         members_in_progress,
         cycle_members_added,
@@ -812,10 +816,11 @@ fn is_like_new(task: &mut Task) -> bool {
         && !can_recheck_early.get()
         && !commits_after_file_only.get()
         && !waits_for_imports.get()
-        && !is_first_in_order.get()
-        && !is_first_in_component.get()
+        && precedence.get() == Precedence::Behind
         && !is_first_in_round.get()
         && !has_unshared_variances.get()
+        && !assumes_first_at_cycles.get()
+        && assumed_first.get() == AssumedFirst::No
         && cycle_members.get_mut().is_empty()
         && members_in_progress.get_mut().is_like_new()
         && cycle_members_added.get() == 0
@@ -888,10 +893,12 @@ fn ended_task_is_like_new() {
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
     check(&|task| task.waits_for_imports.set(true));
-    check(&|task| task.set_first_in_order(true, false));
-    check(&|task| task.set_first_in_order(false, true));
+    check(&|task| task.set_precedence(Precedence::FirstInOrder));
+    check(&|task| task.set_precedence(Precedence::FirstInComponent));
     check(&|task| task.set_first_in_round(true));
     check(&|task| task.note_unshared_variances());
+    check(&|task| task.assume_first_at_cycles(true));
+    check(&|task| task.assumed_first.set(AssumedFirst::Unconfirmed));
     check(&|task| task.cycle_members.get_mut().push(1));
     check(&|task| (task.members_in_progress.get_mut()).add(0..1, 0, 1, |_| {}));
     check(&|task| task.cycle_members_added.set(1));
@@ -1057,7 +1064,7 @@ fn expression_entries_of_visited_file_stay_local() {
     table.insert(&task, (B, 1), STRING, stored());
     assert_eq!((task.buffer().logged(), task.held_back()), (1, 1));
     let prepared = Commits::prepare(&[&table], &task, &task.buffer().take_log());
-    assert_eq!(commits.store(&[&table], &prepared, 1), [0, 1]);
+    assert_eq!(commits.store(&[&table], &task, &prepared, 1), [0, 1]);
     let mut other = begin_committing(&session, &tables, &commits, 1);
     assert_eq!(table.get(&other, &(A, 1)), None);
     assert_eq!(table.get(&other, &(B, 1)), Some(STRING));
@@ -1083,7 +1090,7 @@ fn commit_skips_bound_entries() {
     assert!(shape.local_number().is_some());
     // Only the handle in it is bound.
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&task, NUMBER, holder, stored());
+    tables.members.insert_ref(&task, NUMBER, holder, stored());
     (tables.by_key).insert(&task, (STRING, STRING), bound, stored());
     assert_eq!(task.buffer().logged(), 5);
     assert_eq!(commit(&tables, &commits, &task, 1), 0);
@@ -1091,9 +1098,9 @@ fn commit_skips_bound_entries() {
     assert_eq!(tables.by_node.get(&other, &(A, 1)), None);
     assert_eq!(tables.by_id.get(&other, &STRING), None);
     assert_eq!(tables.shapes.handle(&other, &STRING), None);
-    assert_eq!(tables.members.get(&other, &NUMBER), None);
+    assert_eq!(tables.members.get_ref(&other, &NUMBER), None);
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), None);
-    assert_eq!(tables.members.get(&task, &NUMBER), Some(holder));
+    assert_eq!(tables.members.get_ref(&task, &NUMBER), Some(&holder));
 }
 
 #[test]
@@ -1298,12 +1305,12 @@ fn entry_is_written_immediately_unless_held_back_since_computation_began() {
     (tables.by_key).insert(&task, (STRING, STRING), NUMBER, from_now(&task));
     let (shape, _) = (tables.shapes).insert_ref(&task, STRING, Box::new([NUMBER]), outer);
     let holder = Holder { shape, of: NUMBER };
-    tables.members.insert(&task, STRING, holder, outer);
+    tables.members.insert_ref(&task, STRING, holder, outer);
     assert_eq!(task.buffer().logged(), 0);
     assert_eq!(tables.by_id.get(&other, &STRING), Some(NUMBER));
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), Some(NUMBER));
     assert_eq!(tables.shapes.handle(&other, &STRING), Some(shape));
-    assert_eq!(tables.members.get(&other, &STRING), Some(holder));
+    assert_eq!(tables.members.get_ref(&other, &STRING), Some(&holder));
     // An entry keyed by a node waits for the commit, and so does every computation that was in progress when it was
     // stored.
     (tables.by_node).insert(&task, (A, 1), STRING, from_now(&task));
@@ -1394,7 +1401,7 @@ fn commit_lists_log_ranges_from_each_cycle_to_next_idle_moment() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let mut task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let resolve_a_cycle = |task: &Task| task.close_cycle(|| false, std::iter::once(1));
     // Before the first cycle.
     tables.by_id.insert(&task, STRING, NUMBER, stored());
@@ -1432,7 +1439,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
     let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
     let close_cycle =
@@ -1471,7 +1478,7 @@ fn log_range_of_a_cycle_can_be_kept_open_until_the_task_is_idle() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
     let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
     task.close_cycle_in_progress(|_| false, &stack, &frames, 4);
@@ -1715,7 +1722,7 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let stack = [STRING, NUMBER, TypeId::ANY].map(Query::Shape);
     let frames = [1, 2, 3].map(QueryFrame::for_test);
     let mut hashes = stack.map(|q| crate::util::fx_hash(&q));
@@ -1737,7 +1744,7 @@ fn each_member_of_the_cycles_in_progress_is_looked_at_once() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(false, true);
+    task.set_precedence(Precedence::FirstInComponent);
     let stack = [Query::Shape(NUMBER); 5];
     let looked_at = std::cell::RefCell::new(Vec::new());
     let close_cycle = |serials: [u64; 5], from, is_reachable_only_by_importers| {

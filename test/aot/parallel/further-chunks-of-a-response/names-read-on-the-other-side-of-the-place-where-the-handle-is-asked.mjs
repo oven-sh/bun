@@ -38,7 +38,7 @@ const cases = [
 for (const where of ["amid", "in front"]) for (const one of cases) {
   row = [where, ...one];
   let seen = "no answer";
-  try { const got = await fetch("http://127.0.0.1:" + server.address().port, { signal: AbortSignal.timeout(3000) }); seen = got.status + " " + (await got.text()); } catch {}
+  try { const got = await fetch("http://127.0.0.1:" + server.address().port); seen = got.status + " " + (await got.text()); } catch {}
   await new Promise(resolve => setImmediate(resolve));
   console.log(row.join(" ") + ": " + line + " | " + seen);
 }

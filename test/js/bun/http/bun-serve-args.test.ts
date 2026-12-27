@@ -1,6 +1,17 @@
 import { serve } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isLinux, isWindows, tempDir, tls, tmpdirSync } from "../../../harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  expectRssDeltaBelow,
+  forEachLine,
+  isLinux,
+  isWindows,
+  tempDir,
+  tls,
+  tmpdirSync,
+} from "../../../harness";
 
 const defaultHostname = "localhost";
 
@@ -447,50 +458,114 @@ describe("Bun.serve development options", () => {
     server.stop();
   });
 
-  describe.each(["NODE_ENV", "BUN_ENV"])("the default follows process.env.%s at the time of the call", key => {
-    async function run(atLaunch: string | undefined) {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `const key = ${JSON.stringify(key)};
-           const development = options => {
-             using server = Bun.serve({ port: 0, fetch: () => new Response("ok"), ...options });
-             return server.development;
-           };
-           const results = { atLaunch: development() };
-           process.env[key] = "production";
-           results.production = development();
-           results.productionWithOption = development({ development: true });
-           process.env[key] = "development";
-           results.development = development();
-           delete process.env[key];
-           results.deleted = development();
-           console.log(JSON.stringify(results));`,
-        ],
-        env: { ...bunEnv, NODE_ENV: undefined, BUN_ENV: undefined, [key]: atLaunch },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout: stdout && JSON.parse(stdout), stderr, exitCode };
-    }
-
-    test.concurrent("when it's unset at launch", async () => {
-      expect(await run(undefined)).toEqual({
-        stdout: { atLaunch: true, production: false, productionWithOption: true, development: true, deleted: true },
-        stderr: "",
-        exitCode: 0,
-      });
+  const errorPage = "development, the error page";
+  const plainError = "production, Something went wrong!";
+  test.concurrent.each([
+    [[], {}, plainError],
+    [[], { NODE_ENV: "development" }, plainError],
+    [[], { BUN_ENV: "development" }, plainError],
+    [[], { SET_BY_SCRIPT: "NODE_ENV=development" }, plainError],
+    [["--env-file=development.env"], {}, plainError],
+    [['--define=process.env.NODE_ENV="development"'], {}, plainError],
+    [["test"], {}, plainError],
+    [["test", "--watch"], {}, plainError],
+    [["--hot"], {}, errorPage],
+    [["--watch"], {}, errorPage],
+    [["--hot"], { NODE_ENV: "production" }, plainError],
+    [["--hot"], { NODE_ENV: "production", BUN_ENV: "development" }, plainError],
+    [["--watch"], { BUN_ENV: "production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "BUN_ENV=production" }, plainError],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=production&NODE_ENV=development" }, errorPage],
+    [["--watch"], { SET_BY_SCRIPT: "BUN_ENV=production&BUN_ENV=" }, errorPage],
+    [["--watch"], { SET_BY_SCRIPT: "NODE_ENV=development&NODE_ENV=production" }, plainError],
+    [["--hot"], { NODE_ENV: "production", BUN_ENV: "development", SET_BY_SCRIPT: "NODE_ENV=development" }, plainError],
+    [["--hot"], { BUN_ENV: "production", SET_BY_SCRIPT: "BUN_ENV=development" }, plainError],
+    [["--hot", "--env-file=production.env"], {}, plainError],
+    [["--hot"], { OPTION: "false" }, plainError],
+    [[], { OPTION: "true" }, errorPage],
+    [[], { OPTION: "true", NODE_ENV: "production" }, errorPage],
+  ])("the mode of a server under bun %j with %j", async (flags, env, expected) => {
+    using dir = tempDir("serve-default-mode", {
+      "server.test.js": `try {
+        for (const [name, value] of new URLSearchParams(process.env.SET_BY_SCRIPT)) {
+          value ? (process.env[name] = value) : delete process.env[name];
+          Bun.serve({ port: 0, fetch() {} }).stop();
+        }
+        const options = process.env.OPTION ? { development: process.env.OPTION === "true" } : {};
+        using server = Bun.serve({ port: 0, ...options, fetch() { throw new Error("private"); } });
+        const text = await (await fetch(server.url)).text();
+        const mode = server.development ? "development" : "production";
+        console.log(mode + ", " + (text.includes("private") ? "the error page" : text));
+      } catch (error) {
+        console.log("failed, " + error);
+      }`,
+      "development.env": "NODE_ENV=development\n",
+      "production.env": "NODE_ENV=production\n",
     });
-
-    test.concurrent("but a process launched in production stays in production", async () => {
-      expect(await run("production")).toEqual({
-        stdout: { atLaunch: false, production: false, productionWithOption: true, development: false, deleted: false },
-        stderr: "",
-        exitCode: 0,
-      });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...flags, "./server.test.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, NODE_ENV: undefined, BUN_ENV: undefined, ...env },
+      stdout: "pipe",
+      stderr: "ignore",
     });
+    let printed: string | undefined;
+    for await (const line of forEachLine(proc.stdout))
+      if ((printed = /(development|production|failed), .*/.exec(line)?.[0])) break;
+    expect(printed).toBe(expected);
+  });
+
+  test.concurrent("app needs development mode", async () => {
+    const { stdout, exitCode } = await bunRun(
+      [
+        "-e",
+        `try { Bun.serve({ port: 0, app: { framework: "react" } }) } catch (error) { console.log(error.message) }`,
+      ],
+      { BUN_FEATURE_FLAG_EXPERIMENTAL_BAKE: "1" },
+    );
+    expect(stdout).toBe(
+      "`app` is currently only supported when `development: true`. For production, use `bun build --app`",
+    );
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(!isLinux)("development: true leaves the workers of a cluster sharing a port", async () => {
+    const { stdout, exitCode } = await bunRun(
+      [
+        "-e",
+        `using first = Bun.serve({ port: 0, development: true, fetch() {} });
+         using second = Bun.serve({ port: first.port, development: true, fetch() {} });
+         console.log(first.port === second.port);`,
+      ],
+      { NODE_UNIQUE_ID: "1" },
+    );
+    expect(stdout).toBe("true");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.skipIf(!isLinux)("development: false doesn't share the port", async () => {
+    const { stdout, exitCode } = await bunRun([
+      "-e",
+      `using first = Bun.serve({ port: 0, development: false, fetch() {} });
+       try { Bun.serve({ port: first.port, development: false, fetch() {} }).stop(); } catch (error) { console.log(error.code); }`,
+    ]);
+    expect(stdout).toBe("EADDRINUSE");
+    expect(exitCode).toBe(0);
+  });
+
+  test.concurrent.each([
+    ["{}", ""],
+    ["{ development: false }", ""],
+    ["{ development: true }", "warn: A running server keeps its `development` option. Restart it to change that."],
+  ])("reload(%s) of a production server", async (options, warning) => {
+    const { stdout, stderr, exitCode } = await bunRun([
+      "-e",
+      `using server = Bun.serve({ port: 0, fetch() {} });
+       server.reload({ fetch() {}, ...${options} });
+       console.log(server.development);`,
+    ]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "false", stderr: warning, exitCode: 0 });
   });
 });
 

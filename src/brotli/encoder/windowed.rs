@@ -48,7 +48,6 @@ pub(super) struct Windowed {
     written: u64,
     /// The last one first.
     last_written_bytes: [u8; 2],
-    positions_wrapped: bool,
     /// A stream that continues another one does not know the context of its first two bytes, and stores them as is.
     bytes_without_context: Option<usize>,
 }
@@ -79,7 +78,6 @@ impl Windowed {
             processed: 0,
             written: 0,
             last_written_bytes: [0; 2],
-            positions_wrapped: false,
             bytes_without_context: continues.then_some(2),
         })
     }
@@ -146,9 +144,12 @@ impl Windowed {
             none => none.insert(Optimal::new()?),
         };
         let covered = self.commands.extend_last(&block, self.processed);
-        optimal.add_commands(&block, covered, self.positions_wrapped, &mut self.commands)?;
+        optimal.add_commands(&block, covered, &mut self.commands)?;
         self.processed = self.ring.received();
-        self.positions_wrapped = wrap(self.processed) < block.position;
+        let next = wrap(self.processed);
+        if next < block.position {
+            optimal.restart_at(next);
+        }
         Ok(())
     }
 

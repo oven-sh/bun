@@ -3,6 +3,7 @@
 
 use super::ast::{Id, Kind, Span, Tree};
 use crate::html::js::{EXPRESSION_JSX, EXPRESSION_TS, Parse, sorted_in_svelte};
+use crate::options::ScriptLanguage;
 use crate::tailwind::{Ends, Tailwind, Tidies};
 use crate::text::starts_with_white_space;
 use std::borrow::Cow;
@@ -35,7 +36,7 @@ pub(crate) fn sort(
     tree: &mut Tree<'_>,
     text: &[u8],
     tailwind: &Tailwind,
-    (parse, is_typescript): (Parse<'_>, bool),
+    (parse, language): (Parse<'_>, ScriptLanguage),
 ) -> Option<Vec<u8>> {
     let mut changes: Vec<(Span, Vec<u8>)> = Vec::new();
     for parts in values(tree, tailwind) {
@@ -59,13 +60,13 @@ pub(crate) fn sort(
                     };
                 }
                 Kind::ExpressionTag(expression) => {
-                    let (span, path) = match is_typescript {
-                        true => (expression.span, EXPRESSION_TS),
-                        false => (expression.span, EXPRESSION_JSX),
+                    let (span, path) = match language {
+                        ScriptLanguage::TypeScript => (expression.span, EXPRESSION_TS),
+                        ScriptLanguage::JavaScript => (expression.span, EXPRESSION_JSX),
                     };
                     // Parenthesized so that an object literal isn't parsed as a block.
                     let wrapped = [b"(", span.of(text), b"\n)"].concat();
-                    parse.call(path, &wrapped, false, &mut |file| {
+                    parse.module(path, &wrapped, &mut |file| {
                         for (at, sorted) in sorted_in_svelte(file, tailwind) {
                             let at = Span {
                                 start: span.start + at.start - 1,

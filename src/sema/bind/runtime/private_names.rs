@@ -84,7 +84,7 @@ pub(super) fn compute_private_names(
                         name,
                         first_member: member,
                         members: declared,
-                        is_static: node.flags.contains(Flags::STATIC),
+                        side: ClassSide::of(node.flags),
                     });
                     id
                 }

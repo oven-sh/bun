@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isMacOS, isWindows, tempDir, tls } from "harness";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { once } from "node:events";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { release } from "node:os";
@@ -1381,4 +1381,165 @@ test.concurrent("a POST dials a new connection 600 ms after a response with Keep
   await Bun.sleep(600);
   await origin.post();
   expect(origin.sockets.length).toBe(2);
+});
+
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
+// The shim names each call on stderr. Read number FAILING_READ of SO_ERROR reports a reset, once, as the kernel does.
+describe.skipIf(!isLinux || !cc)("socket calls of a kept connection", () => {
+  let dir: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    dir = tempDir("keepalive-socket-calls", {
+      "upload.bin": Buffer.alloc(1024 * 1024, "x"),
+      "ca.pem": tls.cert,
+      "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <errno.h>
+        #include <netinet/in.h>
+        #include <netinet/tcp.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include <sys/socket.h>
+        #include <unistd.h>
+        #define REAL(name) ((__typeof__(&name)) dlsym(RTLD_NEXT, #name))
+
+        static void note(const char *line) { (void) !write(2, line, strlen(line)); }
+
+        int getsockopt(int fd, int level, int name, void *value, socklen_t *length) {
+          static int reads;
+          if (level == SOL_SOCKET && name == SO_ERROR) {
+            note("SO_ERROR\\n");
+            if (++reads == atoi(getenv("FAILING_READ"))) {
+              *(int *) value = ECONNRESET;
+              return 0;
+            }
+          }
+          return REAL(getsockopt)(fd, level, name, value, length);
+        }
+        int setsockopt(int fd, int level, int name, const void *value, socklen_t length) {
+          if (level == IPPROTO_TCP && name == TCP_CORK) note("TCP_CORK\\n");
+          return REAL(setsockopt)(fd, level, name, value, length);
+        }
+        ssize_t send(int fd, const void *bytes, size_t length, int flags) {
+          note(flags & MSG_MORE ? "MSG_MORE\\n" : "send\\n");
+          return REAL(send)(fd, bytes, length, flags);
+        }
+        ssize_t sendmsg(int fd, const struct msghdr *message, int flags) {
+          note(flags & MSG_MORE ? "MSG_MORE\\n" : "send\\n");
+          return REAL(sendmsg)(fd, message, flags);
+        }
+      `,
+    });
+    await using compile = Bun.spawn({
+      cmd: [cc!, "-shared", "-fPIC", "-o", "shim.so", "shim.c", "-ldl"],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    expect({ stderr: await compile.stderr.text(), exitCode: await compile.exited }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+  afterAll(() => dir[Symbol.dispose]());
+
+  const kinds = ["http", "https", "http2"] as const;
+
+  // `script` has `send(init)`, and `firstClosed()`, which waits until the origin has lost its first connection.
+  async function run(kind: (typeof kinds)[number], failingRead: number, script: string) {
+    await using origin = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      ...(kind !== "http" && { tls, http2: kind === "http2" }),
+      fetch: async request => new Response(`${request.method} ${(await request.bytes()).length}`),
+    });
+    const firstClosed = Promise.withResolvers<void>();
+    const sockets: Socket[] = [];
+    let connections = 0;
+    const relay = createServer(client => {
+      if (++connections === 1) client.on("close", () => firstClosed.resolve());
+      const upstream = connect(origin.port!, "127.0.0.1");
+      sockets.push(client, upstream);
+      for (const socket of [client, upstream]) socket.on("error", () => {});
+      client.pipe(upstream).pipe(client);
+    });
+    await once(relay.listen(0, "127.0.0.1"), "listening");
+    try {
+      const shim = join(String(dir), "shim.so");
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const url = "${kind === "http" ? "http" : "https"}://127.0.0.1:${(relay.address() as AddressInfo).port}/";
+           const protocol = "${kind === "http2" ? "http2" : "http1.1"}";
+           const send = async init => console.log(await (await fetch(url, { protocol, ...init })).text());
+           const firstClosed = () => Bun.stdin.text();
+           ${script}`,
+        ],
+        cwd: String(dir),
+        env: {
+          ...bunEnv,
+          LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
+          FAILING_READ: String(failingRead),
+          NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem"),
+        },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      firstClosed.promise.then(() => proc.stdin.end());
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const calls: Record<string, number> = {};
+      for (const line of stderr.trim().split("\n")) calls[line] = (calls[line] ?? 0) + 1;
+      return { bodies: stdout.trim().split("\n"), connections, calls, exitCode };
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      relay.close();
+    }
+  }
+
+  test.concurrent.each(kinds)("%s: one read of the error to park it, one to reuse it, and no cork", async kind => {
+    const script = `
+      await send();
+      await send({ method: "PUT", body: Bun.file("upload.bin") });
+      await send({ method: "PUT", body: await Bun.file("upload.bin").bytes() });
+      await send({ method: "PUT", body: Bun.file("upload.bin").stream() });`;
+    const result = await run(kind, 0, script);
+    expect(result).toEqual({
+      bodies: ["GET 0", ...Array(3).fill("PUT 1048576")],
+      connections: 1,
+      calls: { SO_ERROR: expect.any(Number), send: expect.any(Number) },
+      exitCode: 0,
+    });
+    // HTTP/2 parks the connection after it reports the response, so the process can exit before the last read.
+    expect(result.calls.SO_ERROR).toBeWithin(3 + 3, 4 + 3 + 1);
+  });
+
+  // A POST is not sent again, so it fails if it gets a dead connection.
+  const post = `await send({ method: "POST", body: "x" });`;
+
+  test.concurrent.each(kinds)("%s: an error behind the response closes it", async kind => {
+    expect(await run(kind, 1, `await send(); await firstClosed(); ${post}`)).toMatchObject({
+      bodies: ["GET 0", "POST 1"],
+      connections: 2,
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each(kinds)("%s: an error that comes later is seen before the next request", async kind => {
+    expect(await run(kind, 2, `await send(); ${post}`)).toMatchObject({
+      bodies: ["GET 0", "POST 1"],
+      connections: 2,
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each(["http", "https"] as const)("%s: an error closes a preconnect", async kind => {
+    expect(await run(kind, 1, `fetch.preconnect(url); await firstClosed(); ${post}`)).toMatchObject({
+      bodies: ["POST 1"],
+      connections: 2,
+      exitCode: 0,
+    });
+  });
 });

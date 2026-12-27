@@ -1,6 +1,6 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMusl, isRoot, isWindows, tempDir, type DirectoryTree } from "harness";
+import { bunEnv, bunExe, isLinux, isMusl, isRoot, isWindows, reservePids, tempDir, type DirectoryTree } from "harness";
 import { chmodSync, readFileSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 
@@ -115,6 +115,7 @@ async function spawnTree(noOrphans: string | undefined, childScript = "child.js"
   expect(bunPid).toBeGreaterThan(0);
   expect(bunPpid).toBe(sh.pid);
   expect(grandchildPid).toBeGreaterThan(0);
+  reservePids(bunPid, grandchildPid);
 
   return { sh, bunPid, grandchildPid };
 }
@@ -1042,6 +1043,7 @@ async function spawnTreeWindows(argv: readonly string[], extraEnv: NodeJS.Dict<s
     } catch {}
     if (leafPid === 0) await sleep(25);
   }
+  if (leafPid > 0) reservePids(leafPid);
   return {
     bun,
     leafPid,

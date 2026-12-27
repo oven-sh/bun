@@ -16,7 +16,7 @@ namespace Bun {
 class UTF8View {
 public:
     // std::nullopt when the string does not convert: 2^30 Latin-1 characters or more, or a UTF-8 form of 2^31 bytes or more.
-    static std::optional<UTF8View> tryCreate(WTF::StringView view)
+    static std::optional<UTF8View> tryCreate(WTF::StringView view LIFETIME_BOUND)
     {
         UTF8View result;
         if (view.is8Bit() && view.containsOnlyASCII()) {
@@ -32,11 +32,11 @@ public:
     }
 
     // The same, and throws `RangeError: Out of memory` when the conversion fails.
-    static std::optional<UTF8View> tryCreate(JSC::JSGlobalObject*, JSC::ThrowScope&, WTF::StringView);
+    static std::optional<UTF8View> tryCreate(JSC::JSGlobalObject*, JSC::ThrowScope&, WTF::StringView view LIFETIME_BOUND);
 
-    std::span<const uint8_t> bytes() const { return byteCast<uint8_t>(span()); }
+    std::span<const uint8_t> bytes() const LIFETIME_BOUND { return byteCast<uint8_t>(span()); }
 
-    std::span<const char> span() const
+    std::span<const char> span() const LIFETIME_BOUND
     {
         if (m_isConverted)
             return byteCast<char>(m_converted.span());

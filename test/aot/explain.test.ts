@@ -1,4 +1,4 @@
-// `bun compile --explain`, `bun check --aot --explain` and `aotExplain` give one report. Its text, its JSON and its closing
+// `bun compile --explain`, `bun check --aot --explain` and `explain` give one report. Its text, its JSON and its closing
 // lines say the same, an entry stands at the line that an untyped value comes from, and asking for it changes nothing of
 // what is built. The wording of single entries is tested beside the code that writes it: src/aot/report.
 import { expect } from "bun:test";
@@ -1433,7 +1433,7 @@ console.log(new RegExp(process.argv[2]!));
 
 const buildScript = `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, outfile: "./from-build", aotExplain: ["text", "json"] },
+  compile: { aot: true, outfile: "./from-build", explain: ["text", "json"] },
 });
 const logs = result.logs.map(log => ({ level: log.level, texts: [log.message, ...log.notes.map(note => note.message)] }));
 console.log(JSON.stringify(logs));
@@ -1905,7 +1905,7 @@ describe.concurrent("--explain", () => {
           "main.ts": `import "@shop/Prices";\n`,
           "build.ts": `const result = await Bun.build({
   entrypoints: ["./main.ts"],
-  compile: { aot: true, outfile: "./from-build", aotExplain: ["json"] },
+  compile: { aot: true, outfile: "./from-build", explain: ["json"] },
   plugins: [{
     name: "custom",
     setup(build) {
@@ -2035,7 +2035,7 @@ console.log(total);
   );
 
   test(
-    "aotExplain adds what the command prints to the logs of Bun.build",
+    "explain adds what the command prints to the logs of Bun.build",
     () =>
       slot(async () => {
         const { stdout } = await run({ ...example, "build.ts": buildScript }, "build.ts");

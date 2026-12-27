@@ -1,5 +1,6 @@
 //! JS testing bindings for `bun.patch`. Keeps `src/patch/` free of JSC types.
 
+use bun_core::fmt::PushFmt as _;
 use bun_jsc::bindgen::{self, JsHeap, JsScope};
 use bun_jsc::{JsResult, SysErrorJsc};
 use bun_patch::{ApplyError, ParseErrAt, PatchFile, git_diff_internal, parse_patch_file};
@@ -71,9 +72,6 @@ pub(crate) fn parse<'a>(heap: &JsHeap<'a>, patchfile_src: &[u8]) -> bindgen::Res
     })?;
 
     let mut str: Vec<u8> = Vec::new();
-    {
-        use std::io::Write as _;
-        write!(&mut str, "{}", bun_patch::json_fmt(&patchfile)).expect("unreachable");
-    }
+    str.push_fmt(format_args!("{}", bun_patch::json_fmt(&patchfile)));
     Ok(str)
 }

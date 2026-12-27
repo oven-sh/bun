@@ -27,6 +27,7 @@ fn import_request<'a>(importer: &'a str, specifier: &'a str) -> CodeRequest<'a> 
         directory: parent_directory(importer.as_bytes()),
         kind: Import,
         form: CodeImportForm::Static,
+        attributes: &[],
     }
 }
 

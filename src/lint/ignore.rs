@@ -4,6 +4,7 @@
 //! a few things (a `\`, `[!a]`, a path with an empty segment). Those fall back to the package's algorithm, which turns
 //! the line into a regex.
 
+use crate::paths::PathKind;
 use crate::regex::Regex;
 use bun_collections::StringHashMap;
 use bun_core::strings;
@@ -12,14 +13,25 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::sync::{LazyLock, OnceLock};
 
+/// The library whose reading of the lines is reproduced.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct IgnoreOptions {
-    /// `{a,b}` means `a` or `b`, as in the `ignore` crate that oxlint and oxfmt use. Braces are literal for git and for the
-    /// npm package `ignore` that ESLint and Prettier use.
-    pub has_braces: bool,
-    /// The package's `ignoreCase` (on by default), the crate's `case_insensitive`, git's `core.ignorecase`.
-    /// Only ASCII is folded.
-    pub ignores_case: bool,
+pub enum IgnoreFlavor {
+    /// The `ignore` crate that oxlint and oxfmt use: `{a,b}` means `a` or `b`, and case matters.
+    Crate,
+    /// The npm package `ignore` that ESLint and Prettier use. Braces are literal, as for git.
+    Package {
+        /// `ignoreCase`, which is on by default. Only ASCII is folded.
+        ignores_case: bool,
+    },
+}
+
+impl IgnoreFlavor {
+    fn ignores_case(self) -> bool {
+        match self {
+            IgnoreFlavor::Crate => false,
+            IgnoreFlavor::Package { ignores_case } => ignores_case,
+        }
+    }
 }
 
 /// Result of the last matching line.
@@ -120,7 +132,7 @@ fn one_code_point_per_byte(text: &[u8]) -> Cow<'_, [u8]> {
 /// Parses a line like `GitignoreBuilder::add_line` of the `ignore` crate 0.4 and converts its globset pattern.
 /// Returns `Ok(None)` for a comment or a blank line and `Err` for a line the crate rejects: an unbalanced group, a trailing `\`
 /// or a reversed range like `z-a`.
-fn parse_for_crate(line: &[u8], ignores_case: bool) -> Result<Option<Line>, ()> {
+fn parse_for_crate(line: &[u8]) -> Result<Option<Line>, ()> {
     if line.starts_with(b"#") {
         return Ok(None);
     }
@@ -206,9 +218,6 @@ fn parse_for_crate(line: &[u8], ignores_case: bool) -> Result<Option<Line>, ()> 
     // `a/**` matches everything inside `a` but not `a` itself.
     if pattern.ends_with(b"/**") {
         pattern.extend_from_slice(b"/*");
-    }
-    if ignores_case {
-        pattern.make_ascii_lowercase();
     }
     Ok(Some(Line {
         pattern,
@@ -376,7 +385,7 @@ type RuleIndex = StringHashMap<Vec<u32>>;
 
 /// The rules of one ignore file or one ignore array. It doesn't know its directory and never touches the file system.
 pub struct IgnoreRules {
-    options: IgnoreOptions,
+    flavor: IgnoreFlavor,
     rules: Vec<Rule>,
     /// Lines that were rejected.
     rejected: Vec<Box<[u8]>>,
@@ -411,9 +420,9 @@ fn is_literal(text: &[u8]) -> bool {
 }
 
 impl IgnoreRules {
-    fn new(options: IgnoreOptions) -> IgnoreRules {
+    fn new(flavor: IgnoreFlavor) -> IgnoreRules {
         IgnoreRules {
-            options,
+            flavor,
             rules: Vec::new(),
             rejected: Vec::new(),
             by_name: RuleIndex::new(),
@@ -430,7 +439,7 @@ impl IgnoreRules {
 
     fn add_line(&mut self, line: &[u8]) {
         // `checkPattern`, `createRule`
-        let package_rule = (!self.options.has_braces).then(|| {
+        let package_rule = (self.flavor != IgnoreFlavor::Crate).then(|| {
             let body = line.strip_prefix(b"!").unwrap_or(line);
             match body {
                 [b'\\', rest @ ..] if matches!(rest, [b'!' | b'#', ..]) => rest,
@@ -447,10 +456,9 @@ impl IgnoreRules {
                 || line.ends_with(b"\\") && !line.ends_with(b"\\\\");
             if !is_skipped {
                 let at = self.rules.len() as u32;
-                match first_name_for_package(body, self.options.ignores_case) {
+                match first_name_for_package(body, self.flavor.ignores_case()) {
                     Some(first) => {
-                        let rules = self.by_first_name.get_or_put_value(&first, Vec::new());
-                        bun_core::handle_oom(rules).push(at);
+                        self.by_first_name.entry_ref(&first).or_default().push(at);
                     }
                     None => self.others.push(at),
                 }
@@ -469,9 +477,9 @@ impl IgnoreRules {
             }
             return;
         }
-        let read = match self.options.has_braces {
-            true => parse_for_crate(line, self.options.ignores_case),
-            false => Ok(parse_plain(line, self.options.ignores_case)),
+        let read = match self.flavor {
+            IgnoreFlavor::Crate => parse_for_crate(line),
+            IgnoreFlavor::Package { ignores_case } => Ok(parse_plain(line, ignores_case)),
         };
         let read = match read {
             Ok(Some(read)) => read,
@@ -507,7 +515,7 @@ impl IgnoreRules {
         });
         match index_entry {
             Some((rule_index, key)) => {
-                bun_core::handle_oom(rule_index.get_or_put_value(key, Vec::new())).push(at);
+                rule_index.entry_ref(key).or_default().push(at);
             }
             // `**` can still reach into directories.
             None if is_anchored && first_len.is_none() && !strings::contains(own_text, b"**") => {
@@ -528,8 +536,8 @@ impl IgnoreRules {
     }
 
     /// Parses the text of an ignore file. Handles `\r\n`, a byte order mark and comments.
-    pub fn from_text(text: &[u8], options: IgnoreOptions) -> IgnoreRules {
-        let mut rules = IgnoreRules::new(options);
+    pub fn from_text(text: &[u8], flavor: IgnoreFlavor) -> IgnoreRules {
+        let mut rules = IgnoreRules::new(flavor);
         let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
         for line in strings::split(text, b"\n") {
             rules.add_line(line.strip_suffix(b"\r").unwrap_or(line));
@@ -540,9 +548,9 @@ impl IgnoreRules {
     /// Parses the elements of an array.
     pub fn from_lines<'l>(
         lines: impl IntoIterator<Item = &'l [u8]>,
-        options: IgnoreOptions,
+        flavor: IgnoreFlavor,
     ) -> IgnoreRules {
-        let mut rules = IgnoreRules::new(options);
+        let mut rules = IgnoreRules::new(flavor);
         for line in lines {
             rules.add_line(line);
         }
@@ -558,7 +566,7 @@ impl IgnoreRules {
         self.has_exceptions
     }
 
-    /// Lines that were rejected. Only the brace flavor rejects lines.
+    /// Lines that were rejected. Only [`IgnoreFlavor::Crate`] rejects lines.
     pub fn rejected(&self) -> &[Box<[u8]>] {
         &self.rejected
     }
@@ -568,7 +576,7 @@ impl IgnoreRules {
         let Some((line, regex)) = &rule.package_rule else {
             return false;
         };
-        let regex = regex.get_or_init(|| package_regex(line, self.options.ignores_case));
+        let regex = regex.get_or_init(|| package_regex(line, self.flavor.ignores_case()));
         regex.as_ref().is_some_and(|it| it.test(text))
     }
 
@@ -579,14 +587,14 @@ impl IgnoreRules {
         (found, is_known): (Option<&[u32]>, bool),
         best: Option<u32>,
         (path, text): (&Candidate<'_>, &[u8]),
-        is_directory: bool,
+        kind: PathKind,
     ) -> Option<u32> {
         // Rules before the best match so far can't win.
         let later = found.unwrap_or_default().iter().rev();
         let mut later = later.take_while(|at| Some(**at) > best);
         let matches = |at: &&u32| {
             let rule = self.rules.get(**at as usize);
-            rule.filter(|it| is_directory || !it.is_for_directories)
+            rule.filter(|it| kind == PathKind::Directory || !it.is_for_directories)
                 .is_some_and(|rule| {
                     let is_match = || match rule.needs_package_regex {
                         true => self.package_matches(rule, text),
@@ -602,14 +610,14 @@ impl IgnoreRules {
     }
 
     /// Returns the last matching rule.
-    fn last_match(&self, path: &[u8], is_directory: bool) -> Option<&Rule> {
+    fn last_match(&self, path: &[u8], kind: PathKind) -> Option<&Rule> {
         // The text the package's regex is tested against.
-        let has_empty_segment = !self.options.has_braces
+        let has_empty_segment = self.flavor != IgnoreFlavor::Crate
             && (matches!(path, [] | [b'/', ..] | [.., b'/']) || strings::contains(path, b"//"));
         let mut text: SmallVec<[u8; 256]> = SmallVec::new();
         if has_empty_segment || self.has_package_only_rules {
             text.extend_from_slice(path);
-            if is_directory {
+            if kind == PathKind::Directory {
                 text.push(b'/');
             }
         }
@@ -617,16 +625,17 @@ impl IgnoreRules {
             return (self.rules.iter().rev()).find(|it| self.package_matches(it, &text));
         }
         if path.is_empty() {
-            let applies =
-                |it: &&Rule| it.matches_empty_path && (is_directory || !it.is_for_directories);
+            let applies = |it: &&Rule| {
+                it.matches_empty_path && (kind == PathKind::Directory || !it.is_for_directories)
+            };
             return self.rules.iter().rev().find(applies);
         }
-        let path = &match self.options.has_braces {
-            true => one_code_point_per_byte(path),
-            false => Cow::Borrowed(path),
+        let path = &match self.flavor {
+            IgnoreFlavor::Crate => one_code_point_per_byte(path),
+            IgnoreFlavor::Package { .. } => Cow::Borrowed(path),
         };
         let mut folded: SmallVec<[u8; 256]> = SmallVec::new();
-        let path: &[u8] = match self.options.ignores_case {
+        let path: &[u8] = match self.flavor.ignores_case() {
             true => {
                 folded.extend_from_slice(path);
                 folded.make_ascii_lowercase();
@@ -663,14 +672,14 @@ impl IgnoreRules {
             ),
             (Some(&self.others[..]), false),
         ] {
-            best = self.last_match_in(found, best, (&candidate, &text), is_directory);
+            best = self.last_match_in(found, best, (&candidate, &text), kind);
         }
         self.rules.get(best? as usize)
     }
 
     /// `path` is relative to the ignore file's directory, without a leading or trailing `/`. Parent directories aren't checked.
-    pub fn verdict(&self, path: &[u8], is_directory: bool) -> Verdict {
-        match self.last_match(path, is_directory) {
+    pub fn verdict(&self, path: &[u8], kind: PathKind) -> Verdict {
+        match self.last_match(path, kind) {
             None => Verdict::Unmentioned,
             Some(rule) if rule.is_negated => Verdict::Unignored,
             Some(_) => Verdict::Ignored,
@@ -678,26 +687,25 @@ impl IgnoreRules {
     }
 
     /// `Gitignore::matched_path_or_any_parents`. Checks `path`, then each parent directory until a line matches.
-    pub fn verdict_with_parents(&self, mut path: &[u8], is_directory: bool) -> Verdict {
+    pub fn verdict_with_parents(&self, mut path: &[u8], kind: PathKind) -> Verdict {
         if self.rules.is_empty() {
             return Verdict::Unmentioned;
         }
-        let mut found = self.verdict(path, is_directory);
+        let mut found = self.verdict(path, kind);
         // Like `Path::parent`, this ends with the empty path.
         while found == Verdict::Unmentioned && !path.is_empty() {
             path = &path[..strings::last_index_of_char(path, b'/').unwrap_or(0)];
             while let [rest @ .., b'/'] = path {
                 path = rest;
             }
-            found = self.verdict(path, true);
+            found = self.verdict(path, PathKind::Directory);
         }
         found
     }
 
     /// `ignore().add(lines).ignores(path)`. Checks every parent directory, then `path`. A trailing `/` marks a directory.
     pub fn ignores(&self, path: &[u8]) -> bool {
-        let is_ignored =
-            |text: &[u8], is_directory: bool| self.verdict(text, is_directory) == Verdict::Ignored;
+        let is_ignored = |text: &[u8], kind: PathKind| self.verdict(text, kind) == Verdict::Ignored;
         // Every `/` except a trailing one ends a parent directory.
         let mut from = 0;
         while let Some(slash) = path
@@ -706,25 +714,25 @@ impl IgnoreRules {
             .map(|it| from + it)
             .filter(|it| it + 1 < path.len())
         {
-            if is_ignored(&path[..slash], true) {
+            if is_ignored(&path[..slash], PathKind::Directory) {
                 return true;
             }
             from = slash + 1;
         }
         match path.strip_suffix(b"/") {
-            Some(directory) => is_ignored(directory, true),
-            None => is_ignored(path, false),
+            Some(directory) => is_ignored(directory, PathKind::Directory),
+            None => is_ignored(path, PathKind::File),
         }
     }
 
     /// Returns false only if no `!` line can match anything inside `directory`.
     pub fn may_keep_inside(&self, directory: &[u8]) -> bool {
         let mut folded: SmallVec<[u8; 256]> = SmallVec::new();
-        match self.options.has_braces {
-            true => folded.extend_from_slice(&one_code_point_per_byte(directory)),
-            false => folded.extend_from_slice(directory),
+        match self.flavor {
+            IgnoreFlavor::Crate => folded.extend_from_slice(&one_code_point_per_byte(directory)),
+            IgnoreFlavor::Package { .. } => folded.extend_from_slice(directory),
         }
-        if self.options.ignores_case {
+        if self.flavor.ignores_case() {
             folded.make_ascii_lowercase();
         }
         let may_match = |it: &Pattern| it.may_match_inside(&folded);

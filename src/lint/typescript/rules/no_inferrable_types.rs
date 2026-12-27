@@ -33,7 +33,7 @@ fn without_unary_prefix<'a>(init: Expr<'a>, operators: &[UnOp]) -> Expr<'a> {
 fn inferrable_type(annotation: TypeNode<'_>, init: Expr<'_>) -> Option<&'static str> {
     // oxlint treats a literal type like its base type, and except for strings it looks through type assertions on
     // `init`.
-    let is_oxlint = init.file().language().is_oxlint;
+    let is_oxlint = init.file().language().is_oxlint();
     let kind = match annotation.kind() {
         TypeKind::StringLit(_) if is_oxlint => TypeKind::Keyword(Keyword::String),
         TypeKind::NumberLit(value) if is_oxlint && value.is_sign_positive() => TypeKind::Keyword(Keyword::Number),
@@ -114,7 +114,7 @@ fn check<'a>(
         return;
     };
     // oxlint points at the annotation.
-    let report_span = if cx.language().is_oxlint { annotation.annotation_span() } else { at() };
+    let report_span = if cx.language().is_oxlint() { annotation.annotation_span() } else { at() };
     cx.report(report_span, NO_INFERRABLE_TYPE).data("type", name).fix(|fixer| {
         let annotation = annotation.annotation_span();
         let mut fixes = vec![fixer.remove(annotation)];

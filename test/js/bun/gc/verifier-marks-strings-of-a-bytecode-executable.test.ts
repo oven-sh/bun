@@ -4,7 +4,7 @@ import { join } from "path";
 
 // The strings of a bytecode executable are roots that a full collection marks from the start of the table.
 test("verifyGC accepts every full collection of an executable with bytecode", async () => {
-  const dir = tempDir("verifier-table", {
+  using dir = tempDir("verifier-table", {
     "app.js": `
       console.error("read once, at the top level");
       Bun.gc(true);

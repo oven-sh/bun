@@ -1,0 +1,2 @@
+[bun_runtime]
+"pending_error_dropped:src/runtime/jsc_hooks.rs" = 3

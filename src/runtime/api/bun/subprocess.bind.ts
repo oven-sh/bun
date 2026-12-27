@@ -25,7 +25,7 @@ const extraPipes = table.instance("Array").holding({ element: table.union(table.
 
 /** What `Bun.spawn` returns. */
 export const Subprocess = b.class({
-  rustPath: "crate::api::bun::subprocess::Subprocess<'static>",
+  rustPath: "crate::api::bun::subprocess::Subprocess",
   refCounted: true,
   finalize: true,
   thisValue: "this_value",

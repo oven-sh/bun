@@ -532,8 +532,7 @@ impl FunctionCopier<'_> {
             anchor: self.moved(written.anchor),
             start: self.moved(written.start),
             text_start: self.moved(written.text_start),
-            is_strict: written.is_strict,
-            is_strict_by_syntax: written.is_strict_by_syntax,
+            strictness: written.strictness,
         });
         let starts = &self.file.body_starts;
         if let Ok(at) = starts.binary_search_by_key(&function, |it| it.0) {

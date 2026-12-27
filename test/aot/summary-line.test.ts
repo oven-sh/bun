@@ -166,7 +166,7 @@ console.log(session, process.env.PORT);
   },
   "a server": {
     hasUntyped: true,
-    firstEntry: "note",
+    firstEntry: "warn",
     files: {
       "main.ts": `interface Todo {
   id: number;

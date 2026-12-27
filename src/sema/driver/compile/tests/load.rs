@@ -7,7 +7,7 @@ use super::support::{
 use crate::compile::BunTypes;
 use crate::{EntryPointFailure, Locator, global};
 use bun_sema::atom::{Atom, Interner};
-use bun_sema::bind::{bind, specifiers_of_closed_module};
+use bun_sema::bind::{BindExtent, bind, specifiers_of_closed_module};
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::program::{FileId, FileRole};
 use bun_sema::resolve::{CodeFailure, Host, Options};
@@ -263,7 +263,7 @@ fn tree_of_leaf_that_no_task_reads_is_freed() {
         let has_tree = |name: &str| !files.hir(program.file(name)).stmts.is_empty();
         let has_text = |name: &str| !files.hir(program.file(name)).text.is_empty();
         for name in ["unread.test.ts", "helper.ts", "each-other.ts"] {
-            assert!(files.module(program.file(name)).is_leaf, "{name}");
+            assert!(files.module(program.file(name)).is_leaf(), "{name}");
             assert!(!has_tree(name), "{name}");
             assert!(!has_text(name), "{name}");
         }
@@ -305,7 +305,7 @@ fn tree_of_file_with_export_star_that_no_task_reads_is_freed() {
         let has_tree = |name: &str| !files.hir(program.file(name)).stmts.is_empty();
         let has_text = |name: &str| !files.hir(program.file(name)).text.is_empty();
         for name in ["unread-barrel.ts", "only-behind-barrel.ts"] {
-            assert!(files.module(program.file(name)).is_leaf, "{name}");
+            assert!(files.module(program.file(name)).is_leaf(), "{name}");
             assert!(!has_tree(name), "{name}");
             assert!(!has_text(name), "{name}");
         }
@@ -375,7 +375,12 @@ fn build_reports_the_same_beside_a_file_with_export_star_that_no_task_reads() {
         let mut with_barrel = files.to_vec();
         with_barrel.push(("b-barrel.ts", barrel));
         with_program(&with_barrel, &["./main.ts"], 1, |program| {
-            assert!(program.files().module(program.file("b-barrel.ts")).is_leaf);
+            assert!(
+                program
+                    .files()
+                    .module(program.file("b-barrel.ts"))
+                    .is_leaf()
+            );
         });
         assert_eq!(codes(&with_barrel), expected);
     }
@@ -410,10 +415,10 @@ fn file_that_is_not_compiled_is_bound_when_a_file_that_is_read_refers_to_it() {
     ];
     with_program(&files, &["./main.ts"], 1, |program| {
         let files = program.files();
-        let is_unbound = |name: &str| files.bound(program.file(name)).is_unbound;
+        let is_unbound = |name: &str| files.bound(program.file(name)).extent == BindExtent::Unbound;
         let symbol_count = |name: &str| files.bound(program.file(name)).symbols.len();
         for name in ["unread.test.ts", "helper.ts", "hands-on.ts"] {
-            assert!(files.module(program.file(name)).is_leaf, "{name}");
+            assert!(files.module(program.file(name)).is_leaf(), "{name}");
             assert_eq!(symbol_count(name), 0, "{name}");
         }
         for name in ["types.ts", "inner.ts", "adds-global.ts", "of-global.ts"] {
@@ -657,6 +662,16 @@ fn specifiers_of_statements_come_first_and_each_specifier_once() {
         specifiers_without_binding(text).as_deref(),
         Some(&expected[..])
     );
+}
+
+#[test]
+fn source_phase_imports_have_no_specifier_to_resolve() {
+    let text = r#"
+        import source a from "./static";
+        import b from "./b";
+        export const c = import.source("./dynamic");
+    "#;
+    assert_eq!(specifiers_without_binding(text), Some(vec!["./b".into()]));
 }
 
 #[test]

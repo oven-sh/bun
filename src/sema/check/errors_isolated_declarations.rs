@@ -754,8 +754,14 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             FnKind::Getter
         };
+        // The binder gives each member with a dynamic name a symbol of its own.
+        let has_dynamic_name = matches!(self.declaration_of_accessor(file, func),
+            Some(Decl::Member(m)) if self.iso_dynamic_name(file, self.hir(file)[m].key).is_some());
+        let sibling = match has_dynamic_name {
+            true => None,
+            false => self.sibling_accessor(file, func, expected),
+        };
         // `Accessors` only has functions of `file`.
-        let sibling = self.sibling_accessor(file, func, expected);
         let sibling = sibling.filter(|it| it.0 == file).map(|it| it.1);
         if is_getter {
             Accessors {

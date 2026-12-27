@@ -19,30 +19,34 @@
 
 use super::value::{Emit, Nodes, Object, Sink, Value};
 use super::views::*;
-use super::vnode::{Leaf, Part, VNode};
+use super::vnode::{DottedName, Leaf, Part, VNode};
 use super::{Dialect, Field};
 use crate::ast::{
     ExprKind, ExprTag, Flags, FnBody, FnKind, MappedModifier, MemberKind, ModuleName, Node,
     PatKind, PropKind, StmtKind, StmtTag, TypeKind, TypeTag, UnOp, VarDecl, VarKind,
-    assign_op_text, bin_op_text, un_op_text,
+    assign_op_text, bin_op_text, import_phase_text, un_op_text,
 };
 use crate::rule::NodeTags;
 
 /// A field of a node type.
 pub(crate) struct FieldEntry {
     pub(crate) field: Field,
-    /// True if it's one of the visitor keys, so a traversal visits it.
-    pub(crate) is_child: bool,
-    /// True if its value can have the same [`VNode::base`] as the node.
-    pub(crate) is_part: bool,
-    /// Only typescript-estree has it.
-    pub(crate) is_typescript_only: bool,
-    /// Only espree has it.
-    pub(crate) is_espree_only: bool,
-    /// True if it isn't enumerable.
-    pub(crate) is_hidden: bool,
+    pub(crate) role: Role,
+    /// The only parser that has it. `None` if both do.
+    pub(crate) only_in: Option<Dialect>,
     /// Computes its value for a node of that type.
     pub(crate) get: for<'a> fn(VNode<'a>) -> Value<'a>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// One of the visitor keys, so a traversal visits it.
+    Node,
+    /// A visitor key whose value can have the same [`VNode::base`] as the node.
+    Part,
+    Data,
+    /// It isn't enumerable.
+    Hidden,
 }
 
 /// Passes the value that `get` returns to `sink`. `None` means a `?` in `get` bailed out.
@@ -85,11 +89,8 @@ macro_rules! estree_schema {
                     $(NodeType::$name => &[$(
                         FieldEntry {
                             field: Field::$field,
-                            is_child: estree_schema!(@is_child $row),
-                            is_part: estree_schema!(@is_part $row),
-                            is_typescript_only: estree_schema!(@is_typescript_only $row),
-                            is_espree_only: estree_schema!(@is_espree_only $row),
-                            is_hidden: estree_schema!(@is_hidden $row),
+                            role: estree_schema!(@role $row),
+                            only_in: estree_schema!(@only_in $row),
                             get: {
                                 fn get<'a>($v: VNode<'a>) -> Value<'a> {
                                     let _ = $v;
@@ -106,12 +107,12 @@ macro_rules! estree_schema {
             /// the order of [`NodeType::fields`]. Same as calling each field's `get`, but cheaper, because there are no
             /// table lookups.
             #[inline(never)]
-            pub(crate) fn emit_fields<'a>(self, v: VNode<'a>, is_espree: bool, sink: &mut impl Sink<'a>) {
+            pub(crate) fn emit_fields<'a>(self, v: VNode<'a>, dialect: Dialect, sink: &mut impl Sink<'a>) {
                 match self {
                     $(NodeType::$name => {
                         let $v = v;
-                        let _ = ($v, is_espree, &mut *sink);
-                        $(estree_schema!(@emit $row is_espree, emit(|| Some($value), sink));)*
+                        let _ = ($v, dialect, &mut *sink);
+                        $(estree_schema!(@emit $row dialect, emit(|| Some($value), sink));)*
                     })*
                 }
             }
@@ -125,35 +126,28 @@ macro_rules! estree_schema {
             }
         }
     };
-    (@emit ts_hidden $is_espree:ident, $emit:expr) => {};
-    (@emit es_data $is_espree:ident, $emit:expr) => { if $is_espree { $emit } };
-    (@emit ts_node $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit ts_part $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit ts_data $is_espree:ident, $emit:expr) => { if !$is_espree { $emit } };
-    (@emit $row:ident $is_espree:ident, $emit:expr) => { $emit };
-    (@is_child node) => { true };
-    (@is_child ts_node) => { true };
-    (@is_child part) => { true };
-    (@is_child ts_part) => { true };
-    (@is_part part) => { true };
-    (@is_part ts_part) => { true };
-    (@is_part $row:ident) => { false };
-    (@is_child data) => { false };
-    (@is_child ts_data) => { false };
-    (@is_child es_data) => { false };
-    (@is_child ts_hidden) => { false };
-    (@is_hidden ts_hidden) => { true };
-    (@is_hidden $row:ident) => { false };
-    (@is_typescript_only ts_hidden) => { true };
-    (@is_espree_only es_data) => { true };
-    (@is_espree_only $row:ident) => { false };
-    (@is_typescript_only es_data) => { false };
-    (@is_typescript_only node) => { false };
-    (@is_typescript_only data) => { false };
-    (@is_typescript_only part) => { false };
-    (@is_typescript_only ts_part) => { true };
-    (@is_typescript_only ts_node) => { true };
-    (@is_typescript_only ts_data) => { true };
+    (@emit ts_hidden $dialect:ident, $emit:expr) => {};
+    (@emit es_data $dialect:ident, $emit:expr) => { if $dialect == Dialect::Espree { $emit } };
+    (@emit ts_node $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit ts_part $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit ts_data $dialect:ident, $emit:expr) => { if $dialect == Dialect::TypeScript { $emit } };
+    (@emit $row:ident $dialect:ident, $emit:expr) => { $emit };
+    (@role node) => { Role::Node };
+    (@role ts_node) => { Role::Node };
+    (@role part) => { Role::Part };
+    (@role ts_part) => { Role::Part };
+    (@role data) => { Role::Data };
+    (@role ts_data) => { Role::Data };
+    (@role es_data) => { Role::Data };
+    (@role ts_hidden) => { Role::Hidden };
+    (@only_in node) => { None };
+    (@only_in part) => { None };
+    (@only_in data) => { None };
+    (@only_in es_data) => { Some(Dialect::Espree) };
+    (@only_in ts_node) => { Some(Dialect::TypeScript) };
+    (@only_in ts_part) => { Some(Dialect::TypeScript) };
+    (@only_in ts_data) => { Some(Dialect::TypeScript) };
+    (@only_in ts_hidden) => { Some(Dialect::TypeScript) };
 }
 
 /// Evaluates `$value` for the statement, expression or type that `$v` is made from, if its kind matches `$kind`.
@@ -620,7 +614,7 @@ estree_schema! {
     }
     MemberExpression [ExprTag::Dot, ExprTag::Index, TypeTag::Ref] (v) {
         part Object = match v.part {
-            Part::MemberName(i) => VNode::from_entity_name(v.base, i as usize, true),
+            Part::MemberName(i) => VNode::from_entity_name(v.base, i as usize, DottedName::Member),
             _ => VNode::from_expr(of!(expr v, ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } => obj)),
         };
         part Property = match v.part {
@@ -650,7 +644,7 @@ estree_schema! {
     ImportExpression [ExprTag::ImportCall] (v) {
         node Source = of!(expr v, ExprKind::ImportCall { args } => args).get(0).and_then(VNode::from_expr);
         node Options = of!(expr v, ExprKind::ImportCall { args } => args).get(1).and_then(VNode::from_expr);
-        ts_data Phase = v.expr()?.import_call_phase();
+        ts_data Phase = v.expr()?.import_call_phase().and_then(import_phase_text);
         ts_hidden Attributes = of!(expr v, ExprKind::ImportCall { args } => args).get(1).and_then(VNode::from_expr);
     }
     MetaProperty [ExprTag::ImportMeta, ExprTag::NewTarget] (v) {
@@ -740,7 +734,7 @@ estree_schema! {
         part Source = source(v);
         part Attributes = attributes(v)?;
         ts_data ImportKind = if of!(stmt v, StmtKind::Import(import) => import).is_type_only() { "type" } else { "value" };
-        ts_data Phase = of!(stmt v, StmtKind::Import(import) => import).phase();
+        ts_data Phase = import_phase_text(of!(stmt v, StmtKind::Import(import) => import).phase());
         ts_hidden Assertions = attributes(v)?;
     }
     ImportDefaultSpecifier [StmtTag::Import] (v) {
@@ -832,7 +826,7 @@ estree_schema! {
     TSImportEqualsDeclaration [StmtTag::ImportEquals] (v) {
         part Id = v.with(Part::Name);
         part ModuleReference = match v.entity_name() {
-            Some(name) => VNode::from_entity_name(v.base, name.len(), false),
+            Some(name) => VNode::from_entity_name(v.base, name.len(), DottedName::Qualified),
             None => Some(v.with(Part::Reference)),
         };
         data ImportKind = match of!(stmt v, StmtKind::ImportEquals(import) => import).flags().contains(Flags::TYPE_ONLY) {
@@ -895,7 +889,7 @@ estree_schema! {
         };
     }
     TSModuleDeclaration [StmtTag::Module] (v) {
-        part Id = VNode::from_entity_name(v.base, module_depth(of!(stmt v, StmtKind::Module(it) => it)), false);
+        part Id = VNode::from_entity_name(v.base, module_depth(of!(stmt v, StmtKind::Module(it) => it)), DottedName::Qualified);
         part Body = of!(stmt v, StmtKind::Module(it) => it).innermost().body_span().map(|_| v.with(Part::Body))?;
         data Declare = is_declared(v.stmt()?);
         data Global = matches!(of!(stmt v, StmtKind::Module(it) => it).name(), ModuleName::Global);
@@ -1001,7 +995,7 @@ estree_schema! {
     TSTypeReference [TypeTag::Ref, ExprTag::AsConst] (v) {
         part TypeName = match v.base {
             Node::Expr(_) => Some(v.with(Part::ConstName)),
-            _ => VNode::from_entity_name(v.base, v.entity_name()?.len(), false),
+            _ => VNode::from_entity_name(v.base, v.entity_name()?.len(), DottedName::Qualified),
         };
         part TypeArguments = match v.base {
             Node::Expr(_) => return None,
@@ -1010,7 +1004,7 @@ estree_schema! {
     }
     TSQualifiedName [TypeTag::Ref, TypeTag::Import, StmtTag::Module, StmtTag::ImportEquals, ExprTag::Dot] (v) {
         part Left = match v.part {
-            Part::Qualified(i) => VNode::from_entity_name(v.base, i as usize, false),
+            Part::Qualified(i) => VNode::from_entity_name(v.base, i as usize, DottedName::Qualified),
             _ => VNode::from_expr(of!(expr v, ExprKind::Dot { obj, .. } => obj)),
         };
         part Right = match v.part {
@@ -1121,7 +1115,7 @@ estree_schema! {
     TSImportType [TypeTag::Import] (v) {
         part Source = source(v);
         part Options = v.ty()?.import_attributes().map(|_| v.with(Part::Options));
-        part Qualifier = VNode::from_entity_name(v.base, v.entity_name()?.len(), false);
+        part Qualifier = VNode::from_entity_name(v.base, v.entity_name()?.len(), DottedName::Qualified);
         part TypeArguments = type_arguments(v);
         ts_hidden Argument = source(v).map(|_| v.with(Part::Argument));
     }
@@ -1195,13 +1189,13 @@ estree_schema! {
         data Raw = v.file().slice(v.span());
         data Value = match v.part {
             // oxlint doesn't decode `&amp;` and the like.
-            _ if v.file().language().is_oxlint => v.file().slice(v.span()),
+            _ if v.file().language().is_oxlint() => v.file().slice(v.span()),
             Part::Whitespace(_) => jsx_whitespace_value(v),
             _ => jsx_text_value(v.expr()?)?,
         };
         // acorn parses the text with `parseLiteral`, which treats anything that ends in `n` as a `bigint`.
         es_data Bigint = match v.part {
-            _ if v.file().language().is_oxlint => return None,
+            _ if v.file().language().is_oxlint() => return None,
             _ if !v.file().slice(v.span()).ends_with(b"n") => return None,
             Part::Whitespace(_) => v.file().slice(v.span()),
             _ => jsx_text_value(v.expr()?)?,

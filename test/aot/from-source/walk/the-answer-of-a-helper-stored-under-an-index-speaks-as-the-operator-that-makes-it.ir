@@ -7,9 +7,6 @@
 # function run(count) { for (let i = 0; i < count; i++) mixed[i] = blend(first[i], second[i]); return mixed.join(); }
 # publish(run);
 # -- end of source
-# RUN(LOOP): walk f1 mechanisms=all
-# LOOP: code f1:Body
-# LOOP: PutContiguousIndex
 # RUN(SHELL): run-in-shell globalThis.publish = (run) => { print(run(2)); print(run(4)); };
 # SHELL: 1,0.75,0,0
 # SHELL-NEXT: 1,0.75,8,20

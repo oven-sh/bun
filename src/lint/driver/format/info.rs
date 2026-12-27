@@ -5,6 +5,7 @@ use super::{Meta, display_position};
 use crate::paths;
 use crate::results::FileResult;
 use bun_core::strings;
+use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, RuleId};
 use bun_lint::rule::Plugin;
 use bun_lint::source::LineStarts;
@@ -16,6 +17,22 @@ pub(super) struct Position {
     pub(super) column: usize,
 }
 
+/// What a problem is printed as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Level {
+    Warning,
+    Error,
+}
+
+impl Level {
+    pub(super) fn of(message: &LintMessage) -> Level {
+        match is_error(message) {
+            true => Level::Error,
+            false => Level::Warning,
+        }
+    }
+}
+
 /// A problem without a location has positions of 0. oxlint also drops its message and calls it a warning. Here it keeps
 /// its message and severity.
 pub(super) struct Info<'s> {
@@ -24,7 +41,7 @@ pub(super) struct Info<'s> {
     pub(super) end: Position,
     pub(super) filename: &'s [u8],
     pub(super) message: &'s [u8],
-    pub(super) is_error: bool,
+    pub(super) level: Level,
     /// `eslint(no-var)`
     pub(super) code: Option<Vec<u8>>,
 }
@@ -39,8 +56,7 @@ pub(super) struct Source<'r> {
     offsets: Offsets<'r>,
     /// Line starts where only `\n`, `\r\n` and `\r` end a line. `None` if they're the same as in `offsets`.
     lines: Option<LineStarts>,
-    /// [`Meta::is_oxlint`]
-    is_oxlint: bool,
+    tool: Tool,
 }
 
 impl<'r> Source<'r> {
@@ -78,7 +94,7 @@ impl<'r> Source<'r> {
             text,
             offsets,
             lines,
-            is_oxlint: meta.is_oxlint,
+            tool: meta.flavor.tool(),
         }
     }
 
@@ -114,7 +130,7 @@ impl<'r> Source<'r> {
 
     /// Returns the problem's start and end as byte offsets from the start of the file. `None` if it has no location.
     pub(super) fn span(&self, message: &LintMessage) -> Option<(usize, usize)> {
-        let start = display_position(message, self.is_oxlint);
+        let start = display_position(message, self.tool);
         if start.0 == 0 {
             return None;
         }
@@ -164,7 +180,7 @@ impl<'r> Source<'r> {
             end,
             filename: &self.name,
             message: &message.message,
-            is_error: is_error(message),
+            level: Level::of(message),
             code: code(message),
         }
     }

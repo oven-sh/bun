@@ -1,6 +1,6 @@
 import { TOML } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 
 // Hand-written coverage beyond the official conformance suite
@@ -602,6 +602,163 @@ describe("robustness", () => {
     expect(Object.keys(o)).toHaveLength(n);
     expect(o.key_0).toBe(0);
     expect(o[`key_${n - 1}`]).toBe(n - 1);
+  });
+
+  // A table's keys are found by a scan while the table is small, and through
+  // a hash index once it has grown. These tests do not know where the parser
+  // switches: they run table sizes up to 130 keys.
+  describe("a table of any size", () => {
+    const maxSize = 130;
+    // The first `size` of `maxSize` lines. All are slices of one string: a
+    // debug build is slow to build a document for each size.
+    const prefixes = (line: (i: number) => string) => {
+      const ends = [0];
+      let all = "";
+      for (let i = 0; i < maxSize; i++) ends.push((all += line(i)).length);
+      return (size: number) => all.slice(0, ends[size]);
+    };
+    // `n` lines, each `before`, the line's number, `after`. Joined natively,
+    // for the same reason.
+    const numbered = (n: number, before: string, after: string) =>
+      before + [...Array(n).keys()].join(after + before) + after;
+
+    test("rejects a second definition of its first and of its last key", () => {
+      // [as first written, as the error message names it, written with an escape]
+      const spellings: ((i: number) => string)[][] = [
+        [i => `f${i}`, i => `f${i}`, i => `"\\u0066${i}"`],
+        // A key that is not ASCII is stored as UTF-16. These are 2, 3 and 4 bytes of UTF-8.
+        [i => `"é中𠮷${i}"`, i => `é中𠮷${i}`, i => `"\\u00E9\\u4E2D\\U00020BB7${i}"`],
+      ];
+      for (const [written, name, escaped] of spellings) {
+        const keys = prefixes(i => `${written(i)} = ${i}\n`);
+        for (let size = 1; size <= maxSize; size++) {
+          const last = size - 1;
+          expect(syntaxError(`${keys(size)}${escaped(0)} = 0`).message).toBe(
+            `TOML Parse error: Cannot redefine key '${name(0)}'`,
+          );
+          expect(syntaxError(`${keys(size)}${written(last)} = 0`).message).toBe(
+            `TOML Parse error: Cannot redefine key '${name(last)}'`,
+          );
+        }
+      }
+    });
+
+    test("does not take a key of another table for one of its own", () => {
+      const keys = prefixes(i => `f${i} = ${i}\n`);
+      for (let size = 1; size <= maxSize; size++) {
+        // `b` holds the same key texts as `a`. That is not an error. The last line is.
+        expect(syntaxError(`[a]\n${keys(size)}[b]\n${keys(size)}[b.f${size - 1}]`).message).toBe(
+          `TOML Parse error: Cannot redefine key 'f${size - 1}' as a table`,
+        );
+      }
+    });
+
+    test("is searched by the table headers and dotted keys that go through it", () => {
+      const keys = prefixes(i => `f${i} = ${i}\n`);
+      const names = Array.from({ length: maxSize }, (_, i) => `f${i}`);
+      const values = Array.from({ length: maxSize }, (_, i) => i);
+      for (let size = 0; size <= maxSize; size++) {
+        // `early` and `dotted` are in `a` before it grows, `late` and `list` are added after.
+        const { a } = TOML.parse(
+          `[a.early]\nkept = 1\n[a]\ndotted.x = 1\n${keys(size)}dotted.y = 2\n"__proto__" = "own"\n` +
+            `[a.late]\n[[a.list]]\n[[a.list]]\n[a.early.deep]\nv = 1\n[a.late.deep]\n`,
+        ) as any;
+        expect(Object.keys(a)).toEqual(["early", "dotted", ...names.slice(0, size), "__proto__", "late", "list"]);
+        expect(Object.values(a).slice(2, 2 + size)).toEqual(values.slice(0, size));
+        expect([a.early, a.dotted, Object.getOwnPropertyDescriptor(a, "__proto__")!.value, a.late, a.list]).toEqual([
+          { kept: 1, deep: { v: 1 } },
+          { x: 1, y: 2 },
+          "own",
+          { deep: {} },
+          [{}, {}],
+        ]);
+      }
+    });
+
+    // The second half of each document goes through every key of the table
+    // again. A key that is not found again is added a second time, and then
+    // the result has lost what the first one held.
+    test("finds each of its keys again", () => {
+      // [a key's text before its number as written, and as the result names it]
+      const kinds = [
+        ["k", "k"],
+        ['"é中𠮷', "é中𠮷"],
+      ];
+      for (let size = 10; size <= maxSize; size += 10) {
+        for (const [written, name] of kinds) {
+          const quote = written === name ? "" : '"';
+          const dotted = numbered(size, written, `${quote}.x = 1\n`) + numbered(size, written, `${quote}.y = 2\n`);
+          expect(JSON.stringify(TOML.parse(dotted))).toBe(
+            `{${numbered(size, `"${name}`, '":{"x":1,"y":2},').slice(0, -1)}}`,
+          );
+          const headers =
+            numbered(size, `[${written}`, `${quote}]\nx = 1\n`) + numbered(size, `[${written}`, `${quote}.y]\n`);
+          expect(JSON.stringify(TOML.parse(headers))).toBe(
+            `{${numbered(size, `"${name}`, '":{"x":1,"y":{}},').slice(0, -1)}}`,
+          );
+        }
+      }
+    });
+
+    // Each table has its own index. `early` is in a table before the table
+    // grows, `late` is added after, and every table holds the same key texts.
+    test("is told apart from a thousand others with the same keys", () => {
+      const tables = isDebug ? 60 : 1000;
+      const keys = numbered(maxSize, "f", " = 0\n");
+      const doc =
+        numbered(tables, "[t", `]\nearly.x = 1\n${keys}late.x = 2\n`) +
+        numbered(tables, "[t", ".early.z]\n") +
+        numbered(tables, "[t", ".late.z]\n");
+      const table = `{"early":{"x":1,"z":{}},${numbered(maxSize, '"f', '":0,')}"late":{"x":2,"z":{}}}`;
+      expect(JSON.stringify(TOML.parse(doc))).toBe(`{${numbered(tables, '"t', `":${table},`).slice(0, -1)}}`);
+    });
+
+    // Each key of a table used to be compared with every key before it, so these documents took minutes. A child parses
+    // them and is killed if it does not finish.
+    test("is parsed in time linear in the number of its keys", async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const numbers = [...Array(${isDebug || isASAN ? 10_000 : 60_000}).keys()];
+           const keys = numbers.join(" = 1\\nk");
+           const documents = [
+             "k" + keys + " = 1\\nk0 = 1",
+             "k" + numbers.join(".x = 1\\nk") + ".x = 1\\nk0.x = 1",
+             "[t" + numbers.join("]\\n[t") + "]\\n[t0]",
+             "a = {k" + numbers.join(" = 1, k") + " = 1, k0 = 1}",
+             "k" + keys + " = 1\\n" + Buffer.alloc(6 * numbers.length, "[[z]]\\n") + "[k0]",
+           ];
+           for (const document of documents) {
+             try {
+               Bun.TOML.parse(document);
+               console.log("parsed");
+             } catch (error) {
+               console.log(error.message);
+             }
+           }`,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+        timeout: 30_000,
+        killSignal: "SIGKILL",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
+        stdout: [
+          "Cannot redefine key 'k0'",
+          "Cannot redefine key 'x'",
+          "Cannot redefine table 't0'",
+          "Cannot redefine key 'k0'",
+          "Cannot redefine key 'k0' as a table",
+        ]
+          .map(message => `TOML Parse error: ${message}\n`)
+          .join(""),
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
   });
 
   test("values survive garbage collection", () => {

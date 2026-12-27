@@ -1383,8 +1383,10 @@ const server = require('node:' + module_).createServer().listen('s.sock', () => 
     socket.on('error', err => console.log('error:', err.code));
     socket.on('close', () => {
       console.log('close');
+      // Not process.exit(): in Node it joins the threads of V8, and one that waits for a collection never ends.
       child.kill();
-      process.exit(0);
+      peer.destroy();
+      server.close();
     });
     socket.write(Buffer.alloc(8 * 1024 * 1024), err => console.log('in flight:', err?.code ?? 'ok'));
     socket.write('x', err => console.log('queued:', err?.code ?? 'ok'));

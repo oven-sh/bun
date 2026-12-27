@@ -67,7 +67,7 @@ fn has_non_awaitable_value_type<'a>(ty: Type<'a>, node: Expr<'a>) -> bool {
         return ty.get_type_arguments().iter().any(|it| contains_non_awaitable_type(it, node));
     }
     // tsgolint uses any type's number index type, and falls back to the type argument only if there isn't one.
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         if let Some(number_index_type) = ty.get_number_index_type() {
             return contains_non_awaitable_type(number_index_type, node);
         }
@@ -101,7 +101,7 @@ impl AwaitThenable {
             return;
         }
         // oxlint points at the awaited expression.
-        let report_span = if cx.language().is_oxlint { argument.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { argument.outer_span() } else { node.span() };
         let keyword = Span::new(node.span().start, node.span().start + "await".len() as u32);
         let labels = |labels: &mut Details| {
             labels.first("This expression is not Promise-like");
@@ -136,7 +136,7 @@ impl AwaitThenable {
             return;
         }
         // In tsgolint a range includes the parentheses.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if let ExprKind::Array(elements) = argument.kind() {
             for element in elements.iter().filter(|element| !element.is_missing()) {
                 if is_always_non_awaitable_type(get_constrained_type_at_location(element), element) {
@@ -170,7 +170,7 @@ impl AwaitThenable {
         // The suggestion breaks the code for a sync iterable of promises, because the loop variable isn't awaited.
         // oxlint points at the iterated expression.
         let head = get_for_statement_head_loc(node);
-        cx.report(if cx.language().is_oxlint { right.outer_span() } else { head }, FOR_AWAIT_OF_NON_ASYNC_ITERABLE)
+        cx.report(if cx.language().is_oxlint() { right.outer_span() } else { head }, FOR_AWAIT_OF_NON_ASYNC_ITERABLE)
             .comments_apply_at(head)
             .labels_with(|labels| {
                 labels.first("This value is not async iterable");

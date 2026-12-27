@@ -24,10 +24,11 @@ impl router::InsertionHandler for RouteScan<'_> {
         _: router::RouteIndex,
         _: router::FileKind,
     ) -> Result<OpaqueFileId, bun_alloc::AllocError> {
-        self.entry_points
-            .get_or_put_entry_point(abs_path, bake::Side::Server)
-            .map(|id| OpaqueFileId::init(id.get()))
-            .map_err(|_| bun_alloc::AllocError)
+        Ok(OpaqueFileId::init(
+            self.entry_points
+                .get_or_put_entry_point(abs_path, bake::Side::Server)
+                .get(),
+        ))
     }
 
     fn on_router_syntax_error(
@@ -56,7 +57,7 @@ impl router::InsertionHandler for RouteScan<'_> {
             BStr::new(
                 bun_paths::Path::relative(
                     &self.entry_points.root,
-                    self.entry_points.files.keys()[other_id.get() as usize].abs_path()
+                    &self.entry_points.files.keys()[other_id.get() as usize].abs_path
                 )
                 .as_bytes()
             )

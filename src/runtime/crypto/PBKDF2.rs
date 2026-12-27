@@ -73,7 +73,6 @@ pub(crate) struct Pbkdf2Job {
 }
 
 /// JS-thread state for [`Pbkdf2Job`]: the user callback, invoked as `(err)` or `(null, buffer)`.
-#[derive(bun_jsc::JsAffine)]
 pub(crate) struct Pbkdf2Js {
     pub callback: Strong,
 }

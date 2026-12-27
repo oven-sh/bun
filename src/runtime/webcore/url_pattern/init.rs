@@ -124,10 +124,7 @@ impl<'t> Init<'t> {
             };
             let value = match (kind, base_url) {
                 (Pathname, Some(base_url)) => r#type.resolve_pathname(value, base_url)?,
-                _ if r#type == InitType::Pattern => {
-                    Text::Borrowed(encoding.without_delimiter(value))
-                }
-                _ => Text::Borrowed(value),
+                _ => Text::Borrowed(encoding.without_delimiter(value)),
             };
             result[kind] = match r#type {
                 InitType::Pattern => value,

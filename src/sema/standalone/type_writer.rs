@@ -101,10 +101,7 @@ impl Checker<'_, '_> {
             self.enclosing_module_specifier = self.module_specifier_of_declaration(file, decl);
         }
         // `node.Parent`
-        let enclosing_declaration = Enclosing {
-            node: self.hir(file).parent(node),
-            ..Enclosing::at_scope(file, scope)
-        };
+        let enclosing_declaration = Enclosing::at_node(file, scope, self.hir(file).parent(node));
         let text = self.type_to_string_for_baseline_with(ty, Some(enclosing_declaration));
         let text = crate::messages::text(&text);
         self.enclosing_module_specifier = None;
@@ -151,7 +148,7 @@ impl Checker<'_, '_> {
                 ExprKind::As { ty, .. } | ExprKind::Satisfies { ty, .. } => {
                     ty.is_some() && hir.is_in_jsdoc(hir[ty].pos)
                 }
-                ExprKind::AsConst(_) => hir.is_js,
+                ExprKind::AsConst(_) => hir.is_js(),
                 _ => false,
             },
             // `GetMeaningFromDeclaration(node.Parent)` lacks `SemanticMeaningValue`. A type alias's

@@ -51,7 +51,7 @@ impl Rule for NoSelfCompare {
         if left.tag() != right.tag() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_same = match left.tag() {
             // oxlint compares the values of literals: `"a" === 'a'`, `1.0 === 1`.
             ExprTag::String if is_oxlint => left.as_string() == right.as_string(),

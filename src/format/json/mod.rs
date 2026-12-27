@@ -16,7 +16,7 @@ mod writer;
 
 pub use sort_package_json::{Plugin as PackageJsonPlugin, SortPackageJson};
 
-use crate::options::{Expand, Flavor, IndentStyle, QuoteProperties, QuoteStyle};
+use crate::options::{Expand, Flavor, IndentStyle, LineEnding, QuoteProperties, QuoteStyle};
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::BOM;
 use crate::{FormatError, FormatOptions};
@@ -131,7 +131,7 @@ struct Config {
     print_width: u32,
     indent_width: u32,
     indent_style: IndentStyle,
-    line_ending: &'static [u8],
+    line_ending: LineEnding,
     bracket_spacing: bool,
     /// `objectWrap: "preserve"`: an object with a line break after its `{` stays broken.
     preserves_wrap: bool,
@@ -160,7 +160,7 @@ impl Config {
             print_width: options.line_width.value(),
             indent_width: options.indent_width.value(),
             indent_style: options.indent_style,
-            line_ending: options.line_ending.resolve(text).as_bytes(),
+            line_ending: options.line_ending.resolve(text),
             bracket_spacing: options.bracket_spacing.value(),
             preserves_wrap: options.expand == Expand::Auto,
             trailing_comma: matches!(parser, Parser::Jsonc | Parser::Json5)
@@ -325,11 +325,7 @@ fn format_normalized(
     crate::ir::document::propagate_expand(root, storage, propagate);
     // `config`'s line ending: the one from the options, or the text's if the options leave it to that.
     let mut printer_options = options.clone();
-    printer_options.line_ending = match config.line_ending {
-        b"\r\n" => crate::options::LineEnding::Crlf,
-        b"\r" => crate::options::LineEnding::Cr,
-        _ => crate::options::LineEnding::Lf,
-    };
+    printer_options.line_ending = config.line_ending;
     let printer_options = crate::ir::printer::PrinterOptions::new(&printer_options, text);
     crate::ir::printer::print(root, storage, text, printer_options, printer, out)
         .map_err(FormatError::from)

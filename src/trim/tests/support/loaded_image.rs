@@ -17,9 +17,12 @@ const LC_SEGMENT_64: u32 = 0x19;
 const LC_UUID: u32 = 0x1b;
 const LC_MAIN: u32 = 0x8000_0028;
 
-const PE_MAX_SECTIONS: usize = 96;
+/// Windows takes 96. Tools that start a program through Detours take no more than this.
+const PE_MAX_SECTIONS: usize = 32;
 const PE_SECTION_BYTES: usize = 40;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
+const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
+const PE_REMOVED_SECTION_NAME: [u8; 8] = *b".trimmed";
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) enum MemoryByte {
@@ -434,6 +437,7 @@ fn check_macho_sections(segment: &MachSegment, commands_end: u64) {
 }
 
 struct PeSection {
+    name: [u8; 8],
     address: u64,
     virtual_bytes: u64,
     raw_bytes: u64,
@@ -443,6 +447,7 @@ struct PeSection {
 
 fn read_pe_section(file: &[u8], offset: usize) -> PeSection {
     PeSection {
+        name: array_at(file, offset),
         virtual_bytes: u64::from(u32_at(file, offset + 8)),
         address: u64::from(u32_at(file, offset + 12)),
         raw_bytes: u64::from(u32_at(file, offset + 16)),
@@ -460,7 +465,7 @@ fn load_pe(file: &[u8]) -> LoadedImage {
     let count = u16_at(file, header + 6) as usize;
     assert!(
         count <= PE_MAX_SECTIONS,
-        "Windows does not load {count} sections"
+        "{count} sections are more than Detours handles"
     );
     let optional = header + 24;
     let table = optional + u16_at(file, header + 20) as usize;
@@ -485,21 +490,45 @@ fn load_pe(file: &[u8]) -> LoadedImage {
         u64::from(u32_at(file, optional + 56)),
     );
     check_pe_raw_data(file, &sections, u64::from(u32_at(file, optional + 36)));
+    for section in &sections {
+        assert!(
+            section.characteristics & IMAGE_SCN_MEM_READ != 0,
+            "section at {:#x} cannot be read",
+            section.address
+        );
+    }
 
     let spans = sections
         .iter()
-        .map(|section| Span {
-            addresses: AddressRange {
-                start: section.address,
-                end: section.address + section.virtual_bytes,
-            },
-            file_bytes: file_bytes_at(
-                file,
-                section.raw_pointer,
-                section.raw_bytes.min(section.virtual_bytes),
-            ),
-            is_accessible: section.characteristics & IMAGE_SCN_MEM_READ != 0,
+        .flat_map(|section| {
+            let end = section.address + section.virtual_bytes;
+            let raw_bytes = section.raw_bytes.min(section.virtual_bytes);
+            let is_writable = section.characteristics & IMAGE_SCN_MEM_WRITE != 0;
+            let is_removed = section.name == PE_REMOVED_SECTION_NAME;
+            let end_of_contents = match is_writable || is_removed {
+                true => end,
+                false => section.address + raw_bytes,
+            };
+            let contents = Span {
+                addresses: AddressRange {
+                    start: section.address,
+                    end: end_of_contents,
+                },
+                file_bytes: file_bytes_at(file, section.raw_pointer, raw_bytes),
+                is_accessible: !is_removed,
+            };
+            // Windows gives zeros where something was removed. Here it is gone, so that a test notices who still needs it.
+            let hole = Span {
+                addresses: AddressRange {
+                    start: end_of_contents,
+                    end,
+                },
+                file_bytes: Vec::new(),
+                is_accessible: false,
+            };
+            [contents, hole]
         })
+        .filter(|span| !span.addresses.is_empty())
         .collect();
     LoadedImage {
         spans,

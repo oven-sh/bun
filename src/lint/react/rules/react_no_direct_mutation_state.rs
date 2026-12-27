@@ -52,11 +52,11 @@ impl Rule for NoDirectMutationState {
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let on = On::new().exprs(&[ExprTag::Assign]).unaries(&UPDATES);
         // For upstream, what counts as a component and what's inside it depends on what comes before.
-        if file.language().is_oxlint { on } else { on.finish() }
+        if file.language().is_oxlint() { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         // upstream treats `this.#state` as `this.state`.
         let is_candidate = (file.mentions("state") || (!is_oxlint && file.mentions("#state")))
             && file.has_exprs([ExprTag::This])
@@ -65,12 +65,12 @@ impl Rule for NoDirectMutationState {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        let Some(left) = e.left().filter(|&left| state_of(left, is_oxlint).is_some() && !e.is_assignment_target())
+        let tool = cx.language().tool();
+        let Some(left) = e.left().filter(|&left| state_of(left, tool).is_some() && !e.is_assignment_target())
         else {
             return;
         };
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             cx.state.mutations.push(e);
         } else if !should_ignore_component(e, cx) {
             cx.report(left, OXLINT);
@@ -78,11 +78,11 @@ impl Rule for NoDirectMutationState {
     }
 
     fn unary<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
-        if e.operand().and_then(|it| state_of(it, is_oxlint)).is_none() {
+        let tool = cx.language().tool();
+        if e.operand().and_then(|it| state_of(it, tool)).is_none() {
             return;
         }
-        if !is_oxlint {
+        if tool == Tool::Eslint {
             cx.state.mutations.push(e);
         } else if !should_ignore_component(e, cx) {
             cx.report(e, OXLINT);
@@ -98,8 +98,8 @@ impl Rule for NoDirectMutationState {
 }
 
 /// Returns the `this.state` that the assignment target `target` is or is part of.
-fn state_of(target: Expr<'_>, is_oxlint: bool) -> Option<Expr<'_>> {
-    if is_oxlint {
+fn state_of(target: Expr<'_>, tool: Tool) -> Option<Expr<'_>> {
+    if tool == Tool::Oxlint {
         return get_outer_member_expression(target).filter(|&it| is_state_member_expression(it));
     }
     // upstream's `getOuterMemberExpression`, where `(a?.b)` is wrapped in a `ChainExpression`.
@@ -178,7 +178,7 @@ fn walk<'a>(mutations: &[Expr<'a>], with_calls: bool, cx: &Cx<'a, NoDirectMutati
         // For an assignment it's `node.left.object`, for an update the `this.state`.
         let mutation = match e.left() {
             Some(left) => left.object(),
-            None => e.operand().and_then(|it| state_of(it, cx.language().is_oxlint)),
+            None => e.operand().and_then(|it| state_of(it, cx.language().tool())),
         };
         let next = lists.len();
         let list = component.mutations.unwrap_or(next);

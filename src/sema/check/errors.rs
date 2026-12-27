@@ -14,13 +14,14 @@ use super::sink::{MAX_SERIALIZATION_LEVEL, NO_DIRECTIVE, held};
 use super::*;
 use crate::bind::{
     ClassOwner, Decl, Flow, FlowId, FlowTarget, FnOwner, MemberOwner, Parent, PatParent, ScopeId,
-    ScopeKind,
+    ScopeKind, SymbolId,
 };
 use crate::content_mapper::Fidelity;
 use crate::program::SymbolTable;
 use crate::util::{PositionSet, SharedSort};
 use bun_core::current_work;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 
 /// The finalized diagnostics that `check_file` passes to `Program::finish_file`. Diagnostics reported inside a query
 /// are in their file's buffer instead.
@@ -124,9 +125,22 @@ impl Program<'_> {
         self.files_reporting_once.lock().drain().collect()
     }
 
-    /// The file and a hash of each circularity error that a committed task has met, even if it isn't reported. In no order.
-    pub fn take_cycles_met(&self) -> Vec<(FileId, u64)> {
-        std::mem::take(&mut *self.cycles_met.lock())
+    /// For each of `variances_of_cycles`: its file, and hashes of its name and of its variances. In no order.
+    pub fn take_variances_of_cycles(&self) -> Vec<(FileId, [u64; 2])> {
+        let all = std::mem::take(&mut *self.variances_of_cycles.lock());
+        let serial = self.serial_variances.lock();
+        let hashes = |(sym, name): (Sym, u64)| {
+            Some((sym.file, [name, crate::util::fx_hash(serial.get(&sym)?)]))
+        };
+        all.into_iter().filter_map(hashes).collect()
+    }
+
+    /// Those of the tasks that have committed. Sorted, and distinct.
+    pub fn take_encounters(&self) -> Vec<Encounter> {
+        let mut all = std::mem::take(&mut *self.encounters.lock());
+        all.shared_sort_unstable();
+        all.dedup();
+        all
     }
 
     /// Call when a task commits. The first file in program order that got to a name decides.
@@ -154,27 +168,11 @@ impl Program<'_> {
         }
     }
 
-    /// Call before the first task. `orders`: every file is checked in full, in the order of `Files::rank_of_file`, by
-    /// this program alone. Then its tasks order the clones of a type parameter as tsgo creates them, see
-    /// `Checker::place_created`. Otherwise by what they are, which needs no file to be checked.
+    /// Call before the first task. `orders`: every file is checked in full. Then its messages order the clones of a type
+    /// parameter as tsgo does, see `Checker::members_as_met`.
     pub fn order_clones_as_created(&self, orders: bool) {
         let ordering = std::sync::atomic::Ordering::Relaxed;
         self.orders_clones_as_created.store(orders, ordering);
-    }
-
-    /// Adds the places that a task has noted for cloned type parameters, with the commit that follows a file.
-    pub(super) fn note_clones_created(&self, clones: &mut FxHashMap<TypeId, (PlaceInCheck, bool)>) {
-        if clones.is_empty() {
-            return;
-        }
-        let mut created = self.clones_created.lock();
-        for (clone, (place, _)) in clones.drain() {
-            // Only the task that created it has a task-local one.
-            if !clone.is_local() {
-                let first = created.entry(clone).or_insert(place);
-                *first = place.min(*first);
-            }
-        }
     }
 
     /// Retracts what the check of a file reported for imports that the check of an earlier file has marked as referenced, and
@@ -212,13 +210,12 @@ impl Program<'_> {
             };
             out.extend(self.take_buffer(file).into_iter().filter(is_checked));
             // The check of a file in between may have reported it before the first one committed.
-            let met = self.errors_met_by_earlier_files.lock();
-            if !met.is_empty() {
+            if out.iter().any(|d| d.is_dropped_by_first) {
+                let met = self.errors_met_by_earlier_files.lock();
                 out.retain(|d| {
                     !d.is_dropped_by_first || !met.get(&(file, d.start)).is_some_and(|it| it.1)
                 });
             }
-            drop(met);
             if !checked.unused_private_members.is_empty() {
                 let referenced = self.properties_referenced_before.lock();
                 let mut unused = checked.unused_private_members;
@@ -266,7 +263,7 @@ impl Program<'_> {
                     ..Reported::external(file, d)
                 }));
                 // `filterAndSortDiagnostics`: generated code that nobody wrote isn't reported as unused.
-                if let Some(span_map) = &mapped.span_map {
+                if let Some(span_map) = mapped.transform.span_map() {
                     out.retain(|d| {
                         d.is_external
                             || !reports_unnecessary(d.code)
@@ -428,9 +425,9 @@ impl Checker<'_, '_> {
     /// Begins a visit of `file` that only calls `infer_ahead`, while another task checks that file.
     pub fn begin_ahead_of(&mut self, file: FileId) {
         self.begin_stack_of_file();
-        self.begin_visit(file);
         self.is_ahead = true;
-        self.set_first_in_order(false, false);
+        self.begin_visit(file);
+        self.set_precedence(Precedence::Behind);
         self.set_first_in_round(false);
         self.wait_for_evaluations(true);
     }
@@ -438,12 +435,14 @@ impl Checker<'_, '_> {
     fn begin_visit(&mut self, file: FileId) {
         self.references_of_declared_aliases.clear();
         self.member_types_asked.clear();
+        self.known_inferences.clear();
         self.iterations_asked.clear();
         self.generators_compared.clear();
         self.has_ordered_member_types = false;
+        self.declarations_that_escape = None;
         if let Some(previous) = self.task.file
             && previous != file
-            && self.files().module(previous).is_leaf
+            && self.files().module(previous).is_leaf()
         {
             self.forget_nodes_of_leaf(previous);
         }
@@ -452,9 +451,18 @@ impl Checker<'_, '_> {
         }
         self.recent_symbol_types.begin_visit();
         self.task
-            .begin_file(file, !self.files().module(file).is_leaf);
-        self.note_visited_trees(file);
-        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+            .begin_file(file, !self.files().module(file).is_leaf());
+        // From here on the task counts as a reader of the file's trees.
+        self.look_up_trees(file);
+        self.literals_passed_over.clear();
+        self.accepted_decorators.clear();
+        let is_leaf = self.files().module(file).is_leaf();
+        let is_private =
+            !self.is_ahead && !self.is_asked_in_any_order() && self.files().exposes_nothing(file);
+        self.visited_file_without_exports = is_private.then_some(file);
+        self.task.own.notes_every_creation = is_private && !is_leaf;
+        // `is_created_after_in_file` can't order a bound type and a published one.
+        if self.keeps_bodies_private && !is_leaf && !is_private {
             let trees = self.module_trees(file);
             self.task.own.add_private_bodies(file, trees);
         }
@@ -463,24 +471,27 @@ impl Checker<'_, '_> {
         self.forget_unwound();
         self.side_effect_free.get_mut().clear();
         self.task.work_trap.set(WORK_TRAP_DISARMED);
-        self.limits_in_earlier_files += self.limits + self.instantiation_limit_hits;
+        self.limits_in_earlier_files += self.limits;
         self.limits = 0;
         // tsgo never resets it. Once a module body gets 2563, each of its checkers stops reporting anything that needs
         // a reference's type in all later files.
         self.flow_analysis_disabled.clear();
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
-        self.instantiation_limit_hits = 0;
-        self.skipped_instantiations.clear();
-        self.instantiations_up_to_a_limit.clear();
-        self.mapped_constraints_up_to_a_limit.clear();
+        // What tsgo has stored at a limit stays, so a later file doesn't get to that limit again.
+        if self.instantiation_limit_hits == 0 {
+            self.skipped_instantiations.clear();
+        }
+        (self.instantiations_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        (self.mapped_constraints_up_to_a_limit).retain(|_, &mut (under, ..)| under == 0);
+        // These point into `provisional_shapes`.
         self.members_up_to_a_limit.clear();
-        self.property_types_up_to_a_limit.clear();
         self.relations_cut_short.clear();
         self.variances_cut_short.clear();
         self.generic_mapped_types_cut_short.clear();
         self.deferred_diagnostics.clear();
         self.signatures_resolved_by_walk = 0;
+        self.clones_created.clear();
         self.function_types_resolved_by_walk.clear();
         self.node_check_flags.clear();
         self.never_checked.borrow_mut().clear();
@@ -525,7 +536,7 @@ impl Checker<'_, '_> {
         if let Some(mapped) = self.files().module(file).content_mapped {
             let external = mapped.diagnostics.iter();
             let external = external.map(|d| Reported::external(file, d));
-            let failure = mapped.error.iter();
+            let failure = mapped.transform.error().into_iter();
             let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
             self.reported.extend(external.chain(failure));
         }
@@ -738,6 +749,72 @@ impl Checker<'_, '_> {
                 .lock()
                 .extend([current, file]);
         }
+    }
+
+    /// The checker keeps or uses the type of `e`, which was computed from what a loop in progress had so far. Which type that
+    /// is depends on where the walk of the loop started, so the first check in program order that gets there decides. If that
+    /// isn't the check of `file`, an incremental check has to check the two together.
+    #[cold]
+    pub(super) fn note_type_of_unfinished_loop(&mut self, file: FileId, e: ExprId) {
+        if self.is_behind_return_type(file, e) || self.discard_if_ahead() {
+            return;
+        }
+        let other = self.task.file.filter(|&current| current != file);
+        self.task.discard_unless_first(|| other.is_none());
+        if let Some(other) = other
+            && !self.task.was_discarded()
+        {
+            self.p.files_that_share_errors.lock().extend([other, file]);
+        }
+    }
+
+    /// True if `e` is in the body of a function with a return type annotation. Only the check of `file` itself asks for types
+    /// there: the others read the annotation. They can ask about the default of a parameter, which is in front of it.
+    fn is_behind_return_type(&mut self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut function = self.enclosing_fn_of_expr(file, e);
+        while let Some(f) = function {
+            if (hir[f].ret.some()).is_some_and(|ret| hir[ret].pos < hir[e].pos)
+                && (!hir.is_js() || self.is_in_body_that_declares_nothing(file, f, hir[e].pos))
+            {
+                return true;
+            }
+            function = bound.fns[f.idx()].enclosing.some();
+        }
+        false
+    }
+
+    /// True if `pos` is in the block of `func`, in the JavaScript file that's being checked, and no type that can be named outside
+    /// the block comes from it.
+    fn is_in_body_that_declares_nothing(&mut self, file: FileId, func: FnId, pos: u32) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let FnBody::Block(body) = hir[func].body else {
+            return false;
+        };
+        let (Some(first), Some(last)) = (hir.ids(body).next(), hir.ids(body).next_back()) else {
+            return false;
+        };
+        let body = hir[first].loc.pos..hir[last].loc.end;
+        if !body.contains(&pos)
+            || !self.keeps_bodies_private
+            || self.task.file != Some(file)
+            || bound.has_signature_that_names_a_local
+            // Control flow analysis enters a constructor or an immediately invoked function from outside.
+            || bound.exit_of(func).is_some()
+        {
+            return false;
+        }
+        let declarations = (self.declarations_that_escape)
+            .get_or_insert_with(|| declarations_that_escape(hir, bound));
+        let rest = &declarations[declarations.partition_point(|it| it.0 < body.start)..];
+        let (p, task) = (self.p, &self.task);
+        (rest.iter().take_while(|it| it.0 < body.end)).all(|&(_, symbol)| {
+            // An object type, like that of a function, can have parts that are resolved later.
+            symbol.is_some()
+                && (p.symbol_types.get(task, &p.files.sym(file, symbol))).is_some_and(|ty| {
+                    [TypeId::NUMBER, TypeId::STRING, TypeId::BOOLEAN].contains(&ty)
+                })
+        })
     }
 
     /// The first file that asks whether a disputed module has a default decides for the rest. An incremental check has to check
@@ -1021,16 +1098,15 @@ impl Checker<'_, '_> {
                     mode: ResolutionMode::None,
                 };
                 let site = SpecifierSite {
-                    is_emittable: true,
+                    usage: SpecifierUsage::Emittable,
                     is_ambient,
                     import_call_options: hir.ids(args).nth(1),
-                    ..Default::default()
                 };
                 self.resolve_external_module(file, specifier_use, site);
             }
         }
         // `checkCallExpression`: the same for `require(path)` in JavaScript.
-        if hir.is_js && reports_computed_specifiers {
+        if hir.is_js() && reports_computed_specifiers {
             for &call in index.of(ExprTag::Call) {
                 let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
                 if is_computed
@@ -1046,7 +1122,7 @@ impl Checker<'_, '_> {
         // `checkAliasSymbol` for the names that `const a = require("m")` declares, and
         // `resolveExternalModuleTypeByLiteral` for every other `require("m")`. JavaScript only. Both report at the
         // string.
-        if hir.is_js {
+        if hir.is_js() {
             let bound = self.bound(file);
             let is_identifier = |pat: PatId| matches!(hir[pat].kind, PatKind::Ident(_));
             for &call in index.of(ExprTag::Call) {
@@ -1162,7 +1238,6 @@ impl Checker<'_, '_> {
             usage,
             ..
         } = member;
-        let target = files.module_value(module);
         // This applies in a binding pattern too: `symbolFromModule == nil && nameText == InternalSymbolNameDefault`.
         if name == known::default {
             if self.module_has_default(usage, module) {
@@ -1170,7 +1245,10 @@ impl Checker<'_, '_> {
             }
             match decl {
                 Decl::ImportDefault(i) => self.report_non_default_export(file, i, module),
-                _ => self.error_no_module_member_symbol(module, target, member.node, name, start),
+                _ => {
+                    let target = files.module_value(module);
+                    self.error_no_module_member_symbol(module, target, member.node, name, start)
+                }
             }
         } else if !matches!(decl, Decl::Require(_))
             && files.is_only_importable_as_default(usage, module)
@@ -1181,6 +1259,7 @@ impl Checker<'_, '_> {
         } else if files.alias_links(sym).immediate_target.is_none()
             && self.symbol_from_variable(sym).is_none()
         {
+            let target = files.module_value(module);
             self.error_no_module_member_symbol(module, target, member.node, name, start);
         }
     }
@@ -1228,7 +1307,7 @@ impl Checker<'_, '_> {
         // A leaf's HIR is freed after its task.
         if files.options.no_check
             || matches!(decl, Decl::ImportDefault(_))
-            || self.task.file != Some(file) && files.module(file).is_leaf
+            || self.task.file != Some(file) && files.module(file).is_leaf()
             || self.aliases_without_module_member.contains(&alias)
         {
             return None;
@@ -1464,7 +1543,7 @@ impl Checker<'_, '_> {
             2305
         } else if self.module_options(from).module >= crate::resolve::ModuleKind::Es2015 {
             2595
-        } else if self.hir(from).is_js {
+        } else if self.hir(from).is_js() {
             2597
         } else {
             2616
@@ -1906,8 +1985,12 @@ impl Checker<'_, '_> {
             self.note_error_in(file);
             // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
             if hir.is_in_with(hir[e].pos) {
+                self.note_effect_on_errors_of(file);
+                self.note_encounter((file, hir[e].pos, hir[e].end), 0);
                 (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
             }
+        } else if self.serialization_level >= MAX_SERIALIZATION_LEVEL {
+            self.note_encounter((file, hir[e].pos, hir[e].end), 0);
         }
         self.unresolved_identifiers.push((file, e, name));
         // Inside two messages, the errors of the aliases would be discarded.
@@ -2190,7 +2273,7 @@ impl Checker<'_, '_> {
                 let importer = files.module(other);
                 let may_resolve = match other == file {
                     true => !is_only_alias(),
-                    false => !importer.is_leaf,
+                    false => !importer.is_leaf(),
                 };
                 may_resolve
                     && (importer.imports.iter()).any(|(&(spec, mode), &target)| {
@@ -2302,7 +2385,7 @@ impl Checker<'_, '_> {
     /// The classes whose types `checkAndReportErrorForMissingPrefix` gets for the identifier `e`.
     fn classes_around_this(&self, file: FileId, e: ExprId) -> Vec<Sym> {
         let hir = self.hir(file);
-        let mut at = hir.get_this_container(hir.node(e), false, false);
+        let mut at = hir.get_this_container(hir.node(e));
         let mut classes = Vec::new();
         while hir.parent(at).is_some() {
             at = hir.parent(at);
@@ -2427,7 +2510,7 @@ impl Checker<'_, '_> {
     #[cold]
     fn reports_identifier_of_later_file(&self, visited: FileId, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
-        hir.is_js
+        hir.is_js()
             && self.is_checked_no_later_than(visited, file)
             && self.unchecked_jsdoc_types(file).contain(hir[e].pos)
             && !self.was_discarded_by_earlier_file((file, hir[e].pos))
@@ -2477,7 +2560,7 @@ impl Checker<'_, '_> {
         if hir.is_in_type_query(location) {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut is_in_class = false;
         let mut at = container;
         while hir.parent(at).is_some() {
@@ -2977,7 +3060,7 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut at = container;
         while hir.parent(at).is_some() {
             if let Some(class) = hir.class_of(hir.parent(at)).some() {
@@ -3484,7 +3567,7 @@ fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, 
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
     Some((
-        !files.module(file).is_lib,
+        !files.module(file).is_lib(),
         files.index_in_program(file),
         pos,
     ))
@@ -3633,6 +3716,46 @@ impl Checker<'_, '_> {
             }
         })
     }
+}
+
+/// The sorted positions of what another file may evaluate in a JavaScript file, whichever function it's in. See `PrivateBodies`.
+///
+/// An assignment comes with its symbol if a constructor has given that a literal before. Unless the constructor takes it back, the
+/// type comes from there alone, which is certain once it's resolved.
+fn declarations_that_escape(hir: &hir::File, bound: &crate::bind::Bound) -> Vec<(u32, SymbolId)> {
+    let exceptions = crate::types::PrivateBodies::exceptions(hir);
+    let mut found: Vec<_> = exceptions.map(|pos| (pos, SymbolId::NONE)).collect();
+    for symbol in (0..bound.symbols.len() as u32).map(SymbolId) {
+        let mut initialized = SymbolId::NONE;
+        for &decl in bound.symbol(symbol).decls {
+            let (Decl::ModuleExports(e)
+            | Decl::ExportsProperty(e)
+            | Decl::Expando(e)
+            | Decl::ThisProperty(e)) = decl
+            else {
+                continue;
+            };
+            found.push((hir[e].pos, initialized));
+            // Assignments with computed names share a symbol until they are bound late.
+            if let (Decl::ThisProperty(_), ExprKind::Assign { target, value, .. }) =
+                (decl, hir[e].kind)
+                && let ExprKind::Dot { .. } = hir[target].kind
+            {
+                // `getWidenedTypeForAssignmentDeclaration` stops at the first one with an annotation.
+                if hir.jsdoc_type(JsDocTypeOwner::Assign(e)).is_some() {
+                    break;
+                }
+                if let ExprKind::Number(_) | ExprKind::String(_) | ExprKind::True | ExprKind::False =
+                    hir[value].kind
+                    && hir.kind(hir.get_this_container(hir.node(e))) == Kind::Constructor
+                {
+                    initialized = symbol;
+                }
+            }
+        }
+    }
+    found.sort_by_u32(|it| it.0);
+    found
 }
 
 /// The lookup of `resolve_aliases_in_reach`.

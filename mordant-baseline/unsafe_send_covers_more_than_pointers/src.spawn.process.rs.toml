@@ -1,0 +1,2 @@
+[bun_spawn]
+"unsafe_send_covers_more_than_pointers:src/spawn/process.rs" = 1

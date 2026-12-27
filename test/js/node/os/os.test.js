@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { realpathSync } from "fs";
+import { readFileSync, realpathSync } from "fs";
 import { bunEnv, bunExe, bunRun, compileFixture, isGlibc, isWindows, tempDir } from "harness";
 import { isIPv4, isIPv6 } from "node:net";
 import * as os from "node:os";
@@ -141,20 +141,36 @@ it("version", () => {
   }
 });
 
-it("userInfo", () => {
+it("userInfo", async () => {
   const info = os.userInfo();
 
-  if (process.platform !== "win32") {
-    expect(info.username).toBe(process.env.USER);
-    expect(info.shell).toBe(process.env.SHELL || "unknown");
-    expect(info.uid >= 0).toBe(true);
-    expect(info.gid >= 0).toBe(true);
-  } else {
+  if (process.platform === "win32") {
     expect(info.username).toBe(process.env.USERNAME);
     expect(info.shell).toBe(null);
     expect(info.uid).toBe(-1);
     expect(info.gid).toBe(-1);
+    return;
   }
+  const entries = readFileSync("/etc/passwd", "utf8")
+    .split("\n")
+    .map(line => line.split(":"));
+  const entry = entries.find(([, , uid]) => uid === String(process.geteuid()));
+  if (entry) {
+    const [username, , uid, gid, , homedir, shell] = entry;
+    expect(info).toEqual({ username, uid: Number(uid), gid: Number(gid), homedir, shell });
+  }
+  expect(info.username).toBeString();
+  expect(info.uid).toBe(process.geteuid());
+
+  // The environment can't change what the passwd file says.
+  const env = { ...bunEnv, HOME: "/elsewhere", USER: "somebody", SHELL: "/bin/other" };
+  const script = "const os = require('os'); console.log(JSON.stringify([os.homedir(), os.userInfo()]))";
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+  const [homedir, seen] = JSON.parse(stdout);
+  expect(homedir).toBe("/elsewhere");
+  if (entry) expect(seen).toEqual(info);
 });
 
 it("cpus", () => {

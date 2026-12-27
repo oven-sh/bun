@@ -25,7 +25,7 @@
 //   ──────────── ─────────────────────────────────────────────────────────────────
 //   lazy         (&JSGlobalObject) -> JsResult<JSValue>|JSValue
 //                  → host_fn::to_js_host_call(g, || path::name(g))
-//   generic      (T0, T1, …) -> R   where Tn ∈ {&X, &mut X, *T, scalar}
+//   generic      (T0, T1, …) -> R   where Tn ∈ {&X, &mut X, &[X], &mut [X], *T, scalar}
 //                  → unsafe extern "C" fn(<ptr-ified Tn>) -> R { path::name(<deref>) }
 //
 // Anything that doesn't fit `generic` (lifetimes, generics, `impl Trait`)
@@ -98,7 +98,7 @@ interface Param {
   cTy: string;
   /** expression to pass into the impl from the thunk param `name` */
   callExpr: string;
-  /** `&[T]` param: the C signature carries a trailing `name_len: usize` */
+  /** slice param: the C signature carries a trailing `name_len: usize` */
   extraLen?: boolean;
 }
 
@@ -122,21 +122,21 @@ const fnHeadRe = /^\s*pub(?:\([^)]*\))?\s+(unsafe\s+)?fn\s+([A-Za-z_][A-Za-z0-9_
 
 function ptrify(ty: string): { cTy: string; deref: (n: string) => string; extraLen?: boolean } {
   ty = ty.trim();
-  // `&[T]` — C passes `(const T* name, size_t name_len)`; the thunk rebuilds
+  // `&[T]`, `&mut [T]` — C passes `(T* name, size_t name_len)`; the thunk rebuilds
   // the slice (null/0 → empty).
-  const slice = /^&\s*\[\s*([^;]+?)\s*\]$/.exec(ty);
+  const slice = /^&\s*(mut\s+)?\[\s*([^;]+?)\s*\]$/.exec(ty);
   if (slice) {
-    const elem = slice[1].trim();
+    const [, mut, elem] = slice;
     return {
-      cTy: `*const ${elem}`,
+      cTy: `*${mut ? "mut" : "const"} ${elem}`,
       extraLen: true,
       deref: n =>
-        `{\n        // SAFETY: C++ caller passes \`${n}_len\` live elements at \`${n}\` (or 0).\n        unsafe { ::bun_core::ffi::slice(${n}, ${n}_len) }\n    }`,
+        `{\n        // SAFETY: C++ caller passes \`${n}_len\` live elements at \`${n}\` (or 0)${mut ? ", which no other argument overlaps" : ""}.\n        unsafe { ::bun_core::ffi::slice${mut ? "_mut" : ""}(${n}, ${n}_len) }\n    }`,
     };
   }
-  // Other slice shapes (`&mut [T]`, `&'a [T]`) and `&str` are NOT FFI-safe; reject.
+  // Other slice shapes (`&'a [T]`) and `&str` are NOT FFI-safe; reject.
   if (/^&[^\[]*\[/.test(ty) || /^&\s*str\b/.test(ty)) {
-    throw new Error(`slice/str param \`${ty}\` is not FFI-safe; use \`&[T]\` (const) or (ptr, len)`);
+    throw new Error(`slice/str param \`${ty}\` is not FFI-safe; use \`&[T]\`, \`&mut [T]\` or (ptr, len)`);
   }
   const refPtr = /^(?:(?:::)?bun_ptr::)?RefPtr\s*<\s*(.+)\s*>$/.exec(ty);
   if (!refPtr && /\bRefPtr\b/.test(ty)) throw new Error(`\`${ty}\`: take a plain \`RefPtr<T>\` by value`);

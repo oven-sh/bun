@@ -71,6 +71,10 @@ impl<T: AnyRefCounted> RefPtrCellExt<T> for Cell<Option<RefPtr<T>>> {
 pub trait VecCellExt<T> {
     fn len(&self) -> usize;
 
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     fn capacity(&self) -> usize;
 
     fn extend_from_slice(&self, values: &[T])
@@ -144,7 +148,7 @@ mod tests {
     #[test]
     fn vec_changes_in_place() {
         let cell = Cell::new(Vec::new());
-        assert_eq!(cell.len(), 0);
+        assert!(cell.is_empty());
         cell.extend_from_slice(&[1u8]);
         cell.extend_from_slice(&[2, 3]);
         assert_eq!(cell.len(), 3);
@@ -156,7 +160,7 @@ mod tests {
     fn clear_keeps_the_capacity() {
         let cell = Cell::new(vec![1u8, 2, 3]);
         cell.clear();
-        assert_eq!(cell.len(), 0);
+        assert!(cell.is_empty());
         assert!(cell.capacity() >= 3);
     }
 }

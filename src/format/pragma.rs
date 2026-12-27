@@ -8,7 +8,7 @@
 //! This is a port of `language-js/pragma.js` and the `jest-docblock` functions it calls, which are
 //! built from regular expressions. Each function here quotes the expression it implements.
 
-use crate::options::FormatOptions;
+use crate::options::{FormatOptions, LineEnding};
 use bun_core::strings;
 use std::borrow::Cow;
 
@@ -90,11 +90,8 @@ pub fn insert_pragma(text: &[u8], out: &mut Vec<u8>) {
     // Prettier normalizes every line break to `\n` and restores the file's style when it prints.
     // The inserted lines use the file's own line break so that line-ending detection still gets the
     // same answer.
-    let line_break: &[u8] = match strings::index_of_char_usize(text, b'\r') {
-        Some(at) if text.get(at + 1) == Some(&b'\n') => b"\r\n",
-        Some(_) => b"\r",
-        None => b"\n",
-    };
+    let line_ending = LineEnding::Auto.resolve(text);
+    let line_break = line_ending.as_bytes();
 
     out.extend_from_slice(parts.byte_order_mark);
     if !parts.shebang.is_empty() {
@@ -107,10 +104,10 @@ pub fn insert_pragma(text: &[u8], out: &mut Vec<u8>) {
         }
         out.extend_from_slice(line);
     }
-    match (line_break, parts.rest) {
+    match parts.rest {
         // This `\r` and the `\n` after it would merge into one line break.
-        (b"\r", [b'\n', ..]) => out.push(b'\n'),
-        (_, [b'\n' | b'\r', ..]) => out.extend_from_slice(line_break),
+        [b'\n', ..] if line_ending == LineEnding::Cr => out.push(b'\n'),
+        [b'\n' | b'\r', ..] => out.extend_from_slice(line_break),
         _ => out.extend([line_break, line_break].concat()),
     }
     out.extend_from_slice(parts.rest);

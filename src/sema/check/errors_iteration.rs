@@ -19,6 +19,15 @@ use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Parent, PatParent};
 
+/// What `contextual_param_type_at_check` finds.
+#[derive(Clone, Copy)]
+pub(super) enum ContextualParamType {
+    None,
+    AsChecked(TypeId),
+    /// Another task checked the function, so the type is read from the instantiated signature, the only one stored.
+    Instantiated(TypeId),
+}
+
 impl Checker<'_, '_> {
     /// `checkRightHandSideOfForOf`
     pub(super) fn check_right_hand_side_of_for_of(
@@ -608,29 +617,33 @@ impl Checker<'_, '_> {
 
     /// `getContextuallyTypedParameterType` for parameter `index` of `func`, as requested by
     /// `checkVariableLikeDeclaration`. `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` checks the parameters
-    /// while `getContextualSignature` still returns the signature that the inference context then instantiates. The
-    /// flag is false if another task checked the function. In that case only the instantiated signature is stored, and
-    /// the type is read from that one.
+    /// while `getContextualSignature` still returns the signature that the inference context then instantiates.
     pub(super) fn contextual_param_type_at_check(
         &mut self,
         file: FileId,
         func: FnId,
         index: usize,
-    ) -> (Option<TypeId>, bool) {
-        let assigned = self.contextual_param_type(file, func, index);
-        if assigned.is_none() || self.iife_param_type(file, func, index).is_some() {
-            return (assigned, true);
+    ) -> ContextualParamType {
+        let Some(assigned) = self.contextual_param_type(file, func, index) else {
+            return ContextualParamType::None;
+        };
+        if self.iife_param_type(file, func, index).is_some() {
+            return ContextualParamType::AsChecked(assigned);
         }
         let mut noted = self.contextual_signatures_at_check.iter();
         if let Some(sig) = noted.rfind(|it| it.0 == (file, func)).map(|it| it.1) {
-            return (self.contextual_param_type_in(file, func, index, sig), true);
+            let ty = self.contextual_param_type_in(file, func, index, sig);
+            return ty.map_or(ContextualParamType::None, ContextualParamType::AsChecked);
         }
         let sig = self.assigned_contextual_signature(file, func);
         let is_as_declared = sig.is_some_and(|sig| {
             matches!(*self.types().sig(sig), SigData::Decl { mapper, .. }
                 if !self.is_instantiating(mapper))
         });
-        (assigned, is_as_declared)
+        match is_as_declared {
+            true => ContextualParamType::AsChecked(assigned),
+            false => ContextualParamType::Instantiated(assigned),
+        }
     }
 
     /// `checkVariableLikeDeclaration`, "For a binding pattern, validate the initializer and exit", where
@@ -680,11 +693,11 @@ impl Checker<'_, '_> {
                 .param_type_of_full_signature(file, func, index)
                 .is_none()
             {
-                let (ty, is_known) = self.contextual_param_type_at_check(file, func, index);
-                if !is_known {
-                    return;
-                }
-                contextually_typed = ty;
+                contextually_typed = match self.contextual_param_type_at_check(file, func, index) {
+                    ContextualParamType::None => None,
+                    ContextualParamType::AsChecked(ty) => Some(ty),
+                    ContextualParamType::Instantiated(_) => return,
+                };
             }
             if hir[q].flags.contains(Flags::OPTIONAL) {
                 contextually_typed = contextually_typed.map(|ty| self.optional(ty));

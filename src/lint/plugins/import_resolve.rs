@@ -3,7 +3,7 @@
 
 use crate::import_settings::is_package_or_file_in_it;
 use bun_core::strings;
-use bun_lint::modules::{Lookup, Modules};
+use bun_lint::modules::{Lookup, ModuleSystem, Modules};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use bun_lint::utils::node::is_builtin_module;
@@ -195,7 +195,7 @@ impl<'s> Resolvers<'s> {
         modules: &dyn Modules,
         from: &[u8],
         specifier: &[u8],
-        is_require: bool,
+        module_system: ModuleSystem,
     ) -> Resolved {
         if self.is_core_module(specifier) {
             return Resolved::Builtin;
@@ -221,17 +221,22 @@ impl<'s> Resolvers<'s> {
                 paths::ancestors(paths::dirname(&from)).find_map(|directory| {
                     let packages = paths::join(directory, b"node_modules");
                     let candidate = paths::join_normalized(&packages, specifier);
-                    modules.resolve_file(&from, &candidate, is_require, lookup)
+                    modules.resolve_file(&from, &candidate, module_system, lookup)
                 })
             }
-            lookup => modules.resolve_file(&from, specifier, is_require, lookup),
+            lookup => modules.resolve_file(&from, specifier, module_system, lookup),
         });
         found.map_or(Resolved::Nothing, Resolved::File)
     }
 
-    pub(crate) fn resolve(&self, file: &File, specifier: &[u8], is_require: bool) -> Resolved {
+    pub(crate) fn resolve(
+        &self,
+        file: &File,
+        specifier: &[u8],
+        module_system: ModuleSystem,
+    ) -> Resolved {
         match file.modules() {
-            Some(modules) => self.resolve_from(modules, file.path(), specifier, is_require),
+            Some(modules) => self.resolve_from(modules, file.path(), specifier, module_system),
             None => Resolved::Nothing,
         }
     }

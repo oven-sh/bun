@@ -26,11 +26,13 @@ pub struct Stream {
 
 /// Decided by the producer before the request is queued; the HTTP thread only prints it.
 #[derive(Clone, Copy, Default)]
-pub struct StreamFraming {
-    /// `Some`: `Content-Length` framing, the buffer gets exactly this many raw bytes.
-    pub content_length: Option<u64>,
+pub enum StreamFraming {
+    #[default]
+    Chunked,
     /// Caller value (in the client's `header_buf`) to send instead of plain `chunked`.
-    pub transfer_encoding: Option<StringPointer>,
+    TransferEncoding(StringPointer),
+    /// The buffer gets exactly this many raw bytes.
+    ContentLength(u64),
 }
 
 pub struct InvalidFramingHeader<'a> {
@@ -51,10 +53,7 @@ impl StreamFraming {
             })
             .transpose()?;
         let Some(transfer_encoding) = headers.get_pointer(b"transfer-encoding") else {
-            return Ok(StreamFraming {
-                content_length,
-                transfer_encoding: None,
-            });
+            return Ok(content_length.map_or(Self::Chunked, Self::ContentLength));
         };
         let value = headers.as_str(transfer_encoding);
         let mut coding = Encoding::Identity;
@@ -64,19 +63,21 @@ impl StreamFraming {
                 value,
             });
         }
-        Ok(StreamFraming {
-            content_length: None,
-            transfer_encoding: Some(transfer_encoding),
-        })
+        Ok(Self::TransferEncoding(transfer_encoding))
     }
 
     /// An upgrade request's stream is the tunnel, not a body: nothing is validated.
     pub fn for_upgrade(headers: &Headers) -> StreamFraming {
-        StreamFraming {
-            content_length: headers
-                .get(b"content-length")
-                .and_then(parse_content_length_strict),
-            transfer_encoding: None,
+        headers
+            .get(b"content-length")
+            .and_then(parse_content_length_strict)
+            .map_or(Self::Chunked, Self::ContentLength)
+    }
+
+    pub fn content_length(self) -> Option<u64> {
+        match self {
+            Self::ContentLength(length) => Some(length),
+            Self::Chunked | Self::TransferEncoding(_) => None,
         }
     }
 }

@@ -49,7 +49,7 @@
 //   // Env of the build: A=b            the same, for the build alone
 //   // Build prints: 2 x <line>         how often the build prints exactly that line
 //   // Build prints on x64: 2 x <line>  the same where process.arch is that word, and nothing anywhere else: what a compiler says of its machine code
-//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that do not begin with --aot
+//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that such a build takes
 //   // Exit code: 3                    what both runs end with. Without the line a reference that does not end with 0 fails the program: two runs that
 //                                      stop at the same error agree and show nothing
 //   // Todo: <what>: <why>             it does not pass today. It is run all the same and reported as skipped, and fails once it passes: the line goes out.
@@ -117,6 +117,7 @@
 // Those lines may also stand at the end, in front of the last comment: a stored output may name lines of the program, and a line more at the top moves them.
 // It may end with a comment that says what is expected where that is not what plain Bun does:
 //   /* Output: .. */                   what the executable prints. Behind a line `exit code <n>` stands the line that names the error
+//   /* Output under ASAN: .. */        the same under ASAN, where plain Bun cannot say it. Elsewhere plain Bun is the reference
 //   /* Build errors: .. */             the build ends with exit code 1 and these `error:` lines
 //
 // Prints a line of JSON when it takes a file ({ file, state: "compiling" }) and one when the file is through
@@ -865,7 +866,7 @@ function read(file: string): Program {
   const text = readFileSync(path, "utf8");
   const head =
     /^(?:#!.*\r?\n)?(?:\/\/.*\r?\n)*/.exec(text)![0] +
-    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(text)?.[1] ?? "");
+    (/\n((?:\/\/.*\r?\n)+)\/\* (?:Output|Output under ASAN|Build errors):\r?\n(?:(?!\*\/)[^])*\*\/\s*$/.exec(text)?.[1] ?? "");
   const lines = (name: string) =>
     [...head.matchAll(new RegExp(`^// ${name}:[ \\t]+(.*)$`, "gm"))].map(([, value]) => value.trim());
   const words = (name: string) => lines(name).flatMap(value => value.split(/\s+/));
@@ -968,7 +969,7 @@ function read(file: string): Program {
         ? undefined
         : "not of the form `// Sizes: <n> <4n> <16n>`, `// Passes: <n>`, `// Grows: linear`, each once" +
           ", or three rising sizes and `// Grows: the build, linear` or `the build, a square`",
-    output: last("Output"),
+    output: last("Output") ?? (isASAN ? last("Output under ASAN") : undefined),
     buildErrors: last("Build errors"),
     way: "compiled",
   };
@@ -1073,7 +1074,8 @@ async function measureGrowth(
   const passes = isCounted ? Math.max(1, Math.round(growth!.passes / 8)) : growth!.passes;
   const counted = `${executable}.instructions`;
   const take = async (size: number): Promise<{ output: Output; taken: number }> => {
-    const sized = { ...env, SIZE: String(size), PASSES: String(passes) };
+    // How much the collector's helper threads count hangs on how busy the machine is.
+    const sized = { BUN_JSC_numberOfGCMarkers: "1", ...env, SIZE: String(size), PASSES: String(passes) };
     if (isCounted && !countsInstructions) {
       const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
       const output = {
@@ -1385,7 +1387,7 @@ async function run(program: Program): Promise<void> {
       const other = nextExecutable("reference");
       let remove = () => {};
       try {
-        const flags = program.flags.filter(flag => !flag.startsWith("--aot"));
+        const flags = program.flags.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag));
         const built = await withSlot(() =>
           start(
             [

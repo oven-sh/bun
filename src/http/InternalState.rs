@@ -72,13 +72,29 @@ pub struct InternalState<'a> {
     /// (`ENOTFOUND`, ...) with `syscall`/`hostname`, matching `node:dns`.
     pub(crate) dns_error: i32,
     /// Owned copy of the hostname the failed lookup was for
-    /// (`connected_url.hostname`: the proxy's when one is configured, else
+    /// (`connected_url().hostname`: the proxy's when one is configured, else
     /// the post-redirect target). Captured on the HTTP thread at the failure
     /// so the JS side never dereferences the client's borrowed URL buffers.
     pub(crate) dns_hostname: Option<Box<[u8]>>,
     pub(crate) request_stage: HTTPStage,
     pub(crate) response_stage: HTTPStage,
     pub(crate) certificate_info: Option<CertificateInfo>,
+}
+
+/// The answer from the JS thread that a request is parked for.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum WaitingFor {
+    /// Set when the TLS handshake completed but the user-supplied JS
+    /// `checkServerIdentity` callback has not yet approved the peer
+    /// certificate. While set, `on_writable` must not write any HTTP
+    /// application data to the socket and `on_data` must treat incoming
+    /// application data as unexpected. Cleared by
+    /// `HTTPClient::resume_after_cert_check` once the JS thread reports the
+    /// check passed (and implicitly by `InternalState::init()` on every
+    /// redirect hop, so each hop re-parks independently).
+    CertCheck,
+    /// See [`crate::request_trace::Event::Redirect`].
+    NextHopHeaders,
 }
 
 // Struct-of-bools so the
@@ -91,15 +107,7 @@ pub struct InternalStateFlags {
     /// The body counts as received, but the transport ended abnormally.
     pub(crate) was_cut_short: bool,
     pub(crate) resend_request_body_on_redirect: bool,
-    /// Set when the TLS handshake completed but the user-supplied JS
-    /// `checkServerIdentity` callback has not yet approved the peer
-    /// certificate. While set, `on_writable` must not write any HTTP
-    /// application data to the socket and `on_data` must treat incoming
-    /// application data as unexpected. Cleared by
-    /// `HTTPClient::resume_after_cert_check` once the JS thread reports the
-    /// check passed (and implicitly by `InternalState::init()` on every
-    /// redirect hop, so each hop re-parks independently).
-    pub(crate) is_waiting_for_cert_check: bool,
+    pub(crate) waiting_for: Option<WaitingFor>,
     pub(crate) receive_paused: bool,
     /// Set once `HTTPClient::compress_body_for_send` has run for this attempt.
     /// Guards header-retry re-entries from compressing again. Cleared by
@@ -112,29 +120,32 @@ pub struct InternalStateFlags {
     pub(crate) is_consumer_known: bool,
     /// `decoded_body` has chunks that were decoded before a malformed one. Report them before the failure.
     pub(crate) has_body_ahead_of_failure: bool,
-    /// See [`crate::request_trace::Event::Redirect`].
-    pub(crate) is_waiting_for_headers: bool,
-    pub(crate) traced_head: bool,
-    pub(crate) traced_body: bool,
+    pub(crate) traced: Traced,
+}
+
+/// How much of the request has been reported as sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Traced {
+    Nothing,
+    Head,
+    HeadAndBody,
 }
 
 impl InternalStateFlags {
-    /// Field defaults: `allow_keepalive = true`, rest false.
+    /// Field defaults: `allow_keepalive = true`, rest unset.
     const fn new() -> Self {
         Self {
             allow_keepalive: true,
             received_last_chunk: false,
             was_cut_short: false,
             resend_request_body_on_redirect: false,
-            is_waiting_for_cert_check: false,
+            waiting_for: None,
             receive_paused: false,
             body_compressed: false,
             decompress_output_pending: false,
             is_consumer_known: false,
             has_body_ahead_of_failure: false,
-            is_waiting_for_headers: false,
-            traced_head: false,
-            traced_body: false,
+            traced: Traced::Nothing,
         }
     }
 }
@@ -172,6 +183,14 @@ impl Default for InternalState<'_> {
     }
 }
 
+/// How HTTP/2 and HTTP/3 send the request's body.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum OutgoingBody {
+    None,
+    Inline,
+    Streamed,
+}
+
 impl<'a> InternalState<'a> {
     pub(crate) fn init(body: HTTPRequestBody<'a>) -> InternalState<'a> {
         let request_body = bun_ptr::RawSlice::new(body.slice());
@@ -188,6 +207,14 @@ impl<'a> InternalState<'a> {
     pub(crate) fn rewind_request_head(&mut self) {
         self.request_sent_len = 0;
         self.partial_request_head = Vec::new();
+    }
+
+    pub(crate) fn outgoing_body(&self) -> OutgoingBody {
+        match self.original_request_body {
+            HTTPRequestBody::Bytes(_) if !self.request_body.is_empty() => OutgoingBody::Inline,
+            HTTPRequestBody::Stream(_) => OutgoingBody::Streamed,
+            HTTPRequestBody::Bytes(_) | HTTPRequestBody::Sendfile(_) => OutgoingBody::None,
+        }
     }
 
     pub(crate) fn is_chunked_encoding(&self) -> bool {

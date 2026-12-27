@@ -31,8 +31,7 @@ for (const name in deeds) {
   await new Promise(done => server.listen(0, "127.0.0.1", done));
   await new Promise(finish => {
     let isDone = false;
-    const done = () => { if (!isDone) { isDone = true; clearTimeout(limit); finish(); } };
-    const limit = setTimeout(() => { log.push("no answer"); client.destroy(); done(); }, 500);
+    const done = () => { if (!isDone) { isDone = true; finish(); } };
     const client = http.request({ host: "127.0.0.1", port: server.address().port, method: "POST", headers: { "content-length": 5 } }, answer => {
       answer.resume();
       answer.on("end", () => setTimeout(done, 80));

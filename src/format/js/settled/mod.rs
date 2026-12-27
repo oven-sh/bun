@@ -27,6 +27,7 @@ use crate::js::context::JsFormatContext;
 use crate::js::sort_imports::{PrintedImport, SortImports, UnchangedImports};
 use crate::options::*;
 use crate::tailwind::Oxc;
+use crate::text::CommentKind;
 use bun_core::strings;
 
 /// Allocations that are reused for the next file.
@@ -46,7 +47,7 @@ pub struct Scratch {
     reduced: Vec<u8>,
     /// See [`Parser::has_skipped`].
     has_skipped: bool,
-    has_semicolons: bool,
+    semicolons: Semicolons,
     has_carriage_returns: bool,
     /// The text without carriage returns
     lines: Vec<u8>,
@@ -65,7 +66,8 @@ fn are_options_supported(options: &FormatOptions) -> bool {
             options.cursor_offset,
         ) == (None, None, None)
         && !options.insert_pragma
-        && !(options.is_in_markdown || options.is_mdx_jsx || options.is_mdx_es_syntax)
+        && !options.is_in_markdown
+        && options.mdx.is_none()
         && !options.is_in_html_file
         && options.in_html.root == HtmlRoot::None
         && options.html_template_depth == 0
@@ -76,23 +78,20 @@ fn are_options_supported(options: &FormatOptions) -> bool {
 
 fn language_of(path: &[u8]) -> Option<Language> {
     let extension = path.get(strings::last_index_of_char(path, b'.')?..)?;
-    let is_typescript = match extension {
-        b".ts" | b".tsx" | b".mts" | b".cts" => true,
-        b".js" | b".jsx" | b".mjs" | b".cjs" => false,
+    let language = match extension {
+        b".js" | b".jsx" | b".mjs" => Language::Js,
+        b".cjs" => Language::Cjs,
+        b".ts" => Language::Ts,
+        b".tsx" => Language::Tsx,
+        b".mts" => Language::Mts,
+        b".cts" => Language::Cts,
         _ => return None,
     };
     let name = path.get(strings::last_index_of_any(path, b"/\\").map_or(0, |it| it + 1)..)?;
-    let is_declaration_file = is_typescript && strings::contains(name, b".d.");
-    if is_declaration_file && !path.ends_with(b".d.ts") {
-        return None;
+    match language.is_typescript() && strings::contains(name, b".d.") {
+        true => path.ends_with(b".d.ts").then_some(Language::Dts),
+        false => Some(language),
     }
-    Some(Language {
-        is_typescript,
-        has_jsx: !is_typescript || extension == b".tsx",
-        allows_module_syntax: !matches!(extension, b".cjs" | b".cts"),
-        reserves_angle_brackets: matches!(extension, b".mts" | b".cts"),
-        is_declaration_file,
-    })
 }
 
 fn is_text_supported(text: &[u8], is_ascii: bool) -> bool {
@@ -152,7 +151,7 @@ pub fn check(path: &[u8], text: &[u8], options: &FormatOptions, scratch: &mut Sc
     }
     if verdict == Verdict::Reduced {
         lines.clear();
-        crate::range::write_with_line_ending(&scratch.reduced, b"\r\n", &mut lines);
+        crate::range::write_with_line_ending(&scratch.reduced, LineEnding::Crlf, &mut lines);
         std::mem::swap(&mut lines, &mut scratch.reduced);
     }
     scratch.lines = lines;
@@ -223,14 +222,14 @@ fn check_with(
     let style = Style {
         quote: options.quote_style.as_byte(),
         jsx_quote: options.jsx_quote_style.as_byte(),
-        has_semicolons: options.semicolons.is_always(),
+        semicolons: options.semicolons,
         inside_braces: if options.bracket_spacing.value() {
             Gap::Space
         } else {
             Gap::None
         },
-        avoids_arrow_parentheses: options.arrow_parentheses.is_as_needed(),
-        has_one_attribute_per_line: options.attribute_position == AttributePosition::Multiline,
+        arrow_parentheses: options.arrow_parentheses,
+        attribute_position: options.attribute_position,
         has_consistent_keys: options.quote_properties.is_consistent(),
     };
     let (tree, buffers) = (
@@ -246,13 +245,13 @@ fn check_with(
     );
     let context = JsFormatContext::without_file(options.clone(), &NO_COMMENTS);
     let mut formatter = Formatter::new(context, text, std::mem::take(&mut scratch.formatter));
-    let flags = (!language.is_typescript, !path.ends_with(b".ts"), is_ascii);
+    let file = (language, is_ascii);
     scratch.follow.set_options(options);
-    let verdict = match check_file(&mut parser, &mut formatter, flags, imports, scratch) {
+    let verdict = match check_file(&mut parser, &mut formatter, file, imports, scratch) {
         Some(true) => Verdict::Formatted,
-        Some(false) if !parser.are_statements_linked() && !language.is_declaration_file => {
-            scratch.has_skipped = parser.has_skipped;
-            scratch.has_semicolons = options.semicolons.is_always();
+        Some(false) if !parser.are_statements_linked() && language != Language::Dts => {
+            scratch.has_skipped = parser.has_skipped();
+            scratch.semicolons = options.semicolons;
             scratch.reduce(text)
         }
         _ => Verdict::Unknown,
@@ -286,17 +285,17 @@ impl Elision {
     }
 
     /// What's before and after the [`PLACEHOLDER`].
-    fn around_placeholder(self, has_semicolons: bool) -> [&'static [u8]; 2] {
-        let before: &[u8] = match (self.has_module_syntax, has_semicolons) {
+    fn around_placeholder(self, semicolons: Semicolons) -> [&'static [u8]; 2] {
+        let before: &[u8] = match (self.has_module_syntax, semicolons) {
             (false, _) => b"",
-            (true, true) => b"export {};\n",
-            (true, false) => b"export {}\n",
+            (true, Semicolons::Always) => b"export {};\n",
+            (true, Semicolons::AsNeeded) => b"export {}\n",
         };
-        let after: &[u8] = match (self.has_comments, has_semicolons) {
-            (false, false) => b"",
-            (false, true) => b";",
-            (true, false) => b" //",
-            (true, true) => b"; //",
+        let after: &[u8] = match (self.has_comments, semicolons) {
+            (false, Semicolons::AsNeeded) => b"",
+            (false, Semicolons::Always) => b";",
+            (true, Semicolons::AsNeeded) => b" //",
+            (true, Semicolons::Always) => b"; //",
         };
         [before, after]
     }
@@ -307,7 +306,7 @@ impl Scratch {
         self.reduced.clear();
         let mut at = 0;
         for &elision in &self.elisions {
-            let [before, after] = elision.around_placeholder(self.has_semicolons);
+            let [before, after] = elision.around_placeholder(self.semicolons);
             let kept = text.get(at..elision.start as usize).unwrap_or_default();
             if strings::contains(kept, PLACEHOLDER.as_bytes()) {
                 return Verdict::Unknown;
@@ -349,7 +348,7 @@ impl Scratch {
         require(!self.has_skipped && !self.has_carriage_returns)?;
         let (mut out, mut rest) = (Vec::with_capacity(text.len() + 64), formatted);
         for &elision in &self.elisions {
-            let [before, after] = elision.around_placeholder(self.has_semicolons);
+            let [before, after] = elision.around_placeholder(self.semicolons);
             let (kept, placeholder) = strings::split_once(rest, PLACEHOLDER.as_bytes())?;
             let kept = kept.strip_suffix(before)?;
             let lines = kept.strip_suffix(elision.indentation(text))?;
@@ -388,7 +387,7 @@ fn is_known_pragma(comment: &Comment, src: &[u8]) -> bool {
 fn check_file<'a>(
     parser: &mut Parser<'a>,
     f: &mut Formatter<'a>,
-    flags: (bool, bool, bool),
+    file: (Language, bool),
     how: Imports,
     scratch: &mut Scratch,
 ) -> Option<bool> {
@@ -422,7 +421,7 @@ fn check_file<'a>(
         scratch.holes.clear();
         let buffers = (&mut scratch.holes, &mut scratch.cache, &mut scratch.follow);
         let mut checker = Checker {
-            emitter: Emitter::new(f, tree, comments, buffers, flags),
+            emitter: Emitter::new(f, tree, comments, buffers, file),
             long_lines: &parser.lx.long_lines,
             next_comment: list.next_comment,
             printer_options,
@@ -448,7 +447,7 @@ fn check_file<'a>(
             match (how, is_import) {
                 (Imports::Kept, true) => {
                     checker.elisions.clear();
-                    (list.is_formatted, list.is_eliding) = (false, false);
+                    (list.is_formatted, list.elision) = (false, OpenElision::None);
                 }
                 (Imports::Kept, false) => {
                     // What's between the imports ends up before it, and may lack a semicolon.
@@ -533,6 +532,15 @@ enum Measured {
     Maybe,
 }
 
+/// The last elision, if it ends in this list and the next statement can be added to it.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum OpenElision {
+    None,
+    /// See [`Measured`], for the statements since its start.
+    Measured,
+    Unmeasured,
+}
+
 /// The state of checking a list of statements.
 struct List<'a> {
     src: &'a [u8],
@@ -545,10 +553,7 @@ struct List<'a> {
     is_at_line_start: bool,
     is_formatted: bool,
     measured: Measured,
-    /// The last elision ends in this list, and the next statement can be added to it.
-    is_eliding: bool,
-    /// For the statements since the start of that elision.
-    is_measured_in_elision: bool,
+    elision: OpenElision,
 }
 
 impl<'a> List<'a> {
@@ -579,8 +584,7 @@ impl<'a> List<'a> {
             is_at_line_start: true,
             is_formatted: true,
             measured: Measured::AsBefore,
-            is_eliding: false,
-            is_measured_in_elision: false,
+            elision: OpenElision::None,
         })
     }
 
@@ -617,7 +621,10 @@ impl<'a> List<'a> {
             self.comment(comment)?;
             self.next_line(true)?;
             // It may be a type cast, or name the language of a template.
-            require(comment.is_line || !matches!(self.src.get(start as usize), Some(b'(' | b'`')))?;
+            require(
+                comment.kind == CommentKind::Line
+                    || !matches!(self.src.get(start as usize), Some(b'(' | b'`')),
+            )?;
         }
         Some(())
     }
@@ -639,7 +646,11 @@ impl<'a> List<'a> {
         }
         if self.src.get(end as usize) == Some(&b' ') {
             self.at += 1;
-            self.comment(comments.get(self.next_comment).filter(|it| it.is_line)?)?;
+            self.comment(
+                comments
+                    .get(self.next_comment)
+                    .filter(|it| it.kind == CommentKind::Line)?,
+            )?;
         }
         if !is_last {
             return self.next_line(true);
@@ -709,7 +720,7 @@ impl<'a> Checker<'a, '_> {
             list.at = node.end;
         }
         let Some(measured) = measured.filter(|_| ends_well) else {
-            (list.is_formatted, list.is_eliding) = (false, false);
+            (list.is_formatted, list.elision) = (false, OpenElision::None);
             return;
         };
         if !matches!(measured, Measured::AsBefore) {
@@ -719,13 +730,13 @@ impl<'a> Checker<'a, '_> {
         if node.kind == K::Directive {
             return;
         }
-        let was_measured = list.is_eliding && list.is_measured_in_elision;
-        list.is_measured_in_elision = match measured {
-            Measured::Yes => true,
-            Measured::AsBefore => was_measured,
-            Measured::Maybe => false,
+        let elision = match (measured, list.elision) {
+            (Measured::Yes, _) | (Measured::AsBefore, OpenElision::Measured) => {
+                OpenElision::Measured
+            }
+            (Measured::AsBefore | Measured::Maybe, _) => OpenElision::Unmeasured,
         };
-        let can_end_here = list.is_measured_in_elision || list.indentation.is_empty();
+        let can_end_here = elision == OpenElision::Measured || list.indentation.is_empty();
         let has_module_syntax = list.indentation.is_empty()
             && matches!(
                 match node.kind {
@@ -735,7 +746,8 @@ impl<'a> Checker<'a, '_> {
                 K::Import | K::Export | K::ExportAll | K::ExportDefault | K::ExportNamed
             );
         match self.elisions.last_mut() {
-            Some(last) if list.is_eliding => {
+            Some(last) if list.elision != OpenElision::None => {
+                list.elision = elision;
                 if can_end_here {
                     let next = list
                         .next_comment
@@ -747,7 +759,7 @@ impl<'a> Checker<'a, '_> {
                 }
             }
             _ if can_end_here => {
-                list.is_eliding = true;
+                list.elision = elision;
                 self.elisions.push(Elision {
                     start: gap,
                     end: node.end,

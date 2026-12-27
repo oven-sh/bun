@@ -1,4 +1,5 @@
 mod support;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 const DEPTH: usize = 100_000;
@@ -796,10 +797,10 @@ fn roles() {
         ];
         for data in &modules {
             let hir = module(w, data).file;
-            assert!(hir.is_js, "{data:?}");
-            assert_eq!(hir.kind, FileKind::Tsx, "{data:?}");
+            assert!(hir.is_js(), "{data:?}");
+            assert_eq!(hir.kind, FileKind::Code(ScriptKind::Jsx), "{data:?}");
             assert!(hir.has_module_syntax, "{data:?}");
-            assert!(hir.is_strict && hir.is_strict_by_syntax, "{data:?}");
+            assert_eq!(hir.strictness, Strictness::BySyntax, "{data:?}");
             let flagged = exprs_resolved_at_runtime(&hir);
             let is_flagged = matches!(
                 data,

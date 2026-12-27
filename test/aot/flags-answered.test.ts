@@ -19,6 +19,7 @@ const declarations = "--dts requires --outdir, and cannot be used with --compile
 const refused: [string[], string][] = [
   [[...build, "--watch", "./entry.js", "--outfile", app], "--aot does not support --watch"],
   [["compile", "--watch", "./entry.js", "--outfile", app], "bun compile does not support --watch"],
+  [[...build, "--tsconfig-raw={}", "./entry.js", "--outfile", app], "--aot does not support --tsconfig-raw"],
   [[...build, "--no-aot", "./entry.js", "--outfile", app], both],
   [["build", "--compile", "--no-aot", "--aot", "./entry.js", "--outfile", app], both],
   [["test", "--aot", "--no-aot"], both],

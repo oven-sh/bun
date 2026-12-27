@@ -20,6 +20,7 @@ pub(crate) struct ShellCondExprStatTask {
     /// `run_from_thread_pool` can
     /// `statat` without touching the interpreter off-thread.
     pub cwd_fd: bun_sys::Fd,
+    pub is_wanted: fn(bun_sys::Mode) -> bool,
 }
 
 /// Error result of a glob-expansion task.

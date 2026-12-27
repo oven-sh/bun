@@ -1,10 +1,16 @@
 use bun_lint::prelude::*;
 use bun_lint_oxlint::ast_util::is_reference_to_global_variable;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Always,
+    /// ESLint 10 ignores it.
+    AsNeeded,
+}
+
 /// Enforce the use of the radix argument when using `parseInt()`.
 pub struct Radix {
-    /// `"as-needed"`, which ESLint 10 ignores.
-    is_as_needed: bool,
+    mode: Mode,
 }
 
 const MISSING_PARAMETERS: &Message = &Message::new("missingParameters", "Missing parameters.");
@@ -52,7 +58,7 @@ impl Rule for Radix {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        Radix { is_as_needed: options.str(0) == Some("as-needed") }
+        Radix { mode: if options.str(0) == Some("as-needed") { Mode::AsNeeded } else { Mode::Always } }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
@@ -63,11 +69,11 @@ impl Rule for Radix {
         let Some(call) = e.as_call() else {
             return;
         };
-        let (callee, is_oxlint) = (call.callee(), cx.language().is_oxlint);
+        let (callee, tool) = (call.callee(), cx.language().tool());
         let global = match callee.kind() {
             ExprKind::Ident(name) if name.is("parseInt") => callee,
             // oxlint only recognizes `Number["parseInt"]` as the root of an optional chain.
-            ExprKind::Index { .. } if is_oxlint && !callee.is_chain_root() => return,
+            ExprKind::Index { .. } if tool == Tool::Oxlint && !callee.is_chain_root() => return,
             ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
                 if ast_utils::is_specific_member_access(callee, Some("Number"), Some("parseInt")) =>
             {
@@ -75,19 +81,19 @@ impl Rule for Radix {
             }
             _ => return,
         };
-        let is_global = match is_oxlint {
-            true => is_reference_to_global_variable(global),
-            false => ast_utils::is_global_reference(global),
+        let is_global = match tool {
+            Tool::Oxlint => is_reference_to_global_variable(global),
+            Tool::Eslint => ast_utils::is_global_reference(global),
         };
         if !is_global {
             return;
         }
         // oxlint treats `...a` like any other argument, and as an invalid radix.
         let args = call.args();
-        if !is_oxlint && args.iter().take(2).any(|arg| arg.tag() == ExprTag::Spread) {
+        if tool == Tool::Eslint && args.iter().take(2).any(|arg| arg.tag() == ExprTag::Spread) {
             return;
         }
-        let is_as_needed = self.is_as_needed && cx.language().eslint_major < 10;
+        let is_as_needed = self.mode == Mode::AsNeeded && cx.language().eslint_major < 10;
         match (args.first(), args.get(1)) {
             (None, _) => {
                 cx.report(e, MISSING_PARAMETERS);
@@ -105,9 +111,9 @@ impl Rule for Radix {
                 });
             }
             (Some(_), Some(radix)) => {
-                if !(if is_oxlint { oxlint_is_valid_radix(radix) } else { is_valid_radix(radix) }) {
+                if !(if tool == Tool::Oxlint { oxlint_is_valid_radix(radix) } else { is_valid_radix(radix) }) {
                     // oxlint points at the radix.
-                    cx.report(if is_oxlint { radix.outer_span() } else { e.span() }, INVALID_RADIX);
+                    cx.report(if tool == Tool::Oxlint { radix.outer_span() } else { e.span() }, INVALID_RADIX);
                 }
             }
         }

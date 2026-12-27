@@ -2,7 +2,7 @@
 //! `language-js/comments/handle-comments.js` that apply to JSON.
 
 use super::parser::{Comment, Owner, Tree};
-use crate::text::{has_newline, has_newline_backwards};
+use crate::text::{CommentKind, has_newline, has_newline_backwards};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum Placement {
@@ -147,7 +147,7 @@ pub(super) fn attach(text: &[u8], tree: &Tree, attached: &mut Vec<Attached>) {
         } else if has_newline(text, end as usize) {
             // At the end of a line
             if following != Owner::NONE
-                && comment.is_block
+                && comment.kind == CommentKind::Block
                 && is_type_cast_comment(slice(comment.start, comment.end))
             {
                 (

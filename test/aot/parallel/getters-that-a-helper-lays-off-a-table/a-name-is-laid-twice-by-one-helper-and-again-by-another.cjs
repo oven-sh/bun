@@ -2,11 +2,11 @@
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true, configurable: true });
+    __defProp(target, name, { get: all[name], configurable: true, enumerable: true });
 };
 var __exportAgain = (target, all) => {
   for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true, configurable: true });
+    __defProp(target, name, { get: all[name], configurable: true, enumerable: true });
 };
 var twice = {}, both = {};
 __export(twice, { pick: () => 1, kept: () => 10 });

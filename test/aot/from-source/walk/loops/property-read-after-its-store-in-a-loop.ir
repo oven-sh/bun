@@ -1,0 +1,17 @@
+# f1 = sum
+# -- source: property-read-after-its-store-in-a-loop.mjs
+# function sum(rows) { let total = 0; for (const row of rows) { row.total = row.price * row.quantity; total += row.total; } return total; }
+# const make = () => JSON.parse('[{"price":2,"quantity":3,"total":0},{"price":1.5,"quantity":4,"total":0},{"price":1,"quantity":2,"total":0}]');
+# const getter = make(); Object.defineProperty(getter[1], "total", { get() { return 100; }, set() { } });
+# const frozen = make().map((row, index) => index === 1 ? Object.freeze(row) : row);
+# const proxied = make(); proxied[2] = new Proxy(proxied[2], { set(row, key, value) { row[key] = value + 10; return true; } });
+# const attempt = rows => { try { return sum(rows); } catch (error) { return error.name; } };
+# print(attempt(make()), attempt(getter), attempt(frozen), attempt(proxied));
+# -- end of source
+# RUN: walk f1 mechanisms=all
+# CHECK-LABEL: code f1
+# CHECK: PutKeyedProperty
+# CHECK-NOT: undoesIterationStore
+# RUN(ANSWERS): run-in-shell
+# ANSWERS: 14 108 TypeError 24
+# ANSWERS-NEXT: exited with 0

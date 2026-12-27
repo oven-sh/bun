@@ -1,5 +1,5 @@
 // Elements moved between unknown arrays, upward and downward, numbers among values: arrays of doubles, int32s and values on either side, holes, one array on several sides, accessors, frozen arrays, views.
-// STATISTIC: MoveTargetsCheckedInPreheaders >= 2
+// STATISTIC: MoveTargetsCheckedInPreheaders >= 4
 let effects = 0;
 const few = JSON.parse("3"), log = [];
 function both(from, second, first) { for (let i = 0; i < from.length; i++) { first[i] = from[i]; second[i] = from[i]; } }

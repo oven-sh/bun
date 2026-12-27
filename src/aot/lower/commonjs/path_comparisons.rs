@@ -5,10 +5,9 @@ use bun_sema::util::FxHashSet;
 use bun_sort::SortByNumber;
 
 use super::variables::directory_of_source;
-use crate::builtins::table::Platforms;
 use crate::ir::ValueId;
 use crate::load::contents::worker_entries::write_url_of_path;
-use crate::load::module_paths::with_separators_of_host;
+use crate::load::module_paths::{PathStyle, with_separators_of_host};
 use crate::lower::operator::{OperatorClass, classify_operator, emit_comparison};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -199,7 +198,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn find_file_spellings(&self) -> Vec<[Vec<u8>; 2]> {
         let sources = self.inputs.sources;
-        let is_windows = self.inputs.options.platform.contains(Platforms::WINDOWS);
+        let style = PathStyle::of(self.inputs.options.platform);
         let entry_points = sources.entry_points().iter().map(|it| it.file);
         let mut spellings = Vec::new();
         for file in entry_points.chain([self.file]) {
@@ -207,7 +206,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 continue;
             };
             let paths = [
-                with_separators_of_host(sources.public_path(file), is_windows),
+                with_separators_of_host(sources.public_path(file), style),
                 path,
             ];
             let mut add = |spell: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {

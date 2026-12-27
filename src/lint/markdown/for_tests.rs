@@ -4,7 +4,7 @@ use crate::Dialect;
 use crate::document::{Document, Mdast, Node};
 use bun_core::printer::json_stringify;
 use bun_core::strings;
-use bun_format::markdown::ast::{Align, Kind, ReferenceType};
+use bun_format::markdown::ast::{Align, Checkbox, Kind, ReferenceType};
 use bun_lint::json;
 use bun_lint::options::Json;
 use std::io::Write as _;
@@ -69,8 +69,8 @@ fn push_node(node: Node<'_>, depth: usize, out: &mut Vec<u8>) {
     if matches!(kind, Kind::List | Kind::ListItem) {
         let _ = write!(out, " spread={}", raw.spread);
     }
-    if kind == Kind::ListItem && raw.checked > 0 {
-        let _ = write!(out, " checked={}", raw.checked == 2);
+    if let Some(checkbox) = raw.checkbox {
+        let _ = write!(out, " checked={}", checkbox == Checkbox::Checked);
     }
     if kind == Kind::Table {
         let names: Vec<&str> = (node.aligns().iter())

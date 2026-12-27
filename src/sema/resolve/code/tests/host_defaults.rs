@@ -3,10 +3,11 @@ use crate::atom::Interner;
 use crate::bind::{BindOptions, RuntimeBindOptions};
 use crate::file_analysis::{FileInputs, analyze_file};
 use crate::fold::{FoldInputs, FoldOptions};
-use crate::hir::File;
+use crate::hir::{File, FileKind};
 use crate::import_sites::JsxMode;
 use crate::module_format::DeclaredModuleType;
 use crate::program::HostLoader;
+use crate::resolve::JsDocComments;
 
 const MAIN: &[u8] = b"/project/main.js";
 const MAIN_TEXT: &[u8] = b"source";
@@ -51,11 +52,13 @@ impl Host for Bare {
         arena: &'s Arena,
         path: &[u8],
         text: &[u8],
-        atoms: &Interner<'s>,
+        _atoms: &Interner<'s>,
         options: ParseOptions,
     ) -> File<'s> {
-        let mut file = File::empty_in(arena, atoms.session());
-        file.is_js = is_javascript(path);
+        let mut file = File::empty_in(arena);
+        if is_javascript(path) {
+            file.kind = FileKind::Code(ScriptKind::Js);
+        }
         file.source_len = text.len() as u32;
         file.legacy_decorators = options.experimental_decorators;
         file.finish_nodes();
@@ -94,6 +97,7 @@ fn default_host_claims_no_specifier() {
             directory: b"/project",
             kind,
             form: CodeImportForm::Static,
+            attributes: &[],
         };
         assert_eq!(Bare.resolve_code(&request), HostResolution::Unclaimed);
     }
@@ -153,12 +157,12 @@ fn default_host_parses_code_with_parse() {
             experimental_decorators: true,
             ..ParseOptions::default()
         },
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         settings: &settings,
         declared_module_type: DeclaredModuleType::Unknown,
     };
     let parsed = Bare.parse_code(session.arena(), &request, MAIN_TEXT, &atoms);
-    assert!(parsed.hir.is_js);
+    assert!(parsed.hir.is_js());
     assert!(parsed.hir.legacy_decorators);
     assert_eq!(parsed.hir.source_len as usize, MAIN_TEXT.len());
     assert!(parsed.host_values.is_empty());

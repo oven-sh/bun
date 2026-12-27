@@ -78,7 +78,11 @@ fn sorted_value(
     let sorted = match value_of(name, parser, tailwind) {
         Value::Classes => tailwind.sorted(value).into_owned(),
         Value::Expression if strings::index_of_any(value, b"`'\"").is_some() => {
-            js::with_sorted_classes(parse?, value, tailwind, parser == Parser::Angular)?
+            let host = match parser == Parser::Angular {
+                true => js::Host::Angular,
+                false => js::Host::Vue,
+            };
+            js::with_sorted_classes(parse?, value, tailwind, host)?
         }
         _ => return None,
     };

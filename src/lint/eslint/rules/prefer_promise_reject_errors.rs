@@ -22,7 +22,7 @@ impl PreferPromiseRejectErrors {
             None => self.allow_empty_reject,
             Some(reason) => {
                 // oxlint looks through type-only wrappers: `reject(e as Error)`.
-                let reason = if cx.language().is_oxlint { reason.skip_type_wrappers() } else { reason };
+                let reason = if cx.language().is_oxlint() { reason.skip_type_wrappers() } else { reason };
                 ast_utils::could_be_error(reason)
                     && !(reason.is_ident("undefined") && ast_utils::is_global_reference(reason))
             }
@@ -61,7 +61,7 @@ impl PreferPromiseRejectErrors {
         // oxlint also recognizes the second argument as the `rest[1]` of `(...rest) => ..` and the `rest[0]` of
         // `(resolve, ...rest) => ..`.
         let params = executor.params();
-        if cx.language().is_oxlint
+        if cx.language().is_oxlint()
             && params.len() <= 2
             && let Some(rest) = params.last().filter(|it| it.is_rest())
         {

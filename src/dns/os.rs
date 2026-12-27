@@ -251,12 +251,10 @@ impl<P: Poll> System for Os<P> {
                 return None;
             }
             while libc::feof(file) == 0 && libc::ferror(file) == 0 {
-                bun_core::vec::fill_spare(&mut text, room, |spare| {
-                    (
-                        libc::fread(spare.as_mut_ptr().cast(), 1, spare.len(), file),
-                        (),
-                    )
-                });
+                text.reserve(room);
+                let spare = text.spare_capacity_mut();
+                let read = libc::fread(spare.as_mut_ptr().cast(), 1, spare.len(), file);
+                bun_core::vec::commit_spare(&mut text, read);
             }
             let is_whole = libc::ferror(file) == 0;
             libc::fclose(file);

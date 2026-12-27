@@ -9,14 +9,16 @@ use bun_core::{EncodedSlice, Utf8Bytes, strings};
 use bun_event_loop::EventLoopTimer as Timer;
 use bun_io::JsKeepAlive;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::bun_string_jsc::create_utf8_for_js;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, GlobalRef, JSArray, JSGlobalObject, JSMap, JSPromise, JSPromiseStrong, JSValue,
     JsCell, JsResult, Strong,
 };
-use bun_ptr::RefPtr;
+use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sql_jsc::shared::server_identity;
 use bun_uws as uws;
+use bun_uws::TlsRole;
 
 use super::hold::{Dial, Hold, Object, SocketDial};
 use super::protocol_jsc::{
@@ -29,6 +31,7 @@ use bun_valkey::client::{
     Acked, Attempt, Awaited, Client, Close, Config, Event, Lost, Reason, Sent,
 };
 use bun_valkey::command::Reply;
+use bun_valkey::listeners::{Name, Undo};
 use bun_valkey::valkey_protocol::{RESPValue, RedisError};
 
 bun_output::define_scoped_log!(debug, RedisJS, visible);
@@ -61,38 +64,23 @@ impl<'a> Object<'a> {
         js::connection_promise_take_cached(self.to_js(), global).unwrap_or_default()
     }
 
-    pub(crate) fn clear_receive_handlers(
-        self,
-        global_object: &JSGlobalObject,
-        channel_name: JSValue,
-    ) -> JsResult<()> {
-        if let Some(map) = self.subscription_callback_map() {
-            map.remove(global_object, channel_name)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn clear_all_receive_handlers(self, global_object: &JSGlobalObject) -> JsResult<()> {
-        self.subscription_callback_map()
-            .map_or(Ok(()), |map| map.clear(global_object))
-    }
-
-    /// Remove a specific receive handler.
+    /// Remove the receive handlers that `keep` turns down.
     ///
     /// Returns: The total number of remaining handlers for this channel, or null if there were no
     /// listeners originally registered.
     ///
     /// Note: This function will empty out the map entry if there are no more handlers registered.
-    pub(crate) fn remove_receive_handler(
+    fn retain_receive_handlers(
         self,
         global_object: &JSGlobalObject,
-        channel_name: JSValue,
-        callback: JSValue,
+        channel: &[u8],
+        mut keep: impl FnMut(usize, JSValue) -> bool,
     ) -> JsResult<Option<usize>> {
         let Some(map) = self.subscription_callback_map() else {
             return Ok(None);
         };
 
+        let channel_name = create_utf8_for_js(global_object, channel)?;
         let existing = map.get(global_object, channel_name)?;
         if existing.is_undefined_or_null() {
             // Nothing to remove.
@@ -107,11 +95,12 @@ impl<'a> Object<'a> {
         // sets (and surprisingly fast for small sets of callbacks).
         let mut array_it = existing.array_iterator(global_object)?;
         let updated_array = JSArray::create_empty(global_object, 0)?;
+        let mut index = 0;
         while let Some(iter) = array_it.next()? {
-            if iter == callback {
-                continue;
+            if keep(index, iter) {
+                updated_array.push(global_object, iter)?;
             }
-            updated_array.push(global_object, iter)?;
+            index += 1;
         }
 
         // Otherwise, we have ourselves an array of callbacks. We need to remove the element in the
@@ -127,15 +116,74 @@ impl<'a> Object<'a> {
 
         Ok(Some(new_length as usize))
     }
+
+    fn undo(self, global_object: &JSGlobalObject, undo: Vec<Undo>) -> JsResult<()> {
+        for Undo { channel, listeners } in undo {
+            if global_object.has_exception() {
+                return Err(bun_jsc::JsError::Thrown);
+            }
+            self.retain_receive_handlers(global_object, &channel, |index, _| {
+                !listeners.contains(&index)
+            })?;
+        }
+        Ok(())
+    }
 }
 
 impl JSValkeyClient {
+    pub(crate) fn clear_receive_handlers(
+        &self,
+        object: Object<'_>,
+        global_object: &JSGlobalObject,
+        channel: &[u8],
+    ) -> JsResult<()> {
+        if let Some(map) = object.subscription_callback_map() {
+            map.remove(global_object, create_utf8_for_js(global_object, channel)?)?;
+        }
+        self.client
+            .with_mut(|client| client.retain_listeners(channel, |_| false));
+        Ok(())
+    }
+
+    pub(crate) fn clear_all_receive_handlers(
+        &self,
+        object: Object<'_>,
+        global_object: &JSGlobalObject,
+    ) -> JsResult<()> {
+        if let Some(map) = object.subscription_callback_map() {
+            map.clear(global_object)?;
+        }
+        self.client.with_mut(Client::clear_listeners);
+        Ok(())
+    }
+
+    /// As [`Object::retain_receive_handlers`].
+    pub(crate) fn remove_receive_handler(
+        &self,
+        object: Object<'_>,
+        global_object: &JSGlobalObject,
+        channel: &[u8],
+        callback: JSValue,
+    ) -> JsResult<Option<usize>> {
+        let mut removed = Vec::new();
+        let left = object.retain_receive_handlers(global_object, channel, |index, it| {
+            if it == callback {
+                removed.push(index);
+            }
+            it != callback
+        })?;
+        let keep = |index| removed.binary_search(&index).is_err();
+        self.client
+            .with_mut(|client| client.retain_listeners(channel, keep));
+        Ok(left)
+    }
+
     /// Add a handler for receiving messages on a specific channel
     pub(crate) fn upsert_receive_handler(
         &self,
         object: Object<'_>,
         global_object: &JSGlobalObject,
-        channel_name: JSValue,
+        channel: &[u8],
         callback: JSValue,
     ) -> JsResult<()> {
         let _guard = scopeguard::guard(self, |this| {
@@ -149,6 +197,7 @@ impl JSValkeyClient {
         let Some(map) = object.subscription_callback_map() else {
             return Ok(());
         };
+        let channel_name = create_utf8_for_js(global_object, channel)?;
         let mut handlers = map.get(global_object, channel_name)?;
         if handlers.is_undefined() {
             handlers = JSArray::create_empty(global_object, 0)?;
@@ -235,7 +284,7 @@ pub(crate) struct RefCountedTimer<T> {
     // Must be first (offset 0): `dispatch.rs` recovers `*mut JSValkeyClient`
     // from the fired `*const EventLoopTimer` via `offset_of!(.., timer)`.
     event_loop_timer: Timer::OwnedTimer,
-    held_ref: JsCell<Option<T>>,
+    held_ref: Cell<Option<T>>,
 }
 
 const _: () = assert!(core::mem::offset_of!(RefCountedTimer<()>, event_loop_timer) == 0);
@@ -244,7 +293,7 @@ impl<T> RefCountedTimer<T> {
     fn new(tag: Timer::Tag) -> Self {
         Self {
             event_loop_timer: Timer::OwnedTimer::init_paused(tag),
-            held_ref: JsCell::new(None),
+            held_ref: Cell::new(None),
         }
     }
 
@@ -274,7 +323,7 @@ impl<T> RefCountedTimer<T> {
                 .vm
                 .timer_insert(Timer::OwnedTimer::node(&raw const self.event_loop_timer))
         };
-        if self.held_ref.get().is_none() {
+        if self.held_ref.is_none() {
             self.held_ref.set(Some(hold()));
         }
     }
@@ -296,8 +345,8 @@ impl<T> RefCountedTimer<T> {
 
 impl Drop for JSValkeyClient {
     fn drop(&mut self) {
-        debug_assert!(self.timer.held_ref.get().is_none());
-        debug_assert!(self.reconnect_timer.held_ref.get().is_none());
+        debug_assert!(self.timer.held_ref.is_none());
+        debug_assert!(self.reconnect_timer.held_ref.is_none());
         AutoFlusher::unregister_deferred_microtask_with_type(self, self.vm);
         self.ref_count.assert_no_refs();
     }
@@ -433,10 +482,9 @@ impl JSValkeyClient {
         let protocol_utf8 = protocol_str.to_utf8();
         // Remove the trailing ':' from protocol (e.g., "redis:" -> "redis")
         let p = protocol_utf8.slice();
-        let protocol_slice = if !p.is_empty() && p[p.len() - 1] == b':' {
-            &p[..p.len() - 1]
-        } else {
-            p
+        let protocol_slice = match p {
+            [rest @ .., b':'] => rest,
+            _ => p,
         };
 
         let uri: valkey::Protocol = if !protocol_slice.is_empty() {
@@ -490,12 +538,12 @@ impl JSValkeyClient {
                             "Port 0 is not valid for TCP connections",
                         )));
                     }
-                    if port_value > 65535 {
+                    let Ok(port) = u16::try_from(port_value) else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "Invalid port number in URL. Port must be a number between 0 and 65535",
                         )));
-                    }
-                    break 'brk u16::try_from(port_value).expect("int cast");
+                    };
+                    break 'brk port;
                 }
             }
         };
@@ -561,6 +609,10 @@ impl JSValkeyClient {
 
     pub(crate) fn is_subscriber(&self) -> bool {
         self.client.get().is_subscriber()
+    }
+
+    pub(crate) fn may_unsubscribe(&self) -> bool {
+        self.client.get().may_unsubscribe()
     }
 
     pub(crate) fn get_connected(&self) -> bool {
@@ -729,7 +781,7 @@ impl JSValkeyClient {
     fn dial(self: &RefPtr<Self>, object: Object<'_>, attempt: Attempt) {
         self.update_poll_ref(object);
         let hold = RefPtr::new(Hold::new(self, object));
-        let mut dial = Dial {
+        let dial = Dial {
             hold: hold.as_non_null(),
             attempt,
             failure: None,
@@ -738,10 +790,9 @@ impl JSValkeyClient {
             self.dial.set(dial);
             return self.reset_connection_timeout();
         };
-        dial.failure = failure;
         self.client.with_mut(Client::dial_failed);
         // A turn later: `onclose` may dial, and fail the same way.
-        let task = Box::new(ValkeyDeferredClose(hold, dial));
+        let task = Box::new(ValkeyDeferredClose(hold, dial.attempt, failure));
         self.vm
             .event_loop()
             .enqueue_task(jsc::Task::from_boxed(task));
@@ -771,7 +822,7 @@ impl JSValkeyClient {
                 Some(&default_ctx)
             }
             valkey::TLS::Custom(custom) => {
-                let config = vm.tls_config((**custom).clone(), false);
+                let config = vm.tls_config((**custom).clone(), TlsRole::Client);
                 let hash = config.content_hash();
                 if !matches!(self._secure.get(), Some((built_from, _)) if *built_from == hash) {
                     let mut err = uws::create_bun_socket_error_t::none;
@@ -851,6 +902,7 @@ impl JSValkeyClient {
         Some(valkey_error_to_js(global, message.as_bytes(), error))
     }
 
+    #[inline(never)]
     pub(crate) fn send<A: AsRef<[u8]>>(
         self: &RefPtr<Self>,
         this: JsWrapper<'_, Self>,
@@ -858,6 +910,28 @@ impl JSValkeyClient {
         name: &[u8],
         args: &[A],
         reply: Reply,
+    ) -> JSValue {
+        self.send_with(this, global, |client, promise| {
+            client.send(name, args, reply, promise)
+        })
+    }
+
+    pub(crate) fn send_subscribe(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+        channels: &[Name],
+    ) -> JSValue {
+        self.send_with(this, global, |client, promise| {
+            client.subscribe(channels, promise)
+        })
+    }
+
+    fn send_with(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+        send: impl FnOnce(&mut Client<JSPromiseStrong>, JSPromiseStrong) -> Sent,
     ) -> JSValue {
         let object = Object::from(this);
         self.ensure_dialing(object);
@@ -867,10 +941,7 @@ impl JSValkeyClient {
         if let Some(error) = self.rejection(global) {
             let _ = promise.reject(global, Ok(error));
         } else {
-            match self
-                .client
-                .with_mut(|client| client.send(name, args, reply, promise))
-            {
+            match self.client.with_mut(|client| send(client, promise)) {
                 Sent::Buffered => self.flush(),
                 Sent::Batched => {
                     AutoFlusher::register_deferred_microtask_with_type(&**self, self.vm)
@@ -919,6 +990,13 @@ impl JSValkeyClient {
                 let error = RedisError::ConnectionClosed;
                 self.fail_for_now(valkey_error_to_js(global, &message, error))
             }
+            Event::NotRestored { channel, message } => {
+                let (channel, message) = (bstr::BStr::new(&channel), bstr::BStr::new(&message));
+                let text = format!("Redis refused to subscribe to {channel:?} again: {message:?}");
+                let text = create_utf8_for_js(global, text.as_bytes())?;
+                let code = create_utf8_for_js(global, b"ERR_REDIS_SERVER_ERROR")?;
+                global.emit_warning(text, JSValue::UNDEFINED, code, JSValue::UNDEFINED)
+            }
             Event::Connected(mut hello) => self.on_connected(object, &mut hello),
             Event::Resolved {
                 mut promise,
@@ -938,21 +1016,19 @@ impl JSValkeyClient {
             Event::Rejected {
                 mut promise,
                 message,
+                undo,
             } => {
+                let undone = object.undo(global, undo);
                 let error = valkey_error_to_js(global, &message, RedisError::ServerError);
-                promise.reject(global, Ok(error))
+                let rejected = promise.reject(global, Ok(error));
+                undone.and(rejected)
             }
             Event::Message(mut data) => self.on_message(object, &mut data),
             Event::Subscribed(acked) => {
                 let count = object.subscription_count();
                 self.on_acked(acked, JSValue::js_number(f64::from(count)))
             }
-            Event::Unsubscribed(acked) => {
-                if object.subscription_count() == 0 {
-                    self.client.with_mut(Client::leave_subscriber_mode);
-                }
-                self.on_acked(acked, JSValue::UNDEFINED)
-            }
+            Event::Unsubscribed(acked) => self.on_acked(acked, JSValue::UNDEFINED),
         }
     }
 
@@ -976,6 +1052,8 @@ impl JSValkeyClient {
     ) -> JsResult<()> {
         // Now counting idle time, not connect time.
         self.reset_connection_timeout();
+        // The channels to restore, ahead of the microtasks that the caller's scope drains.
+        self.flush();
 
         let global_object = &self.global_object;
         let this_value = object.to_js();
@@ -1060,7 +1138,12 @@ impl JSValkeyClient {
         self.timer.disarm();
         let closed = || self.closed_error("Connection closed");
         match lost {
-            Lost::ForGood { reason, pending } => {
+            Lost::ForGood {
+                reason,
+                pending,
+                undo,
+            } => {
+                let undone = object.undo(&self.global_object, undo);
                 let failure = || failure.map_or_else(closed, Strong::get);
                 let error = match reason {
                     Reason::Requested => closed(),
@@ -1072,15 +1155,19 @@ impl JSValkeyClient {
                     }
                 };
                 self.reject_all(pending, error)?;
+                undone?;
                 self.on_closed(object, error)
             }
             Lost::Retry {
                 delay_ms,
                 in_flight,
+                undo,
             } => {
+                let undone = object.undo(&self.global_object, undo);
                 if !in_flight.is_empty() {
                     self.reject_all(in_flight, closed())?;
                 }
+                undone?;
                 debug!("reconnect in {}ms", delay_ms);
                 self.reconnect_timer
                     .arm(self, delay_ms, || Hold::new(self, object));
@@ -1273,13 +1360,13 @@ impl<const SSL: bool> SocketHandler<SSL> {
             ssl_error.error_no,
             bstr::BStr::new(
                 ssl_error
-                    .reason()
-                    .map_or(b"no reason" as &[u8], |c| c.to_bytes())
+                    .reason
+                    .map_or(b"no reason" as &[u8], |reason| reason.to_cstr().to_bytes())
             ),
             bstr::BStr::new(
                 ssl_error
-                    .code()
-                    .map_or(b"no code" as &[u8], |c| c.to_bytes())
+                    .code
+                    .map_or(b"no code" as &[u8], |code| code.to_cstr().to_bytes())
             ),
         );
         let this = &hold.client;
@@ -1512,7 +1599,7 @@ impl Options {
                 this.check_server_identity = server_identity::callback_of(global_object, tls)?
                     .map(|callback| callback.with_graph_context_if_needed(global_object));
                 let options = TLSOptions::from_js(global_object, tls)?;
-                let mut given = match ParsedTls::given(global_object, &options, false)? {
+                let mut given = match ParsedTls::given(global_object, &options, TlsRole::Client)? {
                     Some(given) => given,
                     None if this.check_server_identity.is_some() => Default::default(),
                     None => {
@@ -1539,16 +1626,16 @@ impl Options {
 }
 
 /// The close event of a dial that gave no socket.
-pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Dial);
+pub(crate) struct ValkeyDeferredClose(RefPtr<Hold>, Attempt, Option<Strong>);
 
 impl ValkeyDeferredClose {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        let Self(hold, dial) = *self;
+        let Self(hold, attempt, failure) = *self;
         let this = &hold.client;
         // (A socket's close event arrives inside the client's context; so does this one.)
         let _context = this.vm.enter_context(this.context);
-        fold(this.on_lost(hold.object(), dial.attempt, dial.failure.as_ref()));
+        fold(this.on_lost(hold.object(), attempt, failure.as_ref()));
     }
 }
 

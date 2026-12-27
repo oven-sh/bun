@@ -18,7 +18,7 @@ import { frontEnd, testaot, toolEnv } from "../shell/tools";
 /** `written`: a file that counts as success where it is there, whatever the exit code. What a signal has ended has not succeeded. */
 function run(cmd: string[], cwd: string, env: typeof bunEnv, written?: string) {
   const { exitCode, signalCode, stdout, stderr } = Bun.spawnSync({ cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
-  const hasDied = signalCode !== undefined || exitCode > 128;
+  const hasDied = signalCode !== undefined || exitCode === null || exitCode > 128;
   if (hasDied || (exitCode !== 0 && !(written && existsSync(written))))
     throw new Error(`${cmd.join(" ")} ended with ${signalCode ?? exitCode}:\n${stderr}`);
   return stdout.toString().replaceAll("\r\n", "\n");

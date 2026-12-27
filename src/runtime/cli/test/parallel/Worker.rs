@@ -152,7 +152,9 @@ impl Worker {
             #[cfg(windows)]
             job: coord.windows_job.map(AsHandle::as_handle),
             #[cfg(windows)]
-            inherited_handle: coord.compiled_program.map(bun_sys::Fd::native),
+            inherited_handles: bun_sys::windows::process::InheritedHandles::Explicit(
+                coord.compiled_program.map(bun_sys::Fd::native),
+            ),
             ..Default::default()
         };
         let envp = coord.envps[this.idx as usize].as_list();

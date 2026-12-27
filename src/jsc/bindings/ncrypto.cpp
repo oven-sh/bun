@@ -1102,7 +1102,7 @@ bool X509View::checkPublicKey(const EVPKeyPointer& pkey) const
 // Subject CN when the SAN extension is absent, so Node's documented checkHost
 // options were no-ops. This implements OpenSSL's semantics over the same
 // matcher fetch()/tls.connect use.
-extern "C" int Bun__X509__checkHost(X509* x509, const uint8_t* host, size_t host_len,
+extern "C" int Bun__X509__checkHost(X509* x509, FfiSlice<char> host,
     uint32_t flags, Bun::OwnedString* out_peer);
 
 X509View::CheckMatch X509View::checkHost(const std::span<const char> host,
@@ -1113,7 +1113,7 @@ X509View::CheckMatch X509View::checkHost(const std::span<const char> host,
     if (cert_ == nullptr) return CheckMatch::NO_MATCH;
     Bun::OwnedString peer;
     switch (Bun__X509__checkHost(const_cast<X509*>(cert_),
-        reinterpret_cast<const uint8_t*>(host.data()), host.size(),
+        { host.data(), host.size() },
         static_cast<uint32_t>(flags), peerName ? &peer : nullptr)) {
     case 0:
         return CheckMatch::NO_MATCH;

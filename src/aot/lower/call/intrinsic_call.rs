@@ -5,14 +5,13 @@ use smallvec::{SmallVec, smallvec};
 use super::intrinsic::{
     IntrinsicCall, Lowered, Misuse, get_named_arguments, has_spread, lower_named_arguments,
 };
-use super::{Arguments, CallOptions, Callee, emit_call};
+use super::{Arguments, CallOptions, Callee, Inlining, emit_call};
 use crate::builtins::PromiseStatus;
 use crate::builtins::id::{BuiltinId, BuiltinName, RuntimeFunction};
 use crate::builtins::table::{self, Conversion, ErrorKind};
-use crate::ir::generated::{self, BlockRole, RuntimeErrorKind};
-use crate::ir::{BlockId, FunctionId, FunctionKey, ValueId};
+use crate::ir::generated::{self, IteratorCompletion, RuntimeErrorKind};
+use crate::ir::{BlockId, FunctionId, FunctionKey, HandlerRole, ValueId};
 use crate::lower::FunctionLowering;
-use crate::lower::control::{CleanupLanding, CleanupPath};
 use crate::lower::expression::find_constant;
 use crate::lower::function::{self, EntryArguments};
 use crate::lower::member::PropertyName;
@@ -67,7 +66,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let apply = self.emit_builtin_itself(BuiltinId::FunctionPrototypeApply);
         let callee = Callee::without_key(apply, Some(function), None);
         let options = CallOptions {
-            is_done_in_place: true,
+            inlining: Inlining::InPlace,
             ..site.options
         };
         let site = IntrinsicCall { options, ..site };
@@ -181,16 +180,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn emit_iterator_object_close(&mut self, iterator: ValueId, path: CleanupPath) {
+    fn emit_iterator_object_close(&mut self, iterator: ValueId, completion: IteratorCompletion) {
         let closed = self.create_block();
-        match path {
-            CleanupPath::Normal => {
+        match completion {
+            IteratorCompletion::Normal => {
                 let result = self.emit_return_method_call(iterator, closed);
                 let error = RuntimeErrorKind::IteratorResultNotObject;
                 self.builder.require_object(result, error);
             }
-            CleanupPath::Rethrow | CleanupPath::Throw { .. } => {
-                let handler = self.begin_handler(BlockRole::CatchHandler, None);
+            IteratorCompletion::Throw => {
+                let handler = self.begin_handler();
                 self.emit_return_method_call(iterator, closed);
                 self.end_handler(handler);
                 self.jump(closed);
@@ -273,14 +272,13 @@ pub(super) fn lower_if_abrupt_close_iterator(
     let iterator = lowering.lower_expression(iterator);
     let after = lowering.create_block();
 
-    lowering.begin_cleanup(BlockRole::CleanupHandler, None);
+    lowering.begin_cleanup(HandlerRole::Cleanup);
     lowering.lower_expression_for_effect(expression);
     lowering.jump(after);
 
     lowering.set_position(position);
-    let landing = CleanupLanding::KeepsException;
-    lowering.end_cleanup_per_exit(landing, &mut |lowering, path| {
-        lowering.emit_iterator_object_close(iterator, path);
+    lowering.end_cleanup_keeping_exception(&mut |lowering, completion| {
+        lowering.emit_iterator_object_close(iterator, completion);
     });
     lowering.continue_in(after);
     Ok(lowering.builder.undefined())
@@ -291,7 +289,7 @@ pub(super) fn lower_iterator_generic_close(
     site: IntrinsicCall<'_>,
 ) -> Lowered<ValueId> {
     let [iterator] = lower_named_arguments(lowering, site)?;
-    lowering.emit_iterator_object_close(iterator, CleanupPath::Normal);
+    lowering.emit_iterator_object_close(iterator, IteratorCompletion::Normal);
     Ok(lowering.builder.undefined())
 }
 

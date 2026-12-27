@@ -99,12 +99,6 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
       "asked only of a value made of the file's own `__filename` or `__dirname`, and it only chooses the equalities that also compare the file's other path. A function of the program with such a name changes no answer: whole paths are compared",
   },
   {
-    paths: /^src\/aot\/lower\/call\/assignment_to_new_object\.rs$/,
-    lines: /b"__assign"/,
-    reason:
-      "a guess at what a call calls: the call compares its callee with the built-in `Object.assign`. A function of the program with such a name changes no answer",
-  },
-  {
     paths: /^src\/(?:aot\/compile\/bind_stage|sema\/import_sites\/call_sites)\.rs$/,
     lines: /\.ends_with\(b"(?:\.wasm|package\.json)"\)/,
     reason:
@@ -271,7 +265,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     paths: /^src\/sema\/fold\/folder_calls\.rs$/,
     lines: /^b"[\^$]" => \[|\.starts_with\(b"data:"\)/,
     reason:
-      "the text of a regular expression and the scheme of a URL are values. Appendix D, Workers: \"Code in a `data:` URL that the program writes out is an entry point too\"",
+      'the text of a regular expression and the scheme of a URL are values. Appendix D, Workers: "Code in a `data:` URL that the program writes out is an entry point too"',
   },
   {
     paths:
@@ -282,8 +276,7 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/sema\/fold\/known_constructors\.rs$/,
-    lines:
-      /^(?:\(|\| )?b"(?:Object|Array|Set|Map|WeakSet|WeakMap|Date|Headers|Response|TextEncoder|TextDecoder)"/,
+    lines: /^(?:\(|\| )?b"(?:Object|Array|Set|Map|WeakSet|WeakMap|Date|Headers|Response|TextEncoder|TextDecoder)"/,
     reason:
       "a global by its name, where the binder has said that the identifier is free: find_known_construction() returns in front of the list unless Binding::Free stands. The list is the one of Bun's transpiler (KnownGlobal::minify_global_constructor), which goes by the name of an unbound symbol, and a build says what the transpiler does",
   },
@@ -306,10 +299,27 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths:
-      /^src\/aot\/(builtins\/resolve\/module_objects|load\/loader_aliases|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
+      /^src\/aot\/(builtins\/resolve\/module_objects|load\/(loader_aliases|stores_to_exports)|lower\/commonjs\/exports|modules\/(quiet_files|referents|wrapped))\.rs$/,
     lines: /known::(?:require|exports)\b/,
     reason:
       "`import.meta.require` and `module.exports`: `import.meta` is syntax, and the binder has said that the object is the parameter of the module",
+  },
+  {
+    paths: /^src\/aot\/modules\/commonjs_exports\.rs$/,
+    lines: /\bknown::exports\b/,
+    reason:
+      "whether a file that gets hold of the objects of other modules may delete or redefine their `exports`: any object counts but the parameter of the module itself, as the binder says, and a key of that name elsewhere only makes the build expect more",
+  },
+  {
+    paths: /^src\/sema\/import_sites\/named_paths\.rs$/,
+    lines: /FUNCTIONS\.contains\(&atoms\.bytes\(\*it\)\)/,
+    reason: "what node:child_process exports, found by the record of the import",
+  },
+  {
+    paths: /^src\/aot\/modules\/wrapped\.rs$/,
+    lines: /\bknown::call\b/,
+    reason:
+      "a member of a function that is called in the same expression: in front of the name stands the function literal, and built-ins are frozen",
   },
   {
     paths: /^src\/aot\/modules\/wrapped\/bootstrap\.rs$/,
@@ -413,7 +423,8 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   {
     paths: /^src\/aot\/test_runs\/texts\.rs$/,
     lines: /tree\.text_of\(name\) == b"length"/,
-    reason: "a member behind a value: whoever follows a text has the text in hand where it reads the name of the member",
+    reason:
+      "a member behind a value: whoever follows a text has the text in hand where it reads the name of the member",
   },
   {
     paths: /^src\/aot\/test_run_loads\/keys_of_cache\.rs$/,
@@ -495,10 +506,33 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
     reason: "an export of `node:module`: the module that the name is read off is asked next",
   },
   {
+    paths: /^src\/aot\/load\/contents\/held_requires\.rs$/,
+    lines:
+      /^let Some\(\(object, MemberKey::Name\(known::require\)\)\) = |obj == value && name == known::bind =>|^Some\(\(function, MemberKey::Name\(known::call\)\)\) => \{$|properties\.any\(\|it\| matches!\(it\.key, PropKey::Name\(known::createRequire\)\)\)$/,
+    reason:
+      "`module.require` and `import.meta.require`, whose object is asked next, and the members `bind` and `call` of a function in hand: what is found only names more files that a `require` may ask for. A pattern that takes `createRequire` out of an object only has the file read for one",
+  },
+  {
+    paths: /^src\/aot\/load\/contents\/scan\.rs$/,
+    lines:
+      /^ExprKind::Ident\(known::require \| known::module\)$|^Some\(\(_, MemberKey::Name\(known::(?:require|createRequire)\)\)\) => \{$/,
+    reason: "places that may hold a `require`: held_requires.rs asks the binding or the object of each",
+  },
+  {
     paths: /^src\/bundler\/aot\/defines\.rs$/,
     lines: /contains_char\((?:path|atoms\.bytes\(name\)), b'\.'\)/,
     reason:
       "whether a name that the build's --define gives is a dotted path: the text is the build's, not a name of the program",
+  },
+  {
+    paths: /^src\/aot\/load\/defined_paths\.rs$/,
+    lines: /name != known::this/,
+    reason: "the name that this pass writes for a `this` that the build's --define replaces: no program can spell it",
+  },
+  {
+    paths: /^src\/sema\/fold\/define_trie\.rs$/,
+    lines: /state\.is_dropped && name != known::bind/,
+    reason: "a member behind a path that the build's --drop names: the parser keeps `.bind` there by its text",
   },
   {
     paths: /^src\/aot\/known_helpers\/private_state\.rs$/,
@@ -508,7 +542,8 @@ export const allowed: { paths: RegExp; lines?: RegExp; reason: string }[] = [
   },
   {
     paths: /^src\/sema\/check\/aot\/inferred_from_use\.rs$/,
-    lines: /atom_bytes\(name\)\.starts_with\(NAME\)|atom_bytes\(holder\) == b"Symbol" && self\.atom_bytes\(name\) == b"iterator"/,
+    lines:
+      /atom_bytes\(name\)\.starts_with\(NAME\)|atom_bytes\(holder\) == b"Symbol" && self\.atom_bytes\(name\) == b"iterator"/,
     reason:
       "a guess at what a parameter holds, of the function that Babel writes for a for-of: what arrives is tested. A function of the program with such a name changes no answer",
   },
@@ -563,7 +598,11 @@ function mask(source: string) {
   });
 }
 
-const partsOf = (word: string) => word.replace(/([a-z\d])([A-Z])/g, "$1_$2").toLowerCase().split("_");
+const partsOf = (word: string) =>
+  word
+    .replace(/([a-z\d])([A-Z])/g, "$1_$2")
+    .toLowerCase()
+    .split("_");
 
 const isWordOfNameByWord = new Map<string, boolean>();
 function isWordOfName(word: string) {
@@ -730,7 +769,7 @@ function comparisonsIn(source: string, file: string) {
     } else if (word === "match") {
       const open = findAtThisDepth(at + 1, tokens.length, "{");
       if (open < 0) continue;
-      for (let arm = open + 1; arm < partner[open]; ) {
+      for (let arm = open + 1; arm < partner[open];) {
         const arrow = findAtThisDepth(arm, partner[open], "=>");
         if (arrow < 0) break;
         const guard = findAtThisDepth(arm, arrow, "if");

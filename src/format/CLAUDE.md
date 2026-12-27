@@ -151,7 +151,7 @@ Three frequent shapes are one element each, which the builders write by themselv
 
 ### Variants that are tried
 
-`group(..).should_expand(is_broken_in_the_source).stays_expanded(true)` is `GroupMode::StaysExpanded`: a group like another, of which the printer knows that it is written to break the next time if it breaks now. `best_fitting!(a, b).with_fallback(Fallback::FlattestIfStable)` is for two variants of which `will_break()` picks `b`. If `a` does not fit on one line, the printer prints it expanded (`Printer::try_expanded`). If such a group breaks in it, the printer goes back to where it was and prints `b`, in which that group and those around it break, as they do the next time. Nothing is tried twice: a try that ends early also decides on the variants of this kind that were being printed in it.
+`group(..).expand_like_source(Expand::Auto, || is_broken_in_the_source)` is `GroupMode::StaysExpanded` if it is not broken there: a group like another, of which the printer knows that it is written to break the next time if it breaks now. `best_fitting!(a, b).with_fallback(Fallback::FlattestIfStable)` is for two variants of which `will_break()` picks `b`. If `a` does not fit on one line, the printer prints it expanded (`Printer::try_expanded`). If such a group breaks in it, the printer goes back to where it was and prints `b`, in which that group and those around it break, as they do the next time. Nothing is tried twice: a try that ends early also decides on the variants of this kind that were being printed in it.
 
 ### `Formatter` is concrete
 

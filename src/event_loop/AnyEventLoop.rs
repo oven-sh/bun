@@ -1,4 +1,3 @@
-use bun_dotenv::Loader as DotEnvLoader;
 use bun_uws::Loop as UwsLoop;
 
 use crate::AnyTaskWithExtraContext::AnyTaskWithExtraContext;
@@ -305,16 +304,6 @@ impl EventLoopHandle {
         EnteredEventLoop(self)
     }
 
-    /// Owning thread: the weak poster other threads use to deliver JS-loop
-    /// tasks to this handle's VM; `None` for a mini loop (post to it directly —
-    /// it is owned by, and outlives the work of, its thread).
-    pub fn js_poster(&self) -> Option<JsPoster> {
-        match self {
-            EventLoopHandle::Js { owner } => Some(owner.js_poster()),
-            EventLoopHandle::Mini(_) => None,
-        }
-    }
-
     pub fn r#loop(self) -> &'static UwsLoop {
         match self {
             EventLoopHandle::Js { owner } => owner.uws_loop(),
@@ -327,20 +316,6 @@ impl EventLoopHandle {
     #[inline]
     pub fn loop_(self) -> &'static UwsLoop {
         self.r#loop()
-    }
-
-    pub fn env(self) -> *mut DotEnvLoader {
-        match self {
-            EventLoopHandle::Js { owner } => owner.env(),
-            // `env` must be set — caller invariant. `env_ptr()` takes
-            // `&self` and returns `Option<NonNull<DotEnvLoader>>` (mutable
-            // provenance).
-            EventLoopHandle::Mini(mini) => mini
-                .env_ptr()
-                .expect("MiniEventLoop.env unset")
-                .as_ptr()
-                .cast(),
-        }
     }
 }
 

@@ -78,7 +78,7 @@ fn sloppy_labeled_function_is_hoisted() {
 #[test]
 fn module_goal_rebinds_labeled_function() {
     analyzed("a.mjs", "label: function f() {} f;", |s| {
-        assert!(!s.hir.is_strict_by_syntax);
+        assert_ne!(s.hir.strictness, Strictness::BySyntax);
         only_implicit_block_symbol(s);
         assert_eq!(s.binding("f", 0), Free);
     });

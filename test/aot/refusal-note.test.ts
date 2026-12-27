@@ -74,7 +74,7 @@ test.each([
     const { shown, all } = await linesOfTests(String(dir), ["--aot", ...flags]);
     expect(shown).toEqual(withNotes);
     expect(all).toContain("1 load of code that wasn't compiled failed during this run");
-    expect(all).toContain("1 compiled file ran from source in the interpreter during this run");
+    expect(all).toContain("1 file ran from source in the interpreter during this run");
     expect(all).toMatch(/^  src\/load\.js\?\d+: it was imported under a query, while tests\/c\.test\.js ran$/m);
   },
   300000,
@@ -124,7 +124,7 @@ test("the plugin answers for a package that exists", async () => {
   });
   const { shown, all } = await linesOfTests(String(dir), ["--aot"]);
   expect(shown).toEqual({ a: ["(pass) the plugin answers for a package that exists"] });
-  expect(all).toContain("1 compiled file ran from source in the interpreter during this run");
+  expect(all).toContain("1 file ran from source in the interpreter during this run");
   expect(all).toMatch(/^  src\/user\.js: a plugin answers for a name that it imports, while tests\/a\.test\.js ran$/m);
 }, 300000);
 

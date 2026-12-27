@@ -15,7 +15,8 @@
 //!   only the callee.
 //! - `checkIndexConstraints` for a class
 
-use super::call::{AllowMembers, SignatureKind};
+use super::call::AllowMembers;
+use super::services::SignatureKind;
 use super::*;
 use crate::bind::{Decl, FnOwner, PatParent};
 use crate::util::FxHashSet;
@@ -307,9 +308,12 @@ impl Checker<'_, '_> {
                 }
             }
             // `getTypeOfSymbol`
-            Identifier if expression.is_some() && bound.symbol_of_expr(expression).is_some() => {
+            Identifier
+                if expression.is_some()
+                    && let Some(symbol) = bound.symbol_of_expr(expression).some() =>
+            {
                 let files = self.files();
-                let symbol = files.sym(file, bound.symbol_of_expr(expression));
+                let symbol = files.sym(file, symbol);
                 let target = if order.follows_other_files && files.is_non_local_alias(symbol) {
                     files.resolve_alias(symbol)
                 } else {

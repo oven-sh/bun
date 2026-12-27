@@ -135,6 +135,11 @@ const payloads: Row[] = [
   { label: "Latin-1 string", data: "café", sent: 'text "café"' },
   { label: "UTF-16 string", data: "世 😶", sent: 'text "世 😶"' },
   { label: "string with a lone surrogate", data: "\ud800", sent: "text 0xefbfbd" },
+  {
+    label: "32-unit string ending in a lone lead surrogate",
+    data: repeatA(31) + "\ud83d",
+    sent: `text 0x${Buffer.alloc(31, "a").toString("hex")}efbfbd`,
+  },
   { label: "number", data: 42, sent: 'text "42"' },
   { label: "0", data: 0, sent: 'text "0"' },
   { label: "NaN", data: NaN, sent: 'text "NaN"' },

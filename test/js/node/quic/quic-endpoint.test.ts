@@ -485,8 +485,8 @@ describe("transportParams.maxIdleTimeout", () => {
 // A graceful close() waits for live sessions to drain, but the listener kept
 // accepting: each new session re-filled `sessions`, so the
 // `closing && sessions.is_empty()` finish gate never tripped and `closed`
-// never resolved. Bun's own HTTP/3 listener refuses in on_new_conn while
-// closing (packages/bun-usockets/src/quic.cpp us_quic_on_new_conn).
+// never resolved. Bun's own HTTP/3 listener refuses in on_new_mini_conn while
+// closing (packages/bun-usockets/src/quic.cpp us_quic_on_new_mini_conn).
 describe("the default congestion controller", () => {
   test("keeps its window while the sender's event loop is busy", async () => {
     let received = 0;
@@ -518,7 +518,9 @@ describe("the default congestion controller", () => {
     // If the sender had to be killed, its output and the bytes it sent show where it hung.
     expect({ stderr, killed: proc.signalCode && { stdout, received } }).toEqual({ stderr: "", killed: null });
     // BBRv1 takes loop latency for the path and shrinks to its 4-packet floor, 5840 bytes. Cubic only reacts to loss.
-    expect(JSON.parse(stdout).minCwnd).toBeGreaterThanOrEqual(16 * 1024);
+    const { shrankWithoutLoss, minCwnd } = JSON.parse(stdout);
+    expect(shrankWithoutLoss).toBe(0);
+    expect(minCwnd).toBeGreaterThanOrEqual(16 * 1024);
     expect(exitCode).toBe(0);
   }, 20_000);
 });
@@ -1087,13 +1089,14 @@ describe("ondatagramstatus", () => {
       await until(() => datagramPackets.length === 5);
       const [late, ...rest] = datagramPackets.splice(0);
 
-      // The server's first ACK has a gap where `late` belongs.
-      sendBatch(upstream, serverPort, rest.slice(0, 3));
-      await until(() => received.length === sent - 2 && serverPackets.length >= 1);
+      // The server's first ACK has a gap where `late` belongs. Read by itself, it must not reach four packet numbers
+      // higher, which is a loss, and lsquic leaves out one number at random.
+      sendBatch(upstream, serverPort, rest.slice(0, 2));
+      await until(() => received.length === sent - 3 && serverPackets.length >= 1);
       const withGap = serverPackets.length;
 
       // Its second ACK reaches higher and has no gap.
-      sendBatch(upstream, serverPort, [rest[3], late]);
+      sendBatch(upstream, serverPort, [late, ...rest.slice(2)]);
       await until(() => serverPackets.some(carriesMark));
       expect(serverPackets.findIndex(carriesMark)).toBeGreaterThan(withGap);
 

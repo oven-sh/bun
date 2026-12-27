@@ -157,3 +157,58 @@ describe("`export *` from a package that the file also requires, and that has ot
     expect([0, names.length]).toContain(errors.length);
   });
 });
+
+describe.each([
+  ["a property that does not exist", "declare const o: {};\nexport const root = o.dir;\n", "any"],
+  ["a spread of what is not iterable", "declare const o: {};\nexport const root = [...o][0];\n", "any"],
+  [
+    "a missing name in the type arguments of an import type",
+    'export interface Box<T> { v: T }\ndeclare const box: import("./b").Box<{ a: Missing }>;\nexport const root = box.v.a;\n',
+    "Missing",
+  ],
+])("a callback that reads an import whose initializer has %s", (_, imported, type) => {
+  const files = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: { ...options, strict: true, module: "preserve", noEmit: true },
+    }),
+    "b.ts": imported,
+    "a.ts":
+      'import { root } from "./b";\ndeclare const names: string[];\ndeclare function use(texts: Map<string, string>): void;\n' +
+      "use(new Map(names.map(it => [it, root])));\n",
+  };
+
+  test.concurrent.each([[["a.ts"]], [["b.ts", "a.ts"]], [["--type-check", "a.ts"]]])(
+    "returns a tuple: %j",
+    async names => {
+      const flags = [...rule("no-unsafe-argument", "no-unsafe-return"), "--threads=1", "--tsconfig", "tsconfig.json"];
+      const { errors, exitCode } = await lint(files, [...flags, ...names]);
+      expect(errors).toEqual([
+        `4:5 Unsafe argument of type \`Map<string, ${type}>\` assigned to a parameter of type \`Map<string, string>\`.`,
+      ]);
+      expect(exitCode).toBe(1);
+    },
+  );
+});
+
+test.concurrent(
+  "a type that is inferred from a file with an error later in an import cycle is printed in full",
+  async () => {
+    const files = {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...options, strict: true, module: "preserve", noEmit: true },
+      }),
+      "a.ts":
+        'import { root } from "./b";\ndeclare const names: string[];\n' +
+        "export const f = { m() { return new Map(names.map(it => [it, root])); } };\n",
+      "b.ts": 'import "./c";\ndeclare const o: {};\nexport const root = o.dir;\n',
+      "c.ts": 'import { f } from "./a";\nexport const shown = `${f}`;\n',
+    };
+    const args = [...rule("restrict-template-expressions"), "--threads=1", "--tsconfig", "tsconfig.json"];
+    const { errors, exitCode } = await lint(files, [...args, "a.ts", "b.ts", "c.ts"]);
+    expect(errors).toEqual(['2:25 Invalid type "{ m(): Map<string, any>; }" of template literal expression.']);
+    expect(exitCode).toBe(1);
+  },
+);
+
+// It prints `Map<unknown, unknown>`.
+test.todo("a type that is inferred from a file with an error later in an import cycle, with --type-check");

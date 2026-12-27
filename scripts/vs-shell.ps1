@@ -37,8 +37,6 @@ if($env:VSINSTALLDIR -eq $null) {
   Push-Location $vsDir
   try {
     $vsShell = (Join-Path -Path $vsDir -ChildPath "Common7\Tools\Launch-VsDevShell.ps1")
-    # -HostArch only accepts "x86" or "amd64" — even on native ARM64, use "amd64"
-    $hostArch = if ($script:VsArch -eq "arm64") { "amd64" } else { $script:VsArch }
     # Launch-VsDevShell.ps1 reads the new environment back one line at a time, as NAME=VALUE. A value of several
     # lines (BUILDKITE_MESSAGE is the commit message) reads as several variables, some with names that cannot be set.
     $multilineVariables = @(Get-ChildItem Env: | Where-Object { $_.Value -match "[\r\n]" })
@@ -46,15 +44,15 @@ if($env:VSINSTALLDIR -eq $null) {
       Remove-Item -LiteralPath "Env:$($variable.Name)"
     }
     try {
-      . $vsShell -Arch $script:VsArch -HostArch $hostArch 6>&1 | Out-String -Stream | Where-Object { $_ -notmatch '^\*\*' } | Write-Host
+      # -HostArch does not accept "arm64". Left out, it is the same as -Arch.
+      . $vsShell -Arch $script:VsArch 6>&1 | Out-String -Stream | Where-Object { $_ -notmatch '^\*\*' } | Write-Host
     } finally {
       foreach ($variable in $multilineVariables) {
         Set-Item -LiteralPath "Env:$($variable.Name)" -Value $variable.Value
       }
     }
 
-    # VS dev shell with -HostArch amd64 sets PROCESSOR_ARCHITECTURE=AMD64,
-    # which causes CMake to misdetect the system as x64. Restore it on ARM64.
+    # With PROCESSOR_ARCHITECTURE=AMD64, CMake takes the system for x64 and MSBuild runs emulated compilers.
     if ($script:IsARM64) {
       $env:PROCESSOR_ARCHITECTURE = "ARM64"
     }

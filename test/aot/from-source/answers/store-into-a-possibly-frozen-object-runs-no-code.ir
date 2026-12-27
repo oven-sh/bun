@@ -1,0 +1,19 @@
+# -- source: main.js
+# class Row { a = 1; fill(i, t) { this.l8 = (this.l3 ?? 0); this.l0 = "s" + i; this.l1 = "s" + i; this.l4 = i & 1 ? i : "s"; this.l2 = 0.5; this.l9 = 0.5; this.l3 = null; this.l6 = i; this.l7 = i & 1 ? i : "s"; } }
+# function run(rows, t) { for (let i = 0; i < rows.length; i++) { const row = rows[i]; row.fill?.(i, t); row.fill?.(i, t); if (i === 0) if (row.l8) row.l9 = 2; } }
+# const build = () => { const rows = []; for (let i = 0; i < 1; i++) { rows.push(new Row(0)); rows.push(Object.freeze(new Row())); } return rows; };
+# for (const row of build()) print(Object.keys(row).join());
+# const rows = build();
+# try { run(rows, null); } catch (thrown) { print(thrown.name); }
+# for (const row of rows) print(Object.keys(row).join());
+# -- end of source
+# One row is frozen, so a store into a row may be left to the run time, which then throws: no store of fill() runs code of the program. Link says so of fill(), and the loop keeps what it has loaded behind its calls; the walk of fill()
+# took the last store for one that may run any code, and the net of effects stopped: "a loop iteration skips the loads that were hoisted for iterations without side effects, so the compiler's state says that no other code ran in it, but
+# an operation that may run other code has run since it began".
+# RUN: run-in-shell testing=CheckEffectsAtRunTime mechanisms=all
+# CHECK: a
+# CHECK-NEXT: a
+# CHECK-NEXT: TypeError
+# CHECK-NEXT: a,l8,l0,l1,l4,l2,l9,l3,l6,l7
+# CHECK-NEXT: a
+# CHECK-NEXT: exited with 0

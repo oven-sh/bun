@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::Transpiler;
+use bun_bundler::transpiler::ParserHost;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -159,12 +159,12 @@ impl History {
         }
     }
 
-    fn load(&mut self) -> Result<(), crate::Error> {
+    fn load(&mut self) {
         let Some(home_path) = env_var::HOME.get() else {
-            return Ok(());
+            return;
         };
         if home_path.is_empty() {
-            return Ok(());
+            return;
         }
 
         let path = path::Path::join(&[home_path, HISTORY_FILENAME]);
@@ -172,7 +172,7 @@ impl History {
 
         let content: Box<[u8]> = match sys::File::read_from(Fd::cwd(), &path) {
             sys::Result::Ok(bytes) => bytes.into(),
-            sys::Result::Err(_) => return Ok(()),
+            sys::Result::Err(_) => return,
         };
 
         for line in strings::split(&content, b"\n") {
@@ -187,7 +187,6 @@ impl History {
         }
 
         self.position = self.entries.len();
-        Ok(())
     }
 
     fn save(&mut self) {
@@ -225,16 +224,16 @@ impl History {
         self.modified = false;
     }
 
-    fn add(&mut self, line: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn add(&mut self, line: &[u8]) {
         if line.is_empty() {
-            return Ok(());
+            return;
         }
 
         // Don't add duplicates of the last entry
         if let Some(last) = self.entries.last() {
             if strings::eql_long(last, line) {
                 self.position = self.entries.len();
-                return Ok(());
+                return;
             }
         }
 
@@ -247,7 +246,6 @@ impl History {
             let _ = self.entries.remove(0);
             self.position = self.position.saturating_sub(1);
         }
-        Ok(())
     }
 
     fn prev(&mut self, current_line: &[u8]) -> Option<&[u8]> {
@@ -314,24 +312,22 @@ impl LineEditor {
         self.cursor = 0;
     }
 
-    fn set(&mut self, text: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn set(&mut self, text: &[u8]) {
         self.buffer.clear();
         self.buffer.extend_from_slice(text);
         self.cursor = text.len();
-        Ok(())
     }
 
-    fn insert(&mut self, ch: u8) -> Result<(), bun_alloc::AllocError> {
+    fn insert(&mut self, ch: u8) {
         if self.cursor == self.buffer.len() {
             self.buffer.push(ch);
         } else {
             self.buffer.insert(self.cursor, ch);
         }
         self.cursor += 1;
-        Ok(())
     }
 
-    fn insert_slice(&mut self, slice: &[u8]) -> Result<(), bun_alloc::AllocError> {
+    fn insert_slice(&mut self, slice: &[u8]) {
         if self.cursor == self.buffer.len() {
             self.buffer.extend_from_slice(slice);
         } else {
@@ -339,7 +335,6 @@ impl LineEditor {
                 .splice(self.cursor..self.cursor, slice.iter().copied());
         }
         self.cursor += slice.len();
-        Ok(())
     }
 
     /// Byte offset of the start of the codepoint ending just before `pos`.
@@ -1068,28 +1063,31 @@ impl<'a> Repl<'a> {
             if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
-                vm.event_loop().auto_tick();
+                crate::jsc_hooks::auto_tick_within(
+                    vm,
+                    Some(crate::jsc_hooks::MS_BETWEEN_SIGNAL_CHECKS),
+                );
             }
         }
         false
     }
 
     fn write(&self, data: &[u8]) {
-        let _ = Output::writer().write_all(data);
+        Output::writer().write_all(data);
     }
 
     fn print(&self, args: Arguments<'_>) {
-        let _ = Output::writer().write_fmt(args);
+        Output::writer().write_fmt(args);
     }
 
     fn print_error(&self, args: Arguments<'_>) {
         if self.use_colors {
             let w = Output::writer();
-            let _ = w.write_all(Color::RED.as_bytes());
-            let _ = w.write_fmt(args);
-            let _ = w.write_all(Color::RESET.as_bytes());
+            w.write_all(Color::RED.as_bytes());
+            w.write_fmt(args);
+            w.write_all(Color::RESET.as_bytes());
         } else {
-            let _ = Output::writer().write_fmt(args);
+            Output::writer().write_fmt(args);
         }
     }
 
@@ -1415,7 +1413,7 @@ impl<'a> Repl<'a> {
         if self.line_editor.cursor != line.len() {
             return;
         }
-        if line.is_empty() || line[0] == b'.' {
+        if matches!(line.first(), None | Some(b'.')) {
             return; // skip REPL dot-commands
         }
 
@@ -1489,11 +1487,12 @@ impl<'a> Repl<'a> {
 
         if self.suggestion.is_empty() && ctx.object_expr.is_empty() && !ctx.prefix.is_empty() {
             for &kw in JS_KEYWORDS {
-                if kw.len() > ctx.prefix.len() && kw.starts_with(ctx.prefix) && kw.len() < best_len
+                if let Some(rest @ [_, ..]) = kw.strip_prefix(ctx.prefix)
+                    && kw.len() < best_len
                 {
                     best_len = kw.len();
                     self.suggestion.clear();
-                    self.suggestion.extend_from_slice(&kw[ctx.prefix.len()..]);
+                    self.suggestion.extend_from_slice(rest);
                 }
             }
         }
@@ -1504,10 +1503,10 @@ impl<'a> Repl<'a> {
             return false;
         }
         let sugg = core::mem::take(&mut self.suggestion);
-        let ok = self.line_editor.insert_slice(&sugg).is_ok();
+        self.line_editor.insert_slice(&sugg);
         self.suggestion = sugg;
         self.suggestion.clear();
-        ok
+        true
     }
 
     fn write_highlighted(&self, text: &[u8]) {
@@ -1520,9 +1519,7 @@ impl<'a> Repl<'a> {
                 redact_sensitive_information: false,
             },
         };
-        if writer.write_fmt(format_args!("{}", highlighter)).is_err() {
-            let _ = writer.write_all(text);
-        }
+        writer.write_fmt(format_args!("{}", highlighter));
     }
 
     // ========================================================================
@@ -1907,10 +1904,7 @@ impl<'a> Repl<'a> {
             return Ok(());
         };
 
-        if self.copy_to_clipboard_osc52(&text).is_err() {
-            self.print_error(format_args!("Failed to write to clipboard\n"));
-            return Ok(());
-        }
+        self.copy_to_clipboard_osc52(&text);
         if self.use_colors {
             self.print(format_args!(
                 "{}Copied {} characters to clipboard{}\n",
@@ -1928,10 +1922,10 @@ impl<'a> Repl<'a> {
     }
 
     /// Write text to clipboard using OSC 52 escape sequence.
-    fn copy_to_clipboard_osc52(&self, text: &[u8]) -> Result<(), crate::Error> {
+    fn copy_to_clipboard_osc52(&self, text: &[u8]) {
         let mut it = strings::ANSIIterator::init(text);
         let Some(first) = it.next() else {
-            return Ok(());
+            return;
         };
 
         if first.len() == text.len() {
@@ -1952,7 +1946,6 @@ impl<'a> Repl<'a> {
             self.write(&encoded);
             self.write(b"\x07");
         }
-        Ok(())
     }
 
     /// Transform code using the REPL parser (hoists declarations, wraps expressions)
@@ -1967,28 +1960,25 @@ impl<'a> Repl<'a> {
         // Check if code looks like an object literal that would be misinterpreted as a block
         // If code starts with { (after whitespace) and doesn't end with ;
         let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Option<Vec<u8>>;
+        let processed_buf: Vec<u8>;
         let processed_code: &[u8] = if is_object_literal {
-            let mut v = Vec::with_capacity(code.len() + 2);
-            v.push(b'(');
-            v.extend_from_slice(code);
-            v.push(b')');
-            processed_buf = Some(v);
-            processed_buf.as_deref().unwrap()
+            processed_buf = [b"(".as_slice(), code, b")"].concat();
+            &processed_buf
         } else {
-            processed_buf = None;
-            let _ = &processed_buf;
             code
         };
 
         // Create arena for parsing
         let arena = bun_alloc::Arena::new();
 
+        // SAFETY: JS thread; no other borrow is live, and parsing and printing run no script on it.
+        let transpiler = unsafe { vm.transpiler.get_mut() };
+        let mut host = ParserHost::new(transpiler, None, vm.log, None);
+        let options = host.options;
+
         // Set up parser options with repl_mode enabled
-        let mut opts = bun_js_parser::ParserOptions::init(
-            vm.transpiler.get().options.jsx.clone(),
-            bun_ast::Loader::Tsx,
-        );
+        let mut opts =
+            bun_js_parser::ParserOptions::init(options.jsx.clone(), bun_ast::Loader::Tsx);
         opts.repl_mode = true;
         opts.features.dead_code_elimination = false; // REPL needs all code
         opts.features.top_level_await = true; // Enable top-level await in REPL
@@ -2000,11 +1990,8 @@ impl<'a> Repl<'a> {
         // until that pass. Lowering wraps the declaration in `try/finally` first,
         // which the REPL transform passes through intact.
 
-        let define = &vm.transpiler.get().options.define;
-        opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse.
-        opts.macro_context =
-            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), vm.log, None) });
+        let define = &options.define;
+        opts.macro_remap = Some(&options.macro_remap);
 
         // Create log for errors
         let log = bun_ast::Log::init();
@@ -2018,7 +2005,7 @@ impl<'a> Repl<'a> {
             Err(_) => return None,
         };
 
-        let parse_result = match parser.parse() {
+        let parse_result = match parser.parse_with(Some(&mut host), None) {
             Ok(r) => r,
             Err(_) => return None,
         };
@@ -2104,10 +2091,10 @@ impl<'a> Repl<'a> {
         {
             // Formatting the error itself threw — clear it to avoid recursion and show a fallback.
             global.clear_exception();
-            let _ = writer.write_all(b"error: [failed to format error]\n");
+            writer.write_all(b"error: [failed to format error]\n");
             return;
         }
-        let _ = writer.write_all(&buf);
+        writer.write_all(&buf);
     }
 
     /// Format and print a JS value using Bun's console formatter (same as console.log)
@@ -2139,17 +2126,14 @@ impl<'a> Repl<'a> {
             self.print_js_error(exc);
             return;
         }
-        let _ = writer.write_all(&buf);
+        writer.write_all(&buf);
     }
 
     // ========================================================================
     // Main Loop
     // ========================================================================
 
-    pub(super) fn run_with_vm(
-        &mut self,
-        vm: Option<&'a VirtualMachine>,
-    ) -> Result<(), crate::Error> {
+    pub(super) fn run_with_vm(&mut self, vm: Option<&'a VirtualMachine>) {
         self.vm = vm;
         if let Some(v) = vm {
             self.global = Some(v.global());
@@ -2158,7 +2142,7 @@ impl<'a> Repl<'a> {
         self.setup_terminal();
         // Note: defer self.restoreTerminal() — handled in Drop + explicit call at end
 
-        self.history.load()?;
+        self.history.load();
 
         // Print welcome message
         self.print(format_args!("Welcome to Bun v{}\n", VERSION));
@@ -2186,7 +2170,7 @@ impl<'a> Repl<'a> {
             }
 
             match key {
-                Key::Enter => self.handle_enter()?,
+                Key::Enter => self.handle_enter(),
                 Key::CtrlC => self.handle_ctrl_c(),
                 Key::CtrlD => match self.input_mode {
                     InputMode::Editor => {
@@ -2296,7 +2280,7 @@ impl<'a> Repl<'a> {
                     let cur = self.line_editor.get_line().to_vec();
                     if let Some(prev_line) = self.history.prev(&cur) {
                         let prev_line = prev_line.to_vec();
-                        let _ = self.line_editor.set(&prev_line);
+                        self.line_editor.set(&prev_line);
                         self.suggestion.clear();
                         self.refresh_line();
                     }
@@ -2304,7 +2288,7 @@ impl<'a> Repl<'a> {
                 Key::ArrowDown | Key::CtrlN => {
                     if let Some(next_line) = self.history.next() {
                         let next_line = next_line.to_vec();
-                        let _ = self.line_editor.set(&next_line);
+                        self.line_editor.set(&next_line);
                     } else {
                         self.line_editor.clear();
                     }
@@ -2325,12 +2309,12 @@ impl<'a> Repl<'a> {
                     self.refresh_line();
                 }
                 Key::Char(c) => {
-                    let _ = self.line_editor.insert(c);
+                    self.line_editor.insert(c);
                     self.update_suggestion();
                     self.refresh_line();
                 }
                 Key::Text(bytes, len) => {
-                    let _ = self.line_editor.insert_slice(&bytes[..len]);
+                    self.line_editor.insert_slice(&bytes[..len]);
                     self.update_suggestion();
                     self.refresh_line();
                 }
@@ -2340,10 +2324,9 @@ impl<'a> Repl<'a> {
 
         self.restore_terminal();
         self.history.save();
-        Ok(())
     }
 
-    fn handle_enter(&mut self) -> Result<(), crate::Error> {
+    fn handle_enter(&mut self) {
         self.leave_input(b"");
 
         // Note: reshaped for borrowck — copy line out so we can call &mut self methods
@@ -2358,11 +2341,11 @@ impl<'a> Repl<'a> {
             }
             self.line_editor.clear();
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Check for REPL commands
-        if !line.is_empty() && line[0] == b'.' {
+        if line.first() == Some(&b'.') {
             let space_idx = strings::index_of_char(&line, b' ');
             let cmd_name = if let Some(idx) = space_idx {
                 &line[..idx as usize]
@@ -2380,13 +2363,13 @@ impl<'a> Repl<'a> {
                 match result {
                     ReplResult::ExitRepl => {
                         self.running = false;
-                        return Ok(());
+                        return;
                     }
                     ReplResult::SkipEval => {
                         self.line_editor.clear();
                         self.history.reset_position();
                         self.refresh_line();
-                        return Ok(());
+                        return;
                     }
                 }
             } else {
@@ -2398,14 +2381,14 @@ impl<'a> Repl<'a> {
                 ));
                 self.line_editor.clear();
                 self.refresh_line();
-                return Ok(());
+                return;
             }
         }
 
         // Handle empty line
         if line.is_empty() && self.input_mode != InputMode::Multiline {
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Check for multi-line input
@@ -2425,7 +2408,7 @@ impl<'a> Repl<'a> {
             }
             self.line_editor.clear();
             self.refresh_line();
-            return Ok(());
+            return;
         }
 
         // Complete code - evaluate it
@@ -2435,7 +2418,7 @@ impl<'a> Repl<'a> {
             Box::<[u8]>::from(line.as_slice())
         };
 
-        self.history.add(strings::trim(&code_to_eval, b"\n"))?;
+        self.history.add(strings::trim(&code_to_eval, b"\n"));
 
         self.evaluate_and_print(&code_to_eval);
 
@@ -2445,7 +2428,6 @@ impl<'a> Repl<'a> {
         self.input_mode = InputMode::Normal;
         self.history.reset_position();
         self.refresh_line();
-        Ok(())
     }
 
     fn handle_ctrl_c(&mut self) {
@@ -2489,7 +2471,7 @@ impl<'a> Repl<'a> {
 
     /// Tab with nothing to complete indents instead.
     fn insert_tab_spaces(&mut self) {
-        let _ = self.line_editor.insert_slice(b"  ");
+        self.line_editor.insert_slice(b"  ");
         self.refresh_line();
     }
 
@@ -2505,7 +2487,7 @@ impl<'a> Repl<'a> {
         let line: Vec<u8> = self.line_editor.get_line().to_vec();
 
         // Complete REPL commands
-        if !line.is_empty() && line[0] == b'.' {
+        if line.first() == Some(&b'.') {
             let mut matches: Vec<&'static [u8]> = Vec::new();
 
             for cmd in &ReplCommand::ALL {
@@ -2514,9 +2496,9 @@ impl<'a> Repl<'a> {
                 }
             }
 
-            if matches.len() == 1 {
-                let _ = self.line_editor.set(matches[0]);
-                let _ = self.line_editor.insert(b' ');
+            if let [only] = matches[..] {
+                self.line_editor.set(only);
+                self.line_editor.insert(b' ');
                 self.refresh_line();
             } else if matches.len() > 1 {
                 self.leave_input(b"");
@@ -2614,7 +2596,7 @@ impl<'a> Repl<'a> {
                     while self.line_editor.cursor > word_start {
                         self.line_editor.backspace();
                     }
-                    let _ = self.line_editor.insert_slice(completion);
+                    self.line_editor.insert_slice(completion);
                 }
                 self.refresh_line();
             }
@@ -2709,8 +2691,7 @@ impl<'a> Drop for Repl<'a> {
 
 /// The REPL is waiting on a promise and wants SIGINT to cut the wait short (async-signal-safe: atomics only).
 static SIGINT_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// A SIGINT arrived during such a wait: stop waiting (the signal itself interrupts the loop's poll). Not a
-/// VM stop — the VM stays usable.
+/// A SIGINT arrived during such a wait: stop waiting. Not a VM stop — the VM stays usable.
 static SIGINT_DURING_WAIT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

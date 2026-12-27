@@ -2,7 +2,7 @@ use crate::compat;
 use crate::helpers;
 use crate::inlines::Walk;
 use crate::parser::{self, MARK_CLOSER, MARK_HIDES, MARK_OPENER, Parser};
-use crate::types::{OFF, Reference, SpanDetail, SpanType, TextType};
+use crate::types::{AutolinkKind, OFF, Reference, SpanDetail, SpanType, TextType};
 
 // Aliases for the real `SpanType` / `SpanDetail` types (named `Span` /
 // `SpanAttrs` in the original implementation).
@@ -55,7 +55,7 @@ pub(crate) struct WikiLinkMatch {
 /// Result of `find_autolink`.
 pub(crate) struct Autolink {
     pub(crate) end_pos: usize,
-    pub(crate) is_email: bool,
+    pub(crate) kind: AutolinkKind,
 }
 
 /// Result of `scan_link_destination`.
@@ -123,6 +123,15 @@ pub(crate) fn scan_link_destination(text: &[u8], start: usize) -> Option<ParsedD
     })
 }
 
+/// What a `[` can start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LinkKind {
+    /// `[`
+    Link,
+    /// `![`
+    Image,
+}
+
 /// A `[` of inline content, outside of code spans, HTML tags/autolinks and
 /// backslash escapes.
 #[derive(Clone, Copy)]
@@ -132,8 +141,7 @@ pub(crate) struct Bracket {
     close: OFF,
     /// Where the link or the image ends that it starts. 0: it starts none.
     link_end: OFF,
-    /// It is the `[` of `![`.
-    is_image: bool,
+    kind: LinkKind,
 }
 
 /// The brackets of one inline content slice, and which of them are links,
@@ -155,14 +163,13 @@ impl BracketMatches {
 
     /// Of the link, or the image, that the `[` at `open` starts: where its
     /// label ends, and where it ends.
-    pub(crate) fn link(&self, open: usize, is_image: bool) -> Option<(usize, usize)> {
+    pub(crate) fn link(&self, open: usize, kind: LinkKind) -> Option<(usize, usize)> {
         let index = self
             .pairs
             .binary_search_by_key(&(open as OFF), |it| it.open)
             .ok()?;
         let it = self.pairs[index];
-        (it.link_end != 0 && it.is_image == is_image)
-            .then_some((it.close as usize, it.link_end as usize))
+        (it.link_end != 0 && it.kind == kind).then_some((it.close as usize, it.link_end as usize))
     }
 
     /// Nothing closes the brackets that are open, of which `top` is the last.
@@ -248,11 +255,16 @@ impl Parser<'_> {
             }
             match content[pos] {
                 b'[' => {
-                    let is_image = pos > 0 && content[pos - 1] == b'!' && escape_end != pos;
+                    let kind = if pos > 0 && content[pos - 1] == b'!' && escape_end != pos {
+                        LinkKind::Image
+                    } else {
+                        LinkKind::Link
+                    };
                     if self.flags.wiki_links
                         && content.get(pos + 1) == Some(&b'[')
                         && let Some(wiki_link) = self.match_wiki_link(content, pos)
-                        && !(is_image && self.is_image_around_brackets(content, pos, &wiki_link))
+                        && !(kind == LinkKind::Image
+                            && self.is_image_around_brackets(content, pos, &wiki_link))
                     {
                         around_wiki_labels.push((end, top));
                         (end, top) = (wiki_link.inner_end, BracketMatches::UNMATCHED);
@@ -268,20 +280,20 @@ impl Parser<'_> {
                         open: pos as OFF,
                         close: top,
                         link_end: 0,
-                        is_image,
+                        kind,
                     });
                     top = index;
                 }
                 b']' if top != BracketMatches::UNMATCHED => {
                     let index = top as usize;
-                    let Bracket { open, is_image, .. } = storage[index];
+                    let Bracket { open, kind, .. } = storage[index];
                     top = storage[index].close;
                     storage[index].close = pos as OFF;
-                    if (is_image || index >= inactive_below)
+                    if (kind == LinkKind::Image || index >= inactive_below)
                         && let Some(link_end) = self.link_end_behind(content, open as usize, pos)
                     {
                         storage[index].link_end = link_end as OFF;
-                        if !is_image {
+                        if kind == LinkKind::Link {
                             inactive_below = index;
                         }
                         pos = link_end;
@@ -305,7 +317,7 @@ impl Parser<'_> {
         &mut self,
         dest: &[u8],
         title: &[u8],
-        is_image: bool,
+        kind: LinkKind,
         reference: Reference,
         // Where the `[` is in the block's inline content.
         bracket: usize,
@@ -313,7 +325,7 @@ impl Parser<'_> {
         if self.image_nesting_level > 0 {
             // Inside image alt text: emit only text, no HTML tags
             Ok(LabelLeave::AltText)
-        } else if is_image {
+        } else if kind == LinkKind::Image {
             self.at(bracket - 1, bracket + 1);
             self.renderer.enter_span(
                 Span::Img,
@@ -346,13 +358,13 @@ impl Parser<'_> {
         &mut self,
         content: &[u8],
         start: usize,
-        is_image: bool,
+        kind: LinkKind,
         brackets: &BracketMatches,
         base: usize,
     ) -> Result<Option<LabelParse>, parser::Error> {
         // start points at '['
         let Some(label_end) = brackets
-            .link(base + start, is_image)
+            .link(base + start, kind)
             .and_then(|it| it.0.checked_sub(base))
             .filter(|&label_end| start < label_end && label_end < content.len())
         else {
@@ -449,7 +461,7 @@ impl Parser<'_> {
                 pos += 1;
 
                 let leave =
-                    self.enter_label_span(dest, title, is_image, Reference::None, base + start)?;
+                    self.enter_label_span(dest, title, kind, Reference::None, base + start)?;
                 return Ok(Some(LabelParse {
                     label_start: start + 1,
                     label_end,
@@ -494,7 +506,7 @@ impl Parser<'_> {
                         return Ok(None);
                     }
                     let leave =
-                        self.enter_label_span(&dest, &title, is_image, reference, base + start)?;
+                        self.enter_label_span(&dest, &title, kind, reference, base + start)?;
                     return Ok(Some(LabelParse {
                         label_start: start + 1,
                         label_end,
@@ -522,13 +534,8 @@ impl Parser<'_> {
                 if !self.charge_ref_def_output(dest.len(), title.len()) {
                     return Ok(None);
                 }
-                let leave = self.enter_label_span(
-                    &dest,
-                    &title,
-                    is_image,
-                    Reference::Shortcut,
-                    base + start,
-                )?;
+                let leave =
+                    self.enter_label_span(&dest, &title, kind, Reference::Shortcut, base + start)?;
                 return Ok(Some(LabelParse {
                     label_start: start + 1,
                     label_end,
@@ -826,7 +833,7 @@ impl Parser<'_> {
                 if uri_end < content.len() && content[uri_end] == b'>' {
                     return Some(Autolink {
                         end_pos: uri_end + 1,
-                        is_email: false,
+                        kind: AutolinkKind::Uri,
                     });
                 }
             }
@@ -879,7 +886,7 @@ impl Parser<'_> {
             {
                 return Some(Autolink {
                     end_pos: email_pos + 1,
-                    is_email: true,
+                    kind: AutolinkKind::Email,
                 });
             }
         }
@@ -890,7 +897,7 @@ impl Parser<'_> {
     pub(crate) fn render_autolink(
         &mut self,
         url: &[u8],
-        is_email: bool,
+        kind: AutolinkKind,
         // Where the `<` is in the block's inline content.
         beg: usize,
     ) -> crate::types::JsResult<()> {
@@ -899,8 +906,7 @@ impl Parser<'_> {
             Span::A,
             SpanAttrs {
                 href: url,
-                autolink: true,
-                autolink_email: is_email,
+                autolink: Some(kind),
                 ..Default::default()
             },
         )?;

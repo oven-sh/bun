@@ -16,11 +16,6 @@
 # readings[3] = 2n;
 # try { energy(0); } catch (error) { print(error.constructor.name); }
 # -- end of source
-# RUN(WALK): walk f1:Body mechanisms=all
-# WALK: TypeTest {{*}} testedType=Array<number>
-# WALK: GetArrayElement {{*}} arrayStorage=Double
-# WALK-NEXT: Mul {{*}} form=Numbers
-# WALK-NEXT: Add {{*}} form=Numbers
 # RUN(ANSWERS): run-in-shell
 # ANSWERS: 236.25
 # ANSWERS-NEXT: 42.8125

@@ -630,8 +630,7 @@ declare module "bun" {
           /**
            * Enable Hot Module Replacement for routes (including React Fast Refresh, if React is in use)
            *
-           * @default true if process.env.NODE_ENV !== 'production'
-           *
+           * @default true
            */
           hmr?: boolean;
 
@@ -664,6 +663,40 @@ declare module "bun" {
            * @default true
            */
           chromeDevToolsAutomaticWorkspaceFolders?: boolean;
+
+          /**
+           * Extra `Host` header values the development server answers for.
+           *
+           * When HMR is on (the default in development), HTML routes, their
+           * bundled assets under `/_bun/*` and the hot-reload WebSocket only
+           * answer requests whose `Host` header is `localhost`, a
+           * `*.localhost` name, an IP address, or the configured `hostname`.
+           * Other requests get a `403`. This protects the bundled source code
+           * from DNS rebinding attacks. With `hmr: false` there is no dev
+           * server and no `Host` check.
+           *
+           * Add the hostnames you use to reach the server through an mDNS
+           * name, a tunnel, or an `/etc/hosts` entry. An entry with a leading
+           * `.` allows that domain and every subdomain of it. Entries are
+           * hostnames without a port. Pass `true` to answer every `Host`,
+           * which removes the DNS rebinding protection. The HMR WebSocket
+           * still requires the `Origin` header to match the request's `Host`.
+           *
+           * The same option is `allowedHosts` under `[serve.static]` in
+           * `bunfig.toml`, which also applies to `bun ./index.html`. A value
+           * passed here takes precedence.
+           *
+           * @example
+           * ```ts
+           * Bun.serve({
+           *   routes: { "/": homepage },
+           *   development: {
+           *     allowedHosts: ["mybox.local", ".ngrok-free.app"],
+           *   },
+           * });
+           * ```
+           */
+          allowedHosts?: string[] | true | undefined;
         };
 
     type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS";
@@ -779,8 +812,8 @@ declare module "bun" {
        * Pass `data` in {@link Server.upgrade} to attach data to the {@link ServerWebSocket.data} property
        *
        * @example
-       * ```js
-       * const server: Bun.Server = Bun.serve({
+       * ```ts
+       * const server: Bun.Server<undefined> = Bun.serve({
        *  websocket: {
        *    open: (ws) => {
        *      console.log("Client connected");
@@ -880,8 +913,8 @@ declare module "bun" {
       idleTimeout?: number;
 
       /**
-       * Whether to render contextual errors with Bun's error page
-       * @default process.env.NODE_ENV !== 'production'
+       * Whether to render contextual errors with Bun's error page, and hot reload HTML imports
+       * @default false, or true under `bun --hot` and `bun --watch` unless `NODE_ENV` is `production`
        */
       development?: Development;
 
@@ -1109,7 +1142,7 @@ declare module "bun" {
      * @returns `true` if the upgrade was successful and `false` if it failed
      *
      * @example
-     * ```js
+     * ```ts
      * import { serve } from "bun";
      * const server: Bun.Server<{ user: string }> = serve({
      *   websocket: {
@@ -1414,6 +1447,8 @@ declare module "bun" {
    * **Path Parameters**
    *
    * ```ts
+   * import type { BunRequest } from "bun";
+   *
    * Bun.serve({
    *   routes: {
    *     // Single parameter
@@ -1506,6 +1541,8 @@ declare module "bun" {
    * **Type-Safe Request Handling**
    *
    * ```ts
+   * import type { BunRequest } from "bun";
+   *
    * type Post = {
    *   id: string;
    *   title: string;

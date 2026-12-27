@@ -196,9 +196,9 @@ impl<'h> InstalledPackages<'h> {
             return false;
         };
         let inside = &folders[..folders.partition_point(|it| it.len() >= package.folder.len())];
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         inside.iter().rev().any(|it| self.has_manifest(it))
-            && !others.any(|it| contains_path(package.folder, &path_on_disk(it), is_case_sensitive))
+            && !others.any(|it| contains_path(package.folder, &path_on_disk(it), case_sensitivity))
     }
 
     fn has_manifest(&self, folder: &[u8]) -> bool {
@@ -213,12 +213,12 @@ impl<'h> InstalledPackages<'h> {
     }
 
     fn holds_project(&self, folder: &[u8]) -> bool {
-        contains_path(folder, &self.project_root, self.host.is_case_sensitive())
+        contains_path(folder, &self.project_root, self.host.case_sensitivity())
     }
 
     /// What is above the project says nothing about a file in it.
     fn folders_around<'p>(&self, path: &'p [u8]) -> Folders<'p> {
-        let is_in_project = contains_path(&self.project_root, path, self.host.is_case_sensitive());
+        let is_in_project = contains_path(&self.project_root, path, self.host.case_sensitivity());
         ancestors(parent_directory(path))
             .take_while(|folder| !is_in_project || !self.holds_project(folder))
             .collect()

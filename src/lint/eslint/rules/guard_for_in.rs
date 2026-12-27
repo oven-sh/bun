@@ -46,7 +46,7 @@ impl Rule for GuardForIn {
         {
             let whole = stmt.span();
             // oxlint reports the head, which it assumes ends one byte after the object.
-            let end = if cx.language().is_oxlint { expr.outer_span().end + 1 } else { whole.end };
+            let end = if cx.language().is_oxlint() { expr.outer_span().end + 1 } else { whole.end };
             cx.report(Span::new(whole.start, end), WRAP);
         }
     }

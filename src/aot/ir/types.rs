@@ -467,7 +467,7 @@ impl StoredTypes {
         self.rows.len()
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn get(&self, index: usize) -> TypeRef<'_> {
         let row = &self.rows[index];
         let (minimum, maximum) = match row.range_count {

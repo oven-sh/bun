@@ -1,7 +1,8 @@
 use core::cell::Cell;
 
 use bun_collections::VecExt;
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult};
+use bun_core::LosslessFrom;
+use bun_jsc::{JSValue, JsCell, JsResult};
 use bun_ptr::RefPtr;
 
 use crate::webcore::blob::store::StoreExt as _;
@@ -63,7 +64,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         debug_assert!(buffer.as_ptr() != rest.as_ptr());
         buffer[..take].copy_from_slice(&rest[..take]);
 
-        let copied = blob::SizeType::try_from(take).expect("int cast");
+        let copied = blob::SizeType::lossless_from(take);
         self.remain.set(self.remain.get().saturating_sub(copied));
         self.offset.set(self.offset.get().saturating_add(copied));
         if self.remain.get() == 0 {
@@ -115,7 +116,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
-        if let Some(mut blob) = self.to_any_blob(cx.global()) {
+        if let Some(mut blob) = self.to_any_blob() {
             return blob.to_promise(cx, action);
         }
 
@@ -160,12 +161,10 @@ impl ByteBlobLoader {
         let Some(store) = self.store.get() else {
             return &[];
         };
-        let view = store.shared_view();
-        let view = &view[(self.offset.get() as usize).min(view.len())..];
-        &view[..view.len().min(self.remain.get() as usize)]
+        store.view(self.offset.get(), self.remain.get())
     }
 
-    pub(crate) fn to_any_blob(self: &Source, global: &JSGlobalObject) -> Option<blob::Any> {
+    pub(crate) fn to_any_blob(self: &Source) -> Option<blob::Any> {
         // Take ownership via detach_store() up front.
         let mut store = self.detach_store()?;
         if self.offset.get() == 0
@@ -178,7 +177,7 @@ impl ByteBlobLoader {
             }
         }
 
-        let blob = Blob::init_with_store(store, global);
+        let blob = Blob::init_with_store(store);
         blob.offset.set(self.offset.get());
         blob.size.set(self.remain.get());
 

@@ -1,4 +1,4 @@
-use super::{Lexer, fix_whitespace_and_decode_jsx_entities, is_utf8};
+use super::{Lexer, decode_jsx_entities, fix_whitespace_and_decode_jsx_entities, is_utf8};
 use crate::Rejection;
 use crate::names::Text;
 use crate::token::T;
@@ -46,7 +46,13 @@ impl Lexer<'_> {
     #[cold]
     #[inline(never)]
     pub(super) fn html_open_error(&mut self, pos: usize) -> bool {
-        self.error(Rejection::UnexpectedCharacter, 1127, (pos, pos + 4), &[])
+        let end = pos + "<!--".len();
+        // In JavaScript it depends on the rest of the file: see `set_file_strictness`.
+        if self.is_ecmascript {
+            self.flagged.push((1127, pos as u32, end as u32));
+            return true;
+        }
+        self.error(Rejection::UnexpectedCharacter, 1127, (pos, end), &[])
     }
 
     pub(super) fn decode_escaped_byte(&self, at: usize) -> (u32, usize) {
@@ -122,21 +128,15 @@ impl Lexer<'_> {
         let written = after_quote
             .strip_suffix(token.get(..1).unwrap_or_default())
             .unwrap_or(after_quote);
-        let has_backslash = bun_core::strings::contains_char(written, b'\\');
-        let needs_decoding = written.iter().any(|&c| c == b'&' || c >= 0x80)
-            || has_backslash
-                && (written.iter().zip(written.iter().skip(1)))
-                    .any(|it| matches!(it, (b'\\', b'u' | 0 | 0x08 | 0x09 | 0x0B | 0x0C)));
-        if needs_decoding {
-            let decoded = match core::str::from_utf8(written) {
-                Ok(_) => fix_whitespace_and_decode_jsx_entities(written, is_whitespace),
-                Err(_) => {
-                    fix_whitespace_and_decode_jsx_entities(&read_as_bun_run(written), is_whitespace)
-                }
-            };
+        if written.iter().any(|&c| c == b'&' || c >= 0x80) {
+            let mut decoded = Vec::new();
+            match core::str::from_utf8(written) {
+                Ok(_) => decode_jsx_entities(written, &mut decoded),
+                Err(_) => decode_jsx_entities(&read_as_bun_run(written), &mut decoded),
+            }
             return (self.names).atom(Text::not_in_source(self.src, &decoded), self.atoms);
         }
-        if !has_backslash {
+        if !strings::contains_char(written, b'\\') {
             return self.atom;
         }
         let from = self.start as usize + 1;

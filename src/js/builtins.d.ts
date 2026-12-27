@@ -49,6 +49,7 @@ declare const CAN_BE_CLUSTER_WORKER: boolean;
 declare const CAN_REPLACE_BUILT_INS: boolean;
 /** False in what was compiled ahead of time, but for a test run one of whose tests replaces a built-in function. Where it is false no program can tell which built-in functions Bun's own code calls, when, or with what. It says nothing of names that a program adds to a prototype: an executable may do that, and `CAN_REPLACE_BUILT_INS` is true there. */
 declare const CAN_REPLACE_BUILT_IN_FUNCTIONS: boolean;
+declare const CAN_REPLACE_PROTOTYPE_FUNCTIONS: boolean;
 /** False in what was compiled ahead of time from a program that asks `process` only for what Bun gives it. Another name, or a conversion to a text or a number, is answered by what the program has laid on `EventEmitter.prototype`, with `process` as `this`. */
 declare const PROCESS_REACHES_CODE_ON_ITS_PROTOTYPES: boolean;
 /** False in what was compiled ahead of time from a program that cannot tell whether `node:events` was loaded: nothing in it loads the module or may hand `process` on, and it does not look at the prototype chain of `process`. */

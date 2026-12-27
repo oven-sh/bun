@@ -1,7 +1,7 @@
 //! Per-graph bundler settings (client, server, SSR) and the shared plugin.
 
 use crate::api::js_bundler::OwnedPlugin;
-use crate::api::js_bundler::js_bundler::PluginJscExt as _;
+use crate::api::js_bundler::js_bundler::{PluginHost, PluginJscExt as _};
 use bun_bundler_jsc::source_map_mode_jsc::source_map_mode_from_js;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 
@@ -86,7 +86,7 @@ impl SplitBundlerOptions {
             };
 
             let previous = self.plugin_setup.get().unwrap_or(JSValue::NULL);
-            let setup = plugin.add_plugin(function, empty_object, previous, false, true)?;
+            let setup = plugin.add_plugin(function, empty_object, previous, PluginHost::Bake)?;
             if setup.as_promise().is_some() {
                 self.plugin_setup.set(global, setup);
             }
@@ -123,10 +123,10 @@ impl BuildConfigSubset {
             let Some(minify_options) = js_options.get_optional::<JSValue>(global, "minify")? else {
                 break 'brk;
             };
-            if minify_options.is_boolean() && minify_options.as_boolean() {
-                options.minify_syntax = Some(minify_options.as_boolean());
-                options.minify_identifiers = Some(minify_options.as_boolean());
-                options.minify_whitespace = Some(minify_options.as_boolean());
+            if minify_options.get_boolean() == Some(true) {
+                options.minify_syntax = Some(true);
+                options.minify_identifiers = Some(true);
+                options.minify_whitespace = Some(true);
                 break 'brk;
             }
 

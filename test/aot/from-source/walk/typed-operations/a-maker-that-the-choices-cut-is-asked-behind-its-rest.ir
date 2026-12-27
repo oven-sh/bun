@@ -1,5 +1,6 @@
 # `{ ...o }`, o known as literals whose names a class that is never made bears too. One value does not fit the slot that the layout shares with the class: the choices cut the maker's list and define the rest behind it.
 # The cut list alone lacks a field that is held filled: judged there, the maker was stopped at the build, and every run that came that way died. It is asked behind its rest, at run time.
+# The copy keeps the layout of what it copies, so the two ways that copy by name, one for each layout, check the fields behind the copy.
 # f1 = see
 # -- source: main.js
 # class Plain { idq; noteq = [1]; constructor(v) { this.idq = v; } }
@@ -10,7 +11,7 @@
 # -- end of source
 # RUN(STOPS): compile IncompleteAllocationsTrapped FieldInitializationChecksEmitted mechanisms=all
 # STOPS: statistic IncompleteAllocationsTrapped 0
-# STOPS: statistic FieldInitializationChecksEmitted 0
+# STOPS: statistic FieldInitializationChecksEmitted 2
 # RUN(ANSWERS): run-in-shell
 # ANSWERS: idq,noteq,zq idq,noteq idq,noteq
 # ANSWERS-NEXT: exited with 0

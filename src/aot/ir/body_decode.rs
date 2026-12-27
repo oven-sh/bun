@@ -166,7 +166,7 @@ pub(super) fn read_target(words: &[u32]) -> Result<(TargetView<'_>, &[u32]), Int
 mod tests {
     use super::super::body::{Body, FieldWord, WELL_FORMED};
     use super::super::body_walk::walk_body;
-    use super::super::builder::Edge;
+    use super::super::builder::{Edge, HandlerRole};
     use super::super::generated::BlockRole;
     use super::super::ids::{PropertyKeyId, TypeId};
     use super::super::references::ReferenceKind;
@@ -393,7 +393,7 @@ mod tests {
     fn build_guarded_body() -> Body {
         let function = build_function(&[TypeTable::ANYTHING], |builder| {
             let object = builder.parameter(0);
-            let handler = builder.create_handler(BlockRole::CatchHandler, None, None);
+            let handler = builder.create_handler(HandlerRole::Catch, None);
             let covered = builder.create_block(Some(handler));
             let taken = builder.create_block(None);
             let not_taken = builder.create_block(None);

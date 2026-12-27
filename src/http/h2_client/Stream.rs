@@ -50,7 +50,7 @@ pub struct Stream {
     pub(crate) send_window: SendWindow,
     /// Unsent suffix of a `.bytes` request body, parked while the send
     /// window is exhausted. Borrows from `client.state.request_body`.
-    // BACKREF: only `write_body` reads it, and it borrows that client.
+    // BACKREF: only `write_pending_body` reads it, and its callers borrow the client that the bytes belong to.
     pub(crate) pending_body: bun_ptr::RawSlice<u8>,
 }
 

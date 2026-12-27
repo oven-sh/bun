@@ -323,10 +323,6 @@ impl Loop {
         c::us_loop_listens_on(self, fd) != 0
     }
 
-    pub fn should_enable_date_header_timer(&self) -> bool {
-        self.internal_loop_data.should_enable_date_header_timer()
-    }
-
     /// FFI-destroy: `us_loop_free` frees the C-allocated loop itself.
     /// Not `impl Drop` because the loop is C-owned (created by `us_create_loop`),
     /// never lives as a Rust-owned value.
@@ -353,8 +349,9 @@ impl core::ops::Deref for ThreadLoop {
 }
 
 impl ThreadLoop {
-    pub fn update_date(&self) {
-        c::uws_loop_date_header_timer_update(self);
+    /// Makes the next response format its `Date` header again.
+    pub fn expire_date_header(&self) {
+        c::uws_loop_expire_date_header(self);
     }
 
     /// Runs the uWS pre handler, which flushes queued `publish()` batches and leftover corks.
@@ -400,7 +397,7 @@ mod c {
         pub(super) safe fn uws_get_loop() -> *mut ThreadLoop;
         #[cfg(not(windows))]
         pub(super) safe fn uws_try_get_loop() -> *mut ThreadLoop;
-        pub(super) safe fn uws_loop_date_header_timer_update(loop_: &ThreadLoop);
+        pub(super) safe fn uws_loop_expire_date_header(loop_: &ThreadLoop);
         pub(super) fn uws_loop_flush_pending_writes(loop_: &ThreadLoop);
     }
 }

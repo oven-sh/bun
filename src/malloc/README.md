@@ -59,14 +59,31 @@ On Linux and Windows, purged memory reads as zeros without being resident, so `c
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
 resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
 discarded, and of the rest only the pages that do not read as zeros are cleared. On Windows it is committed anew from 16 MiB on.
-Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
-`MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
+`MADV_ZERO` is no substitute on macOS: `vm_object_zero` succeeds without clearing a resident page that also has a compressed copy.
+
+On Windows, `MIMALLOC_ALLOW_THP=1` gives arenas pages of 64 KiB: fewer page faults, and more memory that is resident.
 
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. So do the records of destroyed heaps (`heap_pool.rs`). Those of threads and of further shards are only kept for reuse.
 
 Without domains, arenas are never unmapped. Once they cover 64 GiB, a block of 32 MiB or more that fits in none gets a mapping of its own.
 No block grows in place there or under the profiler, so `realloc` gives a huge one up to an eighth of room.
+
+## VM objects on macOS
+
+macOS keeps the pages of a mapping in VM objects of up to 128 MiB, and a page fault locks its object. So each _group_ of 64
+slices gets its own object before it is first used (`os/mach.rs`), and threads in different groups do not wait for each other.
+Arenas from `mi_manage_os_memory_ex` are left as they are.
+
+On Apple silicon, a purge of a whole group maps over it, which frees the object, unless there is an `RLIMIT_AS` or
+`RLIMIT_DATA` or the build has ASAN. Pages that are purged any other way do not count towards the footprint when they are used again,
+except the records of heaps.
+
+Mapping over part of an object is no substitute: the old pages stay in it, and before macOS 26 `MADV_FREE_REUSABLE` silently
+does nothing for an object that two map entries share.
+
+Unless there is an `RLIMIT_AS` or `RLIMIT_DATA`, `realloc` of 8 MiB or more puts the new block as far into a group as the old
+one, and moves the objects of its whole groups with `mach_vm_remap`. It copies where either block is in no arena.
 
 ## Running out of address space
 
@@ -91,7 +108,7 @@ samples, and mappings outside the arenas. An allocation that does not fit in its
 A domain's arenas are _sparse_. Nothing of them is mapped at first. `Arena::map` maps 256 KiB at a time, and a purge
 unmaps what is free, so that a limit on address space (`RLIMIT_AS`) counts only what is in use. The system then may put
 another mapping there: `MAP_FIXED_NOREPLACE` fails, and those slices are not used again. A quarter of
-`vm.max_map_count` is the most stretches that unmapping may leave.
+`vm.max_map_count` is the most stretches that unmapping may make. From there on it only shortens or removes them.
 
 Under a limit the allocator stops before the system would, and leaves the rest to stacks and files. Who plans by what a
 limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_domain_room`.
@@ -99,12 +116,18 @@ limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_
 `mi_heap_new_typed` makes a heap that also never gives an address to a block of another size. Its domain's arenas are
 divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
 
+Most sizes hold a few KiB, and a group in use keeps a page table and a system page of records resident. So a size whose
+pages fit starts in a _plot_ of 256 KiB, which is also its own for good. Eight plots of one heap share a group, and the
+allocator never maps the 256 KiB behind each. An overflow that runs off a plot faults there. One that skips that far reaches
+the next plot or, from the last one, the next group, which can be another heap's.
+
 ## Locks
 
 No fast path takes one. `thread::fork` has all of them in the order in which they nest. The first allocation of
 the process registers its handlers, so no other thread may `fork` during that one.
 
-macOS copies one mapping at a time while the other threads run, so there the child of a busy process must not allocate or free.
+On macOS a lock holds the Mach port of its holder, so that a thread that waits for it lends the holder its priority.
+There `fork` copies one mapping at a time while other threads run. Its child must not allocate or free if they were doing either.
 
 ## `unsafe`
 

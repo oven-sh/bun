@@ -26,7 +26,7 @@ pub(crate) fn write_chain_expression<'a>(e: Expr<'a>, f: &mut Formatter<'a>) {
 /// Prettier's `isFollowedByRightBracket`, for an object between `{{` and `}}` in HTML that's printed without spaces
 /// inside its braces. True if another object's `}` follows its own, because `}}` would end the interpolation.
 fn is_followed_by_right_bracket_in_html<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    if !f.options().in_html.is_in_interpolation || f.options().bracket_spacing.value() {
+    if !f.options().in_html.place.is_in_interpolation() || f.options().bracket_spacing.value() {
         return false;
     }
     let mut current = e;

@@ -1,4 +1,5 @@
-import { describe } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 import { itBundled } from "./expectBundled";
 
 const reflectMetadata = `
@@ -725,6 +726,67 @@ var Reflect2;
 `;
 
 describe("bundler", () => {
+  itBundled("decorator_metadata/KeyOfDecoratedFieldNamesItsClass", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const dec = (_, key) => console.log(key);
+        class A { static KEY = String("q"); @dec static [A.KEY] = 1; @dec [A.KEY] = 2; }
+        console.log(A.q, new A().q);
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }`,
+    },
+    run: { stdout: "q\nq\n1 2" },
+  });
+
+  const typeNamedLikeParameter = {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Imported } from "./imported";
+        Reflect.metadata = (key, value) => (_, member) => {
+          if (key !== "design:type") console.log(member, key, [value].flat().map(it => it?.name).join());
+        };
+        const dec = (..._) => {};
+        namespace NS { export class Inner {} }
+        class User {
+          @dec returns(User): User { return User; }
+          @dec takes(User, other: User): User { return other; }
+          @dec dotted(NS, other: NS.Inner): NS.Inner { return other; }
+          @dec imported(Imported): Imported { return Imported; }
+          @dec guard(later: unknown): later is User { return true; }
+        }
+        class Model { constructor(@dec User, user: User, Model, model: Model) {} }
+        const later = 1;
+      `,
+      "/imported.ts": `export class Imported {}`,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    stdout: `
+        returns design:returntype User
+        returns design:paramtypes Object
+        takes design:returntype User
+        takes design:paramtypes Object,User
+        dotted design:returntype Inner
+        dotted design:paramtypes Object,Inner
+        imported design:returntype Imported
+        imported design:paramtypes Object
+        guard design:returntype Boolean
+        guard design:paramtypes Object
+        undefined design:paramtypes Object,User,Object,Model
+      `,
+  };
+  itBundled("decorator_metadata/TypeNamedLikeParameter", {
+    files: typeNamedLikeParameter.files,
+    run: { stdout: typeNamedLikeParameter.stdout },
+  });
+  test.concurrent("the type of a decorated method is not its parameter in bun run", async () => {
+    using dir = tempDir("type-named-like-parameter", typeNamedLikeParameter.files);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "entry.ts"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(stdout.trim().split("\n")).toEqual(typeNamedLikeParameter.stdout.trim().split(/\n\s*/));
+    expect(exitCode).toBe(0);
+  });
+
   itBundled("decorator_metadata/TypeSerialization", {
     files: {
       "/entry.ts": /* ts */ `
@@ -1247,6 +1309,232 @@ describe("bundler", () => {
       "/foo.js": /* js */ `
             const f = () => "Foo";
             module.exports[f()] = class Foo {};
+        `,
+      "/tsconfig.json": /* json */ `
+            {
+                "compilerOptions": {
+                    "experimentalDecorators": true,
+                    "emitDecoratorMetadata": true,
+                }
+            }
+        `,
+    },
+    run: {
+      stdout: "true\n",
+    },
+  });
+
+  for (const [name, options] of Object.entries({
+    "": {},
+    Minified: { minifySyntax: true, minifyIdentifiers: true, minifyWhitespace: true },
+    CommonJS: { format: "cjs" as const },
+  })) {
+    itBundled(`decorator_metadata/DottedTypeKeepsOnlyWhatItNames${name}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { z, Types, Services, Dynamic, Kind } from "./lib";
+          import { promises } from "node:fs";
+          Reflect.metadata = (key, types) => () => {
+            if (key === "design:paramtypes") console.log(types.map(type => type.id ?? type.name ?? type).join());
+          };
+          function d1() {}
+          class Foo {
+            @d1 types(a: z.infer<1>, b: Types.Type, c: Types.Type.Inner, d: Services.Type, e: promises.FileHandle) {}
+            @d1 values(a: Services.Users, b: Services.Users.Inner, c: Dynamic.Router, d: Kind.A) {}
+          }
+          console.log(z.object());
+        `,
+        "/lib.ts": /* ts */ `
+          export * as z from "./z";
+          export * as Types from "./types";
+          export * as Services from "./services";
+          export * as Dynamic from "./dynamic";
+          export enum Kind { A = "a" }
+        `,
+        "/z.ts": `export type infer<T> = T; export const object = () => "object"; export const unused = "REMOVE";`,
+        "/types.ts": `export interface Type {} export const unused = "REMOVE";`,
+        "/services.ts": /* ts */ `
+          export { Type } from "./types";
+          export class Users { static id = "users"; static Inner = { id: "inner" } }
+          export const unused = "REMOVE";
+        `,
+        "/dynamic.ts": `export * from "./router.cjs";`,
+        "/router.cjs": `module.exports = { Router: { id: "router" } };`,
+        "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+      },
+      ...options,
+      target: "node",
+      dce: true,
+      run: { stdout: "Object,Object,Object,Object,Object\nusers,inner,router,a\nobject" },
+    });
+  }
+
+  describe("dotted types", () => {
+    const entry = (code: string) => ({
+      "/entry.ts": `import { dec } from "./dec.js"; ${code}`,
+      "/dec.js": /* js */ `
+        Reflect.metadata = (key, types) => () => {
+          if (key === "design:paramtypes") console.log(types.map(type => type.name).join());
+        };
+        export const dec = () => {};
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    });
+
+    itBundled("decorator_metadata/DottedTypeOfImportStarWithDynamicExports", {
+      files: {
+        ...entry(`
+          import * as Services from "./services";
+          import * as Other from "./other";
+          class A { @dec method(a: Services.Users, b: Services.Readable, c: Services.Type) {} }
+          console.log(Other.used);
+        `),
+        "/services.ts": `export class Users {} export interface Type {} export * from "node:stream";`,
+        "/other.ts": `export const used = 1, unused = "REMOVE"; export * from "node:events";`,
+      },
+      target: "node",
+      dce: true,
+      run: { stdout: "Users,Readable,Object\n1" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeOfImportStarIsNotAUse", {
+      files: {
+        ...entry(`import "./models";`),
+        "/models.ts": `export * from "./post"; export * from "./user";`,
+        "/post.ts": /* ts */ `
+          import { dec } from "./dec.js";
+          import * as Models from "./models";
+          import * as pkg from "pkg";
+          export class Post { @dec method(a: Models.User, b: pkg.Type) {} }
+        `,
+        "/user.ts": `import { dec } from "./dec.js"; export class User { @dec id: number }`,
+        "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+        "/node_modules/pkg/index.js": `module.exports = () => "REMOVE";`,
+      },
+      dce: true,
+      run: { stdout: "Object,Object" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeInNestedNamespace", {
+      files: {
+        ...entry(`
+          import { z } from "./lib";
+          class A { @dec method(a: z.core.output<1>, b: z.errors.Type, c: z.errors.Issue) {} }
+        `),
+        "/lib.ts": `export * as z from "./z";`,
+        "/z.ts": `export * as core from "./core"; export * as errors from "./errors"; export const unused = "REMOVE";`,
+        "/core.ts": `export type output<T> = T; export const unused = "REMOVE";`,
+        "/errors.ts": `export interface Type {} export class Issue {}`,
+      },
+      dce: true,
+      run: { stdout: "Object,Object,Issue" },
+    });
+
+    for (const minify of [false, true]) {
+      itBundled(`decorator_metadata/DottedTypeInImportCycle${minify ? "Minified" : ""}`, {
+        files: {
+          ...entry(`import "./users"; import { later } from "./controller"; later();`),
+          "/other.ts": `import "./controller";`,
+          "/controller.ts": /* ts */ `
+            import { dec } from "./dec.js";
+            import { Services, App } from "./lib";
+            class A { @dec method(a: Services.Users, b: App.Services.Users) {} }
+            export function later() {
+              class B { @dec method(a: Services.Users, b: App.Services.Users) {} }
+            }
+          `,
+          "/lib.ts": `export * as Services from "./users"; export * as App from "./app";`,
+          "/app.ts": `export * as Services from "./users";`,
+          "/users.ts": `import "./controller"; export class Users { static name = "Users"; static { console.log("defined") } }`,
+        },
+        entryPoints: ["/entry.ts", "/other.ts"],
+        outdir: "/out",
+        target: "bun",
+        minifySyntax: minify,
+        minifyIdentifiers: minify,
+        minifyWhitespace: minify,
+        run: [
+          { file: "/out/entry.js", stdout: "Object,Object\ndefined\nUsers,Users" },
+          { file: "/out/other.js", stdout: "defined\nUsers,Users" },
+        ],
+      });
+    }
+
+    itBundled("decorator_metadata/DottedTypeAddedAtRunTime", {
+      files: {
+        ...entry(`
+          import { Sdk, Patched } from "./lib";
+          class A { @dec method(a: Sdk.Client, b: Patched.Late) {} }
+          Object.assign(Patched, { Late: class {} });
+          console.log(typeof new Sdk.Client(), typeof new Patched.Late());
+        `),
+        "/lib.ts": `export * as Sdk from "./barrel"; export * as Patched from "./patched";`,
+        "/barrel.ts": `export * from "./sdk.cjs";`,
+        "/sdk.cjs": `exports.init = function () { this.Client = class Client {} }; exports.init();`,
+        "/patched.ts": `export const a = 1;`,
+      },
+      run: { stdout: "Client,Object\nobject object" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeAddedAtRunTimeToNestedCommonJS", {
+      files: {
+        ...entry(`
+          import * as Star from "./barrel";
+          import { Named } from "./lib";
+          class A { @dec method(a: Star.sdk.Client, b: Named.sdk.Client) {} }
+          console.log(Object.keys(Star).join());
+        `),
+        "/lib.ts": `export * as Named from "./barrel";`,
+        "/barrel.ts": `export * as sdk from "./sdk.cjs";`,
+        "/sdk.cjs": `exports.init = function () { this.Client = class Client {} }; exports.init();`,
+      },
+      run: { stdout: "Client,Client\nsdk" },
+    });
+
+    itBundled("decorator_metadata/DottedTypeBesidePropertyThatIsNotUTF8", {
+      files: {
+        ...entry(`
+          import { S } from "./lib";
+          class A { @dec method(a: S.Type, b: S.Users) {} }
+          console.log(S[process.env.KEY_TYPE], S[process.env.KEY_USERS]);
+        `),
+        "/lib.ts": `export * as S from "./services";`,
+        "/services.ts": `export class Users {} export interface Type {}`,
+        "/.env": Buffer.from("KEY_TYPE=\xFFType\nKEY_USERS=\xFFUsers\n", "latin1"),
+      },
+      backend: "cli",
+      dotenv: "KEY_*",
+      run: { stdout: "Object,Users\nundefined undefined" },
+    });
+
+    test("do not repeat the warning about a re-export", async () => {
+      using dir = tempDir("dotted-types", {
+        ...entry(`import { S } from "./lib"; class A { @dec a: S.Foo } class B { @dec b: S.Foo }`),
+        "/lib.ts": `export * as S from "./services";`,
+        "/services.ts": `export { Foo } from "./stub.empty";`,
+        "/stub.empty": ``,
+      });
+      const { logs } = await Bun.build({ entrypoints: [`${dir}/entry.ts`], loader: { ".empty": "empty" } });
+      expect(logs.map(log => log.message)).toEqual([expect.stringContaining(`"Foo" will always be undefined`)]);
+    });
+  });
+
+  itBundled("decorator_metadata/ExportOfMergedNamespace", {
+    files: {
+      "/entry.ts": /* ts */ `
+            function d1() {}
+
+            namespace N {
+                export class A {}
+            }
+            namespace N {
+                export class B {
+                    @d1 a: A;
+                }
+                export const a = new A();
+            }
+
+            console.log(N.a instanceof N.A);
         `,
       "/tsconfig.json": /* json */ `
             {

@@ -27,7 +27,7 @@ fn is_neg_zero(e: Expr) -> bool {
     match operand.kind() {
         ExprKind::Number(value) => value == 0.0,
         // For oxlint `-0n` counts too.
-        ExprKind::BigInt(value) => value.is("0") && e.file().language().is_oxlint,
+        ExprKind::BigInt(value) => value.is("0") && e.file().language().is_oxlint(),
         _ => false,
     }
 }
@@ -94,7 +94,7 @@ impl Rule for NoCompareNegZero {
                 _ => "-0 compares like 0. Write 0.",
             });
         // oxlint suggests `Object.is` for `===`. For every other operator, it removes the `-` from the first `-0`.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let (neg_zero, other) = if left_is_neg_zero { (left, right) } else { (right, left) };
             match op {
                 BinOp::EqEqEq => report.suggest(SUGGEST_OBJECT_IS, |fixer| {

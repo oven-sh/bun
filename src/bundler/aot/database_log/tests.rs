@@ -6,7 +6,7 @@ const PAGE_SIZE: usize = 512;
 fn make_log(number: u32, page_count: u32) -> Vec<u8> {
     let mut checksum = Checksum {
         sums: (0, 0),
-        is_big_endian: true,
+        byte_order: ByteOrder::BigEndian,
     };
     let sums = |checksum: &Checksum| {
         [checksum.sums.0.to_be_bytes(), checksum.sums.1.to_be_bytes()].concat()

@@ -1,6 +1,8 @@
 feature JIT "the JIT compilers"
   entered-from startup
-  minimum 600000
+  minimum 3000000 elf
+  minimum 600000 macho
+  minimum 600000 coff
 
 feature Interpreter "eval, new Function and the JavaScript interpreter"
   minimum 1000000
@@ -9,6 +11,7 @@ feature BuiltinSourceText "the source code of built-in functions"
 
 feature ImageCompiler "the ahead-of-time compiler's code generator"
   entered-from command-line
+  minimum 5000000 elf
 
 feature WebAssembly "WebAssembly"
   minimum 80000
@@ -235,3 +238,10 @@ feature DirectEvalOperations "what compiled code calls for a direct eval, which 
 
 feature OrderRecorder "what --aot-record-order adds: the recorder of an order file"
   entered-from startup
+
+feature Date "Date, except Date.now and Date.UTC"
+
+feature JSONParse "JSON.parse"
+
+# The functions in property tables that no other feature guards. The link divides it: each goes alone, or with its class.
+feature BuiltinFunctions "built-in functions"

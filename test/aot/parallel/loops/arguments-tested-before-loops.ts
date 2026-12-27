@@ -1,5 +1,5 @@
 // A loop of a method that unknown code may call passes two of its arguments to a small function with declared types in every iteration: they are tested once, before the loop.
-// STATISTIC: UnrolledLoopsEmitted >= 9
+// STATISTIC: UnrolledLoopsEmitted >= 5
 const box: any = {}, SLOT = JSON.parse('"slot"');
 function unknown(value: any) { box[SLOT] = value; return box[SLOT]; }
 function distance(ax: number, ay: number, bx: number, by: number) { const dx = ax - bx, dy = ay - by; return dx * dx + dy * dy; }

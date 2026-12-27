@@ -335,6 +335,33 @@ describeWithContainer("postgres", { image: "postgres_plain", concurrent: true },
       expect(await rowsOf(sql)).toEqual([]);
     });
 
+    // The first COPY example of docs/runtime/sql.mdx, with a file that does not exist.
+    test("a source file that does not open", async () => {
+      using dir = tempDir("postgres-copy", {});
+      await using sql = await session();
+      const pid = await pidOf(sql);
+      const query = sql`copy copied from stdin (format csv)`;
+      const writable = query.writable();
+      const opened = await outcome(
+        Bun.file(path.join(String(dir), "in.csv"))
+          .stream()
+          .pipeTo(writable),
+      );
+      // The pipe aborts the COPY with the open error. A COPY that nothing aborts waits for data and keeps the connection.
+      const aborted = await writable.getWriter().ready.then(
+        () => "still writable",
+        e => e,
+      );
+      if (aborted === "still writable") query.cancel();
+      expect(failure(opened)).toMatchObject({ code: "ENOENT" });
+      expect(aborted).toBe(opened);
+      expect(failure(await outcome(query))).toMatchObject({
+        errno: "57014",
+        message: expect.stringContaining("ENOENT: no such file or directory"),
+      });
+      expect([await pidOf(sql), await rowsOf(sql)]).toEqual([pid, []]);
+    });
+
     // The server sends CopyInResponse, then the error, without reading a byte.
     test("a trigger that raises before the first row", async () => {
       await using sql = await session();

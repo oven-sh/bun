@@ -1,0 +1,354 @@
+warning: this cannot be reached, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:66:29
+   |
+LL |         Shape::Number(_) => unreachable!(),
+   |                             ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:61:12
+   |
+LL |     if let Shape::Number(_) = shape {
+   |            ^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+   = note: `#[warn(tested_then_unwrapped)]` on by default
+
+warning: this cannot be reached, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:74:9
+   |
+LL |         unreachable!()
+   |         ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:70:9
+   |
+LL |     if !matches!(shape, Shape::Text(_)) {
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:83:5
+   |
+LL |     job.name.as_ref().unwrap().len()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:79:8
+   |
+LL |     if job.name.is_none() {
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:86:21
+   |
+LL |     id.is_some() && id.unwrap() > 1
+   |                     ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:86:5
+   |
+LL |     id.is_some() && id.unwrap() > 1
+   |     ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `expect` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:89:40
+   |
+LL |     matches!(shape, Shape::Text(_)) && shape.text().expect("text").is_empty()
+   |                                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:89:5
+   |
+LL |     matches!(shape, Shape::Text(_)) && shape.text().expect("text").is_empty()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:94:16
+   |
+LL |         return shape.text().unwrap().len() + job.name.take().unwrap().len();
+   |                ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:92:8
+   |
+LL |     if shape.is_text() && job.has_name() {
+   |        ^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:94:46
+   |
+LL |         return shape.text().unwrap().len() + job.name.take().unwrap().len();
+   |                                              ^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:92:27
+   |
+LL |     if shape.is_text() && job.has_name() {
+   |                           ^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:102:5
+   |
+LL |     job.name.as_mut().unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:99:8
+   |
+LL |     if job.name.is_none() {
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:106:9
+   |
+LL |         items.pop().unwrap();
+   |         ^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:105:12
+   |
+LL |     while !items.is_empty() {
+   |            ^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:109:9
+   |
+LL |         queue.pop_front().unwrap();
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:108:11
+   |
+LL |     while queue.len() > 1 {
+   |           ^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:113:38
+   |
+LL |     if items.is_empty() { 0 } else { items.first().unwrap() + items.last().unwrap() }
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:113:8
+   |
+LL |     if items.is_empty() { 0 } else { items.first().unwrap() + items.last().unwrap() }
+   |        ^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:113:63
+   |
+LL |     if items.is_empty() { 0 } else { items.first().unwrap() + items.last().unwrap() }
+   |                                                               ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:113:8
+   |
+LL |     if items.is_empty() { 0 } else { items.first().unwrap() + items.last().unwrap() }
+   |        ^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:119:6
+   |
+LL |     (u32::try_from(n).unwrap(), u8::try_from(len).unwrap())
+   |      ^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:116:8
+   |
+LL |     if n < 0 || len > u8::MAX as u64 {
+   |        ^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:119:33
+   |
+LL |     (u32::try_from(n).unwrap(), u8::try_from(len).unwrap())
+   |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:116:17
+   |
+LL |     if n < 0 || len > u8::MAX as u64 {
+   |                 ^^^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:123:22
+   |
+LL |     if is_set { Some(it.clone().unwrap()) } else { None }
+   |                      ^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:122:18
+   |
+LL |     let is_set = it.is_some();
+   |                  ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:129:5
+   |
+LL |     jobs[at].id.unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:126:8
+   |
+LL |     if jobs[at].id.is_none() {
+   |        ^^^^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:134:23
+   |
+LL |     if id.is_some() { id.unwrap() } else { 0 }
+   |                       ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:134:8
+   |
+LL |     if id.is_some() { id.unwrap() } else { 0 }
+   |        ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:347:5
+   |
+LL |     job.name.as_ref().unwrap().len() as u8 + ids[at].unwrap()
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:342:8
+   |
+LL |     if job.name.is_none() || ids[at].is_none() {
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:347:46
+   |
+LL |     job.name.as_ref().unwrap().len() as u8 + ids[at].unwrap()
+   |                                              ^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:342:30
+   |
+LL |     if job.name.is_none() || ids[at].is_none() {
+   |                              ^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:354:29
+   |
+LL |     items.len() >= SOME && *items.last().unwrap() > 1
+   |                             ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:354:5
+   |
+LL |     items.len() >= SOME && *items.last().unwrap() > 1
+   |     ^^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:490:5
+   |
+LL |     id.unwrap() + text.len() as u8
+   |     ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:485:8
+   |
+LL |     if id.is_none() {
+   |        ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:497:9
+   |
+LL |         id.unwrap()
+   |         ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:494:12
+   |
+LL |         if id.is_none() {
+   |            ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:611:14
+   |
+LL |     let it = id.unwrap();
+   |              ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:608:8
+   |
+LL |     if id.is_none() {
+   |        ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:620:14
+   |
+LL |     let it = id.unwrap();
+   |              ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:617:8
+   |
+LL |     if id.is_none() {
+   |        ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this cannot be reached, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:660:14
+   |
+LL |         _ => unreachable!(),
+   |              ^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:655:8
+   |
+LL |     if job.name.is_none() || job.id.is_none() {
+   |        ^^^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:756:13
+   |
+LL |             items.last().unwrap();
+   |             ^^^^^^^^^^^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:755:13
+   |
+LL |         if !items.is_empty() {
+   |             ^^^^^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: this `unwrap` cannot fail, and only a test further up says so
+  --> $DIR/tested_then_unwrapped.rs:767:14
+   |
+LL |     let it = id.unwrap();
+   |              ^^^^^^^^^^^
+   |
+note: tested here
+  --> $DIR/tested_then_unwrapped.rs:763:8
+   |
+LL |     if id.is_none() {
+   |        ^^^^^^^^^^^^
+   = help: take the value out where it is tested, as with `if let` or `let else`
+
+warning: 27 warnings emitted
+

@@ -303,8 +303,7 @@ const parsedBody = { typedResultForm: { form: "ParsedBody", source: "this" } } a
 const readsFormData = readsBody(b.anyMadeOf("FormData"));
 
 const membersOfMessage = (className: string) => ({
-  // A stream whose only chunk is a string settles with a Uint8Array.
-  arrayBuffer: readsBody(b.union(b.instance("ArrayBuffer"), b.instance("Uint8Array").exactly).fresh),
+  arrayBuffer: readsBody(b.instance("ArrayBuffer").fresh),
   blob: readsBody(newBlobOverSameBytes),
   bytes: readsBody(b.instance("Uint8Array").exactly.fresh),
   clone: {

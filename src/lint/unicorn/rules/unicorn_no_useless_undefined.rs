@@ -56,18 +56,17 @@ impl NoUselessUndefined {
         let is_this_undefined = |e: Option<Expr<'a>>| e == Some(undefined_literal);
         // In TypeScript, a function that ends in `return;` returns `void`, not `undefined`, and `let a;` has no type.
         let is_untyped = undefined_literal.file().is_javascript();
-        // The span to replace, the replacement, and whether the program still behaves the same and type checks
-        // afterwards.
-        let (replaced, replacement, is_safe) = match undefined_literal.parent() {
+        // The edit, and whether the program still behaves the same and type checks afterwards.
+        let (edit, is_safe) = match undefined_literal.parent() {
             // `return undefined`
             Node::Stmt(ret_stmt) if ret_stmt.tag() == StmtTag::Return => {
-                (Replaced::AfterReturn(ret_stmt), "", is_untyped)
+                (Edit::RemoveReturnArgument(ret_stmt), is_untyped)
             }
             // `yield undefined`
             Node::Expr(yield_expr)
                 if matches!(yield_expr.kind(), ExprKind::Yield { star: false, .. }) =>
             {
-                (Replaced::Span(yield_expr.span()), "yield", true)
+                (Edit::ReplaceWithYield(yield_expr.span()), true)
             }
             // `foo(undefined)`
             Node::Expr(call) if self.check_arguments && call.tag() == ExprTag::Call => {
@@ -77,11 +76,7 @@ impl NoUselessUndefined {
             Node::Func(arrow)
                 if self.check_arrow_function_body && matches!(arrow.body(), FnBody::Expr(_)) =>
             {
-                (
-                    Replaced::Span(undefined_literal.outer_span()),
-                    "{}",
-                    is_untyped,
-                )
+                (Edit::ReplaceWithBlock(undefined_literal.outer_span()), is_untyped)
             }
             // `let foo = undefined` / `var foo = undefined`
             Node::VarDecl(declarator)
@@ -89,19 +84,16 @@ impl NoUselessUndefined {
             {
                 // A `var` without an initializer keeps its value from the previous loop iteration.
                 (
-                    Replaced::Span(Span::new(declarator.pat().span().end, end)),
-                    "",
+                    Edit::Remove(Span::new(declarator.pat().span().end, end)),
                     is_untyped && declarator.var_kind() == VarKind::Let,
                 )
             }
             // `const {foo = undefined} = {}`
-            Node::PatProp(property) if is_this_undefined(property.default()) => (
-                Replaced::Span(Span::new(property.value().span().end, end)),
-                "",
-                true,
-            ),
+            Node::PatProp(property) if is_this_undefined(property.default()) => {
+                (Edit::Remove(Span::new(property.value().span().end, end)), true)
+            }
             Node::PatElem(element) if is_this_undefined(element.default()) => match element.pat() {
-                Some(left) => (Replaced::Span(Span::new(left.span().end, end)), "", true),
+                Some(left) => (Edit::Remove(Span::new(left.span().end, end)), true),
                 None => return,
             },
             // `function foo(bar = undefined) {}`
@@ -132,12 +124,11 @@ impl NoUselessUndefined {
                     .map_or_else(|| parameter.pat().span().end, |it| it.annotation_span().end);
                 // A function's `length` counts the parameters before the first default, so removing a default can
                 // change it.
-                (Replaced::Span(Span::new(left, end)), "", false)
+                (Edit::Remove(Span::new(left, end)), false)
             }
             _ => return,
         };
-        let is_yield = replacement == "yield";
-        if !is_yield
+        if !matches!(edit, Edit::ReplaceWithYield(_))
             && state
                 .return_types
                 .find(Node::Expr(undefined_literal), has_function_return_type)
@@ -147,15 +138,17 @@ impl NoUselessUndefined {
         }
         cx.report(undefined_literal, NO_USELESS_UNDEFINED)
             .fix_where_safe(|| is_safe, |fixer| {
-                let span = match replaced {
-                    Replaced::Span(span) => span,
-                    Replaced::AfterReturn(ret_stmt) => {
+                let (span, replacement) = match edit {
+                    Edit::Remove(span) => (span, ""),
+                    Edit::ReplaceWithYield(span) => (span, "yield"),
+                    Edit::ReplaceWithBlock(span) => (span, "{}"),
+                    Edit::RemoveReturnArgument(ret_stmt) => {
                         let start = fixer
                             .file()
                             .comments_in(ret_stmt)
                             .next_back()
                             .map_or_else(|| ret_stmt.span().start + 6, |it| it.end());
-                        Span::new(start, end)
+                        (Span::new(start, end), "")
                     }
                 };
                 (span.start <= span.end)
@@ -166,10 +159,12 @@ impl NoUselessUndefined {
 }
 
 #[derive(Copy, Clone)]
-enum Replaced<'a> {
-    Span(Span),
+enum Edit<'a> {
+    Remove(Span),
+    ReplaceWithYield(Span),
+    ReplaceWithBlock(Span),
     /// Starts after the `return`, or after the last comment in the statement.
-    AfterReturn(Stmt<'a>),
+    RemoveReturnArgument(Stmt<'a>),
 }
 
 fn has_function_return_type<'a>(_: Node<'a>, parent: Node<'a>) -> Option<bool> {

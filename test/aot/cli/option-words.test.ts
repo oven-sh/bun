@@ -58,7 +58,7 @@ const removed = [
 ];
 
 const unknownFlag = (word: string) =>
-  `unknown flag --aot-${word.split("=")[0]}. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-huge-heap`;
+  `unknown flag --aot-${word.split("=")[0]}. The --aot flags for this command are --aot, --aot-allow-code-from-disk, --aot-harden, --aot-huge-heap, --aot-order, --aot-record-order`;
 
 const rejected = [
   ...removed.map(word => [word, unknownFlag(word)]),

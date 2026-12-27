@@ -11,8 +11,8 @@ use bun_sema::config::{self, Roots, SplitFilePath};
 use bun_sema::json::Json;
 use bun_sema::program::libs_referenced_by;
 use bun_sema::resolve::{
-    CachedConfig, Host, Options, ancestors, contains_path, inside, is_same_path, join,
-    parent_directory,
+    CachedConfig, CaseSensitivity, Host, Options, ancestors, contains_path, inside, is_same_path,
+    join, parent_directory,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet};
@@ -78,7 +78,7 @@ impl Outlines {
         let normalized_config_path = |path: &Vec<u8>| {
             let mut path = from_native(path);
             let name = path.len().saturating_sub(b"tsconfig.json".len());
-            if !host.is_case_sensitive {
+            if host.case_sensitivity == CaseSensitivity::Insensitive {
                 path[name..].make_ascii_lowercase();
             }
             path
@@ -169,9 +169,9 @@ impl Outlines {
                 break;
             }
             visited.push(directory);
-            let is_case_sensitive = host.is_case_sensitive();
+            let case_sensitivity = host.case_sensitivity();
             let mut above = self.listed_below.iter();
-            let is_listed = above.any(|it| contains_path(it, directory, is_case_sensitive));
+            let is_listed = above.any(|it| contains_path(it, directory, case_sensitivity));
             let names = [&b"tsconfig.json"[..], b"jsconfig.json"];
             let mut configs = names.iter().map(|name| inside(directory, name));
             found = configs.find(|it| match is_listed {
@@ -195,13 +195,13 @@ impl Outlines {
     /// Returns the projects that `project` references, directly or indirectly, in the order in which
     /// `Projects::find_project_with` searches them for a file.
     fn reached_from(&self, project: &Project) -> Vec<Weak<Project>> {
-        let is_case_sensitive = self.host.is_case_sensitive();
+        let case_sensitivity = self.host.case_sensitivity();
         let mut all = Vec::new();
         let mut seen = vec![project.options.config_path.clone()];
         // The configuration files still to visit, next one last.
         let mut pending: Vec<Vec<u8>> = project.references.iter().rev().cloned().collect();
         while let Some(config) = pending.pop() {
-            if (seen.iter()).any(|it| is_same_path(it, &config, is_case_sensitive)) {
+            if (seen.iter()).any(|it| is_same_path(it, &config, case_sensitivity)) {
                 continue;
             }
             let project_slot = self.project_slot_of(&config);

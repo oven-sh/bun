@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_sema::atom::number_to_string;
 use bun_sema::hir::FnId;
 
@@ -83,6 +84,7 @@ impl Global {
             (Global::Date, b"prototype") => Some(Global::DatePrototype),
             (Global::Number, b"prototype") => Some(Global::NumberPrototype),
             (Global::String, b"prototype") => Some(Global::StringPrototype),
+            (Global::ImportMeta, b"require") => Some(Global::Require),
             (Global::Require, b"resolve") => Some(Global::RequireResolve),
             (Global::FileSystem, b"default") => Some(Global::FileSystem),
             (Global::FileSystem, b"readFileSync") => Some(Global::ReadFileSync),
@@ -208,13 +210,20 @@ impl Value {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub(super) enum ObjectKind {
+    #[default]
+    Plain,
+    Array,
+    Unseen,
+    Instance(FnId),
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub(super) struct Object {
-    pub(super) is_array: bool,
+    pub(super) kind: ObjectKind,
     pub(super) is_open: bool,
-    pub(super) is_unseen: bool,
     pub(super) parent: Option<ObjectId>,
-    pub(super) constructor: Option<FnId>,
     pub(super) elements: Vec<Value>,
     pub(super) properties: Vec<(Rc<[u8]>, Value)>,
 }
@@ -222,7 +231,7 @@ pub(super) struct Object {
 impl Object {
     pub(super) fn array(elements: Vec<Value>) -> Object {
         Object {
-            is_array: true,
+            kind: ObjectKind::Array,
             elements,
             ..Object::default()
         }
@@ -230,30 +239,32 @@ impl Object {
 
     pub(super) fn unseen() -> Object {
         Object {
-            is_unseen: true,
+            kind: ObjectKind::Unseen,
             ..Object::default()
         }
     }
 
     pub(super) fn instance(constructor: FnId) -> Object {
         Object {
-            constructor: Some(constructor),
+            kind: ObjectKind::Instance(constructor),
             ..Object::default()
         }
     }
 
     pub(super) fn merge(self, other: &Object) -> Object {
         let merged = Object {
-            is_array: self.is_array,
+            kind: match self.kind {
+                ObjectKind::Instance(_) => ObjectKind::Plain,
+                ObjectKind::Plain | ObjectKind::Array | ObjectKind::Unseen => self.kind,
+            },
             is_open: true,
-            is_unseen: self.is_unseen,
             parent: self.parent,
             ..Object::default()
         };
-        let Some(constructor) = self.constructor else {
+        let ObjectKind::Instance(constructor) = self.kind else {
             return merged;
         };
-        if self.is_open || other.is_open || other.constructor != self.constructor {
+        if self.is_open || other.is_open || other.kind != self.kind {
             return merged;
         }
         let mut merged = Object::instance(constructor);
@@ -287,7 +298,7 @@ impl Object {
         let is_index = !key.is_empty()
             && key.len() < 10
             && key.iter().all(u8::is_ascii_digit)
-            && (key.len() == 1 || key[0] != b'0');
+            && !matches!(key, [b'0', _, ..]);
         let digits = std::str::from_utf8(key).ok().filter(|_| is_index)?;
         digits.parse().ok()
     }
@@ -296,7 +307,7 @@ impl Object {
         if self.is_open {
             return Value::Unknown;
         }
-        if self.is_array {
+        if self.kind == ObjectKind::Array {
             if key == b"length" {
                 return Value::Number(self.elements.len() as f64);
             }
@@ -311,13 +322,15 @@ impl Object {
         }
         match self.properties.iter().find(|it| *it.0 == *key) {
             Some((_, value)) => value.clone(),
-            None if self.is_unseen || is_object_prototype_name(key) => Value::Unknown,
+            None if self.kind == ObjectKind::Unseen || is_in_object_prototype(key) => {
+                Value::Unknown
+            }
             None => Value::Undefined,
         }
     }
 
     pub(super) fn set(&mut self, key: &[u8], value: Value) {
-        if self.is_array {
+        if self.kind == ObjectKind::Array {
             match Object::index_of_key(key) {
                 Some(index) if index < self.elements.len() => self.elements[index] = value,
                 Some(index) if index == self.elements.len() => self.elements.push(value),
@@ -332,10 +345,10 @@ impl Object {
     }
 
     pub(super) fn keys(&self) -> Option<Vec<Rc<[u8]>>> {
-        if self.is_open || self.is_unseen {
+        if self.is_open || self.kind == ObjectKind::Unseen {
             return None;
         }
-        if self.is_array {
+        if self.kind == ObjectKind::Array {
             let keys = 0..self.elements.len();
             return Some(keys.map(|it| it.to_string().into_bytes().into()).collect());
         }
@@ -351,22 +364,4 @@ fn is_array_index(key: &[u8]) -> bool {
     is_canonical
         && key.iter().all(u8::is_ascii_digit)
         && (key.len() < 10 || key.len() == 10 && key <= &b"4294967294"[..])
-}
-
-fn is_object_prototype_name(key: &[u8]) -> bool {
-    matches!(
-        key,
-        b"constructor"
-            | b"hasOwnProperty"
-            | b"isPrototypeOf"
-            | b"propertyIsEnumerable"
-            | b"toLocaleString"
-            | b"toString"
-            | b"valueOf"
-            | b"__proto__"
-            | b"__defineGetter__"
-            | b"__defineSetter__"
-            | b"__lookupGetter__"
-            | b"__lookupSetter__"
-    )
 }

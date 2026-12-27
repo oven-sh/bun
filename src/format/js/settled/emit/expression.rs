@@ -113,7 +113,7 @@ impl Emitter<'_, '_> {
                 self.token_if(node.has(flag::STAR), "*");
                 if node.a != NONE {
                     self.space();
-                    match self.is_binaryish(node.a) && self.is_oxfmt {
+                    match self.is_binaryish(node.a) && self.flavor == Flavor::Oxfmt {
                         true => self.in_parentheses_if_breaks(node.a),
                         false => self.expr(node.a),
                     }
@@ -153,7 +153,7 @@ impl Emitter<'_, '_> {
         let is_callee_or_object = parent.a == id
             && match parent.kind {
                 K::Dot | K::Index | K::Call => true,
-                K::New => self.is_oxfmt,
+                K::New => self.flavor == Flavor::Oxfmt,
                 _ => false,
             };
         if !is_callee_or_object {
@@ -179,7 +179,7 @@ impl Emitter<'_, '_> {
         let is_callee_or_object = parent.a == id
             && match parent.kind {
                 K::Dot | K::Index | K::Call => true,
-                K::New => !self.is_oxfmt,
+                K::New => self.flavor == Flavor::Prettier,
                 _ => false,
             };
         match is_callee_or_object {
@@ -213,7 +213,7 @@ impl Emitter<'_, '_> {
                 break;
             };
             self.quasi(quasi.start + 1, end);
-            if self.flat.is_on {
+            if self.flat.is_on() {
                 self.flat_substitution(e);
                 continue;
             }
@@ -236,13 +236,13 @@ impl Emitter<'_, '_> {
 
     fn quasi(&mut self, start: u32, end: u32) {
         match self.is_flat() {
-            true if self.flat.is_following => self.text(self.slice(start, end)),
+            true if self.flat.is_following() => self.text(self.slice(start, end)),
             true => self.source(start, end),
             false => self.text(self.slice(start, end)),
         }
     }
 
-    fn substitution_content(&mut self, id: Id) {
+    pub(super) fn expr_or_type(&mut self, id: Id) {
         match self.kind(id) >= K::TypeKeyword {
             true => self.ty(id),
             false => self.expr(id),
@@ -252,13 +252,13 @@ impl Emitter<'_, '_> {
     fn flat_substitution(&mut self, id: Id) {
         self.group(|e| {
             e.token("${");
-            e.unbreakable(|e| e.substitution_content(id));
+            e.unbreakable(|e| e.expr_or_type(id));
             e.token("}");
         });
     }
 
     fn substitution(&mut self, id: Id, has_line_break: bool, starts_line: bool, indentation: u32) {
-        let content = self.intern(|e| e.substitution_content(id));
+        let content = self.intern(|e| e.expr_or_type(id));
         let breaks = has_line_break || content.is_some_and(|it| it.will_break(self.f));
         let inner = |e: &mut Self| {
             if !breaks {

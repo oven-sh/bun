@@ -1,7 +1,7 @@
 use bun_core::slice_to_nul;
 
 use super::*;
-use crate::cut_model::RemovableBytes;
+use crate::cut_model::{Contents, RemovableBytes};
 use crate::image::{ImageEditor, KnownSection, SectionLocation};
 use crate::macho::{MachoError, MachoFile};
 use crate::macho_types::{dyld_chained_fixups_header, load_command};
@@ -436,7 +436,7 @@ fn chosen_cuts_leave_one_read_only_segment() {
     let removable =
         [cut(2, 4), cut(97, 98), cut(99, 101), cut(102, 104)].map(|range| RemovableBytes {
             range,
-            is_code: false,
+            contents: Contents::Data,
             can_be_cut: true,
             can_be_filled: true,
         });

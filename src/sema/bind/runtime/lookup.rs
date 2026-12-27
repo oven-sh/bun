@@ -37,18 +37,18 @@ pub(super) struct Found {
 }
 
 pub(super) struct RecentLookups {
-    is_position_ignored: bool,
-    entries: [Option<(ScopeId, Atom, Found)>; 256],
+    /// `None` if what a name finds depends on its position.
+    entries: Option<[Option<(ScopeId, Atom, Found)>; 256]>,
 }
 
 impl RecentLookups {
     pub(super) fn new(lookup: &Lookup<'_, '_>) -> RecentLookups {
         let dynamic = &lookup.dynamic;
         RecentLookups {
-            is_position_ignored: lookup.hir.known_evaluations.is_empty()
+            entries: (lookup.hir.known_evaluations.is_empty()
                 && dynamic.scopes.is_empty()
-                && dynamic.parameter_eval_scopes.is_empty(),
-            entries: [None; 256],
+                && dynamic.parameter_eval_scopes.is_empty())
+            .then_some([None; 256]),
         }
     }
 
@@ -60,11 +60,11 @@ impl RecentLookups {
         name: Atom,
         pos: u32,
     ) -> Found {
-        if !self.is_position_ignored {
+        let Some(entries) = &mut self.entries else {
             return lookup.find(start, name, pos);
-        }
+        };
         let key = u64::from(start.0) << 32 | u64::from(name.0);
-        let entry = &mut self.entries[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize];
+        let entry = &mut entries[(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize];
         match *entry {
             Some((scope, found_name, found)) if scope == start && found_name == name => found,
             _ => {
@@ -230,7 +230,7 @@ impl Lookup<'_, '_> {
             && is_appended_visible(from)
             && let Some(&(appended, _)) = self.scopes.appended_bindings.get(&(at, name))
         {
-            return Some(Binding::Symbol(appended));
+            return Some(self.appended_binding(scope.kind, from, name, appended));
         }
         if let Some(member) = self.find_exported_member(at, scope, name) {
             return Some(Binding::Symbol(member));
@@ -284,6 +284,12 @@ impl Lookup<'_, '_> {
         if !is_from_parameters
             && name == known::arguments
             && self.is_var(local)
+            && !bound
+                .runtime
+                .declarations
+                .parameter_var_copies
+                .iter()
+                .any(|copy| copy.variable == local)
             && let Some(arguments @ Binding::Arguments(_)) = self.find_arguments_object(kind)
         {
             return Some(arguments);
@@ -293,6 +299,22 @@ impl Lookup<'_, '_> {
         }
         let variable = find_symbol(&self.scopes.body_variables, symbol);
         Some(Binding::Symbol(variable.unwrap_or(symbol)))
+    }
+
+    pub(super) fn appended_binding(
+        &self,
+        kind: ScopeKind,
+        from: ScopeKind,
+        name: Atom,
+        appended: SymbolId,
+    ) -> Binding {
+        if name == known::arguments
+            && let Some(arguments @ Binding::Arguments(_)) =
+                self.local_binding(kind, from, name, appended)
+        {
+            return arguments;
+        }
+        Binding::Symbol(appended)
     }
 
     pub(super) fn is_var(&self, local: SymbolId) -> bool {

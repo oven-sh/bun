@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 #![warn(unused_must_use)]
 
 mod apply;
@@ -17,7 +18,7 @@ pub use bun_exe_format::cut_model::{NoCutReason, Uncut, UncutReason};
 pub use bun_removable_features::{
     EnteredFrom, Feature, FeatureSet, Removal, RuntimeRequirement, TrimFeature,
 };
-pub use decide::{decide, features_retained_by_name};
+pub use decide::{NEEDED_ALONG_WITH, decide, features_retained_by_name};
 pub use error::{TrimError, TrimInternalError, TrimRequestError, UnsupportedReason};
 pub use model::{
     Decision, EdgeStrength, ExecutableSettings, FeatureEdge, FeatureEdges, LocaleTag,

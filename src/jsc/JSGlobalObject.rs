@@ -353,35 +353,12 @@ impl JSGlobalObject {
 
     #[cold]
     #[inline(never)]
-    pub fn throw_missing_arguments_value(&self, arg_names: &[&str]) -> JsError {
-        match arg_names.len() {
-            0 => unreachable!("requires at least one argument"),
-            1 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!("The \"{}\" argument must be specified", arg_names[0]),
-                )
-                .throw(),
-            2 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\" and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1]
-                    ),
-                )
-                .throw(),
-            3 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\", \"{}\", and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1], arg_names[2]
-                    ),
-                )
-                .throw(),
-            _ => unreachable!("implement this message"),
-        }
+    pub fn throw_missing_argument(&self, name: &str) -> JsError {
+        self.err(
+            JscError::MISSING_ARGS,
+            format_args!("The \"{name}\" argument must be specified"),
+        )
+        .throw()
     }
 
     /// "Expected {field} to be a {typename} for '{name}'."
@@ -1165,8 +1142,7 @@ impl JSGlobalObject {
         let max = i64::try_from(range.max)
             .expect("validate_integer_range: range.max exceeds i64 (Zig comptime invariant)");
 
-        if value.is_int32() {
-            let int = value.to_int32();
+        if let Some(int) = value.get_int32() {
             if i128::from(int) < min_t || i128::from(int) > max_t {
                 return Err(self.throw_range_error(
                     i64::from(int),
@@ -1181,10 +1157,9 @@ impl JSGlobalObject {
             return Ok(T::from_i32(int));
         }
 
-        if !value.is_number() {
+        let Some(f64_val) = value.get_number() else {
             return Err(self.throw_invalid_property_type_value(field_name, b"number", value));
-        }
-        let f64_val = value.as_number();
+        };
 
         if f64_val.is_nan() {
             // node treats NaN as default
@@ -1685,6 +1660,15 @@ impl ScriptExecutionContextIdentifier {
     }
 }
 
+impl<'a> JsHeap<'a> {
+    /// What `AsyncLocalStorage` holds now, if anything, for [`JsScope::with_async_context`].
+    #[inline]
+    pub fn async_local_stores(&self) -> Option<JsLocal<'a>> {
+        let stores = Bun__AsyncContext__currentStores(self);
+        (!stores.to_js().is_undefined()).then_some(stores)
+    }
+}
+
 impl<'a> JsScope<'a> {
     /// `context` is what `AsyncLocalStorage` held at another time. `None` leaves it as it is.
     #[inline]
@@ -1703,6 +1687,7 @@ impl<'a> JsScope<'a> {
 }
 
 unsafe extern "C" {
+    safe fn Bun__AsyncContext__currentStores<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     /// The one to put back.
     safe fn Bun__AsyncContext__enter<'a>(heap: &JsHeap<'a>, context: JsLocal<'a>) -> JsLocal<'a>;
     safe fn Bun__AsyncContext__leave<'a>(heap: &JsHeap<'a>, previous: JsLocal<'a>);

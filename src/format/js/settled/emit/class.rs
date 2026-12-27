@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// The layout of what a class or an interface extends and implements.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Heritage {
+    Inline,
+    /// One type, which can move to the next line.
+    Grouped,
+    Multiple,
+}
+
 impl Emitter<'_, '_> {
     fn is_bare_qualified_name(&self, ty: Id) -> bool {
         let node = self.node(ty);
@@ -22,29 +31,29 @@ impl Emitter<'_, '_> {
     }
 
     /// `implements A, B` of a class, `extends A, B` of an interface
-    fn heritage_clause(
-        &mut self,
-        keyword: &'static str,
-        types: &[Id],
-        has_multiple: bool,
-        is_grouped: bool,
-    ) {
+    fn heritage_clause(&mut self, keyword: &'static str, types: &[Id], layout: Heritage) {
         if types.is_empty() {
             return;
         }
-        if has_multiple {
-            self.line();
-            self.token(keyword);
-            return self.group(|e| e.soft_line_indent_or_space(|e| e.heritage_types(types)));
-        }
-        match is_grouped {
-            true => self.line(),
-            false => self.space(),
-        }
-        self.group_if(is_grouped, |e| {
+        let clause = |e: &mut Self| {
             e.keyword(keyword);
             e.heritage_types(types);
-        });
+        };
+        match layout {
+            Heritage::Inline => {
+                self.space();
+                clause(self);
+            }
+            Heritage::Grouped => {
+                self.line();
+                self.group(clause);
+            }
+            Heritage::Multiple => {
+                self.line();
+                self.token(keyword);
+                self.group(|e| e.soft_line_indent_or_space(|e| e.heritage_types(types)));
+            }
+        }
     }
 
     /// With a line after each of them.
@@ -71,7 +80,9 @@ impl Emitter<'_, '_> {
     pub(super) fn member_decorators(&mut self, member: &Node) {
         if member.d != NONE {
             let should_expand = self.is_line_break_after_decorator(member.d);
-            self.group_with(should_expand, None, |e| e.decorators(member.d, e.is_oxfmt));
+            self.group_with(should_expand, None, |e| {
+                e.decorators(member.d, e.flavor == Flavor::Oxfmt)
+            });
         }
     }
 
@@ -85,13 +96,15 @@ impl Emitter<'_, '_> {
         self.keyword_if(node.has(flag::DECLARE), "declare");
         self.keyword_if(node.has(flag::ABSTRACT), "abstract");
         self.token("class");
-        let has_multiple = usize::from(node.c != NONE) + implements.len() > 1;
-        let is_grouped = has_multiple
-            || match (node.c, implements) {
-                (NONE, &[only]) => self.is_bare_qualified_name(only),
-                (NONE, _) => false,
-                _ => extends.b == NONE && matches!(self.kind(extends.a), K::Dot | K::Index),
-            };
+        let layout = match (node.c, implements) {
+            _ if usize::from(node.c != NONE) + implements.len() > 1 => Heritage::Multiple,
+            (NONE, &[only]) if self.is_bare_qualified_name(only) => Heritage::Grouped,
+            (NONE, _) => Heritage::Inline,
+            _ if extends.b == NONE && matches!(self.kind(extends.a), K::Dot | K::Index) => {
+                Heritage::Grouped
+            }
+            _ => Heritage::Inline,
+        };
         let head = |e: &mut Self| {
             if node.a != NONE {
                 e.space();
@@ -101,19 +114,19 @@ impl Emitter<'_, '_> {
         };
         let heritage = |e: &mut Self| {
             if node.c != NONE {
-                match is_grouped {
-                    true => e.line(),
-                    false => e.space(),
+                match layout {
+                    Heritage::Grouped | Heritage::Multiple => e.line(),
+                    Heritage::Inline => e.space(),
                 }
-                e.group_if(is_grouped, |e| {
+                e.group_if(layout != Heritage::Inline, |e| {
                     e.keyword("extends");
                     e.expr(extends.a);
                     e.type_arguments(extends.b);
                 });
             }
-            e.heritage_clause("implements", implements, has_multiple, is_grouped);
+            e.heritage_clause("implements", implements, layout);
         };
-        if is_grouped {
+        if layout != Heritage::Inline {
             let group_id = self.group_id();
             self.group_with(false, Some(group_id), |e| {
                 head(e);
@@ -155,7 +168,7 @@ impl Emitter<'_, '_> {
         match node.kind {
             K::Field => {
                 self.assignment_like(id);
-                if !self.has_semicolons && self.field_may_need_semicolon(node) {
+                if self.semicolons.is_as_needed() && self.field_may_need_semicolon(node) {
                     self.give_up();
                 }
                 self.semicolon();
@@ -209,19 +222,19 @@ impl Emitter<'_, '_> {
     pub(super) fn interface_declaration(&mut self, id: Id) {
         let node = self.node(id);
         let extends = self.tree.list_of(node);
-        let is_grouped = match *extends {
-            [] => false,
-            [only] => self.is_bare_qualified_name(only),
-            _ => true,
+        let layout = match *extends {
+            [only] if self.is_bare_qualified_name(only) => Heritage::Grouped,
+            [] | [_] => Heritage::Inline,
+            _ => Heritage::Multiple,
         };
         self.group(|e| {
             e.token_if(node.has(flag::DECLARE), "declare ");
             e.keyword("interface");
-            e.group_if(is_grouped, |e| {
+            e.group_if(layout != Heritage::Inline, |e| {
                 e.source_of(node.a);
                 e.type_parameters(node.b, None);
-                e.indent_if(is_grouped, |e| {
-                    e.heritage_clause("extends", extends, extends.len() > 1, is_grouped);
+                e.indent_if(layout != Heritage::Inline, |e| {
+                    e.heritage_clause("extends", extends, layout);
                 });
             });
             e.space();
@@ -243,7 +256,7 @@ impl Emitter<'_, '_> {
                 && (node.kind == K::TypeRef || (node.kind == K::FnType && node.op != T::New))
         };
         let breaks_after_operator = match ty.kind {
-            K::Union => !self.is_oxfmt && !self.should_hug_union(node.c),
+            K::Union => self.flavor == Flavor::Prettier && !self.should_hug_union(node.c),
             K::Conditional => is_generic(ty.a) || is_generic(ty.b),
             _ => false,
         };
@@ -270,7 +283,7 @@ impl Emitter<'_, '_> {
             } else if breaks_left_side {
                 e.space();
                 e.group(|e| e.ty(node.c));
-            } else if e.is_oxfmt && ty.kind == K::Union {
+            } else if e.flavor == Flavor::Oxfmt && ty.kind == K::Union {
                 e.space();
                 e.ty(node.c);
             } else {

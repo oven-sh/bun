@@ -12,6 +12,7 @@
 # function declare<T extends Named>(kind: T["kind"]) { const node = base(kind); node.a = undefined; node.b = 1; return node; }
 # function deed(i: number): Leaf { const node = declare<Leaf>(i); node.c = i; return node; }
 # sink(deed, declare, base, new Leaf(), new Other());
+# for (let turn = 0; turn < 2; turn++) deed(turn);
 # -- end of source
 # RUN: walk f3 mechanisms=all
 # CHECK-LABEL: code f3:Body

@@ -20,7 +20,7 @@ const CURRENT_PROCESS_TOKEN: HANDLE = ptr::without_provenance_mut(-4_isize as us
 
 const MIN_HOME_WTF8_LEN: usize = "C:\\".len();
 
-fn profile_directory() -> Result<Vec<u16>, Win32Error> {
+pub(super) fn profile_directory() -> Result<Vec<u16>, Win32Error> {
     let mut buf = bun_paths::w_path_buffer_pool::get();
     let mut len = buf.len() as DWORD;
     buf[0] = 0;

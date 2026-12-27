@@ -18,6 +18,19 @@ fn is_array_type(ty: Type) -> bool {
     })
 }
 
+/// True if the callback's first two parameters already have the types that they get from the overload with a type
+/// parameter: `result`, and the type of the elements of `array`.
+fn keeps_parameter_types<'a>(call: Call<'a>, array: Expr<'a>, result: Type<'a>) -> bool {
+    let Some(callback) = call.args().first().and_then(Expr::as_fn) else {
+        return true;
+    };
+    let keeps = |index: usize, expected: Option<Type<'a>>| {
+        let param = callback.params().get(index);
+        param.is_none_or(|it| it.ty().is_some() || Some(it.pat().ty()) == expected)
+    };
+    keeps(0, Some(result)) && keeps(1, array.ty().get_number_index_type())
+}
+
 impl Rule for PreferReduceTypeParameter {
     const META: Meta = Meta::typescript("prefer-reduce-type-parameter", Kind::Problem)
         .fixable(Fixable::Code)
@@ -54,15 +67,15 @@ impl Rule for PreferReduceTypeParameter {
         let (ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }) = callee.kind() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let is_reduce = match is_oxlint {
+        let tool = cx.language().tool();
+        let is_reduce = match tool {
             // tsgolint uses the checker's `getAccessedPropertyName`.
-            true => {
+            Tool::Oxlint => {
                 // Not `(a?.reduce)(f, x)`, where the parentheses end the chain.
                 !callee.is_chain_root()
                     && matches!(callee.file().type_checker().get_accessed_property_name(callee), Some(b"reduce"))
             }
-            false => is_static_member_access_of_value(callee, &["reduce"]),
+            Tool::Eslint => is_static_member_access_of_value(callee, &["reduce"]),
         };
         if !is_reduce {
             return;
@@ -73,10 +86,11 @@ impl Rule for PreferReduceTypeParameter {
         if is_assertion_necessary || !is_array_type(get_constrained_type_at_location(obj)) {
             return;
         }
-        cx.report(second_arg, PREFER_TYPE_PARAMETER).fix(|fixer| {
+        let is_safe = || keeps_parameter_types(call, obj, second_arg.ty());
+        cx.report(second_arg, PREFER_TYPE_PARAMETER).fix_where_safe(is_safe, |fixer| {
             let file = fixer.file();
             let outer = second_arg.span();
-            let (mut fixes, type_annotation) = if is_oxlint {
+            let (mut fixes, type_annotation) = if tool == Tool::Oxlint {
                 // tsgolint produces `reduce<const>(..)`, which doesn't parse.
                 let Some(asserted) = asserted_type else {
                     return Vec::new();

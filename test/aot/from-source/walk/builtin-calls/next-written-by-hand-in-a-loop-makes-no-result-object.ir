@@ -12,7 +12,7 @@
 # CHECK: = IsUnmodifiedGenerator
 # CHECK: frequency=Rare
 # CHECK: = Call {{*}}calleeKey="next"
-# CHECK: [[step]]: {{*}} = StepGenerator {{*}}check=IsUnmodified 
+# CHECK: [[step]]: {{*}} = StepGenerator {{*}}check=None
 # CHECK: = ResultAt [[step]]
 # CHECK: frequency=Rare
 # CHECK: = PropGet {{*}}key="done"

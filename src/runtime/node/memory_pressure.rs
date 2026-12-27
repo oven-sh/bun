@@ -14,7 +14,7 @@
 //!     writing, the watcher silently does nothing.
 //!   - Windows: a dedicated thread blocks on
 //!     `CreateMemoryResourceNotification(LowMemoryResourceNotification)` and
-//!     posts back to the JS event loop when it signals, with a 30 s holdoff
+//!     `HighCommitCondition`. It posts when one stays signalled, with a 30 s holdoff
 //!     before re-waiting (the handle is level-triggered).
 //!
 //! All three backends post a `MemoryPressureTask` to the event loop rather
@@ -84,19 +84,22 @@ mod posix {
     use bun_io::OwnedFilePoll;
     use bun_io::posix_event_loop::FlagsSet;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    use bun_io::{Owner, PollFlag as Flags, PollTag};
+    use bun_io::{Owner, PollKind, PollTag};
     use bun_jsc::JSGlobalObject;
     use bun_jsc::virtual_machine::VirtualMachine;
 
     use super::slot;
 
-    /// `poll` is `None` without an OS backend: `isInstalled` still reflects listener presence.
-    #[derive(Default)]
+    /// `os` is `None` without an OS backend: `isInstalled` still reflects listener presence.
     pub(crate) struct MemoryPressureWatcher {
-        poll: Option<OwnedFilePoll>,
-        /// After `poll`, which watches it.
+        os: Option<OsWatch>,
+    }
+
+    struct OsWatch {
+        _poll: OwnedFilePoll,
+        /// After `_poll`, which watches it.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        psi: Option<bun_sys::CloseOnDrop>,
+        psi: bun_sys::CloseOnDrop,
         /// PSI `some total=` at arm time, then at the last emitted event.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         psi_some_total: u64,
@@ -202,7 +205,7 @@ mod posix {
         None
     }
 
-    fn register_os_watch(global: &JSGlobalObject) -> Option<MemoryPressureWatcher> {
+    fn register_os_watch(global: &JSGlobalObject) -> Option<OsWatch> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (psi, psi_some_total) = open_psi_file()?;
         #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -219,11 +222,11 @@ mod posix {
             let owner = Owner::new(PollTag::MemoryPressure, core::ptr::null_mut());
             // SAFETY: this tag has no pointee.
             let poll = unsafe { OwnedFilePoll::new(global.bun_vm().loop_ctx(), fd, owner) };
-            poll.register(Flags::MemoryPressure, false).ok()?;
-            Some(MemoryPressureWatcher {
-                poll: Some(poll),
+            poll.register(PollKind::MemoryPressure, false).ok()?;
+            Some(OsWatch {
+                _poll: poll,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                psi: Some(psi),
+                psi,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 psi_some_total,
             })
@@ -235,7 +238,9 @@ mod posix {
         if slot(vm).get().is_some() {
             return;
         }
-        slot(vm).set(Some(register_os_watch(global).unwrap_or_default()));
+        slot(vm).set(Some(MemoryPressureWatcher {
+            os: register_os_watch(global),
+        }));
     }
 
     /// Whether the installed watcher holds a live OS source. `install` still
@@ -243,7 +248,7 @@ mod posix {
     /// alone cannot tell the two apart.
     pub(super) fn has_os_backend(global: &JSGlobalObject) -> bool {
         let watcher = slot(global.bun_vm()).get().as_ref();
-        watcher.is_some_and(|watcher| watcher.poll.is_some())
+        watcher.is_some_and(|watcher| watcher.os.is_some())
     }
 
     pub(super) fn uninstall(global: &JSGlobalObject) {
@@ -259,24 +264,20 @@ mod posix {
         // the cgroup was removed). kernfs reports that permanently, so tear
         // the watch down instead of emitting to avoid a level-triggered spin.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if flags.contains(Flags::Eof) || flags.contains(Flags::Hup) {
+        if flags.contains(bun_io::PollFlag::Eof) || flags.contains(bun_io::PollFlag::Hup) {
             slot(vm).set(None);
             return;
         }
 
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if !slot(vm).with_mut(|watcher| {
-            let Some(MemoryPressureWatcher {
-                psi: Some(psi),
-                psi_some_total,
-                ..
-            }) = watcher
-            else {
+            let Some(MemoryPressureWatcher { os: Some(os) }) = watcher else {
                 return false;
             };
             let mut buf = [0u8; 256];
-            read_psi_file(psi, &mut buf)
-                .is_none_or(|contents| psi_growth_reached_threshold(psi_some_total, contents))
+            read_psi_file(&os.psi, &mut buf).is_none_or(|contents| {
+                psi_growth_reached_threshold(&mut os.psi_some_total, contents)
+            })
         }) {
             return;
         }
@@ -295,15 +296,18 @@ mod posix {
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Windows backend: CreateMemoryResourceNotification on a dedicated thread
+// Windows backend: the kernel's memory events on a dedicated thread
 // ────────────────────────────────────────────────────────────────────────────
 
 #[cfg(windows)]
 mod windows {
     use core::ffi::c_void;
 
+    use bun_core::w;
     use bun_jsc::JSGlobalObject;
+    use bun_jsc::virtual_machine::VirtualMachine;
     use bun_sys::windows::kernel32::WaitForSingleObject;
+    use bun_sys::windows::{NtOpenEvent, SYNCHRONIZE};
     use std::os::windows::io::{AsRawHandle as _, HandleOrNull, OwnedHandle};
 
     use super::slot;
@@ -320,6 +324,8 @@ mod windows {
     /// posting once we wait on `shutdown` alone for this long before
     /// re-checking, so sustained pressure fires at most every 30 s.
     const HOLDOFF_MS: DWORD = 30_000;
+    /// High commit is also signalled until the page file has grown: up to 200 ms on an overloaded disk.
+    const PAGE_FILE_GROWTH_MS: DWORD = 500;
 
     unsafe extern "system" {
         safe fn CreateMemoryResourceNotification(kind: MemoryResourceNotification) -> HandleOrNull;
@@ -342,14 +348,37 @@ mod windows {
         }
     }
 
-    fn thread_main(vm: bun_jsc::VmHandle, notify: &OwnedHandle, shutdown: usize) {
+    fn thread_main(
+        vm: bun_jsc::VmHandle,
+        low_memory: &OwnedHandle,
+        high_commit: Option<&OwnedHandle>,
+        shutdown: usize,
+    ) {
+        const LOW_MEMORY: DWORD = WAIT_OBJECT_0 + 1;
+        const HIGH_COMMIT: DWORD = WAIT_OBJECT_0 + 2;
+
         bun_core::output::Source::configure_named_thread(bun_core::zstr!("MemoryPressure"));
-        let handles: [HANDLE; 2] = [shutdown as HANDLE, notify.as_raw_handle()];
+        let handles: [HANDLE; 3] = [
+            shutdown as HANDLE,
+            low_memory.as_raw_handle(),
+            high_commit.map_or(core::ptr::null_mut(), |event| event.as_raw_handle()),
+        ];
+        let count = if high_commit.is_some() { 3 } else { 2 };
         loop {
-            // SAFETY: the watcher joins before it closes `shutdown`.
-            let rc = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, u32::MAX) };
-            if rc != WAIT_OBJECT_0 + 1 {
-                break;
+            // SAFETY: `count` is within `handles`, and the watcher joins before it closes `shutdown`.
+            let rc = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, u32::MAX) };
+            match rc {
+                LOW_MEMORY => {}
+                HIGH_COMMIT => {
+                    if WaitForSingleObject(handles[0], PAGE_FILE_GROWTH_MS) == WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            // Every working set trim pulses `low_memory`. A query can read a pulse as set, a wait cannot.
+            if WaitForSingleObject(handles[rc as usize], 0) != WAIT_OBJECT_0 {
+                continue;
             }
             let lvl = super::level::CRITICAL;
             if let bun_jsc::vm_handle::Posted::Refused(_) =
@@ -370,27 +399,31 @@ mod windows {
             return;
         }
 
-        let notify = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
-        let Ok(notify) = OwnedHandle::try_from(notify) else {
+        let low_memory = CreateMemoryResourceNotification(MemoryResourceNotification::Low);
+        let Ok(low_memory) = OwnedHandle::try_from(low_memory) else {
             return;
         };
-        let Ok(shutdown) = bun_sys::windows::CreateEventW() else {
-            return;
-        };
+        // Not `MaximumCommitCondition`, which a full disk never signals. Wine has neither.
+        let high_commit = NtOpenEvent(w!("\\KernelObjects\\HighCommitCondition"), SYNCHRONIZE).ok();
+        slot(vm).set(watch(vm, low_memory, high_commit));
+    }
 
-        let (vm, s) = (global.bun_vm().handle(), shutdown.as_raw_handle() as usize);
-        let Ok(thread) = std::thread::Builder::new()
+    pub(super) fn watch(
+        vm: &VirtualMachine,
+        low_memory: OwnedHandle,
+        high_commit: Option<OwnedHandle>,
+    ) -> Option<MemoryPressureWatcher> {
+        let shutdown = bun_sys::windows::CreateEventW().ok()?;
+        let (vm, s) = (vm.handle(), shutdown.as_raw_handle() as usize);
+        let thread = std::thread::Builder::new()
             .name("MemoryPressure".into())
             .stack_size(64 * 1024)
-            .spawn(move || thread_main(vm, &notify, s))
-        else {
-            return;
-        };
-
-        slot(global.bun_vm()).set(Some(MemoryPressureWatcher {
+            .spawn(move || thread_main(vm, &low_memory, high_commit.as_ref(), s))
+            .ok()?;
+        Some(MemoryPressureWatcher {
             shutdown,
             thread: Some(thread),
-        }));
+        })
     }
 
     pub(super) fn uninstall(global: &JSGlobalObject) {
@@ -486,6 +519,33 @@ pub(crate) fn watcher_has_os_backend(heap: &JsHeap<'_>) -> bool {
     #[cfg(windows)]
     {
         Bun__MemoryPressure__isInstalled(global)
+    }
+}
+
+/// `memoryPressureWatchEvents(lowMemory, highCommit)`: `highCommit` is 0 for none.
+pub(crate) fn watch_events(heap: &JsHeap<'_>, low_memory: usize, high_commit: usize) -> bool {
+    #[cfg(windows)]
+    {
+        use bun_sys::windows::{HANDLE, duplicate_handle};
+        // SAFETY: replaces the watcher in the VM's slot, which runs no JavaScript.
+        let vm = unsafe { heap.global() }.bun_vm();
+        if slot(vm).get().is_none() {
+            return false;
+        }
+        let high_commit = (high_commit != 0).then(|| duplicate_handle(high_commit as HANDLE));
+        let (Ok(low_memory), Ok(high_commit)) = (
+            duplicate_handle(low_memory as HANDLE),
+            high_commit.transpose(),
+        ) else {
+            return false;
+        };
+        slot(vm).set(windows::watch(vm, low_memory, high_commit));
+        slot(vm).get().is_some()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (heap, low_memory, high_commit);
+        false
     }
 }
 

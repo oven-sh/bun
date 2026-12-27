@@ -404,10 +404,9 @@ impl<'bump> ImageSetOption<'bump> {
         dest: &mut css::Printer,
         is_prefixed: bool,
     ) -> core::result::Result<(), PrintErr> {
-        if matches!(self.image, Image::Url(_)) && !is_prefixed {
-            let Image::Url(url) = &self.image else {
-                unreachable!()
-            };
+        if let Image::Url(url) = &self.image
+            && !is_prefixed
+        {
             let (record_url, _) = dest.get_import_record_url(url.import_record_idx)?;
             dest.serialize_string(record_url)?;
         } else {

@@ -18,7 +18,7 @@ import path from "./module.wasm" with { type: "file" };
 const e = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(await Bun.file(path).arrayBuffer()))).exports;
 console.log("builder", e.dense(3), e.machine(1000));
 export async function buildProgram(outfile) {
-  const result = await Bun.build({ entrypoints: [process.cwd() + "/program.js"], compile: { outfile, aot: true, aotExplain: "statistics" }, throw: false });
+  const result = await Bun.build({ entrypoints: [process.cwd() + "/program.js"], compile: { outfile, aot: true, explain: "statistics" }, throw: false });
   const said = result.logs.map(log => String(log.message)).join("\\n");
   console.log("build", result.success ? "succeeds" : "fails", "WasmFunctionsCompiled", /WasmFunctionsCompiled\\D+(\\d+)/.exec(said)?.[1]);
   for (const log of result.logs) if (log.level === "error") console.log(String(log.message));

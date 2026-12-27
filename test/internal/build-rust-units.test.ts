@@ -507,6 +507,18 @@ describe("buildRustGraph + unitManifest", () => {
     expect(traced.phases).toBe(`${dep.output}.phases.json`);
   });
 
+  test.each([
+    ["compiler_builtins", ["-Ctarget-cpu=native"]],
+    ["core", ["-Zsanitizer=address", "-Ctarget-cpu=native"]],
+  ])("in an ASAN build, %s is compiled with %j", (name, expected) => {
+    const rustflags = ["-Zsanitizer=address", "-Ctarget-cpu=native"];
+    const plan = planWith(rustflags);
+    plan.packages[registry.id] = { ...registry, name };
+    const graph = buildRustGraph(plan, "/build/rust-target/shim");
+    const { args } = unitManifest(context(graph), graph.units[0]) as RustcUnitManifest;
+    expect(args.filter(arg => rustflags.includes(arg))).toEqual(expected);
+  });
+
   test("target rustflags change where an artifact is written but not how its symbols are mangled", () => {
     const plain = buildRustGraph(planWith([]), "/build/rust-target/shim").units[0];
     const flagged = buildRustGraph(planWith(["-Ctarget-cpu=native"]), "/build/rust-target/shim").units[0];

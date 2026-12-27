@@ -166,6 +166,13 @@ macro_rules! define_properties {
                         return css::generic::parse_with_options(input, options)
                             .map(Property::Composes);
                     }
+                    // These types print their names scoped.
+                    PropertyId::Animation(_)
+                    | PropertyId::AnimationName(_)
+                    | PropertyId::ViewTransitionName
+                    | PropertyId::ViewTransitionClass
+                    | PropertyId::ViewTransitionGroup
+                        if input.flags.css_modules() && !input.flags.local_scope() => {}
                     $(if_row_has!([$($Prefix)?] {
                         PropertyId::$Variant(prefix)
                     } else {
@@ -627,6 +634,9 @@ impl<'bump> PropertyId<'bump> {
     }
 
     pub(crate) fn from_string(name: &'bump [u8]) -> PropertyId<'bump> {
+        if name.starts_with(b"--") {
+            return PropertyId::Custom(CustomPropertyName::from_str(name));
+        }
         let (prefix, unprefixed) = VendorPrefix::strip_from(name);
         PropertyId::from_name_and_prefix(unprefixed, prefix)
             .unwrap_or_else(|| PropertyId::Custom(CustomPropertyName::from_str(name)))

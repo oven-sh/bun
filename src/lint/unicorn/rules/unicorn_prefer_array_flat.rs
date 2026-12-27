@@ -39,7 +39,8 @@ impl Rule for PreferArrayFlat {
             b"concat" if is_array_concat_case(call) => {
                 cx.report(e, PREFER_ARRAY_FLAT);
             }
-            b"call" | b"apply" => check_array_prototype_concat_case(e, call, method.is("apply"), cx),
+            b"call" => check_array_prototype_concat_case(e, call, Invocation::Call, cx),
+            b"apply" => check_array_prototype_concat_case(e, call, Invocation::Apply, cx),
             _ => {}
         }
     }
@@ -161,8 +162,19 @@ fn is_array_concat_case(call: Call) -> bool {
             .is_some_and(|it| !it.is_optional() && it.object().is_some_and(is_empty_array_expression))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invocation {
+    Call,
+    Apply,
+}
+
 /// `[].concat.apply([], array)`, `Array.prototype.concat.apply([], array)`, `[].concat.call([], ...array)`
-fn check_array_prototype_concat_case<'a>(e: Expr<'a>, call: Call<'a>, is_apply: bool, cx: &Cx<'a, PreferArrayFlat>) {
+fn check_array_prototype_concat_case<'a>(
+    e: Expr<'a>,
+    call: Call<'a>,
+    invocation: Invocation,
+    cx: &Cx<'a, PreferArrayFlat>,
+) {
     let (Some(this_argument), Some(array)) = (call.args().first(), call.args().get(1)) else {
         return;
     };
@@ -172,14 +184,14 @@ fn check_array_prototype_concat_case<'a>(e: Expr<'a>, call: Call<'a>, is_apply: 
     if call.args().len() != 2
         || call.is_optional()
         || !is_empty_array_expression(this_argument)
-        || is_apply == (array.tag() == ExprTag::Spread)
+        || (invocation == Invocation::Apply) == (array.tag() == ExprTag::Spread)
     {
         return;
     }
     let concat = member.object().and_then(as_member_expression);
     if concat.is_some_and(|it| is_prototype_property(it, "concat", "Array")) {
         cx.report(e, PREFER_ARRAY_FLAT).fix_dangerously(|fixer| {
-            plain_identifier(array).filter(|it| is_apply && !it.is("arguments"))?;
+            plain_identifier(array).filter(|it| invocation == Invocation::Apply && !it.is("arguments"))?;
             Some(fixer.replace(e, [array.text(), b".flat()"].concat()))
         });
     }

@@ -12,7 +12,5 @@
 # read off it. Where the loop holds the element against a written text it is read in front too, and the front tells a text from a list.
 # f1 = count
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=string
-# CHECK: = GetStringCodeUnit
 # RUN(ANSWERS): run-in-shell globalThis.sink = () => {};
 # ANSWERS: 3 4

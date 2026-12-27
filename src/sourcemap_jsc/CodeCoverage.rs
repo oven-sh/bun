@@ -940,6 +940,7 @@ impl ByteRangeMapping {
             places.place_waiting(0, &mut count_line);
         }
 
+        let mut mapped_offsets: Vec<u32> = Vec::new();
         if let Some(source_map) = source_map.as_deref() {
             let mut previous_original = None;
             source_map.for_each_mapping(|mapping| {
@@ -957,6 +958,7 @@ impl ByteRangeMapping {
                 ) else {
                     return;
                 };
+                mapped_offsets.push(offset);
                 self.count_line(&counts, offset, line, &mut lines);
             });
         } else {
@@ -972,12 +974,14 @@ impl ByteRangeMapping {
             }
         }
 
-        // A function the source does not have, such as the CommonJS wrapper, is a range of JSC's
-        // like any function.
+        // A function the source does not have, such as the CommonJS wrapper or what stands in for a
+        // decorated `#private` member, is a range of JSC's like any function.
         if let Some(source_map) = source_map.as_deref() {
             functions.retain(|function| {
                 let (line, column) = self.line_and_column_of(function.range.start);
-                source_map.find_mapping(line, column).is_some()
+                let first = mapped_offsets.partition_point(|&at| at < function.range.start);
+                (mapped_offsets.get(first)).is_some_and(|&at| at < function.range.end)
+                    && source_map.find_mapping(line, column).is_some()
             });
         }
 

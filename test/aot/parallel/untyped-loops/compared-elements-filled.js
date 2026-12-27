@@ -1,5 +1,5 @@
 // Elements of an unknown array compared with an unknown value that the loop stores there: numbers, NaN, -0, strings, objects, arrays of every kind, holes, accessors, frozen arrays, views.
-// STATISTIC: StoredNumbersCheckedInPreheaders >= 2
+// STATISTIC: LoopsReversionedForOtherIndexingType >= 3
 let effects = 0;
 const few = JSON.parse("3"), log = [];
 function counts(list, value) { let n = 0; for (let i = 0; i < list.length; i++) { if (list[i] === value) n++; list[i] = value; } return n; }

@@ -35,8 +35,10 @@ fn add_function(file: &mut FileBuilder, body: FnBody, is_strict: bool) -> FnId {
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict,
-        is_strict_by_syntax: is_strict,
+        strictness: match is_strict {
+            true => Strictness::BySyntax,
+            false => Strictness::Sloppy,
+        },
     })
 }
 
@@ -343,12 +345,12 @@ fn strictness_is_set_and_reset() {
     let sloppy = add_function(&mut file, FnBody::None, false);
     with_file(file, |hir| {
         hir.set_strict();
-        assert!(hir.is_strict && !hir.is_strict_by_syntax);
-        assert!(hir[strict].is_strict && hir[sloppy].is_strict);
-        assert!(!hir[sloppy].is_strict_by_syntax);
+        assert_eq!(hir.strictness, Strictness::ByModuleFormat);
+        assert!(hir[strict].is_strict() && hir[sloppy].is_strict());
+        assert_ne!(hir[sloppy].strictness, Strictness::BySyntax);
         hir.reset_strict();
-        assert!(!hir.is_strict);
-        assert!(hir[strict].is_strict && !hir[sloppy].is_strict);
+        assert!(!hir.is_strict());
+        assert!(hir[strict].is_strict() && !hir[sloppy].is_strict());
     });
 }
 
@@ -357,8 +359,8 @@ fn module_declaration_makes_every_function_strict() {
     let mut file = FileBuilder::default();
     let function = add_function(&mut file, FnBody::None, false);
     file.set_strict_by_syntax();
-    assert!(file.is_strict && file.is_strict_by_syntax);
-    assert!(file[function].is_strict && file[function].is_strict_by_syntax);
+    assert_eq!(file.strictness, Strictness::BySyntax);
+    assert_eq!(file[function].strictness, Strictness::BySyntax);
 }
 
 #[test]
@@ -489,7 +491,7 @@ fn imported_require_is_found_by_its_names() {
         specifier: Atom(specifier),
         export: Atom(export),
         path: Atom(path),
-        is_made: true,
+        origin: RequireOrigin::Made,
         other_values: OtherValues::None,
     };
     let mut imported: Vec<ImportedRequire> =

@@ -4,7 +4,7 @@ use core::ffi::c_int;
 use core::fmt;
 
 use crate::SystemError;
-use bun_core::{String as BunString, StringView};
+use bun_core::{LosslessFrom, String as BunString, StringView};
 
 use crate::{E, Fd, SystemErrno, Tag, coreutils_error_map, libuv_error_map};
 
@@ -392,7 +392,7 @@ impl Error {
                     }
                 }
             }
-            usize::try_from(cursor.position()).expect("int cast")
+            usize::lossless_from(cursor.position())
         };
         err.message = BunString::clone_utf8(&message_buf[..pos]);
 

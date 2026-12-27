@@ -10,6 +10,24 @@ pub(crate) struct FrontMatter {
     pub(crate) value: (usize, usize),
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Language {
+    Yaml,
+    Toml,
+}
+
+impl Language {
+    /// The language of the front matter `raw`, which has `explicit` after its opening delimiter.
+    pub(crate) fn of(explicit: &[u8], raw: &[u8]) -> Option<Language> {
+        match explicit {
+            b"toml" => Some(Language::Toml),
+            b"" if raw.starts_with(b"+++") => Some(Language::Toml),
+            b"yaml" | b"" => Some(Language::Yaml),
+            _ => None,
+        }
+    }
+}
+
 /// True if a line of the front matter `raw` has `---` after whitespace. Formatting could move that `---` to the start
 /// of the line, where it would end the front matter. Prettier formats it anyway. Here it's kept verbatim.
 pub(crate) fn has_indented_delimiter(raw: &[u8]) -> bool {

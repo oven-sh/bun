@@ -262,7 +262,11 @@ static JSC::JSObject* observer;
 // The bridge has to be connected before a preload gets a module of the network, or the system library would miss its hooks.
 // The entry cannot be loaded in the middle of that. So it is loaded ahead of the preloads, and only leaves a function here.
 static thread_local struct HeldEntry {
-    enum { Unexpected, Expected, Loading, Held, Connected } stage;
+    enum { Unexpected,
+        Expected,
+        Loading,
+        Held,
+        Connected } stage;
     JSC::JSObject* rest;
     // What all wait for that load it as the main module. A preload may be the first.
     JSC::JSPromise* result;

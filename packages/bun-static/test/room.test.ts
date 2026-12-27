@@ -95,6 +95,20 @@ describe.skipIf(!hasTier)("room", () => {
   );
 
   test.concurrent.skipIf(isASAN || isDebug)(
+    "a dead buffer does not show through the frame of the collector",
+    async () => {
+      using cwd = tempDir("bun-static-room", {});
+      await run(cwd, [bunExe(), CLI, join(import.meta.dir, "room/saved.mjs"), "-o", "main", "--without=parts"]);
+      for (const depth of ["0", "1", "2", "3", "4"]) {
+        const [total, growth] = (await run(cwd, ["./main", "10000000", depth]))[0].split(" ").map(Number);
+        expect(total).toBe(161);
+        expect(growth, depth).toBeLessThan(22);
+      }
+    },
+    300_000,
+  );
+
+  test.concurrent.skipIf(isASAN || isDebug)(
     "large buffers that are hardly used stay untouched",
     async () => {
       using cwd = tempDir("bun-static-room", {});

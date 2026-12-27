@@ -255,14 +255,22 @@ static bool mayBeUpgraded(us_poll_t* poll)
 {
     return (hasGivenDescriptor || Network::servingInEngine) && us_internal_poll_type(poll) == POLL_TYPE_SOCKET && reinterpret_cast<us_socket_t*>(poll)->ssl;
 }
-static int needsRelief(us_poll_t* poll)
+static bool isShortFor(us_poll_t* poll)
 {
     return (isOfClient(poll) || mayBeUpgraded(poll)) && Relief::isDue();
 }
+static bool hasLeftChunks(us_poll_t* poll)
+{
+    return hasGivenDescriptor && !callback && mayBeUpgraded(poll) && Memory::runtime->haveChunksPiledUp();
+}
+static int needsRelief(us_poll_t* poll)
+{
+    return isShortFor(poll) || hasLeftChunks(poll);
+}
 static void beforeInputOfPoll(us_poll_t* poll)
 {
-    if (!needsRelief(poll)) [[likely]]
-        return;
+    if (!isShortFor(poll)) [[likely]]
+        return hasLeftChunks(poll) ? Memory::runtime->releaseChunks() : void();
     // Below a native, only a callback can collect. This is SHORT_OF_MEMORY in serving.js.
     Value event[] = { -1 };
     callback ? void(callBack(event)) : Relief::collect();

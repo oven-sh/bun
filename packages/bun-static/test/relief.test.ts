@@ -241,3 +241,36 @@ describe.skipIf(!hasTier || isASAN)("relief comes before the engine's next read 
     60_000,
   );
 });
+
+test.skipIf(!hasTier || isASAN)(
+  "the chunks of an adopted descriptor do not pile up",
+  async () => {
+    using directory = tempDir("bun-static-chunks", {
+      "loaded.cjs": `module.exports = (...args) => require("node:tls").createServer(...args);`,
+      "main.cjs": `const kilobytes = () => +/RssAnon:\\s*(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
+      const secure = require(process.cwd() + "/loaded.cjs")(${JSON.stringify(keys)}, socket => {
+        const [first, growths] = [kilobytes(), []];
+        let bytes = 0;
+        socket.on("data", ({ length }) => (bytes += length) > 4e6 * growths.length && growths.push(kilobytes() - first));
+        socket.on("end", () => console.error(bytes + " " + growths.sort((a, b) => a - b)[growths.length >> 1]));
+      });
+      const server = require("node:net").createServer(socket => (server.close(), secure.emit("connection", socket)));
+      server.listen(0, "127.0.0.1", () => console.log(String(server.address().port)));`,
+    });
+    const options = { cwd: String(directory), stderr: "pipe", env: bunEnv } as const;
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    await using build = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", ...flags], options);
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn(["./main"], options);
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    const socket = tls.connect(port, "127.0.0.1", { ca: keys.cert });
+    const bytes = Buffer.alloc(4 * MB);
+    for (let n = 0; n < 100; n++) await new Promise(resolve => socket.write(bytes, resolve));
+    socket.resume().end();
+    const [length, growth] = (await proc.stderr.text()).split(" ").map(Number);
+    expect(length).toBe(400 * MB);
+    expect(growth).toBeLessThan(20_000);
+    expect(await proc.exited).toBe(0);
+  },
+  600_000,
+);

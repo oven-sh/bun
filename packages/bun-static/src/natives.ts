@@ -166,6 +166,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_sync_time: native("idi", DOUBLE),
   host_stops_loop: native("", T.make(T.BOOL)),
   host_allow_timeouts: native("", VOID),
+  host_allow_detaching: native("i", VOID),
   host_cancel_stop: native("", T.make(T.BOOL)),
   host_is_promise: native("i", T.make(T.BOOL)),
   host_share_promise: native("pi", VOID),

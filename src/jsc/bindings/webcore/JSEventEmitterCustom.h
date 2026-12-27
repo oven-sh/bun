@@ -13,7 +13,7 @@ public:
     using ClassParameter = JSEventEmitter*;
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
 
-    template<Operation operation, CastedThisErrorBehavior = CastedThisErrorBehavior::Throw>
+    template<Operation operation>
     static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
     {
         auto& vm = JSC::getVM(&lexicalGlobalObject);

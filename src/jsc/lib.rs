@@ -1282,7 +1282,7 @@ pub use self::event_loop as EventLoop;
 pub mod job;
 pub mod js_threads;
 pub use self::event_loop::{
-    ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
+    ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
     GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
     WorkPoolTask,
 };

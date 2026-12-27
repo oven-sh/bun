@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { mock, vi } from "bun:test";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createCipheriv, createHash, createHmac } from "node:crypto";
+import { KeyObject, createCipheriv, createHash, createHmac } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
 import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -227,6 +227,15 @@ const cases: Record<string, () => unknown> = {
       const results = await Promise.all(race(() => Promise.all(Array.from({ length: 10 }, sign))));
       assert.deepEqual(new Set(results.flat()), new Set([expected]));
     }
+  },
+
+  async "a CryptoKey of a thread that has ended"() {
+    const generate = () => crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign"]);
+    const keys = await new Thread(() => Promise.all(Array.from({ length: STEPS }, generate))).asyncJoin();
+    const seen = race(() => keys.flatMap(key => [key.algorithm, key.usages]));
+    assert(seen.every(cached => cached.every((it, i) => it === seen[0][i])));
+    const expected = Buffer.from(await crypto.subtle.exportKey("raw", keys[0]));
+    race(() => assert.deepEqual(KeyObject.from(structuredClone(keys[0])).export(), expected));
   },
 
   "StringDecoder and MIMEType"() {

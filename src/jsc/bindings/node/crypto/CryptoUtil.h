@@ -5,7 +5,6 @@
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ThrowScope.h>
 #include <JavaScriptCore/VMGroup.h>
-#include "CryptoAlgorithmRegistry.h"
 #include "JSBufferEncodingType.h"
 
 namespace Bun {

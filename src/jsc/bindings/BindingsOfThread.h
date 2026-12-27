@@ -28,7 +28,6 @@ struct BindingsOfThread {
     struct OfEventLoop {
         WTF_DEPRECATED_MAKE_STRUCT_FAST_ALLOCATED(OfEventLoop);
 
-        JSC::Strong<JSC::JSObject> subtleCrypto;
         std::array<Deque<UnsettledOutput>, 2> unsettledOutput; // Of stdout and of stderr.
     };
 

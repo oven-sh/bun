@@ -23,7 +23,17 @@ function errorOfBlob([errno, fd, message, code, shown, syscall], path) {
 /** As Bun__StaticWeb__seenOfFile. */
 const seenOfFile = (real, step, argument) => $prelude.engine("seenOfFile", real, step, argument);
 /** The first three give the mode. SIZE_IF_SHARED is negative unless the argument has the same store. */
-const Seen = { MODE: 0, MEASURE: 1, SET_TIME: 2, FILE_SIZE: 3, OFFSET: 4, SIZE: 5, SIZE_IF_SHARED: 6, FORGET: 7 };
+const Seen = {
+  MODE: 0,
+  MEASURE: 1,
+  SET_TIME: 2,
+  FILE_SIZE: 3,
+  OFFSET: 4,
+  SIZE: 5,
+  SIZE_IF_SHARED: 6,
+  FORGET: 7,
+  KEEP_SIZE: 8,
+};
 const existsAs = kind => kind === REGULAR || kind === FIFO;
 
 /** A file, and what has been seen of it. A Blob shares it with its slices and copies. */

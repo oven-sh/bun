@@ -427,6 +427,13 @@ extern "C" fn Bun__StaticWeb__seenOfFile(value: JSValue, step: u8, argument: JSV
             super::blob::forget_size_of_file(&blob);
             return 0.0;
         }
+        8 => {
+            let seen = argument.get_number().unwrap_or(0.0) as u64;
+            super::blob::resolve_file_stat(file);
+            // It was a regular file, even if it is gone now.
+            file.set_stat(file.seekable().map_or(0o100644, |_| file.mode()), seen);
+            blob.size.set(seen);
+        }
         _ => {}
     }
     file.seekable().map_or(0.0, |_| file.mode().into())

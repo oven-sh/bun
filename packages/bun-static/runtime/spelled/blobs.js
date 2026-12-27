@@ -178,7 +178,8 @@ if (__mixed) {
   });
   addUnlisted("Blob.prototype", "$$send", function () {
     "use reserve";
-    sendCopy("file", this.$$file, this.$$fileSize > 0);
+    sendCopy("file", this.$$file, this.$$fileSize, this.$$hasCrossed);
+    this.$$hasCrossed = true;
   });
   let input;
   addMembers("Bun", {

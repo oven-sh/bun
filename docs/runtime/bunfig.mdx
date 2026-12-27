@@ -201,6 +201,15 @@ Same as the top-level `preload` field, but only applies to `bun test`.
 preload = ["./setup.ts"]
 ```
 
+### `test.globalSetup`
+
+One module or an array of modules that run once per `bun test`, before the first test file, in a process that runs no test file. Each exports a setup function that can return a teardown function. A path is resolved from the directory where `bun test` runs, as a `preload` path is. See [Run code once per `bun test`](/test/lifecycle#run-code-once-per-bun-test). The `--global-setup` flag adds modules after these.
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+globalSetup = ["./global-setup.ts"]
+```
+
 ### `test.environment`
 
 The DOM that test files run with. One of `"happy-dom"`, `"jsdom"`, or `"node"` for no DOM. Default `"node"`. A `// @vitest-environment <name>` comment in a test file overrides it. See [DOM testing](/test/dom#test-environments).

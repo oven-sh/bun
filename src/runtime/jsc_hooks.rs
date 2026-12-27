@@ -641,6 +641,34 @@ fn import_preload<'a>(
     preload_slice: &[u8],
     top_level_dir: &[u8],
 ) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    import_from_command_line(vm, preload_slice, top_level_dir, "preload", |path_text| {
+        vm.preload_hash
+            .set(bun_watcher::Watcher::get_hash(path_text));
+        let imports_vitest =
+            crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
+        // SAFETY: nothing up the stack borrows the options.
+        unsafe { (*vm.transpiler.as_ptr()).options.test_file_imports_vitest = imports_vitest };
+    })
+}
+
+/// A module of `bun test --global-setup`. It loads as what a file imports does, not as an entry point of the tests.
+pub(crate) fn import_global_setup<'a>(
+    vm: &'a VirtualMachine,
+    specifier: &[u8],
+    top_level_dir: &[u8],
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
+    import_from_command_line(vm, specifier, top_level_dir, "globalSetup", |_| {})
+}
+
+/// Imports a module that a flag or bunfig.toml names. `option` is the name in what is logged. `will_import` gets the path
+/// of the file, just before the import.
+fn import_from_command_line<'a>(
+    vm: &'a VirtualMachine,
+    specifier: &[u8],
+    top_level_dir: &[u8],
+    option: &str,
+    will_import: impl FnOnce(&[u8]),
+) -> bun_jsc::CrateResult<&'a JSInternalPromise> {
     let global = vm.global();
     let transpiler = vm.transpiler.as_ptr();
     let global_cache = if vm.standalone_module_graph.is_none() {
@@ -650,9 +678,9 @@ fn import_preload<'a>(
     };
 
     // Strip "file://".
-    let normalized: &[u8] = preload_slice
+    let normalized: &[u8] = specifier
         .strip_prefix(b"file://".as_slice())
-        .unwrap_or(preload_slice);
+        .unwrap_or(specifier);
 
     // node: builtin specifiers bypass the file resolver — JSModuleLoader
     // resolves them internally, so `bun --import node:*` works like Node's.
@@ -675,9 +703,9 @@ fn import_preload<'a>(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "could not resolve the preload {1}: {0}",
+                        "could not resolve the {option} {1}: {0}",
                         e.name(),
-                        bun_core::fmt::format_json_string_latin1(preload_slice),
+                        bun_core::fmt::format_json_string_latin1(specifier),
                     ),
                 );
                 return Err(e.into());
@@ -687,8 +715,8 @@ fn import_preload<'a>(
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "preload not found: {}",
-                        bun_core::fmt::format_json_string_latin1(preload_slice),
+                        "{option} not found: {}",
+                        bun_core::fmt::format_json_string_latin1(specifier),
                     ),
                 );
                 return Err(bun_jsc::CrateError::ModuleNotFound);
@@ -700,15 +728,10 @@ fn import_preload<'a>(
             .path()
             .expect("resolver Success result has a primary path")
             .text;
-        vm.preload_hash
-            .set(bun_watcher::Watcher::get_hash(path_text));
-        let imports_vitest =
-            crate::test_runner::jest::compiled_entry_point_imports_vitest(path_text);
-        // SAFETY: nothing up the stack borrows the options.
-        unsafe { (*transpiler).options.test_file_imports_vitest = imports_vitest };
+        will_import(path_text);
         bun_core::StringView::from_bytes(path_text)
     };
-    // Report a preload that fails to resolve the same way as one that fails to load.
+    // Report a module that fails to resolve the same way as one that fails to load.
     Ok(JSModuleLoader::import(global, &module_name)
         .or_else(|err| JSInternalPromise::rejected_promise_with_caught_exception(global, err))?)
 }

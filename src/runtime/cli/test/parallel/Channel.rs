@@ -51,6 +51,17 @@ pub(crate) struct Channel {
     pub(crate) backend: Backend,
 }
 
+/// An emptied buffer keeps its memory for the next frames, unless one frame made it large: the values that
+/// `--global-setup` modules provide can take megabytes, once per process.
+fn keep_unless_large(mut buffer: Vec<u8>) -> Vec<u8> {
+    const LARGE: usize = 1024 * 1024;
+    buffer.clear();
+    if buffer.capacity() > LARGE {
+        return Vec::new();
+    }
+    buffer
+}
+
 /// `in`, taken out while its frames are decoded.
 pub(crate) struct IncomingFrames {
     bytes: Vec<u8>,
@@ -246,7 +257,7 @@ impl Channel {
                 .min(pending.len() - head);
             head += w;
             if head == pending.len() {
-                pending.clear();
+                pending = keep_unless_large(pending);
                 head = 0;
             } else if head >= pending.len() - head {
                 // Sent prefix caught up to the tail: compact (amortized linear).
@@ -287,7 +298,10 @@ impl Channel {
         }
         incoming.bytes.drain_front(incoming.head);
         debug_assert!(self.r#in.is_empty());
-        self.r#in.set(incoming.bytes);
+        self.r#in.set(match incoming.bytes.is_empty() {
+            true => keep_unless_large(incoming.bytes),
+            false => incoming.bytes,
+        });
     }
 
     fn mark_failed(&self) {

@@ -5,6 +5,7 @@ use bun_io::Write as _;
 use crate::cli::Command;
 use crate::cli::run_compiled;
 use crate::cli::test::changed_files_filter as ChangedFilesFilter;
+use crate::cli::test::global_setup as GlobalSetup;
 use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::timings::Timings;
@@ -2599,7 +2600,30 @@ impl TestCommand {
             core::sync::atomic::Ordering::Relaxed,
         );
 
-        if !ctx.test_options.test_worker && !run_compiled::is_second_process() {
+        // Only the process that the command line started runs the `--global-setup` modules. A worker finds them in bunfig.toml too.
+        if ctx.test_options.test_worker || ctx.test_options.after_global_setup.is_some() {
+            ctx.test_options.global_setup.clear();
+        }
+        if let Some(told) = ctx.test_options.after_global_setup {
+            GlobalSetup::ignore_signals(told.ignored_signals);
+        }
+        // The modules of test files load in other processes, so the one that runs the setup modules has nothing to watch.
+        // A reload would also start the setup modules again without their teardown.
+        if !ctx.test_options.global_setup.is_empty()
+            && ctx.debug.hot_reload != bun_options_types::context::HotReload::None
+        {
+            Output::err_generic(
+                "--watch and --hot don't work with globalSetup, because the process that runs it runs no test file",
+                (),
+            );
+            Global::exit(1);
+        }
+
+        // The process that ran the `--global-setup` modules has printed it.
+        if !ctx.test_options.test_worker
+            && !run_compiled::is_second_process()
+            && ctx.test_options.after_global_setup.is_none()
+        {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
@@ -2700,6 +2724,7 @@ impl TestCommand {
                 summary: Cell::default(),
                 node_test_used: Cell::new(false),
                 environment_is_left: Cell::new(false),
+                global_setup: Default::default(),
             },
             repeat_count: ctx.test_options.repeat_count.max(1),
             last_printed_dot: Cell::new(false),
@@ -2734,7 +2759,11 @@ impl TestCommand {
         }));
 
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
-        if ctx.test_options.test_worker || run_compiled::has_environment_of_first_process() {
+        // So does that of the process that the one with the `--global-setup` modules starts, if that one says so.
+        if ctx.test_options.test_worker
+            || (ctx.test_options.after_global_setup).is_some_and(|told| told.has_env_files)
+            || run_compiled::has_environment_of_first_process()
+        {
             ctx.args.env_files.clear();
             ctx.args.disable_default_env_files = true;
         }
@@ -2793,6 +2822,14 @@ impl TestCommand {
         vm.load_extra_env();
         VirtualMachine::set_is_main_thread_vm(true);
 
+        // The process that ran the `--global-setup` modules has chosen the test files, and the order of a shuffle. Ahead
+        // of what reads the environment below: this takes out the variables that a setup function deleted.
+        let files_chosen_before_setup = ctx.test_options.after_global_setup.map(|_| {
+            ctx.test_options.changed = None;
+            ctx.test_options.shard = None;
+            reporter.jest.global_setup.adopt_supervisor(vm)
+        });
+
         if ctx.test_options.isolate {
             vm.test_isolation_enabled.set(true);
             vm.auto_killer.enabled.set(true);
@@ -2804,7 +2841,8 @@ impl TestCommand {
             .zero_delay_is_due_when_idle
             .set(true);
 
-        if ctx.test_options.coverage.enabled {
+        // The process that runs the `--global-setup` modules runs no test file, and nobody reads what it would count.
+        if ctx.test_options.coverage.enabled && ctx.test_options.global_setup.is_empty() {
             vm.transpiler.with_mut(|t| {
                 t.options.code_coverage = true;
                 t.options.minify_syntax = false;
@@ -2852,7 +2890,10 @@ impl TestCommand {
 
         // Start the debugger before we scan for files
         // But, don't block the main thread waiting if they used --inspect-wait.
-        vm.ensure_debugger(false);
+        // With `--global-setup` it starts once it is known which process runs the tests: see `run_as_coordinator`.
+        if ctx.test_options.global_setup.is_empty() {
+            vm.ensure_debugger(false);
+        }
 
         // `scanner` borrows these, so they are declared before it.
         let path_ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = ctx
@@ -2866,7 +2907,9 @@ impl TestCommand {
 
         let mut scanner = Scanner::init(vm.transpiler.get(), ctx.positionals.len());
         scanner.path_ignore_patterns = &path_ignore_patterns;
-        if let Some(found) = run_compiled::test_files_found_before_build() {
+        if let Some(files) = files_chosen_before_setup {
+            scanner.test_files = files;
+        } else if let Some(found) = run_compiled::test_files_found_before_build() {
             scanner.search_count = found.search_count;
             scanner.test_files = (found.paths.iter())
                 .map(|path| Interned::from_static(path))
@@ -3106,6 +3149,7 @@ impl TestCommand {
                 test_files.iter().map(|path| Box::from(&**path)).collect();
             let file_count = entry_points.len();
             entry_points.extend(ctx.preloads.iter().cloned());
+            entry_points.extend(ctx.test_options.global_setup.iter().cloned());
             let files = test_files.iter().map(|path| &**path);
             let has_window = has_file_with_window(files, ctx.test_options.environment);
             if has_window {
@@ -3122,12 +3166,13 @@ impl TestCommand {
             run_compiled::start(ctx, entry_points, file_count, &found_test_files);
         }
 
-        // After the file watcher is enabled: see `watching`.
-        let has_type_errors = ctx.runtime_options.check && {
-            use crate::cli::check_command::{EntryPoint, check_before, watching};
-            let paths = test_files.iter().map(|path| EntryPoint::file(path));
-            !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
-        };
+        // After the file watcher is enabled: see `watching`. The process that ran the `--global-setup` modules has checked.
+        let has_type_errors =
+            ctx.runtime_options.check && ctx.test_options.after_global_setup.is_none() && {
+                use crate::cli::check_command::{EntryPoint, check_before, watching};
+                let paths = test_files.iter().map(|path| EntryPoint::file(path));
+                !check_before(&ctx.args, &paths.collect::<Vec<_>>(), watching(vm))
+            };
         if has_type_errors {
             // No test is run.
             if !vm.is_watcher_enabled() {
@@ -3141,7 +3186,9 @@ impl TestCommand {
 
         if !test_files.is_empty() {
             // Randomize the order of test files if --randomize flag is set
-            if let Some(mut rand) = random_instance {
+            if let Some(mut rand) =
+                random_instance.filter(|_| ctx.test_options.after_global_setup.is_none())
+            {
                 // `std.Random.shuffle` → Fisher–Yates over `DefaultPrng::next_u64`.
                 let n = test_files.len();
                 if n > 1 {
@@ -3155,7 +3202,7 @@ impl TestCommand {
                 }
             }
 
-            if ctx.test_options.parallel > 0 {
+            if ctx.test_options.parallel > 0 || !ctx.test_options.global_setup.is_empty() {
                 run_compiled::log_step_of_test_run(format_args!(
                     "{} test files are to run",
                     test_files.len()
@@ -3585,16 +3632,24 @@ impl TestCommand {
 
         let should_fail_on_no_tests = !ctx.test_options.pass_with_no_tests
             && (failed_to_find_any_tests || summary.did_label_filter_out_all_tests());
-        if should_fail_on_no_tests
+        let has_failed = should_fail_on_no_tests
             || summary.fail > 0
             || (coverage_options.enabled
                 && coverage_options.fractions.failing
                 && coverage_options.fail_on_low_coverage)
             || !write_snapshots_success
             || !write_coverage_success
-            || reporter.jest.unhandled_errors_between_tests.get() > 0
-        {
+            || reporter.jest.unhandled_errors_between_tests.get() > 0;
+        if has_failed {
             vm.exit_handler.exit_code.set(1);
+        }
+        // The run of the `--global-setup` modules ends once everything is reported.
+        if reporter.jest.global_setup.runs_setup.get() {
+            reporter.jest.global_setup.finish(
+                vm,
+                GlobalSetup::Ending::Complete,
+                u8::from(has_failed),
+            );
         }
         vm.exit_handler
             .skip_exit_listeners
@@ -3647,6 +3702,7 @@ impl TestCommand {
 
                 if files.len() > 1 {
                     for (i, file_name) in files[0..files.len() - 1].iter().enumerate() {
+                        reporter.jest.global_setup.ask_supervisor(vm);
                         let started = bun::time::milli_timestamp();
                         if let Err(err) = TestCommand::run(
                             reporter,
@@ -3671,11 +3727,13 @@ impl TestCommand {
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
                             crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                            reporter.jest.global_setup.forget_injected();
                         }
                     }
                 }
 
                 let last = files[files.len() - 1];
+                reporter.jest.global_setup.ask_supervisor(vm);
                 let started = bun::time::milli_timestamp();
                 if let Err(err) = TestCommand::run(
                     reporter,
@@ -3689,6 +3747,7 @@ impl TestCommand {
                     handle_top_level_test_error_before_javascript_start(&err);
                 }
                 reporter.record_timing(last.as_bytes(), started);
+                reporter.jest.global_setup.ask_supervisor(vm);
             }
         }
 

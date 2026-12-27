@@ -4341,6 +4341,13 @@ JSValue Process::getArgv(JSGlobalObject* globalObject)
     return get(globalObject, Identifier::fromString(globalObject->vm(), "argv"_s));
 }
 
+// The directory of the process changed without process.chdir().
+extern "C" void Bun__Process__clearCachedCwd(Zig::GlobalObject* globalObject)
+{
+    if (globalObject->hasProcessObject())
+        globalObject->processObject()->clearCachedCwd();
+}
+
 // argv[1] is the main module, and `bun test --isolate=modules` runs many with one `process`.
 extern "C" void Bun__Process__resetArgv(Zig::GlobalObject* globalObject)
 {

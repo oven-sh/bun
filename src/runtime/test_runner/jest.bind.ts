@@ -21,8 +21,12 @@ export const setDefaultTimeout = b.fn({
   args: { milliseconds: b.f64 },
   expected: { milliseconds: "setTimeout() expects a number (milliseconds)" },
 });
-/** Vitest's `assertType` and `inject`. */
+/** Vitest's `assertType`. */
 export const returnUndefined = b.fn({ export: "Bun__Jest__returnUndefined" });
+/** Vitest's `inject`: what `provide(key, value)` of a `--global-setup` module took. */
+export const inject = b.fn({ export: "Bun__Jest__inject", args: { key: b.any }, returns: b.any, ...js });
+/** `provide` of the object that the setup function of a `--global-setup` module gets. */
+export const provide = b.fn({ export: "Bun__Jest__provide", args: { key: b.any, value: b.any }, ...js });
 
 /** The bound `this` of the `done` a test callback takes. */
 export const DoneCallback = b.class({ rustPath: "crate::test_runner::DoneCallback" });

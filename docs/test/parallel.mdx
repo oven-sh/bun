@@ -49,7 +49,7 @@ With [`--timings`](#balancing-with---timings), the runs are split by recorded du
 
 `--parallel --no-isolate` turns that off: each worker keeps one global object and module registry for all its files, as a serial `bun test` does for the whole suite. Imports and `--preload` modules are evaluated once per worker instead of once per file, which is the fastest way to run many small files. The price is that a file can see what an earlier file on the same worker left behind.
 
-Preload-level `beforeAll` and `afterAll` hooks still run around every file, because a worker never knows which file is its last.
+Preload-level `beforeAll` and `afterAll` hooks still run around every file, because a worker never knows which file is its last. To run code once per `bun test`, use a [`globalSetup` module](/test/lifecycle#run-code-once-per-bun-test): it runs in the coordinator, and every worker gets the values that it provides.
 
 ### Worker environment
 

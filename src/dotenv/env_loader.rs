@@ -196,7 +196,7 @@ static NODE_PATH_TO_USE_SET_ONCE: bun_core::RwLock<Option<Box<[u8]>>> = bun_core
 pub static HAS_NO_CLEAR_SCREEN_CLI_FLAG: OnceLock<bool> = OnceLock::new();
 
 /// Compares like [`HashTable`] keys, which are ASCII case-insensitive on Windows.
-fn is_ipc_channel_key(key: &[u8]) -> bool {
+pub fn is_ipc_channel_key(key: &[u8]) -> bool {
     const KEYS: [&[u8]; 2] = [b"NODE_CHANNEL_FD", b"NODE_CHANNEL_SERIALIZATION_MODE"];
     KEYS.iter().any(|&k| {
         if cfg!(windows) {

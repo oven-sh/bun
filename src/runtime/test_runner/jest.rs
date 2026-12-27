@@ -18,7 +18,7 @@ use bun_ptr::CellExt as _;
 
 pub(crate) use super::bun_test;
 use crate::generated_bindgen::expect::{js_Expect, js_ExpectTypeOf};
-use crate::generated_bindgen::jest::{Bun__Jest__returnUndefined, Bun__Jest__setDefaultTimeout};
+use crate::generated_bindgen::jest::{Bun__Jest__inject, Bun__Jest__returnUndefined, Bun__Jest__setDefaultTimeout};
 use super::pretty_format::{self, JestPrettyFormat};
 use super::scope_functions::{create_bound, Mode as ScopeKind, ScopeFunctions};
 use super::snapshot::Snapshots;
@@ -141,6 +141,9 @@ pub(crate) struct TestRunner {
 
     /// Without `--isolate`: the last file's DOM is still on `globalThis`. See `left` in environment.ts.
     pub(crate) environment_is_left: Cell<bool>,
+
+    /// `--global-setup`: what `provide()` took and `inject()` gives, and in the process that runs the modules, their teardown.
+    pub(crate) global_setup: crate::cli::test::global_setup::GlobalSetup,
 
     pub(crate) bun_test_root: bun_test::BunTestRoot,
 }
@@ -409,7 +412,7 @@ pub(crate) mod Jest {
                 module.put(
                     global_object,
                     b"inject",
-                    jsc::JSFunction::create(global_object, "inject", Bun__Jest__returnUndefined, 1, Default::default()),
+                    jsc::JSFunction::create(global_object, "inject", Bun__Jest__inject, 1, Default::default()),
                 );
             }
         }
@@ -560,8 +563,10 @@ pub(crate) fn set_default_timeout(milliseconds: f64) {
     }
 }
 
-/// Only the type checker looks at `assertType()`. `inject()` returns what Vitest's global setup or config provides, and `bun test` has neither.
+/// Only the type checker looks at `assertType()`.
 pub(crate) fn return_undefined() {}
+
+pub(crate) use crate::cli::test::global_setup::{inject, provide};
 
 /// Reached only from `node:test`, through `$bindgen` rather than the
 /// public `bun:test` module object, whenever a node:test API registers something. Returns 0 outside `bun test`.

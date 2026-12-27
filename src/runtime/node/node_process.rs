@@ -97,6 +97,9 @@ pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
         }
         vm.exit_handler.requested.set(true);
         vm.on_exit();
+        if let Some(runner) = crate::test_runner::jest::Jest::runner() {
+            runner.global_setup.keep_failure(vm);
+        }
         vm.global_exit();
     }
 }
@@ -317,6 +320,10 @@ mod _impl {
             // emulate `defer prev = arg` by setting at end of each iteration body
             let arg: &[u8] = arg;
 
+            // `bun test` gave it to the process that runs the test files after the `--global-setup` modules.
+            if arg.starts_with(b"--test-after-global-setup=") {
+                continue;
+            }
             if arg.first() == Some(&b'-') {
                 // `child_process.fork` passes these on as arguments. There this flag counts, so it has to have counted here.
                 if arg != b"--runExternalCode"
@@ -431,6 +438,14 @@ mod _impl {
             } else {
                 args_list.push(BunString::clone_utf8(main));
             }
+        } else if vm.main().is_none()
+            && worker.is_none()
+            && let Some(runner) = crate::test_runner::jest::Jest::runner()
+            && let Some(test_file) = runner.global_setup.script_of_argv()
+        {
+            // The process that runs the `--global-setup` modules of `bun test` has no main module. A script finds a
+            // test file here, as it does in a preload.
+            args_list.push(BunString::clone_utf8(test_file.as_bytes()));
         }
 
         if let Some(worker) = worker {

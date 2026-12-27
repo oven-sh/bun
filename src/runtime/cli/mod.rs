@@ -81,6 +81,10 @@ pub(crate) mod test {
     #[path = "Timings.rs"]
     pub(crate) mod timings;
 
+    /// `bun test --global-setup`: modules that run once per `bun test`, and the values that they hand to the test files.
+    #[path = "GlobalSetup.rs"]
+    pub(crate) mod global_setup;
+
     /// `bun test --aot --shard`: puts test files that import the same modules in the same shard.
     #[path = "ShardsByReach.rs"]
     pub(crate) mod shards_by_reach;

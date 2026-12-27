@@ -236,6 +236,13 @@ pub(crate) mod js_fns {
                         tag_name
                     )));
                 };
+                // No test file is ever active there, and no preload: the hook would never run.
+                if Jest::runner().is_some_and(|runner| runner.global_setup.runs_setup.get()) {
+                    return Err(global_this.throw(format_args!(
+                        "Cannot call {}() in globalSetup. The process that runs it runs no test file.",
+                        tag_name
+                    )));
+                }
                 bun_core::scoped_log!(bun_test_group, "genericHook in preload");
 
                 let preload = bun_test_root.preload();

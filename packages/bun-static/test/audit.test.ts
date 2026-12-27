@@ -24,7 +24,7 @@ async function faultOf(text: string) {
   }
   lines.push("Jump 1", "Block 1", "Oops");
   claims.slots.add("S1 11 false");
-  return audit({ lines, calls: [1], claims }, 0, link => link.slice(1))?.match(/no proof of (.*)/)![1];
+  return audit({ lines, calls: [1], claims }, 1, link => link.slice(1))?.match(/no proof of (.*)/)![1];
 }
 
 const IN_FRAME = `
@@ -77,6 +77,15 @@ describe.skipIf(!hasTier)("the audit", () => {
   )("finds that with %j as %j, there is no proof of %s", async (right, wrong, fault, text) =>
     expect(await faultOf(text.replace(right, wrong))).toBe(fault),
   );
+
+  test("knows that a test of a type leaves the registers of a coroutine alone", async () => {
+    const { FUNCTIONS } = await import("../src/runtime");
+    const after = (stub: string) =>
+      faultOf(`
+      frame = Get i 0; v = Load i frame 24 0; text = Const i @stext; is = Equal v text; need is
+      Invoke i ${[...FUNCTIONS.keys()].indexOf(stub) + 1} 0 0 0; again = Load i frame 24 0; Load w again 4 0`);
+    expect([await after("part_expect"), await after("part_call0")]).toEqual([undefined, "a reference"]);
+  });
 
   test("accepts such code of a program, which takes the slow paths", async () => {
     using directory = scratch();

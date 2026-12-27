@@ -6,7 +6,7 @@ import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
 
-type Program = { source: string; input?: string; without?: string; entry?: string };
+type Program = { source: string; input?: string; without?: string; entry?: string; needsNoEngine?: boolean };
 const PROGRAMS: Record<string, Program> = {
   "os.cpus under another name": {
     source: `const { cpus: list } = require("os"); console.log(typeof list()[0].model);`,
@@ -18,6 +18,27 @@ const PROGRAMS: Record<string, Program> = {
   },
   "groups of a console that was taken apart": {
     source: `const { group, groupEnd, log } = console; group("a"); log(process.argv.length); groupEnd();`,
+  },
+  "groups of optional calls": {
+    source: `const out = console; out.group?.("a"); out.log(process.argv.length); out.groupEnd?.();`,
+  },
+  "groups of optional calls in an open program": {
+    source: `const out = console; out.groupCollapsed?.("a"); out.warn(process.argv.length); out.groupEnd?.();`,
+    without: "closed,parts",
+  },
+  "an optional end of what is no group of the console": {
+    source: `const reporter = {}; console.log(process.argv.length); reporter.groupEnd?.();`,
+    needsNoEngine: true,
+  },
+  "a context that an optional call enters": {
+    source: `import { AsyncLocalStorage } from "node:async_hooks";
+      const storage = new AsyncLocalStorage();
+      async function* steps() { await 0; storage.enterWith?.("inner"); yield; console.log(storage.getStore()); }
+      storage.run("outer", async () => { for await (const _ of steps()) console.log(storage.getStore()); });`,
+    without: "parts",
+  },
+  "options that an optional call changes": {
+    source: `process.execArgv.push?.("-e"); console.log(require("util").parseArgs({ strict: false }).positionals.length);`,
   },
   "a tracing channel of given channels": {
     source: `const { channel, tracingChannel: trace } = require("diagnostics_channel"), c = channel("a");
@@ -99,7 +120,7 @@ const PROGRAMS: Record<string, Program> = {
 
 test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
   "%s",
-  async function check(name, { source, input = "[]", without, entry = "main.js" }): Promise<void> {
+  async function check(name, { source, input = "[]", without, entry = "main.js", needsNoEngine }): Promise<void> {
     using directory = tempDir("bun-static-aliases", { [entry]: source, "input.json": "[]" });
     async function run(...cmd: string[]) {
       if (isASAN) cmd.unshift("setarch", "-R");
@@ -114,6 +135,8 @@ test.concurrent.skipIf(!hasTier).each(Object.entries(PROGRAMS))(
     const expected = await run(bunExe(), "./" + entry);
     expect(expected).toMatchObject({ exitCode: 0 });
     expect(await run("./main")).toEqual(expected);
+    if (needsNoEngine)
+      expect((await run("env", "BUN_STATIC_STATS=1", "./main")).stderr).not.toContain("starting the engine");
     if (built.stdout.includes("would start the engine")) await check(name, { source, input, without: "parts", entry });
   },
 );

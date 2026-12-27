@@ -249,7 +249,7 @@ const SPELLINGS = {
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,
-  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)\(|\[|")/,
+  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)(\?\.)?\(|\[|")/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
@@ -289,7 +289,7 @@ export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 export const SMALL_SPELLINGS = {
   timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
   limitsFromDisk: new RegExp(RegExp.escape(LIMITS_FROM_DISK)),
-  entersContext: /\.enterWith\(/,
+  entersContext: /\.enterWith(\?\.)?\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };
 /** The prelude has this as `__mentions`. "smallSource" is that of a program for which SMALL_SPELLINGS count. */

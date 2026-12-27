@@ -1427,8 +1427,10 @@ struct Marker {
     if (is_asleep((u64)s)) return out;
     set(P_R((P)s)), set(s->properties), set(s->index), work += 32 + 4 * s->count;
     if (is_cell_asleep(s->properties)) return out;
+    // Symbols on the heap are roots, so they only matter for the count of owners.
+    B needs_keys = s->has_heap_keys || verifies || UNLIKELY(far_symbols.length && reason & FOR_OWNERS);
 #pragma nounroll
-    for (B at_once = STRESSING || reason & MOVING || upper_size; auto [key, flags] : std::span(PROPERTIES(s), s->has_heap_keys || verifies ? s->count : 0)) {
+    for (B at_once = STRESSING || reason & MOVING || upper_size; auto [key, flags] : std::span(PROPERTIES(s), needs_keys ? s->count : 0)) {
       if (at_once) mark(key & 1 ? 0 : +key);
       else if (*out++ = key & ((key & 1) - 1); UNLIKELY(out >= edges + MAX_EDGES)) out = flush(out);
     }

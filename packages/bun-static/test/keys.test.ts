@@ -12,8 +12,8 @@ async function run(cmd: string[], env = {}) {
   return { stdout, stderr, exitCode };
 }
 const entryOf = (name: string) => join(import.meta.dir, `keys/${name}.js`);
-async function build(name: string, exe: string, flags: string[]) {
-  const result = await run([bunExe(), join(import.meta.dir, "../cli.ts"), entryOf(name), "-o", exe, ...flags]);
+async function build(name: string, exe: string, flags: string[], env = {}) {
+  const result = await run([bunExe(), join(import.meta.dir, "../cli.ts"), entryOf(name), "-o", exe, ...flags], env);
   expect(result).toMatchObject({ exitCode: 0 });
 }
 const MODES = {
@@ -40,6 +40,14 @@ describe.concurrent.skipIf(!hasTier)("keys", () => {
       },
       300_000,
     );
+
+  test("shapes count as owners of symbols on the heap", async () => {
+    using directory = tempDir("bun-static-keys", {});
+    const exe = `${directory}/main`;
+    await build("far-symbols", exe, MODES.parts, { BUN_STATIC_INSPECT: "1" });
+    const result = await run([exe], { BUN_STATIC_INSPECT: "746291663x3" });
+    expect(result).toEqual({ stdout: "50\n", stderr: "", exitCode: 0 });
+  }, 300_000);
 
   test.skipIf(isASAN)(
     "instanceof gets its memos back",

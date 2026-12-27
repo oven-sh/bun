@@ -625,9 +625,9 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
  * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
 /* With epoll, two loops of one thread can have a doorman, which is the same for both. It is called before a poll is read or accepts.
- * It may collect garbage, and so close any poll. */
+ * It may collect garbage, and so close any poll. While it has work, a full read is not repeated in the same event. */
 struct us_poll_t;
-void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *));
+void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *), int (*has_work)(struct us_poll_t *));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.

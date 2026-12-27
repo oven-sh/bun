@@ -124,6 +124,7 @@ static bool startThread(void* (*run)(void*), void* argument = nullptr, size_t st
 namespace Loop {
 
 static void beforeInputOfPoll(us_poll_t*);
+static int needsRelief(us_poll_t*);
 
 static int poller()
 {
@@ -148,7 +149,7 @@ static int eventsOfLodger;
 static us_loop_t* loopOfLodger;
 extern "C" bool Bun__StaticTier__lodge(us_loop_t* loop, int fd)
 {
-    us_loop_set_doorman(loop, beforeInputOfPoll);
+    us_loop_set_doorman(loop, beforeInputOfPoll, needsRelief);
     return lodger = fd, loopOfLodger = loop, !us_loop_lodge(loop, poller());
 }
 // Returns how many it has.
@@ -247,9 +248,13 @@ static bool isOfClient(us_poll_t* poll)
         return !(us_poll_events(poll) & LIBUS_SOCKET_WRITABLE);
     return type == POLL_TYPE_SOCKET && (socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket));
 }
+static int needsRelief(us_poll_t* poll)
+{
+    return isOfClient(poll) && Relief::isDue();
+}
 static void beforeInputOfPoll(us_poll_t* poll)
 {
-    if (!isOfClient(poll) || !Relief::isDue()) [[likely]]
+    if (!needsRelief(poll)) [[likely]]
         return;
     // Below a native, only a callback can collect. This is SHORT_OF_MEMORY in serving.js.
     Value event[] = { -1 };
@@ -288,7 +293,7 @@ NEVER_INLINE static void lookAtEngine(us_loop_t* loop)
     if (!listens(loop))
         return void(hasHadClient = false);
     if (!std::exchange(Network::servingInEngine, loop))
-        us_loop_set_doorman(loop, beforeInputOfPoll);
+        us_loop_set_doorman(loop, beforeInputOfPoll, needsRelief);
     someListener(loop, [](auto& listener) { return sinceOf(listener) || (sinceOf(listener) = us_internal_coarse_ms(), false); });
     // The socket of an event may have been freed. So after the first client, outgoing ones count too.
     for (int n = 0; n < loop->num_ready_polls && !turnHasTraffic; n++) {

@@ -188,3 +188,52 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     }, 60_000);
   });
 });
+
+describe.skipIf(!hasTier || isASAN)("relief comes before the engine's next read of a fast client", () => {
+  let directory: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    directory = tempDir("bun-static-reads", {
+      "loaded.cjs": `module.exports = (name, ...args) => require(name).createServer(...args);`,
+      "main.cjs": `const createServer = require(process.cwd() + "/loaded.cjs");
+        const kilobytes = () => +/RssAnon:\\s*(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
+        const kept = [];
+        const fill = megabytes => { while (kilobytes() < megabytes * 1024) kept.push(Buffer.alloc(1e6, 1)); };
+        // A small process keeps a small reserve.
+        fill(200);
+        let [count, isFilled] = [0, false];
+        function onData({ length }) {
+          if (isFilled) (console.error("next", kept.every(bytes => bytes[0])), process.exit());
+          // Only a full read is repeated. The kernel may never have that much.
+          if (length < 500_000 && ++count < 1000) return Bun.sleepSync(1);
+          fill(370), (isFilled = true);
+          // What is known of the memory gets stale.
+          Bun.sleepSync(100);
+          console.error("filled");
+        }
+        const read = socket => socket.on("data", onData);
+        const server = createServer("node:net", read);
+        server.listen(0, "127.0.0.1", () => console.log(String(server.address().port)));`,
+    });
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", ...flags];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  test.each(["accepted"])(
+    "of a socket that it has %s",
+    async kind => {
+      await using proc = spawnWatched(["./main", kind], String(directory), { ...bunEnv, BUN_STATIC_MEMORY_MB: "400" });
+      const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+      const socket = net.connect(port, "127.0.0.1");
+      const bytes = Buffer.alloc(8 * MB);
+      const send = () => socket.write(bytes, error => error || setImmediate(send));
+      socket.on("error", () => {}).on("connect", send);
+      await proc.exited;
+      socket.destroy();
+      expect(proc.errors()).toMatch(/filled\n[^]*memory is short\n[^]*next true\n/);
+    },
+    60_000,
+  );
+});

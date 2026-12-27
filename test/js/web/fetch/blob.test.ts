@@ -107,6 +107,13 @@ test.each(["", "é"])("the type %j clears the type of a single Blob part", type 
   expect(png.type).toBe("image/png");
 });
 
+test.each(["", "é"])("the type %j clears the type of a URLSearchParams body", async type => {
+  const form = await new Response(new URLSearchParams("a=1")).blob();
+  const cleared = [new Blob([form], { type }), new File([form], "a", { type })];
+  expect(cleared.map(blob => blob.type)).toEqual(["", ""]);
+  expect(form.type.toLowerCase()).toBe("application/x-www-form-urlencoded;charset=utf-8");
+});
+
 test("new Blob", () => {
   var blob = new Blob(["Bun", "Foo"], { type: "text/foo" });
   expect(blob.size).toBe(6);

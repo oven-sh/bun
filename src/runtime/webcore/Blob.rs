@@ -778,20 +778,15 @@ impl BlobExt for Blob {
         Ok(())
     }
     fn from_url_encoded_form(bytes: Vec<u8>) -> Blob {
-        let store = RefPtr::new(Store::new(
-            store::Data::Bytes(store::Bytes::init(bytes)),
-            bun_http_types::MimeType::Compact::from(
-                // The bare tag, *without* `;charset=UTF-8` (charset promotion is
-                // Compact::to_mime_type's job, applied when read).
-                bun_http_types::MimeType::Table::from_mime_literal(
-                    "application/x-www-form-urlencoded",
-                ),
-            )
-            .to_mime_type(),
-        ));
-        let content_type = BlobContentType::from_mime(&store.mime_type);
+        let mime_type = bun_http_types::MimeType::Compact::from(
+            // The bare tag, *without* `;charset=UTF-8` (charset promotion is
+            // Compact::to_mime_type's job, applied when read).
+            bun_http_types::MimeType::Table::from_mime_literal("application/x-www-form-urlencoded"),
+        )
+        .to_mime_type();
+        let content_type = BlobContentType::from_mime(&mime_type);
 
-        let blob = Blob::init_with_store(store);
+        let blob = Blob::init_with_store(Store::init(bytes));
         blob.content_type.set(content_type);
         blob.content_type_was_set.set(true);
         blob

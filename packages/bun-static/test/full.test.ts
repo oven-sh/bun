@@ -42,6 +42,29 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("with the default settings", 
     600_000,
   );
 
+  test("a CString is refused at the end of the heap", async () => {
+    using cwd = tempDir("bun-static-full", {
+      "main.mjs": `import { CString, ptr } from "bun:ffi";
+        const bytes = Buffer.alloc(1e8 + 1).fill(97, 0, 1e8);
+        const ballast = [];
+        try {
+          for (;;) ballast.push(Array(250_000).fill(1.5));
+        } catch {}
+        ballast.length -= 4;
+        Bun.gc(true);
+        for (const _ of "12") {
+          try {
+            console.log(new CString(ptr(bytes)).length);
+          } catch (error) {
+            console.log(error.name);
+          }
+          ballast.length = 0;
+        }`,
+    });
+    await build(cwd, "main.mjs", PARTS);
+    expect((await run(cwd, ["./main"], beforeEnd(800))).stdout).toBe("RangeError\n100000000\n");
+  }, 600_000);
+
   test.each([CLOSED, PARTS])(
     "the end of the heap restores the terminal, %s",
     async flags => {

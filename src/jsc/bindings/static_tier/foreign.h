@@ -351,7 +351,7 @@ INLINE V string_at(V f, V pointer, V offset, V length) {
   B has_length = V_is_number(length) && fabs(V_f64(length)) < 0x1p53 && V_f64(length) == trunc(V_f64(length));
   if (!at || at == 0xdeadbeef || at == 0xaaaaaaaa || (has_length && V_f64(length) < 1)) return leave_to_engine(f, pointer, offset, length);
   u64 size = has_length ? V_i64(length) : strlen((P)at);
-  return size > MAX_LENGTH ? leave_to_engine(f, pointer, offset, length) : P_V(str_decode((const u8*)at, size));
+  return size > MAX_LENGTH || !str_fits(size, WIDE) ? leave_to_engine(f, pointer, offset, length) : P_V(str_decode((const u8*)at, size));
 }
 
 // Collections

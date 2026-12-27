@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, PASS_TIMER_OP = 86, VISIT_OP = 92 };
+enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, VISIT_OP = 92 };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -112,6 +112,8 @@ struct Bridge {
   JSC::InlineWatchpointSet all_watches { JSC::IsWatched };
   WTF::Vector<std::unique_ptr<Watches>> watches;
   WTF::BitVector watched_ids;
+  // See detaching.h.
+  struct BufferWatches* buffer_watches { nullptr };
   // See changes.h.
   struct Changes* changes { nullptr };
   // See callForTimer.
@@ -408,7 +410,10 @@ static B is_sweep_due(void) {
   if (!is_cheap && BRIDGE.sent_bytes <= 16 << 20 && bytes <= BRIDGE.engine_bytes + BRIDGE.engine_bytes / 8 + (16 << 20) + 16 * BRIDGE.hosts.size()) return false;
   return BRIDGE.sent_bytes = BRIDGE.sent_objects = 0, BRIDGE.swept_at = collections, BRIDGE.engine_bytes = bytes, true;
 }
+// See detaching.h.
+OUTLINE void hold_detached(void);
 static void end_round(void) {
+  if (UNLIKELY(BRIDGE.buffer_watches)) hold_detached();
   BRIDGE.held.all.shrink(BRIDGE.held.old = 0);
   if (UNLIKELY(++BRIDGE.round == Wrapper::ROUNDS)) for (BRIDGE.round = 1; Wrapper& entry : BRIDGE.wrappers.all) entry.round = 0;
 }
@@ -704,6 +709,7 @@ OUTLINE void reclaim(u64 lent, u64 loans) {
 }
 // Returns whether it has been fired, and makes it valid again.
 static B take_firing(JSC::InlineWatchpointSet& set) { return set.hasBeenInvalidated() && (std::destroy_at(&set), std::construct_at(&set, JSC::IsWatched)); }
+#include "detaching.h"
 extern "C" std::atomic<bool> Bun__StaticTier__changesStructures;
 // A script may change the properties of the engine's object for a static one. It then leaves its structure.
 // That is the one of its class for as long as no object has left that, and after that one of its own.
@@ -742,6 +748,7 @@ OUTLINE void adopt_changes(void) {
       watch = nullptr;
     }
   }
+  if (BRIDGE.buffer_watches) tell_detached();
   BRIDGE.depth++;
   for (u64 n = 0; n < changed.size(); n++) {
     if (!scope.exception() && changed.at(n).asCell()->structure()->didTransition()) call_part(PART(Adopt), { changed.at(n) }), scope.clearExceptionExceptTermination();
@@ -1054,7 +1061,7 @@ struct Message {
     u64 weight = WRAPPER_BYTES;
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();
-      if (!o) o = share_bytes(bytes, word == Word::Shared), weight += LEN(bytes);
+      if (!o) o = watched_buffer(share_bytes(bytes, word == Word::Shared), id), weight += LEN(bytes);
       note_buffer_loan(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
@@ -1546,7 +1553,11 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   if (UNLIKELY(!BRIDGE.changed_texts.isEmpty()) && !BRIDGE.start && op != SWEEP_OP && !is_about_key(op)) tell_changed_texts();
   // No request of the program ends behind what a job of the engine does to a copy. That may still be reading its operands.
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size()) && !BRIDGE.depth && !BRIDGE.start && (op < NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) reclaim(0, 0);
-  if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !BRIDGE.start && (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP))) adopt_changes();
+  if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated()) && !BRIDGE.start) {
+    if (op <= NEW_OP || (op >= TICK_OP && op <= SETTLED_OP)) adopt_changes();
+    // These may run an accessor.
+    else if (BRIDGE.buffer_watches && (op < SWEEP_OP || op == JSON_OP)) op == DETACH_OP ? note_told(value_at(0)) : tell_detached();
+  }
   if (UNLIKELY(BRIDGE.changes) && !BRIDGE.start && op != SWEEP_OP) tell_changes();
   u64 room = 0;
   for (u64 n = 0; n < count; n++) {
@@ -1906,7 +1917,11 @@ BINDING(addedKeys) {
 }
 BINDING(countReparenting) { return JSC::jsNumber(++StaticTierGuard::reparentings); }
 // See "find_tied".
-OUTLINE void expect_ties(void) { if (!std::exchange(BRIDGE.may_tie, true) && !BRIDGE.keeps_wrappers) hold_all(); }
+OUTLINE void expect_ties(void) {
+  if (std::exchange(BRIDGE.may_tie, true)) return;
+  if (!BRIDGE.keeps_wrappers) hold_all();
+  if (detaching == Detaching::ByOtherCode) watch_all_buffers();
+}
 static void expect_elements(void) { if (BRIDGE.changes) CHANGES.switches_with_elements = 8; }
 static void note_source(const String& text) {
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());

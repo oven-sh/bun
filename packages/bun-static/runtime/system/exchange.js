@@ -148,6 +148,7 @@ class Link {
   pool;
   /** What arrives while a body waits for its reader. */
   missed;
+  /** The Trace of an exchange that goes on when more arrives. */
   dozer;
   /** How many sweeps there have been since the body was last read. */
   sweeps = 0;
@@ -169,13 +170,24 @@ class Link {
       $prelude.soon(() => this.#hear(...this.#deferred.shift()));
     };
     const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close") };
+    if (links.size >= CROWD && --untilCount <= 0) countNeglected();
     this.socket = connect(options, handlers, true);
     links.add(this);
   }
   #hear(name, value) {
+    if (this.dozer) this.lookAtDozer();
     if (this.user) ($prelude.noteTask(), this.user.hear(name, value));
-    else if (this.missed) (this.missed.push([name, value]), this.dozer?.deref()?.wake());
+    else if (this.missed) (this.missed.push([name, value]), this.dozer?.exchange?.wake());
     else if (name !== "data" || !isLastChunk(value, 0)) this.close();
+  }
+  /** Returns whether its exchange has been collected. It runs no code of the program. */
+  lookAtDozer() {
+    const { dozer } = this;
+    if (!dozer || dozer.exchange) return false;
+    this.dozer = undefined;
+    const canFinish = dozer.state && !this.socket.isClosed && !this.missed.length && !dozer.isWatched;
+    canFinish ? new Remains(dozer).takeLink() : dozer.cut();
+    return (hasDropped = true);
   }
   /** From now on. Zero is no limit. */
   allow(time) {
@@ -187,11 +199,12 @@ class Link {
   #checkTime() {
     const left = this.#until - $prelude.clock(1);
     this.#alarm = Infinity;
-    if (left > 0) this.allow(left);
-    else this.user ? this.user.expire() : this.close();
+    if (left > 0) return this.allow(left);
+    this.lookAtDozer() || this.dozer?.exchange?.wake();
+    this.user ? this.user.expire() : this.close();
   }
   rest(pool, lifetime) {
-    if (this.socket.isClosed || this.#deferred.length) return this.close();
+    if (this.socket.isClosed || this.#deferred.length || this.dozer) return this.close();
     [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
     (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
@@ -210,7 +223,7 @@ class Link {
   }
   close(resets) {
     (this.#leave(), offerTurn(this), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
-    if (!links.size) sweeper = clearTimeout(sweeper);
+    if (!links.size) (clearTimeout(recount), (sweeper = clearTimeout(sweeper)));
   }
 }
 const closerOf = link => () => link.close();
@@ -263,25 +276,54 @@ function preconnect(plan) {
 
 /** What a signal and a connection have of an exchange that only its stream keeps. */
 class Trace {
+  /** For the Remains. */
+  state;
   constructor(exchange) {
     const { plan, source, link } = exchange;
-    [this.reference, this.signal, this.link] = [new WeakRef(exchange), plan.signal, link];
+    // A WeakRef would keep it for the rest of the turn.
+    [this.cell, this.signal, this.link] = [new WeakSet().add(exchange), plan.signal, link];
     /** The program may wait for these without keeping the stream. */
     this.outcomes = [source.ending, source.lock?.closed];
   }
+  get exchange() {
+    return $prelude.firstKey(this.cell);
+  }
   abort = () => {
-    const [exchange, { reason }] = [this.reference.deref(), this.signal];
+    const [exchange, { reason }] = [this.exchange, this.signal];
     if (exchange) return exchange.fail(reason, true);
     (this.outcomes.forEach(outcome => outcome?.settle(() => reason)), this.link.close());
   };
+  get isWatched() {
+    return this.outcomes.some(outcome => outcome?.isWatched);
+  }
   close = () => {
-    if (!this.outcomes.some(outcome => outcome?.isWatched)) this.signal?.removeEventListener("abort", this.abort);
+    if (!this.isWatched) this.signal?.removeEventListener("abort", this.abort);
     this.link.close();
   };
+  /** As that, but it runs no code of the program. */
+  cut() {
+    if (this.signal) $prelude.soon(this.close);
+    this.link.close();
+  }
 }
 const links = new Set();
 // The collection may find that nothing wants a body which is still coming.
 $prelude.hooks.loosen = () => links.forEach(link => link.user?.doze());
+let hasDropped = false;
+/** Returns how many. */
+function findDropped() {
+  let count = 0;
+  return (links.forEach(link => link.lookAtDozer() && count++), count);
+}
+const hasRemains = link => link.user instanceof Remains;
+/** The oldest go first. */
+function cutRemains(most) {
+  const all = most > 0 ? [...links].filter(hasRemains).sort((a, b) => a.user.movedAt - b.user.movedAt) : [];
+  for (const link of all.slice(0, most)) link.user.expire();
+}
+const { afterCollection, afterDemandedCollection, closeAbandoned } = $prelude.hooks;
+$prelude.hooks.afterCollection = () => (afterCollection?.(), findDropped());
+$prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), findDropped(), cutRemains(Infinity));
 
 // Bun's thread sends requests while the program waits for a child or sleeps. Here such a call has to do that, and a response waits in the kernel.
 
@@ -340,6 +382,89 @@ function sweep() {
   const time = Math.max(SWEEP_TIME, 200 * ($prelude.clock(1) - start));
   sweeper = neglected.length ? inBackground(sweep, time) : undefined;
 }
+
+// A program may drop responses faster than that. New connections look for them, first with a young collection.
+const [CROWD, LEAST_STUCK, WEIGHT_OF_LINK, SMALL_HEAP, MAX_REMAINS] = [16, 2 ** 22, 2 ** 14, 2 ** 24, 2 ** 13];
+/** Bun cuts a dropped response when it collects. Its timer starts with the first period, and may change to the second after that long. */
+const [FAST_TICK, SLOW_TICK] = [1000, 30000];
+/** How long one may go on that is dropped at that time. */
+const graceAt = time => (time + 2 * FAST_TICK < SLOW_TICK ? FAST_TICK : 2 * SWEEP_TIME);
+let [untilCount, lastCount, crowdedSince, survivors] = [0, 0, 0, 0];
+/** So many unread bytes do not wait for a tick. It grows while none of them were dropped. */
+let mostStuck = LEAST_STUCK;
+const mayBeDropped = link => link.dozer || link.user?.isIdle?.(STALL_TIME);
+/** An upload has no Remains, so it must have stood still for that time. */
+const loosen = time => links.forEach(link => link.user?.isIdle?.(time) && link.user.doze(true));
+let recount;
+function countNeglected(isRecount) {
+  let [count, stuck, ofUploads, remains] = [0, 0, 0, 0];
+  links.forEach(link => {
+    link.lookAtDozer();
+    const { user } = link;
+    if (hasRemains(link)) return void remains++;
+    if (!mayBeDropped(link) && !user?.isNeglected) return;
+    count++;
+    if (user) user.isSent ? (stuck += user.unreadSize) : (ofUploads += user.unreadSize + user.unsent / 16);
+  });
+  const now = $prelude.clock(1);
+  // It may be another crowd.
+  if (count + remains < CROWD || 2 * count < lastCount || !crowdedSince) crowdedSince = now;
+  [untilCount, lastCount, survivors] = [CROWD + (links.size >> 4), count, Math.min(survivors, count)];
+  cutRemains(remains - MAX_REMAINS);
+  if (2 * (count + remains) < CROWD || keepReserve() || !count) return;
+  // No more connections may follow.
+  if (!isRecount && count >= CROWD)
+    (clearTimeout(recount), (recount = inBackground(() => countNeglected(true), 1.1 * FAST_TICK)));
+  const size = $prelude.heapSize() - $prelude.sizeOfBuffers();
+  // Bun would have collected by now.
+  if (ofUploads > Math.max(2 * mostStuck, size / 6)) ($prelude.hooks.loosen(), loosen(STALL_TIME));
+  else if (now > crowdedSince + FAST_TICK) (loosen(graceAt(now)), (crowdedSince = now));
+  else if (stuck > mostStuck)
+    links.forEach(({ user }) => user?.isSent && user.unreadSize > WEIGHT_OF_LINK && user.doze());
+  else return;
+  count -= ($prelude.collectYoung(), findDropped());
+  // The larger the heap, the more of them have to pay for a full collection.
+  if ((count - 2 * survivors) * WEIGHT_OF_LINK > $prelude.heapSize() - $prelude.sizeOfBuffers())
+    survivors = count -= ($prelude.releaseUnused(true), findDropped());
+  if (count < lastCount) mostStuck = LEAST_STUCK;
+  else if (stuck + ofUploads > mostStuck) mostStuck = Math.min(2 * mostStuck, 8 * LEAST_STUCK);
+  lastCount = Math.max(count, 0);
+}
+/** Not all that opens a descriptor can try again. Returns whether it has closed any. */
+function keepReserve() {
+  const reserve = CROWD + (links.size >> 6);
+  const free = $sys.countFreeDescriptors(reserve + 3 * untilCount, 1024 + 4 * links.size);
+  // An upload takes two, and so does a server that passes a request on.
+  untilCount = Math.max(Math.ceil((free - reserve) / 3), reserve >> 2);
+  // A large program that keeps them all pays for no full collection.
+  return free < reserve && nearLimit(CROWD + (links.size >> 1), hasDropped || $prelude.heapSize() < SMALL_HEAP);
+}
+/** Its result closes about so many links, and returns whether there was any. A program may keep them all, so time has to pay for a search in vain. */
+function newSearch() {
+  let paidAt = 0;
+  function search(isThorough) {
+    const start = $prelude.clock(1);
+    if (start < paidAt) return;
+    ($prelude.hooks.loosen(), loosen(STALL_TIME));
+    if (isThorough) links.forEach(link => link.user?.dozeIfUnread?.());
+    const enough = Math.min([...links].filter(link => link.dozer).length / 2, CROWD);
+    if (!enough) return;
+    let found = ($prelude.collectYoung(), findDropped());
+    if (found < enough && isThorough) found += ($prelude.releaseUnused(true), findDropped());
+    if (found < enough && isThorough && $prelude.engineLeads())
+      found += ($prelude.engine("collect"), $prelude.releaseUnused(true), findDropped());
+    if (found < enough && (isThorough || !found)) paidAt = start + 50 * ($prelude.clock(1) - start);
+  }
+  return (count, isThorough) => {
+    const before = links.size;
+    const cut = () => (cutRemains(count - before + links.size), links.size < before);
+    return (findDropped(), cut() || (search(isThorough), cut())) && !!++$prelude.hooks.reliefs;
+  };
+}
+const [nearLimit, atLimit] = [newSearch(), newSearch()];
+const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true));
+$prelude.hooks.reliefs = 0;
+$prelude.hooks.closeAbandoned = () => closeAbandoned?.() || relieve();
 
 /** As in Bun, a request has a turn until its response, and then its link has one from a read of the body until the reader lets go. */
 let waiting = 0;
@@ -443,6 +568,9 @@ class Exchange {
   load;
   upload;
   stallTimer;
+  /** When the response has begun, or the upload behind it has last made progress, and what the socket had of that. */
+  movedAt;
+  unsent = 0;
   /** After a redirect. */
   firstURL;
   // All have the same shape, however far they have got.
@@ -465,7 +593,9 @@ class Exchange {
   proxyLines;
   abort = () => this.fail(this.plan.signal.reason, true);
 
+  /** Remains have no plan. */
   constructor(plan) {
+    if (!plan) return;
     const { url, fields, load, signal, compression } = (this.plan = plan);
     this.streams = !!load?.source;
     if (load?.source || load?.file) this.load = load;
@@ -680,6 +810,7 @@ class Exchange {
   }
   drain() {
     (this.watchTime(), this.stallTimer?.refresh());
+    if (this.source) this.movedAt = $prelude.clock(1);
     if (this.upload) this.upload.resume();
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
@@ -694,6 +825,7 @@ class Exchange {
       at = this.stage <= HEAD ? this.readHead(bytes, at) : this.readBody(bytes, at);
     this.received += this.unreadSize - unreadSize;
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
+    else if (this.source) this.movedAt ??= $prelude.clock(1);
     if (this.source) this.deliver();
     // The body could not be decoded.
     if (this.failure && link.pool) link.close();
@@ -721,16 +853,18 @@ class Exchange {
     ((this.isPaused = false), this.stopStallTimer(), socket.hold(true), socket.resume(), this.watchTime());
   }
   /** Only the stream has this now, and the connection is closed if that goes. */
-  letGo(needsTrace = this.plan.signal) {
+  letGo(dozes) {
     const { link, source } = this;
-    if (needsTrace && !this.trace) {
+    if ((dozes || this.plan.signal) && !this.trace) {
       const { signal, abort, outcomes } = (this.trace = new Trace(this));
       signal?.removeEventListener("abort", this.abort);
       signal?.addEventListener("abort", (this.abort = abort), { $kFollows: true });
       source.onLock = () => ((outcomes[1] = source.lock.closed), link.dozer && this.link && this.wake());
     }
-    [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
-    link.allow(0);
+    // Many tokens bring on full collections.
+    if (dozes) (link.dozer = this.trace).state = this.isSent && !this.isPaused && Remains.stateOf(this);
+    else ((this.token = $prelude.whenUnused(this.trace?.close ?? closerOf(link))), link.allow(0));
+    [link.user, link.missed] = [undefined, []];
     if (link.hasTurn) this.noteReader();
   }
   noteReader() {
@@ -749,24 +883,42 @@ class Exchange {
   }
   /** Whether nothing waits for the body. */
   get isNeglected() {
-    const { source } = this;
     // Only the connection may have the code that waits to write more of a stream.
-    const canEnd = this.isSent || (this.isPaused && !this.streams);
-    if (!source || !canEnd || source.ending.isWatched) return false;
+    return (this.isSent || (this.isPaused && !this.streams)) && this.isUnwanted;
+  }
+  /** As that, but if the server has answered early, it has read no more of the request for that time. */
+  isIdle(time) {
+    if (this.isSent) return this.isUnwanted;
+    if (this.streams || !this.isUnwanted) return false;
+    const [{ unsent }, now] = [this.link.socket, $prelude.clock(1)];
+    if (unsent !== this.unsent) [this.unsent, this.movedAt] = [unsent, now];
+    return now > this.movedAt + time;
+  }
+  get isUnwanted() {
+    const { source } = this;
+    if (!source || source.ending.isWatched) return false;
     return !source.lock || (!source.lock.requests.length && !source.lock.closed.isWatched);
   }
   /** Lets go until more arrives, or something waits for that. */
-  doze() {
+  doze(isIdle) {
     const { link, source } = this;
-    if (!this.isNeglected) return;
-    (this.letGo(true), (link.dozer = this.trace.reference));
+    if (!isIdle && !this.isNeglected) return;
+    this.letGo(true);
     if (!source.lock && !this.upload) link.socket.hold(false);
+  }
+  /** In Bun, what only waits for the end of a stream does not keep it before its first read. */
+  dozeIfUnread() {
+    const { source } = this;
+    if (!this.isSent || !source || source.isDisturbed || source.lock?.requests.length) return;
+    this.letGo(true);
+    // That waits for the end, and has the stream.
+    if (source.mirror) this.trace.outcomes[0] = undefined;
   }
   wake() {
     const { link } = this;
     const { missed, dozer } = link;
-    [link.user, link.missed, this.token.release] = [this];
-    dozer ? ((link.dozer = undefined), this.watchTime()) : this.resume();
+    [link.user, link.missed] = [this];
+    dozer ? (link.dozer = undefined) : ((this.token.release = undefined), this.resume());
     for (const event of missed) link.missed ? link.missed.push(event) : this.hear(...event);
   }
   readHead(bytes, at) {
@@ -866,6 +1018,7 @@ class Exchange {
     if (this.room && this.isSent) leaveRoom(this.room);
     this.content = this.room = undefined;
     if (!this.upload) this.load?.close();
+    if (!this.isSent) this.unsent = this.link.socket.unsent;
     const feed = new Download(this);
     this.source = new Source(
       () => (this.deliver(true), SETTLED),
@@ -1148,6 +1301,45 @@ class Exchange {
     if (!this.source.accepts()) return;
     this.source.isBroken = !this.plan.signal?.aborted;
     isUrgent ? this.source.fail(error) : (this.source.error = error);
+  }
+}
+/** Skips the rest of a response that has been collected. Bun may not have found it yet, and its server may still be at work. */
+class Remains extends Exchange {
+  static stateOf({ stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan }) {
+    return [stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan.pool];
+  }
+  constructor(trace) {
+    super();
+    [this.stage, this.left, this.text, this.isChunked, this.lifetime, this.received, this.movedAt, this.pool] =
+      trace.state;
+    // With a failure, nothing of the body is kept.
+    [this.trace, this.link, this.isSent, this.failure, this.context] = [trace, trace.link, true, {}];
+  }
+  takeLink() {
+    const { link, movedAt } = this;
+    // Many end in one turn.
+    const time = 50 * Math.ceil((movedAt + graceAt(movedAt)) / 50) - $prelude.clock(1);
+    if (!(time > 0)) return this.expire();
+    [link.user, link.missed] = [this];
+    (link.allow(time), link.socket.hold(false), offerTurn(link));
+  }
+  hear(event, bytes) {
+    if (event === "drain") return;
+    if (event !== "data" || (this.received += bytes.length) > 2 * MAX_UNREAD) return this.expire();
+    let at = 0;
+    try {
+      while (at < bytes.length && this.stage !== DONE) at = this.readBody(bytes, at);
+    } catch {
+      return this.expire();
+    }
+    if (this.stage !== DONE) return;
+    if (at < bytes.length || !this.lifetime) return this.expire();
+    this.trace.signal?.removeEventListener("abort", this.trace.abort);
+    this.link.rest(this.pool, this.lifetime);
+  }
+  error() {}
+  expire() {
+    this.trace.cut();
   }
 }
 

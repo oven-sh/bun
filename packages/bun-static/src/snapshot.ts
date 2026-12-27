@@ -180,6 +180,9 @@ export function functionName(f: unknown): string | undefined {
 /** Also if it is destructured, or read from another name that `Symbol` has got nearby. */
 const SYMBOL_OF_PATTERNS =
   /Symbol(\.(match|replace|search|split)|(?<=\b(match(All)?|replace|search|split)\b[^{}]{0,200}\} = Symbol)|[;,](?<=(?<alias>[\w$]+) = Symbol.)[^]{0,3000}?\[\k<alias>\.(match(All)?|replace|search|split)\])/;
+/** Without the system library, that is the engine's, which detaches each chunk. */
+const makesByteStream = (text: ProgramText) =>
+  !text.hasSystem && text.has(/\btype(:| =) "bytes"/) && text.has(/\benqueue\b/);
 /** Code from a string may use these as well, which runtime/evaluator/texts.js looks out for. */
 const SPELLINGS = {
   spreadable: /isConcatSpreadable/,
@@ -215,6 +218,7 @@ const SPELLINGS = {
     text.own.has(
       /group((?<=\bconsole\.group)|End\(\)(?<=\.groupEnd..)|(?<=\bgroup)(End|Collapsed)?\b[^{}]{0,200}\} = console\b)/,
     ),
+  byteStreams: makesByteStream,
   transfer: (text: ProgramText) =>
     text.has(/\btransfer|postMessage|"byob"/) ||
     (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||

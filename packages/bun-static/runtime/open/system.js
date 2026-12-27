@@ -24,6 +24,7 @@
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
  * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
+ * - relieve() does that only for connections of fetch, and "reliefs" changes whenever it has.
  * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */

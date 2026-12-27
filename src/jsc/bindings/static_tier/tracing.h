@@ -569,8 +569,10 @@ struct Marker {
   }
 
   B is_young(void) { return !(reason & FULLY); }
+  // One small cell may hold all of these.
+  u64 bytes_elsewhere = is_young() ? 0 : state.outside_bytes + (is_connected() ? engine_size() : 0);
   // Whether it takes pains to guess less. A small heap has not leaked much yet.
-  B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages > (4 << 20) / PAGE); }
+  B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages * PAGE + bytes_elsewhere > 4 << 20); }
   B keeps_marks(void) { return !(reason & (FULLY | AGAIN)); }
   ALWAYS_INLINE B has_survived(Address cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
   B is_inside(V v) { return v - low < size; }
@@ -1941,11 +1943,11 @@ RARE void stay_below_ceiling(i64 before) {
   if (was_full) ceiling_bytes = marked_bytes < live * 3 / 4 ? 0 : i64_max(live + room, marked_bytes + least);
   if (i64 excess = until_collection - i64_max(ceiling_bytes - marked_bytes, least); ceiling_bytes && excess > 0) allowance -= excess, until_collection -= excess;
 }
-OUTLINE void collect(u32 reason) {
+// Its own frame is only searched by a collection that it starts in turn.
+OUTLINE void collect_from(u32 reason, P frame) {
   // The frames on the engine's stack are not searched.
-  if (is_collecting || (u64)__builtin_frame_address(0) >= HEAP) return;
+  if (is_collecting || (u64)frame >= HEAP) return;
   InHeap in_heap;
-  __builtin_unwind_init();
   // Or the address of errno would stay in a register. ARM64 saves that where the stack is searched, and half of it may spell the address of a cell.
   auto find_errno = __errno_location;
   asm("" : "+r"(find_errno));
@@ -1960,7 +1962,7 @@ OUTLINE void collect(u32 reason) {
   B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
   // If memory is short, what dead pieces have kept cannot wait for the next allocation.
   for (B may_repeat = is_pressed && !awaits_marks();; may_repeat = false, reason |= FULLY) {
-    INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason);
+    INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
     if (!may_repeat || !has_cleared_pieces) break;
@@ -1977,6 +1979,20 @@ OUTLINE void collect(u32 reason) {
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;
+}
+// The search begins at the KEPT_REGISTERS. A compiler's frame would have holes, right where the last large allocation has saved its array.
+NAKED void collect(u32) {
+#if CPU(X86_64)
+  asm("push %%rbp; mov %%rsp, %%rbp; push %%r15; push %%r14; push %%r13; push %%r12; push %%rbx; pushq $0; mov %%rsp, %%rsi; call %c0;"
+      "pop %%rax; pop %%rbx; pop %%r12; pop %%r13; pop %%r14; pop %%r15; pop %%rbp; ret"
+    : : "Ws"(collect_from));
+#else
+#define X(op) op " x19, x20, [sp]\n" op " x21, x22, [sp, 16]\n" op " x23, x24, [sp, 32]\n" op " x25, x26, [sp, 48]\n" op " x27, x28, [sp, 64]\n" \
+    op " d8, d9, [sp, 80]\n" op " d10, d11, [sp, 96]\n" op " d12, d13, [sp, 112]\n" op " d14, d15, [sp, 128]\n"
+  asm("stp x29, x30, [sp, -16]!\n mov x29, sp\n sub sp, sp, 144\n" X("stp") "mov x1, sp\n bl %0\n" X("ldp") "mov sp, x29\n ldp x29, x30, [sp], 16\n ret"
+    : : "S"(collect_from));
+#undef X
+#endif
 }
 // All that is new may be alive too. If that is much, the next full collection asks again.
 static B can_afford_upper_move(void) {

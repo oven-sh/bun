@@ -18,6 +18,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     directory = tempDir("bun-static-surges", {});
     const [cli, source] = ["../cli.ts", "scarcity/surges.mjs"].map(name => join(import.meta.dir, name));
     await run([bunExe(), cli, source, "-o", "surges", "--without", "inference"]);
+    for (const name of ["unfinished", "forgotten"])
+      await run([bunExe(), cli, join(source, "..", name + ".mjs"), "-o", name, "--without", "inference"]);
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
@@ -55,6 +57,61 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     test("stalled readers do not use up the descriptors", async () => {
       expect(await run(["sh", "-c", 'ulimit -n 600 && exec ./surges "stalling short" ' + tier])).toBeLessThan(10_000);
     }, 60_000);
+    test.each(["paced", "rush", "stalled-upload", "paused-upload"])(
+      "dropped responses give their descriptors back: %s",
+      async kind => {
+        const waiting: Bun.Socket[] = [];
+        using server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            data(socket, bytes) {
+              const [method, path] = bytes.toString("latin1", 0, 40).split(" ");
+              const body = Buffer.alloc(path === "/paused-upload" ? 300_000 : 1, "a");
+              socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${body.length + 1}\r\n\r\n${body}`);
+              method === "GET" ? waiting.push(socket) : socket.pause();
+              if (path === "/end") for (const other of waiting) other.write("b");
+            },
+          },
+        });
+        const command = `ulimit -n 900 && exec ./unfinished http://127.0.0.1:${server.port}/ ${kind} ${tier}`;
+        expect(await run(["sh", "-c", command])).toBe(30);
+      },
+      60_000,
+    );
+    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed"])(
+      "forgotten requests go on unless they are in the way: %s",
+      async kind => {
+        /** Until when each has to last. */
+        const waiting = new Map<Bun.Socket<unknown>, number>();
+        const chunk = (text: string) => `${text.length.toString(16)}\r\n${text}\r\n`;
+        let cuts = 0;
+        using server = Bun.listen({
+          hostname: "127.0.0.1",
+          port: 0,
+          socket: {
+            data(socket, bytes) {
+              if (waiting.has(socket)) return void (socket.pause(), setTimeout(() => socket.resume(), 30));
+              const [method, path] = bytes.toString("latin1", 0, 40).split(/ \/?/);
+              const begin = (text: unknown, rest = "") =>
+                void socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(`${text}`) + rest);
+              if (path === "end") (waiting.forEach((_, other) => other.write(chunk("b") + chunk(""))), waiting.clear());
+              if (!["", "large", "spare"].includes(path))
+                return begin(path === "cuts" ? cuts : path === "open" ? waiting.size : path, chunk(""));
+              waiting.set(socket, method === "POST" ? Infinity : path === "spare" ? 0 : performance.now() + 900);
+              begin(Buffer.alloc(path === "large" ? 100_000 : 1, "a"));
+            },
+            close(socket) {
+              if (performance.now() < (waiting.get(socket) ?? 0)) cuts++;
+              waiting.delete(socket);
+            },
+          },
+        });
+        const command = `ulimit -n 900 && exec ./forgotten http://127.0.0.1:${server.port}/ ${kind} ${tier}`;
+        expect(await run(["sh", "-c", command])).toBe(0);
+      },
+      60_000,
+    );
     test("a new request does not pass those that wait", async () => {
       expect(await run(["./surges", "fair", tier])).toBe(300);
     }, 60_000);

@@ -174,6 +174,15 @@ static bool hasFreeDescriptors(int count)
         count--;
     return !count;
 }
+// Unlike that, it looks past some that are in use.
+static int countFreeDescriptors(int most, int mostInUse)
+{
+    rlimit limit;
+    int count = 0, fd = getrlimit(RLIMIT_NOFILE, &limit) ? 0 : std::min<rlim_t>(limit.rlim_cur, INT_MAX);
+    while (count < most && mostInUse >= 0 && fd--)
+        fcntl(fd, F_GETFD) < 0 ? count++ : mostInUse--;
+    return count;
+}
 // As us_socket_close_would_drop_output.
 static bool socketWouldDropOutput(int fd) { return bsd_has_undelivered_output(fd) && bsd_queued_input(fd) == LIBUS_QUEUED_INPUT_DATA; }
 // Sets it, unless the value is negative.
@@ -694,6 +703,7 @@ std::span<const Native> all()
         STATIC_NATIVE(socketShutDownInput),
         STATIC_NATIVE(socketDuplicate),
         STATIC_NATIVE(hasFreeDescriptors),
+        STATIC_NATIVE(countFreeDescriptors),
         STATIC_NATIVE(socketWouldDropOutput),
         STATIC_NATIVE(socketOption),
         STATIC_NATIVE(socketKeepAlive),

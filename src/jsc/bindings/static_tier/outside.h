@@ -137,9 +137,12 @@ struct Outside {
     if (rounds < 16 || now < since + 500_us * (dirty_bytes() / PAGE)) return;
     if (rounds = 0; least_dirty > (768 << 10) + state.outside_bytes / 32) purge();
   }
+  // In bytes. See "pace_waves".
+  u64 lately_taken = 0;
   // Or 0.
   u64 take(u64 size, B zeroed) {
     if (run.to - run.from < size && !start_run(size, zeroed)) return 0;
+    lately_taken += size;
     // The last buffer and this one may only use their first pages.
     if (u64* at = (u64*)(base + run.from); zeroed && !is_run_clean)
       UNLIKELY(size >= 256 << 10) && !(at[size / 16] | at[size / 16 + 9] | at[size / 10]) ? clear_sparingly(at, at + size / 8) : (void)memset(at, 0, size);

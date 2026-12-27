@@ -211,6 +211,19 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     600_000,
   );
 
+  test.skipIf(isASAN)(
+    "a number of the image keeps nothing in a small heap that holds much of the engine's",
+    async () => {
+      using cwd = tempDir("bun-static-stale", {});
+      const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+      const source = join(import.meta.dir, "stale/elsewhere.mjs");
+      await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=parts");
+      // In any one run, another word may look like the address.
+      expect(await Promise.all([1, 2, 3].map(() => run("./main")))).toContainEqual(["true 256", ""]);
+    },
+    600_000,
+  );
+
   test("are not those of a list or a closure that a callee still reads", async () => {
     using cwd = tempDir("bun-static-stale", {});
     const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);

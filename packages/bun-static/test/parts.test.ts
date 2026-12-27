@@ -236,6 +236,9 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
     },
   );
 
+  test("a sealed program can change the attributes of methods", async () =>
+    agrees({ "main.js": await Bun.file(join(import.meta.dir, "parts/attributes.js")).text() }, "--sealed"));
+
   test("a sealed program cannot change built-ins", async () => {
     const refused = [
       "Array.prototype.map = f",

@@ -63,7 +63,7 @@ static V new_buffer(V view) {
   add_property(body_of(V_P(view)), PROPERTIES((Shape*)R_P(shapes.view))->key, buffer, 0);
   return bytes_adopt(V_P(bytes), V_P(view), element_size(view)), buffer;
 }
-static JSC::ArrayBuffer& add_buffer(i32 id, P bytes) { return *downcast<JSC::JSArrayBuffer>(add_wrapper(id, share_bytes(bytes, false), WRAPPER_BYTES + LEN(bytes)))->impl(); }
+static JSC::ArrayBuffer& add_buffer(i32 id, P bytes) { return *downcast<JSC::JSArrayBuffer>(add_wrapper(id, watched_buffer(share_bytes(bytes, false), id), WRAPPER_BYTES + LEN(bytes)))->impl(); }
 static JSC::ArrayBuffer& shared_buffer(i32 id) {
   if (JSObject* known = wrapper_at(id)) return *downcast<JSC::JSArrayBuffer>(known)->impl();
   P bytes = V_P(FIELD(exposed_at(id), 0));

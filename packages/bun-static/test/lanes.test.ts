@@ -41,6 +41,8 @@ function leaf() {
     default: return box();
   }
 }
+// A collection gives it its own characters.
+const excerpt = () => text(4000).slice(0, 700);
 function hash(v) {
   if (typeof v === "object") return v.id ?? v.at(-1);
   if (typeof v !== "string") return typeof v === "bigint" ? Number(v >> 70n) : v | 0;
@@ -71,6 +73,7 @@ const kinds = [${fixedKinds.join("")}
   ...[() => ({}), () => [], () => () => ids].map(empty => ({ most: 3, make: length => Object.setPrototypeOf(empty(), named({}, length)), ...byName })),
   { length: 3, make: () => [leaf(), leaf(), leaf()], ...byIndex },
   { most: 30, make(length) { const a = list(length + 40); while (a.length > length) a.shift(); return a; }, ...byIndex },
+  { most: 3, leaf: excerpt, make: length => Array.from({ length }, excerpt), ...byIndex },
   { most: 40, make: keyed(Map), ...byKey },
   { most: 4, make: keyed(WeakMap), ...byKey },
   { most: 6, make: length => Object.fromEntries(Array.from({ length }, () => [Symbol(text(12)), 0])), get: (o, at) => Object.getOwnPropertySymbols(o)[at].description, set() {} },
@@ -82,7 +85,30 @@ function hold(kind) {
 }
 const held = Array.from({ length: kinds.length * process.argv[2] }, (_, n) => hold(kinds[n % kinds.length]));
 const recent = new Array(64).fill(null);
+
+// Only a promise leads to what waits for it.
+let seen = 0;
+const see = v => (seen = (seen * 31 + hash(v)) | 0);
+const handler = (v = leaf()) => () => see(v);
+const reactions = [
+  p => p.then(handler()),
+  p => p.catch(handler()).then(handler()),
+  p => p.then(handler(), handler()).then(see),
+  p => p.finally(handler()),
+  p => Promise.all([leaf(), p]).then(all => all.forEach(see)),
+  p => Promise.race([p]).then(handler()),
+  p => new Promise(resolve => resolve(p)).then(handler()),
+  async (p, v = leaf()) => (await p, see(v)),
+  async (p, settled = Promise.resolve(leaf())) => (await p.then(handler()), see(await settled)),
+];
+const promises = [];
+
 for (let round = 0; round < 12; round++) {
+  for (let n = 0; n < 5 * process.argv[2]; n++) {
+    promises.push(Promise.withResolvers());
+    reactions[random(reactions.length)](promises[random(promises.length)].promise);
+  }
+  await 0;
   for (let n = 0; n < 2 * held.length; n++) {
     const at = random(held.length), { kind, length, holder } = held[at];
     if (random(16)) kind.set(holder, random(length), (kind.leaf ?? leaf)());
@@ -93,7 +119,23 @@ for (let round = 0; round < 12; round++) {
   let sum = 0;
   for (const { kind, length, holder } of held) for (let at = 0; at < length; at++) sum = (sum * 31 + hash(kind.get(holder, at))) | 0;
   console.log(sum);
-}`;
+}
+for (const { resolve } of promises) resolve(leaf());
+setTimeout(() => console.log(seen));`;
+
+const AFTER_BURST = `const recent = new Array(64).fill(null);
+function timeOfGarbage() {
+  const start = process.cpuUsage();
+  for (let n = 0; n < 1e7; n++) recent[n & 63] = { n, list: [n, n] };
+  const { user, system } = process.cpuUsage(start);
+  return user + system;
+}
+const medianTime = () => Array.from({ length: 11 }, timeOfGarbage).sort((a, b) => a - b)[5];
+const before = medianTime();
+// The last ones keep the top of the heap where it is.
+const kept = Array.from({ length: 35_000 }, (_, b) => Array.from({ length: 1000 }, (_, a) => ({ a, b, c: null })));
+kept.fill(null, 0, -3), Bun.gc(true), Bun.gc(true), medianTime();
+console.log(medianTime() / before, kept.length);`;
 
 async function run(cwd: string, cmd: string[], env = {}) {
   await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, stderr: "pipe", env: { ...bunEnv, ...env } });
@@ -177,3 +219,13 @@ describe.concurrent.skipIf(!hasTier)("the collector keeps what all kinds and siz
     await compare(cwd, 20, { isOn: false });
   }, 600_000);
 });
+
+test.skipIf(!hasLanes || isASAN || targetsASAN)(
+  "the lanes skip the free pages that a burst has left",
+  async () => {
+    using cwd = tempDir("bun-static-lanes", { "main.mjs": AFTER_BURST });
+    await run(cwd, [...COMPILE, ...IN_PARTS]);
+    expect(parseFloat((await run(cwd, ["./main"], { BUN_STATIC_UPPER_SEED: "0" })).stdout)).toBeLessThan(1.9);
+  },
+  600_000,
+);

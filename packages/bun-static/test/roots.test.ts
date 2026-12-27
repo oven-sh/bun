@@ -232,8 +232,8 @@ async function run(cwd: string, ...cmd: string[]) {
   expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
   return stdout.split("\n");
 }
-const build = (cwd: string, mode: keyof typeof MODES) =>
-  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...MODES[mode]);
+const build = (cwd: string, mode: keyof typeof MODES, ...flags: string[]) =>
+  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...MODES[mode], ...flags);
 
 // Under ASan, the heap is elsewhere, and its shadow would count.
 describe.concurrent.skipIf(!hasTier || isASAN)("these are no roots:", () => {
@@ -251,6 +251,23 @@ describe.concurrent.skipIf(!hasTier || isASAN)("these are no roots:", () => {
       },
       600_000,
     );
+
+  test("numbers in short arrays of the build", async () => {
+    using cwd = tempDir("bun-static-roots", {
+      "main.mjs": program(
+        `const rows = Array.from({ length: 60 }, () => Array.from({ length: 80 }, () => null));
+         const result = () => rows.join().length;`,
+        `for (let n = 0; n < 2400; n++) {
+           const row = rows[n % 60], at = 2 * Math.floor(n / 60);
+           row[at] = 2 + (${RUNTIME.HEAP} + n * 31 * 8192) * 2 ** -51, row[at + 1] = "s" + n;
+         }`,
+      ),
+    });
+    await build(cwd, "parts", "--sealed");
+    const runs = await Promise.all([1, 2, 3].map(() => run(cwd, "./main", "3000")));
+    // A complete collection would end the leak near 120 MB.
+    expect(runs.map(([, peak]) => +peak).sort((a, b) => a - b)[1]).toBeLessThan(75);
+  }, 600_000);
 
   // These would hit a cell in too few runs.
   test("the registers that Bun and the start have used", async () => {

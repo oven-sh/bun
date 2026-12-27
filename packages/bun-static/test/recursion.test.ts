@@ -46,6 +46,18 @@ describe.skipIf(!hasTier).each(MODES)("a deep recursion, --without %s", mode => 
     },
   );
 
+  test.skipIf(isSanitized)(
+    "leaves the collector enough for what the stack points at",
+    async () => {
+      const [cli, entry] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "scarcity/pins.mjs")];
+      await run([bunExe(), cli, entry, "-o", "pins", "--without", ...mode.split(" ")]);
+      const [outcome, peak] = await run(["./pins"], { BUN_STATIC_MEMORY_MB: "200" });
+      expect(outcome).toBe("RangeError");
+      expect(+peak).toBeLessThan(200);
+    },
+    300_000,
+  );
+
   test.each(["holds 40 300000", "gathers 40 400000", "walks 40 400000", "lends 40 400000", "loops 10 1000000"])(
     "goes on while AOT would: %s",
     async args => {

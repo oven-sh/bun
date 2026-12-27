@@ -1126,7 +1126,7 @@ struct Marker {
 
   // The stack
 
-  // The cells that it points into, and a table of them.
+  // The cells that it points into, and a table of them. Without one, they are sorted.
   List<Address> pinned, pinned_table;
   std::bitset<4096> may_be_pinned;
   // Half of any number or foreign pointer is likely to hit a huge cell. A true pointer far into one has 64 bits, unless a view of a string starts there.
@@ -1184,12 +1184,14 @@ struct Marker {
   }
   // Each is then in the list once.
   void tabulate_pinned(void) {
+    // A table would take more memory than recursion.h leaves.
+    if (UNLIKELY(pinned.size() > 4096)) return pinned_table.shrink(0), std::ranges::sort(pinned), (void)removeRepeatedElements(pinned);
     pinned_table.resize(std::bit_ceil(2 * pinned.size() + 1)), std::ranges::fill(pinned_table, 0);
     u64 count = 0;
     for (Address cell : pinned) __builtin_prefetch(R_P(cell)), pinned[count] = cell, count += !std::exchange(entry_of_pinned(cell), cell);
     pinned.shrink(count);
   }
-  B is_unfinished(Address cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && entry_of_pinned(cell); }
+  B is_unfinished(Address cell) { return reason & AMID_OBJECT && may_be_pinned[cell / 16 % 4096] && (LIKELY(pinned_table.size()) ? entry_of_pinned(cell) : std::ranges::binary_search(pinned, cell)); }
   // Guessing would take all of their entries for strong. From here on, the pinned cells stay the same.
   void unpin_weak_tables(void) {
     u64 count = pinned.removeAllMatching([&](Address cell) {
@@ -1262,8 +1264,14 @@ struct Marker {
     auto sort_out = [&] { work += 2 * (out - edges), found.append(std::span(edges, keep_dead(std::exchange(out, edges)))); };
     for (auto [from, to] : std::span(postponed_ranges(), std::exchange(postponed, 0))) {
       if (from < HEAP || reason & MOVING || upper_size || state.outside_bytes || is_asleep(to + 63)) { scan_words(R_P(from), R_P(to)); continue; }
-      // Most are short, so this must not become a call. It reads past the end. The heap is followed by room for that, but it would wake a page.
-      for (u32 n = 0; n < to - from; n += 64) memcpy((P)out + n, R_P(from) + n, 64), ({ asm(""); });
+      // As "may_refer" says for a small cell.
+      typedef V Eight __attribute__((vector_size(64), aligned(1), may_alias));
+      V of_numbers = -(V)(PAGE_OF(from)->bin >= OF_VALUES) << 32;
+      // This reads past the end. The heap is followed by room for that, but it would wake a page.
+      for (u32 n = 0; n < to - from; n += 64) {
+        Eight values = *(Eight*)(R_P(from) + n);
+        *(Eight*)((P)out + n) = values & (Eight)((values & of_numbers) == 0);
+      }
       if ((out += (to - from) / 4) >= edges + MAX_EDGES) sort_out();
     }
     if (out > edges) sort_out();

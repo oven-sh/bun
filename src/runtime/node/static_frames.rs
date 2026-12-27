@@ -19,8 +19,10 @@ thread_local! {
 /// Gets an opcode or a negated [`Failure::for_ws_package`], a close code, and the payload or the detail.
 type OnMessage = extern "C" fn(*mut c_void, i32, u16, FfiSlice<'_>);
 
-/// A longer message would have no room in the static heap. It is only refused once it has arrived.
-const MAX_PAYLOAD: usize = 1 << 29;
+/// No string or Buffer could have a longer message. It is only refused once it has arrived.
+fn max_payload() -> usize {
+    bun_jsc::event_loop::Bun__StaticTier__mostLength()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -46,7 +48,7 @@ impl Frames {
     fn inflate(&self, payload: &[u8], out: &mut Vec<u8>) -> Result<(), Failure> {
         let own = (self.decompressor).get_or_init(|| Decompressor::dedicated(self.params).into());
         let mut run = |it: &mut Decompressor| {
-            it.decompress(payload, out, MAX_PAYLOAD.min(self.max_len as usize))
+            it.decompress(payload, out, max_payload().min(self.max_len as usize))
         };
         let result = match &mut *own.borrow_mut() {
             Some(own) => run(own),
@@ -138,7 +140,7 @@ impl Frames {
             } else {
                 (0, &*message.payload)
             };
-            if payload.len() > MAX_PAYLOAD {
+            if payload.len() > max_payload() {
                 return Err(Failure::MessageTooBig);
             }
             if message.opcode == Opcode::Text

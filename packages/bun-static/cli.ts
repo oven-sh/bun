@@ -7,9 +7,9 @@ import { ownFile, TARGET } from "./src/home";
 import { clock, OUT_OF_TIME } from "./src/tools";
 
 const USAGE = `usage: bun cli.ts <entry> -o <outfile> [--strict] [--image] [--explain] [--check] [--no-collector] [--allow-traps]
-  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records,caution]] [--with tours,workers,dormancy]
-  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,bargains,stretches,predictions,foresight,training,precompiled,bootstrap,ffi,clients]
-  [--record <profile>] [--profile <profile> [--save-profile <file>]] [--foresee <profile>] [--map-by-page] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
+  [<worker or addon>...] [--root <directory>] [--asset-naming <pattern>] [--allow-code-from-disk] [--exec-argv=<option>]... [--no-function-source] [--no-function-names] [--sealed [--verify-prebuilt] [--with records]] [--with tours,floor,workers,dormancy]
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,drops,turns,regions,integers,hoisting,chains,versions,hunches,loops,walks,patterns,automata,closed,layouts,structs,snapshot,caution,inference,parts,solver,annotations,decoys,rare,ownership,proofs,trust,scalars,stretches,cells,records,embedding,packing,recursion,leanings,order,modules,system,wasm,idioms,delays,settling,appends,ropes,moving,compression,cold,trimming,lanes,bundler,paths,steps,futures,pieces,wss,sharing,timeouts,linker,overlap,removal,pages,leads,heat,floor,bargains,predictions,foresight,training,precompiled,bootstrap,ffi,clients]
+  [--record <profile>] [--profile <profile> [--save-profile <file>]] [--foresee <profile>] [--map-by-page] [--file-calls threads|inline] [--observe <file>] [--no-bundle] [--keep <directory>] [--asset <path>]...
    or: bun cli.ts --rehearse <executable> -- <command that starts it>`;
 const SYNTAX = {
   allowPositionals: true,
@@ -30,6 +30,7 @@ const SYNTAX = {
     "sealed": { type: "boolean" },
     "no-bundle": { type: "boolean" },
     "map-by-page": { type: "boolean" },
+    "file-calls": { type: "string", default: "inline" },
     "no-function-source": { type: "boolean" },
     "no-function-names": { type: "boolean" },
     "exec-argv": { type: "string", multiple: true },
@@ -75,12 +76,14 @@ if (values.rehearse && positionals.length) {
 if (
   !positionals.length ||
   !values.outfile ||
+  !/^(threads|inline)$/.test(values["file-calls"]) ||
+  // Caution is the default, but builds still ask for it.
   extras.some(
-    name => !["tours", "workers", "dormancy"].includes(name) && (!/^(records|caution)$/.test(name) || !values.sealed),
+    name => !/^(tours|floor|workers|dormancy)$/.test(name) && (!/^(records|caution)$/.test(name) || !values.sealed),
   ) ||
   without.some(
     name =>
-      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|bargains|stretches|predictions|foresight|training|precompiled|bootstrap|ffi|clients)$/.test(
+      !/^(values|stack|borrow|drops|turns|regions|integers|hoisting|chains|versions|hunches|loops|walks|patterns|automata|closed|layouts|structs|snapshot|caution|inference|parts|solver|annotations|decoys|rare|ownership|proofs|trust|scalars|stretches|cells|records|embedding|packing|recursion|leanings|order|modules|system|wasm|idioms|delays|settling|appends|ropes|moving|compression|cold|trimming|lanes|bundler|paths|steps|futures|pieces|wss|sharing|timeouts|linker|overlap|removal|pages|leads|heat|floor|bargains|predictions|foresight|training|precompiled|bootstrap|ffi|clients)$/.test(
         name,
       ),
   )
@@ -111,7 +114,7 @@ try {
     assumeEnv: values["assume-env"],
     sealed: values.sealed,
     withRecords: extras.includes("records"),
-    withCaution: extras.includes("caution"),
+    withFloor: extras.includes("floor"),
     withTours: extras.includes("tours"),
     withWorkers: extras.includes("workers"),
     withDormancy: extras.includes("dormancy"),
@@ -124,6 +127,7 @@ try {
     without,
     noBundle: values["no-bundle"],
     mapByPage: values["map-by-page"],
+    inlinesFiles: values["file-calls"] === "inline",
     keep: values.keep,
     record: values.record,
     observe: values.observe,

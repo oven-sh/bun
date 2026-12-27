@@ -74,7 +74,10 @@ class Borrowed {
 const hasBuffer = data => data instanceof Borrowed && typeof data.chunk !== "string";
 /** Bun copies from a resizable buffer and from the memory of WebAssembly. A view of the engine's may be either, and has no size here. */
 const isForBorrowing = chunk =>
-  (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 && !$prelude.followWasmBytes(chunk);
+  (typeof chunk === "string" ? chunk.length : $prelude.sizeOfView(chunk)) > 1024 &&
+  !$prelude.followWasmBytes(chunk) &&
+  // Pinning would empty it, although its length has been counted.
+  !$prelude.engineHasDetached($prelude.knownBufferOf(chunk));
 function dataOf(chunk, encoding, borrows) {
   if (chunk == null) return "";
   if (typeof chunk !== "string" && !ArrayBuffer.isView(chunk)) {
@@ -302,7 +305,6 @@ class NodeHTTPResponse {
   }
   #put(before, data, after) {
     if (this.#flags & CURRENT) return this.#connection.send(before, data, after);
-    if (this.#connection.resetIfOverloaded()) return;
     const held = (this.#held ??= []);
     const isCopy = ArrayBuffer.isView(data);
     if (hasBuffer(data)) require("./attached").holdViews(data);
@@ -335,7 +337,6 @@ class NodeHTTPResponse {
 
     const head = `${statusLine(code, message)}${narrowed(lines)}${automaticLines(bits, seconds)}`;
     this.#framing = (bits >> 5) & 3 || (code < 200 || code === 204 ? NOTHING : hasLength ? COUNTED : UNDECIDED);
-    if (this.#framing === UNTIL_CLOSE || code === 101) this.#connection.loseFraming();
     [this.#hasHead, this.#head, this.#hasEncoding] = [true, head, hasEncoding];
     this.#heldSize += head.length;
   }
@@ -348,7 +349,6 @@ class NodeHTTPResponse {
     if (length >= 0 && !this.#hasEncoding && (this.#isAncient || !this.#trailers))
       return ((this.#framing = COUNTED), `${head}Content-Length: ${length}\r\n\r\n`);
     this.#framing = this.#isAncient ? UNTIL_CLOSE : CHUNKED;
-    if (this.#isAncient) this.#connection.loseFraming();
     return this.#isAncient || this.#hasEncoding ? `${head}\r\n` : `${head}Transfer-Encoding: chunked\r\n\r\n`;
   }
   flushHeaders() {
@@ -419,7 +419,7 @@ class NodeHTTPResponse {
       if (!(data instanceof Borrowed)) continue;
       part[1] = dataOf(data.chunk, data.encoding);
       if (hasBuffer(data)) require("./attached").releaseViews(data);
-      // Code in the engine can still detach a buffer, which then no longer fits its framing.
+      // Pinning keeps its length. Any other would not fit its framing.
       if (part[1].length !== data.length) return false;
     }
     if (!connection.startResponse(this, this.#isLast)) return false;

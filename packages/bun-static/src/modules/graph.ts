@@ -30,6 +30,9 @@ export interface Host {
   readsDisk: boolean;
   /** `--allow-code-from-disk` */
   runsDisk: boolean;
+  hasAssets: boolean;
+  /** The files that may do no more than export what they require, with those names. */
+  forwarding: Map<string, string[]>;
   /** Edits the paths of workers and data, and what a package computes. */
   reveal(path: string, text: string): string;
   /** Embeds a file, and gives its path at run time. */
@@ -81,6 +84,8 @@ export function inOrder(files: Iterable<File>, seen = new Set<File>(), order: Fi
 }
 
 const formOf = (type?: string) => (!type ? "" : type === "json" ? type : "typed");
+/** Also true of the packages that it replaces. */
+export const isOfBun = (name: string) => isBuiltin(name) || !!process.getBuiltinModule(name);
 const hasPackages = (path: string): boolean =>
   existsSync(join(path, "node_modules")) || (path !== "/" && hasPackages(dirname(path)));
 export function resolveName(name: string, from: string, isRequired = false) {
@@ -177,6 +182,7 @@ export class Graph {
     }
     if (
       path ||
+      isOfBun(name) ||
       (kind !== "statement" &&
         (this.host.readsDisk || (from.isOwn ? this.hasPlugins : PLUGIN.test(from.text)) || /^\/|^[\w-]+:/.test(name)))
     )

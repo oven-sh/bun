@@ -16,7 +16,6 @@ function noteLoadedStreams() {
   isInJob = __mentions.importsStreams;
 }
 if (!__inParts) noteLoadedStreams();
-const noteContext = () => {};
 /** While a top level awaits, timers run even if they are not referenced. A program in parts has several. */
 let topLevels = 0;
 /** The script of a static worker may end without a warning while it awaits. */
@@ -31,7 +30,10 @@ function finishTopLevel() {
 const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0 && !(__inParts && isWorker)));
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
-const runJob = job => void job();
+function runJob(job) {
+  "use inline";
+  __open ? callJob(job) : job();
+}
 
 function runInOwnContext(job) {
   if (!__open || !__mentions.context) return runJob(job);
@@ -120,7 +122,7 @@ function finishTurn() {
     while (ticks.length && !engineLeads) ((hasTicked = true), $shift(ticks)());
     if (engineLeads) return;
     isInJob = true;
-    while (jobs.length && !engineLeads && !hasFirstTick()) runJob($shift(jobs));
+    while (jobs.length && !engineLeads && !hasFirstTick()) runJob(__open ? $c_dyn_take_job(jobs) : $shift(jobs));
     isInJob = false;
     if (engineLeads) return runJobsEarly(loaderJobs);
   } while (ticks.length);
@@ -128,8 +130,11 @@ function finishTurn() {
 }
 /** As `unhandled_error_counter`. Only immediates, and a top level that awaits, keep the loop going then. */
 let hasFailed = false;
+/** How many calls on files the loop has yet to take from threads, and the function that does. See files.js. */
+let lateFileJobs = 0;
+let pollFileJobs;
 /** As `is_event_loop_alive_excluding_immediates` and `is_event_loop_alive`. */
-const isLoopActive = () => !hasFailed && heldTimers + waitingTasks.length > 0;
+const isLoopActive = () => !hasFailed && heldTimers + waitingTasks.length + lateFileJobs > 0;
 const isLoopAlive = () => immediates.length > 0 || isLoopActive();
 /** As `handleRejectedPromises`. */
 function reportRejections() {
@@ -177,7 +182,11 @@ function drainJobs() {
   if (!engineLeads) reportRejections();
   // The top level and its jobs come before the first refill, and the batch behind that is never empty.
   else ($c_host_wake(Infinity, Guest.IS_AMONG_TASKS), leaveRest(Rest.REFILL | Rest.TASKS | (1 << 8)));
-  while (topLevels > 0 && timeouts.length + immediates.length + waitingTasks.length > 0 && !engineLeads) {
+  while (
+    topLevels > 0 &&
+    timeouts.length + immediates.length + waitingTasks.length + lateFileJobs > 0 &&
+    !engineLeads
+  ) {
     (runTimers(), reportRejections());
     if (topLevels > 0 && !engineLeads && (runDueTasks(), engineLeads)) leaveRest(Rest.WAIT_FOR_ENTRY);
   }
@@ -245,6 +254,7 @@ function handOver() {
 const beforeHandOver = () => {};
 function afterHandOver(began) {
   for (let n = 0; n < waitingTasks.length; n++) engine("addTask", n + 1 === dueTasks);
+  if (lateFileJobs) planFilePoll();
   if (!hasFailed) return;
   const code = engine("get", process, "exitCode");
   $c_host_wake(Infinity, Guest.HAS_FAILED | Guest.HAS_PRINTED_ERROR);
@@ -317,6 +327,7 @@ let hasBegunImmediates = false;
 let hasThrown = false;
 function runImmediates() {
   "use shared";
+  if (immediates.length) $c_sys_wipe();
   // The engine is told of them all.
   for (dueImmediates = immediates.length; dueImmediates > 0 && !engineLeads;) {
     dueImmediates--;
@@ -325,18 +336,22 @@ function runImmediates() {
   }
 }
 const mayRunImmediate = timer => timerHas(timer, TimerIs.WAITING) && (timerHas(timer, TimerIs.HELD) || isLoopActive());
+const mayLoopWait = () => (awaitsEntry ? topLevels > 0 : isLoopActive());
 /** As `auto_tick_active`. */
 function runTimers() {
   "use shared";
-  ((hasBegunImmediates = true), runImmediates(), (hasBegunImmediates = false));
+  ((hasBegunImmediates = true), runImmediates());
+  (immediates.length || waitingTasks.length || lateFileJobs) && !engineLeads ? $c_sys_busy_turn() : $c_sys_wipe();
+  if (pollFileJobs && lateFileJobs && !engineLeads) (pollFileJobs(), finishTurn());
+  hasBegunImmediates = false;
   if (engineLeads) return leaveRest(Rest.POLL);
   const isQuiet = !immediates.length && !rejections.length;
   // As `static_tasks_end_turn`.
   if ((dueTasks = waitingTasks.length) && isQuiet && !hasFailed && !hasRunTasks) return;
   hasRunTasks = false;
   if (!timeouts.length) return;
-  if (isQuiet && !dueTasks && (awaitsEntry ? topLevels > 0 : isLoopActive()))
-    $c_sys_sleep($max($at(timeouts, 0).$$due - $c_sys_clock(1), 0));
+  if (isQuiet && !dueTasks && !lateFileJobs && mayLoopWait())
+    $c_sys_sleep($min($c_sys_lull(), $max($at(timeouts, 0).$$due - $c_sys_clock(1), 0)));
   for (dueUntil = $c_sys_clock(1); hasDueTimeout(); finishTurn()) $at(timeouts, 0).$$fire();
 }
 /** Equal delays keep their order even if the clock has not moved. */
@@ -706,8 +721,16 @@ function startFakeTimer(name, ...args) {
 const isOwnTimer = x => x instanceof Timer || (__open && $is(x, "object") && $hasOwn(x, "$$timerState"));
 /** One Bun.ModuleGraph cannot reach the timers of another by their numbers. */
 function isOfOtherGraph(timer) {
-  return false;
+  if (!__open || !__mentions.context || !__mentions.moduleGraphs) return false;
+  const own = currentGraph();
+  if (!own) return false;
+  const restore = inCurrentContext(() => {});
+  let owner;
+  runInOwnContext(() => void (timer.$$timerContext?.(), (owner = currentGraph())));
+  restore();
+  return (owner ?? own) !== own;
 }
+const currentGraph = () => {};
 /** Once it runs code other than its own, the engine numbers its timers from here. See shareTimers in bridge.h. */
 const FIRST_ENGINE_TIMER = 2 ** 30;
 const namesEngineTimer = x =>

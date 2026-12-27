@@ -2,10 +2,12 @@
 //! `packages/bun-static/runtime/system/files.js` checks the arguments and makes objects of the results.
 
 use core::ffi::c_void;
+use core::sync::atomic::AtomicPtr;
 
 use bun_core::String as BunString;
 use bun_core::vec::{BorrowedBuf, append_with};
 use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
+use bun_jsc::{Completion, JSGlobalObject, Job, JobContext, JsResult, JsThread};
 use bun_sys::{self as sys, E, Fd, FileKind, Maybe, Mode, TimeLike};
 
 use super::fs::{
@@ -26,6 +28,7 @@ use crate::webcore::encoding::to_bun_string;
 unsafe extern "C" {
     safe fn Bun__StaticLoop__suspended() -> *mut *mut c_void;
     fn Bun__StaticLoop__resume(job: *mut c_void);
+    fn Bun__StaticLoop__requeue(job: *mut c_void) -> bool;
     fn Bun__StaticLoop__watch(job: *mut c_void, fd: i32, writes: bool) -> i32;
     safe fn Bun__StaticFiles__worksForServer() -> bool;
     fn Bun__StaticFiles__readExactly(
@@ -250,14 +253,20 @@ unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut
     static POLLER: LazyPoller<Parked> = LazyPoller::new();
     // SAFETY: it is this thread's until it is parked.
     let it = unsafe { &mut *suspended };
+    let writes = matches!(it.progress, Progress::Written(_));
     match POLLER.admit(&it.parking, &it.wait) {
         Ok(poller) => {
             poller.park(Parked { suspended, job });
             return true;
         }
+        // `write_blob` keeps trying, and the other jobs get their turns in between.
+        Err(error) if writes && lacks_descriptor(&error) => {
+            it.outcome = Err(error);
+            // SAFETY: the job is suspended, and this thread is done with it if the result is true.
+            return unsafe { Bun__StaticLoop__requeue(job) };
+        }
         Err(error) if error.syscall != sys::Tag::pthread_create => it.outcome = Err(error),
         Err(_) => {
-            let writes = matches!(it.progress, Progress::Written(_));
             // SAFETY: the job is suspended, and this thread is done with it unless there is an error.
             match unsafe { Bun__StaticLoop__watch(job, it.wait.fd().native(), writes) } {
                 0 => return true,
@@ -268,14 +277,23 @@ unsafe extern "C" fn Bun__StaticFiles__park(suspended: *mut Suspended, job: *mut
     false
 }
 
-fn wait_for_room(fd: Fd) {
+fn lacks_descriptor(error: &sys::Error) -> bool {
+    matches!(error.get_errno(), E::EMFILE | E::ENFILE)
+}
+
+fn has_room_within(fd: Fd, milliseconds: i32) -> bool {
     let mut asked = libc::pollfd {
         fd: fd.native(),
         events: libc::POLLOUT,
         revents: 0,
     };
     // SAFETY: there is one of them.
-    while sys::get_errno(unsafe { libc::poll(&raw mut asked, 1, -1) }) == E::EINTR {}
+    while sys::get_errno(unsafe { libc::poll(&raw mut asked, 1, milliseconds) }) == E::EINTR {}
+    asked.revents != 0
+}
+
+fn wait_for_room(fd: Fd) {
+    has_room_within(fd, -1);
 }
 
 /// For this, the commonest read of a pipe, plain reads give what `read_blob` does with less time and memory.
@@ -319,7 +337,7 @@ fn read_file(
     takes_ascii: bool,
     reply: &Reply,
 ) -> Maybe<()> {
-    const MAX_SIZE: i64 = 16 << 20;
+    const MAX_SIZE: i64 = 256 << 20;
     let takes_utf8 = args.encoding == Encoding::Utf8;
     if Bun__StaticFiles__worksForServer()
         && (takes_utf8 || args.encoding == Encoding::Buffer)
@@ -409,10 +427,18 @@ fn write_blob(
         && let Progress::Written(count) = it.progress
     {
         let wait = match it.outcome {
-            // Another write waits for the same descriptor.
-            Err(error) if error.get_errno() == E::EEXIST => {
-                let own = sys::File::from_fd(sys::dup_at_least(it.wait.fd(), 3)?);
-                FdWait::new(Interest::Writable, JobFd::opened(own))
+            // Another write waits for the same descriptor, or there is none for the poller.
+            Err(error) if error.get_errno() == E::EEXIST || lacks_descriptor(&error) => {
+                if !lacks_descriptor(&error)
+                    && let Ok(own) = sys::dup_at_least(it.wait.fd(), 3)
+                {
+                    FdWait::new(Interest::Writable, JobFd::opened(sys::File::from_fd(own)))
+                } else if has_room_within(it.wait.fd(), 10) {
+                    it.wait
+                } else {
+                    Suspended::put(it.wait, Progress::Written(count));
+                    return Ok(());
+                }
             }
             // The next write finds out what is wrong with a socket.
             Err(error) if error.errno == 0 => it.wait,
@@ -796,4 +822,42 @@ fn is_only_on_disk(path: &[u8]) -> bool {
     !path.starts_with(b"/$bunfs")
         && !bun_standalone_graph::has_waiting_descriptors()
         && bun_standalone_graph::Graph::get_ref().is_none_or(|graph| !graph.may_answer_for(path))
+}
+
+/// `run` is for the engine's pool, and `finish` for the main thread, where it frees `state`. Only an exit skips that.
+struct PendingRead {
+    state: AtomicPtr<c_void>,
+    run: extern "C" fn(*mut c_void),
+    finish: extern "C" fn(*mut c_void),
+}
+
+impl JobContext for PendingRead {
+    type OffThread = Self;
+    type Js = ();
+    const OUTLIVES_SCRIPT: bool = true;
+
+    fn run(read: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
+        (read.run)(*read.state.get_mut());
+        Some(done)
+    }
+
+    fn then(read: Self, (): (), _: &JsThread<'_>) -> JsResult<()> {
+        (read.finish)(read.state.into_inner());
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticFiles__readInPool(
+    global: &JSGlobalObject,
+    state: *mut c_void,
+    run: extern "C" fn(*mut c_void),
+    finish: extern "C" fn(*mut c_void),
+) {
+    let state = AtomicPtr::new(state);
+    Job::<PendingRead>::schedule(
+        &global.js_thread_of_caller(),
+        PendingRead { state, run, finish },
+        (),
+    );
 }

@@ -5,7 +5,10 @@ function $newForAll(C, options) {
 /** Makes members of a module that get their values when they are first read. */
 function $lazyMembers(exports, keys, valueOf) {
   for (const key of keys) {
+    // It has the value if the module has been sealed, so that the accessor stays.
+    let kept;
     function set(value) {
+      if (this === exports && !Object.isFrozen(exports)) kept = { value };
       Reflect.defineProperty(this, key, {
         __proto__: null,
         value,
@@ -15,13 +18,17 @@ function $lazyMembers(exports, keys, valueOf) {
       });
       return value;
     }
-    Object.defineProperty(exports, key, { __proto__: null, get: () => set.call(exports, valueOf(key)), set });
+    const get = $prelude.makerOfMember(() => set.call(exports, (kept ??= { value: valueOf(key) }).value));
+    Object.defineProperty(exports, key, { __proto__: null, get, set });
   }
 }
 /** Its servers are the engine's, which has the channel to the primary. */
 function $isClusterWorker() {
   return !!($sys.startupVariable("NODE_UNIQUE_ID") || process.env.NODE_UNIQUE_ID);
 }
+/** transports.js sets these once the engine's TLS runs over a socket of the library. */
+var $defersEndOfSocket;
+var $beforeCloseOfSocket;
 /** They take their proxies when their modules are imported, and the program may remove the variables before it uses those. */
 function $makeGlobalAgents() {
   for (const id of "http https".split(" ")) {
@@ -38,16 +45,42 @@ var $wantedMirrors;
 /** The exports of mirrors.js. */
 var $mirrors;
 function $mirror(path, o, keys, first, load) {
-  $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
+  if (keys.includes(",emit")) first.emit = o.emit;
+  $mirrored = { path, o, keys, first, load, copy: undefined, replaced: undefined, earlier: $mirrored };
   if ($wantedMirrors) $startMirrors($wantedMirrors);
+}
+/** The members that such an object began with. */
+function $firstMembers(path) {
+  for (let it = $mirrored; ; it = it.earlier) if (it.path === path) return it.first;
 }
 function $startMirrors(wanted) {
   $wantedMirrors = wanted;
   for (let it = $mirrored; it; it = it.earlier)
     if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
 }
+/** The last of the prototypes that acceptInstances in engine.js asks about. Each has the one before. */
+var $accepted;
+function $accept(module, prototype) {
+  $accepted = { module, prototype, earlier: $accepted };
+}
+function $isAccepted(module, prototype) {
+  for (let it = $accepted; it; it = it.earlier) if (it.module === module) return it.prototype === prototype;
+  return false;
+}
+/** Whether an object is of a subclass of the engine's version of a class, and need not be the engine's itself. */
+function $extendsOtherVersion(o, key) {
+  while ($isObject(o) && !$prelude.isHost(o)) o = Object.getPrototypeOf(o);
+  return $isObject(o) && (o === $inEngine(key).prototype || $prelude.engine("instanceof", o, $inEngine(key)));
+}
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
+  if (path === "channels") return void $optional("./followers");
+  if (path === "input")
+    return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
+  if (path === "methods") return $mirrors.METHODS;
+  if (path === "replaced") return $mirrors?.replacedMethods(key);
+  if (path === "compares") return !!$optional("./identity") && !!$mirrors;
+  if (d && "prototype" in d) return $isAccepted(path, d.prototype);
   if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
   // A program may only have "fetch".
   if (d && "setting" in d) {
@@ -88,7 +121,8 @@ function $classOfServers(key, Ours) {
   function value(o) {
     return test.call(this, o) || (this === Real && o instanceof Ours);
   }
-  return Object.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true });
+  // Other code may have frozen it.
+  return (Reflect.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true }), Real);
 }
 /** What a constructor returns for arguments that only the engine's takes. The members of subclasses are copied. */
 function $madeByEngine(key, args, target, Ours) {

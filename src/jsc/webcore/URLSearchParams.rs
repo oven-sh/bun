@@ -9,9 +9,11 @@ use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, String, WTFString, WTFStringImplExt as _, WTFStringImplStruct};
 use bun_url::form_urlencoded;
 
+use super::dom_url::{StaticId, text_change};
 use super::inspect;
 use super::webidl::{self, IterationKind, Pair, StringType, try_push};
 use crate::bindgen::{JsHeap, JsLocal, JsNewTarget, JsPayload, JsScope, JsWrapper, Result};
+use crate::event_loop::Bun__StaticTier__noteChangedText;
 use crate::generated_bindgen::domurl::js_URLSearchParamsIterator;
 use crate::js_object::Identifier;
 use crate::{JSArray, JSObject, JSString, JsResult};
@@ -22,6 +24,8 @@ pub struct URLSearchParams {
     pairs: RefCell<BabyVec<Pair>>,
     /// The URL whose parameters these are serializes them when it is next read.
     pub(super) has_changed: Cell<bool>,
+    /// That of the URL, if these are its parameters.
+    pub(super) static_id: StaticId,
 }
 
 fn parse(search: EncodedSlice<'_>) -> core::result::Result<BabyVec<Pair>, AllocError> {
@@ -157,9 +161,40 @@ fn keep_last_values(heap: &JsHeap<'_>, pairs: &mut Converted) {
 
 impl URLSearchParams {
     fn with_pairs(pairs: BabyVec<Pair>) -> Self {
-        let pairs = RefCell::new(pairs);
-        let has_changed = Cell::new(false);
-        Self { pairs, has_changed }
+        Self {
+            pairs: RefCell::new(pairs),
+            has_changed: Cell::new(false),
+            static_id: StaticId::default(),
+        }
+    }
+
+    #[inline]
+    fn note_change(
+        &self,
+        kind: u32,
+        name: Option<&WTFStringImplStruct>,
+        value: Option<&WTFStringImplStruct>,
+    ) {
+        self.has_changed.set(true);
+        if let Some(id) = self.static_id.get() {
+            let payload = core::ptr::from_ref(self).cast();
+            Bun__StaticTier__noteChangedText(payload, id, kind, name, value, self.get_size());
+        }
+    }
+
+    /// Without an index, it is the last.
+    #[inline]
+    fn note_pair(&self, kind: u32, index: Option<usize>) {
+        #[cold]
+        fn note(params: &URLSearchParams, kind: u32, index: Option<usize>) {
+            let pairs = params.pairs.borrow();
+            let (name, value) = &pairs[index.unwrap_or(pairs.len() - 1)];
+            params.note_change(kind, Some(name), Some(value));
+        }
+        self.has_changed.set(true);
+        if self.static_id.get().is_some() {
+            note(self, kind, index);
+        }
     }
 
     pub(super) fn from_search(search: EncodedSlice<'_>) -> core::result::Result<Self, AllocError> {
@@ -225,7 +260,7 @@ impl URLSearchParams {
     ) -> core::result::Result<(), AllocError> {
         let result = try_push(&mut self.pairs.borrow_mut(), (name, value));
         result.map_err(|_| AllocError)?;
-        self.has_changed.set(true);
+        self.note_pair(text_change::APPEND, None);
         Ok(())
     }
 
@@ -239,7 +274,11 @@ impl URLSearchParams {
         let value = value.map(|it| it.resolve(heap)).transpose()?;
         let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
         let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
-        self.has_changed.set(true);
+        let kind = match value {
+            Some(_) => text_change::DELETE_PAIR,
+            None => text_change::DELETE,
+        };
+        self.note_change(kind, Some(&name), value.as_deref());
         heap.release(removed)
     }
 
@@ -299,13 +338,68 @@ impl URLSearchParams {
         core::mem::swap(&mut pairs[first].1, &mut value);
         let removed = webidl::remove_all(&mut pairs, first + 1, is_named);
         drop(pairs);
-        self.has_changed.set(true);
+        self.note_pair(text_change::SET, Some(first));
         heap.release((name, value, removed))
     }
 
     pub(crate) fn sort(&self) {
         webidl::sort_by_name(&mut self.pairs.borrow_mut(), |it| it.0.to_encoded_slice());
+        self.note_change(text_change::SORT, None, None);
+    }
+
+    /// Does to a copy what the static tier has done to the original. `kind` is one of [`text_change`].
+    pub(crate) fn repeat_change<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        kind: JsLocal<'a>,
+        name: JsLocal<'a>,
+        value: JsLocal<'a>,
+    ) -> Result<'a, JsLocal<'a>> {
+        let [Some(name), Some(value)] = [name, value].map(|it| it.downcast::<JSString>()) else {
+            return Ok(JsLocal::UNDEFINED);
+        };
+        let kept = |it: JsLocal<'a, JSString>| it.resolve(heap).map(|it| WTFString::from(&*it));
+        match kind.to_js().get_number().unwrap_or(0.0) as u32 {
+            text_change::APPEND | text_change::PAIR => self.append(kept(name)?, kept(value)?)?,
+            text_change::DELETE => self.repeat_removal(heap, name, None, None)?,
+            text_change::DELETE_PAIR => self.repeat_removal(heap, name, Some(value), None)?,
+            text_change::SET => self.repeat_removal(heap, name, None, Some(kept(value)?))?,
+            // The text of `NO_PAIRS` is empty.
+            _ => {
+                let (pairs, result) = self.set_search(name.resolve(heap)?.to_encoded_slice());
+                self.has_changed.set(true);
+                heap.release(pairs)?;
+                result?;
+            }
+        }
+        Ok(JsLocal::UNDEFINED)
+    }
+
+    /// As `delete`, or as `set` with a new value. Those get slower if they have a second caller.
+    #[inline(never)]
+    fn repeat_removal<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+        value: Option<JsLocal<'a, JSString>>,
+        mut new_value: Option<WTFString>,
+    ) -> JsResult<()> {
+        let name = name.resolve(heap)?;
+        let value = value.map(|it| it.resolve(heap)).transpose()?;
+        let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
+        let (mut pairs, mut start) = (self.pairs.borrow_mut(), 0);
+        if let Some(new_value) = &mut new_value {
+            let Some(first) = pairs.iter().position(is_removed) else {
+                drop(pairs);
+                return Ok(self.append(WTFString::from(&*name), new_value.clone())?);
+            };
+            core::mem::swap(&mut pairs[first].1, new_value);
+            start = first + 1;
+        }
+        let removed = webidl::remove_all(&mut pairs, start, is_removed);
+        drop(pairs);
         self.has_changed.set(true);
+        heap.release((new_value, removed))
     }
 
     pub(crate) fn entries<'a>(

@@ -635,7 +635,9 @@ void directStreamControllerClearSource(JSDirectStreamController*); // userJS: no
 // BunStreamConsumers.h.
 
 JSC::JSValue readableStreamToText(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
-JSC::JSValue readableStreamToArray(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
+enum class ChunkArrayUse : bool { Returned,
+    Concatenated };
+JSC::JSValue readableStreamToArray(JSC::JSGlobalObject*, JSReadableStream*, ChunkArrayUse); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToArrayBuffer(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToBytes(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 JSC::JSValue readableStreamToJSON(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
@@ -653,7 +655,7 @@ JSC::JSValue tryUseReadableStreamBufferedFastPath(JSC::JSGlobalObject*, JSReadab
 // conversion (BunStreamConsumers.cpp convertChunksToText); BOM-strips its result.
 JSC::JSValue readableStreamIntoText(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
 // toArray's generic path (getReader + readMany until done).
-JSC::JSValue readableStreamIntoArray(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
+JSC::JSValue readableStreamIntoArray(JSC::JSGlobalObject*, JSReadableStream*, ChunkArrayUse); // userJS: yes — BunStreamConsumers.cpp
 // Drops one leading U+FEFF.
 WTF::String withoutUTF8BOM(const WTF::String&); // userJS: no — BunStreamConsumers.cpp
 // UTF-8 size / write via the simdutf-backed Buffer encoders. Lone surrogates count (and write) as

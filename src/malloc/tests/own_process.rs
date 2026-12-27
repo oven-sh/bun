@@ -1,10 +1,8 @@
 //! Each test has a process of its own, in which nothing has allocated before.
 #![cfg(all(target_os = "linux", not(miri)))]
-#![expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "bun_core depends on this crate"
-)]
+#![expect(clippy::disallowed_methods, reason = "bun_core depends on this crate")]
+
+mod process;
 
 use core::ptr::with_exposed_provenance_mut as at;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -12,29 +10,13 @@ use core::time::Duration;
 use std::thread;
 
 use bun_malloc::*;
+use process::in_own_process;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 const SLICE: usize = 64 * KIB;
 /// Some builds put this much after a block.
 const TRAILER: usize = 8;
-
-fn in_own_process(body: impl FnOnce()) {
-    const VARIABLE: &str = "BUN_MALLOC_TEST_CHILD";
-    /// Not 0, which a child that finds no such test also exits with.
-    const PASSED: i32 = 42;
-    if std::env::var_os(VARIABLE).is_some() {
-        body();
-        // SAFETY: no preconditions.
-        unsafe { libc::_exit(PASSED) };
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-        .env(VARIABLE, "1")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(PASSED), "{output:?}");
-}
 
 /// `count` blocks that take `size` bytes each and are resident.
 fn allocate(count: usize, size: usize) -> Vec<usize> {
@@ -487,6 +469,28 @@ fn heap_in_uncommitted_arena() -> &'static Heap {
 }
 
 #[test]
+fn a_block_that_moves_leaves_the_pages_of_a_pinned_arena() {
+    in_own_process(|| {
+        let (size, mut arena) = (1024 * MIB, None);
+        // SAFETY: no other thread reads the environment, the mapping is new and is never unmapped, and the block is live.
+        let (old, new) = unsafe {
+            libc::setenv(c"MIMALLOC_PURGE_MOVED_MIN_SIZE".as_ptr(), c"8M".as_ptr(), 1);
+            let access = libc::PROT_READ | libc::PROT_WRITE;
+            let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+            let start = libc::mmap(at(0), size, access, flags, -1, 0);
+            mi_manage_os_memory_ex(start, size, true, true, true, -1, true, &mut arena);
+            let heap = mi_heap_new_in_arena(arena).unwrap();
+            let old = mi_heap_malloc(heap, 12 * MIB);
+            old.write_bytes(1, 12 * MIB);
+            assert!(!mi_heap_malloc(heap, 12 * MIB).is_null());
+            (old.addr(), mi_heap_realloc(heap, old, 100 * MIB).addr())
+        };
+        assert!(new != old && new != 0);
+        assert_eq!(count_resident(&[old + 6 * MIB, new + 6 * MIB]), 2);
+    });
+}
+
+#[test]
 fn buffers_do_not_add_to_the_room_for_the_collector() {
     extern "C" fn refuse() -> bool {
         false
@@ -560,5 +564,38 @@ fn what_an_ended_thread_last_freed_in_a_shared_heap_is_reused() {
             free(&blocks[..1]);
         });
         assert!((0..64).map(block).any(|it| it == blocks[0]));
+    });
+}
+
+#[test]
+fn the_keeper_of_the_gate_is_called_before_the_credit_is_exceeded() {
+    use core::sync::atomic::AtomicUsize;
+
+    unsafe extern "C" {
+        safe fn mi_grant_credit(bytes: usize);
+        safe fn mi_set_gate(keeper: &'static extern "C" fn(usize));
+    }
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LARGEST: AtomicUsize = AtomicUsize::new(0);
+    extern "C" fn keep(size: usize) {
+        CALLS.fetch_add(1, Relaxed);
+        LARGEST.fetch_max(size, Relaxed);
+        mi_grant_credit(8 * MIB);
+        free(&allocate(4, 16 * KIB));
+    }
+    static KEEP: extern "C" fn(usize) = keep;
+    in_own_process(|| {
+        mi_grant_credit(8 * MIB);
+        mi_set_gate(&KEEP);
+        allocate(64, 16 * KIB);
+        assert_eq!(CALLS.load(Relaxed), 0);
+        allocate(1, 64 * MIB);
+        assert!(LARGEST.load(Relaxed) >= 64 * MIB - TRAILER);
+        for size in [KIB, 16 * KIB, MIB] {
+            CALLS.store(0, Relaxed);
+            allocate(64 * MIB / size, size);
+            let calls = CALLS.load(Relaxed);
+            assert!((4..=16).contains(&calls), "{calls} for {size} bytes");
+        }
     });
 }

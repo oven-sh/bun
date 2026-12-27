@@ -4,7 +4,7 @@
 import { boundNames, children, isClass, isFunction, type Node, type Var } from "./scope";
 import type { Snapshot } from "./snapshot";
 
-function* within(n: Node, entersFunctions = false): Generator<Node> {
+export function* within(n: Node, entersFunctions = false): Generator<Node> {
   yield n;
   if (entersFunctions || !isFunction(n)) for (const child of children(n)) yield* within(child, entersFunctions);
 }

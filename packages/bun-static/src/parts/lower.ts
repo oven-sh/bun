@@ -15,7 +15,9 @@ import {
 } from "../lower";
 import { loaderDeclarations } from "../modules/output";
 import { isCountedLoop, OpenLowering, usesTarget } from "../open/lower";
+import { QUIET } from "../patterns";
 import { positionOfAwait } from "../places";
+import { readsQueue } from "../queues";
 import { RUNTIME, SYSTEM_NATIVES } from "../runtime";
 import {
   AHEAD,
@@ -73,7 +75,7 @@ const KEPT_GLOBALS =
 export const likelyValues = (system: string, hasSloppyCode: boolean, sealed?: boolean) => [
   ...`__annotations __later __module Object.prototype Map.prototype Set.prototype String.prototype Symbol.iterator
   appendHole badReceiver copyExcept countKeys disposerOf filled firstNames flattened hasOwn hasPrivateField importModule
-  leadsOf nextLead swapContext imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
+  leadsOf nextLead swapContext markNamespace imported iterateAsync linkClass nameFunction namesOf newAsyncGenerator newPrivateName optionsIfSeen preparePrivate
   prototypeToExtend readGlobal holderOfGlobal rejectPromise setLiteralPrototype staticKey stepsDirectly storeFor suppress tail takeNothing takeRest
   template throwAbout throwNeedsNewFor throwReferenceError throwTypeError toKey METHODS.adopt METHODS.fail METHODS.finish
   METHODS.sent Symbol.dispose Symbol.asyncDispose REFUSALS REFUSALS[0] NOTHING_LEFT PASSING_PROTOTYPES[0] PASSING_PROTOTYPES[1]`.split(
@@ -100,6 +102,8 @@ const OF_RUNTIME: Record<string, string> = {
   context: "context",
   setContext: "set_context",
   copyOfBytes: "copy_of_bytes",
+  copyAsBuffer: "copy_as_buffer",
+  takeInput: "take_input",
   discardBytes: "discard_bytes",
   freeBytes: "free_bytes",
   encodePiece: "encode_piece",
@@ -110,6 +114,7 @@ const OF_RUNTIME: Record<string, string> = {
   roomFor: "room_for",
   putChunk: "put_chunk",
   putRange: "put_range",
+  moveRange: "move_range",
   plainPairs: "plain_pairs",
   plainHead: "plain_head",
   areUsualBytes: "are_usual_bytes",
@@ -119,6 +124,7 @@ const OF_RUNTIME: Record<string, string> = {
   tryFulfill: "try_fulfill",
   tryReact: "try_react",
   objectOfFields: "object_of_fields",
+  readDocument: "read_document",
   fileStatus: "file_status",
   fileContent: "file_content",
   fileLink: "file_link",
@@ -127,6 +133,12 @@ const OF_RUNTIME: Record<string, string> = {
   fileWrite: "file_write",
   callingFromSQL: "calling_from_sql",
   countNative: "count_native",
+  targetNews: "target_news",
+  registryNews: "registry_news",
+  hasLooked: "has_looked",
+  showTarget: "show_target",
+  endShowings: "end_showings",
+  reviewTargets: "review_targets",
   sqliteValues: "sqlite_values",
   sqliteRows: "sqlite_rows",
   sqliteBind: "sqlite_bind",
@@ -184,6 +196,8 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  /** It can tell asynchronous contexts apart. */
+  hasContexts: boolean;
   /** See ../addresses.ts. */
   addressings: number[];
   loans: Loan[];
@@ -197,20 +211,62 @@ export interface Part {
 const MAX_JOINED_SUMS = 11;
 
 const [OF_PROGRAM, FOR_NATIVE, OF_BUNS_MODULES] = [0, 1, 2];
-/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
-function readerOf(fn: Fn, { isSystem, outline }: Part) {
+/** The statement of the top level that it is in, and its name. */
+function topOf(fn: Fn): [Node, string] {
   let top = fn.node;
   while (top.parent?.parent) top = top.parent;
-  const name: string = (top.id ?? top.declarations?.[0].id)?.name ?? "";
+  return [top, (top.id ?? top.declarations?.[0].id)?.name ?? ""];
+}
+/** For such a name in the system library: whether it is not a module of src/js. */
+const standsForNative = (name: string) =>
+  !name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support";
+/** It decides whether a read finds the original of a built-in that the program has replaced. See static_tier/replaced.h. */
+function readerOf(fn: Fn, { isSystem, outline }: Part) {
+  const [top, name] = topOf(fn);
   if (name.endsWith("ForCaller") || fn.node.id?.name.endsWith("ForCaller")) return OF_PROGRAM;
   if (!isSystem) {
     const isOfLoader = name.startsWith("__") && loaderDeclarations().has(name) && outline.variables.has("__addModule");
     return isOfLoader ? FOR_NATIVE : OF_PROGRAM;
   }
-  if (!name.startsWith(SYSTEM_BODY) || name.startsWith(OWN_BODY) || name === SYSTEM_BODY + "support") return FOR_NATIVE;
+  if (standsForNative(name)) return FOR_NATIVE;
   // A module loads later than in Bun, so what it keeps then has to be the original.
   return fn.node === top || name.endsWith("primordials") ? FOR_NATIVE : OF_BUNS_MODULES;
 }
+
+/** It only assigns, or calls a native that does. A catch clause has to be `throw (..., error)`. */
+function onlyRestores(n: Node): boolean {
+  switch (n.type) {
+    case "CatchClause": {
+      const [first] = n.body.body;
+      if (first?.type !== "ThrowStatement" || n.param?.type !== "Identifier") return false;
+      return first.argument.expressions?.at(-1)?.name === n.param.name && onlyRestores(first.argument);
+    }
+    case "BlockStatement":
+      return n.body.every(onlyRestores);
+    case "ExpressionStatement":
+      return onlyRestores(n.expression);
+    case "IfStatement":
+      return !n.alternate && [n.test, n.consequent].every(onlyRestores);
+    case "SequenceExpression":
+      return n.expressions.every(onlyRestores);
+    case "AssignmentExpression":
+      return [n.left, n.right].every(onlyRestores);
+    case "UpdateExpression":
+      return onlyRestores(n.argument);
+    case "MemberExpression":
+      return n.property.type === "PrivateIdentifier" && onlyRestores(n.object);
+    case "CallExpression":
+      return RESTORERS.has(n.callee.object?.name + "." + n.callee.property?.name) && n.arguments.every(onlyRestores);
+  }
+  return /^(Identifier|Literal|ThisExpression)$/.test(n.type);
+}
+const RESTORERS = new Set([
+  "$sys.setContext",
+  "$sys.addQuietly",
+  "$sys.noteHandling",
+  "$sys.responseParserStep",
+  "$prelude.endMaking",
+]);
 
 export class PartLowering extends OpenLowering {
   captured: Var[] = [];
@@ -382,7 +438,9 @@ export class PartLowering extends OpenLowering {
       !call.callee.v.fn.parent &&
       !n.body.body?.some((s: Node) => s.expression?.value === RUNS_AGAIN);
     return (n.runsOnce ??=
-      !!call && (call.callee === n ? !this.#watchesForDeath(fn) : isWrapped()) && this.#isReachedOnce(n, parent));
+      !!call &&
+      (call.callee === n ? !this.#watchesForDeath(fn) && !readsQueue(fn) : isWrapped()) &&
+      this.#isReachedOnce(n, parent));
   }
   /** Whether it gives a captured variable to a `WeakRef` or a registry. The value of a global one would never die. */
   #watchesForDeath(fn: Fn) {
@@ -1016,6 +1074,9 @@ export class PartLowering extends OpenLowering {
   protected override get entersContext() {
     return true;
   }
+  protected override get delegatesInContext() {
+    return this.part.hasContexts;
+  }
   protected override awaitYielded(value: Reg) {
     return this.await(value, !this.part.without.includes("steps"), true);
   }
@@ -1045,6 +1106,12 @@ export class PartLowering extends OpenLowering {
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;
+  }
+  /** Native code has destructors for that, whereas Bun's own modules skip their finalizers. */
+  override runsWhenStopped(clause: Node) {
+    // See runtime/system/utilities.top.js.
+    if (clause.body[0]?.expression?.name === "__system_evenIfStopped") return true;
+    return this.part.isSystem && standsForNative(topOf(this.fn)[1]) && onlyRestores(clause);
   }
   protected override takeRequest(mode: Reg, sent: Reg) {
     this.move(mode, this.helper("METHODS.mode", this.promise));
@@ -1227,7 +1294,8 @@ export class PartLowering extends OpenLowering {
       );
     }
     if (n.regex) {
-      const name = `${n.regex.flags}/${n.regex.pattern}`;
+      const isQuiet = this.part.isSystem && standsForNative(topOf(this.fn)[1]);
+      const name = `${isQuiet ? QUIET : ""}${n.regex.flags}/${n.regex.pattern}`;
       const { object, property, computed, parent: call } = n.parent ?? {};
       const isMatched = object === n && !computed && call?.callee === n.parent && /^(test|exec)$/.test(property.name);
       return this.runtime(

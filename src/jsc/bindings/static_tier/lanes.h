@@ -67,6 +67,7 @@ WITH_LANES void search_run(u32 bin) {
     SWEPT(*page) += count * size, run = { ~marked & ~0ul >> (64 - count), first, size };
     if (should_wipe(bin)) wipe_run(run);
   }
+  end_search();
 }
 
 // Marking
@@ -132,7 +133,7 @@ ON_LANES u32* add_lists(Marker& m, u32* out, Round& round, u64 length, Bounds bo
 // Marks what the usual objects of a round hold. They lie above the marker's top. Returns how many others it has put into the batch.
 WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
   const Bounds bounds(m);
-  const u32 idle_limit = m.idle_limit, weak_shape = parts.weak_table_shape;
+  const u32 idle_limit = m.idle_limit, weak_shape = parts.weak_table_shape, deferred = m.defers_owners ? VIEW : 0;
   Round& round = ((Round*)(m.edges - 4 * Marker::ROUND))[-1];
   u32 *out = m.edges, *others = batch, *leaves = round.leaves, *packed = round.packed, *end = m.top + length;
   u64 lists = 0, all_values = 0;
@@ -152,14 +153,14 @@ WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
     read_heads(at, w);
     Lanes objects = *(Lanes*)at, tag = w[0] & 0xffff, count = w[1], data = w[2], extra = w[3];
     differ |= ~lanes_where((w[0] == first[0]) & (w[1] == first[1])) & first_lanes(end - at);
-    Signed is_object = tag == (u32)OBJECT_TAG, is_cell = tag == (u32)CELL_TAG, is_string = tag == (u32)STRING_TAG, is_function = (tag == (u32)FUNCTION_TAG) & (w[3] - 1 >= idle_limit);
+    Signed is_object = tag == (u32)OBJECT_TAG, is_cell = tag == (u32)CELL_TAG, is_string = (tag == (u32)STRING_TAG) & ((extra & deferred) == 0), is_function = (tag == (u32)FUNCTION_TAG) & (w[3] - 1 >= idle_limit);
     Signed is_array = (tag == (u32)ARRAY_TAG) & (count <= (u32)Marker::MAX_SHORT) & ((extra & (u32)SHIFTED) == 0) & (w[4] != weak_shape);
     Signed is_plain = is_object & ((w[0] & IS_BODILESS) == 0), is_view = is_string & ((extra & (u32)VIEW) != 0), is_rope = is_view & (data == 0);
     Lanes room = is_array ? w[7] : w[4], proto = is_array ? w[5] : w[2], storage = is_array ? data : w[3];
     add(out, proto, is_plain | is_function | is_array);
     add(leaves, is_string ? w[4] : storage, (is_plain & ((room & 1) != 0)) | (is_array & ((extra & (u32)OWNS_DATA) != 0)) | (is_view & ~is_rope));
     add_list(is_function ? objects + 24 : is_cell ? objects + 8 : storage, is_plain ? w[1] : is_function ? w[5] : objects, (is_plain & (room != 0)) | (is_array & (count != 0)) | is_function | is_cell);
-    packed = append_lanes(packed, objects, lanes_where(is_object & ((w[0] & (MAX_DECLARED - 1) << STRUCT_SHIFT) != 0)));
+    packed = append_lanes(packed, objects, lanes_where(is_object & ((w[0] & FIELD_BITS) != 0)));
     Signed has_slots_too = (is_array | is_function) & (room != 0), is_other = ~(is_object | is_cell | is_string | is_function | is_array);
     if (!lanes_where(has_slots_too | is_rope | is_other)) continue;
     Lanes slots = is_array ? w[6] : w[3];
@@ -171,8 +172,8 @@ WITH_LANES u64 drain_round(Marker& m, u32* batch, u64 length) {
   for (u32& count : std::span(round.counts, lists)) all_values += count = UNTYPED(u32, R_P(count) + 4);
 #pragma nounroll
   for (u64* bits = live_bits; u64 p : std::span(round.leaves, leaves)) bits[p / 16 / 64] |= 1ul << p / 16 % 64;
-  for (u32 *declarations = (u32*)R_P(parts.declarations), *full = m.edges + Marker::MAX_EDGES; u32 o : std::span(round.packed, packed)) {
-    const Declaration& d = *(Declaration*)R_P(declarations[struct_bits(R_P(o)) >> STRUCT_SHIFT]);
+  for (u32* full = m.edges + Marker::MAX_EDGES; u32 o : std::span(round.packed, packed)) {
+    FieldRange d = range_of_fields(R_P(o));
     u64 start = o + d.start, values = d.values;
     round.starts[lists] = start, round.counts[lists] = values, lists += !!values, all_values += values;
     i32 left = d.halves;
@@ -341,6 +342,7 @@ WITH_LANES void sweep_pages(Marker& m, Usage& all, Usage& of_spans) {
       Lanes bytes = p.used * p.size;
       live += bytes & (Lanes)((kept & 1 << LANE_NUMBERS) != 0), usage.used += std::popcount(kept) * PAGE;
       with_holes = append_lanes(with_holes, p.numbers, kept & lanes_where(bytes + __builtin_elementwise_max(p.size, Lanes {} + LEAST_HOLES) <= (u32)PAGE));
+      for (u32 left = kept; left; left &= left - 1) pages_in_bin[state.pages[p.numbers[0] + std::countr_zero(left)].bin]++;
       empty = append_lanes(empty, p.numbers, small ^ kept);
     }
     usage.live += __builtin_reduce_add(live);

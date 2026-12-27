@@ -45,6 +45,8 @@ export const data = {
 };
 
 export const patches: Area["patches"] = {
+  // It tries each method, also one that the engine's code has added and that only takes the engine's collections.
+  "internal/primordials": [["desc.value.length === 0", "$& && !$$prelude.isHost(desc.value)"]],
   "internal/util/inspect": [
     [`require("internal/primordials")`, `require("./inspecting")`],
     ["Bun.enableANSIColors", "($$sys.consoleHasColors(1) || $$sys.consoleHasColors(2))"],

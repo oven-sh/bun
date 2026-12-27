@@ -194,7 +194,7 @@ struct SQLRows {
     if (!str_fits(text.length(), !text.is8Bit())) return 0;
     if (LIKELY(text.length() <= HUGE_TEXT) || !text.hasOneRef()) return P_V(str_of(view));
     P s = str_new(text.length(), !text.is8Bit());
-    return copy_for_good(DATA(s), (P)view.rawCharacters(), view.sizeInBytes()), P_V(s);
+    return hand_over(DATA(s), (P)view.rawCharacters(), view.sizeInBytes()), P_V(s);
   }
   // Undefined if it is too large for this heap.
   V value_of(const Cell& cell) {

@@ -89,7 +89,7 @@ function find(key, args, name, type) {
     for (const entry of inEngine(key, ...args)) if (!Object.hasOwn(CLASSES, entry.entryType)) found.push(entry);
   return found.sort(byTime);
 }
-// The engine's clock has started later.
+// The engine reads the wall clock on its own, so its last digits differ.
 $provide("performance.toJSON", function toJSON() {
   const all = $prelude.engine("read", $inEngine("Performance.prototype.toJSON"), this);
   return Object.assign(all, { timeOrigin: performance.timeOrigin });

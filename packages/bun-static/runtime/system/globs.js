@@ -61,8 +61,9 @@ class Glob {
   scanSync(given) {
     const options = Glob.#has(this) ? optionsOf(given) : undefined;
     const call = options && callFor(this.#pattern, options);
-    const reply = call ? $sys.fileCall("glob", call.file, call.other, call.a, call.b) : [0];
-    const errno = reply.pop();
+    let reply, errno;
+    do reply = call ? $sys.fileCall("glob", call.file, call.other, call.a, call.b) : [0];
+    while ($prelude.mayOpenAgain((errno = reply.pop())));
     if (errno) throw require("./errors").systemError(errno, ...reply);
     if (!call?.convert(reply)) return inEngine("scanSync", Glob.#real(this), options ?? given);
     return (function* iter() {

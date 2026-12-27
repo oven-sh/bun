@@ -146,8 +146,15 @@ function eachStretch(text, visit) {
     visit(text.slice(from, end < 0 ? text.length : end));
   }
 }
+const SHORTEST_ATTRIBUTE = "path=/".length;
 function readMany(state, text) {
-  eachStretch(text, stretch => stretch.split(";").forEach(part => state.readAttribute(pairOf(part))));
+  for (let from = 0, { length } = text; from < length; from++) {
+    if (text.charCodeAt(from) === 59) continue;
+    const found = text.indexOf(";", from);
+    const end = found < 0 ? length : found;
+    if (end - from >= SHORTEST_ATTRIBUTE) state.readAttribute(pairOf(text.slice(from, end)));
+    from = end;
+  }
 }
 function parse(text) {
   if (/^[ \t]|[ \t]$|[\0\n\r\u0100-\uffff]/.test(text))

@@ -17,6 +17,7 @@ static B is_between_jobs(void) {
 
 static void list_stale_words(Marker&, const u64* left_bits);
 class Mover {
+  friend class UpperMover;
   Marker& m;
   // Of each size: the pages that take cells, and how far the first of them has been filled.
   struct { u32 page, offset; } targets[ALL_BINS] {};
@@ -28,6 +29,9 @@ class Mover {
   // See "loosen_pages".
   static inline i64 sparse_credit, text_credit;
   static inline u64 last_text;
+  // Nothing is freed before the sweep, so each copy adds to the peak. What does not fit is left to the next move.
+  u64 most_bytes = INT64_MAX;
+  B has_room_for(u64 bytes) { return state.used_pages * PAGE + bytes <= most_bytes; }
 
   // For any address in a cell that was marked.
   u32 forwarded(u32 p) {
@@ -88,7 +92,7 @@ class Mover {
   B compress(u32 from) {
     P s = R_P(from);
     // A hash of zero would have to be computed again when a table is indexed.
-    if (!is_cold(from) || !str_hash(s) || (STRESSING && stress.seed && !stress.below(4))) return false;
+    if (!is_cold(from) || !has_room_for(0) || !str_hash(s) || (STRESSING && stress.seed && !stress.below(4))) return false;
     // What has been expanded is probably read again.
     if (was_compressed(s) && !(m.reason & TIGHTLY) && !STRESSING && (str_hash(s) + text_moves) % 4) return false;
     u64 bytes = bytes_of_text(s), size = pack_text(parcel, s);
@@ -112,7 +116,7 @@ class Mover {
     for (auto first = lonely.begin(), end = first; (first = end) != lonely.end();) {
       u64 total = 0, owner = owner_of(*first);
       for (; end != lonely.end() && owner_of(*end) == owner; end++) total += usable_size(bytes_of(*end));
-      if (4 * total > (m.is_dead(owner) ? 3 : 1) * size_of_cell(owner)) {
+      if (4 * total > (m.is_dead(owner) ? 3 : 1) * size_of_cell(owner) || !has_room_for(total)) {
         if (!m.is_dead(owner) || end != first + 1 || !compress(*first)) m.set_loosely(owner);
         continue;
       }
@@ -125,6 +129,7 @@ class Mover {
   void merge_strings(void) {
     u64 count = 1;
     each_page([&](u64 n, Page& page) { count += page.is_loose && page.bin < BINS ? count_bits(live_bits, n) : 0; });
+    while (count > 1024 && !has_room_for(std::bit_ceil(2 * count) * sizeof(u32))) count /= 2;
     std::span<u32> known((u32*)Scratch::calloc(std::bit_ceil(2 * count) * sizeof(u32)), std::bit_ceil(2 * count));
     each_page([&](u64 n, Page& page) {
       if (page.is_loose && page.bin < BINS) each_movable(n, [&](P s) {
@@ -230,6 +235,7 @@ public:
       });
   }
   void move_cells(void) {
+    most_bytes = state.used_pages * PAGE + memory_to_spare();
     settle_views();
     merge_strings();
     if (credit > 0) compress_strings();
@@ -237,17 +243,21 @@ public:
     text_after_move = credit <= 0 && saved > 512 << 10 ? 0 : INT64_MAX, text_moved_at = MonotonicTime::now(), text_moves++;
     memset(targets, 0, sizeof targets);
     List<u32> chosen = choose_pages();
-    u64 used = state.used_pages;
-    for (u32 n : chosen | std::views::reverse) each_movable(n, [&](P p) { move(P_R(p), state.pages[n]); });
-    has_more_to_compress |= i64_min(sparse_credit, text_credit) <= 0 && used + chosen.size() > state.used_pages + (2 << 20) / PAGE;
-    has_more_to_merge = text_credit <= 0 && used + chosen.size() > state.used_pages + (18 << 20) / PAGE;
+    u64 used = state.used_pages, emptied = 0;
+    // Only text may need new pages.
+    for (u32 n : chosen | std::views::reverse)
+      if (Page& page = state.pages[n]; page.bin >= BINS || has_room_for(0)) emptied++, each_movable(n, [&](P p) { move(P_R(p), page); });
+    has_more_to_compress |= i64_min(sparse_credit, text_credit) <= 0 && used + emptied > state.used_pages + (2 << 20) / PAGE;
+    has_more_to_merge = text_credit <= 0 && used + emptied > state.used_pages + (18 << 20) / PAGE;
+  }
+  static void prepare(Marker& m) {
+    // Caches have the addresses of their slots.
+    for (auto& bodies : unique_bodies) for (Address b : std::span(bodies.items, bodies.length)) if (!is_asleep(b)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
+    Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
+    if (state.cold_key) state.cold_key = 0;
   }
   void run(void) {
-    // Caches have the addresses of their slots.
-    for (auto& bodies : unique_bodies) for (u32 b : std::span(bodies.items, bodies.length)) if (!is_asleep(b)) m.pin(b), m.pin(((Body*)R_P(b))->slots);
-    Natives::Loop::eachTextOfJobs([&](const void* text) { m.pin((V)text); });
-
-    if (state.cold_key) state.cold_key = 0;
+    prepare(m);
     List<Kept> kept = m.reason & SHELVING ? shelve_cells() : (move_cells(), List<Kept>());
     for (u32& t : m.hashed_tables) if (t = forwarded(t); !has_moved_key(t)) t = 0;
     for (u32* at = m.places; at < m.end_of_places; at++) {
@@ -259,6 +269,9 @@ public:
     for (u32 t : m.hashed_tables) if (t) index_again(t);
     for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);
     if (STRESSING) list_stale_words(m, left_bits);
+    finish(m, left_bits);
+  }
+  static void finish(Marker& m, const u64* left_bits) {
     each_page([&](u64 n, Page& page) {
       for (u64 at = n * WORDS_OF_PAGE; page.is_loose && (page.size || page.head == n) && at < (n + 1) * WORDS_OF_PAGE; at++) live_bits[at] &= ~left_bits[at];
       page.is_loose = false;
@@ -279,7 +292,8 @@ static void each_malloc_block(auto visit) {
   threads[0] = ~0ul, at = strchr(at, '[') + 1;
   do {
     u64 block = after("["), size = after(",");
-    if (block != (u64)dump && thread_of(block) == thread_of(own)) visit((P)block, size);
+    // With the sanitizer, its own block ends with a canary, which is another number each time.
+    if (block != (u64)dump && block != own && thread_of(block) == thread_of(own)) visit((P)block, size);
   } while (at[1] == ',');
   mi_free(dump), mi_free((P)own);
 }

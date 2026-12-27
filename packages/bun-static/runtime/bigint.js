@@ -1,7 +1,6 @@
 // A BigInt has a string of words, as static_tier/bigint.h describes. The engine does huge numbers, and words the errors.
 
 const bigint = words => (words === "\0\0\0\0\0\0\0\0" ? $box("zero", words) : $box("bigint", words));
-const bigintOfHex = digits => bigint($c_big_parse(digits, 16) ?? $c_sys_trap("this BigInt"));
 const bigintOfInteger = x => bigint($c_big_of_number(x));
 /** For the build. */
 function wordsOfBigInt(x) {
@@ -40,7 +39,7 @@ function compareBigInts(op, a, b) {
 function askArithmetic(op, a, b) {
   "use rare";
   "use shared";
-  return bigintOfHex(ask("arithmetic on a BigInt", op, a, b));
+  return bigint(ask("arithmetic on a BigInt", op, a, b));
 }
 const bigintOperators = {};
 /** An operator, for operands that may be BigInts. A unary one has a number as its second operand. */
@@ -95,7 +94,7 @@ function convertToBigInt(x) {
   const prefix = text.charCodeAt(0) === 48 && text.charCodeAt(2) !== 45 ? text.charCodeAt(1) | 32 : 0;
   const radix = prefix === 120 ? 16 : prefix === 111 ? 8 : prefix === 98 ? 2 : 10;
   const words = $c_big_parse($c_str_slice(text, radix === 10 ? 0 : 2, text.length), radix);
-  return words === undefined ? bigintOfHex(ask("converting to a BigInt", x)) : bigint(words);
+  return bigint(words ?? ask("converting to a BigInt", x));
 }
 function toBigInt(given) {
   const x = toPrimitive(given, "number");

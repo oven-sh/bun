@@ -1,0 +1,106 @@
+// Each case prints the order of some events, which has to be that of Bun.
+import { createSocket } from "node:dgram";
+import { once } from "node:events";
+import { writeFileSync } from "node:fs";
+import http from "node:http";
+import net from "node:net";
+
+const [name, bun] = process.argv.slice(2);
+const hostname = "127.0.0.1";
+const log = [];
+const note = event => void (log.at(-1) === event || log.push(event));
+const flush = () => console.log(log.splice(0).join(" "));
+const portOf = async server => (await once(server.listen(0, hostname), "listening"), server.address().port);
+/** The loop does not run meanwhile, so all that the peer does has arrived by the next turn. */
+const peer = source => Bun.spawnSync([bun, "-e", source + "; process.exit()"], { stderr: "inherit" });
+const sends = (port, head, size, ending) =>
+  peer(`const s = await Bun.connect({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+    s.write(${JSON.stringify(head)} + "a".repeat(${size})), await Bun.sleep(100), s.${ending}()`);
+
+const CASES = {
+  async requests() {
+    let [answer, onClose] = ["", () => {}];
+    const server = http.createServer((request, response) => {
+      setImmediate(note, "turn");
+      for (const event of ["data", "end", "aborted", "error", "close"]) request.on(event, () => note(event));
+      if (answer === "at once") response.end("ok");
+      if (answer === "at the end") request.on("end", () => response.end("ok"));
+    });
+    const port = await portOf(server.on("connection", socket => socket.on("close", () => setTimeout(onClose, 20))));
+    for (const size of [10, 80000])
+      for (const ending of ["shutdown", "terminate"])
+        for (answer of ["never", "at once", "at the end"]) {
+          sends(port, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: " + size + "\r\n\r\n", size, ending);
+          await new Promise(resolve => (onClose = resolve));
+          const endsInFirstTurn = log.includes("end") && log.indexOf("end") < log.indexOf("turn");
+          console.log(size, ending, answer, endsInFirstTurn, [...new Set(log.splice(0))].sort().join(" "));
+        }
+  },
+  async crowd() {
+    const server = http.createServer(() => log.push("request")).on("connection", () => log.push("connection"));
+    const port = await portOf(server);
+    for (let n = 0; n < 3; n++) sends(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0, "shutdown");
+    while (log.length < 6) await Bun.sleep(1);
+    flush();
+  },
+  async timeout() {
+    const server = net.createServer();
+    const client = net.connect(await portOf(server), hostname);
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    for (const [from, to] of [
+      [client, socket],
+      [socket, client],
+    ]) {
+      let size = 0;
+      to.on("data", bytes => (size += bytes.length));
+      // The kernel makes room for more.
+      for (from.write(Buffer.alloc(3e7)); size < 3e7;) await once(to, "data");
+      await Bun.sleep(5);
+      const arrived = new Promise(resolve => setTimeout(() => resolve(size - 3e7), 1));
+      (from.write(Buffer.alloc(48e4)), Bun.sleepSync(25));
+      console.log(await arrived);
+    }
+  },
+  async backlog() {
+    const server = net.createServer();
+    const client = net.connect(await portOf(server), hostname);
+    const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
+    let size = 0;
+    socket.on("data", bytes => (size += bytes.length));
+    for (client.write(Buffer.alloc(3e7)); size < 3e7;) await once(socket, "data");
+    await Bun.sleep(5);
+    const arrived = new Promise(resolve =>
+      socket.once("data", () => {
+        ((size = 0), setTimeout(() => resolve(size), 1));
+        (client.write(Buffer.alloc(4e5)), Bun.sleepSync(25));
+      }),
+    );
+    (client.write(Buffer.alloc(1e5)), Bun.sleepSync(25));
+    console.log((await arrived) < 3e4 ? "timeout first" : "input first");
+  },
+  async datagrams() {
+    const socket = createSocket("udp4").on("message", () => note("message"));
+    await once(socket.bind(0, hostname), "listening");
+    await Bun.sleep(1);
+    const timer = new Promise(new Function("f", "/* bun:jsc */ setTimeout(f, 1)"));
+    peer(
+      "const s = await Bun.udpSocket({}); for (let n = 0; n < 100; n++) s.send('a', " +
+        socket.address().port +
+        ", '127.0.0.1')",
+    );
+    (await timer, note("timeout"), await Bun.sleep(20), flush());
+  },
+  async files() {
+    writeFileSync("file", Buffer.alloc(1e6));
+    async function read(n) {
+      await new Promise(setImmediate);
+      for await (const _ of Bun.file("file").stream()) note(n);
+    }
+    // After a slow read, the next ones go to threads for a while.
+    for (let n = 0; n < 20 && log.length !== 2; n++)
+      ((log.length = 0), await Bun.sleep(100 * n), await Promise.all([1, 2].map(read)));
+    flush();
+  },
+};
+await CASES[name]();
+process.exit();

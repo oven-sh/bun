@@ -15,8 +15,8 @@
 #include "JSSign.h"
 #include "JSVerify.h"
 #include "KeyObject.h"
-#include "OpenSSLUtilities.h"
 #include "ZigGlobalObject.h"
+#include <openssl/bytestring.h>
 #include <openssl/ecdh.h>
 
 namespace Bun::StaticTier::Natives::KeyObjects {
@@ -41,6 +41,15 @@ static Buffer bytesOf(const BIGNUM* number, size_t leastSize = 0)
 static size_t sizeOfCoordinate(const EC_GROUP* group) { return (EC_GROUP_get_degree(group) + 7) / 8; }
 
 // Keys
+
+// As PKCS #8 or SPKI.
+static std::optional<Buffer> marshal(const EVP_PKEY* key, bool isPrivate)
+{
+    bssl::ScopedCBB der;
+    if (!key || !CBB_init(der.get(), 0) || !(isPrivate ? EVP_marshal_private_key : EVP_marshal_public_key)(der.get(), key))
+        return std::nullopt;
+    return Buffer(std::span(CBB_data(der.get()), CBB_len(der.get())));
+}
 
 static RefPtr<KeyObjectData> parse(std::span<const uint8_t> sealed)
 {
@@ -86,7 +95,7 @@ static Value describe(RefPtr<KeyObjectData> data, bool isPrivate, bool isChecked
 {
     auto& key = data->asymmetricKey;
     auto type = nameOfType(key.id());
-    auto der = type.isNull() ? std::nullopt : WebCore::marshalEVPKey(key.get(), !isPrivate);
+    auto der = type.isNull() ? std::nullopt : marshal(key.get(), isPrivate);
     if (!der)
         return {};
     auto sealed = SealedKeys::seal(der->span(), isPrivate);

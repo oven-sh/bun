@@ -1,10 +1,63 @@
 // Waiting for descriptors and for threads. It goes on working when the engine takes over the event loop.
 
-const [READABLE, WRITABLE, FAILED, HUNG_UP] = [1, 4, 8, 16];
+const [READABLE, WRITABLE, FAILED, HUNG_UP, POLLRDHUP] = [1, 4, 8, 16, 0x2000];
+const EPOLLONESHOT = 2 ** 30;
 const watches = [];
 
 /** Of the watch that was served last. A new one goes on from there, or a chain of them would keep a round from ending. */
 let [lastRound, lastTurns] = [0, 0];
+/** How many watches wait for their task, and whether a timeout waits for those. Each then takes all the turns of a round. */
+let [arrivals, areLate] = [0, false];
+/** While the engine leads: the descriptors that have had events since the poll of this turn, or have begun to wait. */
+const recent = [];
+/** There may be no poll for a long time. */
+const MAX_RECENT = 1024;
+function noteRecent(watch) {
+  if (!watch.isOfThread && $prelude.engineLeads() && recent.length < MAX_RECENT) recent.push(watch.fd);
+}
+/** Whether the batch may have more, and whether the poll of this turn has only gone on with an old one. */
+let [hasLeftovers, isPollStale] = [false, false];
+/** Unlike the arrivals, those need a poll for each read. */
+function othersHaveMore() {
+  if (recent.length === MAX_RECENT) return true;
+  while (recent.length) {
+    const watch = watches[recent.pop()];
+    if (watch && !watch.isOfThread && $sys.socketEvents(watch.fd, watch.events)) return true;
+  }
+  return false;
+}
+$prelude.hooks.urgeArrivals = () => (areLate = arrivals > 0) && !isPollStale && !isBatchFull() && !othersHaveMore();
+
+// A turn of Bun has an event of each descriptor that is ready, with up to eleven reads of 512 KB. So have those of a server's clients.
+// With less, more of their requests would be half done at a time. Other descriptors have smaller events, which is fairer and saves memory.
+// Only a timeout could tell. So before one fires, each descriptor gets the rest of its share: what Bun's event would have been, and no more.
+
+/** When the loop has last looked for input, in milliseconds. */
+let lastLook = 0;
+const [READ_SIZE, READ_SIZE_OF_BUN] = [65536, 524288];
+/** Of a share. The small ones stand for Bun's first read, and the others have its size. */
+const [SMALL_READS, MAX_READS] = [8, 18];
+/** After such a read, uSockets reads again, up to so many times. */
+const [NEARLY_WHOLE, MAX_REPEATS] = [READ_SIZE_OF_BUN - 24 * 1024, 10];
+/** Enough to keep a client from counting as idle. It has the end of a record of TLS. */
+const SIGN_OF_LIFE = 20 * 1024;
+/** With so many events, uSockets reads each socket once. The other is the size of "batch" in StaticLoop.cpp. */
+const [BUSY_BATCH, FULL_BATCH] = [25, 256];
+const isBatchFull = () => $sys.sizeOfBatch() === FULL_BATCH;
+/** While timeouts wait for what has arrived: a time by which they were due. Otherwise zero. */
+let dueBy = 0;
+/** Changes with each round, and each event that belongs to a share. If a watch comes again before that, all have had theirs. */
+let progress = 0;
+/** Whether a share has yet to end, of a watch in this batch. */
+let owesMore = false;
+/** Such an event comes again with the next poll. */
+let leftOutAfter = 0;
+$prelude.hooks.hasLeftOutAfter = time => leftOutAfter === time;
+let nextWatch;
+/** Changes when a busy descriptor has another event. That would be the next turn in Bun, while a round has several. */
+let pass = 0;
+/** See afterWholeTurn. */
+let [firstPass, awaitsSignal, turnTask] = [0, false];
 
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
@@ -14,17 +67,40 @@ class Watch {
   context = $sys.context();
   round = lastRound;
   turns = lastTurns;
+  /** It counts its first events from here. Otherwise the connections of a burst would make room for more of their kind. */
+  pass = -64;
   /** Whether the callback may get input that has gone meanwhile, which saves a call of the kernel. */
   takesStaleInput = false;
   /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
   isOfThread = false;
   /** Those that wait for their task. */
   #arrived = 0;
-  /** Whether a timeout waits for that task, which then takes all the turns of its round. */
-  #isLate = false;
+  /** When it has had its last two events, and a time at which it had none at all. */
+  #servedAt = 0;
+  #servedBefore = 0;
+  #newAt = 0;
+  /** The "dueBy" of its latest share, and how many events that has had. */
+  #shareOf = 0;
+  #shared = 0;
+  /** The large reads of a share may take as long as it has gone without any. So a stream that is served in each turn gets none. */
+  #largeUntil = 0;
+  /** Whether the next read has Bun's size. */
+  #readsMuch = false;
+  /** The "progress" at its latest event. */
+  progress = -1;
+  /** How many reads have not filled the room since one has, up to two. */
+  #shortReads = 2;
+  /** Only for a socket, since the requests for a pipe's answers may not be counted. */
+  #sendsWhenFilled = -1;
+  /** Of a client: when its last event with a large read has ended, or -1 during one. */
+  #endOfLarge = 0;
   constructor(fd, callback) {
     this.fd = fd;
     this.callback = callback;
+    this.isOfClient = $sys.isAccepted(fd);
+  }
+  get events() {
+    return this.#events;
   }
   #change(events, isHeld) {
     const difference = (events && isHeld ? 1 : 0) - (this.#events && this.#isHeld ? 1 : 0);
@@ -39,22 +115,105 @@ class Watch {
     if (error && events) return error;
     while (watches.length <= this.fd) watches.push(undefined);
     watches[this.fd] = events ? this : undefined;
+    if (events) noteRecent(this);
     return (this.#change(events, this.#isHeld), 0);
+  }
+  /** For a descriptor that has just been made. */
+  noteNew() {
+    return ((this.#newAt = $prelude.clock(1)), this);
+  }
+  /** Bun reads at the end of this callback, without a poll. So that comes before timeouts, unless they are waiting already. */
+  noteEagerRead() {
+    if (!$prelude.timeoutsWait()) this.#newAt = 0;
+  }
+  /** Returns bytes, which are empty at the end, or an errno. */
+  read(isSocket) {
+    if (this.isOfClient) return this.#readClient();
+    const queued = this.#readsMuch ? Math.min($sys.queuedInput(this.fd), READ_SIZE_OF_BUN) : 0;
+    const result = queued > READ_SIZE ? readMuch(this.fd, queued, isSocket) : $sys.readSome(this.fd, isSocket);
+    const isFull = typeof result !== "number" && result.length >= READ_SIZE;
+    if (isFull && isSocket) this.#sendsWhenFilled = sends;
+    return (this.noteRead(isFull), result);
+  }
+  #readClient() {
+    $prelude.beforeInput();
+    // In Bun, that timeout comes before any more input. It may finish the requests of the last event.
+    if (this.#endOfLarge > 0 && $prelude.hasTimeoutBy(this.#endOfLarge)) return readMuch(this.fd, SIGN_OF_LIFE, true);
+    const result = $sys.readClient(this.fd);
+    if (typeof result !== "number" && result.length > SIGN_OF_LIFE) this.#endOfLarge = -1;
+    return result;
+  }
+  noteRead(mayHaveMore) {
+    if (mayHaveMore) owesMore = true;
+    [this.#readsMuch, this.#shortReads] = [false, mayHaveMore ? 0 : this.#shortReads ? 2 : 1];
+  }
+  /** Whether the event of a client goes on after a read of that size, which so many have come before. */
+  readsAgain(size, count) {
+    return size >= NEARLY_WHOLE && this.isOfClient && count < MAX_REPEATS && $sys.sizeOfBatch() < BUSY_BATCH;
+  }
+  /** The kernel has kept it until it had input. Otherwise all of a burst would be accepted before any is answered. */
+  static readAccepted(fd) {
+    const watch = watches[fd];
+    if (watch && watch.#events & READABLE && $sys.socketHasData(fd)) (watch.deliver(READABLE), $prelude.runJobs());
+  }
+  deliver(events) {
+    [this.#servedBefore, this.#servedAt] = [this.#servedAt, lastLook];
+    ($sys.setContext(this.context), this.callback(events));
+    if (this.#endOfLarge < 0) this.#endOfLarge = $prelude.clock(1);
+  }
+  /** Whether the events belong to its share for timeouts that were due by that time. */
+  takesForShare(time, events) {
+    if (this.#newAt >= time && !this.isOfThread) return false;
+    if (this.#shareOf !== time)
+      (this.#beginShare(), ([this.#shareOf, this.#shared] = [time, +(this.#servedAt >= time)]));
+    return (!this.#shared || this.#goesOn(this.#shared, events)) && (this.#shared++, true);
+  }
+  #beginShare() {
+    this.#largeUntil = 2 * lastLook - this.#servedBefore;
+  }
+  #goesOn(count, events) {
+    // That thread does not wait for the loop.
+    if (this.isOfThread && count < MAX_TURNS) return true;
+    const hasEnded = () => !!(events & (FAILED | HUNG_UP) || $sys.socketEvents(this.fd, POLLRDHUP));
+    // The end of the input and that of the descriptor are events of their own here.
+    if (this.#shortReads && !this.#mayWaitForRoom()) return count < MAX_READS + 2 && hasEnded();
+    if (count < SMALL_READS) return true;
+    const hasTime = $prelude.clock(1) < this.#largeUntil;
+    return (this.#readsMuch = hasTime && count < MAX_READS && $sys.sizeOfBatch() < BUSY_BATCH);
+  }
+  /** One short read after a full one may only mean that the peer does. Once something has been sent, more input may be a new answer. */
+  #mayWaitForRoom() {
+    return this.#shortReads < 2 && this.#sendsWhenFilled === sends;
   }
   callInTask(events) {
     if (this.#arrived) this.turns = Infinity;
-    else $prelude.afterPoll(Watch.#call, this);
-    [this.#arrived, this.#isLate] = [events, !!this.round];
+    else ($prelude.afterPoll(Watch.#call, this), arrivals++);
+    [this.#arrived, areLate] = [events, areLate || !!this.round];
   }
   static #call(watch) {
     let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
-    watch.#arrived = 0;
-    for (let left = watch.#isLate ? MAX_TURNS : 0; events; left--) {
-      ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(events));
-      if (!left) return;
+    const isLate = areLate;
+    watch.#beginShare();
+    [watch.#arrived, areLate] = [0, --arrivals > 0 && areLate];
+    for (let isSlow = false, count = 1; events; count++) {
+      watch.deliver(events);
+      if (!isLate || !watch.#isSource || !watch.#events || !watch.#goesOn(count, 0)) return;
+      // Without the jobs, the input that has piled up becomes one chunk, as in Bun.
+      if (isSlow && events === READABLE && watch.#eventsByNow(POLLRDHUP) === READABLE) continue;
+      const start = $prelude.clock(1);
       $prelude.runJobs();
-      events = watch.#events && !(hasSent && $prelude.hasImmediates()) && $sys.socketEvents(watch.fd, watch.#events);
+      isSlow = $prelude.clock(1) > start + SLOW_JOBS;
+      events = watch.#eventsByNow(0);
     }
+  }
+  #eventsByNow(others) {
+    return !this.#events || (hasSent && $prelude.hasImmediates())
+      ? 0
+      : $sys.socketEvents(this.fd, this.#events | others);
+  }
+  /** It is called right after the current event, whether or not it has input. */
+  goNext() {
+    nextWatch = this;
   }
   /** Whether a top-level await waits for it, even if it is not held. */
   expect(isSource) {
@@ -69,22 +228,46 @@ class Watch {
     return (isHeld === this.#isHeld || this.#change(this.#events, isHeld), this);
   }
 }
+function readMuch(fd, size, isSocket) {
+  const room = Buffer.allocUnsafeSlow(size);
+  const count = $sys.readInput(fd, room, size, -1, isSocket);
+  return count < 0 ? count : count < size ? Buffer.from(room.subarray(0, count)) : room;
+}
 /** Enough to empty the pipe of a child and to see its end. Descriptors take turns, so the others have had as many. */
 const MAX_TURNS = 6;
+/** In milliseconds. If the program takes that long for a chunk, joining the next ones is worth the copy. */
+const SLOW_JOBS = 0.05;
 /** The answer to what a turn has sent over a socket comes after its immediates. */
 let hasSent = false;
-const noteSent = () => void (hasSent = true);
+let sends = 0;
+const noteSent = () => void ([hasSent, sends] = [true, (sends + 1) | 0]);
 /** A watch whose "turns" are infinite has ended this round, but for the rest of the batch. */
 let endedRound = -1;
+function serveNext() {
+  const watch = nextWatch;
+  ((nextWatch = undefined), $prelude.runJobs());
+  if (watches[watch.fd] === watch) ($sys.setContext(watch.context), watch.callback(READABLE));
+}
 function serve(event, round) {
-  if (!(event >= 0)) return;
+  if (!(hasLeftovers = event >= 0)) return;
   const watch = watches[Math.floor(event / 65536)];
   if (!watch) return true;
+  if (round !== lastRound) progress = (progress + 1) | 0;
   [watch.turns, watch.round] = [round && round === watch.round && watch !== jobWatch ? watch.turns + 1 : 1, round];
   [lastRound, lastTurns] = [round, watch.turns];
-  if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(event % 65536);
-  else ($prelude.shedLoad(), $sys.setContext(watch.context), watch.callback(event % 65536));
+  if (watch.pass < 0) watch.pass++;
+  else if (turnTask && watch !== jobWatch) watch.pass = watch.pass === pass ? ++pass : pass;
+  noteRecent(watch);
+  const events = event % 65536;
+  if (watch.isOfThread && $prelude.engineLeads()) watch.callInTask(events);
+  else if (!dueBy) watch.deliver(events);
+  else if (watch.takesForShare(dueBy, events)) ((progress = (progress + 1) | 0), watch.deliver(events));
+  // The one would not come again, and the other only makes tasks.
+  else if (watch.events & EPOLLONESHOT || watch === jobWatch) watch.deliver(events);
+  else leftOutAfter = dueBy;
+  if (nextWatch) serveNext();
   if (round && watch.turns === Infinity) endedRound = round;
+  if (round && dueBy) return watch.progress !== progress && ((watch.progress = progress), true);
   return watch.turns < MAX_TURNS || round === endedRound;
 }
 const polling = {
@@ -97,26 +280,39 @@ const polling = {
 $prelude.hooks.pollBatch = () => serve($sys.nextEvent(0, true));
 let isPollDue = false;
 $prelude.hooks.beforePoll = () => void ([isPollDue, polling.round] = [true, 0]);
-$prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch) => {
-  polling.hasImmediates = !!hasImmediates;
+$prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) => {
+  [polling.hasImmediates, dueBy] = [!!hasImmediates, timeoutsDueBy];
+  lastLook = $prelude.clock(1);
+  if (dueBy && round) {
+    let event = $sys.nextEvent(0, true);
+    if (event < 0 && (owesMore || isBatchFull()))
+      [owesMore, polling.round, event] = [false, round, $sys.nextEvent(0, false)];
+    if (event >= 0) return serve(event, round);
+  }
+  if (!round && !onlyOfBatch) for (isPollStale = hasLeftovers; recent.length;) recent.pop();
   if (!round) [hasSent, isPollDue, polling.round] = [hasSent && !!onlyOfBatch, false, 0];
   else if (round !== polling.round) {
     const event = $sys.nextEvent(0, true);
     if (event >= 0) return serve(event, round);
     isPollDue ? (isPollDue = false) : (polling.round = round);
+  } else if (arrivals) {
+    // Another batch may only make the burst larger, so that more connections end than their pool keeps.
+    const event = $sys.nextEvent(0, true);
+    if (event >= 0 || !othersHaveMore()) return serve(event, round);
   }
   onlyOfBatch ||= (hasSent && hasImmediates) || round === endedRound;
   const event = $sys.nextEvent(timeout, onlyOfBatch);
+  if (timeout) lastLook = $prelude.clock(1);
   if (!onlyOfBatch && !(round && event >= 0)) polling.count = (polling.count + 1) | 0;
   return serve(event, round);
 });
 
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
-const withFile = callback => number => callback($sys.takeFile(number));
+const withFile = callback => number => callback($sys.takeFile(number)[1]);
 /** Returns whether any had finished. */
 function takeJobs(isOfPoll) {
-  const [before, sheddings] = [jobs.size, $prelude.shedLoad()];
+  const before = jobs.size;
   try {
     // The signal may come after its job has been taken.
     for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
@@ -125,16 +321,14 @@ function takeJobs(isOfPoll) {
       ($sys.setContext(context), isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]));
       (jobs.delete(done[0]), $prelude.hold(-1));
       peek?.(done[1]);
-      if ($prelude.shedLoad() === sheddings) continue;
-      // The other results stay outside the heap until the program has dealt with these.
-      ((jobWatch.turns = Infinity), $sys.setJobSignal());
-      break;
     }
   } catch (error) {
     // No signal would come for the rest.
     throw ($prelude.soon(takeJobs), error);
   }
-  return ($sys.setContext(undefined), jobs.size < before);
+  $sys.setContext(undefined);
+  if (awaitsSignal) ($prelude.afterPoll(endWholeTurn), (awaitsSignal = false));
+  return jobs.size < before;
 }
 $prelude.hooks.takeJobs = takeJobs;
 $prelude.hooks.someJobHas = (test, most) => {
@@ -146,17 +340,47 @@ $prelude.hooks.someJobHas = (test, most) => {
   });
   return found;
 };
+function watchJobs() {
+  const fd = $sys.jobSignal();
+  const watch = new Watch(fd, takeJobs).inBackground();
+  return fd >= 0 && !watch.want(READABLE) && (((jobWatch = watch).context = undefined), true);
+}
+/**
+ * Calls back after what is one turn in Bun: an event of each descriptor that is ready, and the results of the threads.
+ * The task gets how many such turns it has been. Only one may wait. Returns whether it will.
+ */
+function afterWholeTurn(task) {
+  if (!jobWatch && !watchJobs()) return false;
+  [firstPass, awaitsSignal, turnTask] = [++pass, true, task];
+  return ($sys.setJobSignal(), true);
+}
+function endWholeTurn() {
+  const task = turnTask;
+  ((turnTask = undefined), task(Math.min(pass - firstPass + 1, MAX_TURNS + 2)));
+}
+/** Returns its id, unless it has failed. */
+function addJob(callback, args) {
+  if (!jobWatch && !watchJobs()) return void $prelude.soon(callback, -24);
+  jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
+  return ($prelude.hold(1), jobCount);
+}
 /** As in "inThread(result => {}, $sys.sync, fd)". The function must not touch a Handles. */
 function inThread(callback, native, ...args) {
-  if (!jobWatch) {
-    const fd = $sys.jobSignal();
-    const watch = new Watch(fd, takeJobs).inBackground();
-    if (fd < 0 || watch.want(READABLE)) return $prelude.soon(callback, -24);
-    (jobWatch = watch).context = undefined;
-  }
-  jobs.set(++jobCount, { callback, args, context: $sys.context(), peek: undefined });
-  $prelude.hold(1);
-  $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
+  if (addJob(callback, args)) $sys.startJob(jobCount, native, ...$prelude.elementsOf(args));
+}
+/** The same for a call on a file. If its reply comes soon, this returns that and does not call back. See awaitOrAdd in StaticLoop.cpp. */
+function awaitFileJob(callback, place, name, { file, other, a, b, c, d }) {
+  const id = addJob(callback, [name, file, other]);
+  const reply = id && $sys.awaitJob(place, id, $sys.fileJob, name, file, other, a, b, c, d);
+  if (reply) (jobs.delete(id), $prelude.hold(-1));
+  return reply;
+}
+const countOfJobs = () => jobs.size;
+/** The test gets the list of each one's arguments. */
+function someJob(test) {
+  let found = false;
+  if (jobs.size) jobs.forEach(({ args }) => void (found ||= test(args)));
+  return found;
 }
 /** The function gets the result as soon as it is taken, and so must not run any code of the program. */
 function peekAtLatestJob(f) {
@@ -164,4 +388,18 @@ function peekAtLatestJob(f) {
   if (job) job.peek = f;
 }
 
-module.exports = { READABLE, WRITABLE, FAILED, HUNG_UP, Watch, inThread, peekAtLatestJob, noteSent, polling };
+module.exports = {
+  READABLE,
+  WRITABLE,
+  FAILED,
+  HUNG_UP,
+  Watch,
+  afterWholeTurn,
+  inThread,
+  awaitFileJob,
+  peekAtLatestJob,
+  countOfJobs,
+  someJob,
+  noteSent,
+  polling,
+};

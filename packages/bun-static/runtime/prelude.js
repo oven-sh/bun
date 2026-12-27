@@ -11,6 +11,7 @@
 // "use inline": always inlined. "use list": in parts, it is not compiled once more for each small count of arguments.
 // "use rare": never inlined. "use dense": the length of a sparse array is that of its dense part. "use sparse": it is the whole one,
 // and `$at`, `$present` and stores reach the rest. Without either, reading the length makes the array dense.
+// "use room": as in the program, a list that the heap has no room for throws.
 // Each use of a rest parameter may be another list.
 // A method of a collection whose first parameter is named `f` checks that it is callable.
 
@@ -204,6 +205,7 @@ const POSITIONS = {
   splice: [0, 1],
   toSpliced: [0, 1],
   with: [0],
+  flat: [0],
   fill: [1, 2],
   copyWithin: [0, 1, 2],
   indexOf: [1],
@@ -682,6 +684,7 @@ const isDynamicArray = list => __open && $isDynamic(list) && $is(list, "array");
 /** Whether the runtime can copy from the one to the other, which is new or regular. */
 const areDynamic = (out, list) => isDynamicArray(out) && $isDynamic(list);
 function append(out, source) {
+  "use room";
   if (typeof source === "string") needList(out.length + source.length);
   if ($isSparse(source)) SPARSE.limit(source);
   if ($is(source, "indexed") && !$isSparse(out))
@@ -692,6 +695,7 @@ function append(out, source) {
     // A match takes far more than its text.
     if (!__open && !$is(source, "host") && source instanceof MatchSteps) needRoomForNext(out.length);
     if (!$is(source, "indexed") && typeof source !== "string" && !$isSparse(out)) needList(out.length + 1);
+    if (!$is(source, "indexed") && !$isSparse(out)) $reserve(out, out.length + 1);
     $push(out, item);
   }
   return out;
@@ -750,15 +754,18 @@ class Taker {
 }
 const take = source => new Taker(iterate(source));
 function takesTail(out, list, from) {
+  "use room";
   "use rare";
   $reserve(out, list.length - from);
   return $c_array_append(out, list, from, list.length);
 }
 function tail(list, from) {
+  "use room";
   if ($isSparse(list)) SPARSE.limit(list);
   const out = [];
   if (!__open && $is(list, "array") && list.length - from > 12 && takesTail(out, list, from)) return out;
-  if (__open && $is(list, "indexed") && areDynamic(out, list)) $c_dyn_append(out, list, from, list.length, 0);
+  if (__open && $is(list, "indexed") && areDynamic(out, list))
+    ($reserve(out, $max(list.length - from, 0)), $c_dyn_append(out, list, from, list.length, 0));
   else for (let i = from; i < list.length; i++) $push(out, $at(list, i));
   return out;
 }
@@ -775,11 +782,10 @@ function arrayLength(n, message = "Array length must be a positive integer of sa
   return n >>> 0;
 }
 function filled(count, value) {
+  "use room";
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
-  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
-  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
@@ -880,10 +886,10 @@ const SPARSE = {
   },
 };
 function copyRange(out, list, from, to) {
+  "use room";
   if ($isSparse(list) || $isSparse(out)) return SPARSE.copy(out, list, from, to);
-  if (to - from > HUGE) needRoomForList(to - from);
-  if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to > from) $reserve(out, out.length + to - from);
+  if (__open && $is(list, "indexed") && areDynamic(out, list)) return ($c_dyn_append(out, list, from, to, 1), out);
   if (to - from > 8 && $c_array_append(out, list, from, to)) return out;
   for (let i = from; i < to; i++) $present(list, i) ? $push(out, $at(list, i)) : appendHole(out);
   return out;
@@ -897,15 +903,10 @@ function insertAt(list, at, items) {
   append(list, items);
   $rotate(list, at, length);
 }
-function reserveOrThrow(list, count) {
-  "use inline";
-  $c_allow_refusal(1);
-  $reserve(list, count);
-  if (!$c_allow_refusal(0)) throwTooLong();
-}
 const isLess = order => (typeof order === "boolean" ? !order : +order < 0);
 /** The list only changes once all comparisons are done, since one may throw or look at it. */
 function sortList(list, compare) {
+  "use room";
   "use sparse";
   const length = list.length;
   if (length < 2) return list;
@@ -914,7 +915,7 @@ function sortList(list, compare) {
   if ($is(list, "typed") && length > 2 ** 28 && compare !== undefined) return sortLongView(list, compare);
   const from = [];
   const isSparse = $isSparse(list);
-  if (!isSparse) length > HUGE / 8 ? reserveOrThrow(from, length) : $reserve(from, length);
+  if (!isSparse) $reserve(from, length);
   let absent = 0;
   let holes = 0;
   for (let i = 0; i < length; i++) {
@@ -982,6 +983,7 @@ function orderOfTexts(list) {
 
 /** It may leave more elements behind the sorted ones. */
 function mergeSort(list, compare, gallops) {
+  "use room";
   const count = list.length;
   // The start and the power of each run that waits.
   const waiting = [];
@@ -989,7 +991,7 @@ function mergeSort(list, compare, gallops) {
   for (let start = 0, end = 0; start < count;) {
     const next = end < count ? sortRun(list, compare, end, count) : count;
     if (!end && next === count) return;
-    if (!end && count > HUGE / 16) reserveOrThrow(list, 2 * count);
+    if (!end && count > HUGE / 16) $reserve(list, 2 * count);
     // The left run of a merge trades places with these, so nothing gets a second owner.
     if (!end) for (let i = 0; i < count; i++) $push(list, $at(list, 0));
     const power =
@@ -1091,11 +1093,12 @@ function findBits(list, item, from, step) {
 const local = (x, wanted) => ($is(x, "host") && wanted && isArray(x) ? arrayFrom(x) : x);
 const spreadable = local;
 function flattenInto(out, list, depth) {
+  "use room";
   "use sparse";
   stopIfLate();
-  for (let i = 0; i < list.length; i++) {
-    if (!$present(list, i)) continue;
-    const item = spreadable($at(list, i), depth > 0);
+  for (let i = 0, n = list.length; i < n; i++) {
+    if (!$has(list, i)) continue;
+    const item = spreadable($item(list, i), depth > 0);
     depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : (needList(out.length + 1), $push(out, item));
   }
   return out;
@@ -1107,6 +1110,7 @@ function concatItem(out, item) {
   addListOrItem(out, item);
 }
 function addListOrItem(out, item) {
+  "use room";
   "use sparse";
   "use inline";
   if (__inParts && $is(item, "array") && !$isSparse(item) && !$isSparse(out)) needList(out.length + item.length);
@@ -1129,6 +1133,7 @@ function checkFrom(name, source, f) {
 }
 const withReceiver = (f, self) => f && ((item, i) => $call(f, self, item, i));
 function arrayFrom(source, f) {
+  "use room";
   "use visible";
   if (f !== undefined) $callable(f);
   if (__open && isProxy(source)) return listOnly(listFrom($any(Array), $any(source), $any(f), undefined));
@@ -1163,6 +1168,7 @@ function arrayFrom(source, f) {
   return out;
 }
 __native(Array, function (...items) {
+  "use room";
   "use factory";
   const length = items[0];
   if (items.length !== 1 || typeof length !== "number") return items;
@@ -1365,6 +1371,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
 }
 implement(Array.prototype, {
   push(...items) {
+    "use room";
     "use sparse";
     if (!$is(this, "indexed")) {
       if (!$is(this, "object") && typeof this !== "string") return ($nonnull(this), items.length);
@@ -1445,6 +1452,7 @@ implement(Array.prototype, {
     return out;
   },
   map(f, self) {
+    "use room";
     const out = [];
     if ($isSparse(this)) return SPARSE.map(out, this, f, self);
     $reserve(out, this.length);
@@ -1455,6 +1463,7 @@ implement(Array.prototype, {
     return out;
   },
   filter(f, self) {
+    "use room";
     "use sparse";
     const out = [];
     for (let i = 0, n = this.length; i < n; i++) {
@@ -1468,6 +1477,7 @@ implement(Array.prototype, {
     return flattenInto([], this, depth === undefined ? 1 : indexOf(depth));
   },
   flatMap(f, self) {
+    "use room";
     "use sparse";
     const out = [];
     for (let i = 0, n = this.length; i < n; i++) {
@@ -1488,6 +1498,7 @@ implement(Array.prototype, {
     return ($put(out, n < 0 ? n + out.length : n, value), out);
   },
   toSpliced(start, count, ...items) {
+    "use room";
     const [first, wanted] = [indexOf(start), indexOf(count)];
     const out = [];
     if ($isSparse(this))
@@ -1683,6 +1694,12 @@ function unlink(table, buckets, i) {
   table[at] = $at(table, buckets + 2 * i + 1);
   table[buckets + 2 * i] = -1;
 }
+function fitLists(map) {
+  "use shared";
+  "use rare";
+  $shrink(map.$$keys, map.$$size);
+  if (map.$$values) $shrink(map.$$values, map.$$size);
+}
 const tableMethods = {
   $$rehash() {
     "use shared";
@@ -1717,6 +1734,7 @@ const tableMethods = {
     this.$$removed += $max(keys.length - size, 0);
     $truncate(keys, size);
     if (this.$$values) $truncate(this.$$values, size);
+    if (buckets < before) fitLists(this);
     this.$$serials = serials;
     this.$$oldest = 0;
     this.$$table = table;
@@ -1866,15 +1884,18 @@ for (const proto of [Map.prototype, Set.prototype]) {
       this.$$size = (this.$$size - 1) & 536870911;
       $clear(this.$$keys, i);
       if (this.$$values) $clear(this.$$values, i);
+      if (this.$$buckets > 8 * this.$$size + 16) this.$$rehash();
       return true;
     },
     clear() {
+      const wasLong = this.$$buckets > 16;
       this.$$removed += this.$$keys.length;
       this.$$size = this.$$buckets = this.$$oldest = 0;
       this.$$table = NO_TABLE;
       this.$$serials = NO_SERIALS;
       $truncate(this.$$keys, 0);
       if (this.$$values) $truncate(this.$$values, 0);
+      if (wasLong) fitLists(this);
     },
     forEach(f, self) {
       for (const steps = new EntrySteps(this, "values"); steps.$$step();)
@@ -1963,9 +1984,21 @@ function slotsOfTable(o, isMap) {
 
 // Objects and functions
 
+/** See packKeys in bridge.h. */
+function unpackNames(packed) {
+  "use dense";
+  const [out, count] = [[], numberOnly(packed.length)];
+  for (let i = 0, index = 0; i < count; i++) {
+    const key = packed[i];
+    if (typeof key !== "number") $push(out, `${key}`);
+    else if (key >= 0) pushText(out, `${(index = key)}`);
+    else for (let n = key; n < 0; n++) pushText(out, `${++index}`);
+  }
+  return out;
+}
 function keysOf(o, inherited) {
   "use dense";
-  if ($is(o, "remote")) return arrayFrom(engine(inherited ? "enumerate" : "keys", o), key => `${key}`);
+  if ($is(o, "remote")) return unpackNames(engine(inherited ? "enumerate" : "keys", o));
   const out = [];
   if (typeof o === "string") for (let i = 0; i < o.length; i++) pushText(out, `${i}`);
   else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && pushText(out, `${i}`);
@@ -2630,12 +2663,21 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
     if ($isSparse(x)) SPARSE.limit(x);
     const n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x);
-    if (__inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names) {
+    const mayBeRows = __inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names;
+    if (__inParts && mayBeRows && n <= 2 ** 16) {
       const text = engine("textOfRows", x);
       if (typeof text === "string") return $c_text_add(at, text);
     }
     const first = (at = $c_text_unit(at, 91));
-    for (let i = 0; i < n; i++) {
+    let i = 0;
+    // All of a long text would be in both heaps.
+    if (__inParts && mayBeRows && n > 2 ** 16)
+      for (; i < n && at < TOO_LONG; i += 2 ** 13) {
+        const text = engine("textOfRows", x, i, $min(i + 2 ** 13, n));
+        if (typeof text !== "string") break;
+        at = $c_text_add(i ? $c_text_unit(at, 44) : at, text);
+      }
+    for (; i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
       const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
       if (!replacer && typeof given === "number") at = $c_text_number(at, given);
@@ -2778,13 +2820,10 @@ const INTERNAL = {};
 const newPromise = () => new Promise(INTERNAL);
 /** Whether a promise knows those that wait for it. In parts, its reactions tell. */
 const HAS_LEADS = !__inParts && __mentions.leads;
-/** Where slots have no types, a pending promise keeps it in that of its value. */
-const firstLead = promise => (__open ? promise.$$value : promise.$$lead);
 /** One that the engine waits for leads to itself. The last lead of one that the loader watches is `leadMark`. */
 function noteLead(promise, next) {
   if (promise.$$state !== PENDING) return;
-  if (firstLead(promise) !== undefined) addLead(promise, next);
-  else if (__open) promise.$$value = next;
+  if (promise.$$lead !== undefined) addLead(promise, next);
   else promise.$$lead = next;
 }
 let leadMark;
@@ -2794,7 +2833,7 @@ function addLead(promise, next) {
 }
 function hasLeadMark(promise) {
   const others = promise.$$leads;
-  return !!leadMark && (others ? others[others.length - 1] : firstLead(promise)) === leadMark;
+  return !!leadMark && (others ? others[others.length - 1] : promise.$$lead) === leadMark;
 }
 const watchLeads = promise => void (hasLeadMark(promise) || noteLead(promise, (leadMark ??= newPromise())));
 function findLeads(first) {
@@ -2802,7 +2841,7 @@ function findLeads(first) {
   for (let at = 0, promise = first; promise; promise = found[at++]) {
     if (promise.$$state !== PENDING) continue;
     const others = promise.$$leads;
-    for (let n = 0, next = firstLead(promise); next !== undefined; next = others?.[n++]) {
+    for (let n = 0, next = promise.$$lead; next !== undefined; next = others?.[n++]) {
       const lead = next === promise ? first : next;
       if (lead !== leadMark && !seen.has(lead)) (seen.add(lead), $push(found, lead));
     }
@@ -2830,11 +2869,14 @@ function swapContext(context) {
   const outer = currentContext();
   return (enterContext(context), outer);
 }
+function forgetLeads(promise) {
+  if (HAS_LEADS) promise.$$lead = undefined;
+  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
+}
+/** For a closed program. See open/reactions.js for the others. */
 function settle(promise, state) {
   promise.$$state = state;
-  if (HAS_LEADS && !__open) promise.$$lead = undefined;
-  if (HAS_LEADS && promise.$$leads) promise.$$leads = undefined;
-  noteContext(promise);
+  forgetLeads(promise);
   const first = promise.$$first;
   if (first === undefined) return;
   promise.$$first = undefined;
@@ -2843,17 +2885,19 @@ function settle(promise, state) {
 }
 function subscribe(promise, reaction) {
   // Only the engine has subscribed so far.
-  if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
+  if (promise.$$handled === 1 && promise.$$state === REJECTED) handleCopy(promise);
   else if (typeof promise.$$handled === "number" && promise.$$handled > 1) engine("handle", promise.$$handled);
   promise.$$handled = true;
   if (promise.$$state !== PENDING) {
     if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
     $push(jobs, reaction);
   } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else $push((promise.$$others ??= []), reaction);
+  else {
+    $push((promise.$$others ??= []), reaction);
+    if (promise.$$copyId) $c_host_note_reaction(promise.$$copyId | 0);
+  }
 }
-const rejectionOf = promise => promise.$$reason;
-const setRejection = (promise, reason) => void (promise.$$reason = reason);
+const rejectionOf = promise => (__open ? promise.$$value : promise.$$reason);
 const noteRejection = () => {};
 const noteNativeRejection = () => {};
 /** A timeout of node:vm passes the handlers of the prelude too. */
@@ -2864,10 +2908,10 @@ function passTimeout(reason) {
 function rejectPromise(promise, reason) {
   if (__open) passTimeout(reason);
   if (__open) noteRejection(promise, reason);
-  setRejection(promise, reason);
+  else promise.$$reason = reason;
   if (!promise.$$handled) $push(rejections, promise);
   if (__open && __mentions.unhandled && __mentions.context) keepRejectionContext(promise);
-  settle(promise, REJECTED);
+  __open ? settleRejected(promise, reason) : settle(promise, REJECTED);
 }
 function resolvePromise(promise, value) {
   if (value instanceof Promise) {
@@ -3010,7 +3054,9 @@ class Promise {
     this.$$state = PENDING;
     this.$$handled = false;
     this.$$reason = this.$$first = this.$$others = undefined;
-    if (HAS_LEADS && !__open) this.$$lead = this.$$leads = undefined;
+    if (HAS_LEADS) this.$$lead = this.$$leads = undefined;
+    if (!__open) this.$$copyId = undefined;
+    if (!__open && __mentions.lateHandlers) this.$$isOnlyListed = false;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }
@@ -3079,7 +3125,17 @@ class Promise {
     );
   }
   static race(items) {
-    return gather(this, items, follow, () => {});
+    if (objectOnly(this) !== Promise) $unsupported("extending Promise");
+    const first = newPromise();
+    try {
+      for (const item of items) {
+        const promise = toPromise(item);
+        subscribe(promise, () => void (first.$$state === PENDING && follow(first, promise)));
+      }
+    } catch (error) {
+      rejectPromise(first, error);
+    }
+    return first;
   }
   static try(f, ...args) {
     if (objectOnly(this) !== Promise) $unsupported("extending Promise");
@@ -3093,21 +3149,30 @@ class Promise {
     return $unsupported("this member of Promise");
   }
 }
+function countSettled(gathering, finish) {
+  const { all, promises } = gathering;
+  gathering.arrived = (gathering.arrived + 1) | 0;
+  if (all.$$state === PENDING && gathering.arrived === promises.length) finish(all, promises);
+}
 /** `each` may settle the result early. Otherwise `finish` gets all of the promises. */
 function gather(C, items, each, finish) {
   if (objectOnly(C) !== Promise) $unsupported("extending Promise");
   const all = newPromise();
   const promises = [];
-  let arrived = 0;
+  // A reaction captures no more than this and its promise. Those that are fulfilled already share theirs.
+  const gathering = { all, promises, arrived: 0 };
+  const arrive = () => countSettled(gathering, finish);
   try {
     for (const item of items) {
       const promise = toPromise(item);
       $push(promises, promise);
-      if (HAS_LEADS && each !== follow) noteLead(promise, all);
-      subscribe(promise, () => {
-        if (all.$$state === PENDING) each(all, promise);
-        if (all.$$state === PENDING && ++arrived === promises.length) finish(all, promises);
-      });
+      if (HAS_LEADS) noteLead(promise, all);
+      if (promise.$$state === FULFILLED) subscribe(promise, arrive);
+      else
+        subscribe(promise, () => {
+          if (gathering.all.$$state === PENDING) each(gathering.all, promise);
+          countSettled(gathering, finish);
+        });
     }
   } catch (error) {
     rejectPromise(all, error);
@@ -3218,6 +3283,7 @@ function iterateAsync(source) {
   const other = source[Symbol.iterator];
   if (typeof other !== "function") throwTypeError("iterable should have an iterator symbol");
   const iterator = iteratorResult($call(other, source));
+  if (__open && __mentions.entersContext) return new LiftedSteps(iterator, iterator.next);
   return unbound(lifted(iterator, iterator.next));
 }
 /** Its methods need no receiver. If a loop passed it to a "next" that may be the engine's, inference would take it for exposed. */

@@ -47,6 +47,11 @@ function isWatched(more = "") {
 
 const flagOf = x => (typeof x === "boolean" ? x : typeof x === "number" ? Math.abs(x) >= 1 : undefined);
 const isWeb = url => url?.protocol === "http:" || url?.protocol === "https:";
+function addressIn(text) {
+  const url = parseURL(text);
+  if (url === "") throw new RangeError("Out of memory");
+  return url;
+}
 function tlsFrom(options = {}, pool = undefined) {
   const given = $optionsIn(options);
   const {
@@ -131,10 +136,10 @@ class Call {
     if ($isObject(init)) this.#init = $optionsIn(init);
     if (isRequest) this.request = pristineState(input);
     let text = this.request ? this.request.url : isRequest ? undefined : `${input}`;
-    this.url = text && parseURL(text);
+    this.url = text && addressIn(text);
     if (!this.url && !this.request && $isObject(input) && !(input instanceof String)) {
       const { url } = (this.#input = $optionsIn(input));
-      this.url = url !== undefined && parseURL((text = `${url}`));
+      this.url = url !== undefined && addressIn((text = `${url}`));
     }
     if (!this.url) throw invalidURL(text === "" ? "fetch() URL must not be a blank string." : "fetch() URL is invalid");
     if (this.url.href.includes("#")) this.url.dropHash();

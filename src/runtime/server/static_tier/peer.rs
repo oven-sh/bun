@@ -45,8 +45,11 @@ impl WebSocketHandler for PeerHandler {
                 }
                 corked(Event::Open, &[])
             }
-            // It would have no room in the static heap.
-            SocketEvent::Message(bytes, _) if bytes.len() >= 1 << 29 => return socket.close(),
+            SocketEvent::Message(bytes, _)
+                if bytes.len() > bun_jsc::event_loop::Bun__StaticTier__mostLength() =>
+            {
+                return socket.close();
+            }
             SocketEvent::Message(text, Opcode::Text) => corked(Event::Message, &[Lent::utf8(text)]),
             SocketEvent::Message(bytes, _) => corked(Event::Message, &[Lent::bytes(bytes)]),
             SocketEvent::Drain => corked(Event::Writable, &[]),

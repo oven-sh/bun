@@ -30,7 +30,7 @@ function $describeExport(module, key) {
   const flags =
     $isObject(module) && $prelude.isNative(module) && !$prelude.isHost(module) ? $prelude.flagsOf(module, key) : 0;
   if (flags < 0) return;
-  if (!(flags & ACCESSOR)) return Object.getOwnPropertyDescriptor(module, key);
+  if (!(flags & ACCESSOR)) return Object.getOwnPropertyDescriptor(module, key, "as it is held");
   const [get, set] = [() => module[key], value => void (module[key] = value)];
   return { get, set, enumerable: !(flags & UNLISTED), configurable: true };
 }

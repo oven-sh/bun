@@ -92,13 +92,17 @@ KEPT_VARIABLES
 static f64 sys_until_rest(f64 now) {
   review_reads_if_due();
   f64 delay = until_rest(now);
-  if (UNLIKELY(page_sleep) && delay) delay = std::min(delay, go_on_dozing(now));
-  if (LIKELY(!refilled_pages)) return delay;
-  // These do not wait for a rest.
-  f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
-  return left < 0 ? (stop_refilling(), delay) : std::min(delay, left + 1);
+  return UNLIKELY(page_sleep) && delay ? std::min(delay, go_on_dozing(now)) : delay;
 }
-static void sys_pause(void) { loop_turns++, check_sparing(), pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewAdmission(), shed_load(); }
+// Whether a WeakRef has shown its target in this turn. See targets.h.
+NO_ROOT B has_shown_targets;
+OUTLINE void end_showings_if_idle(void);
+static void sys_pause(void) {
+  // The engine may call in the middle of its own turn.
+  if (UNLIKELY(has_shown_targets) && !is_connected()) end_showings_if_idle();
+  loop_turns++, check_sparing(), pause_between_jobs(allowance * 5 / 16), Natives::Loop::reviewTurn();
+}
+static void sys_before_input(void) { Natives::Loop::beforeInput(); }
 // The library then collects for itself, to find what it can release.
 static void sys_begin_rest(void) { if (is_resting = true; program.sleeps) note_recent_cells(); }
 static void sys_rest(void) {

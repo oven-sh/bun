@@ -11,6 +11,7 @@ import {
   bits,
   choose,
   constant,
+  declared,
   eq,
   ge,
   gt,
@@ -67,8 +68,15 @@ export const shaped = (rep: Rep, word: (kind: Kind, n: number) => Node) =>
   STRUCTS.has(rep) ? tuple(STRUCTS.get(rep)!.map((w, n) => word(KINDS[w.rep] ?? "i", n))) : word(KINDS[rep] ?? "i", 0);
 export const zero = (rep: Rep) => shaped(rep, kind => constant(kind, 0));
 export const local = (name: string, rep: Rep) => shaped(rep, (kind, n) => variable(`${name}.${n}`, kind));
-export const numberedLocal = (id: number, rep: Rep) =>
-  STRUCTS.has(rep) ? local(`v${id}`, rep) : node("variable", KINDS[rep] ?? "i", undefined, id);
+/** For a value of the program. Unlike the emitter's own integers, those of the program are never addresses. */
+export function numberedLocal(id: number, rep: Rep) {
+  const contentOf = (rep: Rep) => (/^(N|N32|B|[iu]\d+)$/.test(rep) ? "N" : "V");
+  const word = ({ rep }: { rep: Rep }, n: number) =>
+    declared(variable(`v${id}.${n}${contentOf(rep)}`, KINDS[rep] ?? "i"), contentOf(rep));
+  if (STRUCTS.has(rep)) return tuple(STRUCTS.get(rep)!.map(word));
+  const isNumber = rep === "i64" || rep === "N" || rep === "B";
+  return declared(node("variable", KINDS[rep] ?? "i", undefined, 2 * id + +isNumber), isNumber ? "N" : "V");
+}
 
 /** Places with different heaps or representations never overlap, except within "bytes". One without a heap may overlap any. */
 export interface Place {

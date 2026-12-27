@@ -540,17 +540,23 @@ impl All {
     /// Lets a static program take what has arrived for it before a timeout of this heap fires, as it does before its own.
     #[cold]
     #[inline(never)]
-    fn next_behind_static_arrivals(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
-        if Bun__StaticTier__takeArrivals() {
+    fn next_behind_static_arrivals(
+        &self,
+        drain: &mut Drain,
+        deadline: Timespec,
+    ) -> Option<*mut EventLoopTimer> {
+        if Bun__StaticTier__takeArrivals(deadline.ns(), drain.now.add_ms(1).ns()) {
             put_static_tasks_first()?;
         }
-        self.next(drain)
+        self.next::<true>(drain)
     }
 
     /// Pop the next due timer.
     #[inline(always)]
-    fn next(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
-        self.fire_static_timeouts(drain)?;
+    fn next<const IS_STATIC: bool>(&self, drain: &mut Drain) -> Option<*mut EventLoopTimer> {
+        if IS_STATIC {
+            self.fire_static_timeouts(drain)?;
+        }
         // SAFETY: peek returns a live heap node
         let first = unsafe { &*self.timers.peek()? };
         let started = *drain.started.get_or_insert_with(|| {
@@ -575,13 +581,14 @@ impl All {
         if epoch.wrapping_sub(first.epoch.get()) < epoch.wrapping_sub(drain.epoch) {
             return None;
         }
-        if Bun__StaticTier__hasArrivals()
+        if IS_STATIC
+            && Bun__StaticTier__hasArrivals(deadline.ns())
             && matches!(
                 first.tag,
                 EventLoopTimerTag::TimeoutObject | EventLoopTimerTag::AbortSignalTimeout
             )
         {
-            return self.next_behind_static_arrivals(drain);
+            return self.next_behind_static_arrivals(drain, deadline);
         }
         if !drain.is_past_delay && first.tag != EventLoopTimerTag::UvTimer {
             if self.is_delayed(first, &started) && !first.is_due_when_idle.get() {
@@ -593,7 +600,7 @@ impl All {
         self.timers.delete_min()
     }
 
-    pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
+    pub(crate) fn drain_timers<const IS_STATIC: bool>(&self, vm: &VirtualMachine) {
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
@@ -605,7 +612,7 @@ impl All {
             is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
-        while let Some(t) = self.next(&mut drain) {
+        while let Some(t) = self.next::<IS_STATIC>(&mut drain) {
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
             if fold_timer(vm, fired).is_err() {
@@ -738,8 +745,8 @@ unsafe extern "C" {
     safe fn Bun__StaticTier__expectTimeouts(has_failed: bool);
     safe fn Bun__StaticTier__firstTimeout() -> Option<core::num::NonZeroU64>;
     safe fn Bun__StaticTier__fireTimeouts(spare_ns: u64) -> bool;
-    safe fn Bun__StaticTier__hasArrivals() -> bool;
-    safe fn Bun__StaticTier__takeArrivals() -> bool;
+    safe fn Bun__StaticTier__hasArrivals(due_ns: u64) -> bool;
+    safe fn Bun__StaticTier__takeArrivals(due_ns: u64, until_ns: u64) -> bool;
     safe fn Bun__StaticTier__putTasksFirst(waiting: usize, has_failed: bool) -> bool;
     safe fn Bun__StaticTier__runImmediates(
         is_first: bool,
@@ -801,6 +808,23 @@ extern "C" fn Bun__StaticTier__queueImmediates(ends_turn: bool) {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__runJobs() {
     VirtualMachine::get().drain_microtasks();
+}
+
+/// Whether a checkpoint may have more to run than ticks and jobs.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__hasDeferredWork() -> bool {
+    let vm = VirtualMachine::get();
+    !vm.event_loop().deferred_tasks.is_empty() || vm.uws_loop().has_quic()
+}
+
+/// What is left of a checkpoint that has nothing to run.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__passCheckpoint() {
+    let vm = VirtualMachine::get();
+    vm.jsc_vm().release_weak_refs();
+    if vm.event_loop().deferred_tasks.is_empty() {
+        vm.event_loop().deferred_tasks.run();
+    }
 }
 
 #[unsafe(no_mangle)]

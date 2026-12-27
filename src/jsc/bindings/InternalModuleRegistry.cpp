@@ -423,6 +423,19 @@ extern "C" void Bun__showLoadedModulesToStaticTier(JSGlobalObject* globalObject)
     }
 }
 
+// See NETWORK_SYMBOLS in packages/bun-static/runtime/engine.js.
+extern "C" EncodedJSValue Bun__networkSymbolForStaticTier(JSGlobalObject* globalObject, const String& name)
+{
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    using enum InternalModuleRegistry::Field;
+    JSValue module = DeclaredModuleLoad::requireAsTextWould(defaultGlobalObject(globalObject), name == "kDestroyOnRead"_s ? InternalNetSymbols : InternalHttp);
+    RETURN_IF_EXCEPTION(scope, {});
+    JSValue symbol = module.isObject() && !name.isEmpty() ? asObject(module)->get(globalObject, Identifier::fromString(vm, name)) : jsUndefined();
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(symbol.isSymbol() ? symbol : jsUndefined());
+}
+
 JSValue InternalModuleRegistry::requireId(JSGlobalObject* globalObject, VM& vm, Field id)
 {
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -506,6 +519,20 @@ JSValue DeclaredModuleLoad::requireNamedAtRunTime(Zig::GlobalObject* globalObjec
 JSValue DeclaredModuleLoad::requireForCommandLine(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
 {
     return requireField(globalObject, field);
+}
+
+// Where the text of a module may run, the compiler expects it to load any other, so nothing has to be declared. Elsewhere this returns undefined.
+JSValue DeclaredModuleLoad::requireAsTextWould(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field field)
+{
+    bool hasCompiledCode = globalObject->vm().hasCompiledCode();
+    if (hasCompiledCode && JSC::AOT::rejectsLibrarySource(globalObject))
+        return jsUndefined();
+    if (JSC::isFeatureRemoved(Bun::Feature::RuntimeTranspiler) && !(hasCompiledCode && JSC::AOT::hasBuiltinModule(globalObject, field)))
+        return jsUndefined();
+    JSValue module = requireField(globalObject, field);
+    if (module && hasCompiledCode)
+        JSC::AOT::willExposeBuiltinModuleToNativeCode(globalObject, field);
+    return module;
 }
 
 #include "InternalModuleRegistry+createInternalModuleById.h"

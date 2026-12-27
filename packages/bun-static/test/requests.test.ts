@@ -108,6 +108,9 @@ const PROGRAMS: Record<string, Files> = {
     "node_modules/tool/index.js": `import defer * as inner from "./inner.js"; export const use = () => inner.a;`,
     "node_modules/tool/inner.js": `console.log("inner"); export const a = 2;`,
   },
+  "a deferred import of Bun is a namespace": {
+    "main.mjs": `console.log((await import.defer("bun")).default === Bun, (await import("bun")) === Bun);`,
+  },
   "only a package defers an import": {
     "main.mjs": `import { use } from "tool"; console.log("main"); console.log(use());`,
     "node_modules/tool/index.js": `import defer * as inner from "./inner.js"; export const use = () => inner.a;`,

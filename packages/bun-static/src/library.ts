@@ -15,7 +15,7 @@ export const PRELUDE = files(
   "prelude library regexp protocol host bigint node loop process files crypto text url collections",
 );
 export const OPEN_PRELUDE = files(
-  "objects library arrays generators traces iterators patterns proxies json weak host node events",
+  "objects library reactions arrays generators traces iterators patterns proxies json weak host node events",
   "open/",
 );
 
@@ -24,6 +24,9 @@ const PACKAGES = "abort-controller|node-fetch|isomorphic-fetch|@vercel/fetch|ver
 export const isProvided = (name: string) => isBuiltin(name) || PACKAGES.split("|").includes(name);
 /** The build cannot see what that code spells, and it seldom sets one. So only loops and recursions check, where that costs next to nothing. */
 export const LIMITS_FROM_DISK = "/* Disk code may set a time limit. */";
+/** Or gives their class another name. A table of all built-ins does not count. */
+export const MAKES_WEAK_REFERENCES =
+  /\b(new|extends) (\w+\.)?(WeakRef|FinalizationRegistry)\d*\b| [=?] (\w+\.)?(WeakRef|FinalizationRegistry)([;,]| [:?|])|: (WeakRef|FinalizationRegistry);/;
 export const NAMES_VM = /["'\x60](node:)?vm["'\x60]|\.runIn(New|This)Context\(/;
 /** A loader that is given something other than a literal, or is passed on. */
 export const COMPUTES_MODULES =
@@ -176,6 +179,12 @@ export const TWINS: Record<string, string[]> = {
     "Writable.WritableState",
   ],
 };
+/** These are twins only so that other code sees what the program changes. */
+const TWINS_FOR_OTHER_CODE: Record<string, string[]> = {
+  "node/querystring": [""],
+  "node/stream.promises": [""],
+  "node/url": ["", "Url", "Url.prototype"],
+};
 export const SUPPORT = ownFile("../runtime/modules.cjs");
 const errorNames = ERROR_CODES.flatMap(([code, , , ...others]) => [
   code,
@@ -243,8 +252,12 @@ export function withCompiledModules(source: string, readsDisk = false) {
   // Other code may change the engine's versions.
   if (readsDisk || NAMES_VM.test(source) || /(?<![\w$])(eval\b|Function\((?!"return this"))/.test(source))
     for (const name of all)
-      if (name.startsWith("node/"))
-        code += `__annotations.own("${name.replace("/", ":").replace(".", "/")}", ${load(name)});\n`;
+      if (name.startsWith("node/")) {
+        const id = name.replace("/", ":").replace(".", "/");
+        code += `__annotations.own("${id}", ${load(name)});\n`;
+        for (const path of TWINS_FOR_OTHER_CODE[name] ?? [])
+          code += `__annotations.twin(${load(name)}${path && "."}${path}, "${id}", "${path}");\n`;
+      }
   // The program's top level may have variables with these names.
   const globals = [...new Set(code.match(/(?<![\w.$"])\w+/g))].filter(
     name => Object.hasOwn(globalThis, name) && !/^(undefined|NaN|Infinity|self|on\w+)$/.test(name),

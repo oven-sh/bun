@@ -3,7 +3,8 @@
 
 // What `$state` says, as in dynamic.h.
 const [FIXED_LENGTH, IRREGULAR, CLOSED, EXOTIC, BUILTIN] = [1, 8, 16, 32, 64];
-const [WITH_UNLISTED, WITH_NAMES, WITH_SYMBOLS] = [1, 2, 4];
+/** With the last one, an index may be a number. */
+const [WITH_UNLISTED, WITH_NAMES, WITH_SYMBOLS, WITH_NUMBERS] = [1, 2, 4, 8];
 /** The engine has to hear of a change to it: a built-in, or a class that has a twin there. */
 const isWatched = o => ($state(o) & BUILTIN) !== 0;
 const isBuiltin = o => isWatched(o) && !$hasOwn(objectOnly(o), "$$twinIn") && !isOnlySealed(o);
@@ -137,7 +138,9 @@ function changePrototype(o, proto) {
   keepKind(o, proto);
   if (__inParts && ($hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied")) && !$hasOwn(o, "$$firstPrototype"))
     o.$$firstPrototype = $prototypeOf(o);
-  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored")) tellEngine("reparent", o, proto);
+  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored") && !$hasOwn(o, "$$pair"))
+    tellEngine("reparent", o, proto);
+  else if (isWatched(o)) reparentVersion(o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -183,10 +186,19 @@ function describe(subject, name) {
     return found && completed(toDescriptor(found));
   }
   if (flags < 0) return;
+  if (hasMarks && isExport(o, key, flags)) {
+    const own = describeExport(o, key, settledExport(o, key, flags));
+    if (own) return own;
+  }
   const [enumerable, configurable] = [!(flags & UNLISTED), !(flags & PERMANENT)];
   return flags & ACCESSOR
     ? { get: value[0], set: value[1], enumerable, configurable }
     : { value, writable: !(flags & READ_ONLY), enumerable, configurable };
+}
+const settledExport = (o, key, flags) => flags;
+function describeExport(o, key, flags) {
+  "use shared";
+  return exportOf(objectOnly(o), propertyKey(key), !!(flags & ACCESSOR));
 }
 const isAccessor = d => $hasOwn(d, "get") || $hasOwn(d, "set");
 const isData = d => $hasOwn(d, "value") || $hasOwn(d, "writable");
@@ -256,6 +268,10 @@ function defineOwn(o, key, d) {
       return "Attempting to define numeric property on array with non-writable length property.";
     if ($state(o) & CLOSED) return CLOSED_TEXT;
   } else if (old & PERMANENT) {
+    if (hasMarks && isExport(o, key, old)) {
+      const own = describeExport(o, key, old);
+      if (own) return refusedExport(d, own.value);
+    }
     const refusal = old & ACCESSOR ? refusedChange(old, d, undefined, was[0], was[1]) : refusedChange(old, d, was);
     if (refusal) return refusal;
   }
@@ -266,8 +282,10 @@ function defineOwn(o, key, d) {
   if (isWatched(o) && !(old >= 0 && $hasOwn(d, "value") && d.value === was && !$hasOwn(o, "$$ownProperties")))
     changeBuiltin(o, key, d, wasAccessor ? undefined : was);
   if (isLent(o, key)) return "";
-  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o))
+  if (isWatched(o) && (wasAccessor || $hasOwn(d, "get")) && isBuiltin(o)) {
     keepFirstGetter(o, key, wasAccessor && was[0]);
+    if (key === "self" && !wasAccessor) o.$$keepsSelfSetter = was === o;
+  }
   const flags =
     flagFrom(d.enumerable, old, UNLISTED) |
     flagFrom(d.configurable, old, PERMANENT) |
@@ -301,9 +319,9 @@ function keepFirstGetter(o, key, get) {
   if (!$hasOwn(o, "$$firstGetters")) o.$$firstGetters = $create(null);
   o.$$firstGetters[key] ??= get || false;
 }
-/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter. */
+/** Whether the program has defined the getter of a built-in. Bun's "self" would keep its setter, until it gets a value. */
 const hasGivenGetter = (o, key) =>
-  key !== "self" &&
+  !(key === "self" && $hasOwn(o, "$$keepsSelfSetter") && o.$$keepsSelfSetter) &&
   $hasOwn(o, "$$firstGetters") &&
   key in o.$$firstGetters &&
   o.$$firstGetters[key] !== $c_dyn_own(o, key)[0];
@@ -373,6 +391,7 @@ function deleteProperty(o, key) {
   return !hasLastIndex(o, key) && $c_dyn_remove(o, key);
 }
 /** The engine's has an accessor there too, at least until that is used. */
+const reparentVersion = (o, proto) => {};
 const isLazyMember = getter => !engineLeads && getter.$$isLazy;
 function needRoomForIndices(o) {
   "use shared";
@@ -383,10 +402,28 @@ function needRoomForIndices(o) {
   for (let i = 0; i < o.length; i++) if ($present(o, i)) count++;
   needRoomToGrow(48 * count);
 }
+/** See packKeys in bridge.h. */
+function remoteKeys(o, mode) {
+  "use shared";
+  const packed = objectOnly(engine("keysOf", o, mode & ~WITH_NUMBERS));
+  const [out, count] = [[], lengthOfList(packed)];
+  if (count > 2 ** 27) throw newStackOverflow();
+  for (let i = 0, index = 0; i < count; i++) {
+    const key = packed[i];
+    if (typeof key !== "number") {
+      $push(out, key);
+      continue;
+    }
+    if (-key > 4096 + out.length) (needRoomToCopy(-key, true), $reserve(out, (out.length - key + count - i) | 0));
+    for (const end = key < 0 ? index - key : (index = key) + 1; index < end; index++)
+      (needRoomForNext(out.length), $push(out, mode & WITH_NUMBERS ? index : `${index}`));
+  }
+  return out;
+}
 function listKeys(subject, mode) {
   "use shared";
   const o = toObject(subject);
-  if (isRemote(o)) return listOf(engine("keysOf", o, mode));
+  if (isRemote(o)) return remoteKeys(o, mode);
   if (!isExotic(o)) {
     if (mode & WITH_UNLISTED && (__mentions.listsHidden || __mentions.showsHidden)) ownStack(o);
     if ($is(o, "indexed") && mode & WITH_NAMES && o.length > HUGE / 8) needRoomForIndices(o);
@@ -454,7 +491,8 @@ const HOOKS = [
   },
   (o, key) => void (deleteProperty(toObject(o), key) || throwPermanent()),
   propertyKey,
-  (isNew, f) => (isNew ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly()),
+  (what, f) =>
+    what === 2 ? throwTooLong() : what ? throwAbout("\0 is not a constructor" + QUOTES_CALLER, f) : throwReadOnly(),
   instanceOf,
   target => {
     const f = engineLeads ? (foreignBehind(target) ?? target) : target;
@@ -551,9 +589,10 @@ function copyExcept(to, source, except) {
   if (!source) return;
   if (isLongAndFull(source) && !mayNameElement(except)) return copyByIndex(to, source, true);
   const from = toObject(source);
-  keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS)) {
+  keys: for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS | WITH_NUMBERS)) {
     if (except)
-      for (const other of except) if ((typeof other === "string" ? other : propertyKey(other)) === key) continue keys;
+      for (const other of except)
+        if ((typeof other === "string" ? other : propertyKey(other)) === spelled(key)) continue keys;
     if (isStillOwn(from, key)) $define(to, key, from[key]);
   }
 }
@@ -580,6 +619,7 @@ function copyByIndex(to, from, defines) {
     if (defines) $define(to, i, from[i]);
     else if (typeof from === "string" || isStillOwn(objectOnly(from), i)) to[i] = from[i];
 }
+const spelled = key => (typeof key === "number" ? `${key}` : key);
 function keysToCopy(o, mode, isList) {
   const keys = listOnly(listKeys(o, isProxy(o) ? mode | WITH_UNLISTED : mode));
   if ($is(o, "indexed") || isExotic(o)) needRoomToCopy(keys.length, isList);
@@ -639,7 +679,7 @@ function keysOf(subject, inherited) {
   const o = toObject(subject);
   if (inherited && $state(o) & (EXOTIC | BUILTIN)) {
     if (lastShrunkHost && $is(o, "host") && o.$$id === lastShrunkHost) lastShrunkHost = 0;
-    if (isRemote(o)) return listOf(engine("keysOf", o, 0));
+    if (isRemote(o)) return remoteKeys(o, 0);
     if (isExotic(o))
       return typeof subject === "string" ? keysOf(withListedCharacters(o.$$target), true) : keysOfProxy(o);
   }
@@ -803,9 +843,17 @@ function entriesOf(subject, withKeys) {
   "use shared";
   const known = $c_dyn_entries(subject, +withKeys);
   if (known) return known;
-  const [o, out] = [toObject(subject), []];
-  for (const key of keysToCopy(o, WITH_NAMES, true))
-    if (isStillOwn(o, key)) (needRoomForNext(out.length), $push(out, withKeys ? [key, o[key]] : o[key]));
+  // Its keys would be in both heaps.
+  if (!withKeys && $is(subject, "host")) return listOf(engine("valuesOf", subject));
+  const o = toObject(subject);
+  // Each takes the place of a key.
+  const out = keysToCopy(o, withKeys ? WITH_NAMES : WITH_NAMES | WITH_NUMBERS, true);
+  let count = 0;
+  for (let i = 0; i < out.length; i++) {
+    const key = out[i];
+    if (isStillOwn(o, key)) (needRoomForNext(count), (out[count++] = withKeys ? [key, o[key]] : o[key]));
+  }
+  if (count < out.length) out.length = count;
   return out;
 }
 __native(Object, function (x) {
@@ -832,7 +880,7 @@ implement(Object, {
         continue;
       }
       const from = toObject(source);
-      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS, $is(to, "indexed")))
+      for (const key of keysToCopy(from, WITH_NAMES | WITH_SYMBOLS | WITH_NUMBERS, $is(to, "indexed")))
         if (isStillOwn(from, key)) to[key] = from[key];
     }
     return to;

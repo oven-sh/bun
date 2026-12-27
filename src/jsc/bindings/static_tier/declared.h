@@ -5,7 +5,7 @@
 // Its shape lists them as accessors that throw, so code that does not know of packing can neither read nor write them.
 // What a literal makes has only a DECOY in place of the Body.
 
-// A type is these bits, as MAY of src/parts/facts.ts. With the number of a struct, as in a header, no other object has it.
+// A type is these bits, as MAY of src/parts/facts.ts. With the number of a struct, as in a header but without the bias, no other object has it.
 enum { TYPE_INT = 1 << 5, TYPE_FRACTION = 1 << 6, TYPE_STRING = 1 << 7, TYPE_SYMBOL = 1 << 8, TYPE_BIGINT = 1 << 9, TYPE_OBJECT = 1 << 10, TYPE_FUNCTION = 1 << 11 };
 // "rule" is the text of its annotation. The key of a private one is not that in the shape. A rare one has no size, and its offset is in a cell.
 struct Field { Key key; u32 header, type; R rule; u16 offset; u8 size, is_read_only; };
@@ -13,7 +13,7 @@ struct Field { Key key; u32 header, type; R rule; u16 offset; u8 size, is_read_o
 // "plain" is the shape of an ordinary object with the keys that it lists, unless one of those is private.
 // One that is guessed refuses nothing, but is unpacked. See packing.h.
 struct Declaration { R shape, plain, rule; u32 header, name; u16 size; u8 count, values, halves, start, rare, is_guessed; Field fields[]; };
-INLINE const Declaration& declaration_for(P o) { return *(Declaration*)R_P(((R*)R_P(parts.declarations))[struct_bits(o) >> STRUCT_SHIFT]); }
+INLINE const Declaration& declaration_for(P o) { return *(Declaration*)R_P(((R*)R_P(parts.declarations) - STRUCT_BIAS)[struct_bits(o) >> STRUCT_SHIFT]); }
 INLINE B is_guessed(P o) { return is_packed(o) && declaration_for(o).is_guessed; }
 INLINE std::span<const Field> fields_of(P o) { return is_packed(o) ? std::span(declaration_for(o).fields, declaration_for(o).count) : std::span<const Field>(); }
 
@@ -57,13 +57,13 @@ RARE void dissolve(P o) {
   observe_bits(observation(is_packed(o) ? declaration_for(o).name : SHAPE(b)->name).marks, WAS_BROKEN);
   own_slots(b), make_unique(b)->flags &= ~DECLARED;
   for (u32 n = 0; const Field& f : fields_of(o)) PROPERTIES(SHAPE(b))[n].flags &= ~ACCESSOR, SLOT(b, n++) = UNTYPED(V, o + f.offset);
-  HEADER(o) ^= struct_bits(o);
+  if (is_packed(o)) HEADER(o) ^= struct_bits(o);
 }
 
 INLINE u32 type_of_value(V v) {
   if (v < 16) return 1 << v;
   if (V_is_number(v)) return i64_V((i32)V_i64(v)) == v ? TYPE_INT : TYPE_FRACTION;
-  if (is_packed(V_P(v))) return TYPE_OBJECT | struct_bits(V_P(v));
+  if (is_packed(V_P(v))) return TYPE_OBJECT | (struct_bits(V_P(v)) - (STRUCT_BIAS << STRUCT_SHIFT));
   return is_text(v) ? TYPE_STRING : is_function(v) ? TYPE_FUNCTION : is_object(v) ? TYPE_OBJECT : SHORT_TAG(v) == SYMBOL_TAG ? TYPE_SYMBOL : TYPE_BIGINT;
 }
 INLINE B is_of_type(V v, u32 type) {
@@ -187,7 +187,7 @@ static B is_final_for(V proto, V declaration) {
   return part_final(proto, declaration), true;
 }
 // Of each declared class, its place in "structs", which gives the methods to code that only has a guess.
-static u16 structs_of_declared[MAX_DECLARED];
+static u16 structs_of_declared[STRUCT_BIAS + MAX_DECLARED];
 COUNTED(packed_instance, V declaration, V f, V target, V self) {
   const Declaration& d = *(Declaration*)declaration;
   if (target != f && !parts.observations) return helper(COMPLAIN, i64_V(WRONG_TARGET), 0, d.rule);

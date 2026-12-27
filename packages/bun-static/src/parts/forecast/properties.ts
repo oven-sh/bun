@@ -94,7 +94,7 @@ function byLearning(flow: Flow, i: IrInstr, key: string, prediction: Prediction)
     return { kinds: OF_OBJECT, learner: learningRoster(keys, `${flow.code.id} ${origin}`) };
 }
 
-const areInstances = (layouts: Layout[]) =>
+export const areInstances = (layouts: Layout[]) =>
   layouts.reduce((sum, { family, share }) => (family.keepsStruct ? sum + share : sum), 0) >= USUAL_SHARE;
 /** Where the objects are instances that inherit one method or getter. */
 function byMember(key: string, claims: number, layouts: Layout[], member?: Target): Partial<Facts> | undefined {

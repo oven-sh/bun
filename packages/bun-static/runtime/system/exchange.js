@@ -1,6 +1,6 @@
 // A request of fetch over HTTP/1.1, with its redirects. It follows src/http/lib.rs.
 
-const { joinOwned, nothing } = require("./interfaces");
+const { joinOwned, joinShort, nothing } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
 const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
@@ -151,6 +151,9 @@ class Link {
   dozer;
   /** How many sweeps there have been since the body was last read. */
   sweeps = 0;
+  hasTurn = false;
+  /** A WeakRef of the exchange, if Bun might have all of its body. */
+  laggard;
   /** When its request or its rest ends, and when the timer looks at that. Most requests leave the timer as it is. */
   #until = Infinity;
   #alarm = Infinity;
@@ -189,8 +192,8 @@ class Link {
   }
   rest(pool, lifetime) {
     if (this.socket.isClosed || this.#deferred.length) return this.close();
-    [this.user, this.pool, this.sweeps] = [undefined, pool, 0];
-    this.socket.expect(false);
+    [this.user, this.pool, this.sweeps, this.laggard] = [undefined, pool, 0, undefined];
+    (this.socket.expect(false), offerTurn(this));
     this.allow(lifetime);
     if (pool.idle.push(this) <= pool.size) return;
     const alike = pool.idle.filter(link => link.isUnix === this.isUnix);
@@ -206,7 +209,7 @@ class Link {
     return (this.#leave(), this.socket.expect(true), this);
   }
   close(resets) {
-    (this.#leave(), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
+    (this.#leave(), offerTurn(this), clearTimeout(this.#timer), links.delete(this), this.socket.close(resets));
     if (!links.size) sweeper = clearTimeout(sweeper);
   }
 }
@@ -332,13 +335,58 @@ function sweep() {
   const neglected = [...links].filter(link => link.missed || link.user?.isNeglected);
   const start = $prelude.clock(1);
   if (neglected.map(link => ++link.sweeps).some(n => n > 1 && !(n & (n - 1)))) $prelude.collect();
+  // Bun may have read those to their ends, or collected their readers.
+  for (const link of neglected) if (link.sweeps > 2) offerTurn(link);
   const time = Math.max(SWEEP_TIME, 200 * ($prelude.clock(1) - start));
   sweeper = neglected.length ? inBackground(sweep, time) : undefined;
 }
 
-/** Those that have no response yet, and those that wait for their turn. */
+/** As in Bun, a request has a turn until its response, and then its link has one from a read of the body until the reader lets go. */
 let waiting = 0;
 const queued = [];
+function startQueued() {
+  while (queued.length && waiting < MAX_WAITING) queued.shift().hear("start");
+}
+function takeTurn(holder) {
+  if (holder && !holder.hasTurn) (waiting++, (holder.hasTurn = true));
+}
+/** If the program reads at once, no other starts. */
+function offerTurn(holder) {
+  if (!holder?.hasTurn) return;
+  (waiting--, (holder.hasTurn = false));
+  if (queued.length) $prelude.soon(startQueued);
+}
+const [LEAST_STALL, MAX_AHEAD] = [100, 2 ** 20];
+/**
+ * By chance, Bun gets some bodies of up to that size whole. So many more paused ones take no more memory than it does.
+ * Without a length it is fewer, since the others may be read ahead in vain.
+ */
+const [MAX_LAGGING, MAX_EXCUSED] = [2 ** 21, MAX_WAITING / 2];
+let [leastStall, queueTimer] = [LEAST_STALL];
+/** If the queue stands still, the readers that have the turns may be garbage. Or Bun, which pauses later, has all of their bodies. */
+function watchQueue(time = leastStall) {
+  if (queueTimer || !queued.length) return;
+  const first = queued[0];
+  queueTimer = inBackground(() => {
+    queueTimer = undefined;
+    if (![...links].some(link => link.hasTurn && link.missed)) return;
+    if (queued[0] !== first) return watchQueue();
+    const start = $prelude.clock(1);
+    $prelude.collect();
+    leastStall = Math.max(LEAST_STALL, 20 * ($prelude.clock(1) - start));
+    if (time < SWEEP_TIME) watchQueue(2 * Math.max(time, leastStall));
+    const laggards = [...links].filter(link => link.laggard && link.missed);
+    let excused = laggards.filter(link => !link.hasTurn).length;
+    // Bun would be done with their connections, and the program may open a file for each new one.
+    const most = $sys.hasFreeDescriptors(2 * MAX_EXCUSED) ? MAX_EXCUSED : 0;
+    for (const link of laggards) {
+      const exchange = link.hasTurn && link.laggard.deref();
+      if (!exchange) continue;
+      if (excused < (exchange.hasLength ? most : most / 4)) (excused++, offerTurn(link));
+      else exchange.readAhead();
+    }
+  }, time);
+}
 
 const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3, 4, 5, 6];
 /** The feed of the stream of a response. */
@@ -382,6 +430,7 @@ class Exchange {
   /** Of the body, as it was sent. */
   unread = [];
   unreadSize = 0;
+  maxUnread = MAX_UNREAD;
   received = 0;
   source;
   decoder;
@@ -409,6 +458,7 @@ class Exchange {
   isCutShort;
   hasBody;
   hasTurn;
+  isQueued;
   /** Whether the handshake calls a function of the program. */
   callsCheck;
   proxy;
@@ -525,13 +575,19 @@ class Exchange {
     return !this.isSent && !this.streams && !this.source && !this.callsCheck;
   }
   turn() {
-    if (waiting >= MAX_WAITING) return queued.push(this);
-    (waiting++, (this.hasTurn = true));
-    this.connect(true);
+    if (waiting < MAX_WAITING && !queued.length) return this.start();
+    // Those that have the turns may not keep the process alive.
+    (queued.push(this), (this.isQueued = true), $prelude.hold(1), watchQueue());
+  }
+  leaveQueue() {
+    if (this.isQueued) ((this.isQueued = false), $prelude.hold(-1));
+  }
+  start() {
+    (this.leaveQueue(), takeTurn(this), this.connect(true));
   }
   endTurn() {
     if (this.hasTurn) (waiting--, (this.hasTurn = false));
-    while (queued.length && waiting < MAX_WAITING) queued.shift().hear("turn");
+    (this.leaveQueue(), startQueued());
   }
   connect(mayReuse) {
     const [{ url, unix, proxies, pool }, { keepsAlive }] = [this.plan, this];
@@ -635,19 +691,14 @@ class Exchange {
     const { link, unreadSize } = this;
     let at = 0;
     while (at < bytes.length && this.stage !== DONE && this.link === link)
-      at =
-        this.stage <= HEAD
-          ? this.readHead(bytes, at)
-          : this.stage === DATA
-            ? this.readData(bytes, at)
-            : this.readUsualLine(bytes, at) || this.readLine(bytes, at);
+      at = this.stage <= HEAD ? this.readHead(bytes, at) : this.readBody(bytes, at);
     this.received += this.unreadSize - unreadSize;
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     if (this.source) this.deliver();
     // The body could not be decoded.
     if (this.failure && link.pool) link.close();
     if (this.upload && this.coding && this.unreadSize && !this.decoder) this.decodeFirstPiece();
-    if (this.link?.user && (this.unreadSize > MAX_UNREAD || (this.upload && this.decoder?.hasMore))) this.pause();
+    if (this.link?.user && (this.unreadSize > this.maxUnread || (this.upload && this.decoder?.hasMore))) this.pause();
   }
   /** Until the reader has caught up. The upload goes on meanwhile, since the program may finish that first. */
   pause() {
@@ -680,6 +731,21 @@ class Exchange {
     }
     [link.user, link.missed, this.token] = [undefined, [], $prelude.whenUnused(this.trace?.close ?? closerOf(link))];
     link.allow(0);
+    if (link.hasTurn) this.noteReader();
+  }
+  noteReader() {
+    const { link, left } = this;
+    takeTurn(link);
+    if (!link?.missed || 2 * waiting < MAX_WAITING) return;
+    if (left === Infinity || this.unreadSize + left <= MAX_LAGGING) link.laggard ??= new WeakRef(this);
+    watchQueue();
+  }
+  get hasLength() {
+    return !this.isChunked && this.left < Infinity;
+  }
+  readAhead() {
+    const least = this.unreadSize + (this.left < Infinity ? this.left : 0);
+    if (this.isPaused && this.link?.missed && least <= MAX_AHEAD) ((this.maxUnread = MAX_AHEAD), this.wake());
   }
   /** Whether nothing waits for the body. */
   get isNeglected() {
@@ -808,8 +874,9 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => this.hold(false);
+    this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
     this.source.onWaitForEnd = () => {
+      if (this.failure) this.endSoon();
       if (this.link?.dozer) this.wake();
       if (this.link?.user === this) this.hold(true);
     };
@@ -824,7 +891,7 @@ class Exchange {
         !!this.firstURL,
       ),
     );
-    this.endTurn();
+    if (this.stage !== DONE) offerTurn(this);
     if (status === 101 && this.streams) this.startUpload();
   }
   follow(status, location, isClean) {
@@ -850,32 +917,47 @@ class Exchange {
     this.release(isClean && isIdempotent(plan.method));
     this.connect(true);
   }
-  readData(bytes, at) {
-    const count = Math.min(this.left, bytes.length - at);
-    if (count < 256 && this.isChunked && at + count + 8 < bytes.length) return this.readShortChunks(bytes, at);
-    this.unread.push(count === bytes.length ? bytes : $sys.copyOfBytes(bytes, at, at + count));
-    this.unreadSize += count;
-    if (!(this.left -= count)) this.stage = this.isChunked ? END_OF_CHUNK : DONE;
-    return at + count;
-  }
-  /** The rest of a chunk, and those behind it that are whole and have a size of one or two digits. They are moved together. */
-  readShortChunks(bytes, from) {
+  /** The chunks of one read are moved together, over the lines between them, and become one piece. */
+  readBody(bytes, start) {
     const length = bytes.length | 0;
-    let at = (from + this.left) | 0,
-      end = at;
-    while (at + 6 < length && bytes[at] === 13 && bytes[at + 1] === 10) {
-      let size = digitOf(bytes[at + 2] | 0),
-        next = (at + 5) | 0;
-      if (bytes[at + 3] !== 13) ((size = (size << 4) | digitOf(bytes[at + 3] | 0)), (next = (at + 6) | 0));
-      if (size <= 0 || next + size > length || bytes[next - 2] !== 13 || bytes[next - 1] !== 10) break;
-      at = (next + size) | 0;
-      if (size > 8) bytes.copyWithin(end, next, at);
-      else for (let n = 0; n < size; n++) bytes[end + n] = bytes[next + n];
-      end = (end + size) | 0;
+    let at = start | 0,
+      from = 0,
+      end = 0;
+    try {
+      while (at < length && this.stage !== DONE) {
+        if (this.stage !== DATA) {
+          at = (this.readUsualLine(bytes, at) || this.readLine(bytes, at)) | 0;
+          continue;
+        }
+        const count = Math.min(this.left, length - at) | 0;
+        if (end) $sys.putRange(bytes, end, bytes, at, at + count);
+        else from = end = at;
+        ((at = (at + count) | 0), (end = (end + count) | 0));
+        if (!(this.left -= count)) this.stage = this.isChunked ? END_OF_CHUNK : DONE;
+        if (this.stage !== END_OF_CHUNK) break;
+        // Those behind it that are whole and have a size of one or two digits.
+        while (at + 6 < length && bytes[at] === 13 && bytes[at + 1] === 10) {
+          let size = digitOf(bytes[at + 2] | 0),
+            next = (at + 5) | 0;
+          if (bytes[at + 3] !== 13) ((size = (size << 4) | digitOf(bytes[at + 3] | 0)), (next = (at + 6) | 0));
+          if (size <= 0 || next + size > length || bytes[next - 2] !== 13 || bytes[next - 1] !== 10) break;
+          at = (next + size) | 0;
+          if (size > 8) bytes.copyWithin(end, next, at);
+          else for (let n = 0; n < size; n++) bytes[end + n] = bytes[next + n];
+          end = (end + size) | 0;
+        }
+      }
+      return at;
+    } finally {
+      // A reader also gets what has come before an invalid line.
+      if (end && !this.failure)
+        this.keep(end - from === length ? bytes : $sys.copyOfBytes(bytes, from, end), end - from);
     }
-    this.unread.push($sys.copyOfBytes(bytes, from, end));
-    this.unreadSize += end - from;
-    return ((this.left = 0), (this.stage = END_OF_CHUNK), at);
+  }
+  keep(piece, size) {
+    this.unread.push(piece);
+    this.unreadSize += size;
+    joinShort(this.unread);
   }
   /** The end of a chunk, or a short size that has no extension. Returns 0 for anything else. */
   readUsualLine(bytes, from) {
@@ -978,7 +1060,7 @@ class Exchange {
       return this.fail(this.decodingError(), true);
     }
     if (link) sweeper ??= inBackground(sweep, SWEEP_TIME);
-    if (link && isAsked) link.sweeps = 0;
+    if (link && isAsked) ((link.sweeps = 0), (this.maxUnread = MAX_UNREAD), source.lock && this.noteReader());
     if (link?.user === this) this.hold(!!source.lock);
     if (this.unreadSize || this.hasDecoded || !source.accepts()) return;
     if (this.stage === DONE) {
@@ -1060,7 +1142,7 @@ class Exchange {
     if (this.link && this.plan.signal?.aborted) $prelude.soon(() => {});
     this.finish(false, error);
     if (!this.source) return this.result.reject(error);
-    if (!isUrgent && !this.source.feed) return this.deliver();
+    if (!isUrgent && (!this.source.feed || this.source.hasMoved)) return this.deliver();
     this.unreadSize = this.unread.length = 0;
     this.decoder = this.firstPiece = this.decoder?.close();
     if (!this.source.accepts()) return;

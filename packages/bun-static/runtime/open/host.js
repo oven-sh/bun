@@ -27,7 +27,7 @@ function getInEngine(handle, key) {
   if (readsAtOnce(handle, key)) return takeRead();
   const word = readWord(handle, key);
   if (word !== undefined) return word;
-  (giveContext(), $c_host_text("get"), $c_host_number(Tag.HOST), $c_host_number(handle.$$id));
+  (giveContext(), $c_host_text("get"), $c_host_reference(Tag.HOST, handle.$$id));
   typeof key === "string" ? ($c_host_number(Tag.STRING), $c_host_text(key)) : send(key);
   return awaitEngine();
 }
@@ -35,10 +35,11 @@ function newHandle(id, isFunction) {
   "use reserve";
   const handle = !isFunction
     ? $c_dyn_exotic($c_dyn_blank_handle(), 1)
-    : $c_dyn_exotic(function (...args) {
+    : $c_dyn_exotic(function self(...args) {
         "use factory";
         "use rare";
-        const callee = handles[id];
+        // By its own name, it would be taken for a static function.
+        const callee = $any(self);
         if (new.target) return engine("construct", new.target, callee, ...args);
         const given = n => (n < args.length ? $at(args, n) : undefined);
         const result = accessAtOnce(callee, this, given(0), given(1), given(2));
@@ -59,7 +60,7 @@ const builtinAt = position => BUILTINS[position];
 /** A handle that has the private fields of its object, or what waits for that, has to live as long as that does. */
 const isPinned = handle => !!(handle.$$isPinned || handle.$$waiter || handle.$$followers?.length);
 function preparePrivate(o, isPresent, isBrand) {
-  if ($is(o, "host")) ((o.$$isPinned = true), weakenHandle(o));
+  if ($is(o, "host")) o.$$isPinned = true;
   if (isPresent)
     throwAbout(
       (isBrand
@@ -89,8 +90,8 @@ function stepInStream(next, source) {
 function advanceInEngine(next, source) {
   "use reserve";
   const [method, id] = [next.$$id, source.$$id];
-  (giveContext(), $c_host_text("advance"), $c_host_number(Tag.HOST), $c_host_number(id));
-  ($c_host_number(Tag.HOST), $c_host_number(method), $c_host_number(Tag.HOST), $c_host_number(id));
+  (giveContext(), $c_host_text("advance"), $c_host_reference(Tag.HOST, id));
+  ($c_host_reference(Tag.HOST, method), $c_host_reference(Tag.HOST, id));
   awaitEngine();
 }
 function settleFollower(handle, outcome, value) {
@@ -99,36 +100,18 @@ function settleFollower(handle, outcome, value) {
   handle.$$waiter = undefined;
   settleNow(waiter, !!outcome, outcome === 1 ? { value, done: false } : value);
 }
-/** For `mirror` in engine.js. */
-function traceTables() {
-  "use shared";
-  const [held, ids] = [[], []];
-  for (const id of exposed.keys()) $push(ids, id);
-  for (let id = 0; id < handles.length; id++)
-    if (handles[id] !== undefined && ($c_host_is_traced(id, handleCount | 0) || isPinned(handles[id]))) $push(ids, id);
-  // If it grew, a word left on the stack could make a root of its former elements.
-  $reserve(held, ids.length + exposedIds.size);
-  for (const o of exposed.values()) $push(held, o);
-  for (let n = exposed.size; n < ids.length; n++) $push(held, handles[numberOnly(ids[n]) | 0]);
-  for (const o of exposedIds.keys()) $push(held, o);
-  const words = (noteTables(), $c_dyn_trace(held));
-  const out = new Int32Array(2 + ids.length + words.length);
-  [out[0], out[1]] = [exposed.size, ids.length - exposed.size];
-  for (let n = 0; n < ids.length; n++) out[2 + n] = numberOnly(ids[n]);
-  for (let n = 0; n < words.length; n++) out[2 + ids.length + n] = numberOnly(words[n]);
-  return out;
-}
 
 const kindOfBuffer = o => "buffer";
 function sendObject(o) {
   "use reserve";
   exposesObjects = true;
+  // See static_tier/borrowers.h. Once `staysAttached` has returned, a view that a native call has also has its buffer.
+  if (__inParts && $is(o, "typed") && (staysAttached(o), $c_dyn_send_view(o))) return;
   let id = exposedIds.get(o);
   if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
-  if (isDecorated) ($c_host_number(Tag.STATIC), $c_host_number(id), $c_host_text("decorated"));
-  $c_host_number(Tag.STATIC);
-  $c_host_number(id);
+  if (isDecorated) ($c_host_reference(Tag.STATIC, id), $c_host_text("decorated"));
+  $c_host_reference(Tag.STATIC, id);
   const prototype = $prototypeOf(o);
   if ($is(o, "typed")) sendView(o, prototype === Buffer.prototype && isBytes(o) ? "Buffer" : o.$$kindOfArray);
   else if (isProxy(o) && !$hasOwn(o, "$$primitive")) sendProxy(o);
@@ -145,7 +128,7 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$primitive")) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
   else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
-  else if ($hasOwn(o, "$$handled")) sendCopy("promise");
+  else if ($hasOwn(o, "$$handled")) sendPromise(o);
   else $c_host_text(isRealError(o) ? "error" : "object");
   // A copy must not have its prototype of the main realm again, not even until it has asked.
   if (!isDecorated) return;
@@ -287,44 +270,153 @@ function syncTime(date, hasChanged) {
   const id = exposedIds.get(date);
   if (id !== undefined) date.$$time = $c_host_sync_time(id | 0, numberOnly(date.$$time), +hasChanged);
 }
-let isSyncing = false;
-/** For a URL or a query. Its copy follows when it is sent, and it follows the copy when that request ends. */
-function syncText(o, hasChanged) {
-  "use shared";
-  const turn = $c_host_free_turn();
-  if (isSyncing || !turn || (!hasChanged && turn === o.$$syncedIn)) return;
-  const other = o.$$wholeURL ?? o.$$query;
-  const [first, second] = [exposedIds.has(o) && o, !!other && exposedIds.has(other) && other];
-  if (!first && !second) return void (o.$$syncedIn = 0);
-  try {
-    isSyncing = true;
-    engine("touch", first, second);
-    // One may have changed the other.
-    if (first && second) engine("touch", o, other);
-  } finally {
-    isSyncing = false;
-  }
-  o.$$syncedIn &&= $c_host_free_turn() || -1;
-}
-/** Each step of a long query would take as long as all of it. */
-function shareText(o, text) {
+/** The URLs and queries whose copies need their whole text, if any. The engine tells of its own changes, in `tell_changed_texts`. */
+let changedTexts;
+/** The one that is given what its copy has. */
+let renewedText;
+function noteChangedText(o) {
   "use reserve";
   "use shared";
-  if (!$c_host_has_realms()) return;
-  const other = o.$$wholeURL ?? o.$$query;
-  [sharesURLs, o.$$syncedIn] = [true, text.length < 2048 ? -1 : 0];
-  if (other) other.$$syncedIn = o.$$syncedIn;
-  if (o.$$query) o.$$query.$$wholeURL = o;
+  if (o === renewedText) return;
+  if (exposedIds.has(o)) ($push((changedTexts ??= []), o), (o.$$isCopied = TextCopy.BEHIND));
+  else o.$$isCopied = TextCopy.NONE;
+}
+/** The copies repeat the change before the engine next runs. If too many are waiting, they get the whole text. */
+function noteChangedQuery(query, change, name, text) {
+  "use reserve";
+  "use shared";
+  if (query.$$isCopied === TextCopy.CURRENT) repeatChange(query, exposedIds.get(query), change, name, text);
+  const id = query.$$idOfURL;
+  if (!(id > 0)) return;
+  const url = ownerOfQuery(query, id);
+  if (url && url.$$isCopied === TextCopy.CURRENT) repeatChange(url, id, change, name, text);
+  // It is negative until the copy has got the whole text.
+  else query.$$idOfURL = url ? -id : 0;
+}
+/** The id may have been used again. */
+function ownerOfQuery(query, id) {
+  "use inline";
+  const url = exposed.get(id);
+  return url && $hasOwn(url, "$$query") && url.$$query === query && url;
+}
+/** That of the exposed URL whose query it is, or 0. */
+function idOfURL(query) {
+  "use reserve";
+  "use shared";
+  const id = query.$$idOfURL < 0 ? -query.$$idOfURL : query.$$idOfURL;
+  return id && ownerOfQuery(query, id) ? id : 0;
+}
+/** If its query is exposed and may have properties, that crosses with it. */
+function sendWithQuery(url, href) {
+  "use reserve";
+  "use shared";
+  linkQuery(url);
+  const id = exposedIds.get(url.$$query);
+  if (!id || !mayBeDecorated(url.$$query)) return sendCopy("url", href, true, id);
+  ($c_host_text("url"), sendPrimitive(href), sendPrimitive(true), send(url.$$query), $c_host_number(Tag.END));
+}
+function repeatChange(o, id, change, name, text) {
+  "use reserve";
+  "use shared";
+  if (o === renewedText) return;
+  const isStep = change !== TextChange.WHOLE && change !== TextChange.SORT;
+  if (!id || !isStep || !$c_host_change_text(id | 0, change | 0, textOnly(name), textOnly(text))) noteChangedText(o);
+}
+/** If it does not, the copy of the query needs no text. */
+function changesQuery(url, href) {
+  "use shared";
+  if (url.$$query.$$isChanged && url !== renewedText) return true;
+  return $c_url_part(hrefOf(url), SEARCH, 0, "") !== $c_url_part(textOnly(href), SEARCH, 0, "");
+}
+/** A reference would make a cycle. */
+function linkQuery(url) {
+  "use reserve";
+  "use shared";
+  const id = url.$$query && exposedIds.get(url);
+  if (id) url.$$query.$$idOfURL = id;
+}
+function sendChangedTexts(all) {
+  "use reserve";
+  "use shared";
+  changedTexts = undefined;
+  for (let n = 0; n < all.length; n++) {
+    const o = $at(all, n);
+    const id = exposedIds.get(o);
+    o.$$isCopied = id ? TextCopy.CURRENT : TextCopy.NONE;
+    if (!id) continue;
+    const query = o.$$query;
+    if (query) query.$$idOfURL = id;
+    const href = o.$$href;
+    const pairs = href === undefined ? pairsOf(o) : query?.$$isChanged ? pairsOf(query) : undefined;
+    if (!pairs || isShortURL(href ?? "", pairs)) {
+      $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href === undefined ? textOfQuery(o) : hrefOf(o)), "");
+      continue;
+    }
+    // This is in the middle of a message, and making a long text may throw.
+    $c_host_change_text(id | 0, TextChange.WHOLE, textOnly(href ?? ""), "");
+    $c_host_change_text(id | 0, TextChange.NO_PAIRS, "", "");
+    for (let i = 0; i + 1 < pairs.length; i += 2)
+      $c_host_change_text(id | 0, TextChange.PAIR, textOnly($at(pairs, i)), textOnly($at(pairs, i + 1)));
+  }
+}
+function isShortURL(href, pairs) {
+  "use reserve";
+  "use shared";
+  let length = textOnly(href).length;
+  for (let n = 0; n < pairs.length && length < 16384; n++) length += textOnly($at(pairs, n)).length + 1;
+  return length < 16384;
+}
+/** A loop that fills a query reads a property in each turn. Only a getter, a trap or a copy could show that the query is behind. */
+function catchUpFor(given, name) {
+  "use shared";
+  const key = keyOnly(name);
+  for (let o = given; $is(o, "object"); o = $prototypeOf(o)) {
+    if ($is(o, "host") || isExotic(o) || key === "stack") return engine("touch");
+    const flags = $c_dyn_flags(o, key);
+    if (flags < 0) continue;
+    const value = flags < ACCESSOR && $c_dyn_own(o, key);
+    return (flags >= ACCESSOR || ($is(value, "object") && $hasOwn(value, "$$isCopied"))) && engine("touch");
+  }
+}
+/** Does to a query, or to that of a URL, what the engine has done to its copy. */
+function takeSteps(o, values) {
+  "use shared";
+  const query = $hasOwn(o, "$$pairs") ? o : (o.$$query ?? addQuery(o));
+  const outer = renewedText;
+  try {
+    renewedText = o;
+    for (let n = 2; n + 2 < values.length; n += 3) {
+      const [change, name, text] = [
+        numberOnly($at(values, n)),
+        textOnly($at(values, n + 1)),
+        textOnly($at(values, n + 2)),
+      ];
+      if (change === TextChange.APPEND) addPair(query, name, text);
+      else if (change === TextChange.SET) setPair(query, name, text);
+      else if (change === TextChange.SORT) sortPairs(query);
+      else
+        keepPairs(
+          query,
+          (pairs, i) => $at(pairs, i) !== name || (change !== TextChange.DELETE && $at(pairs, i + 1) !== text),
+        );
+      afterChangeOfQuery(query, change, name, text);
+    }
+  } finally {
+    renewedText = outer;
+  }
 }
 function renewIfUnchanged(o, kind, values) {
   "use shared";
-  const wasSyncing = isSyncing;
+  if (kind === null) return takeSteps(o, values);
+  // Such a copy has all that the program has done to the original.
+  const isFollowed = __mentions.otherCode && (kind === "url" || kind === "query") && o.$$isCopied !== TextCopy.NONE;
+  if (!isFollowed && values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+  const outer = renewedText;
   try {
-    isSyncing = true;
-    if (values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
+    renewedText = o;
     return (renew(o, kind, values[2]), true);
   } finally {
-    isSyncing = wasSyncing;
+    renewedText = outer;
   }
 }
 function renew(o, kind, state) {
@@ -333,14 +425,12 @@ function renew(o, kind, state) {
   else if (kind === "properties") o.$$ownProperties?.adopt();
   else if (kind === "pattern" && $prototypeOf(o) !== RegExp.prototype)
     defineOwn(o, "lastIndex", { __proto__: null, value: state });
-  else if (kind !== "query") o[kind === "url" ? "href" : "lastIndex"] = state;
-  else {
-    for (const name of [...o.keys()]) o.delete(name);
-    for (const [name, value] of new o.constructor(state)) o.append(name, value);
-  }
+  else if (kind === "url") changeURL(o, validURL(wellFormed(state)));
+  else if (kind !== "query") o.lastIndex = state;
+  else (replaceQuery(o, textOnly(state)), (o.$$isChanged = true), afterChangeOfQuery(o, TextChange.WHOLE, "", ""));
 }
 const stateOfOriginal = (o, kind) =>
-  kind === "date" ? o.$$time : kind === "query" ? o.toString() : o[kind === "url" ? "href" : "lastIndex"];
+  kind === "date" ? o.$$time : kind === "query" ? textOfQuery(o) : kind === "url" ? hrefOf(o) : o.lastIndex;
 const keysToSend = o =>
   isOrdinaryData(o) && !isBuiltin(o) && (!$is(o, "list") ? ownKeys(o) : $isRegular(o) && $c_dyn_added_keys(o));
 const flagsToSend = (o, key) => $c_dyn_flags(o, key);
@@ -379,7 +469,7 @@ function skipMembers(o, at, end) {
 function sendBuffer(o, id) {
   "use reserve";
   const isPinned = staysAttached(o);
-  if (isPinned) ($c_host_text("pinned"), $c_host_number(Tag.STATIC), $c_host_number(id));
+  if (isPinned) ($c_host_text("pinned"), $c_host_reference(Tag.STATIC, id));
   ($c_host_text(kindOfBuffer(o)), $c_host_bytes(o.$$bytes));
   if (isPinned) $c_host_number(Tag.END);
 }
@@ -396,7 +486,20 @@ function realOf(o) {
   "use shared";
   if ($is(o, "host")) return o;
   if (!$is(o, "object") || !$hasOwn(o, "$$makeReal")) return badReceiver();
-  return o.$$real ?? linkReal(o, o.$$makeReal());
+  return o.$$real ?? (__open && engineLeads && movesInSteps(o) ? uninterrupted(newRealOf, o) : newRealOf(o));
+}
+const newRealOf = o => linkReal(o, o.$$makeReal());
+/** A target, an event or a controller is the engine's before all of its state has arrived. */
+const movesInSteps = o => $hasOwn(o, "$$listeners") || $hasOwn(o, "$$event") || $hasOwn(o, "$$signal");
+/** A timeout of node:vm fails none of the function's requests, even one that has already passed. */
+function uninterrupted(f, given) {
+  "use shared";
+  const hasBegun = $c_begin_setup();
+  try {
+    return f(given);
+  } finally {
+    if (hasBegun) $c_end_setup();
+  }
 }
 function linkReal(o, real) {
   "use shared";
@@ -430,7 +533,7 @@ function leadsToBuiltin(prototype) {
 }
 function send(x) {
   "use reserve";
-  if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$id));
+  if ($is(x, "host")) $c_host_reference(Tag.HOST, x.$$id);
   else if (!$is(x, "object")) typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
   else if (isBuiltin(x)) ($c_host_number(Tag.BUILTIN), $c_host_number(x.$$position), $c_host_text(x.$$path));
   else sendObject(x);
@@ -476,7 +579,6 @@ const callForEngine = (f, self, values) =>
 function serveObject(request, o, values) {
   "use shared";
   const [, name, value] = values;
-  if (request === Op.TRACE) return traceTables();
   if (request === Op.MIRROR) return takeMirroredFields(o, values);
 
   if (!$is(o, "object")) return cannot("this request of the engine");
@@ -501,6 +603,7 @@ function serveObject(request, o, values) {
     case Op.OWN_VERSION:
       return ownVersionAt(textOnly(name), textOnly(value), values[3]);
     case Op.REPEAT: {
+      if (value === "syncBuiltinESMExports") return (exportsAge++, syncForOtherCode());
       const module = ownVersionAt(textOnly(name), "") ?? (isWatched(o) && o);
       return void (module && (values[3] ? module[value](...values.slice(4)) : (module[value] = values[4])));
     }
@@ -516,6 +619,18 @@ function serveObject(request, o, values) {
       return callTimerFunction(textOnly(name), ...argumentsAmong(values));
     case Op.ACCEPT:
       return acceptClasses(textOnly(name), textOnly(value));
+    case Op.PAIR:
+      return name ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
+    case Op.IMPORTED:
+      return importedMembers(textOnly(name), value);
+    case Op.IS_POLYFILL:
+      return (
+        !!o["__core-js_shared__"]?.state?.has(name) ||
+        Object.getOwnPropertyNames(name).some(key => key.startsWith("Symbol(src)"))
+      );
+    case Op.FREEZE_BUILTIN:
+      if (name === undefined) return !!($state(o) & CLOSED);
+      return void restrict(o, value ? READ_ONLY | PERMANENT : name ? PERMANENT : 0);
     case Op.JSON:
       return __mentions.sendsJSON && originalStringify(o);
     case Op.FRAMES:
@@ -584,6 +699,7 @@ function replyAboutKey(request, count) {
   let hasContext = false;
   try {
     (takeContext(), (hasContext = true));
+    if (__mentions.otherCode && sharesURLs && $c_host_has_changed_texts()) catchUpFor(o, name);
     result = sendable(serveKey(request, count, o, name, value, last));
     (giveContext(), $c_host_text(replyName));
     replyName = "return";
@@ -603,6 +719,7 @@ function serveKey(request, count, given, name, value, last) {
     case Op.FLAGS: {
       const flags = $c_dyn_flags(o, key);
       if (flags < 0 && hasLastIndex(o, key)) return UNLISTED | PERMANENT | (hasFixedIndex(o) ? READ_ONLY : 0);
+      if (hasMarks && isExport(o, key, flags) && describeExport(o, key, flags)) return EXPORT_FLAGS;
       return flags >= ACCESSOR && !$c_dyn_own(o, key)[1] ? flags | READ_ONLY : flags;
     }
     case Op.LOOKUP: {
@@ -782,8 +899,10 @@ function changeBuiltin(o, key, d, old) {
     ((hasAddedKeys = true), (hasAddedNames ||= typeof key === "string"));
   if (isSealedHolder(o)) refuseIfSealed(o, key, d);
   if (isOnlySealed(o) || changeMirrored(o, key, d)) return;
+  keepExport(o, key, d, old);
   const standIn = !isBuiltin(o) && TWIN_STAND_INS[textOnly(o.$$twinAt)];
   if (standIn && d && $hasOwn(d, "value")) $c_dyn_put(standIn, key, d.value, 0);
+  if (standIn && !d) $c_dyn_remove(standIn, key);
   if (!isBuiltin(o)) return tellEngine("change", o, key, d && fromDescriptor(d), old);
   if (isLocked(o, key)) throwLocked();
   refuseIfSealed(o, key, d);
@@ -839,13 +958,16 @@ function takeChange(o, key, how, old, given) {
   try {
     refuseIfSealed(o, key, d);
   } catch {
-    return Taken.NOT;
+    return (engine("warnOfSealed", key), Taken.NOT);
   }
   if (how & Change.IS_UNSEEN) return (engine("warnOfChange", key), Taken.NOT);
   if (isVariable) globalStores[key] = 0;
   try {
     ((takenHolder = o), (takenKey = key));
-    d ? defineOwn(o, key, objectOnly(d)) : deleteProperty(o, key);
+    // The program may have frozen its version.
+    if (d ? defineOwn(o, key, objectOnly(d)) && !isSameMember(d, heldMember(o, key), old) : !deleteProperty(o, key))
+      // Each copy of graceful-fs has a queue for its own version of node:fs.
+      key === Symbol.for("graceful-fs.queue") || engine("warnOfChange", key);
   } finally {
     takenHolder = takenKey = undefined;
   }
@@ -853,6 +975,9 @@ function takeChange(o, key, how, old, given) {
   engineStores[key] = numberOnly(engineStores[key] ?? 0) + 1;
   return numberOnly(engineStores[key]) < BUSY_STORES || !lendGlobal(o, textOnly(key)) ? Taken.AS_GIVEN : Taken.NOT;
 }
+/** Whether a change leaves a member as either tier had it, apart from its attributes. */
+const isSameMember = (d, held, old) =>
+  !!held && [held.value ?? held.get, old].some(x => sameValueZero(x, hasValue(d) ? d.value : d.get));
 /** Of the program. The engine's module does not have it, or it would have refused a store. */
 function hasOnlyGetter(o, key) {
   const pair = $c_dyn_flags(o, key) >= ACCESSOR && $c_dyn_own(o, key);
@@ -925,6 +1050,33 @@ function reportLocked(key) {
 /** The built-in modules that are compiled with the program. */
 const OWN_MODULES = Object.create(null);
 const ownModule = name => OWN_MODULES[name];
+const pairModule = (name, path, id, standIn) => {};
+const pairVersions = () => {};
+const syncForOtherCode = () => {};
+/** Between spaces. They are unknown if the program may bring their exports up to date, since the engine does that. */
+const STATED_MODULES = __inParts ? "" : ` ${__statedModules()} `;
+const isImportedModule = id => STATED_MODULES.includes(` ${id} `);
+/** How often the exports of the built-in modules have been brought up to date. */
+let exportsAge = 0;
+/** Other code that imports a module after the program has must not get what has been stored since. */
+function keepExport(o, key, d, old) {
+  if (typeof key !== "string" || !(isBuiltin(o) ? textOnly(o.$$path).startsWith('["node:') : o.$$twinAt === "")) return;
+  if (!$hasOwn(o, "$$exportsAge") || o.$$exportsAge !== exportsAge)
+    [o.$$exportsAge, o.$$exported] = [exportsAge, $create(null)];
+  const exported = o.$$exported;
+  if (!(key in exported)) exported[key] = old;
+  else if (!d && exported[key] === undefined) delete exported[key];
+}
+const formerExports = module => {};
+/** What the members were that have changed. That is undefined for a new one, and may be for an original. */
+function importedMembers(name, standIn) {
+  "use shared";
+  "use rare";
+  if (!isImportedModule(name.replace("node:", ""))) return;
+  const o = ownVersionAt(name, "", standIn);
+  if (!$is(o, "object") || isExotic(o)) return;
+  return $hasOwn(o, "$$exportsAge") ? o.$$exportsAge === exportsAge && o.$$exported : formerExports(objectOnly(o));
+}
 const namesOfOwnModules = () => ["", "node:events", ...Object.keys(OWN_MODULES)].join(" ");
 function ownVersionAt(module, path, standIn) {
   let o = ownModule(module) ?? standIn;
@@ -1100,14 +1252,31 @@ __native(Function, function (...parts) {
     ? returnsGlobal
     : functionOfText(parts);
 });
-/** In Bun, a `for await` over a generator or a synchronous iterable goes on in the context that ended the step. */
+/** In Bun, a `for await` or a `yield*` over a generator or a synchronous iterable goes on in the context that ended the step. */
 function noteContext(promise) {
   if (__mentions.entersContext) promise.$$settledIn = currentContext();
 }
-const stepsDirectly = source =>
-  source instanceof AsyncGenerator
-    ? !$hasOwn(source, Symbol.asyncIterator)
-    : !isExotic(toObject(source)) && !(Symbol.asyncIterator in toObject(source));
+/** An async iterator for a synchronous one. The program never sees it. */
+class LiftedSteps {
+  constructor(iterator, next) {
+    $any(this).$$lifted = $any(iterator);
+    this.$$next = $any(next);
+  }
+  next(...sent) {
+    return liftedStep(this.$$lifted, this.$$next, true, ...sent);
+  }
+  return(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.return, false, ...sent);
+  }
+  throw(...sent) {
+    return liftedStep(this.$$lifted, this.$$lifted.throw, true, ...sent);
+  }
+}
+const NEXT_LIFTED = LiftedSteps.prototype.next;
+const stepsDirectly = (source, iterator, next) =>
+  next === NEXT_STEP && iterator === source
+    ? source instanceof AsyncGenerator && !$hasOwn(source, Symbol.asyncIterator)
+    : next === NEXT_LIFTED;
 function adoptContext(isDirect, promise) {
   if (isDirect && $is(promise, "object") && $hasOwn(promise, "$$settledIn")) enterContext(promise.$$settledIn);
 }
@@ -1143,9 +1312,13 @@ function inRejectionContext(promise, tell) {
     enterFrame(outer);
   }
 }
+function currentGraph() {
+  const id = engineLeads && $c_host_has_graphs() ? $c_host_context() : 0;
+  return id ? engine("askAboutFrame", handleFor(id, false), "ModuleGraphOfFrame") : undefined;
+}
+/** That of one that is queued now. */
+const contextOfJob = () => (__mentions.context && engineLeads ? currentContext() : undefined);
 function inCurrentContext(job) {
-  const id = __mentions.context && engineLeads ? $c_host_context() : 0;
-  if (!id) return job;
-  const context = handleFor(id, false);
-  return () => void ($c_host_enter(context.$$id | 0), job());
+  const context = contextOfJob();
+  return context ? () => void (enterContext(context), job()) : job;
 }

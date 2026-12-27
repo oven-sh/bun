@@ -783,7 +783,10 @@ let latest;
 const keepMatch = (pattern, s, at) => void (latest = { captures: addCaptures([], pattern, s, 0), s, at });
 const latestMatch = () => latest;
 function search(pattern, s, from, sticky) {
-  const at = pattern.error ? searchSlowly(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
+  // That one keeps its match by itself.
+  if (__inParts && pattern.error) return searchSlowly(pattern, s, from, sticky);
+  const at =
+    !__inParts && pattern.error ? searchSlowly(pattern, s, from, sticky) : $c_re_search(pattern.code, s, from, +sticky);
   if (__mentions.lastMatch && at >= 0) keepMatch(pattern, s, at);
   return at;
 }
@@ -1103,6 +1106,7 @@ implement(String.prototype, {
     return replaceMatches(textOf(this), target, replacement, true);
   },
   split(separator, most) {
+    "use room";
     const s = textOf(this);
     const limit = most === undefined ? most : most >>> 0;
     const out = [];
@@ -1128,6 +1132,7 @@ implement(String.prototype, {
       if (__catches && s.length >= 2 ** 29 && !(limit <= 2 ** 29)) needPieces(s, text);
       if (s.length > 7 && limit === undefined) {
         if (__inParts && s.length > HUGE / 8 && !text) needRoom(8 * s.length);
+        needRoomToRead(s);
         $reserve(out, text ? $c_str_count(s, text) + 1 : s.length);
         from = $c_str_split(out, s, text);
       }

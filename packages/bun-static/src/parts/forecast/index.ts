@@ -6,12 +6,12 @@ import type { Flow } from "../flow";
 import type { IrInstr } from "../ir";
 import { VIEWS } from "../numbers";
 import { FIRST_FUNCTION } from "../outline";
-import { heatOf, KINDS, originOf, type Prediction } from "../predict";
+import { heatOf, KINDS, originOf, type Origin, type Prediction } from "../predict";
 import { OF_LIST, OF_OTHER, type Facts } from "../profile";
 import { SEEN } from "../seen";
 import { forgetCallees, kindOfHolder, targetOf } from "./callees";
-import { forgetLayouts, structOf } from "./layouts";
-import { ofProperty } from "./properties";
+import { forgetLayouts, layoutsAt, startOf, structOf } from "./layouts";
+import { areInstances, ofProperty } from "./properties";
 import { predictionOf } from "./scramble";
 
 const NO_FACTS: Facts = { changes: 0, kinds: 0, whereabouts: 0, shape: 0, slot: -1, claims: 0 };
@@ -75,6 +75,18 @@ export const forecast = {
   isBoolean: (flow: Flow, i: RegInstr, r: number) =>
     (predictionFor(flow, i)?.operands[i.args.indexOf(r)]! & ~KINDS.nullish) === KINDS.boolean,
   whereIs: (flow: Flow, read: RegInstr) => predictionFor(flow, read)?.where,
+  /** Of the object of a read. */
+  seemsNoStruct(flow: Flow, read: RegInstr) {
+    const prediction = predictionFor(flow, read);
+    if (!prediction?.receivers.length) return false;
+    return !areInstances(layoutsAt(flow.code.id, (read as IrInstr).index, prediction));
+  },
+  /** Likewise. */
+  seemsNoArray(flow: Flow, read: RegInstr) {
+    const isArray = ({ kind, name }: Origin) => kind === "builtin" && name === "Array";
+    const receivers = predictionFor(flow, read)?.receivers ?? [];
+    return receivers.reduce((lead, [n, share]) => lead + (isArray(originOf(n)) ? share : -share), 0) < 0;
+  },
   /** Of an operand, as bits of SEEN, or 0. That mostly saves code, which is not worth a risk in a loop. */
   kindsOf(flow: Flow, i: RegInstr, r: number, isInLoop: boolean) {
     let kinds = predictionFor(flow, i)?.operands[i.args.indexOf(r)] ?? 0;
@@ -112,6 +124,7 @@ export const forecast = {
     return { isArray: views.size ? lead > 0.5 : (operands[0] & ~KINDS.nullish) === KINDS.array, views: [...views] };
   },
   structOf,
+  startOf,
   clear: () => (forgetLayouts(), forgetCallees()),
 };
 export type Forecast = typeof forecast;

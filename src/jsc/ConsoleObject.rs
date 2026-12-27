@@ -3652,6 +3652,7 @@ pub mod formatter {
                     self.failed = true;
                 }
             } else {
+                let result = result.likeness(self.global_this)?;
                 // A custom inspector that returns its own `this` would recurse
                 // forever; re-tag without the custom hook so it falls through to
                 // default formatting (mirrors util.inspect's `ret !== context`).
@@ -3993,6 +3994,7 @@ pub mod formatter {
             if let Some(func) = value.get(self.global_this, "toJSON")? {
                 let result = func.call(self.global_this, value, &[])?;
                 let global_this = self.global_this;
+                let result = result.likeness(global_this)?;
                 let tag = Tag::get(result, global_this)?;
                 return SetForScope::new(self, |f| &mut f.quote_keys, true).format::<C>(
                     tag,
@@ -5375,7 +5377,8 @@ pub mod formatter {
             if likeness == value {
                 return self.print_as::<C>(format, writer, value, js_type);
             }
-            let result = Tag::get(likeness, self.global_this)?;
+            let opts = self.tag_opts() & TagOptions::DISABLE_INSPECT_CUSTOM;
+            let result = Tag::get_advanced(likeness, self.global_this, opts)?;
             if let TagPayload::CustomFormattedObject(obj) = result.tag {
                 self.custom_formatted_object = obj;
             }

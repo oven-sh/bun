@@ -12,7 +12,21 @@ const DECODED = 60;
 const newType = (given, header = given, isCustom = false) => ({ given, header, isCustom: !!isCustom });
 const [NO_TYPE, TEXT_TYPE] = [newType(""), newType("text/plain;charset=utf-8")];
 const [typesOfScripts, typesOfHeaders] = [new Map(), new Map()];
+/** No type that Bun knows is nearly so long. A longer one needs one copy at most. */
+const LONG_TYPE = 1024;
+function longTypeOfHeader(text) {
+  // Only the start of each half counts.
+  const slash = text.indexOf("/") >>> 0;
+  const known = typeOfHeader(text.slice(0, Math.min(slash, 64)) + text.slice(slash, slash + 64));
+  return known.isCustom ? newType($prelude.withoutOwner(text.toWellFormed()), undefined, true) : known;
+}
+function longTypeOfScript(text) {
+  const lower = $sys.typeInLowerCase(text);
+  if (!lower) throw new RangeError("Out of memory");
+  return newType(lower, lower, true);
+}
 function typeIn(recent, text) {
+  if (text.length > LONG_TYPE) return recent === typesOfHeaders ? longTypeOfHeader(text) : longTypeOfScript(text);
   let type = recent.get(text);
   if (type) return type;
   type = newType(...$sys.typeOfText(text, recent === typesOfHeaders));
@@ -152,7 +166,7 @@ function valueOfBytes(bytes, how, isOwn) {
   const from = hasMark(bytes) ? 3 : 0;
   const value =
     how === "text"
-      ? (isOwn && bytes.length >= 2 ** 24 && $sys.joinAscii([bytes], true)) || decodeText(bytes, from)
+      ? (isOwn && bytes.length > FIRST_CHUNK && $sys.joinAscii([bytes], true)) || decodeText(bytes, from)
       : ($prelude.parseBytes(bytes, from, bytes.length) ?? jsonOf(decodeText(bytes, from), !bytes.length));
   return (isOwn && $sys.freeBytes(bytes), value);
 }

@@ -3,6 +3,7 @@
 import { findAddressings } from "../addresses";
 import { LIMITS_FROM_DISK, NAMES_VM } from "../library";
 import { runsScripts } from "../loader";
+import { HAS_CONTEXTS } from "../modules/awaits";
 import { statementsOf } from "../parse";
 import { PART_LINKS, SHORTCUTS } from "../runtime";
 import { originalNames } from "../scope";
@@ -51,13 +52,16 @@ export interface PartOptions {
   sealed?: boolean;
   /** In a sealed program, infer records and embed them. Owned fields do without. */
   withRecords?: boolean;
-  withCaution?: boolean;
+  /** Give a large program the fast paths of a small one. */
+  withFloor?: boolean;
   /** Shorter pauses of the collector, for some memory and time. See static_tier/tour.h. */
   withTours?: boolean;
   /** Less memory while the program waits, for some time. See static_tier/dormant.h. */
   withDormancy?: boolean;
   /** See static_tier/pages.h. */
   mapByPage?: boolean;
+  /** Whether the loop makes the asynchronous calls on local files itself, and so waits for their disk. */
+  inlinesFiles?: boolean;
   /** The text of the signatures. */
   rules?: string;
   /** Make an executable that enforces no annotations, but notes in this file which would hold. See proposals.ts. */
@@ -75,9 +79,7 @@ export interface PartOptions {
 }
 
 /** Without a profile, a larger program only has fast paths in short loops and in what heat.ts takes to run most. */
-const MAX_SMALL_SOURCE = 16e6;
-/** Up to here, a program can afford all the precautions of prebuilt.h. */
-const MAX_MODEST_SOURCE = 1e6;
+const MAX_SMALL_SOURCE = 16.1e6;
 const [MIN_PARTS, PART_SIZE, LONG_BATCH] = [4, 2 ** 17, 2 ** 15];
 /** What the runtime and the linker need of the prelude. */
 export const FIXED_LINKS = [
@@ -96,7 +98,6 @@ const groupsOf = (ids: Int32Array, size: number) =>
   Array.from({ length: Math.ceil(ids.length / size) }, (_, n) => ids.subarray(size * n, size * (n + 1)));
 
 export class Front {
-  takesAllPrecautions = false;
   helpers: Helper[];
   /** Reads the profile and compiles the patterns. */
   assistant: Helper;
@@ -142,14 +143,22 @@ export class Front {
     this.planner = count > 4 ? new Helper("") : this.helpers[0];
     this.#startPrelude([]);
   }
+  get isSmall() {
+    return !!this.options.withFloor || this.source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE;
+  }
+  /** Whether a profile only adds fast paths to those that the program would have without it. */
+  get hasFloor() {
+    const { profile, record, without } = this.options;
+    return !!profile && !record && this.isSmall && !without?.includes("heat") && !without?.includes("floor");
+  }
   /** Otherwise the functions that have never run are emitted without facts, while the solver is at work. */
   get provesAll() {
     const { profile, record, check, without } = this.options;
-    return !profile || !!(record || check || DOUBTS === 1 || CENSUS || without?.includes("overlap"));
+    return !profile || this.hasFloor || !!(record || check || DOUBTS === 1 || CENSUS || without?.includes("overlap"));
   }
   get guessesHeat() {
     const { profile, record, without } = this.options;
-    return !profile && !record && !without?.includes("heat");
+    return (!profile || this.hasFloor) && !record && !without?.includes("heat");
   }
   /** Otherwise the solver's facts have guards. See guards.ts. */
   get trusts() {
@@ -158,7 +167,7 @@ export class Front {
   /** See predict/index.ts. */
   get predicts() {
     const { profile, record, without } = this.options;
-    return !profile && !record && !without?.includes("predictions");
+    return (!profile || this.hasFloor) && !record && !without?.includes("predictions");
   }
   [Symbol.dispose]() {
     for (const helper of [...this.helpers, this.assistant, this.planner, this.#predictor, this.prelude]) helper?.stop();
@@ -202,7 +211,8 @@ export class Front {
       ? this.assistant.ask("readProfile", options.profile, this.foreseen.start)
       : undefined;
     reading?.catch(() => {});
-    const isTrained = this.system && !reading && !options.record && !options.without?.includes("training");
+    const isTrained =
+      this.system && (!reading || this.hasFloor) && !options.record && !options.without?.includes("training");
     const training = isTrained ? this.assistant.ask("readTraining") : undefined;
     training?.catch(() => {});
 
@@ -222,9 +232,9 @@ export class Front {
     const scanning = this.#scan(withSystem(cuts ?? cutsOf(source.slice(system.length, this.foreseen.start))));
     // Later the helpers would wait for these searches.
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
-    this.takesAllPrecautions = options.withCaution || source.length - system.length < MAX_MODEST_SOURCE;
     const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
+    const hasContexts = HAS_CONTEXTS.test(source.slice(system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
     this.mayHaveTimeLimits = this.hasTimeLimits || source.includes(LIMITS_FROM_DISK, system.length);
@@ -272,7 +282,8 @@ export class Front {
       runsScripts: runsScripts(source.slice(this.system?.source.length)),
       infersRecords: !!options.withRecords && !options.without?.includes("records"),
       unsealed: unseal([...this.#unsealed]),
-      isSmall: source.length - (this.system?.padding ?? 0) < MAX_SMALL_SOURCE,
+      isSmall: this.isSmall,
+      hasFloor: this.hasFloor,
       guessesHeat: this.guessesHeat,
       savesProfile: !!options.saveProfile,
       provesAll: this.provesAll,
@@ -284,6 +295,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      hasContexts,
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),
       hasTimeLimits: this.hasTimeLimits,

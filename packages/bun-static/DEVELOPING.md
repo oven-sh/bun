@@ -35,6 +35,11 @@ These add a test to a path that such programs take, and are not meant to change 
 | Is a static program running?                                       | The options of the engine, for the size of heap at which it first collects; deep equality; sending a handle by IPC, which then reads a registered symbol of it                                                                               |
 | Has the thread static frames?                                      | Formatting a stack, and parsing one to print an error                                                                                                                                                                                        |
 
+The tier's `Bun.serve` (`src/runtime/server/static_tier`) calls some of Bun's server while there is no VM: `StaticRoute`, `write_head` of `FileRoute` and `DirectoryRoute`, `range_request` and `DevErrorPage`. So those must not come to need one, and `jsc_hooks::parse_date` tests for it. `uws_exchange_loop` gives uWS the tier's loop during a call.
+`exchange.rs`, `file.rs` and `serve.js` have to follow changes to `RequestContext`, `FileResponseStream` and `ServerConfig`.
+
+The slow paths of the allocator test whether a static program wants to know first (`src/malloc/gate.rs`).
+
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
 The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
@@ -98,6 +103,8 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test --timeout 900000 ./test/training.test.ts`                    | What a program gets of the system library, and whether its profile fits         | 1 minute               |
 | `bun test --timeout 900000 ./test/hand-over.test.ts`                   | The order of turns and the identity of built-ins, with the engine               | 1 minute               |
 | `bun test --timeout 900000 ./test/system.test.ts`                      | The system library, without the engine and with it starting midway              | 2 minutes              |
+| `bun test --timeout 900000 ./test/serve.test.ts`                       | `Bun.serve`, without the engine and with it starting midway                     | 2 minutes              |
+| `bun test --timeout 900000 ./test/storage.test.ts`                     | `bun:sqlite`, files, globs and data formats                                     | 2 minutes              |
 | `bun test --timeout 900000 ./test/utilities.test.ts`                   | Replaced built-ins, changed prototypes, processes and utilities                 | 1 minute               |
 | `bun test --timeout 900000 ./test/engine.test.ts`                      | `node:vm`, workers and addons in parts                                          | Under a minute         |
 | `bun test --timeout 300000 ./test/traces.test.ts`                      | Stack traces, names and tail calls                                              | A minute               |
@@ -106,6 +113,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 | `bun test/fuzzers/modules/run.ts 0 200`                                | Random scopes, module graphs, evaluated texts, spellings and sizes              | Ten minutes            |
 | `bun test/fuzzers/evaluator/run.ts 0 100`                              | Code from strings, valid and damaged                                            | A minute               |
 | `bun test/fuzzers/system/run.ts 0 20`                                  | Files, streams, HTTP, children and timers. `TAME=1` mostly needs no engine      | Fifteen minutes        |
+| `bun test/fuzzers/crypto/run.ts 0 20`                                  | Random calls of cryptography in parts. `crypto.test.ts` runs one seed           | Under a minute         |
 | `bun test/fuzzers/parts/run.ts 0 29`                                   | Programs in parts, with inputs that their profiles have not seen                | Ten minutes            |
 | `bun test/fuzzers/annotations.ts 1 3`                                  | Declared structs, with annotations that are often false                         | Five minutes           |
 | `bun test/fuzzers/builtins/meddle.ts 0 150`                            | Callbacks and conversions that change what a built-in works on                  | 4 minutes              |
@@ -129,7 +137,7 @@ All but the first compare with plain Bun only. Times are for 16 cores.
 - A test that needs the engine to evaluate a text puts `/* bun:jsc */` into it.
 - `bun test/harden/run.ts 1 180` takes a seed, and runs the fuzzers that check invariants for that many seconds each. It exits with 1 for a finding, and with 2 if it could not check.
   What they and the reviews beside them found is in `test/harden-*.test.ts`.
-- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory, and `scarcity` covers running near a limit.
+- The other `test/*.test.ts` are named for what they cover, such as `ownership`, `records`, `packing`, `annotations`, `moving`, `ropes`, `removal` and `pages`. `peaks` has bounds for memory, `scarcity` covers running near a limit, and `ration` a server whose code is evicted. To measure that, start with an executable that is not cached, or else its pages count against another group's limit.
 - In `test/fuzzers`, each `run.ts` begins with its usage. They leave out known differences, and fresh seeds still find a few minor ones an hour.
   What they found is in `test/found-*.test.ts`. A fix for a corner often slows correct code that no benchmark has, so count the instructions of a loop before and after.
 - Under load, the output of plain Bun varies for `processes.js` and `web-fetch.js` of `system.test.ts`.
@@ -273,6 +281,12 @@ Addresses differ from run to run. In a program that was built with `--check` or 
 | `bun test/truncations.ts <build folder>`  | The runtime cuts no address to 32 bits without a cast                                              | `static_tier/`           |
 | `bun test/surface.ts --without inference` | No built-in holds an object that Bun's lacks, which would lead out of a context of `node:vm`       | `runtime/`               |
 
+### Tests in the upper heap
+
+These files pass with `BUN_STATIC_UPPER_HEAP=always`: appends, arrays, bridge, calls, compute, found-system, harden-types, integer-keys, keys, launch, lending, messages, objects, packing, prebuilt, records, room, serve and storage. `test/upper-suites.test.ts` runs four of them.
+
+Some tests of other files expect tours, compression, lower addresses or cells without padding. A random start may leave only 4 GB, so give those that need more `BUN_STATIC_UPPER_SEED=4400000000`.
+
 ### Stress
 
 ```sh
@@ -287,9 +301,11 @@ and a forbidden one faults at `0xffffff00...`, or at address 0 if the sanitizer 
 | ------- | ------------------------------------------------------------------------------------------------------------- |
 | Empty   | The ordinary allocator. The sanitizer sees the runtime's stack, variables and `malloc`, but not into the heap |
 | 0       | Each collection overwrites what is free, and verifies the marks                                               |
-| Above 0 | Also, any allocation may collect or look for unused symbols. The number is the seed                           |
+| Above 0 | Also, any allocation, flattening or `malloc` may collect or look for unused symbols. The number is the seed   |
 
-With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
+With `--check` this needs no special build, and the seed is 1 unless one is given. A seed also puts the bytes of half the typed arrays [outside the heap](DESIGN.md#bytes-outside). With the seeds 3, 7, 11 and so on, `scout.h` reads the heap between any two turns, also at random addresses. `--check` and the sanitizer's build abort if `DATA` is given a typed array, or `BYTES_OF` anything else. A program that is built with `BUN_STATIC_ACT_LARGE=1` has all its bytes outside, where a pointer that is cut to 32 bits faults, and its symbols in the heap. That needs no special build, so run the tests of new code for typed arrays with it. To fill the heap with buffers, a test runs its program with `BUN_STATIC_BYTES_INSIDE=1`.
+
+With any value, `hand_over` overwrites its source. That shows code that reads moved bytes again.
 
 In parts, a seed also moves cells between jobs. A large program skips most chances, and a value like `5x100` takes 100 times as many. `BUN_STATIC_STALE=<file>` then lists each place that still has an old address, whether or not that is ever read: in the image, in any variable of Bun, in the head of an object, or in memory from `malloc`.
 Numbers cause false alarms, so only count the places that two seeds list with different values. `test/moving.test.ts` does that. What is left in other programs has been text, hashes, or the place in the image through which a value class is returned.
@@ -316,7 +332,7 @@ Callbacks change their receivers and collect, and threads, sockets and the engin
 A large program interprets most of its patterns, so some builds get a small `BUN_STATIC_MATCHER_BUDGET`. What the routines rely on:
 
 - No string of up to 256 characters is a rope, and the owner of a view is flat. Any longer one that is not pinned may be compressed between two jobs.
-- `flatten` and `alloc` never collect, and nothing does on the engine's stack. The bytes of a typed array never move, nor does the text of a job.
+- `flatten` and `alloc` never collect, but an operation may on its way back, and so may the `malloc` of a native or of the engine. The top of `static_tier/tracing.h` lists all such places. The bytes of a typed array never move, nor does the text of a job.
 - A copy in chunks writes up to 16 bytes too many, and an escape up to `ESCAPE_SLACK`. Whoever asks for the room adds those.
 - A string of a pile has to pass `unowned` before anything keeps it. The room of a request is used again only once it has been sent.
 
@@ -353,6 +369,7 @@ Counts and reports also go to the file that `BUN_STATIC_INSPECTED` names, or to 
 - **A C++ function:** write it in `static_tier/`, list it with its effects in `RUNTIME_FUNCTIONS` of `layout.h`, give it a type in `src/natives.ts`, and call it as `$c_name`.
   Those effects only reach the back end. If it keeps or overwrites a reference, see invariant 9 of DESIGN.md.
   A string may be a rope, so read it with `CHARS`. An object may be packed, so use `body_of`, or `own_body` to change it. An address that it keeps has to follow the [rules of the collector](DESIGN.md#tracing).
+- **Anything with a large result:** write it in place if its size is known, and otherwise move it with `hand_over` of `handover.h`, or `$sys.moveRange`. The tree of a parser goes through `documents.h`.
 - **A function of `dynamic.h`:** as above, with its type in `src/open/natives.ts`.
 - **An instruction:** add it to `transfer` in `src/infer.ts` and `operation` in `src/emit.ts`. If it stores, keeps an operand or throws, `written` and `src/ownership.ts` have to know.
 

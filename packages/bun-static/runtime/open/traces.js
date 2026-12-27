@@ -15,37 +15,55 @@ const framesOf = (o, isReport) => textOfFrames(o.$$frames, isReport) || textOfFr
 
 // Each call of an async function has a waiter: where it awaits, and who waits for it. That keeps no value of the program alive.
 
+const [WAITER_POSITION, NEXT_WAITER] = [0, 1];
+const positionOfWaiter = waiter => numberOnly($c_dyn_recorded(waiter, WAITER_POSITION));
+const nextWaiter = waiter => $c_dyn_recorded(waiter, NEXT_WAITER);
 let resumed;
-let walks = 0;
-const waiterOf = promise => (promise.$$waiter ??= { $$position: 0, $$walk: 0, $$next: undefined });
+/** Takes an async generator too. An "$$ownWaiter" is null where there is no room for it, and once the promise has settled. */
+const knownWaiter = o => (o.$$ownWaiter === null ? o.$$waiter : o.$$ownWaiter);
+function waiterOf(o) {
+  const known = knownWaiter(o);
+  if (known !== undefined) return known;
+  const waiter = $c_dyn_record_of(0, undefined);
+  return o.$$ownWaiter === null ? (o.$$waiter = waiter) : (o.$$ownWaiter = waiter);
+}
 function noteAwait(own, value, position) {
   const awaited = ownPromise(value);
-  waiterOf(own).$$position = position;
   noteFollower(awaited, own);
+  // Without one, nothing leads here.
+  const waiter = knownWaiter(own);
+  if (waiter !== undefined) $c_dyn_record(waiter, WAITER_POSITION, position);
   return awaited;
 }
 function noteFollower(awaited, follower) {
   "use shared";
+  if (HAS_OWN_WAITERS && awaited?.$$ownWaiter === null) return;
   if (__mentions.stack && $is(awaited, "object") && awaited.$$handled === false && awaited.$$state === PENDING)
-    waiterOf(awaited).$$next = waiterOf(follower);
+    $c_dyn_record(waiterOf(awaited), NEXT_WAITER, waiterOf(follower));
 }
 function noteResumed(own) {
   "use shared";
-  (resumed = waiterOf(own)).$$position = 0;
+  $c_dyn_record((resumed = waiterOf(own)), WAITER_POSITION, 0);
 }
 function positionsBehind(first, limit) {
-  if (!first?.$$next) return;
+  if (first === undefined || nextWaiter(first) === undefined) return;
   const positions = [];
-  // Promises can wait for each other.
-  first.$$walk = walks = (walks + 1) | 0;
-  for (let waiter = first.$$next, n = 4 * limit; waiter && waiter.$$walk !== walks && n--; waiter = waiter.$$next) {
-    waiter.$$walk = walks;
-    if (waiter.$$position) $push(positions, waiter.$$position);
+  // Promises can wait for each other. So the positions that have been passed are negative for the moment.
+  const flip = waiter => $c_dyn_record(waiter, WAITER_POSITION, -1 - positionOfWaiter(waiter));
+  flip(first);
+  for (
+    let at = nextWaiter(first), n = 4 * limit;
+    at !== undefined && positionOfWaiter(at) >= 0 && n--;
+    at = nextWaiter(at)
+  ) {
+    if (positionOfWaiter(at)) $push(positions, positionOfWaiter(at));
+    flip(at);
   }
+  for (let at = first; at !== undefined && positionOfWaiter(at) < 0; at = nextWaiter(at)) flip(at);
   return positions;
 }
 const awaitingPositions = limit => positionsBehind(resumed, limit);
-const awaitersOf = (promise, limit) => positionsBehind(promise.$$waiter, limit);
+const awaitersOf = (promise, limit) => positionsBehind(knownWaiter(promise), limit);
 const framesAwaiting = promise => $c_dyn_frames(traceLimit(), undefined, 0, awaitersOf(promise, traceLimit()));
 /** Native code gives the error that it rejects with the frames of those that await it. */
 function noteNativeRejection(promise, reason) {
@@ -277,7 +295,10 @@ for (const key of __mentions.errorPlace ? ["line", "column", "sourceURL"] : []) 
 }
 /** An error that is made for another constructor starts at the caller of that. */
 function leaveOutFrames(error, target) {
-  if (error.$$frames && target !== CodedTypeError && target !== CodedRangeError) listOnly(error.$$frames)[1] = target;
+  const all = error.$$frames;
+  if (!all || target === CodedTypeError || target === CodedRangeError) return;
+  const rest = $c_dyn_frames_above(listOnly(all), target);
+  if (rest !== all) error.$$frames = rest;
 }
 __native(Object.getOwnPropertyDescriptor(Error.prototype, "stack").set, function (value) {
   if ((__mentions.listsHidden || __mentions.showsHidden) && lacksStack(objectOnly(this))) placeError(this);

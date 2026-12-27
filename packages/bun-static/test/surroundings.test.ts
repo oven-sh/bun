@@ -7,6 +7,8 @@ describe.concurrent.skipIf(!hasTier)("without the engine", () => {
   test("errors for wrong arguments", () => expectSameAsBun("surroundings/refusals.js"));
   test("comparisons and failed assertions", () => expectSameAsBun("surroundings/assertions.js"));
   test("what packages look at while they load", () => expectSameAsBun("surroundings/probes.js"));
+  test("exports that are settings", () =>
+    expectSameAsBun("surroundings/exports.js", [{}, { NODE_CLUSTER_SCHED_POLICY: "none" }]));
   test("a program that replaces things", () => expectSameAsBun("surroundings/replacements.js"));
   test("deep equality", () => expectSameAsBun("surroundings/equality.js"));
   test("what is asked again and again", () => expectSameAsBun("surroundings/repeated.js"));

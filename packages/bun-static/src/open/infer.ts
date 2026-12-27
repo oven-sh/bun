@@ -28,7 +28,7 @@ import { base, type Instr } from "../ssa";
 import * as T from "../types";
 import { filter, instanceOf, join, make, NEVER, type Type } from "../types";
 import { CALLEE, isConstructor, isOnlyCalled, OpenLowering, TARGET, usesTarget } from "./lower";
-import { DYNAMIC_NATIVES } from "./natives";
+import { DYNAMIC_NATIVES, MARKED_SLOTS } from "./natives";
 import { Roads } from "./roads";
 
 /** The most classes that a type keeps apart. */
@@ -173,6 +173,10 @@ export class OpenInference extends Inference {
     this.thrown.type = this.any;
     for (const key of ["folded", "position"])
       this.write(this.internal(HIDDEN + key), key === "folded" ? STRING : T.LENGTH);
+    // The runtime writes these. See promises.ts.
+    for (const [key, type] of [...MARKED_SLOTS, [HIDDEN + "value", this.any] as const])
+      this.write(this.internal(key), type);
+    this.expose(snapshot.prelude("jobs"));
     for (const c of this.any.cls) this.expose(c.proto);
     for (const o of [...snapshot.prelude("REALM"), ...snapshot.prelude("HOOKS"), snapshot.prelude("BUILTINS")])
       this.expose(o);
@@ -260,7 +264,9 @@ export class OpenInference extends Inference {
             if (this.snapshot.paths.get(part)?.length! > 1) this.compile(part, isForwardable ? key : undefined, o);
           }
       }
-      if (Array.isArray(o)) for (let n = 0; n < o.length; n++) if (Object.hasOwn(o, n)) this.expose(o[n]);
+      const indices = Array.isArray(o) && this.snapshot.fewIndices(o);
+      if (indices) for (const n of indices) this.expose(o[n]);
+      else if (Array.isArray(o)) for (let n = 0; n < o.length; n++) if (Object.hasOwn(o, n)) this.expose(o[n]);
       if (typeof o !== "function") continue;
       const path = this.snapshot.paths.get(o);
       if (!path && !this.codeOf(o).code && !Function.prototype.toString.call(o).includes("[native code]"))

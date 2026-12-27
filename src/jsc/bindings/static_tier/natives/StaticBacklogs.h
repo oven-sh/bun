@@ -31,10 +31,14 @@ struct Backlog {
             if (pieces.isEmpty() || pieces.last()->bytes.size() >= leastShared)
                 pieces.append(std::make_shared<Piece>());
             Buffer& last = pieces.last()->bytes;
-            last.append(bytes);
+            // One byte more would put it into a class of blocks that are a quarter larger.
+            size_t fitting = std::min(bytes.size(), leastShared - last.size());
+            last.append(bytes.first(fitting));
             // It is complete, and needs no spare room.
-            if (last.size() >= leastShared)
+            if (last.size() == leastShared)
                 last = Buffer(last.span());
+            if (fitting < bytes.size())
+                add(bytes.subspan(fitting));
             return;
         }
         static const uint64_t seed = cryptographicallyRandomNumber<uint64_t>();
@@ -51,11 +55,16 @@ struct Backlog {
         pieces.append(WTF::move(piece));
     }
     Bytes front() { return pieces.isEmpty() ? Bytes() : pieces.first()->bytes.mutableSpan().subspan(skipped); }
-    // Of the front.
     void skip(size_t count)
     {
-        if ((skipped += count) == pieces.first()->bytes.size())
-            pieces.removeFirst(), skipped = 0;
+        for (skipped += count; !pieces.isEmpty() && skipped >= pieces.first()->bytes.size();)
+            skipped -= pieces.takeFirst()->bytes.size();
+        // The rest may wait for long.
+        if (Bytes rest = front(); skipped > rest.size() && pieces.first().use_count() == 1) {
+            auto piece = std::make_shared<Piece>();
+            piece->bytes = Buffer(rest);
+            pieces.first() = WTF::move(piece), skipped = 0;
+        }
     }
 };
 
@@ -78,12 +87,21 @@ static int64_t backlogWrite(uint64_t id, int fd, bool isSocket)
         return -EINVAL;
     Loop::awaitOutbox(fd);
     for (int64_t total = 0;;) {
-        Bytes bytes = backlog->front();
-        int64_t count = checked([&] { return isSocket ? send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) : write(fd, bytes.data(), bytes.size()); });
+        iovec parts[16];
+        msghdr message {};
+        message.msg_iov = parts;
+        size_t size = 0;
+        for (size_t from = backlog->skipped; auto& piece : backlog->pieces) {
+            auto bytes = piece->bytes.mutableSpan().subspan(std::exchange(from, 0));
+            parts[message.msg_iovlen] = { bytes.data(), bytes.size() }, size += bytes.size();
+            if (std::cmp_equal(++message.msg_iovlen, std::size(parts)))
+                break;
+        }
+        int64_t count = checked([&] { return isSocket ? sendmsg(fd, &message, MSG_NOSIGNAL) : writev(fd, parts, message.msg_iovlen); });
         if (count < 0)
             return count == -EAGAIN && total ? total : count;
         backlog->skip(count), total += count;
-        if (std::cmp_less(count, bytes.size()) || backlog->pieces.isEmpty())
+        if (std::cmp_less(count, size) || backlog->pieces.isEmpty())
             return total;
     }
 }

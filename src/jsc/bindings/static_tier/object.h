@@ -141,10 +141,12 @@ typedef struct TableRef { R table; } TableRef;
       if (e->key)
 
 // In place of a table, an object may have a tray of values, whose keys are in a table that never changes. See trays.h.
-// The usual reads and stores take it for a table that is both empty and full.
-typedef struct __attribute__((packed, aligned(4), may_alias)) Tray { u32 length, capacity; R keys; V values[]; } Tray;
-INLINE B is_tray(Table* t) { return UNLIKELY(!t->capacity); }
-INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(t->index) : t; }
+// The usual reads and stores take it for an empty table, with more room than any has.
+typedef struct __attribute__((packed, aligned(4), may_alias)) Tray { u32 length; R keys; V values[]; } Tray;
+static_assert(2 * MAX_LENGTH <= HEAP);
+INLINE B is_tray(Table* t) { return UNLIKELY(t->capacity >= HEAP); }
+INLINE B has_free_entry(Table* t) { return t->capacity - t->length - 1 < (u32)HEAP - 1; }
+INLINE Table* keys_of(Table* t) { return t && is_tray(t) ? (Table*)R_P(((Tray*)t)->keys) : t; }
 // Takes an entry of its keys.
 INLINE V entry_value(Table* t, Entry* e) { return is_tray(t) ? ((Tray*)t)->values[e - keys_of(t)->entries] : e->value; }
 INLINE void each_in_table(Table* t, auto visit) { EACH_ENTRY(e, keys_of(t)) visit(Key(e->key), entry_value(t, e)); }
@@ -186,6 +188,8 @@ OUTLINE void index_table(Table* t) {
 constexpr i64 NEEDS_INDEX = -2;
 // From the first number of keys on, it is worth finding out that they are integers in ascending order. From the second, that beats an index even with gaps.
 constexpr u32 MANY_KEYS = 1 << 12, MOST_INDEXED_IN_ORDER = 1 << 24;
+// Behind so many of them, a few names are no reason for an index either.
+constexpr u32 MIN_BEFORE_NAMES = 1 << 18, MAX_LAST_NAMES = 8;
 // The position among such keys, or -1. Those at both ends are there, and this one is between them.
 template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key key) {
   for (u64 low = 0, high = count - 1, round = 0;; round++) {
@@ -198,7 +202,9 @@ template<typename T> OUTLINE i64 search_in_order(const T* all, u64 count, Key ke
 // A table of the heap with room for MANY_KEYS has a word behind its entries: how many of them are known to ascend.
 #define ASCENDING_ENTRIES(t) UNTYPED(u32, (P)((t)->entries + (t)->capacity))
 INLINE Table* table_alloc(u64 capacity, u64 seen) {
-  Table* t = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry) + 4 * (capacity >= MANY_KEYS));
+  u64 size = sizeof(Table) + capacity * sizeof(Entry) + 4 * (capacity >= MANY_KEYS);
+  Table* t = (Table*)alloc(size);
+  if (size > MAX_SMALL) note_rows((P)t, 0);
   *t = Table { 0, capacity, 0, seen };
   if (capacity >= MANY_KEYS) ASCENDING_ENTRIES(t) = 0;
   return t;
@@ -218,7 +224,10 @@ OUTLINE Entry* table_search(Table* t, Key key) {
 // As "search_ascending".
 INLINE i64 search_ascending_entries(Table* t, Key key, u32 most_indexed = MOST_INDEXED_IN_ORDER) {
   const Entry* all = t->entries;
-  u32 count = t->length, first = all->key.word, last = all[count - 1].key.word;
+  u32 count = t->length, first = all->key.word;
+  while (UNLIKELY(count > MIN_BEFORE_NAMES) && first & 1 && !(all[count - 1].key & 1) && t->length - count < MAX_LAST_NAMES)
+    if (same_key(key, all[--count].key)) return count;
+  u32 last = all[count - 1].key.word;
   if (count < MANY_KEYS || (u64)t < HEAP || !(first & last & 1)) return NEEDS_INDEX;
   for (u32 n = ASCENDING_ENTRIES(t) ?: 1; n < count; n++)
     if (!(all[n - 1].key & 1) || all[n].key.word <= all[n - 1].key.word) return NEEDS_INDEX;
@@ -265,7 +274,7 @@ OUTLINE V table_get_any(Table* t, Key key, u32 hint) {
   return e ? e->value : HOLE;
 }
 OUTLINE V tray_get(Table* tray, Key key, u32 hint) {
-  Table* keys = (Table*)R_P(tray->index);
+  Table* keys = (Table*)R_P(((Tray*)tray)->keys);
   Entry* e = table_find(keys, key);
   return e ? ((Tray*)tray)->values[state.table_hints[hint] = e - keys->entries] : HOLE;
 }
@@ -336,7 +345,7 @@ OUTLINE u32 table_set_any(TableRef* ref, Key key, u32 hint, V value) {
 }
 INLINE u32 table_set(TableRef* ref, Key key, u32 hint, V value) {
   Table* t = TABLE(ref);
-  if (u32 bin = bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t) {
+  if (u32 bin = OF_WORDS + bin_of(sizeof(Table) + 5 * sizeof(Entry)); !t) {
     if (UNLIKELY(!has_cell(bin))) return table_set_any(ref, key, hint, value);
     u64 bit = key_bit(key);
     *(t = (Table*)take_from_run(bin)) = Table { 1, 5, 0, bit };
@@ -345,7 +354,7 @@ INLINE u32 table_set(TableRef* ref, Key key, u32 hint, V value) {
   }
   if (t->seen & key_bit(key)) {
     if (u32 n = state.table_hints[hint]; n < t->length && t->entries[n].key == key) return entry_set(t->entries + n, value), 0;
-  } else if (t->length != t->capacity && !t->index) return table_append(t, key, hint, value), 0;
+  } else if (has_free_entry(t) && !t->index) return table_append(t, key, hint, value), 0;
   return table_set_any(ref, key, hint, value);
 }
 // For generated code, whose keys are not on the heap.
@@ -428,11 +437,17 @@ static void far_gather(P a, TableRef* ref, u32* far, u64 rep) {
 static void far_set(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
   if (!*far && !is_far_index(index, LEN(a))) return far_pad(a, rep, index + 1), far_store(a, rep, index, value);
   // "stray_at" cannot make an index.
-  if (Table* t = TABLE(ref); *far && index >= *far && index < 1 << 30 && value != HOLE && t && t->index && t->length < t->capacity)
+  if (Table* t = TABLE(ref); *far && index >= *far && index < 1 << 30 && value != HOLE && t && t->index && has_free_entry(t))
     table_append(t, 2 * index + 1, 0, value), index_insert(t, t->entries + t->length - 1);
   else stray_set(ref, f64_V(index), value);
   if (index < UINT32_MAX) *far = i64_max(*far, index + 1);
   if (!stays_far(*far, LEN(a), TABLE(ref)->length)) far_gather(a, ref, far, rep);
+}
+// The same for what can throw.
+static B far_stores(P a, TableRef* ref, u32* far, u64 rep, u64 index, V value) {
+  u64 size = rep >= AS_N ? 8 : 4;
+  B fits = *far ? !TABLE(ref) || takes_far_element(*far, LEN(a), TABLE(ref)->length, size) : index < EXTRA(a) >> 2 || index > LEN(a) + 256 || index >= MAX_LENGTH || array_grows(a, index + 1, size);
+  return fits && (far_set(a, ref, far, rep, index, value), true);
 }
 static void far_thin(P a, TableRef* ref, u32* far, u64 rep, u64 deleted) {
   auto thin = [&]<typename T>(T hole) {

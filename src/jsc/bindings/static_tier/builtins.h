@@ -11,6 +11,7 @@
 #define MAKER(name) template<Home, Home> static V make_##name(SIX); WITH_HOMES(name, make_##name) template<Home home, Home inner> static V make_##name(SIX)
 #define SLOWLY TAIL call_slowly(f, self, a, b, c, d)
 #define NEED(condition) if (UNLIKELY(!(condition))) SLOWLY
+#define NEED_ROOM(condition) if (UNLIKELY(!(condition))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul)
 #define PROPAGATE if (UNLIKELY(*throwing)) TAIL counted<has_thrown>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul)
 #define BODY(v) ((Body*)((v) + 4))
 #define FIELD(v, n) SLOT(BODY(v), n)
@@ -105,7 +106,7 @@ template<B is_method, B is_rare = false> static V apply_to(SIX) {
   V callee = is_method ? self : a, list = is_method ? b : c;
   NEED(is_rare ? can_call(callee) : is_callable(callee));
   B is_list = is_tagged(list, ARRAY_TAG, ARGUMENTS_TAG) && !list_flags(V_P(list));
-  if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
+  if (is_rare && is_stack_deep() && (is_list ? LEN(list) < 1024 || !lacks_room_for(LEN(list)) : is_method && list < 2) && may_loop(OWN_FRAME, callee, is_method ? a : b))
     TAIL counted<tail_apply_counted>(callee, is_method ? a : b, list, 0ul, 0ul, 0ul);
   NEED(is_list);
   if (LEN(list) > 4) {
@@ -266,26 +267,24 @@ OUTLINE V push_far(SIX) {
   NEED(length);
   return f64_V(length);
 }
-OUTLINE V push_to_long_list(SIX) {
-  if (!list_can_grow(V_P(self))) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  return part_push(self, a), f64_V(LEN(self));
-}
 SHORTCUT(array_push) {
   if (UNLIKELY(!is_changeable(self))) TAIL push_far(f, self, a, b, c, d);
-  if (UNLIKELY(LEN(self) >= EXTRA(self) >> 2) && LEN(self) >= 1 << 17 && state.call == 1) TAIL push_to_long_list(f, self, a, b, c, d);
-  if (LIKELY(state.call == 1)) return part_push(self, a), f64_V(LEN(self));
+  if (LIKELY(state.call == 1)) {
+    NEED_ROOM(pushes(self, a));
+    return f64_V(LEN(self));
+  }
   const V first[] = { a, b, c, d }, *args = all_arguments(first);
-  array_reserve(V_P(self), (u64)LEN(self) + argument_count(), 8);
+  NEED_ROOM(list_takes(V_P(self), argument_count()));
   for (u32 n = 0, count = argument_count(); n < count; n++) ELEMENT(self, LEN(self)++) = UNTYPED(V, args + n);
   return f64_V(LEN(self));
 }
 SHORTCUT(array_pop) {
   NEED(is_changeable(self));
   if (!LEN(self)) return 0;
-  u64 n = --LEN(self);
-  V last = element_or_undefined(self, n);
-  // If a word on the stack points at the storage, all of that is searched.
-  return UNTYPED(V, DATA(V_P(self)) + 8 * n) = 0, last;
+  // The collector may search all the storage of an array that the stack points to.
+  P data = DATA(self);
+  V last = std::exchange(UNTYPED(V, data + 8ul * --LEN(self)), 0);
+  return last == HOLE ? 0 : last;
 }
 SHORTCUT(array_shift) {
   NEED(is_changeable(self) && LEN(self) - 1 < 16);
@@ -319,6 +318,7 @@ template<Home home> OUTLINE V concat_any(SIX) {
     length += is_usual(v) ? LEN(v) : 1;
   }
   NEED(length < 1 << 20);
+  NEED_ROOM(list_fits(length));
   V out = new_list<home>(length);
   for (V v : std::span(all, count))
     if (!is_usual(v)) ELEMENT(out, LEN(out)++) = v;
@@ -344,7 +344,7 @@ OUTLINE V sort_numbers(SIX) {
     TAIL sort_by_function(f, self, a, b, c, d);
   }
   for (u64 n = 0; n < count; n++) NEED(V_f64(ELEMENT(self, n)) == V_f64(ELEMENT(self, n)) && ELEMENT(self, n) != f64_V(-0.0));
-  u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count);
+  u64 few[256], *keys = count < std::size(few) ? few : (u64*)alloc(8 * count, OF_NUMBERS);
   for (u64 n = 0; n < count; n++) if (u64 x = std::bit_cast<u64>(V_f64(ELEMENT(self, n))); true) keys[n] = (x & sign ? -x : x | sign) ^ flipped;
   // The first run is often most of the array.
   u64* end = keys + count;
@@ -402,6 +402,7 @@ MAKER(filled) {
 MAKER(take_rest) {
   NEED(is_usual(a));
   u64 from = i64_min(V_i64(b), LEN(a)), length = LEN(a) - from;
+  NEED_ROOM(list_fits(length));
   V list = new_list<home>(i64_max(length, 4));
   for (u64 n = 0; n < length; n++) ELEMENT(list, n) = element_or_undefined(a, from + n);
   return keep(a), LEN(list) = length, list;
@@ -409,6 +410,7 @@ MAKER(take_rest) {
 MAKER(array_slice) {
   NEED((has_usual_protocol(self) || (is_tagged(self, ARGUMENTS_TAG, ARGUMENTS_TAG) && !list_flags(V_P(self)))) && is_position(a) && is_position(b));
   i64 from = relative(a, LEN(self), 0), count = i64_max(relative(b, LEN(self), LEN(self)) - from, 0);
+  NEED_ROOM(list_fits(count));
   V out = list_of<home>(count, DATA(self) + 8 * from);
   return keep(self), out;
 }
@@ -422,15 +424,18 @@ MAKER(array_splice) {
   const V* given = state.arguments;
   if (added) release_region(), array_reserve(V_P(self), from + added + rest, 8);
   V out = added ? new_list(count) : new_list<home>(count);
-  P at = DATA(self) + 8 * from;
+  P at = DATA(self) + 8 * from, vacated = at + 8 * (added + rest);
   store_all(DATA(out), at, LEN(out) = count);
   // Moving the front makes a long array creep through room that it has never touched.
   if (added < count && moved > 128 + 2 * from && LEN(self) < 1 << 14 && EXTRA(self) & OWNS_DATA) {
     u64 gap = count - added;
-    note_stores(memmove(DATA(self) + 8 * gap, DATA(self), 8 * from), 8 * from);
+    note_stores(memmove(DATA(self) + 8 * gap, DATA(self), 8 * from), 8 * from), vacated = DATA(self);
     set_data(V_P(self), DATA(self) + 8 * gap), EXTRA(self) = (EXTRA(self) - (gap << 2)) | SHIFTED, at += 8 * gap, moved = 0;
   }
   if (moved) memmove(at + 8 * added, at + 8 * count, 8 * moved);
+  // As in "array_pop".
+  if (count == added + 1) UNTYPED(V, vacated) = 0;
+  else if (count > added) memset(vacated, 0, 8 * (count - added));
   if (added > 2) copy_bytes(at, (P)(given + 2), 8 * added);
   else if (added) UNTYPED(V, at + 8 * (added - 1)) = d, UNTYPED(V, at) = c;
   return note_stores(at, 8 * (added + moved)), LEN(self) = from + added + rest, out;
@@ -452,6 +457,7 @@ MAKER(array_flat) {
     count += is_regular(item) ? LEN(item) : 1;
   }
   NEED(count < MAX_LENGTH / 8);
+  NEED_ROOM(list_fits(count));
   V out = new_list<home>(count);
   for (u32 n = 0; n < LEN(self); n++)
     for (V item = ELEMENT(self, n), nests = is_regular(item), at = 0; at < (nests ? LEN(item) : 1); at++)
@@ -577,13 +583,14 @@ enum Walk { EACH, SOME, EVERY, FIND, FIND_INDEX, FIND_LAST, FIND_LAST_INDEX, MAP
 ONLY_COUNTED(flatten, V out, V result) {
   if ((dyn_state(result) | state.list_flags) & (EXOTIC | IRREGULAR)) result = call<1>(parts.flattened, 0, result);
   if (*throwing) return 0;
-  if (!is_tagged(result, ARRAY_TAG, ARRAY_TAG)) return part_push(out, result);
-  for (u32 n = 0; n < LEN(result); n++) if (ELEMENT(result, n) != HOLE) part_push(out, ELEMENT(result, n));
+  if (!is_tagged(result, ARRAY_TAG, ARRAY_TAG)) return pushes(out, result) ? 0 : too_long();
+  for (u32 n = 0; n < LEN(result); n++) if (ELEMENT(result, n) != HOLE && !pushes(out, ELEMENT(result, n))) return too_long();
   return keep(result), 0;
 }
 template<Walk walk, Home home = IN_HEAP> static V array_walk(SIX) {
   NEED((walk >= MAP ? has_usual_protocol(self) : is_regular(self)) && can_call(a));
   u32 length = LEN(self);
+  NEED_ROOM(walk != MAP || list_fits(length));
   V out = walk >= MAP ? new_list<home>(walk == MAP ? length : i64_min(length, home == IN_HEAP ? 4 : 32)) : 0;
   for (u32 step = 0; step < length; step++) {
     u32 n = walk == FIND_LAST || walk == FIND_LAST_INDEX ? length - 1 - step : step;
@@ -603,7 +610,7 @@ template<Walk walk, Home home = IN_HEAP> static V array_walk(SIX) {
     if (walk == FLAT_MAP) continue;
     if (walk == MAP) part_push(out, result);
     else if (walk == EACH || is_true(result) == (walk == EVERY)) continue;
-    else if (walk == FILTER) part_push(out, item);
+    else if (walk == FILTER) { NEED_ROOM(pushes(out, item)); }
     else return walk <= EVERY ? boolean(walk == SOME) : walk == FIND || walk == FIND_LAST ? item : f64_V(n);
   }
   return walk == SOME || walk == EVERY ? boolean(walk == EVERY) : walk == FIND_INDEX || walk == FIND_LAST_INDEX ? f64_V(-1) : out;
@@ -708,11 +715,21 @@ SHORTCUT(lend_keys) {
   return known = { BODY(a)->shape, list }, list;
 }
 #include "for_in.h"
-SHORTCUT(names_of) {
+INLINE V list_names(SIX) {
   if (b == 3 && UNLIKELY(is_plain_list(a)) && !dyn_inherits_keys(V_P(a))) TAIL list_positions<IN_HEAP>(f, self, a, b, c, d);
   NEED(b == 3 && is_record(with_same_keys(a)));
   if (UNLIKELY(dyn_inherits_keys(V_P(a)))) TAIL names_with_inherited(f, self, a, b, c, d);
   TAIL part_lend_keys(f, self, a, b, c, d);
+}
+OUTLINE V list_many_names(SIX) {
+  if (V names = b == 3 ? positions_and_names(V_P(a)) : 0) return names;
+  TAIL list_names(f, self, a, b, c, d);
+}
+SHORTCUT(names_of) {
+  B is_long = is_tagged(a, OBJECT_TAG, OBJECT_TAG) ? !is_packed(V_P(a)) && SHAPE(BODY(a))->count > MAX_LISTED_POSITIONS
+    : (is_tagged(a, ARRAY_TAG, ARRAY_TAG) || is_tagged(a, I8_TAG, BUFFER_TAG)) && LEN(a) > MAX_LISTED_POSITIONS;
+  if (UNLIKELY(is_long)) TAIL list_many_names(f, self, a, b, c, d);
+  TAIL list_names(f, self, a, b, c, d);
 }
 // The search may make an index, and a pointer to the shape does not keep its object.
 INLINE B has_key(V o, Key key) {
@@ -791,10 +808,22 @@ template<B is_method> static V has_own(SIX) {
 }
 constexpr auto part_has_own = has_own<false>, part_has_own_property = has_own<true>;
 SHORTCUT(prepare_private) { NEED(is_tagged(a, OBJECT_TAG, OBJECT_TAG) && b == boolean(false)); return 0; }
+// The prelude describes the exports of a namespace that the loader has marked. See src/namespaces.ts.
+INLINE B may_be_export(V o, i64 flags) {
+  if (LIKELY((flags & (UNLISTED | PERMANENT)) != PERMANENT)) return false;
+  // A shared shape has no index.
+  Shape* s = shape_of(V_P(o));
+  return (s->flags & UNIQUE || known_summary(s) & WITH_SLOT) && shape_search(s, parts.export_rules_key) >= 0;
+}
 SHORTCUT(lookup_getter) {
   NEED(is_plain_name(a) && !may_be_unseen(a));
   for (V o = self; is_record(o) && !is_packed(V_P(o)); o = BODY(o)->proto)
-    if (i64 n = shape_find(SHAPE(BODY(o)), a); n >= 0) return PROPERTIES(SHAPE(BODY(o)))[n].flags & ACCESSOR ? +ELEMENT(FIELD(o, n), 0) : 0;
+    if (i64 n = shape_find(SHAPE(BODY(o)), a); n >= 0) {
+      u32 flags = PROPERTIES(SHAPE(BODY(o)))[n].flags;
+      if (!(flags & ACCESSOR)) return 0;
+      NEED(!may_be_export(o, flags));
+      return ELEMENT(FIELD(o, n), 0);
+    }
   SLOWLY;
 }
 // Other built-ins may stand for objects of the engine's. See "isInstance" in runtime/open/objects.js.
@@ -1132,6 +1161,8 @@ SHORTCUT(collate) {
   return i64_V(order);
 }
 template<B wants_index> OUTLINE V find_far(V s, V part, i64 from) {
+  // Such a search flattens it.
+  if (UNLIKELY(is_rope(s)) && is_draft(V_P(s)) && !is_compressed(V_P(s)) && LEN(part) && from < LEN(s) / 2) flatten_first(s);
   i64 at = str_find_any(V_P(s), V_P(part), from);
   return wants_index ? i64_V(at) : boolean(at >= 0);
 }
@@ -1232,9 +1263,23 @@ SHORTCUT(number_text) {
   return P_V(num_digits(value, V_f64(a)));
 }
 SHORTCUT(to_fixed) { NEED(V_is_number(self) && V_is_number(a) && V_f64(a) >= 0 && V_f64(a) <= 100); return P_V(num_fixed(V_f64(self), V_f64(a))); }
+// Of a wide string, written where it stays. Null if it does not fit.
+RARE P huge_case(P s, B upper) {
+  for (u64 length = LEN(s); str_fits(length, WIDE);) {
+    if (P plain = length == LEN(s) ? str_case_any(s, upper) : 0) return plain;
+    P out = str_new(length, WIDE);
+    UErrorCode error = U_ZERO_ERROR;
+    u64 needed = (upper ? u_strToUpper : u_strToLower)((char16_t*)DATA(out), length, (char16_t*)DATA(s), LEN(s), "", &error);
+    if (U_SUCCESS(error) && needed == length) return keep(P_V(s)), out;
+    if (dealloc(out), length = needed; U_FAILURE(error) && error != U_BUFFER_OVERFLOW_ERROR) break;
+  }
+  return 0;
+}
 template<B upper> OUTLINE V change_letters(SIX) {
-  if (IS_WIDE(self)) {
-    String whole = LEN(self) > HUGE_TEXT ? view_of(V_P(self)).toStringWithoutCopying() : text_of(V_P(self));
+  if (IS_WIDE(self) && LEN(self) > HUGE_TEXT) {
+    if (P changed = huge_case(V_P(self), upper)) return P_V(changed);
+  } else if (IS_WIDE(self)) {
+    String whole = text_of(V_P(self));
     whole = upper ? whole.convertToUppercaseWithoutLocale() : whole.convertToLowercaseWithoutLocale();
     if (str_fits(whole.length(), WIDE)) {
       P changed = take_text(whole);
@@ -1250,7 +1295,7 @@ template<B upper> OUTLINE V change_letters(SIX) {
 }
 template<B upper, Home home, Home> static V change_case(SIX) {
   NEED(is_text(self));
-  flatten(self);
+  flatten_first(self);
   Chunk odd {};
 #pragma nounroll
   for (u64 n = 0; n < LEN(self) && !hits_of(odd > 127); n += 16) odd |= ((Chunk)(CHUNK(DATA(self) + n) - (u8)(upper ? 'a' : 'A') < 26) | (CHUNK(DATA(self) + n) & 128)) & first_bytes(i64_min(LEN(self) - n, 16));
@@ -1295,10 +1340,10 @@ template<Home inner, B wide, B is_tight> INLINE V split_at_unit(V out, V s, V se
   }
   return with_piece<is_tight>(out, slice_of<inner>(s, from, length));
 }
-// Adds each unit of a text to a list, or with "keeps_pairs" each code point.
+// Adds each unit of a text to a list, or with "keeps_pairs" each code point. Returns 0 if it finds no room.
 OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   u64 length = LEN(s);
-  array_reserve(V_P(list), LEN(list) + length, 8);
+  if (!list_takes(V_P(list), length)) return 0;
   if (IS_WIDE(s)) {
     for (u32 n = 0; n < length; n++) part_push(list, keeps_pairs && UNLIKELY(is_pair(V_P(s), n)) ? (n++, slice_of(s, n - 1, n + 1)) : P_V(str_unit(str_code(V_P(s), n))));
     return list;
@@ -1310,7 +1355,7 @@ OUTLINE V add_characters(V list, V s, B keeps_pairs) {
   return LEN(list) += length, list;
 }
 template<Home home, Home inner, B is_tight> INLINE V pieces_by_text(V self, V a, V b) {
-  flatten(self);
+  flatten_first(self);
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
   if (LEN(a) == 1 && !b && !IS_WIDE(a)) return IS_WIDE(self) ? split_at_unit<inner, true, is_tight>(out, self, a) : split_at_unit<inner, false, is_tight>(out, self, a);
   i64 from = 0;
@@ -1325,6 +1370,7 @@ template<Home, Home> OUTLINE V split_by_pattern(SIX);
 MAKER(split) {
   if (!is_text(a)) TAIL split_by_pattern<home, inner>(f, self, a, b, c, d);
   NEED(is_text(self) && (LEN(a) ? is_position(b) : !b && LEN(self) < HUGE_TEXT && plainly_fits(LEN(self))));
+  NEED_ROOM(LEN(a) || list_fits(LEN(self)));
   if (!LEN(a)) return add_characters(new_list<home>(LEN(self)), self, false);
   if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
   return pieces_by_text<home, inner, false>(self, a, b);
@@ -1358,13 +1404,27 @@ static V encode_hopefully(P s) {
   }
   return buffer_with(data, size);
 }
+static i64 bytes_encode(P bytes, u64 at, u64 most, P s, u64 encoding);
+// The prelude goes through a string of the bytes. 0 for any other encoding, or if much of the text is not digits.
+OUTLINE V buffer_of_digits(P s, P name) {
+  StringView known = view_of(name);
+  u64 encoding = known == "base64"_s ? 5 : known == "base64url"_s ? 6 : known == "hex"_s ? 7 : 0, room = encoding == 7 ? LEN(s) / 2 : (LEN(s) + 3ul) / 4 * 3;
+  if (keep(P_V(name)); !encoding || room >= MAX_BYTES || (flatten(s), !has_room_for_bytes(room))) return 0;
+  P data = try_outside(room, false) ?: alloc_text(room, false);
+  Typed all { {}, (u32)room, data };
+  u64 size = bytes_encode((P)&all, 0, room, s, encoding);
+  return size < room - room / 8 ? dealloc_bytes(data), 0 : buffer_with(data, size);
+}
 SHORTCUT(buffer_from) {
+  if (is_text(b) && is_text(a) && UNLIKELY(LEN(a) > 4 * MAX_SMALL))
+    if (V bytes = buffer_of_digits(V_P(a), V_P(b))) return bytes;
   if (is_text(a) && IS_WIDE(a) && !is_rope(a) && LEN(a) >= 128 << 10 && LEN(a) < MAX_LENGTH / 2 && (!b || b == parts.utf8_text))
     if (V bytes = encode_hopefully(V_P(a))) return bytes;
   i64 size = size_in_utf8(a, b);
   NEED(size > 0 && size < MAX_BYTES);
   if (!has_room_for_bytes(size)) TAIL counted<too_long<V, V, V, V, V, V>>(0ul, 0ul, 0ul, 0ul, 0ul, 0ul);
-  P data = try_outside(size, false) ?: alloc_packed_text(size, false);
+  // Only strings are among the views. See owners.h.
+  P data = try_outside(size, false) ?: alloc_packed_text(size + 4 * (VIEW_SIZE - size < 4), false);
   if (is_rope(a)) encode_rope(data, size, V_P(a));
   else std::ignore = IS_WIDE(a) ? simdutf::convert_valid_utf16_to_utf8((const char16_t*)DATA(a), LEN(a), data) : simdutf::convert_latin1_to_utf8(DATA(a), LEN(a), data);
   return buffer_with(data, size);
@@ -1373,7 +1433,9 @@ SHORTCUT(buffer_from) {
 // Patterns. See "preparePattern" in runtime/open/parts.js.
 
 enum { PATTERN, LAST_INDEX, PATTERN_CODE, PATTERN_FLAGS };
-enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64, HAS_NO_GATE = 128 };
+enum { IS_GLOBAL = 1, IS_STICKY = 2, IS_UNICODE = 4, HAS_INDICES = 8, IS_FOREIGN = 16, IS_UNPREPARED = 32, HAS_NAMES = 64, IS_QUIET = 128 };
+// A bit of the address of the matcher.
+constexpr u32 HAS_NO_GATE = 1u << 31;
 // The number is 2^52 more than this, so its bits need no conversion.
 INLINE u64 traits_of(V re) { return (V)FIELD(re, PATTERN_FLAGS) - f64_V(0x1p52); }
 // An owned string may be gone when RegExp.$1 is read. So "piece" says where the characters are: in "text", or else on the desk.
@@ -1388,26 +1450,30 @@ INLINE void keep_registers(u64 groups) {
 #pragma nounroll
   for (u64 n = 1; n < groups; n++) keep_group(n);
 }
-INLINE void dyn_matched(V s, u64 groups) {
-  keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2));
+INLINE void keep_subject(V s) {
   V whole = EXTRA(s) & VIEW ? +(flatten(s), OWNER(s)) : s;
   if (HEADER(whole) & IS_PILED) fits_text(LEN(s) << IS_WIDE(s)) ? whole = 0, copy_chunks(DESK.matched, DATA(s), LEN(s) << IS_WIDE(s)) : (void)unowned(V_P(whole));
   latest_match.piece = *(Sequence*)s;
   if (latest_match.text != whole) part_store((V)&latest_match.text, whole);
 }
-template<Home inner> OUTLINE V add_latest_captures(V out, V s) {
-  for (const i32* at = latest_match.registers + 2 * LEN(out); LEN(out) < latest_match.groups; at += 2) part_push(out, at[1] < 0 ? 0 : slice_of<inner>(s, at[0], at[1]));
+INLINE void dyn_matched(V s, u64 groups) { keep_registers(latest_match.groups = std::min(groups, RE_REGISTERS / 2)), keep_subject(s); }
+// Bun's native code does not change RegExp.$1. So where the library has a pattern for the same work, that is quiet: its match stays in the registers.
+static u32 quiet_groups;
+template<B is_quiet> INLINE u32 matched_groups(void) { return is_quiet ? quiet_groups : latest_match.groups; }
+template<B is_quiet> INLINE const i32* matched_ranges(void) { return is_quiet ? state.re_registers : latest_match.registers; }
+template<Home inner, B is_quiet> OUTLINE V add_latest_captures(V out, V s) {
+  for (const i32* at = matched_ranges<is_quiet>() + 2 * LEN(out); LEN(out) < matched_groups<is_quiet>(); at += 2) part_push(out, at[1] < 0 ? 0 : slice_of<inner>(s, at[0], at[1]));
   return out;
 }
 // The list has just been made, with room for them.
-template<Home inner> INLINE V with_latest_captures(V out, V s) {
-  u64 n = 0, groups = latest_match.groups;
-  if (inner != IN_HEAP || DATA(out) != V_P(out) + 32 || is_rope(s)) return add_latest_captures<inner>(out, s);
+template<Home inner, B is_quiet = false> INLINE V with_latest_captures(V out, V s) {
+  u64 n = 0, groups = matched_groups<is_quiet>();
+  if (inner != IN_HEAP || DATA(out) != V_P(out) + 32 || is_rope(s)) return add_latest_captures<inner, is_quiet>(out, s);
 #pragma nounroll
   for (; n < groups; n++) {
-    u32 from = latest_match.registers[2 * n], to = latest_match.registers[2 * n + 1];
+    u32 from = matched_ranges<is_quiet>()[2 * n], to = matched_ranges<is_quiet>()[2 * n + 1];
     V text = from <= to && to <= LEN(s) ? P_V(ready_slice(V_P(s), from, to - from)) : 0;
-    if (UNLIKELY(!text && (i32)to >= 0)) return LEN(out) = n, add_latest_captures<inner>(out, s);
+    if (UNLIKELY(!text && (i32)to >= 0)) return LEN(out) = n, add_latest_captures<inner, is_quiet>(out, s);
     UNTYPED(V, out + 32 + 8 * n) = text;
   }
   return LEN(out) = n, out;
@@ -1422,6 +1488,17 @@ static V latest_subject(void) {
 static V dyn_latest_match(void) {
   V s = latest_subject(), out = with_latest_captures<IN_HEAP>(new_list(latest_match.groups + 2), s);
   return part_push(out, f64_V(latest_match.registers[0])), part_push(out, latest_match.groups ? s : 0), out;
+}
+// The text, and then the registers.
+static V dyn_save_match(void) {
+  V s = latest_subject(), out = new_list(1 + 2 * latest_match.groups);
+  part_push(out, s);
+  for (i32 at : std::span(latest_match.registers, 2 * latest_match.groups)) part_push(out, f64_V(at));
+  return out;
+}
+static void dyn_restore_match(V saved) {
+  for (u32 n = 1; n < LEN(saved); n++) latest_match.registers[n - 1] = V_i64(ELEMENT(saved, n));
+  latest_match.groups = LEN(saved) / 2, keep_subject(ELEMENT(saved, 0));
 }
 // Each literal is a copy of an object that the program never sees.
 INLINE V copy_of_pattern(V first) { return new_object(shapes.regexp, 4, with((V)FIELD(first, 0), f64_V(0), (V)FIELD(first, 2), (V)FIELD(first, 3)), parts.regexp_prototype); }
@@ -1461,10 +1538,15 @@ OUTLINE V prepare_pattern(SIX) {
   state.call = call, state.arguments = args;
   SLOWLY;
 }
-#define NEED_PATTERN(re, refused) \
+// A quiet pattern also counts as foreign, so it only gets to a shortcut that is made for it. That is the last argument.
+#define NEED_PATTERN_OR(re, refused, ...) \
   u32 flags = flags_of_pattern(re); \
   if (UNLIKELY(flags & IS_UNPREPARED)) TAIL prepare_pattern(f, self, a, b, c, d); \
-  NEED(!(flags & (IS_FOREIGN | (refused))))
+  if (UNLIKELY(flags & (IS_FOREIGN | (refused)))) { \
+    NEED((flags & (IS_QUIET | HAS_NAMES | (refused))) == IS_QUIET); \
+    TAIL __VA_ARGS__(f, self, a, b, c, d); \
+  }
+#define NEED_PATTERN(re, refused) NEED_PATTERN_OR(re, refused, call_slowly)
 OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
   P code = V_P(FIELD(re, PATTERN_CODE));
   if (auto* p = (YarrProgram*)BYTES_OF(code); p->mark == YARR_MARK && LIKELY(!marks && !is_rope(s))) return yarr_run(p, s, from, sticky, code);
@@ -1474,89 +1556,104 @@ OUTLINE i64 re_search_by_code(V re, P s, i64 from, i64 sticky) {
 }
 // The address of the matcher and the number of groups are above the flags, so the code is not touched.
 INLINE B re_has_match(V re, V s, i64 from, i64 sticky) {
-  u32 compiled = traits_of(re) >> 8;
-  if (P code = V_P(FIELD(re, PATTERN_CODE)); !(traits_of(re) & HAS_NO_GATE) && takes_detour(code, V_P(s))) return re_detour(code, V_P(s), from, sticky, compiled) >= 0;
+  u32 entry = traits_of(re) >> 8, compiled = entry & ~HAS_NO_GATE;
+  if (P code = V_P(FIELD(re, PATTERN_CODE)); !(entry & HAS_NO_GATE) && takes_detour(code, V_P(s))) return re_detour(code, V_P(s), from, sticky, compiled) >= 0;
   return (compiled ? generated<i64>(compiled, s, from, sticky) : re_search_by_code(re, V_P(s), from, sticky)) >= 0;
 }
-INLINE B search(V re, V s, i64 from, u32 flags) { return re_has_match(re, s, from, !!(flags & IS_STICKY)) && (dyn_matched(s, traits_of(re) >> 40), true); }
+template<B is_quiet = false> INLINE B search(V re, V s, i64 from, u32 flags) {
+  if (is_quiet) quiet_groups = traits_of(re) >> 40;
+  return re_has_match(re, s, from, !!(flags & IS_STICKY)) && (is_quiet || (dyn_matched(s, traits_of(re) >> 40), true));
+}
 // The latest match is of the same pattern in the same text.
-INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) && (keep_registers(latest_match.groups), true); }
-INLINE B advance(V re, V s, u32 flags) {
+template<B is_quiet> INLINE B search_on(V re, V s, i64 from) { return re_has_match(re, s, from, 0) && (is_quiet || (keep_registers(latest_match.groups), true)); }
+template<B is_quiet = false> INLINE B advance(V re, V s, u32 flags) {
   B moves = flags & (IS_GLOBAL | IS_STICKY);
   i64 from = moves ? V_i64(FIELD(re, LAST_INDEX)) : 0;
   if (UNLIKELY((u64)from > MAX_LENGTH)) from = clamped(FIELD(re, LAST_INDEX), MAX_TEXT, 0);
   if (UNLIKELY(flags & IS_UNICODE && from && is_pair(V_P(s), from - 1))) from--;
-  B found = search(re, s, from, flags);
+  B found = search<is_quiet>(re, s, from, flags);
   if (moves) FIELD(re, LAST_INDEX) = f64_V(found ? state.re_registers[1] : 0);
   return found;
 }
-template<Home home, Home inner> INLINE V latest_match_list(V s) {
-  B is_near = home == IN_REGION && latest_match.groups < 24;
-  V out = with_latest_captures<inner>(new_list<home>(latest_match.groups + 3 * is_near), s);
+template<Home home, Home inner, B is_quiet = false> INLINE V latest_match_list(V s) {
+  B is_near = home == IN_REGION && matched_groups<is_quiet>() < 24;
+  V out = with_latest_captures<inner, is_quiet>(new_list<home>(matched_groups<is_quiet>() + 3 * is_near), s);
   // Its slots may take the end of its room.
-  P slots = is_near ? DATA(out) + 2 * (EXTRA(out) -= 3 << 2) : alloc(24);
-  with(f64_V(latest_match.registers[0]), s, 0ul)(slots);
+  P slots = is_near ? DATA(out) + 2 * (EXTRA(out) -= 3 << 2) : alloc(24, OF_VALUES);
+  with(f64_V(matched_ranges<is_quiet>()[0]), s, 0ul)(slots);
   return note_store(V_P(out) + 24), set_body(V_P(out) + 16, shapes.match, REALM->array, P_R(slots), 3 << 1 | !is_near), out;
 }
-template<Home home, Home inner> OUTLINE V execute(V re, V s, u32 flags) { return advance(re, s, flags) ? latest_match_list<home, inner>(s) : 1; }
+template<Home home, Home inner, B is_quiet = false> OUTLINE V execute(V re, V s, u32 flags) { return advance<is_quiet>(re, s, flags) ? latest_match_list<home, inner, is_quiet>(s) : 1; }
 #include "kept_patterns.h"
 #include "group_names.h"
 // See matches.h.
 OUTLINE V execute_named(SIX);
-template<B is_all> OUTLINE V replace_by_calls(SIX);
+template<B is_all, B is_quiet = false> OUTLINE V replace_by_calls(SIX);
 constexpr u32 MAX_REPLACED_GROUPS = 16;
 OUTLINE V test_and_advance(V re, V s, u32 flags) { return boolean(advance(re, s, flags)); }
 template<auto shortcut> OUTLINE V with_converted_subject(SIX) {
   NEED(is_simple(a) && !(flags_of_pattern(self) & IS_FOREIGN));
   TAIL shortcut(f, self, P_V(to_string(a)), b, c, d);
 }
+OUTLINE V test_quietly(SIX) { return boolean(advance<true>(self, a, traits_of(self))); }
 SHORTCUT(test) {
   if (UNLIKELY(!is_text(a))) TAIL with_converted_subject<part_test>(f, self, a, b, c, d);
-  NEED_PATTERN(self, 0);
+  NEED_PATTERN_OR(self, 0, test_quietly);
   return UNLIKELY(flags & (IS_GLOBAL | IS_STICKY)) ? test_and_advance(self, a, flags) : boolean(search(self, a, 0, 0));
 }
+template<Home home, Home inner> OUTLINE V execute_quietly(SIX) { return execute<home, inner, true>(self, a, traits_of(self)); }
 MAKER(exec) {
   if (UNLIKELY(!is_text(a))) TAIL with_converted_subject<make_exec<home, inner>>(f, self, a, b, c, d);
-  NEED_PATTERN(self, HAS_INDICES);
+  NEED_PATTERN_OR(self, HAS_INDICES, execute_quietly<home, inner>);
   if (UNLIKELY(flags & HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return execute<home, inner>(self, a, flags);
 }
 INLINE i64 behind_match(void) { return i64_max(state.re_registers[1], state.re_registers[0] + 1l); }
-template<Home home, Home inner, B is_tight> INLINE V pieces_by_pattern(V self, V a) {
+template<Home home, Home inner, B is_tight, B is_quiet = false> INLINE V pieces_by_pattern(V self, V a) {
   V out = new_list<home>(home == IN_HEAP ? 6 : OWNED_ROOM);
-  if (!LEN(self) && search(a, self, 0, 0)) return out;
+  if (!LEN(self) && search<is_quiet>(a, self, 0, 0)) return out;
   i64 from = 0;
-  for (i64 at = 0; (at ? search_on(a, self, at) : search(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
+  for (i64 at = 0; (at ? search_on<is_quiet>(a, self, at) : search<is_quiet>(a, self, 0, 0)) && (at = state.re_registers[0]) < LEN(self);) {
     if (state.re_registers[1] == from && ++at) continue;
     ADD_PIECE(slice_of<inner>(self, from, at));
     at = from = state.re_registers[1];
-    for (const i32* range = latest_match.registers; (range += 2) < latest_match.registers + 2 * latest_match.groups;) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
+    for (const i32* range = matched_ranges<is_quiet>(); (range += 2) < matched_ranges<is_quiet>() + 2 * matched_groups<is_quiet>();) ADD_PIECE(range[1] < 0 ? 0 : slice_of<inner>(self, range[0], range[1]));
   }
   return with_piece<is_tight>(out, slice_of<inner>(self, from, LEN(self)));
 }
+template<Home home, Home inner> OUTLINE V split_quietly(SIX) {
+  NEED(look(a, parts.split_symbol) == parts.regexp_split);
+  if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
+  return pieces_by_pattern<home, inner, false, true>(self, a);
+}
 template<Home home, Home inner> OUTLINE V split_by_pattern(SIX) {
   NEED(is_text(self) && !b);
-  NEED_PATTERN(a, 0);
+  NEED_PATTERN_OR(a, 0, split_quietly<home, inner>);
   NEED(look(a, parts.split_symbol) == parts.regexp_split);
   if (is_tight_split(self)) TAIL split_tightly(f, self, a, b, c, d);
   return pieces_by_pattern<home, inner, false>(self, a);
 }
 OUTLINE V split_tightly(SIX) {
-  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
+  V out = is_text(a) ? pieces_by_text<IN_HEAP, IN_HEAP, true>(self, a, b)
+    : traits_of(a) & IS_QUIET ? pieces_by_pattern<IN_HEAP, IN_HEAP, true, true>(self, a) : pieces_by_pattern<IN_HEAP, IN_HEAP, true>(self, a);
   if (UNLIKELY(!out)) TAIL counted<too_long<V, V, V, V, V, V>>(f, self, a, b, c, d);
   return out;
 }
-OUTLINE V all_matches(V re, V s) {
-  if (FIELD(re, LAST_INDEX) = f64_V(0); !search(re, s, 0, 0)) return 1;
+template<B is_quiet = false> OUTLINE V all_matches(V re, V s) {
+  if (FIELD(re, LAST_INDEX) = f64_V(0); !search<is_quiet>(re, s, 0, 0)) return 1;
   V out = new_list(6);
   do part_push(out, slice_of(s, state.re_registers[0], state.re_registers[1]));
-  while (search_on(re, s, behind_match()));
+  while (search_on<is_quiet>(re, s, behind_match()));
   return out;
+}
+template<Home home, Home inner> OUTLINE V match_quietly(SIX) {
+  NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);
+  return traits_of(a) & IS_GLOBAL ? all_matches<true>(a, self) : execute<home, inner, true>(a, self, traits_of(a));
 }
 MAKER(match) {
   NEED(is_text(self) && LEN(self) < MAX_LENGTH);
   if (UNLIKELY(is_text(a))) TAIL with_kept_pattern<make_match<home, inner>>(f, self, a, b, c, d);
-  NEED_PATTERN(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES);
+  NEED_PATTERN_OR(a, flags & IS_GLOBAL ? IS_STICKY : HAS_INDICES, match_quietly<home, inner>);
   NEED(look(a, parts.match_symbol) == parts.regexp_match && look(a, parts.exec_key) == parts.regexp_exec);
   if (UNLIKELY((flags & (HAS_NAMES | IS_GLOBAL)) == HAS_NAMES)) TAIL execute_named(f, self, a, b, c, d);
   return flags & IS_GLOBAL ? all_matches(a, self) : execute<home, inner>(a, self, flags);
@@ -1579,15 +1676,15 @@ RARE B is_being_used_up(P s, u64 rest, B keeps_start) {
   return !IS_WIDE(s) || witness < rest;
 }
 // From the first match on, which is in the registers. Null if that is too long, or for a template with more than "$$", "$&", names and groups of one digit.
-OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
+template<B is_quiet = false> OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
   i32* range = state.re_registers;
   P how = V_P(given);
   if (UNLIKELY(LEN(s) > 4096 || STRESSING) && !all && !LEN(how) && (!range[0] || range[1] == LEN(s)) && is_being_used_up(V_P(s), LEN(s) - range[1] + range[0], range[0]))
     return V_P(slice_of(s, range[0] ? 0 : range[1], range[0] ?: LEN(s)));
-  i64 start = text_begin(), at = start, from = 0, groups = is_text(target) ? 1 : latest_match.groups, first_sign = str_find(how, str_unit('$'), 0);
+  i64 start = text_begin(), at = start, from = 0, groups = is_text(target) ? 1 : matched_groups<is_quiet>(), first_sign = str_find(how, str_unit('$'), 0);
   auto copy = [&](P whole, i64 from, i64 to) __attribute__((always_inline)) { at = from == to ? at : text_copy_range(at, whole, from, to); };
   auto finds_next = [&] {
-    if (!is_text(target)) return search_on(target, s, behind_match());
+    if (!is_text(target)) return search_on<is_quiet>(target, s, behind_match());
     return range[0] = str_find(V_P(s), V_P(target), from), range[1] = range[0] + LEN(target), range[0] >= 0;
   };
   do {
@@ -1609,6 +1706,16 @@ OUTLINE P replace_matches(V s, V target, V given, B all, GroupNames names) {
   } while (all && finds_next());
   return copy(V_P(s), from, LEN(s)), text_end(start, at);
 }
+template<B all> OUTLINE V replace_quietly(SIX) {
+  B goes_on = traits_of(a) & IS_GLOBAL;
+  NEED((!all || goes_on) && (is_text(f) || look(a, parts.replace_symbol) == parts.regexp_replace));
+  if (goes_on) FIELD(a, LAST_INDEX) = f64_V(0);
+  if (!search<true>(a, self, 0, 0)) return self;
+  if (!is_text(b) && quiet_groups <= MAX_REPLACED_GROUPS) TAIL replace_by_calls<all, true>(f, self, a, b, c, d);
+  P out = is_text(b) ? replace_matches<true>(self, a, b, goes_on, {}) : 0;
+  NEED(out);
+  return P_V(out);
+}
 template<B all> static V replace(SIX) {
   NEED(is_text(self) && (is_text(b) || can_call(b)));
   B goes_on = all;
@@ -1619,7 +1726,7 @@ template<B all> static V replace(SIX) {
     NEED(LEN(a));
     state.re_registers[0] = at, state.re_registers[1] = at + LEN(a);
   } else {
-    NEED_PATTERN(a, IS_STICKY);
+    NEED_PATTERN_OR(a, IS_STICKY, replace_quietly<all>);
     NEED((!all || flags & IS_GLOBAL) && (is_text(f) || look(a, parts.replace_symbol) == parts.regexp_replace));
     if (UNLIKELY(flags & HAS_NAMES)) {
       names = group_names(a);
@@ -1642,6 +1749,7 @@ constexpr auto part_replace = replace<false>, part_replace_all = replace<true>;
 #include "json.h"
 #include "formats.h"
 #include "boxes.h"
+#include "promises.h"
 #include "steps.h"
 #include "stages.h"
 #include "sealed.h"
@@ -1669,7 +1777,7 @@ static void start_builtins(void) {
     return P_R((P)s);
   };
   shapes = { { reached(parts.map_keys), reached(parts.set_keys), reached(parts.weak_map_keys), reached(parts.weak_set_keys) },
-    reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, reached(parts.async_generator_keys), reached(parts.regexp_keys), reached(parts.match_keys),
+    reached(parts.cursor_keys), parts.generator_keys, parts.promise_keys, parts.async_generator_keys, reached(parts.regexp_keys), reached(parts.match_keys),
     reached(parts.index_keys), reached(parts.data_view_keys), reached(parts.view_keys), reached(parts.array_buffer_keys), reached(parts.text_steps_keys),
     reached(parts.protocol_keys), reached(parts.taker_keys), reached(parts.date_keys), reached(parts.matches_keys), reached(parts.lifted_keys), reached(parts.stage_keys) };
   state.data_view_shape = shapes.data_view;

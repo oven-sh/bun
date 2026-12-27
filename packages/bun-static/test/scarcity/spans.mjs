@@ -8,18 +8,20 @@ function startSpans() {
   for (let n = 0; n < 2000; n++) kept.push(textOf(n));
 }
 
+// Only the sum is exact.
+const cpuTime = ({ user, system } = process.cpuUsage()) => user + system;
 function timeOfAppends() {
   const notes = [{ text: "" }, { text: "" }];
   let [least, sum] = [Infinity, 0];
   for (let round = 0; round < 20; round++) {
-    const start = process.cpuUsage().user;
+    const start = cpuTime();
     for (let n = 0; n < 200; n++) {
       const note = notes[n % 2];
       note.text = "";
       for (let k = 0; k < 4000; k++) ((note.text += "abcdefg" + (k % 7)), (sum += note.text.charCodeAt(k)));
       if (kept.length) kept[((round * 200 + n) * 31) % 1993] = textOf(round + n);
     }
-    if (round >= 10) least = Math.min(least, process.cpuUsage().user - start);
+    if (round >= 10) least = Math.min(least, cpuTime() - start);
   }
   return sum && least;
 }

@@ -63,6 +63,8 @@ class State {
   #isDispatching = false;
   #messageListeners = 0;
   #hasToldOfClose = false;
+  /** Once it has lost its listeners, after a close or a transfer. */
+  #isOver = false;
   /** What was last asked for, if anything. */
   #wantsRef;
   isHeld = false;
@@ -96,9 +98,9 @@ class State {
   get #canTake() {
     return (
       !this.isDetached &&
+      this.end.messages.length > 0 &&
       !this.hasMoved &&
-      (this.isClosing || (this.isStarted && this.#messageListeners > 0)) &&
-      this.end.messages.length > 0
+      (this.isClosing || (this.isStarted && this.#messageListeners > 0))
     );
   }
   drain(task) {
@@ -114,17 +116,24 @@ class State {
     while (most-- && this.#canTake) {
       const [{ data, ports }, wasDispatching] = [this.receive(), this.#isDispatching];
       this.#isDispatching = true;
+      ports?.forEach(giveContext);
       this.#fire(messageEvent("message", data, "", ports));
       this.#isDispatching = wasDispatching;
+      if (this.hasMoved) this.tellEngine(this.isClosing);
       $prelude.runJobs();
     }
+  }
+  /** For a port that has moved during a dispatch. A listener that closes it still gets the messages that have arrived. */
+  tellEngine(isClosing) {
+    $prelude.uninterrupted(() => $prelude.engine("followPort", this.port, this.#isDispatching, isClosing));
   }
   receive() {
     return this.end?.messages.shift();
   }
   /** Of the other port. */
   hearOfClose() {
-    (this.#dispatchRest(), this.#tellOfClose(), this.ref(false));
+    this.#dispatchRest();
+    if (!this.hasMoved) (this.#tellOfClose(), this.ref(false));
   }
   #dispatchRest() {
     if (this.#canTake) this.#dispatch(Math.max(this.end.messages.length, MIN_MESSAGES_BEFORE_CLOSE));
@@ -133,6 +142,7 @@ class State {
     if (!this.#hasToldOfClose && !this.hasMoved) ((this.#hasToldOfClose = true), this.#fire(new Event("close")));
   }
   #removeListeners() {
+    this.#isOver = true;
     if (!this.hasMoved) ((this.handlers = new Map()), $prelude.removeListeners(this.port));
   }
   /** Returns whether that could be done here. */
@@ -155,6 +165,7 @@ class State {
     if (this.hasMoved || copy.length > 1) return (inEngine(this.port, "postMessage", ...copy), true);
     states.forEach((state, n) => {
       stateOf(ports[n]).adopt(state.end);
+      stateOf(ports[n]).context = undefined;
       state.end.delivery = NOTHING;
       [state.isDetached, state.end] = [true];
       (state.ref(false), state.#removeListeners());
@@ -168,17 +179,26 @@ class State {
     return true;
   }
   close() {
+    this.ref(false);
     if (this.isClosing || this.isDetached) return;
     this.isClosing = true;
-    if (this.#isDispatching) this.#dispatchRest();
-    if (this.hasMoved) return inEngine(this.port, "close");
+    if (!this.#isDispatching) return this.endClose();
+    const dispatchRest = () => {
+      this.#dispatchRest();
+      if (this.hasMoved) (this.tellEngine(false), inEngine(this.port, "close"));
+    };
+    $prelude.despiteTimeout(dispatchRest, () => this.endClose());
+  }
+  endClose() {
+    if (this.hasMoved) return closeDespiteTimeout(this.port);
     this.isDetached = true;
     this.end.close();
     this.ref(false);
     postOwn(() => (this.#tellOfClose(), this.#removeListeners()));
   }
-  move() {
-    const { port1, port2 } = constructInEngine(MessageChannel, MessageChannel, []);
+  /** The channel belongs to the Bun.ModuleGraph of the context. One that is made in a graph moves at once, so no other has any. */
+  move(context = undefined) {
+    const { port1, port2 } = inContext(context, () => constructInEngine(MessageChannel, MessageChannel, []));
     const other = this.end?.other.owner;
     (this.#moveTo(port1), other?.#moveTo(port2));
     for (const [state, sender] of [
@@ -186,17 +206,34 @@ class State {
       [other, this.port],
     ])
       for (const { data, ports } of state?.end?.messages.splice(0) ?? []) inEngine(sender, "postMessage", data, ports);
-    for (const state of [this, other]) if (state?.isDetached || state?.isClosing) inEngine(state.port, "close");
+    for (const state of other ? [this, other] : [this]) {
+      if (state.context || state.#hasToldOfClose || state.#isOver)
+        inContext(state.context, () => $prelude.engine("adoptPort", state.port, state.#hasToldOfClose, state.#isOver));
+      if (state.isDetached) inEngine(state.port, "close");
+      else if (state.#isDispatching) state.tellEngine(state.isClosing);
+    }
   }
   #moveTo(real) {
     this.hasMoved = true;
     this.#updateHold();
-    if (this.#hasToldOfClose) real.addEventListener("close", event => event.stopImmediatePropagation(), true);
-    $prelude.moveListeners(this.port, real, MessagePort.prototype, +this.#hasToldOfClose);
+    $prelude.moveListeners(this.port, real, MessagePort.prototype);
     if (this.isStarted) inEngine(this.port, "start");
     if (this.#wantsRef !== undefined) this.ref(this.#wantsRef);
   }
 }
+function inContext(context, f) {
+  const outer = $sys.context();
+  try {
+    return ($sys.setContext(context), f());
+  } finally {
+    $sys.setContext(outer);
+  }
+}
+/** The messages that are left are dropped, so no listener runs. */
+const closeDespiteTimeout = port =>
+  $prelude.uninterrupted(() => ($prelude.engine("followPort", port, false, false), inEngine(port, "close")));
+/** Bun makes a port that was transferred when its message is taken. */
+const giveContext = port => void (stateOf(port).context = $sys.context());
 const discard = ({ ports }) => ports?.forEach(port => stateOf(port).end.close());
 
 let stateOf;
@@ -252,8 +289,17 @@ class MessagePort extends EventTarget {
 /** So that the engine refuses to clone it. */
 function makeRealChannel() {
   const real = constructInEngine(MessageChannel, MessageChannel, []);
-  for (const key of ["port1", "port2"])
-    Object.defineProperty(real, key, { __proto__: null, value: this[key], configurable: true });
+  for (const key of ["port1", "port2"]) {
+    const port = this[key];
+    $prelude.engine(
+      "showProperty",
+      real,
+      key,
+      Object.setPrototypeOf(() => port, null),
+      undefined,
+      false,
+    );
+  }
   return withOwnProperties(real, this);
 }
 class MessageChannel {
@@ -264,7 +310,7 @@ class MessageChannel {
     [first.other, second.other] = [second, first];
     (stateOf(this.#port1).adopt(first), stateOf(this.#port2).adopt(second));
     $prelude.crossesAs(this, makeRealChannel);
-    if ($isInModuleGraph()) stateOf(this.#port1).move();
+    if ($isInModuleGraph()) stateOf(this.#port1).move($sys.context());
   }
   get port1() {
     return this.#port1;
@@ -285,5 +331,6 @@ $provide("node:worker_threads.receiveMessageOnPort", function receiveMessageOnPo
   const state = stateOf(port);
   if (!state || state.hasMoved) return $inEngine("node:worker_threads.receiveMessageOnPort")(port);
   const found = state.receive();
+  found?.ports?.forEach(giveContext);
   return found && { message: found.data };
 });

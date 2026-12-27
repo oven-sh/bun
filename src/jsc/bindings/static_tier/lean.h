@@ -117,7 +117,7 @@ static B reserve_addresses(void) {
   return lean.is_reserved = lean.is_reserved || map_at(LARGE_TABLES, size, PROT_NONE);
 }
 RARE void become_lean(void) {
-  lean.is_on = true;
+  lean.is_on = Natives::Memory::isLimited = true;
   u64 page = getpagesize(), stopper = std::max<u64>((syscall(SYS_brk, 0) + page - 1) & -page, LARGE_TABLES);
   if (stopper < LOWER_END && map_at(stopper, page, PROT_NONE)) lean.stopper = stopper;
 #ifdef M_ARENA_MAX

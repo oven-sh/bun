@@ -7,22 +7,23 @@ $provide("Bun.isStandaloneExecutable", true);
 $provide("Bun.isMainThread", true);
 $provide("Bun.main", import.meta.path);
 
-function collectBoth() {
+function collectBoth(key, ...args) {
   $prelude.collect();
   if ($prelude.engineLeads()) $prelude.engine("collect");
+  const size = sizeOfBoth(key, ...args);
   $prelude.hooks.afterDemandedCollection?.();
+  return size;
 }
 /** For a function of the engine that returns the size of its own heap. */
 const sizeOfBoth = (key, ...args) => (onceEngineLeads(key, ...args) ?? 0) + $prelude.heapSize();
 $provide("Bun.gc", function gc(isFull) {
-  if (isFull) collectBoth();
-  return sizeOfBoth("Bun.gc", isFull);
+  return (isFull ? collectBoth : sizeOfBoth)("Bun.gc", isFull);
 });
 $provide("bun:jsc.fullGC", function fullGC(_) {
-  return (collectBoth(), sizeOfBoth("bun:jsc.fullGC"));
+  return collectBoth("bun:jsc.fullGC");
 });
 $provide("bun:jsc.gcAndSweep", function gcAndSweep(_) {
-  return (collectBoth(), sizeOfBoth("bun:jsc.gcAndSweep"));
+  return collectBoth("bun:jsc.gcAndSweep");
 });
 $provide("bun:jsc.edenGC", function edenGC(_) {
   return sizeOfBoth("bun:jsc.edenGC");

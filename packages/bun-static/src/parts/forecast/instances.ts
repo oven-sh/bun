@@ -3,7 +3,16 @@
 
 import { nameAfter } from "../../open/image";
 import { RUNTIME } from "../../runtime";
-import { functionOf, IS_ASYNC, IS_CLASS, IS_GENERATOR, type IrBlock, type IrFunction, type IrInstr } from "../ir";
+import {
+  functionOf,
+  IS_ASYNC,
+  IS_CLASS,
+  IS_GENERATOR,
+  IS_SYSTEM,
+  type IrBlock,
+  type IrFunction,
+  type IrInstr,
+} from "../ir";
 import { wholeStruct } from "../shapes";
 import { labelOf, shelvedCounts } from "../shelf";
 import { predictionOf } from "./scramble";
@@ -26,9 +35,10 @@ export class Stage {
     if (this.keys.length === MAX_KEYS || !isName(key)) return this.opened;
     return this.#next.getOrInsertComputed(key, () => new Stage([...this.keys, key]));
   }
-  /** That of its shape, or 0 if it is open. A stage belongs to one root. */
+  /** That of its shape, or 0 if it is open or the root is 0. A stage belongs to one root. */
   nameFrom(root: number) {
-    return (this.#name ??= this.isOpen ? 0 : this.keys.reduce((name, key) => nameAfter(name, [key, 0]), root >>> 0));
+    return (this.#name ??=
+      this.isOpen || !root ? 0 : this.keys.reduce((name, key) => nameAfter(name, [key, 0]), root >>> 0));
   }
 }
 export const isName = (key: unknown): key is string => typeof key === "string" && !/^(-?\d|__proto__$|$)/.test(key);
@@ -92,6 +102,8 @@ export class Instance {
   readonly finished: Odds;
   /** As from "structOf". It is 0 if the instance is made elsewhere, as by a built-in. */
   readonly struct: number = 0;
+  /** Whether it has a struct all the same, whose name the program's profile depends on and which cannot be foreseen. */
+  readonly isProfiled: boolean = false;
   readonly room: number;
   /** Something is done to it that may give it a shape of no struct. */
   isReshaped = false;
@@ -118,9 +130,10 @@ export class Instance {
     // Room never shrinks, so an uncertain key gets none that it would not have had otherwise.
     this.room = Math.min(Math.max(this.#certain.size, this.#declared), this.#possible.size, MAX_ROOM);
     const declared = labelOf(id)?.description.struct;
-    // The profile of the system library knows its shapes by the names that follow from the declaration.
-    if (declared && this.#isMade && !this.#isTooLong && !shelvedCounts(id))
-      this.struct = wholeStruct(id, this.room, declared & RUNTIME.HIDES_THIS);
+    if (!declared || !this.#isMade || this.#isTooLong) return;
+    // A profile knows its shapes by the names that follow from the declaration.
+    if (shelvedCounts(id)) this.isProfiled = !(codeOf(id)!.flags & IS_SYSTEM);
+    else this.struct = wholeStruct(id, this.room, declared & RUNTIME.HIDES_THIS);
   }
 
   #run(id: number, given: number[], odds: Odds, isConstructor: boolean): { odds: Odds; returnsIt?: boolean } {

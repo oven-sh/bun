@@ -332,7 +332,7 @@ Those of the system may have up to 64 KB, as on some kernels for ARM64, and one 
 
 ### The upper heap
 
-A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). Nothing moves, and no object changes its size.
+A heap that has no room left below 4 GB goes on above, in steps (`upper.h`). A step moves nothing, and no object changes its size.
 A register, a `P` and a `V` always have the address. Only words of 32 bits in memory have other forms, which no lower address has (`references.h`):
 
 | Word                          | Below 4 GB  | Above                                                                                                                         |
@@ -347,7 +347,7 @@ A register, a `P` and a `V` always have the address. Only words of 32 bits in me
 - **The stubs of generated code** follow it. Where that leaves them without room or out of reach, those for its first part come in front of it, at the end of the room for symbols. If that is not enough, equal sites on ARM64 call one routine.
 - **No code is ever writable.** A copy of its pages is patched, made executable and moved over them with `mremap`. Where `mprotect` may not do that, the copy is a `memfd`, or without a free descriptor a System V segment. If none is allowed, the step is refused.
 - **Conservative scans** try each reading of a word (`each_upper_reading`). Many ordinary numbers have one, so small cells keep away from the pages that those point at (`is_shunned`), below 4 GB too.
-- **From the first step on,** cells do not move, and there are no tours and no new shelving. So garbage alone does not start it (`plan_room`).
+- **From the first step on,** there are no tours, and no new shelving or compression. So garbage alone does not start it (`plan_room`). In parts, cells then only move once two thirds of the used pages are holes (`upper_moving.h`).
 - **A step that the system refuses,** as under `ulimit -v`, makes it [a full heap](#a-full-heap).
 
 ### Under a limit
@@ -440,7 +440,7 @@ Functions use the C calling convention. They call the C++ runtime through a tabl
   Only [code in parts](#large-programs) has unwind tables.
 - **The message of an error** is put together when it is thrown (`static_tier/wording.h`). Code only has its form, and the source that it quotes is found by return address (`src/wording.ts`).
   The build asks the real built-in how it refuses a receiver.
-- **Stack overflow** is checked at one call on each cycle of the call graph. In parts, the program's own checks fail 1 MB before those of the system library (`LIBRARY_STACK`), so that a call of that from a full stack is not left half done.
+- **Stack overflow** is checked at one call on each cycle of the call graph. The program's own checks fail 1 MB before those of the library (`LIBRARY_STACK`), so that a call of that from a full stack is not left half done.
 - **A tail call** is an ordinary one until 8 MB of stack are in use. From then on, one on a ring of tail calls returns to a loop that makes it (`src/tails.ts`). In parts, the runtime's functions for calls enter that loop from the check of the stack that they make anyway, and find tail calls in the table of frames (`src/parts/tails.ts`). Only a direct call that may close a ring has a test of its own, which takes the place of the check of the stack. In a sealed program, an object that may go round a ring is only in a frame above that depth, and on the heap below it. The loop releases the region to the collector. A call that may find an object of its frame inside of another is no tail call. The functions of a ring that never returns are inferred to return `undefined`, so that they can get back to the loop.
 - **Integers that could not be proven** are guessed in loops (`src/integers.ts`). The function is emitted twice, and a failed guess jumps to the same point of the general copy. An element that an innermost loop computes with is guessed to exist. Operands of arithmetic that may be anything, such as dynamic values or parts of JSON, are guessed in the same way to be numbers.
 - **What does not change in an innermost loop is hoisted** in closed and open programs (`src/hoisting.ts`, `--without hoisting`). The usual paths are copied into a _track_, and a _ramp_ in front of it computes what is the same in each round, tests included. A rare path or a failed test leads to the original loop.
@@ -895,7 +895,7 @@ In parts, long strings can leave the heap for memory from `malloc` (`shelf.h`). 
 - **So does a long string from the engine,** before its message is started. Nothing collects on the engine's stack, so it switches to the program's for that (`program_has_room`).
 - **What gathers pieces stops 16 MB early** (`isHeapNearlyFull`). A body or a web stream that is read whole is cancelled with a `RangeError`, and a codec of `node:zlib` fails with `Z_MEM_ERROR`.
 - **`JSON.parse`** of more than 1 MB whose result might not fit looks at the heap after every 64 KB, and throws if that is nearly full. So does `split` after every 65,536 pieces. Lists of indices, clones and copies for the engine ask ahead or at intervals (`needRoomToGrow`).
-- **Output that waits for a peer leaves the heap** once 256 MB of that are in use (`system/backlogs.js`). It goes to memory from `malloc`, where connections share equal pieces.
+- **Output that waits for a peer leaves the heap** once 256 MB of that are in use (`system/backlogs.js`). It goes to memory from `malloc`, where connections share equal pieces. The body of an answer of `Bun.serve` only does so from 1 GB, and if the heap would end before the memory (`should_leave_heap`).
 - **A server resets clients** once a full collection leaves about an eighth of the heap (`shedding.h`). That frees what only the program holds for them, such as the chunks of a `Writable` or of an upload. It only takes connections that this thread has accepted and has not shared (`disownClient`). The kernel measures and breaks them, so each kind of server sees an ordinary reset. A Unix socket can only be ended, so its protocol has to show the cut (`markFramed`). That of HTTP/2 does not count, since a client of `node:http2` then emits `end` and no error.
   First go those whose output waits and those that have sent most, and in the last 120 MB all. Another round takes further growth, so a heap that is merely large costs no clients. It is checked between events, and a loop that takes on much work in one event stops when the count of `shedLoad` changes.
 - **Sums** with one operand of more than 256 characters become ropes while a heap above 128 MB grows with them. So does a sum that makes a huge string half as long again, and one of long slices whose text has been copied four times over. A `length` without room makes the array sparse.
@@ -911,6 +911,8 @@ The limit is that of the tightest control group, or else the machine's memory (`
 - **No pause lasts.** What the program holds may only be freed by further input. So after 400 ms it gets another quarter of what is left. If less than 1 KB has stayed for each event, as with a cache that grows slowly, clients neither wait nor are reset. A pause also ends if the buffers of the sockets are what grows.
 - **A load that fits stops waiting.** After each pause, the next one begins later, as long as that leaves twice what the program has still taken during the last (`ceiling`).
 - **In the last 64th,** at most 32 MB, a pause that has not helped resets the eighth of the clients that have sent most or have most output waiting. Those that have had their answer are spared until the last quarter of that. That needs a limit at which the process would be killed, and a process that uses most of it.
+
+One call of a parser can take most of the memory, and nothing is collected meanwhile. So a server collects both heaps **after a long turn that has kept a quarter of what was left** (`reviewTurn`), or a 16th of the limit if it has ever used half of that. If this frees little, it is repeated when the memory grows again, and up to three more times if it is cheap.
 
 Parsed data and short slices are made for speed at first. While a heap of more than 48 MB (8 MB with little memory) keeps an eighth of what is made, short strings are shared, and parsed records and lists get no spare room (`is_frugal`).
 
@@ -1215,6 +1217,7 @@ A module that the program does not name is left to the engine, and so is a file 
 - **There is one asynchronous context, and it goes along with each message.** Each side has its own chain of stores, in which one link points to the chain of the other. The side that runs changes only its own, and the next message finds or makes the counterpart (`giveContext`, `takeContext`). Nothing is restored after a call. The engine's tasks that stand for those of the program run without a context.
 - **An asynchronous call on a local file runs at once, and answers in a later turn.** That is several times cheaper than a thread, but a slow disk blocks the loop.
   `fsync`, large or recursive work, pipes, devices and other kinds of mounts go to a thread. If the machine has such a mount, each path is first followed through the kernel's cache of names, and from there only within one local mount.
+  Once the calls of a burst have taken 10 ms more than handing them over would, the rest go to threads. After one that has taken more than 10 ms, all do for ten times as long, and for longer if the disk stays slow, up to 5 seconds (`InlineTime`).
   While the main thread has a listening socket, its own or the engine's, and always in a `cluster` worker, these calls go to threads (`isServing`). Those that overlap then have no order, and 16 that hang hold up the rest. As in Bun, a short `Bun.write`, `exists()`, and a `Bun.file` that is streamed or is a response stay on the loop.
   So does reading all of a file of up to 1 MB whose name and pages the kernel has in memory, and whose time of access stays (`openCached`). That takes Linux 5.12, ext4, XFS, Btrfs or F2FS, and no seccomp filter, so most containers use threads. On recent kernels the user also has to own the file or be allowed to write it.
   In its first second, and after `unref()`, a listening socket of any kind only counts during a turn in which a client has had an event, and for 100 ms after it. Without `unref()`, a client in the queue is enough.
@@ -1228,11 +1231,20 @@ A module that the program does not name is left to the engine, and so is a file 
 - **Stdin has one stream and one reader,** which `process.stdin`, the console and the engine share (`standardInput.js`). `fileReader.js` has to follow Bun's `FileReader`: when it reads decides which input is left for others. It also reads other pipes and devices.
   Their locks pause and hold the reader, so these streams have no mirror. The engine gets a native stream that goes on where the static one is (`fileStream.js`).
 - **A server of `node:http` takes Bun's own path through its module.** `connections.js` and `responses.js` stand for uWS and the native handles, over the same parser of requests. So they have to follow changes to those.
-  The parser lists the events of one request at a time, and never calls back. `serve.js` is on top of that server.
+  The parser lists the events of one request at a time, and never calls back.
+- **`Bun.serve` runs Bun's own uWS,** on a loop that needs no VM and never waits (`src/runtime/server/static_tier`). Its sockets are in the library's `epoll` (`us_loop_lodge`), and one timer stands for all of their events (`serving.js`). So a server goes on when the engine starts.
+  The parser, the router, TLS and WebSockets are Bun's, and so are the routes of bytes and the heads of those of files. `RequestContext` needs a VM, so `exchanges.js` and `exchange.rs` are a second version.
+  Almost any call into uWS can call the program back. So the library knows a server, an exchange or a WebSocket by a number that is never used again, and a stale one does nothing. What the program has not taken of a request's body stays outside the heap (`upload.rs`).
+  A server with an option that `serve.js` lacks, such as HTTP/2 or an HTML route, or with an invalid one, is the engine's. If a `reload` needs the engine, a server there takes over the port (`movedserver.js`).
 - **`ws.js` is under Bun's own `ws`,** with Bun's reader of frames (`frames.js`, `static_frames.rs`).
 - **TLS reads from and writes to memory** (`channels.js`), so it works over any stream. A server's callbacks for names, protocols and keys run inside the handshake (`StaticTLSServers.h`).
 - **`node:http2` and DNS have Bun's own protocol code** (`static_h2.rs`, `static_dns.rs`). That returns a list of events and never calls back. `sessions.js` and `resolvers.js` stand for the Rust that gives them to the engine.
 - **`Bun.listen`, `Bun.connect` and `Bun.udpSocket` are second versions** (`endpoints.js`, `datagrams.js`). Options that they do not know go to the engine before any socket exists, and `upgradeTLS` gives it the descriptor.
+- **`bun:sqlite` is Bun's own module over a second native half** (`sqlite.js`, `StaticDatabases.cpp`, `rows.h`), which has to follow `JSSQLStatement.cpp`. A connection cannot move to the engine, so no call is left to that. The engine has a module of its own, which `Bun.SQL` uses. So does a program that has `Bun.SQL` and may change the methods of `Database` or `Statement`.
+  `finalizers.js` releases the connections and statements that have been collected. Their size brings on collections, and so does a lock that one of them holds.
+- **`FileSink` and `Bun.write` are second versions** (`sinks.js`, `writes.js`). A sink may keep less than 4 KB until the end of the turn. Those bytes are in native memory, so they are written whichever tier ends the process (`streamKeep`).
+- **`Bun.Glob`, `Bun.markdown.html` and the parsers of YAML, TOML, JSON5, JSONC and XML are Bun's own code** (`globs.js`, `markdown.js`, `formats.js`). A parser gives its result as JSON or as a list of tokens (`static_tier_formats.rs`). TOML with a date goes to the engine, which has `Temporal`. So does XML that is given as bytes or with options.
+  Bun's writers work on the engine's values, so the library has second versions for YAML, TOML and JSON5, which read the same properties in the same order. That of XML is the engine's. The parser of `Bun.JSONL` is a second version too.
 - **The channels of `diagnostics_channel` are static.** For each that has a subscriber, the engine gets one that passes on what it publishes.
 - **`websocket.js` is a second client,** with the connections of `fetch` (`--without wss`). `handshake.js` leaves invalid arguments to the engine, and all of `wss:` once that leads.
 - **`printer.js` is a second version of the formatter of `console` and `Bun.inspect`,** and `equality.js` one of `deepEquals`. Bun's own are written against the engine's objects, so they cannot be shared. Frames and the differences of assertions come from Bun's code. A class counts as native, with getters that are printed as their values and objects that cannot be cloned, if its functions are in `runtime/system` (`$isOfLibrary`).
@@ -1274,7 +1286,8 @@ ncrypto and `KeyObject::parse` for `node:crypto`, WebCore's algorithms for `cryp
 - **No key needs a finalizer.** A `CryptoKey` or an asymmetric `KeyObject` is a Buffer that is encrypted with a key of the process, since the heap does not wipe what it frees or moves (`SealedKeys.h`).
   The 64 that were used last stay parsed. The state of a digest is a Buffer too, so only a cipher has native state.
 - **A key or a cipher that gets to the engine becomes the engine's own**, by `Natives::offer`. A key that is not extractable stays so.
-- **Asynchronous work goes to a thread** if it has an asymmetric key, a password or more than 32 KB. The rest runs at once and answers in a later turn.
+- **Asynchronous work goes to a thread** if it has an asymmetric key, a password or more than 80 KB (`LARGE`). The rest runs at once, and mostly answers in a later turn.
+  `subtle.digest` takes no thread at any size, since the copy for one would take about as long. Nor do `subtle.generateKey` and the `hkdf` of `node:crypto`.
 - **The classes that are streams come from `src/js/node/crypto.ts`.** They only load `node:stream` when something looks beyond their own prototypes.
 - **The engine has** `DiffieHellman`, primes, SHAKE, BLAKE2s, DSA, the raw formats and the post-quantum kinds of `KeyObject`, encapsulation, `getPublicKey`, what is deprecated, and cloning or printing a key.
 
@@ -1289,7 +1302,7 @@ A profile also orders what AOT compiles: the half of the bridge, built-in module
 
 A message is a flat list of numbers and strings, followed by a switch of stacks. Each side serves requests while it waits for its reply, so calls nest in both directions.
 `static_tier/bridge.h` converts the values, keeps the tables, and does reads, stores and calls itself. `runtime/engine.js` has the other requests. An element, a data property that was read before, and the value of a fulfilled promise need no request (`services.h`).
-A job settles the engine's copy of a pending promise, and the reactions of that copy then move to the front of the engine's queue (`overtake`), so that they come in that job's turn.
+A job settles the engine's copy of a pending promise, and the reactions of that copy then move to the front of the engine's queue, among those that static code has added since (`reactions.h`). For that, each static one notes which of the copy's was the latest. A promise that crosses between its settling and that job settles its copy at once, and another promise holds the earlier reactions for the job.
 Neither do `readUInt32LE`, `getUint32` and their kin. On an array of more than eight elements, static code runs `map`, `forEach` and six others itself (`walkHost`), and a stack trace lacks their frame.
 
 | Value                                                    | Crosses as                                                                                                     |
@@ -1312,7 +1325,10 @@ A getter may change what has yet to be cloned, so the serializer takes the membe
 A built-in that static code has too must be recognized when the engine sends it. Looking up all of them at the start would load most of Bun's modules. So each has a **mark**, which is the name of its class or else its longest key, and is looked up when something with that mark first crosses (`identify`).
 All are looked up before the program changes one or gets another realm, and before the engine can run any code but Bun's own, which might put a polyfill in the place of one.
 
-A global variable of the program is told to the engine at each store. One that is set often becomes an accessor there, and one that evaluated text seems to set moves there.
+A global variable of the program is told to the engine at each store. One that the program sets often becomes an accessor there, and one that the engine's code sets often moves there (`lendGlobal`).
+
+The engine reports no stores. So once it may run evaluated text or code from disk, `static_tier/changes.h` **follows** its global object, and the built-ins and modules that static code has versions of (`followAll`). A closed program does without that.
+Watchpoints tell of most changes, and the few words that they do not cover are compared at each switch. Static code hears of a change before it goes on (`tell_changes`), and makes it to its own version (`takeChange`). [README.md](README.md#limits) has those that it cannot make.
 
 Each side keeps what it has sent in a table. An exposed object is released when its wrapper is collected, and the bridge forces a collection when the tables or the static heap have grown.
 A handle is released when only the table still has it.
@@ -1345,6 +1361,7 @@ With the system library, the engine hears of less:
 - **Work that Bun does on another thread** is often done at once. Its callback is then a task (`soon`) that comes behind the next immediates. Unlike an immediate, it does not keep a loop going that has failed.
   While the engine leads, a task of its own runs them (`runTasks` in `StaticLoop.cpp`), and the events of `fetch` too. If some have arrived when a timeout of either tier is due, the turn ends first (`putTasksFirst`).
 - **A dispatch** whose target crosses in a listener is finished by the engine, from the next listener on (`finish_dispatch`).
+- **An event crosses without its target**, which would be 10 to 50 times slower from then on. It holds a function instead, which the getters in `Event.rs` call when the engine first asks. The static dispatch goes on, and exchanges the event's flags before each listener (`followDispatch`). A target crosses anyway once too many of its events do, or when many new targets need such a function (`Debt`).
 
 Once an open program uses `node:vm`, which native code reports before it makes a context or sets a time limit, three things change. Wrappers are left to joint collections, since a context is found by one. A timeout unwinds the static frames above it by failing their requests.
 In the parts of a program that names `node:vm`, the limit of the stack is a variable, which loops check too. The engine raises it while it wants to terminate (`setStaticStackLimit`), and the program's handlers then pass the exception on. The runtime's calls of accessors and bound functions look at it too (`call_at_limit`).

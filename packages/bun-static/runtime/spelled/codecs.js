@@ -34,7 +34,7 @@ __annotations.codecs = {
   isHeapNearlyFull,
   reset: id => resultsOf(callNative(Native.codecReset, +id)),
   change: (id, level, strategy) => resultsOf(callNative(Native.codecChange, +id, +level, +strategy)),
-  whole: (id, input, most) => nativeBytes(Native.codecWhole, +id, bytesOf(input), +most),
+  whole: (id, input, most) => wholeOutput(+id, input, +most),
   readable: input => bytesOf(input ?? ""),
   step(id, flush, input, from, count, out, at, room) {
     const [numbers, source, target] = [

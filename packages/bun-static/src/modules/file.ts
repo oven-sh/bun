@@ -483,7 +483,9 @@ export class File {
       const isKept = v?.reassigned || [...this.exports.values()].includes(v?.name!);
       return !uses.map(use => this.#requireAt(use, replaces && !v?.reassigned)).includes(false) && !isKept;
     };
-    for (const id of free) if (!this.#requireAt(id, isFixed)) this.loaders.push(id);
+    const setsResolve = this.isOwn && free.some(id => id.parent.property?.name === "resolve" && isTarget(id.parent));
+    for (const id of free)
+      if (!this.#requireAt(id, isFixed && !(setsResolve && memberOf(id) === "resolve"))) this.loaders.push(id);
     const keepsMeta = !this.metas.some(setsRequire);
     for (const n of this.metas)
       if (memberOf(n) === "require")

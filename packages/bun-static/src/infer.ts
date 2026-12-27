@@ -20,6 +20,7 @@ import {
 } from "./lower";
 import { COUNT_BYTES, countsCharacters, NATIVES } from "./natives";
 import { ACTIONS, places, TAIL_CALL } from "./places";
+import { Queues } from "./queues";
 import { RUNTIME } from "./runtime";
 import { contains, HIDDEN, isFunction, prefixOfName, type Fn, type Node, type Var } from "./scope";
 import { functionName, isHidden, MAKER, type Global, type Key, type Snapshot } from "./snapshot";
@@ -300,7 +301,10 @@ function isCounter(position: Instr) {
       v.op === "const" ? typeof v.x !== "number" || !(Math.abs(v.x) <= 256) : v.op !== "get" || v.args[1].x !== "length"
     )
       return false;
-  return true;
+  // A text may be longer than a dense array. A loop that starts from its length would fill the gap.
+  return (
+    [...sources].some(v => v.op === "phi") || ![...sources].some(v => v.op === "get" && v.args[0].type.bits & T.STR)
+  );
 }
 export const mayStray = (c: Class, key: Type) =>
   !!(c.kind === "typed"
@@ -473,7 +477,7 @@ export class Inference {
     this.roots.uncaught.params[2] = this.thrown;
     if (this.roots.main.params[1]) this.roots.main.params[1].type = UNDEFINED;
     do this.solve();
-    while (this.#findShrunkWalks() || this.#findEndlessRings());
+    while (this.#findShrunkWalks() || this.#findEndlessRings() || this.#findReplaced());
     return this;
   }
   /** A ring of tail calls may only end by a throw or an exit. Its functions still need a way to return, to the loop of tails.ts. */
@@ -704,10 +708,36 @@ export class Inference {
     }
     return f;
   }
+  #queues?: Queues;
+  /** With what the build has left there. */
+  #fill(slot: Slot, value: unknown, path?: string) {
+    const type = this.typeOf(value, path);
+    const hides =
+      type.cls.length && !T.hasRef(slot.type) && (this.#queues ??= new Queues(this.snapshot)).mayStartAt(value);
+    this.write(slot, hides ? instanceOf(type.cls[0]) : type);
+    if (type.cls.length && !type.cls[0].singleton && slot.type.only === value) this.#constants.add(slot);
+  }
+  /** The places that may only ever have one object of the build, unless its class alone says which. */
+  #constants = new Set<Slot>();
+  /** A cache that the program replaces has to be able to die. So neither it nor its lists may be constants. */
+  #findReplaced() {
+    const { snapshot } = this;
+    const replaced: unknown[] = [];
+    for (const [global, slot] of this.globals)
+      if (!global.v.fn.prelude && !T.constantOf(slot.type)) replaced.push(global.value);
+    for (const c of this.classes.values())
+      for (const f of c.shared || c.statics.length > 16 ? [] : c.fields.values())
+        if (f.assigned && !isHidden(f.key))
+          for (const o of c.statics) replaced.push(snapshot.properties(o).get(f.key)?.value);
+    const containers = this.#queues?.containersIn(replaced, this.objects);
+    const slots = [...this.#constants].filter(slot => containers?.has(slot.type.only));
+    for (const slot of slots) (this.#constants.delete(slot), this.write(slot, instanceOf(slot.type.cls[0])));
+    return slots.length > 0;
+  }
   #includeStatic(f: Field, o: unknown) {
     const d = this.snapshot.properties(o).get(f.key);
     const path = `${f.cls.kind === "object" && f.cls.proto ? f.id : this.id(o)}.${String(f.key)}`;
-    if (d && "value" in d) this.write(f, this.typeOf(d.value, path));
+    if (d && "value" in d) this.#fill(f, d.value, path);
   }
   #open(f: Field): Field {
     if (f.read) return f;
@@ -828,8 +858,13 @@ export class Inference {
     this.#descend(() => {
       for (const key of keys) if (this.field(c, key).read) this.#includeStatic(c.fields.get(key)!, o);
     });
-    if (c.kind === "array")
-      for (let n = 0; n < o.length; n++) this.write(c.elements, n in o ? this.typeOf(o[n], `${c.id}[]`) : make(T.HOLE));
+    const indices = c.kind === "array" && snapshot.fewIndices(o);
+    if (indices) {
+      this.write(c.elements, make(T.HOLE));
+      for (const n of indices) this.#fill(c.elements, o[n], `${c.id}[]`);
+    } else if (c.kind === "array")
+      for (let n = 0; n < o.length; n++)
+        n in o ? this.#fill(c.elements, o[n], `${c.id}[]`) : this.write(c.elements, make(T.HOLE));
     return c;
   }
   protoOf(part: Type) {
@@ -984,11 +1019,13 @@ export class Inference {
     let found = this.#builtinMembers.get(proto!);
     if (found) return found;
     this.#builtinMembers.set(proto!, (found = { opaque: new Map(), others: new Map() }));
+    // The lookup may start in a built-in function, which must not be remembered as a prototype.
+    const above = typeof proto === "function" ? snapshot.realm.Function.prototype : proto;
     for (let o = proto; o; o = Object.getPrototypeOf(o))
       for (const [key, d] of snapshot.properties(o)) {
         if (isHidden(key) || found.opaque.has(key) || found.others.has(key)) continue;
         const original =
-          key === "__proto__" ? proto : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
+          key === "__proto__" ? above : key === "prototype" ? d.value : typeof d.value === "function" && d.value;
         if (snapshot.paths.has(original)) found.opaque.set(key, snapshot.prelude("opaque")(original, key, o));
         else if (
           "value" in d ||
@@ -1370,9 +1407,12 @@ export class Inference {
     const isOfText = x !== "&" && T.seemsPosition(t.hi, T.MAX_TEXT);
     const isLikely =
       t.bits & (T.DOUBLE | T.STR) ||
-      (!isOfText &&
-        ((t.hi >= 2 ** 31 - 1 && !isOfViews) || (t.hi > 2 ** 16 && isReduced) || (t.lo < 0 && mayBeFar(t))));
-    const isAsked = this.snapshot.signatures.sparse || hasDirective(this.current.fn, "use sparse");
+      isOfText ||
+      (t.hi >= 2 ** 31 - 1 && !isOfViews) ||
+      (t.hi > 2 ** 16 && isReduced) ||
+      (t.lo < 0 && mayBeFar(t));
+    const { signatures, avoidsHoles } = this.snapshot;
+    const isAsked = signatures.sparse || avoidsHoles || hasDirective(this.current.fn, "use sparse");
     if (!(isAsked ? mayPassDense(t) : isLikely && !isCounter(position))) return;
     this.#learn(c, "strays", true);
     this.#learn(c, "sparse", true);
@@ -1640,7 +1680,8 @@ export class Inference {
     if (c.name === "a method of Object.prototype" && c.inherited)
       c = this.classOf(this.snapshot.prelude(i.op === "new" ? "constructInherited" : "callInherited"));
     // Leaving every such call to the engine would expose the arguments of any function that comes out of a table.
-    else if (c.inherited && !this.#callsComputed(i)) c = this.classOf(this.snapshot.prelude("throwLeftOut"));
+    else if (c.inherited && !this.#callsComputed(i))
+      c = this.classOf(this.snapshot.prelude(i.op === "call" ? "callLeftOut" : "throwLeftOut"));
     else if (i.op === "new" && !this.snapshot.open && this.snapshot.prelude("WRAPPERS").has(c.singleton))
       c = this.classOf(this.snapshot.prelude("WRAPPERS").get(c.singleton));
     else if (i.x?.super && !this.snapshot.open && c.singleton === this.snapshot.realm.Object)
@@ -2169,7 +2210,7 @@ export class Inference {
     const global = () => {
       if (!this.globals.has(i.x)) {
         this.globals.set(i.x, new Slot());
-        if (i.x.initialized) this.write(this.globals.get(i.x)!, this.typeOf(i.x.value));
+        if (i.x.initialized) this.#fill(this.globals.get(i.x)!, i.x.value);
       }
       return this.globals.get(i.x)!;
     };

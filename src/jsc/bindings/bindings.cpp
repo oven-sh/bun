@@ -150,7 +150,7 @@
 #include "JavaScriptCore/AOTMembersLeftOut.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedFetchHeaders.h"
-#include "JSCryptoKey.h"
+#include "GeneratedSubtleCrypto.h"
 #include "JSKeyObject.h"
 
 #include <string_view>
@@ -163,7 +163,6 @@
 
 #include "wtf/text/AtomString.h"
 #include "wtf/Scope.h"
-#include "JSDOMPromiseDeferred.h"
 #include "JavaScriptCore/TestRunnerUtils.h"
 #include "JavaScriptCore/DateInstance.h"
 #include "JavaScriptCore/RegExpObject.h"
@@ -1713,10 +1712,10 @@ static bool keyObjectsDequal(JSC::JSObject* o1, JSC::JSObject* o2)
     if (key1 || key2)
         return key1 && key2 && key1->handle().equals(key2->handle()).value_or(false);
 
-    auto* cryptoKey1 = dynamicDowncast<JSCryptoKey>(o1);
-    auto* cryptoKey2 = dynamicDowncast<JSCryptoKey>(o2);
+    auto* cryptoKey1 = dynamicDowncast<Bun::JSCryptoKey>(o1);
+    auto* cryptoKey2 = dynamicDowncast<Bun::JSCryptoKey>(o2);
     if (cryptoKey1 || cryptoKey2)
-        return cryptoKey1 && cryptoKey2 && Bun::KeyObject::cryptoKeysEqual(cryptoKey1->wrapped(), cryptoKey2->wrapped());
+        return cryptoKey1 && cryptoKey2 && Bun::KeyObject::cryptoKeysEqual(*cryptoKey1, *cryptoKey2);
 
     return true;
 }
@@ -4018,7 +4017,7 @@ JSC__JSModuleLoader__loadAndEvaluateModule(JSC::JSGlobalObject* globalObject,
     auto* promise = JSC::loadAndEvaluateModule(globalObject, name, nullptr, nullptr);
     EXCEPTION_ASSERT(!!promise == !scope.exception());
     defaultGlobalObject(globalObject)->dropAsyncContextAtEventLoop();
-    return promise;
+    return Bun__StaticTier__continueEntry(globalObject, name, promise);
 }
 #pragma mark - JSC::JSPromise
 

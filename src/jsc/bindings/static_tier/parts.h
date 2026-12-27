@@ -4,7 +4,7 @@
 // Such code has nothing to clean up, and an exception unwinds it by tables. All other code tests the flag.
 
 enum { ADD, SUB, MUL, DIV, MOD, POW, AND, OR, XOR, SHL, SAR, SHR, LT, LE, GT, GE, INCREMENT, DECREMENT, NEGATE, INVERT, TO_NUMBER, TO_NUMERIC, TO_STRING,
-  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, REFRESH_PATTERN, KEEP_PATTERN, PATTERN_SOURCE, GROUP_NAMES, COPY_EXCEPT, REJECT, SUBSCRIBE, FOLLOW,
+  LOOSE_EQUALS, COMPLAIN, SPREAD, APPEND, ITERATE, NEXT, CLOSE, ABANDON, TAKE, TAKEN, AWAIT, AWAITED, CONTEXT, PATTERN_AT, PREPARE_PATTERN, REFRESH_PATTERN, KEEP_PATTERN, PATTERN_SOURCE, GROUP_NAMES, COPY_EXCEPT, REJECT, NOTE_HANDLER, FULFILL,
   STEPS_OF, CHECK_RESULT, TO_KEY, AFTER_FINALLY, AGGREGATE, RETURN_QUIETLY, FLATTEN, SKIP, LEAD_MARK, ANNOUNCE_LEAD, HELPERS };
 enum { IS_UNDEFINED, IS_BOOLEAN, IS_NUMBER, IS_STRING, IS_SYMBOL, IS_BIGINT, IS_FUNCTION, IS_OBJECT, KINDS };
 // The notes begin with the address of each function or piece of one, then have where the note of each is.
@@ -44,9 +44,11 @@ INLINE B on_heap(V v) { return v - HEAP < UPPER_END - HEAP && (check_alive(v), t
   asm volatile("" : : : "x19");
 #endif
   next_run(bin, 0);
+  // Generated code may fill the rest of the object, behind the detour.
+  if (Run& run = state.runs[bin]; detoured_address) memset(R_P(run.first + __builtin_ctzl(run.free) * run.size), 0, run.size);
 }
 // It saves these even if they are not in use. A small loop never overwrites them, so a stale address would be a root for as long as that runs.
-INLINE void clear_spare_registers(B has_few_values) {
+INLINE void clear_spare_registers(B has_few_values = false) {
 #if defined(__aarch64__)
   asm volatile("mov x13, 0; mov x14, 0; mov x15, 0" : : : "x13", "x14", "x15");
   if (has_few_values) asm volatile("mov x12, 0" : : : "x12");
@@ -64,7 +66,6 @@ INLINE P part_alloc(u64 size) {
   if (size > MAX_SMALL) die("unsupported: an object of more than 8 KB");
   return alloc_by_bin(bin_of(size), __builtin_constant_p(size) && size <= 48);
 }
-static B has_finished;
 // Of the first zone of zones.h.
 static u64 end_of_common_cells;
 static void advise(u64 from, u64 to, int advice) {
@@ -76,7 +77,6 @@ static void start_parts(void) {
   if (parts.runtime && parts.runtime != (u64)state.functions[0]) die("the static program was linked for another executable");
   throwing = &THROWING;
   shape_places = (u32*)R_P(parts.shape_places);
-  state.stack_limit = STACK_BOTTOM + 8 * MB;
   if (program.code_size > 16 << 20) use_all_memos();
   state.plain_layout = list_layout = layout_of(REALM->empty_shape, REALM->array), object_prototype = REALM->object;
   advise(start_of_huge_pages() + delay_of_huge_pages(), mapped_end() + SEGMENT * lean.is_on, MADV_HUGEPAGE);
@@ -134,8 +134,6 @@ static P lazy_name(P f, V slot) {
 }
 // Until now, the slot has what the new object is to inherit from.
 static P lazy_prototype(P f, V slot) { return use_note(INFO(f)->direct + 1), dyn_create(slot); }
-// Without the signature that ARM64 may have put in the upper bits.
-INLINE u64 return_address(const u64* fp) { return fp[1] << 16 >> 16; }
 INLINE B is_in_part(u64 pc) { return pc > parts.code && pc <= CODE + program.code_size; }
 // A function of the image that is written to counts as named, and so shares its page with others that are.
 RARE void note_written(const Body* b) {
@@ -196,6 +194,7 @@ static struct { u32 pc, handler; const u8* saves; } recent_handlers[256];
 // Changes the registers to those of the first frame that has a handler or tests the flag, and returns where that goes on.
 static u64 find_handler(u64* registers, u64 pc) {
   u64 &sp = registers[isX86_64() ? 4 : 31], &fp = registers[isX86_64() ? 5 : 29];
+  pc = past_detour(pc);
   if (UNLIKELY(marks)) count_as_built(0);
   if (auto [kind, value] = std::exchange(complaint, {}); kind) {
     *throwing = false;
@@ -258,11 +257,16 @@ RARE V end_by_fact(void* at, const char* message) {
   die(message);
 }
 // In place of code that is proven not to run.
-RARE V part_removed(void) { return end_by_fact(__builtin_return_address(0), "the program has reached code that its build removed. Build it with --without solver"); }
+RARE V part_removed(void) { return end_by_fact((void*)OWN_RETURN_ADDRESS, "the program has reached code that its build removed. Build it with --without solver"); }
 INLINE B is_stopping(void) { return (i64)__atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED) < 0; }
 // That, or the stack is low.
 INLINE B is_at_limit(void) { return UNLIKELY((u64)currentStackPointer() < __atomic_load_n(&state.stack_limit, __ATOMIC_RELAXED)); }
-ONLY_COUNTED(overflow, V) { return state.waiter = 0, is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
+// See recursion.h.
+RARE void note_overflow(void);
+RARE B is_call_refused(u64 pc);
+static void allow_whole_stack(void);
+INLINE B is_own_stack_low(void) { return UNLIKELY((u64)currentStackPointer() < state.own_stack_limit); }
+ONLY_COUNTED(overflow, V) { return state.waiter = 0, note_overflow(), is_stopping() ? throw_counted(P_V(str_ascii("Script execution was terminated"))) : helper(COMPLAIN, 0); }
 ONLY_COUNTED(catch_unless_stopped, V) { return is_stopping() ? (*throwing = true, 0) : part_catch(); }
 
 // Objects and variables
@@ -308,7 +312,7 @@ INLINE auto with_all(V count, V values, u64 total) {
   };
 }
 template<typename... Values> static V object_of(V shape, Values... values) {
-  if (!sizeof...(values) && UNLIKELY(fits_objects)) return P_V(fitted_object(shape, object_prototype, (u64)__builtin_return_address(0)));
+  if (!sizeof...(values) && UNLIKELY(fits_objects)) return P_V(fitted_object(shape, object_prototype, OWN_RETURN_ADDRESS));
   return new_object(shape, sizeof...(values) ?: 4, with(values...));
 }
 template<typename... Values> static V closure_of(V info, Values... values) { return new_closure(info, sizeof...(values), with(values...)); }
@@ -403,6 +407,8 @@ INLINE V part_push(V list, V value) {
   array_reserve(V_P(list), LEN(list) + 1, 8);
   return ELEMENT(list, LEN(list)++) = value;
 }
+// False if it finds no room.
+INLINE B pushes(V list, V value) { return LIKELY(list_takes(V_P(list), 1)) && (ELEMENT(list, LEN(list)++) = value, true); }
 INLINE B is_plain_list(V v) { return is_tagged(v, ARRAY_TAG, ARRAY_TAG) && LAYOUT(v + 16) == state.plain_layout; }
 INLINE V element_or_undefined(V list, u64 n) { return ELEMENT(list, n) == HOLE ? 0 : +ELEMENT(list, n); }
 ONLY_COUNTED(create, V proto) { return P_V(dyn_create(proto)); }
@@ -798,7 +804,7 @@ OUTLINE void note_read(u64 pc, V v, Key key) {
   merge(facts->callee, id_of_callee(found));
 }
 static V part_noting_callee(V f, V key) {
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   if (!facts) return 0;
   facts->callee = vote(facts, id_of_callee(f) | (u64)(f >= STACK_BOTTOM) << 32) ? facts->usual : ~0u;
   return facts->kinds = facts->usual >> 32 ? FINDS_CLOSURE : 0;
@@ -808,14 +814,14 @@ static V part_count_call(V counters, V clock) { return ((u32*)counters)[-1] = ++
 // See seen.ts. "key" is a small number that tells the operands of one place apart.
 static V part_noting_value(V v, V key) {
   static u64 noise;
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   u32 shift = 4 * (v < 16 ? v >= 2 : V_is_number(v) ? 2 : is_text(v) ? 3 + (v >= HEAP) : SHORT_TAG(v) == OBJECT_TAG ? 5 : SHORT_TAG(v) == ARRAY_TAG ? 6 : 7);
   noise = noise * 6364136223846793005 + 1;
   if (u32 logarithm = facts ? facts->kinds >> shift & 15 : 15; logarithm < 15 && std::countl_zero(noise) >= logarithm) facts->kinds += 1 << shift;
   return 0;
 }
 static V part_noting_get(V v, V key, SPARE) {
-  note_read((u64)__builtin_return_address(0), v, key);
+  note_read(OWN_RETURN_ADDRESS, v, key);
   TAIL get_rarely(v, key, 0, 0, 0, 0);
 }
 COUNTED(length, V v) {
@@ -842,7 +848,7 @@ static V part_length(V v) {
   TAIL counted<length_counted>(v);
 }
 static V part_noting_length(V v) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), parts.length_key)) facts->kinds |= is_text(v) ? OF_STRING : is_tagged(v, ARRAY_TAG, ARRAY_TAG) ? OF_ARRAY : is_tagged(v, ARRAY_TAG, BYTES_TAG) ? OF_LIST : OF_OTHER;
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, parts.length_key)) facts->kinds |= is_text(v) ? OF_STRING : is_tagged(v, ARRAY_TAG, ARRAY_TAG) ? OF_ARRAY : is_tagged(v, ARRAY_TAG, BYTES_TAG) ? OF_LIST : OF_OTHER;
   TAIL part_length(v);
 }
 COUNTED(get_computed, V v, V name, SPARE) { return v < 2 ? complain(NOT_AN_OBJECT, v) : dyn_get_for(v, name, v); }
@@ -1015,7 +1021,7 @@ static void note_index(u64 pc, V v, V name, Key key, V value = HOLE) {
   if (!is_inside || (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && ELEMENT(v, n) == HOLE)) facts->kinds |= OF_OTHER;
 }
 static V part_noting_get_computed(V v, V name, SPARE) {
-  note_index((u64)__builtin_return_address(0), v, name, 0);
+  note_index(OWN_RETURN_ADDRESS, v, name, 0);
   TAIL part_get_computed(v, name, 0, 0, 0, 0);
 }
 COUNTED(get_for, V v, V name, V receiver) { return dyn_get_for(v, name, receiver); }
@@ -1100,14 +1106,10 @@ template<auto otherwise> static V set_element(V v, V name, V value);
 // A store that leaves so few holes does not make an array sparse.
 constexpr u64 MAX_SKIPPED = 16;
 OUTLINE V set_behind_end(V list, u64 n, V value) {
-  array_reserve(V_P(list), n + 1, 8);
+  if (UNLIKELY(!list_takes(V_P(list), n + 1 - LEN(list)))) TAIL counted<too_long<V, V, V>>(0ul, 0ul, 0ul);
 #pragma clang loop vectorize(disable) unroll(disable)
   for (u64 at = LEN(list); at < n; at++) UNTYPED(V, DATA(list) + 8 * at) = HOLE;
   return ELEMENT(list, n) = value, LEN(list) = n + 1, 0;
-}
-OUTLINE V append_to_long_list(V list, V, V value) {
-  if (!list_can_grow(V_P(list))) TAIL counted<too_long<V, V, V>>(0ul, 0ul, 0ul);
-  return part_push(list, value), 0;
 }
 // As in a for...in.
 template<auto otherwise> OUTLINE V set_spelled_element(V v, V name, V value) {
@@ -1176,7 +1178,6 @@ template<auto otherwise> OUTLINE V set_other_element(V v, V name, V value) {
       if (n < LEN(v)) return V_is_number(value) ? UNTYPED(V, DATA(v) + 8 * n) = value, 0 : part_store(P_V(DATA(v)) + 8 * n, value);
       if (n == LEN(v) && n < EXTRA(v) >> 2) return ELEMENT(v, n) = value, LEN(v) = n + 1, 0;
       if (n - LEN(v) <= MAX_SKIPPED && n < 1 << 17) TAIL set_behind_end(v, n, value);
-      if (n == LEN(v) && lean.is_on) TAIL append_to_long_list(v, name, value);
     } else if (SHORT_TAG(v) >= I8_TAG && n < LEN(v) && V_is_number(value)) TAIL set_typed(v, n, value);
   } else if (V_is_number(name)) TAIL set_numbered<otherwise>(v, name, value);
   else if (is_tagged(v, ARRAY_TAG, ARRAY_TAG) && is_text(name)) TAIL set_spelled_element<otherwise>(v, name, value);
@@ -1202,12 +1203,12 @@ template<auto store> static V store_declared(V v, V key, V value) {
 constexpr auto part_set_declared = store_declared<part_set>, part_offer_declared = store_declared<part_offer>;
 // Its place differs from that of a read in the same expression.
 template<auto store, B defines> static V noting_named_store(V v, V key, V value) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), name_of_key(key) << 1 | 1)) note_shape(facts, v, key, true, defines), note_field(defines ? 0 : facts, v, key, value);
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, name_of_key(key) << 1 | 1)) note_shape(facts, v, key, true, defines), note_field(defines ? 0 : facts, v, key, value);
   TAIL store(v, key, value);
 }
 constexpr auto part_noting_set = noting_named_store<part_set, false>, part_noting_offer = noting_named_store<part_offer, false>, part_noting_define = noting_named_store<part_define, true>;
 static V part_noting_fields(V v, V key, V fields) {
-  Facts* facts = facts_at((u64)__builtin_return_address(0), key);
+  Facts* facts = facts_at(OWN_RETURN_ADDRESS, key);
   Shape *s = shape_of(V_P(v)), *keys = (Shape*)fields;
   B fits = is_of_struct(s) && s->count + keys->count <= structs[s->declared].room;
   for (u32 n = 0; fits && n < keys->count; n++) fits = shape_find(s, PROPERTIES(keys)[n].key) < 0;
@@ -1228,7 +1229,7 @@ static V part_extend(V v, V key, V value, V next, V position) {
 COUNTED(offer_computed, V v, V name, V value) { return v < 2 ? complain(NOT_AN_OBJECT, v) : (dyn_offer(v, name, value), 0); }
 constexpr auto part_offer_computed = set_element<offer_computed_counted>;
 template<auto store> static V noting_store(V v, V name, V value) {
-  note_index((u64)__builtin_return_address(0), v, name, 0, value);
+  note_index(OWN_RETURN_ADDRESS, v, name, 0, value);
   TAIL store(v, name, value);
 }
 constexpr auto part_noting_set_computed = noting_store<part_set_computed>, part_noting_offer_computed = noting_store<part_offer_computed>;
@@ -1300,7 +1301,7 @@ static V part_has_column(V v, V key, V column, V, V, V) {
   TAIL part_has(v, key, 0, 0, 0, 0);
 }
 static V part_noting_has(V v, V name, SPARE) {
-  if (Facts* facts = name < HEAP && is_text(name) ? facts_at((u64)__builtin_return_address(0), name) : 0) note_shape(facts, v, name, false, inherits_no(v, name)), note_field(0, v, 0, HOLE);
+  if (Facts* facts = name < HEAP && is_text(name) ? facts_at(OWN_RETURN_ADDRESS, name) : 0) note_shape(facts, v, name, false, inherits_no(v, name)), note_field(0, v, 0, HOLE);
   TAIL part_has(v, name, 0, 0, 0, 0);
 }
 COUNTED(delete, V v, V name) { return dyn_delete(v, name), 0; }
@@ -1532,9 +1533,16 @@ BY_COUNT(call) BY_COUNT(new) BY_COUNT(invoke)
 constexpr auto part_need_class = part_new0;
 // Their caller has set state.call and state.arguments.
 constexpr auto part_call = call_with<5>, part_new = new_with<5>;
-OUTLINE V call_on_many(V f, V self, V list, V target) {
+INLINE V call_with_many(V f, V self, V list, V target) {
   ManyArguments many(LEN(list));
   return many.are_too_many() ? overflow_counted(0) : call_on(f, self, LEN(list), (V*)DATA(list), target);
+}
+// Only tail calls can have more arguments than the engine's stack holds. Further ones take room on this one until it is deep, where such calls keep no lists.
+OUTLINE V call_on_many(V f, V self, V list, V target) {
+  B takes_room = ManyArguments::in_use > 2 * MAX_ARGUMENTS && LEN(list) < MAX_ARGUMENTS / 2 && !is_stack_deep();
+  void* room = __builtin_alloca(takes_room ? 8 * LEN(list) : 0);
+  V result = call_with_many(f, self, list, target);
+  return keep((V)room), result;
 }
 INLINE V call_on_list(V f, V self, V list, V target) {
   return UNLIKELY(LEN(list) >= 1024) ? call_on_many(f, self, list, target) : call_on(f, self, LEN(list), (V*)DATA(list), target);
@@ -1608,7 +1616,7 @@ RARE V part_expect(V v, V type) {
   u32 bits = v == 1 || v == HOLE ? 1 : BY_KIND[part_kind(v)];
   if (f64 x = V_f64(v); V_is_number(v) && fabs(x) <= SAFE && i64_V(f64_i64(x)) == v) bits |= x >= -0x1p31 && x < 0x1p32 ? 4 | 8 : 8;
   if (bits & type) return 0;
-  P name = name_at(notes + function_at((u64)__builtin_return_address(0))[parts.functions]);
+  P name = name_at(notes + function_at(OWN_RETURN_ADDRESS)[parts.functions]);
   fprintf(stderr, "in %.*s, a value of type %u was proven to have type %lu\n", (int)LEN(name), DATA(name), bits, type);
   die("the compiler has made a mistake");
 }

@@ -14,6 +14,7 @@ export const MODES: Record<string, string[]> = {
   profiled: PARTS,
   sealed: [...PARTS, "--sealed"],
   records: [...PARTS, "--sealed", "--with", "records"],
+  tours: [...PARTS, "--with", "tours"],
 };
 export const modes = process.env.MODES?.split(",") ?? Object.keys(MODES);
 export const canStress = !!process.env.BUN_STATIC_TARGET;
@@ -52,15 +53,30 @@ export async function run(cmd: string[], cwd: string, env = {}, timeout = 60e3) 
       .finally(() => file.delete())
       .catch(() => "");
   const [stdout, stderr] = await Promise.all(["stdout", "stderr"].map(name => take(Bun.file(join(cwd, name)))));
-  return { stdout, stderr, code, timedOut: proc.signalCode === "SIGKILL" };
+  const { cpuTime, maxRSS } = proc.resourceUsage()!;
+  return {
+    stdout,
+    stderr,
+    code,
+    timedOut: proc.signalCode === "SIGKILL",
+    seconds: Number(cpuTime.total) / 1e6,
+    maxRSS,
+  };
 }
 export type Result = Awaited<ReturnType<typeof run>>;
 
 /** "training" are the arguments of the run that a profile is from. */
-export async function build(file: string, exe: string, mode: string, checks: boolean, training: string[] = []) {
+export async function build(
+  file: string,
+  exe: string,
+  mode: string,
+  checks: boolean,
+  training: string[] = [],
+  env = {},
+) {
   const cli = [process.execPath, join(import.meta.dir, "../../../cli.ts"), file, "-o", exe, ...MODES[mode]];
   const compile = (...flags: string[]) =>
-    run([...cli, ...flags, ...(checks ? ["--check"] : [])], dirname(exe), { BUN_STATIC_VERIFY: "1" }, 400e3);
+    run([...cli, ...flags, ...(checks ? ["--check"] : [])], dirname(exe), { BUN_STATIC_VERIFY: "1", ...env }, 400e3);
   if (mode !== "profiled" && !MODES[mode].includes("--sealed")) return compile();
   const profile = exe + ".profile";
   for (const stale of [profile, profile + ".patterns"]) rmSync(stale, { force: true });

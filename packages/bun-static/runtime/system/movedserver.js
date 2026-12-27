@@ -1,7 +1,7 @@
 // A server of the engine that has taken over the port of a static one, since a reload has needed that.
 
 const { Response } = require("./bodies");
-const { METHODS } = require("./routes");
+const { METHODS, contentOf } = require("./routes");
 
 /** The same routes, with functions that "convert" has made of theirs. */
 function convertedRoutes(routes, convert) {
@@ -46,13 +46,21 @@ function optionsForEngine(listener, given) {
     websocket: convertedWebSocket(listener, options.websocket),
   };
 }
-/** Makes the client ask again on a new connection. The address is relative, since a proxy may have changed the rest. */
+/** Makes the client ask again. The last response closes the connection. The address is relative, since a proxy may have changed the rest. */
 function reconnect({ url }) {
   const location = "./" + url.slice(url.split("?", 1)[0].lastIndexOf("/") + 1);
-  return new Response(null, { status: 307, headers: { location, connection: "close" } });
+  return new Response(null, { status: 307, headers: { location } });
 }
-/** For requests that had begun to arrive at the static server. The contents of the other routes are the engine's. */
-const onlyHandlers = routes =>
-  convertedRoutes(routes, route => (typeof route === "object" && route ? reconnect : route));
+/** For requests that had begun to arrive at the static server. It cannot send the contents of some routes. */
+function withoutEngine(routes) {
+  // Both servers have a copy of these bytes.
+  let room = 2 ** 20;
+  return convertedRoutes(routes, route => {
+    if (typeof route !== "object" || !route) return route;
+    const [add, , , body] = contentOf("/", route) ?? [];
+    const size = add === $sys.serverBytesRoute ? body.length : 0;
+    return add && size <= room ? ((room -= size), route) : reconnect;
+  });
+}
 
-module.exports = { optionsForEngine, onlyHandlers, reconnect };
+module.exports = { optionsForEngine, withoutEngine, reconnect };

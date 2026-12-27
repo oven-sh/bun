@@ -4,6 +4,7 @@
 function bindingDescriptor(target, key, isForValue) {
   if (isExotic(target)) return isProxy(target) ? describe(target, key) : undefined;
   const flags = $c_dyn_flags(target, key);
+  if (hasMarks && isForValue && isExport(target, key, flags)) return;
   const binds = isForValue
     ? flags & PERMANENT && flags & (READ_ONLY | ACCESSOR)
     : flags & PERMANENT || $state(target) & CLOSED;

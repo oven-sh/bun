@@ -2,6 +2,13 @@
 
 const wellFormed = x =>
   typeof x === "symbol" ? throwTypeError("Cannot convert a Symbol value to a string") : `${x}`.toWellFormed();
+/** The same for a whole URL, which is about to be read. One that begins with "data:" tends to be a sum with a whole file. */
+function textOfURL(x) {
+  if (typeof x === "symbol") return wellFormed(x);
+  const text = `${x}`;
+  if (text.length > HUGE && !$c_str_can_be_read(text)) throwTooLong();
+  return text.toWellFormed();
+}
 /** A copy would lack its methods. */
 const subclassInEngine = (o, C, ...args) =>
   __open ? engine("construct", o.constructor, C, ...args) : $unsupported("extending a host API");
@@ -32,29 +39,43 @@ function validURL(text, base) {
   if (base !== undefined) error.base = base;
   throw error;
 }
-/** As `sharesDates`. "$$syncedIn" is the turn in which one last agreed with its copy, or -1. */
+/** Whether the engine may have a copy of one. */
 let sharesURLs = false;
-function syncURL(o, hasChanged) {
+/** "$$isCopied" of each, which other code only takes as true. A field of its own would make every URL slower. */
+const TextCopy = { NONE: true, CURRENT: 1, BEHIND: 2 };
+function afterChangeOfQuery(query, change, name, text) {
   "use inline";
-  if (__open && __mentions.vm && sharesURLs && (o.$$syncedIn || o.$$query?.$$syncedIn)) syncText(o, hasChanged);
+  if (__open && __mentions.otherCode && sharesURLs && (query.$$isCopied === TextCopy.CURRENT || query.$$idOfURL))
+    noteChangedQuery(query, change, name, text);
 }
 function sendAsText(o, kind, text) {
   "use reserve";
-  if (__open && __mentions.vm) shareText(o, text);
-  sendCopy(kind, text);
+  if (!__open || !__mentions.otherCode) return sendCopy(kind, text);
+  sharesURLs = true;
+  if (o.$$isCopied === TextCopy.NONE) o.$$isCopied = TextCopy.CURRENT;
+  if (kind === "url" && o.$$query) return sendWithQuery(o, text);
+  // See `followed` in engine.js.
+  sendCopy(kind, text, true, kind === "query" && idOfURL(o));
 }
 function hrefOf(url) {
   "use shared";
-  syncURL(url, false);
   const [href, query] = [url.$$href ?? badReceiver(), url.$$query];
   if (!query?.$$isChanged) return href;
   query.$$isChanged = false;
   return (url.$$href = $c_url_part(href, SEARCH, 1, textOfQuery(query)));
 }
 function changeURL(url, href) {
+  const isOtherQuery =
+    __open &&
+    __mentions.otherCode &&
+    sharesURLs &&
+    url.$$query?.$$isCopied === TextCopy.CURRENT &&
+    changesQuery(url, href);
   if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
-  syncURL(url, true);
+  if (!__open || !__mentions.otherCode || !sharesURLs) return;
+  if (url.$$isCopied === TextCopy.CURRENT) noteChangedText(url);
+  if (isOtherQuery) noteChangedText(url.$$query);
 }
 provideClass(
   "URL",
@@ -64,7 +85,7 @@ provideClass(
     if (!arguments.length) throw new CodedTypeError("Not enough arguments", "ERR_MISSING_ARGS");
     if (this.constructor !== URL) return subclassInEngine(this, URL, text, base);
     this.$$isCopied = true;
-    this.$$href = validURL(wellFormed(text), optionalText(base));
+    this.$$href = validURL(textOfURL(text), optionalText(base));
     this.$$query = undefined;
   },
   {
@@ -73,8 +94,7 @@ provideClass(
     },
     set href(text) {
       if (__open && this.$$href === undefined) badReceiver();
-      const href = validURL(wellFormed(text));
-      (syncURL(this, false), changeURL(this, href));
+      changeURL(this, validURL(textOfURL(text)));
     },
     get origin() {
       return $c_url_part(hrefOf(this), SEARCH + 1, 0, "");
@@ -95,12 +115,15 @@ URL_PARTS.forEach((name, part) =>
     },
   }),
 );
+function addQuery(url) {
+  "use inline";
+  const query = (url.$$query = new URLSearchParams($c_url_part(hrefOf(url), SEARCH, 0, "")));
+  if (__open && __mentions.otherCode && sharesURLs && url.$$isCopied !== TextCopy.NONE) linkQuery(url);
+  return query;
+}
 addMembers("URL.prototype", {
   get searchParams() {
-    const query = (this.$$query ??= new URLSearchParams($c_url_part(hrefOf(this), SEARCH, 0, "")));
-    if (__open && __mentions.vm && sharesURLs && this.$$syncedIn)
-      ((query.$$wholeURL = this), (query.$$syncedIn ||= -1));
-    return query;
+    return this.$$query ?? addQuery(this);
   },
   toJSON() {
     return hrefOf(this);
@@ -125,11 +148,11 @@ addUnlisted("URL.prototype", "$$send", function () {
 provide("URL", {
   canParse(text, base) {
     if (!arguments.length) refuse("URL", "canParse");
-    return parseURL(wellFormed(text), optionalText(base)) !== undefined;
+    return parseURL(textOfURL(text), optionalText(base)) !== undefined;
   },
   parse(text, base) {
     if (!arguments.length) refuse("URL", "parse");
-    const [given, against] = [wellFormed(text), optionalText(base)];
+    const [given, against] = [textOfURL(text), optionalText(base)];
     return parseURL(given, against) === undefined ? null : new URL(given, against);
   },
 });
@@ -237,7 +260,6 @@ function replaceQuery(query, text) {
 }
 function textOfQuery(query) {
   "use shared";
-  syncURL(query, false);
   const [pairs, start] = [pairsOf(query), $c_text_begin()];
   let at = start;
   for (let i = 0; i < pairs.length; i++)
@@ -247,6 +269,14 @@ function textOfQuery(query) {
 function pairTest(key, value) {
   const [name, text] = [wellFormed(key), optionalText(value)];
   return (pairs, i) => $at(pairs, i) === name && (text === undefined || $at(pairs, i + 1) === text);
+}
+function sortPairs(query) {
+  const [pairs, names, texts] = [pairsOf(query), [], []];
+  for (let i = 0; i < pairs.length; i += 2) (pushText(names, $at(pairs, i)), pushText(texts, $at(pairs, i + 1)));
+  const order = orderOfTexts(names);
+  $truncate(pairs, 0);
+  for (let n = 0; n < order.length; n++) pushPair(pairs, $at(names, order[n] | 0), $at(texts, order[n] | 0));
+  query.$$isChanged = true;
 }
 function findPair(pairs, test) {
   for (let i = 0; i < pairs.length; i += 2) if (test(pairs, i)) return i;
@@ -260,7 +290,9 @@ class PairSteps extends Steps {
     this.$$index = -2;
   }
   $$step() {
-    return this.$$index + 2 < this.$$pairs.length && ((this.$$index = (this.$$index + 2) & 536870911), true);
+    const hasMore = this.$$index + 2 < this.$$pairs.length;
+    // It stays done, even if the query grows.
+    return ((this.$$index = hasMore ? (this.$$index + 2) & 536870911 : 536870911), hasMore);
   }
   next() {
     if (!(this instanceof PairSteps))
@@ -292,11 +324,15 @@ provideClass(
   },
   {
     append(key, value) {
-      addPair(this, wellFormed(key), wellFormed(value));
+      const [name, text] = [wellFormed(key), wellFormed(value)];
+      addPair(this, name, text);
+      afterChangeOfQuery(this, TextChange.APPEND, name, text);
     },
     delete(key, value = undefined) {
-      const test = pairTest(key, value);
+      const [name, text] = [wellFormed(key), optionalText(value)];
+      const test = pairTest(name, text);
       keepPairs(this, (pairs, i) => !test(pairs, i));
+      afterChangeOfQuery(this, text === undefined ? TextChange.DELETE : TextChange.DELETE_PAIR, name, text ?? "");
     },
     get(key) {
       const test = pairTest(key);
@@ -313,15 +349,13 @@ provideClass(
       return findPair(pairsOf(this), pairTest(key, value)) >= 0;
     },
     set(key, value) {
-      setPair(this, wellFormed(key), wellFormed(value));
+      const [name, text] = [wellFormed(key), wellFormed(value)];
+      setPair(this, name, text);
+      afterChangeOfQuery(this, TextChange.SET, name, text);
     },
     sort() {
-      const [pairs, names, texts] = [pairsOf(this), [], []];
-      for (let i = 0; i < pairs.length; i += 2) (pushText(names, $at(pairs, i)), pushText(texts, $at(pairs, i + 1)));
-      const order = orderOfTexts(names);
-      $truncate(pairs, 0);
-      for (let n = 0; n < order.length; n++) pushPair(pairs, $at(names, order[n] | 0), $at(texts, order[n] | 0));
-      this.$$isChanged = true;
+      sortPairs(this);
+      afterChangeOfQuery(this, TextChange.SORT, "", "");
     },
     entries() {
       return new PairSteps(this, "entries");
@@ -341,7 +375,7 @@ provideClass(
       return textOfQuery(this);
     },
     get size() {
-      return (syncURL(this, false), pairsOf(this).length >> 1);
+      return pairsOf(this).length >> 1;
     },
   },
 );
@@ -349,15 +383,12 @@ for (const [name, { value: run }] of Object.entries(
   Object.getOwnPropertyDescriptors(HOST["URLSearchParams.prototype"]),
 )) {
   const length = run?.length;
-  const changes = ["append", "delete", "set", "sort"].includes(name);
   const { [name]: method } = {
     [name](...args) {
       if ($is(this, "host")) return forward(method, this, ...args);
       if (!(this instanceof URLSearchParams)) return refuse("query prototype", name);
       if (args.length < length) return refuse("query", name, ...args);
-      const result = (syncURL(this, false), $call(run, this, ...args));
-      if (changes) syncURL(this, true);
-      return result;
+      return $call(run, this, ...args);
     },
   };
   if (run) HOST["URLSearchParams.prototype"][name] = Object.defineProperty(method, "length", { value: length });

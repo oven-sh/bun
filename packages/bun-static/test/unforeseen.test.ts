@@ -674,9 +674,35 @@ group("declarations that the build evaluates", () => {
     "b.mjs": `import { v0 } from "./a.mjs"; console.log(v0); ${padding}`,
   });
   agrees("a large cycle", [[...PREBUILT, "--with", "caution"]], largeCycle);
-  test("a large cycle is reported", async () => {
-    expect((await outcomes(largeCycle, PREBUILT)).build.stderr).toContain("--with caution");
-  });
+  const readers = (value: string) =>
+    names.map(name => `export var ${name} = ${value};`).join("") +
+    `export function show() { console.log([${names}].join()); }`;
+  const twoEntries = {
+    "main.mjs": `import(process.argv[9] ? "./b.mjs" : "./a.mjs").then(async () => {
+      for (const { show } of [await import("./a.mjs"), await import("./b.mjs")]) show(); }); ${padding}`,
+    "a.mjs": `import { b } from "./b.mjs"; export var a = [1].map(String); ${readers("[b].join()")}`,
+    "b.mjs": `import { a } from "./a.mjs"; export var b = [1].map(String); ${readers("[a].join()")}`,
+  };
+  const manyReaders = {
+    "main.mjs": `import("./store.mjs").then(({ load }) => (load(), import("./a.mjs"))).then(a => a.show()); ${padding}`,
+    "a.mjs": `import { store } from "./store.mjs"; ${readers('store.read("color")')}`,
+    "store.mjs": `class Store { #map = new Map(); update(f) { f(this.#map); } read(key) { return this.#map.get(key); } }
+    export const store = new Store(), load = () => store.update(map => map.set("color", process.argv.length));`,
+  };
+  for (const [name, files, risk] of [
+    ["a large cycle", largeCycle, "may read before they are set"],
+    ["a large cycle with two entries", twoEntries, "enters their cycle of imports elsewhere"],
+    ["many readers of what a callback changes", manyReaders, "a callback may change"],
+  ] as const) {
+    test(name, async () => {
+      const { build, expected, actual } = await outcomes(files, PREBUILT);
+      expect(actual).toEqual({ ...expected, exitCode: 0 });
+      expect(build.stderr).not.toContain("may be wrong");
+    });
+    test.skipIf(isASAN)(`${name} is reported without caution`, async () => {
+      expect((await outcomes(files, ["--sealed", "--without", "linker,caution"])).build.stderr).toContain(risk);
+    });
+  }
   agrees(
     "a callback and a polyfill in a large program",
     [PREBUILT],
@@ -748,4 +774,68 @@ group("declarations that the build evaluates", () => {
       export const other = make([]);`,
     }),
   );
+});
+
+group("large programs", () => {
+  /** With a package of so many megabytes. */
+  const large = (size: number, files: Files, [[entry, text]] = Object.entries(files)) => ({
+    ...files,
+    [entry]: text + (entry.endsWith(".cjs") ? 'require("padding");' : 'import "padding";'),
+    "node_modules/padding/index.js": `globalThis.text = "${Buffer.alloc(size * 1e6, "word ")}";`,
+  });
+  const tried = (code: string) => `try { console.log(${code}); } catch (error) { console.log(error.name); }`;
+  const zones = `function read(n) { return n ? text : count; }
+    ${tried("read(0)")} ${tried("read(1)")}
+    let count = process.argv[9];
+    const text = [1].join();
+    console.log(read(0), read(1));`;
+  agrees(
+    "dead zones of the entry",
+    [USUAL, SEALED],
+    large(
+      2,
+      esm(`const readers = new Map([[1, () => n]]); ${tried("readers.get(1)()")} ${tried("n = 5")}
+      let n = process.argv.length; console.log(n);`),
+    ),
+  );
+  agrees(
+    "dead zones of packages and cycles",
+    [USUAL, SEALED],
+    large(
+      2,
+      lazy({
+        "a.mjs": `import "p"; import "./b.mjs"; export const n = [1].join();`,
+        "b.mjs": `import { n } from "./a.mjs"; ${tried("n")}`,
+        "node_modules/p/index.mjs": zones,
+      }),
+    ),
+  );
+  for (const size of [0, 2])
+    agrees(
+      `a class that is assigned has left its dead zone, with ${size} MB`,
+      [USUAL, SEALED],
+      large(
+        size,
+        lazy({
+          "a.mjs": `import "p";`,
+          "node_modules/p/index.mjs": `function read() { return A; } ${tried("read()")}
+        class A extends Map { static a = [1].at(0); }
+        [A] = [null]; console.log(read());`,
+        }),
+      ),
+    );
+  test("what takes the linker is reported", async () => {
+    const files = large(17, {
+      "main.mjs": `import "./a.cjs";`,
+      "a.cjs": `module.exports = [require("./b.mjs")]; delete require.cache[__filename];`,
+      "b.mjs": `import a from "./a.cjs"; export const get = () => a;`,
+    });
+    const { stderr } = (await outcomes(files, USUAL)).build;
+    expect(stderr).toContain('"a.cjs" is in a cycle with an ES module');
+    expect(stderr).toContain('"a.cjs" deletes from require.cache');
+  });
+  agrees("dead zones of a large file", [USUAL], {
+    "main.mjs": `import "p";`,
+    "node_modules/p/index.mjs": `${zones} // ${Buffer.alloc(2e6, "word ")}`,
+  });
 });

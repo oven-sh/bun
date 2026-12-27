@@ -1,10 +1,10 @@
-// The methods of crypto.subtle. They check what SubtleCrypto.cpp does, in the same order.
+// The methods of crypto.subtle. They check what subtle_crypto.rs does, in the same order.
 // Spelled: [sS]ubtle|toCryptoKey
 
 // prettier-ignore
 const { ABSENT, DERIVE, ENCRYPT, GENERATE, IMPORT, KEY_LENGTH, SIGN, WRAP, algorithmOf, bitsOfUsages, bytes, hash, long, parametersOf, textOfWebKey, webKeyOf } = require("./algorithms");
 const { USAGE_BITS, namesOfUsages, newKey, stateOf } = require("./cryptokey");
-const { LARGE, MAX_INPUT, inBackground } = require("./cryptocommon");
+const { LARGE, MAX_INPUT, startJob, withCopies } = require("./cryptocommon");
 const { subtle } = require("./webcrypto");
 
 /** What "run" throws is a rejection. If it returns no promise, the engine gets the call. */
@@ -48,7 +48,7 @@ function fail(message, name) {
   const error = new DOMException(message, name);
   throw Object.defineProperty(error, "stack", { __proto__: null, value: "", writable: true, configurable: true });
 }
-/** Throws a result of StaticWebCrypto.cpp that is a failure. */
+/** Throws a result of static_tier_webcrypto.rs that is a failure. */
 function checked(result) {
   if (typeof result !== "string") return result;
   const name = result.slice(0, result.indexOf(":"));
@@ -67,11 +67,6 @@ function checkDerivation(key, parameters, usage) {
   if (!allows(key, usage)) deny(`baseKey does not have ${usage} usage`);
   if (key.name !== nameIn(parameters)) deny("Key algorithm mismatch");
 }
-function checkHasUsages(key, doing) {
-  const { type, usages } = stateOf(key);
-  if (type === "public" || usages) return key;
-  fail(`Usages cannot be empty when ${doing ?? `importing a ${type} key`}.`, "SyntaxError");
-}
 
 // Using a key
 
@@ -89,8 +84,10 @@ function use(operation, key, parameters, finish, data, signature) {
     const rest = $prelude.elementsOf(parameters);
     const isLarge = $prelude.sizeOfView(data) > LARGE;
     if (key.type !== "secret" || key.name === "PBKDF2" || isLarge) {
-      const input = isLarge ? $sys.subtleKeep(data) : data;
-      return inBackground(settle, $sys.subtleUse, operation, key.sealed, input, signature, ...rest);
+      const args = withCopies([operation, key.sealed, isLarge ? 0 : data, signature, ...rest]);
+      // Only the job frees this, so it comes after the copies, which may throw.
+      if (isLarge) args[2] = $sys.subtleKeep(data);
+      return startJob(settle, $sys.subtleUse, args);
     }
     const result = $sys.subtleUse(operation, key.sealed, data, signature, ...rest);
     if (key.name === "AES-KW") settle(result);
@@ -127,13 +124,13 @@ function generateKey(algorithm, isExtractable, usageNames) {
   const usages = bitsOfUsages(usageNames);
   const parameters = usages !== undefined && parametersOf(algorithm, GENERATE);
   const made = parameters && checked($sys.subtleGenerate(!!isExtractable, usages, ...parameters));
-  if (!made || !made[0] || !made[made.length - 1]) return;
-  const key = checkHasUsages(newKey(made[0], nameIn(parameters)), "creating a key");
+  if (!made) return;
+  const key = newKey(made[0], nameIn(parameters));
   return Promise.resolve(made.length > 1 ? { privateKey: key, publicKey: newKey(made[1], nameIn(parameters)) } : key);
 }
 $provide("SubtleCrypto.prototype.generateKey", subtleMethod("generateKey", generateKey));
 
-/** As in CryptoKeyFormat.h. */
+/** As in static_tier_webcrypto.rs. */
 const FORMATS = { __proto__: null, raw: 0, spki: 1, pkcs8: 2, jwk: 3, "raw-secret": 4, "raw-public": 5, "raw-seed": 6 };
 const isFormat = x => typeof x === "string" && FORMATS[x] !== undefined;
 const isPostQuantum = name => name.startsWith("ML-");
@@ -146,14 +143,17 @@ function formatFor(format, name) {
   if (format === "raw-secret") return onlyDerives(name) ? "raw" : /^(AES|HMAC|ChaCha)/.test(name) ? format : undefined;
 }
 
-const callImport = (format, data, p, isExtractable, usages) =>
-  $sys.subtleImport(FORMATS[format], data, !!isExtractable, usages, p[0], p[1], p[2], p[3], p[4]);
+function callImport(format, data, p, isExtractable, usages) {
+  const result = $sys.subtleImport(FORMATS[format], data, !!isExtractable, usages, p[0], p[1], p[2], p[3], p[4]);
+  // This failure is the same for every caller.
+  return typeof result === "string" && result.startsWith("SyntaxError:Usages") ? checked(result) : result;
+}
 function imported(format, source, parameters, isExtractable, usages) {
   const data = format === "jwk" ? textOfWebKey(source) : bytes(source);
   const result = data && callImport(format, data, parameters, isExtractable, usages);
   // These failures may have a cause.
   if (!result || (typeof result === "string" && isPostQuantum(nameIn(parameters)))) return;
-  return checkHasUsages(newKey(checked(result), nameIn(parameters)));
+  return newKey(checked(result), nameIn(parameters));
 }
 /** For the second step of a method. Only that may still go to the engine. */
 function importedAnyway(format, source, parameters, isExtractable, usages) {
@@ -265,7 +265,7 @@ function cryptoKeyOf(formatName, data, algorithm, isExtractable, usageNames) {
   const parameters = usages !== undefined && parametersOf(algorithm, IMPORT);
   const format = parameters && nameIn(parameters) !== "AES-CFB-8" && formatFor(formatName, nameIn(parameters));
   const made = format && callImport(format, data, parameters, isExtractable, usages);
-  if ($isObject(made)) return checkHasUsages(newKey(made, nameIn(parameters)));
+  if ($isObject(made)) return newKey(made, nameIn(parameters));
 }
 
 module.exports = { contentsOf, cryptoKeyOf };

@@ -28,6 +28,8 @@ const Tag = {
   LIST: 41,
   /** A copy of a small chunk. See static_tier/stepping.h. */
   BYTES: 42,
+  /** Only static_tier/borrowers.h writes this. */
+  BORROWER: 43,
 };
 const Gift = {
   LIST: 0,
@@ -77,13 +79,12 @@ const Op = {
   /** These two follow the static prototypes. If that does not settle it, the reply is the first prototype that is the engine's. */
   LOOKUP: 27,
   STORE: 28,
-  TRACE: 29,
   SWEEP: 30,
   TICK: 31,
+  /** With -2, it only tells of a look for dropped data. See tell_of_look in static_tier/targets.h. */
   TIMER: 32,
   SETTLED: 33,
   FRAMES: 70,
-  JOINT: 71,
   /** Which of the engine's classes an object would have, and what that would hold. */
   KIND: 50,
   CONTENTS: 51,
@@ -115,19 +116,27 @@ const Op = {
   PASS_TIMER: 86,
   /** A function of a module has been replaced, and will return objects of the engine's classes. */
   ACCEPT: 87,
+  /** Other code has the engine's version of a module or a class, and is to hear of what the program does to its own. */
+  PAIR: 88,
+  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. */
+  IMPORTED: 89,
+  /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
+  FREEZE_BUILTIN: 90,
+  /** Whether core-js has made a function pass for a built-in. */
+  IS_POLYFILL: 91,
   /** Native code calls the program. See static_tier/outings.h. */
-  VISIT: 88,
+  VISIT: 92,
 };
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
 /** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
  * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
 const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
+/** What the program has put into its version of an object of Op.PAIR. The last is another function of the system library. */
+const Member = { CHANGED: 0, ORIGINAL: 1, OF_LIBRARY: 2 };
 /** What static code has made of it. After the last, each tier has its own value again. */
 const Taken = { NOT: 0, AS_GIVEN: 1, BACK: 2 };
 const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInterval clearImmediate";
-/** The steps of a joint collection, for Op.JOINT. */
-const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
 /**
  * Each tier has its own version of these objects, and a member that decides how to connect has to be the same in both.
  * A line has the paths of objects and then their keys. No keys stand for all.
@@ -135,19 +144,30 @@ const Joint = { YOUNG: 0, FULL: 1, EXACT: 2, END: 3 };
  * With "isOriginal", the value is the one that the tier itself began with.
  */
 const MIRRORED = `net: connect createConnection
-net.Socket.prototype: connect
+net.Socket.prototype: connect emit
 net.Server.prototype: listen
 tls: connect createSecureContext checkServerIdentity
-http: request get ClientRequest
-https: request get globalAgent
+tls.TLSSocket.prototype: connect emit _start
+http: request get ClientRequest Agent
+http.ClientRequest.prototype: onSocket emit
+https: request get globalAgent Agent
 _http_agent: globalAgent
 _http_agent.Agent: defaultMaxSockets
 _http_agent.Agent.prototype https.Agent.prototype: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket
 _http_agent.globalAgent https.globalAgent: createConnection getName addRequest createSocket removeSocket keepSocketAlive reuseSocket \
-options defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
+options protocol defaultPort keepAlive keepAliveMsecs maxSockets maxFreeSockets maxTotalSockets maxCachedSessions scheduling
 _http_agent.globalAgent.options https.globalAgent.options:
 http2: connect
 dgram: createSocket
 dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
+/** The pattern of system/identity.js. */
+const COMPARES_TLS_SOCKET =
+  "\\bTLSSocket\\b((?<=\\bconstructor\\s*[!=]==?\\s*([^\\s;,]{1,60}\\.)?TLSSocket)|\\s*[!=]==?\\s*[\\w$.?]*\\.constructor\\b|\\.prototype(\\.isPrototypeOf\\b|\\s*[!=]=|(?![\\w.[])(?<=([!=]=\\s*|isPrototypeOf\\.call\\()([^\\s;,]{1,60}\\.)?TLSSocket\\.prototype)))";
 /** The methods of the engine's arrays that static code runs itself. */
 const Walk = { forEach: 1, map: 2, filter: 3, some: 4, every: 5, find: 6, findIndex: 7, reduce: 8 };
+/** What a URL or a query and its copy tell each other of. As in DOMURL.rs. The last two replace a long query. */
+const TextChange = { WHOLE: 0, APPEND: 1, DELETE: 2, DELETE_PAIR: 3, SET: 4, SORT: 5, NO_PAIRS: 6, PAIR: 7 };
+/** The key of the private symbol under which a function has the names of its results. */
+const PROMISIFY_KEY = "%promisify customPromisifyArgs";
+/** What a closed program answers to Op.FLAGS for an export: permanent data that seems writable, and yet takes no change. */
+const EXPORT_FLAGS = 4 | 32;

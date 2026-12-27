@@ -83,8 +83,8 @@ struct DanglingSearch {
     else if (tag >= FUNCTION_TAG) add_body((Body*)(p + 4)), add_all(p + 24, skips_coroutines && !((Body*)(p + 4))->proto ? 0 : INFO(p)->captures);
     else if (tag >= OBJECT_TAG) {
       if (!is_bodiless(p)) add_body((Body*)(p + 4));
-      if (!is_packed(p)) return;
-      const Declaration& d = declaration_for(p);
+      if (!has_fields(p)) return;
+      FieldRange d = range_of_fields(p);
       add_all(p + d.start, d.values);
       for (u32 n = 0; n < d.halves; n++) add(UNTYPED(R, p + d.start + 8 * d.values + 4 * n));
     }

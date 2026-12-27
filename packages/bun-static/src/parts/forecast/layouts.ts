@@ -6,7 +6,7 @@ import { emptyStruct, Instance, isName, Stage, type Odds } from "./instances";
 
 /** The objects of one origin. */
 interface Family {
-  /** The name that those of its shapes are made from. */
+  /** The name that those of its shapes are made from, or 0 if that is not known. */
   root: number;
   /** So many slots are inside. */
   room: number;
@@ -50,11 +50,21 @@ export function structOf(id: number) {
   return emptyStruct(codeOf(id)!) ?? instanceOf(id).struct;
 }
 
+/** The first shape of an instance of that class, and how many of these keys it is expected to get inside, in this order. */
+export function startOf(id: number, keys: string[]) {
+  if (steps > MAX_KEPT_STEPS) forgetLayouts();
+  if (!codeOf(id)) return;
+  const { struct, room, finished } = instanceOf(id);
+  const common = (stage: Stage) => keys.findIndex((key, n) => stage.keys[n] !== key) >>> 0;
+  const count = Math.min(keys.length, room, Math.max(...finished.keys().map(common)));
+  if (struct && count > 0) return { shape: struct >>> 0, count };
+}
+
 function familyOf(n: number): Family | undefined {
   const origin = originOf(n);
   if (origin.kind === "instance") {
     const instance = instanceOf(origin.fn);
-    if (!instance.struct) return;
+    if (!instance.struct && !instance.isProfiled) return;
     const { struct: root, room, finished, isReshaped } = instance;
     return { root, room, finished, instance, keepsStruct: !isReshaped && !origin.hasComputedKeys };
   }

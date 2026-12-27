@@ -43,9 +43,12 @@ struct Holes {
   }
 };
 
+OUTLINE void clear_sparingly(u64* from, u64* to);
 // Positions count from "base". It is mapped as it grows, so that a limit on addresses only counts what is used.
 struct Outside {
-  static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 128 << 10, RUN = 1 << 20;
+  static constexpr u64 MOST = 1ul << 40, STEP = 64 << 20, LEAST_BLOCK = 512, STRETCH = 8 << 10, RUN = 1 << 20;
+  // So many get what makes the heap quick: huge pages, and free ones that are kept.
+  static constexpr u64 QUICK_BYTES = 512 << 20;
   // Some loops read a little past either end of their bytes.
   static constexpr u64 MARGIN = SEGMENT;
   P base = 0;
@@ -64,22 +67,25 @@ struct Outside {
   // Those of them whose owners have freed the block since the last collection. Each has the next in "start".
   Address spare_keepers = 0;
 
-  // For each LEAST_BLOCK, the block that starts in it, and for each STRETCH, the one that goes on into it.
+  // For each LEAST_BLOCK, the short block that starts in it, and for each STRETCH, the block that has its first byte.
+  // A long one always has such a byte, so it takes no memory in the first table.
   static constexpr u64 TABLE_SIZE = MOST / LEAST_BLOCK * sizeof(R);
   R* starts(void) { return (R*)(base - TABLE_SIZE); }
   R* covers(void) { return (R*)(base - 2 * TABLE_SIZE); }
   void enter(const Keeper& block, R cell) {
-    starts()[block.start / LEAST_BLOCK] = cell;
-    for (u64 n = block.start / STRETCH + 1; n * STRETCH < block.start + block.size(); n++) covers()[n] = cell;
+    if (block.size() < STRETCH) starts()[block.start / LEAST_BLOCK] = cell;
+    for (u64 n = (block.start + STRETCH - 1) / STRETCH; n * STRETCH < block.start + block.size(); n++) covers()[n] = cell;
   }
   B has(const void* p) { return (u64)p - (u64)base < extent; }
   // Of the block that has this address, or else 0.
   [[gnu::noinline]] Address keeper_at(const void* p) {
     u64 at = (P)p - base, n = at / LEAST_BLOCK;
+    for (u64 near : { at, std::min(at + STRETCH, extent - 1) })
+      if (R cell = covers()[near / STRETCH]; cell && at - KEEPER(cell).start < KEEPER(cell).size()) return cell;
     R cell = starts()[n];
     if (cell && KEEPER(cell).start > at) cell = 0;
     while (!cell && n % (STRETCH / LEAST_BLOCK)) cell = starts()[--n];
-    return (cell = cell ?: covers()[at / STRETCH]) && at - KEEPER(cell).start < KEEPER(cell).size() ? +cell : 0;
+    return cell && at - KEEPER(cell).start < KEEPER(cell).size() ? +cell : 0;
   }
 
   B map_up_to(u64 end) {
@@ -109,6 +115,8 @@ struct Outside {
   [[gnu::noinline]] void purge(void) {
     put_all_back();
     u64 page = getpagesize();
+    // Or the system would fill the holes again.
+    if (int error = errno; dirty.bytes && advised.to) madvise(base + advised.from, advised.to - advised.from, MADV_NOHUGEPAGE), advised = {}, errno = error;
     auto wipe = [&](u64 from, u64 to) { if (from < to) memset(base + from, 0, to - from); };
     for (int error = errno; auto [start, size] : std::exchange(dirty, {}).sizes) {
       u64 end = start + size;
@@ -119,7 +127,7 @@ struct Outside {
       errno = error;
     }
   }
-  void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes()) purge(); }
+  void purge_surplus(void) { if ((i64)dirty_bytes() > most_dirty_bytes() + (i64)(refilled_pages * PAGE)) purge(); }
   // As "purge_unneeded" does for pages, before a collection frees more.
   u64 least_dirty = 0, rounds = 0;
   MonotonicTime since;
@@ -132,7 +140,9 @@ struct Outside {
   // Or 0.
   u64 take(u64 size, B zeroed) {
     if (run.to - run.from < size && !start_run(size, zeroed)) return 0;
-    if (zeroed && !is_run_clean) memset(base + run.from, 0, size);
+    // The last buffer and this one may only use their first pages.
+    if (u64* at = (u64*)(base + run.from); zeroed && !is_run_clean)
+      UNLIKELY(size >= 256 << 10) && !(at[size / 16] | at[size / 16 + 9] | at[size / 10]) ? clear_sparingly(at, at + size / 8) : (void)memset(at, 0, size);
     return (run.from += size) - size;
   }
   [[gnu::noinline]] B start_run(u64 size, B zeroed) {
@@ -140,11 +150,26 @@ struct Outside {
     // Much of a long one may stay untouched.
     u64 most = size > RUN / 16 ? size : RUN, start = zeroed && size > 32 << 20 ? 0 : dirty.take(size, most);
     if ((is_run_clean = !start)) {
-      if (dirty.bytes > state.outside_bytes / 32 + (2 << 20)) purge();
+      u64 spare = has_little_memory ? 0 : std::min<u64>(state.outside_bytes, QUICK_BYTES) / 4;
+      if (dirty.bytes > std::max(spare, state.outside_bytes / 32) + (2 << 20)) purge();
       if ((fresh_bytes += most) > FIRST_CHECK) check_memory(most);
       start = clean.take(size, most) ?: grow(size) ? clean.take(size, most) : 0;
+      if (start) note_refill(size / PAGE);
+      if (HAS_PARTS && start && start + size > reached && start < QUICK_BYTES) reach(start, start + size);
     }
     return start && (run = { start, start + size }, true);
+  }
+  // No block has been behind this huge page yet.
+  u64 reached = HUGE_PAGE;
+  Range advised;
+  // If the blocks before have been filled, the next are likely to be.
+  void reach(u64 start, u64 end) {
+    u64 from = std::exchange(reached, (end + HUGE_PAGE - 1) & -HUGE_PAGE);
+    if (has_little_memory || start < HUGE_PAGE || getpagesize() != 4096) return;
+    // Some filters forbid "mincore". The step is no multiple of a usual size.
+    u32 blank = 0;
+    for (u64 n = 1; n <= 32 && blank < 2; n++) blank += !*(u64*)(base + start - n * 63496);
+    if (blank < 2) madvise(base + from, reached - from, MADV_HUGEPAGE), advised = { advised.from ?: from, reached };
   }
   void advise(const Keeper& block, int advice) {
     // It splits the mapping, and a process may only have so many.
@@ -153,7 +178,7 @@ struct Outside {
     if (int error = errno; madvise(base + from, to - from, advice)) errno = error;
   }
   [[gnu::noinline]] void release(Keeper& block) {
-    if (STRESSING) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
+    if (STRESSING || program.inspects) memset(base + block.start, 0xdb, std::min(block.size(), HUGE_PAGE));
     advise(block, MADV_NOHUGEPAGE), enter(block, 0);
     u64 from = block.start, to = from + block.size();
     if (to == run.from && run.to - from <= RUN) run.from = from, is_run_clean = false;
@@ -165,18 +190,24 @@ struct Outside {
 NO_ROOT Outside* outside;
 INLINE B is_outside(const void* p) { return UNLIKELY(outside) && outside->has(p); }
 INLINE u64 dirty_pages_outside(void) { return outside ? outside->dirty_bytes() / PAGE : 0; }
+static void purge_all(void) { if (purge(); outside) outside->purge(); }
 
 // A cell is quicker to get than a block, so short ones wait until the heap is larger still.
 constexpr u64 OUTSIDE_FROM = (ASAN_ENABLED ? 64 : 512) << 20;
+// Marks and rounding add up to a tenth to a cell of a few pages, and next to nothing to a block. So those go once that counts for the limit of memory.
+// No sooner, since neither place can use the free memory of the other. That takes time, and can raise the peak.
+NO_ROOT u64 few_pages_go_sooner_by;
+INLINE void fit_outside_to(i64 memory) { few_pages_go_sooner_by = OUTSIDE_FROM - std::clamp<i64>(memory / 8, 32 << 20, OUTSIDE_FROM); }
 // The variable is for tests, which fill the heap with bytes that they never touch.
 OUTLINE B may_go_outside(void) {
-  if (is_prebuilding || program.inspects || (census && program.acts_large)) return false;
+  if (is_prebuilding || (census && program.acts_large) || (program.inspects && !INSPECTOR_WANTS(TO_GO_OUTSIDE))) return false;
   NO_ROOT u8 answer;
   return (answer = answer ?: getenv("BUN_STATIC_BYTES_INSIDE") ? 1 : 2) == 2;
 }
 INLINE B goes_outside(u64 size) {
   if (UNLIKELY(program.acts_large)) return may_go_outside();
-  if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size < OUTSIDE_FROM)) return false;
+  if (size < Outside::LEAST_BLOCK || LIKELY(state.used_pages * PAGE + size + few_pages_go_sooner_by < OUTSIDE_FROM)) return false;
+  if (size > HUGE_PAGE && state.used_pages * PAGE + size < OUTSIDE_FROM) return false;
   return (size > MAX_SMALL || state.used_pages * PAGE > 3 * OUTSIDE_FROM) && may_go_outside();
 }
 // It does not collect, and gives null if the system has no room.
@@ -192,7 +223,8 @@ OUTLINE P alloc_outside(u64 bytes, B zeroed) {
   if (HAS_PARTS || !zeroed) outside->advise(KEEPER(cell), MADV_HUGEPAGE);
   state.outside_bytes += size, pages_since_rest += size / PAGE;
   if ((until_collection -= size) < 0) end_runs();
-  if (HAS_PARTS) limit_peak();
+  if (HAS_PARTS) limit_peak(outside->is_run_clean ? size / PAGE : 0);
+  if (INSPECTS(THE_REST)) Fast::inspect_block(outside->base + start, size, zeroed);
   return outside->base + start;
 }
 static B is_marked_cell(Address);

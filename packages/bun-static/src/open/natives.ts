@@ -1,5 +1,7 @@
 // Functions of static_tier/dynamic.h that the prelude and open/lower.ts call. Their operands escape.
 
+import { HIDDEN } from "../scope";
+import type { Key } from "../snapshot";
 import type { Instr } from "../ssa";
 import * as T from "../types";
 import type { OpenInference } from "./infer";
@@ -8,12 +10,21 @@ type Result = (inference: OpenInference, i: Instr) => T.Type;
 const ANY: Result = ({ any }) => any;
 const VOID = () => T.make(T.UNDEF);
 const BOOLEAN = () => T.make(T.BOOL);
+const PLACE = () => T.int(0, 2 ** 30);
 const OBJECT: Result = ({ dynamic }) => T.instanceOf(dynamic.object);
 
 /** One letter per parameter: any value, a key, an integer, or an object, a function or an array, which generated code checks. */
 const pure = (params: string, result: Result) => ({ params, result, runs: false });
 /** It may run a function. */
 const runs = (params: string, result: Result) => ({ params, result, runs: true });
+
+/** To the prelude, the marks of a promise are internal slots. See promises.ts. */
+export const [STATE, HANDLED, WAITER] = ["state", "handled", "ownWaiter"].map(name => HIDDEN + name);
+export const MARKED_SLOTS = new Map<Key, T.Type>([
+  [STATE, T.int(0, 2)],
+  [HANDLED, T.join(BOOLEAN(), T.int(1, 1))],
+  [WAITER, T.make(T.NULL)],
+]);
 
 export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_blank_handle: pure("", OBJECT),
@@ -23,7 +34,28 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_first_key: pure("o", () => T.make(T.STR | T.UNDEF)),
   dyn_append_view: pure("ao", BOOLEAN),
   dyn_is_record: pure("v", BOOLEAN),
-  dyn_stamp: pure("oo", VOID),
+  dyn_promise: pure("oov", OBJECT),
+  dyn_make_promise: pure("oo", VOID),
+  dyn_settle: pure("viv", VOID),
+  dyn_subscribe: pure("vv", BOOLEAN),
+  dyn_follow: pure("vv", BOOLEAN),
+  dyn_follow_later: pure("vv", VOID),
+  dyn_follow_fulfilled: pure("v", BOOLEAN),
+  dyn_is_rejected: pure("v", BOOLEAN),
+  dyn_then: pure("vvvvv", BOOLEAN),
+  dyn_gathering: pure("vvvi", ANY),
+  dyn_count_items: pure("vi", BOOLEAN),
+  dyn_end_gathering: pure("v", ANY),
+  dyn_gather: pure("vvi", BOOLEAN),
+  dyn_pass_reaction: pure("vv", BOOLEAN),
+  dyn_watch_leads: pure("v", VOID),
+  dyn_take_job: pure("a", ANY),
+  dyn_job_marks: pure("v", () => T.int(0, 255)),
+  dyn_is_long_job: pure("v", BOOLEAN),
+  dyn_record_of: pure("vv", ANY),
+  dyn_record: pure("viv", VOID),
+  dyn_recorded: pure("vi", ANY),
+  dyn_react: runs("v", VOID),
   dyn_count_keys: pure("o", () => T.int(-1, T.MAX_LENGTH)),
   dyn_find_key: pure("vv", () => T.int(-33, 2 ** 29)),
   dyn_entry_steps: pure("ovv", (inference, i) => T.join(OBJECT(inference, i), VOID())),
@@ -86,6 +118,17 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_watch: pure("o", VOID),
   dyn_sealed: pure("", VOID),
   dyn_drop_unheld: runs("a", VOID),
+  dyn_target_news: runs("ii", () => T.int(0, 3)),
+  dyn_review_targets: runs("", VOID),
+  dyn_clear_targets: pure("", VOID),
+  dyn_refer_weakly: pure("oo", PLACE),
+  dyn_show_target: pure("oi", ANY),
+  dyn_register_target: pure("o", PLACE),
+  dyn_registered_target: pure("i", ANY),
+  dyn_unregister_target: pure("i", VOID),
+  dyn_hand_over_turn: pure("", VOID),
+  dyn_gone_targets: pure("", PLACE),
+  dyn_take_gone_target: pure("", () => T.int(-1, 2 ** 30)),
   dyn_buffer_pages: pure("", () => T.LENGTH),
   dyn_private_fields: pure("o", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_close: runs("oi", VOID),
@@ -112,15 +155,17 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_foreseen: pure("vi", ANY),
   dyn_is_atom: pure("v", BOOLEAN),
   dyn_is_sloppy_text: pure("v", BOOLEAN),
-  dyn_trace: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames: pure("iviv", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_awaits: pure("vi", ({ any }) => any),
   dyn_leads: pure("v", ({ dynamic }) => T.instanceOf(dynamic.array)),
+  dyn_frames_above: pure("av", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_frames_text: pure("ai", () => T.make(T.STR)),
   dyn_sites: pure("a", ({ dynamic }) => T.instanceOf(dynamic.array)),
   dyn_table: runs("iivvv", ANY),
   dyn_matched: pure("vi", VOID),
   dyn_latest_match: pure("", ({ dynamic }) => T.instanceOf(dynamic.array)),
+  dyn_save_match: pure("", ({ dynamic }) => T.instanceOf(dynamic.array)),
+  dyn_restore_match: pure("a", VOID),
   dyn_sets_zone: pure("", VOID),
   dyn_names_zone: pure("", VOID),
   dyn_number_form: pure("v", () => T.int(-1, 2 ** 25)),
@@ -128,7 +173,6 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   dyn_disabled_storage: pure("", VOID),
   dyn_context: pure("", ANY),
   dyn_enter: runs("v", VOID),
-  dyn_pass_context: runs("v", VOID),
   dyn_stage: pure("vivv", OBJECT),
   dyn_advance_stage: runs("vv", ANY),
   dyn_pull: runs("vv", ANY),
@@ -142,6 +186,8 @@ export const DYNAMIC_NATIVES: Record<string, ReturnType<typeof pure>> = {
   parcel_view_window: pure("ovii", VOID),
   dyn_offer_plan: pure("vv", ANY),
   dyn_show_tables: pure("oo", VOID),
+  dyn_send_view: pure("v", BOOLEAN),
+  dyn_note_buffer: pure("v", VOID),
   dyn_copy_pattern: pure("v", ANY),
   dyn_note_instance_test: pure("o", VOID),
   dyn_note_replaced: pure("oov", VOID),

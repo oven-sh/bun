@@ -1,5 +1,6 @@
 // SSA with types and ownership to the low-level IR.
 import { types } from "node:util";
+import { allocatingInstances } from "./allocating";
 import { Builders } from "./builders";
 import { Chains } from "./chains";
 import { isAppending, isFilledInLoop } from "./filling";
@@ -32,6 +33,7 @@ import {
   call,
   choose,
   constant,
+  declared,
   div,
   eq,
   flag,
@@ -57,6 +59,7 @@ import {
   OOPS,
   or,
   parameter,
+  RESUMES,
   ret,
   sar,
   select,
@@ -66,6 +69,7 @@ import {
   shr,
   signed,
   slot,
+  slotOf,
   sub,
   threw,
   toDouble,
@@ -73,6 +77,7 @@ import {
   umod,
   unlikely,
   unsigned,
+  using,
   variable,
   when,
   wordsOf,
@@ -88,7 +93,7 @@ import { isConstructor } from "./open/lower";
 import { parameterOf, type Ownership } from "./ownership";
 import { Patterns } from "./patterns";
 import { ACTIONS, NEW, placeAt, places, TAIL_CALL } from "./places";
-import { created, flagsOf, isVisible, measuredOperands, written, type Plan, type Rep } from "./plan";
+import { created, flagsOf, isVisible, measuredOperands, targets, written, type Plan, type Rep } from "./plan";
 import {
   byteAt,
   bytesOf,
@@ -148,6 +153,7 @@ import { IS_FOR_STRESS, RUNTIME, sanitized } from "./runtime";
 import { HIDDEN } from "./scope";
 import { functionName, isHidden, type Key } from "./snapshot";
 import { base, isQuiet, type Block, type Instr } from "./ssa";
+import { maskOfWords, masksOfValues } from "./stale";
 import { DEEP } from "./tails";
 import { seedOfInspector, TooWide } from "./tools";
 import { Turns } from "./turns";
@@ -325,7 +331,7 @@ export class Emitter {
   }
   #guessed(v: Instr) {
     if (!this.#integers!.guessed.has(v)) return variable(`d${v.id}`, "d");
-    return variable(`w${v.id}`, this.#integers!.small.has(v) ? "w" : "i");
+    return declared(variable(`w${v.id}`, this.#integers!.small.has(v) ? "w" : "i"), "N");
   }
   #setGuessed(v: Instr, value: Node) {
     return set(this.#guessed(v), this.#integers!.small.has(v) ? low(value) : value);
@@ -1173,10 +1179,27 @@ export class Emitter {
     ];
   }
   #reserve(array: Value, c: Class, count: Node) {
-    return when(
-      unlikely(below(shr(load(EXTRA(array.code)), 2), count)),
-      native("array_grow", array.code, count, this.#elementSize(c)),
-    );
+    return this.#grow(array, c, count, below(shr(load(EXTRA(array.code)), 2), count));
+  }
+  #unlessFull(fits: Node) {
+    return when(unlikely(not(fits)), this.#throw([call("too_long", []), RESUMES]));
+  }
+  #grow(array: Value, c: Class, count: Node, isFull: Node) {
+    const operands = [array.code, count, this.#elementSize(c)];
+    if (!this.ownership.mayLackRoom(this.instr)) return when(unlikely(isFull), native("array_grow", ...operands));
+    const grows = native("array_grows", ...operands);
+    // See `RESUMES`.
+    return this.instr.block.handler
+      ? seq([
+          when(unlikely(isFull), when(not(grows), call("too_long", []))),
+          when(unlikely(load(this.throwing)), this.#throw(NOTHING)),
+        ])
+      : when(unlikely(isFull), this.#unlessFull(grows));
+  }
+  #storeFar(array: Value, c: Class, index: Node, v: Value) {
+    return this.ownership.mayLackRoom(this.instr)
+      ? this.#unlessFull(this.#onFar("stores", array, c, index, as(v, "V")))
+      : this.#onFar("set", array, c, index, as(v, "V"));
   }
   /** Otherwise only variables hold the instances, so their size hardly matters. */
   #mayPileUp(cls: Class) {
@@ -1190,7 +1213,7 @@ export class Emitter {
   }
   #push(array: Value, c: Class, v: Value) {
     return once(lengthOf(array.code), end => [
-      when(unlikely(not(hasRoom(array, end))), native("array_grow", array.code, add(end, 1), this.#elementSize(c))),
+      this.#grow(array, c, add(end, 1), not(hasRoom(array, end))),
       this.#putElement(array, c, end, v),
       store(LENGTH(array.code), add(end, 1)),
     ]);
@@ -1246,10 +1269,17 @@ export class Emitter {
   }
   #truncate(array: Value, c: Class) {
     const drop = this.giveUp(this.#loadElement(array, c, OTHER), true);
+    const place = this.#element(array, c, OTHER);
+    // The collector may search all the storage of an array that the stack points to.
+    const clear = this.plan.isTraced(c.elements.type) && /^[RV]$/.test(place.rep) && store(place, zero(place.rep));
+    const eachLost = (...steps: Code[]) => loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), ...steps);
+    const [lost, size] = [sub(OTHER, INDEX), this.#elementSize(c)];
+    const clearAtOnce = () => native("wasm_fill", load(DATA(array.code)), mul(INDEX, size), 0, mul(lost, size));
     return when(inBounds(array), [
       set(OTHER, lengthOf(array.code)),
       store(LENGTH(array.code), INDEX),
-      drop !== NOTHING && when(this.#holdsUnique(c), loop(below(INDEX, OTHER), set(OTHER, sub(OTHER, 1)), drop)),
+      drop !== NOTHING && when(this.#holdsUnique(c), eachLost(drop, clear)),
+      clear && when(unlikely(gt(lost, RUNTIME.MIN_TRIMMED - 1)), clearAtOnce(), eachLost(clear)),
     ]);
   }
   /** For a new length. Built-ins mostly fill the room again, but this may give it up. */
@@ -1283,7 +1313,7 @@ export class Emitter {
     const size = layout.size + extra;
     const inFrame = plan.values.has(c) || this.ownership.onStack.has(this.instr);
     if (!inFrame && size > RUNTIME.MAX_SMALL) throw new TooWide("unsupported: an object of more than 8 KB");
-    const p = inFrame ? slot(`${this.instr.id} ${c.id}`, size) : variable("new");
+    const p = inFrame ? this.#slotFor(c, size) : variable("new");
     const o = pointerTo(c, p);
     // Making its table may collect.
     if (layout.table > 0 && filled.some(key => c.fields.get(key)?.external)) filled = [];
@@ -1303,6 +1333,21 @@ export class Emitter {
         .map(f => store(this.fieldPlace(o, f), c.has(f.key) ? zero(plan.fieldRep(f)) : as(HOLE, plan.fieldRep(f)))),
       body(o),
     ];
+  }
+  /** The latest instruction that has asked for a slot. */
+  #withSlot?: Instr;
+  /** Room in the frame for the current instruction, and for as long as that holds an object on the stack. */
+  protected ownSlot(name: string, size: number, masks = masksOfValues(size)) {
+    const [{ ownership }, i] = [this, (this.#withSlot = this.instr)];
+    const isNeverDropped = ownership.onStack.has(i) && !ownership.isOwned(i);
+    return isNeverDropped ? slot(`${i.id} ${name}`, size) : slotOf(i.id, name, size, ...masks);
+  }
+  #slotFor(c: Class, size: number) {
+    const fields = this.plan.inlineFields(c);
+    const maskOf = (half: number, ...reps: Rep[]) =>
+      maskOfWords(fields.filter(f => reps.includes(this.plan.fieldRep(f))).map(f => f.offset + half));
+    const numbers = maskOf(0, "i32", "u32", "i64", "f32", "f64", "N32", "N") + maskOf(4, "i64", "f64", "N", "V");
+    return this.ownSlot(`${c.id}`, size, [maskOf(0, "V"), numbers]);
   }
   protected instantiate(c: Class, _prototype: object, body: (o: Value) => Code): Code {
     return this.allocate(c, body);
@@ -1354,7 +1399,7 @@ export class Emitter {
       after.push(native("arena_leave"));
     }
     let [invoke, result] = this.#invoke(f, args);
-    let failed = threw(load(this.throwing));
+    let failed = threw(load(this.throwing), !!i.block.handler);
     if (ownership.tails.rings.has(i) && this.plan.recursions.has(i) && !ownership.lends.has(f) && !f.constructs) {
       const { name } = this.#loops.getOrInsertComputed(f, () => this.#loopOf(f));
       invoke = when(unlikely(below(slot("top", 4), DEEP)), node("call", "v", invoke.args, name), invoke);
@@ -1544,10 +1589,8 @@ export class Emitter {
         return;
       case "hold":
         return [a && this.share(a), store(place("i64", slot(`held ${i.x}`, 8), 0), a ? as(a, "V") : 0)];
-      case "needStack": {
-        const needed = RUNTIME.SEGMENT + (this.plan.inference.snapshot.parts ? RUNTIME.LIBRARY_STACK : 0);
-        return when(this.#lacksStack(needed), this.#throw(call("stack_overflow", [])));
-      }
+      case "needStack":
+        return when(this.#lacksStack(RUNTIME.SEGMENT + RUNTIME.LIBRARY_STACK), this.#throw(call("stack_overflow", [])));
       case "fold":
         return this.result(this.literal(i.x));
       case "freeze":
@@ -1821,7 +1864,7 @@ export class Emitter {
           if (cls.sparse && mayPassDense(b.type))
             outside = when(
               unlikely(and(gt(INDEX, RUNTIME.MIN_FAR), or(ne(INDEX, lengthOf(o.code)), isSparse()))),
-              this.#onFar("set", o, cls, INDEX, as(c, "V")),
+              this.#storeFar(o, cls, INDEX, c),
               outside,
             );
           if (cls.strays && mayStray(cls, b.type))
@@ -1956,17 +1999,21 @@ export class Emitter {
             return i.op !== "reserve" && this.typeError(YES, "Attempted to assign to readonly property.");
           if (i.op === "push" && cls.sparse)
             return once(load(this.#farLength(array, cls)), far =>
-              when(likely(eq(far, 0)), this.#push(array, cls, b), this.#onFar("set", array, cls, far, as(b, "V"))),
+              when(likely(eq(far, 0)), this.#push(array, cls, b), this.#storeFar(array, cls, far, b)),
             );
           if (i.op === "push") return this.#push(array, cls, b);
           if (i.op === "reserve") return this.#reserve(array, cls, this.index(b));
+          if (i.op === "truncate" && i.x === "shrink")
+            return [index(), this.#truncate(array, cls), native("array_fit", array.code, this.#elementSize(cls))];
           if (i.op === "truncate") return i.x !== "changes" && [index(), this.#truncate(array, cls)];
-          const p = array.code;
+          const [p, place] = [array.code, this.#element(array, cls, i.op === "shift" ? int(0) : INDEX)];
           return [
             checkBounds(array, int(0)),
             set(INDEX, sub(lengthOf(p), 1)),
             store(LENGTH(p), INDEX),
             this.#unlessHole(this.#loadElement(array, cls, i.op === "shift" ? int(0) : INDEX), absent(), true),
+            // The collector may search all the storage of an array that the stack points to.
+            this.plan.isTraced(cls.elements.type) && /^[RV]$/.test(place.rep) && store(place, zero(place.rep)),
             // One less of capacity, and SHIFTED.
             i.op === "shift" && [
               increase(DATA(p), this.#elementSize(cls)),
@@ -2224,12 +2271,16 @@ export class Emitter {
   protected block(b: Block, integers: Integers): Code {
     const { ownership } = this;
     const held = (this.held = new Set([...ownership.liveIn.get(b)!].filter(v => ownership.isOwned(v))));
+    const heldOnStack = () => (held.size ? [...held].filter(v => ownership.onStack.has(v)).map(v => v.id) : []);
+    let inUse = heldOnStack();
     const code: Code[] = [
       label(this.#label(b)),
+      inUse.length > 0 && using(inUse),
       this.#turns?.starts.has(b) && this.#endTurn(this.#turns.starts.get(b)!),
     ];
     for (const i of b.instrs.slice(0, b.length)) {
       this.instr = i;
+      const [ids, start] = [heldOnStack(), code.push(undefined) - 1];
       const live = i.liveAfter;
       const isBorrowed = (v: Instr) =>
         i.args.some((a, n) => !ownership.consumes(i, n) && ownership.needs(a).includes(v));
@@ -2256,20 +2307,32 @@ export class Emitter {
       if (runs) code.push(atFrame(-1, false));
       if (ownership.isOwned(i)) held.add(i);
       if (!isNever(i.type)) for (const v of held) if (!live.has(v) && held.delete(v)) code.push(this.drop(v));
+      if (this.#withSlot === i) ids.push(i.id);
+      if (ids.length + inUse.length) code[start] = using((inUse = ids));
     }
-    return [code, this.#unreachable()];
+    return [code, inUse.length > 0 && using([]), this.#unreachable()];
   }
-  #lacksStack(needed = 0) {
+  /** The collector may end a recursion of the program early. See recursion.h. */
+  #lacksStack(needed = 0, mayEndEarly = false) {
     const { fn } = this.instance;
     const isLess = (room: number) => below(slot("top", 4), RUNTIME.STACK_BOTTOM + room + needed);
     if (hasDirective(fn, "use reserve")) return unlikely(isLess(STACK_RESERVE / 2));
     const lacksReserve = fn.prelude ? or(eq(load(state("is_in_message")), 0), isLess(STACK_RESERVE / 2)) : YES;
-    return and(unlikely(isLess(STACK_RESERVE)), lacksReserve);
+    const isLow = mayEndEarly ? below(slot("top", 4), load(state("own_stack_limit"))) : isLess(STACK_RESERVE);
+    return and(unlikely(isLow), lacksReserve);
   }
+  #allocating?: Set<Instance>;
   protected checkStack(i: Instr): Code {
     if (!this.plan.recursions.has(i)) return false;
     const stops = !this.instance.fn.prelude && this.plan.inference.snapshot.realm?.__mentions?.limitsFromDisk;
-    return when(or(this.#lacksStack(), stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
+    // The prelude may count on the room that it has checked for, but not on what the program's functions do.
+    const isOwn = !this.instance.fn.prelude || (i.op !== "entry" && targets(i).every(f => !f.fn.prelude));
+    this.#allocating ??= this.hasParts ? new Set() : allocatingInstances(this.ownership);
+    const lacksStack = this.#lacksStack(
+      isOwn ? RUNTIME.LIBRARY_STACK : 0,
+      isOwn && this.#allocating.has(this.instance),
+    );
+    return when(or(lacksStack, stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
   }
   #loops = new Map<Instance, Procedure>();
   /** Stands in for `f` once the stack is deep. See tails.ts. */
@@ -2387,13 +2450,20 @@ export class Emitter {
         : STRUCTS.has(rep)
           ? ofFields(plan.classOfRep(rep)!, at)
           : [at | (rep === "V" ? 0 : 32 << 16)];
+    const isNumeric = (type: Type, rep: Rep): boolean =>
+      STRUCTS.has(rep)
+        ? plan.inlineFields(plan.classOfRep(rep)!).every(f => isNumeric(f.type, plan.fieldRep(f)))
+        : !T.hasRef(type);
+    const areNumbers = c.kind === "array" && isNumeric(c.elements.type, plan.elementRep(c));
+    const areValues = c.kind === "array" && plan.elementRep(c) === "V";
+    const flags = +(c.kind === "typed") | (+areNumbers << 1) | (+areValues << 2);
     const fields = ofFields(c, 0);
     const element = c.kind === "array" ? steps(c.elements.type, plan.elementRep(c), 0) : [];
     return [
       this.image.array([...fields, ...element]),
       fields.length | (element.length << 16),
       (c.indexed ? this.#elementSize(c) : 0) | (table << 16),
-      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (c.kind === "typed" ? 1 << 24 : 0),
+      attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (flags << 24),
     ];
   }
   /** The start of a `Description`. */
@@ -2549,7 +2619,8 @@ export class Emitter {
         undefined,
         this.literal(name === "too_long"),
       ]);
-      define(name, [], [withReserve(make), store(this.#thrown, as(made, "V")), store(this.throwing, YES)]);
+      const note = name === "stack_overflow" && native("note_overflow");
+      define(name, [], [note, withReserve(make), store(this.#thrown, as(made, "V")), store(this.throwing, YES)]);
     }
     const [report] = this.#invoke(roots.uncaught, [
       undefined,
@@ -2581,9 +2652,10 @@ export class Emitter {
       if (!c.dynamic) outlines.set(this.#outline(c), 4 * plan.tags.get(c)!);
     }
     const flags = this.#questions.keys().filter(name => this.#questions.get(name)!.some(c => this.unique.has(c)));
-    const results_size = 8 * Math.max(0, ...[...STRUCTS.values()].map(words => words.length));
+    const results_size = 8 * Math.max(1, ...[...STRUCTS.values()].map(words => words.length));
     const scratch = image.reserve(results_size);
     return {
+      jobs: plan.inference.snapshot.open ? image.address(plan.inference.snapshot.prelude("jobs")) : 0,
       realm: this.finishProgram(procedures),
       code: () =>
         linearize(

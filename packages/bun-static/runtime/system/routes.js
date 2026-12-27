@@ -121,4 +121,4 @@ function readRoutes(routes) {
   return { handled, fixed, excluded };
 }
 
-module.exports = { METHODS, readRoutes, routedRequest };
+module.exports = { METHODS, contentOf, readRoutes, routedRequest };

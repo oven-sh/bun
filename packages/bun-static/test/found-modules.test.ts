@@ -1,7 +1,7 @@
 // What test/fuzzers/modules has found. Each program has to print what it prints in Bun.
 
 import { describe, expect, test } from "bun:test";
-import { readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { hasInCode } from "../src/skim";
@@ -50,6 +50,19 @@ const [OPEN, PARTS] = [
 const ATTEMPT = "function attempt(f) { try { console.log(f()); } catch (error) { console.log(error.name); } }";
 
 describe.skipIf(!hasTier)("found by the corpus of AOT", () => {
+  test("packages that Bun replaces, without node_modules", async () => {
+    // The temporary directory of the tests has one.
+    const cwd = mkdtempSync("/tmp/static-found-");
+    using _ = { [Symbol.dispose]: () => rmSync(cwd, { recursive: true }) };
+    await Bun.write(join(cwd, "a.mjs"), 'import "./b.cjs"; console.log(typeof (await import("abort-controller")));');
+    await Bun.write(join(cwd, "b.cjs"), 'console.log(typeof require("node-fetch"), require.resolve("node-fetch"));');
+    await spawn(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "a.mjs", "-o", "program", ...PARTS);
+    expect(await spawn(cwd, ...(isASAN ? ["setarch", "-R"] : []), "./program")).toEqual({
+      stdout: "function node-fetch\nobject\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  }, 600_000);
   agrees("data files with only a line break", {
     "main.cjs": 'console.log(require("./a.yaml"), require("./b.json5"), require("./c.yaml"));',
     "a.yaml": "\n",

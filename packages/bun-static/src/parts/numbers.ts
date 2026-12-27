@@ -204,7 +204,7 @@ export class Numbers {
         marks[original(args[0])] |= AS_RECORD;
       if (op === "seq" && args.some(isOfView) && args.every(r => types[r] & NUMBER && !this.isOther(r)))
         for (const r of args) marks[r] |= AS_BITS | AS_NUMBER;
-      if (this.#isElement(i)) marks[args[1]] |= AS_INDEX;
+      if (this.#isElement(i)) marks[args[1]] |= isOfView(dst) ? AS_INDEX | AS_NUMBER : AS_INDEX;
       else if (readsCode(i)) marks[args[2]] |= AS_INDEX | AS_NUMBER;
       else if (positionOf(i)) marks[positionOf(i)!] |= AS_INDEX | AS_NUMBER;
       else if (math) for (const r of args.slice(2)) marks[r] |= math === "imul" ? AS_BITS | AS_NUMBER : AS_NUMBER;

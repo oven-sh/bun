@@ -31,8 +31,8 @@ async function mostAlive() {
   return most;
 }
 
-/** Only tracing frees a cycle, so a few of those show whether other objects have caused that. */
-async function leftUntraced() {
+/** A few cycles go with the collections that other objects cause. */
+async function leftAmongOthers() {
   const Box = newClass();
   for (let i = 0; i < 40; i++) {
     const o = {};
@@ -43,7 +43,7 @@ async function leftUntraced() {
   return Box.count();
 }
 
-const untraced = await leftUntraced();
+const amongOthers = await leftAmongOthers();
 const small = await mostAlive();
 globalThis.ballast = new Uint8Array(process.argv.length << 26);
-console.log(JSON.stringify({ untraced, small, large: await mostAlive() }));
+console.log(JSON.stringify({ amongOthers, small, large: await mostAlive() }));

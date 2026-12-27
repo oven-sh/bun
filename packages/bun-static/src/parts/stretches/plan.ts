@@ -22,12 +22,16 @@ import {
   virtualsOf,
   type Frame,
   type Real,
+  type Step,
+  type Term,
 } from "./state";
 
 /** The most instructions that one attempt follows, and the most attempts for one start. */
 const [MAX_FOLLOWED, MAX_ATTEMPTS] = [2500, 16];
 /** The most that it follows before the first object, and the most versions of one block. */
 const [MAX_APPROACH, MAX_VERSIONS] = [200, 8];
+/** The most instructions of a function that may only be on the way to another. */
+const SHORT = 40;
 /** For all attempts in one function: each instruction takes one, and so does each register that is looked at. */
 export const MAX_WORK = 30_000;
 /** How many steps an object that is not made is worth. */
@@ -75,6 +79,18 @@ function compare(a: State, b: State) {
 const fails = ({ instrs, isRemoved }: Block) => isRemoved || /^(throw|unreachable)$/.test(instrs.at(-1)!.op);
 
 const isInLoop = ({ flow, block }: Frame) => flow.blocks.some(b => isLoopHead(b) && loopAt(b).has(block));
+
+const selfContained = new WeakMap<Flow, boolean>();
+/** It makes no object and takes none from its callees, and is too long to be inlined. So its own stretches do as much as one that leads into it. */
+const isSelfContained = (flow: Flow) =>
+  selfContained.getOrInsertComputed(flow, () => {
+    const instrs = flow.blocks.flatMap(b => b.instrs);
+    const mayYieldObject = ({ op, dst }: RegInstr) =>
+      op === "call"
+        ? flow.usersOf(dst).some(user => !/^(binary|tonumber|lt|le|gt|ge|not|br)$/.test(user.op))
+        : /^(object|array|closure|make|new|fields|runtime)$/.test(op);
+    return instrs.length > SHORT && !instrs.some(mayYieldObject);
+  });
 
 class Attempt {
   pieces: Piece[] = [];
@@ -266,6 +282,9 @@ class Attempt {
       if (isOuter && !state.loop && this.#followed && this.#stops(state, isInOtherScan)) return;
       this.#spend(1);
       this.#hasMade ||= state.made > 0;
+      // To follow the calls of every function would load much of the program for each batch.
+      if (!this.#hasMade && i.op === "call" && state.frames.length === 2 && isSelfContained(flow))
+        return this.#retreat(state);
       if (
         isInOtherScan ||
         ++this.#followed > (this.#hasMade ? MAX_FOLLOWED : MAX_APPROACH) ||
@@ -309,6 +328,20 @@ class Attempt {
   }
 }
 
+function dropUnused(pieces: Piece[], advisor: Advisor) {
+  const usesOf = ({ end }: Piece): Term[] => {
+    if (end.kind !== "exit") return end.kind === "jump" ? end.values : end.kind === "branch" ? [end.test] : [];
+    // Only a packed instance is made from its prototype.
+    const partsOf = (v: Virtual) => [...v.fields.values(), ...v.parents.slice(0, advisor.savesCopy(v) ? 2 : 1)];
+    return [...end.registers.values(), ...virtualsOf(end.registers.values())!.flatMap(partsOf)];
+  };
+  const steps = new Map<Term, Step>(pieces.flatMap(({ steps }) => steps).map(step => [step.result, step]));
+  const needed = steps.values().flatMap(({ result, operands }) => (result.isSure ? [] : operands));
+  const used = new Set([...pieces.flatMap(usesOf), ...needed]);
+  for (const v of used) steps.get(v)?.operands.forEach(operand => used.add(operand));
+  for (const piece of pieces) piece.steps = piece.steps.filter(({ result }) => !result.isSure || used.has(result));
+}
+
 /** The stretch that starts in front of that instruction, if one pays. */
 export function planStretch(
   flow: Flow,
@@ -322,6 +355,7 @@ export function planStretch(
     const { pieces, instrs, saved, isHopeless, isOutdated } = new Attempt(start, advisor, lessons, budget);
     if (isHopeless) return;
     if (isOutdated) continue;
+    dropUnused(pieces, advisor);
     const sizeOf = ({ steps, end }: Piece) =>
       steps.filter(({ kind }) => kind !== "edge" && kind !== "register").length +
       (end.kind === "exit" ? virtualsOf(end.registers.values())!.reduce((sum, v) => sum + 2 + v.fields.size, 0) : 0);

@@ -225,8 +225,10 @@ class Handle {
   writeAllSync(input, most) {
     this.#checkIdle();
     if (this.#hasBegun) return;
-    const bytes = typeof input === "string" ? !$isHugeText(input) && Buffer.from(input) : $steadyBytes(input);
-    const result = bytes && !this.#mayExceed(bytes, most) && $sys.codecWhole(this.#id, bytes, most);
+    const whole = data => data && !this.#mayExceed(data, most) && $sys.codecWhole(this.#id, data, most);
+    const isText = typeof input === "string";
+    let result = isText ? input.length > 2 ** 20 && whole(input) : whole($steadyBytes(input));
+    if (isText && result === false && !$isHugeText(input)) result = whole(Buffer.from(input));
     this.#release();
     this.#context = undefined;
     if (typeof result === "object" && result[0].length <= most) return result[0];
@@ -238,15 +240,14 @@ class Handle {
     if ($prelude.isHost(input) && input.buffer?.resizable) return false;
     const bytes = lastingBytes(input);
     if (this.#mayExceed(bytes, limit)) return false;
-    const isQuick = bytes.length <= this.#quickLength;
-    const most = Math.min(limit, isQuick ? 2 ** 20 : Infinity);
     const use = result => {
       // Without a result, the steps start again from there, and a buffer of the engine's may be gone by now.
       this.buffer = bytes;
       result === ENOMEM ? this.#record(NO_MEMORY) : callback.call(this, result?.[0], bytes.length - result?.[1]);
     };
-    const result = isQuick && $sys.codecWhole(this.#id, bytes, most);
-    this.#answer(use, bytes, bytes, isQuick, result, $sys.codecWhole, bytes, most);
+    // A short input may turn out to have a long result, which is for a thread too.
+    const result = bytes.length <= this.#quickLength && $sys.codecWhole(this.#id, bytes, Math.min(limit, 2 ** 20));
+    this.#answer(use, bytes, bytes, !!result, result, $sys.codecWhole, bytes, Math.min(limit, 2 ** 28));
     return (this.#hasBegun = true);
   }
   reset() {

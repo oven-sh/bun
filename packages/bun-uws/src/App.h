@@ -158,8 +158,9 @@ public:
     /** Closes all connections connected to this server which are not sending a request or waiting for a response. Does not close the listen socket.
      * With closeWhenIdle set, connections that are busy right now are marked to close as soon as their in-flight work completes (graceful shutdown);
      * upgraded WebSockets are in another group, so they are left alone either way.
+     * With afterPipelines too, that work includes the requests that have arrived behind it.
      * Returns the number of connections closed. */
-    size_t closeIdle(bool closeWhenIdle = false) {
+    size_t closeIdle(bool closeWhenIdle = false, bool afterPipelines = false) {
         auto *group = httpContext->getSocketGroup();
         struct us_socket_t *s = group->head_sockets;
         size_t closed = 0;
@@ -167,6 +168,10 @@ public:
             /* The HTTP group only holds HTTP sockets (an upgraded WebSocket is
              * adopted into its own group), so the ext block is an HttpResponseData. */
             struct us_socket_t *next = s->next;
+            if (afterPipelines && ((HttpResponse<SSL> *) s)->closeAfterPipeline()) {
+                s = next;
+                continue;
+            }
             /* A program that exits once stop() resolves would reset what the kernel hasn't delivered. */
             if (((HttpResponse<SSL> *) s)->closeIfIdle(closeWhenIdle)) {
                 closed++;

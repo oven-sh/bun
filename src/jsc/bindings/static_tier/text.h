@@ -11,8 +11,17 @@ typedef struct Owner { R string; } Owner;
 // A long string may have no characters yet. DATA is for one that is known to be short, new or flattened. See ropes.h.
 INLINE B is_rope(auto s) { return !((Sequence*)s)->data_word; }
 RARE __attribute__((preserve_most)) void flatten_rope(P);
+// Few strings are ropes, so a test takes a detour wherever one might have been.
+OUTLINE void provoke_detour(void);
 INLINE void flatten(auto s) {
+  if (STRESSING) provoke_detour();
   if (UNLIKELY(is_rope(s))) flatten_rope((P)s);
+  if (is_rope(s)) __builtin_unreachable();
+}
+// The same at the start of an operation, where nothing is half done. It may collect.
+RARE __attribute__((preserve_most)) void flatten_rope_first(P);
+INLINE void flatten_first(auto s) {
+  if (UNLIKELY(is_rope(s))) flatten_rope_first((P)s);
   if (is_rope(s)) __builtin_unreachable();
 }
 #define CHARS(s) (flatten(s), DATA(s))
@@ -147,6 +156,13 @@ RARE B has_far_room(P buffer, u64 more, u64 length) {
   u64 end = (u64)DATA(buffer) + ((LEN(buffer) + more) << IS_WIDE(buffer)) + 16;
   return !FENCING && !PAGE_OF(buffer)->size && (u64)buffer >= HEAP && end <= (u64)buffer + PAGE_OF(buffer)->count * PAGE && (note_length(length), true);
 }
+// See common_text.h. Such a string has pages of its own.
+INLINE B may_be_common(u64 length, B is_wide) { return UNLIKELY(length << is_wide > MAX_MEDIUM); }
+constexpr u32 COMMON_CELL = 1, REPORTED_CELL = 2;
+// Zero or one of those. While the engine has the cell, its pages are added to the second. Its third page has no other use for this.
+#define SHARING(owner) (PAGE_OF(owner)[2].next)
+INLINE Address first_own(void);
+INLINE B is_common(P owner) { return may_be_common(LEN(owner), IS_WIDE(owner)) && (u64)owner >= first_own() && SHARING(owner); }
 // Where a sum goes. Its main operand is flat, and gives it "middle" characters.
 struct Growth {
   P main;
@@ -171,12 +187,18 @@ struct Growth {
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= TOO_LONG / 2 ? i64_max(TOO_LONG - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
+    // The collector cannot trim a cell that the engine has, so it only gets room for 16 such appends, and the rest of its last page.
+    B stays_common = growing && is_common(buffer) && may_be_common(length, wide);
+    if (stays_common && length < 32 * HUGE_TEXT) room = ((((((length + std::clamp(16 * (before + after), length / 16, length)) << wide) + 32) | (PAGE - 1)) - 31) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < TOO_LONG) room = lasting_room(length, wide, room);
-    if (UNLIKELY(room > 1 << 20) && lean.is_on) room = affordable_room(length << wide, room << wide) >> wide;
+    if (UNLIKELY(room > MAX_SMALL) && is_near_end((length + room) << wide)) room = affordable_room(length << wide, room << wide) >> wide;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
+    if (stays_common) SHARING(buffer) = COMMON_CELL;
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);
   }
 };
+// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
+static B is_frugal;
 #include "ropes.h"
 // From 17 to 24 characters.
 INLINE P str_of_two_chunks(P data, u64 length) {
@@ -185,8 +207,6 @@ INLINE P str_of_two_chunks(P data, u64 length) {
   P s = str_in(bin_of(40), length);
   return CHUNK(s + 16) = first, UNTYPED(u64, s + 32) = rest, s;
 }
-// A large heap that grows takes the time to share slices of two characters, and to make parsed data compact, as the engine does. See "Little memory" in DESIGN.md.
-static B is_frugal;
 // A text may be taking memory without new pages. See "lasting_room".
 NO_ROOT B has_lasting_room;
 OUTLINE P shared_short_text(P data, u64 length);
@@ -196,7 +216,7 @@ OUTLINE P str_slice_any(P s, i64 from, i64 to) {
   i64 length = i64_min(to, LEN(s)) - from;
   if (length <= 1) return length == 1 ? str_unit(str_lone_code(s, from)) : EMPTY;
   if (length == LEN(s)) return unowned(s);
-  if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) : 0) return slice;
+  if (P slice = UNLIKELY(is_rope(s)) ? slice_of_rope(s, from, length) ?: slice_for_lack_of_room(s, from, length) : 0) return slice;
   P data = CHARS(s) + (from << IS_WIDE(s));
   if (length <= 16 && !IS_WIDE(s)) return length < least_fresh_slice() ? shared_short_text(data, length) : str_short(CHUNK(data), length);
   if (length > 24) {
@@ -252,7 +272,7 @@ static P str_excerpt(P s, u64 from, u64 to) {
   if (HAS_PARTS || length <= 24 || from > to || to > LEN(s)) return str_slice(s, from, to);
   flatten(s);
   P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
-  if ((u64)owner < HEAP || LEN(owner) <= 2 * length + MAX_COPIED) return str_slice(s, from, to);
+  if ((u64)owner < HEAP || LEN(owner) <= 2 * length + !is_frugal * MAX_COPIED) return str_slice(s, from, to);
   P piece = str_new(length, IS_WIDE(s));
   return copy_bytes(DATA(piece), DATA(s) + (from << IS_WIDE(s)), length << IS_WIDE(s)), piece;
 }
@@ -330,7 +350,7 @@ OUTLINE P concat(u64 count, P* parts) {
     return out;
   }
   u64 after = length - before - LEN(main);
-  if (is_rope(main) && (grows_in_pieces(main, length) || !is_ripe(main))) return rope_of(count, parts, longest);
+  if (is_rope(main) && (grows_in_pieces(main, length) || !is_ripe(main) || !gets_flat(main))) return rope_of(count, parts, longest);
   flatten(main);
   // A small piece is copied all the same, or it would keep the whole buffer.
   if (Growth sum { main, before, LEN(main), length, wide }; !longest && EXTRA(sum.buffer) & BUFFER && !sum.growing && after < LEN(main) / 4 && LEN(main) >= LEN(sum.buffer) / 2)
@@ -339,7 +359,10 @@ OUTLINE P concat(u64 count, P* parts) {
   B fits = sum.claims_room();
   // A huge string that grows by half at once gains nothing from a buffer.
   if (!fits && (!sum.outgrows() || (length > (STRESSING ? 4 * MAX_SMALL : 2 * HUGE_TEXT) && 2 * length >= 3ul * LEN(main)) || grows_in_pieces(main, length)))
-    if ((suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) || is_shared_operand(main, length)) return rope_of(count, parts, longest);
+    if (suits_rope(length) && (suits_piece(main) || (LEN(main) > 8 * MAX_SMALL && is_often_copied(main)))) return rope_of(count, parts, longest);
+  if (!fits && is_shared_operand(main, length, sum.growing)) return rope_of(count, parts, longest);
+  // It may never be read.
+  if (!fits && UNLIKELY(length > HUGE_TEXT) && suits_rope(length) && !finds_room((length + length / 32) << wide)) return rope_of(count, parts, longest);
   if (!fits) sum.move(str_new);
   at = (sum.data - DATA(sum.buffer)) >> wide;
   for (u64 n = 0; n < count; at += LEN(parts[n++]))
@@ -456,7 +479,7 @@ OUTLINE P str_extend_any(P a, P b, P own) {
   u64 more = LEN(b), used = LEN(buffer), left = LEN(a);
   if (LIKELY(more <= MAX_COPIED) && grows_own_wide(a, more)) return copy_wide(DATA(a) + 2 * left, b), a;
   if ((EXTRA(buffer) & 7) == (BUFFER | WIDE) && used + more <= EXTRA(buffer) >> 3 && DATA(a) + 2ul * LEN(a) == DATA(buffer) + 2 * used)
-    return str_copy(buffer, used, b), LEN(buffer) += more, LEN(a) += more, EXTRA(a) &= 7, a;
+    return LEN(buffer) += more, str_copy(buffer, used, b), LEN(a) += more, EXTRA(a) &= 7, a;
   return more ? str_extend_all(2, std::array { a, b }.data(), own) : a;
 }
 // The same, unless it is one of the operands.
@@ -467,6 +490,19 @@ static P str_extend(P a, P b, P own) {
   return LIKELY(!IS_WIDE(b) && !is_rope(b) && grows_own(a, right)) ? (copy_chunks(DATA(a) + left, DATA(b), right), a) : str_extend_any(a, b, own);
 }
 
+[[clang::preserve_most]] RARE B lacks_room_to_compare(P s, P part) {
+  auto is_plain = [](P s) { return !is_rope(s) || is_sum(s); };
+  auto stays = [](P s) { return is_rope(s) && !flattens_in_place(s); };
+  return is_plain(s) && is_plain(part) && cannot_get_pages_for(is_rope(s) * size_when_flat(s) + is_rope(part) * size_when_flat(part) + ROOM_FOR_ERROR) && (stays(s) || stays(part));
+}
+RARE B matches_in_pieces(P s, P part, u64 at) {
+  constexpr u64 STEP = 1024;
+  alignas(16) char ours[2 * STEP + 32], theirs[2 * STEP + 32];
+  u32 wide = IS_WIDE(s) | IS_WIDE(part);
+  for (u64 n = 0, count; (count = std::min(STEP, LEN(part) - n)); n += count)
+    if (copy_range(ours, wide, s, at + n, count), copy_range(theirs, wide, part, n, count); memcmp(ours, theirs, count << wide)) return false;
+  return true;
+}
 OUTLINE B str_matches_any(P s, P part, i64 at) {
   // Compressed strings have their hashes.
   if (UNLIKELY(is_rope(part)) && LEN(s) == LEN(part) && EXTRA(s) >> 3 && EXTRA(part) >> 3 && (EXTRA(s) ^ EXTRA(part)) >> 3) return false;
@@ -474,6 +510,7 @@ OUTLINE B str_matches_any(P s, P part, i64 at) {
   Sequence window { {}, LEN(part), P_R(DESK.window), IS_WIDE(s) };
   if (UNLIKELY(is_rope(s)) && fills_window(s, at, LEN(part))) s = (P)&window, at = 0;
   if (UNLIKELY(stays_shelved(s) || stays_shelved(part))) return matches_on_shelf(s, part, at);
+  if (UNLIKELY(is_rope(s) || is_rope(part)) && (lacks_room_to_compare(s, part) || (STRESSING && stress.seed && is_sum(s) && !is_rope(part) && !stress.below(4)))) return matches_in_pieces(s, part, at);
   flatten(s), flatten(part);
   if (IS_WIDE(s) == IS_WIDE(part)) return same_bytes(DATA(s) + (at << IS_WIDE(s)), DATA(part), LEN(part) << IS_WIDE(s));
   for (u64 n = 0; n < LEN(part); n += 8)
@@ -554,6 +591,35 @@ RARE i64 str_find_between(P s, P part, u64 from, u64 to, B is_last) {
     : is_last ? highway_memrmem((u8*)start, to - from, bytes, LEN(part)) : hit ? hit - start : -1;
   return found < 0 ? -1 : from + found;
 }
+// A search cannot collect. So it leaves a sum as it is if a copy would have to wait for that, or if it is huge and may not be read again.
+[[clang::preserve_most]] RARE B is_searched_in_pieces(P s, P part) {
+  u64 bytes = size_when_flat(s);
+  if (!is_sum(s) || LEN(part) - 1u >= MAX_COPIED / 2) return false;
+  if (STRESSING && stress.seed && !stress.below(4)) return true;
+  if (!is_shallow(s, 5)) return cannot_get_pages_for(bytes + ROOM_FOR_ERROR) && !flattens_in_place(s);
+  if (flattens_in_place(s)) return false;
+  return (LEN(s) > HUGE_TEXT && is_seldom_read(s, LEN(s))) || lacks_pages_for(bytes + ROOM_FOR_ERROR) || is_collection_urgent(bytes);
+}
+// Of a match that lies between these two positions.
+RARE i64 find_in_pieces(P s, P part, i64 from, i64 to, B is_last) {
+  // A seam has the matches that cross from the left piece into the right one.
+  struct Stretch { P piece; i64 start, from, to; B is_seam; };
+  WTF::Vector<Stretch, 12> rest;
+  auto add = [&](Stretch s) { if (s.to - s.from >= LEN(part)) rest.append(s); };
+  for (add({ s, 0, from, to }); rest.size();) {
+    auto [piece, start, from, to, is_seam] = rest.takeLast();
+    if (is_sum(piece) && !is_seam) {
+      i64 split = start + ROPE(piece)->split, reach = LEN(part) - 1;
+      Stretch sides[] = { { R_P(ROPE(piece)->left), start, from, i64_min(to, split) }, { R_P(ROPE(piece)->right), split, i64_max(from, split), to } };
+      add(sides[!is_last]), add({ piece, start, i64_max(from, split - reach), i64_min(to, split + reach), true }), add(sides[is_last]);
+      continue;
+    }
+    Sequence seam { {}, to - from, P_R(DESK.window), IS_WIDE(piece) };
+    if (is_seam) copy_range(DESK.window, IS_WIDE(piece), piece, from - start, to - from), piece = (P)&seam, start = from;
+    if (i64 at = (flatten(piece), str_find_between(piece, part, from - start, to - start, is_last)); at >= 0) return start + at;
+  }
+  return -1;
+}
 OUTLINE i64 str_find_any(P s, P part, i64 from) {
   from = i64_min(i64_max(from, 0), LEN(s));
   if (!LEN(part)) return from;
@@ -567,6 +633,7 @@ OUTLINE i64 str_find_any(P s, P part, i64 from) {
     if (i64 at = str_find_any(left, part, from); at >= 0 && at + LEN(part) <= ROPE(s)->split) return at;
     else from = i64_max(from, (i64)ROPE(s)->split - LEN(part));
   }
+  if (UNLIKELY(is_rope(s)) && is_searched_in_pieces(s, part)) return find_in_pieces(s, part, from, LEN(s), false);
   flatten(s), flatten(part);
   if (!IS_WIDE(s) && !IS_WIDE(part)) {
     for (u64 last = LEN(part) - 1, misses = 0, far = is_bulk(LEN(s) - from - 64) ? from + 64 : UINT32_MAX; last && misses < 64 && from < far;) {
@@ -610,6 +677,7 @@ INLINE i64 str_find(P s, P part, i64 from) {
   return LIKELY(from >= LEN(s)) ? -1 : str_find_any(s, part, from);
 }
 OUTLINE i64 str_find_last_any(P s, P part, i64 at) {
+  if (UNLIKELY(is_rope(s)) && is_searched_in_pieces(s, part)) return find_in_pieces(s, part, 0, i64_min(at, (i64)LEN(s) - LEN(part)) + LEN(part), true);
   flatten(s), flatten(part);
   at = i64_min(at, (i64)LEN(s) - LEN(part));
   for (i64 far = at - 256, patience = patience_for(part); at >= 0 && LEN(part);) {
@@ -819,7 +887,7 @@ OUTLINE P str_wide_case(P s, u16 first) {
   return all > 127 ? fill((u16*)(out + 16)) : fill(out + 16), out;
 }
 OUTLINE P str_case_any(P s, B upper) {
-  flatten(s);
+  flatten_first(s);
   u8 first = upper ? 'a' : 'A';
   if (UNLIKELY(IS_WIDE(s))) return str_wide_case(s, first);
   u64 length = LEN(s);
@@ -866,6 +934,7 @@ RARE void text_grow(u64 length) {
   }
   // A mapping of its own grows without a copy, and has no pages for the half that Latin-1 leaves empty. A vector may be read past the end.
   P old = text;
+  if (i64 more = (size - before) >> !text_wide; (fresh_bytes += more) > FIRST_CHECK) check_memory(more);
   text = (P)(is_text_mapped ? mremap(old, before + SEGMENT, size + SEGMENT, MREMAP_MAYMOVE) : mmap(0, size + SEGMENT, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
   if (text == MAP_FAILED) die("out of memory");
   if (!std::exchange(is_text_mapped, true)) madvise(text, size + SEGMENT, MADV_NOHUGEPAGE), memcpy(text, old, before), release_storage(old, before);
@@ -978,41 +1047,33 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
 RARE B text_fits(u64 from, u64 to) {
   return !lacks_pages_for(16 + 2 * (to - from)) || str_fits(to - from, text_wide && std::any_of((u16*)text + from, (u16*)text + to, [](u16 c) { return c > 255; }));
 }
-constexpr u64 MIN_HANDED_OVER = 512 << 10;
-PROCESS_VARIABLES
-static f64 next_handover;
-KEPT_VARIABLES
-// The stack may need those pages again, which takes about half a millisecond for each MB. That gets 2% of the time.
-static B may_hand_over(u64 bytes) {
-  f64 now = MonotonicTime::now().secondsSinceEpoch().milliseconds();
-  if (now < next_handover) return false;
-  return next_handover = std::max(next_handover, now - 100) + bytes / 40e3, true;
-}
 // Takes the start of a result, and how much of all of its source that has come from.
 static B text_is_much(P s, u64 done, u64 all) {
   NO_ROOT u64 asked;
   u64 bytes = std::min<u64>(LEN(s) * all / (done + 1), MAX_LENGTH) << IS_WIDE(s);
   return std::exchange(asked, std::bit_floor(LEN(s))) != std::bit_floor(LEN(s)) && (bytes > 256 << 20 || is_much(bytes / 2));
 }
-// Gives up the pages of the stack as it copies them, so that the text is never in memory twice. Null if it is to be copied as usual.
 RARE P text_hand_over(u64 from, u64 to) {
-  u64 size = (to - from) << text_wide;
-  if (!is_text_mapped || !(may_hand_over(size) || is_much(size))) return 0;
   B narrows = text_wide && WTF::charactersAreAllLatin1(std::span((const char16_t*)text + from, to - from));
-  P s = str_new(to - from, text_wide && !narrows), out = DATA(s);
-  for (u64 at = (u64)text + (from << text_wide), end = at + size, next; at < end; out += (next - at) >> narrows, at = next) {
-    next = std::min(end, (at + MIN_HANDED_OVER) & -SEGMENT);
-    narrows ? (void)std::copy((u16*)at, (u16*)next, out) : (void)memcpy(out, (P)at, next - at);
-    if (u64 first = (at + SEGMENT - 1) & -SEGMENT, last = next & -SEGMENT; first < last) madvise((P)first, last - first, MADV_DONTNEED);
-  }
+  P s = str_new(to - from, text_wide && !narrows), start = text + (from << text_wide);
+  u64 size = (to - from) << text_wide;
+  if (narrows) hand_over_by(start, size, size, [&](u64 at, u64 end) { return std::copy((u16*)(start + at), (u16*)(start + end), DATA(s) + at / 2) - 1; });
+  else hand_over_by(start, size, size, [&](u64 at, u64 end) { return memcpy(DATA(s) + at, start + at, end - at), DATA(s) + end - 1; }, DATA(s));
   return s;
 }
 // For a lean process, which needs the addresses back: first those that the text does not use, then all.
 RARE P text_end_and_unmap(u64 length) {
   u64 size = 2 * text_capacity + SEGMENT, used = (length << text_wide) + SEGMENT;
   if (mremap(text, size, used, 0) != MAP_FAILED) size = used, text_capacity = (used - SEGMENT) / 2;
-  P s = !text_fits(0, length) ? 0 : text_hand_over(0, length) ?: text_wide ? str_narrowed((u16*)text, length) : str_latin1(text, length);
+  P s = !text_fits(0, length) ? 0 : text_hand_over(0, length);
   return munmap(text, size), start_text(), s;
+}
+// Only the growth of the stack counts as fresh memory. So it does not keep room whose pages have gone back.
+RARE P text_end_mapped(u64 from, u64 to) {
+  B is_long = to << text_wide > tolerated_pages() * PAGE;
+  P s = text_hand_over(from, to);
+  if (is_long && !from && !FENCING && was_absent(DATA(s) + ((u64)LEN(s) << IS_WIDE(s)) - 1)) munmap(text, 2 * text_capacity + SEGMENT), start_text();
+  return s;
 }
 RARE P text_give_up(void) {
   if (lean.is_on && !text_top && is_text_mapped && !FENCING) munmap(text, 2 * text_capacity + SEGMENT), start_text();
@@ -1029,7 +1090,7 @@ OUTLINE P text_end(u64 from, u64 to) {
   }
   if (UNLIKELY(to > 1 << 20) && lean.is_on && !from && is_text_mapped && !FENCING && 32 * to > last_heap_end() - HEAP) return text_end_and_unmap(to);
   if (UNLIKELY(to - from > HUGE_TEXT) && !text_fits(from, to)) return 0;
-  if (P s = UNLIKELY((to - from) << text_wide >= MIN_HANDED_OVER) ? text_hand_over(from, to) : 0) return s;
+  if (UNLIKELY(to - from > MAX_SMALL) && is_text_mapped) return text_end_mapped(from, to);
   if (!text_wide) return str_latin1(text + from, to - from);
   return str_narrowed((u16*)text + from, to - from);
 }
@@ -1144,7 +1205,7 @@ static i64 str_utf8_size(P s) { return stays_rope(s) ? size_of_rope(s) : !IS_WID
 static void str_utf8_into(P s, P bytes) { stays_rope(s) ? encode_rope(BYTES_OF(bytes), LEN(bytes), s) : (void)encode_to(BYTES_OF(bytes), s); }
 // Returns NUL-terminated UTF-8 for `dealloc`.
 static char* str_encode(P s, u64* length = nullptr) {
-  char *bytes = alloc(3ul * LEN(s) + 1), *out = encode_to(bytes, s);
+  char *bytes = alloc(3ul * LEN(s) + 1, OF_NUMBERS), *out = encode_to(bytes, s);
   *out = 0;
   if (length) *length = out - bytes;
   return bytes;
@@ -1217,15 +1278,18 @@ template<B is_short> INLINE P escape_uri(P s, B keeps_reserved) {
   auto is_kept = [&](u32 c) { return c < 128 && uri_kinds[c] & kept; };
   auto code_at = [data = CHARS(s), wide = IS_WIDE(s)](u64 n) -> u32 { return UNLIKELY(wide) ? ((u16*)data)[n] : (u8)data[n]; };
   while (n < length && is_kept(code_at(n))) n++;
-  if (n == length) return s;
+  if (n == length) return without_owner(s);
   // A long result is measured, and then written in its place.
   P whole = 0;
-  if (u64 size = n; !is_short && length > 1 << 18 && (length >= MAX_LENGTH / 2 || !has_memory_for(18 * length) || lacks_pages_for(18 * length) || STRESSING)) {
-    for (u32 c; n < length; n++) c = code_at(n), size += is_kept(c) ? 1 : c < 128 ? 3 : c < 0x800 || c >> 11 == 0x1b ? 6 : 9;
+  if (u64 size = n; !is_short && length > 1 << 18) {
+    u8 sizes[256];
+    for (u32 c = 0; c < 256; c++) sizes[c] = is_kept(c) ? 1 : c < 128 ? 3 : 6;
+    if (!IS_WIDE(s)) for (auto* codes = (const u8*)DATA(s); n < length; n++) size += sizes[codes[n]];
+    else for (auto* codes = (const u16*)DATA(s); n < length; n++) size += codes[n] < 256 ? sizes[codes[n]] : codes[n] < 0x800 || codes[n] >> 11 == 0x1b ? 6 : 9;
     if (!str_fits(size, 0)) return EMPTY;
     whole = str_new(size, 0);
   } else if (!is_short && !has_room(9 * length)) return EMPTY;
-  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length), *out = start;
+  char few[9 * MAX_SHORT_URI], *start = is_short ? few : whole ? DATA(whole) : alloc(9 * length, OF_NUMBERS), *out = start;
   auto escape = [&](u8 byte) { *out++ = '%', *out++ = "0123456789ABCDEF"[byte >> 4], *out++ = "0123456789ABCDEF"[byte & 15]; };
   for (n = 0; n < length; n++) {
     u32 c = code_at(n);
@@ -1295,7 +1359,7 @@ static P str_unescape(P s) {
 static P str_decode_form(P s) {
   u64 size = (flatten(s), encoded_size(s));
   if (size > HUGE_TEXT && !has_room(size + 64)) return 0;
-  char few[1024], *start = size + 64 <= sizeof few ? few : alloc(size + 64), *out = start;
+  char few[1024], *start = size + 64 <= sizeof few ? few : alloc(size + 64, OF_NUMBERS), *out = start;
   for (P at = start, end = encode_to(start, s); at < end; at++)
     if (*at == '%' && at + 2 < end && isASCIIHexDigit(at[1]) && isASCIIHexDigit(at[2])) *out++ = toASCIIHexValue(at[1], at[2]), at += 2;
     else *out++ = *at == '+' ? ' ' : *at;
@@ -1453,7 +1517,7 @@ static f64 parse_number(P s, B whole) {
   // A scanner may pass all of the text that it has left.
   for (u64 n = from; n < to; n++)
     if (u16 c = str_code(s, n); !isASCIIHexDigit(c) && (c > 127 || c != '.' && (c == '+' || c == '-' ? n > from && (str_code(s, n - 1) | 32) != 'e' : !strchr("xXoOInity", c)))) to = n + 1;
-  char *ascii = alloc(to - from + 1), *end = ascii + (to - from), *at = ascii;
+  char *ascii = alloc(to - from + 1, OF_NUMBERS), *end = ascii + (to - from), *at = ascii;
   for (u64 n = from; n < to; n++) ascii[n - from] = i64_min(str_code(s, n), 127);
   *end = 0;
   f64 value = 0;
@@ -1892,7 +1956,7 @@ OUTLINE i64 re_search_far(const i32* code, u64 size, P s, i64 from, i64 last) {
 // A program is its number of groups, a set with the characters a match can start with, the instructions,
 // and the address of its compiled form or 0. In front of that may be the source in UTF-16, its length, and a bit for each letter among the flags.
 OUTLINE i64 re_interpret(P pattern, P s, i64 from, B sticky) {
-  flatten(s);
+  flatten_first(s);
   if (UNLIKELY(((i32*)BYTES_OF(pattern))[1] == YARR_MARK)) return yarr_search(pattern, s, from, sticky);
   note_search(pattern, s);
   const i32 *code = (i32*)BYTES_OF(pattern), *first = code + 1, *start = first + first[1];

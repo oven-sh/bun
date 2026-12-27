@@ -55,7 +55,10 @@ fn create_page_outputs(
 ) -> Result<PageOutputs, Failed> {
     with_ast_scope(|heap| {
         let page_log = Log::init();
-        let mut transpiler = create_page_transpiler(context, heap, &page_log);
+        let Ok(mut transpiler) = create_page_transpiler(context, heap, &page_log) else {
+            page_log.append_to(log);
+            return Err(Failed);
+        };
         let any_loop = AnyEventLoop::default();
         let carrier = context.bundle();
 
@@ -95,7 +98,7 @@ fn create_page_transpiler<'h>(
     context: &BuildContext,
     heap: &'h Arena,
     log: &'h Log,
-) -> Transpiler<'h> {
+) -> crate::Result<Transpiler<'h>> {
     let mut transpiler = Transpiler::for_worker(context.bundle().transpiler(), heap, log);
 
     let options = &mut transpiler.options;
@@ -110,27 +113,25 @@ fn create_page_transpiler<'h>(
     options.public_path.clone_from(&context.module_prefix);
     options.banner = Cow::Borrowed(b"");
     options.footer = Cow::Borrowed(b"");
-    // The static tier has a worker read these from its environment, and a browser has none.
-    if bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME")).is_some() {
-        use crate::defines::{DefineData, string_constant};
-        use bun_js_parser::defines::DefineExpr;
-        let mode: &[u8] = match options.production {
-            true => b"production",
-            false => b"development",
-        };
-        let define = &mut options.define;
-        for name in [b"NODE_ENV".as_slice(), b"BUN_ENV"] {
-            let key: [&[u8]; 3] = [b"process", b"env", name];
-            let given = define.get(&key).and_then(|data| data.expr.as_ref());
-            if !matches!(given, Some(DefineExpr::Constant(_))) {
-                define.insert(&key, string_constant(mode, heap));
-            }
+    // The static tier gives a page other defines than the program: names and values in turn.
+    if bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_KEEPS_RUNTIME")).is_some()
+        && let Some(list) = bun_core::getenv_z(bun_core::zstr!("BUN_STATIC_PAGE_DEFINES"))
+    {
+        let given = std::sync::Arc::make_mut(&mut options.transform_options);
+        let define = given.define.insert(Default::default());
+        let mut items = bun_core::strings::split(list, b"\x1f");
+        while let (Some(key), Some(value)) = (items.next(), items.next()) {
+            define.keys.push(key.into());
+            define.values.push(value.into());
         }
-        define.insert(&[b"import", b"meta", b"env"], DefineData::default());
+        // JSX has to agree with the page's `NODE_ENV`.
+        options.force_node_env = crate::options::ForceNodeEnv::Unspecified;
+        options.set_production(true);
+        transpiler.load_own_defines()?;
     }
 
     transpiler.sync_resolver_opts();
-    transpiler
+    Ok(transpiler)
 }
 
 fn create_entry_source<'h>(

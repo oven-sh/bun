@@ -23,6 +23,8 @@ export interface Site {
   home: Home;
   /** Of one in a region: the head of the innermost loop around it, if its objects are dead there. */
   loop?: number;
+  /** Of one in a frame: the ranges of the indices of the instructions during which its objects may be needed. */
+  needed?: [from: number, to: number][];
   /** Some of its objects may have to be left to the collector. So none goes into a frame, whatever the callers do with the others. */
   needsRegion: boolean;
   isWritten: number;

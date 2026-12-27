@@ -1,10 +1,8 @@
 // Makes one script of a graph, which does what Bun's loader would. runtime/loader.js is the part of that which is left to run time.
 
-import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative } from "node:path";
 import {
   ASKS_IF_FROZEN,
-  asksForRelatives,
   COMMON_JS_ENTRY,
   isInModulePackage,
   metaOf,
@@ -14,8 +12,10 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
+import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
+import { mentions } from "../parse";
 import { isClass, isFunction, isHoistedClass, type Node, type Var } from "../scope";
 import { declarationsOf } from "../sloppy";
 import { HAS_CONTEXTS, unitsIn, unitsReached } from "./awaits";
@@ -33,14 +33,15 @@ import {
   type Import,
   type Request,
 } from "./file";
-import { Graph, hostName, inOrder, PLUGIN, reach, resolveName, type Host } from "./graph";
+import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
 import { loaderDeclarations, Output } from "./output";
+import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 import { dispatchOf } from "./workers";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
 const GLOBALS =
-  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __value __loading __isGone __dirname __filename";
+  "Math Bun Error Function JSON Map Object Promise Proxy ReferenceError Reflect Set String Symbol SyntaxError TypeError WeakMap globalThis console process decodeURI encodeURI undefined NaN Infinity exports module require __module __later __thisModule __loadFor __parentFor __value __loading __isGone __dirname __filename";
 export const REFLECTS =
   /\b(getOwnPropertyDescriptors?|is(Sealed|Frozen|Extensible)|Reflect\.(set|de\w+Property)|__lookupGetter__)\(/;
 const HOOKS =
@@ -97,6 +98,14 @@ function passesNamespace({ identifiers, imports, requests, computedImports }: Fi
   ].some(isPassed);
 }
 
+const isPassedIn = (file: File, n: Node, isPromise = false) =>
+  isPassed(
+    n,
+    ({ name, v }) =>
+      file.exports.values().some(local => local === name) ? undefined : v?.refs.map(({ node }: Var["refs"][0]) => node),
+    isPromise,
+  );
+
 /** What the program's own files can see of the loader. */
 function featuresOf(graph: Graph) {
   const own = graph.files.filter(file => file.isOwn);
@@ -124,8 +133,9 @@ function featuresOf(graph: Graph) {
   const computes = handsOn || values.length > 0;
   const imports = own.flatMap(file => file.computedImports);
   return {
-    RELATIVES:
-      asks || computes || graph.files.some(file => file.format === "cjs" && !file.isOwn && asksForRelatives(file.text)),
+    RELATIVES: asks || computes,
+    LENDS: false,
+    FORWARDS: false,
     COMPUTES: computes,
     HOOKS: hooks,
     CACHE: hooks || (handsOn && graph.spells(/\.cache\b|"cache"|\bcache(:.*)? \} = /)),
@@ -143,9 +153,6 @@ function featuresOf(graph: Graph) {
   };
 }
 
-/** Also true of the packages that it replaces. */
-const isOfBun = (name: string) => isBuiltin(name) || !!process.getBuiltinModule(name);
-
 class ModuleLinker {
   #out = new Output();
   #files: File[];
@@ -160,6 +167,9 @@ class ModuleLinker {
   #entryPath: string;
   /** Whether the program may come by a path of the build, or look at one. Otherwise the executable has none. */
   #knowsRealPaths: boolean;
+  #relatives: Relatives;
+  /** Whether module objects have those paths. */
+  #hasRealNames: boolean;
   /** Whether a CommonJS file is both imported and required. */
   #shares = false;
   /** Whether an import() may meet a module that awaits, below the one that it asks for. */
@@ -169,6 +179,9 @@ class ModuleLinker {
   #required = new Set<File>();
   #imported = new Set<File>();
   #usedNamespaces = new Set<File>();
+  /** Those that code may get hold of as a whole, and the rules for the mark of each that is made. */
+  #passed = new Set<File>();
+  #exportRules = new Map<File, [string, Rule][]>();
   /** The CommonJS files all of whose names are needed. */
   #copied = new Set<File>();
   #declarations = new Set<string>();
@@ -224,16 +237,79 @@ class ModuleLinker {
     this.#shares ||= graph.nesting.length > 0;
     const knowsMain = graph.spells(/\bBun\.main\b|\bargv(\[1\]|;|\.at\(1|\.slice\(1)|\bmain\b.* from "bun"/);
     this.#entryPath = knowsMain ? host.script : virtualPath(entry.path, entry.path);
-    const { RELATIVES, CACHE } = this.#features;
-    const readsPaths = ({ isOwn, origins, text }: File) =>
-      origins && (isOwn || asksForRelatives(text)) && READS_PATHS.test(text);
+    const { needsRealPaths } = (this.#relatives = this.#findRelatives());
+    const { RELATIVES, CACHE, COMPUTES, computesImports } = this.#features;
     this.#knowsRealPaths =
       graph.spells(/\b__(dir|file)name\b|(?<!Promise)\.resolve\b/) ||
-      (RELATIVES && (CACHE || graph.spells(/\bcwd\(/) || files.some(readsPaths)));
+      (RELATIVES && (CACHE || graph.spells(/\bcwd\(/) || graph.spells(READS_PATHS) || needsRealPaths));
+    this.#hasRealNames = RELATIVES && this.#knowsRealPaths && (COMPUTES || computesImports || needsRealPaths);
+  }
+  #findRelatives() {
+    const [{ entry, host }, features] = [this.graph, this.#features];
+    const files = this.#files.filter(file => file.loader && (file.isOwn || !host.isDropped(file.path)));
+    const texts = new Map(files.flatMap(file => (file.origins ? [[file.path, file.text]] : [])));
+    const requestsOf = (file: File) =>
+      [...file.requests, ...(this.graph.guesses.get(file) ?? [])].map(({ name, target, kind }) => ({
+        name,
+        file: target.path,
+        isRequired: kind === "require",
+      }));
+    const relatives = new Relatives({
+      entry: entry.path,
+      hasMain: entry.format === "cjs",
+      hasAssets: host.hasAssets,
+      forwarding: host.forwarding,
+      requests: new Map(files.map(file => [file.path, requestsOf(file)])),
+      textOf: path => texts.get(path) ?? "",
+    });
+    for (const file of files.filter(file => file.origins)) {
+      const { path, text, body, isOwn, format, imports, variables } = file;
+      if (isOwn) relatives.noteStrings(path, text);
+      // The loader has everything for those.
+      if (isOwn && features.requiresAnything) continue;
+      const kindOf = (n: Node) => {
+        if (n.callee?.name === "__requireValue") return "require";
+        // `var module = module || {}` declares the parameter again.
+        const isParameter = format === "cjs" && n.name === "module" && n.v === variables.get(n.name);
+        if (!n.isUse || (n.v && !isParameter) || imports.has(n.name)) return;
+        return n.name === "require" || (n.name === "module" && format === "cjs") ? n.name : undefined;
+      };
+      const mentionsOne = mentions(text, SOURCES);
+      const matters = (n: Node) => mentionsOne(n) && !isMainTest(n);
+      const isShared = (v: Var) => format === "esm" && variables.get(v.name) === v;
+      const hidesProcess = () => !!imports.get("process")?.request.target.loader;
+      for (const edit of relatives.follow(path, text, body, matters, kindOf, isShared, hidesProcess))
+        this.#out.edit(file, ...edit);
+    }
+    features.RELATIVES ||= relatives.isAsked;
+    features.LENDS = features.COMPUTES
+      ? relatives.loads && !features.HOOKS && !features.PLUGINS
+      : relatives.keys.has("require");
+    return relatives;
+  }
+  #filenameAt = (path: string) => this.#filenameOf({ path, loader: "code" } as File);
+  #lend() {
+    const { graph } = this;
+    const required = new Set(this.#files.flatMap(file => graph.targetsOf(file, "require")));
+    const byPath = Map.groupBy(this.#files, file => file.path);
+    const loadOf = (path: string) => {
+      const file = byPath
+        .get(path)
+        ?.find(file => file.isPlain && !file.query && (file.format === "cjs" || required.has(file)));
+      if (!file || (!file.isOwn && graph.host.isDropped(path))) return;
+      return this.#forms.has(file)
+        ? `__loadForm(${this.#numbers.get(file)}, parent)`
+        : `${this.#requirer(file)}(parent)`;
+    };
+    return this.#relatives.table(
+      this.#filenameAt,
+      loadOf,
+      this.#features.COMPUTES ? "__loadName(name, parent, options)" : "",
+    );
   }
   /** What its module object has. */
   #filenameOf(file: File) {
-    return this.#features.RELATIVES && this.#knowsRealPaths ? file.path : this.#pathOf(file);
+    return this.#hasRealNames ? file.path : this.#pathOf(file);
   }
   #pathOf({ path, loader }: File) {
     if (!loader) return path;
@@ -287,6 +363,7 @@ class ModuleLinker {
       if (isDeferred) first += `__evaluateDeferred(${this.#numbers.get(of)}), `;
       [found, written] = [member, key];
     }
+    for (const b of found.candidates) if (b.isNamespace && isPassedIn(file, n)) this.#passed.add(b.file);
     const value = this.#read(found, file, written);
     const text = first ? `(${first}${value})` : value;
     if (text[0] !== "(") this.#meanings.set(n, found.candidates[0].v);
@@ -390,7 +467,7 @@ class ModuleLinker {
     if (this.#forms.has(target))
       return kind === "import" ? `__importForm(${n}, ${this.#gated(file, node)})` : `__loadForm(${n}, ${self()})`;
     // As Bun's printer has it. A computed name gives a namespace.
-    if (kind === "import" && name === "bun" && target.format === "host")
+    if (kind === "import" && !isDeferred && name === "bun" && target.format === "host")
       return "globalThis.Promise.resolve(globalThis.Bun)";
     if (kind === "import" && target.format === "host" && this.#patched.has(hostName(target))) {
       const host = this.#hostsLike(target)[0];
@@ -440,7 +517,7 @@ class ModuleLinker {
     if (name === "module" && isMainTest(p)) return this.#replace(file, p, `${isMain === (p.operator[0] === "=")}`);
     if (name === "require" && (p.isReplaced || p.parent?.isReplaced || isMainTest(p.parent))) return;
     if (this.#features.RELATIVES && /^(require\.main|process\.mainModule)$/.test(`${name}.${memberOf(n)}`))
-      return this.#replace(file, p, "__mainModule");
+      return this.#replace(file, p, name === "require" ? "__mainModule" : "__processMain");
     if (isWrapper && (file.seesWrapper || name === "exports" || name === "module")) return;
     const value = this.#given(file, name);
     if (value && isWrapper) this.#locals.getOrInsert(file, new Set()).add(`var ${name} = ${value};`);
@@ -545,14 +622,18 @@ class ModuleLinker {
     const sources = [...reach([file], f => f.stars.map(star => star.target))];
     const keys = new Set(sources.flatMap(f => [...f.exports.keys(), ...namesOf(f)]));
     if (file.format === "data") keys.add("default");
+    const rules: [string, Rule][] = [];
     const members = [...keys].sort().flatMap(key => {
       const found = this.#names.resolve(file, key);
+      for (const b of found.candidates) if (b.isNamespace) this.#passed.add(b.file);
+      if (found.candidates.some(b => b.file.format === "host")) rules.push([key, Rule.GETTER]);
       return found.which ? { key: keyOf(key), which: found.which, value: this.#read(found, file, key) } : [];
     });
     const copies = sources
       .filter(f => f.format === "cjs")
       .map(f => (this.#live.add(f), this.#copied.add(f), this.#names.nameFor(f, "copy")));
     if (file.format === "cjs") return this.#declare(name);
+    this.#exportRules.set(file, rules);
     if (copies.length || members.some(m => typeof m.which === "string")) {
       const known = members.map(m => `${m.key}: [${m.which} > 0, () => ${m.value}]`);
       return this.#atLink(
@@ -562,6 +643,34 @@ class ModuleLinker {
     }
     const getters = members.flatMap(m => (m.which === -1 ? [] : `\n  get ${m.key}() { return ${m.value}; }`));
     this.#declare(name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
+  }
+  /** See src/namespaces.ts. The namespace of a CommonJS file is marked where it is made. */
+  #markNamespaces() {
+    const [live, passed, { REFLECTS, RUNS_DISK, COMPUTES }] = [[...this.#live], this.#passed, this.#features];
+    if (REFLECTS || !(RUNS_DISK || live.some(file => DESCRIBES.test(file.text)))) return passed.clear();
+    for (const file of live)
+      for (const { node, kind, target } of file.requests)
+        if (
+          node &&
+          (kind === "import" || (kind === "require" && isModule(target))) &&
+          isPassedIn(file, node, kind === "import")
+        )
+          passed.add(target);
+    if (live.some(file => file.computedImports.some(n => isPassedIn(file, n, true))))
+      for (const file of this.#imported) passed.add(file);
+    if (COMPUTES) for (const file of this.#required) if (isModule(file)) passed.add(file);
+    const marks = new Map<string, string>();
+    for (const [file, rules] of this.#exportRules) {
+      if (!passed.has(file)) continue;
+      const usual = !file.isOwn && this.graph.isCyclic(file) ? Rule.ONCE_DEFINED : Rule.DATA;
+      marks.set(this.#names.namespace(file).name, rulesOf(usual, rules));
+    }
+    const withMark = (statement: string) =>
+      statement.replace(/^((?:var )?(\S+) = )(__(?:namespace|mergedNamespace)\(.*\));/s, (all, start, name, value) =>
+        marks.has(name) ? `${start}__withRules(${marks.get(name)}, ${value});` : all,
+      );
+    this.#declarations = new Set(this.#declarations.values().map(withMark));
+    for (const [file, statements] of this.#links) this.#links.set(file, new Set(statements.values().map(withMark)));
   }
   #tables() {
     const { graph } = this;
@@ -631,10 +740,16 @@ class ModuleLinker {
         `__installHooks(${quote(Object.keys(require("node:module")).filter(key => key !== "prototype" && graph.spells(RegExp(`\\b${key}\\b`))))});`,
       );
     if (
-      graph.spells(/(?<!\bprocess\.)\bmainModule\b|\b(eval|Function|constructor)\(["'`][^]*\bmainModule\b/) &&
-      graph.entry.format === "cjs"
+      this.#relatives.showsMain ||
+      (graph.spells(/(?<!\bprocess\.)\bmainModule\b|\b(eval|Function|constructor)\(["'`][^]*\bmainModule\b/) &&
+        graph.entry.format === "cjs")
     )
-      lines.add(`Object.defineProperty(process, "mainModule", { get: () => __mainModule, configurable: true });`);
+      lines.add(SHOW_MAIN);
+    if (this.#relatives.listsMembers || (requiresAnything && graph.spells(LISTS_MEMBERS)))
+      lines.add("__showMembers();");
+    const forwarders = this.#relatives.forwarders(this.#filenameAt);
+    if ((this.#features.FORWARDS = !!forwarders)) lines.add(forwarders);
+    if (this.#features.LENDS) lines.add(this.#lend());
     for (const [kind, computes, isWide] of [
       ["require", COMPUTES, requiresAnything],
       ["import", computesImports, importsAnything],
@@ -734,8 +849,11 @@ class ModuleLinker {
             : "__value";
       text += `\n${flag ? `if (${this.#declare(flag)} = ${has}) ` : ""}${this.#declare(name)} = ${isData && key === "__esModule" ? true : value};`;
     }
-    if (copy && this.#usedNamespaces.has(file))
-      text += `${this.#names.namespace(file).name} = __copiedNamespace(${copy});`;
+    if (copy && this.#usedNamespaces.has(file)) {
+      const made = `__copiedNamespace(${copy})`;
+      const value = this.#passed.has(file) ? `__withRules(${rulesOf(Rule.DATA)}, ${made})` : made;
+      text += `${this.#names.namespace(file).name} = ${value};`;
+    }
     return text;
   }
   /** The members of data that nothing reads stay out of the executable. */
@@ -885,7 +1003,7 @@ class ModuleLinker {
   }
   /**
    * It has the same copies as the named imports. Its other members are only read on demand, which may start the engine.
-   * If the program adds members, this returns the statement that makes it at the first import.
+   * Returns the statement that makes it at the first import, with the members that the program has added by then.
    */
   #makePatchedNamespace([host, ...others]: File[], keys: Set<string>) {
     const [names, module] = [this.#names, `__module(${quote(host.path)})`];
@@ -893,16 +1011,10 @@ class ModuleLinker {
       const copy = keys.has(key) && names.resolve(host, key).candidates[0].name;
       return [keyOf(key), copy || (key === "default" ? module : `${module}.${key}`)];
     });
-    if (keys.values().some(key => !(key in require(host.path)))) {
-      const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
-      for (const file of [host, ...others]) names.namespaces.delete(file);
-      const readers = members.map(([key, value]) => `${key}: [true, () => ${value}]`);
-      return `${targets.join(" = ")} = __grownNamespace({ __proto__: null, ${readers} }, ${module});`;
-    }
-    const getters = members.map(([key, value]) => `\n  get ${key}() { return ${value}; }`);
-    const name = this.#declare(names.namespace(host).name, `__namespace({ __proto__: __aboveNamespaces,${getters} })`);
-    for (const other of others) this.#declare(names.namespace(other).name, name);
+    const targets = [host, ...others].map(file => this.#declare(names.namespace(file).name));
     for (const file of [host, ...others]) names.namespaces.delete(file);
+    const readers = members.map(([key, value]) => `${key}: [true, () => ${value}]`);
+    return `${targets.join(" = ")} = __grownNamespace({ __proto__: null, ${readers} }, ${module});`;
   }
   /** Such members are read when their module is first imported, and not at the start. */
   #copyReplaced(hosts: File[]) {
@@ -972,6 +1084,7 @@ class ModuleLinker {
     for (const file of this.graph.workers) if (file !== entry) (live.add(file), this.#imported.add(file));
     const [ending, tables] = [(live.add(entry), this.#ending()), this.#tables()];
     this.#editAll();
+    this.#markNamespaces();
     const makes = new Map(this.#files.map(file => [file, this.#make(file)]));
     const linkOf = (file: File) => [...(this.#links.get(file) ?? [])].join("\n");
     const isWrapped = (file: File) => file.format === "esm" && live.has(file) && !this.#flat.has(file);

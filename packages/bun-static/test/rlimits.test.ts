@@ -3,6 +3,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 import { hasTier } from "./tier";
 
 const PROGRAM = `
@@ -58,6 +59,64 @@ const PROGRAM = `
     else if (size) console.log(attempt(name, +size));
     else console.log(typeof new HTMLRewriter());
   }`;
+const AT_THE_END = `
+  function main(name, state, size) {
+    const list = new Array(size).fill(0.5), lists = [], ballast = [];
+    const times = (count, start, step) => {
+      for (let n = 0; n < count; n++) start = step(start, n);
+      return start;
+    };
+    function step() {
+      switch (name) {
+        case "slice": return lists.push(list.slice(1));
+        case "concat": return lists.push(list.concat(list));
+        case "spread": return lists.push([1.5, ...list]);
+        case "iterate": return lists.push([...list.values()]);
+        case "rest": return lists.push((([, ...rest]) => rest)(list));
+        case "map": return lists.push(list.map(x => x + 1));
+        case "filter": return lists.push(list.filter(x => x > 0));
+        case "flat": return lists.push([list, list].flat());
+        case "from": return lists.push(Array.from(list.values(), x => x + 1));
+        case "sort": return lists.push(list.toSorted((a, b) => (a > b) - (a < b)));
+        case "new": return lists.push(times(size, new Array(size), (made, n) => ((made[n] = 0.5), made)));
+      }
+    }
+    for (const megabytes of state === "empty" ? [] : [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    try {
+      for (let n = 0; n < 60; n++) step();
+      return ballast.length >= 0;
+    } catch (error) {
+      return error.name;
+    }
+  }
+  console.log(main(process.argv[2], process.argv[3], process.argv.length * 7e5));`;
+const WITH_ROPES = `
+  function main(name, state, size) {
+    const text = "x".repeat(size), rope = text + size + "y", ballast = [], kept = [];
+    for (const megabytes of [16, 2])
+      try {
+        while (true) ballast.push(new Uint8Array(megabytes << 20));
+      } catch {}
+    if (state === "garbage") ballast.fill(null);
+    function read(n) {
+      switch (name) {
+        case "find": return rope.indexOf("x" + size) === size - 1 && rope.lastIndexOf("xx") === size - 2;
+        case "same": return rope === text + (size + "y") && rope !== text + (size + "z");
+        case "code": return rope.charCodeAt(n) === 120;
+        case "slice": return rope.slice(size - 999 + n).endsWith(size + "y");
+        case "pattern": return /^x/.test(rope);
+        case "split": return rope.split("y").length === 2;
+        case "unread": return kept.push(text + n + text, rope + n) > 0;
+      }
+    }
+    let isRight = true;
+    for (let n = 0; n < 60; n++) isRight &&= read(n);
+    return isRight && ballast.length > 0 && kept.every(s => s.length > text.length);
+  }
+  console.log(main(process.argv[2], process.argv[3], process.argv.length * 1e7));`;
 const SERVER = `
   import { promisify } from "node:util";
   import { gunzip, gzip } from "node:zlib";
@@ -138,8 +197,8 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
     test("has a list that cannot double", async () => {
       expect(await within(cwd, limit, 1024, "push=680")).toEqual(prints(-1));
     });
-    test.if(!flag.includes("parts"))("can catch a list beyond it", async () => {
-      for (const step of ["push=600", "store=600", "map=1"])
+    test("can catch a list beyond it", async () => {
+      for (const step of ["push=600", "store=600", ...(flag.includes("parts") ? [] : ["map=1"])])
         expect(await within(cwd, limit, 512, step)).toEqual(prints("RangeError"));
     });
     test("sorts numbers in place", async () => {
@@ -152,6 +211,18 @@ describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a program that 
       const result = await within(cwd, limit, 1024, "allocate=1500 allocate=500 allocate=500");
       expect(result).toEqual(prints("RangeError", true, true));
     });
+  });
+});
+
+describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("at the end of its heap, one that is %s", (_, flag) => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(AT_THE_END, flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  const growers = "slice concat spread iterate rest map filter flat from sort new".split(" ");
+  test.concurrent.each(growers)("can catch %s", async name => {
+    for (const state of ["empty", "full"])
+      expect(await within(cwd, "-v", 800, `${name} ${state}`)).toEqual(prints("RangeError"));
   });
 });
 
@@ -179,24 +250,203 @@ test.skipIf(!hasTier || isASAN)("nothing is in the way of what grows on touch", 
   }
 });
 
+describe.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a rope in a full heap that is %s", (_, flag) => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  beforeAll(async () => void (cwd = await build(WITH_ROPES, flag)));
+  afterAll(() => cwd[Symbol.dispose]());
+
+  test.concurrent.each([
+    ...["find", "same", "code", "slice", "pattern", "split"].map(name => name + " garbage"),
+    ...["find", "same", "code", "slice", "unread"].map(name => name + " live"),
+  ])("%s", async steps => expect(await within(cwd, "-v", 800, steps)).toEqual(prints(true)));
+});
+
 test.skipIf(!hasTier || isASAN)("threads leave room for a server", async () => {
   using cwd = await build(SERVER, "--sealed");
   for (let megabytes = 448; megabytes < 800; megabytes += 16)
     expect(await within(cwd, "-v", megabytes)).toEqual(prints(true));
 });
 
-test.skipIf(!hasTier || isASAN).each(["inference", "parts"])("a crowd waits for room, --without %s", async without => {
-  using cwd = await build(
-    `async function fetch(request) {
+test.skipIf(!hasTier || isASAN).each(["inference", "parts"])(
+  "each crowd gets the room of the last, --without %s",
+  async without => {
+    using cwd = await build(
+      `async function fetch(request) {
       const list = await request.json();
       return await new Promise(resolve => setTimeout(resolve, 300)), new Response(String(list.length));
     }
     console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
-    "--without=" + without,
+      "--without=" + without,
+    );
+    await using server = Bun.spawn(["sh", "-c", "ulimit -v 700000 && exec ./main"], { cwd: String(cwd), env: bunEnv });
+    const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+    const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
+    const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
+    for (let n = 0; n < 5; n++)
+      expect(new Set(await Promise.all(Array.from({ length: 50 }, ask)))).toEqual(new Set(["3000"]));
+  },
+);
+
+test.skipIf(!hasTier || isASAN)("a server has room to search for cycles until a full heap ends it", async () => {
+  using cwd = await build(
+    `const kept = [];
+    let chain = null;
+    function fetch({ url }) {
+      if (url.endsWith("/count")) return new Response(String(kept.length > 600));
+      while (url.endsWith("/fill")) chain = { next: chain };
+      if (url.endsWith("/chain")) return new Response(String(chain?.next));
+      const rows = [];
+      for (let id = 0; id < 4000; id++) {
+        const row = [];
+        for (let n = 0; n < 60; n++) row.push(id + n + 0.5);
+        rows.push({ row, id });
+      }
+      return kept.push(rows), new Response("kept");
+    }
+    console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
+    "--without=parts",
   );
-  await using server = Bun.spawn(["sh", "-c", "ulimit -v 700000 && exec ./main"], { cwd: String(cwd), env: bunEnv });
+  const cmd = ["sh", "-c", "ulimit -d 2400000 && exec ./main"];
+  await using server = spawnWatched(cmd, String(cwd), bunEnv);
   const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
-  const body = JSON.stringify(Array(3000).fill(Buffer.alloc(1000, "x").toString()));
-  const ask = () => fetch("http://127.0.0.1:" + port, { method: "POST", body }).then(reply => reply.text(), String);
-  expect(new Set(await Promise.all(Array.from({ length: 250 }, ask)))).toEqual(new Set(["3000"]));
+  // A GET would be sent again after a reset.
+  const ask = (path: string) =>
+    fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
+  let n = 0;
+  while (n < 2000 && !server.shortages() && (await ask("")) === "kept") n++;
+  expect(await ask("count")).toBe("true");
+  while (n < 2000 && (await ask("")) === "kept") n++;
+  expect(n).toBeLessThan(2000);
+  // If it is an array that has found no room, that has only thrown.
+  await ask("fill");
+  expect(server.errors()).toContain("fatal: out of memory");
+  expect(await server.exited).toBe(70);
+});
+
+test.skipIf(!hasTier || isASAN)("under a distant limit, the search for cycles is as frugal as ever", async () => {
+  using cwd = await build(`import ${JSON.stringify(join(import.meta.dir, "scarcity/held.mjs"))};`, "--without=parts");
+  const { stdout, exitCode } = await run(cwd, "sh", "-c", "ulimit -d 3000000 && BUN_STATIC_MEMORY_MB=512 exec ./main");
+  expect(parseInt(stdout.replace("true", ""))).toBeLessThan(512);
+  expect(exitCode).toBe(0);
+});
+
+test.skipIf(!hasTier || isASAN)("without memory, decoders and forms throw, and a stream of text goes on", async () => {
+  using cwd = await build(
+    `const input = Buffer.alloc(2 ** 26, "a"), stream = { stream: true };
+    const body = Buffer.concat([Buffer.from('--b\\r\\nContent-Disposition: form-data; name="'), input, Buffer.from('"\\r\\n\\r\\nv\\r\\n--b--')]);
+    const response = new Response(body, { headers: { "content-type": "multipart/form-data; boundary=b" } });
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    console.log(await response.formData().catch(error => error.name));
+    const outcomes = new Set();
+    // As memory returns, a later allocation is the one that fails.
+    for (let round = 0; round < 32; round++, held.pop()?.transfer(0), Bun.gc(true))
+      for (const [encoding, first, second] of [["utf-16be", 0xac, 0], ["euc-kr", 0xb0, 0xa1]]) {
+        const decoder = new TextDecoder(encoding);
+        for (const options of [stream, undefined])
+          try {
+            decoder.decode(Uint8Array.of(first), stream);
+            decoder.decode(input, options);
+            decoder.decode();
+          } catch (error) {
+            outcomes.add(error.code + " " + decoder.decode(options ? Uint8Array.of(second) : Uint8Array.of(first, second)));
+          }
+      }
+    console.log(...outcomes);`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
+    stdout: "RangeError\nERR_MEMORY_ALLOCATION_FAILED \uac00\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+describe.skipIf(!hasTier || isASAN)("a long data: URL or MIME type throws until there is memory for it", () => {
+  let cwd: Awaited<ReturnType<typeof build>>;
+  const source = `import ${JSON.stringify(join(import.meta.dir, "scarcity/types-and-data-urls.mjs"))};`;
+  beforeAll(async () => void (cwd = await build(source, "--without=inference")), 600_000);
+  afterAll(() => cwd[Symbol.dispose]());
+  const SIZE = 2 ** 26;
+  test.each([
+    ["plain", SIZE],
+    ["base64", SIZE * 0.75],
+    ["sum", SIZE * 0.75],
+    ["escaped", SIZE / 2],
+    ["fragment", SIZE],
+    ["parameter", 1],
+    ["parameter-name", 1],
+    ["redirect", SIZE + 6],
+    ["blob", SIZE + 2],
+    ["header", SIZE + 2],
+    ["form", "b"],
+    ["file", SIZE + 2],
+    ["extension", SIZE + 2],
+  ])("%s", async (name, result) => {
+    expect(await run(cwd, "sh", "-c", 'ulimit -v 4194304 && exec ./main "$0"', name)).toEqual({
+      stdout: result + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+// The text would take the free end of the heap, and more. Each length is a little closer to the limit.
+test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that just does not fit", async () => {
+  using cwd = await build(
+    `const piece = Buffer.alloc(2 ** 18, "a").toString("latin1");
+    function sumOf(n) {
+      let text = "?";
+      while (n--) text += piece;
+      return text;
+    }
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    held.pop().transfer(0), Bun.gc(true);
+    let n = 800;
+    for (; n; n--)
+      try {
+        console.log(String(URL.canParse(sumOf(n))));
+        break;
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+      }
+    console.log(String([n > 128, n < 800, held.length > 0]));`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+    stdout: "false\ntrue,true,true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.skipIf(!hasTier || isASAN)("a URL or MIME type does not keep the text that it was cut from", async () => {
+  using cwd = await build(
+    `function pageWith(start) {
+      const bytes = Buffer.alloc(2 ** 25, "a");
+      return bytes.write(start), bytes.toString("latin1");
+    }
+    const held = [];
+    for (let n = 0; n < 40; n++)
+      held.push(
+        new URL(pageWith("data:,").slice(0, 22e5)),
+        await fetch(pageWith("data:," + "b".repeat(2000) + "#")),
+        await new Response("", { headers: { "content-type": pageWith("a/").slice(0, 2000) } }).blob(),
+      );
+    console.log(String([held.length, held[0].href.length, held[1].url.length, held[2].type.length]));
+    /(q)/.test("q");
+    await fetch("data:,a#b");
+    console.log(RegExp.$1);`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -d 1000000 && exec ./main")).toEqual({
+    stdout: "120,2200000,2006,2000\nq\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });

@@ -95,7 +95,8 @@ export class Order {
       .filter(path => imported.has(path));
     const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
     this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
-    this.#hasContexts = source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !source.includes("__later");
+    this.#hasContexts =
+      source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !/__later(?!\.markNamespace\?)/.test(source);
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
     // Those sections are parsed, so one must not start in a template.
     const isCode = this.#awaits || forCycles ? testForCode(source) : undefined;

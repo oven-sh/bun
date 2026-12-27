@@ -10,10 +10,14 @@ function $optionValue(name) {
 }
 function $hasEngineOptions() {
   if ($sys.startupVariable("BUN_FEATURE_FLAG_NO_ORPHANS")) return true;
+  // Bun only looks at this one while it parses options.
+  if ($sys.startupVariable("BUN_INSPECT_PRELOAD") && $sys.startupOptions().length) return true;
   if (!$sys.startupVariable("BUN_OPTIONS")) return false;
   return $sys.startupOptions().some(word => !$data.options.includes(word.split("=")[0]));
 }
 function $startWithEngine() {
+  // The reply comes once they have all run.
+  if ($prelude.engine("isInPreload")) $prelude.engine("return", false);
   if ($inEngine("process.noDeprecation")) process.noDeprecation = true;
   if ($inEngine("process.throwDeprecation")) process.throwDeprecation = true;
 }

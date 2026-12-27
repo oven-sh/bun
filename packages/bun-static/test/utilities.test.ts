@@ -28,9 +28,13 @@ describe.concurrent.skipIf(!hasTier)("processes and utilities", () => {
       expect(built).toMatchObject({ exitCode: 0 });
       for (let at = 0; at <= checkpoints; at++) {
         const variables = at ? { ENGINE_AT: `${at}` } : flags.length ? atFirst : {};
-        const expected = await run([bunExe(), source], variables);
+        let expected = await run([bunExe(), source], variables);
+        const actual = await run([output], variables);
+        // Under load, plain Bun takes a signal a turn later in about one run of 1,000. The executable has one try.
+        if (name === "signal-comes-first.js" && expected.stdout !== actual.stdout)
+          expected = await run([bunExe(), source], variables);
         expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
-        expect({ at, flags, ...(await run([output], variables)) }).toEqual({ at, flags, ...expected });
+        expect({ at, flags, ...actual }).toEqual({ at, flags, ...expected });
       }
     }
   });

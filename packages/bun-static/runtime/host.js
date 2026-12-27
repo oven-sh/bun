@@ -25,15 +25,17 @@ const shown = new Map();
 const shownIds = new Map();
 const environments = new Map();
 const takeInteger = () => $c_host_take_number() | 0;
+/** Those above are for static_tier/borrowers.h. */
+const MAX_OBJECT_ID = MAX_ID & 0x3fffffff;
 /** No id between the latest and this one has been used. A busy program runs out of them within hours. */
-let freshIds = MAX_ID;
+let freshIds = MAX_OBJECT_ID;
 const newId = () => (nextId = nextId < freshIds ? (nextId + 1) & 0x7fffffff : idToReuse());
 function idToReuse() {
   "use reserve";
   "use shared";
   "use rare";
   let id = nextId;
-  do id = (id + 1) & MAX_ID;
+  do id = (id + 1) & MAX_OBJECT_ID;
   while (!id || exposed.has(id) || shown.has(~id) || environments.has(id));
   return ((freshIds = 0), id);
 }
@@ -102,7 +104,8 @@ function answer() {
   "use shared";
   if (__open && engineLeads)
     try {
-      return textOnly(awaitEngine());
+      const reply = awaitEngine();
+      return textOnly(typeof reply === "bigint" ? reply.$$value : reply);
     } catch (reply) {
       if (typeof reply !== "string") throw reply;
       throwAnswer(reply);
@@ -139,14 +142,17 @@ function hashOf(key) {
 // Symbols. The key of one is "#" and a well-known name, "@" and a name in the registry, or "%" and one of Bun's modules with its description.
 
 const privateKeys = new Map();
+/** The host and the system library share the symbol with PROMISIFY_KEY. */
+const resultNames = { symbol: undefined };
 function symbolOfModule(module, description) {
-  const symbol = Symbol(description);
+  const symbol = module === "promisify" ? (resultNames.symbol ??= Symbol(description)) : Symbol(description);
   return (privateKeys.set(symbol, `%${module} ${description}`), symbol);
 }
 __native(symbolOfModule, (module, description) => symbolFor(`%${module} ${description}`, `${description}`));
 const registry = new Map();
 function newSymbol(description, key) {
   "use shared";
+  if (description !== undefined && description.length > 24) description = $c_str_apart(description) ?? description;
   const symbol = $c_symbol_new(Symbol.iterator, description ?? "");
   $store(symbol, "description", description);
   $store(symbol, "key", key);
@@ -196,8 +202,7 @@ function sender(objects, ids, writes) {
     if (writes && !$is(o, "typed") && !(o instanceof ArrayBuffer)) exposesObjects = true;
     let id = ids.get(o);
     if (id === undefined) (ids.set(o, (id = writes ? newId() : ~newId())), objects.set(id, o));
-    $c_host_number(Tag.STATIC);
-    $c_host_number(id);
+    $c_host_reference(Tag.STATIC, id);
     // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
     if ($is(o, "typed")) sendView(o, o.constructor.name);
     else if (o instanceof DataView && o.$$view) sendView(o.$$view, "DataView");
@@ -206,7 +211,7 @@ function sender(objects, ids, writes) {
       sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
     else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
     else if (o instanceof Date) sendCopy("date", o.$$time);
-    else if (o instanceof Promise) sendCopy("promise");
+    else if (o instanceof Promise) sendPromise(o);
     else if (o.$$isCopied) o.$$send();
     else if ($is(o, "closure")) sendCopy("closure", o.$$boundTarget?.$$boundName ?? o.$$name, o.$$length);
     else if ($is(o, "array")) ($c_host_text("array"), $c_host_number(SPARSE.length(o)));
@@ -215,7 +220,7 @@ function sender(objects, ids, writes) {
   return x => {
     "use reserve";
     "use shared";
-    if ($is(x, "host")) ($c_host_number(Tag.HOST), $c_host_number(x.$$value));
+    if ($is(x, "host")) $c_host_reference(Tag.HOST, x.$$value);
     else if ($is(x, "shared")) ($c_host_number(Tag.SHARED), $c_host_text(x.$$path));
     else if ($is(x, "object")) sendObject(x);
     else typeof x === "symbol" ? sendSymbol(x) : sendPrimitive(x);
@@ -226,6 +231,11 @@ function sendCopy(kind, a, b, c) {
   "use reserve";
   "use shared";
   ($c_host_text(kind), sendPrimitive(a), sendPrimitive(b), sendPrimitive(c), $c_host_number(Tag.END));
+}
+function sendPromise(promise) {
+  "use reserve";
+  "use shared";
+  sendCopy("promise", promise.$$state !== PENDING);
 }
 function sendSymbol(x) {
   "use reserve";
@@ -241,19 +251,12 @@ const hasNewArrivals = () => false;
 const loadArrivals = () => {};
 const ourVersionOf = o => o;
 const isPinned = () => false;
-const noteTables = () => $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles);
-const usedPages = () => $c_dyn_used_pages();
-function collectsMuch() {
-  const before = $c_dyn_used_pages();
-  return ($c_collect_all(), 8 * $c_dyn_used_pages() < 7 * before);
-}
-/** For `mirror` in engine.js. */
-function traceTables() {
-  "use shared";
-  "use rare";
-  const ids = new Int32Array(exposed.$$keys.length);
-  for (let n = 0; n < ids.length; n++) if (isLive(exposed, n)) ids[n] = $at(exposed.$$keys, n);
-  (noteTables(), $c_weak_trace(ids));
+function noteTables() {
+  "use reserve";
+  const ids = exposed.$$keys;
+  // A dead key has no hash.
+  if (!exposedIds.$$buckets) exposedIds.$$rehash();
+  ($push(ids, 1), $c_weak_note_tables(exposed.$$values, exposedIds.$$keys, handles, ids), $pop(ids));
 }
 const leastSweep = () => 64;
 const replayChanges = () => {};
@@ -275,7 +278,7 @@ function receive() {
   const tag = takeInteger();
   if (tag === Tag.NUMBER) return $c_host_take_number();
   if (tag === Tag.STRING) return $c_host_take_text();
-  if (tag === Tag.BIGINT) return bigintOfHex($c_host_take_text());
+  if (tag === Tag.BIGINT) return bigint($c_host_take_text());
   if (tag < Tag.NUMBER) return tag === Tag.UNDEFINED ? undefined : tag === Tag.NULL ? null : tag === Tag.TRUE;
   const id = takeInteger();
   if (tag === Tag.STATIC) return exposed.get(id) ?? $c_sys_trap("the engine keeping an object that it was only shown");
@@ -298,7 +301,6 @@ function receiveOtherGift(kind) {
   "use reserve";
   "use shared";
   "use rare";
-  if (__mentions.writesInEngine) $c_host_expect_returns();
   if (kind === Gift.FULFILLED || kind === Gift.PROMISE) {
     const promise = newPromise();
     kind === Gift.PROMISE ? followInEngine(promise, hostOnly(receive()), x => x, true) : fulfill(promise, receive());
@@ -400,8 +402,8 @@ function callWithCopy(f, self, bytes, isBuffer) {
   "use shared";
   if (!$is(f, "host") || !$is(self, "host") || !$is(bytes, "typed")) return;
   isBuffer ? (copiesBuffers = true) : (copiesBytes = true);
-  ($c_host_text("call"), $c_host_number(Tag.HOST), $c_host_number(idOf(f)));
-  ($c_host_number(Tag.HOST), $c_host_number(idOf(self)));
+  ($c_host_text("call"), $c_host_reference(Tag.HOST, idOf(f)));
+  $c_host_reference(Tag.HOST, idOf(self));
   ($c_host_number(Tag.BYTES), $c_host_number(+isBuffer), $c_host_number(idOf(self)), $c_host_bytes(bytes));
   return awaitEngine();
 }
@@ -509,9 +511,10 @@ function handleFor(id, isFunction) {
 function sweepTables() {
   "use reserve";
   "use shared";
-  for (let id; (id = $c_host_collected());) (exposedIds.delete(exposed.get(id)), exposed.delete(id));
+  for (let id; (id = $c_host_collected());)
+    id === -1 ? tidyTables() : (exposedIds.delete(exposed.get(id)), exposed.delete(id));
   if (handleCount < sweepAt) return;
-  $c_host_tidy();
+  ($c_host_tidy(), $c_weak_note_handles(handles));
   const delay = __inParts || $c_dyn_used_pages() < 128 ? ($c_settle(), 0) : settleLargeHeap();
   forgetContexts();
   const isYoung = !__inParts && sweepAt > 0 && sweepAt < fullSweepAt;
@@ -541,22 +544,23 @@ function settleLargeHeap() {
   lastSettling = $min(500 * ($c_sys_clock(1) - start), $c_dyn_used_pages()) | 0;
   return $min(before, lastSettling);
 }
-/** The static half of a joint collection. */
-function traceJointly(extent) {
+/** Does the bookkeeping for what joint collections have freed. See static_tier/joint.h. */
+function tidyTables() {
+  "use reserve";
   "use shared";
-  "use rare";
-  let at = (noteTables(), $c_dyn_trace_tables(extent));
-  while (!__inParts && at >= 0) at = $c_dyn_name_loose(numberOnly($at(exposed.$$keys, at)) | 0);
-}
-function releaseDeadHandles() {
-  "use shared";
-  "use rare";
-  for (let id; (id = $c_dyn_dead_handle());)
-    if (handles[id] !== undefined && $c_host_release(id, 0)) ($put(handles, id, undefined), handleCount--);
-  // A sweep would only make the next ones old.
-  sweepAt = fullSweepAt = $max(fullSweepAt, handleCount + 65536);
+  if (!$c_weak_knows_tables()) return void noteTables();
+  if (!__inParts) {
+    for (let at = exposedIds.$$keys.length; (at = $c_weak_take_dead_key(at)) >= 0;) {
+      exposed.delete($at(exposedIds.$$values, at));
+      unlink(exposedIds.$$table, exposedIds.$$buckets, at);
+      exposedIds.$$size = (exposedIds.$$size - 1) & 536870911;
+      $clear(exposedIds.$$keys, at);
+    }
+  }
+  const dead = $c_weak_take_dead_handles();
+  if (!dead) return;
+  handleCount -= dead;
   $truncate(youngIds, 0);
-  return $c_dyn_used_pages();
 }
 
 // Requests to the engine
@@ -591,7 +595,9 @@ const replyAboutKey = (request, count) => {};
 function awaitEngine() {
   "use reserve";
   "use shared";
+  if (__mentions.writesInEngine) $c_host_expect_returns();
   for (;;) {
+    if (__open && __mentions.otherCode && changedTexts) sendChangedTexts(changedTexts);
     beforeSwitch();
     $c_host_switch(jobs.length - announcedJobs, ticks.length - announcedTicks, +(rejections.length > 0));
     announcedJobs = jobs.length;
@@ -627,8 +633,7 @@ function awaitEngine() {
         continue;
       }
       // Nothing may cross in the middle of a collection.
-      if (request !== Op.TRACE && request !== Op.SWEEP && request !== Op.JOINT && !isOwnTask(request))
-        (takeContext(), (hasContext = true));
+      if (request !== Op.SWEEP && !isOwnTask(request)) (takeContext(), (hasContext = true));
       result = sendable(__open && isOwnTask(request) ? serveOwnTask(request, values) : serve(request, values));
       if (hasContext) giveContext();
       $c_host_text(replyName);
@@ -913,14 +918,12 @@ function serve(request, values) {
       return serveTick(o);
     case Op.TIMER:
       if (o === 0) return runWaitingTask();
+      if (pollFileJobs && o === -1) return pollFileJobs();
       return void (name
         ? timersInEngine.get(numberOnly(o) | 0)?.$$cancel()
         : timersInEngine.get(numberOnly(o) | 0)?.$$fire());
-    case Op.JOINT:
-      return o === Joint.END ? releaseDeadHandles() : traceJointly(numberOnly(o) & 3);
     case Op.SWEEP:
-      // What was let go of would be traced again.
-      return o ? collectsMuch() : usedPages();
+      return;
     case Op.VISIT:
       return void (__open && SYSTEM_HOOKS.visit?.());
     case Op.REJECTIONS:
@@ -938,30 +941,51 @@ function serve(request, values) {
     case Op.FAIL:
       return typeof o === "string" && $c_sys_trap(o);
   }
-  if (!__open && request === Op.TRACE) return traceTables();
-  if (request === Op.THEN && (__open ? $is(o, "object") && $hasOwn(o, "$$handled") : o instanceof Promise)) {
-    // Unless the program subscribes too, a rejection is for the engine's promise to report.
-    if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
-    const handled = o.$$handled === true || 1;
-    const isJob = o.$$state === PENDING;
-    const settleCopy = () =>
-      engine(
-        "settle",
-        name,
-        o.$$handled === true,
-        o.$$state === FULFILLED,
-        o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
-        isJob,
-      );
-    const tell =
-      __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
-    if (HAS_LEADS) noteLead(o, o);
-    if (isJob) subscribe(o, tell);
-    o.$$handled = handled;
-    return void (isJob || tell());
-  }
+  if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
+  if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
   return serveObject(request, o, values);
 }
+/** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
+function serveThen(o, name, id) {
+  "use shared";
+  // Unless the program subscribes too, a rejection is for the engine's promise to report.
+  if (!__open && typeof o.$$handled === "number" && o.$$handled > 1) engine("handle", o.$$handled);
+  const handled = o.$$handled === true || 1;
+  const isJob = o.$$state === PENDING;
+  // Only a new copy comes with its id. If there was an earlier one, that has been handled or has reported the rejection.
+  const replacesCopy = !isJob && id !== undefined && o.$$handled === 1;
+  const settleCopy = () =>
+    engine(
+      "settle",
+      name,
+      o.$$handled === true || replacesCopy,
+      o.$$state === FULFILLED,
+      o.$$state === FULFILLED ? $load(o, "value") : rejectionOf(o),
+      isJob ? earlyJobs : -1,
+    );
+  const tell =
+    __open && __mentions.unhandled && __mentions.context ? () => inRejectionContext(o, settleCopy) : settleCopy;
+  if (HAS_LEADS) noteLead(o, o);
+  if (isJob) {
+    subscribe(o, tell);
+    // From now on, each subscription is noted. See reactions.h.
+    $c_host_share_promise(exposedIds, numberOnly(id) | 0);
+    if (__open) sharesPromises = true;
+    else o.$$copyId = numberOnly(id) | 0;
+  }
+  o.$$handled = handled;
+  if (!isJob) tell();
+  if (!__mentions.lateHandlers || !o.$$isOnlyListed) return;
+  o.$$isOnlyListed = false;
+  // The copy that has reported the rejection is gone, and this one cannot tell that the handler is late.
+  if (handled === true && id !== undefined) engine("reportHandler", name);
+}
+function handleCopy(promise) {
+  if (__mentions.lateHandlers && promise.$$isOnlyListed) promise.$$handled = true;
+  engine("handle", promise);
+}
+/** Whether the engine has got a copy of a pending promise. Only in a closed program does such a promise have a slot for its id. */
+let sharesPromises = false;
 /** The engine's copy of each is rejected in turn. It hears of a handler that comes before it reports that. */
 function giveRejections(list) {
   for (const promise of list.splice(0)) {
@@ -971,6 +995,8 @@ function giveRejections(list) {
     // A listener gets the copy, which comes back as this promise.
     if (__open || __mentions.unhandled) engine("list", promise);
     else engine("reject", rejectionOf(promise), (promise.$$handled = lastRejection = (lastRejection % MAX_ID) + 2));
+    // Unless it goes there again, the engine has it for nothing but that report.
+    if (__mentions.lateHandlers && promise.$$handled === 1) promise.$$isOnlyListed = true;
   }
 }
 /** A closed program does not show the promise to the engine. Its "$$handled" is the number of the copy then. */
@@ -1056,11 +1082,18 @@ const reader = () => (request, o, key) => {
   if (request === Op.PROTOTYPE) return $prototypeOf(o);
   if (request === Op.IS_CLOSED) return !!($attributes(o, undefined) & 16);
   if (request === Op.GET) return key === "length" ? o.length : o[key];
+  if (hasMarks && request === Op.FLAGS && isMarked(o) && $hasOwn(o, key) && isExport(o, key, flagsOf(o, key)))
+    if (exportOf(o, key, $raw("peek", o, key) instanceof Accessor)) return EXPORT_FLAGS;
   if (request === Op.FLAGS) return $hasOwn(o, key) ? wrapperFlags(flagsOf(o, key), $raw("peek", o, key)) : -1;
   if (request === Op.KIND) return kindOf(o);
   if (request === Op.FRAMES) return o instanceof Error && (__mentions.showsHidden || !key) ? framesOf(o, 0) : "";
   if (key === "dense") return denseLengthOf(o);
   const keys = [];
+  // The engine only counts the indices of arrays.
+  if ($is(o, "list") && !$is(o, "array")) {
+    for (let n = 0; n < denseLengthOf(o); n++) if ($hasOwn(o, n)) $push(keys, `${n}`);
+    $push(keys, "length");
+  }
   $keys(keys, o, 10);
   return hostOnly(listInEngine(keys));
 };
@@ -1577,6 +1610,83 @@ const callInherited = function callee(x) {
   }
   if (this == null || callee.name.startsWith("__define")) throwTypeError("invalid getter usage");
 };
+/**
+ * A call of "a built-in method" other than right where it was found. These only read, and see no argument but primitives.
+ * To store an argument or to call one would widen the types of every program that calls what comes out of a table.
+ */
+const callLeftOut = function callee(a, b) {
+  "use rare";
+  if (typeof this === "string") return callOnString(nameIn("String", callee), this, simpleOnly(a), simpleOnly(b));
+  if (typeof this === "number") return callOnNumber(nameIn("Number", callee), this, simpleOnly(a));
+  if ($is(this, "object") && !$is(this, "remote") && $hasOwn(this, "$$time"))
+    return callOnDate(nameIn("Date", callee), +this.$$time);
+  if (!$is(this, "array")) return throwLeftOut();
+  // prettier-ignore
+  switch (nameIn("Array", callee)) {
+    case "at": return $call(Array.prototype.at, this, simpleOnly(a));
+    case "includes": return $call(Array.prototype.includes, this, simpleOnly(a), simpleOnly(b));
+    case "indexOf": return $call(Array.prototype.indexOf, this, simpleOnly(a), simpleOnly(b));
+    case "slice": return $call(Array.prototype.slice, this, simpleOnly(a), simpleOnly(b));
+    case "join": return $call(Array.prototype.map, this, simpleOnly).join(simpleOnly(a));
+  }
+  return throwLeftOut();
+};
+const nameIn = (type, method) => (method.$$path.startsWith(`["${type}",["value","prototype"]`) ? method.name : "");
+const simpleOnly = x => ($is(x, "object") || typeof x === "symbol" || typeof x === "bigint" ? throwLeftOut() : x);
+function callOnString(name, s, a, b) {
+  "use rare";
+  "use shared";
+  // prettier-ignore
+  switch (name) {
+    case "toString": case "valueOf": return s;
+    case "toUpperCase": return s.toUpperCase();
+    case "toLowerCase": return s.toLowerCase();
+    case "trim": return s.trim();
+    case "trimStart": return s.trimStart();
+    case "trimEnd": return s.trimEnd();
+    case "at": return s.at(a);
+    case "charAt": return s.charAt(a);
+    case "charCodeAt": return s.charCodeAt(a);
+    case "codePointAt": return s.codePointAt(a);
+    case "repeat": return s.repeat(a);
+    case "slice": return s.slice(a, b);
+    case "substring": return s.substring(a, b);
+    case "substr": return s.substr(a, b);
+    case "indexOf": return s.indexOf(a, b);
+    case "lastIndexOf": return s.lastIndexOf(a, b);
+    case "includes": return s.includes(a, b);
+    case "startsWith": return s.startsWith(a, b);
+    case "endsWith": return s.endsWith(a, b);
+    case "padStart": return s.padStart(a, b);
+    case "padEnd": return s.padEnd(a, b);
+    case "split": return s.split(a, b);
+    case "replace": return s.replace(a, b);
+    case "replaceAll": return s.replaceAll(a, b);
+  }
+  return throwLeftOut();
+}
+/** Local time would bring the engine into the executable. */
+function callOnDate(name, time) {
+  "use rare";
+  "use shared";
+  if (name === "getTime" || name === "valueOf") return time;
+  if (name === "toISOString" || name === "toUTCString") return textOfDate(time, name === "toISOString");
+  if (!name.startsWith("getUTC")) return throwLeftOut();
+  return time === time ? dateField(time, DATE_FIELDS.indexOf(name.slice(6))) : NaN;
+}
+function callOnNumber(name, x, a) {
+  "use rare";
+  "use shared";
+  // prettier-ignore
+  switch (name) {
+    case "valueOf": return x;
+    case "toString": return x.toString(a);
+    case "toFixed": return x.toFixed(a);
+    case "toPrecision": return x.toPrecision(a);
+    case "toExponential": return x.toExponential(a);
+  }
+  return throwLeftOut();
+}
 const constructInherited = function callee(x) {
   return callee.name === "Object" ? Object(x) : throwNoConstructor();
 };

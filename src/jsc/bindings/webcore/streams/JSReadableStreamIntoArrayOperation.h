@@ -54,6 +54,11 @@ public:
     JSC::JSArray* chunks() const { return uncheckedDowncast<JSC::JSArray>(fieldCell(Field::Chunks)); }
     JSC::JSPromise* result() const { return uncheckedDowncast<JSC::JSPromise>(fieldCell(Field::Result)); }
 
+    // Only the bytes matter, and they are a static body's, whose chunks are as short as the peer sends them.
+    bool m_joinsShortChunks { false };
+    // So many at the start stay as they are.
+    unsigned m_keptChunks { 0 };
+
 private:
     JSReadableStreamIntoArrayOperation(JSC::VM&, JSC::Structure*);
     void finishCreation(JSC::VM&, JSReadableStreamDefaultReader*, JSC::JSArray*, JSC::JSPromise*);

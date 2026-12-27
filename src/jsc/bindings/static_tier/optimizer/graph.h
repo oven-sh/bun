@@ -175,7 +175,15 @@ class Graph {
       break;
     default: operands(line), block->size++;
     }
+    if (line->op == Slot && block != labels[0] && !is_list(in)) return move_to_entry(line);
     block->lines.push(line);
+  }
+  // That follows the size of a slot. The back end finds out when such a one is in use.
+  static bool is_list(Reader slot) { return slot.word(), slot.has_more() && slot.number(); }
+  // The copies of a block share its slot. With one for each, the collector would keep what another copy has put in its own long ago.
+  void move_to_entry(Line* slot) {
+    List<Line*>& first = (slot->block = labels[0])->lines;
+    first.push(std::exchange(first.last(), slot));
   }
   void put_in_order() {
     // With how many of its successors each has left.
@@ -215,7 +223,7 @@ class Graph {
     for (int left = hints.number(); left--;) add_read(hints);
     for (int left = hints.number(); left--;) labels[hints.number()]->is_detour = true;
     for (int left = hints.number(); left--;)
-      for (int n = hints.number(), to = std::min(hints.number(), lines.size()); n < to; n++) lines[n]->block->is_dense = true;
+      for (int n = hints.number(), to = std::min(hints.number(), lines.size()); n < to; n++) lines[n]->block->is_dense |= lines[n]->op != Slot;
     for (bool is_head : {false, true})
       for (int left = hints.number(); left--;) {
         Block* b = labels[hints.number()];

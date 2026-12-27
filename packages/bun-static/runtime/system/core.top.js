@@ -69,7 +69,10 @@ $prelude.hooks.acceptClasses = (module, name, replaced) => {
     if (Object.isExtensible(C) && !Object.hasOwn(C, Symbol.hasInstance)) $standsFor(C, `${name}.${key}`);
   }
 };
-function $start() {
+/** Takes the last function of the library. */
+function $start(last) {
+  $prelude.hooks.lastFunction = last;
+  if ($hasEngineOptions()) $sys.expectPreloads();
   $startProcess();
   $firstEnv = process.env;
   $optional("./external");

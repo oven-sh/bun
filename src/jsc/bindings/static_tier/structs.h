@@ -15,11 +15,14 @@ static Vector relied_keys;
 static VectorOf<R> struct_shapes;
 // By the address of a constructor, plus 1 if that can get another prototype. It only lasts for so many instances, as they may come to need more room,
 // and until the next collection.
-alignas(64) static struct Mold { R target, root, proto; u16 room : 15, may_change : 1; u8 bin, left; } molds[512];
+struct __attribute__((may_alias)) Mold { R target, root, proto; u16 room : 15, may_change : 1; u8 bin, left; };
+// src/parts/cells.ts has their layout and their hash.
+static_assert(sizeof(Mold) == sizeof *state.molds && offsetof(Mold, bin) == 14);
+INLINE std::span<Mold, 512> all_molds(void) { return std::span<Mold, 512>((Mold*)state.molds, 512); }
 constexpr u32 MOLD_USES = 32;
-INLINE Mold& mold_of(V target) { return molds[(u32)target * 0x9e3779b1 >> 23]; }
+INLINE Mold& mold_of(V target) { return all_molds()[(u32)target * 0x9e3779b1 >> 23]; }
 static void forget_molds(void) {
-  for (Mold& mold : molds) if (mold.target) mold = {};
+  for (Mold& mold : all_molds()) if (mold.target) mold = {};
   forget_descents();
 }
 // Only for a recording: a prototype has changed since the first instance.
@@ -33,6 +36,17 @@ static B may_have_shape(const Body* b, const Shape* s) {
   if (!s->declared || s->flags & (UNIQUE | DECLARED)) return true;
   if (is_of_struct(s) ? b->proto != structs[s->declared].proto || !structs[s->declared].root : b->proto != REALM->object) return false;
   return !has_slots_inside(s) || (b->slots == P_R((P)(b + 1)) && b->room >> 1 >= structs[s->declared].room);
+}
+// An instance that outgrows its room still has it, besides slots that are half as large again. So that much room is the smaller waste, even for a
+// large class. Beyond MAX_EXPECTED, each such instance adds one slot, and takes it back if it outgrows those slots too.
+static u32 expected_after(const Shape* above, u32 outgrown) {
+  // A shape could count two more, but those would take a cell that is a quarter larger.
+  constexpr u32 MAX_LEARNED = (1024 - 20) / 8;
+  u32 room = above->declared >= FIRST_STRUCT && above->declared < NO_STRUCT ? structs[above->declared].room : 0, expected = above->expected;
+  B is_first_time = outgrown <= std::max(room, expected);
+  if (!is_first_time && room && expected > MAX_EXPECTED) return expected - 1;
+  u32 most = is_first_time ? std::clamp(room * 3 / 2, MAX_EXPECTED, MAX_LEARNED) : MAX_EXPECTED;
+  return std::max(expected, std::min(outgrown + 1, most));
 }
 
 // Without making an index, which would write to a page of the build.
@@ -184,6 +198,7 @@ OUTLINE void changes_above_struct(Body* b, Key key) {
     return false;
   };
   if (++changes > 4096) key = 0;
+  if (copied_methods) key ? forget_key(SHAPE(b), key) : forget_keys(SHAPE(b));
   std::bitset<MAX_STRUCTS> revoked;
   for (u32 n = FIRST_STRUCT; (!key || parts.lane) && n < struct_count; n++) if (inherits(n)) (key ? late_structs : revoked).set(n);
   for (u32 *pair = relied_keys.items, *end = pair + relied_keys.length; pair < end; pair += 2) {

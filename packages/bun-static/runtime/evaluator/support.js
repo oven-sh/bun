@@ -163,9 +163,9 @@ function generatorFor(frame, f, anything) {
   return newGenerator(frame, f.prototype);
 }
 const stepOfDelegate = (iterator, method, mode, sent) => delegateStep(iterator, method, mode, sent);
-const asyncIteratorOf = iterable => iterateAsync(iterable);
-const followsContext = iterable => (__inParts || __mentions.entersContext) && stepsDirectly(iterable);
-const checkedStep = step => iteratorResult(step);
+// In parts, these two have shortcuts.
+const asyncIteratorOf = __inParts ? iterateAsync : iterable => iterateAsync(iterable);
+const checkedStep = __inParts ? iteratorResult : step => iteratorResult(step);
 function asyncGeneratorFor(frame, f) {
   const generator = newAsyncGenerator(f.prototype);
   generator.$$frame = frame;
@@ -176,12 +176,11 @@ const answerWithItem = (generator, value) => generator.$$yield(value);
 const answerWithResult = (generator, value) => generator.$$finish(value);
 const answerWithError = (generator, error) => generator.$$fail(error);
 function requestedMode(generator) {
-  if (__inParts) return generator.$$mode;
   // A loop may have offered its job to this generator, and no other may take that.
-  takeStep();
-  return generator.$$oldest().mode;
+  if (!__inParts) takeStep();
+  return generator.$$mode;
 }
-const requestedValue = generator => (__inParts ? generator.$$given : generator.$$oldest().value);
+const requestedValue = generator => generator.$$given;
 
 const TYPEOF_NAMES = ["undefined", "boolean", "number", "string", "symbol", "bigint", "function", "object"];
 /** As a Frame of static_tier/frames.h has it. */

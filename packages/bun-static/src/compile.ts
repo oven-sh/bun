@@ -19,7 +19,7 @@ import {
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { OPTIONS } from "../runtime/system/options.build";
 import { adopt, EMBEDDED, flatten, syncsExports, withNamespaces, workerName, type Bundle } from "./bundle";
-import { GIVEN_FLAGS } from "./bunfig";
+import { GIVEN_FLAGS, PAGE_DEFINES } from "./bunfig";
 import { asksForThread, caveatsOfListings } from "./computed";
 import { hasMuchDynamicCode, mostlyComputes, Trips } from "./computes";
 import { product } from "./dist";
@@ -65,7 +65,15 @@ import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
 import { addSegments, bindAtOnce, keepVersions } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
-import { forgetSnapshots, NeedsRunTime, SHARES_HASHES, SMALL_SOURCE, Snapshot, type Changes } from "./snapshot";
+import {
+  forgetSnapshots,
+  NeedsRunTime,
+  SHARES_HASHES,
+  SMALL_SOURCE,
+  Snapshot,
+  TooSparse,
+  type Changes,
+} from "./snapshot";
 import { EMPTY, type Instr } from "./ssa";
 import { restore } from "./stored";
 import { systemLibrary, withSystemLibrary, type SystemLibrary } from "./system";
@@ -162,7 +170,13 @@ function planClosed(
   flat: string,
   signatures: string,
   options: CompileOptions,
-  learned: { sharesHashes?: boolean; sharesCopies?: boolean; leavesBytes?: boolean } = {},
+  learned: {
+    sharesHashes?: boolean;
+    sharesCopies?: boolean;
+    leavesBytes?: boolean;
+    makesReaders?: boolean;
+    avoidsHoles?: boolean;
+  } = {},
 ): Plan {
   const { sharesHashes = false, sharesCopies = false, leavesBytes = false } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
@@ -174,9 +188,12 @@ function planClosed(
     assumeEnv: !!options.assumeEnv,
     signatures,
     mixed: !options.strict,
+    inlinesFiles: !!options.inlinesFiles,
     origins: options.origins,
     sharesHashes,
     leavesBytes,
+    makesReaders: learned.makesReaders,
+    avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
   });
   const inference = Object.assign(new Inference(snapshot), { sharesCopies });
@@ -184,18 +201,22 @@ function planClosed(
   try {
     plan = planOf(inference, options);
   } catch (error) {
+    if (error instanceof TooSparse && !learned.avoidsHoles) return retry({ avoidsHoles: true });
+    if (snapshot.lateFunctions) return retry({ makesReaders: true });
     if (sharesCopies || !inference.hasTooManyCopies) throw error;
     return retry({ sharesCopies: true });
   }
   if (!sharesHashes && exposesHash(plan)) return retry({ sharesHashes: true });
   if (options.strict) return plan;
   plan.errors = obstacles(plan);
-  if (plan.errors.length) return leavesBytes ? retry({ leavesBytes: false }) : plan;
+  if (plan.errors.length && leavesBytes) return retry({ leavesBytes: false });
+  if (plan.errors.length) return snapshot.lateFunctions ? retry({ makesReaders: true }) : plan;
   return !("leavesBytes" in learned) && onlyPassesFiles(plan) ? retry({ leavesBytes: true }) : plan;
 }
 const openOptions = (flat: string, options: CompileOptions) => ({
   mixed: true,
   open: true,
+  inlinesFiles: !!options.inlinesFiles,
   origins: options.origins,
   sharesHashes: SHARES_HASHES.test(flat),
   script: EMBEDDED + options.script,
@@ -291,12 +312,14 @@ function planOpen(
   options: CompileOptions,
   runsNothing = false,
   changed?: Changes,
+  avoidsHoles = false,
 ): Plan {
   try {
     const snapshot = Snapshot.withMadeFunctions(flat, {
       assumeEnv: !!options.assumeEnv,
       signatures,
       runsNothing,
+      avoidsHoles,
       ...openOptions(flat, options),
     });
     moveByRule(snapshot, namesForEngine(signatures));
@@ -306,9 +329,11 @@ function planOpen(
       if (!moveToEngine(plan)) return plan;
     }
   } catch (error) {
+    if (error instanceof TooSparse && !avoidsHoles)
+      return planOpen(flat, signatures, options, runsNothing, changed, true);
     // A long chain of build-time objects overflows the stack.
     if (runsNothing || !(error instanceof NeedsRunTime || error instanceof RangeError)) throw error;
-    return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed);
+    return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed, avoidsHoles);
   }
 }
 /** Otherwise the memory of what has been tried in vain would add to that of what comes next. */
@@ -663,6 +688,8 @@ export function compileWithRuntime(args: string[], cwd?: string, isChecked = fal
   const kept = {
     BUN_STATIC_KEEPS_RUNTIME: "1",
     BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
+    // See page_bundles.rs.
+    BUN_STATIC_PAGE_DEFINES: Object.entries(PAGE_DEFINES).flat().join("\x1f"),
   };
   return runBun(["compile", ...flags, ...args], undefined, cwd, TARGET, kept);
 }
@@ -1009,7 +1036,7 @@ export async function makeExecutable(entry: string, given: CompileOptions, makeI
         { ...given, verify: given.verify || !!given.record },
       );
       result.summary = slow.map(name => `${name} ${OUT_OF_TIME}\n`).join("") + result.summary;
-      if (!given.without?.includes("caution")) result.caveats.push(...caveats);
+      result.caveats.push(...caveats);
       progress("evaluated the declarations");
     }
     if (result.origins) result.caveats.push(...caveatsOfHeap(result.origins.map));

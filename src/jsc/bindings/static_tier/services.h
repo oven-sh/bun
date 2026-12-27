@@ -10,8 +10,8 @@ INLINE Natives::Value& native_argument(u64 n) { return native_state().given[n % 
 static void native_number(u64 n, f64 x) { native_argument(n) = x; }
 static void native_text(u64 n, P s) { native_argument(n) = text_of(s); }
 static void native_bytes(u64 n, P bytes) { native_argument(n) = Natives::Buffer(std::span((const u8*)BYTES_OF(bytes), LEN(bytes))); }
-// Returns how many results there are. Undefined is none. The arguments at two positions may be the program's own bytes.
-static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
+// Returns how many results there are. Undefined is none.
+INLINE i64 native_call_with(u64 number, u64 count, auto lend) {
   Natives::Argument given[Natives::maxArguments];
   RELEASE_ASSERT(count <= std::size(given));
   for (u64 n = 0; n < count; n++) {
@@ -20,7 +20,7 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
     if (auto* x = std::get_if<String>(held)) given[n].text = *x;
     if (auto* x = std::get_if<Natives::Buffer>(held)) given[n].bytes = x->mutableSpan();
   }
-  if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
+  lend(given);
   Natives::Value result = Natives::call(number, { given, count });
   for (u64 n = 0; n < count; n++) native_argument(n) = {};
   auto& results = native_state().results;
@@ -28,6 +28,16 @@ static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second,
   if (auto* list = std::get_if<Natives::List>(&result.held)) results = std::move(*list);
   else if (result.held.index()) results.push_back(std::move(result));
   return std::min<u64>(results.size(), MAX_LENGTH);
+}
+// The arguments at two positions may be the program's own bytes.
+static i64 native_call_on(u64 number, u64 count, u64 first, P input, u64 second, P output) {
+  return native_call_with(number, count, [&](Natives::Argument* given) {
+    if (first < count && second < count) given[first].bytes = { (u8*)BYTES_OF(input), LEN(input) }, given[second].bytes = { (u8*)BYTES_OF(output), LEN(output) };
+  });
+}
+// Or one may be its own text.
+static i64 native_call_on_text(u64 number, u64 count, u64 at, P s) {
+  return native_call_with(number, count, [&](Natives::Argument* given) { given[at % Natives::maxArguments].text = view_of(s); });
 }
 static i64 native_call(u64 number, u64 count) { return native_call_on(number, count, -1, 0, -1, 0); }
 template<typename T> INLINE T* native_result(u64 n) { return n < native_state().results.size() ? std::get_if<T>(&native_state().results[n].held) : nullptr; }
@@ -39,8 +49,31 @@ static f64 native_take_number(u64 n) {
   return native_result_bytes(n) ? (f64)native_result_bytes(n)->size() : NAN;
 }
 static P native_take_text(u64 n) { return native_result<String>(n) ? take_text(*native_result<String>(n)) : 0; }
+// These take the first result, which may be a room. The text is null if it is bytes, or if there is no memory to decode it.
+static B native_has_room(void) { return native_result<Natives::Block>(0) && native_result<Natives::Block>(0)->kind == Natives::Block::Room; }
+static void native_take_room(P to) {
+  RELEASE_ASSERT(native_has_room() && !LEN(to));
+  auto& room = *native_result<Natives::Block>(0);
+  bytes_free(to), set_bytes(to, room.size, take_room(room), OWNS_BYTES), native_state().results[0] = {};
+}
+static P native_take_content(void) {
+  auto* room = native_result<Natives::Block>(0);
+  if (!room || room->kind < Natives::Block::ASCII) return native_take_text(0);
+  P s = room->kind == Natives::Block::ASCII ? take_room(*room) : sys_filled_text(take_room(*room), true);
+  return native_state().results[0] = -1, s;
+}
+// For sys_status_field.
+static void native_take_status(void) {
+  struct statx s {};
+  if (auto x = native_result_bytes(0); x && x->size() == sizeof s) memcpy(&s, x->data(), sizeof s);
+  keep_status(s);
+}
 static void native_take_bytes(u64 n, P to) {
-  if (auto x = native_result_bytes(n)) std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to)), native_state().results[n] = Natives::Buffer();
+  auto x = native_result_bytes(n);
+  if (!x) return;
+  if (LEN(to) >= x->size() && has_own_bytes(native_state().results[n])) hand_over(BYTES_OF(to), (P)x->data(), x->size());
+  else std::ranges::copy(x->first(std::min<u64>(x->size(), LEN(to))), BYTES_OF(to));
+  native_state().results[n] = Natives::Buffer();
 }
 
 // As Buffer.prototype.write, with a BufferEncodingType.
@@ -93,7 +126,7 @@ static B put_quietly(JSValue x) {
 #define EACH_VIEW X(Int8, i8) X(Uint8, u8) X(Int16, i16) X(Uint16, u16) X(Int32, i32) X(Uint32, u32) X(Float32, f32) X(Float64, f64)
 static B host_read_element(u64 id, u64 n) {
   JSObject* o = BRIDGE.hosts[id].get();
-  if (o && JSC::isJSArray(o)) return n < MAX_LENGTH && o->canGetIndexQuickly(n) && put_quietly(o->getIndexQuickly(n));
+  if (o && (JSC::isJSArray(o) || o->type() == JSC::FinalObjectType)) return n < MAX_LENGTH && o->canGetIndexQuickly(n) && put_quietly(o->getIndexQuickly(n));
   auto* view = view_at(id);
   switch (view && n < view->length() ? view->type() : JSC::ObjectType) {
 #define X(name, type) case JSC::name##ArrayType: return put_quietly(JSC::jsNumber(purify(((type*)view->vector())[n])));
@@ -135,7 +168,7 @@ static i64 host_method(u64 id, P key) {
   JSValue x = member.above ? known_member(o, member, key) : JSValue();
   if (!x || !x.isCell() || x.asCell()->type() != JSC::JSFunctionType) return 0;
   if (member.id >= BRIDGE.hosts.size() || BRIDGE.hosts[member.id].object != x.asCell()) member.id = std::max(BRIDGE.hosts.id_of(JSC::asObject(x)), 0);
-  return member.id;
+  return BRIDGE.hosts.use(member.id);
 }
 static B host_write_element(u64 id, u64 n, f64 x) {
   auto* view = real_view_at(id);
@@ -167,7 +200,7 @@ static i64 host_origin(u64 id) {
 }
 extern "C" uint16_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStream);
 static i64 host_poll_stream(u64 id) { return BRIDGE.hosts[id] ? WebStream__pollForStaticTier(JSValue::encode(BRIDGE.hosts[id].get())) : 0; }
-static B host_runs_code(void) { return is_connected() && BRIDGE.runs_code; }
+static B host_runs_code(void) { return is_connected() && BRIDGE.may_tie; }
 // Whether the engine's code has surely not made a global variable of this name. It has to have been sent once.
 static B host_lacks_global(P key) {
   auto* known = is_connected() && (u64)key < HEAP && LEN(key) && !isASCIIDigit(str_code(key, 0)) ? BRIDGE.constants.get(P_R(key)) : nullptr;
@@ -186,11 +219,15 @@ INLINE JSC::JSArrayBufferView* plain_bytes(u64 id) {
   auto* view = o && o->type() == JSC::Uint8ArrayType ? uncheckedDowncast<JSC::JSArrayBufferView>(o) : nullptr;
   return view && !view->isResizableOrGrowableShared() && view->lengthRaw() < INT32_MAX ? view : nullptr;
 }
-static i64 host_byte_count(u64 id) { return plain_bytes(id) ? plain_bytes(id)->lengthRaw() : -1l; }
-static i64 host_byte(u64 id, u64 n) { return plain_bytes(id) && n < plain_bytes(id)->lengthRaw() ? ((u8*)plain_bytes(id)->vector())[n] : -1; }
+static i64 host_byte_count(u64 id) { return BRIDGE.hosts[id].is_parked() ? BRIDGE.hosts[id].length() : plain_bytes(id) ? plain_bytes(id)->lengthRaw() : -1l; }
+static i64 host_byte(u64 id, u64 n) {
+  if (auto& slot = BRIDGE.hosts[id]; slot.is_parked()) return n < slot.length() ? ((u8*)slot.bytes())[n] : -1;
+  return plain_bytes(id) && n < plain_bytes(id)->lengthRaw() ? ((u8*)plain_bytes(id)->vector())[n] : -1;
+}
 
 // Of such bytes or of an array, or -1.
 static i64 host_length(u64 id) {
+  if (BRIDGE.hosts[id].is_parked()) return BRIDGE.hosts[id].length();
   JSObject* o = BRIDGE.hosts[id].get();
   u64 length = o && JSC::isJSArray(o) ? uncheckedDowncast<JSC::JSArray>(o)->length() : host_byte_count(id);
   return length <= MAX_LENGTH ? length : -1l;

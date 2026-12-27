@@ -156,9 +156,21 @@ static List startupOptions()
         words.push_back(decode(word));
     return words;
 }
+
+extern "C" void Bun__StaticTier__expectPreloads();
+// The program promises to ask the engine about preloads before any of its own code runs.
+static void expectPreloads()
+{
+    Bun__StaticTier__expectPreloads();
+}
 static String invokedName() { return decode(program_invocation_name); }
 static String errnoDescription(int number) { return decode(strerror(number)); }
-static int changeDirectory(std::string path) { return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0); }
+static int changeDirectory(std::string path)
+{
+    if (Argument call[] = { { 0, "chdir"_s, {} }, { 0, "."_s, {} }, {} }; Loop::readsMayWait())
+        Loop::finishReadsBefore(call);
+    return chdir(path.c_str()) ? -errno : (noteDirectory(), isDirectoryUnread = true, 0);
+}
 static int swapUmask(int mask) { return umask(mask); }
 static int swapPriority(int pid, bool changes, int priority)
 {
@@ -558,17 +570,30 @@ static void removeKeptListener(int index)
     if (emitter.eventListenerMap().remove(event, *listener))
         emitter.onDidChangeListener(emitter, event, false);
 }
+// Static code emits "exit", so the engine must not.
+static void noteExiting()
+{
+    // The engine may allocate, which it cannot do on the program's stack.
+    onThreadStack([] {
+        auto* process = defaultGlobalObject()->processObject();
+        auto& vm = process->vm();
+        process->m_isExiting = true;
+        process->putDirect(vm, JSC::Identifier::fromString(vm, "_exiting"_s), JSC::jsBoolean(true));
+    });
+}
+extern "C" void Bun__setIsHandlingUncaughtException(void*, bool);
+static void noteHandling(bool isHandling) { Bun__setIsHandlingUncaughtException(defaultGlobalObject()->bunVM(), isHandling); }
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
+    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(expectPreloads), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
         STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),
         STATIC_NATIVE(openTerminal), STATIC_NATIVE(resizeTerminal), STATIC_NATIVE(terminalFlags),
         STATIC_NATIVE(terminalSize), STATIC_NATIVE(terminalStateSize), STATIC_NATIVE(setTerminalMode), STATIC_NATIVE(sleepFor), STATIC_NATIVE(findProgram),
         STATIC_NATIVE(inputFileOf), STATIC_NATIVE(startChild), STATIC_NATIVE(childDescriptor), STATIC_NATIVE(reapChild), STATIC_NATIVE(awaitChild), STATIC_NATIVE(listenerChanges), STATIC_NATIVE(addQuietly),
-        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener) };
+        STATIC_NATIVE(keepLastListeners), STATIC_NATIVE(removeKeptListener), STATIC_NATIVE(noteExiting), STATIC_NATIVE(noteHandling) };
     return natives;
 }
 

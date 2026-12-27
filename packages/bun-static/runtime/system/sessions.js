@@ -24,6 +24,8 @@ const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
 const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
+/** Whole frames, and a multiple of 32 bytes, since other offsets are slow to copy from. */
+const MAX_PIECE = 16 * MAX_DATA;
 
 const clamped = x => Math.min(Math.max(Math.trunc(x) || 0, 0), 2 ** 32 - 1);
 const latin1 = text => Buffer.from(text, "latin1");
@@ -101,6 +103,8 @@ class H2FrameParser {
   #handle;
   #hasHandleClosed = false;
   #isFull = false;
+  /** Whether data has been queued since the socket was last found to be full. */
+  #hasUntried = false;
   /** Output that the transport has refused. */
   #refused = [];
   #refusedSize = 0;
@@ -201,16 +205,22 @@ class H2FrameParser {
   }
   onDrain(errno) {
     if (errno) return this.#reject();
-    this.#isFull = false;
+    this.#isFull = this.#hasUntried = false;
     this.#fromSocket(() => this.#flushAll());
   }
   onClose() {
     (this.#leave(), (this.#hasHandleClosed = true));
   }
   #reject() {
-    const handle = this.#handle;
-    if (!this.#hasRejectedSend) $prelude.soon(() => handle === this.#handle && handle.close());
+    if (this.#hasRejectedSend) return;
     this.#hasRejectedSend = true;
+    const [handle, readsOn] = [this.#handle, !this.#isServer || !this.#reads];
+    $prelude.soon(() => {
+      // A peer that refuses the rest of a request may have said why. TLS has already waited for that.
+      const channel = readsOn && handle === this.#handle && handle.channel;
+      if (channel instanceof require("./channels").Channel) channel.readWaiting();
+      if (handle === this.#handle) handle.close();
+    });
   }
   hasRejectedSend() {
     return this.#hasRejectedSend;
@@ -242,8 +252,21 @@ class H2FrameParser {
   #afterJobs() {
     this.#willFlush = false;
     if (this.#hasCompressionError) (this.#fail(COMPRESSION_ERROR), (this.#hasCompressionError = false));
+    if (this.#hasUntried) this.#catchUp();
     // The jobs of each callback run there, and its frames still go out together.
     if (!this.#isSendingQueues || !this.#isDirect) this.#flushAll();
+  }
+  /** One read may bring many requests. Their answers would pile up until the next turn, however fast the peer is. */
+  #catchUp() {
+    this.#hasUntried = false;
+    if (!this.#isDirect || this.#isWriting || this.#handle.isWriting) return;
+    // So onDrain only takes note.
+    this.#isWriting = true;
+    try {
+      if (require("./channels").has(this.#handle.channel, "catchUp")) this.#handle.channel.catchUp();
+    } finally {
+      this.#isWriting = false;
+    }
   }
   #flushAll() {
     if (this.flush()) this.#send();
@@ -351,10 +374,13 @@ class H2FrameParser {
     let frame = queue.at(-1);
     if (!frame && from === bytes.length) this.#needNoWindow.add(stream);
     this.#queuedSize += bytes.length - from;
+    if (this.#isFull && this.#isDirect) ((this.#hasUntried = true), this.#flushSoon());
     const { Backlog, isCrowded } = require("./backlogs");
     const isOutside = from < bytes.length && isCrowded(bytes);
     if (isOutside) (stream.backlog ??= new Backlog()).add(bytes, from);
-    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from);
+    // A single copy is quicker, but stays whole until its last frame has gone.
+    const most = bytes.length > MAX_PIECE && !$sys.hasMuchMemory() ? MAX_PIECE : 0;
+    let [pieces, at] = isOutside ? [[bytes], from] : require("./copies").copiesOf(bytes, from, most);
     for (const piece of pieces) {
       do {
         if (!frame || (frame.size === MAX_DATA && at < piece.length))

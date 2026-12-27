@@ -40,7 +40,7 @@ template<typename Unit> INLINE Chunk saturated(const Unit* at) {
 // JSON strings
 
 // For each set of escaped characters among eight, where each byte of the result comes from. 8 stands for a backslash.
-static constexpr auto expansions = [] {
+alignas(16) static constexpr auto expansions = [] {
   std::array<std::array<u8, 16>, 256> all {};
   for (u32 bits = 0; bits < 256; bits++)
     for (u32 n = 0, at = 0; n < 8; all[bits][at++] = n++) if (bits >> n & 1) all[bits][at++] = 8;

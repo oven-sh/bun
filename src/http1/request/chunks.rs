@@ -1,5 +1,5 @@
 use super::head::{split_run, stray_cr_in_trailers};
-use super::{Body, RequestError, RequestParser};
+use super::{Body, MAX_EXTENSION_LEN, RequestError, RequestParser};
 use crate::byte_sets::ABOVE_SPACE;
 
 impl RequestParser {
@@ -62,6 +62,34 @@ impl RequestParser {
             }
         }
         None
+    }
+
+    /// The data of the next chunks, while they are complete and valid and have 1 to 31 bytes.
+    /// Anything else is left to `next_chunk`, so the parser is between two chunks before and after.
+    #[cold]
+    pub(super) fn take_tiny_chunks(&mut self, input: &mut &[u8]) -> Vec<u8> {
+        let mut joined = Vec::new();
+        if self.body != Body::ChunkSize || self.has_size_digit {
+            return joined;
+        }
+        loop {
+            let mut rest = self.read_size_line(input);
+            if self.body != Body::ChunkData
+                || !(1..32).contains(&(self.remaining - 2))
+                || self.extension_len > MAX_EXTENSION_LEN
+            {
+                break;
+            }
+            let data = self.read_data(&mut rest);
+            if self.body != Body::ChunkSize {
+                break;
+            }
+            joined.extend_from_slice(data);
+            *input = rest;
+        }
+        self.start_chunk();
+        self.extension_len = 0;
+        joined
     }
 
     fn read_size_line<'a>(&mut self, mut input: &'a [u8]) -> &'a [u8] {

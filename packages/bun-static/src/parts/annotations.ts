@@ -107,7 +107,8 @@ export function useAnnotations(given?: Annotations) {
     for (const { key } of struct.fields) structsByKey.getOrInsert(key, []).push(struct);
 }
 export const headerOf = ({ number, isBodiless }: Struct) =>
-  TAG.object | (isBodiless ? RUNTIME.IS_BODILESS : 0) | (number << RUNTIME.STRUCT_SHIFT);
+  TAG.object | (isBodiless ? RUNTIME.IS_BODILESS : 0) | ((number + RUNTIME.STRUCT_BIAS) << RUNTIME.STRUCT_SHIFT);
+export const typeOfHeader = (header: number) => header - (RUNTIME.STRUCT_BIAS << RUNTIME.STRUCT_SHIFT);
 const startOf = ({ isBodiless }: Struct) => (isBodiless ? 8 : 20);
 /** What is in the object itself. */
 export const placesOf = ({ rare, fields }: Struct) => (rare ? [rare, ...fields.filter(f => !f.isRare)] : fields);

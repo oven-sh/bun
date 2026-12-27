@@ -1,0 +1,69 @@
+// One joint collection frees what a model says is unreachable, and nothing else. See static_tier/joint.h.
+import { describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { judge } from "./joint/judge.mjs";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over both heaps, --without %s", without => {
+  test.each(["builtins", "script", "realm"])(
+    "%s",
+    async name => {
+      using directory = tempDir("bun-static-joint", {});
+      async function run(cmd: string[], env = {}) {
+        await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+        return stdout;
+      }
+      const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint", name + ".mjs")];
+      await run([bunExe(), cli, source, "-o", "main", "--check", "--without", without]);
+      for (const seed of ["0", "2", "3"]) {
+        const result = judge(
+          await run(["./main", seed, "100"], { BUN_STATIC_LIST_MARKED: "1", BUN_STATIC_STRESS: seed }),
+        );
+        expect(result).toMatchObject({ censuses: 100, lost: 0 });
+        // The stacks are scanned conservatively.
+        expect(result.exact).toBeGreaterThan(90);
+        expect(result.lasting).toBeLessThan(5);
+      }
+      // The engine then makes a full collection of what was meant to be young.
+      const env = { BUN_STATIC_LIST_MARKED: "1", BUN_STATIC_STRESS: "2", BUN_JSC_useGenerationalGC: "0" };
+      expect(judge(await run(["./main", "4", "100"], env))).toMatchObject({ censuses: 100, lost: 0 });
+    },
+    600_000,
+  );
+
+  test("rings through pending promises", async () => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/promises.mjs")];
+    const built = await run([bunExe(), cli, source, "-o", "main", "--check", "--without", without]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (const seed of ["0", "2", "3"]) {
+      const result = await run(["./main", seed], { BUN_STATIC_STRESS: seed });
+      expect(result).toEqual({ stdout: "freed\n100\n", stderr: "", exitCode: 0 });
+    }
+  }, 600_000);
+});
+
+test.skipIf(!hasTier || isASAN)(
+  "a chain is followed right after a heap snapshot",
+  async () => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(...cmd: string[]) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/snapshot.mjs")];
+    expect(await run(bunExe(), cli, source, "-o", "main", "--without", "inference")).toMatchObject({ exitCode: 0 });
+    for (let n = 0; n < 5; n++) expect(await run("./main")).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+  },
+  600_000,
+);

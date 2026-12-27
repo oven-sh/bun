@@ -17,10 +17,14 @@
  * - loading(name) comes before the program gets a module.
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
+ * - urgeArrivals() tells that a timeout is due. It returns whether events wait for their tasks, and no other descriptor needs a poll.
+ * - hasLeftOutAfter(time) tells whether an event has been left for later, since it came after timeouts were due by that time.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - takePosts() comes before the loop ends, for the calls that other threads have asked for.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
+ * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
+ * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
@@ -58,6 +62,7 @@ function supply(path, key) {
   const [d, flags] = [SYSTEM_HOOKS.supply(path), $c_dyn_flags(o, key) & (UNLISTED | PERMANENT)];
   $hasOwn(d, "get") ? $c_dyn_put_accessor(o, key, d.get, d.set, flags) : $c_dyn_put(o, key, d.value, flags);
   if ($hasOwn(d, "value") && $is(d.value, "object")) $c_dyn_note_module(objectOnly(d.value));
+  if (hasOtherCode) (resumePairs(path), pairVersion(path));
   return o;
 }
 function settleMember(o, key) {
@@ -75,11 +80,204 @@ function knownModule(name) {
   const module = objectOnly(SYSTEM_HOOKS.supply(id).value);
   keepExports(module);
   $c_dyn_note_module(module);
-  return (LOADED_MODULES[id] = module);
+  [LOADED_MODULES[id], FIRST_EXPORTS[id]] = [module, module.$$imports];
+  if (hasOtherCode) resumePairs(id);
+  return module;
 }
 const ownModule = name => knownModule(name);
 const namesOfOwnModules = () =>
   [...Object.keys(SYSTEM_MODULES), ...Object.keys(MODULES)].map(name => ` ${name} node:${name}`).join("");
+const FIRST_EXPORTS = Object.create(null);
+let hasOtherCode = false;
+/**
+ * The pairs whose objects the library has yet to make, by what they wait for: the id of a module, the path of a member,
+ * or the key of a lazy member of a module. Each has the one before.
+ */
+const WAITING_PAIRS = Object.create(null);
+function pairModule(name, path, id, standIn) {
+  "use shared";
+  "use rare";
+  hasOtherCode = true;
+  // These keep their state in their members.
+  if (["node:cluster", "node:domain", "node:module"].includes(name)) return;
+  startPair($any({ __proto__: null, name, path, id, standIn, first: $create(null), told: $create(null) }), false);
+}
+/** What has just been made has no changes yet, and may be about to get one of the engine's. */
+function resumePairs(id) {
+  "use shared";
+  "use rare";
+  let pair = WAITING_PAIRS[id];
+  if (pair) WAITING_PAIRS[id] = undefined;
+  for (let next; pair; pair = next) ((next = pair.earlier), startPair(pair, true));
+}
+/** The library's object for a pair. That is not made for it, unless it takes the getter of a module to tell. */
+function versionOfPair(pair) {
+  const [name, [key, inner]] = [textOnly(pair.name), textOnly(pair.path).split(".")];
+  const waitFor = id => void ((pair.earlier = WAITING_PAIRS[id]), (WAITING_PAIRS[id] = pair));
+  const [id, parent] = [SYSTEM_MODULES[name], SYSTEM_MODULES[name.split("/")[0]]];
+  const path = name === "globalThis" ? key : `${name.replace("node:process", "process")}.${key}`;
+  let o;
+  if (id !== undefined) {
+    if (!LOADED_MODULES[id] && !LOADED_MODULES[parent]) {
+      // The program may come to it through the other one.
+      if (parent !== undefined && parent !== id)
+        WAITING_PAIRS[parent] = { __proto__: null, ...pair, earlier: WAITING_PAIRS[parent] };
+      return waitFor(id);
+    }
+    const module = objectOnly(knownModule(name));
+    if (!key) return ((pair.first = FIRST_EXPORTS[id]), module);
+    if ($c_dyn_flags(module, key) >= ACCESSOR && $c_dyn_own(module, key)[0]?.$$makesMember) return waitFor(key);
+    o = FIRST_EXPORTS[id][key] ?? module[key];
+  } else if (SUPPLIED[path]) {
+    if (suppliedPath(objectOnly(SUPPLIED[path]), key) !== undefined) return waitFor(path);
+    o = SYSTEM_HOOKS.supply(path).value;
+  } else if (path === "crypto.subtle" && SUPPLIED["Crypto.prototype.subtle"]) {
+    // The program has several ways to it, and it is small.
+    o = SYSTEM_HOOKS.supply("node:crypto.subtle").value;
+  } else if (key && $is(pair.standIn, "object") && !isExotic(pair.standIn))
+    o = heldMember(objectOnly(pair.standIn), key)?.value;
+  return !isOfLibrary(o) ? undefined : inner ? o[inner] : o;
+}
+const isOfLibrary = o => $is(o, "object") && !isExotic(o) && !isOfProgram(o);
+function startPair(pair, isNew) {
+  "use shared";
+  "use rare";
+  try {
+    const o = versionOfPair(pair);
+    if (!isOfLibrary(o) || isBuiltin(o) || isOnlySealed(o)) return;
+    if ($hasOwn(o, "$$twinAt") || $hasOwn(o, "$$pair") || $hasOwn(o, "$$interface")) return;
+    if (!isWatched(o)) ((o.$$twinIn = ""), $c_dyn_watch(objectOnly(o)));
+    o.$$pair = pair;
+    if (!isNew) tellOfMembers(objectOnly(o), pair);
+  } catch {
+    // A getter has thrown, perhaps because its module is still loading.
+    [pair.earlier, WAITING_PAIRS[SYSTEM_MODULES[pair.name]]] = [WAITING_PAIRS[SYSTEM_MODULES[pair.name]], pair];
+  }
+}
+/** Nothing tells when the engine makes a member of a global. So it makes those of which the library has a version. */
+function pairVersions() {
+  "use shared";
+  "use rare";
+  hasOtherCode = true;
+  for (const path in SUPPLIED) pairVersion(path);
+}
+function pairVersion(path) {
+  "use shared";
+  "use rare";
+  const steps = textOnly(path).split(".");
+  const [key, holder] = [textOnly(steps[steps.length - 1]), objectOnly(SUPPLIED[path])];
+  if (suppliedPath(holder, key) !== undefined || $c_dyn_flags(holder, key) < 0) return;
+  if (steps.length > 2 || path.includes(":")) return;
+  // The tiers have one of each of these, or it is no member until there is a parent.
+  const name = key.startsWith("_") ? key.slice(1) : key;
+  if (name.startsWith("std") || " env argv channel moduleLoadList preload_modules ".includes(` ${name} `)) return;
+  try {
+    const o = SYSTEM_HOOKS.supply(path).value;
+    if (
+      !isOfLibrary(o) ||
+      (typeof o === "function" && !isCapitalized(key) && !$c_dyn_keys(objectOnly(o), WITH_NAMES).length)
+    )
+      return;
+    const isInterface = typeof o === "function" && $is(o.prototype, "object") && $hasOwn(o.prototype, "$$interface");
+    engine("followVersion", steps.length > 1 ? steps[0] : "globalThis", holder, key, isInterface);
+  } catch {
+    // The stack is full.
+  }
+}
+/** Of what the program has done before there was a pair. */
+function tellOfMembers(o, pair) {
+  const listed = pair.path ? textOnly(engine("listOfMembers", pair.id)) : "";
+  for (const key of $c_dyn_keys(o, WITH_UNLISTED | WITH_NAMES | WITH_SYMBOLS)) {
+    const d = heldMember(o, key);
+    const isPlain = hasValue(d) && Object(d.value) !== d.value && typeof d.value !== "symbol";
+    const line = isPlain ? `${typeof d.value} ${d.value}\n` : "";
+    const isListed = typeof key === "string" && listed.includes(`\n${key} ${line}`);
+    if (isListed ? isOfProgram(d.value ?? d.get ?? d.set) : isChangeOfProgram(pair, key, d))
+      tellOfMember(pair, key, d, true);
+  }
+  // The library's classes lack some of the other members.
+  const common = listed
+    .split("\n")
+    .filter(line => line.endsWith(" function") || (line && pair.name === "node:process"));
+  for (const key of pair.path ? common.map(line => line.split(" ")[0]) : Object.keys(pair.first))
+    if (!(key in o) && engine("isInPair", pair.id, key)) tellOfMember(pair, key, undefined, true);
+}
+function isOfProgram(f) {
+  if (typeof f !== "function" || $is(f, "host")) return false;
+  if (isExotic(f)) return true;
+  const [end, last] = [$c_dyn_source_end(f), SYSTEM_HOOKS.lastFunction];
+  // An evaluated function has a text without a place.
+  return end ? typeof last === "function" && end > $c_dyn_source_end(last) : !!$c_dyn_source(f);
+}
+/** The library's getters put their results in their place too, and it has some members that the engine lacks. */
+function isChangeOfProgram({ name, first, id }, key, d) {
+  "use shared";
+  "use rare";
+  if (!d || isOfProgram(d.value ?? d.get ?? d.set)) return true;
+  if (key in first) return !hasValue(d) || !sameValueZero(d.value, first[key]);
+  if (typeof key === "symbol" && (Symbol.keyFor(key)?.startsWith("::bun") ?? true)) return false;
+  if (!engine("isInPair", id, key)) return key !== "$data" && key !== "prototype";
+  if (key === "promises" && name === "node:fs" && $is(d.value, "object"))
+    return isExotic(d.value) || !$hasOwn(d.value, "$$imports");
+  return (
+    hasValue(d) &&
+    Object(d.value) !== d.value &&
+    typeof d.value !== "symbol" &&
+    key !== "name" &&
+    key !== "length" &&
+    !engine("hasInPair", id, key, d.value)
+  );
+}
+function tellOfMember(pair, key, d, isEarlier) {
+  "use shared";
+  "use rare";
+  const x = d && (d.value ?? d.get);
+  const [was, isOwn] = [pair.told[key]?.was, typeof x === "function" && isOfLibrary(x)];
+  // If the change has come before the pair, the original is not known.
+  const isFirst =
+    key in pair.first
+      ? hasValue(d) && x === pair.first[key]
+      : was !== undefined
+        ? x === was
+        : isOwn && key in pair.told;
+  d || key in pair.first || was !== undefined ? (pair.told[key] ??= $create(null)) : delete pair.told[key];
+  // Merely loading graceful-fs wraps `close`, to serve its own queue. One that other code loads does so for itself.
+  const isHarmless =
+    isOfProgram(x) &&
+    !isExotic(x) &&
+    key in pair.first &&
+    heldMember(objectOnly(x), Symbol.for("graceful-fs.previous"))?.value === pair.first[key];
+  const isOriginal = isHarmless || (isFirst && !isOfProgram(x));
+  const kind = isOriginal ? Member.ORIGINAL : isOwn ? Member.OF_LIBRARY : Member.CHANGED;
+  engine("takeMember", pair.id, key, d && fromDescriptor(d), kind, isEarlier);
+}
+function reparentVersion(o, proto) {
+  "use rare";
+  if ($hasOwn(o, "$$pair") && !making) engine("missPrototype", o.$$pair.id);
+}
+/** It is about to be made, and may leave out fields. */
+function changePaired(o, key, given) {
+  "use shared";
+  "use rare";
+  const [pair, old, sample] = [o.$$pair, heldMember(o, key), $create(null)];
+  if (given) (old && defineOwn(sample, key, old), defineOwn(sample, key, given));
+  const d = heldMember(sample, key);
+  const isTaken = o === takenHolder && key === takenKey;
+  if (!pair.told[key]) {
+    // The library may add to a class while another file loads.
+    if (making && !isTaken && pair.path) return;
+    // Its getters make the prototypes anew if it is frozen.
+    if (key === "prototype" && pair.name === "node:tty") return;
+    const replacesValue = pair.path && hasValue(old) && !(hasValue(d) && sameValueZero(d.value, old.value));
+    if (!isTaken && !replacesValue && !isChangeOfProgram(pair, key, d)) {
+      if (old?.get?.$$makesMember && hasValue(d)) ($c_dyn_put(o, key, d.value, 0), resumePairs(key));
+      return;
+    }
+    pair.told[key] = { __proto__: null, was: old && (old.value ?? old.get) };
+  }
+  if (!isTaken) tellOfMember(pair, key, d, false);
+  else if (!d) delete pair.told[key];
+}
 function takeStream(key, stream) {
   const o = objectOnly(process);
   if (suppliedPath(o, key) !== undefined) $c_dyn_put(o, key, stream, $c_dyn_flags(o, key) & (UNLISTED | PERMANENT));
@@ -96,9 +294,27 @@ function presentExports(module) {
     if ($c_dyn_flags(module, key) < ACCESSOR) values[key] = $c_dyn_own(module, key);
   return values;
 }
+/** Some members that only the engine has are primitives, which are known until it starts. Storing one starts it. Otherwise this is null. */
+function valueBeforeEngine(key) {
+  if (key === "INSPECT_MAX_BYTES") return 50;
+  if (key === "usingDomains") return false;
+  if (key === "debugPort") return 9229;
+  if (key === "_eval") return undefined;
+  // A change may have come before or after the module was loaded.
+  if (key === "schedulingPolicy" && !changesByName?.NODE_CLUSTER_SCHED_POLICY)
+    return process.env.NODE_CLUSTER_SCHED_POLICY === "none" ? 1 : 2;
+  return null;
+}
+function exportBeforeEngine(o, key) {
+  "use shared";
+  "use rare";
+  const value = valueBeforeEngine(key);
+  return value === null ? o[key] : ((o.$$imports ??= $create(null))[key] = value);
+}
 /** A method that `process` inherits is exported bound to it. */
 function presentExport(o, key) {
-  const value = o[key];
+  const isAccessor = !engineLeads && $is(o, "object") && isBuiltin(o) && $c_dyn_flags(o, key) >= ACCESSOR;
+  const value = isAccessor && $c_dyn_own(o, key)[0]?.$$isStub ? exportBeforeEngine(o, key) : o[key];
   if (o !== process || typeof value !== "function" || $hasOwn(o, key)) return value;
   if (BOUND_EXPORTS[key]?.[0] !== value) BOUND_EXPORTS[key] = [value, value.bind(o)];
   return ((o.$$imports ??= $create(null))[key] = BOUND_EXPORTS[key][1]);
@@ -124,6 +340,7 @@ function importModule(name, options) {
   if (!module) return engine("import", name, options);
   const id = textOnly(name).replace("node:", "");
   const isFirst = !IS_IMPORTED[id];
+  if (isFirst && $hasOwn(module, "$$exportsAge")) module.$$exportsAge = -1;
   if (isFirst)
     [IS_IMPORTED[id], module.$$imports] = [true, SYSTEM_MODULES[name] ? presentExports(objectOnly(module)) : undefined];
   return Promise.resolve(namespaceOf(name, isFirst));
@@ -157,7 +374,17 @@ function namespaceOf(name, isFirst = false) {
     if (added.includes(key)) readQuietly(get);
   }
   $c_dyn_put(namespace, Symbol.toStringTag, "Module", UNLISTED | READ_ONLY | PERMANENT);
+  // By the rule for getters of src/namespaces.ts. The data of the process is its state, which a build must not read.
+  markNamespace(namespace, "0");
+  if (id !== "process") namespace.$$exporter = module;
   return ($c_dyn_close(namespace, 0), namespace);
+}
+/** A member that its module has loaded costs nothing to read. This returns its new flags. */
+function settledExport(namespace, key, flags) {
+  const module = namespace.$$exporter;
+  if (!(flags & ACCESSOR) || !$is(module, "object") || isExotic(module)) return flags;
+  if (key === "default" || !($c_dyn_flags(module, key) & ACCESSOR)) $c_dyn_get_for(namespace, key, namespace);
+  return $c_dyn_flags(namespace, key);
 }
 /** Each sets the variable of a named import. */
 const importers = [];
@@ -176,7 +403,21 @@ function laterExports(module) {
     if (!(key in values)) values[key] = $hasOwn(module, key) ? module[key] : undefined;
   return values;
 }
+const isImportedModule = id => !!IS_IMPORTED[id];
+/** For "importedMembers". A module of the library is not watched until other code has the engine's. */
+function formerExports(module) {
+  if (!$hasOwn(module, "$$pair") || !module.$$imports) return;
+  const [imports, { first }, present] = [module.$$imports, module.$$pair, presentExports(module)];
+  let former;
+  for (const key in { __proto__: null, ...imports, ...present })
+    if (!sameValueZero(imports[key], present[key]))
+      (former ??= $create(null))[key] =
+        $is(first[key], "object") && imports[key] === first[key] ? undefined : imports[key];
+  return former;
+}
+const syncForOtherCode = () => syncExports();
 function syncExports() {
+  exportsAge++;
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
     if (!module) continue;
@@ -214,7 +455,8 @@ function mirrorInterface(prototype, name) {
 }
 /** Those interfaces are classes, which take Object.prototype if "new.target" has no prototype. Bun's take their own. */
 function fallBackToInterface(made, F, target) {
-  if (isRemote(made) || isRemote(F)) return;
+  // A new "CString" of "bun:ffi" is a string.
+  if (isRemote(made) || isRemote(F) || !$is(made, "object")) return;
   // A function of the engine may be of another realm.
   if (!isRemote(target) && $prototypeOf(objectOnly(made)) !== Object.prototype) return;
   for (let o = F.prototype; $is(o, "object"); o = $prototypeOf(objectOnly(o)))
@@ -222,9 +464,12 @@ function fallBackToInterface(made, F, target) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  if ($hasOwn(o, "$$pair") && (changePaired(o, key, d), !$hasOwn(o, "$$mirrored"))) return true;
   if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
   if ($hasOwn(o, "$$interface")) {
-    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), undefined, true);
+    const f = d && ($hasOwn(d, "value") ? d.value : d.get);
+    const isOwn = typeof f === "function" && isOfLibrary(f);
+    tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), isOwn, true);
     return true;
   }
   return $hasOwn(o, "$$mirrored") && (SYSTEM_HOOKS.changeMirrored(o.$$twinIn, key, d), true);
@@ -237,14 +482,11 @@ function takeMirrored(o, key, d) {
 
 // Asynchronous context. It goes along with each message, as a frame of the engine's that stands for it.
 
-function inCurrentContext(job) {
-  const context = $c_dyn_context();
-  return context ? () => void ($c_dyn_enter(context), job()) : job;
-}
+const contextOfJob = () => $c_dyn_context();
 function runInOwnContext(job) {
   const outer = $c_dyn_context();
   try {
-    ($c_dyn_enter(undefined), (runningJob = job), job());
+    ($c_dyn_enter(undefined), (runningJob = job), callJob(job));
   } catch (error) {
     ($c_dyn_enter(firstContextOf($c_dyn_context())), report(error));
   } finally {
@@ -254,9 +496,8 @@ function runInOwnContext(job) {
 }
 const currentContext = () => $c_dyn_context();
 const enterContext = context => $c_dyn_enter(context);
-function noteContext(promise) {
-  if (promise.$$first) $c_dyn_pass_context(promise);
-}
+/** `dyn_settle` sees to that. */
+const noteContext = promise => {};
 /** The two that stood for each other at the latest message. Only the side that runs changes its own. */
 let sharedContext, sharedFrame;
 /** The requests that find the one for the other carry neither. */
@@ -419,7 +660,9 @@ function countMask(context) {
 function serveOwnTask(request, values) {
   const outer = frameOfEngine();
   try {
-    return (leaveContexts(undefined), serve(request, values));
+    leaveContexts(undefined);
+    if (request === Op.TIMER && values[0] === -2) SYSTEM_HOOKS.eachTurn?.($c_sys_clock(1));
+    return serve(request, values);
   } finally {
     leaveContexts(outer);
   }
@@ -802,8 +1045,11 @@ function runBatches(hasBegun, refills = 0) {
  */
 let beforeTask = -1;
 const olderRejections = () => $max(beforeTask, 0);
+/** Since the poll of this turn has begun. */
+let hasBegunTask = false;
 /** If mail is waiting, the task counts as part of that batch. */
 function beginTask() {
+  hasBegunTask = true;
   if (openTaskBegan < 0) openTaskBegan = timerCount;
   if (beforeTask < 0 && !hasMail) beforeTask = rejections.length;
 }
@@ -874,12 +1120,15 @@ function finishEvent() {
   ((hasKeys = false), runImmediates(), SYSTEM_HOOKS.beforePoll?.());
 }
 let pollRound = 0;
+/** While timeouts wait for what has arrived: a time by which they were due. Otherwise zero. */
+let dueBy = 0;
 /** Returns what the hook does. */
 function pollOnce(timeout, round, onlyOfBatch) {
   "use shared";
   const isForEngine = engineLeads;
   let result = $any(true);
-  runReporting(() => (result = SYSTEM_HOOKS.poll?.(timeout, round, immediates.length > 0, onlyOfBatch)));
+  if (onlyOfBatch && isEnding()) dueBy = 0;
+  runReporting(() => (result = SYSTEM_HOOKS.poll?.(timeout, round, immediates.length > 0, onlyOfBatch, dueBy)));
   if (isForEngine) finishEngineTurn();
   else if (result !== undefined) finishEvent();
   return !!result;
@@ -887,9 +1136,13 @@ function pollOnce(timeout, round, onlyOfBatch) {
 /** While the engine leads: whether it has no tick or job, and whether it has not run at all since it gave static code its turn. */
 let isAlone = false;
 let isUndisturbed = false;
+/** Whether static code has found itself alone again after a request. */
+let owesCheckpoint = false;
 /** As finishTurn, for as long as the order is the same without the engine. That reports the rejections, and knows whether a tick is the first. */
 function finishAlone() {
   "use shared";
+  // Most requests leave nothing behind, and a pause costs more than they do.
+  if (!isAlone && isInLoop && !announcedJobs && !announcedTicks && $c_host_is_quiet()) isAlone = owesCheckpoint = true;
   const wasDraining = isDraining;
   try {
     while (isAlone && !hasFirstTick() && ticks.length + jobs.length > 0) {
@@ -906,12 +1159,15 @@ function finishAlone() {
 const noteIdle = isIdle => void (isAlone = isIdle && !announcedJobs && !announcedTicks);
 function finishEngineTurn(isAmongJobs = finishAlone()) {
   "use shared";
-  if (ticks.length || jobs.length || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
+  // The engine takes those in the pause. Otherwise they would come behind its own of the next event.
+  const owesRejections = owesCheckpoint && rejections.length > 0;
+  if (ticks.length || jobs.length || owesRejections || (!isAlone && (!rejections.length || $c_host_microtasks()))) {
     const context = $c_dyn_context();
     $c_dyn_enter(undefined);
     noteIdle(!!(isInLoop && $c_host_may_pause() ? pauseTurn(isAmongJobs) : engine("finishTurn", isAmongJobs)));
     $c_dyn_enter(context);
-  }
+  } else if (owesCheckpoint && isAlone) $c_host_pass_checkpoint();
+  owesCheckpoint = false;
 }
 /** Returns to the engine's loop for the ticks and the jobs, so that they have no request below them. */
 function pauseTurn(isAmongJobs) {
@@ -928,11 +1184,13 @@ function takeArrivals(isForEngine) {
 }
 function catchUp(isForEngine) {
   "use shared";
+  dueBy = isForEngine || hasDueTimeout() ? dueUntil : 0;
   for (let steps = STEPS_BEFORE_TIMEOUTS; steps > 0 && takeArrivals(isForEngine); steps--) {
     const others = immediates.length;
     isForEngine ? runTasksForEngine(endOfTasks()) : runTasks();
-    if (immediates.length > others) return;
+    if (immediates.length > others) break;
   }
+  dueBy = 0;
 }
 /** One of the engine's tasks stands for all that static code has made between two switches. These are their ends, and the last of all. */
 const runsOfTasks = [];
@@ -977,11 +1235,14 @@ function restInEngine(isTimer) {
 let restTimer;
 /** A loop that has other work need not look for input again until then. */
 let quietUntil = 0;
+/** A chain of immediates has millions of turns in a second. Few of them need to ask lull.h. */
+let nextLull = 0;
 /** Counts the calls on files that have ended. Bun looks for input after nine at most. */
 let fileTasks = 0;
 let hasPosted = false;
 /** In Bun and Node.js nothing arrives between a task and its immediates. So the poll waits for those, but not twice in a row. */
 let hasPutOffPoll = false;
+let hasHadImmediates = false;
 /**
  * As `auto_tick_active`. Returns true if it is time for a rest.
  * This frame has the time, half of which may spell an address and keep that cell for as long as the program waits.
@@ -994,7 +1255,7 @@ function runTimers() {
   // They have ended the entry, and that is looked at before the immediates.
   if (isOfEntry && !awaitsEntry) return;
   hasBegunImmediates = true;
-  const hadImmediates = immediates.length > 0;
+  hasHadImmediates ||= immediates.length > 0;
   ((hasKeys = false), runImmediates());
   if (hasMail) SYSTEM_HOOKS.mail.endYield();
   // No other immediate may overtake the poll along with those of the tasks.
@@ -1007,22 +1268,30 @@ function runTimers() {
   // Their work counts as done by the end of the poll.
   hasPosted = tasks.length > 0;
   if (!immediates.length && !hasTasks()) $c_sys_hurry(0);
-  $c_sys_pause();
-  const now = $c_sys_clock(1);
+  ($c_sys_wipe(), $c_sys_pause());
   const isLast = !isBusy();
+  let untilLull = 0;
+  if (!(immediates.length && startOfPoll < nextLull) && !isLast)
+    ((nextLull = startOfPoll + 0.1), (untilLull = $c_sys_lull()));
+  const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
+  if (timeout) timeout = $min(timeout, untilLull);
   if (timeout && SYSTEM_HOOKS.nextTurn) timeout = $min(timeout, SYSTEM_HOOKS.nextTurn - now);
   // What comes after the end of the entry belongs to another turn.
   if (awaitsEntry && !topLevels) timeout = 0;
-  if (!SYSTEM_HOOKS.poll) timeout && $c_sys_sleep(timeout);
+  ((hasBegunTask = false), (dueBy = 0), (startOfPoll = now));
+  let hasSkippedPoll = false;
+  if (!SYSTEM_HOOKS.poll) timeout ? $c_sys_sleep(timeout) : (hasSkippedPoll = true);
   else if (timeout || now >= quietUntil || isLast || rejections.length) {
     quietUntil = pollOnce(Math.ceil(timeout), 0, false) ? 0 : now + 0.25;
     while (!quietUntil && needsWholeBatch() && pollOnce(0, 0, true));
-  }
-  if (!engineLeads) dueUntil = $c_sys_clock(1);
+  } else hasSkippedPoll = true;
+  // In Bun, the immediates and a poll come between a task and the timeouts that become due while it runs.
+  if (!engineLeads)
+    dueUntil = (hasBegunTask || hasSkippedPoll) && immediates.length && !timeout ? startOfPoll : $c_sys_clock(1);
   if ((hasDueTimeout() || (immediates.length && !quietUntil)) && isBusy()) catchUp(false);
   // A task begins another turn.
   if (engineLeads && openTaskBegan >= 0) (leaveTasks(), leaveRest(Rest.TASKS));
@@ -1125,11 +1394,16 @@ function drainJobs() {
   if (engineLeads) (leaveRest(Rest.END_OF_BEFORE_EXIT), leaveLoop());
   if (exitCode !== undefined) $c_sys_exit(exitCode | 0);
 }
+/** Until when the last poll will do for a timeout, unless another one has been due since. Its callbacks may take long. */
+let freshUntil = 0;
+let startOfPoll = 0;
 /** Waking the engine is slow, so that serves all that one wait has found. */
-function pollForEngine() {
+function pollForEngine(timeoutsWait) {
   let hasEvent = false;
-  hasPosted = tasks.length > 0;
-  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0)));
+  startOfPoll = $c_sys_clock(1);
+  [hasPosted, freshUntil] = [tasks.length > 0, startOfPoll + 10];
+  runReporting(() => (hasEvent = !!SYSTEM_HOOKS.poll(0, 0, false, false, timeoutsWait ? dueBy : 0)));
+  dueBy = 0;
   while (hasEvent && (finishEngineTurn(), hasPosted || !tasks.length))
     runReporting(() => ((hasEvent = false), (hasEvent = !!SYSTEM_HOOKS.pollBatch())));
   if (!tasks.length) $c_sys_hurry(0);
@@ -1137,9 +1411,23 @@ function pollForEngine() {
 }
 /** Of "catchUp", which the engine takes one by one, since the tasks are best run by its own loop. */
 let stepsLeft = 0;
+/** Returns whether the turn is to end. If that is known, the poll of the next one will do. */
+function putsArrivalsFirst(time, needsPoll) {
+  dueBy = time;
+  while (!needsPoll && freshUntil && pollOnce(0, 0, true));
+  needsPoll ||= $c_sys_clock(1) > freshUntil;
+  freshUntil = 0;
+  const endsTurn = (!needsPoll && !isEnding() && !!SYSTEM_HOOKS.urgeArrivals?.()) || takeArrivals(true);
+  if (!endsTurn) dueBy = 0;
+  return endsTurn;
+}
+let dueInEngineBy = 0;
 /** Before a timeout of the engine's own. */
-function takeArrivalsForEngine(step) {
-  if (step < STEPS_BEFORE_TIMEOUTS && takeArrivals(true)) guestNews |= Guest.PUTS_TASKS_FIRST;
+function takeArrivalsForEngine(step, hasPolled) {
+  // As in Bun, it need not wait for what has come during the poll.
+  if (!step) dueInEngineBy = hasPolled ? startOfPoll : $c_sys_clock(1);
+  if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = dueBy = 0;
+  else if (putsArrivalsFirst(dueInEngineBy, step + 1 === STEPS_BEFORE_TIMEOUTS)) guestNews |= Guest.PUTS_TASKS_FIRST;
 }
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
 function fireForEngine(spare) {
@@ -1148,11 +1436,14 @@ function fireForEngine(spare) {
   const first = $at(timeouts, 0).$$due;
   if (!hasDueTimeout()) stepsLeft = STEPS_BEFORE_TIMEOUTS;
   if (stepsLeft > 0) {
-    (stepsLeft--, (dueUntil = $max($c_sys_clock(1), first)));
-    takeArrivals(true) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
+    // The last step may not poll, so what has become due since the one before gets steps of its own.
+    if (--stepsLeft > 0 && !(hasDueTimeout() && SYSTEM_HOOKS.hasLeftOutAfter?.(dueUntil)))
+      dueUntil = $max($c_sys_clock(1), first);
+    putsArrivalsFirst(dueUntil, false) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
     return restInEngine(false);
   }
   if (!mayFireTimeout()) return;
+  freshUntil = dueBy = 0;
   do $at(timeouts, 0).$$fire();
   while (goesOnAlone() && mayFireTimeout() && $at(timeouts, 0).$$due <= first + spare);
 }
@@ -1177,6 +1468,7 @@ function dropImmediate(timer) {
 /** The state is 1 if the loop is active, and -1 if it has failed. */
 function runImmediatesForEngine(isNewRun, state) {
   hasFailed = state < 0;
+  hasHadImmediates = true;
   const count = isNewRun && runsOfImmediates.length ? $shift(runsOfImmediates) : 0;
   ((dueImmediates += count), (announcedImmediates -= count));
   for (let isFirst = true; dueImmediates > 0 && immediates.length; isFirst = false) {
@@ -1231,12 +1523,12 @@ function takeTurn(turn, detail) {
   $c_dyn_enter(undefined);
   (noteIdle(turn !== reason), (isUndisturbed = isAlone));
   if (openTaskBegan >= 0) noteEndOfTask();
-  if (reason === Turn.EVENTS) pollForEngine();
+  if (reason === Turn.EVENTS) pollForEngine(detail);
   else if (reason === Turn.MAIL) (runReporting(SYSTEM_HOOKS.mail.take(detail)), goesOnAlone());
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
-  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail);
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
@@ -1322,6 +1614,8 @@ const SYSTEM = {
   /** For a module that is also a member of another, as `fs.promises`. */
   keepExports: module => keepExports(objectOnly(module)),
   syncExports,
+  /** Returns the original of a member of a module that the library does not replace. Only a changed one starts the engine. */
+  unlessReplaced: (f, path) => (isBuiltin(f) ? f : engine("original", path)),
   sizeOfBuffers: () => 32768 * $c_dyn_buffer_pages(),
   isImported: id => !!IS_IMPORTED[textOnly(id)],
   /** Imports then see its present members. */
@@ -1341,6 +1635,11 @@ const SYSTEM = {
   noteError,
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
+  timeoutsWait: () => dueBy > 0,
+  hasTimeoutBy: time => timeouts.length > 0 && $at(timeouts, 0).$$due <= numberOnly(time),
+  /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
+  isSureToPoll: jobCount =>
+    hasHadImmediates || immediates.length > 0 || heldTimers + holds > numberOnly(jobCount) || hasTasks(),
   hasDrained: () => hasDrained,
   /** A timeout of node:vm ends the function, but not its caller. */
   outlastTimeout(f) {
@@ -1360,6 +1659,7 @@ const SYSTEM = {
     }
     return second();
   },
+  uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
@@ -1371,13 +1671,19 @@ const SYSTEM = {
   /** Changes an own property even if it is read-only, as native code can. */
   overwrite: (o, key, value) =>
     void $c_dyn_put($any(o), textOnly(key), $any(value), $c_dyn_flags($any(o), textOnly(key))),
-  beginSetup: () => (beginSetup(), void making++),
-  endSetup: () => (making--, $c_end_setup()),
+  /** A module loads later than in Bun, so what it matches then must not show in `RegExp.$1`. The result is for "endSetup". */
+  beginSetup: () => (beginSetup(), making++, __mentions.lastMatch ? $c_dyn_save_match() : undefined),
+  endSetup: match => (making--, __mentions.lastMatch && $c_dyn_restore_match(match), $c_end_setup()),
   beginMaking: () => void making++,
   endMaking: () => void making--,
   engineLeads: () => engineLeads,
   mostListBytes: () => mostListBytes(),
+  /** Static code only learns of that when the buffer crosses again. */
+  engineHasDetached: buffer =>
+    exposesObjects && exposedIds.has(buffer) && $c_host_has_detached(exposedIds.get(buffer) | 0),
   engineHas: o => $is(o, "host") || (exposesObjects && exposedIds.has(o)),
+  /** For a getter that makes a member of a module, and puts that in its place. */
+  makerOfMember: get => ((get.$$makesMember = true), get),
   mirrorInterface: (prototype, name) => mirrorInterface(prototype, name),
   /** For an object that has crossed. See OwnProperties in interfaces.js. */
   shareProperties: (o, properties) => void (o.$$ownProperties = properties),
@@ -1408,7 +1714,8 @@ const SYSTEM = {
   numberInForm: (x, form) => $c_dyn_number_in_form(x, form | 0),
   namesZone: () => void $c_dyn_names_zone(),
   /** Bun's native code does not go by the members of URL, which a program may replace. */
-  hrefFor: (text, base) => parseURL(wellFormed(text), optionalText(base)),
+  hrefFor: (text, base) => parseURL(textOfURL(text), optionalText(base)),
+  withoutOwner: text => $c_str_excerpt(textOnly(text), 0, textOnly(text).length),
   partOfURL: (href, part) => partOfURL(textOnly(href), numberOnly(part) | 0),
   withoutPart: (href, part) => $c_url_part(textOnly(href), numberOnly(part) | 0, 1, ""),
   isPolluted: () => isPolluted(),
@@ -1425,6 +1732,7 @@ const SYSTEM = {
   /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
+  isOfLibrary: o => isOfLibrary(o),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */
@@ -1552,10 +1860,13 @@ const SYSTEM = {
     if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
-    const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(), tookLeadInJob);
-    // One of them may have started it.
-    if (engineLeads) finishEngineTurn(isAmongJobs);
-    $c_dyn_enter(outer);
+    try {
+      const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(), tookLeadInJob);
+      // One of them may have started it.
+      if (engineLeads) finishEngineTurn(isAmongJobs);
+    } finally {
+      $c_dyn_enter(outer);
+    }
   },
   /** Behind "runJobs", those that are left count as unhandled. */
   reportRejections(engineHasSome) {
@@ -1591,9 +1902,10 @@ const SYSTEM = {
   },
   noteKeys: () => void (hasKeys = true),
   isHeapNearlyFull,
-  /** When its count changes, clients have been reset. Their memory is only freed once the loop has noticed that. */
-  shedLoad: () => $c_shed_load(),
-  hasFreeKilobytes: count => $c_has_free_kilobytes(numberOnly(count) >>> 0),
+  /** Before a client of a server is read or accepted. It may collect. */
+  beforeInput: () => void $c_sys_before_input(),
+  shouldLeaveHeap: count => $c_should_leave_heap(numberOnly(count) >>> 0),
+  countCopy: count => void $c_count_copy(numberOnly(count) >>> 0),
   canGrowTo: bytes => canGrowTo(numberOnly(bytes)),
   needRoom: bytes => needRoom(numberOnly(bytes)),
   /** Takes how many members the record has with this one. */
@@ -1633,4 +1945,7 @@ const SYSTEM = {
     const token = $any({ release, onlyFrees });
     return ($push(tokens, token), token);
   },
+  releaseUnused: isForced => void releaseUnused(!!isForced),
+  /** Whether the result is EMFILE, and there is now room for another try. It runs no code of the program. */
+  mayOpenAgain: result => result === -24 && !!SYSTEM_HOOKS.closeAbandoned?.(),
 };

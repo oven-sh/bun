@@ -15,7 +15,7 @@ test.concurrent.skipIf(!hasTier).each(["", "--sealed"])(
       const cli = [process.execPath, join(import.meta.dir, "../cli.ts"), source, "-o", exe];
       cli.push("--without=inference", ...(mode ? [mode] : []));
       expect(await run([...cli, ...flags], { BUN_STATIC_VERIFY: "1" }, 600)).toMatchObject({ code: 0 });
-      if (flags[0] === "--record") await run([exe]);
+      if (flags[0] === "--record") expect(await run([exe])).toMatchObject({ code: 0 });
       else expect(await run([exe, "all"])).toEqual({ ...expected, code: 0 });
     }
   },

@@ -26,6 +26,8 @@ mod cpu;
 mod domain;
 #[forbid(unsafe_code)]
 mod free;
+#[forbid(unsafe_code)]
+mod gate;
 #[allow(unsafe_code)]
 mod global;
 mod heap;

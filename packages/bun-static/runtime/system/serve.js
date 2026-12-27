@@ -122,16 +122,15 @@ class Route {
   constructor(listener, { callback, context }, names) {
     [this.listener, this.callback, this.context, this.names] = [listener, callback, context, names];
   }
-  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn, isOverloaded) {
+  receive(id, method, url, lines, values, hasBody, mayUpgrade, oddTarget, isTurn) {
     $sys.setContext(this.context);
     const exchange = new Exchange(id, this.listener, method, url, lines, mayUpgrade !== 0, oddTarget);
     const request = this.names
       ? require("./routes").routedRequest(exchange, hasBody, this.names, values)
       : exchange.newRequest(hasBody, Request);
-    exchange.handle(isOverloaded ? unavailable : this.callback, request, isTurn);
+    exchange.handle(this.callback, request, isTurn);
   }
 }
-const unavailable = () => new Response(null, { status: 503 });
 const releaser = id => () => $prelude.soon(() => call($sys.serverFree, [id]));
 
 class Listener {
@@ -251,6 +250,7 @@ class Listener {
     // Bun wants some route.
     if (!this.onRequest && !this.handled.length) routes["/"] = new Response();
     const options = { __proto__: this.#settings, ...current, id: null };
+    const remaining = this.#readRemaining(given);
     // If the options are invalid, this throws while the server still runs.
     withTrialServer(options, trial => trial.reload(given));
     if (!this.isListening) return;
@@ -264,38 +264,49 @@ class Listener {
     } finally {
       $sys.serverLend(this.id, false);
     }
-    this.stop(false, "");
+    this.stop(false, true);
     this.real = real;
     if (!isHeld) this.real.unref();
-    this.#reloadInEngine(given);
+    this.#reloadInEngine(given, remaining);
   }
-  /** The connections that are still here get the new handlers too. */
-  #reloadInEngine(given) {
-    const { optionsForEngine, onlyHandlers, reconnect } = require("./movedserver");
+  /** The new routes for the connections that are still here. A body cannot be read once the engine has had it. */
+  #readRemaining(given) {
+    if (!this.isOpen || !$isObject(given)) return;
+    const { optionsForEngine, withoutEngine, reconnect } = require("./movedserver");
     const converted = optionsForEngine(this, given);
-    this.real.reload(converted);
+    const { fetch, routes = converted.static } = converted;
+    const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
+    return read(withoutEngine(routes)) ?? read({ "/*": reconnect });
+  }
+  #reloadInEngine(given, remaining = this.#readRemaining(given)) {
+    const { optionsForEngine, reconnect } = require("./movedserver");
+    this.real.reload(optionsForEngine(this, given));
     const { error, webSocket, websocket } = $optionsIn(given);
     const handlers = [webSocket, websocket].find(isGiven);
     if (handlers) this.webSocket = require("./peers").readWebSocketOptions(handlers) ?? this.webSocket;
     if (isGiven(error)) this.onError = { callback: error, context: $sys.context() };
-    if (!this.isOpen) return;
-    const { fetch, routes = converted.static } = converted;
-    const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
-    this.configure(read(onlyHandlers(routes)) ?? read({ "/*": reconnect }));
+    if (!this.isOpen || !remaining || this.configure(remaining)) return;
+    this.configure({ ...remaining, routes: require("./routes").readRoutes({ "/*": reconnect }) });
   }
   closeIdle() {
     return this.#isClosing ? 0 : call($sys.serverCloseIdle, [this.id]);
   }
-  stop(closesAll, fileToRemove = this.place.unix) {
+  /** Whether its connections still take requests, although the engine's server has the port. */
+  #finishesPipelines = false;
+  stop(closesAll, hasSuccessor = false) {
     const closed = this.isOpen ? (this.#closed ??= Promise.withResolvers()).promise : Promise.resolve();
-    if (this.isListening || (closesAll && !this.isTerminated && !this.#isClosing)) {
+    if (
+      this.isListening ||
+      (this.#finishesPipelines && !this.#isClosing) ||
+      (closesAll && !this.isTerminated && !this.#isClosing)
+    ) {
       if (this.isListening) $sys.noteListener(this.#fd, false, false);
-      [this.isListening, this.isTerminated] = [false, closesAll];
+      [this.isListening, this.isTerminated, this.#finishesPipelines] = [false, closesAll, hasSuccessor];
       contextsInUse.delete(this);
       if (closesAll) this.hold(false);
       this.#isClosing = true;
       try {
-        call($sys.serverStop, [this.id, closesAll, fileToRemove]);
+        call($sys.serverStop, [this.id, closesAll, hasSuccessor, hasSuccessor ? "" : this.place.unix]);
       } finally {
         this.#isClosing = false;
       }

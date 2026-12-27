@@ -1,12 +1,14 @@
 // parts
 // An array that was sparse at first is as fast as any other once it is full.
 const length = 17e6 * process.argv.length;
+// Only the sum is exact.
+const cpuTime = ({ user, system } = process.cpuUsage()) => user + system;
 function timeToFill(list) {
   let least = Infinity;
   for (let round = 0; round < 5; round++) {
-    const start = process.cpuUsage().user;
+    const start = cpuTime();
     for (let n = 0; n < length; n++) list[n] = n;
-    least = Math.min(least, process.cpuUsage().user - start);
+    least = Math.min(least, cpuTime() - start);
   }
   return least;
 }

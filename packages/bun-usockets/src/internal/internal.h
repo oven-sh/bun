@@ -216,9 +216,9 @@ extern void Bun__addrinfo_setLastAddress(struct addrinfo_request* addrinfo_req, 
 /* Loop related */
 #ifdef LIBUS_USE_EPOLL
 /* See us_loop_set_doorman. */
-int us_internal_admits(struct us_loop_t *loop, struct us_poll_t *p);
+void us_internal_before_input(struct us_loop_t *loop, struct us_poll_t *p);
 #else
-#define us_internal_admits(loop, p) 1
+#define us_internal_before_input(loop, p) ((void) 0)
 #endif
 /* `eof` values for us_internal_dispatch_ready_poll: nonzero = read-side EOF hint (half-open honored);
  * LIBUS_POLL_HANGUP = both directions down with no socket error: epoll's EPOLLHUP (re-reported until the fd

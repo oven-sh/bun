@@ -56,8 +56,17 @@ WITH_HOMES(path_join, join_path, false) WITH_HOMES(path_resolve, join_path, true
 MAKER(path_normalize) { NEED(state.call == 1); TAIL join_path<false, home, inner>(f, self, a, b, c, d); }
 // Where a path is tidied, or null. The pieces of a long one would take many times its size.
 OUTLINE P room_for_path(P s) { return !LEN(s) || IS_WIDE(s) || LEN(s) > MAX_LENGTH / 4 || !has_room(5ul * LEN(s)) ? 0 : (flatten(s), DATA(str_new(LEN(s) + 32, 0))); }
+// As add_to_path, but empty names and "." take no room meanwhile.
+RARE u64 copy_names(P path, P s, u64& odd) {
+  u64 length = 0;
+  for (P at = DATA(s), last = at + LEN(s), end; at < last; at = end + 1) {
+    for (end = at; end < last && *end != '/';) end++;
+    if (end - at > (*at == '.')) path[length++] = '/', memcpy(path + length, at, end - at), length += end - at;
+  }
+  return odd = 1, path[length] = '/', length;
+}
 INLINE P path_tidied_in(P out, P s, B resolves) {
-  u64 odd = 0, length = add_to_path(out, 0, P_V(s), odd);
+  u64 odd = 0, length = is_much(LEN(s)) ? copy_names(out, s, odd) : add_to_path(out, 0, P_V(s), odd);
   B is_relative = !is_absolute(P_V(s));
   if (odd && !(length = tidy_path(out, length, is_relative)) && is_relative) memcpy(out, "/./", 3), length = 2;
   length += (!length || (!resolves && DATA(s)[LEN(s) - 1] == '/')) - is_relative;

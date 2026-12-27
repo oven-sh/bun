@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 2cafe6c612fd7ea6140372a27e1a4eb4c560edd5d844402eb34352e3e72b2553.
+// Written against that file with the SHA-256 44b31916d0a22c351dba1cf1f433d5090ebcf596131fb9f8a7fce0c25a0cb919.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -653,8 +653,6 @@ const isNamedPipeSocket: (socket: SocketHandle | null) => boolean = $bindgen(
   "isNamedPipeSocket",
 );
 const getBytesRead = $bindgen("socket_body.bind.ts", "getBytesRead");
-// Only in the static tier, which leaves the input of clients unread while memory is short.
-const wasKeptWaiting = $newCppFunction("ObjectBindings.cpp", "jsFunctionWasKeptWaiting", 2);
 
 const bunTlsSymbol: typeof netSymbols.bunTlsSymbol = CAN_REPLACE_BUILT_IN_FUNCTIONS
   ? (Symbol.for("::buntls::") as typeof netSymbols.bunTlsSymbol)
@@ -698,6 +696,10 @@ const kOnUpgradedClose = Symbol("kOnUpgradedClose");
 const kupgraded = Symbol("kupgraded");
 // On the raw handle of an adopted fd: the TLS socket that adopted it.
 const kAdoptedTLSRaw = Symbol("kAdoptedTLSRaw");
+// A method of the static tier's net.Socket, whose fd cannot be adopted. It returns the socket that TLS runs over.
+const kStaticCarryTLS = Symbol.for("::bunStaticCarryTLS::");
+// Likewise. It returns the address of the peer or its own, which the handle of that TLS socket does not know.
+const kStaticTellAddress = Symbol.for("::bunStaticTellAddress::");
 // On that TLS socket: the fd closed, and the socket it wraps waits to be closed with it.
 const kOwesRawClose = Symbol("kOwesRawClose");
 // Emitted on a socket under the stream-level TLS engine in place of reporting a read error itself.
@@ -842,10 +844,16 @@ function destroyWhenUpgradedCloses(self: $Node.Socket, connection: $Node.Socket)
 // Node's wrap 'error' -> _emitTLSError.
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/js_stream_socket.js#L65
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L977
-function onUpgradedError(self: $Node.TLSSocket, err: Error) {
+function onUpgradedError(self: $Node.TLSSocket, err: Error & { syscall?: string; errno?: number }) {
   if (self.destroyed || self._hadError) return;
   // The close that follows is no second error.
   self._hadError = true;
+  // A write that waits for a socket of the static tier fails as it would on an adopted fd: its callback hears first.
+  const handle = self[kWriteReq]?.writeHandle;
+  if (handle && self._secureEstablished && self[kupgraded]?.[kStaticCarryTLS] && err?.syscall === "write") {
+    const { errno = 0 } = err;
+    if (errno < 0 && handle === self._handle) return onWriteComplete(self, handle, errno);
+  }
   self._emitTLSError(err);
 }
 // TLSWrap owns the reads of the handle it wraps: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L723-L727
@@ -882,8 +890,15 @@ function onUpgradedEnd(connection: $Node.Socket, eof: () => void) {
   if (!connection.destroyed) eof();
 }
 function attachTLSEngine(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
+  const carrier = (connection as any)[kStaticCarryTLS]?.(self, onUpgradedReadError.bind(null, self));
+  if (carrier && carrier !== connection) {
+    connection.removeListener("close", self[kOnUpgradedClose]!);
+    self[kupgraded] = connection = carrier;
+    destroyWhenUpgradedCloses(self, carrier);
+    carrier.on("error", onUpgradedError.bind(null, self as $Node.TLSSocket));
+  }
   // Unlike Node, not over a Duplex with allowHalfOpen, which is its default: programs count on the close there.
-  const halfOpen = connection instanceof Socket || !self.allowHalfOpen;
+  const halfOpen = connection instanceof Socket || !!carrier || !self.allowHalfOpen;
   const [handle, events] = upgradeDuplexToTLS(connection, options, halfOpen);
   connection.on("data", events[0]);
   connection.on("end", onUpgradedEnd.bind(null, connection, events[1]));
@@ -1817,8 +1832,7 @@ function onSocketTLSClose(this: $Node.TLSSocket, hadError: boolean) {
 }
 
 // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/tls/wrap.js#L1056-L1058
-function onHandshakeDeadline(socket: $Node.TLSSocket, timeout: number) {
-  if (wasKeptWaiting(socket._handle?.fd, timeout)) return void socket[khandshakeTimer]?.refresh();
+function onHandshakeDeadline(socket: $Node.TLSSocket) {
   socket[khandshakeTimer] = undefined;
   if (socket.destroyed) return;
   socket._emitTLSError($ERR_TLS_HANDSHAKE_TIMEOUT());
@@ -1845,7 +1859,7 @@ function armHandshakeDeadline(server: $Node.NetServer, socket: $Node.TLSSocket) 
   const handshakeTimeout = server._handshakeTimeout;
   if (!(handshakeTimeout! > 0)) return;
   // Node arms socket.setTimeout() on its TLSSocket. Here the program's own setTimeout() is on the same socket, and bytes that arrive mid-handshake must not put the deadline off.
-  const timer: Timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket, handshakeTimeout!);
+  const timer: Timer = setTimeout(onHandshakeDeadline, handshakeTimeout, socket);
   // Node's handshake timer is unref'd: a fully-unref'd server (the
   // graceful-shutdown pattern) must not be held open by a client that
   // stalls mid-handshake.
@@ -2894,7 +2908,7 @@ Socket.prototype._getpeername = function (this: $Node.Socket) {
     return this._peername || {};
   } else if (!this._peername) {
     const family = this._handle.remoteFamily;
-    if (!family) return {};
+    if (!family) return this[kupgraded]?.[kStaticTellAddress]?.(this, true) ?? {};
     this._peername = {
       family,
       address: this._handle.remoteAddress,
@@ -2909,7 +2923,7 @@ Socket.prototype._getsockname = function (this: $Node.Socket) {
     return this._sockname || {};
   } else if (!this._sockname) {
     const family = this._handle.localFamily;
-    if (!family) return {};
+    if (!family) return this[kupgraded]?.[kStaticTellAddress]?.(this, false) ?? {};
     this._sockname = {
       family,
       address: this._handle.localAddress,
@@ -3072,8 +3086,7 @@ Socket.prototype.getTypeOfService = function getTypeOfService(this: $Node.Socket
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/stream_base_commons.js
 function onStreamTimeout(stream) {
-  if (wasKeptWaiting(stream._handle?.fd, stream.timeout)) (stream[kTimeout] as Timer | null)?.refresh();
-  else stream._onTimeout();
+  stream._onTimeout();
 }
 
 Socket.prototype.setTimeout = {
@@ -3144,7 +3157,7 @@ Socket.prototype._write = function _write(
   return this._writeGeneric(false, chunk, encoding, callback);
 };
 
-function joinChunks(data): { chunk: Chunk; encoding: any } {
+function joinChunks(self: $Node.Socket, data): { chunk: Chunk; encoding: any } {
   // An HTTP message ends with an empty write, whose callback is its 'finish'. A lone string needs no copy, and nobody can change it while part of it waits.
   let only;
   let count = 0;
@@ -3152,8 +3165,11 @@ function joinChunks(data): { chunk: Chunk; encoding: any } {
     if (data[i].chunk.length !== 0 && ++count === 1) only = data[i];
   }
   if (count === 1 && typeof only.chunk === "string") return only;
+  // The stream keeps these entries while the write waits, and many chunks of the static tier are costly to keep.
+  const dropsChunks = data.length > 64 && self[kupgraded]?.[kStaticCarryTLS];
   for (let i = 0; i < data.length; i++) {
     const { chunk, encoding } = data[i];
+    if (dropsChunks) data[i].chunk = "";
     data[i] = typeof chunk === "string" ? Buffer.from(chunk, encoding) : chunk;
   }
   return { chunk: Buffer.concat(data), encoding: "buffer" };
@@ -3169,7 +3185,7 @@ Socket.prototype._writeGeneric = function _writeGeneric(
 ) {
   $debug("Socket.prototype._writeGeneric");
   let chunk: Chunk = data;
-  if (writev) ({ chunk, encoding } = joinChunks(data));
+  if (writev) ({ chunk, encoding } = joinChunks(this, data));
   // If we are still connecting, then buffer this for later.
   // The Writable logic will buffer up any more writes while
   // waiting for this one to be done.

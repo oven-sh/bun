@@ -6,7 +6,7 @@ import { FrameTable, linkProcedures, NO_TAIL_CALL, SHORTCUT_FRAMES } from "../fr
 import { Address, hashOf, HOLE } from "../image";
 import { ACCESSOR, IMMORTAL, INFO, KIND, LAZY, PERMANENT, READ_ONLY, ShapedImage, TAG, UNLISTED } from "../open/image";
 import type { Origins } from "../origins";
-import { hashOfPattern, withSharedSets } from "../patterns";
+import { hashOfPattern, QUIET, withSharedSets } from "../patterns";
 import { placeAt } from "../places";
 import { FUNCTIONS, PART_LINKS, RUNTIME } from "../runtime";
 import { HIDDEN } from "../scope";
@@ -372,7 +372,7 @@ export class Linker {
     const preferred = new Set<Int32Array>();
     for (const n of without?.includes("patterns") ? [] : this.#links.flatMap(({ r }) => r ?? [])) {
       const { code, source } = this.#patterns.get(this.#names[n].slice(1))!;
-      if (!code || (this.#profile && this.#groups[n] === UNUSED)) continue;
+      if (!code || (this.#profile && !front.hasFloor && this.#groups[n] === UNUSED)) continue;
       this.#codes.set(code, 0);
       const isBusyInYarr = this.#marked(Bun.hash.crc32(Buffer.from(source, "utf16le"))) !== UNUSED;
       // A guess takes no matcher from a literal.
@@ -551,6 +551,7 @@ export class Linker {
         if (view) image.holdsNumbers(view, 4);
         if (view && isUsed) this.#codes.set(code, view + 8);
         const groups = names && listOf(Array.from(names, (name, n) => (n in names ? name : HOLE)));
+        const isQuiet = name.startsWith(QUIET) && this.prelude.showsMatches;
         const list = listOf([
           source,
           flags,
@@ -558,10 +559,11 @@ export class Linker {
           groups && new Address(groups),
           0,
           code?.[0] ?? 0,
+          ...(isQuiet ? [true] : []),
         ]);
         // See static_tier/idioms.h.
         const matcher = new Uint32Array(image.slice(list + 8, list + 12).buffer)[0] + 32;
-        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code?.[0] ?? 0));
+        image.words(matcher, 0, 2 ** 30 + 2 ** 16 + (code && !isQuiet ? code[0] : 0));
         if (isUsed) this.#literals.set(code!, matcher);
         return list;
       },
@@ -790,6 +792,7 @@ export class Linker {
         sleeps: +!!this.front.options.withDormancy,
         lanes: +!this.front.options.without?.includes("lanes"),
         tours: +!!this.front.options.withTours,
+        inlines_files: +!!options.inlinesFiles,
         recorded_patterns,
         reads,
         maps_by_page: +(this.#savesPages && !!options.mapByPage && !reads),
@@ -878,7 +881,6 @@ export class Linker {
     return {
       frames: this.#frames,
       modules: graph.length,
-      takesAllPrecautions: this.front.takesAllPrecautions,
       declared,
       zones: this.#profile && this.#savesPages ? this.#zones : [],
       unsteady: differing.flatMap(d => d.address || []),
@@ -991,7 +993,7 @@ export class Linker {
       }
     // What no run has needed is in the order of the source, where a branch tends to be near what only it calls.
     // Where only the system library has run, the rest keeps the turns of heat.ts.
-    const endOfProfiled = this.front.training ? this.front.system!.source.length : Infinity;
+    const endOfProfiled = this.front.training && !this.#profile ? this.front.system!.source.length : Infinity;
     for (let n = 0; this.#grouping && n < count; n++)
       if (column(n, GROUP) === SPARE) [places[n], turns[n]] = [BUILT, places[n - column(n, PIECE)]];
       else if (places[n] >= BUILT && described[n].from < endOfProfiled)

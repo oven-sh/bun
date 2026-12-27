@@ -3,7 +3,7 @@
 
 #define NEW_SYMBOLS ((P)IMAGE + program.data_size)
 static u64 symbol_bytes;
-// The length of the descriptions since the last search, and no less than that of the longest.
+// The weight of the descriptions since the last search, and no less than that of the heaviest.
 static i64 described, longest_description;
 // By their distance from NEW_SYMBOLS, in steps of 16 bytes.
 static Vector unused_symbols;
@@ -33,7 +33,7 @@ INLINE B is_far_symbol(u64 n) { return n / 32 < far_bits.length && far_bits.item
 INLINE B is_new_symbol(V v) { return v - (u64)NEW_SYMBOLS < symbol_bytes || is_far_symbol(symbol_number(v)); }
 // Those that a word of an unknown kind may stand for, or be half of.
 UNSANITIZED INLINE void each_symbol_at(P at, P end, auto visit) {
-  auto consider = [&](Address p) { if (is_new_symbol(p)) visit(p); };
+  auto consider = [&](Address p) { if (is_new_symbol(p) && !is_in_canary(at)) visit(p); };
   u32 word = UNTYPED(u32, at);
   if (UNLIKELY(upper_size) && at + 8 <= end && is_upper(UNTYPED(u64, at))) consider(UNTYPED(u64, at));
   if (UNLIKELY(upper_size) && word & 2 && is_upper(upper_address(word))) consider(upper_address(word));
@@ -54,7 +54,7 @@ RARE B note_used_symbols(SymbolSet& is_used, P frame, B (*is_searched)(Address),
     for (; UNLIKELY(has_upper) && at < end; at += 4) each_symbol_at(at, end, [&](Address symbol) { is_used[symbol_number(symbol)] = true; });
     while (at < end) {
       at = skip(at, end);
-      for (P stop = at + i64_min(end - at, 4 * sizeof(Words)); at < stop; at += 4) if (u32 offset = UNTYPED(u32, at) - first; UNLIKELY(offset < size)) is_used[offset / 16] = true;
+      for (P stop = at + i64_min(end - at, 4 * sizeof(Words)); at < stop; at += 4) if (u32 offset = UNTYPED(u32, at) - first; UNLIKELY(offset < size) && !is_in_canary(at)) is_used[offset / 16] = true;
     }
   };
   scan(frame, (P)state.stack_top);
@@ -184,20 +184,55 @@ INLINE P take_symbol(P example) {
   return symbol;
 }
 INLINE B lacks_symbols(void) { return !unused_symbols.length && !(symbol_bytes % SEGMENT); }
+// A pair or a weak entry may keep any amount in either heap, so their number does not tell when to search. These are the ones since the last look.
+NO_ROOT u32 new_ties;
+constexpr u32 MANY_TIES = 64;
+RARE void review_ties(void) {
+  NO_ROOT u64 least;
+  NO_ROOT B was_in_vain;
+  if (new_ties = 0; !is_connected()) return;
+  auto size = [] { return pages_in_use() * PAGE + engine_size(); };
+  if (least = std::min(least ?: UINT64_MAX, size()); size() < least + (was_in_vain ? 3 * least : least / 2) + (32 << 20)) return;
+  u64 unused = unused_symbols.length;
+  find_unused_symbols(), BRIDGE.may_have_lost_symbols = true, least = size(), was_in_vain = unused_symbols.length < unused + MANY_TIES / 4;
+  // The next message then frees the handles and wrappers that they have kept.
+  if (!was_in_vain && BRIDGE.page_limit != UINT64_MAX) BRIDGE.page_limit = 0;
+}
 OUTLINE P search_and_take_symbol(P example, B has_much_text) {
   __builtin_unwind_init();
+  if (new_ties >= MANY_TIES) review_ties();
   if (has_much_text) find_unused_symbols(true);
   if (STRESSING && stress.seed && stress.credit > 0 && !unused_symbols.length && !stress.below(4)) find_unused_symbols(), stress.credit -= (program.data_size + state.used_pages * PAGE) / 16;
   if (lacks_symbols()) add_symbols(example);
   return take_symbol(example);
 }
+// For a description. A symbol that is a key may stay for good, so a short part of a long text is copied. Null for any other.
+static P str_apart(P s) {
+  if (LIKELY(!(EXTRA(s) & VIEW)) || LEN(s) > MAX_COPIED || LEN(R_P(OWNER(s))) <= 64) return 0;
+  // With that many symbols for one text, their number is a good enough measure.
+  NO_ROOT u64 latest, count;
+  if (count = std::exchange(latest, P_V(R_P(OWNER(s)))) == P_V(R_P(OWNER(s))) ? count + 1 : 0; count > LEN(R_P(OWNER(s))) / 16) return 0;
+  P copy = str_new(LEN(s), IS_WIDE(s));
+  return str_copy(copy, 0, s), copy;
+}
+// A longer part keeps its whole text. Many may share that, so no more of it counts than has been allocated.
+OUTLINE i64 weight_of_description(P s) {
+  NO_ROOT i64 counted;
+  NO_ROOT V latest;
+  P whole = EXTRA(s) & VIEW && !is_rope(s) ? R_P(OWNER(s)) : s;
+  i64 kept = std::exchange(latest, P_V(whole)) == P_V(whole) ? 0 : (i64)LEN(whole) << (IS_WIDE(whole) + (is_rope(s) || EXTRA(whole) & BUFFER));
+  counted = i64_max(counted, state.allocated - (i64)(state.used_pages * PAGE));
+  counted += kept = i64_min(kept, i64_max(state.allocated - counted, 0));
+  return i64_max(kept, LEN(s));
+}
 static P symbol_new(P example, P description) {
   // One that many symbols share takes no room of its own.
   if (static P latest; UNLIKELY(LEN(description) > 64) && std::exchange(latest, description) != description) {
-    longest_description |= LEN(description);
-    if ((described += LEN(description)) > (8 << 20) + (i64)((state.used_pages * PAGE + program.data_size) / 4)) return search_and_take_symbol(example, true);
+    i64 weight = weight_of_description(description);
+    longest_description |= weight;
+    if ((described += weight) > (8 << 20) + (i64)((state.used_pages * PAGE + program.data_size) / 4)) return search_and_take_symbol(example, true);
   }
-  return UNLIKELY(STRESSING || lacks_symbols()) ? search_and_take_symbol(example, false) : take_symbol(example);
+  return UNLIKELY(STRESSING || lacks_symbols() || new_ties >= MANY_TIES) ? search_and_take_symbol(example, false) : take_symbol(example);
 }
 // The new one at that distance in steps of 16 bytes, or undefined if that is not in use.
 static P symbol_behind(P example, i64 distance) {
@@ -210,13 +245,13 @@ static P symbol_behind(P example, i64 distance) {
 static P symbol_weaken(P symbol) {
   __builtin_unwind_init();
   static u64 latest = -1;
-  if (u64 n = symbol_number(P_V(symbol)); is_new_symbol(P_V(symbol))) weakened_symbols += std::exchange(latest, n) != n;
+  if (u64 n = symbol_number(P_V(symbol)); is_new_symbol(P_V(symbol)) && std::exchange(latest, n) != n) weakened_symbols++, new_ties++;
   if (weakened_symbols < MIN_WEAKENED || is_prebuilding) return symbol;
   suspect_pairs(8192 + 8 * state.used_pages);
   if (lower_weak_symbols_due(); pages_in_use() > weak_symbols_due || weakened_symbols > most_weakened) find_unused_symbols();
   return symbol;
 }
-static P symbol_pair(P symbol, i64 id) { return BRIDGE.own_symbols.set(id, P_R(symbol)), BRIDGE.own_symbol_ids.set(P_R(symbol), id), symbol; }
+static P symbol_pair(P symbol, i64 id) { return new_ties++, BRIDGE.own_symbols.set(id, P_R(symbol)), BRIDGE.own_symbol_ids.set(P_R(symbol), id), symbol; }
 // Or undefined.
 static P symbol_with_id(P, i64 id) { return R_P(BRIDGE.own_symbols.get(id)); }
 static void host_symbol(P symbol) {

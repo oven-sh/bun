@@ -30,7 +30,7 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
 
   // The system library has streams and forms of its own.
   describe.if(without !== "inference")("in the engine", () => {
-    test.concurrent.each(["order", "values", "context", "iterators", "copies"])(
+    test.concurrent.each(["order", "values", "context", "iterators", "copies", "calls"])(
       "%s as in Bun",
       async name => {
         const [expected] = await Promise.all([run([bunExe(), sourceOf(name)]), build(name, "--check")]);
@@ -44,6 +44,14 @@ describe.skipIf(!hasTier).each(["parts", "parts,closed", "inference"])("many sma
       },
       600_000,
     );
+
+    test("thousands of tiny chunks that a request brings at once are joined", async () => {
+      await build("tiny");
+      const [few, many, padded, mixed, ...invalid] = (await run(["./tiny"])).stdout.trim().split("\n");
+      expect([few, ...invalid]).toEqual(["4000,true", "400", "400", "400"]);
+      expect([many, padded, mixed].map(line => line.split(",")[1])).toEqual(["true", "true", "true"]);
+      expect(Math.max(parseInt(many), parseInt(padded))).toBeLessThan(9e5);
+    }, 300_000);
 
     describe.skipIf(isASAN)("costs", () => {
       beforeAll(() => build("costs"), 300_000);

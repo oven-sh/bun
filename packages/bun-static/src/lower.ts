@@ -2,6 +2,7 @@
 
 import { isHeld, isHeldOperand, isHeldWhileWaiting, needsHolds, needsLaterRead } from "./addresses";
 import { isMostlyStatic } from "./library";
+import { shareSlots } from "./open/slots";
 import { placeAt, Placer, places, START } from "./places";
 import { seesCoercion } from "./receivers";
 import type { Fn, Node, PrivateName, Scope, Var } from "./scope";
@@ -224,8 +225,6 @@ const copiedBy = (n: Node): number =>
   (n.copied ??= (1 + exitsIn(n.block) + (n.handler ? exitsIn(n.handler) : 0)) * loweredSize(n.finalizer));
 const loweredSize = (n: Node): number =>
   1 + sum(n, loweredSize) + (n.finalizer && !sharesFinalizer(n) ? copiedBy(n) : 0);
-/** See runtime/system/utilities.top.js. */
-const outlastsStop = (finalizer?: Node) => finalizer?.body[0]?.expression?.name === "__system_evenIfStopped";
 /** Otherwise each way out gets a copy of it, and of the finalizers in it. */
 const sharesFinalizer = (n: Node) =>
   copiedBy(n) > MAX_NESTED_FINALIZER &&
@@ -603,7 +602,7 @@ export class Lowering {
     this.block = done;
     return result;
   }
-  try(guarded: boolean, body: () => void, onError: (error: Reg) => void, finalizer?: Node) {
+  try(guarded: boolean, body: () => void, onError: (error: Reg) => void, takesStops?: true) {
     const outer = this.handling;
     const handler = this.newBlock();
     const done = this.newBlock();
@@ -612,8 +611,12 @@ export class Lowering {
     this.handling = outer;
     this.jump(done);
     this.block = handler;
-    onError(this.emit("catch", [], outlastsStop(finalizer) || undefined));
+    onError(this.emit("catch", [], takesStops));
     this.fallInto(done);
+  }
+  /** Whether a timeout of node:vm runs this finalizer on its way out, or the catch clause before such a one. */
+  runsWhenStopped(_clause: Node) {
+    return false;
   }
   within(control: Partial<Control>, body: () => void) {
     this.controls.push({ ...control, ...this.handling });
@@ -654,7 +657,7 @@ export class Lowering {
         cleanup({ value });
         this.end("throw", [carried]);
       },
-      finalizer,
+      this.runsWhenStopped(finalizer) || undefined,
     );
     cleanup({});
     const done = ways.pop()!;
@@ -1531,9 +1534,10 @@ export class Lowering {
   }
   /** What an async generator was resumed with. */
   protected takeRequest(mode: Reg, sent: Reg) {
-    const request = this.invoke(this.promise, HIDDEN + "oldest");
-    this.move(mode, this.get(request, this.const("mode")));
-    this.move(sent, this.get(request, this.const("value")));
+    const { open } = this.snapshot;
+    const request = open ? this.promise : this.invoke(this.promise, HIDDEN + "oldest");
+    this.move(mode, this.get(request, this.const(open ? HIDDEN + "mode" : "mode")));
+    this.move(sent, this.get(request, this.const(open ? HIDDEN + "given" : "value")));
   }
   protected afterAsyncYield(_isUsed: boolean): Reg {
     const sent = this.invoke(this.promise, HIDDEN + "sent");
@@ -1560,18 +1564,23 @@ export class Lowering {
     const iterator = this.helper("iterateAsync", source);
     const receiver = this.#receiverOfSteps(iterator);
     const next = member(iterator, "next");
+    const stepsDirectly = this.delegatesInContext ? this.helper("stepsDirectly", source, iterator, next) : undefined;
     const [mode, sent] = [this.const(0), this.const(undefined)];
     const returns = () => this.emit("seq", [mode, this.const(1)]);
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
+    const isDirect = stepsDirectly && this.emit("mov", [stepsDirectly]);
     const method = this.if(
       mode,
-      () =>
-        this.if(
+      () => {
+        // The engine takes a step as a loop does, but makes ordinary calls of these.
+        if (isDirect) this.move(isDirect, this.const(false));
+        return this.if(
           returns(),
           () => member(iterator, "return"),
           () => member(iterator, "throw"),
-        ),
+        );
+      },
       () => next,
     );
     this.if(this.is(method, "%nullish"), () =>
@@ -1592,7 +1601,7 @@ export class Lowering {
     );
     let step!: Reg;
     const given = this.call(method, receiver, { regs: [sent], spread: false });
-    const item = this.awaitStep(given, last => ((step = last), this.jump(done)));
+    const item = this.awaitStep(given, last => ((step = last), this.jump(done)), isDirect);
     this.if(
       this.invoke(this.promise, HIDDEN + "yield", item),
       this.#sharesJobs ? () => this.move(this.isJob, this.const(false)) : undefined,
@@ -1631,7 +1640,9 @@ export class Lowering {
     this.emit("param", [], 3, this.sentValue);
     const state = this.emit("load", [this.frame], STATE);
     this.emit("store", [this.frame, this.const(-1)], STATE);
-    const allKeys = [...FRAME_KEYS];
+    // Only a generator passes values through its frame. In parts, steps.h reads these slots of any frame.
+    const first = this.fn.node.async && !this.snapshot.parts ? [STATE] : FRAME_KEYS;
+    const [allKeys, suspensionsOf] = [[...first], new Map<string, Set<number>>()];
     const code = (this.#lateFrame.code = { ...this.code, resume, keys: allKeys });
     if (this.#hasAwaitedEntry) this.emit("const", [], false, this.isAwaited);
     this.suspensions.forEach((point, index) => {
@@ -1641,7 +1652,7 @@ export class Lowering {
       const saved = [...live.get(next)!].filter(r => r > this.sentValue && r !== this.isAwaited && !idle.includes(r));
       const idleKeys = idle.map(r => `${IDLE}${r} of ${this.fn.id}`);
       // Only the first fields can be marked for the collector.
-      allKeys.splice(FRAME_KEYS.length, 0, ...idleKeys.filter(key => !allKeys.includes(key)));
+      allKeys.splice(first.length, 0, ...idleKeys.filter(key => !allKeys.includes(key)));
       // A frame has to fit a cell, so in a long function the registers of different suspensions share fields.
       const keys = saved.map((r, n) => {
         const name = allKeys.length < 100 || !this.snapshot.open ? r : `${n} shared`;
@@ -1649,6 +1660,7 @@ export class Lowering {
         return `${HIDDEN}${this.isValue(r) ? name : r === this.self ? "self" : `${r} cell`} of ${this.fn.id}`;
       });
       allKeys.push(...keys.filter(key => !allKeys.includes(key)));
+      for (const key of keys) suspensionsOf.getOrInsert(key, new Set()).add(index);
       this.if(this.emit("seq", [state, this.const(index)]), () => {
         saved.forEach((r, i) => this.emit("take", [this.frame], keys[i], r));
         for (const r of idle) this.emit("const", [], undefined, r);
@@ -1677,6 +1689,7 @@ export class Lowering {
       }
       this.block = dispatch;
     });
+    if (this.snapshot.open) shareSlots(allKeys, suspensionsOf);
     this.afterYield(this.sentValue);
     this.end("ret", [this.const(false)]);
   }
@@ -1748,6 +1761,9 @@ export class Lowering {
   protected get entersContext(): boolean {
     return this.snapshot.realm?.__mentions?.entersContext;
   }
+  protected get delegatesInContext(): boolean {
+    return this.entersContext;
+  }
   protected stepInContext(isDirect: Reg, given: Reg) {
     const promise = this.helper("toAwaited", given);
     this.#subscribe(promise);
@@ -1758,11 +1774,12 @@ export class Lowering {
   iterateAsync(source: Reg, labels: string[], body: (value: Reg) => void) {
     const iterator = this.helper("iterateAsync", source);
     const receiver = this.#receiverOfSteps(iterator);
-    const isDirect = this.entersContext && this.helper("stepsDirectly", source);
     const member = (object: Reg, key: string) => this.get(object, this.const(key));
     const result = (method: Reg) =>
       this.helper("iteratorResult", this.await(this.call(method, receiver, this.args([]))));
     const next = member(iterator, "next");
+    // The prelude's loop is that of Array.fromAsync, which keeps its context.
+    const isDirect = this.entersContext && !this.fn.prelude && this.helper("stepsDirectly", source, iterator, next);
     const [head, done] = [this.newBlock(), this.newBlock()];
     this.fallInto(head);
     if (this.#sharesJobs) this.helper("offerStep", this.isJob, next);
@@ -1939,26 +1956,24 @@ export class Lowering {
       }
       case "TryStatement": {
         const block = () => this.statement(n.block);
+        const handle = (error: Reg) => {
+          this.enter(n.handler.scope);
+          if (n.handler.param) this.bind(n.handler.param, error, true);
+          this.scoped(n.handler.scope, () => this.statement(n.handler.body));
+        };
+        const takesStops = (n.finalizer && this.runsWhenStopped(n.finalizer)) || undefined;
         const caught = () =>
-          this.try(true, block, error => {
-            this.enter(n.handler.scope);
-            if (n.handler.param) this.bind(n.handler.param, error, true);
-            this.scoped(n.handler.scope, () => this.statement(n.handler.body));
-          });
+          this.try(true, block, handle, (takesStops && this.runsWhenStopped(n.handler)) || undefined);
         if (!n.finalizer) return caught();
         if (sharesFinalizer(n)) return this.#withSharedFinalizer(n.finalizer, n.handler ? caught : block);
         const cleanup = () => this.statement(n.finalizer);
         this.controls.push({ cleanup, ...this.handling });
-        this.try(
-          true,
-          n.handler ? caught : block,
-          error => {
-            this.controls.pop();
-            cleanup();
-            this.end("throw", [error]);
-          },
-          n.finalizer,
-        );
+        const onError = (error: Reg) => {
+          this.controls.pop();
+          cleanup();
+          this.end("throw", [error]);
+        };
+        this.try(true, n.handler ? caught : block, onError, takesStops);
         return cleanup();
       }
     }
@@ -2053,7 +2068,7 @@ export class Lowering {
     if (name === "has") return this.hasItem(regs[0], regs[1]);
     if (name === "item") return this.item(regs[0], regs[1]);
     // This only throws if the length is read-only.
-    if (name === "changes") return this.emit("truncate", regs, name);
+    if (name === "changes" || name === "shrink") return this.emit("truncate", regs, name);
     if (name === "rotate" || name === "sink") return this.emit("swap", regs, name);
     if (name === "define") return this.emit("set", regs, "define");
     if (name === "keys") return this.emit("keys", regs.slice(0, 2), nodes[2].value);

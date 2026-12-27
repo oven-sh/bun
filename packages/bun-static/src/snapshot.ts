@@ -9,6 +9,7 @@ import vm from "node:vm";
 import { findAddressings, isHeld, shareHeld, usesFFI } from "./addresses";
 import { IMPORTS_STREAMS, LOADS_STREAMS } from "./bundle";
 import type { Unit } from "./engine";
+import { hasManyHoles, MOST_HOLES } from "./holes";
 import { HOME, ownFile } from "./home";
 import { idleParameter, stopAsyncFunctions, stopInsideOf, stopOf, textWithoutStops, WATCH_JOBS } from "./jobs";
 import {
@@ -18,6 +19,7 @@ import {
   homesOfOverrides,
   HOST_DATA,
   LIMITS_FROM_DISK,
+  MAKES_WEAK_REFERENCES,
   mayEvaluate,
   MOSTLY_STATIC,
   NAMES_VM,
@@ -33,10 +35,12 @@ import {
 } from "./library";
 import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
+import { MARKS_NAMESPACES, WATCH_NAMESPACES, withMarksOfBuild } from "./namespaces";
 import { mayName, renamedFor } from "./open/eval";
 import { stackMender, UNWRITTEN, type Origins } from "./origins";
 import { mentions, parse, statementsOf } from "./parse";
 import { inputsOf, isModuleLevel, postpone, resultsOf } from "./postpone";
+import { capturedLocals, leavesLittleMore, Queues } from "./queues";
 import { RUNTIME } from "./runtime";
 import {
   functions as allFunctions,
@@ -120,6 +124,7 @@ export class NeedsRunTime extends Error {
     super(`unsupported: ${what}`);
   }
 }
+export class TooSparse extends NeedsRunTime {}
 export interface SnapshotOptions {
   origins?: Origins;
   assumeEnv?: boolean;
@@ -130,10 +135,18 @@ export interface SnapshotOptions {
   sharesHashes?: boolean;
   /** Whether the bytes of a very large file stay in the engine. */
   leavesBytes?: boolean;
+  /** As in the options of the build. A program in parts has that in its header. */
+  inlinesFiles?: boolean;
   /** Whether there are dynamic objects. */
   open?: boolean;
   /** Leave all of the initialization to run time. */
   runsNothing?: boolean;
+  /** Stop before the statement that makes too many. See holes.ts. */
+  avoidsHoles?: boolean;
+  /** The texts of functions that are only made at run time. See `readers` in queues.ts. */
+  lateFunctions?: Set<string>;
+  /** Do not look for those. */
+  makesReaders?: boolean;
   /** The path of the engine's program at run time. */
   script?: string;
   /** All that is known of a program that is compiled in parts. `source` is then empty, and the prelude has runtime/open/parts.js. */
@@ -191,9 +204,10 @@ const SPELLINGS = {
   keptArguments: /(return|=) arguments[;,]/,
   uncaught: /uncaughtException/i,
   unhandled: /unhandledRejection|\bModuleGraph\b/,
+  lateHandlers: /rejectionHandled/,
   emitterOptions:
     /captureRejections|defaultMaxListeners|errorMonitor|prototype\.(setM|_m)axListeners|\bsetMaxListeners\([^,)]+\)(?<!\.setMaxListeners\([^,)]+\))|(events|Emitter)\d*\.setMaxListeners|"warning"/,
-  weak: /\bnew (\w+\.)?(WeakRef|FinalizationRegistry)\b/,
+  weak: MAKES_WEAK_REFERENCES,
   matchesPrivately: (text: ProgramText) => text.has(/\bdeepMatch\b/) && text.has(/^\s*(static )?#[\w$]+( =|;)/m),
   timeZone: /\bTZ\b|setTimeZone/,
   loadsEnvironment: /[eE]nv\d*\[[\w$.[\]]+\] (\?\?|\|\|)?= |assign\(process\.env\b|\bloadEnvFile\b/,
@@ -247,6 +261,8 @@ const SPELLINGS = {
   addsLoader: /\.extensions\[[^\]]+\] = /,
   abortController: /["'\x60]abort-controller["'\x60]/,
   vm: (text: ProgramText) => text.own.has(NAMES_VM),
+  /** The engine may run code that keeps what it is given. */
+  otherCode: (text: ProgramText) => text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
@@ -656,6 +672,8 @@ export class Snapshot {
   paths!: Map<unknown, unknown[]>;
   /** Functions of stand-ins that only the engine can run. */
   stubs = new Set<unknown>();
+  /** Of the namespaces that the loader has marked. */
+  #exportRules = new WeakMap<object, string>();
   /** What inference has spent, over all of its runs. */
   work = 0;
   units = new Map<Node, Unit>();
@@ -673,6 +691,7 @@ export class Snapshot {
   #pending = new Set<Var>();
   /** The undeclared variables that the build has assigned. */
   #declared = new Set<number>();
+  readonly #loadedModules = new Set<string>();
   /** The module-level statements and `try` blocks that were running when the outside world was touched, from the outermost. */
   #running: number[] = [];
   #buildTime?: number;
@@ -693,6 +712,8 @@ export class Snapshot {
   mixed = false;
   sharesHashes = false;
   leavesBytes = false;
+  avoidsHoles = false;
+  inlinesFiles = false;
   #maxText?: number;
   /**
    * Every string is shorter. The engine has 2 ** 31, but where types are inferred, a little less keeps the neighbors of a
@@ -778,7 +799,9 @@ export class Snapshot {
           ...(postsMessages(this.text) ? ["open/messages.js"] : []),
           ...(this.parts.hasSystem && this.text.has(USES_HASHES) ? ["open/hashes.js"] : []),
         ]
-      : [];
+      : this.text.has(MAKES_WEAK_REFERENCES)
+        ? ["open/targets.js"]
+        : [];
     this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
     const top = read(...layers) + (this.hasEvaluator ? evaluatorPrelude(read) : "");
     const preludeSource = (
@@ -797,9 +820,19 @@ export class Snapshot {
     const preludeScript = new vm.Script(prelude.script(prelude.statements));
     const run = (statements: Node[], timeout?: number, known = 0) =>
       this.#run(intrinsics, preludeScript, program.script(statements), timeout, known);
+    const runAll = (fitting = 0) => {
+      let count = run(program.statements, timeLimit(source), fitting);
+      if (!this.avoidsHoles || !hasManyHoles(this, program.main)) return count;
+      while (fitting < count) {
+        const tried = (fitting + count + 1) >> 1;
+        run(program.statements.slice(0, tried));
+        hasManyHoles(this, program.main) ? (count = tried - 1) : (fitting = tried);
+      }
+      return run(program.statements.slice(0, count));
+    };
 
     // A statement that stops halfway has already changed the heap, so the prefix runs again in a new realm.
-    let count = runsNothing ? 0 : run(program.statements, timeLimit(source));
+    let count = runsNothing ? 0 : runAll();
     const first = { source, program, count };
     const rejected = new Set<string>();
     for (
@@ -820,7 +853,7 @@ export class Snapshot {
       keepFunctionsOf(prelude.main, first.program.main, before.main);
       program = load(next.source, false, open, namesForEngine(signatures));
       this.source = next.source;
-      const reached = run(program.statements, timeLimit(source), count);
+      const reached = runAll(count);
       if (this.#keepsOrder()) [source, count, running] = [next.source, reached, this.#running];
       else (rejected.add(next.statement), (program = before));
     }
@@ -944,7 +977,24 @@ export class Snapshot {
   static withMadeFunctions(source: string, options: SnapshotOptions) {
     const first = new Snapshot(source, options);
     const more = declarationsOf(first.#texts, first.main.scope);
-    return more ? new Snapshot(source + more, options) : first;
+    // A strict build has nothing to fall back to, if what follows them cannot run at run time.
+    const readers = options.mixed && !options.makesReaders ? new Queues(first).readers() : [];
+    if (readers.length)
+      try {
+        const lateFunctions = new Set(readers.map(fn => first.#textOf(fn)));
+        const second = new Snapshot(source + more, { ...options, lateFunctions });
+        if (leavesLittleMore(first, second)) return second;
+      } catch (error) {
+        if (!(error instanceof NeedsRunTime)) throw error;
+      }
+    return more || readers.length ? new Snapshot(source + more, options) : first;
+  }
+  lateFunctions?: Set<string>;
+  #textOf({ node }: Fn) {
+    return this.source.slice(node.start, node.end);
+  }
+  #isLate(fn: Fn) {
+    return !fn.prelude && this.lateFunctions?.has(this.#textOf(fn)) && capturedLocals(fn).length > 0;
   }
   refuse(what: string): never {
     throw new NeedsRunTime(what, this.#changedBuiltins());
@@ -1065,6 +1115,12 @@ export class Snapshot {
       return before && now?.length === before.length && now.every((x, n) => Object.is(x, before[n]));
     });
   }
+  #namePrivateSymbol(symbol: symbol, path: string) {
+    const isShared =
+      symbol.description === "customPromisifyArgs" && (this.prelude("resultNames").symbol ??= symbol) === symbol;
+    const key = isShared ? this.prelude("PROMISIFY_KEY") : `%${path} ${symbol.description}`;
+    this.prelude("privateKeys").getOrInsert(symbol, key);
+  }
   #run(
     intrinsics: Set<string>,
     prelude: vm.Script,
@@ -1077,6 +1133,7 @@ export class Snapshot {
     const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
     const realm = (this.realm = vm.runInContext("delete globalThis.ShadowRealm, globalThis", context));
     const closures = (this.closures = new Map());
+    const isLate = (fn: Fn) => !!this.lateFunctions && this.#isLate(fn);
     const privateFields: Function[] = (this.#privateFields = []);
     const evaluations = (this.#evaluations = new Map<Fn, Evaluation[]>());
     this.#strings.clear();
@@ -1101,7 +1158,7 @@ export class Snapshot {
         // A module's own symbol is another one in the engine, which finds it on the same object.
         for (const key of this.open && this.standIns.has(o) ? Object.getOwnPropertySymbols(o) : [])
           if (!Symbol.keyFor(key) && !key.description?.startsWith("Symbol.") && !JSON.stringify(path).includes(" "))
-            this.prelude("privateKeys").getOrInsert(key, `%${JSON.stringify(path)} ${key.description}`);
+            this.#namePrivateSymbol(key, JSON.stringify(path));
         for (const key of o === realm ? [] : Reflect.ownKeys(o as object))
           for (const [how, member] of Object.entries(isHidden(key) ? {} : Object.getOwnPropertyDescriptor(o, key)!))
             if (Object(member) === member) roots.push([member, [...path, step(how, key)]]);
@@ -1116,6 +1173,11 @@ export class Snapshot {
       return ((stopped = true), new Promise(() => {}));
     };
     vm.runInContext(WATCH_JOBS, context)(never);
+    if (!this.parts && MARKS_NAMESPACES.test(program)) {
+      const refusal = (d: object, value: unknown) => this.prelude("refusedExport")(d, value);
+      vm.runInContext(WATCH_NAMESPACES, context)(this.#exportRules, refusal);
+      program = withMarksOfBuild(program);
+    }
     const unnamedPrototypes = vm.runInContext(
       `[(async function* () {}).prototype.__proto__, [].keys().take(0), "".matchAll(/a/g)].map(o => o.__proto__)`,
       context,
@@ -1148,6 +1210,7 @@ export class Snapshot {
     this.postponed.clear();
     this.#pending.clear();
     this.#declared.clear();
+    this.#loadedModules.clear();
     const outside = () => {
       if (!stopped) this.#running = [...running];
       stopped = true;
@@ -1165,6 +1228,7 @@ export class Snapshot {
           const id = /\/\*@(\d+)\*\/\}$/.exec(Function.prototype.toString.call(f));
           if (!id) continue;
           const fn = functions[+id[1]];
+          if (isLate(fn)) outside();
           closures.set(f, { fn, env, home });
           adoptGenerator(f, fn);
           if (fn.node.parent.key?.private) Object.defineProperty(f, "name", { value: `#${fn.name}` });
@@ -1380,9 +1444,14 @@ export class Snapshot {
         fieldKeys.set(position, (key = Reflect.ownKeys({ [key]: 0 })[0])),
         key
       ),
+      __build_markNamespace: (o: object, from: string | object) => {
+        const rules = typeof from === "string" ? from : this.#exportRules.get(from);
+        if (rules) this.#exportRules.set(o, rules);
+      },
       __implementation: (native: unknown) => this.natives.get(native),
       __sharesHashes: this.sharesHashes,
       __leavesBytes: this.leavesBytes,
+      __inlinesFiles: this.inlinesFiles,
       __inParts: !!this.parts,
       __maxBytes: this.maxBytes,
       __maxPosition: this.maxPosition,
@@ -1398,6 +1467,8 @@ export class Snapshot {
       __mirror: mirror,
       __twinStandIns: Object.create(null),
       __namedModules: () => this.text.all(new RegExp(`\\("(?<=\\w..)(${MOSTLY_STATIC})"\\)`, "g")),
+      __statedModules: () =>
+        this.text.has(/syncBuiltinESMExports/) ? "" : this.text.all(/= ?__module\("(?:node:)?([^"]+)"/g).join(" "),
       __watch: watch,
       __spells: (pattern: RegExp) => this.text.has(pattern),
       __source: (f: unknown) =>
@@ -1420,8 +1491,9 @@ export class Snapshot {
       __arch: process.arch,
       __versions: process.versions,
       __environment: () => (this.assumeEnv ? environment : outside()),
+      __hasLoaded: (name: string) => this.#loadedModules.has(name.replace("node:", "")),
       __module: (name: string) =>
-        isBuiltin(name)
+        isBuiltin(name) && this.#loadedModules.add(name.replace("node:", ""))
           ? locate([
               mirror(require(name), name.replace(/^(node:)?/, "node:")),
               [name === "bun" ? "Bun" : name.includes(":") ? name : `node:${name}`],
@@ -1448,6 +1520,8 @@ export class Snapshot {
       __build_caught: (e: unknown) => {
         const message = types.isNativeError(e) ? Object.getOwnPropertyDescriptor(e, "message")?.value : "";
         if (typeof message !== "string") return;
+        // The stack has ended in a function of the compiler, such as this one, so the error is of another realm.
+        if (message && Object.getPrototypeOf(e) === RangeError.prototype) outside();
         if (message.includes("__build_") || (!this.open && / a constructor/.test(message) && this.words.has("bind")))
           outside();
       },
@@ -1462,6 +1536,7 @@ export class Snapshot {
       __build_at: (index: number) => (stopped || holdsTooMuch?.(index) ? outside() : (reached = index)),
       __build_threw: (error: unknown) => (thrown = error),
       __build_fn(f: Function, id: number, env: Env) {
+        if (isLate(functions[id])) outside();
         closures.set(f, { fn: functions[id], env });
         adoptGenerator(f, functions[id]);
         const key: any = fieldKeys.get(-1);
@@ -1549,6 +1624,9 @@ export class Snapshot {
       Object.defineProperty(realm, name, { get, set: outside, configurable: true });
     }
     for (const name of ["process", "console", "Buffer"]) Object.defineProperty(realm, name, { value: realm[name] });
+    // Inference may find these in TIMER_FUNCTIONS before any code has named them, and they need their paths by then.
+    if (this.open && !this.parts?.hasSystem)
+      for (const name of this.prelude("TIMER_NAMES").split(" ")) void realm[name];
     this.builtins.add(realm.Buffer.prototype);
     const iterators = vm.runInContext(
       `[[], "", new Map(), new Set()].map(o => o[Symbol.iterator]().__proto__)`,
@@ -1662,6 +1740,12 @@ export class Snapshot {
       `__build_id=>{switch(__build_id){${[...v.scope.vars.values()].map(({ id, name }) => `case ${id}:return ${name};`).join("")}}}`;
     return this.#readers.getOrInsertComputed(v.fn, () => (v.fn.prelude ? this.prelude : this.env)(code()))(v.id);
   }
+  /** The value of a variable, which does not become a global by that. */
+  peek(v: Var, env?: Env) {
+    try {
+      return env ? env(v.name) : this.#readTopLevel(v);
+    } catch {}
+  }
   global(v: Var, env: Env): Global {
     if (!this.#globals.has(v)) this.#globals.set(v, new Map());
     const known = this.#globals.get(v)!;
@@ -1703,14 +1787,32 @@ export class Snapshot {
       (this.#mender ??= stackMender(this.origins!, this.#script, BUILD_SCRIPT))(o);
   }
   /** Also of an object that the image could not have. */
-  *valuesIn(o: any) {
+  *entriesIn(o: any): Generator<[Key | undefined, any]> {
     if (types.isProxy(o) || ArrayBuffer.isView(o) || this.isOfHost(o)) return;
     const fields = {};
     for (const read of this.#privateFields) read(o, fields);
     for (const from of [o, fields])
-      for (const key of Reflect.ownKeys(from)) yield Object.getOwnPropertyDescriptor(from, key)!.value;
-    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) yield* entry;
-    if (types.isSet(o)) yield* Set.prototype.values.call(o);
+      for (const key of Reflect.ownKeys(from)) yield [key, Object.getOwnPropertyDescriptor(from, key)!.value];
+    if (types.isMap(o)) for (const entry of Map.prototype.entries.call(o)) for (const x of entry) yield [undefined, x];
+    if (types.isSet(o)) for (const x of Set.prototype.values.call(o)) yield [undefined, x];
+  }
+  /** Whether it may hold any object without `entriesIn` showing that. */
+  hidesValues(o: object) {
+    const tag = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(o) ?? o, Symbol.toStringTag)?.value;
+    return types.isGeneratorObject(o) || (typeof tag === "string" && /Iterator|DisposableStack/.test(tag));
+  }
+  #holes = 0;
+  #sparse = new Set<unknown>();
+  #noteSparse(list: unknown[], keys: Key[]) {
+    if ((this.#holes += list.length - keys.length) > MOST_HOLES)
+      throw new TooSparse("build-time arrays this sparse", this.#changedBuiltins());
+    this.#sparse.add(list);
+  }
+  /** Those of its elements, if it is long and has mostly holes. */
+  fewIndices(list: unknown[]) {
+    if ((this.properties(list), !this.#sparse.has(list))) return;
+    const keys = Reflect.ownKeys(list);
+    return keys.slice(0, keys.indexOf("length")).map(Number);
   }
   properties(o: any): Map<Key, PropertyDescriptor> {
     let out = this.#properties.get(o);
@@ -1746,6 +1848,7 @@ export class Snapshot {
     const hidden = [
       this.prelude("internalSlots")(o, types.isMap(o), types.isSet(o), types.isRegExp(o)),
       this.open && this.stubs.has(o) && { [HIDDEN + "isStub"]: true },
+      this.#exportRules.has(o) && { [HIDDEN + "exportRules"]: this.#exportRules.get(o) },
       types.isNativeError(o) && { [HIDDEN + "error"]: true },
       types.isArgumentsObject(o) && { [HIDDEN + "arguments"]: true },
       this.paths.has(o) && { [HIDDEN + "path"]: JSON.stringify(this.paths.get(o)) },
@@ -1760,7 +1863,9 @@ export class Snapshot {
     for (const source of [...hidden.filter(Boolean), visible]) {
       // Its elements come first, and can have no attributes.
       const elements = source === o && types.isTypedArray(o) ? Reflect.get(Uint8Array.prototype, "length", o) : 0;
-      for (const key of Reflect.ownKeys(source).slice(elements)) {
+      const keys = Reflect.ownKeys(source).slice(elements);
+      if (source === o && Array.isArray(o) && o.length > 2 * keys.length + 256) this.#noteSparse(o, keys);
+      for (const key of keys) {
         if (
           indexed &&
           typeof key === "string" &&

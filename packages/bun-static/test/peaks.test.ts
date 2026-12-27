@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import { readdirSync } from "node:fs";
+import { readdirSync, truncateSync } from "node:fs";
 import { createServer } from "node:http";
-import { release } from "node:os";
+import { release, totalmem } from "node:os";
 import { join } from "node:path";
 import { unzipSync } from "node:zlib";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
@@ -14,6 +14,10 @@ const canJoinPages =
   parseFloat(release()) > 6 &&
   (await hugePages.exists()) &&
   !(await hugePages.text()).includes("[never]");
+const hasSmallPages =
+  hasTier &&
+  /KernelPageSize:\s+4 kB/.test(await Bun.file("/proc/self/smaps").text()) &&
+  !((await hugePages.exists()) && (await hugePages.text()).includes("[always]"));
 
 async function run(cwd: string, ...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd: `${cwd}`, stderr: "pipe", env: bunEnv });
@@ -27,6 +31,81 @@ const PEAK = `import { readFileSync } from "node:fs";
 const peak = () => /VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;`;
 
 describe.concurrent.skipIf(!hasTier || isASAN)("peak memory", () => {
+  test.each(["inference", "parts"])(
+    "what a local list has given up is freed, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, size) {
+  const text = "x".repeat(size), jobs = [];
+  for (let n = 0; n < 400; n++) jobs.push(n + text + n);
+  let count = 0;
+  while (jobs.length) count += !/^y/.test(name === "pop" ? jobs.pop() : jobs.shift());
+  return count;
+}
+console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
+      });
+      await build(cwd, "--without", without);
+      for (const name of ["pop", "shift"]) expect(await run(cwd, "./main", name)).toBe("400 true\n");
+    },
+    300_000,
+  );
+
+  test.skipIf(!hasSmallPages)(
+    "a page of spare room in an array takes no memory",
+    async () => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+const length = Number(process.argv[2]), lists = [], before = peak();
+while (lists.length < 4096) {
+  const list = [];
+  while (list.length < length) list.push(process.argv[0]);
+  lists.push(list);
+}
+console.log(lists.every(list => list[length - 1].length) && peak() - before);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
+      // Both have room for 4096 elements, in four pages of the system.
+      expect(+(await run(cwd, "./main", "2060")) / +(await run(cwd, "./main", "4090"))).toBeLessThan(0.87);
+    },
+    300_000,
+  );
+
+  test.each(["parts", "closed,parts"])(
+    "a list as long as a huge text has no elements, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+const text = "x".repeat(process.argv.length * 27e7), made = new Array(text.length), list = [];
+made[1] = list[text.length] = 1;
+console.log(made.length, list.length, made[1] + list[text.length], peak() < 700);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      expect(await run(cwd, "./main")).toBe("540000000 540000001 2 true\n");
+    },
+    300_000,
+  );
+
+  test.each(["--sealed", "--without=inference", "--without=parts", "--without=closed,parts"])(
+    "ropes that are read one after another are freed, %s",
+    async flag => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, size) {
+  const text = "x".repeat(size), jobs = [];
+  for (let n = 0; n < 60; n++) jobs.push(n + text + n);
+  let count = 0;
+  for (let n = 0; n < 60; jobs[n++] = "") count += name === "search" ? !jobs[n].includes("yz") : !/^y/.test(jobs[n]);
+  return count;
+}
+console.log(main(process.argv[2], process.argv.length * 1e7), peak() < 700);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", flag);
+      for (const name of ["search", "pattern"]) expect(await run(cwd, "./main", name), name).toBe("60 true\n");
+    },
+    300_000,
+  );
+
   test("the copies of a small dictionary share a shape", async () => {
     using cwd = tempDir("bun-static-peaks", {
       "main.mjs": `${PEAK}
@@ -44,6 +123,48 @@ console.log(areSmall("a", assigned), areSmall("b", assigned, Object.freeze), are
     await build(cwd, "--without", "inference");
     expect(await run(cwd, "./main")).toBe("true true true\n");
   }, 300_000);
+
+  test.each(["inference", "parts", "closed,parts"])(
+    "long data is not held twice, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+import { gunzipSync, gzipSync } from "node:zlib";
+const name = process.argv[2], size = process.argv.length * 1e8;
+const results = {
+  bytes: () => gzipSync(Buffer.alloc(size, "ab"), { level: 1 }).length < 2e7,
+  text: () => gzipSync("a".repeat(size), { level: 1 }).length < 2e7,
+  output: () => gunzipSync(readFileSync("packed")).lastIndexOf(98) === size - 1,
+  file: async () => (await Bun.file("plain").text()).length === size,
+  marked: async () => (await Bun.file("marked").text()).startsWith("é字"),
+  others: () => ["é", "字", "\\ud800", ""].map(s => s.repeat(size / 200)).every(s => gunzipSync(gzipSync(s)).equals(Buffer.from(s))),
+};
+console.log(await results[name](), peak() < 400);`,
+        plain: "",
+        marked: "\ufeffé字" + Buffer.alloc(2e6, "a"),
+        packed: Buffer.from(Bun.gzipSync(Buffer.alloc(3e8, "ab"), { level: 1 })),
+      });
+      truncateSync(join(`${cwd}`, "plain"), 3e8);
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      for (const name of ["bytes", "text", "output", "file", "marked", "others"])
+        expect(await run(cwd, "./main", name), name).toBe("true true\n");
+    },
+    300_000,
+  );
+
+  test.skipIf(totalmem() < 2 ** 35)(
+    "a decoder takes steps for what no static buffer can hold",
+    async () => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `import { gunzipSync, gzipSync } from "node:zlib";
+const member = gzipSync(Buffer.alloc(process.argv.length * 5e6));
+console.log(gunzipSync(Buffer.concat(Array(220).fill(member))).length);`,
+      });
+      await build(cwd, "--without", "inference");
+      expect(await run(cwd, "./main")).toBe("2200000000\n");
+    },
+    300_000,
+  );
 
   test.each(["inference", "closed"])(
     "a pattern does not keep the text that it is from, --without %s",
@@ -467,6 +588,84 @@ for (let round = 0; round < 1500; round++) {
     expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  test("a response takes no more room for coming in short pieces", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { createServer } from "node:net";
+const [framing, how] = process.argv.slice(2);
+const text = "abcdefghijk".repeat(18_000), bytes = Buffer.from(text), line = framing + "\r\n?\r\n";
+const chunks = Buffer.alloc(bytes.length * line.length, line);
+bytes.forEach((byte, n) => (chunks[(n + 1) * line.length - 3] = byte));
+const closed = Promise.withResolvers();
+const server = createServer({ noDelay: true }, socket => socket.on("close", closed.resolve).once("data", async () => {
+  socket.write("HTTP/1.1 200 OK\r\nConnection: close\r\n");
+  if (framing) return socket.write("Transfer-Encoding: chunked\r\n\r\n"), socket.write(chunks), socket.end("0\r\n\r\n");
+  socket.write("\r\n");
+  for (const letter of text) socket.write(letter), await new Promise(setImmediate);
+  socket.end();
+})).listen(0, "127.0.0.1", async () => {
+  const before = peak(), response = await fetch("http://127.0.0.1:" + server.address().port);
+  if (how === "later") await closed.promise;
+  const isWhole = text === (await (how === "blob" ? await response.blob() : response).text());
+  console.log(isWhole && peak() - before);
+  server.close();
+});`,
+    });
+    await build(cwd, "--without", "inference");
+    for (const framing of ["001", "1;a"]) expect(+(await run(cwd, "./main", framing, "later"))).toBeLessThan(11);
+    for (const how of ["later", "text", "blob"]) expect(+(await run(cwd, "./main", "", how))).toBeLessThan(11);
+  });
+
+  test("a frame of a WebSocket takes no more room for coming byte by byte", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
+const text = "abcdefghijkl".repeat(2 ** 14);
+const server = createServer({ noDelay: true }, socket => socket.once("data", async head => {
+  const key = /key: (\S+)/i.exec(head)[1] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  socket.write("HTTP/1.1 101 OK\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + createHash("sha1").update(key).digest("base64") + "\r\n\r\n");
+  // It begins in the read that has the frame before it.
+  socket.write(Buffer.from([129, 1, 33, 129, 127, 0, 0, 0, 0, 0, 3, 0, 0]));
+  for (const letter of text) socket.write(letter), await new Promise(setImmediate);
+})).listen(0, "127.0.0.1", () => {
+  const before = peak();
+  new WebSocket("ws://127.0.0.1:" + server.address().port).onmessage = ({ data }) => {
+    if (data !== "!") console.log(data === text ? peak() - before : "wrong"), process.exit();
+  };
+});`,
+    });
+    await build(cwd, "--without", "inference");
+    expect(+(await run(cwd, "./main"))).toBeLessThan(11);
+  });
+
+  test("the engine does not keep each short chunk of a body that it gathers", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": String.raw`${PEAK}
+import { connect } from "node:net";
+import { runInThisContext } from "node:vm";
+const read = runInThisContext("/* bun:jsc */ async request => " + process.argv[2]);
+const text = "abcdefghijk".repeat(2000), chunks = Buffer.from(text.replace(/./g, "001\r\n$&\r\n") + "0\r\n\r\n");
+const { port } = Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch: async request => Response.json(text === (await read(request))) });
+const post = () => new Promise(resolve => {
+  const socket = connect(port, "127.0.0.1").once("data", answer => resolve(answer.includes("true")));
+  socket.write("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n"), socket.write(chunks);
+});
+const before = (await post(), peak());
+const answers = await Promise.all(Array.from({ length: 50 }, post));
+console.log(answers.every(Boolean) ? peak() - before : "wrong"), process.exit();`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "inference");
+    for (const read of [
+      "request.text()",
+      "Buffer.from(await request.bytes()).toString()",
+      "Buffer.from(await request.arrayBuffer()).toString()",
+      "(await request.blob()).text()",
+      "Promise.all([request.clone().text(), request.text()]).then(([a, b]) => a === b && a)",
+    ])
+      expect(+(await run(cwd, "./main", read)), read).toBeLessThan(90);
+  });
+
   test("a long text is compressed in pieces, with the same result", async () => {
     using server = Bun.serve({
       port: 0,
@@ -595,6 +794,106 @@ console.log(JSON.stringify([peak(), kept.map(sandbox => vm.runInContext(code, sa
     expect(results).toEqual(Array.from({ length: 10 }, (_, n) => `${100 * n}undefined`));
     expect(peak).toBeLessThan(400);
   });
+
+  test("what a new length has cut off is freed", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const bytes = Buffer.alloc(1e6, "x");
+function main(step) {
+  const all = [];
+  for (let n = 0; n < 200 * step; n++) all.push("");
+  let total = 0;
+  while (all.length > 3 * step) {
+    for (let k = 1; k < 4; k++) all[all.length - k] = bytes.toString("latin1");
+    all.length -= step + 1;
+    all.push(bytes.toString("latin1"));
+    total += all[all.length - 1].length + all[all.length - 2].length;
+  }
+  return total;
+}
+console.log(main(+process.argv[2]), peak() < 150);`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
+    for (const step of ["3", "70"]) expect(await run(cwd, "./main", step)).toBe("197000000 true\n");
+  }, 300_000);
+
+  test.each(["inference", "closed,parts"])(
+    "what splice has cut off is freed, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-peaks", {
+        "main.mjs": `${PEAK}
+function main(name, count) {
+  const [bytes, jobs] = [Buffer.alloc(6e8 / count, "x"), []];
+  for (let n = 0; n < count; n++) jobs.push({ text: "", jobs });
+  let total = 0;
+  while (jobs.length) {
+    const at = name === "first" ? 0 : jobs.length - 1;
+    total += (jobs[at].text = bytes.toString("latin1")).length;
+    jobs.splice(at, 1);
+  }
+  return total;
+}
+console.log(main(process.argv[2], +process.argv[3]), peak() < 150);`,
+      });
+      await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      for (const name of ["last", "first"])
+        for (const count of ["400", "20000"])
+          expect([name, count, await run(cwd, "./main", name, count)]).toEqual([name, count, "600000000 true\n"]);
+    },
+    300_000,
+  );
+
+  test("a long field of a form is decoded as in Bun, with few copies", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const PIECES = ["&", "=", "a", "+", "%", "%4", "%41", "%2B", "%26", "%EF%BB%BF", "\\xef\\xbb\\xbf"];
+for (const byte of [0x80, 0x9f, 0xa9, 0xbf, 0xc3, 0xe5, 0xed, 0xf0, 0xff]) PIECES.push(String.fromCharCode(byte), "%" + byte.toString(16));
+let seed = 1;
+const some = length => Array.from({ length }, () => PIECES[(seed = (seed * 48271) % 2147483647) % PIECES.length]).join("");
+if (process.argv[2]) {
+  const bytes = Buffer.alloc(6e7, process.argv[2]);
+  const before = peak();
+  console.log([...FormData.from(bytes)].length, peak() - before < +process.argv[3]);
+} else
+  for (let n = 0; n < 100; n++) {
+    const text = some(2000) + (n % 2 ? some(3).replaceAll("&", "b") : "a").repeat(2 ** 17) + some(n % 7);
+    console.log(Bun.hash.crc32(JSON.stringify([...FormData.from(Buffer.from(text, "latin1"))])));
+  }`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main")).toBe(await run(cwd, bunExe(), "main.mjs"));
+    for (const [unit, most] of Object.entries({ "a": 90, "a+b%2B": 90, "%E5%AD%97a": 90, "字abc": 120 }))
+      expect([unit, await run(cwd, "./main", unit, `${most}`)]).toEqual([unit, "1 true\n"]);
+  }, 300_000);
+
+  test("the marks of long cells take no memory", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const before = peak();
+const all = [new Uint8Array(+process.argv[2])];
+for (let n = 0; n < 3; n++) Bun.gc(true);
+console.log(peak() - before + all[0][before]);`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main", "2e9"))).toBeLessThan(20);
+    expect(+(await run(cwd, "env", "BUN_STATIC_BYTES_INSIDE=1", "./main", "1e9"))).toBeLessThan(10);
+  }, 300_000);
+
+  test("blank buffers outside the heap stay untouched when they are replaced", async () => {
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const all = Array.from({ length: 360 }, () => new Uint8Array(2 ** 23));
+for (const bytes of all.slice(-40)) bytes.fill(1, 0, 500);
+for (const bytes of all.slice(-8)) bytes[100_001] = bytes[bytes.length - 1] = 1;
+const before = peak();
+all.fill(all[0], -48);
+Bun.gc(true);
+for (let n = 312; n < 360; n++) all[n] = new Uint8Array(2 ** 23);
+console.log(peak() - before < 150, all.slice(-48).some(bytes => bytes.includes(1)));`,
+    });
+    await build(cwd);
+    expect(await run(cwd, "./main")).toBe("true false\n");
+  }, 300_000);
 
   test.each([[[]], [["--check"]]])("a weak entry that only the engine leads to keeps its context %j", async flags => {
     using cwd = tempDir("bun-static-peaks", {

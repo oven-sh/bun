@@ -3,11 +3,10 @@
 
 /** An open program may have replaced the list. */
 const currentArguments = () => (__open ? $any(process) : process).argv;
-const EVALUATES = /^(-e|--eval|-p|--print)$/;
+const isEvalOption = word => word === "-e" || word === "--eval" || word === "-p" || word === "--print";
 /** No executable starts with such an option, but the program may say so. */
 const lacksScript = () =>
-  __mentions.changesOptions &&
-  (__open ? $any(process) : process).execArgv?.some?.(word => typeof word === "string" && EVALUATES.test(word));
+  __mentions.changesOptions && (__open ? $any(process) : process).execArgv?.some?.(isEvalOption);
 const defaultArguments = () => currentArguments().slice(lacksScript() ? 1 : 2);
 const isRecord = x => typeof x === "object" && !!x && !$is(x, "indexed") && !$is(x, "remote");
 const own = (o, key) => (hasOwn(o, key) ? o[key] : undefined);

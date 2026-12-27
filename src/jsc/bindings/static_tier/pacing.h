@@ -5,6 +5,8 @@
 
 // The most bytes that have lately been in use, and the most that a full collection has found alive.
 static i64 peak_bytes, peak_live;
+// For a collection whose pages go back to the system, while the program goes on allocating.
+static B forgets_peak;
 // Out of 256 young bytes, amid a turn and between two.
 static i64 survivors[2];
 // The heap is nearly full, and has lost half of its room since the last full collection. It may not get to its next peak.
@@ -27,10 +29,13 @@ static i64 pace(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   if (has_many_dirty_pages()) held = 0;
   peak_bytes = i64_max(peak_bytes, before + i64_min(young, given)) - ((held -= young) < 0) * young / 64;
   peak_live -= young / 256;
+  if (forgets_peak) peak_bytes = peak_live = top_live = held = 0;
   if (m.is_young()) rate = 256 * (live - before) / i64_max(young, step);
   else {
+    // The upper heap is only mapped a little ahead.
+    B is_only_growing = upper_size && is_marking_long() && patience.vain_until && !lean.is_on;
     // A mark takes longer once the heap is larger than the caches.
-    headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, room / 2);
+    headroom = i64_min(least_heap() + m.work / 4 + i64_max(m.work - (4 << 20), 0) / 2 + live / 8, (is_only_growing ? i64_max(room_in_heap(), room) : room) / 2);
     base = live, limit = live + headroom, peak_live = i64_max(peak_live, live), rate -= rate / 16;
     // If the heap swells and dies again and again, a limit just below its crest would have all of it marked each time, right before it dies.
     if (2 * live < top_live && (top_live = 0, waves++) && top_limit > peak_bytes && top_limit < live + most_dirty_bytes()) peak_bytes = top_limit, held = 64 * top_limit;
@@ -91,7 +96,7 @@ static void note_time(MonotonicTime start, u32 reason, Seconds toured) {
   timed_collections++, is_full_paid = program.trims && !is_starting_up() && end > full_paid_at;
   choose_thrift(took, gap);
   credit = std::clamp(credit + gap / 200 - took, 0_s, 100_ms), has_leisure = !!credit;
-  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, 8 << 20)) : took * 12 > gap ? haste - haste / 16 : haste / 2;
+  haste = took * 5 > gap ? i64_min(haste + haste / 4 + (128 << 10), std::clamp<i64>((16 << 20) - headroom, 0, rationed(8 << 20))) : took * 12 > gap ? haste - haste / 16 : haste / 2;
 }
 // Before each collection, when the fewest pages are free. Those that stay free for many, up to a full one, are given back.
 static void purge_unneeded(MonotonicTime now, u32 reason) {
@@ -103,17 +108,6 @@ static void purge_unneeded(MonotonicTime now, u32 reason) {
   // If they are needed after all, the faults take under 1% of that time.
   if (rounds < 16 || !(reason & FULLY) || now < since + 500_us * least) return;
   if (rounds = 0; least > (768 << 10) / PAGE + state.used_pages / 32) purge(least);
-}
-// After each collection, with the pages that were in use before it. A few large buffers die together, and the next few would fault all of their pages in again.
-// So those stay for as long as the heap keeps coming back at once.
-static void purge_surplus(u64 used, u32 reason) {
-  static u64 trough, surplus;
-  constexpr u64 most = (48 << 20) / PAGE;
-  // After that, the faults would take under 5% of the time.
-  auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * i64_min(surplus, most); };
-  if (surplus && (reason & (ON_REQUEST | TIGHTLY) || MonotonicTime::now() > refill_deadline)) surplus = 0, stop_refilling();
-  if (surplus && used > trough + surplus * 3 / 4) refilled_pages = i64_min(surplus, most), wait();
-  if (is_purge_due()) trough = state.used_pages, surplus = dirty_pages, refilled_pages = 0, wait(), purge();
 }
 // See "grace".
 static void sys_hurry(B is_awaited) {
@@ -174,6 +168,10 @@ static B is_full_overdue(Marker& m, i64 young) {
   fruitless = 8 * std::abs(marked_bytes - live) > live ? 0 : i64_min(fruitless + is_due, 3);
   return allocated = 0, live = marked_bytes, false;
 }
+// The garbage that so many live bytes allow for, whatever it takes to mark them. A server of the engine has its output outside of this heap, and needs most of the last memory for that.
+static i64 slack_for(i64 live) {
+  return (UNLIKELY(Natives::Memory::isNearLimit(known_level)) && Natives::Network::servingInEngine && Natives::Loop::isServing() ? std::clamp<i64>(known_level.left, live / 8, live) : live) / 8;
+}
 // As "pace". New pages count, and the holes among the survivors only by "count_holes".
 static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   static i64 newcomers, streak, young_work, patience, last_old, least_room;
@@ -190,7 +188,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
   newcomers = usage.newcomers, is_growing = trust && 4 * newcomers > 3 * young && 2 * (usage.live - before) > young && 4 * usage.live > 3 * usage.used;
   if (!m.is_young()) {
     // Strings and buffers take no time to mark, so they need less room to grow.
-    headroom = i64_min(3 * m.work / 2, (4 << 20) + m.work / 3) + usage.live / 8 + i64_min(std::exchange(largest_allocation, 0), 16 << 20);
+    headroom = i64_min(3 * m.work / 2, (4 << 20) + m.work / 3) + slack_for(usage.live) + i64_min(std::exchange(largest_allocation, 0), 16 << 20);
     headroom -= i64_min(headroom, 8 << 20) * 7 / 16 * thrift / 256;
     headroom = i64_min(i64_max(headroom, least_heap() - usage.live), room / 2);
     // While a large heap only grows, each full collection that finds next to nothing puts off the next one further.
@@ -294,7 +292,7 @@ struct __attribute__((packed)) Turn {
 };
 // When a loop first starts. The frames around it may still point at the cells that were dropped last, and would keep whatever got those.
 OUTLINE void begin_turns(void) {
-  for (R& list : std::span(state.free, 2 * BINS)) for (u32 n = 0; list && n < 8; n++) list = ((FreeCell*)R_P(list))->next;
+  for (R& list : state.free) for (u32 n = 0; list && n < 8; n++) list = ((FreeCell*)R_P(list))->next;
 }
 OUTLINE void end_turn(P site) {
   Turn& t = *(Turn*)site;

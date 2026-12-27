@@ -224,6 +224,7 @@ class SecureHandle extends Handle {
     [this.#isDecided, this.#pausesWhenDecided, this.#ignoresSession] = [false, !!pauses, this.isOpen];
     [this.#options, this.#name, this.#rejects] = [options, options.serverName, !!options.rejectUnauthorized];
     this.channel = this.#tls = new (require("./channels").SecureChannel)(below, this);
+    this.#tls.isPaced = true;
   }
   /** Makes it the server's side. */
   accept() {
@@ -233,6 +234,7 @@ class SecureHandle extends Handle {
     this.#isServer = true;
     this.#tls.adopt($sys.tlsAccept(idOf(secureContext), protocols, !!alpnCallback));
     this.#tls.answer = this.#answer.bind(this);
+    this.#tls.acceptor = $optionsIn(this).listener;
     this.#rejects ||= this.#ask("needs certificate");
   }
   #connect() {
@@ -357,7 +359,7 @@ class SecureHandle extends Handle {
   /** Its socket, or the one below that, is being destroyed. The close may come a turn later. */
   onDestroy() {
     if (this.#isDeciding) this.#tls.dropLastMessage();
-    if (this.fd >= 0) this.#tls.isCut = true;
+    if (this.channel?.fd >= 0) this.#tls.isCut = true;
   }
   onEstablished() {
     // Any other stream is in the middle of an event.

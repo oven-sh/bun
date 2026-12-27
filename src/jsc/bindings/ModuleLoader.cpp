@@ -5,6 +5,7 @@
 #include "CodeGenerationFromStrings.h"
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "ModuleLoader.h"
+#include "BunStaticTierLikeness.h"
 #include "JavaScriptCore/Identifier.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSCInlines.h>
@@ -91,11 +92,13 @@ static JSC::JSSourceCode* exportDefaultObjectSourceCode(JSC::VM& vm, const Resol
     return sourceCode;
 }
 
-JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC::JSObject* object, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
+JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC::JSObject* module, Vector<JSC::Identifier, 4>& exportNames, JSC::MarkedArgumentBuffer& exportValues)
 {
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
+    JSC::JSObject* object = Bun__StaticTier__importedExports(module);
+    RETURN_IF_EXCEPTION(throwScope, nullptr);
     JSC::EnsureStillAliveScope stillAlive(object);
 
     PropertyNameArrayBuilder properties(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
@@ -132,10 +135,10 @@ JSC::JSObject* appendInternalModuleExports(Zig::GlobalObject* globalObject, JSC:
 
     if (!hasDefault) {
         exportNames.append(vm.propertyNames->defaultKeyword);
-        exportValues.append(object);
+        exportValues.append(module);
     }
 
-    return hasLazyExports ? object : nullptr;
+    return hasLazyExports ? module : nullptr;
 }
 
 // Converts an object from InternalModuleRegistry into { ...obj, default: obj }
@@ -947,6 +950,8 @@ JSValue fetchCommonJSModule(
     RETURN_IF_EXCEPTION(scope, {});
 
     if (Bun::hasCompiledModules() && !target->moduleGraph()) [[unlikely]] {
+        Bun__StaticTier__noteImport(specifierWtfString);
+        RETURN_IF_EXCEPTION(scope, {});
         String requesterPath = Bun::requesterForRequire(target, referrer ? referrer->toWTFString(BunString::ZeroCopy) : String());
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, requesterPath);
         bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, !!typeAttribute);

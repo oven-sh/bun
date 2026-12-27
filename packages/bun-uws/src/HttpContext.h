@@ -450,7 +450,7 @@ private:
         ((AsyncSocket<SSL> *) s)->cork();
 
         /* Mark that we are inside the parser now */
-        typename HttpContextData<SSL>::Parse thisParse{s, data + length};
+        typename HttpContextData<SSL>::Parse thisParse{s, data + length, data};
         httpContextData->parsing = &thisParse;
         const bool wasIdle = httpResponseData->isIdle;
         httpResponseData->isIdle = false;
@@ -574,6 +574,9 @@ private:
 
             /* Route the method and URL */
             httpContextData->router.getUserData() = {(HttpResponse<SSL> *) s, httpRequest};
+            if constexpr (!IsNodeHttp) {
+                httpContextData->routing = {(HttpResponse<SSL> *) s, httpRequest};
+            }
             std::string_view path = httpRequest->getUrlForRouting();
             if constexpr (IsNodeHttp) {
                 /* `CONNECT ?x`. The answer below would not wait for the responses ahead of it. */
@@ -585,6 +588,10 @@ private:
                 /* Same answers as HTTP/2 and HTTP/3. No handler reads this request's body, so the connection closes after the response. */
                 bool knownMethod = isKnownMethod(httpRequest->getCaseSensitiveMethod());
                 ((HttpResponse<SSL> *) s)->writeStatus(knownMethod ? "404 Not Found" : "501 Not Implemented")->end({}, true);
+            }
+
+            if constexpr (!IsNodeHttp) {
+                httpContextData->routing.httpResponse = nullptr;
             }
 
             /* We differ between closed and upgraded below */
@@ -677,6 +684,10 @@ private:
                         ((HttpResponse<SSL> *) user)->resetTimeout();
                         httpResponseData->received_bytes_per_timeout = 0;
                     }
+                }
+
+                if constexpr (!IsNodeHttp) {
+                    httpContextData->noteBody((us_socket_t *) user, data, fin);
                 }
 
                 /* We might respond in the handler, so do not change timeout after this */

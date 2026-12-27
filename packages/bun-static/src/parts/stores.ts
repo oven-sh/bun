@@ -30,6 +30,8 @@ const ANY_ROW = 4;
 const BELOW = ".5";
 /** Ends the path of a value that code has let go of. It leads to the data there and below, if there is any. */
 const LOOSE = ".6";
+/** A key like "^3" stands for each of many paths, so that those are not repeated for each call. These are the low bits of its word. */
+const CHOICE = 7;
 const NOWHERE = 2;
 /** Ends a path that may be that of another function of the same name. Like one from a closure, it only counts if the object has those keys. */
 const DOUBTFUL = "~";
@@ -344,7 +346,7 @@ export function storesOf(
   // Nothing is known of what a callback, or the user of a getter, does to what it is handed.
   const handedOut = (n: Node, fn: Fn, path = ""): string | undefined => {
     const p = n.parent;
-    if (!p || without.includes("caution")) return;
+    if (!p) return;
     if (p.object === n) return handedOut(p, fn, path + "." + keyOf(p));
     if (p.type === "ReturnStatement" ? fn.node.parent?.kind === "get" : p.callee !== n && p.callee?.v?.kind === "param")
       return path;
@@ -379,17 +381,19 @@ export function storesOf(
 
 /** Finds the paths from each parameter to what is stored to. */
 function pathsFromParameters(effects: Map<string, string>) {
-  const [paths, callers] = [new Map<string, string[]>(), new Map<string, [parameter: string, path: string][]>()];
+  const [paths, callers] = [new Map<string, Set<string>>(), new Map<string, [parameter: string, path: string][]>()];
   const work: [parameter: string, path: string][] = [];
-  function add(parameter: string, path: string) {
-    const known = paths.getOrInsertComputed(parameter, () => []);
-    if (known.length < MAX_PATHS && !known.includes(path)) (known.push(path), work.push([parameter, path]));
+  function add(parameter: string, path: string, most = MAX_PATHS) {
+    const known = paths.getOrInsertComputed(parameter, () => new Set());
+    if (known.size >= most || known.has(path)) return;
+    if (known.add(path).size <= MAX_PATHS) work.push([parameter, path]);
   }
   for (const [parameter, all] of effects)
     for (const effect of parameter[0] === ">" ? all.split(" ") : []) {
       const at = effect.indexOf(">");
       if (at >= 0) callers.getOrInsertComputed(effect.slice(at), () => []).push([parameter, effect.slice(0, at)]);
-      else if (isStore(effect)) add(parameter, bounded(effect));
+      // A large program has many methods of one name.
+      else if (isStore(effect)) add(parameter, bounded(effect), Infinity);
     }
   for (const [callee, rest] of work)
     for (const [parameter, path] of callers.get(callee) ?? []) add(parameter, bounded(path + rest));
@@ -410,10 +414,22 @@ export function resolveStores(texts: string[], embeds: boolean) {
     if (typeof owner === "string") effects.set(owner, effects.has(owner) ? effects.get(owner) + " " + all : all);
   const ofParameters = pathsFromParameters(effects);
   const numberOf = (target: string) => numbers.getOrInsert(bounded(target), 2 * numbers.size + 1);
+  const choices = new Map<string, { byFirstKey: Map<string, string[]>; word?: number }>();
+  /** For paths without a root. */
+  function condense(all: string[]) {
+    if (all.length <= MAX_PATHS) return all;
+    const key = "^" + choices.size;
+    choices.set(key, { byFirstKey: Map.groupBy(all.filter(Boolean), path => path.split(".")[1]) });
+    return all.includes("") ? ["", "." + key] : ["." + key];
+  }
+  for (const [parameter, all] of ofParameters)
+    if (all.size > MAX_PATHS) ofParameters.set(parameter, new Set(condense([...all])));
   function targetsOf(effect: string) {
     const end = effect.indexOf(">");
-    if (end >= 0)
-      return ofParameters.get(effect.slice(end))?.map(rest => effect.slice(0, end) + rest + (rest && DOUBTFUL)) ?? [];
+    if (end >= 0) {
+      const all = ofParameters.get(effect.slice(end));
+      return all ? Array.from(all, rest => effect.slice(0, end) + rest + (rest && DOUBTFUL)) : [];
+    }
     return isStore(effect) || effects.has(effect) ? [effect] : [];
   }
   const derived = new Map<string, number>();
@@ -423,23 +439,46 @@ export function resolveStores(texts: string[], embeds: boolean) {
     if (!effects.has("=" + start)) return [];
     // What has let the value get there has let go of it already.
     if (target.endsWith(LOOSE) && !start.includes(".")) return [];
-    if (target !== start && (derived.get(start)! > MAX_DERIVED || allowance < 0)) return [start];
+    const whole = start + (target.endsWith(DOUBTFUL) ? "" : target.endsWith(LOOSE) ? LOOSE : BELOW);
+    if (target !== start && target !== whole && (derived.get(start)! > MAX_DERIVED || allowance < 0)) return [whole];
     const sources = effects.get("=" + start)!.split(" ");
     derived.set(start, (derived.get(start) ?? 0) + sources.length);
     allowance -= sources.length;
     return sources.map(source => source + target.slice(start.length));
   }
-  let allowanceOfResults = 16 * MAX_DERIVED;
+  const aliases = Map.groupBy(
+    effects.keys().filter(owner => owner[0] === "=" && owner.includes(".")),
+    owner => owner.slice(1, owner.indexOf(".")),
+  );
+  /** Those paths of a choice that others can be derived from. */
+  function choose([root, key, ...rest]: string[]) {
+    const choice = choices.get(key);
+    const chosen = choice && aliases.get(root)?.flatMap(alias => choice.byFirstKey.get(alias.split(".")[1]) ?? []);
+    return chosen?.map(path => [root + path, ...rest].join(".") + DOUBTFUL) ?? [];
+  }
+  const results = new Map<string, { ofReceiver: string[]; others: string[] }>();
+  const resultsOf = (root: string) =>
+    results.getOrInsertComputed(root, () => {
+      const all = [...new Set(effects.get("=" + root)?.split(" "))];
+      return { ofReceiver: condense(all.filter(path => path[0] === ".")), others: all.filter(path => path[0] !== ".") };
+    });
   /** The same for a path through the result of a method, which is only known by its name. */
   function deriveFromResult(path: string[]) {
     const at = path.indexOf(")");
-    if (at < 2 || "." + path.at(-1) === LOOSE || allowanceOfResults < 0) return [];
-    const sources = effects.get("=:" + path[at - 1])?.split(" ", MAX_EFFECTS) ?? [];
-    allowanceOfResults -= sources.length;
-    const receiver = path.slice(0, at - 1).join(".");
-    return sources.map(
-      source => [source[0] === "." ? receiver + source : source, ...path.slice(at + 1)].join(".") + DOUBTFUL,
-    );
+    if (at < 2 || "." + path.at(-1) === LOOSE) return [];
+    const [receiver, root] = [path.slice(0, at - 1).join("."), ":" + path[at - 1]];
+    const { ofReceiver, others } = resultsOf(root);
+    const sources = ofReceiver.map(source => receiver + source).concat(others.length ? root : []);
+    return sources.map(source => [source, ...path.slice(at + 1)].join(".") + DOUBTFUL);
+  }
+  /** The names of many methods have their own. Beyond it, all that is below their results is taken to change. */
+  const allowancesOfResults = [0, 0].fill(64 * MAX_DERIVED + 4 * effects.size);
+  /** These do not depend on the receiver, so all calls share them. */
+  function deriveFromName(root: string, target: string) {
+    const { others } = resultsOf(root);
+    const isTooMuch = (allowancesOfResults[+(others.length > MAX_PATHS)] -= others.length) < 0;
+    if (isTooMuch && target !== root + BELOW) return [root + BELOW];
+    return others.map(source => source + target.slice(root.length));
   }
   const ofStatements: number[] = [];
   for (const [owner, all] of stores) {
@@ -451,9 +490,19 @@ export function resolveStores(texts: string[], embeds: boolean) {
     if (ofStatements.length > before) statements.push(named(owner[0]), owner[1]);
   }
   const [before, needed] = [new Map<number, number[]>(), new Set<number>()];
-  const wordOf = (key: string) =>
-    key === "*" ? (embeds ? ANY_ROW : ANY_KEY) : /^\d/.test(key) ? +key : named("s" + key);
   const keysOf = (target: string) => target.replace(DOUBTFUL, "").split(".");
+  function wordOf(key: string): number {
+    const choice = choices.get(key);
+    if (choice) return (choice.word ??= addChoice([...choice.byFirstKey.values()].flat()));
+    return key === "*" ? (embeds ? ANY_ROW : ANY_KEY) : /^\d/.test(key) ? +key : named("s" + key);
+  }
+  /** They pass for the keys of a path that starts nowhere, each behind its length. */
+  function addChoice(all: string[]) {
+    const words = all.map(keysOf).flatMap(([, ...keys]) => [keys.length, ...keys.map(wordOf)]);
+    const start = paths.push(numberOf(ANYONE), NOWHERE, words.length);
+    for (const word of words) paths.push(word);
+    return 8 * start + CHOICE;
+  }
   function addPath(number: number, target: string) {
     const [root, ...keys] = keysOf(target);
     const isDoubtful = target.endsWith(DOUBTFUL) || root.startsWith("@i");
@@ -467,10 +516,11 @@ export function resolveStores(texts: string[], embeds: boolean) {
   }
   for (const [target, number] of numbers)
     if (target.endsWith("(")) lead(number, effects.get(target)?.split(" ").flatMap(targetsOf) ?? []);
+    else if (target[0] === ":") lead(number, deriveFromName(keysOf(target)[0], target));
     else {
       const path = keysOf(target);
       lead(number, derive(path[0], target).concat(path[1] ? derive(path[0] + "." + path[1], target) : []));
-      lead(number, deriveFromResult(path));
+      lead(number, deriveFromResult(path).concat(choose(path)));
       if (target[0] !== "{" && !path.includes(")")) addPath(number, target);
     }
   for (const to of needed) for (const from of before.get(to) ?? []) (needed.add(from), edges.push(from, to));

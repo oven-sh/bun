@@ -57,9 +57,16 @@ impl Results {
         (self.text)(self.list, text.as_ptr(), text.len());
     }
     fn content_type(&self, content_type: &BlobContentType) {
-        self.text(content_type.given());
-        self.text(content_type.as_slice());
-        self.number(content_type.is_owned());
+        self.spelled_type(
+            content_type.given(),
+            content_type.as_slice(),
+            content_type.is_owned(),
+        );
+    }
+    fn spelled_type(&self, given: &[u8], header: &[u8], is_custom: bool) {
+        self.text(given);
+        self.text(header);
+        self.number(is_custom);
     }
 }
 
@@ -80,7 +87,9 @@ extern "C" fn Bun__StaticWeb__typeOfPath(path: &Lent, out: &Results) {
 /// Whether the type is that of a form. One with parts has its boundary as the result.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__formEncoding(content_type: &Lent, out: &Results) -> bool {
-    let encoding = Encoding::get(content_type.bytes());
+    // That is still too long for the parser.
+    const MAX_BOUNDARY: usize = 256;
+    let encoding = Encoding::get_up_to(content_type.bytes(), MAX_BOUNDARY);
     if let Some(Encoding::Multipart(boundary)) = &encoding {
         out.text(boundary);
     }
@@ -103,11 +112,12 @@ extern "C" fn Bun__StaticWeb__formPairs(input: &Lent, out: &Results) -> bool {
 
 /// For each entry: its name, the start and the length of its value, and whether it is a file.
 /// For a file, also its name, its type and whether that was set. If false, the last result says what is wrong.
+/// That is 0 for a lack of memory.
 /// Of a form with very many it gives the first, and then where the form ends. The rest begins behind the last value.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__formParts(input: &Lent, boundary: &Lent, out: &Results) -> bool {
     const MAX_ENTRIES: usize = 2048;
-    let mut count = 0;
+    let (mut count, mut lacks_memory) = (0, false);
     let result = for_each_multipart_entry(
         input.bytes(),
         boundary.bytes(),
@@ -123,14 +133,28 @@ extern "C" fn Bun__StaticWeb__formParts(input: &Lent, boundary: &Lent, out: &Res
             out.number(field.filename.is_some());
             if let Some(filename) = &field.filename {
                 let filename = filename.slice(input);
-                let (content_type, was_set) = field.type_of_file(filename, input);
+                let (given, mut declared) = (field.content_type.slice(input), Vec::new());
+                if declared.try_reserve_exact(given.len()).is_err() {
+                    lacks_memory = true;
+                    return Err(bun_jsc::JsError::OutOfMemory);
+                }
+                declared.extend(given.iter().map(u8::to_ascii_lowercase));
                 out.text(filename);
-                out.content_type(&content_type);
-                out.number(was_set);
+                if let Some((other, was_set)) = field.other_type_of_file(filename, &declared) {
+                    out.content_type(&other);
+                    out.number(was_set);
+                } else {
+                    out.spelled_type(&declared, &declared, true);
+                    out.number(true);
+                }
             }
             Ok(())
         },
     );
+    if lacks_memory {
+        out.number(0usize);
+        return false;
+    }
     if count > MAX_ENTRIES {
         let last = [b"--", boundary.bytes(), b"--"].concat();
         if let Some(at) = strings::last_index_of(input.bytes(), &last) {
@@ -155,43 +179,71 @@ extern "C" fn Bun__StaticWeb__encodingOfLabel(label: &Lent, out: &Results) {
     }
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__decoderOpen(label: &Lent) -> Option<Box<encoding_rs::Decoder>> {
-    let encoding = EncodingLabel::which(label.bytes())?.encoding_rs();
-    Some(Box::new(encoding.new_decoder_without_bom_handling()))
+struct Decoder {
+    now: encoding_rs::Decoder,
+    /// As it was before the last step, for whose text there may be no room.
+    before: encoding_rs::Decoder,
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__decoderClose(decoder: Option<Box<encoding_rs::Decoder>>) {
+extern "C" fn Bun__StaticWeb__decoderOpen(label: &Lent) -> Option<Box<Decoder>> {
+    let encoding = EncodingLabel::which(label.bytes())?.encoding_rs();
+    Some(Box::new(Decoder {
+        now: encoding.new_decoder_without_bom_handling(),
+        before: encoding.new_decoder_without_bom_handling(),
+    }))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderClose(decoder: Option<Box<Decoder>>) {
     drop(decoder);
 }
 
-/// Gives nothing for invalid data.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__decoderUndo(decoder: &mut Decoder) {
+    core::mem::swap(&mut decoder.now, &mut decoder.before);
+}
+
+/// Gives nothing for invalid data. False if there is no memory.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticWeb__decoderStep(
-    decoder: &mut encoding_rs::Decoder,
+    decoder: &mut Decoder,
     input: &Lent,
     is_fatal: bool,
     is_last: bool,
     out: &Results,
-) {
+) -> bool {
+    const { assert!(!core::mem::needs_drop::<encoding_rs::Decoder>()) };
+    // SAFETY: It is not `Clone`, but has only numbers and references to static tables.
+    decoder.before = unsafe { core::ptr::read(&raw const decoder.now) };
+    let decoder = &mut decoder.now;
     let units = if is_last {
         TextDecoder::decode_with_encoding_rs::<true>(is_fatal, decoder, input.bytes())
     } else {
         TextDecoder::decode_with_encoding_rs::<false>(is_fatal, decoder, input.bytes())
     };
-    if let Ok(units) = units {
+    if let Ok(units) = &units {
         (out.units)(out.list, units.as_ptr(), units.len());
     }
+    !matches!(units, Err(strings::ToUTF16Error::OutOfMemory))
 }
 
-/// Its type and its bytes, or nothing.
+/// Its type and its bytes, or nothing. False if there is no memory.
 #[unsafe(no_mangle)]
-extern "C" fn Bun__StaticWeb__contentOfDataURL(href: &Lent, out: &Results) {
-    if let Some(content) = DataURL::process_for_fetch(href.bytes()) {
-        out.text(&content.mime_type);
-        out.buffer(&content.body);
-    }
+extern "C" fn Bun__StaticWeb__contentOfDataURL(href: &Lent, out: &Results) -> bool {
+    let Ok(Some(url)) = DataURL::parse(href.bytes()) else {
+        return true;
+    };
+    let body = match url.body_for_fetch() {
+        Ok(Some(body)) => body,
+        other => return other.is_ok(),
+    };
+    let Ok(mime_type) = url.mime_type_for_fetch() else {
+        return false;
+    };
+    out.text(&mime_type);
+    out.buffer(&body);
+    true
 }
 
 /// What a server needs to know of a Response of the engine, as `runtime/system/enginebodies.js` reads it.
@@ -378,6 +430,25 @@ extern "C" fn Bun__StaticWeb__seenOfFile(value: JSValue, step: u8, argument: JSV
         _ => {}
     }
     file.seekable().map_or(0.0, |_| file.mode().into())
+}
+
+/// The stream that the Blob of a descriptor has made. If it has none, it will call `get_stream` for it, unless that is undefined.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticWeb__lendStream(
+    global: &JSGlobalObject,
+    blob: JSValue,
+    get_stream: JSValue,
+) -> JSValue {
+    use crate::generated_bindgen::blob::js_Blob;
+    if js_Blob::from_js(&blob).is_none() {
+        return JSValue::UNDEFINED;
+    }
+    match js_Blob::stream_get_cached(blob) {
+        Some(made) if !made.is_callable() => return made,
+        None if get_stream.is_callable() => js_Blob::stream_set_cached(blob, global, get_stream),
+        _ => {}
+    }
+    JSValue::UNDEFINED
 }
 
 struct Amendments<'a> {

@@ -16,11 +16,17 @@ const [shard, shards] = values.shard.split("/").map(Number);
 const all = positionals.length
   ? positionals.map(name => `${name}.test.ts`)
   : readdirSync(import.meta.dir).filter(name => name.endsWith(".test.ts"));
-// On 16 processors. The others take under a minute on average.
+// On 16 processors, four tests at once. The others take under a minute on average.
 // prettier-ignore
 const MINUTES: Record<string, number> = {
-  parts: 8, ropes: 7, checkers: 4, annotations: 3, language: 3.5, system: 6, serve: 2, static: 2.5, peaks: 2.5, scarcity: 2, modules: 2,
-  "found-memory": 2, "harden-own": 2, "harden-types": 2, ownership: 2, records: 1.5, solver: 1.5, calls: 1.5, pages: 1.5, prebuilt: 1.5, choice: 2,
+  long: 11, upper: 7, system: 6.5, parts: 6, margins: 6, ropes: 6, choice: 5, checkers: 4.5, "found-memory": 3.5,
+  language: 3.5, scarcity: 3.5, solver: 3, changes: 3, "found-growth": 3, static: 3, packages: 3, "found-modules": 2.5,
+  modules: 2.5, shortcuts: 2.5, outside: 2.5, "found-system": 2, dropped: 2, forecasts: 2, storage: 2, steps: 2,
+  annotations: 2, crowds: 2, ownership: 2, utilities: 2, "harden-ordinary": 2, "found-bridge": 2, serve: 2, dist: 2,
+  scenes: 2, "harden-own": 1.5, lasting: 1.5, unforeseen: 1.5, requests: 1.5, "module-objects": 1.5, building: 1.5,
+  peaks: 1.5, stale: 1.5, "found-parts": 1.5, rlimits: 1.5, "upper-suites": 1.5, "harden-types": 1.5, relief: 1.5,
+  "found-text": 1.5, stepping: 1.5, pages: 1.5, records: 1.5, "harden-native": 1.5, heat: 1.5, tours: 1.5,
+  stretches: 9, joint: 2.5, cells: 2, clients: 2, floor: 1.5,
 };
 const minutesOf = (file: string) => MINUTES[file.split(".")[0]] ?? 0.6;
 // The longest that is left goes to the shard that has the least.
@@ -60,7 +66,10 @@ function report(file: string, output: string) {
   const test = /^(?:\(fail\)|✗) (.*)/m.exec(output);
   const error = /^(?:error|panic.*?|\w*Error)(: .{1,300})/m.exec(output.slice(0, test?.index));
   const last = [...output.matchAll(/^error: (.{1,200})/gm)].at(-1);
-  const first = ci.escapeHtml(!test && last ? last[1] : (test?.[1] ?? "failed") + (error?.[1] ?? ""));
+  // Only a number, since the comment is public and a text may come from the environment.
+  const received = error && /^Received: [-\d.]+$/m.exec(output.slice(error.index, test?.index));
+  const reason = (error?.[1] ?? "") + (received ? ` ${received[0]}` : "");
+  const first = ci.escapeHtml(!test && last ? last[1] : (test?.[1] ?? "failed") + reason);
   ci.reportAnnotationToBuildkite({
     label: path,
     style: process.env.STATIC_TIER_SOFT_FAIL ? "warning" : "error",
@@ -81,8 +90,22 @@ if (obstacle !== undefined) {
   process.exit(1);
 }
 
+// A job that Buildkite ends for its time reports nothing.
+let running = { file: files[0], since: performance.now() };
+function reportDelay() {
+  const seconds = Math.round((performance.now() - running.since) / 1000);
+  const left = files.length - files.indexOf(running.file) - 1;
+  report(
+    `test/${running.file}`,
+    `error: the job is almost out of time, ${seconds} s into this file, with ${left} more`,
+  );
+}
+const minutesOfJob = Number(process.env.BUILDKITE_TIMEOUT);
+if (minutesOfJob) setTimeout(reportDelay, (minutesOfJob - 3) * 60_000 - performance.now()).unref();
+
 const failed: string[] = [];
 for (const file of files) {
+  running = { file, since: performance.now() };
   const output = await failureOf(`test/${file}`, "test", "--timeout=900000", `--max-concurrency=${concurrency}`);
   if (output === undefined) continue;
   failed.push(file);

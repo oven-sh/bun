@@ -60,7 +60,7 @@ OUTLINE void unpack(P o) {
   const Declaration& d = declaration_for(o);
   if (shape_of(o)->flags != DECLARED || shape_of(o)->count != d.count || body_of(o)->room) die("the body of a packed object has changed");
   R shape = undeclared((Shape*)R_P(d.plain)), proto = body_of(o)->proto;
-  P slots = alloc(8 * d.count + 8);
+  P slots = alloc(8 * d.count + 8, OF_VALUES);
   for (u32 n = 0; n < d.count; n++) UNTYPED(V, slots + 8 * n) = value_in(o, d.fields[n]);
   HEADER(o) &= ~(struct_bits(o) | IS_BODILESS), memset(o + 4, 0, d.size - 4);
   *body_of(o) = { shape, proto }, set_slots(body_of(o), slots, d.count + 1);
@@ -69,7 +69,7 @@ OUTLINE void unpack(P o) {
 // Whether nothing else has what "new f" has just returned. Then a copy can take its place.
 INLINE B is_unseen(V o, V f) { return declaration_of(f) & HIDES_THIS && is_of_struct(shape_of(V_P(o))) && structs_without_setters[shape_of(V_P(o))->declared]; }
 static V part_noting_instance_made(V o, V f, V key) {
-  if (Facts* facts = facts_at((u64)__builtin_return_address(0), key)) vote(facts, is_unseen(o, f) ? (part_noting_made(o), shape_of(V_P(o))->name) : 0);
+  if (Facts* facts = facts_at(OWN_RETURN_ADDRESS, key)) vote(facts, is_unseen(o, f) ? (part_noting_made(o), shape_of(V_P(o))->name) : 0);
   return 0;
 }
 // For code that makes the copy itself, and has checked the keys. Gives its room, or 0.

@@ -16,7 +16,7 @@ test.skipIf(!hasTier)("packed objects take what their profile has not seen", asy
   const [exe, recording, saved] = ["exe", "recording", "saved"].map(directory.file);
   const { out } = await run([process.execPath, SOURCE, "all"]);
   await build(exe, {}, "--record", recording);
-  await run([exe]);
+  expect(await run([exe])).toMatchObject({ code: 0 });
   await build(exe, {}, "--profile", recording, "--save-profile", saved);
   const explanation = await build(exe, {}, "--profile", saved, "--explain");
   expect(explanation.match(/(?<=^packed in ).*/gm)!.sort()).toEqual([
@@ -33,6 +33,7 @@ test.skipIf(!hasTier)("packed objects take what their profile has not seen", asy
       {},
       { BUN_STATIC_PACK_ALL: "2" },
       { BUN_STATIC_CHAOS: "2" },
+      { BUN_STATIC_CHAOS: "8" },
       { BUN_STATIC_FICKLE: "1", BUN_STATIC_AUDIT: "" },
     ].map(async (env, n) => {
       await build(exe + n, env, "--profile", recording, ...(n === 1 ? ["--check"] : []));

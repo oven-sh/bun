@@ -182,6 +182,37 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
     expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
   });
 
+  describe.each(["parts", "parts,closed"])("sparse arrays --without %s", without => {
+    test("take no step for a hole", async () => {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `
+        const [small, large, fractions, texts, points, empty] = [[7], [], [], [], [], Array(999)];
+        ((small[6e6] = 1), (large[900] = 2 ** 40), (fractions[900] = 0.5), (texts[900] = "a"), (points[900] = { x: 1, y: 2.5 }));
+        texts[1] = undefined;
+        for (const n of [0, 1, 899, 900, 901, 6e6 - 1, 6e6, process.argv.length])
+          console.log(small[n], large[n], fractions[n], texts[n], n in texts, points[n]?.y, n in empty, empty.length);`,
+      });
+      const { stderr } = await build(cwd, "--without", without);
+      expect(+/ in (\d+) steps/.exec(stderr)![1]).toBeLessThan(6e6);
+      expect(await run(cwd, "./main")).toEqual(await run(cwd, bunExe(), "main.mjs"));
+    });
+
+    test("are left to run time if no image has room for them", async () => {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `
+        function Row(n) { (this.cells = [])[5e4 + n] = { n }; }
+        Row.prototype.last = function () { return this.cells.at(-1).n; };
+        var readers = new Map();
+        for (let n = 0; n < 1000; n++) { const row = new Row(n); readers.set(n, () => row); }
+        console.log(readers.get(process.argv.length)().last(), process.memoryUsage.rss() < ${isASAN ? 1e12 : 150e6});`,
+      });
+      const { stdout, stderr } = await build(cwd, "--without", without);
+      expect(stderr).toContain("ran 3 statements, 2 are left");
+      expect(stdout.includes("dynamic")).toBe(without !== "parts");
+      expect((await run(cwd, "./main")).stdout).toBe("2 true\n");
+    });
+  });
+
   test.each([[[]], [["--keep", "kept"]]])(
     "an attempt that fails after it has started on the engine %j",
     async flags => {
@@ -251,4 +282,46 @@ describe.concurrent.skipIf(!hasTier)("building", () => {
       expect(readdirSync(String(cwd)).sort()).toEqual(before);
     },
   );
+});
+
+describe.skipIf(!hasTier || isASAN)("the cost of a build", () => {
+  const each = (length: number, text: (n: number) => string, by = "\n") =>
+    Array.from({ length }, (_, n) => text(n)).join(by);
+  /** Of all its processes, so the load of the machine matters little. */
+  async function usageOf(cwd: string, ...flags: string[]) {
+    const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags];
+    await using proc = Bun.spawn({ cmd, cwd: String(cwd), env: bunEnv, stdout: "ignore", stderr: "ignore" });
+    expect(await proc.exited).toBe(0);
+    return proc.resourceUsage()!;
+  }
+
+  test("does not grow with the lazy variables that depend on the process", async () => {
+    const times: number[] = [];
+    for (const value of ["[1, 2].length", "process.argv.length"]) {
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `import("./a.mjs").then(({ all }) => console.log(all.reduce((sum, f) => sum + f().count, 0)));`,
+        "a.mjs": `const count = ${value}; ${each(8000, n => `const v${n} = { count };`)}
+          export const all = [${each(8000, n => `() => v${n}`, ",")}];`,
+      });
+      const flags = ["--sealed", "--without", "linker"];
+      await build(cwd, ...flags, "--record", `${cwd}/profile`);
+      await run(cwd, "./main");
+      times.push(Number((await usageOf(cwd, ...flags, "--profile", "profile")).cpuTime.total));
+      expect((await run(cwd, "./main")).stdout).toBe("16000\n");
+    }
+    expect(times[1]).toBeLessThan(2 * times[0]);
+  });
+
+  test("does not grow with what short functions lead to", async () => {
+    const [count, sizes] = [12007, [] as number[]];
+    for (const reach of [4, count]) {
+      const calls = (n: number) => each(8, k => `f${(8 * n + k) % reach}(o, n - 1) * o.x${k}`, " + ");
+      using cwd = tempDir("bun-static-building", {
+        "main.mjs": `${each(count, n => `function f${n}(o, n) { return n && ${calls(n)}; }`)}
+          for (const f of [${each(count, n => "f" + n, ",")}]) f({}, process.argv.length);`,
+      });
+      sizes.push((await usageOf(cwd, "--without", "inference")).maxRSS);
+    }
+    expect(sizes[1]).toBeLessThan(2 * sizes[0]);
+  });
 });

@@ -47,7 +47,115 @@ const outcomeOf = request =>
     request.on("response", response => resolve(response.resume().statusCode)).on("error", ({ code }) => resolve(code)),
   );
 
+/** Bun takes all of it in one read. A Unix socket surely has it by then. */
+async function sendLongRequest(module, path, fields = "Content-Length: 100000", [before, after] = ["", ""]) {
+  const socket = module.connect({ ...lax, path });
+  await once(socket, module === tls ? "secureConnect" : "connect");
+  socket.write(
+    `PUT / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n${fields}\r\n\r\n${before}${Buffer.alloc(1e5, "x")}${after}`,
+  );
+  let size = 0;
+  socket.on("data", chunk => (size += chunk.length));
+  return [await record(socket, "end", "error"), size];
+}
+let paths = 0;
+const listenLocally = async server => (await once(server.listen(`s${++paths}`).unref(), "listening"), server.address());
+
 const CASES = {
+  async closesOverLongInput() {
+    for (const answer of [r => r.end("no"), r => r.end(Buffer.alloc(2e6)), r => r.socket.destroy()])
+      for (const [server, client] of [
+        [http, net],
+        [https, tls],
+      ])
+        log(
+          await sendLongRequest(
+            client,
+            await listenLocally(server.createServer(client === tls ? identity : {}, (_, r) => void answer(r))),
+          ),
+        );
+    for (const module of [net, tls]) {
+      const refuse = socket => socket.once("data", () => (socket.write("no"), socket.destroy()));
+      log(await sendLongRequest(module, await listenLocally(module.createServer(identity, refuse))));
+    }
+    Bun.listen({ unix: "own", socket: { data: socket => void socket.close() } }).unref();
+    log(await sendLongRequest(net, "own"));
+  },
+  async bodiesBehindTheLastResponse() {
+    for (const [server, client] of [
+      [http, net],
+      [https, tls],
+    ])
+      for (const framing of [[], ["Transfer-Encoding: chunked", ["186a0\r\n", "\r\n0\r\nT: 1\r\n\r\n"]]])
+        for (const size of [2, 2e6]) {
+          const seen = [0];
+          const listener = (request, response) => {
+            request.on("data", chunk => (seen[0] += chunk.length)).on("end", () => seen.push(request.rawTrailers));
+            response.end(Buffer.alloc(size));
+          };
+          log(
+            await sendLongRequest(
+              client,
+              await listenLocally(server.createServer(client === tls ? identity : {}, listener)),
+              ...framing,
+            ),
+            seen,
+          );
+        }
+  },
+  async bodiesBehindAResponseThatCloses() {
+    for (const [server, client] of [
+      [http, net],
+      [https, tls],
+    ]) {
+      const seen = [0];
+      const listener = (request, response) => {
+        seen.push(request.method);
+        request.on("data", chunk => (seen[0] += chunk.length)).on("end", () => seen.push("end"));
+        response.writeHead(202, { Connection: "close" }).end();
+      };
+      const path = await listenLocally(server.createServer(client === tls ? identity : {}, listener));
+      const socket = client.connect({ ...lax, path });
+      await once(socket, client === tls ? "secureConnect" : "connect");
+      socket.write(
+        `PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 100000\r\n\r\n${Buffer.alloc(1e5, "x")}GET / HTTP/1.1\r\nHost: a\r\n\r\n`,
+      );
+      log(await record(socket.resume(), "end", "error"), seen);
+    }
+  },
+  async bodiesBehindResponsesThatWait() {
+    const page = Buffer.alloc(2e6);
+    const server = http.createServer((request, response) => {
+      if (request.url === "/paused") request.pause();
+      response.end(page);
+    });
+    const path = await listenLocally(server);
+    for (const url of ["/unread", "/unread", "/paused"]) {
+      const [sockets, requests] = [[], []];
+      while (sockets.length < 20) {
+        const socket = net.connect(path).on("error", nothing);
+        socket.write(`PUT ${url} HTTP/1.0\r\nContent-Length: 100000\r\n\r\n${Buffer.alloc(1e5, "x")}`);
+        (sockets.push(socket), requests.push((await once(server, "request"))[0]));
+      }
+      await turn();
+      const whole = requests.filter(request => request.readableLength === 1e5).length;
+      log(whole);
+      await Promise.all([...requests.map(request => request.socket), ...sockets].map(each => closing(each.destroy())));
+    }
+  },
+  async inputForAnotherProcess() {
+    const { promise, resolve } = Promise.withResolvers();
+    const server = net.createServer(socket =>
+      socket.once("data", async ({ length }) => {
+        const child = spawn("sh", ["-c", "read x; wc -c <&3"], { stdio: ["pipe", "pipe", "inherit", socket] });
+        await Promise.all([closing(socket.destroy()), hasEnded]);
+        child.stdin.end();
+        resolve(length + parseInt(await once(child.stdout, "data")));
+      }),
+    );
+    const hasEnded = once(net.connect(await listenLocally(server)).end(Buffer.alloc(1e5)), "finish");
+    log(await promise);
+  },
   defaultsFromTheEngine() {
     for (const [module, name, first, second] of [
       [dns, "Servers", ["192.0.2.1"], ["192.0.2.2"]],
@@ -190,6 +298,25 @@ const CASES = {
         ?.map(run => run[0] + run.length),
     );
     log(buffers.map(buffer => [buffer.transfer().byteLength, buffer.detached]));
+  },
+  async transferInEngine() {
+    const { runInThisContext } = require("node:vm");
+    const keep = runInThisContext("bytes => void (globalThis.kept = bytes.buffer)");
+    const transfer = runInThisContext("() => void kept.transfer()");
+    for (const isBefore of [true, false]) {
+      const responses = [];
+      const server = http.createServer((_, response) => {
+        if (responses.push(response) === 6) {
+          const bytes = new Uint8Array(4096);
+          (keep(bytes), isBefore && transfer(), response.write(bytes), isBefore || transfer());
+        }
+        if (responses.length === 8) for (const one of responses) one.end("last");
+      });
+      const request = last => `GET / HTTP/1.1\r\nHost: a\r\n${last}\r\n`;
+      const client = net.connect(await listen(server), host);
+      client.write(request("").repeat(7) + request("Connection: close\r\n"));
+      log((await client.toArray()).join("").match(/last/g).length);
+    }
   },
   async renegotiation() {
     const answer = async peer => (await peer.renegotiate(), peer.write("done"));

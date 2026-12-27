@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { findAddressings } from "../src/addresses";
-import { readUnlinked } from "../src/stale";
+import { readUnlinked, sizeOfRow } from "../src/stale";
 import { ProgramText } from "../src/text";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -17,7 +17,9 @@ function liveWords(...lines: string[]) {
   const [{ live, saves }] = readUnlinked(stdout);
   const isSave = (word: number) => saves.some((distance, n) => n & 1 && distance === 8 * ((word >> 1) + 1));
   const words = [...Array(live[0] >> 2).keys()].filter(word => !isSave(word));
-  return [...live].filter((_, n) => n && n % 2 === 0).map(bits => words.filter(word => (bits >> word) & 1).length);
+  const size = sizeOfRow(live);
+  const rows = [...live.keys()].filter(n => n % size === 1).map(n => live[n + 1] | live[n + size - 1]);
+  return rows.map(bits => words.filter(word => (bits >> word) & 1).length);
 }
 
 async function runIn(cwd: string, ...cmd: string[]) {
@@ -28,16 +30,16 @@ async function runIn(cwd: string, ...cmd: string[]) {
 }
 
 describe.concurrent.skipIf(!hasTier)("stale words", () => {
-  test("a list is needed from its first store to its last call, and any other slot always", () => {
+  test("a list is needed from its first store to its last call, and any other slot from its first use", () => {
     const around = (slot: string, ...more: string[]) =>
       liveWords(
         ...["Parameters", slot, "Const i 4096", ...more, "Call v 1"],
         ...["Store 3 2 0 0", "Call v 1", "Store 3 2 8 0", "Call v 1 2", "Call v 1 2", "Call v 1", "Oops"],
       );
-    expect(around("Slot 16 1")).toEqual([0, 4, 4, 4, 0]);
-    expect(around("Slot 16")).toEqual([4, 4, 4, 4, 4]);
+    expect(around("Slot 16 1")).toEqual([0, 2, 4, 4, 0]);
+    expect(around("Slot 16")).toEqual([0, 4, 4, 4, 4]);
     // Its address may be in a global variable, but nowhere else.
-    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 4, 4, 4, 0]);
+    expect(around("Slot 16 1", "Store 2 3 0 0")).toEqual([0, 2, 4, 4, 0]);
     expect(around("Slot 16 1", "Load i 3 0 0", "Store 2 4 0 0")).toEqual([4, 4, 4, 4, 4]);
     expect(around("Slot 16 1", "Store 3 2 8 0")).toEqual([4, 4, 4, 4, 4]);
   });
@@ -102,6 +104,80 @@ describe.concurrent.skipIf(!hasTier)("stale words", () => {
     600_000,
   );
 
+  const VIEW = "first => () => first.id";
+  test.skipIf(isASAN).each([
+    ["parts", `let peek = (${VIEW})(queue.head);`, "[peek(), (peek = null)][0]"],
+    ["inference", `let peek = (${VIEW})(queue.head);`, "[peek(), (peek = null)][0]"],
+    [
+      "closed,parts",
+      `const viewOf = ${VIEW}, views = new Set([viewOf(queue.head)]);`,
+      "[[...views][0](), views.clear()][0]",
+    ],
+    [
+      "parts",
+      "class View { at = queue.tail; read = () => this.at.id } const app = { view: new View() };",
+      "[app.view.read(), (app.view = null)][0]",
+    ],
+  ])(
+    "a dead closure does not keep the first node of a queue, without %s: %s",
+    async (without, setup, once) => {
+      using cwd = tempDir("bun-static-stale", {
+        "queue.mjs": `class Node { next = null; constructor(id) { this.id = id; this.name = "n" + id; } }
+          class Queue {
+            head = new Node(7);
+            tail = this.head;
+            step(id) { this.tail = this.tail.next = new Node(id); return (this.head = this.head.next); }
+          }
+          export const queue = new Queue();
+          ${setup}
+          queue.step(8);
+          export function once() { return ${once}; }`,
+        "main.mjs": `import { readFileSync } from "node:fs";
+          import { once, queue } from "./queue.mjs";
+          setTimeout(async () => {
+            let total = once();
+            for (let id = 0; id < +process.argv[2]; id++)
+              if (((total += queue.step(id).name.length), id % 5000 === 0)) await new Promise(done => setImmediate(done));
+            console.log(total + "\\n" + (parseInt(readFileSync("/proc/self/status", "utf8").split("VmHWM:")[1]) >> 10));
+          });`,
+      });
+      const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+      await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", without);
+      const runs = await Promise.all([1, 2, 3].map(() => run("./main", "5000000")));
+      const [result, peak] = runs.sort((a, b) => +a[1] - +b[1])[0];
+      expect(result).toBe("38888897");
+      expect(+peak).toBeLessThan(100);
+    },
+    600_000,
+  );
+
+  const READER = `let peek = (${VIEW})(queue.head);`;
+  const MIXIN = "const mix = Base => class extends Base { n = 3; }, Mixed = mix(Node), more = () => new Mixed(1).n;";
+  test.each([
+    [
+      "a queue of closures",
+      `function newQueue() { let tail = new Node(7); return () => (tail = tail.next = new Node(tail.id)).id; }
+      let peek = newQueue(); ${MIXIN}`,
+    ],
+    ["a reader in front of a class", READER + MIXIN],
+    ["a reader in front of a prototype", READER + "const o = { __proto__: new Node(3) }, more = () => o.id;"],
+  ])(
+    "a program stays closed with %s",
+    async (_, setup) => {
+      using cwd = tempDir("bun-static-stale", {
+        "main.mjs": `class Node { next = null; constructor(id) { this.id = id; } }
+          class Queue { head = new Node(7); tail = this.head; push(id) { this.tail = this.tail.next = new Node(id); } }
+          const queue = new Queue();
+          ${setup}
+          (queue.push(process.argv.length), console.log(peek(), more()), (peek = null));`,
+      });
+      const report = await runIn(`${cwd}`, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+      expect(report[0]).toMatch(/^\d+ functions; classes/);
+      expect((await runIn(`${cwd}`, "./main"))[0]).toBe("7 3");
+    },
+    600_000,
+  );
+
   test.skipIf(isASAN).each([
     ["do not show through what a frame has not written", "holes.mjs"],
     ["are not left by the earlier steps of an iterator", "steps.mjs"],
@@ -151,6 +227,7 @@ describe.concurrent.skipIf(!hasTier).each([
 ])("the objects of the build: %s %j", (kind, flags) => {
   const source = join(import.meta.dir, "stale/build.mjs");
   const QUEUES = ["single", "filled", "several", "map", "table", "empty", "pair", "parent", "ring", "state"];
+  QUEUES.push("variable", "list", "set", "record", "secret");
   async function build(cwd: string, ...more: string[]) {
     const lines = await runIn(
       cwd,
@@ -233,12 +310,33 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
-test.skipIf(!hasTier)(
-  "a field or a variable that only the build uses keeps the target of a weak reference",
-  async () => {
+test.concurrent
+  .skipIf(!hasTier)
+  .each([
+    "current.close.bind(current)",
+    "Object.create({ current })",
+    "[current].values()",
+    "(function* (x) { yield x; })(current)",
+  ])(
+  "an unused %s keeps an object of the build that alone leads to a long chain",
+  async holder => {
+    const text = await Bun.file(join(import.meta.dir, "stale/bound.mjs")).text();
+    using cwd = tempDir("bun-static-stale", {
+      "main.mjs": text.replace("(shared = chain())", "chain()").replace("current.close.bind(current)", holder),
+    });
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main");
+    expect(await run("./main")).toEqual(await run(bunExe(), "main.mjs"));
+  },
+  600_000,
+);
+
+test.skipIf(!hasTier).each(["owners", "bound"])(
+  "a field or a variable that only the build uses keeps the target of a weak reference: %s",
+  async name => {
     using cwd = tempDir("bun-static-stale", {});
     const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
-    const source = join(import.meta.dir, "stale/owners.mjs");
+    const source = join(import.meta.dir, `stale/${name}.mjs`);
     await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main");
     expect(await run("./main")).toEqual(await run(bunExe(), source));
   },
@@ -408,6 +506,13 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
       const all = [new (CString.bind(null, ...given))(), new CString(...given), new Wrapper()];
       console.log(all.map(x => typeof x).join(), new Map([["aa", 1]]).get(new CString(given[0], 0, 2)));`;
     expect(await outputOf(source)).toBe("string,string,object 1");
+  }, 600_000);
+
+  test("a CString with another new.target is a string, also beside web classes", async () => {
+    const source = `import { CString } from "bun:ffi";
+      globalThis.kept = [new Response("a"), new Headers(), new Request("http://a/"), new Blob([])];
+      console.log(Reflect.construct(CString, [ptr(make(2, 97)), 0, 2], class {}));`;
+    expect(await outputOf(source)).toBe("aa");
   }, 600_000);
 
   const REUSE = `async function reuse() {
@@ -590,6 +695,32 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=inference", "--witho
       const runs = await Promise.all([1, 2, 3].map(() => run("./main", start)));
       expect(runs, start).toContainEqual([latest, latest, "config,busy", ""]);
     }
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a server keep no buffers",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const [cli, source] = ["../cli.ts", "stale/served.mjs"].map(name => join(import.meta.dir, name));
+    await runIn(`${cwd}`, bunExe(), cli, source, "-o", "main", "--without=inference");
+    await using proc = Bun.spawn({ cmd: ["./main"], cwd: `${cwd}`, env: bunEnv });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    expect(await (await fetch(`http://127.0.0.1:${port}`)).json()).toBeLessThan(120);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
+  "the frames of a native keep nothing while it calls back",
+  async () => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/callbacks.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", "--without=inference");
+    // Of 100. The runtime's own frames have a few holes too.
+    expect(parseInt((await run("./main"))[0])).toBeLessThan(25);
   },
   600_000,
 );

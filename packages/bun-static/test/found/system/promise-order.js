@@ -4,6 +4,7 @@ import { runInThisContext } from "node:vm";
 const other = runInThisContext(`({
   then: (p, log, n) => void p.then(() => log(n), () => log(n)),
   await: (p, log, n) => void (async () => { try { await p; } catch {} log(n); await 0; log(n + "+"); })(),
+  race: (a, b, log, n) => void Promise.race([a, b]).then(x => log(n + "=" + x), x => log(n + "!" + x)),
   job: (log, n) => queueMicrotask(() => log(n)),
   around: (f, log, n) => { queueMicrotask(() => log(n + "<")); f(); queueMicrotask(() => log(n + ">")); },
   result: (f, log, n) => void f().then(() => log(n), () => log(n)),
@@ -16,20 +17,19 @@ async function play(seed) {
   const out = [];
   const log = x => void out.push(x);
   const all = [0, 1, 2, 3].map(() => Promise.withResolvers());
-  const crossed = new Set();
   let ids = 0;
   function make(depth) {
     const steps = Array.from({ length: depth ? below(3) : 8 }, () => {
       const [k, one, id] = [below(depth > 2 ? 6 : 12), all[below(4)], ids++];
       const inner = k > 5 ? make(depth + 1) : () => {};
       const f = () => (log("s" + id), inner());
-      const once = () => !crossed.has(one) && crossed.add(one);
       switch (k) {
         case 0:
-          return () => once() && other.then(one.promise, log, "t" + id);
+          return () => other.then(one.promise, log, "t" + id);
         case 1:
-          return () => once() && other.await(one.promise, log, "a" + id);
+          return () => other.await(one.promise, log, "a" + id);
         case 2:
+          return () => other.race(one.promise, all[id % 4].promise, log, "m" + id);
         case 3:
           return () => one.resolve(id);
         case 4:
@@ -76,6 +76,43 @@ async function values() {
   (url.searchParams.set("b", "c"), controller.abort());
   console.log(await Promise.all(results));
 }
+/** The value of each promise has the next one in it, and that of the last has the first. */
+async function rings() {
+  const follow = runInThisContext("promise => promise.then(() => 1, () => 2)");
+  const ways = [(one, detail) => one.reject(detail), (one, detail) => one.resolve(new CustomEvent("a", { detail }))];
+  for (const length of [1, 2, 20000])
+    for (const settle of ways)
+      for (const isEarly of [false, true]) {
+        const all = Array.from({ length }, () => Promise.withResolvers());
+        const results = all.map(one => follow(one.promise));
+        all.forEach((one, n) => settle(one, all[(n + 1) % length].promise));
+        if (isEarly) results.push(follow(all[0].promise));
+        console.log((await Promise.all(results)).reduce((a, b) => a + b));
+      }
+}
+/** A rejection is reported at most once, and only without a handler, however often the engine loses its copy. */
+async function collected() {
+  const [handle, see] = runInThisContext("[promise => void promise.catch(() => {}), promise => {}]");
+  const turn = () => new Promise(resolve => setImmediate(resolve));
+  const reported = [];
+  process.on("unhandledRejection", reason => reported.push(reason));
+  const all = Object.entries({ handle, see, hide() {} }).flatMap(([name, give]) =>
+    ["pending", "rejected", "both"].map(when => {
+      const { promise, reject } = Promise.withResolvers();
+      if (when !== "rejected") give(promise);
+      reject(`${name} ${when}`);
+      if (when !== "pending") give(promise);
+      return promise;
+    }),
+  );
+  for (let round = 0; round < 3; round++) {
+    for (let n = 0; n < 4; n++) (await turn(), Bun.gc(true));
+    console.log(reported.splice(0).sort());
+    for (const promise of all) see(promise);
+  }
+}
 if (process.argv[2] === "values") await values();
+else if (process.argv[2] === "collected") await collected();
+else if (process.argv[2] === "rings") await rings();
 else if (process.argv[2]) for (let seed = 1; seed <= +process.argv[2]; seed++) await play(seed);
-else console.log("1000,values");
+else console.log("1000,values,rings,collected");

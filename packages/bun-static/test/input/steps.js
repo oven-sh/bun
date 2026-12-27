@@ -1,4 +1,5 @@
 // Each argument is a step. Descriptor 3 is the other end of stdin, so that input comes at a known moment.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { closeSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
@@ -19,6 +20,7 @@ async function print(chunks) {
 const TYPE_AND_READ = "echo theirs >&3; sleep 0.3; echo child: $(timeout --foreground 2 head -n 1)";
 const shell = (start, script) => start("sh", ["-c", script], { stdio: [0, 1, 2, 3] });
 const afterTicks = (count, f) => (count ? process.nextTick(afterTicks, count - 1, f) : f());
+const describe = chunk => log(chunk.constructor.name, shown(chunk), chunk.byteOffset, chunk.buffer.byteLength);
 const onKeys = chunk => log("keys", shown(chunk));
 function onReadable() {
   for (let chunk; (chunk = process.stdin.read());) onKeys(chunk);
@@ -31,6 +33,7 @@ const readers = {
     return new Function("x", "/* bun:jsc */ return Bun.write('/dev/null', x)")(slice);
   },
   read: async () => shown((await (reader ??= stream().getReader()).read()).value),
+  readKind: async () => describe((await (reader ??= stream().getReader()).read()).value),
   cancel: () => (reader ?? stream()).cancel(),
   chunks: () => print(stream()),
   iterate: () => print(process.stdin),
@@ -39,6 +42,8 @@ const readers = {
   byPath: () => print(Bun.file("/dev/stdin").stream()),
   slice: () => print(Bun.stdin.slice(1, 4).stream()),
   text: async () => shown(await stream().text()),
+  whole: async () => shown(await Bun.stdin.text()),
+  wholeByPath: async () => shown(await Bun.file("/dev/stdin").text()),
   write: async () => (await Bun.write(`${process.pid}`, stream()), shown(readFileSync(`${process.pid}`))),
   finished: () => new Promise(resolve => finished(stream(), resolve)),
   async line() {
@@ -60,6 +65,11 @@ const steps = {
   release: () => (reader = reader.releaseLock()),
   locked: () => log(stream().locked),
   listen: () => process.stdin.on("data", chunk => log("data", shown(chunk))).on("end", () => log("end")),
+  listenKinds: () => process.stdin.on("data", describe),
+  listenInContext() {
+    const storage = new AsyncLocalStorage();
+    storage.run("store", () => process.stdin.on("readable", () => (log(storage.getStore()), onReadable())));
+  },
   errors: () => process.stdin.on("error", report("error")),
   first: () => new Promise(resolve => process.stdin.once("data", resolve)),
   async ask() {
@@ -92,6 +102,30 @@ const steps = {
   feedBulk: () => writeSync(3, Buffer.alloc(50_000)),
   /** As a writer that wakes up after the first chunk has been read. */
   feedAfterChunk: () => process.stdin.once("data", () => setImmediate(() => (steps.feed(), steps.end())).unref()),
+  feedAtEachChunk: () => process.stdin.on("data", steps.feedBulk),
+  /** More than unref() waits for. */
+  feedMuch: () =>
+    new Promise(resolve => {
+      let count = 100;
+      const timer = setInterval(() => {}, 1000);
+      const next = () =>
+        count-- ? steps.feedBulk() : (clearInterval(timer), process.stdin.off("data", next), resolve());
+      (process.stdin.on("data", next), next());
+    }),
+  feedAtChunk: () => process.stdin.once("data", steps.feed),
+  feedBulkAtChunk: () => process.stdin.once("data", steps.feedBulk),
+  endAtChunk: () => process.stdin.once("data", steps.end),
+  ignore: () => process.stdin.removeAllListeners("data"),
+  async weighChunk() {
+    await (steps.feed(), steps.first());
+    Bun.gc(true);
+    // "heapUsed" would count pages that are nearly empty, and their number depends on the layout.
+    log(process.memoryUsage().arrayBuffers >> 10, "KB");
+  },
+  endBeforeExit: () => process.once("beforeExit", steps.end),
+  finishBeforeExit: () => process.once("beforeExit", () => (steps.feedBulk(), steps.end(), steps.wait())),
+  floodAfterBeforeExit: () =>
+    process.once("beforeExit", () => steps.wait().then(() => (steps.feedAtEachChunk(), steps.feedBulk()))),
   count() {
     let length = 0;
     process.stdin.on("data", chunk => (length += chunk.length)).on("end", () => log(length));
@@ -122,6 +156,8 @@ const steps = {
     for (let n = 0; n < 100 && count() > most; n++) (Bun.gc(true), await Bun.sleep(5));
     log(count() <= most);
   },
+  awaitWhole: () => Bun.stdin.bytes(),
+  awaitWholeByPath: () => Bun.file("/dev/stdin").bytes(),
   task: () => Bun.file("/").stat(),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),

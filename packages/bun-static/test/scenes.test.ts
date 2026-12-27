@@ -1,7 +1,7 @@
 // Each program in scenes/ has to print what Bun prints and end with its code, wherever the engine starts.
 import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
@@ -108,6 +108,61 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     await compare("arrivals.mjs", PARTS, calls, { small: ["1"], large: ["300000"], thread: ["8"] });
   });
 
+  test("a download neither holds up an interval nor starves a socket", async () => {
+    const large = Buffer.alloc(2 ** 22);
+    async function* endless() {
+      for (;;) yield large;
+    }
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      idleTimeout: 0,
+      fetch: () => new Response(endless()),
+    });
+    const kinds = ["chunks", "polls"];
+    const calls = product(kinds, ["static", "engine"], [server.url]);
+    await compare("stalls.mjs", PARTS, calls, Object.fromEntries(kinds.map(kind => [kind, ["true"]])));
+  });
+
+  test("timeouts after a busy spell", async () => {
+    using directory = tempDir("bun-static-marks", {});
+    const cuts = new Map<string, () => void>();
+    await using server = createServer(socket => {
+      socket.on("error", () => {});
+      socket.on("data", request => {
+        const { size, mark, cut, trickle } = Object.fromEntries(
+          new URL(`${request}`.split(" ")[1], "http://a").searchParams,
+        );
+        // The second request ends the connection of the first.
+        if (cuts.has(cut)) return cuts.get(cut)!();
+        const head = Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${size ?? 1}\r\n\r\n`);
+        if (cut) return (cuts.set(cut, () => socket.end()), void socket.write(head));
+        const answer = Buffer.concat([head, Buffer.alloc(+size - 1, 1), Buffer.alloc(1)]);
+        socket.write(answer, () => mark && writeFileSync(mark, ""));
+        if (!trickle) return;
+        const timer = setInterval(() => socket.setNoDelay().write("a"), 1);
+        socket.on("close", () => clearInterval(timer));
+      });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const kinds = [
+      "a large answer",
+      "many answers",
+      "an answer behind an immediate",
+      "a child",
+      "the output of a child in an event",
+      "a chain of children",
+      "a chain of answers",
+      "a chain of large answers",
+      "an upload",
+      "a peer that waits for room",
+      "a trickle behind a large answer",
+    ];
+    const where = [(server.address() as AddressInfo).port, directory];
+    const calls = product([...kinds, "a reader of the engine", "a late reader"], ["none", "static", "engine"], [where]);
+    await compare("spells.mjs", PARTS, calls, Object.fromEntries(kinds.map(kind => [kind, ["in time"]])));
+  });
+
   test("a top level that waits for nothing", async () => {
     using server = Bun.serve({ port: 0, idleTimeout: 0, fetch: () => new Response("text") });
     const kinds = [
@@ -137,6 +192,53 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
   ])("a dispatch or an abort that the engine joins, %s", (_, flags) =>
     compare("listeners.mjs", flags, product(["target", "port", "channel"], ["", "outside", "inside", "calls"])),
   );
+
+  test.each([
+    ["parts", PARTS],
+    ["open", OPEN],
+  ])("events that cross without their target, %s", (_, flags) =>
+    compare("shown-events.mjs", flags, product(["target", "heir", "port"], [0], [100])),
+  );
+
+  test("messages that cross without their target", () =>
+    compare("shown-messages.mjs", PARTS, [
+      ["plain", 200, 100],
+      ["storage", 0, 100],
+    ]));
+
+  test("single events that cross without their target", () =>
+    compare(
+      "lazy-targets.mjs",
+      PARTS,
+      product([
+        "frequent",
+        "overflow",
+        "collection",
+        "context",
+        "printing",
+        "closing",
+        "closedThere",
+        "closedLongAgo",
+        "graph",
+        "contexts",
+        "timeoutInMove",
+        "timeoutInListener",
+        "timeoutAfterStop",
+        "timeoutInClose",
+      ]),
+    ));
+
+  test("a few events that cross without their target do not slow the others", async () => {
+    using directory = tempDir("bun-static-scenes", {});
+    const [cli, output] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
+    await run([bunExe(), cli, sourceOf("lazy-targets.mjs"), "-o", output, ...PARTS]);
+    for (const kind of ["events", "messages"]) {
+      const { lines, stderr, exitCode } = await run(["env", "BUN_STATIC_STATS=requests", output, kind]);
+      expect(lines).toEqual(Array(4).fill("true,true,true,true"));
+      expect(stderr.match(/^request: /gm)!.length).toBeLessThan(200);
+      expect(exitCode).toBe(0);
+    }
+  });
 
   test("timers that are traced", async () => {
     expect(await compare("traced.mjs", PARTS, [[], ["first"]])).toContain("warning: a trace lacks the events of files");

@@ -4,9 +4,11 @@ import { isOfSymbol } from "../constants";
 import { STRING_TAG } from "../image";
 import { IDLE_SLOTS, isKeep, type Reg } from "../lower";
 import { EXOTIC, INFO, IRREGULAR, KIND, nameAfter, TAG } from "../open/image";
+import { binOf } from "../primitives";
 import { FUNCTIONS, RUNTIME, sanitized, SHORTCUTS } from "../runtime";
 import { HIDDEN, type Node } from "../scope";
 import { reversePostorder, type RegInstr } from "../ssa";
+import { slotOfValues } from "../stale";
 import { DEEP } from "../tails";
 import { BITWISE, TYPEOF } from "../types";
 import { BOX, type Form } from "../words";
@@ -27,8 +29,10 @@ import { findAppends, type Appends } from "./appends";
 import { Claims } from "./audit";
 import { Bargains } from "./bargains";
 import { accessOf, ACCESSORS, isMethodOfViews } from "./binary";
+import { needMold, Newborn, takeCell, type Allocator } from "./cells";
 import { CENSUS, Census } from "./census";
 import { FICKLE, isChaotic } from "./chaos";
+import { declare } from "./contents";
 import { DOUBTS, type Doubt } from "./doubts";
 import { Ledger, type Copy } from "./drops";
 import { calls, isOnlyUsed, isReturnedAtOnce, readsEmptyList, readsList, readsObject, type Use } from "./escape";
@@ -67,7 +71,7 @@ import {
 } from "./futures";
 import { canRunInLoop, closesSteps, hasCleanup, IS_MADE, startsLoop } from "./generators";
 import { NOT_TAKEN, SELDOM, UNUSED } from "./groups";
-import { GRADE } from "./heat";
+import { GRADE, HEAT_LOG } from "./heat";
 import { replacesWith, spreadOf, testOf } from "./idioms";
 import { costOf, isFormula, isLoopHead, type Cost } from "./inlining";
 import type { IrInstr } from "./ir";
@@ -126,6 +130,7 @@ import { commonKinds, SEEN } from "./seen";
 import { claimOf } from "./shapes";
 import { MAX_FRAME, MAX_FRAMED, Storage, WHOLE } from "./storage";
 import type { Advisor } from "./stretches/evaluate";
+import { isInAnyLoop } from "./stretches/liveness";
 import { MAX_WORK, mayStartStretch, planStretch, type Stretch } from "./stretches/plan";
 import { Constant, virtualsOf, type Origin, type Piece, type Step, type Term, type Virtual } from "./stretches/state";
 import { areTailCalls, canStartAgain, goesRound, isTailPlace, markFalseTailCalls } from "./tails";
@@ -211,6 +216,10 @@ export interface Surroundings {
   grades?: Uint8Array;
   /** Which of the others get some fast paths. See bargains.ts. */
   hasBargains?: Uint8Array;
+  /** With a profile, what those two would be without it. A profile shows what runs often, but not that the rest never will. */
+  floor?: { isHot: boolean; grades?: Uint8Array };
+  /** The program is so short that each hot block is busy. */
+  isAllBusy?: boolean;
   /** Count how often each block runs. */
   records: boolean;
   /** Whether node:vm may have to stop this code, which it does through the limit of the stack. */
@@ -219,7 +228,7 @@ export interface Surroundings {
   polls: boolean;
   /** Whether it has to go on while other code stops. The stub "check_stack" would not. */
   outlastsLimits: boolean;
-  /** The system library is not stopped, but its handlers let the exception pass too. */
+  /** The system library is not stopped, but its handlers let the exception pass too. See runsWhenStopped. */
   passesStops: boolean;
   /** Whether the program asks for collections. It may then call a function so that what that makes is gone with its frame. */
   collects: boolean;
@@ -262,10 +271,13 @@ interface Body {
   joins?: Map<RegInstr, { label: number; regs: Set<Reg> }>;
   /** By register, the stretches that set it. */
   joined?: Map<Reg, Set<Entrance>>;
-  /** That of the stretch, if this only stands for the function of one of its steps. */
+  /** Those of the stretch, if this only stands for the function of one of its steps. */
   grade?: number;
+  floor?: number;
   /** The call whose result this is inlined for, if that is owned, and whether it may use the region. */
-  owner?: { site: Site; takes: boolean };
+  owner?: { site: Site; takes: boolean; planned: Site };
+  /** The first that a call of the current instruction has. */
+  note?: number;
 
   /** By the register of the method. Unless its read `isLeft` to the call, that has a hole for a standard receiver. */
   methods: Map<Reg, { code: string; key: Value; isLeft: boolean; isGuess?: boolean }>;
@@ -282,8 +294,12 @@ interface Body {
     target: Value;
     isInLoop: boolean;
     grade: number;
+    floor: number;
+    account: Account;
   };
 }
+/** The copies that only the floor asks for have a limit of their own, so that they take no room from calls that have run. */
+type Account = "usual" | "onFloor";
 /** What gets the result of an inlined function. */
 interface Taker {
   /** Whether it only uses that in this way. */
@@ -437,6 +453,7 @@ export const KEEP_LAYOUTS = new Set(
       : [],
   ),
 );
+/** None of these collects, which would change the runs of cells.ts. */
 const ONLY_READS = new Set(["truthy", "kind", "typeof"]);
 const stubsLike = (pattern: RegExp) => new Set([...STUBS].flatMap(([name, { id }]) => (pattern.test(name) ? id : [])));
 /** They check the stack before they run code of the program. */
@@ -449,6 +466,8 @@ const STOPPING_STUBS = stubsLike(/^(overflow|check_(own_)?stack|walk_item)$/);
 const HARMLESS_STUBS = stubsLike(
   /^(truthy|kind|seq|guard|prototype|get_rare|holds|in_use|check_(own_)?stack|(reads|indexes)_quietly|getter_at|adds_at|lacks_at|descends|(f64|math)_.*)$/,
 );
+/** The most values of an object whose cell is taken in line. */
+const MAX_TAKEN = 12;
 /** The most steps of all stretches of one function, and without a profile for each of its instructions. */
 const [MAX_STRETCHED, STRETCHED_PER_INSTR] = [1500, 8];
 /** A stretch that has failed is left out for 63 runs. They are counted in the upper half of a variable, in steps that make it a number. */
@@ -457,7 +476,8 @@ const PAUSE = 63 * TICK;
 const GETTING_STUBS = stubsLike(/^get_accessor/);
 /** Their fast paths check nothing but what the profile has recorded. */
 const CHECKS_AS_SEEN = new Set("br not is binary lt le gt ge next runtime tostring tonumber get set".split(" "));
-const costs = new WeakMap<Flow, Cost | undefined>();
+const isTiny = ({ size, runs }: Cost) => size <= MEDIUM && runs <= TINY;
+const [costs, leastCosts] = [new WeakMap<Flow, Cost | undefined>(), new WeakMap<Flow, Cost>()];
 /** Where the values of each begin. */
 const FRAMED: Record<string, number> = { object: 20, array: 32, closure: CAPTURES, cell: 8, record: 8, make: 8 };
 /** The built-ins that each function of the runtime is the shortcut of. */
@@ -529,6 +549,8 @@ export class PartEmitter {
   /** As in a `Procedure`. */
   calls = [0];
   claims = AUDITS ? new Claims() : undefined;
+  /** Whether each of its own blocks has got fast paths, with all that is inlined there. */
+  heats = HEAT_LOG ? ([] as [id: number, isHot: boolean][]) : undefined;
   ledger = new Ledger();
   #hints = new Hints();
   #places = new Places();
@@ -538,7 +560,7 @@ export class PartEmitter {
   #nextVariable = 6;
   #body: Body;
   #id: string;
-  #inlined = 0;
+  #inlined = { usual: 0, onFloor: 0 };
   /** The last read, if it went through the cell of a built-in. */
   #builtin?: { read: RegInstr; path: string[] };
   #block!: Block;
@@ -575,6 +597,8 @@ export class PartEmitter {
   #start?: { block: number; variables: number[]; permits: Line[] };
   /** Where a frame goes instead of returning, if it is the next job. */
   #restart = 0;
+  /** The last instance that has been made in line. */
+  #newborn?: Newborn;
   /** A read of a method that is left to its call. */
   #method?: RegInstr;
 
@@ -656,7 +680,7 @@ export class PartEmitter {
       for (const permit of this.#start.permits) this.lines[permit] = "Const w 0";
     this.#checkScratch();
     // As `listSlot` of lir.ts.
-    if (this.#scratch) this.lines[2] = `Slot ${8 * this.#scratch} 1`;
+    if (this.#scratch) this.lines[2] = slotOfValues(8 * this.#scratch, 0, true);
     markFalseTailCalls(this.lines, this.frames, this.#harmless, this.#pinned);
     if (RECHECK) (this.frames.push(this.frames[0]), this.calls.push(2 * this.#group), this.notes.push(undefined));
   }
@@ -725,6 +749,8 @@ export class PartEmitter {
     const comparer = RECHECK ? `Invoke i ${STUBS.get("doubt_same")!.id} ${this.notes.length - 1}` : undefined;
     const isBusy = this.#hasHot && this.flow.blocks.some(b => this.#isBusy(b));
     const request = pays ? requestOf(BUDGETS[+isBusy], comparer, this.#hints) : undefined;
+    declare(this.lines, this.#declarations);
+    for (const [line, bounds] of this.ledger.lifetimes) this.lines[line] += " " + bounds.join(" ");
     return { text: this.lines.join("\n") + "\n\n", request };
   }
   get flow() {
@@ -744,7 +770,35 @@ export class PartEmitter {
   }
   /** What is inlined has that of its call. */
   #gradeOf(b: Block) {
+    if (this.#isOnFloor(b)) return this.#floorOf(b);
     return this.#body.call?.grade ?? this.#body.grade ?? this.around.grades?.[b.id] ?? GRADE.busy;
+  }
+  /** The grade that it has whatever the profile says. */
+  #floorOf(b: Block) {
+    const { floor } = this.around;
+    if (!floor || this.#fails(b)) return GRADE.idle;
+    const given = (this.#body.call ?? this.#body).floor;
+    return given ?? (floor.isHot || b.inShortLoop ? (floor.grades?.[b.id] ?? GRADE.busy) : GRADE.idle);
+  }
+  /** Of what is inlined in the current block. */
+  get #innerFloor() {
+    return Math.max(this.#floorOf(this.#block), this.around.floor && this.#isHot ? GRADE.hot : GRADE.idle);
+  }
+  /** A loop may run far longer on another input. */
+  #wasHot(b: Block) {
+    const { counts } = this.#body;
+    return !!counts && counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]));
+  }
+  /** Whether it is hot by the guess alone. */
+  #isOnFloor(b: Block) {
+    return this.#floorOf(b) >= GRADE.hot && !(this.#body.counts?.[b.id]! >= HOT);
+  }
+  /** If its counts decide what the current block gets. Its facts are used in any case. */
+  get #profile() {
+    return this.#isOnFloor(this.#block) ? undefined : this.around.profile;
+  }
+  get #forecast() {
+    return this.around.profile && (this.#count || !this.#isOnFloor(this.#block)) ? undefined : this.around.forecast;
   }
   /** Of a hot block, whether it is worth many bytes to save a little. Code that mostly computes gains more than a little. */
   #isBusy(b: Block) {
@@ -752,22 +806,21 @@ export class PartEmitter {
   }
   /** Whether a call from here may have a lead. */
   get #isSeldom() {
-    if (this.#rarely && this.around.grades) return true;
+    if (this.#rarely && (this.around.grades || this.#isOnFloor(this.#block))) return true;
     return (this.#runsSeldom || this.#grade === GRADE.idle) && !this.#isHot && !this.#block.inShortLoop;
   }
   /** Whether the block has run so often, or without a profile is taken to. */
   #reaches(count: number) {
-    return this.around.profile ? this.#count >= count : this.#isWarm;
+    return this.#profile ? this.#count >= count : this.#isWarm;
   }
   /** What the profile has seen there, or else what is predicted. */
   #factsOf(i: RegInstr, key: string | typeof CALLEE): Facts | undefined {
-    const { profile, forecast } = this.around;
-    if (profile) return this.#count ? profile.factsOf(i, key) : undefined;
-    return this.#isWarm ? forecast?.factsOf(this.flow, i, key) : undefined;
+    if (this.#count) return this.around.profile!.factsOf(i, key);
+    return this.#isWarm ? this.#forecast?.factsOf(this.flow, i, key) : undefined;
   }
   /** In a loop, a wrong kind of value must not cost a call in each round. So the fast paths for the others stay. */
   get #hedges() {
-    return !!this.around.forecast && this.#isInLoop;
+    return !!this.#forecast && this.#isInLoop;
   }
   get #isInLoop() {
     return !!this.#block.inShortLoop || !!this.#body.call?.isInLoop;
@@ -784,7 +837,7 @@ export class PartEmitter {
     const measured = !!totals?.[0] && {
       totals,
       counts: calls ? Array.from(totals, (n, id) => Math.min((n * calls) / totals[0], peaks![id])) : [...peaks!],
-      groups: Array.from(groups!, group => (calls ? Math.max(group, this.#group) : group)),
+      groups: Array.from(groups!, group => (calls === undefined ? group : Math.max(group, this.#group))),
     };
     return {
       flow,
@@ -800,11 +853,11 @@ export class PartEmitter {
     const [isHot, records, counts] = [this.around.isHot, this.around.records, this.#body.counts];
     if (this.#gradeOf(b) < GRADE.hot) return false;
     if (isTight && !records && !this.around.without.includes("loops")) return true;
-    // A loop may run far longer on another input.
+    if (!records && this.#isOnFloor(b)) return true;
     return (
       !records &&
       (counts
-        ? counts[b.id] >= Math.min(HOT, Math.max(2 * WARM, 3 * counts[0]))
+        ? this.#wasHot(b)
         : (isHot || !!b.inShortLoop || (!!this.#body.call && !this.around.profile)) && !this.#fails(b))
     );
   }
@@ -827,7 +880,8 @@ export class PartEmitter {
     if (!isVersioned || scan.blocks[0].isRemoved) this.#emitInstructions(b, this.#heat(b));
     else if (b === scan.blocks[0]) this.#emitScan(scan);
     if (this.#usesIn(b)?.dense.has(b)) this.#hints.dense.push([first, this.lines.length]);
-    if (!this.#body.call && (this.#count >= WARM || b.isTight || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot)))
+    const isGuessed = this.#isOnFloor(b) || (this.around.isHot && this.#gradeOf(b) >= GRADE.hot);
+    if (!this.#body.call && (this.#count >= WARM || b.isTight || isGuessed))
       this.#warmLines += (this.lines.length - first) * (this.#heat(b) ? 4 : 1);
     return true;
   }
@@ -922,6 +976,8 @@ export class PartEmitter {
   #emitInstructions(b: Block, isHot: boolean) {
     this.#begin(b, isHot);
     if (b.isRemoved) return this.#trap();
+    if (!this.#body.call) this.heats?.push([b.id, isHot]);
+    else if (this.heats && !isHot && !this.#fails(b)) this.heats.at(-1)![1] = false;
     this.#guessRounds(b);
     if (this.around.records && (!b.id || b.instrs.at(-1)!.op !== "unreachable")) this.#countRun(b);
     const { storage } = this.#body;
@@ -943,6 +999,7 @@ export class PartEmitter {
       if (this.#body.appends) this.#share(this.#body.appends.shares.get(i));
       this.#body.copy!.steps?.push([this.lines.length, i]);
       if (storage && n === b.instrs.length - 1) this.#leave(storage, i);
+      const note = (this.#body.note = this.notes.length);
       this.#instr = i;
       if (bargains) this.#isHot = bargains.leastGradeOf(i) <= this.#grade || this.#added.length > 0;
       const result = this.#census ? this.#counted(i, n) : this.#result(i, n);
@@ -951,6 +1008,7 @@ export class PartEmitter {
       this.#body.copy!.steps?.push([this.lines.length]);
       if (result && i.guards?.result) this.#guardResult(result, i.guards.result, i.dst);
       if (result) this.#define(i.dst, result);
+      if (note < this.notes.length) storage?.steps.push([(i as IrInstr).index, note, this.notes.length]);
       this.#closeStretches(i, result);
     }
     if (this.#added.length) throw new Error("a store to a struct is still waiting");
@@ -1058,12 +1116,21 @@ export class PartEmitter {
   /** The instructions that have a stretch. */
   #stretched = new Set<RegInstr>();
   #stretchBudget?: { work: number; size: number };
+  /** Of a hot block, unless it is that by the guess alone. */
+  get #isMeasured() {
+    return !!this.#profile || this.#wasHot(this.#block);
+  }
   get #mayHaveStretches() {
-    const { records, without, profile } = this.around;
+    const { records, without } = this.around;
     const { resume, lowering } = this.flow;
-    if (this.#body.call || resume || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS)
-      return false;
-    return !without.includes("stretches") && (!!profile || this.#isInLoop || this.#isBusy(this.#block));
+    if (resume && !this.#body.slots) return false;
+    if (this.#body.call || lowering.part.isSystem || lowering.reader || records || DOUBTS || CENSUS) return false;
+    return !without.includes("stretches") && (this.#isMeasured || this.#repeats);
+  }
+  /** Of a hot block without a profile. */
+  get #repeats() {
+    if (this.#isInLoop || this.#isBusy(this.#block)) return true;
+    return !!this.around.isAllBusy && isInAnyLoop(this.flow, this.#block);
   }
   #tryStretch(position: number) {
     const [{ flow }, block] = [this, this.#block];
@@ -1079,13 +1146,17 @@ export class PartEmitter {
     if (!stretch || stretch.size > budget.size) return;
     for (const i of stretch.instrs) this.#stretched.add(i);
     budget.size -= stretch.size;
+    const note = this.notes.length;
     this.#emitStretch(stretch);
+    // It makes no object in the frame, so it only needs those that are in use at its start.
+    if (note < this.notes.length) this.#body.storage?.steps.push([(i as IrInstr).index, note, this.notes.length]);
   }
   #otherBodies = new Map<Flow, Body>();
   /** As if that instruction were emitted in a hot block, with these operands. */
   #at<T>({ flow, block, i }: Origin, operands: Value[], run: () => T) {
     const saved = [this.#body, this.#block, this.#instr, this.#isHot] as const;
     const body = this.#otherBodies.getOrInsertComputed(flow, () => this.#bodyOf(flow));
+    body.floor = this.#innerFloor;
     [this.#body, this.#block, this.#instr, this.#isHot] = [body, block, i, true];
     // The grades are those of this function.
     body.grade = saved[0].grade ?? this.around.grades?.[saved[1].id] ?? GRADE.busy;
@@ -1097,8 +1168,11 @@ export class PartEmitter {
   get #advisor(): Advisor {
     const [body, { otherFunction, sourceOf, profile, forecast }] = [this.#body, this.around];
     const { appends, fused, methods, unmade, scalars, generators, values } = body;
+    const isMeasured = this.#isMeasured;
     const factsOf = (origin: Origin, key: string | typeof CALLEE) =>
       this.#at(origin, [], () => this.#factsOf(origin.i, key));
+    // A store to the frame of a coroutine is an effect. Its blocks are entered in any order, so a stretch stays in its own.
+    const isOfFrame = ({ op, dst }: RegInstr) => body.slots && (body.slots.has(dst) || op === "jmp" || op === "br");
     const ownerOf = (classes: number[], key: string) =>
       classes.find(id => [key, `get ${key}`].some(name => this.around.memberOf(keyInClass(id, name))?.[1]));
     return {
@@ -1111,19 +1185,22 @@ export class PartEmitter {
       factsOf,
       mayLoop: head => !this.#pollsAt(head),
       allows: (i, isOuter) =>
-        !isOuter || !(fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
+        !isOuter ||
+        !(isOfFrame(i) || fused?.has(i) || appends?.shares.has(i) || appends?.sites.has(i) || appends?.operands.has(i)),
       hasValue: r =>
         ![methods, unmade, scalars, generators, this.#unread].some(all => all?.has(r)) && !values.get(r)?.lent,
       hasScalars: r => !!scalars?.has(r),
+      savesCopy: v => !!this.#structOfVirtual(v),
+      savesMisses: v => !!this.#startOfHeir(v),
       isRare(flow, { id }) {
         const counts = profile?.countsOf(flow.code.id, flow.blocks.length);
-        return profile && (!counts || 32 * counts[id] <= counts[0]);
+        return isMeasured ? !counts || 32 * counts[id] <= counts[0] : undefined;
       },
       nameOf: x => nameIn(constantOf(x)),
-      kindsOf: ({ flow, block, i }, n) =>
-        profile
-          ? commonKinds((i.node?.quote && profile.factsOf(i, keyOfOperand(block, i, i.args[n]))?.kinds) || 0)
-          : (forecast?.kindsOf(flow, i, i.args[n], false) ?? 0),
+      kindsOf({ flow, block, i }, n) {
+        const facts = i.node?.quote && profile?.factsOf(i, keyOfOperand(block, i, i.args[n]));
+        return facts ? commonKinds(facts.kinds) : (forecast?.kindsOf(flow, i, i.args[n], false) ?? 0);
+      },
       seemsIndex(origin) {
         const { isArray, views } = forecast?.listsOf(origin.flow, origin.i) ?? {};
         return !!(isArray || views?.length) || factsOf(origin, "")?.position !== undefined;
@@ -1136,7 +1213,10 @@ export class PartEmitter {
         const [usual, named] = [factsOf(origin, CALLEE), this.#expecting(ofClass || this.#member(key)[1])];
         return isOfReceiver && ofClass ? (named ?? usual) : (usual ?? named);
       },
-      forwardedBy: origin => (profile ? factsOf(origin, FORWARDED) : forecast?.forwardedBy(origin.flow, origin.i)),
+      forwardedBy: origin =>
+        this.#at(origin, [], () =>
+          this.#count ? profile!.factsOf(origin.i, FORWARDED) : this.#forecast?.forwardedBy(origin.flow, origin.i),
+        ),
       ownerOf,
       getterOf: (classes, key) => {
         const owner = ownerOf(classes, key);
@@ -1258,6 +1338,7 @@ export class PartEmitter {
   }
   #leaveStretch(entrance: Entrance, { block, i }: Origin, registers: [Reg, Value][]) {
     const body = this.#body;
+    body.storage?.exits.push((i as IrInstr).index);
     for (const [r, v] of registers) {
       (body.joined ??= new Map()).getOrInsert(r, new Set()).add(entrance);
       this.#line(`Set ${this.#as(v, this.#repIn(r))} ${this.#variable(r)}`);
@@ -1400,6 +1481,44 @@ export class PartEmitter {
   }
   /** What it holds has been made. */
   #makeVirtual(v: Virtual, valueOf: (v: Term) => Value) {
+    const struct = this.#structOfVirtual(v);
+    if (!struct) return this.#makeAsUsual(v, valueOf);
+    // Nothing has seen it, so it can be packed from the start.
+    const values = Array.from(v.fields.values(), valueOf);
+    const quickly = (need: Need) => {
+      struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
+      const proto = this.#as(valueOf(v.parents[1]), "V");
+      // Otherwise it is not its own word.
+      need(this.#below(proto, 2 ** 32));
+      return this.#takePacked(struct, proto, values, need);
+    };
+    const made = this.#made(this.#either("i", quickly, () => this.#makeAsUsual(v, valueOf).line));
+    for (const known of v.guards.values()) this.#guard(made, known);
+    return made;
+  }
+  /** What the usual code would copy it into, if a stretch can make that at once. */
+  #structOfVirtual({ construction, fields }: Virtual) {
+    if (!construction || !this.#takesCells || annotations) return;
+    const struct = this.#at(construction, [], () => this.#structOfInstance(construction.i));
+    const keys = [...fields.keys()];
+    if (struct?.fields.length === keys.length && struct.fields.every((field, n) => field.key === keys[n]))
+      return struct;
+  }
+  /** As "new_packed" of declared.h. The values have to fit. */
+  #takePacked(struct: Struct, proto: Line, values: Value[], need: Need) {
+    const cell = this.#takeCell(struct.size, need);
+    this.#put(this.#int(0), cell, struct.size - 8);
+    this.#put(this.#word(headerOf(struct)), cell, 0);
+    const shape = this.#op("ZExt32", this.#loadFixed(this.#address(`D${struct.number}`), 0));
+    if (struct.isBodiless) this.#put(this.#op("Trunc", shape), cell, 4);
+    else {
+      this.#put(this.#layoutOf(shape, proto), cell, 4);
+      this.#put(this.#op("ZExt32", this.#loadFixed(this.#address("pREFUSALS"), 8)), cell, 12);
+    }
+    struct.fields.forEach((field, n) => this.#storeField(cell, field, values[n], true));
+    return cell;
+  }
+  #makeAsUsual(v: Virtual, valueOf: (v: Term) => Value) {
     const { kind, origin, fields, adders, construction } = v;
     const values = Array.from(fields.values(), valueOf).slice(0, fields.size - adders.size);
     const [target] = v.parents.map(valueOf);
@@ -1409,16 +1528,25 @@ export class PartEmitter {
       if (kind === "array") return this.#construct("array", values);
       if (kind === "record") return this.#record(values);
       if (kind === "cell") return this.#made(this.#stub("cell", ...values));
-      const line = this.#stub("instance", target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
+      const line = this.#instance(target, op === "runtime" && args[1] ? this.#contents(args[1]) : this.#int(0));
       return (this.claims?.types.set(line, OBJECT), { type: OBJECT, rep: "V", line });
     });
-    this.#addKeys(made, adders, key => valueOf(fields.get(key)!));
+    this.#addKeys(made, v, key => valueOf(fields.get(key)!));
     if (construction) made = this.#at(construction, [target], () => this.#packInstance(construction.i, made));
     for (const known of v.guards.values()) this.#guard(made, known);
     return made;
   }
+  /** How the instances of its class begin, if the constructor of its base cannot tell. */
+  #startOfHeir({ classes, adders }: Virtual) {
+    const [first] = adders;
+    if (!first || classes.length < 2) return;
+    const start = this.#at(first[1], [], () => this.#forecast?.startOf(classes[0], [...adders.keys()]));
+    const usual = start && this.#at(first[1], [], () => this.#factsOf(this.#instr, first[0]));
+    if (start && usual?.shape !== start.shape) return { ...start, slot: ABSENT };
+  }
   /** Those of a struct take one check, as long as they come in its order. */
-  #addKeys(object: Value, adders: Map<string, Origin>, valueOf: (key: string) => Value) {
+  #addKeys(object: Value, virtual: Virtual, valueOf: (key: string) => Value) {
+    const [{ adders }, start] = [virtual, this.#startOfHeir(virtual)];
     const keys = [...adders.keys()];
     const define = (key: string) => {
       const [site, v] = [this.#siteOfStep(2, key), valueOf(key)];
@@ -1427,11 +1555,13 @@ export class PartEmitter {
       this.#at(adders.get(key)!, [], () => (this.#rarely ? slowly() : this.#either("v", quickly, slowly)));
     };
     const factsOf = (key: string) => this.#at(adders.get(key)!, [], () => this.#factsOf(this.#instr, key));
-    const first = keys.length ? factsOf(keys[0]) : undefined;
+    const first = start ?? (keys.length ? factsOf(keys[0]) : undefined);
     let [count, shape] = [0, first?.shape];
     for (; first && first.slot >= ABSENT && count < keys.length; shape = nameAfter(shape!, [keys[count++], 0])) {
+      if (start && count < start.count) continue;
       // The first field of a class has the facts of all.
       if (
+        !start &&
         count &&
         adders.get(keys[count])!.i === adders.get(keys[count - 1])!.i &&
         adders.get(keys[count])!.i.op === "fields"
@@ -1461,7 +1591,7 @@ export class PartEmitter {
     this.ledger.hasSlots ||= !call && !!flow.slots.size;
     this.#body.copy = this.ledger.open(idOf(flow.lowering.fn), this.lines.length, plan, call?.outer.copy);
     if (!sites.size || this.around.without.includes("ownership")) return;
-    const storage = (this.#body.storage = new Storage(blocks, sites));
+    const storage = (this.#body.storage = new Storage(blocks, sites, this.notes.length));
     const pins = new Set(sites.values().flatMap(site => (!site.needsRegion && site.pins) || []));
     for (const b of pins.size ? blocks : []) for (const i of b.instrs) if (pins.has(i.dst)) this.#pinned.add(i.site);
     for (const site of this.around.checks ? sites.values() : [])
@@ -1513,6 +1643,26 @@ export class PartEmitter {
     const { storage, copy } = this.#body;
     copy!.end = this.lines.length;
     if (storage && !storage.isUsed) for (const n of storage.lines) this.lines[n] = "Const i 0";
+    for (const [line, site, since] of storage?.slots ?? [])
+      this.ledger.lifetimes.set(line, storage!.lifetimeOf(site, since, this.notes.length));
+  }
+  /** The site that owns the result of the current instruction. It may be that of an inlined call. */
+  get #outermostOwner() {
+    let [body, site] = [this.#body, this.#owned!];
+    while (site.home === "caller") [site, body] = [body.owner!.planned, body.call!.outer];
+    return { body, site };
+  }
+  /** A stretch fills no slot. One that is in use behind it would keep what the usual code has last put there, however long ago. */
+  get #outlastsStretch() {
+    const { body, site } = this.#outermostOwner;
+    return body.storage!.isNeededAtExit(site);
+  }
+  /** For the result of the current instruction. */
+  #ownedSlot(size: number, first: number) {
+    const { body, site } = this.#outermostOwner;
+    const line = this.#line(slotOfValues(size, first));
+    if (site.needed && !FINDS_DANGLING) body.storage!.slots.push([line, site, this.#body.note!]);
+    return line;
   }
   get #owned() {
     return this.#body.storage?.siteOf(this.#instr);
@@ -1577,6 +1727,7 @@ export class PartEmitter {
     const site = this.#owned;
     const box = this.#body.slots && site?.box;
     if (!site || !(name in FRAMED) || !(box || this.#fitsFrame(site, this.#block))) return;
+    if (!box && this.#outlastsStretch) return;
     const usual = values.length || (name === "array" ? RUNTIME.OWNED_ROOM : name === "object" ? 4 : 0);
     const spare = site.grows && this.#isWarm && /object|array/.test(name) ? 8 : 0;
     const room = Math.max(usual, least + spare);
@@ -1590,7 +1741,9 @@ export class PartEmitter {
       if (!this.#isWarm) slowly();
       else this.#either("v", need => need(this.#is(this.#load(this.#state("is_overdue"), 0), 0)), slowly);
     }
-    let at = box ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size)) : this.#line(`Slot ${size}`);
+    let at = box
+      ? this.#stub("box", this.#ownerOfBox(box.slot), this.#int(size))
+      : this.#ownedSlot(size, isBare ? 0 : FRAMED[name]);
     if (FINDS_DANGLING && !box && !isBare) at = this.#stub("lend_frame", at, this.#int(size));
     const isCell = FRAMED[name] === 8;
     const tag = isCell ? TAG.cell : name === "closure" ? TAG.function : TAG[name as "object" | "array"];
@@ -1886,13 +2039,18 @@ export class PartEmitter {
     return this.#stub(this.flow.lowering.part.isSystem ? "check_stack" : "check_own_stack");
   }
   #isStackLow() {
-    const room = this.flow.lowering.part.isSystem ? 0 : RUNTIME.LIBRARY_STACK;
     // x64.ts shortens the check at the entry, which it has to tell from the others.
     const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
-    if (!this.around.polls) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20) + room));
+    if (this.flow.lowering.part.isSystem) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20)));
     // With a heap of its own, no earlier load stands for this one.
+    if (!this.around.polls) {
+      // See "fuseStackChecks". ARM64 takes one instruction for a round address.
+      const address = RUNTIME["&state.own_stack_limit"];
+      const base = process.arch === "x64" ? address : RUNTIME.STATE;
+      return this.#op("Below", frame, this.#line(`Load i ${this.#int(base)} ${address - base} ${this.lines.length}`));
+    }
     const limit = this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`);
-    return this.#op("Below", room ? this.#op("Add", frame, this.#int(-room)) : frame, limit);
+    return this.#op("Below", this.#op("Add", frame, this.#int(-RUNTIME.LIBRARY_STACK)), limit);
   }
   #refuse(condition: Line, name: string, ...args: Operand[]) {
     const [failure, next] = [this.#nextBlock++, this.#nextBlock++];
@@ -2105,6 +2263,11 @@ export class PartEmitter {
     if (this.#count && isChaotic(id) && id & 8 && v.line !== undefined && !v.lent)
       this.#invoke(STUBS.get("expect")!.id, [v, this.#int(type)], false);
   }
+  /** Twice a line, plus one unless it has an integer. */
+  #declarations: number[] = [];
+  #declare({ line, rep, type }: Value) {
+    if (line && type !== WORD && (rep === "V" || rep === "I")) this.#declarations.push(2 * line + +(rep === "V"));
+  }
   #canHoldUnmade(r: Reg) {
     return this.flow.sets[r] === 1 && !this.#block.scan && !this.flow.slots.has(r) && !this.#body.joined?.has(r);
   }
@@ -2114,6 +2277,7 @@ export class PartEmitter {
     // A direct call leaves out the parameters that are not used.
     if (!isThrowing && !this.#body.methods.has(r) && (this.#instr.op !== "param" || this.flow.uses[r]))
       this.#expect(v, v.type & (this.flow.types[r] || ANY));
+    this.#declare(v);
     this.#body.values.set(r, v);
     const slot = this.#body.slots?.get(r);
     if (slot && v.type === WORD) v = { ...v, line: this.#inSlot(WORD, this.#as(v, "V")) };
@@ -2134,6 +2298,7 @@ export class PartEmitter {
       return SPECIALS.includes(x) ? this.#int(SPECIALS.indexOf(x)) : this.#address(linkOf(x));
     }
     if (v.rep === rep) return line;
+    this.#declare(v);
     const first = this.lines.length;
     const converted = this.#convert(v, line, rep);
     for (let n = first; n < this.lines.length; n++) this.#harmless.conversions.add(n);
@@ -2383,7 +2548,8 @@ export class PartEmitter {
   /** Unless the block is hot for no better reason than its shape. Then the function may not be optimized. */
   #usesIn(b: Block) {
     const { isHot, without, viewsNear } = this.around;
-    const pays = (isHot || this.#body.counts?.[b.id]! >= WARM) && !without.includes("hunches") && this.#heat(b);
+    const isWarm = isHot || this.#isOnFloor(b) || this.#body.counts?.[b.id]! >= WARM;
+    const pays = isWarm && !without.includes("hunches") && this.#heat(b);
     return pays ? numbersOf(this.flow, viewsNear) : undefined;
   }
   /** If the current block mostly computes. */
@@ -2405,7 +2571,7 @@ export class PartEmitter {
       operands.get(r)!.every(([b, i, operand]) => {
         const kinds =
           this.#body.counts?.[b.id] && i.node?.quote && profile!.factsOf(i, keyOfOperand(b, i, operand))?.kinds;
-        if (this.around.forecast?.isBoolean(this.flow, i, operand)) return false;
+        if (!this.#body.counts?.[b.id] && this.around.forecast?.isBoolean(this.flow, i, operand)) return false;
         return !kinds || within(commonKinds(kinds), bits === REFERENCE ? SEEN.reference : SEEN.number);
       });
     const hunches = [...regs].filter(hunch => pays(hunch) && wasSo(hunch));
@@ -2587,7 +2753,7 @@ export class PartEmitter {
         rep,
       );
     }
-    const isPredicted = (n: number) => i.op === "binary" && this.around.forecast?.isBoolean(this.flow, i, i.args[n]);
+    const isPredicted = (n: number) => i.op === "binary" && this.#forecast?.isBoolean(this.flow, i, i.args[n]);
     const areFlags = [a, b].map(
       (v, n) =>
         v.line !== undefined &&
@@ -2778,12 +2944,12 @@ export class PartEmitter {
   }
   /** A forecast cannot tell whether a class gets its struct. Without one, every instance comes here. */
   #addSlowly(verb: string, [object, key, v]: Value[]) {
-    if (this.around.forecast) this.#stub(`${verb}_at`, object, this.#site(key.constant), v);
+    if (this.#forecast) this.#stub(`${verb}_at`, object, this.#site(key.constant), v);
     else this.#stub(verb, object, key, v);
   }
   #fill(
     object: Value,
-    { shape, slot }: Facts,
+    { shape, slot }: Pick<Facts, "shape" | "slot">,
     keys: [key: string, claims: number][],
     values: Value[],
     slowly: () => void,
@@ -2793,20 +2959,25 @@ export class PartEmitter {
       slot - ABSENT,
       keys.reduce((name, [key]) => nameAfter(name, [key, 0]), shape),
     ];
+    const [start] = this.flow.blocks;
+    const entry = this.#block === start && !isLoopHead(start) ? this.#label(start) : undefined;
+    const newborn = values.some(v => v.unmade) ? undefined : this.#newborn?.ifUntouched(this.lines, o, entry);
     const quickly = (need: Need) => {
       const [after] = keys.map(([key, claims], n) =>
         this.#shape(name, first + n, CLAIMS_WRITES | CLAIMS_INSIDE | claims, key),
       );
-      this.#needShape(
-        object,
-        this.#field(this.#address(claimOf(name, first, CLAIMS_ORIGIN | CLAIMS_ANSWER, keys.at(-1)![0])), 0),
-        need,
-      );
+      const claim = claimOf(name, first, CLAIMS_ORIGIN | CLAIMS_ANSWER, keys.at(-1)![0]);
+      const origin = this.#field(this.#address(claim), 0);
+      // A load would wait for the stores that have just made it. The audit only knows that form.
+      if (newborn && !this.claims)
+        need(this.#op("Equal", this.#line(`Get w ${newborn.shape}`), this.#op("Trunc", origin)));
+      else this.#needShape(object, origin, need);
       const offsets: number[] = [];
       values.forEach((v, n) => {
-        this.#store(this.#as(v, "V"), o, 20 + 8 * (first + n), CONTENTS);
-        if (v.line !== undefined && v.type & (STRING | OBJECT | BIGINT)) offsets.push(20 + 8 * (first + n));
+        this.#store(this.#as(v, "V"), o, 20 + 8 * (first + n), CONTENTS, newborn && this.#places.ofKey("%new"));
+        if (!newborn && v.line !== undefined && v.type & (STRING | OBJECT | BIGINT)) offsets.push(20 + 8 * (first + n));
       });
+      if (newborn && !this.claims) return this.#put(this.#op("Trunc", after), o, 4);
       this.#store(this.#op("Trunc", after), o, 4, LAYOUTS);
       for (let at = offsets[0]; at < offsets.at(-1)! + RUNTIME.CARD; at += RUNTIME.CARD)
         this.#setCard(this.#op("Add", o, this.#int(Math.min(at, offsets.at(-1)!))));
@@ -2896,7 +3067,8 @@ export class PartEmitter {
       };
       return this.#either("i", quickly, () => this.#missed(verb, facts, o, index));
     }
-    if (slot < 0 || !whereabouts || (lacks && !mayLack)) return;
+    // A slot above that is of a store that adds the key.
+    if (slot < 0 || slot > RUNTIME.ABSENT || !whereabouts || (lacks && !mayLack)) return;
     if (facts.shape) {
       const shape = this.#shape(facts.shape, slot, facts.claims!, key);
       if (!this.#reaches(WARM))
@@ -3138,12 +3310,12 @@ export class PartEmitter {
   }
   /** Of the object of an access. A row of a matrix mostly is one. */
   #seemsArray(i: RegInstr) {
-    const { isArray, views } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    const { isArray, views } = this.#forecast?.listsOf(this.flow, i) ?? {};
     return isArray || (!views?.length && !!this.#usesIn(this.#block)?.isRow(i.args[0]));
   }
   /** The tags that are predicted, if any, and the others that its slow path has ways for. */
   #forecastTags(i: RegInstr, r: Reg, index: Value) {
-    if (this.around.profile) {
+    if (this.around.profile && !this.#forecast) {
       const facts = this.#factsOf(i, "");
       const [first, others] = recordedTags(facts);
       if (!first.length || facts!.position !== undefined) return [first, others];
@@ -3151,7 +3323,7 @@ export class PartEmitter {
       const likely = this.#likelyTags(i, r, index) ?? [TAG.array];
       return [[...new Set([...likely, ...first])], others.filter(tag => !likely.includes(tag))];
     }
-    const { isArray, views = [], someViews } = this.around.forecast?.listsOf(this.flow, i) ?? {};
+    const { isArray, views = [], someViews } = this.#forecast?.listsOf(this.flow, i) ?? {};
     if (someViews) {
       const likely = this.#likelyTags(i, r, index);
       return [
@@ -3425,8 +3597,7 @@ export class PartEmitter {
     if (!this.#isHot) return this.#made(slowly());
     const few = all.length > MAX_HEADERS ? [] : all.filter(struct => usableField(struct, key, !!value));
     if (few.length) return this.#byHeader(few, object, key, value, otherwise, false);
-    const number = () =>
-      this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(2 ** 31 - 2 ** RUNTIME.STRUCT_SHIFT));
+    const number = () => this.#op("BitAnd", this.#load(o, 0, "w", LAYOUTS), this.#word(RUNTIME.PACKED_BITS));
     // A typed array has flags there.
     const isPacked = () => this.#and(number(), () => this.#hasTag(o, [TAG.object, TAG.object]));
     return this.#made(
@@ -3525,17 +3696,21 @@ export class PartEmitter {
     }
     const pack = (need: Need) => {
       struct.fields.forEach((field, n) => this.#needFit(values[n], field, need));
-      const o = this.#stub("packed", this.#address(`D${struct.number}`));
-      this.claims?.packed.set(o, struct);
-      return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+      const slowly = () => {
+        const o = this.#stub("packed", this.#address(`D${struct.number}`));
+        this.claims?.packed.set(o, struct);
+        return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
+      };
+      const quickly = (need: Need) => this.#takePacked(struct, this.#address("pObject.prototype"), values, need);
+      return this.#takesCells && !annotations ? this.#either("i", quickly, slowly) : slowly();
     };
     return this.#made(this.#either("i", pack, () => make().line));
   }
   #packInstance(i: RegInstr, made: Value): Value {
-    if (!this.#mayPack || i.x.hasTarget || this.flow.constants[i.args[0]]?.x?.name?.[0] === "p") return made;
+    if (!this.#mayPackResult(i)) return made;
     const f = () => this.#value(i.args[0]);
     if (this.around.records) return (this.#stub("noting_instance_made", made, f(), this.#int(MADE)), made);
-    const struct = guessedAs(this.around.profile!.factsOf(i, MADE));
+    const struct = this.#structOfInstance(i);
     if (!struct) return made;
     const declaration = () => this.#address(`D${struct.number}`);
     const slowly = () => this.#stub("pack", made, f(), declaration());
@@ -3552,6 +3727,12 @@ export class PartEmitter {
       return (struct.fields.forEach((field, n) => this.#storeField(o, field, values[n], true)), o);
     };
     return this.#made(this.#either("i", quickly, slowly));
+  }
+  #mayPackResult(i: RegInstr) {
+    return this.#mayPack && !i.x.hasTarget && this.flow.constants[i.args[0]]?.x?.name?.[0] !== "p";
+  }
+  #structOfInstance(i: RegInstr) {
+    return this.#mayPackResult(i) ? guessedAs(this.around.profile!.factsOf(i, MADE)) : undefined;
   }
 
   /** The registers that have undefined in place of a function, since its calls have no use for it. */
@@ -3681,9 +3862,8 @@ export class PartEmitter {
     return this.#either("i", quickly, slowly);
   }
   #member(key?: string): Member {
-    return (
-      (key && (this.around.isHot || this.#bargains) && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""]
-    );
+    const guesses = this.around.isHot || this.#bargains || (!this.#count && this.#isOnFloor(this.#block));
+    return (key && guesses && !BUILTIN_KEYS.has(key) && this.around.memberOf(key)) || [0, ""];
   }
   /** What a profile would say of a place that only finds the function of that link. */
   #expecting(link: string) {
@@ -3760,7 +3940,7 @@ export class PartEmitter {
       );
     const isMethodOf = (C: Function) =>
       i.node.type === "CallExpression" && key !== "toString" && Object.hasOwn(C.prototype, key);
-    const where = !facts && i.node.type === "CallExpression" && this.around.forecast?.whereIs(this.flow, i);
+    const where = !facts && i.node.type === "CallExpression" && this.#forecast?.whereIs(this.flow, i);
     const kinds = facts
       ? facts.kinds & ~FINDS_CLOSURE
       : o === receiver || where === "own"
@@ -3790,6 +3970,11 @@ export class PartEmitter {
       need(this.#op("Equal", this.#load(this.#pointer("Cell", shape, 12), 8 * position!), this.#as(index, "V")));
       return this.#loadProperty(this.#fixedPointer("Slots", o, 12), 8 * position!);
     };
+    const isInherited = i.node.type === "CallExpression" && kinds === OF_OBJECT && facts?.whereabouts === IS_ELSEWHERE;
+    const mayHaveMenu = varies && isInherited && !key.startsWith(HIDDEN) && this.#floorOf(this.#block) >= GRADE.hot;
+    // The profile does not tell whether they have structs.
+    if (mayHaveMenu && !this.around.forecast?.seemsNoStruct(this.flow, i))
+      return this.#getFromMenu(object, key, this.#site(key, facts));
     if (varies || (kinds !== OF_OBJECT && kinds !== OF_LIST))
       return position === undefined ? slowly() : this.#either("i", byPosition, slowly);
     const [site, [reads, value]] = [this.#site(key, facts), this.#member(key)];
@@ -3827,7 +4012,7 @@ export class PartEmitter {
   /** Whether a call of the result follows, with nothing before it that could tell when the method is read. */
   #isInvoked(read: RegInstr, position: number) {
     if (this.around.records || this.flow.uses[read.dst] !== 1) return false;
-    if (this.#body.slots && (this.#count || !this.around.profile) && isAwaitedMethod(this.flow, this.#block, read))
+    if (this.#body.slots && (this.#count || !this.#profile) && isAwaitedMethod(this.flow, this.#block, read))
       return false;
     if (this.#count && typeof onlyFunction(factOf(read).result) === "number") return false;
     const facts = this.#factsOf(read, nameIn(this.#value(read.args[1]))!);
@@ -3859,15 +4044,22 @@ export class PartEmitter {
   /** The built-in that a read is expected to find, if it is only called and the runtime has an entry for that. */
   #sealedMethod(read: RegInstr, key: string) {
     const proven = !this.around.records && (read.guards?.found ?? onlyFunction(factOf(read).result));
-    if (!this.flow.lowering.part.sealed || !(this.#count || proven) || read.node.type !== "CallExpression") return;
+    const seemsWalk = this.#guessesWalk(key) && !this.around.forecast?.seemsNoArray(this.flow, read);
+    const guess = proven || (seemsWalk && `Array.prototype.${key}`);
+    if (!this.flow.lowering.part.sealed || !(this.#count || guess) || read.node.type !== "CallExpression") return;
     // Both copies of a loop have to agree with what comes behind it.
     if (this.#block.scan && this.flow.crossesBlocks[read.dst]) return;
-    const codes = proven ? [`${proven}`] : BUILTINS.get(this.around.profile!.factsOf(read, key)?.callee!);
+    const codes = guess ? [`${guess}`] : BUILTINS.get(this.around.profile!.factsOf(read, key)?.callee!);
     const code = codes?.find(code => code.endsWith(`.prototype.${key}`));
     const [call, other] = code ? this.flow.usersOf(read.dst) : [];
     if (other || call?.op !== "call" || call.x.spread || call.x.isCounted || this.flow.slots.has(read.dst)) return;
     const isMethod = call.args[0] === read.dst && call.args[1] === read.args[0];
     return isMethod && STUBS.has(`sealed_${SHORTCUTS.get(code!)}${call.args.length - 2}`) ? code : undefined;
+  }
+  /** As a build that is not sealed does. */
+  #guessesWalk(key: string) {
+    const isGuessed = this.#isHot && !this.#count && !this.#profile;
+    return isGuessed && LOOPS.includes(key) && !this.around.without.includes("walks");
   }
   #getSealed(object: Value, key: Value, code: string) {
     const [o, [holder]] = [this.#as(object, "V"), code.split(".")];
@@ -3894,7 +4086,8 @@ export class PartEmitter {
       const affix = this.#isWarm && /sWith$/.test(code) && args.length === 1 && args[0].constant;
       if (typeof affix === "string" && /^[\0-~]{1,8}$/.test(affix) && this.#fuses)
         return this.#either("i", need => this.#hasAffix(self, affix, key.constant === "endsWith", need), shortly);
-      const callback = this.#count && LOOPS.includes(key.constant) && this.#callbackOfLoop(args[0]);
+      const walks = this.#count ? LOOPS.includes(key.constant) : this.#guessesWalk(key.constant);
+      const callback = walks && this.#callbackOfLoop(args[0]);
       if (!callback) return shortly();
       const walk = (need: Need) => this.#walk(key.constant, self, args, callback, need);
       // No plan has thought of a result that goes on to the next round.
@@ -3915,7 +4108,7 @@ export class PartEmitter {
   #seemsWalk(read: RegInstr, name: string, position: number) {
     const [{ flow }, { profile, records, without }] = [this, this.around];
     if (flow.lowering.part.sealed || records || without.includes("walks") || flow.uses[read.dst] !== 1) return false;
-    if ((profile && !this.#count) || !this.#isCalledAtOnce(read, position)) return false;
+    if ((this.#profile && !this.#count) || !this.#isCalledAtOnce(read, position)) return false;
     const { args } = flow.usersOf(read.dst)[0];
     if (args.length !== (name === "reduce" ? 4 : 3)) return false;
     const next = this.#block.instrs;
@@ -3955,7 +4148,7 @@ export class PartEmitter {
     const id = f.closes ?? (name?.[0] === "f" && +name.slice(1));
     if (!id) return;
     if (!this.#count) {
-      const flow = !profile && this.#inlinable(id, Infinity, 0, SMALL, -1);
+      const flow = !this.#profile && this.#inlinable(id, Infinity, 0, SMALL, -1);
       return flow ? { id, rounds: USUAL_ROUNDS, flow } : undefined;
     }
     const peak = f.closes && profile!.countsOf(id, 1, "peaks")?.[0];
@@ -3972,6 +4165,9 @@ export class PartEmitter {
   #walk(name: string, self: Value, [f, initial]: Value[], { id, rounds, flow }: Callback, need: Need): Line {
     this.#needPlainList(self, need);
     const [list, finds, isReversed] = [this.#as(self, "V"), name.startsWith("find"), name.includes("Last")];
+    // Only the built-in asks for room.
+    if (/^(map|filter|flatMap)$/.test(name))
+      need(this.#op("Below", this.#field(list, 4), this.#load(this.#state("sure_elements"), 0)));
     if (!flow) f = this.#filled(f);
     const [head, step, end, done] = [0, 1, 2, 3].map(() => this.#nextBlock++);
     const [counter, result, length] = [this.#nextVariable++, this.#nextVariable++, this.#field(list, 4)];
@@ -4087,7 +4283,7 @@ export class PartEmitter {
         : made;
     }
     // To the back end it is a list, so that it is no root before it is filled or after its last call.
-    const slot = this.#line(`Slot ${CAPTURES + 8 * captures.length} 1`);
+    const slot = this.#line(slotOfValues(CAPTURES + 8 * captures.length, CAPTURES, true));
     const fill = () => {
       this.#store(this.#word((1 << 31) | TAG.function), slot, 0);
       // Nothing but the collector reads its Body. In front of a zero, the header would pass for an address in a huge string. See "is_stray".
@@ -4222,7 +4418,8 @@ export class PartEmitter {
   }
   /** The common case of `push`. */
   #onList(code: string, self: Value, args: Value[]): ((need: Need) => Line) | undefined {
-    const isShort = code === "Array.prototype.push" && args.length === 1;
+    // The plan knows that a primitive keeps nothing, so the item may be in the frame.
+    const isShort = code === "Array.prototype.push" && args.length === 1 && self.type & OBJECT;
     if (!isShort || !this.#isHot || DOUBTS || this.around.without.includes("idioms")) return;
     return need => (this.#needPlainList(self, need), this.#pushInLine(this.#as(self, "V"), args[0], need));
   }
@@ -4257,15 +4454,27 @@ export class PartEmitter {
 
   // Calls
 
+  /** If its direct calls were free. To follow those of every function would load much of the program for each batch. */
+  #leastCostOf(flow: Flow) {
+    return leastCosts.getOrInsertComputed(flow, () =>
+      costOf(flow, this.around.profile?.countsOf(flow.code.id, flow.blocks.length), ({ x }) =>
+        x.known ? { size: 0, runs: 0 } : undefined,
+      ),
+    );
+  }
   #costOf(flow: Flow, depth = 0): Cost | undefined {
     if (costs.has(flow) || depth > 8) return costs.get(flow);
     costs.set(flow, undefined);
     const cost = costOf(flow, this.around.profile?.countsOf(flow.code.id, flow.blocks.length), ({ x }) => {
       const callee = x.known && !x.spread && this.around.otherFunction(x.known.id);
-      const inner = callee && !callee.resume && this.#costOf(callee, depth + 1);
-      return inner && inner.size <= MEDIUM && inner.runs <= TINY ? inner : undefined;
+      const inner = callee && !callee.resume && isTiny(this.#leastCostOf(callee)) && this.#costOf(callee, depth + 1);
+      return inner && isTiny(inner) ? inner : undefined;
     });
     return (costs.set(flow, cost), cost);
+  }
+  /** That of a copy which is entered so often. */
+  #accountOf(count: number, b = this.#block): Account {
+    return count < WARM && this.#isOnFloor(b) ? "onFloor" : (this.#body.call?.account ?? "usual");
   }
   /** "given" is the number of arguments. */
   #inlinable(
@@ -4275,8 +4484,9 @@ export class PartEmitter {
     limit = count >= VERY_HOT ? MEDIUM : SMALL,
     leastShare = MAIN_CALLER,
   ) {
-    const { profile } = this.around;
-    if ((profile ? count < WARM : !this.#isHot) || this.#inlined >= MAX_INLINED || DOUBTS) return;
+    const profile = count >= WARM ? this.around.profile : this.#profile;
+    const account = this.#accountOf(count);
+    if ((profile ? count < WARM : !this.#isHot) || this.#inlined[account] >= MAX_INLINED || DOUBTS) return;
     // The way back from a closure in a frame to the function around it may be the only call of their ring that can leave that frame.
     if (id >= FIRST_FUNCTION && positionOfId(id) < positionOfId(parseInt(this.#id)) && this.#mayCloseRing(id)) return;
     const share = profile ? count / (profile.countsOf(id, 1, "peaks")?.[0] || Infinity) : +this.#isInLoop;
@@ -4293,6 +4503,7 @@ export class PartEmitter {
       size * (this.around.forecast?.callersOf(id) ?? Infinity) <= MEDIUM;
     const flow = this.around.otherFunction(id);
     if (!flow || flow.resume || flow.lowering.runsOnce(flow.lowering.fn)) return;
+    if (this.#leastCostOf(flow).size > Math.max(limit, profile ? 2 * MEDIUM : MEDIUM)) return;
     const instrs = flow.blocks.flatMap(b => b.instrs);
     const cost = this.#costOf(flow)!;
     const { size } = cost;
@@ -4316,7 +4527,11 @@ export class PartEmitter {
       ((this.#body.result && returnsLiteral(flow)) ||
         (flow.blocks.some(isMostlyEmpty) && this.#taker.accepts(readsEmptyList)));
     const pays = isShort || (size <= limit && share > leastShare) || isOneOfFew(size) || computes() || spares();
-    if (pays && this.#canCopy(flow, given)) return ((this.#inlined += Math.max(size, 1)), flow);
+    if (!pays || !this.#canCopy(flow, given)) return;
+    // Each frame of this function would have room for its objects, also on the ways that have run.
+    const isFramed = (site: Site) => site.home === "frame";
+    if (account === "onFloor" && [...this.around.planOf(id, 0).sites.values()].some(isFramed)) return;
+    return ((this.#inlined[account] += Math.max(size, 1)), flow);
   }
   /** Without the number of arguments, the function must not look at its call. */
   #canCopy(flow: Flow, given?: number) {
@@ -4368,6 +4583,8 @@ export class PartEmitter {
       target,
       isInLoop: this.#isInLoop,
       grade: this.#grade,
+      floor: this.#innerFloor,
+      account: this.#accountOf(count),
     };
     [this.#outerFrames, this.#builtinFrame] = [this.#frames, []];
     const [site, depth] = [this.#owned!, this.#depthOf(idOf(flow.lowering.fn))];
@@ -4379,6 +4596,7 @@ export class PartEmitter {
               ? { ...site, home: "frame", mayGoRound: this.#mayGoRound }
               : site,
           takes: this.#body.storage!.takers.has(this.#instr),
+          planned: site,
         }
       : undefined;
     const body: Body = (this.#body = { ...this.#bodyOf(flow, count), call, owner, generator });
@@ -4580,9 +4798,7 @@ export class PartEmitter {
   }
   #new(id: number, f: Value, target: Value, args: Value[]): Line {
     const { classNode, callee } = this.around.sourceOf(id)!;
-    const self: Value = classNode
-      ? UNDEFINED
-      : { type: OBJECT, rep: "V", line: this.#stub("instance", target, this.#int(0)) };
+    const self: Value = classNode ? UNDEFINED : { type: OBJECT, rep: "V", line: this.#instance(target, this.#int(0)) };
     if (!classNode) this.claims?.types.set(self.line!, OBJECT);
     const flow = this.#inlinable(id, args.length);
     const run = () =>
@@ -4717,12 +4933,14 @@ export class PartEmitter {
       const values = name === "cell" ? args : padded([], args[0].constant);
       return this.#framedUnlessDeep(() => this.#made(this.#inFrame(name, values) ?? this.#make(name, ...args))).line!;
     }
+    if (name === "instance" && this.#takesCells && this.#maker(name) === name)
+      return this.#instance(args[0], ...args.slice(1));
     const stub = (name === "append" || name === "iterate") && this.#fuses ? "sealed_" + name : name;
     const [[a, b], slowly] = [args, () => this.#make(stub, ...args)];
     if (isPlainList(a?.known) && (name === "iterate" || name === "close")) return this.#as(a, "V");
     if (!this.#isWarm || !/^(iterate|taken?|close)$/.test(name)) return slowly();
     // With nothing to go by, it is taken for an array.
-    const isGuess = !this.around.profile && !a.seen && a.type & OBJECT;
+    const isGuess = !this.#profile && !a.seen && a.type & OBJECT;
     if (!isGuess && !seems(a, SEEN.list)) return slowly();
     const quickly = (need: Need) => {
       const list = this.#as(a, "V");
@@ -4758,6 +4976,114 @@ export class PartEmitter {
       waits ? (unmade = { parts: values, fill, keys: x.keys }) : fill(),
     );
     if (framed) return { ...this.#made(framed), unmade };
+    const slowly = () => this.#constructByCall(name, values, first, room);
+    // The runtime chooses the room of an empty object.
+    const isPlain = /^(object|array|closure)$/.test(name) && (values.length ? room <= values.length : name === "array");
+    if (!isPlain || values.length > MAX_TAKEN || !this.#takesCells || this.#owned) return slowly();
+    const quickly = (need: Need) => {
+      const room = values.length || 4;
+      const words = values.map(v => this.#as(v, "V"));
+      const cell = this.#takeCell(FRAMED[name] + 8 * room, need);
+      if (name === "object") {
+        const layout = this.#layoutOf(first[0] as Line, this.#address("pObject.prototype"));
+        this.#beginObject(cell, layout, this.#word(room));
+      } else if (name === "array") {
+        (this.#put(this.#word(TAG.array), cell, 0), this.#put(this.#word(values.length), cell, 4));
+        this.#put(this.#op("Add", cell, this.#int(FRAMED.array)), cell, 8, "Data");
+        this.#put(this.#word(room << 2), cell, 12);
+        this.#put(this.#layoutOf(this.#address("o[]"), this.#address("pArray.prototype")), cell, 16);
+        this.#put(this.#int(0), cell, 24);
+      } else {
+        const kind = this.#op("ZExt32", this.#loadFixed(first[0] as Line, INFO.kind));
+        (this.#put(this.#word(TAG.function), cell, 0), this.#put(this.#loadFixed(kind, KIND.shape, "i"), cell, 4));
+        this.#put(this.#op("ZExt32", this.#loadFixed(kind, KIND.slots)), cell, 12);
+        this.#put(this.#op("Trunc", first[0] as Line), cell, 20);
+      }
+      words.forEach((word, n) => this.#put(word, cell, FRAMED[name] + 8 * n));
+      return cell;
+    };
+    return this.#made(this.#either("i", quickly, () => slowly().line));
+  }
+  /** Whether new objects are worth the code of cells.ts here. */
+  get #takesCells() {
+    const { records, without } = this.around;
+    if (this.#rarely || records || CENSUS || without.includes("cells")) return false;
+    // Each program would pay for that with 130 KB.
+    if (this.flow.lowering.part.isSystem) return false;
+    if (this.#profile) return this.#count >= HOT;
+    // A large program has thousands of such places, and most of them hardly run.
+    const isLikely = this.around.isAllBusy ? this.#repeats : this.#isInLoop && this.#isBusy(this.#block);
+    return this.#isHot && (!!this.#stretch || isLikely);
+  }
+  get #allocator(): Allocator {
+    const place = this.#places.ofKey("%heap");
+    return {
+      ...this.#writer,
+      select: (...operands) => this.#line(`Select ${operands.join(" ")}`),
+      loadOwn: (base, offset, kind) => this.#ofAllocator(() => this.#placed(place, this.#load(base, offset, kind))),
+      storeOwn: (value, base, offset) => this.#ofAllocator(() => this.#store(value, base, offset, CONTENTS, place)),
+    };
+  }
+  #ofAllocator<T>(write: () => T) {
+    const [from, result] = [this.lines.length, write()];
+    for (let n = from; n < this.lines.length; n++) this.claims?.allocator.add(n);
+    return result;
+  }
+  /** The caller fills so many bytes of it. */
+  #takeCell(size: number, need: Need, bin = this.#int(binOf(Math.max(size, 16)))) {
+    const cell = takeCell(this.#allocator, bin, need);
+    return (this.claims?.cells.set(cell, size), this.claims?.types.set(cell, OBJECT), cell);
+  }
+  /** Into a cell that has just been taken. That changes nothing that has been loaded before. */
+  #put(value: Line, cell: Line, offset: number, form: Form | "" = "") {
+    this.#placed(this.#places.ofKey("%new"), this.#line(`Store${form} ${value} ${cell} ${offset} ${CONTENTS}`));
+  }
+  #layoutOf(shape: Line, proto: Line) {
+    return this.#op("BitOr", shape, this.#op("Shl", proto, this.#word(32)));
+  }
+  /** As "object_at" of parts.h. */
+  #beginObject(cell: Line, layout: Line, room: Line) {
+    (this.#put(this.#word(TAG.object), cell, 0), this.#put(layout, cell, 4));
+    this.#put(this.#op("Add", cell, this.#int(FRAMED.object)), cell, 12, "Slots");
+    this.#put(this.#op("Add", room, room), cell, 16);
+  }
+  /** As "new_instance" of parts.h. Only a class makes its instance by itself, and its prototype cannot be replaced. */
+  #instance(target: Value, ...fields: Operand[]): Line {
+    const slowly = () => this.#stub("instance", target, ...fields);
+    if (!this.#takesCells) return slowly();
+    const [f, shape] = [this.#as(target, "V"), this.#nextVariable++];
+    const quickly = (need: Need) => {
+      const mold = this.#needMold(f, need);
+      const cell = this.#takeCell(FRAMED.object, need, mold.bin);
+      const layout = mold.layout();
+      this.#line(`Set ${this.#op("Trunc", layout)} ${shape}`);
+      return (mold.use(), this.#beginObject(cell, layout, mold.room), cell);
+    };
+    const made = this.#either("i", quickly, () => {
+      const made = slowly();
+      this.claims?.types.set(made, OBJECT);
+      return (this.#line(`Set ${this.#load(made, 4, "w")} ${shape}`), made);
+    });
+    return ((this.#newborn = new Newborn(made, shape)), made);
+  }
+  #needMold(f: Line, need: Need) {
+    const isOfClass = this.#instr.op === "runtime" && this.flow.lowering.fn.classNode;
+    // As "own_prototype". Only a function has a mold, and neither an accessor nor a lazy value passes for its prototype.
+    const needPrototype = (proto: Line) => {
+      const shape = this.#pointer("Cell", f, 4);
+      need(this.#op("Below", this.#word(2), this.#load(shape, 4, "w")));
+      const property = this.#load(this.#pointer("Cell", shape, 12), 16, "w");
+      need(this.#op("Equal", property, this.#op("Trunc", this.#address(linkOf("prototype")))));
+      need(this.#op("Equal", this.#load(this.#pointer("Slots", f, 12), 16), proto));
+    };
+    return needMold(
+      this.#allocator,
+      f,
+      need,
+      isOfClass ? undefined : proto => this.#ofAllocator(() => needPrototype(proto)),
+    );
+  }
+  #constructByCall(name: string, values: Value[], first: Operand[], room: number): Value {
     if (values.length <= 4 && room <= (values.length || 4))
       return this.#made(this.#make(name + values.length, ...first, ...values));
     const isOnHeap = !this.#body.storage?.takers.has(this.#instr);
@@ -4876,7 +5202,7 @@ export class PartEmitter {
   /** A path that has never run leaves them to the collector if it ends the frame. */
   #dropBoxes({ op }: RegInstr) {
     const bits = this.#body.storage?.drops.get(this.#block.id);
-    if (bits && (op === "suspend" || this.#count || !this.around.profile))
+    if (bits && (op === "suspend" || this.#count || !this.#profile))
       this.#stub("drop_boxes", this.#ownerOfBox(0), this.#int(bits));
   }
   /** What stands for an instruction of a loop whose generator is inlined. */
@@ -4906,8 +5232,10 @@ export class PartEmitter {
   #startGenerator(i: RegInstr, position: number) {
     const [{ records, without, otherFunction, planOf }, start] = [this.around, this.#block.instrs[position + 1]];
     if (!startsLoop(this.flow, i, start) || records || DOUBTS || without.includes("futures")) return;
-    if (this.#body.methods.has(i.args[0]) || this.#block.scan || this.#inlined >= MAX_INLINED) return;
+    if (this.#body.methods.has(i.args[0]) || this.#block.scan) return;
     const head = this.flow.blocks.find(b => b.instrs.some(i => i.op === "next" && i.args[0] === start.dst))!;
+    const account = this.#accountOf(this.#body.counts?.[head.id] ?? 0, head);
+    if (this.#inlined[account] >= MAX_INLINED) return;
     const [read, [, member]] = [this.#method, this.#member(i.node.callee?.property?.name)];
     const facts = read ? this.#factsOf(read, nameIn(this.#value(read.args[1]))!) : this.#factsOf(i, CALLEE);
     const id: number = i.x.known?.id ?? (facts ?? this.#expecting(member))?.callee ?? 0;
@@ -4934,7 +5262,7 @@ export class PartEmitter {
       const kept = flow.kept.map(regs => regs.map(r => all.getOrInsertComputed(r, keep)));
       const generator = { flow, call: i, count: this.#count, state, above, item, kept };
       (this.#body.generators ??= new Map()).set(start.dst, generator);
-      this.#inlined += this.#costOf(flow)!.size;
+      this.#inlined[account] += this.#costOf(flow)!.size;
       // The solver may have counted on the check of the generator.
       if (!this.#checksStack && makesCalls(flow.blocks) && !flow.proofs?.of.cannotRecurse) this.#checkStack();
       return this.#call(i);
@@ -5288,7 +5616,8 @@ export class PartEmitter {
         if (!this.#isHot) return void this.#stub(verb, a, b, c);
         const [o, site] = [this.#as(a, "V"), this.#site(key)];
         const slowly = () => this.#stub(`${verb}_at`, o, site, c);
-        if ((this.around.profile && this.#count < VERY_HOT) || this.#mayLink(i, position, c)) return void slowly();
+        const isRare = this.around.profile && this.#count < VERY_HOT && this.#floorOf(this.#block) < GRADE.hot;
+        if (isRare || this.#mayLink(i, position, c)) return void slowly();
         const bySite = (otherwise: () => Line) =>
           this.#either("v", need => this.#setBySite(a, site, c, need), otherwise);
         const learner = this.#factsOf(i, key)?.learner;
@@ -5408,7 +5737,7 @@ export class PartEmitter {
         const quickly =
           both & STRING && (a.type === STRING || b.type === STRING)
             ? ofTexts
-            : both & OBJECT && this.around.forecast?.areObjects(this.flow, i) && ofObjects;
+            : both & OBJECT && this.#forecast?.areObjects(this.flow, i) && ofObjects;
         if (!quickly) return this.#arithmetic(i, a, b);
         return this.#made(
           this.#either("w", quickly, () => this.#test("leq", a, b)),

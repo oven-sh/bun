@@ -5,7 +5,7 @@
 static B was_heap_refused;
 // The tables of the collector are for the addresses below this.
 static u64 end_of_marks;
-INLINE B may_extend_heap(void) { return UPPER_END > UPPER && last_heap_end() == HEAP_END && !has_finished && !census && !zones && !program.finds_dangling && may_go_outside(); }
+INLINE B may_extend_heap(void) { return UPPER_END > UPPER && last_heap_end() == HEAP_END && !has_finished && !census && !zones && !program.finds_dangling && !program.inspects && may_go_outside(); }
 INLINE u64 last_page_limit(void) { return may_extend_heap() && !was_heap_refused ? PAGE_LIMIT : page_limit(); }
 
 INLINE u64 size_of_marks(u64 end) { return 3 * (end / 64) + end / CARD + SEGMENT; }
@@ -102,5 +102,5 @@ RARE B could_extend_heap(u64 bytes) {
 static i64 plan_room(Marker& m) {
   u64 used = state.used_pages * PAGE;
   if (upper_size || !m.is_young()) extend_heap_to(std::min(HEAP + used + used / (upper_size ? 4 : 16), UPPER_END));
-  return heap_end() - HEAP - used - (lean.is_on && !program.lower_room ? pages_in_gap * PAGE : 0);
+  return heap_end() - HEAP - used - ((lean.is_on && !program.lower_room) || heap_end() == UPPER_END ? pages_in_gap * PAGE : 0);
 }

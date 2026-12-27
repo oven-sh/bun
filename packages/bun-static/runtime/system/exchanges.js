@@ -10,8 +10,6 @@ const CLOSED = "The connection was closed.";
 const abortError = message => new (require("./signals").DOMException)(message, "AbortError");
 const [FULFILLED, REJECTED] = [1, 2];
 const [NEEDS_UNSENT, GOES_ON] = [-1, 0];
-/** As in facts.js. */
-const HEAP_SIZE = 3;
 
 /** The signal of a request, which few handlers ask for. It goes on to the WebSocket. */
 class Closing {
@@ -21,6 +19,9 @@ class Closing {
     this.#controller ??= new AbortController();
     if (this.#reason) this.#controller.abort(abortError(this.#reason));
     return this.#controller.signal;
+  }
+  get isAborted() {
+    return this.#reason !== undefined;
   }
   abort(reason = CLOSED) {
     this.#reason = reason;
@@ -118,12 +119,12 @@ class Exchange {
   advance(native, args) {
     const outcome = call(native, args);
     if (this.ownsBytes && outcome !== NEEDS_UNSENT) $sys.freeBytes(this.unsent);
-    if (outcome === GOES_ON) this.unsent = undefined;
+    if (outcome === GOES_ON) this.unsent = void (this.unsent && $prelude.countCopy(this.unsent.length));
     else if (outcome !== NEEDS_UNSENT) this.onEnd();
     // Slow clients must not fill the heap. Very many bytes are outside of it.
     else if (
       !(typeof this.unsent === "object" && this.unsent.length > 2 ** 29) &&
-      $sys.processFact(HEAP_SIZE) > 2 ** 30
+      $prelude.shouldLeaveHeap(this.unsent.length)
     )
       this.advance($sys.exchangeKeep, [this.id, this.unsent]);
   }
@@ -175,7 +176,7 @@ class Exchange {
     const state = $prelude.stateOfPromise(promise);
     if (state[0] === FULFILLED) return this.#answer(state[1]);
     // A rejection stays unhandled then.
-    if (this.isOver && (this.isUpgraded || state[0] === REJECTED)) return;
+    if (this.isOver && (this.isUpgraded || (state[0] === REJECTED && !this.#closing?.isAborted))) return;
     if (state[0] === REJECTED) return ($prelude.whenSettled(promise), this.fail(state[1]));
     this.#await(promise);
   }

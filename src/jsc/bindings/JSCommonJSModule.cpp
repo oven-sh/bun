@@ -1047,7 +1047,7 @@ JSC_DEFINE_HOST_FUNCTION(functionJSCommonJSModule_compile, (JSGlobalObject * glo
         wrappedString = makeString(commonJSDefaultWrapperStart, sourceString, "\n"_s, commonJSDefaultWrapperEnd);
     }
 
-    Bun__StaticTier__noteSource();
+    Bun__StaticTier__noteSource(sourceString);
     moduleObject->sourceCode = makeSource(
         WTF::move(wrappedString),
         SourceOrigin(URL::fileURLWithFileSystemPath(filenameString)),

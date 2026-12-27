@@ -62,7 +62,8 @@ $provide("node:crypto.randomFill", cryptoFunction(randomFill, 4));
 
 $provideLazily("node:crypto.pseudoRandomBytes", () => {
   const { deprecate } = require("internal/util/deprecate");
-  return deprecate(require("node:crypto").randomBytes, "crypto.pseudoRandomBytes is deprecated.", "DEP0115");
+  const randomBytes = $prelude.unlessReplaced(require("node:crypto").randomBytes, "node:crypto.randomBytes");
+  return deprecate(randomBytes, "crypto.pseudoRandomBytes is deprecated.", "DEP0115");
 });
 
 function getCipherInfo(name, options) {

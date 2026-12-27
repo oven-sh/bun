@@ -12,12 +12,15 @@ import {
   COMPUTES_MODULES,
   ERROR_CALL,
   isProvided,
+  mayEvaluate,
   NAMES_MODULE,
+  NAMES_VM,
   replaceInCode,
   SUPPORT,
   TESTS_FOR_WORKER,
   TWINS,
 } from "./library";
+import { COPIERS } from "./namespaces";
 import type { PartOptions } from "./parts/front";
 import type { Precompiled } from "./parts/precompiled";
 import { symbolsIn } from "./parts/symbols";
@@ -119,16 +122,7 @@ function fromBun(id: string, patches: Patch[]) {
     .replace(/\$(?=(Promise|Object|Map|Set|Array|Buffer)\b)/g, "");
 }
 
-/** What follows it in those helpers of TypeScript, Rollup, esbuild and Rolldown that copy a module. The last two have it in a variable. */
-const COPIERS = [
-  /(?=\([\w$]+, [\w$]+\);\s*(?:if )?\(![\w$]+ \|\| \("get" in [\w$]+ \? ![\w$]+\.__esModule)/,
-  /(?=\([\w$]+, [\w$]+\);\s*Object\.defineProperty\([\w$]+, [\w$]+, [\w$]+\.get \? [\w$]+ : \{)/,
-  /(?=[;,])(?<=([\w$]+) = [\w.]+)(?=[^]{0,3000}?get: \(.{0,80},\s+enumerable: !\([\w$]+ = \1\()/,
-];
-const COPIES_EXPORT = new RegExp(
-  `\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS.map(after => after.source).join("|")})`,
-  "g",
-);
+const COPIES_EXPORT = new RegExp(`\\bObject\\.getOwnPropertyDescriptor(?:${COPIERS})`, "g");
 /** The same where the bundler has made one pattern of their variables. It is as long as what takes its place. */
 const COPIER_IN_PATTERN =
   /\bgetOwnPropertyDescriptor: ([\w$]+)(?=[\w$,: ]* \} = Object[;,][^]{0,3000}?get: \(.{0,80},\s+enumerable: !\([\w$]+ = \1\()/g;
@@ -268,14 +262,18 @@ function filesFor({ spelled, providers, allModules, allMembers, top, files }: Ca
     const pattern = spelled.get(id);
     if (pattern === undefined || (pattern && (program?.has(new RegExp(pattern)) ?? true))) needed.add(id);
   }
-  for (const id of needed) for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
+  for (const id of needed) {
+    for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
+    // Evaluated text may subscribe to the channels of the network.
+    if (id === "node:net" && program && (mayEvaluate(program) || program.has(NAMES_VM))) needed.add("./followers");
+  }
   return new Map([...needed].sort().map(id => [id, found.get(id)!]));
 }
 const END_OF_OWN_FILES = `function ${SYSTEM_PREFIX}endOfOwnFiles() {}\n`;
 function textOfFile(id: string, code: string) {
   const [state, body] = [`${SYSTEM_PREFIX}state_${suffix(id)}`, SYSTEM_BODY + suffix(id)];
   return `var ${state};
-function ${loaderOf(id)} { if (!${state}) { $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } catch (error) { ${state} = undefined; throw error; } finally { $prelude.endSetup(); } } return ${state}.exports; }
+function ${loaderOf(id)} { if (!${state}) { const match = $prelude.beginSetup(); try { ${body}(${state} = { exports: {} }); } catch (error) { ${state} = undefined; throw error; } finally { $prelude.endSetup(match); } } return ${state}.exports; }
 function ${body}(module) {\n${code}}\n`;
 }
 
@@ -379,9 +377,9 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   let head = functions.map(code => code.padEnd(ROOM_OF_VARYING - 2) + "}\n").join("");
   if (head.length > ROOM_OF_VARYING * functions.length) throw new Error("ROOM_OF_VARYING is too small");
   head += `function ${SYSTEM_PREFIX}supplierOf(key) { switch (key) {\n${cases.join("\n")}\n} }\n`;
-  // The engine keeps the modules that the library names.
+  // The engine keeps the modules that the library names. None of those in engines.ts has the deprecated one.
   if (program?.has(COMPUTES_MODULES) || program?.has(/\bFunction\((?!"[^"]*"\))|"(node:)?vm"/))
-    head += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id)))} */\n`;
+    head += `/* ${JSON.stringify(allModules.filter(id => !isIncluded(id) && id !== "node:_tls_wrap"))} */\n`;
 
   const library: SystemLibrary = {
     source: "",
@@ -421,7 +419,7 @@ export function systemLibrary(text?: string, options?: LibraryOptions): SystemLi
   }
   // A part starts with a declaration.
   starts.push(library.source.length);
-  library.source += `var ${SYSTEM_PREFIX}end;\n${SYSTEM_PREFIX}start();\n`;
+  library.source += `var ${SYSTEM_PREFIX}end;\n${SYSTEM_PREFIX}start(() => {});\n`;
   starts.push(library.source.length);
   if (directory && canLink(options)) library.precompiled = { directory, starts, fixed, writes: !!options.precompiles };
   return library;

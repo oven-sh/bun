@@ -93,7 +93,9 @@ uint64_t Bun__StaticTier__hash(uint32_t kind, const Units&, uint64_t seed);
 int Bun__StaticTier__semverOrder(const Units&, const Units&);
 bool Bun__StaticTier__semverSatisfies(const Units&, const Units&);
 bool Bun__StaticTier__diff(uint32_t kind, const Units&, const Units&, bool ignoresCase, bool ignoresSpaces, double maxEdits, double context, const Sink&);
-bool Bun__StaticTier__parseData(size_t kind, const Units&, const Sink&);
+void* Bun__StaticTier__parseDocument(size_t format, const Units&, bool hasAliases);
+Document::Node Bun__StaticTier__nextNode(void*);
+void Bun__StaticTier__freeDocument(void*);
 void Bun__StaticTier__markdownToHTML(const Units&, uint32_t given, uint32_t on, const Sink&);
 bool Bun__StaticTier__isNameInJSON5(const Units&);
 bool Bun__StaticTier__globMatches(const Units& pattern, const Units& path);
@@ -131,18 +133,44 @@ static Value textDiff(uint32_t kind, StringView before, StringView after, bool i
     onThreadStack([&] { isDone = Bun__StaticTier__diff(kind, unitsOf(before), unitsOf(after), ignoresCase, ignoresSpaces, maxEdits, context, { &out }); });
     return isDone ? Value(std::move(out)) : Value();
 }
-static Value dataTokens(size_t kind, std::string text)
+static void runParser(size_t length, auto parse)
 {
-    List out;
-    bool isDone;
-    onThreadStack([&] { isDone = text.size() <= INT32_MAX && Bun__StaticTier__parseData(kind, unitsOf(text), { &out }); });
-    return isDone ? Value(std::move(out)) : Value();
+    if (length < 1 << 20 || !Memory::runtime) [[likely]]
+        onThreadStack(parse);
+    else
+        Memory::runtime->runParser(length, [&] { onThreadStack(parse); });
 }
+static std::string documentOf(const Argument& input)
+{
+    auto& text = input.text;
+    if (text.length() < 256)
+        return input.utf8();
+    auto* narrow = text.is8Bit() ? reinterpret_cast<const char*>(text.span8().data()) : nullptr;
+    if (!narrow && !simdutf::validate_utf16(text.span16().data(), text.length()))
+        return input.utf8();
+    std::string out(narrow ? simdutf::utf8_length_from_latin1(narrow, text.length()) : simdutf::utf8_length_from_utf16(text.span16().data(), text.length()), 0);
+    out.resize(narrow ? simdutf::convert_latin1_to_utf8(narrow, text.length(), out.data()) : simdutf::convert_utf16_to_utf8(text.span16().data(), text.length(), out.data()));
+    return out;
+}
+Document::Document(size_t format, const Argument& input)
+{
+    constexpr size_t yaml = 0, xml = 4;
+    Units text = input.text.length() && (format == xml || (input.text.is8Bit() && input.text.containsOnlyASCII())) ? unitsOf(input.text) : unitsOf(m_copy = documentOf(input));
+    hasAliases = format == yaml && memchr(text.data, '*', text.length);
+    if (text.length <= INT32_MAX)
+        runParser(text.length, [&] { m_tree = Bun__StaticTier__parseDocument(format, text, hasAliases); });
+}
+Document::~Document()
+{
+    if (m_tree)
+        Bun__StaticTier__freeDocument(m_tree);
+}
+Document::Node Document::next() { return m_tree ? Bun__StaticTier__nextNode(m_tree) : Node {}; }
 static bool yamlNeedsQuotes(StringView text) { return Bun__StaticTier__needsQuotesInYAML(unitsOf(text)); }
 static List markdownToHTML(std::string text, uint32_t given, uint32_t on)
 {
     List out;
-    onThreadStack([&] { Bun__StaticTier__markdownToHTML(unitsOf(text), given, on, { &out }); });
+    runParser(text.size(), [&] { Bun__StaticTier__markdownToHTML(unitsOf(text), given, on, { &out }); });
     return out;
 }
 static bool json5IsName(StringView text) { return Bun__StaticTier__isNameInJSON5(unitsOf(text)); }
@@ -450,7 +478,7 @@ std::span<const Native> all()
     static constexpr Native natives[] = { STATIC_NATIVE(setFromBase64), STATIC_NATIVE(bytesFromBase64), STATIC_NATIVE(setFromHex), STATIC_NATIVE(imageRun), STATIC_NATIVE(bytesMask),
         STATIC_NATIVE(textWidth), STATIC_NATIVE(textStrip), STATIC_NATIVE(textWrap), STATIC_NATIVE(textSlice),
         STATIC_NATIVE(bytesAreText), STATIC_NATIVE(bytesOrder), STATIC_NATIVE(semverCompare), STATIC_NATIVE(textDiff),
-        STATIC_NATIVE(dataTokens), STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(jsonEndOfValue), STATIC_NATIVE(globMatches),
+        STATIC_NATIVE(markdownToHTML), STATIC_NATIVE(json5IsName), STATIC_NATIVE(jsonEndOfValue), STATIC_NATIVE(globMatches),
         STATIC_NATIVE(yamlNeedsQuotes), STATIC_NATIVE(windowsPath), STATIC_NATIVE(icuCanonicalLocale), STATIC_NATIVE(icuHasLocale),
         STATIC_NATIVE(icuZoneNamed), STATIC_NATIVE(icuHostZone), STATIC_NATIVE(icuZoneAt), STATIC_NATIVE(icuDatePattern), STATIC_NATIVE(icuFormatDate),
         STATIC_NATIVE(icuFormatNumber), STATIC_NATIVE(icuFormatRelative), STATIC_NATIVE(icuFormatList), STATIC_NATIVE(icuBreaks), STATIC_NATIVE(icuLowerCase) };

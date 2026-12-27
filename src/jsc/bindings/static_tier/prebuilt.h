@@ -11,8 +11,6 @@
 // An EFFECT is only tried to see what it changes. It holds up the rest of its module, as does a step that is UNTRIED.
 enum StepKind { DECLARATION, MEMBER, EFFECT, UNTRIED, UNRELATED };
 constexpr u64 MAX_STEP_PAGES = (16 << 20) / PAGE, MAX_STEP_SECONDS = 2;
-// What the precautions may add to the start of a large program: steps and the pages that those allocate, and variables to set.
-constexpr u32 MAX_PRECAUTIONS = 64, MAX_SEEN_EARLY = 512;
 
 #define KEPT(edge, kind) (CHECKING ? __##edge##_static_tier_checked_##kind : __##edge##_static_tier_##kind)
 // The owner of a member of a built-in module.
@@ -53,7 +51,10 @@ template<typename Inner> static u64 digest_with(V v, Inner of_inner) {
   add(SHAPE(b)->flags & (CLOSED | READ_ONLY | PERMANENT));
   // A table has something else there.
   if (!verifies && !is_list(p)) add_value(b->proto);
-  for (u32 n = 0; b->room && n < SHAPE(b)->count; n++) {
+  if (is_promise(v)) add(marks_of(v) % STRUCT_BIAS);
+  B has_pair = is_promise(v) && marks_of(v) & IS_PAIR;
+  if (has_pair) add_value(own_reaction(v).target), add_value(own_reaction(v).detail);
+  for (u32 n = has_pair; b->room && n < SHAPE(b)->count; n++) {
     auto [key, flags] = PROPERTIES(SHAPE(b))[n];
     if (!key || flags & LAZY) continue;
     if (is_function(v) && (key == parts.name_key || key == parts.length_key || (key == REALM->prototype_key && (verifies || is_bare_prototype(SLOT(b, n), v))))) continue;
@@ -81,7 +82,7 @@ static u64 digest_of(V v) {
 
 struct Prebuild {
   // What the children have found out. "is_left" is by the address of a step, or of a variable whose value changes.
-  struct Shared { u64 tried, failed, precautions; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
+  struct Shared { u64 tried, failed, unguessed; B starts_over; B is_left[(STATE - IMAGE) / 4]; }* shared;
   B& is_left(u64 at) { return shared->is_left[(at - IMAGE) / 4]; }
   B& was_tried_in_full(u64 step) { return is_left(step + 4); }
   // A top-level function is at its own address. "time" is that of its declaration, or 0 if it is lazy.
@@ -98,7 +99,7 @@ struct Prebuild {
   WTF::Vector<Repeat> repeats;
   B may_repeat;
   // A time is an index of this, from 1. "changes" are those to objects of its own module.
-  struct Step { u32 at, kind, module; B has_run; WTF::Vector<u32> uses; WTF::Vector<Final> changes; u32 pages = 0; };
+  struct Step { u32 at, kind, module; B has_run; WTF::Vector<u32> uses; WTF::Vector<Final> changes; };
   WTF::Vector<Step> history { Step {} };
   // How many more words may be read to find those. Beyond it, an object is taken to change.
   i64 allowance = 4 << 20;
@@ -124,7 +125,7 @@ struct Prebuild {
   u64 failed;
   // The variables that a recorded run has given another value than its build, and the steps that it has not finished.
   HashSet<u32> unsteady;
-  B takes_all_precautions;
+  B is_cautious;
   // For a build that verifies.
   B lists_digests;
   Digests seen;
@@ -132,8 +133,9 @@ struct Prebuild {
   HashMap<u32, std::pair<u64, const char*>> expected;
   // By the number of a module plus 1, the name of the step that it is in, if the build has run that.
   HashMap<u32, const char*> running;
-  // For one that records: the initializers and variables that are still to be guessed at, and all that another build will evaluate.
+  // The initializers that are still to be guessed at. One that records has their variables too, and all that another build will evaluate.
   B is_guessing;
+  u32 failed_guesses;
   std::span<std::pair<u32, u32>> guesses;
   // With 1 added, it also has the variables that are withheld.
   HashSet<u32> built;
@@ -147,7 +149,8 @@ static Prebuild* prebuild;
     auto [code, at] = std::exchange(b.guesses, b.guesses.subspan(1))[0];
     for (auto use : std::exchange(b.uses, {})) if (use.at != use.value) UNTYPED(V, R_P(use.at)) = HOLE;
     b.step = code, b.kind = DECLARATION, b.module = 0, *throwing = false;
-    if (code >= CODE && (generated<V>(code), !*throwing)) dprintf(2, "built %u\n", at);
+    if (!parts.lane) b.shared->unguessed = b.guesses.size(), alarm(MAX_STEP_SECONDS);
+    if (code >= CODE && !b.is_left(code) && (generated<V>(code), !*throwing) && parts.lane) dprintf(2, "built %u\n", at);
   }
   _exit(0);
 }
@@ -156,12 +159,28 @@ static void note_start(u32 subject) {
 }
 static V part_between_steps(void) { return state.counting.cause >= IMAGE && (count_as_built(0), true); }
 
+static int await_child(pid_t child) {
+  int status = -1;
+  while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+  return status;
+}
 [[noreturn]] RARE void leave_step(const char* reason, u64 subject) {
   auto& b = *prebuild;
-  if (b.is_guessing) guess_lazy_steps();
-  dprintf(2, "left %u %s %lu\n", b.step, reason, subject);
+  // Thousands of lazy variables may depend on those that are left, so one process guesses at all the others. It is safe to leave any of them.
+  B depends = !parts.lane && b.step >= CODE && (!strcmp(reason, "reads") || !strcmp(reason, "state") || !strcmp(reason, "unfinished"));
+  if (!b.is_guessing || depends) dprintf(2, "left %u %s %lu\n", b.step, reason, subject);
+  if (b.is_guessing) {
+    if (depends) b.is_left(b.step) = true;
+    // Each stays on the stack.
+    if (!parts.lane && ++b.failed_guesses > 1024) _exit(0);
+    guess_lazy_steps();
+  }
   if (!b.is_trying || !b.step) die("a declaration does not do the same each time");
   b.is_left(b.shared->failed = b.step) = true;
+  if (alarm(0); depends && b.guesses.size() < b.shared->unguessed) {
+    if (pid_t child = fork_process()) await_child(child);
+    else signal(SIGALRM, SIG_DFL), b.is_guessing = true, guess_lazy_steps();
+  }
   write_all(b.to_parent, (P)"", 1);
   _exit(0);
 }
@@ -222,6 +241,10 @@ static WTF::Vector<u32> find_cycles(void) {
 class StaleSteps {
   Prebuild& b = *prebuild;
   static constexpr u32 NEVER = -1, ANYONE = 1, CALLBACKS = 3, ANY_KEY = 1, RECEIVERS = 2, IF_RECORD = 3, ANY_ROW = 4, BELOW = 5, LOOSE = 6;
+  // Like BELOW, LOOSE and RECEIVERS, these are kinds of shared nodes.
+  static constexpr u32 HEIRS = 7, CLOSURES = 8;
+  // The low bits of a key that stands for several runs of keys. The others say where those are among the paths.
+  static constexpr u32 CHOICE = 7;
   // The first statement that is left and leads there. Its module is NO_MODULE if those of several do.
   struct Cause { u32 module, time; B operator==(const Cause&) const = default; };
   HashMap<u32, Cause> causes;
@@ -233,24 +256,87 @@ class StaleSteps {
   // By their descriptions.
   HashMap<u32, WTF::Vector<u32>> closures;
   // How many more objects the paths may lead to by a key or from a root that stands for many.
-  // Loose paths have their own, or they would leave none for the stores that are known.
-  i64 allowance = 4 << 20, other_allowance = allowance;
+  // Beyond that and a little for each path, all that is below those objects is taken to change.
+  i64 allowance = (16 << 20) + 8 * b.edges.size();
+  // The same for the words of choices.
+  i64 allowance_of_choices = 64 << 20;
+  // By object and kind. Their numbers are even, but are no addresses.
+  HashMap<u64, u32> shared_nodes;
+  // By frozen object, whether any data below it is not. Around a cycle that may be missed, but the edges to its holders still tell.
+  HashMap<u32, B> thawed;
   // By module: the time of the last step that is left here, whether one holds it up, and the time of the last one that is left at all.
   struct Progress { u32 dropped; B is_held_up; u32 left; };
   WTF::Vector<Progress> progress;
   // Empty until that precaution is taken.
   WTF::Vector<u32> cycles;
   struct Left { u32 time; const char* reason; u32 subject; };
+  // By variable, the times of the steps that use it, once a few passes have not been enough. "touched" are those to look at again.
+  HashMap<u32, WTF::Vector<u32>> users;
+  WTF::Vector<u32> touched;
   // How many of the edges are in order.
   u64 sorted = 0;
   u32 depth = 0;
 
   void sort_edges(void) { std::sort(b.edges.begin() + sorted, b.edges.end()), std::ranges::inplace_merge(b.edges, b.edges.begin() + sorted), sorted = b.edges.size(); }
   auto edges_from(u32 node) { return std::ranges::equal_range(b.edges.span().first(sorted), node, {}, &std::pair<u32, u32>::first); }
+  static B is_frozen_data(V o) { return is_object(o) && shape_of(V_P(o))->flags & READ_ONLY; }
+  static B is_heir(u32 o, u32 holder) { return is_object(o) && body_of(R_P(o))->proto == holder; }
+  static B is_receiver(u32 o) { return shape_find(shape_of(R_P(o)), REALM->constructor_key) < 0; }
+  static void each_below(V o, auto visit) {
+    V proto = !is_object(o) || is_list(V_P(o)) ? 0 : +body_of(V_P(o))->proto;
+    if (!is_tagged(o, I8_TAG, BYTES_TAG)) digest_with(o, [&](V inner) { return inner != proto && !is_function(inner) && (visit(inner), true); });
+  }
+  // Lets a path lead to all that is below an object, or below those that it stands for. All paths share the way there, so each object is visited once.
+  void lead_below(const Prebuild::Path& path, u32 first, u32 first_kind) {
+    WTF::Vector<std::array<u32, 3>> work;
+    WTF::Vector<std::pair<u32, u32>> edges;
+    auto lead = [&](u32 from, u32 o, u32 kind) {
+      auto entry = shared_nodes.add(o | (u64)kind << 32, 4 * shared_nodes.size() + 6);
+      if (edges.append({ from, entry.iterator->value }); entry.isNewEntry) work.append({ entry.iterator->value, o, kind });
+    };
+    for (lead(path.target, first, first_kind); work.size();) {
+      auto [node, o, kind] = work.takeLast();
+      if (kind == CLOSURES) {
+        for (u32 f : closures.find(o)->value) lead(node, f, BELOW), lead(node, f, RECEIVERS);
+      } else if (kind == RECEIVERS || kind == HEIRS) {
+        for (auto [_, holder] : edges_from(o)) if (kind == HEIRS ? is_heir(holder, o) : is_object(holder)) lead(node, holder, HEIRS);
+        if (kind == HEIRS && is_receiver(o) && has_contents(o)) lead(node, o, BELOW);
+      } else {
+        if (kind == BELOW || !is_frozen_data(o)) edges.append({ node, o });
+        each_below(o, [&](V inner) { if (kind == BELOW || is_data(inner)) lead(node, inner, kind); });
+      }
+    }
+    b.edges.appendVector(edges);
+  }
+  // Whether a path may go on to each of so many objects.
+  B affords(const Prebuild::Path& path, i64 count, u32 o, u32 kind) { return count <= allowance ? (allowance -= count, true) : (lead_below(path, o, kind), false); }
+  B can_change(V o) {
+    if (!is_data(o)) return false;
+    if (!is_frozen_data(o) || depth > 64) return true;
+    if (auto entry = thawed.add(o, false); !entry.isNewEntry) return entry.iterator->value;
+    SetForScope deeper(depth, depth + 1);
+    B can = false;
+    each_below(o, [&](V inner) { can = can || can_change(inner); });
+    return thawed.set(o, can), can;
+  }
+  void resolve_choice(const Prebuild::Path& path, u64 n) {
+    if (!closures.contains(path.at) && !has_state(b.variables.get(path.at).value)) return;
+    WTF::Vector<Key, 16> keys(path.keys.first(n));
+    u32 start = path.keys[n].word / 8, size = b.paths[start - 1];
+    if ((allowance_of_choices -= size) < 0) return keys.append(Key(BELOW)), resolve({ path.target, false, path.at, keys.span() });
+    u64 known = b.edges.size();
+    for (std::span<const Key> rest((Key*)&b.paths[start], size); rest.size(); rest = rest.subspan(1 + rest[0].word)) {
+      keys.shrink(n), keys.append(rest.subspan(1, rest[0].word)), keys.append(path.keys.subspan(n + 1));
+      resolve({ path.target, true, path.at, keys.span() });
+    }
+    auto added = b.edges.mutableSpan().subspan(known);
+    std::ranges::sort(added), b.edges.shrink(b.edges.size() - std::ranges::unique(added).size());
+  }
   void resolve(const Prebuild::Path& path) {
+    for (u64 n = 0; n < path.keys.size(); n++) if (path.keys[n].word % 8 == CHOICE) return resolve_choice(path, n);
     HashMap<u64, B> seen;
-    if (auto found = closures.find(path.at); found != closures.end())
-      for (u64 n = 0; n < found->value.size() && allowance-- > 0; n++) follow(path, found->value[n], 0, seen);
+    if (auto found = closures.find(path.at); found != closures.end() && affords(path, found->value.size(), path.at, CLOSURES))
+      for (u32 f : found->value) follow(path, f, 0, seen);
     auto [o, module, time, is_shared] = b.variables.get(path.at);
     if (!follow(path, o, 0, seen)) return;
     b.edges.append({ path.target, path.at });
@@ -258,29 +344,24 @@ class StaleSteps {
   }
   // Whether the keys from "n" on may lead to an object of the build. Only a doubtful path has to get to its end for that.
   B follow(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
-    if (path.keys.size() && path.keys.back() == LOOSE) {
-      std::swap(allowance, other_allowance);
-      B leads = follow_loose(path, o, n, seen);
-      return std::swap(allowance, other_allowance), leads;
-    }
+    if (path.keys.size() && path.keys.back() == LOOSE) return follow_loose(path, o, n, seen);
     if (!has_contents(o)) return o - IMAGE < program.data_size && is_object(o);
     if (auto entry = seen.add(o | n << 32, false); !entry.isNewEntry) return entry.iterator->value;
     B leads = n == path.keys.size() || (path.is_doubtful && path.keys[n] == BELOW);
     auto go_on = [&](V inner, u64 next) { return leads |= next <= path.keys.size() && follow(path, inner, next, seen); };
     SetForScope deeper(depth, depth + 1);
-    if (!leads && (depth > 64 || !look_into(o, path.keys[n], n, path.keys.size(), go_on) || (!path.is_doubtful && path.keys[n] != IF_RECORD))) leads = true;
+    if (!leads && (depth > 64 || !look_into(path, o, n, go_on) || (!path.is_doubtful && path.keys[n] != IF_RECORD))) leads = true;
     if (leads && (n == path.keys.size() || path.keys[n] != RECEIVERS)) b.edges.append({ path.target, o }), seen.set(o | n << 32, true);
     return leads;
   }
   // Nothing is known of what happens to the data at the end of this path, so all of it that can change is taken to.
   B follow_loose(const Prebuild::Path& path, V o, u64 n, HashMap<u64, B>& seen) {
     if (!has_contents(o) || n >= path.keys.size() || depth > 64 || !seen.add(o | n << 32, false).isNewEntry) return false;
-    B is_there = path.keys[n] == LOOSE, leads = false;
-    if (is_there && !is_data(o)) return false;
+    if (path.keys[n] == LOOSE) return is_data(o) && (lead_below(path, o, LOOSE), can_change(o));
+    B leads = false;
     SetForScope deeper(depth, depth + 1);
-    look_into(o, is_there ? Key(BELOW) : path.keys[n], n, path.keys.size(), [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
-    if (!is_there || (is_object(o) && shape_of(V_P(o))->flags & READ_ONLY)) return leads;
-    return b.edges.append({ path.target, o }), true;
+    if (path.keys[n] != BELOW) look_into(path, o, n, [&](V inner, u64 next) { return leads |= follow_loose(path, inner, next, seen); });
+    return leads;
   }
   // The methods of an instance say what changes in it. An object that mostly has functions and getters is taken for a namespace.
   static B is_data(V o) {
@@ -293,24 +374,23 @@ class StaleSteps {
     return 2 * code <= count;
   }
   // Returns false if the key may lead elsewhere too.
-  B look_into(V o, Key key, u64 n, u64 end, auto go_on) {
+  B look_into(const Prebuild::Path& path, V o, u64 n, auto go_on) {
+    Key key = path.keys[n];
+    u64 end = path.keys.size();
     P p = V_P(o);
     if (key == IF_RECORD) return !is_object(o) && go_on(o, n + 1), true;
     if (key == RECEIVERS) {
       WTF::Vector<u32> all;
-      for (auto edge : edges_from(o)) if (allowance-- > 0 && is_object(edge.second)) all.append(edge.second);
+      if (affords(path, edges_from(o).size(), o, RECEIVERS)) for (auto edge : edges_from(o)) if (is_object(edge.second)) all.append(edge.second);
       while (all.size()) {
         u32 holder = all.takeLast();
-        for (auto [_, heir] : edges_from(holder)) if (allowance-- > 0 && is_object(heir) && body_of(R_P(heir))->proto == holder) all.append(heir);
-        if (shape_find(shape_of(R_P(holder)), REALM->constructor_key) < 0) go_on(holder, n + 1);
+        if (!affords(path, edges_from(holder).size(), holder, HEIRS)) continue;
+        for (auto [_, heir] : edges_from(holder)) if (is_heir(heir, holder)) all.append(heir);
+        if (is_receiver(holder)) go_on(holder, n + 1);
       }
       return true;
     }
-    if (key == BELOW) {
-      if (is_tagged(o, I8_TAG, BYTES_TAG) || (allowance -= 8 + (!is_object(o) || is_list(p) ? LEN(p) : shape_of(p)->count)) < 0) return false;
-      V proto = !is_object(o) || is_list(p) ? 0 : +body_of(p)->proto;
-      return digest_with(o, [&](V inner) { return inner != proto && !is_function(inner) && go_on(inner, n); }), false;
-    }
+    if (key == BELOW) return lead_below(path, o, BELOW), false;
     if (key > BELOW && key < MAX_SMALL) {
       if (key < (is_function(o) ? 24 + 8 * INFO(p)->captures : is_object(o) ? 0 : 8 + 8 * LEN(p))) go_on(UNTYPED(V, p + key), n + 1);
       return true;
@@ -324,7 +404,7 @@ class StaleSteps {
     V proto = is_list(p) ? 0 : +body_of(p)->proto;
     if (key == ANY_KEY || key == ANY_ROW) {
       if (is_tagged(o, I8_TAG, BYTES_TAG)) return true;
-      if ((allowance -= 8 + (is_list(p) ? LEN(p) : shape->count)) < 0) return false;
+      if (!affords(path, 8 + (is_list(p) ? LEN(p) : shape->count), o, BELOW)) return false;
       // The elements may be the fields of embedded records.
       if (key == ANY_ROW && is_list(p)) {
         while (n++ < end) digest_with(o, [&](V inner) { return go_on(inner, n); });
@@ -357,6 +437,7 @@ class StaleSteps {
         cause = { cause.module == known.module ? cause.module : NO_MODULE, std::min(cause.time, known.time) };
         if (std::exchange(known, cause) == cause) continue;
       }
+      if (users.contains(node)) touched.append(node);
       for (auto edge : edges_from(node)) work.append({ edge.second, cause });
     }
   }
@@ -402,37 +483,43 @@ class StaleSteps {
   }
   void resolve_all(B of_callbacks) {
     for (auto rest = b.paths.span(); rest.size(); rest = rest.subspan(3 + rest[2]))
-      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) resolve({ target, !(rest[0] & 1), rest[1], { (Key*)rest.data() + 3, rest[2] } });
+      if (u32 target = (rest[0] - 1) | 1; (target == CALLBACKS) == of_callbacks) allowance += 256, resolve({ target, !(rest[0] & 1), rest[1], { (Key*)rest.data() + 3, rest[2] } });
   }
   WTF::Vector<Left> find_stale(void) {
     WTF::Vector<Left> found;
-    for (B goes_on = true; std::exchange(goes_on, false);) {
+    auto leaves = [&](u32 time) -> B {
+      auto& step = b.history[time];
+      if (b.is_left(step.at)) return true;
+      auto [reason, subject] = reason_to_leave(time);
+      if (!reason) return false;
+      found.append({ time, reason, subject });
+      b.is_left(step.at) = b.shared->starts_over = true;
+      spread(step.at, { step.module, time });
+      for (auto& change : step.changes) for (u32 node : { change.object, change.at }) spread(node, { step.module, time });
+      for (u32 at : step.uses) if (users.contains(at) && b.variables.get(at).time == time) touched.append(at);
+      return true;
+    };
+    for (u64 passes = 0, known = -1; std::exchange(known, found.size()) != found.size(); passes++) {
       progress.fill({}, b.modules.size());
+      // A chain that leads back in time would take a pass for each step. Without any progress, a step has no reason that it lacks in a pass.
+      if (passes == 4)
+        for (u32 time = 1; time < b.history.size(); time++) for (u32 at : b.history[time].uses) users.add(at, WTF::Vector<u32>()).iterator->value.append(time);
+      while (touched.size()) users.find(touched.takeLast())->value.removeAllMatching(leaves);
       for (u32 time = 1; time < b.history.size(); time++) {
         auto& step = b.history[time];
         if (!step.has_run && step.kind != UNRELATED) progress[step.module].left = time;
-        if (!step.has_run) continue;
-        if (!b.is_left(step.at)) {
-          auto [reason, subject] = reason_to_leave(time);
-          if (!reason) continue;
-          found.append({ time, reason, subject });
-          b.is_left(step.at) = b.shared->starts_over = goes_on = true;
-          spread(step.at, { step.module, time });
-          for (auto& change : step.changes) for (u32 node : { change.object, change.at }) spread(node, { step.module, time });
-        }
-        progress[step.module] = { time, progress[step.module].is_held_up || step.kind == MEMBER, time };
+        if (step.has_run && leaves(time)) progress[step.module] = { time, progress[step.module].is_held_up || step.kind == MEMBER, time };
       }
     }
+    users.clear(), touched.clear();
     return found;
   }
   void confirm(const WTF::Vector<Left>& found) { for (auto [time, reason, subject] : found) dprintf(2, "left %u %s %u\n", b.history[time].at, reason, subject); }
-  // Against what hardly ever happens. If it would slow the start of a large program, the steps are only reported.
+  // Against what hardly ever happens. Without caution, the steps are only reported.
   void take_precaution(std::string_view its_reason, auto assume) {
+    if (b.is_cautious) return assume(), confirm(find_stale());
     auto before = std::tuple(causes, exposed, b.shared->starts_over);
     auto found = (assume(), find_stale());
-    u64 cost = b.shared->precautions;
-    for (auto& left : found) cost += 1 + b.history[left.time].pages;
-    if (cost <= MAX_PRECAUTIONS || b.takes_all_precautions) return b.shared->precautions = cost, confirm(found);
     std::tie(causes, exposed, b.shared->starts_over) = std::move(before);
     for (auto [time, reason, subject] : found)
       if (b.is_left(b.history[time].at) = false; reason == its_reason) dprintf(2, "risk %u %s %u\n", b.history[time].at, reason, subject);
@@ -456,7 +543,7 @@ public:
     for (auto [time, module, at] : left) for (u32 guesses = 0; guesses <= !b.was_tried_in_full(at); guesses++) spread(at + guesses, { module, time });
     confirm(find_stale());
     dprintf(2, "precautions\n");
-    take_precaution("exposed", [&] { other_allowance = 4 << 20, allowance = 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
+    take_precaution("exposed", [&] { allowance += 4 << 20, resolve_all(true), sort_edges(), expose(CALLBACKS); });
     take_precaution("cycle", [&] { cycles = find_cycles(); });
   }
 };
@@ -478,11 +565,6 @@ static V part_note_store(V o) {
   b.may_repeat = true;
   b.repeats.append({ b.step, b.module, b.uses.map([](auto& use) { return std::pair(use.value, digest_of(use.value)); }) });
   return 0;
-}
-static int await_child(pid_t child) {
-  int status = -1;
-  while (child > 0 && waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-  return status;
 }
 static Prebuild::Child start_child(void) {
   int ends[2];
@@ -531,7 +613,6 @@ static void end_step(void) {
     if (b.unsteady.contains(b.step)) leave_step("differs", b.step);
   } else if (b.step < CODE) {
     auto& step = b.history.last();
-    step.pages = i64_max(0, state.used_pages - b.pages);
     step.has_run = true, step.uses = b.uses.map([](auto& use) { return use.at; });
     for (auto watched : std::exchange(step.changes, {})) {
       if (!watched.digest || watched.digest != digest_with(watched.object, [](V o) { return o; })) step.changes.append(watched);
@@ -682,32 +763,27 @@ static BitVector modules_seen_early(const WTF::Vector<u32>& counts) {
     if (auto& [count, end] = code[cycles[n]]; b.modules[n].has_code) count++, end = std::min(end, b.modules[n].end);
   WTF::Vector<u32> importers(cycles.size(), [](size_t) { return 0; });
   for (u32 n = 1; n < cycles.size(); n++) EACH_IMPORT(other, n) importers[other]++;
-  WTF::Vector<std::pair<u32, WTF::Vector<u32>>> groups;
-  for (u32 cycle = 1; cycle < cycles.size(); cycle++) {
-    if (!code[cycle].first) continue;
-    WTF::Vector<u32> all { cycle };
-    BitVector seen;
-    seen.set(cycle);
-    for (u32 n = 0; n < all.size(); n++) {
+  WTF::Vector<std::pair<u32, u32>> order;
+  for (u32 cycle = 1; cycle < cycles.size(); cycle++) if (code[cycle].first) order.append({ code[cycle].second, cycle });
+  // From a module outside of both, a cycle that ends later leads to no more than an earlier one has.
+  std::ranges::sort(order);
+  BitVector found, inside, outside;
+  for (auto [end, cycle] : order) {
+    inside.set(cycle);
+    for (WTF::Vector<u32> work { cycle }; !work.isEmpty();) {
+      u32 n = work.takeLast();
       // A run may enter the cycle elsewhere than the build.
-      B is_later = cycles[all[n]] != cycle;
-      EACH_IMPORT(other, all[n]) {
+      B is_later = cycles[n] != cycle;
+      if (counts[n] && (is_later || !b.modules[n].has_code || code[cycle].first > 1)) found.set(n);
+      EACH_IMPORT(other, n) {
         is_later |= cycles[other] == cycle;
-        if ((cycles[other] == cycle || b.modules[other].start >= code[cycle].second || (is_later && importers[other] == 1)) && !seen.set(other)) all.append(other);
+        if (cycles[other] == cycle ? !inside.set(other) : (b.modules[other].start >= end || (is_later && importers[other] == 1)) && !outside.set(other)) work.append(other);
       }
     }
-    all.removeAllMatching([&](u32 n) { return !counts[n] || (cycles[n] == cycle && b.modules[n].has_code && code[cycle].first == 1); });
-    u32 total = 0;
-    for (u32 n : all) total += counts[n];
-    groups.append({ total, std::move(all) });
   }
-  std::ranges::stable_sort(groups, {}, [](auto& group) { return group.first; });
-  BitVector found, reported;
-  for (u32 total = 0; auto& [count, all] : groups)
-    for (total += count; u32 n : all)
-      if (total <= MAX_SEEN_EARLY || b.takes_all_precautions) found.set(n);
-      else if (!found.get(n) && !reported.set(n)) dprintf(2, "risk %u early 0\n", n);
-  return found;
+  if (b.is_cautious) return found;
+  for (u32 n : found) dprintf(2, "risk %u early 0\n", n);
+  return {};
 }
 // A statement that is left may look at a variable that its module sets later, or throw. So that only gets its value once a run is past the statement.
 // Returns those variables.
@@ -817,7 +893,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   WTF::Vector<u64> before[] = { areas[0], areas[1], areas[2], areas[3] };
   auto next = [] { u32 word = 0; return fread_unlocked(&word, 4, 1, stdin) ? word : 0; };
   auto& b = *(prebuild = new Prebuild {});
-  b.lists_digests = next(), b.takes_all_precautions = next();
+  b.lists_digests = next(), b.is_cautious = next();
   while (u32 at = next()) b.unsteady.add(at);
   while (u32 at = next()) b.declared.append({ at, next(), next() });
   b.modules.fill({}, next());
@@ -838,6 +914,7 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
   // A step may have used a value before another showed that it changes.
   while (pid_t child = fork_process()) if (int status = await_child(child); status || !std::exchange(b.shared->starts_over, false)) _exit(!!status);
 
+  b.guesses = plan.mutableSpan(), b.shared->unguessed = plan.size();
   is_prebuilding = true, b.must_fork = !zones || !zones->are_planned();
   dprintf(2, "start\n");
   shut_out_world();
@@ -858,10 +935,10 @@ static void write_changes(std::span<u64> now, const WTF::Vector<u64>& before) {
     for (auto [subject, at] : plan) if (subject >= CODE && !b.variables.contains(at)) dprintf(2, "digest %u %lu\n", at, (u64)HOLE);
     if (pid_t child = fork_process()) await_child(child), _exit(0);
     signal(SIGALRM, SIG_DFL), alarm(2 * MAX_STEP_SECONDS);
-    b.is_trying = b.is_guessing = true, b.guesses = plan.mutableSpan(), guess_lazy_steps();
+    b.is_trying = b.is_guessing = true, guess_lazy_steps();
   }
   for (auto [subject, then] : plan)
-    if (subject >= CODE && !b.shared->starts_over && begin_step(subject, DECLARATION, 0)) {
+    if (b.guesses = b.guesses.subspan(1); subject >= CODE && !b.shared->starts_over && begin_step(subject, DECLARATION, 0)) {
       if (V result = generated<V>(subject); then && !*throwing) state.call = 1, generated<V>(then, 0ul, 0ul, result);
       end_step();
     }

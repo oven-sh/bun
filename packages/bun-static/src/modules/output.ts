@@ -15,6 +15,18 @@ export function loaderDeclarations() {
     statementsOf(text).map(s => [(s.id ?? s.declarations[0].id).name, text.slice(s.start, s.end)]),
   ));
 }
+/** Those that the names lead to. */
+export function loaderFor(names: Set<string>, constants: Record<string, unknown>) {
+  const define = Object.fromEntries(Object.entries(constants).map(([name, value]) => [name, JSON.stringify(value)]));
+  const transpiler = new Bun.Transpiler({ loader: "js", target: "bun", define });
+  const [all, needed] = [loaderDeclarations(), new Map<string, string>()];
+  for (const name of names) {
+    if (!all.has(name)) continue;
+    needed.set(name, transpiler.transformSync(all.get(name)!));
+    for (const other of needed.get(name)!.match(/\b__\w+/g) ?? []) names.add(other);
+  }
+  return Array.from(all.keys(), name => needed.get(name)).join("");
+}
 
 /** A text that is put together from edited stretches of files, and knows where they came from. */
 export class Output {
@@ -56,12 +68,7 @@ export class Output {
 
   /** Puts what is needed of the loader in front. */
   finish(constants: Record<string, unknown>) {
-    const define = Object.fromEntries(Object.entries(constants).map(([name, value]) => [name, JSON.stringify(value)]));
-    const transpiler = new Bun.Transpiler({ loader: "js", target: "bun", define });
-    const [all, needed] = [loaderDeclarations(), new Map<string, string>()];
-    for (const name of this.#helpers)
-      if (all.has(name)) needed.set(name, this.#noting(transpiler.transformSync(all.get(name)!)));
-    const head = Array.from(all.keys(), name => needed.get(name)).join("");
+    const head = loaderFor(this.#helpers, constants);
     for (const stretch of this.#stretches) stretch.at += head.length;
     return Origins.joined(head + this.#text, this.#stretches);
   }

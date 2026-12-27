@@ -48,6 +48,8 @@ export class Ledger {
   strings = new Set<Line>();
   /** The ids of those that are inlined behind a test of the receiver, which an owned object should fail. */
   getters = new Set<number>();
+  /** By the line of a slot, the bounds of the notes of the calls during which it is a root. One that is not confirmed is taken out. */
+  lifetimes = new Map<Line, number[]>();
   open(id: number, start: Line, plan: Plan, outer?: Copy): Copy {
     return this.copies[
       this.copies.push({ id, start, end: start, outer, steps: plan === NO_PLAN ? undefined : [] }) - 1
@@ -61,7 +63,7 @@ export class Ledger {
 /** Returns what is wrong. */
 export function checkDrops(
   lines: string[],
-  { copies, made, hasSlots, numbers, strings, getters }: Ledger,
+  { copies, made, hasSlots, numbers, strings, getters, lifetimes }: Ledger,
   depth: Depth,
   planOf: (id: number, depth: Depth) => Plan,
   linkAt: (spelling: string) => string,
@@ -111,7 +113,14 @@ export function checkDrops(
       ? "has no proof"
       : home !== "coroutine" &&
         !isVariant &&
-        (code ??= new Code(lines, hasSlots, linkAt)).follow(line, end, isFramed, copy, home === "caller", isOfOther);
+        (code ??= new Code(lines, hasSlots, linkAt, lifetimes)).follow(
+          line,
+          end,
+          isFramed,
+          copy,
+          home === "caller",
+          isOfOther,
+        );
     if (fault && isPlanned && (isPruned || fault === UNDECIDED || code!.readers.some(isInGetter))) return UNDECIDED;
     if (fault) return `the ${NAMES[+what] ?? what} of line ${line} ${fault}`;
   }
@@ -119,7 +128,8 @@ export function checkDrops(
 
 /** A line, or the complement of a variable. */
 type Holder = number;
-const [FRESH, ALIVE, DROPPED] = [0, 1, 2];
+/** One that is SKIPPED has been no root during some call. */
+const [FRESH, ALIVE, SKIPPED, DROPPED] = [0, 1, 2, 3];
 /** The line of the room for the operands of one call. */
 const SCRATCH = 2;
 const NONE: number[] = [];
@@ -149,6 +159,7 @@ class Code {
     lines: string[],
     public hasSlots: boolean,
     public linkAt: (spelling: string) => string | undefined,
+    public lifetimes: Ledger["lifetimes"],
   ) {
     this.#words = lines.map(line => line.split(" "));
     this.#steps = MAX_STEPS * lines.length;
@@ -217,7 +228,7 @@ class Code {
     // A bit for each top that has been noted again since, and so lies above the object.
     let [above, bits] = [0, undefined as Map<Holder, number> | undefined];
     const go = (holder: Holder, n: Line, state: number) =>
-      seen.size < seen.add(3 * (holder * this.#words.length + n) + state + (above && above * 2 ** 44)).size &&
+      seen.size < seen.add(4 * (holder * this.#words.length + n) + state + (above && above * 2 ** 44)).size &&
       queue.push([holder, n, state, above]);
     const goBehind = (holder: Holder, n: Line, state: number) => {
       const succs = this.#succs.get(n);
@@ -226,6 +237,8 @@ class Code {
         if (this.#liveAt(holder).has(to)) go(holder, to, state);
     };
     this.readers = [];
+    const bounds = this.lifetimes.get(maker);
+    const isSkippedAt = (note: number) => bounds!.findLastIndex(bound => bound <= note) % 2 !== 0;
     goBehind(maker, maker, FRESH);
     for (let [holder, n, state, noted] of queue)
       for (above = noted; n !== holder; n++) {
@@ -237,6 +250,7 @@ class Code {
         const top = isFramed ? undefined : this.#drops.get(n);
         if (isFramed ? n === maker : top && !(above & bits?.get(top)!) && this.#isInScope(top, maker)) state = DROPPED;
         if (owner.outer && (n < owner.start || n >= owner.end)) state = DROPPED;
+        if (bounds && op === "Invoke" && state < SKIPPED && isSkippedAt(+this.#words[n][3])) state = SKIPPED;
         if (reads.includes(holder) && stub !== "drop_framed" && !isOfOther(n)) {
           this.readers.push(n);
           // The address of a record is the low half of its value.
@@ -244,6 +258,7 @@ class Code {
           const isCopy = op === "Get" || op === "Set" || op === "Add" || isHalf;
           if (isCopy) go(op === "Set" ? ~variable : n, n + 1, state);
           else if (state === DROPPED) return `is used at line ${n}, after its drop`;
+          else if (state === SKIPPED) this.lifetimes.delete(maker);
           if (op === "Return" && !isForCaller) return `is returned at line ${n}`;
           const isFilled = (FILLS.test(stub) || stub === "flatten") && !reads.includes(holder, 1);
           const isStored = op === "Store" ? reads[0] === holder && holder !== SCRATCH : FILLS.test(stub) && !isFilled;

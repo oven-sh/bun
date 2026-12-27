@@ -19,7 +19,7 @@ RARE void look_at_limits(void) {
   i64 left = i64_max((growth.left = still_allowed().least()) - needed, 0);
   left -= i64_min(left / 2, 16 << 20);
   growth.share = (left - left / 16) & -HUGE_PAGE, growth.looked_at = MonotonicTime::now();
-  growth.last_end = std::min(state.heap_end - vacant_bytes + growth.share, HEAP_END);
+  growth.last_end = std::min(state.heap_end - vacant_bytes + growth.share, HEAP_END), note_room();
 }
 static void look_unless_recent(Seconds age) { if (MonotonicTime::now() > growth.looked_at + age) look_at_limits(); }
 INLINE B lacks_room_beside_heap(u64 bytes) { return UNLIKELY(lean.is_on) && 4 * bytes > growth.share && still_allowed().least() < bytes; }
@@ -129,6 +129,14 @@ RARE B could_map_pages(u64 from, u64 to) {
   // A look would not give the heap all that it gains.
   u64 wanted = (missing - growth.share) / 14 * 15;
   return wanted <= idle_bytes() && vacate(wanted, true, true, from, to) >= wanted;
+}
+RARE B is_beyond_limit(u64 bytes, u64 margin) {
+  u64 count = (bytes + PAGE - 1) / PAGE, from = lean.is_on ? find_pages(count) : 0, to = from + count + 1;
+  u64 missing = may_grow_to(to) ? missing_for(from, to) : 0;
+  if (!missing) return false;
+  // Free pieces can make way, but not those that the cell takes itself.
+  u64 wanted = missing + margin, gained = vacate(wanted, true, true, from, to);
+  return wanted > gained && wanted - gained > still_allowed().least();
 }
 RARE B map_pages(u64 from, u64 to) {
   if (!may_grow_to(to)) return false;

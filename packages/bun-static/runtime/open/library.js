@@ -177,8 +177,20 @@ const optionsIfSeen = options =>
   isAsForDecoding(Uint8Array.prototype, "setFromHex")
     ? undefined
     : options;
-const isOnThread = buffer => false;
-const staysAttached = buffer => false;
+/** By buffer: how many calls are writing it to a file. */
+const writersOfBuffers = new Map();
+function keepAttached(bytes, receive) {
+  if (!$is(bytes, "typed")) return receive;
+  const buffer = bufferOf(bytes);
+  const count = change => {
+    const writers = (writersOfBuffers.get(buffer) ?? 0) + change;
+    writers ? writersOfBuffers.set(buffer, writers) : writersOfBuffers.delete(buffer);
+    if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, writers > 0);
+  };
+  return (count(1), length => void (soon(() => count(-1)), receive(length)));
+}
+const isOnThread = buffer => writersOfBuffers.size > 0 && writersOfBuffers.has(buffer);
+const staysAttached = buffer => isOnThread(buffer);
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);
@@ -246,13 +258,13 @@ const isPromise = x => x instanceof Promise && $hasOwn(x, "$$state");
 function toPromise(given) {
   const value = ownPromise(given);
   if (isPromise(value) && value.constructor === Promise) return value;
-  const promise = newPromise();
+  const promise = plainPromise();
   return (resolvePromise(promise, value), promise);
 }
 function toAwaited(given) {
   const value = ownPromise(given);
   if (isPromise(value) && value.constructor === Promise) return value;
-  const promise = newPromise();
+  const promise = plainPromise();
   return (resolveAwaitedOfAny(promise, value), promise);
 }
 function resolveAwaitedOfAny(promise, value) {
@@ -266,36 +278,26 @@ const isPlainPromise = (value, then) =>
   !$hasOwn(value, "constructor");
 function newPromise() {
   "use shared";
-  return $c_dyn_like(Promise.prototype, NEW_PROMISE);
+  return HAS_OWN_WAITERS ? $c_dyn_promise(Promise.prototype, NEW_PROMISE, true) : plainPromise();
 }
-/** The slots are where steps.h expects them. */
-const NEW_PROMISE = { $$state: PENDING, $$handled: false, $$first: undefined, $$value: undefined };
-if (hasWaiters()) NEW_PROMISE.$$waiter = undefined;
+/** One that no stack trace starts from or passes, since neither an async function nor native code settles it. */
+function plainPromise() {
+  "use shared";
+  return $c_dyn_promise(Promise.prototype, NEW_PROMISE, false);
+}
+/** Its "$$state" and "$$handled" take no slots. See static_tier/promises.h. */
+const NEW_PROMISE = { $$value: undefined };
+if (HAS_LEADS) NEW_PROMISE.$$lead = undefined;
+if (!__inParts && __mentions.entersContext) NEW_PROMISE.$$settledIn = undefined;
+/** Whether there is room for an "$$ownWaiter". */
+const HAS_OWN_WAITERS = hasWaiters() && Object.keys(NEW_PROMISE).length === 1;
+if (hasWaiters() && !HAS_OWN_WAITERS) NEW_PROMISE.$$waiter = undefined;
 function hasWaiters() {
   return __mentions.stack;
 }
 const NEW_GENERATOR = { $$frame: undefined, $$ended: false, $$running: false };
 /** What is made from one of these has its shape, by which generated code knows where the slots are. */
 const MODELS = [NEW_PROMISE, NEW_GENERATOR];
-const noteLateHandler = promise => {};
-/** How many of the first ones stay where they are. */
-const olderRejections = () => 0;
-function subscribe(promise, given) {
-  "use shared";
-  const reaction = inCurrentContext(given);
-  // Only the engine has subscribed so far.
-  if (promise.$$handled === 1 && promise.$$state === REJECTED) engine("handle", promise);
-  if (promise.$$state === REJECTED && !promise.$$handled) noteLateHandler(promise);
-  promise.$$handled = true;
-  if (promise.$$state !== PENDING) {
-    if (promise.$$state === REJECTED)
-      while (rejections.length > olderRejections() && rejections.at(-1).$$handled)
-        takeRejectionContext(rejections.pop());
-    $push(jobs, reaction);
-  } else if (promise.$$first === undefined) promise.$$first = reaction;
-  else addReaction(promise, reaction);
-}
-const addReaction = (promise, reaction) => void $push((promise.$$others ??= []), reaction);
 function resolvePromise(promise, given) {
   "use shared";
   const value = ownPromise(given);
@@ -310,7 +312,7 @@ function resolvePromise(promise, given) {
   if (typeof method !== "function") fulfill(promise, value);
   else if (isPlainPromise(value, method)) {
     if (HAS_LEADS) noteLead(value, promise);
-    $push(jobs, () => subscribe(value, () => follow(promise, value)));
+    $c_dyn_follow_later(value, promise);
   } else
     $push(
       jobs,
@@ -337,69 +339,106 @@ const promiseOf = (C, value) => {
   return (resolve(value), promise);
 };
 const promiseClass = C => ($is(C, "object") ? C : throwTypeError("|this| is not an object"));
+// In parts, the loader and stack traces find the promise among the captures of these functions.
+const resolversOf = (gathering, promise) => ({
+  resolve: (0, value => promise && settleGathering(gathering, undefined, false, value)),
+  reject: (0, reason => promise && settleGathering(gathering, undefined, true, reason)),
+});
 function combine(C, items, kind) {
   "use shared";
   "use visible";
-  const { promise, resolve, reject } = capabilityOf(promiseClass(C));
-  const results = [];
-  let waiting = 1;
-  const arrive = () =>
-    void (--waiting || kind === "race" || (kind === "any" ? reject(new AggregateError(results)) : resolve(results)));
+  const other = ($runtimeOnly(), C === Promise) ? undefined : capabilityOf(promiseClass(C));
+  const promise = other ? other.promise : newPromise();
+  const results = kind === GATHERS_NOTHING ? undefined : [];
+  const context = contextOfJob();
+  const gathering = $c_dyn_gathering(promise, context, results, kind);
+  let resolvers = other;
   try {
     const { resolve: wrap } = C;
     $callable(wrap, "Promise resolve is not a function");
     for (const item of items) {
-      const at = results.length;
-      let isDone = false;
-      const keep = (0, result => void (isDone || ((isDone = true), (results[at] = result), arrive())));
-      $push(results, undefined);
-      waiting++;
+      const at = results ? results.length : 0;
+      if (results) $push(results, undefined);
       const next = ownPromise($call(wrap, C, item));
-      if (__mentions.stack && C === Promise) noteFollower(next, promise);
-      let last;
-      if (kind === "allSettled")
-        last = next.then(
-          // In parts, a stack trace finds the promise among the captures.
-          value => promise && keep({ status: "fulfilled", value }),
-          reason => keep({ status: "rejected", reason }),
-        );
-      else last = next.then(kind === "all" ? keep : resolve, kind === "any" ? keep : reject);
-      if (HAS_LEADS && kind !== "race" && kind !== "any" && isPromise(last)) noteLead(last, promise);
+      if (__mentions.stack && !other) noteFollower(next, promise);
+      const then = next.then;
+      const species = then === PROMISE_THEN && hasSlot(next, "$$state") ? speciesOfPromise(next) : undefined;
+      const leads = HAS_LEADS && kind <= GATHERS_OUTCOMES;
+      // It takes no handlers if the program would not see them.
+      if (species === Promise && !other && contextOfJob() === context) {
+        if (leads) noteLead(next, promise);
+        (noteHandler(next), noteReaction(next, $c_dyn_gather(next, gathering, at)));
+        continue;
+      }
+      if (results) $c_dyn_count_items(gathering, 1);
+      const { resolve, reject } = (resolvers ??= resolversOf(gathering, promise));
+      let isDone = false;
+      const keep =
+        (0,
+        result => {
+          if (isDone || !results || !promise) return;
+          ((isDone = true), (results[at] = result), countArrival(gathering, other, results));
+        });
+      const onValue =
+        kind === GATHERS_OUTCOMES
+          ? value => promise && keep(settledResult(false, value))
+          : kind === GATHERS_VALUES
+            ? keep
+            : resolve;
+      const onError =
+        kind === GATHERS_OUTCOMES
+          ? reason => keep(settledResult(true, reason))
+          : kind === GATHERS_ERRORS
+            ? keep
+            : reject;
+      $callable(then, "then is not a function");
+      const last = species ? addHandlers(next, species, onValue, onError) : $call(then, next, onValue, onError);
+      if (leads && isPromise(last)) noteLead(last, promise);
     }
-    arrive();
+    if (results) countArrival(gathering, other, results);
   } catch (error) {
-    reject(error);
+    settleGathering(gathering, other, true, error);
   }
   return promise;
+}
+function speciesOfPromise({ constructor }) {
+  return constructor === Promise && !speciesChanged ? Promise : speciesOfClass(constructor, Promise);
+}
+function addHandlers(promise, C, onValue, onError) {
+  if (C !== Promise) return addHandlersFor(promise, capabilityOf(C), onValue, onError);
+  const next = plainPromise();
+  if (HAS_LEADS) noteLead(promise, next);
+  const context = contextOfJob();
+  if ($c_dyn_is_rejected(promise)) handleRejection(promise);
+  return (noteReaction(promise, $c_dyn_then(promise, next, onValue, onError, context)), next);
+}
+function addHandlersFor(promise, other, onValue, onError) {
+  "use shared";
+  const next = other.promise;
+  if (HAS_LEADS) noteLead(promise, next);
+  subscribe(promise, () => {
+    try {
+      const f = promise.$$state === FULFILLED ? onValue : onError;
+      $call(other.resolve, undefined, typeof f !== "function" ? settledValue(promise) : f(promise.$$value));
+    } catch (error) {
+      $call(other.reject, undefined, error);
+    }
+    // In parts, the loader finds it among the captures.
+    return next;
+  });
+  return next;
 }
 class Promise {
   constructor(executor) {
     $runtimeOnly();
     if (typeof executor !== "function") throwTypeError("Promise constructor takes a function argument");
-    $c_dyn_stamp(this, NEW_PROMISE);
+    $c_dyn_make_promise(this, NEW_PROMISE);
     execute(this, executor);
   }
   then(onValue, onError) {
     "use shared";
-    if (!isPromise(this) && !hasSlot(this, "$$handled")) return throwTypeError("|this| is not a Promise");
-    const { constructor } = this;
-    const C = constructor === Promise && !speciesChanged ? Promise : speciesOfClass(constructor, Promise);
-    const other = C === Promise ? undefined : capabilityOf(C);
-    const next = other ? other.promise : newPromise();
-    if (HAS_LEADS) noteLead(this, next);
-    subscribe(this, () => {
-      try {
-        const f = this.$$state === FULFILLED ? onValue : onError;
-        const value =
-          typeof f !== "function"
-            ? settledValue(this)
-            : f(this.$$state === FULFILLED ? this.$$value : rejectionOf(this));
-        other ? $call(other.resolve, undefined, value) : resolvePromise(next, value);
-      } catch (error) {
-        other ? $call(other.reject, undefined, error) : rejectPromise(next, error);
-      }
-    });
-    return next;
+    if (!hasSlot(this, "$$state")) return throwTypeError("|this| is not a Promise");
+    return addHandlers(this, speciesOfPromise(this), onValue, onError);
   }
   catch(onError) {
     "use visible";
@@ -452,16 +491,16 @@ class Promise {
     return promiseOf(C, value);
   }
   static all(items) {
-    return combine(this, items, "all");
+    return combine(this, items, GATHERS_VALUES);
   }
   static allSettled(items) {
-    return combine(this, items, "allSettled");
+    return combine(this, items, GATHERS_OUTCOMES);
   }
   static any(items) {
-    return combine(this, items, "any");
+    return combine(this, items, GATHERS_ERRORS);
   }
   static race(items) {
-    return combine(this, items, "race");
+    return combine(this, items, GATHERS_NOTHING);
   }
   // Polyfills look at these and replace them, and only a call should start the engine.
   static allKeyed(promises) {
@@ -471,6 +510,7 @@ class Promise {
     return forward(engine("original", "Promise.allSettledKeyed"), this, promises);
   }
 }
+const PROMISE_THEN = Promise.prototype.then;
 globalThis.queueMicrotask = function queueMicrotask(job) {
   $runtimeOnly();
   typeof job === "function" ? $push(jobs, inCurrentContext(job)) : forward(queueMicrotask, undefined, job);

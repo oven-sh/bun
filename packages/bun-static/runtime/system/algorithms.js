@@ -19,7 +19,7 @@ const ABSENT = -1;
 const optional = read => x => (x === undefined ? ABSENT : read(x));
 const hash = x => entryFor(x, DIGEST)?.name;
 
-/** The members of each, in the order in which Bun reads them. StaticWebCrypto.cpp takes them in that order. */
+/** The members of each, in the order in which Bun reads them. static_tier_webcrypto.rs takes them in that order. */
 const DICTIONARIES = {
   None: {},
   Aead: { additionalData: optional(bytes), iv: bytes, tagLength: optional(octet) },
@@ -45,7 +45,7 @@ const DICTIONARIES = {
   X25519: { public: key },
 };
 
-// For each operation, the algorithms by their dictionaries. This follows normalizeCryptoAlgorithmParameters in SubtleCrypto.cpp.
+// For each operation, the algorithms by their dictionaries. This follows subtle_crypto/normalize.rs.
 
 const operation = algorithms => ({ algorithms, seen: new Map() });
 const AES = "AES-CTR AES-CBC AES-GCM AES-CFB-8 AES-KW";
@@ -87,7 +87,7 @@ function entryFor(algorithm, { algorithms, seen }) {
   }
 }
 
-/** The arguments for C++: the name of the dictionary, that of the algorithm, and three members. */
+/** The arguments for Rust: the name of the dictionary, that of the algorithm, and three members. */
 function parametersOf(algorithm, operation) {
   const entry = entryFor(algorithm, operation);
   if (!entry) return;
@@ -121,7 +121,7 @@ function bitsOfUsages(usages) {
 
 // prettier-ignore
 const JWK_MEMBERS = ["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi", "use", "x", "y"];
-/** As "webKeyOf" takes it in C++. */
+/** As "web_key_of" takes it in Rust. */
 function textOfWebKey(given) {
   if (!$isObject(given) || ArrayBuffer.isView(given) || $prelude.sizeOfBuffer(given) !== undefined) return;
   if ($prelude.isHost(given) && require("node:util/types").isAnyArrayBuffer(given)) return;
@@ -140,7 +140,7 @@ function textOfWebKey(given) {
   }
   return members;
 }
-/** Takes what "membersOf" returns in C++. */
+/** Takes what "give_web_key" gives in Rust. */
 function webKeyOf(members) {
   const key = Object.fromEntries(members.sort(([a], [b]) => (a < b ? -1 : 1)));
   if (Object.hasOwn(key, "key_ops")) key.key_ops = key.key_ops.map(position => USAGES[position]);

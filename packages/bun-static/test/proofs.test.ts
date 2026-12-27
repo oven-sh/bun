@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -31,6 +31,61 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     });
   });
 
+  test("the audit accepts reads whose profile is that of a store that adds a key", async () => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        class Pair { constructor(n) { this.first = n; this.second = [n]; } }
+        const pairs = JSON.parse("[]");
+        for (let n = 0; n < 5000; n++) pairs.push(new Pair(n));
+        let total = 0;
+        for (const pair of pairs) total += pair.first + pair.second[0];
+        console.log(total);`,
+    });
+    const [exe, recording, saved] = ["main", "recording", "saved"].map(name => `${directory}/${name}`);
+    async function check(env: object, ...flags: string[]) {
+      const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed", "--without=inference"];
+      expect(await run(env, ...build, ...flags)).toMatchObject({ exitCode: 0 });
+      expect(await run({}, exe)).toEqual({ stdout: "24995000\n", stderr: "", exitCode: 0 });
+    }
+    await check({}, "--record", recording);
+    await check({}, "--profile", recording, "--save-profile", saved);
+    // The last two of seven facts are the shape and the slot, which has the claims above it.
+    const [ABSENT, truth] = [255, `${Bun.zstdDecompressSync(readFileSync(saved))}`];
+    const lie = truth.replace(/(?<=":\[(?:\w+,){5}[1-9]\d*,)\d+(?=\])/g, slot =>
+      +slot % 1024 < ABSENT ? `${+slot + ABSENT}` : slot,
+    );
+    expect(lie).not.toBe(truth);
+    writeFileSync(saved, Bun.zstdCompressSync(lie));
+    await check({ BUN_STATIC_AUDIT: "1" }, "--profile", saved);
+  });
+
+  test.each([
+    [
+      "a field of a struct that tests have ruled out",
+      "n & 1 ? make([n]) : undefined",
+      "v.missing",
+      "globalThis.x = v.q[0]",
+    ],
+    ["a store to a boolean", "{}", "n > 1", "v.key = {}"],
+  ])("the audit accepts %s", async (_, first, second, use) => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        function make(q) { "use struct Holder { q: any }"; return { q }; }
+        let failures = 0;
+        function f(n) {
+          let v = ${first};
+          try { v = ${second}; } catch {}
+          try { ${use}; } catch { failures++; }
+        }
+        for (let n = 0; n < 14; n++) f(n);
+        console.log(failures);`,
+    });
+    const [exe, env] = [`${directory}/main`, { BUN_STATIC_AUDIT: "1", BUN_STATIC_PLAN_ALL: "1" }];
+    const built = await run(env, bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed");
+    expect(built.stderr).not.toContain("has no proof");
+    expect(await run({}, exe)).toEqual({ stdout: "14\n", stderr: "", exitCode: 0 });
+  });
+
   test("doubts accept an owned argument of a function's tail call of itself", async () => {
     using directory = tempDir("bun-static-proofs", {
       "main.mjs": `
@@ -43,6 +98,19 @@ describe.concurrent.skipIf(!hasTier)("proofs", () => {
     const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed"];
     expect(await run({ BUN_STATIC_DOUBT: "1" }, ...build)).toMatchObject({ exitCode: 0 });
     expect(await run({}, exe)).toEqual({ stdout: "26641\n", stderr: "", exitCode: 0 });
+  });
+
+  test("facts about patterns are checked after their fast paths have ended", async () => {
+    using directory = tempDir("bun-static-proofs", {
+      "main.mjs": `
+        const hide = x => [x, JSON.parse("0")][process.argv.length - 2];
+        try { hide(Object.defineProperty)(Object.getPrototypeOf(hide(/s/)), Symbol.match, { enumerable: true }); } catch {}
+        console.log(new RegExp(/s/).test("s"), /s/.source);`,
+    });
+    const exe = `${directory}/main`;
+    const build = [bunExe(), here("../cli.ts"), exe + ".mjs", "-o", exe, "--sealed", "--without=inference"];
+    expect(await run({ BUN_STATIC_DOUBT: "1" }, ...build)).toMatchObject({ exitCode: 0 });
+    expect(await run({}, exe)).toEqual({ stdout: "true s\n", stderr: "", exitCode: 0 });
   });
 
   test("nothing changes a sealed built-in", async () => {

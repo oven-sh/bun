@@ -34,6 +34,7 @@ const MODES = {
   records: ["--no-bundle", "--sealed", "--without", "inference", "--with", "records"],
   parts: ["--without", "inference"],
   open: ["--without", "closed"],
+  inferred: ["--without", "closed,parts"],
   dynamic: ["--without", "closed,layouts"],
   closed: [],
 };
@@ -53,6 +54,11 @@ const storesWith = (hasEngine: boolean) => (below: Below, mode: string) => ({
   training: [0, 100000, 20, below(2) * below(6)],
   argumentsFor: (scale: number) => [below(1e9), 10000 * scale, (2 << below(4)) * scale],
 });
+const stepsOf = (file: string, steps: number) => (below: Below) => ({
+  source: readFileSync(join(import.meta.dir, file), "utf8"),
+  training: [below(1e6), steps],
+  argumentsFor: (scale: number) => [below(1e6), steps * scale],
+});
 const GENERATORS: Record<string, (below: Below, mode: string) => Program> = {
   stores: storesWith(false),
   engine: storesWith(true),
@@ -71,6 +77,8 @@ const GENERATORS: Record<string, (below: Below, mode: string) => Program> = {
     training: [below(1e6), 30 << below(8)],
     argumentsFor: scale => [below(1e6), 300 * scale],
   }),
+  shortage: stepsOf("gc/shortage.mjs", 10000),
+  trays: stepsOf("gc/trays.mjs", 30000),
   graphs: (below, mode) => ({
     source: graphs.generate(below(1e9), mode !== "closed"),
     training: [0, 1000],
@@ -83,13 +91,13 @@ function padding() {
   const [texts, functions] = [list(170, n => `"${String(n).padEnd(1e5, "x")}"`), list(4300, n => `x => x + ${n}`)];
   return `if (${functions}.some(f => f(1) < 0)) console.log(${texts});\n`;
 }
-const PLANS =
-  `stores profiled, stores closed, waits profiled, stores profiled, stores sealed, stores open, engine profiled, lifetimes profiled, stores large,
+const PLANS = `shortage inferred, trays closed, shortage sealed,
+  stores profiled, stores closed, waits profiled, stores profiled, stores sealed, stores open, engine profiled, lifetimes profiled, stores large,
   stores closed, stores parts, stores profiled, graphs profiled, stores dynamic, lifetimes closed, stores profiled, engine sealed, stores records,
   stores closed, stores profiled, graphs closed, engine open, lifetimes sealed, stores profiled, lifetimes open, texts profiled, texts parts,
-  waits profiled, waits open, waits large, waits sealed, waits parts, waits records, waits guarded`
-    .split(/,\s+/)
-    .filter(plan => RegExp(process.env.PLANS ?? "").test(plan));
+  waits profiled, waits open, waits large, waits sealed, waits parts, waits records, waits guarded, shortage profiled`
+  .split(/,\s+/)
+  .filter(plan => RegExp(process.env.PLANS ?? "").test(plan));
 
 /** As "Count" in inspector.h. */
 const COUNTS = [
@@ -103,6 +111,12 @@ const COUNTS = [
   "evicted texts",
   "complete collections",
   "siftings",
+  "cells of spans",
+  "remnants",
+  "blocks",
+  "trays",
+  "twins",
+  "parked handles",
 ];
 function takeCounts(log: string) {
   const bytes = existsSync(log) ? readFileSync(log) : Buffer.alloc(0);
@@ -189,8 +203,6 @@ async function prepare(n: number) {
 
 const description = await run([process.execPath, "--static-tier", "--describe"], { cwd: "." });
 if (!description.stdout.includes("field inspects")) (cannotCheck("this Bun has no inspector"), finish());
-// Or the ballast would make a program reset its own connections.
-process.env.BUN_STATIC_KEEP_CLIENTS = "1";
 await Promise.all(await startCompilerIn((process.env.BUN_STATIC_COMPILER = directory("compiler"))));
 await inParallel(async n => {
   const start = left();

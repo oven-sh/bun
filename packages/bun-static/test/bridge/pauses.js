@@ -1,4 +1,4 @@
-// Prints how many rounds go by between a young collection and the full one that it brings on.
+// Prints how many collections of the engine alone a cycle through both heaps outlives.
 
 // The text is not known until now, and its comment leaves it to the engine.
 const newClass = new Function(`
@@ -15,15 +15,15 @@ const newClass = new Function(`
 
 const [Cyclic, Plain] = [newClass(), newClass()];
 const addGarbage = new Function("Box", `/* bun:jsc */ for (let i = 0; i < 40; i++) new Box(${process.pid})`);
-let since = Infinity;
-for (; ; since++) {
+let collections = 0;
+for (;;) {
   for (let i = 0; i < 40; i++) {
     const o = {};
     o.box = new Cyclic(o);
   }
   if (Cyclic.gone()) break;
-  if (Plain.gone()) since = 0;
+  if (Plain.gone()) collections++;
   addGarbage(Plain);
   await new Promise(resolve => setImmediate(resolve));
 }
-console.log(JSON.stringify(Math.min(since, 1000)));
+console.log(JSON.stringify(collections));

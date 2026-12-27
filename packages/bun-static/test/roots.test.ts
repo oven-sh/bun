@@ -65,6 +65,18 @@ const amongObjects = (value: (address: number) => string) =>
        if (typeof x === "object") (x.note = note.note), (all[n] = note), note.note.length > 9 && console.log(x.note);
      }`,
   );
+/** The variables are local, so the collector may find their storage without its owner. The addresses are those above. */
+const inFrame = (declarations: string, withAddress: string, use: string) =>
+  program(
+    `let sum = 0;
+     const result = () => sum;`,
+    `${declarations}
+     for (let n = 0; n < 2400; n++) {
+       const address = ${RUNTIME.HEAP} + n * 31 * 8192, number = 2 + address * 2 ** -51;
+       ${withAddress}
+     }
+     for (let n = 0; n < 2400; n++) sum += pass(queue, 1000) + ${use};`,
+  );
 
 const MODES = { closed: [], open: ["--without=closed"], parts: ["--without=inference"] };
 const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string][] = [
@@ -153,6 +165,63 @@ const CASES: [name: string, modes: (keyof typeof MODES)[], source: () => string]
          // Only now do the caches get cards, from their neighbors.
          const other = Object.create({ name: 1 });
          for (const read of readers) for (let round = 0; round < 500; round++) sum += read(other, other);`,
+      ),
+  ],
+  [
+    "the characters of short strings",
+    ["closed", "open"],
+    () =>
+      inFrame(
+        "const texts = [];",
+        "texts.push(String.fromCharCode(0, (address >> 8) & 255, (address >> 16) & 255, address >> 24).repeat(3));",
+        "texts[n].charCodeAt(n & 7)",
+      ),
+  ],
+  ["an array of numbers", ["closed", "open"], () => inFrame("const all = [];", "all.push(number);", "all[n]")],
+  [
+    "short typed arrays",
+    ["open"],
+    () =>
+      inFrame(
+        "const even = new Uint32Array(1200), odd = new Uint32Array(1200);",
+        "n & 1 ? (odd[n >> 1] = address) : (even[n >> 1] = address);",
+        "(even[n >> 1] >> 20) + (odd[n >> 1] >> 20)",
+      ),
+  ],
+  [
+    "numbers among strings",
+    ["open"],
+    () => inFrame("const all = [];", `all.push(number, "s" + n);`, "String(all[n]).length"),
+  ],
+  [
+    "numbers in the rows of an array",
+    ["closed", "open"],
+    () => inFrame("const rows = [];", `rows.push({ name: "s" + n, number });`, "rows[n].name.length + rows[n].number"),
+  ],
+  ["numbers in a dictionary", ["closed"], () => inFrame("const all = {};", `all["s" + n] = number;`, `all["s" + n]`)],
+  [
+    "the spare room of an array that has grown",
+    ["open"],
+    () =>
+      inFrame(
+        "const names = []; litter(queue), (sum += pass(queue, 1000)), litter(queue);",
+        `names.push("s" + n, "t" + n);`,
+        "names[n].length",
+      ),
+  ],
+  [
+    "what the allocator has left where a later frame has a hole",
+    ["closed", "open"],
+    () =>
+      program(
+        `let sum = 0;
+         const result = () => sum;
+         const first = () => ({ id: 0, name: "", next: null });`,
+        `let head = first(), tail = head;
+         for (let id = 0; id < 20_000_000; id++) {
+           tail = tail.next = { id, name: "n" + (id & 1023), next: null };
+           if (id >= 30_000) (sum += head.name.length + (head.id & 1)), (head = head.next);
+         }`,
       ),
   ],
 ];

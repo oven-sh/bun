@@ -851,12 +851,16 @@ fn poll_and_drain_timers(
     // ── addons' uv_check_t (libuv runs them right after its poll) ────────
     state.uv_loop.after_poll(vm);
     if runs_static_program() {
-        timer::Bun__StaticTier__afterPoll();
+        return drain_timers_of_static_program(vm, state);
     }
-    state.timer.drain_timers(vm);
-    if runs_static_program() {
-        timer::Bun__StaticTier__afterTimers();
-    }
+    state.timer.drain_timers::<false>(vm);
+}
+
+#[inline(never)]
+fn drain_timers_of_static_program(vm: &VirtualMachine, state: &RuntimeState) {
+    timer::Bun__StaticTier__afterPoll();
+    state.timer.drain_timers::<true>(vm);
+    timer::Bun__StaticTier__afterTimers();
 }
 
 #[unsafe(no_mangle)]

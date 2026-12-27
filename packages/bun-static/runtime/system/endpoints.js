@@ -188,18 +188,19 @@ class TCPSocket {
       ($prelude.runJobs(), this.#update());
     }
     let isAtEnd = false;
-    while (this.#fd >= 0 && !this.#hasEnded && (hasFailed || (events !== WRITABLE && !this.#isPaused))) {
-      const bytes = $sys.readSome(this.#fd);
+    const reads = () => hasFailed || (events !== WRITABLE && !this.#isPaused);
+    for (let count = 0; this.#fd >= 0 && !this.#hasEnded && reads(); count++) {
+      const bytes = this.#watch.read(false);
       if (bytes === EAGAIN) break;
       if (typeof bytes === "number") return this.#finish(bytes);
       if ((isAtEnd = bytes.length === 0)) break;
-      const type = this.#config.handlers.binaryType;
+      const [type, readsAgain] = [this.#config.handlers.binaryType, this.#watch.readsAgain(bytes.length, count)];
       this.#call(
         "data",
         this,
         type === "buffer" ? bytes : type === "uint8array" ? new Uint8Array(bytes) : new Uint8Array(bytes).buffer,
       );
-      if (!hasFailed && !hasHungUp) return;
+      if (!hasFailed && !hasHungUp && !readsAgain) return;
       $prelude.runJobs();
     }
     if (this.#fd < 0) return;
@@ -219,7 +220,6 @@ class TCPSocket {
     staysOpen || this.#tail ? this.#update() : this.#close();
   }
   #onTimeout() {
-    if ($sys.wasKeptWaiting(this.#fd, this.#timeout * 1000)) return this.#startTimer();
     const wasSending = this.#tail;
     this.#call("timeout", this);
     if (wasSending && this.#tail) this.#reset(ETIMEDOUT, "write");
@@ -477,7 +477,7 @@ class TCPSocket {
     return this.#fd < 0 ? undefined : this.#config.acceptor?.listener;
   }
   get fd() {
-    return $sys.disownClient(this.#fd);
+    return this.#fd;
   }
   get readyState() {
     return this.#fd < 0 ? -1 : 1;
@@ -615,7 +615,9 @@ $provide("Bun.connect", function connect(options) {
   const fail = errno => failToConnect(socket, settlers, failure("Failed to connect", errno, "connect"));
   const succeed = ({ watch, fd }) => (watch.want(0), settlers.resolve(socket), open(socket, fd, 0));
   if (unix || $sys.dnsFamily(hostname)) {
-    const fd = $sys.socketConnect(unix ?? hostname, port ?? -1);
+    let fd;
+    do fd = $sys.socketConnect(unix ?? hostname, port ?? -1);
+    while ($prelude.mayOpenAgain(fd));
     const channel =
       fd >= 0 && new (require("./channels").Channel)(fd, { onOpen: () => succeed(channel), onClose: fail }, true);
     if (!channel) fail(unix && !require("node:fs").existsSync(unix) ? ENOENT : fd === ENAMETOOLONG ? EINVAL : fd);

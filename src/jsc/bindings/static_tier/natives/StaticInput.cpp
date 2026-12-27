@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -47,9 +48,8 @@ static int queuedInput(int fd)
     return ioctl(fd, FIONREAD, &count) ? -errno : count;
 }
 // Only a file has a position.
-static int64_t readInput(int fd, Bytes room, size_t most, double position, bool isSocket)
+static int64_t readInto(int fd, Bytes room, double position, bool isSocket)
 {
-    room = room.first(std::min(most, room.size()));
     if (position >= 0)
         return checked([&] { return pread(fd, room.data(), room.size(), position); });
     if (isSocket)
@@ -59,6 +59,34 @@ static int64_t readInput(int fd, Bytes room, size_t most, double position, bool 
     int64_t count = checked([&] { return syscall(SYS_preadv2, fd, &whole, 1, -1l, -1l, RWF_NOWAIT); });
     if (count == -ENOTSUP || count == -ENOSYS || count == -EPERM || count == -EACCES || count == -EINVAL)
         return checked([&] { return read(fd, room.data(), room.size()); });
+    return count;
+}
+
+// For reads that are short, or whose size is not known. Most of it is seldom touched. In the heap, all of it would count as live.
+constexpr size_t spareSize = 256 << 10, usualPipe = 64 << 10;
+static uint8_t* spare;
+static size_t untakenSize;
+Bytes untaken() { return { spare, untakenSize }; }
+void dropUntaken()
+{
+    if (std::exchange(untakenSize, 0) > usualPipe)
+        madvise(spare, spareSize, MADV_DONTNEED);
+}
+// Without room, "takeInput" has to fetch the bytes.
+static int64_t readInput(int fd, Bytes room, size_t most, double position, bool isSocket)
+{
+    if (!room.empty())
+        return readInto(fd, room.first(std::min(most, room.size())), position, isSocket);
+    if (!spare) {
+        void* pages = mmap(nullptr, spareSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (pages == MAP_FAILED)
+            return -errno;
+        // It might be joined to a neighbor.
+        madvise(pages, spareSize, MADV_NOHUGEPAGE);
+        spare = static_cast<uint8_t*>(pages);
+    }
+    int64_t count = readInto(fd, { spare, std::min(most, spareSize) }, position, isSocket);
+    untakenSize = std::max<int64_t>(count, 0);
     return count;
 }
 

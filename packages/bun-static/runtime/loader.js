@@ -727,6 +727,11 @@ function __namespace(members) {
     return Object.seal(Object.defineProperty(members, Symbol.toStringTag, { value: "Module", writable: true }));
   return Object.freeze(Object.defineProperty(members, Symbol.toStringTag, { value: "Module" }));
 }
+/** See src/namespaces.ts. A statement of its own would keep all that follows from being prebuilt. */
+function __withRules(rules, namespace) {
+  __later.markNamespace?.(namespace, rules);
+  return namespace;
+}
 /** For a built-in module that may have more members than the build knows of. */
 function __grownNamespace(known, module) {
   const added = Object.create(null);
@@ -781,26 +786,113 @@ function __exoticParts(members, tag) {
 // CommonJS
 
 var __mainModule;
+/** The program may change that of `process`. */
+var __processMain;
 var __cachedModules = 0;
 var __directoryOf = path => path.slice(0, Math.max(path.lastIndexOf("/"), 0)) || "/";
+function __pathsFor(filename) {
+  const paths = [];
+  for (let path = __directoryOf(filename); path !== "/"; path = __directoryOf(path))
+    if (!path.endsWith("/node_modules")) paths.push(path + "/node_modules");
+  return (paths.push("/node_modules"), paths);
+}
+/** As in Bun, its own keys are only "exports" and "require". A bundle has this class too. */
 var __Module = class Module {
+  #id;
+  #filename;
+  #path;
+  #paths;
+  #loaded;
+  #parent;
+  #children;
   constructor(filename = "", parent = undefined, isLoaded = false) {
+    if (FORWARDS) parent = __parentFor(filename, parent);
     this.exports = {};
-    this.id = parent === null ? "." : filename;
-    this.filename = filename;
-    this.path = __directoryOf(filename);
-    this.loaded = isLoaded;
-    this.parent = parent;
-    this.children = [];
-    this.paths = [];
-    for (let path = this.path; path !== "/"; path = __directoryOf(path))
-      if (!path.endsWith("/node_modules")) this.paths.push(path + "/node_modules");
-    this.paths.push("/node_modules");
+    this.#id = parent === null ? "." : filename;
+    this.#filename = filename;
+    this.#loaded = isLoaded;
+    this.#parent = parent;
     if (COMPUTES) this.require = __loaderOf(this);
-    if (isLoaded && parent === null && filename === MAIN) __mainModule = this;
-    if (isLoaded && parent === null) __cachedModules++;
+    else if (LENDS) this.require = name => __loadFor(name, this);
+    if (isLoaded && parent === null && filename === MAIN) __mainModule = __processMain = this;
+    if (RELATIVES && isLoaded && parent === null) __cachedModules++;
+  }
+  get children() {
+    return #filename in this ? (this.#children ??= []) : undefined;
+  }
+  set children(value) {
+    if (#filename in this) this.#children = value;
+  }
+  get filename() {
+    return #filename in this ? this.#filename : undefined;
+  }
+  set filename(value) {
+    if (#filename in this) ((this.#path = this.path), (this.#filename = `${value}`));
+  }
+  get id() {
+    return #filename in this ? this.#id : undefined;
+  }
+  set id(value) {
+    if (#filename in this) this.#id = `${value}`;
+  }
+  get loaded() {
+    return #filename in this ? this.#loaded : undefined;
+  }
+  set loaded(value) {
+    if (#filename in this) this.#loaded = !!value;
+  }
+  get parent() {
+    return #filename in this ? this.#parent : undefined;
+  }
+  set parent(value) {
+    if (#filename in this) this.#parent = value instanceof Module ? value : this.#id === "." ? null : undefined;
+  }
+  get path() {
+    return #filename in this ? (this.#path ??= __directoryOf(this.#filename)) : undefined;
+  }
+  set path(value) {
+    if (#filename in this) this.#path = `${value}`;
+  }
+  get paths() {
+    return #filename in this ? (this.#paths ??= __pathsFor(this.#filename)) : undefined;
+  }
+  set paths(value) {
+    if (#filename in this) this.#paths = value;
   }
 };
+function __withMain(load) {
+  const isLoader = typeof load === "function" && (load === __module || (!("main" in load) && load.resolve));
+  return isLoader ? { main: __mainModule } : load;
+}
+function __withMainModule(holder) {
+  return holder === globalThis.process ? { mainModule: __processMain } : holder;
+}
+/** For a program that prints a module object, or lists its keys. */
+function __showMembers() {
+  const [copies, Copy] = [new WeakMap(), class Module {}];
+  for (const key of ["filename", "id", "loaded", "path", "paths"])
+    Object.defineProperty(__Module.prototype, key, { enumerable: true });
+  Object.defineProperty(__Module.prototype, Symbol.for("nodejs.util.inspect.custom"), {
+    value() {
+      const { children, filename, id, loaded, parent, path, paths } = this;
+      if (!copies.has(this)) copies.set(this, new Copy());
+      return Object.assign(copies.get(this), this, { children, filename, id, loaded, parent, path, paths });
+    },
+  });
+}
+/** The key of a name in the table that src/modules/relatives.ts writes. */
+function __placeOf(name, parent) {
+  if (typeof name !== "string") return "";
+  const directory = __directoryOf(parent?.filename ?? MAIN);
+  if (name[0] !== "." && name[0] !== "/") return directory + " " + name;
+  const [steps, parts] = [(name[0] === "." ? directory + "/" + name : name).split("/"), []];
+  for (const step of steps) step === ".." ? parts.pop() : step && step !== "." && parts.push(step);
+  return (name[0] === "." ? "./" : "/") + parts.join("/") + (["", ".", ".."].includes(steps.pop()) ? "/" : "");
+}
+function __loadOutside(name, parent) {
+  if (typeof name === "string" && name[0] === ".") throw __notFound(name, parent.filename, false);
+  return import.meta.require(name);
+}
 function __adopt(parent, child) {
   const children = parent?.children;
   if (children && children.indexOf(child) === -1) children.push(child);
@@ -1011,7 +1103,11 @@ function __resolveName(name, from, options) {
 }
 function __loaderOf(module) {
   const load = (name, options = undefined) =>
-    HOOKS ? __Module.prototype.require.call(module, name, options) : __loadName(name, module, options);
+    HOOKS
+      ? __Module.prototype.require.call(module, name, options)
+      : LENDS
+        ? __loadFor(name, module, options)
+        : __loadName(name, module, options);
   load.resolve = (name, options) =>
     HOOKS
       ? __Module._resolveFilename(name, module, false, options ?? {})

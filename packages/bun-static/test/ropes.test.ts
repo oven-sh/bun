@@ -324,3 +324,21 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
   test("the states of a string are not copied", () => agrees(STATES, flags, [{}], "true\n"));
   test("a sum that nothing reads is not copied", () => agrees(LOOPS, flags, [{}], "true\n".repeat(14)));
 });
+
+describe.concurrent.skipIf(!hasTier)("a search goes through the pieces of a rope", () => {
+  for (const [mode, flags] of Object.entries(MODES))
+    test(mode, () =>
+      agrees(
+        `const word = n => Array.from({ length: n }, () => "abaé€"[below(below(9) ? 3 : 5)]).join("");
+        const leaf = () => (below(3) ? word(1 + below(5)) : word(3) + flat("-", 200 + below(9000)) + word(3));
+        const sum = depth => (depth && below(5) ? sum(depth - 1) + sum(depth - 1) : leaf());
+        for (let n = 0; n < 3000; n++) {
+          const s = sum(1 + below(5)), part = flat("-", below(4) ? 0 : below(135)) + word(below(5));
+          const at = below(3) ? below(s.length) : below(2) ? below(9) - 4 : s.length + 4 - below(12);
+          console.log(n & 1 ? s.indexOf(part, at) : s.lastIndexOf(part, at), s.lastIndexOf(part), s.indexOf(part));
+        }`,
+        [...flags, "--check"],
+        ["2", "3"].map(seed => ({ BUN_STATIC_STRESS: seed })),
+      ),
+    );
+});

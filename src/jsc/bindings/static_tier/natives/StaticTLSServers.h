@@ -73,20 +73,31 @@ static unsigned askPresharedKey(SSL* ssl, const char* peerName, char* identity, 
 }
 static constexpr us_ssl_dispatch_t questions { askServerName, askProtocol, selectProtocol, askPresharedKey };
 
+// A server has no second handshake, so it then frees its copy of the context's settings, which is a quarter of its size.
+static bool hasSettings(const SSL* ssl) { return !SSL_is_server(ssl) || SSL_in_init(ssl); }
+static void beginToServe(Session& session)
+{
+    SSL* ssl = us_ssl_new(session.servedContext.get(), false);
+    setSSL(session, ssl);
+    Buffer name = std::exchange(session.sessionIdContext, {});
+    RELEASE_ASSERT(SSL_set_session_id_context(ssl, name.span().data(), name.size()));
+    SSL_set_shed_handshake_config(ssl, true);
+    us_ssl_set_dispatch(ssl, &questions);
+    us_ssl_on_server_name(ssl);
+    if (session.asksProtocol)
+        us_ssl_on_alpn_offer(ssl);
+}
 static uint64_t tlsAccept(uint64_t context, std::string protocols, bool asksProtocol)
 {
     ncrypto::ClearErrorOnReturn clears;
     SSL_CTX* found = contextToServe(context);
     if (!found)
         return 0;
-    SSL* ssl = us_ssl_new(found, false);
-    uint64_t id = addSession(ssl, {}, true);
-    sessionOf(ssl)->protocols = std::move(protocols);
-    us_ssl_set_dispatch(ssl, &questions);
-    us_ssl_on_server_name(ssl);
-    if (asksProtocol)
-        us_ssl_on_alpn_offer(ssl);
-    return id;
+    std::unique_ptr<Session> session(new Session { {}, {}, true });
+    session->servedContext = bssl::UpRef(found), session->protocols = std::move(protocols), session->asksProtocol = asksProtocol;
+    auto name = sessionIdContext(*Handles<Context>::get(context));
+    session->sessionIdContext = copyOf(name.data(), name.size());
+    return Handles<Session>::add(std::move(session));
 }
 // As set_verify_mode of tls_socket_functions.rs.
 static void tlsSetVerification(uint64_t id, bool requests, bool rejects)
@@ -94,7 +105,7 @@ static void tlsSetVerification(uint64_t id, bool requests, bool rejects)
     SSL* ssl = sslOf(id);
     if (ssl && !SSL_is_server(ssl) && rejects && !SSL_is_init_finished(ssl))
         us_ssl_set_inline_reject(ssl);
-    else if (ssl)
+    else if (ssl && hasSettings(ssl))
         us_ssl_set_verify_mode(ssl, SSL_is_server(ssl) && requests, rejects);
 }
 static void tlsSetProtocols(uint64_t id, std::string protocols)
@@ -117,13 +128,20 @@ static bool tlsSetKeyAndCertificate(uint64_t id, uint64_t context)
     if (!ssl || !found || !SSL_is_server(ssl))
         return !ssl;
     auto name = sessionIdContext(*found);
-    return us_ssl_set_key_cert(ssl, found->context.get(), name.data(), name.size());
+    // It keeps the settings, since only they say which certificate it has.
+    if (hasSettings(ssl))
+        return SSL_set_shed_handshake_config(ssl, false), us_ssl_set_key_cert(ssl, found->context.get(), name.data(), name.size());
+    bssl::UniquePtr<SSL> other(us_ssl_new(SSL_get_SSL_CTX(ssl), false));
+    if (!us_ssl_set_key_cert(other.get(), found->context.get(), name.data(), name.size()))
+        return false;
+    sessionOf(ssl)->lateCertificate = bssl::UpRef(us_ssl_get_certificate(other.get()));
+    return true;
 }
 
 static bool tlsUsePresharedKey(uint64_t id, std::string hint)
 {
     SSL* ssl = sslOf(id);
-    if (!ssl)
+    if (!ssl || !hasSettings(ssl))
         return true;
     us_ssl_set_dispatch(ssl, &questions);
     return !hint.contains('\0') && us_ssl_on_psk(ssl, hint.c_str());

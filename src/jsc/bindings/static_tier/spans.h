@@ -3,7 +3,7 @@
 // See "Spans" in DESIGN.md.
 //
 // Those pages have the size of the cells, but nothing "carved" or "used", so whatever visits the cells of a page finds none. "next" is the offset in the span.
-// "free" is at least PAGE, and the rest of it stands for "copied".
+// "free" is at least PAGE.
 
 // A span has from 9 to 15 pages, and 32, 16, 8 or 4 cells.
 INLINE u32 span_shift(u64 size) { return std::bit_width(size - 1) - 4; }
@@ -77,8 +77,8 @@ RARE void purge_spans(u64 pages) {
 INLINE B has_many_free_pages(void) { return page_top > std::max(first_own_page, FIRST_PAGE) + state.used_pages + state.used_pages / 16; }
 static P new_span(u32 size, B zeroed) {
   u32 count = span_pages(size);
-  // Only a large cell can go to the shelf.
-  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3))) return 0;
+  // Only a large cell can go to the shelf. That is not worth half of its pages if the heap can be extended.
+  if (lacks_pages_for(count * PAGE) || (HAS_PARTS && size > MAX_SMALL && !memory_ends_first && !upper_size && is_short_of((last_heap_end() - HEAP) * 2 / 3) && sure_page_limit() == page_limit())) return 0;
   // Purging gives no addresses back.
   if (sparse_spans.free_pages > (i64)page_limit() / 8) return 0;
   // Ordinary cells fit between the remnants, and their survivors keep less.
@@ -98,7 +98,10 @@ OUTLINE P take_from_span(u64 bytes, B zeroed) {
   if (size >= (usual > PAGE ? usual : PAGE / (PAGE / usual))) return 0;
   Spans& s = spans_for(size);
   // The page where a long string starts has its counts.
-  auto renewed = [&](P cell, B is_blank) { return PAGE_OF(cell)->outgrown = 0, PAGE_OF(cell)->free = PAGE, zeroed && !is_blank ? (P)memset(cell, 0, bytes) : cell; };
+  auto renewed = [&](P cell, B is_blank) __attribute__((always_inline)) {
+    if (INSPECTS(THE_REST)) Fast::inspect_span_cell(cell, is_blank);
+    return PAGE_OF(cell)->outgrown = 0, PAGE_OF(cell)->free = PAGE, zeroed && !is_blank ? (P)memset(cell, 0, bytes) : cell;
+  };
   if (s.dropped) return renewed(std::exchange(s.dropped, UNTYPED(P, s.dropped + 8)), false);
   for (;;) {
     if (!s.free) {
@@ -134,8 +137,8 @@ static void close_spans(void) {
   for (Spans& s : spans_by_size) s.start = s.dropped = 0, s.free = s.partial.length = 0;
   sparse_spans.firsts.length = sparse_spans.done = sparse_spans.free_pages = sparse_spans.credit = remnant_pages = 0;
 }
-// Each size keeps some room, so they have to be a good part of the heap. The tools know no spans.
+// Each size keeps some room, so they have to be a good part of the heap. Fences and the census know no spans.
 static void after_sweeping_spans(void) {
-  B are_many = STRESSING ? stress.seed % 2 : medium_pages > (8 << 20) / PAGE + state.used_pages / 8;
-  if (UNLIKELY(are_many) && !is_prebuilding && !has_finished && !FENCING && !program.inspects && !census) uses_spans = true;
+  B are_many = STRESSING ? stress.seed % 2 : medium_pages > (8 << 20) / PAGE + state.used_pages / 8 || INSPECTOR_WANTS(TO_USE_SPANS);
+  if (UNLIKELY(are_many) && !is_prebuilding && !has_finished && !FENCING && !census) uses_spans = true;
 }

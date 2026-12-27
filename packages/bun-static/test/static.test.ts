@@ -533,6 +533,40 @@ suite("tiers", () => {
     expect(await asBun(exe)).toEqual(await asBun(`${exe}.aot`));
   });
 
+  // A trimmable Bun leaves them out of other programs.
+  test.each([
+    "Bun.build({ entrypoints, check: true })",
+    "Bun.build({ entrypoints, compile: { outfile } })",
+    "Bun.build(JSON.parse(json))",
+    "Bun.build({ ...JSON.parse(json) })",
+    '(await import("bun")).build({ entrypoints, dts: true })',
+  ])("the type checker and the compilers are there for %s", async call => {
+    const { exe, stderr } = await byDefault(`const [json, outfile, ...entrypoints] = process.argv.slice(2);
+      console.log((await ${call}).success);`);
+    expect(stderr).toBe("");
+    await Bun.write(`${exe}-entry.ts`, "export const a: number = 1;");
+    const json = JSON.stringify({ entrypoints: [`${exe}-entry.ts`], check: true });
+    expect(await run("env", "-C", String(directory), exe, json, `${exe}-built`, `${exe}-entry.ts`)).toEqual({
+      stdout: "true\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("a program that only bundles, or only speaks of it, has no compilers", async () => {
+    const [other, ...programs] = await Promise.all([
+      byDefault("console.log(await new Bun.Transpiler().transform(process.argv[2]));"),
+      byDefault("console.log((await Bun.build({ entrypoints: process.argv.slice(2), minify: true })).success);"),
+      byDefault(
+        'console.log(await new Bun.Transpiler().transform(process.argv[2]), "use it with Bun.build(options)");',
+      ),
+    ]);
+    for (const { exe, exitCode } of programs) {
+      expect([exitCode, other.exitCode]).toEqual([0, 0]);
+      expect(Bun.file(exe).size).toBeLessThan(Bun.file(other.exe).size + 20e6);
+    }
+  });
+
   const POINT =
     "class P { #z = 1; constructor(x) { this.x = x; } get twice() { return 2 * this.x; } add(k) { return this.x + k + this.#z; } }";
   // The function that has this gets an `aot` rule.

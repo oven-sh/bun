@@ -7,7 +7,8 @@ const { codedError, errnoName, systemError } = require("./errors");
 const [EBADF, EAGAIN, EINVAL] = [-9, -11, -22];
 /** For udpOption. */
 const [BROADCAST, LOOPBACK, TTL, MULTICAST_TTL] = [0, 1, 2, 3];
-const MAX_READS = 64;
+/** The small events of a share in loop.js then make one of Bun. */
+const MAX_READS = 32;
 
 const invalid = message => codedError(TypeError, "ERR_INVALID_ARG_TYPE", message);
 const isPort = port => Number.isInteger(port) && port >= 0 && port <= 65535;
@@ -92,6 +93,7 @@ class UDPSocket {
       this.#call("error", Object.assign($withoutStack(systemError(errno, "recv")), { errqueue: true }));
     for (let n = 0; events !== WRITABLE && n < MAX_READS && this.#fd >= 0; n++, $prelude.runJobs()) {
       const packet = $sys.udpReceive(this.#fd);
+      this.#watch.noteRead(typeof packet !== "number");
       if (packet === EAGAIN) break;
       if (typeof packet === "number") return this.#call("error", $withoutStack(systemError(packet, "recv")));
       this.#deliver(packet);

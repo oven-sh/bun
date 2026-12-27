@@ -50,6 +50,8 @@ function observerClass(key) {
     #real;
     /** For the entries of Node's modules in the library. */
     #ofModules;
+    /** It belongs to the Bun.ModuleGraph that has made it, whoever makes the entries. */
+    #context = $optional("./module-graphs")?.firstContextOf($sys.context());
     constructor(callback) {
       if (typeof callback !== "function") return Reflect.construct($inEngine(key), arguments);
       this.#callback = callback;
@@ -65,7 +67,11 @@ function observerClass(key) {
         $prelude.soon(() => this.#deliver());
     };
     #deliver() {
-      if (this.#entries.length) this.#callback(new EntryList(this.#entries.splice(0)), this);
+      if (!this.#entries.length) return;
+      const graphs = $optional("./module-graphs");
+      if (this.#context && graphs.isDisposed(this.#context)) return this.disconnect();
+      const call = () => this.#callback(new EntryList(this.#entries.splice(0)), this);
+      graphs ? graphs.inGraphOf(this.#context, call) : call();
     }
     #moveToEngine() {
       const real = new ($inEngine(key))(list => this.#callback(list, this));

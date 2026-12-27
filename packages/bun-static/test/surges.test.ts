@@ -1,0 +1,90 @@
+// Much work that becomes ready in one turn of the loop.
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
+
+const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
+
+describe.skipIf(!hasTier || isASAN)("surges", () => {
+  let directory: ReturnType<typeof tempDir>;
+  async function run(cmd: string[], more = {}) {
+    const env = { ...bunEnv, KEYS: JSON.stringify(tls), ...more };
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    return parseInt(stdout);
+  }
+  beforeAll(async () => {
+    directory = tempDir("bun-static-surges", {});
+    const [cli, source] = ["../cli.ts", "scarcity/surges.mjs"].map(name => join(import.meta.dir, name));
+    await run([bunExe(), cli, source, "-o", "surges", "--without", "inference"]);
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  describe.each(["static", "engine"])("in the %s loop", tier => {
+    test.each(["servers", "clients"])("the handshakes of %s take turns", async name => {
+      expect(await run(["./surges", name, tier])).toBeLessThan(50);
+    });
+    test("handshakes keep up with a busy connection when timers are due", async () => {
+      expect(await run(["./surges", "beside", tier])).toBeLessThan(250);
+    }, 60_000);
+    test("connections that leave during their handshakes hold up no other", async () => {
+      expect(await run(["./surges", "leaving", tier])).toBe(100);
+    }, 60_000);
+    test.each(["whole", "chunked", "piped", "stalled", "events"])(
+      "a download counts as a request while it is read: %s",
+      async name => {
+        expect(await run(["./surges", name, tier])).toBe(256);
+      },
+      60_000,
+    );
+    test.each(["unread", "released", "cancelled", "abandoned", "lagging", "wrapped"])(
+      "no request waits for a body that has no reader, or is short: %s",
+      async name => {
+        expect(await run(["./surges", name, tier])).toBe(300);
+      },
+      60_000,
+    );
+    test.each(["sized", "chunked", "short"])(
+      "stalled readers of up to 2 MB leave room for other requests: %s",
+      async kind => {
+        expect(await run(["./surges", "stalling " + kind, tier])).toBeLessThan(10_000);
+      },
+      60_000,
+    );
+    test("stalled readers do not use up the descriptors", async () => {
+      expect(await run(["sh", "-c", 'ulimit -n 600 && exec ./surges "stalling short" ' + tier])).toBeLessThan(10_000);
+    }, 60_000);
+    test("a new request does not pass those that wait", async () => {
+      expect(await run(["./surges", "fair", tier])).toBe(300);
+    }, 60_000);
+    test.each(["files", "zlib", "crypto"])(
+      "the results of %s are not all in the heap at once",
+      async name => {
+        expect(await run(["./surges", name, tier])).toBeLessThan(120);
+      },
+      60_000,
+    );
+  });
+  test("idle clients of TLS keep no room for input", async () => {
+    expect(await run(["./surges", "idle"])).toBeLessThan(22);
+  }, 60_000);
+
+  const little = { BUN_STATIC_MEMORY_MB: "250" };
+  test("the threads of a server do not read more than fits", async () => {
+    expect(await run(["./surges", "ahead"], little)).toBeLessThan(250);
+  }, 60_000);
+  test("a write does not wait for those reads", async () => {
+    expect(await run(["./surges", "overtaking"], little)).toBeLessThan(250);
+  }, 60_000);
+  test.each(["removed", "rewritten"])(
+    "they do not see that their file is %s later",
+    async name => {
+      expect(await run(["./surges", name], little)).toBeGreaterThan(0);
+    },
+    60_000,
+  );
+  test("they go on if the loop waits for a later call", async () => {
+    expect(await run(["./surges", "behind"], little)).toBeGreaterThan(0);
+  }, 60_000);
+});

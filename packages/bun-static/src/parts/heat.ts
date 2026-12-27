@@ -13,6 +13,8 @@ import { heatOf as predictedHeatOf } from "./predict";
 
 /** What a block gets: calls that have leads, plain calls, the fast paths that are short, or all of them. */
 export const GRADE = { idle: 0, cold: 1, hot: 2, busy: 3 };
+/** A file that gets a line for each block: its function, its number, and whether it has fast paths. */
+export const HEAT_LOG = process.env.BUN_STATIC_HEAT_LOG;
 
 /**
  * How many fast paths surely fit in the range of code, at up to 140 bytes each.
@@ -275,5 +277,5 @@ export function heatOf(flow: Flow) {
   const isHot = grades.some(grade => grade >= GRADE.hot) && (!runsOnce || scripts.has(id));
   // Each start runs the top level of every part, but perhaps few of the modules that are wrapped in it.
   const turn = id % 4 === MAIN ? 0 : runsOnce ? 1 : REACHES[predictedOf(id).reach][1];
-  return { grades, hasBargains, isHot, turn };
+  return { grades, hasBargains, isHot, turn, isAllBusy: !limits.busy };
 }

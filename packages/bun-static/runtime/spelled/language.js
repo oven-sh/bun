@@ -35,27 +35,24 @@ implement(RegExp, {
     "use shared";
     if (typeof text !== "string") return throwTypeError("RegExp.escape requires a string");
     needRoomToRead(text);
-    let out = "";
-    for (let at = 0, count = 0; at < text.length;) {
-      if (!(++count & 65535)) needRoomToGrow(4 * out.length);
+    const start = $c_text_begin();
+    let end = start;
+    for (let at = 0; at < text.length;) {
       const [from, code] = [at, text.codePointAt(at) | 0];
       const isPlain = at > 0 && digitValue(code) < 36;
       at = (at + (code > 65535 ? 2 : 1)) | 0;
       while (isPlain && at < text.length && digitValue(text.charCodeAt(at)) < 36) at++;
       const c = at - from > 1 ? text.slice(from, at) : text.charAt(from);
-      if (isPlain) out += c;
-      else if ("^$\\.*+?()[]{}|/".includes(c)) out += `\\${c}`;
-      else if (code > 8 && code < 14) out += `\\${"tnvfr".charAt(code - 9)}`;
-      else if (
-        digitValue(code) < 36 ||
-        ",-=<>#&!%:;@~'`\"".includes(c) ||
-        code >> 11 === 0x1b ||
-        (code < 65536 && isSpace(code))
-      )
-        out += `\\${code < 256 ? "x" : "u"}${code.toString(16)}`;
-      else out += c;
+      if (isPlain || code > 65535) end = $c_text_add(end, c);
+      else if ("^$\\.*+?()[]{}|/".includes(c)) end = $c_text_unit($c_text_unit(end, 92), code);
+      else if (code > 8 && code < 14) end = $c_text_unit($c_text_unit(end, 92), "tnvfr".charCodeAt(code - 9) | 0);
+      else if (digitValue(code) < 36 || ",-=<>#&!%:;@~'`\"".includes(c) || code >> 11 === 0x1b || isSpace(code)) {
+        end = $c_text_unit($c_text_unit(end, 92), code < 256 ? 120 : 117);
+        for (let shift = code < 256 ? 4 : 12; shift >= 0; shift -= 4)
+          end = $c_text_unit(end, "0123456789abcdef".charCodeAt((code >> shift) & 15) | 0);
+      } else end = $c_text_add(end, c);
     }
-    return out;
+    return $c_text_end(start, end) ?? throwTooLong();
   },
 });
 

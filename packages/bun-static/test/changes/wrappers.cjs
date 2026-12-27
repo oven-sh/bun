@@ -60,6 +60,15 @@ process.noDeprecation = true;
 wrap("require('url')", "parse");
 log("parsed", url.parse("/a") instanceof url.Url);
 
+const querystring = require("node:querystring");
+run(`const [o, { prototype }] = [require("querystring"), require("url").Url];
+prototype.text = prototype.format;
+o.original = o.stringify;
+o.stringify = function (x) {
+  return this.original(x) + "!";
+};`);
+log("original beside it", url.parse("/a").text(), querystring.stringify({ a: 1 }), typeof querystring.original);
+
 for (let n = 0; n < 40; n++) globalThis.busy = n;
 const putBack = run(`const d = Object.getOwnPropertyDescriptor(globalThis, "busy");
   Object.defineProperty(globalThis, "busy", { get: () => "getter" });

@@ -846,7 +846,7 @@ impl BlobExt for Blob {
     ) -> JsResult<JSValue> {
         let global_this = cx.global();
         if let Some(cached) = get_cached(this_value) {
-            // The static tier has the stream of `Bun.stdin`, and has left a function that gives it.
+            // The static tier has the stream of this descriptor, and has left a function that gives it.
             if cached.is_callable() {
                 return cached.call(global_this, JSValue::UNDEFINED, &[]);
             }

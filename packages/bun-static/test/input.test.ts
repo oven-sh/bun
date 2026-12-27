@@ -1,8 +1,8 @@
 // Which input a program gets of stdin, which it leaves for others, and when it ends.
 import { dlopen } from "bun:ffi";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { closeSync, constants, openSync, readSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { bunEnv, bunExe, isASAN, libcPathForDlopen, tempDir } from "../../../test/harness";
 import { buildInParts, hasTier, run } from "./comparing";
 
@@ -37,6 +37,7 @@ const kinds = {
 type Kind = keyof typeof kinds;
 const STREAMS: Kind[] = ["pipe", "socket", "terminal"];
 const ALL = Object.keys(kinds) as Kind[];
+const CUT_SHORT = "warn: exiting before the end of stdin, because unref() was called on it\n";
 
 function restOf(fd: number) {
   const room = Buffer.alloc(1000);
@@ -155,6 +156,22 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const readers of ["ref other", "other ref"])
       await expectOutput("pipe", `${readers} wait feed wait end`, /^Uint8Array "line 1\\n"\nother \n$/);
   });
+  test.concurrent.each(["whole", "wholeByPath"])("reading ahead takes nothing from a Blob: %s", async step => {
+    for (const readers of [`ref ${step}`, `${step} ref`, `lock ${step}`])
+      await expectOutput("pipe", `feed ${readers}${" wait feed".repeat(19)} wait end`, /^\w+ "(line \d+\\n){20}"\n$/);
+  });
+  test.concurrent.each(["numbers", "/dev/null"])(
+    "the stream of a file goes on while a Blob reads it: %s",
+    async path => {
+      const stdout = `${statSync(resolve(`${directory}`, path)).size}\n`;
+      for (const step of ["awaitWhole", "awaitWholeByPath"])
+        for (const engine of ["", "engine"]) {
+          const script = `"$0" ${engine} lock release ${step} count < ${path}`;
+          const result = await run(["sh", "-c", script, programOf("steps")], `${directory}`);
+          expect({ script, ...result }).toEqual({ script, stdout, stderr: "", exitCode: 0 });
+        }
+    },
+  );
   test.concurrent("the process waits for the read of a later reader", async () => {
     await expectOutput("pipe", "feed line wait line feedLater", /^line line 1\nline line 2\n$/);
     for (const steps of ["read", "lock cross read", "read cross"])
@@ -164,6 +181,22 @@ describe.skipIf(!hasTier)("stdin", () => {
     for (const kind of ["pipe", "socket"] as const)
       for (const count of ["count", "countOneByOne"])
         await expectOutput(kind, `feedBulk ${count} unrefAtChunk feedAfterChunk`, /^50007\n$/);
+  });
+  test.concurrent("only process.stdin gets Buffers", () =>
+    compare(
+      ["pipe", "socket", "terminal"],
+      "listenKinds wait feed wait feed wait pause wait readKind wait feed wait release resume wait feed wait end",
+      "listenKinds wait feed wait feed pause wait readKind wait end",
+    ),
+  );
+  test.concurrent("process.stdin is made in the asynchronous context of its first use", () =>
+    compare(["pipe", "socket", "terminal"], "listenInContext wait feed wait end"),
+  );
+  test.concurrent("a short read leaves no large buffer in the heap", async () => {
+    for (const kind of STREAMS) {
+      const result = await resultOf([programOf("steps"), "resume", "wait", "weighChunk", "pause"], kind);
+      expect({ kind, ...result }).toMatchObject({ kind, stdout: "0 KB\n", exitCode: 0 });
+    }
   });
   test.concurrent("unref() leaves the rest to others if nothing listens", async () => {
     await compare(
@@ -184,9 +217,71 @@ describe.skipIf(!hasTier)("stdin", () => {
         for (const engine of ["", "engine"]) {
           const script = `(${writer}) 2> /dev/null | timeout 30 "$0" ${engine} count ${unref}`;
           const result = await run(["sh", "-c", script, programOf("steps")], `${directory}`);
-          expect({ script, ...result }).toEqual({ script, stdout: "", stderr: "", exitCode: 0 });
+          // It depends on whether the writer has more by then.
+          const stderr = result.stderr && CUT_SHORT;
+          expect({ script, ...result }).toEqual({ script, stdout: "", stderr, exitCode: 0 });
         }
     }
+  });
+  test.concurrent("it says so if it stops waiting after unref() although there is input", async () => {
+    for (const kind of ["pipe", "socket"] as const) {
+      for (const line of [
+        "feedBulk count feedAtEachChunk unrefAtChunk",
+        "floodAfterBeforeExit count unrefAtChunk feedMuch",
+      ])
+        for (const engine of [[], ["engine"]]) {
+          const steps = [...engine, ...line.split(" ")];
+          const result = await resultOf([programOf("steps"), ...steps], kind);
+          expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr: CUT_SHORT, exitCode: 0 });
+        }
+      for (const last of ["wait", "pause wait feedBulk", "ignore wait feedBulk", "feedBulk exit"])
+        await expectOutput(kind, `count unrefAtChunk feedMuch ${last}`, /^$/);
+      await expectOutput(kind, "count unrefAtChunk feedMuch end wait", /^5000000\n$/);
+    }
+  });
+  test.concurrent.each([
+    ["endBeforeExit", /^$/],
+    ["finishBeforeExit", /^5050000\n$/],
+  ])("it says nothing after unref() if no byte is left in the end: %s", async (step, stdout) => {
+    for (const kind of ["pipe", "socket"] as const) {
+      await expectOutput(kind, `${step} count unrefAtChunk feedMuch`, stdout);
+    }
+  });
+  test.concurrent("input that nobody wants is left for others if the first task ends the program", async () => {
+    for (const kind of STREAMS)
+      for (const line of ["ref unref", "lock release", "awaitEnd resume unref"]) {
+        const steps = ["feed", ...line.split(" "), "task"];
+        const result = await resultOf([programOf("steps"), ...steps], kind);
+        expect({ kind, steps, ...result }).toEqual({
+          kind,
+          steps,
+          stdout: "",
+          stderr: "",
+          exitCode: 0,
+          rest: "line 1\n",
+        });
+      }
+    await compare(["pipe", "socket"], "feed resume unref turn", "feed resume unref timeout");
+    await expectOutput("pipe", "feed listen unref task", /^data "line 1\\n"\n$/);
+  });
+  test.concurrent("it also says so if a backlog follows a short chunk, unless warnings are off", async () => {
+    for (const kind of ["pipe", "socket"] as const)
+      for (const engine of [[], ["engine"]]) {
+        const steps = [...engine, "feed", "count", "unrefAtChunk", "feedBulkAtChunk"];
+        for (const NODE_NO_WARNINGS of ["", "1"]) {
+          const result = await resultOf([programOf("steps"), ...steps], kind, { NODE_NO_WARNINGS });
+          const stderr = NODE_NO_WARNINGS ? "" : CUT_SHORT;
+          expect({ steps, ...result }).toMatchObject({ steps, stdout: "", stderr, exitCode: 0 });
+        }
+      }
+  });
+  test.concurrent("after unref() it neither takes nor mentions how the writer reacts to a short chunk", async () => {
+    await compare(STREAMS, "feed count unrefAtChunk", "feed count unrefAtChunk feedAtChunk");
+    await compare(
+      ["pipe", "socket"],
+      "feed count unrefAtChunk endAtChunk",
+      "feed count unrefAtChunk feedAtChunk endAtChunk",
+    );
   });
   test.concurrent("a stream that is dropped takes no input and keeps no descriptor", () =>
     expectOutput("pipe", "feed drop line", /^true\nline line 1\n$/),

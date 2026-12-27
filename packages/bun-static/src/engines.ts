@@ -17,6 +17,8 @@ export interface Bridge {
   /** AOT only keeps the modules that it sees by name. */
   required: string[];
   hasPlugins: boolean;
+  /** AOT only keeps the type checker and the compilers if it sees `Bun.build` by name. They take over 60 MB. */
+  needsCompilers: boolean;
   /** Those of streams, such as `toArray`. It is 2 if the pipes of a child may need them too. */
   usesOperators: 0 | 1 | 2;
   /** The text of the functions that could not be static. */
@@ -60,20 +62,23 @@ function callOfBridge(
   return `const __givers = ${givers}, __readers = ${readers}, __usesOperators = ${usesOperators};
 const __later = f => f();
 const __module = name => process.getBuiltinModule(name);
-const __running = (() => {
+const __start = () => (() => {
 ${runtime.join("\n")}
 return bridge;
 })()(${roots}, [${units.join(",\n")}], ${open});
+const __running = __start();
 if (__running) await __running;
 export {};
 `;
 }
 
 /** The program for AOT that is only good for this one. */
-export function sourceOfBridge({ roots, required, hasPlugins, usesOperators, units, givers, readers, open }: Bridge) {
+export function sourceOfBridge(bridge: Bridge) {
+  const { roots, required, hasPlugins, needsCompilers, usesOperators, units, givers, readers, open } = bridge;
   const entries = [
     ...roots.map(name => `[${JSON.stringify(name)}, () => ${rootAt(name)}]`),
     ...(hasPlugins ? [`["", () => Bun.plugin]`] : []),
+    ...(needsCompilers ? [`["", () => Bun.build]`] : []),
     ...required.map(name => `["", () => require("${name}")]`),
   ];
   const operations = open && [
@@ -289,7 +294,8 @@ export async function buildEngines(directory: string, compile: (args: string[], 
 export function copyEngine(file: string, script: string, bridge: Bridge) {
   const [list, settings] = [product("engines.json"), settingsOf(bridge)];
   const fits = (name: string, room: string) => /^\w[\w.-]*$/.test(name) && name.length <= room.length;
-  if (!list || bridge.units.length || bridge.hasPlugins || !settings || settings.length > PAGE * PAGES.length) return;
+  if (bridge.units.length || bridge.hasPlugins || bridge.needsCompilers) return;
+  if (!list || !settings || settings.length > PAGE * PAGES.length) return;
   if (!fits(script, STEM) || !fits(basename(file), EXECUTABLE)) return;
   const modules = [...bridge.required, ...(bridge.open?.imported ?? [])];
   const needed = new Set([...bridge.roots, ...modules.map(name => (isBuiltin(name) ? withPrefix(name) : ""))]);

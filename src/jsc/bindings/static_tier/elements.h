@@ -21,7 +21,7 @@ INLINE void with_bits(P view, u64 size, auto action) {
   size == 1 ? action((u8*)data) : size == 2 ? action((u16*)data) : size == 4 ? action((u32*)data) : action((u64*)data);
 }
 // For a copy of bytes while a built-in works. It does not collect.
-INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size); }
+INLINE P alloc_spare(u64 size) { return (goes_outside(size) ? alloc_outside(size, false) : nullptr) ?: alloc(size, OF_NUMBERS); }
 
 // Sorting
 
@@ -115,13 +115,14 @@ static void typed_sort_words(P view, u64 is_signed) {
 static void text_order(P order, P list) {
   struct Item { u64 start; R text; u32 position; } few[32];
   u64 count = i64_min(LEN(order), LEN(list)), wide = 0;
+  B is_tight = is_much(2 * count * sizeof(Item)) && (expect_memory(2 * count * sizeof(Item)), !has_memory_for(2 * count * sizeof(Item)));
   Item *items = count <= std::size(few) ? few : (Item*)alloc(count * sizeof(Item)), *end = items + count;
   for (u32 n = 0; n < count; n++) items[n] = { 0, UNTYPED(R, DATA(list) + 4ul * n), n }, wide |= IS_WIDE(R_P(items[n].text));
   for (Item& item : std::span(items, end))
     if (P s = R_P(item.text); wide) for (u64 n = 0; n < 4; n++) item.start = item.start << 16 | (n < LEN(s) ? str_code(s, n) : 0);
     else item.start = __builtin_bswap64(UNTYPED(u64, CHARS(s))) & (LEN(s) < 8 ? ~(~0ul >> 8 * LEN(s)) : ~0ul);
   auto is_before = [](const Item& a, const Item& b) { return a.start != b.start ? a.start < b.start : (str_compare(R_P(a.text), R_P(b.text)) ?: (i64)a.position - b.position) < 0; };
-  B by_digits = count >= 256 && !lacks_pages_for(count * sizeof(Item));
+  B by_digits = count >= 256 && !is_tight && !lacks_pages_for(count * sizeof(Item));
   if (by_digits) radix_sort(items, count, [](const Item& item) { return item.start; });
   for (Item *from = items, *to; from < end; from = to) {
     to = !by_digits ? end : std::find_if(from, end, [=](const Item& item) { return item.start != from->start; });

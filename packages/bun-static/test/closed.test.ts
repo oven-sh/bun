@@ -130,3 +130,41 @@ describe.concurrent.skipIf(!hasTier)("what the top level adds to a shared protot
     expect(await agrees(body, "", TOP + adds)).toMatchObject({ isClosed: true, exitCode: 0 });
   });
 });
+
+test.concurrent
+  .skipIf(!hasTier)
+  .each(["f.call(self, args[0], args[1])", "f.apply(self, args)", "f.bind(self)(...args)"])(
+  "a built-in method that a computed key has found is kept for %s",
+  async call => {
+    const { isClosed, stdout } = await agrees(
+      `const data = JSON.parse('{ "s": " aß-b ", "n": 12.5, "list": [1, "a", null] }'.slice(n >> 3));
+      const names = {
+        s: "toString valueOf toUpperCase toLowerCase trim trimLeft trimEnd at charAt charCodeAt codePointAt repeat slice substring " +
+          "substr indexOf lastIndexOf includes startsWith endsWith padStart padEnd split replace replaceAll",
+        n: "valueOf toString toFixed toPrecision toExponential",
+        list: "at includes indexOf slice join",
+        date: "getTime valueOf toISOString toUTCString getUTCFullYear getUTCDay getUTCMilliseconds",
+        never: "getTime toISOString toUTCString getUTCMonth",
+      };
+      data.date = new Date(1e12 + n), data.never = new Date(NaN);
+      const invoke = (f, self, args) => { try { return ${call}; } catch (e) { return e.name; } };
+      if (n > 2) return show(invoke(path("list.slice".split("."), data), data.s, []));
+      for (const key in names)
+        for (const name of names[key].split(" "))
+          show(name, [[], [2], [-1], [8, 3], ["a"], ["-", "$&+"], [null, true]].map(args => invoke(path([key, name], data), data[key], args)));`,
+      "",
+      "function path(keys, o) { for (const key of keys) o = o?.[key]; return o; }",
+    );
+    // The method of a string that has the same name does not stand in.
+    expect({ isClosed, stdout }).toEqual({ isClosed: true, stdout: '["TypeError"]\n' });
+  },
+);
+
+test.concurrent.skipIf(!hasTier)(
+  "a built-in method stays a function after a computed key has looked into it",
+  async () => {
+    const body = `const key = text => text.slice(n >> 3), at = (o, k) => o[k];
+    show(at(n > 5 ? { a: 1 } : "".trim, key("name")), typeof at(n > 5 ? { a: 1 } : "text", key("trim")));`;
+    expect((await agrees(body)).isClosed).toBe(true);
+  },
+);

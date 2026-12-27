@@ -135,7 +135,15 @@ static void allocate_from(u32 page) { std::ranges::fill(first_fits, page); }
 static u64 first_own_page, pages_in_gap;
 #define PAGE_OF(p) (&state.pages[(u64)(p) >> PAGE_BITS])
 INLINE B has_objects(const Page& page) { return page.bin - BINS < BINS; }
-INLINE B has_storage(const Page& page) { return page.bin >= 2 * BINS; }
+// The first bin of each. The collector may not see the owner of storage. Then only the page tells it which words cannot be references.
+// Numbers share the pages of text, since each bin that is in use takes a page of the allowance.
+enum StorageKind : u32 { OF_NUMBERS = 0, OF_WORDS = 2 * BINS, OF_VALUES = 3 * BINS };
+// The mover cannot take numbers along, so a few of them would keep all the pages that text has left. Once a size has many of those, they go apart.
+constexpr u32 NUMBERS_APART = 4 * BINS, MAX_MIXED_PAGES = 32;
+// Only in parts, and without those of the build.
+NO_ROOT u32 pages_in_bin[ALL_BINS];
+static_assert(ALL_BINS <= 1 << 8 * sizeof(Page::bin));
+INLINE B has_storage(const Page& page) { return page.bin >= OF_WORDS; }
 #define PAGE_START(n) ((P)((u64)(n) << PAGE_BITS))
 INLINE void leave_gap(void) {
   if (!(pages_in_gap = (state.gap - state.head_start) / PAGE)) return;
@@ -144,6 +152,8 @@ INLINE void leave_gap(void) {
   // See "start_of_trial".
   if (UNLIKELY(page_top > LOWER_PAGES) && !extend_heap(0)) die("out of memory");
 }
+// Of eight pages. After a burst, most of those below the top are free.
+INLINE B are_unused(u64 first) { return !(UNTYPED(u64, page_state + first) & USED * (~0ul / 255)); }
 // For a loop over all pages.
 INLINE u64 past_gap(u64 n) { return n < first_own_page && n * PAGE >= HEAP + program.heap_size ? first_own_page : n; }
 RARE void wake_all_pages(void);
@@ -203,15 +213,34 @@ enum {
   ON_REQUEST = 2048,
   // See tour.h. The first only marks for a while, and the second goes on from those marks.
   IN_SLICE = 4096, TOURED = 8192,
+  // See returns.h. The first takes no detour. The second only collects there if the result is the new cell.
+  // With the third, the operation gets no cell and returns the bin, and the detour takes one in its place.
+  AT_ONCE = 16384, IF_NEW = 32768, BEFORE_CELL = 65536,
+  // See "suspects_build".
+  ON_SUSPICION = 131072,
+  // It is as thorough as ON_REQUEST, but the program only goes on allocating.
+  AMID_WORK = 262144,
 };
+// For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
+NO_ROOT u64 awaited_cell;
 OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
 static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(Address);
 // A collection on request goes on in the engine, which asks for more of them. For so many switches, those skip dead words too.
 // Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
 static u8 careful_switches;
 OUTLINE UNSANITIZED void scrub_stack(void);
+static void sys_wipe(void);
+// While a native calls back, where its frames and those of its callers begin.
+NO_ROOT P frames_of_callers;
 static void collect_all(void) { collect(FULLY | ON_REQUEST); }
 static void settle(void) { collect(FOR_OWNERS); }
+// See joint.h. Without the first two, only young objects are looked at. The last takes all of the engine's objects for alive, and changes none of the bridge's hash tables that the program does.
+enum { OLD_IN_PROGRAM = 1, OLD_IN_ENGINE = 2, SWEEPING = 4, WITHOUT_ENGINE = 8 };
+// On the program's stack it can come wherever "collect" can, and on the engine's wherever a request can. False if either heap could not be collected.
+OUTLINE B collect_jointly(u32 extent, u32 reason);
+// Frees all that neither side can reach.
+INLINE B collect_both(u32 reason = AMID_OBJECT) { return collect_jointly(OLD_IN_PROGRAM | OLD_IN_ENGINE | SWEEPING, reason); }
+INLINE B collect_without_engine(void) { return collect_jointly(OLD_IN_PROGRAM | WITHOUT_ENGINE, AMID_OBJECT); }
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
 static B is_move_overdue, is_shelving_due, is_touring;
@@ -228,19 +257,29 @@ static VectorOf<Address> unique_bodies[2];
 static struct Survivors { u64 bodies, permanent, symbols; } survived_once, survived_twice;
 static Vector cards_of_build;
 INLINE B is_framed(V v) { return v - STACK_BOTTOM < HEAP - STACK_BOTTOM; }
+// Whether this place is in a whole canary on the stack. That never changes, so a cell that half of it spells would stay for good.
+UNSANITIZED INLINE B is_in_canary([[maybe_unused]] P at) {
+#ifdef STACK_CANARY
+  // With no more than 48 bits, it may be an address.
+  if (u64 word = is_framed((V)at) ? UNTYPED(u64, (u64)at & -8) : 0; word >> 48) return word == STACK_CANARY;
+#endif
+  return false;
+}
 // The first frame only links to the engine's stack.
 INLINE B has_own_caller(const u64* fp) { return (u64)fp >= STACK_BOTTOM && (u64)fp < state.stack_top - 16; }
-static u64 collections, finished_tours;
+static u64 collections, full_collections, finished_tours;
 NO_ROOT u64 objects_in_lanes;
 INLINE void make_permanent(P p) { vector_push(permanent_cells, P_R(p)); }
 INLINE i64 most_dirty_bytes(void) { return ((HAS_PARTS ? 16 : 64) << 20) + 2 * headroom; }
 INLINE B has_many_dirty_pages(void) { return dirty_pages > most_dirty_bytes() / PAGE; }
 PROCESS_VARIABLES
-// So many more are about to be filled again, by that time. See "purge_surplus".
-static u64 refilled_pages;
+// See "purge_surplus". Of the pages that it has last given back, how many are still absent, and how many have been filled again by that time.
+static u64 returned_pages, refilled_pages;
 static MonotonicTime refill_deadline;
 KEPT_VARIABLES
-INLINE B is_purge_due(void) { return dirty_pages > most_dirty_bytes() / PAGE + refilled_pages; }
+INLINE u64 dirty_pages_outside(void);
+INLINE u64 all_dirty_pages(void) { return dirty_pages + HAS_PARTS * dirty_pages_outside(); }
+INLINE B is_purge_due(void) { return all_dirty_pages() > most_dirty_bytes() / PAGE + refilled_pages; }
 INLINE void collect_before(u64 bytes) {
   if (bytes > MAX_SMALL) collect_for(bytes);
 }
@@ -274,13 +313,40 @@ RARE void purge(u64 count = dirty_pages) {
   dirty_pages = left;
   if (UNLIKELY(lean.is_on) && !is_collecting) vacate_surplus();
 }
-static void stop_refilling(void) { if (std::exchange(refilled_pages, 0)) purge(); }
+static void purge_all(void);
+static void stop_refilling(void) { if (returned_pages = 0; std::exchange(refilled_pages, 0)) purge_all(); }
+// After so many pages have been freed. Large cells die together, and the next ones would fault all of their pages in again.
+// So as many as have come back at once stay from then on, for as long as the heap keeps coming back for them.
+OUTLINE void purge_surplus(u64 freed) {
+  if (is_prebuilding || has_finished) return is_purge_due() ? purge() : (void)0;
+  // After that, the faults would take under 5% of the time.
+  auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * (returned_pages + refilled_pages); };
+  if (returned_pages + refilled_pages && MonotonicTime::now() > refill_deadline) stop_refilling();
+  if (refilled_pages && all_dirty_pages() < freed + refilled_pages / 2) wait();
+  if (is_purge_due()) returned_pages = all_dirty_pages(), refilled_pages = 0, wait(), purge_all();
+}
+// For an event loop that is about to wait for so many milliseconds. Returns how many it may.
+static f64 until_end_of_refills(f64 wait) {
+  if (LIKELY(!refilled_pages)) return wait;
+  f64 left = (refill_deadline - MonotonicTime::now()).milliseconds();
+  return left < 0 ? (stop_refilling(), wait) : std::min(wait, left + 1);
+}
+INLINE void note_refill(u64 count) {
+  if (UNLIKELY(count = std::min(count, returned_pages))) returned_pages -= count, refilled_pages += count;
+}
+// So many may be resident without a use, rather than be given back and brought in again.
+INLINE u64 tolerated_pages(void) { return (state.used_pages + state.outside_bytes / PAGE) / 32 + (2 << 20) / PAGE; }
 // A large cell that fits no hole takes fresh pages, and so do bytes outside. The holes are given back before that makes a new peak.
-static void limit_peak(void) {
+static void limit_peak(u64 fresh) {
   static u64 peak;
+  // In Bun, it would take what malloc has left over, as from the lists that a parser has outgrown.
+  if (UNLIKELY(fresh > 1) && fresh > tolerated_pages() && program.has_system) {
+    SetForScope keeps(errno, +errno);
+    mi_collect(true);
+  }
   u64 used = state.used_pages + state.outside_bytes / PAGE;
   if (LIKELY(used + dirty_pages <= peak)) return;
-  if (dirty_pages > used / 32 + (2 << 20) / PAGE) purge(), peak += peak / 128;
+  if (dirty_pages > tolerated_pages()) purge(), peak += peak / 128;
   peak = std::max<u64>(peak, used + dirty_pages);
 }
 // The last huge page is half empty on average, which matters in a small heap. So these pages start out as small ones of the system.
@@ -341,6 +407,8 @@ constexpr u64 MIN_MEDIUM = 2049, MAX_MEDIUM = 32 << 10, SPAN_BIN = BINS - 1;
 NO_ROOT B uses_spans;
 INLINE B is_span(const Page& page) { return page.bin == SPAN_BIN; }
 RARE void purge_spans(u64 pages = PAGE_LIMIT);
+// See rooms.h. Those are about to be filled.
+NO_ROOT B has_lent_rooms;
 // Whether much of the last huge page's worth of the heap is in buffers that nothing has been written to. It goes by samples, with a step that no usual size divides.
 RARE UNSANITIZED B has_blank_buffers(void) {
   constexpr u64 samples = 32, step = HUGE_PAGE / samples - 1576;
@@ -348,6 +416,12 @@ RARE UNSANITIZED B has_blank_buffers(void) {
   for (u64 at = page_top * PAGE - step, left = samples; left-- && at / PAGE >= first_own_page; at -= step)
     if (Page& page = *PAGE_OF(at); page_state[at / PAGE] == USED && (page.size ? is_span(page) && page.is_bytes : state.pages[page.head].is_bytes)) blank += !*(u64*)at;
   return blank > samples / 3;
+}
+// Of free pages. The others stay, since cells that do use all of theirs may be coming back for them.
+RARE void purge_range(u64 from, u64 to) {
+  u64 step = i64_max(getpagesize() / PAGE, 1), first = roundUpToMultipleOf(step, from), count = (to & -step) - first;
+  if (int error = errno; madvise(PAGE_START(first), count * PAGE, MADV_DONTNEED)) return (void)(errno = error);
+  dirty_pages -= i64_min(dirty_pages, std::count(page_state + first, page_state + first + count, DIRTY)), memset(page_state + first, CLEAN, count);
 }
 // Of free pages, by samples. Clearing them would then cost more than the few faults of the next buffer.
 OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
@@ -362,9 +436,23 @@ OUTLINE UNSANITIZED B were_hardly_used(u64 from, u64 to) {
 // See pressure.h. It has a look when so many bytes of pages have been taken that were not resident.
 constexpr i64 FIRST_CHECK = 16 << 20;
 NO_ROOT i64 fresh_bytes;
+// While foreign code runs that has no part in this heap: both ends of the frame that has called a native, or AWAITS_ENGINE. Then its malloc may collect. See budget.h.
+NO_ROOT u64 waiting_frame;
+constexpr u64 AWAITS_ENGINE = 1;
+NO_ROOT B is_in_malloc;
+// The frames of a native are not searched. They have no root that its caller lacks, but many sizes that pass for addresses.
+NO_ROOT P end_of_native;
+// Nor are those of the natives that are calling back, in a full collection. Most of their room is holes, with the words of earlier callbacks.
+NO_ROOT struct NativeFrames { P from, to; NativeFrames* outer; }* native_frames;
+// For what foreign code calls to change this heap. All that it makes must have a root at the end. Otherwise it has to clear "waiting_frame" for good.
+struct InHeap {
+  u64 outer = std::exchange(waiting_frame, 0);
+  ~InHeap() { waiting_frame = outer; }
+};
+INLINE void check_in_heap(void) { if (STRESSING && waiting_frame) fprintf(stderr, "a cell is made where malloc may collect\n"), abort(); }
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(void), park_hosts(void), copy_for_good(P to, P from, u64 bytes);
+RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void);
 RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
 RARE u64 lasting_room(u64 length, u64 wide, u64 room);
 // Whether it is worth some time not to have so many bytes twice.
@@ -373,12 +461,25 @@ INLINE B is_much(u64 bytes) { return UNLIKELY(bytes >= (STRESSING ? 40 : 256) <<
 NO_ROOT struct Twins* twins;
 RARE void end_twin(u64 page), free_spent_texts(void);
 // Memory is also taken outside of this heap.
+OUTLINE void shorten_first_credit(void);
 INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
+// Under a limit, there is no telling whether the heap can be extended.
+INLINE u64 sure_page_limit(void) { return lean.is_on ? page_limit() : last_page_limit(); }
+// It only counts on what is behind all that has been in use.
+static void note_room(void) {
+  i64 room = (sure_page_limit() - page_top) * PAGE;
+  state.sure_elements = std::clamp<i64>(room / 64, MAX_SMALL / 8 + 1, 1 << 28);
+}
+// Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
+NO_ROOT B has_little_memory;
+// When its large cell got it. A head has IS_BULK there.
+#define WAS_CLEAN(page) (page).free
 static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
-  if (zeroed && UNLIKELY(refilled_pages) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) stop_refilling();
-  if (i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE; UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
+  if (zeroed && UNLIKELY(refilled_pages || has_little_memory) && to - from >= (256 << 10) / PAGE && to < PAGE_LIMIT && were_hardly_used(from, to)) purge_range(from, to);
+  i64 fresh = std::count(page_state + from, page_state + std::min(to, PAGE_LIMIT), CLEAN) * PAGE;
+  if (note_refill(fresh / PAGE), UNLIKELY((fresh_bytes += fresh) > FIRST_CHECK)) check_memory(fresh);
   // Nothing may purge between this and the loop.
   if (may_be_unmapped(to * PAGE) && !map_pages(from, to + 1)) die("out of memory");
   for (u64 n = from; n < to; n++) {
@@ -387,38 +488,38 @@ static void claim_pages(u64 head, u64 from, u64 to, B zeroed) {
       if (zeroed || is_prebuilding) memset(PAGE_START(n), 0, PAGE);
     }
     if (small_pages.to && n < LOWER_PAGES) blank_pages[n] = page_state[n] == CLEAN && to - from > (zeroed && !has_large_build() ? 1 : 32) && (zeroed || join_delays[n / PER_HUGE_PAGE]);
+    state.pages[n] = Page { .head = head }, WAS_CLEAN(state.pages[n]) = n != head && page_state[n] == CLEAN;
     page_state[n] = USED, page_contents[n] = UNSEARCHED;
-    state.pages[n] = Page { .head = head };
   }
   state.pages[head].count = to - head;
   state.used_pages += to - from, pages_since_rest += to - from;
   if ((until_collection -= (to - from) * PAGE) < 0 && (head != from || to - from > 1) && !is_flattening) end_runs();
-  if (HAS_PARTS && !is_prebuilding) limit_peak();
-  if (to <= page_top) return;
+  if (HAS_PARTS && !is_prebuilding) limit_peak(fresh / PAGE);
+  if (to <= page_top) return note_room();
   if (UNLIKELY(uses_spans)) purge_spans(to - page_top);
   // Zeroed memory often stays untouched, and the next cell would bring in all of its huge page. That matters in a small heap, and in one of such buffers.
   if (u64 last = (to - 1) * PAGE & -HUGE_PAGE; last >= page_top * PAGE)
-    if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
-  for (u64 first = std::max((page_top + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
+    if ((HAS_PARTS && zeroed && last < HEAP + program.heap_size + state.gap + 8 * HUGE_PAGE) || (to - from < PER_HUGE_PAGE && !has_lent_rooms && has_blank_buffers())) madvise((P)last, HUGE_PAGE, MADV_NOHUGEPAGE);
+  for (u64 first = std::max((std::max<u64>(page_top, from) + PER_HUGE_PAGE - 1) & -PER_HUGE_PAGE, small_pages.from); first < std::min(to, small_pages.to); first += PER_HUGE_PAGE)
     reach_huge_page(first, to, zeroed);
   // One call is cheaper than a fault for each. A tiny heap would not use all that it brings in.
   if (u64 batch = (to - 1) & -16; !zeroed && batch >= page_top && batch < small_pages.to && (has_large_build() || batch >= small_pages.from) && (ahead.needed_to = (batch + 16) * PAGE) > ahead.filled_to)
     if (int error = errno; madvise(PAGE_START(batch), 16 * PAGE, POPULATE_WRITE)) errno = error;
-  page_top = to;
+  page_top = to, note_room();
   if (UNLIKELY(ahead.pauses)) ahead.pauses--, usleep(3000);
   if (UNLIKELY(2 * to > FIRST_PAGE + last_heap_end() / PAGE) && !program.lower_room && pages_in_gap && !is_collecting) close_gap();
   if (dirty_pages > state.used_pages / 8 + ((1 << 20) + headroom) / PAGE) purge();
 }
+INLINE u64 search_pages(u64 start, u64 count) {
+  while (start + 8 <= page_top && UNTYPED(u64, page_state + start) == USED * (~0ul / 255)) start += 8;
+  for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
+  return start;
+}
 // The lowest room for so many pages.
 static u64 find_pages(u64 count) {
-  auto search = [](u64 start, u64 count) {
-    while (start + 8 <= page_top && UNTYPED(u64, page_state + start) == USED * (~0ul / 255)) start += 8;
-    for (u64 n = count; n && start < page_top;) page_state[std::min(start + n - 1, PAGE_LIMIT)] == USED ? start += std::exchange(n, count) : n--;
-    return start;
-  };
   u64 least = std::min(count, std::size(first_fits));
-  u64 start = first_fits[least - 1] = search(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
-  return count > least ? search(start, count) : start;
+  u64 start = first_fits[least - 1] = search_pages(std::max({ first_fits[least - 1], first_fits[0], (u32)FIRST_PAGE }), least);
+  return count > least ? search_pages(start, count) : start;
 }
 RARE B finds_no_pages_for(u64 bytes) {
   u64 count = std::max((bytes + PAGE - 1) >> PAGE_BITS, 1ul), start = find_pages(count);
@@ -442,6 +543,16 @@ RARE B makes_room(u64 bytes) {
 }
 // For what can throw instead of ending the program. It may collect. If a small cell does not fit, neither would the error.
 INLINE B has_room(u64 bytes) { return LIKELY(bytes < 1 << 20) || !may_be_unmapped(page_top * PAGE + bytes + ROOM_FOR_ERROR) || makes_room(bytes); }
+// The same for any cell that has pages of its own.
+OUTLINE B has_pages_for(u64 bytes) { return bytes >= 1 << 20 ? has_room(bytes) : bytes <= MAX_SMALL || !(is_short_of(2 << 20) || lacks_pages_for(bytes)) || makes_room(bytes); }
+// Once those have said no: whether "claim_pages" would get them anyway, out of what the heap leaves to the rest of the process.
+RARE B maps_pages_if_needed(u64 count) {
+  u64 start = find_pages(count);
+  return map_pages(start, start + count + 1);
+}
+INLINE B fits_if_needed(u64 bytes) { return maps_pages_if_needed((bytes + ROOM_FOR_ERROR) / PAGE); }
+// Whether that would not even leave "margin" bytes, for the tables to grow. It maps nothing.
+RARE B is_beyond_limit(u64 bytes, u64 margin);
 RARE B makes_room_beside_heap(u64 bytes);
 RARE B provide_shapes(u64 end) {
   SetForScope keeps(errno, +errno);
@@ -449,7 +560,9 @@ RARE B provide_shapes(u64 end) {
 }
 // What may yet grow in place does not start an upper heap. Without a limit on the process, a lower heap just tries.
 RARE B exceeds_limit(u64 elements) { return (last_heap_end() < HEAP_END || upper_size || (lean.is_on && cannot_get_pages_for(8 * elements))) && !has_room(8 * elements); }
-// Under a limit: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
+// Whether a cell of so many bytes may have to do with less.
+INLINE B is_near_end(u64 bytes) { return lean.is_on || (bytes >= 8 * state.sure_elements && cannot_get_pages_for(bytes)); }
+// Then: how much of the "wanted" spare room a new cell of so many bytes can have. It does not collect.
 RARE u64 affordable_room(u64 bytes, u64 wanted) {
   while (wanted > bytes / 32 && lacks_pages_for(bytes + wanted + wanted / 4)) wanted /= 2;
   return wanted;
@@ -460,10 +573,31 @@ static B is_nearly_full(void) {
   auto is_short = [] { return lacks_pages_for(is_short_of(spare) ? spare : spare / 8); };
   return is_short() && (collect(AMID_OBJECT), is_short()) && (collect(AMID_OBJECT | FULLY), is_short()) && (evict_strings(), is_short()) && !extend_heap(2 * spare);
 }
+// Two small integers on the stack read as an address near a multiple of 4 GB, and may be there for good. A long list there would keep all that it holds.
+// If these pages include some of those, it returns the first one behind them. Going there must not waste too many addresses.
+INLINE u64 past_pairs(u64 from, u64 to) {
+  u64 round = (to + 7) * PAGE & -UPPER, behind = (round + (1 << 20)) / PAGE;
+  return UNLIKELY(round > UPPER) && from < behind && to - from > 16 && from * PAGE + (512 << 20) > round ? behind : 0;
+}
+RARE u64 avoid_pairs(u64 start, u64 count) {
+  u64 other = search_pages(past_pairs(start, start + count), count), end = other + count + 1;
+  if (end > page_top && may_be_unmapped(end * PAGE)) extend_heap((end - page_top) * PAGE);
+  return may_be_unmapped(end * PAGE) ? start : other;
+}
+// Likewise, a sign bit with a few flags reads as an address near 2 GB. The heap may start there by chance, so going there takes no room that is certain.
+RARE u64 avoid_sign(u64 start, u64 count) {
+  // On ARM64, the collector's own table of eight bits gets into frames, and half of that is 0x80402010.
+  constexpr u64 SIGN = (1ul << 31) / PAGE, BEHIND = SIGN + ((JSC::isX86_64() ? 1 : 5) << 20) / PAGE;
+  if (start >= BEHIND || start + count < SIGN || lean.is_on || is_prebuilding) return start;
+  u64 other = search_pages(BEHIND, count), end = other + count + 1;
+  return end >= LOWER_PAGES || may_be_unmapped(end * PAGE) ? start : other;
+}
 OUTLINE P take_pages(u64 bytes, B zeroed) {
   if (UNLIKELY(lacks_pages_for(bytes)) || (STRESSING && stress.seed && !stress.below(4)) || INSPECTOR_WANTS(TO_EVICT)) evict_strings();
   if (UNLIKELY(lacks_pages_for(bytes))) extend_heap(bytes);
   u64 count = (bytes + PAGE - 1) >> PAGE_BITS, start = find_pages(count);
+  if (past_pairs(start, start + count)) start = avoid_pairs(start, count);
+  else if (UNLIKELY(bytes >= 16 << 20)) start = avoid_sign(start, count);
   claim_pages(start, start, start + count, zeroed);
   return PAGE_START(start);
 }
@@ -475,6 +609,8 @@ static void advise_size(u64 start, u64 bytes, int advice) {
 // A bulky cell, like the body of a request, is mostly dead when the next one is made, and seldom sooner. So these have a budget of their own,
 // and only count as live once they are old. In bytes: the new ones, and those that have been marked once.
 static i64 young_bulk, marked_bulk;
+// The bytes of the other large cells that have been made since the last joint collection.
+NO_ROOT i64 large_since_joint;
 // By so much, the next one may exceed the budget.
 static i64 extra_bulk;
 #define IS_BULK(head) (head).free
@@ -484,9 +620,11 @@ static B has_leisure;
 static i64 haste;
 // Each collection goes through all pages, also if a few long strings have had most of them.
 static i64 least_allowance;
+// How many bytes of garbage the process has room for beside its code, or 0 if that is not known to be short. See ration.h.
+NO_ROOT i64 ration;
+INLINE i64 rationed(i64 bytes) { return UNLIKELY(ration) ? i64_min(bytes, ration / 2) : bytes; }
+INLINE void watch_paging(void);
 INLINE i64 bulk_budget(void) { return i64_max(((512 << 10) + (headroom + haste) / 8) >> has_leisure, least_allowance); }
-// Whether the process could not take another 256 MB. What only pays in a large heap then starts sooner.
-NO_ROOT B has_little_memory;
 // Whether the memory will run out before what is mapped of the heap does.
 NO_ROOT B memory_ends_first;
 OUTLINE P take_from_span(u64 bytes, B zeroed = false), alloc_in_span(u64 bytes);
@@ -498,7 +636,7 @@ static P take_large_cell(u64 bytes, B zeroed);
 INLINE B count_large_cell(i64 size) {
   B is_bulk = is_bulky(size) && young_bulk <= bulk_budget() + std::exchange(extra_bulk, 0);
   if (state.allocated += size; is_bulk) young_bulk += size, until_collection += size;
-  else largest_allocation = i64_max(largest_allocation, size);
+  else largest_allocation = i64_max(largest_allocation, size), large_since_joint += size;
   return is_bulk;
 }
 OUTLINE P alloc_pages(u64 bytes, B zeroed) {
@@ -520,7 +658,7 @@ OUTLINE void free_pages(u64 start, u64 count) {
   if (STRESSING) return close_pages(start, count);
   memset(page_state + start, DIRTY, count);
   if (!is_collecting) for (u32 n = 0; n < std::size(first_fits); n++) first_fits[n] = std::min(first_fits[n], std::max<u32>(start - n, first_own_page));
-  if (dirty_pages += count; !is_collecting && is_purge_due()) purge();
+  if (dirty_pages += count; !is_collecting && all_dirty_pages() > most_dirty_bytes() / PAGE) purge_surplus(count);
 }
 
 // Cells. Sizes go in steps of 4 up to 64, then in four steps per doubling.
@@ -559,14 +697,19 @@ INLINE P take_cell(u32 bin) {
 }
 // For generated code, which only takes the first cell of a run by itself.
 OUTLINE P refill(u32 bin) {
-  if (!has_cell(bin)) next_run(bin, AMID_OBJECT);
+  if (!has_cell(bin) && (next_run(bin, AMID_OBJECT | BEFORE_CELL), UNLIKELY(!has_cell(bin)))) return (P)(u64)bin;
   Run& run = state.runs[bin];
   u64 skipped = __builtin_ctzl(run.free), cell = run.first + skipped * run.size;
   return run.free = run.free >> skipped >> 1, run.first = cell + run.size, R_P(cell);
 }
+INLINE u32 bin_of_numbers(u32 bin) {
+  if (HAS_PARTS && (pages_in_bin[bin] > MAX_MIXED_PAGES || ((STRESSING || program.inspects) && collections % 2)) && !is_prebuilding) return NUMBERS_APART + bin;
+  // They must not pass for a view, nor for a string at the end of the build.
+  return UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS + bin : bin;
+}
 // This never collects.
-INLINE P take_storage(u32 bin) {
-  bin += HAS_PARTS * 2 * BINS;
+INLINE P take_storage(u32 bin, StorageKind kind = OF_WORDS) {
+  bin = kind == OF_NUMBERS ? bin_of_numbers(bin) : kind + bin;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
   return take_from_run(bin);
@@ -593,7 +736,13 @@ static u32 move_fence(P cell);
 INLINE u32 room_of_cell(P cell) { return FENCING ? move_fence(cell) : PAGE_OF(cell)->size; }
 INLINE u64 with_fence(u64 size) { return !FENCING ? size : size <= MAX_SMALL ? std::min(size + FENCE, MAX_SMALL) : size + FENCE; }
 INLINE P fenced(P cell, u64 asked, u64 used = 0) { return FENCING ? fence_cell(cell, used, asked) : cell; }
-INLINE P alloc(u64 size) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size))) : alloc_pages(with_fence(size), false), size); }
+INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false) {
+  P p = alloc_pages(size, zeroed);
+  if (kind == OF_NUMBERS) PAGE_OF(p)->has_only_numbers = true;
+  if (kind == OF_VALUES) PAGE_OF(p)->bin = OF_VALUES;
+  return p;
+}
+INLINE P alloc(u64 size, StorageKind kind = OF_WORDS) { return fenced(LIKELY(size <= MAX_SMALL) ? take_storage(bin_of(with_fence(size)), kind) : alloc_long_storage(with_fence(size), kind), size); }
 OUTLINE P alloc_long_text(u64 size, B is_string) {
   P p = (collect_before(size), alloc_pages(size, false));
   return PAGE_OF(p)->has_only_numbers = true, PAGE_OF(p)->is_string = is_string, PAGE_OF(p)->is_bytes = !is_string, p;
@@ -602,11 +751,16 @@ INLINE P alloc_text(u64 size, B is_string = true) { return fenced(LIKELY(size <=
 // The same for a cell that need not start a page, however long it is.
 OUTLINE P alloc_medium_text(u64 size, B is_string) { return (suits_span(size) ? alloc_in_span(size) : 0) ?: alloc_text(size, is_string); }
 INLINE P alloc_packed_text(u64 size, B is_string = true) { return LIKELY(size < MIN_MEDIUM) ? alloc_text(size, is_string) : alloc_medium_text(size, is_string); }
+// For large storage in which numbers may lie between the references: the elements of an array with that tag, or a Table if it is 0.
+INLINE void note_rows(P p, u32 tag) { PAGE_OF(p)->bin = OF_WORDS, PAGE_OF(p)[1].tag = tag; }
 static B has_only_numbers(P array);
+INLINE StorageKind kind_of_elements(P list);
 INLINE P alloc_elements(P array, u64 size, B is_typed, B zeroed = false) {
   if (P p = is_typed && suits_span(size) ? take_from_span(size, zeroed) : 0) return p;
-  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size), 0, size) : alloc(size);
-  P p = fenced(alloc_pages(with_fence(size), zeroed), size, is_typed * size);
+  StorageKind kind = is_typed ? OF_NUMBERS : kind_of_elements(array);
+  if (size <= MAX_SMALL) return zeroed ? (P)memset(alloc(size, kind), 0, size) : alloc(size, kind);
+  P p = fenced(alloc_long_storage(with_fence(size), kind, zeroed), size, is_typed * size);
+  if (kind == OF_WORDS) note_rows(p, TAG(array));
   return PAGE_OF(p)->has_only_numbers = has_only_numbers(array), PAGE_OF(p)->is_bytes = is_typed, p;
 }
 INLINE void unfence(P p) {
@@ -617,6 +771,7 @@ static B grow_in_place(P p, u64 bytes) {
   Page* page = PAGE_OF(p);
   if (page->size || page->head < first_own_page) return false;
   u64 from = page->head + page->count, to = page->head + (bytes >> PAGE_BITS);
+  if (past_pairs(page->head, to) && !past_pairs(page->head, from)) return false;
   for (u64 n = from; n < to; n++)
     if (n >= PAGE_LIMIT || page_state[n] == USED) return false;
   if ((FENCING && to <= from) || (may_be_unmapped(to * PAGE) && !(could_map_pages(from, to + 1) && map_pages(from, to + 1)))) return false;
@@ -625,6 +780,7 @@ static B grow_in_place(P p, u64 bytes) {
 }
 
 #include "outside.h"
+#include "handover.h"
 
 // Where an object of an inferred class has references. A step is an offset, and the bits to leave out of the 64 there.
 struct Outline {
@@ -634,7 +790,9 @@ struct Outline {
   u16 fields, element_steps;
   // These are 0 in a class without elements or without that side table.
   u16 element_size, tables[2];
-  B has_storage, is_typed;
+  B has_storage, is_typed : 1;
+  // Of the elements. Even without steps, they may refer to the image.
+  B are_numbers : 1, are_values : 1;
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 
@@ -719,11 +877,13 @@ static_assert(MAX_LENGTH < IMAGE);
 constexpr u64 MAX_BUFFER = UINT32_MAX;
 #define HOLE 4
 static u64 skipped_elements;
+// The engine also takes an array for sparse if no more than one in so many elements is there.
+constexpr u64 SPARSE_COST = 8;
 // Whether an array should rather be sparse, if it has `count` elements behind the `dense` ones. A length that was asked for may be far larger.
 INLINE B is_far(u64 length, u64 dense, u64 count) {
   // A few tables with wide gaps are faster dense, but thousands would fill the heap.
   u64 near = skipped_elements < (CHECKING ? 1 << 18 : 1 << 21) ? 1 << 17 : MIN_FAR;
-  return length > MAX_LENGTH || (length > near + 1 && length > dense + 256 + (length > MAX_PADDED / 4 ? 4 : 32) * count);
+  return length > MAX_LENGTH || (length > near + 1 && length > dense + 256 + (length > MAX_PADDED / 4 ? 4 : HAS_PARTS ? SPARSE_COST : 32) * count);
 }
 INLINE B is_far_index(u64 index, u64 dense) {
   if (index > dense + MIN_FAR && index <= 1 << 17) skipped_elements += index - dense;
@@ -776,6 +936,11 @@ RARE B is_far_long_length(P a, u64 length) {
   if (length <= MAX_PADDED / 4 && state.used_pages * PAGE + room_before_padding < 1536 << 20 && !lacks_pages_for(16 * length) && has_memory_to_pad(length)) return false;
   return postponed_lengths[postponements++ % std::size(postponed_lengths)] = length, true;
 }
+// Whether a sparse array with so many entries has room for the next ones, and for being dense if it is about to be. It may collect.
+RARE B has_room_while_far(u64 length, u64 dense, u64 count, u64 size) {
+  return has_room(64 * count + (is_far(length, dense, count + 1024) ? 0 : size * length));
+}
+INLINE B takes_far_element(u64 length, u64 dense, u64 count, u64 size) { return LIKELY(count % 1024 || !count) || has_room_while_far(length, dense, count, size); }
 // As is_far, for one that is sparse. A length that was meant as room shows by being used.
 static B stays_far(u64 length, u64 dense, u64 count) {
   if (!is_far(length, dense, count)) return false;
@@ -862,53 +1027,67 @@ RARE u64 array_stretch(P a, u64 least, u64 most) {
 }
 // The bytes to move to, or 0 if it has grown in place. It may collect.
 RARE u64 affordable_storage(P a, u64 least, u64 most, u64 size) {
-  if (most <= least + PAGE || (look_at_limits(), !lacks_pages_for(most + most / 8))) return most;
+  if (most <= least + PAGE || (lean.is_on ? look_at_limits() : (void)0, !lacks_pages_for(most + most / 8))) return most;
   collect(AMID_OBJECT | FULLY);
   if (u64 bytes = array_stretch(a, least, most)) return EXTRA(a) = i64_min(bytes / size, MAX_LENGTH) << 2 | OWNS_DATA, 0;
   return usable_size(least + affordable_room(least, most - least));
 }
-// Whether a full list of values can get one more. It may collect.
-RARE B list_can_grow(P a) {
-  u64 least = 8 * (LEN(a) + 1ul);
-  if (LEN(a) >= MAX_LENGTH || !lean.is_on) return LEN(a) < MAX_LENGTH;
-  return !affordable_storage(a, least, 2 * least, 8) || has_room(least + least / 16);
+// The first elements of a local array lie beside it, where the collector would go on finding them.
+INLINE void wipe_first_storage(P a, P data, u32 size) {
+  if (LIKELY(LEN(a) * size < 64) || (u64)a < STACK_BOTTOM) return;
+  if (HAS_PARTS ? data == a + 32 : (u64)a < HEAP && u64(data - a) < 160) memset(data, 0, LEN(a) * size);
 }
-// While this is set, a list that finds no room clears it, and stays as it is. Returns what it was.
-static B may_refuse_growth;
-static B allow_refusal(i64 value) { return std::exchange(may_refuse_growth, value); }
-OUTLINE void array_move(P a, u64 count, u32 size);
-RARE void try_array_move(P a, u64 count, u32 size) {
-  if (count <= MAX_LENGTH && array_stretch(a, count * size, count * size)) return void(EXTRA(a) = count << 2 | OWNS_DATA);
-  if (may_refuse_growth = false; count <= MAX_LENGTH && has_room(count * size)) array_move(a, count, size), may_refuse_growth = true;
+OUTLINE void clear_sparingly(u64* from, u64* to);
+// Of storage that is new or has just grown. A search does not know how much of it is in use, and would find what earlier cells have left.
+INLINE void blank_spare_room(P data, u64 used, u64 bytes) {
+  // These have their own patterns for what is free, which show a read of the spare room. Only clearing shows that it is none.
+  if (((CHECKING || program.inspects) && collections % 2) || used >= bytes) return;
+  // The elements bring in the system's pages up to here. The others may never have been touched.
+  u64 at = std::min(bytes, roundUpToMultipleOf<4096>(used));
+  for (memset(data + used, 0, at - used); at < bytes; at += 4096)
+    if (at < PAGE || !WAS_CLEAN(*PAGE_OF(data + at))) clear_sparingly((u64*)(data + at), (u64*)(data + std::min(bytes, at + 4096)));
 }
-OUTLINE void array_move(P a, u64 count, u32 size) {
-  if (UNLIKELY(may_refuse_growth)) [[clang::musttail]] return try_array_move(a, count, size);
+template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
+  if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
   if (Page* page = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) && count < MAX_LENGTH / 2 ? PAGE_OF(DATA(a) - 1) : 0)
     // Each slide stands for a `splice` that has not moved the elements.
-    if (!page->size && state.pages[page->head].outgrown && (state.pages[page->head].outgrown = false, array_slide(a, count, size))) return;
+    if (!page->size && state.pages[page->head].outgrown && (state.pages[page->head].outgrown = false, array_slide(a, count, size))) return true;
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
-  if (UNLIKELY(bytes > 1 << 20) && lean.is_on && !(bytes = affordable_storage(a, count * size, bytes, size))) return;
+  if (UNLIKELY(bytes > 1 << 20) && is_near_end(bytes) && !(bytes = affordable_storage(a, count * size, bytes, size))) return true;
+  // Growing in place could take the room that the error needs.
+  if (may_refuse && UNLIKELY(bytes >= 8 * state.sure_elements) && !has_pages_for(bytes)) return false;
   if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     // A collection here guesses at all of the array's cell. Its spare room has the elements of an earlier one, whose addresses are in use again.
     if (UNLIKELY(bytes > MAX_SMALL) && !LEN(a) && !(EXTRA(a) & 3) && u64(DATA(a) - a) < 64) memset(DATA(a), 0, (EXTRA(a) >> 2) * size);
     P data = (collect_before(bytes), alloc_elements(a, bytes, false));
-    UNLIKELY(bytes >= 16 << 20) && EXTRA(a) & OWNS_DATA ? copy_for_good(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
-    array_free(a);
+    UNLIKELY(bytes > MAX_SMALL) && EXTRA(a) & OWNS_DATA ? hand_over(data, DATA(a), (u64)LEN(a) * size) : copy_bytes(data, DATA(a), (u64)LEN(a) * size);
+    EXTRA(a) & OWNS_DATA ? array_free(a) : wipe_first_storage(a, DATA(a), size);
     set_data(a, data);
   }
-  EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
+  if (kind_of_elements(a) != OF_NUMBERS) blank_spare_room(DATA(a), i64_max(count, LEN(a)) * size, bytes);
+  return EXTRA(a) = i64_min(size & (size - 1) ? bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA, true;
 }
-OUTLINE void array_grow(P a, u64 count, u32 size) {
-  if (count > 32 || (size != 4 && size != 8) || EXTRA(a) & SHIFTED) return array_move(a, count, size);
+OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, count, size); }
+OUTLINE B array_moves(P a, u64 count, u32 size) { return move_elements<true>(a, count, size); }
+INLINE B stays_short(P a, u64 count, u32 size) { return count <= 32 && (size == 4 || size == 8) && !(EXTRA(a) & SHIFTED); }
+INLINE void grow_short(P a, u64 count, u32 size) {
   u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32, bin = state.bins[capacity * size / 4];
-  P old = DATA(a), data = take_storage(bin);
+  P old = DATA(a), data = take_storage(bin, kind_of_elements(a));
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);
+  else wipe_first_storage(a, old, size);
 }
+OUTLINE void array_grow(P a, u64 count, u32 size) { stays_short(a, count, size) ? grow_short(a, count, size) : array_move(a, count, size); }
+// For what can throw. An array that finds no room stays as it is.
+OUTLINE B array_grows(P a, u64 count, u32 size) { return stays_short(a, count, size) ? (grow_short(a, count, size), true) : array_moves(a, count, size); }
+INLINE B list_takes(P a, u64 more) { return LIKELY(LEN(a) + more <= EXTRA(a) >> 2) || array_grows(a, LEN(a) + more, 8); }
+[[clang::preserve_most]] RARE B long_list_fits(u64 count) { return count <= MAX_LENGTH && has_pages_for(8 * count); }
+// Of a new one. It may collect.
+INLINE B list_fits(u64 count) { return LIKELY(count < state.sure_elements) || long_list_fits(count); }
 INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
 }
@@ -939,6 +1118,14 @@ OUTLINE void array_trim(P a, u64 size) {
   if (known.array == P_R(a)) return;
   if (trimming.pause && EXTRA(a) >> 2 <= 2048) trimming.pause--;
   else give_up_room(a, size, known);
+}
+// For the lists of a table that has shrunk. It does not collect.
+OUTLINE void array_fit(P a, u64 size) {
+  u64 capacity = i64_max(LEN(a), 4);
+  if ((EXTRA(a) & 3) != OWNS_DATA || EXTRA(a) >> 2 < 3 * capacity || P_R(DATA(a)) < first_own_page * PAGE || is_framed(P_V(a)) || is_prebuilding || lacks_pages_for(with_fence(capacity * size))) return;
+  P data = alloc_elements(a, capacity * size, false);
+  HEADER(data) = 0, copy_bytes(data, DATA(a), LEN(a) * size), array_free(a);
+  set_data(a, data), EXTRA(a) = capacity << 2 | OWNS_DATA;
 }
 // An array under ever new ids has holes in all but its last part. "delete" in src/emit.ts has the same test.
 INLINE u64 most_when_thin(P a) { return LEN(a) / (LEN(a) > MAX_PADDED / 4 ? 16 : 128); }
@@ -972,6 +1159,8 @@ OUTLINE B array_advance(P a, u64 from, u64 count, u64 size) {
   P data = DATA(a);
   note_stores(memcpy(data + length * size, data + from * size, bytes), bytes);
   if (from) note_stores(memmove(data + bytes, data, from * size), from * size);
+  // The collector may search all of the storage.
+  memset(data, 0, bytes);
   return set_data(a, data + bytes), EXTRA(a) = (EXTRA(a) - (count << 2)) | SHIFTED, true;
 }
 // Moves the elements from `middle` on in front of those from `from` on.
@@ -981,7 +1170,7 @@ static void array_rotate(P a, u64 from, u64 middle, u64 size) {
   u64 left = (middle - from) * size, right = (LEN(a) - middle) * size;
   if ((STRESSING ? 4 * middle < LEN(a) : right > 16384 && 64 * middle < LEN(a)) && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2 && array_advance(a, from, middle - from, size)) return;
   P at = DATA(a) + from * size;
-  if (!from && left > 1024 && 8 * right < left && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2) {
+  if (!from && left > 1024 && 8 * right < left && EXTRA(a) & OWNS_DATA && LEN(a) < MAX_LENGTH / 2 && (room_in_front(a) > right || list_fits(LEN(a) * size / 4))) {
     // Room in front makes `unshift` amortized O(1).
     if (room_in_front(a) <= right) array_center(a, LEN(a) / 2, size), at = DATA(a);
     copy_bytes(at - right, at + left, right), note_stores(at - right, right);

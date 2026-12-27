@@ -77,7 +77,7 @@ static f64 math_hypot(f64 x, f64 y) { return hypot(x, y); }
 [[noreturn]] RARE void dead_code(void) { die("reached code that was inferred to be dead"); }
 
 // See prebuilt.h.
-static B is_prebuilding;
+static B is_prebuilding, has_finished;
 [[noreturn]] RARE void leave_step(const char* reason, u64 subject);
 
 // For tracing.h, in bytes: the pages that may be taken between two collections, what is left of those, and how far the heap may outgrow what is live.
@@ -88,6 +88,7 @@ static i64 marked_bytes;
 KEPT_VARIABLES
 #include "heap.h"
 #include "region.h"
+#include "returns.h"
 #include "text.h"
 
 // Values whose type is not known at compile time
@@ -137,11 +138,12 @@ INLINE i64 hash_value(V v) {
 static B sys_is_terminal(u64 fd);
 PROCESS_VARIABLES
 #include "system.h"
+#include "rooms.h"
 KEPT_VARIABLES
 #include "patterns.h"
 #include "json_tokens.h"
 #include "wording.h"
-#include "shedding.h"
+#include "headroom.h"
 #include "pressure.h"
 #include "rest.h"
 
@@ -269,7 +271,7 @@ static void bytes_hash(P context, u64 size, u64 step, P bytes) {
 // Adds the first block of an HMAC.
 static void bytes_hash_key(P context, u64 size, P key, u64 mask) {
   u32 length = size > 32 ? 128 : 64, count = std::min<u32>(LEN(key), length);
-  P room = alloc(length), from = BYTES_OF(key);
+  P room = alloc(length, OF_NUMBERS), from = BYTES_OF(key);
   memset(room, mask, length);
   for (u32 n = 0; n < count; n++) room[n] ^= from[n];
   Typed block { {}, length, room };
@@ -281,7 +283,7 @@ static void bytes_hash_text(P context, u64 size, P s) {
   if (stays_rope(s)) return hash_rope(context, size, s);
   if (Typed bytes { {}, LEN(s), DATA(s) }; !IS_WIDE(s) && is_ascii(DATA(s), LEN(s))) return bytes_hash(context, size, 1, (P)&bytes);
   constexpr u64 STEP = 2048;
-  P room = alloc(3 * i64_min(LEN(s), STEP) + 1);
+  P room = alloc(3 * i64_min(LEN(s), STEP) + 1, OF_NUMBERS);
   for (u64 from = 0, to; from < LEN(s); from = to) {
     to = LEN(s) - from <= STEP ? LEN(s) : from + STEP - is_pair(s, from + STEP - 1);
     Sequence piece { {}, to - from, P_R(DATA(s) + (from << IS_WIDE(s))), IS_WIDE(s) };
@@ -527,6 +529,7 @@ static void verify_exit(void), report_pattern_aids(void);
   if (const char* wanted = page_sleep ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "dormancy")) print_dormancy();
   if (const char* wanted = objects_in_lanes ? getenv(names.statistics) : nullptr; wanted && !strcmp(wanted, "lanes")) fprintf(stderr, "objects in lanes: %lu\n", objects_in_lanes);
   report_pattern_aids();
+  if (Natives::Loop::beforeExit) Natives::Loop::beforeExit();
   if (program.has_system) Natives::Processes::finish(), Natives::Threads::finish();
   // A library may have used at_quick_exit.
   if (Foreign::posts) Foreign::exit_outside(code);
@@ -546,6 +549,7 @@ static void verify_exit(void), report_pattern_aids(void);
 #include "web.h"
 #include "files.h"
 #include "rows.h"
+#include "documents.h"
 PROCESS_VARIABLES
 // All that follows is of the process.
 #undef KEPT_VARIABLES
@@ -556,9 +560,14 @@ BEGIN_UNSANITIZED
 #include "stale.h"
 #include "tracing.h"
 #include "twins.h"
+#include "targets.h"
+#include "common_text.h"
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"
+#include "reviews.h"
+#include "scout.h"
+#include "lull.h"
 #include "pattern_graphs.h"
 #include "automata.h"
 #include "clues.h"
@@ -570,6 +579,7 @@ BEGIN_UNSANITIZED
 #include "echoes.h"
 #include "dormant.h"
 END_UNSANITIZED
+#include "borrowers.h"
 #include "joint.h"
 #include "webassembly.h"
 #include "parcels.h"
@@ -578,7 +588,7 @@ END_UNSANITIZED
 
 // Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.
 OUTLINE u32 prepare_start(void) {
-  started = sys_clock(true);
+  startOfClock = started = sys_clock(true);
   state.memos = memos;
   void** function = state.functions;
 #define X(name, effects) *function++ = (void*)name;
@@ -599,6 +609,7 @@ OUTLINE u32 prepare_start(void) {
   if (seed && program.prebuilt == PREBUILDS) program.inspects = INSPECTS_THE_BUILD;
   else if (seed && program.prebuilt != RESTORES) Fast::start_inspector(seed);
   if (CHECKING && program.finds_dangling && program.prebuilt != PREBUILDS && program.prebuilt != RESTORES) move_heap_for_dangling();
+  allow_whole_stack();
   if (program.parts) start_parts();
   return seed;
 }

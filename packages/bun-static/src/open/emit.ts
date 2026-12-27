@@ -15,6 +15,7 @@ import {
   bitOr,
   call,
   choose,
+  declared,
   eq,
   goto,
   int,
@@ -121,11 +122,22 @@ import {
 } from "./image";
 import { isDynamic, type OpenInference } from "./infer";
 import { CALLEE, RECEIVER, TARGET } from "./lower";
-import { DYNAMIC_NATIVES } from "./natives";
+import { DYNAMIC_NATIVES, MARKED_SLOTS } from "./natives";
+import {
+  addHandlers,
+  fulfill,
+  headerOfPromise,
+  INLINE_NATIVES,
+  isPromise,
+  readMarked,
+  subscribe,
+  writeMarked,
+} from "./promises";
+import { ownerOfSlot, ownersAmong } from "./slots";
 
 const ENTRY = ["callee", "receiver", "count", "arguments", "target"].map(name => parameter(name));
 const [COUNT, ARGUMENTS] = ENTRY.slice(2);
-const FOUND = variable("dynamic result");
+const FOUND = declared(variable("dynamic result"), "V");
 const BODY = variable("body");
 const HOT_BLOCKS = 16;
 /** The most that a guessed callee may cost for it to be inlined, and in a loop. */
@@ -260,9 +272,17 @@ export class OpenEmitter extends Emitter {
   #isReference(v: Value) {
     return v.type.bits & ~T.STRING ? isReference(boxed(v)) : YES;
   }
-  /** For a reference that seems to have a certain shape. That may be the length of a long typed array. */
+  /**
+   * For a reference that seems to have the shape of a model. That may be the length of a long typed array.
+   * Only the "$$bytes" of a buffer can exceed "maxBytes", and nothing asks those for a slot of a model.
+   */
   #hasShape(o: Node) {
-    return this.inference.snapshot.maxBytes < RUNTIME.IMAGE ? YES : likely(below(this.#tagOf(o), TAG.array));
+    return this.inference.snapshot.maxBytes < RUNTIME.SHAPES ? YES : likely(below(this.#tagOf(o), TAG.array));
+  }
+  /** What `#hasShape` relies on, whether or not the length happens to be a shape. */
+  #checkLength(o: Node) {
+    const isLong = not(below(load(word(o, 4)), this.inference.snapshot.maxBytes + 1));
+    return when(and(eq(this.#tagOf(o), TAG.bytes), isLong), this.trap("the bytes of a buffer in place of an object"));
   }
   #tagOf(o: Node) {
     return node("Load16Z", "w", [o], low(load(HEADER(o))).x);
@@ -296,13 +316,24 @@ export class OpenEmitter extends Emitter {
     const { block } = this.instr;
     const needed = new Set(block.handler ? ownership.liveOnEdge(block, block.handler) : []);
     const outer = this.#isCompact;
+    // See `RESUMES`.
+    const isApart =
+      this.#mayResume(this.instr) && (this.#repeated.has(this.instance) || this.#loops.some(body => body.has(block)));
+    const shared = (code: Code) => (isApart ? code : this.#exit(code));
     this.#isCompact = true;
     this.held = held.intersection(needed);
-    let exit = this.#exit(super.unwind());
+    let exit = shared(super.unwind());
     this.held = held;
-    for (const v of held) if (!needed.has(v)) exit = this.#exit([this.drop(v), exit]);
+    for (const v of held) if (!needed.has(v)) exit = shared([this.drop(v), exit]);
     this.#isCompact = outer;
     return exit;
+  }
+  /** For each depth of calls. */
+  #resuming = [0, 1, 2].map(() => new Map<Instance, boolean>());
+  #mayResume(i: Instr, depth = 0): boolean {
+    const resumes = (f: Instance) =>
+      this.#resuming[depth]?.getOrInsertComputed(f, () => f.instrs().some(inner => this.#mayResume(inner, depth + 1)));
+    return !i.block.handler && (this.ownership.mayLackRoom(i) || targets(i).some(resumes));
   }
   /** Calls a procedure that is made on first use. */
   #outlined(name: string, kind: Kind, args: (Node | number)[], body: (...params: Node[]) => Code): Node {
@@ -357,10 +388,11 @@ export class OpenEmitter extends Emitter {
     const keys = [FRAME_KEYS as Key[], code.keys ?? this.instance.frameKeys, this.#captures.get(callee)].find(keys =>
       keys?.includes(f.key),
     )!;
-    return place("V", object.code, 24 + 8 * this.#laidOut(keys).indexOf(f.key), "capture");
+    return place("V", object.code, 24 + 8 * this.#laidOut(keys).indexOf(ownerOfSlot(keys, f.key)), "capture");
   }
-  #laidOut(keys: Key[]) {
-    return isIdleKey(keys[FRAME_KEYS.length])
+  #laidOut(all: Key[]) {
+    const keys = ownersAmong(all);
+    return isIdleKey(keys[1]) || isIdleKey(keys[FRAME_KEYS.length])
       ? keys.filter(key => !isIdleKey(key) || this.plan.idleKeys.has(key))
       : keys;
   }
@@ -906,13 +938,13 @@ export class OpenEmitter extends Emitter {
           ? and(this.isKind(callee, "function"), eq(half(f, 20), this.#infoOf(closure)))
           : eq(f, this.image.address(c.singleton)),
       );
-      const list = slot(`guessed ${this.instr.id}`, 8 * Math.max(args.length, 1));
+      const list = this.ownSlot("guessed", 8 * Math.max(args.length, 1));
       return when(
         n ? isIt : likely(isIt),
         [
           args.map((v, n) => store(place("V", list, 8 * n, "arguments"), v)),
           call(nameOf(this.inference.entries.get(c)!), [f, receiver, int(args.length), list, int(0)], FOUND),
-          when(unlikely(threw(load(this.throwing))), this.unwind()),
+          when(unlikely(threw(load(this.throwing), !!this.instr.block.handler)), this.unwind()),
           this.made(FOUND, "V"),
         ],
         rest,
@@ -1038,12 +1070,23 @@ export class OpenEmitter extends Emitter {
   }
   /** As `dyn_create`, where that has settled on just as many slots for the heirs of this prototype. */
   #create(proto: Node, wanted: number) {
+    const { snapshot } = this.inference;
+    if (proto.op === "Const" && proto === this.#promisePrototype()) {
+      const { length } = Object.keys(snapshot.prelude("NEW_PROMISE"));
+      return this.#outlined("create_promise", "i", [proto], proto =>
+        ret(this.#cell(TAG.object, 20 + 8 * length, this.image.shape([]), proto, add(NEW, 20), length << 1)),
+      );
+    }
     if (this.#isCompact || this.hasParts) return native("dyn_create", proto);
     const room = Math.max(wanted, 2);
     return this.#outlined(`create${room}`, "i", [proto], proto => [
       this.#tryCreate(proto, room),
       ret(native("dyn_create", proto)),
     ]);
+  }
+  #promisePrototype() {
+    const { prototype } = this.inference.snapshot.prelude("Promise");
+    return this.inference.objects.has(prototype) && int(this.image.address(prototype));
   }
   #tryCreate(proto: Node, room: number) {
     // Its `expected`, below a `credit` that is full. With `has_plain_tag`, it is left to the runtime.
@@ -1074,9 +1117,19 @@ export class OpenEmitter extends Emitter {
     });
   }
   /** A native function whose usual case takes no call of the runtime. */
-  #quickNative(i: Instr, [a, b]: Value[]): Node | undefined {
+  #quickNative(i: Instr, args: Value[]): Node | undefined {
+    const [a, b, c] = args;
     if (i.x === "dyn_like") return this.#like(a, b.type.only);
+    if (i.x === "dyn_promise") return this.#promise(a, b.type.only, i.args[2].x);
+    if (i.x in INLINE_NATIVES)
+      return INLINE_NATIVES[i.x](
+        ...args.map((v, n) => (DYNAMIC_NATIVES[i.x].params[n] === "i" ? as(v, "i64") : boxed(v))),
+      );
     if (this.hasParts) return;
+    const jobs = () => int(this.image.address(this.inference.snapshot.prelude("jobs")));
+    if (i.x === "dyn_subscribe") return subscribe(jobs(), boxed(a), boxed(b));
+    if (i.x === "dyn_then") return addHandlers(args.map(boxed), this.isKind(c, "function"));
+    if (i.x === "dyn_settle" && i.args[1].op === "const" && !i.args[1].x) return fulfill(jobs(), boxed(a), boxed(c));
     if (i.x === "dyn_instance") return this.#instanceFor(boxed(a), this.#roomFor(i));
     if (i.x === "dyn_create" && a.type.cls.length) return this.#create(boxed(a), this.#roomFor(i));
     if (i.x !== "dyn_prototype" || this.#isCompact) return;
@@ -1126,11 +1179,35 @@ export class OpenEmitter extends Emitter {
       NEW,
     );
   }
+  /** As `promise_with`. A waiter is behind the first slot, so there is none if the model has more. */
+  #promise(prototype: Value, model: object, hasWaiter: boolean) {
+    const { length } = Object.keys(model);
+    const [header, size] = [headerOfPromise(hasWaiter), 20 + 8 * length + 4 * +hasWaiter];
+    return seq(
+      this.#cell(header, size, this.#shapeOf(model), boxed(prototype), add(NEW, 20), length << 1),
+      Array.from({ length }, (_, n) => store(word(NEW, 20 + 8 * n, "V"), 0)),
+      hasWaiter && store(word(NEW, size - 4), 0),
+      NEW,
+    );
+  }
+  #marked(i: Instr, o: Node, value: Value): Code {
+    if (i.op === "has") return this.made(isPromise(o), "B");
+    const key = keyOf(i.args[1])!;
+    if (i.op === "set") return writeMarked(o, key, boxed(value), this.trap("this promise"));
+    return readMarked(
+      o,
+      key,
+      v => this.#found(v),
+      n => this.madeNumber(n, "i64"),
+      x => this.result(this.literal(x)),
+    );
+  }
   #isLike(object: Value, model: object) {
     const o = boxed(object);
     return likely(
       and(
         object.type.bits & ~T.STRING ? isReference(o) : YES,
+        this.checking ? seq(this.#checkLength(o), YES) : YES,
         eq(low(load(word(o, 4))), this.#shapeOf(model)),
         this.#hasShape(o),
       ),
@@ -1244,6 +1321,7 @@ export class OpenEmitter extends Emitter {
         );
     }
     if (!i.dynamic) return super.operation(i);
+    if (/^(get|set|has)$/.test(i.op) && MARKED_SLOTS.has(keyOf(i.args[1])!)) return this.#marked(i, boxed(a), c);
     switch (i.op) {
       case "get":
         return this.#get(i, a, b);

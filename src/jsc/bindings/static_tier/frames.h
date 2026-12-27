@@ -3,7 +3,7 @@
 
 enum { DOES_OTHER, DOES_CALL, DOES_TAIL_CALL, DOES_NEW, DOES_SUPER, DOES_ACCESS, DOES_START, DOES_CALLBACK };
 enum { OF_MODULE = 1, OF_CONSTRUCTOR = 2, OF_BUILTIN = 4, WRITTEN_IN_JS = 8, MAKES_TRACE = 16, UNSEEN = 32, OF_ACCESSOR = 64, RESUMES = 256, TRACKED = 512,
-  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, OF_TEXT = 1 << 30 };
+  IS_CONSTRUCTING = 1024, IS_AWAITING = 2048, OF_SYSTEM = 4096, STANDS_FOR_NEW = 8192, SERVES_ENGINE = 16384, REFUSES = 32768, SHOWS_HEIRS = 65536, GENERATES = 131072, BORROWS_NAME = 262144, SEEKS_HTTPS = 524288, OF_TEXT = 1 << 30 };
 struct [[gnu::packed, gnu::may_alias]] Frame {
   const u8 *name, *file;
   u32 flags, end, line, column, action;
@@ -119,15 +119,60 @@ template<typename Action> INLINE void each_key(u64 count, Action action) {
   if (LIKELY(!innermost_evaluation)) return each_return(count, action);
   each_call(count, action, [&](const Evaluation& e) { action(place_in_text(e).key, e.function); });
 }
-INLINE P new_trace(u64 limit, u64 depth, u32 room) {
-  u32 few[128], count = 0;
-  each_key(depth, [&](u32 pc, u64) { few[count++ % std::size(few)] = pc; });
-  P trace = str_new(4 + 4 * (count + room), 0);
-  UNTYPED(u32, DATA(trace)) = limit;
-  if (count <= std::size(few)) return copy_bytes(DATA(trace) + 4, (P)few, 4 * count), trace;
-  return count = 0, each_key(depth, [&](u32 pc, u64) { KEY_AT(trace, count++) = pc; }), trace;
+// Errors are mostly made at the same few places, so they share their traces and lists. Nothing changes a shared one. Each collection empties this.
+NO_ROOT struct { u32 hash; R cell; } recent_traces[512][2];
+static B has_recent_traces;
+// The latest one, if it has only been handed out once.
+NO_ROOT R unshared_frames;
+INLINE void forget_traces(void) { if (std::exchange(has_recent_traces, false)) memset(recent_traces, 0, sizeof recent_traces), unshared_frames = 0; }
+[[gnu::flatten]] INLINE P shared_frames(u32 hash, auto is_equal, auto make) {
+  auto& [known, earlier] = recent_traces[hash * 0x9e3779b1 >> 23];
+  if (auto& found = known.hash == hash ? known : earlier; found.hash == hash && is_equal(R_P(found.cell))) return unshared_frames = 0, R_P(found.cell);
+  P made = make();
+  return has_recent_traces = true, earlier = std::exchange(known, { hash, P_R(made) }), unshared_frames = known.cell, made;
 }
-static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
+// The hash of a trace ends in 1, and that of a list in 10.
+INLINE P trace_with(const u32* words, u64 count, u32 hash) {
+  // Loading several at once has to wait for their stores, which only pays for many.
+  auto each = [&](auto action) {
+#pragma clang loop unroll(disable) vectorize(disable)
+    for (u64 n = 0; n < count; n++) if (!action(n, *(const volatile u32*)&words[n])) return false;
+    return true;
+  };
+  auto is_equal = [&](P known) {
+    if (LEN(known) != 4 * count) return false;
+    if (count > 8) return same_bytes(DATA(known), (P)words, 4 * count);
+    return each([data = DATA(known)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) == word; });
+  };
+  return shared_frames(2 * hash + 1, is_equal, [&] {
+    P trace = str_new(4 * count, 0);
+    if (count > 8) return copy_bytes(DATA(trace), (P)words, 4 * count), trace;
+    return each([data = DATA(trace)](u64 n, u32 word) { return UNTYPED(u32, data + 4 * n) = word, true; }), trace;
+  });
+}
+constexpr u32 MAX_SHARED_WORDS = 128;
+OUTLINE P any_trace(u64 limit, u64 depth, V awaits) {
+  auto each = [&](auto action) {
+    each_key(depth, action);
+    for (u32 n = 0; awaits && n < LEN(V_P(awaits)); n++) {
+      V waiter = ELEMENT(V_P(awaits), n);
+      action(V_is_number(waiter) ? (u32)V_f64(waiter) : place_in_text(waiter).key | AWAITS_THERE, 0);
+    }
+  };
+  u32 few[MAX_SHARED_WORDS], count = 1, hash = few[0] = limit;
+  each([&](u32 key, u64) { few[count++ % MAX_SHARED_WORDS] = key, hash = std::rotl(hash, 5) + key; });
+  if (count <= MAX_SHARED_WORDS) return trace_with(few, count, hash);
+  P trace = str_new(4 * count, 0);
+  return UNTYPED(u32, DATA(trace)) = limit, count = 0, each([&](u32 key, u64) { KEY_AT(trace, count++) = key; }), trace;
+}
+INLINE P new_trace(u64 limit, u64 depth, V awaits) {
+  if (UNLIKELY(awaits || innermost_relay || innermost_evaluation || depth >= MAX_SHARED_WORDS)) return any_trace(limit, depth, awaits);
+  u32 few[MAX_SHARED_WORDS], *end = few + 1, hash = few[0] = limit;
+  each_return(depth, [&](u32 key, u64) { *end++ = key, hash = std::rotl(hash, 5) + key; });
+  return trace_with(few, end - few, hash);
+}
+// Some processors are slow with a jump that crosses 32 bytes. With this, that does not depend on where the linker puts these loops.
+[[gnu::aligned(32)]] static P frames_capture(u64 limit) { return new_trace(limit, depth_for(limit) / 2, 0); }
 // See src/compile.ts.
 INLINE B is_of_bridge(StringView place) { return place.contains("-static-engine/"_s); }
 INLINE u64 requests_in_progress(void);
@@ -158,40 +203,58 @@ static V engine_frames(void) {
   });
   return bytes.isEmpty() ? 0 : P_V(str_latin1((P)&bytes[0], bytes.size()));
 }
-// A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. `awaits` is a list of keys or undefined.
+// A list of a trace, `above`, the engine's frames, and for each key the function object if its frame has that. It ends with the last of those.
+// A spare list differs only in `above`, and may become the result.
+INLINE P list_of_frames(V trace, V above, V of_engine, std::span<const V> functions = {}, P spare = nullptr) {
+  auto at = [&](u64 n) { return n > 2 ? UNTYPED(V, &functions[n - 3]) : n > 1 ? of_engine : n ? above : trace; };
+  auto is_equal = [&](P known) {
+    if (LEN(known) != 3 + functions.size() || ELEMENT(known, 0) != trace || ELEMENT(known, 1) != above || ELEMENT(known, 2) != of_engine) return false;
+    return same_bytes(DATA(known) + 24, (P)functions.data(), functions.size_bytes());
+  };
+  return shared_frames(4 * (trace + 3 * above) + 2, is_equal, [&] { return spare ? (ELEMENT(spare, 1) = above, spare) : list_from(3 + functions.size(), at); });
+}
+OUTLINE P with_functions_of(P list, V above) {
+  P shared = list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2), { (const V*)DATA(list) + 3, LEN(list) - 3 });
+  return keep(P_V(list)), shared;
+}
+static P dyn_frames_above(P list, V above) {
+  if (LEN(list) > 3) TAIL with_functions_of(list, above);
+  return list_of_frames(ELEMENT(list, 0), above, ELEMENT(list, 2), {}, list == R_P(unshared_frames) ? list : nullptr);
+}
+// `awaits` is a list of keys or undefined.
 // `walk` is 0 to leave the stack out, 1 for its return addresses (and in parts the engine's frames), 2 for its functions and the engine's frames too, and 3 to go far.
 static P dyn_frames(u64 limit, V above, u64 walk, V awaits) {
   B has_callees = walk >= 2;
   // Below the first request there is only the event loop.
   V of_engine = (has_callees || (walk && program.parts)) && requests_in_progress() > (walk < 3) ? engine_frames() : 0;
   u32 waiting = awaits ? LEN(V_P(awaits)) : 0;
-  P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, waiting);
+  P trace = new_trace(limit, walk ? depth_for(limit) << (walk == 3 ? 5 : 0) : 0, awaits);
   u32 count = keys_in(trace) - waiting;
-  u32 listed = has_callees || innermost_evaluation ? count : 0;
-  P out = dyn_array(3 + listed);
-  ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = above, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
-  each_key(listed, [&](u32 pc, u64 fp) {
-    if (pc >= IN_TEXT || !has_callees) return void(ELEMENT(out, LEN(out)++) = pc >= IN_TEXT ? fp : 0);
+  u32 listed = has_callees || innermost_evaluation ? count : 0, next = 0;
+  P out = nullptr;
+  auto add = [&](u32 n, V function) {
+    if (!function) return;
+    if (!out) out = dyn_array(3 + listed), ELEMENT(out, 0) = P_V(trace), ELEMENT(out, 1) = 0, ELEMENT(out, 2) = of_engine, LEN(out) = 3;
+    for (array_reserve(out, n + 4, 8); LEN(out) < n + 3;) ELEMENT(out, LEN(out)++) = 0;
+    ELEMENT(out, LEN(out)++) = function;
+  };
+  if (listed) each_key(listed, [&](u32 pc, u64 fp) {
+    if (pc >= IN_TEXT || !has_callees) return add(next++, pc >= IN_TEXT ? fp : 0);
     // Reading the table takes far longer than walking the stack.
     static struct { u32 pc, offset_at; } recent[128];
     auto& known = recent[key_hash(pc) % std::size(recent)];
     if (known.pc != pc) known = { pc, 0 }, each_frame(pc, [&](const Frame& f) { if (f.flags & TRACKED) known.offset_at = f.callee; });
-    ELEMENT(out, LEN(out)++) = known.offset_at && fp ? UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : R(0);
+    add(next++, known.offset_at && fp ? +UNTYPED(R, fp + UNTYPED(i32, R_P(known.offset_at))) : 0);
   });
-  for (u32 n = count; n < count + waiting; n++)
-    if (V waiter = ELEMENT(V_P(awaits), n - count); V_is_number(waiter)) KEY_AT(trace, n) = V_f64(waiter);
-    else {
-      for (array_reserve(out, n + 4, 8); LEN(out) < n + 3;) ELEMENT(out, LEN(out)++) = 0;
-      auto [key, function] = place_in_text(waiter);
-      KEY_AT(trace, n) = key | AWAITS_THERE, ELEMENT(out, LEN(out)++) = function;
-    }
+  for (u32 n = 0; n < waiting; n++) if (V waiter = ELEMENT(V_P(awaits), n); !V_is_number(waiter)) add(count + n, place_in_text(waiter).function);
+  if (!out) return list_of_frames(P_V(trace), above, of_engine);
   V last = 0, kept = 0;
   for (u32 n = 3; n < LEN(out); n++)
     if (V f = ELEMENT(out, n); (KEY_AT(trace, n - 3) & ~AWAITS_THERE) >= IN_TEXT && f != above) {
       if (f != std::exchange(last, f)) kept = without_variables(f);
       replace_at(DATA(out) + 8 * n, kept);
     }
-  return out;
+  return with_functions_of(out, above);
 }
 
 static P frame_text(const u8* at) {
@@ -298,7 +361,10 @@ template<typename Action> static void each_shown(P trace, P list, Action action)
     return frames;
   }, action);
 }
+// Those of all frames in the latest text.
+static u32 flags_in_text;
 static P text_of_frames(P trace, P list, B is_report) {
+  flags_in_text = 0;
   P out = EMPTY;
   // In UTF-8, as the table has it.
   char pending[1024];
@@ -318,6 +384,7 @@ static P text_of_frames(P trace, P list, B is_report) {
   };
   each_shown(trace, list, [&](const Frame& f) {
     if (is_report && !f.line) return;
+    flags_in_text |= f.flags;
     say(is_report ? "\n      at " : "\n    at ");
     if (!(f.flags & OF_MODULE)) {
       P name = name_of(f);
@@ -332,9 +399,67 @@ static P text_of_frames(P trace, P list, B is_report) {
   return flush(), out;
 }
 static P frames_text(P trace, u64 is_report) { return text_of_frames(trace, 0, is_report); }
+
+// The package "agent-base", which most agents for proxies extend, tells the scheme of a request by looking for "node:https:" in a stack trace.
+// Where the tiers call each other, a trace may lose that frame. So a function with that text gets one more while such a call is in progress.
+
+enum class Scheme { None, Http, Https };
+INLINE Scheme scheme_of(StringView file) { return file == "node:https"_s ? Scheme::Https : file == "node:http"_s ? Scheme::Http : Scheme::None; }
+// That of the innermost frame of either module.
+static Scheme static_scheme(void* from = nullptr) {
+  Scheme found {};
+  each_return(256, [&](u32 pc, u64) {
+    static u32 of_neither[128];
+    u32& known = of_neither[key_hash(pc) % std::size(of_neither)];
+    if (found != Scheme::None || known == pc) return;
+    each_frame(pc, [&](const Frame& f) {
+      const u8* file = f.file;
+      u32 length = next_number(file);
+      if (Scheme own = scheme_of(std::span { (const Latin1Character*)file, length }); own != Scheme::None) found = own;
+    });
+    if (found == Scheme::None) known = pc;
+  }, from);
+  return found;
+}
+template<typename Test> static B has_engine_frame(u32 depth, Test test) {
+  auto& vm = engine_realm()->vm();
+  JSC::DeferGCForAWhile defer(vm);
+  WTF::Vector<JSC::StackFrame> frames;
+  return vm.interpreter.getStackTrace(engine_realm(), frames, 0, depth), frames.containsIf(test);
+}
+static Scheme engine_scheme(void) {
+  Scheme found {};
+  has_engine_frame(64, [&](auto& frame) { return Zig::hasSourcePosition(frame) && (found = scheme_of(Zig::displayPath(engine_realm()->vm(), frame))) != Scheme::None; });
+  return found;
+}
+// If each tier has a call of another module, nothing tells which is the inner one.
+INLINE B is_https(Scheme a, Scheme b) { return a != Scheme::Http && b != Scheme::Http && (a == Scheme::Https || b == Scheme::Https); }
+// StringView::contains is slow, and with memmem the whole program is.
+INLINE B has_part(StringView text, ASCIILiteral part) { return text.is8Bit() ? std::string_view((const char*)text.span8().data(), text.length()).contains(part.characters()) : text.contains(part); }
+INLINE B seeks_https(StringView function) { return function.length() < 2048 && has_part(function, "node:https:"_s); }
+static StringView running_text(const Evaluation&);
+INLINE B text_seeks_https(void) { return UNLIKELY(innermost_evaluation) && seeks_https(running_text(*innermost_evaluation)); }
+INLINE B shows_scheme(StringView trace) { return has_part(trace, "node:http:"_s) || has_part(trace, "node:https:"_s); }
+OUTLINE B static_is_in_https(void) {
+  Scheme own = static_scheme(), other {};
+  if (own != Scheme::Http && requests_in_progress()) Natives::onThreadStack([&] { other = engine_scheme(); });
+  return is_https(own, other);
+}
+static B engine_needs_https(StringView trace = {}) {
+  B seeks = has_engine_frame(1, [](auto& frame) -> bool {
+    auto* code = frame.codeBlock();
+    if (code) return !code->unlinkedCodeBlock()->isBuiltinFunction() && seeks_https(code->source().view());
+    // It may be a function of the program that AOT has compiled. The frame of the key 0 has the flag if any of those does.
+    bool may_seek = false;
+    return each_frame(0, [&](const Frame& f) { may_seek = f.flags & SEEKS_HTTPS; }), may_seek;
+  });
+  return seeks && !shows_scheme(trace) && is_https(static_scheme((u64*)programStack + SAVED_FRAME), engine_scheme());
+}
+constexpr auto HTTPS_FRAME = "\n    at request (node:https:1:1)"_s;
+
 // Errors are mostly made at the same few places, by functions of the same names.
-static P dyn_frames_text(P list, u64 is_report) {
-  static struct { R trace, text; u32 facts[32]; } recent[4];
+INLINE P recent_frames_text(P list, u64 is_report) {
+  static struct { R trace, text; u32 flags, facts[32]; } recent[4];
   static u32 turn;
   P trace = V_P(ELEMENT(list, 0));
   u32 facts[32] {}, count = 0;
@@ -347,23 +472,34 @@ static P dyn_frames_text(P list, u64 is_report) {
     facts[count++] = 2 * n + (f == ELEMENT(list, 1)), facts[count++] = word_for(P_R(name)), facts[count++] = INFO(f)->to;
   }
   for (auto& known : recent)
-    if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return V_P(known.text);
+    if (is_fixed && known.trace && str_equals(R_P(known.trace), trace) && !memcmp(known.facts, facts, sizeof facts)) return flags_in_text = known.flags, V_P(known.text);
   has_named_constant = false;
   P text = text_of_frames(trace, list, is_report);
   if (!is_fixed || has_named_constant) return text;
   auto& known = recent[turn++ % std::size(recent)];
-  known.trace = P_V(trace), known.text = P_V(text);
+  known.trace = P_V(trace), known.text = P_V(text), known.flags = flags_in_text;
   return memcpy(known.facts, facts, sizeof facts), text;
+}
+INLINE StringView view_of(P);
+static P dyn_frames_text(P list, u64 is_report) {
+  P text = recent_frames_text(list, is_report);
+  if (LIKELY(!(flags_in_text & SEEKS_HTTPS) && !text_seeks_https()) || is_report) return text;
+  return shows_scheme(view_of(text)) || !static_is_in_https() ? text : str_add(text, str_latin1((P)HTTPS_FRAME.characters(), HTTPS_FRAME.length()));
 }
 // For each frame, a list of its name, file, line, column and flags.
 static P dyn_sites(P list) {
+  const Frame https { (const u8*)"\7request", (const u8*)"\12node:https", 0, 0, 1, 1, DOES_CALL, 0 };
   P out = dyn_array(0);
-  each_shown(V_P(ELEMENT(list, 0)), list, [&](const Frame& f) {
+  B has_https = false, seeks = text_seeks_https();
+  auto add = [&](const Frame& f) {
+    seeks |= !!(f.flags & SEEKS_HTTPS), has_https |= *f.file == *https.file && !memcmp(f.file, https.file, 1 + *https.file);
     V facts[] = { P_V(name_of(f)), P_V(frame_text(f.file)), i64_V(f.line), i64_V(f.column), i64_V(f.flags) };
     P site = dyn_list(std::size(facts), facts);
     array_reserve(out, LEN(out) + 1, 8);
     ELEMENT(out, LEN(out)++) = P_V(site);
-  });
+  };
+  each_shown(V_P(ELEMENT(list, 0)), list, add);
+  if (UNLIKELY(seeks) && !has_https && static_is_in_https()) add(https);
   return out;
 }
 
@@ -371,7 +507,8 @@ static P dyn_sites(P list) {
 
 INLINE const JSC::Identifier& trace_name(JSC::VM& vm) { return WebCore::builtinNames(vm).bunNativePtrPrivateName(); }
 static B host_runs_ticks(void);
-INLINE u32 engine_trace_limit(void) { return std::min(engine_realm()->stackTraceLimit().value_or(0), 1000u) ?: 10; }
+static u32 latest_trace_limit;
+INLINE u32 engine_trace_limit(void) { return latest_trace_limit = std::min(engine_realm()->stackTraceLimit().value_or(0), 1000u) ?: 10; }
 static String waiting_returns(void) {
   WTF::Vector<u32, 64> keys;
   const Relay* relay = innermost_relay;
@@ -384,13 +521,7 @@ static String waiting_returns(void) {
   if (program.parts && (Natives::Guest::isDraining() || host_runs_ticks())) keys.append(0);
   return std::span { (const Latin1Character*)keys.span().data(), 4 * keys.size() };
 }
-// When it first crosses. `is_new`: the request that is being answered may have made it.
-OUTLINE void note_crossing(JSC::JSObject* error, B is_new) {
-  auto& vm = error->vm();
-  if (!uncheckedDowncast<JSC::ErrorInstance>(error)->hasMaterializedErrorInfo() && !error->getDirect(vm, trace_name(vm)))
-    error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
-}
-// Error.captureStackTrace replaces those too.
+// Error.captureStackTrace replaces those of "note_crossing" too.
 static void note_capture(JSC::JSObject* error) {
   auto& vm = error->vm();
   // A StaticTierError has its proxy under that name.
@@ -400,35 +531,44 @@ static String engine_text(const u8* at) {
   u32 length = next_number(at);
   return String::fromUTF8ReplacingInvalidSequences(std::span { (const char8_t*)at, length });
 }
-// Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
-template<typename Action> static void each_static_frame(JSC::JSObject* error, u32 kept, B is_cut, B shows_ticks, Action action) {
+static String returns_of(JSC::JSObject* error) {
   JSC::JSValue noted = error && error->isErrorInstance() ? error->getDirect(error->vm(), trace_name(error->vm())) : JSC::JSValue();
-  String keys = noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+  return noted && noted.isString() ? JSC::asString(noted)->tryGetValue().data : waiting_returns();
+}
+// Those that follow so many frames of the engine. They are "cut" if one of the bridge came next.
+template<typename Action> static void each_static_frame(String keys, u32 limit, u32 kept, B is_cut, B shows_ticks, Action action) {
   // Otherwise they have processTicksAndRejections already.
   if (!is_cut && keys.endsWith(StringView("\0\0\0\0"_span8))) keys = keys.left(keys.length() - 4);
   WTF::Vector<Frame, 32> frames;
   B is_first = true;
-  u32 limit = engine_trace_limit();
   each_shown((const u8*)keys.span8().data(), keys.length() / 4, limit + 1, 0, [&](u32 count) { return frames.resize(count), &frames[0]; }, [&](const Frame& f) {
     // That is the engine's function once more. Of the built-ins, only processTicksAndRejections has a later line.
     if (!(std::exchange(is_first, false) && f.flags & OF_BUILTIN && (f.line <= 1 || shows_ticks)) && kept++ < limit) action(f);
   });
 }
-static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
-  constexpr auto start = "\n    at "_s;
+constexpr auto FRAME_START = "\n    at "_s;
+// The text has `count` frames. `was_cut`: any of the bridge are gone already.
+static String with_frames_of(const String& keys, u32 limit, const String& stack, u32 count, B was_cut = false) {
   size_t end = stack.length(), kept = count;
-  for (size_t at, to = end; count-- && to && (at = stack.reverseFind(start, to - 1)) != notFound; to = at)
+  for (size_t at, to = end; count-- && to && (at = stack.reverseFind(FRAME_START, to - 1)) != notFound; to = at)
     if (is_of_bridge(StringView(stack).substring(at, to - at))) end = at, kept = count;
   StringBuilder out { OverflowPolicy::RecordOverflow };
   out.append(StringView(stack).left(end));
-  each_static_frame(error, kept, end < stack.length(), StringView(stack).left(end).contains("at processTicksAndRejections ("_s), [&](const Frame& f) {
-    out.append(start);
+  B shows_ticks = StringView(stack).left(end).contains("at processTicksAndRejections ("_s);
+  each_static_frame(keys, limit, kept, was_cut ? !shows_ticks : end < stack.length(), shows_ticks, [&](const Frame& f) {
+    out.append(FRAME_START);
     if (!(f.flags & OF_MODULE)) *f.name ? out.append(f.flags & IS_CONSTRUCTING ? "new "_s : ""_s, engine_text(f.name), " ("_s) : out.append("<anonymous> ("_s);
     *f.file ? out.append(engine_text(f.file)) : out.append(f.flags & WRITTEN_IN_JS ? "native"_s : "unknown"_s);
     if (f.line) out.append(':', +f.line, ':', +f.column);
     if (!(f.flags & OF_MODULE)) out.append(')');
   });
   return out.hasOverflowed() ? stack : out.toString();
+}
+static String with_static_frames(JSC::JSObject* error, const String& stack, u32 count) {
+  String all = with_frames_of(returns_of(error), engine_trace_limit(), stack, count);
+  if (!error || LIKELY(!engine_needs_https(all))) return all;
+  String longer = tryMakeString(all, HTTPS_FRAME);
+  return longer.isNull() ? all : longer;
 }
 // The same for Error.prepareStackTrace.
 static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& sites) {
@@ -442,7 +582,7 @@ static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& si
     shows_ticks |= text(site->functionName()) == "processTicksAndRejections"_s;
   }
   while (sites.size() > kept) sites.removeLast();
-  each_static_frame(error, kept, kept < count, shows_ticks, [&](const Frame& f) {
+  each_static_frame(returns_of(error), engine_trace_limit(), kept, kept < count, shows_ticks, [&](const Frame& f) {
     WTF::OptionSet flags { IsStrict };
     flags.set(IsFunction, !(f.flags & OF_MODULE)), flags.set(IsConstructor, f.flags & IS_CONSTRUCTING), flags.set(IsNative, f.flags & OF_BUILTIN && !*f.file);
     // As "fileOfSite" of open/traces.js.
@@ -453,6 +593,58 @@ static void add_static_sites(JSC::JSObject* error, JSC::MarkedArgumentBuffer& si
     if (f.line) site->setLineNumber(OrdinalNumber::fromOneBasedInt(f.line)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(f.column));
     sites.appendWithCrashOnOverflow(site);
   });
+  if (LIKELY(!engine_needs_https())) return;
+  for (u32 n = 0; n < sites.size(); n++)
+    if (text(uncheckedDowncast<Zig::CallSite>(sites.at(n))->sourceURL()) == "node:https"_s) return;
+  auto* site = Zig::CallSite::create(error->globalObject(), "request"_s, "node:https"_s, { IsStrict, IsFunction });
+  site->setLineNumber(OrdinalNumber::fromOneBasedInt(1)), site->setColumnNumber(OrdinalNumber::fromOneBasedInt(1));
+  sites.appendWithCrashOnOverflow(site);
+}
+// If one of an error's functions dies, the engine's collector turns its frames into text, by a hook that is not told whose they are. So the static ones follow later.
+struct EarlyFrames final : JSC::HeapObserver {
+  struct Error : JSC::ErrorInstance { using ErrorInstance::m_rareData; };
+  JSC::VM& vm;
+  B has_any = false;
+  EarlyFrames(JSC::VM& engine) : vm(engine) {
+    vm.heap.addObserver(this);
+    vm.setOnComputeErrorInfo([this, format = WTF::move(vm.onComputeErrorInfo())](JSC::VM&, WTF::Vector<JSC::StackFrame>& frames, unsigned& line, unsigned& column, String& url) {
+      return has_any = true, with_frames_of(emptyString(), 0, format(vm, frames, line, column, url), frames.size());
+    });
+  }
+  // Where the previous error had its keys. Finding that is slow.
+  struct Place { JSC::Structure* structure; JSC::PropertyOffset offset; };
+  static void complete(JSC::VM& vm, JSC::ErrorInstance* error, Place& last) {
+    auto& rare = error->*&Error::m_rareData;
+    if (!rare || error->hasMaterializedErrorInfo() || error->framesBesideReturnAddresses() || error->returnAddresses()) return;
+    String& text = rare->stackString;
+    if (text.isNull() || (text.length() && !text.startsWith(FRAME_START))) return;
+    auto& [structure, offset] = last;
+    if (structure != error->structure()) structure = error->structure(), offset = structure->getConcurrently(trace_name(vm).impl());
+    JSC::JSValue keys = JSC::isValidOffset(offset) ? error->getDirect(offset) : JSC::jsUndefined();
+    if (!keys || !keys.isString() || !JSC::asString(keys)->length()) return;
+    u32 count = 0;
+    for (size_t at = 0; (at = text.find(FRAME_START, at)) != notFound; at++) count++;
+    // Asking for the limit may allocate.
+    String whole = with_frames_of(JSC::asString(keys)->tryGetValue().data, latest_trace_limit, text, count, true);
+    Locker locker { error->cellLock() };
+    text = WTF::move(whole), error->putDirectWithoutBarrier(offset, JSC::jsEmptyString(vm));
+  }
+  void willGarbageCollect(void) final {}
+  // The program's thread is stopped.
+  void didGarbageCollect(JSC::CollectionScope) final {
+    Place last {};
+    if (auto* errors = vm.heap.errorInstanceSpace<JSC::SubspaceAccess::Concurrently>(); std::exchange(has_any, false) && errors)
+      errors->forEachMarkedCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) { complete(vm, static_cast<JSC::ErrorInstance*>(cell), last); });
+  }
+};
+// When it first crosses. `is_new`: the request that is being answered may have made it.
+OUTLINE void note_crossing(JSC::JSObject* o, B is_new) {
+  auto& vm = o->vm();
+  auto* error = uncheckedDowncast<JSC::ErrorInstance>(o);
+  if (error->hasMaterializedErrorInfo() || error->getDirect(vm, trace_name(vm))) return;
+  error->putDirect(vm, trace_name(vm), JSC::jsString(vm, is_new ? waiting_returns() : emptyString()), (unsigned)JSC::PropertyAttribute::DontEnum);
+  EarlyFrames::Place none {};
+  EarlyFrames::complete(vm, error, none);
 }
 
 // Tail calls on a deep stack. See src/tails.ts.

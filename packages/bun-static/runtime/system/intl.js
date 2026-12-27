@@ -523,7 +523,7 @@ function newSegmenter(locales, given) {
   if (!options?.granularity || (locale !== "en" && locale !== "en-US")) return;
   const isWords = options.granularity === "word";
   function segment(text) {
-    return new Segments(`${text}`, isWords);
+    return $prelude.markSegments(new Segments(`${text}`, isWords));
   }
   const segmenter = Object.create(Intl.Segmenter.prototype, {
     segment: { __proto__: null, value: segment, writable: true, configurable: true },

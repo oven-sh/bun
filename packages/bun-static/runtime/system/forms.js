@@ -242,12 +242,14 @@ const formOfPromise = (promise, encoding) =>
   require("./consumers").converted(promise, bytes => formOfBytes(anyBytesIn(bytes), encoding, true));
 function formOfBody(body, type) {
   const encoding = $sys.formEncoding(type);
+  if (encoding === undefined) return Promise.reject(new RangeError("Out of memory"));
   if (encoding !== false) return formOfPromise(body.read("bytes"), encoding);
   return Promise.reject(parseError("Can't decode form data from body because of incorrect MIME type/boundary"));
 }
 function formOfBlob(part) {
   if (part.bytes?.length === 0) return Promise.resolve(new FormData());
   const encoding = $sys.formEncoding(part.type);
+  if (encoding === undefined) return Promise.reject(new RangeError("Out of memory"));
   return require("./consumers").converted(part.read("bytes"), bytes => {
     if (encoding === false) throw new Error("Invalid encoding");
     return formOfBytes(bytes, encoding, true);

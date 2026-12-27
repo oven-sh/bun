@@ -18,6 +18,7 @@ describe.concurrent.skipIf(!hasTier).each([
   ["iterators", ["relay_step"]],
   ["relays", ["relay_step"]],
   ["loops", ["inherits_steps", "inherits_return", "blank_frame"]],
+  ["contexts", []],
   ["others", []],
 ])("%s", (name, stubs) => {
   const source = join(import.meta.dir, "steps", `${name}.mjs`);
@@ -27,7 +28,8 @@ describe.concurrent.skipIf(!hasTier).each([
     expect(await build(source, exe, ["--keep", kept])).toBe("");
     const parts = readdirSync(kept).filter(name => /^part.*\.ir$/.test(name));
     const code = parts.map(name => readFileSync(join(kept, name), "utf8")).join("");
-    const isCalled = (stub: string) => new RegExp(`Invoke . ${FUNCTIONS.get(`part_${stub}`)!.index + 1} `).test(code);
+    const isCalled = (stub: string) =>
+      new RegExp(`Invoke \\w+ ${FUNCTIONS.get(`part_${stub}`)!.index + 1} `).test(code);
     expect(stubs.filter(stub => !isCalled(stub))).toEqual([]);
     const expected = await linesOf([process.execPath, source]);
     expect(await linesOf([exe])).toEqual(expected);

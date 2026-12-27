@@ -218,8 +218,9 @@ function encodeText(text) {
   const short = text.length < 256 && $sys.joinBytes([text]);
   if (short) return short;
   if ($isHugeText(text)) return joinAnything([...piecesOf(text)]);
-  const bytes = new Uint8Array(Buffer.byteLength(text));
-  return (utf8Write.call(bytes, text), bytes);
+  const bytes = roomFor(Buffer.byteLength(text));
+  const count = utf8Write.call(bytes, text);
+  return count < bytes.length ? bytes.fill(0, count) : bytes;
 }
 function copyOf(bytes) {
   const quick = $sys.copyOfBytes(bytes, 0, bytes.length);
@@ -228,17 +229,17 @@ function copyOf(bytes) {
   return (bytes.length && copy.set(bytes), copy);
 }
 const [MAX_STATIC, STEP] = [2 ** 29, 2 ** 22];
-/** As gather_pieces in web.h. */
-const MIN_DISCARDED = 2 ** 24;
 function putRange(out, at, bytes, from, to) {
   if (!$sys.putRange(out, at, bytes, from, to)) out.set(bytes.subarray(from, to), at);
 }
-/** Gives their pages back on the way, and may empty them. Returns where they end. */
+/** The bytes are lost. Returns where they end. */
 function moveBytes(bytes, count, out, start) {
-  for (let at = 0; at < count; at += STEP) {
-    putRange(out, start + at, bytes, at, Math.min(at + STEP, count));
-    if (out.length > MIN_DISCARDED && !$prelude.isHost(bytes)) $sys.discardBytes(bytes, at, at + STEP);
-  }
+  if (count && !$sys.moveRange(out, start, bytes, count))
+    // One of them is the engine's.
+    for (let at = 0; at < count; at += STEP) {
+      putRange(out, start + at, bytes, at, Math.min(at + STEP, count));
+      $sys.discardBytes(bytes, at, at + STEP);
+    }
   return ($sys.freeBytes(bytes), start + count);
 }
 const roomFor = count => $sys.roomFor(count) ?? new Uint8Array(count);
@@ -311,15 +312,24 @@ function joinOwned(chunks) {
   const quick = $sys.joinSpent(chunks);
   if (quick) return quick;
   const size = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  if (size < MIN_DISCARDED) return joinBytes(chunks);
   const out = new Uint8Array(size);
-  chunks.reduce((at, chunk) => (out.set(chunk, at), $sys.discardBytes(chunk, 0, chunk.length), at + chunk.length), 0);
+  chunks.reduce((at, chunk) => moveBytes(chunk, chunk.length, out, at), 0);
   return out;
 }
 const textOfOwned = chunks =>
   $sys.joinAscii(chunks, true) ?? joinAnyText(chunks.length > 8 ? [joinOwned(chunks.splice(0))] : chunks);
+const [GROUP, MIN_IN_GROUP] = [32, 8192];
+/** After a chunk was added. Each takes far more room than a few bytes, so a group of them is joined until it has enough. */
+function joinShort(chunks) {
+  const { length } = chunks;
+  if (!length || length % GROUP) return;
+  let size = 0;
+  for (let n = length - GROUP; n < length; n++) if ((size += chunks[n].length) >= MIN_IN_GROUP) return;
+  chunks.push(joinBytes(chunks.splice(-GROUP)));
+}
 /** After a chunk was added. Only large ones have pages to give back. */
 function compactOwned(chunks) {
+  joinShort(chunks);
   if (chunks.length < 128) return;
   const sizes = chunks.slice(-32).map(chunk => chunk.length);
   const total = sizes.reduce((sum, size) => sum + size);
@@ -387,4 +397,4 @@ function joinAnyText(chunks) {
 
 // prettier-ignore
 module.exports = { IN_ENGINE, OURS, nothing, newInEngine, amended, constructInEngine, constructorFor, readInEngine, callInEngine, withOwnProperties, asInterface, asBareInterface, addInterfaceTest, isOfInterface, listStatics, inspectsAs, tag, hide,
-  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, compactOwned, joinText, isListFull, checkGrowth };
+  testedPrototypes, codedError, codedTypeError, invalidState, isDictionary, enforcedSize, viewOf, bytesIn, anyBytesIn, piecesOf, decodeText, encodeText, copyOf, ByteBuffer, joinBytes, joinOwned, textOfOwned, joinShort, compactOwned, joinText, isListFull, checkGrowth };

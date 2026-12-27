@@ -115,11 +115,9 @@
 #include "JSCommonJSExtensions.h"
 #include "streams/JSCountQueuingStrategy.h"
 #include "JSDOMConvertBase.h"
-#include "JSDOMConvertUnion.h"
 #include "GeneratedDOMException.h"
 #include "GeneratedEvent.h"
 #include "GeneratedEventTarget.h"
-#include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
 #include "GeneratedFormData.h"
 #include "JSDOMOperation.h"
@@ -173,8 +171,7 @@
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
 #include "WebCoreJSBuiltins.h"
-#include "webcrypto/JSCryptoKey.h"
-#include "webcrypto/JSSubtleCrypto.h"
+#include "GeneratedSubtleCrypto.h"
 #include "ZigSourceProvider.h"
 #include "UtilInspect.h"
 #include "Base64Helpers.h"
@@ -1984,7 +1981,6 @@ JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ByteLengthQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
@@ -1992,7 +1988,6 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBRequest)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamDefaultReader)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(SubtleCrypto);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextEncoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
@@ -3153,8 +3148,7 @@ void GlobalObject::finishCreation(VM& vm)
                  JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             auto& global = *static_cast<Zig::GlobalObject*>(init.owner);
-             init.set(toJSNewlyCreated(init.owner, &global, SubtleCrypto::create(global.scriptExecutionContext())).getObject());
+             init.set(Bun::Bindgen::Generated::JSSubtleCrypto::createForRealm(init.owner).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_performanceObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(asObject(Bun::Bindgen::Generated::JSPerformance::createForRealm(init.owner)));
@@ -4025,14 +4019,6 @@ void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     for (auto& structure : thisObject->m_domStructures)
         visitor.append(structure);
 
-    {
-        // The GC thread has to grab the GC lock even though it is not mutating the containers.
-        Locker locker { thisObject->m_gcLock };
-
-        for (auto& guarded : thisObject->m_guardedObjects)
-            guarded->visitAggregate(visitor);
-    }
-
     // The LazyProperty / LazyClassStructure / WriteBarrier members (the vast
     // majority) are visited from an offset table by one loop; the handful of
     // other member types keep an explicit call.
@@ -4169,37 +4155,6 @@ void GlobalObject::visitOutputConstraints(JSCell* cell, Visitor& visitor)
 
 template void GlobalObject::visitOutputConstraints(JSCell*, AbstractSlotVisitor&);
 template void GlobalObject::visitOutputConstraints(JSCell*, SlotVisitor&);
-
-// void GlobalObject::destroy(JSCell* cell)
-// {
-//     uncheckedDowncast<Zig::GlobalObject>(cell)->Zig::GlobalObject::~Zig::GlobalObject();
-// }
-
-// template<typename Visitor>
-// void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
-// {
-//     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(cell);
-//     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
-//     Base::visitChildren(thisObject, visitor);
-
-//     {
-//         // The GC thread has to grab the GC lock even though it is not mutating the containers.
-//         Locker locker { thisObject->m_gcLock };
-
-//         for (auto& structure : thisObject->m_structures.values())
-//             visitor.append(structure);
-
-//         for (auto& guarded : thisObject->m_guardedObjects)
-//             guarded->visitAggregate(visitor);
-//     }
-
-//     for (auto& constructor : thisObject->constructors().array())
-//         visitor.append(constructor);
-
-//     thisObject->m_builtinInternalFunctions.visit(visitor);
-// }
-
-// DEFINE_VISIT_CHILDREN(Zig::GlobalObject);
 
 void GlobalObject::clearModuleRegistry()
 {
@@ -5203,7 +5158,7 @@ extern "C" bool Bun__isMainThreadVM();
 static void noteModuleEvaluation(Zig::GlobalObject* globalObject, JSModuleLoader* moduleLoader)
 {
     void* bunVM = globalObject->bunVM();
-    if (Bun__VM__entryEvaluationStarted(bunVM))
+    if (Bun__VM__entryEvaluationStarted(bunVM) || Bun__StaticTier__holdsEntry())
         return;
     BunString rootKey = Bun__VM__entryRootKey(bunVM);
     auto* entry = moduleLoader->registryEntry(JSC::Identifier::fromString(globalObject->vm(), rootKey.toWTFString(BunString::ZeroCopy)));
@@ -5450,14 +5405,6 @@ void GlobalObject::prepareForDestruction()
     context->prepareForDestruction(this);
 }
 
-void GlobalObject::clearDOMGuardedObjects()
-{
-    // No lock: clear() takes the GC lock itself when it removes the entry (JSDOMGlobalObject).
-    auto guardedObjectsCopy = m_guardedObjects;
-    for (auto& guarded : guardedObjectsCopy)
-        guarded->clear();
-}
-
 void GlobalObject::forbidExecution()
 {
     auto& vm = this->vm();
@@ -5590,9 +5537,6 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
     Ref<WTF::RunLoop> runLoop = vm.runLoop();
 
     Bun__InspectorConnection__disconnectAllOnExit(globalObject);
-    // Deferred promises (DOMGuardedObject) hold JSC::Weak handles, which are cleared with the heap
-    // alive — WebCore's ~WorkerOrWorkletScriptController does the same right before its VM goes.
-    globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
     globalObject = nullptr;
 
@@ -5616,8 +5560,6 @@ extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
     Ref context = *globalObject->scriptExecutionContext();
 
     vm.deleteAllCode(JSC::DeleteAllCodeEffort::PreventCollectionAndDeleteAllCode);
-    // See Zig__GlobalObject__destructOnExit.
-    globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
     globalObject = nullptr;
 

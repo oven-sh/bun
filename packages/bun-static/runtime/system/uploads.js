@@ -21,6 +21,7 @@ function withTypeErrors(f, facts) {
 function openAgain(target) {
   if (typeof target !== "number") return require("./files").binding.openSync(target);
   const fd = $sys.fileDuplicate(target);
+  if ($prelude.mayOpenAgain(fd)) return openAgain(target);
   if (fd < 0) throw Object.assign(require("./errors").systemError(fd, "fcntl"), { fd: target });
   return fd;
 }

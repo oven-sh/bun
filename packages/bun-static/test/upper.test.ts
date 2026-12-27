@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import { spawnWatched } from "./shortage";
 import { hasTier, targetsASAN } from "./tier";
 
 const CLI = join(import.meta.dir, "../cli.ts");
@@ -21,14 +22,14 @@ const build = (cwd: string, source: string, without: string, variables = {}) =>
   run(cwd, [bunExe(), CLI, source, "-o", "main", `--without=${without}`], variables);
 
 describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
-  async function bytesFor(expression: string, count: number) {
+  async function bytesFor(expression: string, count: number, variables = {}) {
     using cwd = tempDir("bun-static-upper", {
       "main.js": `
         const [all, filler] = [[], "abcdefghi".repeat(1000)];
         for (let n = 0; n < +process.argv[2]; n++) all.push(${expression});
         console.log(all.filter(x => (x.length ?? x.get("b")) > 1).length);`,
     });
-    await build(cwd, "main.js", without);
+    await build(cwd, "main.js", without, variables);
     await using proc = Bun.spawn({ cmd: ["./main", `${count}`], cwd: `${cwd}`, env: bunEnv });
     expect([await proc.stdout.text(), await proc.exited]).toEqual([`${count}\n`, 0]);
     return proc.resourceUsage()!.maxRSS / count;
@@ -36,6 +37,14 @@ describe.skipIf(!hasTier).each(MODES)("a large heap, without %s", without => {
   test.concurrent.skipIf(isASAN || targetsASAN)(
     "has little padding behind strings",
     async () => expect(await bytesFor("(n + filler).toUpperCase()", 2.5e4)).toBeWithin(1000, 11500),
+    600_000,
+  );
+  test.concurrent.skipIf(isASAN || targetsASAN)(
+    "has no more of it just before it is extended",
+    async () => {
+      const bytes = await bytesFor("(n + filler).toUpperCase()", 4e4, { BUN_STATIC_LOWER_HEAP: "500" });
+      expect(bytes).toBeWithin(1000, 11000);
+    },
     600_000,
   );
   test.concurrent.skipIf(isASAN || targetsASAN)(
@@ -262,6 +271,94 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.skipIf(totalmem() < 60 * 2 ** 30)(
+    "ends a server that fills it with small objects, but not before it is full",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const kept = [];
+          let chain = null;
+          function fetch({ url }) {
+            if (url.endsWith("/count")) return new Response(String(kept.length > 9000));
+            while (url.endsWith("/fill")) chain = { next: chain };
+            if (url.endsWith("/chain")) return new Response(String(chain?.next));
+            const rows = [];
+            for (let id = 0; id < 4000; id++) {
+              const row = [];
+              for (let n = 0; n < 60; n++) row.push(id + n + 0.5);
+              rows.push({ row, id });
+            }
+            return kept.push(rows), new Response("kept");
+          }
+          console.log(String(Bun.serve({ port: 0, hostname: "127.0.0.1", idleTimeout: 0, fetch }).port));`,
+      });
+      await build(cwd, "main.js", "parts");
+      await using server = spawnWatched(["./main"], `${cwd}`, bunEnv);
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      // A GET would be sent again after a reset.
+      const ask = (path: string) =>
+        fetch(`http://127.0.0.1:${port}/${path}`, { method: "POST" }).then(reply => reply.text(), String);
+      let n = 0;
+      while (n < 15000 && !server.shortages() && (await ask("")) === "kept") n++;
+      expect(await ask("count")).toBe("true");
+      // Bun would go on for as long as the machine has memory.
+      while (n < 15000 && (await ask("")) === "kept") n++;
+      expect(n).toBeLessThan(15000);
+      // If it is an array that has found no room, that has only thrown.
+      await ask("fill");
+      expect(server.errors()).toContain("fatal: out of memory");
+      expect(await server.exited).toBe(70);
+    },
+    900_000,
+  );
+
+  test.concurrent(
+    "does not keep a list for lying across a multiple of 4 GB",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("across"), "inference", { BUN_STATIC_UPPER_HEAP: "always" });
+      for (const gigabytes of [8, 12, 16, 20])
+        expect(await run(cwd, ["./main"], { BUN_STATIC_UPPER_SEED: String(gigabytes * 2 ** 30 - 2e7) })).toBe(
+          "8000000 true",
+        );
+    },
+    600_000,
+  );
+
+  test.concurrent.each(["parts", "inference"])(
+    "is not needed for a large cell where garbage has nearly filled the heap, --without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {
+        "main.js": `
+          const ballast = [];
+          const lists = [];
+          function add(count) {
+            const list = [];
+            for (let n = 0; n < count; n++) list.push(new Array(100).fill(n + 0.5));
+            lists.push(list);
+          }
+          add(180000 * process.argv.length);
+          try {
+            for (;;) ballast.push(new Uint8Array(1e7));
+          } catch {}
+          ballast.length -= 6;
+          Bun.gc(true);
+          // These must not go to the pages that the first have shunned.
+          add(20000);
+          lists[0].length = 0;
+          Bun.gc(true);
+          ballast.push(new Uint8Array(1e8));
+          console.log(lists[1].length, ballast.at(-1).length);`,
+      });
+      await build(cwd, "main.js", without);
+      const env = { ...bunEnv, BUN_STATIC_BYTES_INSIDE: "1" };
+      await using proc = Bun.spawn(["./main"], { cwd: `${cwd}`, env, stderr: "pipe" });
+      const results = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(results).toEqual(["20000 100000000\n", "", 0]);
+    },
+    600_000,
+  );
+
   test.concurrent(
     "has the elements of an array that was sparse",
     async () => {
@@ -357,6 +454,53 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
     600_000,
   );
 
+  test.concurrent(
+    "moves cells unnoticed",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      const source = join(import.meta.dir, "moving/holders.mjs");
+      await run(cwd, [bunExe(), CLI, source, "-o", "main", "--without=inference", "--check"], {
+        BUN_STATIC_UPPER_HEAP: "soon",
+      });
+      for (const args of [[], ["engine"]])
+        for (const seed of ["1", "6"])
+          expect(await run(cwd, ["./main", ...args], { BUN_STATIC_UPPER_SEED: seed, BUN_STATIC_STRESS: seed })).toBe(
+            await run(cwd, [bunExe(), source, ...args]),
+          );
+    },
+    600_000,
+  );
+
+  test.concurrent(
+    "makes no new peak by moving much, or more than there is memory for",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("evicts"), "inference", { BUN_STATIC_LOWER_HEAP: "6" });
+      const peaks = async (count: string, variables = {}) =>
+        (await run(cwd, ["./main", count], variables)).split(" ").map(Number);
+      const limit = (await peaks("1.5e6"))[0] + 80;
+      expect((await peaks("1.5e6", { BUN_STATIC_MEMORY_MB: String(limit) }))[1]).toBeLessThan(limit);
+      const [before, after] = await peaks("3e6");
+      expect(after).toBeLessThan(1.1 * before);
+    },
+    600_000,
+  );
+
+  test.concurrent(
+    "moves what is left of a burst",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("burst"), "inference", { BUN_STATIC_LOWER_HEAP: "6" });
+      expect(await run(cwd, ["./main", "6e5"])).toBe("true true");
+      await run(cwd, [bunExe(), CLI, sourceOf("burst"), "-o", "main", "--without=inference", "--check"], {
+        BUN_STATIC_LOWER_HEAP: "1",
+      });
+      for (const BUN_STATIC_STRESS of ["2x100", "3x100"])
+        expect(await run(cwd, ["./main", "3000"], { BUN_STATIC_STRESS })).toStartWith("true");
+    },
+    600_000,
+  );
+
   test.concurrent.each(MODES)(
     "has symbols, without %s",
     async without => {
@@ -399,6 +543,31 @@ describe.skipIf(!hasTier || isASAN || targetsASAN)("the upper heap", () => {
       });
       await build(cwd, "main.js", "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
       expect(await run(cwd, ["./main"])).toBe("text 39999 true true");
+    },
+    600_000,
+  );
+
+  test.concurrent.each(MODES)(
+    "has room for long lists of arguments near its end, without %s",
+    async without => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("lists"), without, { BUN_STATIC_UPPER_HEAP: "always" });
+      for (const gigabytes of [19, 22.5])
+        expect(await run(cwd, ["./main", "8000"], { BUN_STATIC_UPPER_SEED: String(gigabytes * 2 ** 30) })).toBe(
+          "8000 RangeError",
+        );
+    },
+    600_000,
+  );
+
+  test.concurrent(
+    "has methods that are replaced",
+    async () => {
+      using cwd = tempDir("bun-static-upper", {});
+      await build(cwd, sourceOf("methods"), "inference", { BUN_STATIC_LOWER_HEAP: "0.01" });
+      expect(await run(cwd, ["./main", "1", "2000"])).toBe(
+        await run(cwd, [bunExe(), sourceOf("methods"), "1", "2000"]),
+      );
     },
     600_000,
   );

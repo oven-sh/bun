@@ -22,13 +22,13 @@
 #include "JSNextTickQueue.h"
 #include "NodeAsyncHooks.h"
 #include "CallSite.h"
-#include "ZeroStack.h"
 #include "streams/JSReadableStreamAsyncIterator.h"
 #include "streams/JSReadableStreamDefaultController.h"
 #include "streams/JSStreamPipeToOperation.h"
 #include "streams/JSTransformStream.h"
 #include "streams/JSTransformStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultController.h"
+#include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/HeapObserver.h>
 #include <JavaScriptCore/SimpleMarkingConstraint.h>
 #include <bitset>
@@ -41,6 +41,7 @@
 #include <JavaScriptCore/AOTStaticCode.h>
 #include <JavaScriptCore/AOTWasmInterface.h>
 #include <JavaScriptCore/ChainedWatchpoint.h>
+#include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/RegExpObject.h>
@@ -51,6 +52,9 @@
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSModuleLoader.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/JSWeakObjectRef.h>
@@ -62,6 +66,7 @@
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
+#include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/SubspaceInlines.h>
@@ -82,6 +87,7 @@
 #include <unicode/uchar.h>
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
+#include <unicode/ustring.h>
 #include <wtf/FastFloat.h>
 #include <wtf/RAMSize.h>
 #include <wtf/SIMDUTF.h>
@@ -141,6 +147,7 @@ extern "C" char __start_static_tier_checked_bss[], __stop_static_tier_checked_bs
 extern "C" size_t Bun__process_dlopen_count;
 extern "C" void Bun__ageNextTickQueue();
 extern "C" uint64_t Bun__Timer__reserveId(uint64_t least);
+extern "C" void Bun__StaticTier__joinTinyChunks();
 extern "C" void Bun__showLoadedModulesToStaticTier(JSC::JSGlobalObject*);
 extern "C" JSC::EncodedJSValue Bun__StaticTier__askPlugins(JSC::JSGlobalObject*, const BunString* name, const BunString* importer, int32_t kind);
 extern "C" size_t Bun__StaticCodec__compress(const std::pair<char*, size_t>& input, std::pair<char*, size_t>&& output);
@@ -149,6 +156,11 @@ extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" WTF::StringImpl* Bun__StaticTier__parseURL(WTF::StringImpl* input, WTF::StringImpl* base);
 extern "C" WTF::StringImpl* Bun__StaticTier__partOfURL(uint64_t part);
 extern "C" WTF::StringImpl* Bun__StaticTier__changeURL(uint64_t part, WTF::StringImpl* value);
+extern "C" void Bun__StaticTier__markURL(void* url, void* query, uint32_t id);
+extern "C" size_t Bun__StaticTier__sizeOfURL(void* url, void* query);
+extern "C" uint32_t Bun__StaticTier__idOfQuery(void* query);
+extern "C" void Bun__StaticTier__forgetChangeOfQuery(void* query);
+JSC_DECLARE_CUSTOM_GETTER(jsURLPrototypeGetter_searchParams);
 extern "C" void Bun__StaticWasm__image(std::pair<const uint8_t*, size_t>* found);
 extern "C" void Bun__StaticWasm__file(const uint8_t* path, size_t length, std::pair<const uint8_t*, size_t>* found);
 extern "C" void mi_on_thread_idle() noexcept;
@@ -213,6 +225,8 @@ static ALWAYS_INLINE void* threadStack() { return foreignStack && foreignStack <
 static int argumentCount;
 static bool isBeforeMain;
 static char** arguments;
+// In milliseconds of CLOCK_MONOTONIC, from whichever runtime runs.
+static double startOfClock;
 static const u8* notes;
 extern "C" void openDevNullIfStdioIsClosed(int fd);
 // Each literal would bring in another 64 KB of the executable.
@@ -234,8 +248,9 @@ static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 static bool (*isNamespace)(JSC::JSObject*);
 // Only an open program has this.
-static void (*noteSource)();
+static void (*noteSource)(const WTF::String&);
 static void (*noteDisposal)();
+static void (*noteChangedText)(const void* payload, uint32_t id, uint32_t kind, WTF::StringImpl* name, WTF::StringImpl* value, uint32_t pairs);
 static bool hasGraphs;
 static bool (*passTimer)(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*);
 // For a call of engine.js in the middle of other code, which may be about to read RegExp.$1.
@@ -248,10 +263,32 @@ struct KeepLastMatch {
         realm->vm().writeBarrier(realm);
     }
 };
-static void (*noteModule)(JSC::JSValue, const WTF::String&);
+static JSC::JSValue (*noteModule)(JSC::JSValue, const WTF::String&);
 static void (*noteStore)(JSC::JSObject*, const JSC::PropertyName&);
 // The same goes for "observe" of engine.js.
 static JSC::JSObject* observer;
+// The bridge has to be connected before a preload gets a module of the network, or the system library would miss its hooks.
+// The entry cannot be loaded in the middle of that. So it is loaded ahead of the preloads, and only leaves a function here.
+static thread_local struct HeldEntry {
+    enum { Unexpected,
+        Expected,
+        Loading,
+        Held,
+        Connected } stage;
+    JSC::JSObject* rest;
+    // What all wait for that load it as the main module. A preload may be the first.
+    JSC::JSPromise* result;
+    // Of the modules that have run before the bridge.
+    WTF::Vector<String>* sources;
+
+    void hold(JSC::JSValue f) { JSC::gcProtect(rest = JSC::asObject(f)); }
+    JSC::JSValue run()
+    {
+        auto* f = std::exchange(rest, nullptr);
+        JSC::gcUnprotect(f);
+        return JSC::call(f->globalObject(), f, JSC::getCallData(f), JSC::jsUndefined(), JSC::ArgList());
+    }
+} heldEntry;
 
 // Leaves the caller's registers on its stack, calls `run` below `stack` or else in place, and returns on the stack that `run` names.
 // Calls and returns pair up, so a round trip leaves the processor's prediction of returns intact.
@@ -283,14 +320,15 @@ constexpr size_t SAVED_FRAME = JSC::isX86_64() ? 5 : 10;
 
 std::span<uint8_t> Natives::roomForInput() { return { (uint8_t*)DESK.sheets, sizeof DESK.sheets }; }
 
+static void* stackOfNative;
 void Natives::onThreadStack(void (*run)(void*), void* argument)
 {
     static struct {
         void (*run)(void*);
-        void *argument, *stack;
+        void* argument;
     } call;
-    call = { run, argument, nullptr };
-    switchStack(&call.stack, threadStack(), [] { return call.run(call.argument), call.stack; });
+    call = { run, argument };
+    switchStack(&stackOfNative, threadStack(), [] { return call.run(call.argument), stackOfNative; });
 }
 
 #if ASSERT_ENABLED
@@ -511,6 +549,8 @@ static const char* mapImage(const char* path, u64 offset, int argc, char** argv)
     signal(SIGXFSZ, SIG_IGN);
     if (isBeforeMain)
         expectCrashes();
+    if (header.inlines_files)
+        Natives::Files::areInline = true;
     if (header.has_system)
         Natives::Processes::start(), Natives::Threads::start({ (u8*)CODE, header.code_size });
 #if ASSERT_ENABLED
@@ -564,6 +604,12 @@ extern "C" const char* Bun__StaticTier__newOrderFile()
 // Only the first caller gets it, which is the generated entry point.
 extern "C" JSC::JSObject* Bun__StaticTier__takeExchange(JSC::JSGlobalObject* globalObject)
 {
+    if (heldEntry.stage == HeldEntry::Loading) [[unlikely]] {
+        return JSC::JSNativeStdFunction::create(globalObject->vm(), globalObject, 1, {}, [](JSC::JSGlobalObject*, JSC::CallFrame* frame) {
+            heldEntry.hold(frame->argument(0));
+            return JSC::encodedJSUndefined();
+        });
+    }
     if (!std::exchange(awaitsEngine, false))
         return nullptr;
     Natives::Processes::keepEnvironment();
@@ -611,10 +657,12 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__peekFlags(JSC::JSObject* wrapper
     return likenessOf ? JSC::JSValue::encode(OF_RUNTIME(peek_member)(wrapper, JSC::JSValue::decode(key), true)) : 0;
 }
 
-extern "C" void Bun__StaticTier__noteSource()
+extern "C" void Bun__StaticTier__noteSource(const WTF::String& text)
 {
     if (likenessOf && noteSource)
-        noteSource();
+        noteSource(text);
+    else if (heldEntry.stage == HeldEntry::Held)
+        heldEntry.sources->append(text);
 }
 
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject* object, const JSC::PropertyName& key)
@@ -657,6 +705,14 @@ extern "C" bool Bun__StaticTier__isRunning()
     return arguments;
 }
 
+// Since the program has started, or 0 before that.
+extern "C" uint64_t Bun__StaticTier__nanoseconds()
+{
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return startOfClock ? now.tv_sec * 1'000'000'000ull + now.tv_nsec - static_cast<uint64_t>(startOfClock * 1e6) : 0;
+}
+
 // The engine fits what it reserves to a limit on addresses, but not to one on what is writable. This is what the latter leaves, or 0 if it does not matter.
 extern "C" size_t Bun__StaticTier__writableBytesLeft()
 {
@@ -695,15 +751,118 @@ extern "C" void Bun__StaticTier__noteCapture(JSC::JSObject* error)
         OF_RUNTIME(note_capture)(error);
 }
 
+extern "C" void Bun__StaticTier__expectPreloads()
+{
+    heldEntry.stage = HeldEntry::Expected;
+}
+
+extern "C" BunString Bun__VM__entryRootKey(void*);
+static String keyOfEntry(JSC::JSGlobalObject* globalObject)
+{
+    return Bun__VM__entryRootKey(defaultGlobalObject(globalObject)->bunVM()).toWTFString();
+}
+
+extern "C" void Bun__StaticTier__willRunPreloads(JSC::JSGlobalObject* globalObject)
+{
+    if (heldEntry.stage != HeldEntry::Expected)
+        return;
+    heldEntry.stage = HeldEntry::Loading;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
+    JSC::VM::SynchronousModuleQueueScope queue(globalObject->vm());
+    JSC::loadAndEvaluateModule(globalObject, keyOfEntry(globalObject), nullptr, nullptr);
+    scope.releaseAssertNoException();
+    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+    scope.releaseAssertNoException();
+    RELEASE_ASSERT(heldEntry.rest);
+    heldEntry.stage = HeldEntry::Held;
+    heldEntry.sources = new WTF::Vector<String>;
+}
+
+static NEVER_INLINE bool connectHeldEntry(const String& module)
+{
+    auto starts = { "node:net"_s, "node:tls"_s, "node:_tls"_s, "node:http"_s, "node:_http"_s, "node:dns"_s, "node:dgram"_s, "node:diagnostics_channel"_s };
+    if (std::ranges::none_of(starts, [&](auto start) { return module.startsWith(start); }))
+        return true;
+    auto* globalObject = heldEntry.rest->globalObject();
+    auto& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    // It must not stop halfway.
+    if (static_cast<char*>(currentStackPointer()) < static_cast<char*>(vm.softStackLimit()) + 640 * KB)
+        return JSC::throwStackOverflowError(globalObject, scope), false;
+    JSC::DeferTerminationForAWhile uninterrupted(vm);
+    auto* contexts = globalObject->m_asyncContextData.get();
+    auto context = contexts->getInternalField(0);
+    heldEntry.stage = HeldEntry::Connected;
+    heldEntry.run();
+    for (auto& text : *heldEntry.sources) {
+        if (!scope.exception())
+            Bun__StaticTier__noteSource(text);
+    }
+    contexts->putInternalField(vm, 0, context);
+    auto* exception = scope.exception();
+    if (!exception)
+        return true;
+    // The preload may catch it, but the program cannot run.
+    JSC::gcProtect(exception);
+    heldEntry.hold(JSC::JSNativeStdFunction::create(vm, globalObject, 0, {}, [exception](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
+        auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+        return JSC::throwVMError(globalObject, scope, exception->value());
+    }));
+    return false;
+}
+
+// Returns false if it has thrown.
+static ALWAYS_INLINE bool connectForPreload(const String& module)
+{
+    return heldEntry.stage != HeldEntry::Held || connectHeldEntry(module);
+}
+
+extern "C" bool Bun__StaticTier__holdsEntry()
+{
+    return heldEntry.stage >= HeldEntry::Loading;
+}
+
+static NEVER_INLINE JSC::JSPromise* continueHeldEntry(JSC::JSGlobalObject* globalObject, const WTF::String& key, JSC::JSPromise* loaded)
+{
+    if (!loaded || key != keyOfEntry(globalObject))
+        return loaded;
+    if (heldEntry.result)
+        return heldEntry.result;
+    auto& vm = globalObject->vm();
+    auto* run = JSC::JSNativeStdFunction::create(vm, globalObject, 0, {}, [](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
+        // A module does not run in the context of what has loaded it.
+        globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, JSC::jsUndefined());
+        heldEntry.stage = HeldEntry::Unexpected;
+        delete heldEntry.sources;
+        return JSC::JSValue::encode(heldEntry.run());
+    });
+    auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+    JSC::gcProtect(heldEntry.result = result);
+    result->markAsHandled();
+    loaded->performPromiseThenExported(vm, globalObject, run, JSC::jsUndefined(), result);
+    return result;
+}
+
+extern "C" JSC::JSPromise* Bun__StaticTier__continueEntry(JSC::JSGlobalObject* globalObject, const WTF::String& key, JSC::JSPromise* loaded)
+{
+    return heldEntry.rest || heldEntry.result ? continueHeldEntry(globalObject, key, loaded) : loaded;
+}
+
 extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue module, const WTF::String& name)
 {
-    if (likenessOf && noteModule)
+    if (connectForPreload(name) && likenessOf && noteModule)
         noteModule(JSC::JSValue::decode(module), name);
+}
+
+extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module)
+{
+    JSC::JSObject* exports = likenessOf && noteModule ? noteModule(module, emptyString()).getObject() : nullptr;
+    return exports ? exports : module;
 }
 
 extern "C" void Bun__StaticTier__noteImport(const WTF::String& key)
 {
-    if (likenessOf && noteModule && key.startsWith("node:"_s))
+    if (connectForPreload(key) && likenessOf && noteModule && (key.startsWith("node:"_s) || key == "bun:sqlite"_s || key == "ws"_s))
         noteModule(JSC::jsNull(), key);
 }
 
@@ -716,6 +875,12 @@ extern "C" void Bun__StaticTier__noteGraph()
 extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame* frame, WTF::ASCIILiteral name, JSC::EncodedJSValue* result)
 {
     return likenessOf && passTimer && passTimer(frame, name, result);
+}
+
+extern "C" void Bun__StaticTier__noteChangedText(const void* payload, uint32_t id, uint32_t kind, WTF::StringImpl* name, WTF::StringImpl* value, uint32_t pairs)
+{
+    if (likenessOf && noteChangedText)
+        noteChangedText(payload, id, kind, name, value, pairs);
 }
 
 extern "C" void Bun__StaticTier__noteDisposal()
@@ -790,6 +955,9 @@ static void describe(void* const* checked)
 #define X(name) printf("constant %s %lu\n", #name, (u64)(name));
     SHARED_CONSTANTS(X)
 #undef X
+#ifdef STACK_CANARY
+    puts("constant HAS_CANARIES 1");
+#endif
     Natives::describe();
 }
 
@@ -855,8 +1023,8 @@ extern "C" bool Bun__StaticTier__hasNoOptions() { return embedded.hasSystem == 1
 // What an executable without a payload compiles has the offset too, but is another program.
 static bool hasOwnImage() { return embedded.offset && embedded.hasPayload == !!*Bun__getStandaloneModuleGraphELFVaddr(); }
 
-// As env_var.rs reads a feature flag. It may be too early for getenv().
-static bool isToBeBun(char** variables)
+// As env_var.rs reads a feature flag. It may be too early for getenv(), and for the tracer that makes the order file.
+static ALWAYS_INLINE bool isToBeBun(char** variables)
 {
     for (size_t length = strlen(names.beBun); *variables; variables++) {
         if (strncmp(*variables, names.beBun, length) || (*variables)[length] != '=')
@@ -1003,7 +1171,7 @@ extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__isPristine(JSC::EncodedJSValue) { return false; }
 extern "C" void Bun__StaticTier__expectRealms(bool) {}
-extern "C" void Bun__StaticTier__noteSource() {}
+extern "C" void Bun__StaticTier__noteSource(const WTF::String&) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__hooks() { return 0; }
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject*, const JSC::PropertyName&) {}
 extern "C" void Bun__StaticTier__observe(JSC::JSGlobalObject*, const WTF::String&, JSC::EncodedJSValue, bool) {}
@@ -1013,8 +1181,8 @@ extern "C" void Bun__StaticTier__anchor(JSC::EncodedJSValue) {}
 extern "C" JSC::EncodedJSValue Bun__StaticTier__lastingWasmBuffer(JSC::ArrayBuffer*) { return {}; }
 extern "C" void Bun__StaticTier__expectTimeouts(bool) {}
 extern "C" uint64_t Bun__StaticTier__firstTimeout() { return 0; }
-extern "C" bool Bun__StaticTier__hasArrivals() { return false; }
-extern "C" bool Bun__StaticTier__takeArrivals() { return false; }
+extern "C" bool Bun__StaticTier__hasArrivals(uint64_t) { return false; }
+extern "C" bool Bun__StaticTier__takeArrivals(uint64_t, uint64_t) { return false; }
 extern "C" bool Bun__StaticTier__hasWorkLeft() { return false; }
 extern "C" bool Bun__StaticTier__hasPoll() { return false; }
 extern "C" bool Bun__StaticTier__watches(int) { return false; }
@@ -1030,7 +1198,11 @@ extern "C" uint64_t Bun__StaticTier__runEntry(JSC::JSGlobalObject*) { return 0; 
 extern "C" bool Bun__StaticTier__runTimer(JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::EncodedJSValue) { return false; }
 extern "C" bool Bun__StaticTier__runImmediates(bool, bool, bool) { return false; }
 extern "C" bool Bun__StaticTier__isRunning() { return false; }
-extern "C" bool Bun__StaticTier__wasKeptWaiting(int, double) { return false; }
+extern "C" uint64_t Bun__StaticTier__nanoseconds() { return 0; }
+extern "C" void Bun__StaticTier__beforeWrite() {}
+extern "C" void Bun__StaticTier__noteChangedText(const void*, uint32_t, uint32_t, WTF::StringImpl*, WTF::StringImpl*, uint32_t) {}
+extern "C" bool Bun__StaticTier__isNearLimit() { return false; }
+extern "C" size_t Bun__StaticTier__mostLength() { return 0; }
 extern "C" size_t Bun__StaticTier__writableBytesLeft() { return 0; }
 extern "C" bool Bun__StaticTier__mayDoWithoutEngine() { return false; }
 extern "C" bool Bun__StaticTier__hasFrames() { return false; }
@@ -1041,7 +1213,11 @@ extern "C" void Bun__StaticTier__noteDisposal() {}
 extern "C" void Bun__StaticTier__noteGraph() {}
 extern "C" bool Bun__StaticTier__passTimer(JSC::CallFrame*, WTF::ASCIILiteral, JSC::EncodedJSValue*) { return false; }
 extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue, const WTF::String&) {}
+extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module) { return module; }
 extern "C" void Bun__StaticTier__noteImport(const WTF::String&) {}
+extern "C" void Bun__StaticTier__willRunPreloads(JSC::JSGlobalObject*) {}
+extern "C" bool Bun__StaticTier__holdsEntry() { return false; }
+extern "C" JSC::JSPromise* Bun__StaticTier__continueEntry(JSC::JSGlobalObject*, const WTF::String&, JSC::JSPromise* loaded) { return loaded; }
 extern "C" const char* Bun__StaticTier__workingDirectory() { return nullptr; }
 extern "C" void Bun__StaticTier__runEmbedded(int, char**, bool) {}
 extern "C" void Bun__StaticTier__runBeforeInitializers(int, char**) {}

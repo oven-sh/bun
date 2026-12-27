@@ -4841,6 +4841,11 @@ pub mod form_data {
 
     impl Encoding {
         pub fn get(content_type: &[u8]) -> Option<Encoding> {
+            Self::get_up_to(content_type, usize::MAX)
+        }
+
+        /// The same, with at most so many bytes of the boundary.
+        pub fn get_up_to(content_type: &[u8], most: usize) -> Option<Encoding> {
             // RFC 2045 §5.1 / RFC 7231 §3.1.1.1: media type and subtype are
             // case-insensitive.
             if crate::strings_impl::contains_case_insensitive_ascii(
@@ -4856,6 +4861,7 @@ pub mod form_data {
                 return None;
             }
             let boundary = get_boundary(content_type)?;
+            let boundary = &boundary[..boundary.len().min(most)];
             Some(Encoding::Multipart(Box::from(boundary)))
         }
     }

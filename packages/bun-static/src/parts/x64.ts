@@ -1,3 +1,4 @@
+import { RUNTIME } from "../runtime";
 import { ALWAYS, MEMORY, type Instruction, type Machine, type Move } from "./machine";
 
 /** What follows each opcode: "m" a ModRM byte, "b" a byte, "z" two or four bytes, "v" up to eight. */
@@ -146,3 +147,16 @@ export const X64: Machine = {
     code.writeInt32LE(distance, end - 4);
   },
 };
+
+const LIMIT = new Uint8Array(Uint32Array.of(RUNTIME["&state.own_stack_limit"]).buffer);
+const LOAD_OF_LIMIT = Uint8Array.of(0xb8, ...LIMIT, 0x48, 0x8b, 0x00);
+/** Turns "mov eax, LIMIT; mov rax, [rax]; mov r, rbp; cmp r, rax" into "mov r, rbp; cmp rbp, [LIMIT]" of the same length. Nothing else uses that load. */
+export function fuseStackChecks(bytes: Uint8Array) {
+  const code = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length);
+  for (let at = 0; (at = code.indexOf(LOAD_OF_LIMIT, at)) >= 0 && at + 14 <= code.length; at++) {
+    const [move, comparison] = [code.readUIntBE(at + 8, 3), code.readUIntBE(at + 11, 3)];
+    const register = move & 0x10007;
+    if (move === 0x4889e8 + register && comparison === 0x4839c0 + register)
+      code.set([0x2e, 0x2e, ...code.subarray(at + 8, at + 11), 0x2e, 0x48, 0x3b, 0x2c, 0x25, ...LIMIT], at);
+  }
+}

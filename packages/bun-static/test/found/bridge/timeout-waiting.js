@@ -2,6 +2,7 @@
 const vm = require("node:vm");
 const waits = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 const spins = vm.runInThisContext("() => { for (;;); }");
+let isOver = false;
 for (const [how, stall] of Object.entries({ waits, spins })) {
   const callers = {
     dispatches() {
@@ -11,7 +12,8 @@ for (const [how, stall] of Object.entries({ waits, spins })) {
     },
     aborts() {
       const controller = new AbortController();
-      controller.signal.addEventListener("abort", stall);
+      // If the time is up before its turn, it is called in a task, where nothing would end it.
+      controller.signal.addEventListener("abort", () => isOver || stall());
       controller.abort();
     },
     catches(log) {
@@ -68,3 +70,4 @@ for (const [how, stall] of Object.entries({ waits, spins })) {
     console.log(how, name, log.join(), vm.runInNewContext("f()", { f: () => 1 }, { timeout: 60_000 }));
   }
 }
+isOver = true;

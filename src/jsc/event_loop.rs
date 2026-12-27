@@ -37,7 +37,7 @@ pub use bun_event_loop::Task;
 pub use bun_event_loop::any_event_loop::{EventLoopHandle, EventLoopTask};
 pub use bun_threading::work_pool::{Task as WorkPoolTask, WorkPool};
 
-pub use crate::cpp_task::{ConcurrentCppTask, CppTask};
+pub use crate::cpp_task::CppTask;
 pub use crate::garbage_collection_controller::GarbageCollectionController;
 pub use crate::jsc_scheduler as JSCScheduler;
 pub use crate::posix_signal_handle::PosixSignalHandle;
@@ -176,6 +176,20 @@ unsafe extern "C" {
     safe fn JSC__JSGlobalObject__drainMicrotasks(global: &JSGlobalObject) -> u8;
     safe fn Bun__noteEntryEvaluation(global: &JSGlobalObject);
     pub safe fn Bun__StaticTier__isRunning() -> bool;
+    pub safe fn Bun__StaticTier__isNearLimit() -> bool;
+    /// Of a string or a Buffer of static code.
+    pub safe fn Bun__StaticTier__mostLength() -> usize;
+    /// May collect garbage, so it is only for where a script could run.
+    pub safe fn Bun__StaticTier__beforeWrite();
+    #[cold]
+    pub(crate) safe fn Bun__StaticTier__noteChangedText(
+        payload: *const core::ffi::c_void,
+        id: u32,
+        kind: u32,
+        name: Option<&bun_core::WTFStringImplStruct>,
+        value: Option<&bun_core::WTFStringImplStruct>,
+        pairs: u32,
+    );
     safe fn Bun__StaticTier__runEntry(global: &JSGlobalObject) -> StaticTurn;
     safe fn Bun__StaticTier__awaitReport(global: &JSGlobalObject, has_other_mode: bool);
 }

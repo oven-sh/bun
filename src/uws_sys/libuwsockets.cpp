@@ -138,6 +138,11 @@ extern "C"
     return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
   }
 
+  void uws_app_close_after_pipelines(const uws_any_app_t *app)
+  {
+    withApp(app, [](auto *uwsApp) { uwsApp->closeIdle(true, true); });
+  }
+
   void uws_app_set_on_clienterror(const uws_any_app_t *app, void (*handler)(void *user_data, struct us_socket_t *rawSocket, uint8_t errorCode, const us_iovec_t *rawPacket), void *user_data)
   {
     withApp(app, [&](auto *uwsApp) {
@@ -679,13 +684,9 @@ __attribute__((callback (corker, ctx)))
 #pragma clang attribute pop
 }
 
-// Whether it is an HTTP/1 connection whose latest response has neither a length nor chunks.
-extern "C" bool uws_socket_ends_body_by_closing(us_socket_t *socket)
+extern "C" bool uws_socket_is_h2(us_socket_t *socket)
 {
-  auto check = []<typename Data>(Data *data) { return (data->state & Data::HTTP_BODY_MASK) == Data::HTTP_BODY_UNTIL_CLOSE; };
-  if (us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP_TLS)
-    return check(((uWS::HttpResponse<true> *)socket)->getHttpResponseData());
-  return us_socket_kind(socket) == US_SOCKET_KIND_UWS_HTTP && check(((uWS::HttpResponse<false> *)socket)->getHttpResponseData());
+  return socket->kind == US_SOCKET_KIND_DYNAMIC && socket->group->vtable == uWS::Http2Context::usedVtable.load(std::memory_order_relaxed);
 }
 
 extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)

@@ -480,6 +480,14 @@ itAlways("mistakes in a schema are errors when it loads", () => {
       proto: { x: { internalField: "x", ifEmpty: null } },
     }),
   ).toThrow('x: an empty field of a string type reads as ""');
+  for (const options of [{}, { passThis: true, cache: "x" }] as const)
+    expect(() =>
+      b.class({
+        rustPath: "T",
+        internalFields: { x: b.any },
+        proto: { x: { getter: b.any, capability: "heap", fieldUnlessProxy: "x", ...options } },
+      }),
+    ).toThrow("x: fieldUnlessProxy is for a getter with passThis and no cache");
   expect(() =>
     b.class({ rustPath: "T", internalFields: { x: b.object }, proto: { x: { internalField: "x", setter: true } } }),
   ).toThrow("x: x is a b.cell field, which only native code reads and writes");

@@ -12,12 +12,12 @@ async function run(cwd: string, cmd: string[], variables = {}) {
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr: exitCode ? stderr : "", exitCode };
 }
-async function built(source: string, flags = ["--without", "inference"], files = {}) {
+async function built(source: string, flags = ["--without", "inference"], files = {}, ofBuild = {}) {
   const head = `const outcome = f => Promise.try(f).then(x => x.text?.() ?? "done", error => error.code ?? "failed");\n`;
   const directory = tempDir("bun-static-clients", { "main.js": head + source, "ca.pem": tls.cert, ...files });
   const cwd = `${directory}`;
   const cli = join(import.meta.dir, "../cli.ts");
-  expect(await run(cwd, [bunExe(), cli, "main.js", "-o", "main", ...flags])).toMatchObject({ exitCode: 0 });
+  expect(await run(cwd, [bunExe(), cli, "main.js", "-o", "main", ...flags], ofBuild)).toMatchObject({ exitCode: 0 });
   async function compare(args: string[], variables = {}) {
     const expected = await run(cwd, [bunExe(), "main.js", ...args], variables);
     expect(expected).toMatchObject({ stderr: "", exitCode: 0 });
@@ -42,6 +42,15 @@ const rawServer = (answer: (request: string, port: number) => string) =>
   });
 const ok = (body: unknown, lines = "") =>
   `HTTP/1.1 200 OK\r\n${lines}Content-Length: ${`${body}`.length}\r\n\r\n${body}`;
+
+const required = "require(process.cwd() + process.argv[2])";
+const evaluated = `new Function("module", "/* bun:jsc */ const require = process.getBuiltinModule;" + await Bun.file("loaded.cjs").text() + "return module.exports")({})`;
+/** Flags, and an expression that has the engine run loaded.cjs. */
+const TWO_TIERS = [
+  ["--without=inference --allow-code-from-disk", required],
+  ["--without=parts --allow-code-from-disk", required],
+  ["--without=inference", evaluated],
+];
 
 describe.concurrent.skipIf(!hasTier)("clients", () => {
   test("no option of TLS is passed over", async () => {
@@ -333,6 +342,35 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       `((net.Socket.prototype.connect = function () { return this.destroy(new Error("replaced")); }), await engine())`,
       `return new Promise(done => new (load("_http_client").ClientRequest)("http://127.0.0.1:1").on("error", error => done(error.message)))`,
     ],
+    ...Object.fromEntries(
+      ["net.Socket", "tls.TLSSocket", "http.Agent", "https.Agent", "http.ClientRequest"].map(path => [
+        `the instances of ${path}`,
+        [
+          `[new tls.TLSSocket(), new (class extends tls.TLSSocket {})(), new net.Socket(), new http.Agent(), new https.Agent(),
+            new (class extends https.Agent {})(), http.request({ agent: { addRequest() {} } }), ${path}.prototype,
+            Object.create(${path}.prototype), { encrypted: true, getPeerFinished() {} }, null, 1].map(o => engine(o)).join("\\n")`,
+          `const C = ${path.replace(/\w+/, `load("$&")`)};
+          const objects = [given, new Proxy(Object(given), {}), Object.create(Object(given)), Object.create(C.prototype)];
+          return [C, new Proxy(C, {}), C.bind(), class extends C {}].map(C => objects.map(o => +(o instanceof C))).join(" ")`,
+        ],
+      ]),
+    ),
+    "a class with a new prototype": [
+      `(new https.Agent(), engine())`,
+      `const { Agent } = load("https");
+      Agent.prototype = Object.create(Object.getPrototypeOf(Agent.prototype), Object.getOwnPropertyDescriptors(Agent.prototype));
+      return new Agent().protocol`,
+    ],
+    "the class of requests without node:http": [
+      `engine(http.request({ agent: { addRequest() {} } }))`,
+      `return given instanceof load("https").request({ agent: { addRequest() {} } }).constructor`,
+    ],
+    "a private symbol that crosses before node:https is loaded": [
+      `(new https.Agent(), engine({}))`,
+      `const agent = new (load("http").Agent)({ proxyEnv: { http_proxy: "http://127.0.0.1:1" } });
+      const key = Reflect.ownKeys(agent).find(key => key.description === "kProxyConfig");
+      return given[key] = 7, load("https"), given[key]`,
+    ],
     "a frozen prototype": [
       `(Object.freeze(http.Agent.prototype), engine())`,
       `return load("http"), typeof load("https").get`,
@@ -343,6 +381,1209 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       const engine = new Function("given", "/* bun:jsc */ const load = process.getBuiltinModule;" + process.argv[2]);
       console.log(${CASES[name][0]});`);
     await program.compare([CASES[name][1]]);
+  });
+
+  test.each(["", "--without inference", "--sealed"])(
+    "an interceptor tells a TLSSocket from a Socket %s",
+    async flags => {
+      const source = `import https from "node:https"; import net from "node:net";
+      require(process.cwd() + process.argv[2]);
+      const server = net.createServer(socket => socket.on("data", bytes => (console.log(bytes[0] === 22 ? "encrypted" : "plain"), process.exit())));
+      server.listen(0, "127.0.0.1", () => https.get({ host: "127.0.0.1", port: server.address().port }));`;
+      // As @mswjs/interceptors passes a connection through.
+      const interceptor = `const [net, tls] = [require("node:net"), require("node:tls")];
+      const { connect } = net.Socket.prototype;
+      net.Socket.prototype.connect = function (...args) {
+        const [{ host, port }] = args.flat();
+        net.Socket.prototype.connect = connect;
+        const real = (this instanceof tls.TLSSocket ? tls : net).connect({ host, port });
+        return Object.assign(this, { write: data => real.write(data) });
+      };`;
+      const all = `--allow-code-from-disk ${flags}`.trim().split(" ");
+      using program = await built(source, all, { "interceptor.cjs": interceptor });
+      expect(await program.compare(["/interceptor.cjs"])).toBe("encrypted\n");
+    },
+  );
+
+  test.each(TWO_TIERS)("the engine's TLS over a half-open socket, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const length = async stream => {
+        let count = 0;
+        return (await once(stream.on("data", bytes => (count += bytes.length)), "close"), count);
+      };
+      const answerLate = socket => socket.resume().on("end", () => setImmediate(() => socket.end(Buffer.alloc(3e6))));
+      const listen = async server => (await once(server.listen(0, "127.0.0.1"), "listening"), { host: "127.0.0.1", port: server.address().port });
+      for (const module of [tls, other]) {
+        const secure = module.createServer(keys, answerLate);
+        const front = net.createServer({ allowHalfOpen: true }, socket => secure.emit("connection", socket));
+        const address = await listen(front);
+        const client = tls.connect({ ...address, ca: keys.cert }, () => client.end("request"));
+        console.log(await length(client));
+        // It leaves before the handshake.
+        console.log(await length(net.connect(address).end()));
+        await once(front.close(), "close");
+
+        // The socket below closes at the end of the input, though the output goes on.
+        let accepted;
+        const silent = module.createServer(keys, socket => (accepted = socket.resume()));
+        const plain = net.createServer({ allowHalfOpen: true }, socket => silent.emit("connection", socket));
+        const answer = length(tls.connect({ ...(await listen(plain)), ca: keys.cert }).end("request"));
+        await once(silent, "secureConnection");
+        await once(plain.close(), "close");
+        accepted.end("answers");
+        console.log(await answer);
+
+        // Nothing listens for errors, so a reset is none.
+        const resetting = net.createServer(socket => new tls.TLSSocket(socket, { ...keys, isServer: true }).once("data", () => socket.resetAndDestroy()));
+        const unheard = module.connect({ socket: net.connect({ ...(await listen(resetting)), allowHalfOpen: true }), ca: keys.cert });
+        await new Promise(done => unheard.on("end", () => unheard.end()).on("close", done).resume().write("request"));
+        resetting.close();
+
+        const { promise, resolve } = Promise.withResolvers();
+        const server = tls.createServer(keys, socket => resolve(length(socket.end("request"))));
+        const socket = net.connect({ ...(await listen(server)), allowHalfOpen: true });
+        answerLate(module.connect({ socket, ca: keys.cert, allowHalfOpen: true }));
+        console.log(await promise);
+        server.close();
+      }`;
+    const files = {
+      "loaded.cjs": `module.exports = { createServer: (...args) => require("node:tls").createServer(...args), connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("3000000\n0\n7\n3000000\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)(
+    "the socket below the engine's TLS that has waited is connected again, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const closed = emitter => new Promise(done => emitter.once("close", done));
+      const block = Buffer.alloc(20e6);
+      const server = tls.createServer(keys, socket => socket.resume()).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const onEnd = () => {};
+      const socket = new net.Socket().on("end", onEnd);
+      for (const isCorked of [false, true]) {
+        await once(socket.connect(server.address().port, "127.0.0.1"), "connect");
+        const secure = other.connect({ socket, ca: keys.cert }).resume();
+        console.log(secure.allowHalfOpen, socket.listenerCount("end", onEnd));
+        await once(secure, "secureConnect");
+        if (isCorked) socket.cork();
+        for (let i = 0; i < 3; i++) await new Promise(done => secure.write(block, done));
+        socket.uncork();
+        // The second of these waits for the first, and not for the peer.
+        while (socket.writableLength) await Bun.sleep(1);
+        secure.on("error", () => {}).write("a");
+        secure.write("b");
+        await Promise.all([closed(secure), closed(socket.on("error", () => {}).end())]);
+      }
+      server.close();`;
+      const files = {
+        "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("false 1\nfalse 1\n");
+    },
+  );
+
+  test.each(TWO_TIERS)("the engine's TLS over a socket is reset while it waits, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = net.createServer({ allowHalfOpen: true }).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      for (const isPiped of [true, false]) {
+        const secure = other.connect({ socket: net.connect(server.address().port, "127.0.0.1"), ca: keys.cert });
+        const [socket] = await once(server, "connection");
+        const peer = new tls.TLSSocket(socket, { ...keys, isServer: true });
+        secure.write(Buffer.alloc(50e6));
+        await once(peer, "readable");
+        if (isPiped) secure.pipe(secure);
+        else await (peer.end(), once(secure.resume(), "end"));
+        socket.resetAndDestroy();
+        await new Promise(done => secure.once("close", done));
+        console.log("closed");
+      }
+      server.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("closed\nclosed\n");
+  });
+
+  test.each(TWO_TIERS)("the socket below the engine's TLS over a half-open socket, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys, socket => socket.unref().pipe(socket)).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const socket = net.connect({ host: "127.0.0.1", port: server.address().port, allowHalfOpen: true });
+      await once(socket, "connect");
+      const secure = other.connect({ socket: socket.unref(), ca: keys.cert, allowHalfOpen: true });
+      await once(secure, "secureConnect");
+      let isBusy = true;
+      const timeout = once(socket.setTimeout(1500), "timeout").then(() => isBusy);
+      for (const end = Date.now() + 2000; Date.now() < end; await once(secure, "data")) secure.write("request");
+      isBusy = false;
+      console.log(await timeout, socket.bytesRead > secure.bytesRead);
+      server.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("false true\n");
+  });
+
+  test.each(TWO_TIERS)("the peer of the engine's TLS over a half-open socket is gone, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const event = (emitter, name) => new Promise(done => emitter.once(name, done));
+      const connect = to => other.connect({ socket: net.connect({ ...to, allowHalfOpen: true }), ca: keys.cert, allowHalfOpen: true });
+      const server = net.createServer().listen("server.sock");
+      async function withUnreadInput() {
+        const secure = connect({ path: "server.sock" });
+        const [socket] = await once(server, "connection");
+        const peer = new tls.TLSSocket(socket, { ...keys, isServer: true });
+        peer.write("answer");
+        await once(secure, "readable");
+        await event(peer.destroy(), "close");
+        while (!secure._readableState.ended) await new Promise(setImmediate);
+        return secure;
+      }
+      const ending = await withUnreadInput();
+      await event(ending.end(), "finish");
+      for (let i = 0; i < 3; i++) await new Promise(setImmediate);
+      console.log(String(ending.read()));
+
+      const writing = await withUnreadInput();
+      writing.on("error", error => console.log(error.code)).write("request");
+      await event(writing, "close");
+      server.close();
+
+      const resetting = net.createServer(socket => socket.once("data", () => socket.resetAndDestroy())).listen(0, "127.0.0.1");
+      await once(resetting, "listening");
+      connect({ host: "127.0.0.1", port: resetting.address().port });
+      console.log((await event(process, "uncaughtException")).code);
+      resetting.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("answer\nEPIPE\nECONNRESET\n");
+  });
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS over a socket writes as fast as its peer reads, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import http2 from "node:http2"; import { once } from "node:events";
+      import { Readable } from "node:stream";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const block = Buffer.alloc(100_000);
+      let [written, read, mostAhead] = [0, 0, 0];
+      async function flood(stream) {
+        for (written = read = mostAhead = 0; written < 150e6; written += block.length) {
+          mostAhead = Math.max(mostAhead, written - read);
+          if (!stream.write(block)) await once(stream, "drain");
+        }
+        stream.end();
+      }
+      const readAll = stream => once(stream.on("data", bytes => (read += bytes.length)), "end");
+      for (const allowHalfOpen of [false, true]) {
+        let server, below;
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", (below = socket.on("end", () => socket.end()))));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const options = { host: "127.0.0.1", port: front.address().port, ca: keys.cert };
+
+        server = other.createServer(keys, flood);
+        await readAll(tls.connect(options));
+        console.log(read, mostAhead < 100e6);
+
+        // The peer ends its output while most of these wait.
+        server = other.createServer(keys, socket => {
+          for (let i = 0; i < 3; i++) socket.write(Buffer.alloc(20e6));
+          socket.resume().on("end", () => socket.end());
+        });
+        read = 0;
+        await readAll(tls.connect(options).end("request"));
+        console.log(read);
+
+        // And then the program ends the socket below.
+        server = other.createServer(keys, socket => {
+          for (let i = 0; i < 3; i++) socket.resume().write(Buffer.alloc(20e6));
+          socket.end().on("end", () => below.end());
+        });
+        read = 0;
+        await readAll(tls.connect(options).end("request"));
+        console.log(read);
+
+        // It closes over input that it has not read, while the kernel has output.
+        server = other.createServer(keys, socket =>
+          Readable.from(Array(200).fill(block)).pipe(socket).on("finish", () => socket.destroy()));
+        read = 0;
+        const sender = tls.connect(options);
+        sender.write(Buffer.alloc(1e6));
+        await readAll(sender.on("data", () => (sender.pause(), setTimeout(() => sender.resume(), 1))));
+        console.log(read);
+
+        // A session that closes sends all that it has.
+        server = other.createSecureServer(keys, (request, response) => {
+          for (let i = 0; i < 3; i++) response.write(Buffer.alloc(20e6));
+          response.end();
+          request.stream.session.close();
+        });
+        const session = http2.connect("https://127.0.0.1:" + options.port, { ca: keys.cert, settings: { initialWindowSize: 2 ** 30 } });
+        await once(session, "connect");
+        session.setLocalWindowSize(2 ** 30);
+        read = 0;
+        await readAll(session.request());
+        console.log(read);
+        session.close();
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: (...args) => require("node:tls").createServer(...args), createSecureServer: (...args) => require("node:http2").createSecureServer(...args) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe(
+        "150000000 true\n60000000\n60000000\n20000000\n60000000\n".repeat(2),
+      );
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS over a socket is not idle while its peer reads, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      const front = net.createServer(socket => server.emit("connection", socket)).listen("server.sock");
+      const client = tls.connect({ path: "server.sock", ca: keys.cert });
+      const [secure] = await once(server, "secureConnection");
+      secure.write(Buffer.alloc(50e6));
+      let isReading = true;
+      const timeout = once(secure.setTimeout(1500), "timeout").then(() => isReading);
+      for (const end = Date.now() + 2000; Date.now() < end; await Bun.sleep(50)) client.read();
+      isReading = false;
+      console.log(await timeout);
+      front.close();
+      process.exit();`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("false\n");
+    },
+  );
+
+  test.each(TWO_TIERS)("the engine's TLS over a socket has its addresses, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      for (const allowHalfOpen of [false, true]) {
+        const server = other.createServer(keys);
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const socket = net.connect({ host: "127.0.0.1", port: front.address().port, allowHalfOpen });
+        const client = other.connect({ socket, ca: keys.cert });
+        console.log(client.remoteAddress);
+        const [secure] = await once(server, "secureConnection");
+        for (const [a, b] of [[secure, client], [client, secure]])
+          console.log(a.remoteAddress, a.remoteFamily, a.address().address, a.remotePort - b.localPort);
+        await Promise.all([secure, client].map(each => once(each.resume().end(), "close")));
+        console.log(secure.remoteAddress, secure.localAddress);
+        front.close();
+      }`;
+    const files = {
+      "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys), connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    const addresses = "127.0.0.1 IPv4 127.0.0.1 0\n".repeat(2);
+    expect(await program.compare(["/loaded.cjs"])).toBe(`undefined\n${addresses}127.0.0.1 undefined\n`.repeat(2));
+  });
+
+  test.each(TWO_TIERS)(
+    "a write of the engine's TLS hears first that the socket below has failed, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      const front = net.createServer({ allowHalfOpen: true }, socket => server.emit("connection", socket));
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+      const [secure] = await once(server, "secureConnection");
+      client.end();
+      await once(secure.resume(), "end");
+      secure.on("error", error => console.log("event", error.code));
+      secure.write(Buffer.alloc(50e6), error => {
+        console.log(/EPIPE|ECONNRESET/.test(error?.code));
+        secure.destroy();
+        front.close();
+      });
+      await once(client, "readable");
+      client.destroy();`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("true\n");
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS over a socket is destroyed once it has written, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket)).listen("server.sock");
+        // With one of the small totals, the socket below is left with less than its high-water mark.
+        const counts = Array.from({ length: 12 }, (_, i) => [3000, 15 + 15 * i]);
+        for (const [size, count] of [[20e6, 1], ...counts]) {
+          const client = tls.connect({ path: "server.sock", ca: keys.cert });
+          let missing = size * count;
+          const closed = once(client.on("data", bytes => (missing -= bytes.length)), "close");
+          const [secure] = await once(server, "secureConnection");
+          for (let i = 0; i < count; i++) await new Promise(done => secure.write(Buffer.alloc(size), done));
+          secure.destroy();
+          await closed;
+          console.log(missing);
+        }
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("0\n".repeat(26));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the engine's TLS fails the writes behind the end of the socket below, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const [server, block] = [other.createServer(keys), Buffer.alloc(100_000)];
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        const [[below], [secure]] = await Promise.all([once(front, "connection"), once(server, "secureConnection")]);
+        let [confirmed, read, hasFailed] = [0, 0, false];
+        function flood() {
+          while (secure.write(block, error => error || (confirmed += block.length)));
+        }
+        secure.on("drain", flood).on("error", () => (hasFailed = true)).resume();
+        flood();
+        below.end();
+        client.on("data", bytes => (read += bytes.length)).on("error", () => {});
+        await Promise.all([secure, client].map(socket => new Promise(done => socket.once("close", done))));
+        console.log(hasFailed, confirmed <= read);
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("true true\n".repeat(2));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "a response over the engine's TLS does not finish behind the end of the socket below, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+        const [[below], [, response]] = await Promise.all([once(front, "connection"), once(server, "request")]);
+        response.on("drain", () => response.end("last")).on("finish", () => console.log("finish"));
+        response.write(Buffer.alloc(50e6));
+        await once(client, "readable");
+        below.end();
+        client.on("error", () => {}).on("data", () => {}).resume();
+        await once(response, "close");
+        console.log("close");
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:https").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("close\n".repeat(2));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the end of the socket below the engine's TLS does not overtake its writes, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const [server, block] = [other.createServer(keys), Buffer.alloc(30e6)];
+      const writers = [
+        (secure, below) => (secure.write("a"), secure.write("b"), below.end()),
+        (secure, below) => (secure.write("a"), secure.write("b"), below.destroySoon()),
+        (secure, below, client) => {
+          secure.write(block, () => secure.write(block, () => secure.end().resume()));
+          // The peer's end is not for this listener.
+          below.on("end", () => below.end());
+          client.end("unread");
+        },
+      ];
+      for (const write of writers) {
+        const front = net.createServer(socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        const [[below], [secure]] = await Promise.all([once(front, "connection"), once(server, "secureConnection")]);
+        await Bun.sleep(1);
+        write(secure, below, client);
+        let read = 0;
+        await once(client.on("data", bytes => (read += bytes.length)), "close");
+        console.log(read);
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("2\n2\n60000000\n");
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "an echo of the engine's TLS does not throw behind the end of the socket below, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer({ ...keys, allowHalfOpen: true });
+      const front = net.createServer({ allowHalfOpen: true }, socket => server.emit("connection", socket));
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect({ host: "127.0.0.1", port: front.address().port, allowHalfOpen: true });
+      const [[accepted]] = await Promise.all([once(front, "connection"), once(socket, "connect")]);
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+      const [peer] = await once(server, "secureConnection");
+      secure.pipe(secure).on("close", () => console.log("close"));
+      socket.end();
+      await once(peer.resume(), "end");
+      peer.write("late");
+      await new Promise(done => secure.once("data", () => setImmediate(done)));
+      secure.destroy();
+      accepted.destroy();
+      front.close();`;
+      const files = {
+        "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("close\n");
+    },
+  );
+
+  test.each(TWO_TIERS)("a client of the engine's TLS is destroyed with input unread, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect(server.address().port, "127.0.0.1");
+      await once(socket, "connect");
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+      const [peer] = await once(server, "secureConnection");
+      let read = 0;
+      peer.on("data", bytes => (read += bytes.length)).on("error", error => console.log(error.code));
+      peer.on("close", () => (console.log(read), server.close()));
+      peer.write("unread", () => secure.write(Buffer.alloc(300_000), () => secure.destroy()));`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("300000\n");
+  });
+
+  test.each(TWO_TIERS)(
+    "the socket below the engine's TLS closes in a write of several chunks, with %s",
+    async (flags, load) => {
+      const source = `import http from "node:http"; import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      const front = http.createServer().on("connect", (request, socket) => {
+        socket.on("error", () => {}).write("HTTP/1.1 200 OK\\r\\n\\r\\n");
+        server.emit("connection", socket);
+      });
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect(front.address().port, "127.0.0.1");
+      socket.write("CONNECT a:1 HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+      const [[, below]] = await Promise.all([once(front, "connect"), once(socket, "data")]);
+      const client = tls.connect({ socket, servername: "localhost", ca: keys.cert }).on("error", () => {});
+      const [secure] = await once(server, "secureConnection");
+      secure.on("error", () => {});
+      await new Promise(done => client.write(Buffer.alloc(1e6), done));
+      socket.resetAndDestroy();
+      secure.cork();
+      for (let i = 0; i < 3; i++) secure.write(Buffer.alloc(1));
+      secure.uncork();
+      await new Promise(done => below.on("close", done));
+      front.close();
+      console.log("close");`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("close\n");
+    },
+  );
+
+  describe("a request, its agent and its socket may be of different tiers", () => {
+    const tier = `if (process.env.FIRST === "https") require("node:https");
+      const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];
+      const get = (url, options, module = https) => new Promise(done =>
+        module.get(url, options, answer => answer.resume().on("end", () => setImmediate(done, answer.statusCode)))
+          .on("error", error => done(error.code ?? error.message)));
+      const nested = (depth, f) => [depth ? nested(depth - 1, f) : f()][0];
+      module.exports = {
+        http, https, net, get, nested,
+        secure: (socket, ca) => socket instanceof net.Socket ? require("node:tls").connect({ socket, ca }) : socket,
+        later: (f, ...args) => new Promise(done => setImmediate(() => done(f(...args)))),
+        // As the package "agent-base" decides whether to encrypt.
+        seeker: { addRequest(request) { process.nextTick(request.emit.bind(request), "error", new Error(/[( ]node.https:/.test(this.trace()))); },
+          trace: () => new Error().stack.split("\\n").find(line => line.includes("node:https:")) },
+      };`;
+    const CASES = {
+      "an agent sees the options of a request": `const agent = new a.https.Agent({ ca, keepAlive: true });
+        return [await b.get(url, { agent }), await b.get(url, { agent, checkServerIdentity: refuse })];`,
+      "an agent tells two requests apart": `const agent = new a.https.Agent({ ca, keepAlive: true, maxSockets: 1 });
+        return Promise.all([a.get(url, { agent, checkServerIdentity() {} }), b.get(url, { agent, checkServerIdentity: refuse })]);`,
+      "a request waits for the tunnel": `const [agent, inner] = [new a.https.Agent({ ca }), new b.https.Agent({ proxyEnv })];
+        agent.createConnection = (...args) => inner.createConnection(...args);
+        return a.get(url, { agent });`,
+      "an agent has the proxy that its constructor got": `const agent = Object.create(tiers[0].https.Agent.prototype);
+        a.https.Agent.call(agent, { ca, proxyEnv });
+        return b.get(url, { agent });`,
+      "an agent has the options that the other tier's constructor got": `function Agent() { a.https.Agent.call(this, { ca, checkServerIdentity: refuse }); }
+        Object.setPrototypeOf(Agent.prototype, b.https.Agent.prototype);
+        return b.get(url, { agent: new Agent() });`,
+      "a socket is upgraded": `let socket = a.net.connect(new URL(url).port, "127.0.0.1");
+        await new Promise(done => socket.on("connect", done));
+        return b.get(url, { createConnection: () => b.secure(socket, ca) });`,
+      "a socket knows that it is idle": `const agent = new a.http.Agent({ keepAlive: true });
+        const [socket, { promise, resolve }] = [b.net.connect(proxy.address().port, "127.0.0.1"), Promise.withResolvers()];
+        proxy.removeAllListeners("connection").on("connection", resolve);
+        const other = (await promise).once("data", () => other.write(${JSON.stringify(ok(""))}));
+        agent.createConnection = () => socket;
+        await a.get("http://localhost/", { agent }, a.http);
+        other.write("more");
+        return new Promise(done => socket.on("data", () => done("data")).on("close", () => done("close")));`,
+      "an agent does not reuse a socket that has just got data": `const [agent, peers] = [new a.http.Agent({ keepAlive: true }), []];
+        proxy.removeAllListeners("connection").on("connection", peer =>
+          peers.push(peer.on("error", () => {}).on("data", () => peer.write(${JSON.stringify(ok(""))}))));
+        agent.createConnection = () => b.net.connect(proxy.address().port, "127.0.0.1");
+        await a.get("http://localhost/", { agent }, a.http);
+        peers[0].setNoDelay().write("HTTP/1.1 204 No Content\\r\\n\\r\\n");
+        return [await a.get("http://localhost/", { agent }, a.http), peers.length];`,
+      "an agent finds node:https in its stack trace": `return b.later(b.get, url, { agent: a.seeker });`,
+      "an agent does not find node:https for a plain request": `return b.later(b.get, "http://localhost/", { agent: a.seeker }, b.http);`,
+      "an agent finds node:https behind a replaced class": `tiers[0].http.ClientRequest = class extends tiers[0].http.ClientRequest {};
+        return b.get(url, { agent: a.seeker });`,
+      "an agent finds node:https among the call sites": `Error.prepareStackTrace = (error, sites) => ["Error", ...sites].join("\\n    at ");
+        return a.later(a.nested, 20, b.get.bind(b, url, { agent: a.seeker }));`,
+      "an agent finds node:https behind the frames of another tier": `return a.later(a.nested, 20, b.get.bind(b, url, { agent: a.seeker }));`,
+    };
+    test.each(TWO_TIERS)("%s", async (flags, other) => {
+      using server = secureServer();
+      const source = `const tiers = [require("./compiled.cjs"), ${other}];
+        const [url, name, ...indices] = process.argv.slice(3);
+        const [[a, b], ca, refuse] = [indices.map(n => tiers[n]), await Bun.file("ca.pem").text(), () => new Error("refused")];
+        const proxy = tiers[0].net.createServer(socket => socket.on("data", bytes => {
+          if (bytes[0] === 22 || bytes.includes("GET /")) (console.log("the proxy gets", bytes[0] === 22 ? "TLS" : "plain text"), process.exit());
+          socket.write("HTTP/1.1 200 OK\\r\\n\\r\\n");
+        }));
+        await new Promise(done => proxy.listen(0, "127.0.0.1", done));
+        const proxyEnv = { https_proxy: "http://127.0.0.1:" + proxy.address().port };
+        console.log(await { ${Object.entries(CASES).map(([name, code]) => `async "${name}"() { ${code} }`)} }[name]());
+        process.exit();`;
+      const files = { "compiled.cjs": tier, "loaded.cjs": tier };
+      using program = await built(source, flags.split(" "), files);
+      for (const name in CASES)
+        for (const indices of ["00", "01", "10", "11"])
+          for (const FIRST of ["http", "https"])
+            await program.compare(["/loaded.cjs", server.url.href, name, ...indices], { FIRST });
+    });
+  });
+
+  describe("a hook of one tier for the connections of another", () => {
+    const HOOKS = {
+      connect: `wrap(tls().TLSSocket.prototype, "connect", stop)`,
+      emit: `wrap(tls().TLSSocket.prototype, "emit", (socket, name) => name === "secureConnect" && socket.destroy(error))`,
+      "inherited emit": `wrap(require("node:net").Socket.prototype, "emit", (socket, name) => name === "secureConnect" && socket.destroy(error))`,
+      onSocket: `wrap(require("node:http").ClientRequest.prototype, "onSocket", (request, socket) => stop(socket))`,
+      "emit of a request": `wrap(require("node:http").ClientRequest.prototype, "emit", (request, name, socket) => name === "socket" && stop(socket))`,
+      Agent: `https().Agent = class extends https().Agent { constructor(options) { super({ ...options, checkServerIdentity: () => error }); } }`,
+      channel: `require("node:diagnostics_channel").subscribe("net.client.socket", ({ socket }) => stop(socket))`,
+    };
+    const tier = (hooks: Record<string, string>) => `const error = new Error("stopped");
+      const [tls, https] = [() => require("node:tls"), () => require("node:https")];
+      const stop = socket => socket.prependListener("secureConnect", () => socket.destroy(error));
+      function wrap(o, key, f) {
+        const old = o[key];
+        o[key] = function (...args) { return f(this, ...args), old.apply(this, args); };
+        return () => o[key] = old;
+      }
+      module.exports = {
+        hooks: { ${Object.entries(hooks).map(([name, code]) => `"${name}": () => ${code}`)} },
+        get: (url, ca) => new Promise(done =>
+          https().get(url, { agent: new (https().Agent)({ ca }) }, answer => done(answer.statusCode)).on("error", done))
+          .catch(error => error).then(x => x.message ?? x),
+      };`;
+    const program = (other: string) => `const tiers = [require("./compiled.cjs"), ${other}];
+      const [[url, name, a, b], ca] = [process.argv.slice(3), await Bun.file("ca.pem").text()];
+      if (process.env.WARM) await tiers[b].get(url, ca);
+      if (process.env.BOTH) tiers[b].hooks[name]();
+      const undo = tiers[a].hooks[name]();
+      console.log(await tiers[b].get(url, ca));
+      if (process.env.UNDO) (undo(), console.log(await tiers[b].get(url, ca)));
+      process.exit();`;
+
+    test.each(TWO_TIERS)("is called, %s", async (flags, other) => {
+      using server = secureServer();
+      // Only the engine's code names node:diagnostics_channel.
+      const files = { "compiled.cjs": tier({ ...HOOKS, channel: HOOKS.emit }), "loaded.cjs": tier(HOOKS) };
+      using main = await built(program(other), flags.split(" "), files);
+      for (const name in HOOKS)
+        for (const indices of ["01", "10"])
+          for (const WARM of ["", "1"])
+            expect(await main.compare(["/loaded.cjs", server.url.href, name, ...indices], { WARM })).toBe("stopped\n");
+    });
+
+    test("is called in a program whose node:http2 is the engine's", async () => {
+      using server = secureServer();
+      const text = tier({ connect: HOOKS.connect });
+      const [flags, other] = TWO_TIERS[0];
+      const source = `import http2 from "node:http2"; if (!process.argv[2]) http2.connect("");${program(other)}`;
+      using main = await built(source, flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+      for (const indices of ["01", "10"])
+        expect(await main.compare(["/loaded.cjs", server.url.href, "connect", ...indices])).toBe("stopped\n");
+    });
+
+    test.each(TWO_TIERS.filter(([flags]) => flags.includes("inference")))(
+      "is neither a new method nor a mere comparison, %s",
+      async (flags, other) => {
+        using server = secureServer();
+        const text = tier({
+          added: `[require("node:net").Socket, tls().TLSSocket].forEach(C => (C.prototype.addressAsync = () => {}))`,
+          toString: `(tls().TLSSocket.prototype.toString = () => "socket")`,
+          compared: `process.stdin.constructor === tls().TLSSocket`,
+        });
+        using main = await built(program(other), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+        for (const name of ["added", "toString", "compared"])
+          for (const indices of ["01", "10"])
+            for (const BOTH of ["", "1"])
+              expect(await main.compare(["/loaded.cjs", server.url.href, name, ...indices], { BOTH })).toBe("200\n");
+      },
+    );
+
+    test("gives a warning if it is for what a request writes", async () => {
+      using server = secureServer();
+      const text = tier({
+        hook: `(https().createServer(), wrap(require("node:http").ClientRequest.prototype, process.env.KEY, () => {}))`,
+      });
+      const [flags, other] = TWO_TIERS[0];
+      // The server is the engine's. Its other code only comes after the program's change.
+      const late = `new Proxy({}, { get: (_, key) => ${other}[key] })`;
+      using main = await built(program(late), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+      for (const indices of ["01", "10"]) {
+        const cmd = ["./main", "/loaded.cjs", server.url.href, "hook", ...indices];
+        const { stdout } = await run(main.cwd, ["sh", "-c", '"$@" 2>&1', "sh", ...cmd], {
+          NODE_NO_WARNINGS: undefined,
+          KEY: "_implicitHeader",
+        });
+        expect(stdout).toMatch(
+          indices === "01" ? /^warn: .*"_implicitHeader"/m : /prototype\._implicitHeader was replaced/,
+        );
+        expect(stdout).toMatch(/^200$/m);
+      }
+    });
+
+    test.each(
+      TWO_TIERS.filter(([flags]) => flags.includes("inference")).flatMap(([flags, other]) =>
+        [
+          ['has replaced "_releaseControl"', `wrap(tls().TLSSocket.prototype, "_releaseControl", stop)`],
+          [
+            'has replaced "_releaseControl"',
+            `(o => [wrap(o, "_releaseControl"), (o._releaseControl = (() => { throw error; }).bind())][0])(tls().TLSSocket.prototype)`,
+          ],
+          ...["socket.constructor === tls().TLSSocket", "tls().TLSSocket.prototype.isPrototypeOf(socket)"].map(test => [
+            'Use "instanceof"',
+            `wrap(require("node:net").Socket.prototype, "connect", socket => ${test} && stop(socket))`,
+          ]),
+        ].map(([reason, hook]) => [flags, hook, other, reason]),
+      ),
+    )("makes them throw if it would miss them, %s, %s", async (flags, hook, other, reason) => {
+      using server = secureServer();
+      const files = { "compiled.cjs": tier({ hook }), "loaded.cjs": tier({ hook }) };
+      // The hook is not in the first text that the engine gets.
+      using main = await built(
+        `new Function("/* bun:jsc */" + process.argv.length)();${program(other)}`,
+        flags.split(" "),
+        files,
+      );
+      const args = ["/loaded.cjs", server.url.href, "hook"];
+      for (const indices of ["01", "10"]) {
+        const { stdout, exitCode } = await run(main.cwd, ["./main", ...args, ...indices], { UNDO: "1" });
+        expect(stdout.split("\n")).toEqual([expect.stringContaining(reason), "200", ""]);
+        expect(exitCode).toBe(0);
+      }
+      if (reason.includes("replaced"))
+        for (const indices of ["00", "11"]) expect(await main.compare([...args, ...indices])).toBe("stopped\n");
+    });
+
+    test.each(TWO_TIERS.filter(([flags]) => flags.includes("inference")))(
+      "makes a socket throw when it connects, and leaves servers alone, %s",
+      async (flags, other) => {
+        const text = `${tier({ hook: `wrap(tls().TLSSocket.prototype, "getPeerCertificate", () => {})` })}
+          module.exports.socket = () => new (tls().TLSSocket)();
+          module.exports.server = () => https().createServer(${JSON.stringify(tls)}, (request, response) => response.end("served"));`;
+        const source = `const tiers = [require("./compiled.cjs"), ${other}];
+          const [a, b] = process.argv.slice(3).map(n => tiers[n]);
+          const socket = b.socket().on("error", () => {});
+          a.hooks.hook();
+          const server = b.server();
+          await new Promise(done => server.listen(0, "127.0.0.1", done));
+          const answer = await fetch("https://127.0.0.1:" + server.address().port, { tls: { rejectUnauthorized: false } });
+          console.log(await answer.text());
+          try { socket.connect(server.address().port, "127.0.0.1"); } catch (error) { console.log(error.message); }
+          process.exit();`;
+        using main = await built(source, flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+        for (const indices of ["01", "10"])
+          expect(await run(main.cwd, ["./main", "/loaded.cjs", ...indices])).toMatchObject({
+            stdout: expect.stringMatching(/^served\n.* has replaced "getPeerCertificate"/),
+            exitCode: 0,
+          });
+      },
+    );
+  });
+
+  test.each(TWO_TIERS)("an agent that the engine gets before node:https, %s", async (flags, other) => {
+    using server = secureServer();
+    const loaded = `module.exports = (url, options) => new Promise(done => require("node:http").get(url, options, answer =>
+      answer.resume().on("end", () => setImmediate(done, answer.statusCode))).on("error", error => done(error.message)));`;
+    const source = `import https from "node:https";
+      const [get, url] = [${other}, process.argv[3]];
+      const agent = new https.Agent({ ca: await Bun.file("ca.pem").text(), keepAlive: true });
+      console.log(await get(url, { agent }), await get(url, { agent, checkServerIdentity: () => new Error("refused") }));
+      process.exit();`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs", server.url.href])).toBe("200 refused\n");
+  });
+
+  test("a proxy that is set after the engine has seen an agent or a socket", async () => {
+    const loaded = `module.exports = { see: o => ({ ...o }), get: name => require("node:" + name).get(name + "://localhost:1") };`;
+    const source = `import net from "node:net";
+      const [other, name] = [${evaluated}, process.argv[2]];
+      other.see(name === "http" ? new net.Socket() : new (require("node:http").Agent)({ proxyEnv: { HTTP_PROXY: "http://a:1" } }));
+      const end = text => (console.log(text), process.exit());
+      const proxy = net.createServer(socket => socket.on("data", () => end("proxy"))).listen(0, "127.0.0.1", () => {
+        process.env.NODE_USE_ENV_PROXY = "1";
+        process.env[name + "_proxy"] = "http://127.0.0.1:" + proxy.address().port;
+        other.get(name).on("error", error => end(error.code));
+      });`;
+    using program = await built(source, undefined, { "loaded.cjs": loaded });
+    for (const name of ["http", "https"]) expect(await program.compare([name])).toBe("proxy\n");
+  });
+
+  test.each(TWO_TIERS)("a change to a URL outlasts the engine's copy, %s", async (flags, other) => {
+    const loaded = `module.exports = async url => {
+      await new Promise(setImmediate);
+      url.protocol = "https:";
+      url.searchParams.append("b", "2");
+    };`;
+    const source = `const change = ${other};
+      const urls = Array.from({ length: 50 }, () => new URL("http://localhost/?a=1"));
+      await Promise.all(urls.map(url => change(url)));
+      for (let n = 0; n < 3; n++) (await new Promise(setImmediate), Bun.gc(true));
+      console.log(...new Set(urls.map(String)));`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https://localhost/?a=1&b=2\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that a getter, a trap or an iterator reads, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, objects) => objects.map((o, n) => (url.searchParams.append("n", n), o.search));`;
+    const source = `const url = new URL("http://localhost/" + process.argv[2]);
+      const [getter, steps] = [{ get search() { return url.search; } }, url.searchParams.keys()];
+      const objects = [{ search: "data" }, getter, { __proto__: getter }, new Proxy({}, { get: () => url.search }), url];
+      console.log(steps.next().done, ${other}(url, objects).join(), steps.next().done);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toMatch(/^true data,\?n=0&n=1,.*n=4 true\n$/);
+  });
+
+  test.each(TWO_TIERS)("a URL and its query that both tiers change in turn, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, query) => n => {
+      const seen = url + " " + query;
+      url.pathname = n;
+      query.append("engine", n);
+      return seen;
+    };`;
+    const source = `const url = new URL("http://localhost/?b=1&a=1");
+      const query = url.searchParams;
+      const turn = ${other}(url, query);
+      const steps = [
+        () => query.append("a", "\\ud800 &"),
+        () => query.delete("a", "1"),
+        () => query.sort(),
+        () => query.delete("b"),
+        () => Array.from({ length: 1000 }, (_, n) => query.set("a", n)),
+        () => (query.append("c", "1"), (url.protocol = "https:"), query.append("c", "2")),
+      ];
+      steps.forEach((step, n) => (step(), console.log(turn(n))));
+      query.delete("engine");
+      console.log(url.href);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toEndWith("\nhttps://localhost/5?a=999&c=1&c=2\n");
+  });
+
+  test.each(TWO_TIERS)("a URL whose query the engine makes long, %s", async (flags, other) => {
+    const loaded = `module.exports = async (o, f) => { await 0; for (let n = 0; n < 2000; n++) (o.searchParams ?? o).append("n", f(n)); };`;
+    const source = `const [fill, url, query] = [${other}, new URL("http://localhost/"), new URLSearchParams()];
+      for (const o of [url, query]) await fill(o, n => n === 1900 && (url.hash = "h"));
+      console.log(url.searchParams.size, query.size);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("2000 2000\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that a script changes until it times out, %s", async (flags, other) => {
+    const loaded = `module.exports = url => n => void (url.hash = n);`;
+    const source = `const [keep, { runInNewContext }] = [${other}, require("node:vm")];
+      let lost = 0;
+      for (let n = 0; n < 400; n++) {
+        const url = new URL("http://localhost/");
+        const change = keep(url);
+        try {
+          runInNewContext("for (let n = 0; ; f()) url.pathname = n++;", { url, f() {} }, { timeout: 2 });
+        } catch {}
+        change(n);
+        lost += url.hash !== "#" + n;
+      }
+      console.log(lost);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("0\n");
+  });
+
+  test.each(TWO_TIERS)("a query that outlives its URL changes no other, %s", async (flags, other) => {
+    const loaded = `const queries = [];
+      module.exports = url => void queries.push(Object.assign(url.searchParams, { own: 1 }));
+      module.exports.change = () => queries.forEach(query => query.set("a", "1"));`;
+    const source = `const keep = ${other};
+      Array.from({ length: 20 }, () => keep(new URL("http://localhost/old")));
+      let changed = 0;
+      for (let n = 0; n < 12000; n++) {
+        if (n % 200 === 0) (await new Promise(resolve => setImmediate(resolve)), Bun.gc(true));
+        const url = new URL("http://localhost/new");
+        (keep.change(url), keep.change());
+        changed += url.searchParams.size;
+      }
+      console.log(changed);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded }, { BUN_STATIC_ID_BITS: "12" });
+    expect(await program.compare(["/loaded.cjs"])).toBe("0\n");
+  });
+
+  test.each(TWO_TIERS)("a URL that the engine has before it has other code, %s", async (flags, other) => {
+    const loaded = `module.exports = ({ url }) => () => ((url.hash = "h"), url.href);`;
+    const source = `const [url, holder] = [new URL("http://localhost/"), require("bun:jsc").memoryUsage()];
+      holder.url = url;
+      url.protocol = "https:";
+      const change = ${other}(holder);
+      url.searchParams.set("a", "1");
+      console.log(change(), url.href);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https://localhost/?a=1#h https://localhost/?a=1#h\n");
+  });
+
+  test("a URL keeps its scheme if the build does not see the code that has a copy", async () => {
+    using program =
+      await built(`const text = "/* bun:jsc */ return url => [() => url.searchParams.append('a', 1), () => void (url.hash = 'h')]";
+      const url = new URL("http://localhost/");
+      const [append, change] = globalThis[process.argv[2]](text)()(url);
+      url.protocol = "https:";
+      (append(), append(), change());
+      console.log(url.protocol);`);
+    expect(await program.compare(["Function"])).toBe("https:\n");
+  });
+
+  test.each(TWO_TIERS)("a URL and a query with members of their own, %s", async (flags, other) => {
+    const loaded = `module.exports = (url, query) => {
+      url.protocol = "https:";
+      for (let n = 0; n < 20; n++) query.append("n", n);
+    };`;
+    const source = `const [url, query] = [new URL("http://localhost/"), new URLSearchParams("a=1 2")];
+      Object.defineProperty(url, "href", { value: "own" });
+      query.toString = () => URLSearchParams.prototype.toString.call(query).replaceAll("+", "%20");
+      ${other}(url, query);
+      console.log(url.protocol, query.size);`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("https: 21\n");
+  });
+
+  test.skipIf(isASAN).each(TWO_TIERS)("a query whose text would not fit in memory, %s", async (flags, other) => {
+    const loaded = `module.exports = (query, long, url) => n => [n, query.size, long.searchParams.size, url.protocol].join(" ");`;
+    const source = `const [query, long, url] = [new URLSearchParams(), new URL("http://localhost/?a"), new URL("http://localhost/")];
+      const [describe, text] = [${other}(query, long, url), "\\u20ac".repeat(1024)];
+      for (let n = 0; n < 40000; n++) query.append("n", text);
+      for (let n = 0; n < 100; n++) long.searchParams.append("n", text);
+      url.protocol = "https:";
+      console.log(describe(1));
+      (query.delete("n"), long.searchParams.delete("n"));
+      console.log(describe(2));`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    const stdout = await program.compare(["/loaded.cjs"]);
+    expect(stdout).toBe("1 40000 101 https:\n2 0 1 https:\n");
+    const limited = await run(program.cwd, ["sh", "-c", "ulimit -d 400000; exec ./main /loaded.cjs"]);
+    expect(limited).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN)("queries that the engine makes large are collected", async () => {
+    const loaded = `module.exports = query => query.append("a", "x".repeat(1e5).toUpperCase());`;
+    const source = `require("node:vm").runInNewContext("f()", { f() {} });
+      const fill = ${required};
+      for (let n = 0; n < 10000; n++) fill(new URLSearchParams());
+      console.log(parseInt((await Bun.file("/proc/self/status").text()).split("VmHWM:")[1]) >> 10);`;
+    using program = await built(source, TWO_TIERS[0][0].split(" "), { "loaded.cjs": loaded });
+    const { stdout, exitCode } = await run(program.cwd, ["./main", "/loaded.cjs"]);
+    expect(parseInt(stdout)).toBeLessThan(500);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each(TWO_TIERS)("a setter keeps what was done to the query before it, %s", async (flags, other) => {
+    const loaded = `module.exports = [
+      (url, query) => (query.delete("a"), (url.href = url.href.replace("http:", "https:"))),
+      (url, query) => (query.set("a", "2"), (url.href += "#h")),
+      (url, query) => (query.set("a", "2"), (url.host = "other")),
+    ];`;
+    const source = `for (const change of ${other}) {
+        const url = new URL("http://localhost/?a=1");
+        change(url, url.searchParams);
+        console.log(url.href);
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe(
+      "https://localhost/\nhttp://localhost/?a=2#h\nhttp://other/?a=2\n",
+    );
+  });
+
+  test.each(TWO_TIERS)("a URL and its query belong together in both tiers, %s", async (flags, other) => {
+    const loaded = `const changes = [
+        (query, url) => (query.set("a", "1"), (url.href = "http://other/?b=%20")),
+        (query, url) => ((url.search = "c"), query.set("a", "1")),
+        (query, url) => (query.append("a", "1"), url.searchParams.append("a", "2"), query.append("a", url.search)),
+        (query, url) => void (url.hash = query === url.searchParams),
+      ];
+      module.exports = { changes, take() {}, queryOf: url => url.searchParams, listOf: url => [url.searchParams] };`;
+    const source = `const { changes, take, queryOf, listOf } = ${other};
+      for (const change of changes)
+        for (const first of [url => url.searchParams, url => (take(url), url.searchParams), queryOf, url => listOf(url)[0]]) {
+          const url = new URL("http://localhost/?b=%20");
+          const query = first(url);
+          change(query, url);
+          console.log(url.href, query.size, String(query) === String(url.searchParams), (take(url.searchParams), url.searchParams === queryOf(url)));
+        }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toStartWith("http://other/?b=%20 1 true true\n".repeat(4));
+  });
+
+  test.each(TWO_TIERS)("the properties of a URL's query, %s", async (flags, other) => {
+    const loaded = `module.exports = {
+        take() {},
+        queryOf: url => Object.assign(url.searchParams, { a: 1, toString: () => "own" }),
+        read: url => url.searchParams.b,
+        write: url => void (url.searchParams.c = 3),
+      };`;
+    const source = `const { take, queryOf, read, write } = ${other};
+      for (const hasCrossed of [false, true]) {
+        const url = new URL("http://localhost/?x");
+        if (hasCrossed) take(url.searchParams);
+        const query = queryOf(url);
+        Object.assign(query, { b: 2, url });
+        console.log(query.a, String(query), read(url), (write(url), query.c));
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("1 own 2 3\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)("a URL that changes and crosses again on a full stack, %s", async (flags, other) => {
+    const loaded = `module.exports = (query, get) => {
+        let [count, left] = [0, 600];
+        query = query.searchParams ?? query;
+        (function deeper() {
+          try { deeper(); } catch {}
+          if (left-- > 0) try { query.append("a", "1"), count++, get(); } catch {}
+        })();
+        return count;
+      };`;
+    const source = `const fill = ${other};
+      for (const x of [new URL("http://localhost/"), new URLSearchParams()]) {
+        const count = fill(x, () => x);
+        console.log(count > 0, count - (x.searchParams ?? x).size);
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toBe("true 0\n".repeat(2));
+  });
+
+  test.each(TWO_TIERS)("a URL that the engine's code keeps, %s", async (flags, other) => {
+    const loaded = `let url;
+      module.exports = { keep(given) { url = given; }, set(key, value) { url[key] = value; }, get: key => url[key] };`;
+    const source = `const other = ${other};
+      for (const length of [1, 5000]) {
+        const url = new URL("http://localhost/?" + Buffer.alloc(length, "a"));
+        other.keep(url);
+        other.set("protocol", "https:");
+        console.log(new Request(url).url.slice(0, 20));
+        url.host = "other.test";
+        console.log(other.get("origin"));
+        other.set("search", "b=1");
+        console.log(url.searchParams.get("b"));
+      }`;
+    using program = await built(source, flags.split(" "), { "loaded.cjs": loaded });
+    expect(await program.compare(["/loaded.cjs"])).toStartWith("https://localhost/?a\nhttps://other.test\n1\n");
+  });
+
+  test.each(["inference", "parts", "inference,system"])("_tls_wrap without %s", async mode => {
+    const use = `tls.connect = () => [console.log("replaced")];
+      await outcome(() => require("node:_tls_wrap").connect(-1));`;
+    for (const head of ["", `import wrap from "node:_tls_wrap"; globalThis.later = () => wrap;`]) {
+      using program = await built(`import tls from "node:tls";${head}${use}`, ["--without", mode]);
+      expect(await program.compare([])).toBe(head ? "" : "replaced\n");
+    }
+  });
+
+  test("the engine's node:http2 and ws call the program's hooks", async () => {
+    const source = `import http from "node:http"; import http2 from "node:http2"; import tls from "node:tls"; import WebSocket from "ws";
+      const [hook, fail] = ["called", "missed"].map(text => () => (console.log(text), process.exit()));
+      if (process.argv[2]) {
+        tls.TLSSocket.prototype.connect = hook;
+        http2.connect("https://127.0.0.1:1").on("error", fail);
+      } else {
+        http.ClientRequest.prototype.onSocket = hook;
+        new WebSocket("wss://127.0.0.1:1", { finishRequest: request => request.end() }).on("error", fail);
+      }`;
+    using program = await built(source, ["--allow-code-from-disk"]);
+    for (const args of [[], ["http2"]]) expect(await program.compare(args)).toBe("called\n");
+  });
+
+  test("the engine's ws calls what has replaced https.request", async () => {
+    const source = `import https from "node:https"; import WebSocket from "ws";
+      https.request = () => (console.log("replaced"), process.exit());
+      new WebSocket("wss://127.0.0.1:1", { finishRequest: request => request.end() }).on("error", error => console.log(error.code));`;
+    using program = await built(source, ["--allow-code-from-disk"]);
+    expect(await program.compare([])).toBe("replaced\n");
+  });
+
+  test.each(["--without=inference", "--without=inference --sealed", "--without=parts"])(
+    "preloads with %s",
+    async flags => {
+      const source = `import https from "node:https"; import tls from "node:tls";
+      console.log("main", import.meta.main, globalThis[process.argv[3]], process.env.ADDED, tls.DEFAULT_MIN_VERSION);
+      const ca = await Bun.file("ca.pem").text();
+      console.log(await new Promise((done, fail) => https.get(process.argv[2], { ca }, done).on("error", fail)).then(() => "answered", () => "refused"));
+      process.exit();`;
+      const start = `const tls = require("node:tls"), { prototype } = tls.TLSSocket;`;
+      const pins = {
+        "identity.cjs": `require("node:https").globalAgent.options.checkServerIdentity = () => new Error();`,
+        "connect.cjs": `${start} prototype.connect = function () { return this.destroy(new Error()); };`,
+        "certificate.cjs": `${start} prototype.getPeerCertificate = () => ({ subjectaltname: "DNS:other.test", subject: {} });`,
+        "awaits.mjs": `await Bun.sleep(1); await Bun.file("ca.pem").text(); await import("./identity.cjs");`,
+      };
+      using program = await built(source, ["--allow-code-from-disk", ...flags.split(" ")], {
+        ...pins,
+        "settings.cjs": `${start} tls.DEFAULT_MIN_VERSION = "TLSv1.3"; globalThis.added = process.env.ADDED = "1"; console.log(require.main === module);`,
+        "wraps.cjs": `const Module = require("node:module"), { runMain } = Module;
+        Module.runMain = (...args) => (console.log("wrapped"), runMain(...args));`,
+        "throws.cjs": `throw new Error("of the preload");`,
+        "lazy.cjs": `${start} const { getBuiltinModule } = process;
+        const pin = name => /https$/.test(name) && (getBuiltinModule(name).globalAgent.options.checkServerIdentity = () => new Error());
+        process.getBuiltinModule = name => (pin(name), getBuiltinModule(name));`,
+      });
+      using server = secureServer();
+      const compare = (variables: object) => program.compare([server.url.href, "added"], variables);
+      for (const name in pins) expect(await compare({ BUN_OPTIONS: `--preload ./${name}` })).toEndWith("refused\n");
+      expect(await compare({ BUN_INSPECT_PRELOAD: "./identity.cjs", BUN_OPTIONS: "--smol" })).toEndWith("refused\n");
+      // Without the system library, the program begins before the engine.
+      if (flags !== "--without=parts")
+        expect(await compare({ BUN_OPTIONS: "-r ./settings.cjs --import ./wraps.cjs" })).toEndWith("answered\n");
+      // A hook for the loading of modules gets those of the library too.
+      const lazy = await run(program.cwd, ["./main", server.url.href], { BUN_OPTIONS: "-r ./lazy.cjs" });
+      if (flags !== "--without=parts") expect(lazy.stdout).toEndWith("refused\n");
+      for (const name of ["throws", "missing"])
+        expect(await run(program.cwd, ["./main"], { BUN_OPTIONS: `--require=./${name}.cjs` })).toEqual({
+          stdout: "",
+          stderr: expect.stringContaining("preload"),
+          exitCode: 1,
+        });
+    },
+  );
+
+  test.each([
+    'import "node:path"; const report = console.log;',
+    'module.exports = require("node:path"); const report = console.log;',
+  ])("preloads leave the start of the program as it is: %s", async start => {
+    const source = `${start}
+      Promise.resolve().then(() => report("job"));
+      process.nextTick(() => report("tick"));
+      report("main", typeof (process.argv[3] && require(process.argv[3])));
+      if (process.argv[2] === "throw") throw new Error("of the program");
+      if (process.argv[2]) process.exit();`;
+    const preloads = {
+      "empty.cjs": "",
+      "ticks.cjs": `process.nextTick(() => console.log("tick of the preload"));`,
+      "dns.cjs": `require("node:dns");`,
+      "tls.cjs": `require("node:tls");`,
+      "context.cjs": `const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+        storage.run("store", () => (require("node:tls"), console.log(storage.getStore())));`,
+      "stopped.cjs": `try { require("node:vm").runInNewContext('require("node:dns"); for (;;);', { require }, { timeout: 5 }); } catch {}`,
+      "deep.cjs": `(function descend() { try { descend(); } catch { require("node:diagnostics_channel"); } })();`,
+      "cache.cjs": `console.log(Object.keys(require.cache).length);`,
+      "runs.cjs": `require("node:module").runMain(Bun.main);`,
+      "url.cjs": `const Module = require("node:module"), { runMain } = Module;
+        Module.runMain = () => runMain(require("node:url").pathToFileURL(Bun.main).href);`,
+    };
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], preloads);
+    for (const name in preloads)
+      for (const BUN_OPTIONS of [`-r ./${name}`, `-r ./dns.cjs -r ./${name}`])
+        for (const args of [[], ["exit"]]) expect(await program.compare(args, { BUN_OPTIONS })).toContain("main");
+    expect(await run(program.cwd, ["./main", "throw"], { BUN_OPTIONS: "-r ./runs.cjs" })).toMatchObject({
+      stderr: expect.stringContaining("of the program"),
+      exitCode: 1,
+    });
+  });
+
+  test("a worker of a cluster gets the messages that were sent during its preloads", async () => {
+    const source = `import cluster from "node:cluster"; import { Readable } from "node:stream";
+      if (process.argv[2]) await import(process.argv[2]);
+      if (cluster.isWorker) process.on("message", async text => process.send(await Readable.from([text]).toArray()));
+      else cluster.fork().on("message", list => (console.log(list), cluster.disconnect())).send("early");`;
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], {
+      "slow.mjs": `import "node:tls"; await Bun.sleep(50);`,
+      "polyfill.cjs": `const { has } = Map.prototype;
+        Map.prototype.hasNothing = function () { return has.call(this); };`,
+    });
+    const BUN_OPTIONS = "--import ./slow.mjs --import ./polyfill.cjs";
+    expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
   });
 
   test("a module that the engine loads as it starts", async () => {

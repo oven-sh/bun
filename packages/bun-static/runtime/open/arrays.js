@@ -48,6 +48,7 @@ function numbersInView(handle) {
   return $c_dyn_append_view(out, handle) && out;
 }
 function spreadInto(out, source) {
+  "use room";
   if ($isSparse(source) && SPARSE.length(source) > 2 ** 28) throwTooLong();
   if (
     $state(source) & IRREGULAR &&
@@ -57,7 +58,7 @@ function spreadInto(out, source) {
     throw new RangeError("Out of memory");
   if ($is(source, "indexed")) needList(out.length + source.length);
   if ($is(source, "indexed") && areDynamic(out, source) && $isUntouched(source) && source.length)
-    return ($c_dyn_append(out, source, 0, source.length, 0), out);
+    return ($reserve(out, out.length + source.length), $c_dyn_append(out, source, 0, source.length, 0), out);
   const numbers = $is(source, "host") && numbersInView(source);
   if (numbers) return append(out, numbers);
   if ($is(source, "indexed")) $reserve(out, out.length + source.length);
@@ -69,7 +70,7 @@ function spreadInto(out, source) {
       $hasOwn(source, "$$searched")
     )
       needRoomForNext(out.length);
-    if (!$is(source, "indexed")) needList(out.length + 1);
+    if (!$is(source, "indexed")) (needList(out.length + 1), $reserve(out, out.length + 1));
     $push(out, item);
   }
   return out;
@@ -107,12 +108,11 @@ class IndexSteps extends Steps {
   }
 }
 function filled(count, value) {
+  "use room";
   const length = typeof count === "number" ? arrayLength(count) : 1;
   const out = [];
   if (!$isRegular(out)) return ((out.length = length), ANY_LIST.fill(out, $any([value])), out);
-  if (length > HUGE) $c_allow_refusal(1);
   $reserve(out, length);
-  if (length > HUGE && !$c_allow_refusal(0)) throwTooLong();
   for (let i = 0; i < length; i++) $push(out, value);
   return out;
 }
@@ -564,6 +564,13 @@ function checkedView(made, length, name = "prototype.slice") {
 }
 const speciesOfView = view => binarySpecies(view, VIEWS[view.$$kindOfArray]);
 const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(length), length);
+function partOfSpecies(x, from, count) {
+  const view = viewOnly(x);
+  const buffer = bufferOf(view);
+  const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
+  const offset = start + from * view.$$size;
+  return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
+}
 const viewCallback = (f, name) =>
   typeof f === "function" ? f : throwTypeError(`TypedArray.prototype.${name} callback must be a function`);
 /** A view that is too long for parts is the engine's. An element of it costs far less than a call from there. */
@@ -604,13 +611,9 @@ const ANY_VIEW = {
   },
   subarray(x, args) {
     if (hasWords(x)) return callOnWords(TypedArray.prototype.subarray, "subarray", x, ...args);
-    const view = viewOnly(x);
-    const [{ length }, buffer] = [view, bufferOf(view)];
+    const { length } = viewOnly(x);
     const from = relative(nth(args, 0), length, 0);
-    const count = $max(relative(nth(args, 1), length, length) - from, 0);
-    const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
-    const offset = start + from * view.$$size;
-    return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
+    return partOfSpecies(x, from, $max(relative(nth(args, 1), length, length) - from, 0));
   },
   map(x, args) {
     if (hasWords(x)) return callOnWords(TypedArray.prototype.map, "map", x, ...args);

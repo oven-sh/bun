@@ -17,7 +17,7 @@ export const [MODULE, CONSTRUCTS, BUILTIN, WRITTEN_IN_JS, MAKES_TRACE, UNSEEN, A
   1, 2, 4, 8, 16, 32, 64, 128, 256, 512,
 ];
 const [OF_SYSTEM, STANDS_FOR_NEW, SERVES_ENGINE, REFUSES, SHOWS_HEIRS] = [4096, 8192, 16384, 32768, 65536];
-const [GENERATES, BORROWS_NAME] = [131072, 262144];
+const [GENERATES, BORROWS_NAME, SEEKS_HTTPS] = [131072, 262144, 524288];
 const ROLES = new Map([
   ["awaitEngine", SERVES_ENGINE],
   ["complain", REFUSES],
@@ -151,12 +151,15 @@ export class FrameTable {
   /** At each of these addresses, code of the next of the three kinds of readers starts. */
   #borders: number[] = [];
   #commonJS: Set<string>;
+  /** Where the source looks for a frame of node:https. See seeks_https in frames.h. */
+  #searches: number[] = [];
 
   constructor(source: string, origins: Origins, system?: SystemLibrary) {
     const find = origins.finder(source, system?.source.length);
     const lastLines = system?.files.map(([line]) => line) ?? [];
     let [starts, covered] = [[0], 0];
     this.#commonJS = origins.commonJS;
+    for (let at = -1; (at = source.indexOf("node:https:", at + 1)) >= 0;) this.#searches.push(at);
     this.#systemFiles = new Set(system?.files.flatMap(([, name, isOwn]) => (isOwn ? name : []))).add(ADDED);
     // Of the bundler's helpers, Bun's loader has this one too.
     const decorates = /^var __decorateElement = [^]*?^\}/dm.exec(source)?.indices![0];
@@ -180,8 +183,12 @@ export class FrameTable {
     const [known, out] = [owner.record, this.#owners];
     if (known?.table === this && known.file === file) return known.at;
     const [text, at] = [this.#files.getOrInsertComputed(file, () => out.text(file)), out.length];
+    // An owner only knows its end. Marking another does no harm.
+    const seeksHttps = this.#searches.some(at => owner === TICKS || (at < owner.end && owner.end < at + 1000));
     const flags =
-      (owner.flags & ~(this.#commonJS.has(file) ? MODULE : 0)) | (this.#systemFiles.has(file) ? OF_SYSTEM : 0);
+      (owner.flags & ~(this.#commonJS.has(file) ? MODULE : 0)) |
+      (this.#systemFiles.has(file) ? OF_SYSTEM : 0) |
+      (seeksHttps ? SEEKS_HTTPS : 0);
     for (const n of [flags, owner.end, owner.callee ? owner.callee - RUNTIME.IMAGE : 0, at - text]) out.number(n);
     out.text((!owner.callee && owner.given) || owner.name);
     return (owner.record = { table: this, file, at }).at;

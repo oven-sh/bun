@@ -35,6 +35,10 @@ static int open_file(const char* path, int flags, int mode) {
 static i64 sys_file(u64 operation, P name, P other_name, i64 a, i64 b) {
   Path path(name), other(other_name);
   if (path.has_nul() || other.has_nul()) return -EFAULT;
+  if (Natives::Loop::readsMayWait() && (operation ? operation >= 4 && operation <= 7 : a & O_ACCMODE)) {
+    Natives::Argument call[] = { { 0, operation == 6 ? "rename"_s : "unlink"_s, {} }, { 0, view_of(name), {} }, { 0, view_of(other_name), {} } };
+    Natives::Loop::finishReadsBefore(call);
+  }
   return checked_call([&] {
     switch (operation) {
     case 0: return open_file(path, a | O_CLOEXEC, b);
@@ -61,18 +65,16 @@ static B read_exactly(int fd, P to, u64 size) {
   iovec pieces[] = { { to, size }, { &more, 1 } };
   return checked_call([&] { return preadv(fd, pieces, 2, 0); }) == (i64)size;
 }
-static i64 sys_open_cached(P name) {
-  size_t size;
-  return Natives::Files::openCached(Path(name), size);
-}
 static B sys_read_cached(i64 fd, P bytes) { return Natives::Files::readCached(fd, { (u8*)BYTES_OF(bytes), LEN(bytes) }); }
 INLINE B is_read_at_once(u64 size) { return size >= 16 && size < TOO_LONG && (size < MAX_LENGTH ? !cannot_get_pages_for(4 * size) : has_room(4 * size)); }
-// Of a file in UTF-8, or null. ASCII is read into the string itself. Other bytes are freed once they are decoded, if they are many.
-static P sys_file_text(i64 fd, u64 size) {
-  if (!is_read_at_once(size)) return 0;
-  P bytes = str_new(size, 0), s = 0;
+// Room for the bytes of a file, or null.
+static P sys_blank_text(u64 size) { return is_read_at_once(size) ? str_new(size, 0) : 0; }
+// Of those bytes in UTF-8, or null. ASCII is the string itself. Other bytes are freed once they are decoded, if they are many.
+static P sys_filled_text(P bytes, B is_read) {
+  u64 size = LEN(bytes);
+  P s = 0;
   B is_replaced = false;
-  if (read_exactly(fd, DATA(bytes), size)) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, &is_replaced);
+  if (is_read) s = is_ascii(DATA(bytes), size) ? bytes : decode_exactly((u8*)DATA(bytes), size, &is_replaced);
   if (s != bytes && !PAGE_OF(bytes)->size) dealloc(bytes);
   // Much spare room would last as long as the text.
   if (!HAS_PARTS || !is_replaced || LEN(s) >= size - size / 4 || lacks_pages_for(16 + 2 * size)) return s;
@@ -81,9 +83,25 @@ static P sys_file_text(i64 fd, u64 size) {
   if (!PAGE_OF(s)->size) dealloc(s);
   return exact;
 }
+static P sys_file_text(i64 fd, u64 size) {
+  P bytes = sys_blank_text(size);
+  return bytes ? sys_filled_text(bytes, read_exactly(fd, DATA(bytes), size)) : 0;
+}
+// Closes the file.
+static P sys_cached_text(i64 fd, u64 size) {
+  P bytes = sys_blank_text(size);
+  return bytes ? sys_filled_text(bytes, Natives::Files::readCached(fd, { (u8*)DATA(bytes), size })) : (close(fd), nullptr);
+}
 // Behind the fields of a Stats are the halves of those that a double may round.
 static f64 status[24];
 static f64 sys_status_field(u64 n) { return status[n % std::size(status)]; }
+INLINE i64 keep_status(const struct statx& s) {
+  auto time = [](statx_timestamp t) { return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
+  f64 fields[] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor), s.stx_blksize,
+    s.stx_ino, s.stx_size, s.stx_blocks, time(s.stx_atime), time(s.stx_mtime), time(s.stx_ctime), time(s.stx_btime),
+    s.stx_atime.tv_sec, s.stx_atime.tv_nsec, s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec, s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec, s.stx_btime.tv_sec, s.stx_btime.tv_nsec, s.stx_ino >> 32, (u32)s.stx_ino };
+  return std::ranges::copy(fields, status), 0;
+}
 // Of a path if `fd` is negative.
 static i64 sys_status(i64 fd, P name, B follows) {
   struct statx s;
@@ -91,11 +109,17 @@ static i64 sys_status(i64 fd, P name, B follows) {
   if (path.has_nul()) return -EFAULT;
   int flags = fd >= 0 ? AT_EMPTY_PATH : follows ? 0 : AT_SYMLINK_NOFOLLOW;
   if (i64 error = checked_call([&] { return syscall(SYS_statx, fd < 0 ? AT_FDCWD : fd, (const char*)path, flags, STATX_BASIC_STATS | STATX_BTIME, &s); })) return error;
-  auto time = [](statx_timestamp t) { return t.tv_sec * 1e3 + t.tv_nsec / 1e6; };
-  f64 fields[] = { makedev(s.stx_dev_major, s.stx_dev_minor), s.stx_mode, s.stx_nlink, s.stx_uid, s.stx_gid, makedev(s.stx_rdev_major, s.stx_rdev_minor), s.stx_blksize,
-    s.stx_ino, s.stx_size, s.stx_blocks, time(s.stx_atime), time(s.stx_mtime), time(s.stx_ctime), time(s.stx_btime),
-    s.stx_atime.tv_sec, s.stx_atime.tv_nsec, s.stx_mtime.tv_sec, s.stx_mtime.tv_nsec, s.stx_ctime.tv_sec, s.stx_ctime.tv_nsec, s.stx_btime.tv_sec, s.stx_btime.tv_nsec, s.stx_ino >> 32, (u32)s.stx_ino };
-  return std::ranges::copy(fields, status), 0;
+  return keep_status(s);
+}
+static i64 sys_cached_status(P name, B follows) {
+  struct statx s;
+  return Natives::Files::cachedStatus(Path(name), follows, s) ?: keep_status(s);
+}
+// Its size goes to the status.
+static i64 sys_open_cached(P name) {
+  size_t size = 0;
+  int fd = Natives::Files::openCached(Path(name), size);
+  return status[8] = size, fd;
 }
 // Each entry is its type as a letter, its name and a slash. Null on an error.
 static P sys_entries(i64 fd) {
@@ -195,6 +219,28 @@ static P bytes_utf16(P bytes, u64 from, u64 to) {
 }
 static P num_radix(f64 x, i64 radix) { return str_of(JSC::toStringWithRadix(x, std::clamp<i64>(radix, 2, 36))); }
 // The rest return null, or 2 for an order, where the engine has to be asked.
+// A long result is measured, and then written in its place. Even to measure, ICU would make all of it in a buffer of its own.
+RARE P normalize_in_pieces(const UNormalizer2* normalizer, u64 form, P s) {
+  UErrorCode error = U_ZERO_ERROR;
+  // Its boundaries are those of the decomposing form too.
+  auto* composer = (form & 2 ? unorm2_getNFKCInstance : unorm2_getNFCInstance)(&error);
+  auto can_start = [&](StringView rest) { return !U16_IS_TRAIL(rest[0]) && unorm2_hasBoundaryBefore(composer, *rest.codePoints().begin()); };
+  struct Stretch { u32 from, count, length; };
+  auto write = [&](Stretch x, char16_t* out) { return unorm2_normalize(normalizer, view_of(s).substring(x.from, x.count).upconvertedCharacters().get(), x.count, out, x.length, &(error = U_ZERO_ERROR)); };
+  WTF::Vector<Stretch> stretches;
+  u64 length = 0;
+  for (u32 from = 0, to; from < LEN(s); from = to) {
+    for (to = std::min<u32>(from + (1 << 14), LEN(s)); to < LEN(s) && !can_start(view_of(s).substring(to));) to++;
+    Stretch next { from, to - from, 0 };
+    length += next.length = write(next, nullptr), stretches.append(next);
+    if (error != U_BUFFER_OVERFLOW_ERROR || length > INT32_MAX) return 0;
+  }
+  if (!str_fits(length, WIDE)) return EMPTY;
+  P whole = str_new(length, WIDE);
+  for (auto* out = (char16_t*)DATA(whole); Stretch next : stretches)
+    if (out += write(next, out); U_FAILURE(error)) return 0;
+  return keep(P_V(s)), whole;
+}
 static P str_normalize(P s, u64 form) {
   // ASCII, dashes, quotes and boxes are the same in every form.
   u16 others = !IS_WIDE(s);
@@ -203,16 +249,7 @@ static P str_normalize(P s, u64 form) {
   if (LEN(s) > MAX_LENGTH) return 0;
   UErrorCode error = U_ZERO_ERROR;
   auto* normalizer = std::array { unorm2_getNFCInstance, unorm2_getNFDInstance, unorm2_getNFKCInstance, unorm2_getNFKDInstance }[form & 3](&error);
-  // A long result is measured, and then written in its place.
-  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) {
-    auto units = view_of(s).upconvertedCharacters();
-    i32 length = unorm2_normalize(normalizer, units.get(), LEN(s), nullptr, 0, &error);
-    if (std::exchange(error, U_ZERO_ERROR) != U_BUFFER_OVERFLOW_ERROR) return 0;
-    if (!str_fits(length, WIDE)) return EMPTY;
-    P whole = str_new(length, WIDE);
-    unorm2_normalize(normalizer, units.get(), LEN(s), (char16_t*)DATA(whole), length, &error);
-    return keep(P_V(s)), U_FAILURE(error) ? 0 : whole;
-  }
+  if (U_SUCCESS(error) && LEN(s) > HUGE_TEXT) return normalize_in_pieces(normalizer, form, s);
   WTF::Vector<char16_t, 64> out;
   // Without enough room, it does the work twice.
   out.reserveCapacity(std::min<u64>(LEN(s) + LEN(s) / 2, HUGE_TEXT));
@@ -333,6 +370,15 @@ INLINE P last_href(void) {
   StringView text = *last_url;
   return LIKELY(text.is8Bit()) ? str_of_kept(*last_url) : str_narrowed(text.span16().data(), text.length());
 }
+static void forget_url(void) {
+  String other = "a:"_s;
+  last_url = Bun__StaticTier__parseURL(other.impl(), other.impl()), Bun__StaticTier__partOfURL(0);
+}
+// Passes on the result. The parser would keep a long URL until the next one has been parsed.
+INLINE P done_with_url(P result, u64 length_of_base = 0) {
+  if (is_much((last_url ? last_url->length() : 0) + length_of_base)) forget_url();
+  return result;
+}
 // Most URLs of the web are spelled as the parser would write them, but for the slash of an empty path. Null if that is not certain.
 static P url_as_given(P s) {
   static constexpr auto set_of = [](std::string_view marks, B has_capitals) {
@@ -369,15 +415,25 @@ static P url_as_given(P s) {
 struct EagerPurging {
   static constexpr int PURGE_DELAY = 15;
   long delay = 0;
-  EagerPurging(P text) { if (UNLIKELY(LEN(text) > HUGE_TEXT) && is_much(9ul * LEN(text))) consider_scavenger(), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
+  EagerPurging(u64 length) { if (UNLIKELY(length > HUGE_TEXT) && is_much(9 * length)) consider_scavenger(true), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
   ~EagerPurging() { if (UNLIKELY(delay)) mi_option_set(PURGE_DELAY, delay); }
 };
-static P url_parse_fully(P text, P base, B has_base) {
+RARE void run_parser(size_t length, const std::function<void()>& parse) {
+  EagerPurging eagerly(length);
+  parse();
+}
+// This needs no copy.
+RARE B is_valid_url(P text, P base, B has_base) {
+  B is_valid = Bun__StaticTier__parseURL(view_of(text).toStringWithoutCopying().impl(), has_base ? text_of(base).impl() : 0);
+  return forget_url(), keep(P_V(text)), is_valid;
+}
+static P url_parse_fully(P text, P base, B has_base, B may_refuse = false) {
   // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
   B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
   if (is_lent) expect_memory(24ul * LEN(text));
-  EagerPurging eagerly(text);
-  String given = is_lent ? view_of(text).toStringWithoutCopying() : text_of(text);
+  EagerPurging eagerly(LEN(text));
+  String given = is_lent ? view_of(text).toStringWithoutCopying() : UNLIKELY(LEN(text) > HUGE_TEXT) && may_refuse ? try_text_of(text) : text_of(text);
+  if (UNLIKELY(given.isNull())) return is_valid_url(text, base, has_base) ? EMPTY : 0;
   StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
   if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
   keep(P_V(text));
@@ -386,7 +442,7 @@ static P url_parse_fully(P text, P base, B has_base) {
   // No URL is empty, so that stands for one without room.
   return str_fits(last_url->length(), 0) ? last_href() : EMPTY;
 }
-static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: url_parse_fully(text, base, has_base); }
+static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base, lean.is_on), LEN(base)); }
 // Cuts a part out of the text, which the parser has written. Null for an origin that is not in it.
 static P url_cut(P href, u64 part) {
   enum { PROTOCOL, USERNAME, PASSWORD, HOST, HOSTNAME, PORT, PATHNAME, HASH, SEARCH };
@@ -428,10 +484,10 @@ static P url_part(P href, u64 part, B changes, P given) {
     if (P cut = url_cut(href, part)) return cut;
   if (!last_url || StringView(*last_url) != view_of(href))
     if (!url_parse_fully(href, EMPTY, false)) die("unsupported: a URL that does not parse again");
-  EagerPurging eagerly(given);
+  EagerPurging eagerly(LEN(given));
   StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_of(given).impl()) : Bun__StaticTier__partOfURL(part);
   if (!result) die("out of memory");
-  if (!changes) return str_of(*result);
+  if (!changes) return done_with_url(str_of(*result));
   last_url = result;
-  return last_href();
+  return done_with_url(last_href());
 }

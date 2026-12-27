@@ -124,7 +124,7 @@ const isNeverHeard = name => !!$ofWorker && typeof name === "string" && name in 
 let [sameLists, comparedAt] = [undefined, -1];
 /** Whether only the engine knows the listeners. */
 function isHeardInEngine(given) {
-  if (!isShared || (isExiting && given === "exit" && !sharesExit) || isNeverHeard(given)) return false;
+  if (!isShared || isNeverHeard(given)) return false;
   if (typeof given !== "string" && typeof given !== "symbol") return true;
   const changes = $sys.listenerChanges();
   if (changes !== comparedAt || sameLists.size > 256) [sameLists, comparedAt] = [new Map(), changes];
@@ -140,7 +140,7 @@ const uncork = () => (hooks.deferred?.(), hooks.uncork?.());
 /** A listener of "exit" may write to a connection. */
 function uncorkLast() {
   // The engine's code sees this listener, so only a program with a server or a database has it.
-  if (!hooks.uncork && !hooks.hasDatabase) return;
+  if ((!hooks.uncork && !hooks.hasDatabase) || isExiting) return;
   $leaveToEngine("process.off", "exit", uncork);
   addQuietly("on", "exit", uncork);
 }
@@ -154,8 +154,7 @@ function addQuietly(method, name, listener) {
     $sys.addQuietly(false);
   }
 }
-let sharesExit = false;
-hooks.mayCork = () => void (sharesExit && listenerCount("exit") && uncorkLast());
+hooks.mayCork = () => void (isShared && listenerCount("exit") && uncorkLast());
 /** Whether the engine's code has added or removed one before this file was loaded. */
 function hasChangedWarningListeners() {
   const theirs = listenersInEngine("warning");
@@ -163,16 +162,18 @@ function hasChangedWarningListeners() {
 }
 hooks.handOver = isLate => {
   if (isShared) return;
-  [isShared, sharesExit] = [true, !isExiting];
+  isShared = true;
   if (events.has("memoryPressure")) require("./facts").watchPressure(false);
   if (hasWarningOptions()) printerOfEngine = $leaveToEngine("process.listeners", "warning")[0];
   if (isLate && hasChangedWarningListeners()) events.delete("warning");
   else $leaveToEngine("process.removeAllListeners", "warning");
+  if (isExiting) $sys.noteExiting();
+  if (isHandling) $sys.noteHandling(true);
   // The engine may have some of its own.
   $sys.keepLastListeners();
   const outer = $sys.context();
   for (const [name, list] of [...events]) {
-    if ((name === "exit" && !sharesExit) || isNeverHeard(name)) continue;
+    if (isNeverHeard(name)) continue;
     $sys.setContext(signalContexts.get(name));
     for (const entry of list) {
       addQuietly(entry.isOnce ? "once" : "on", name, entry.listener);
@@ -270,6 +271,7 @@ const presentCode = () => process.exitCode ?? +$prelude.hasFailed();
 function emitExit(code) {
   if (isExiting) return;
   isExiting = true;
+  if (isShared) $sys.noteExiting();
   (emit("exit", code), hooks.deferred?.(), hooks.uncork?.(), hooks.requests?.catchUp());
 }
 function reallyExit(given) {
@@ -303,10 +305,12 @@ hooks.finish = () => {
 
 function whileHandling(...args) {
   isHandling = true;
+  if (isShared) $sys.noteHandling(true);
   try {
     return emit(...args);
   } finally {
     isHandling = false;
+    if (isShared) $sys.noteHandling(false);
   }
 }
 hooks.isHandling = () => isHandling;

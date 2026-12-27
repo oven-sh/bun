@@ -136,6 +136,15 @@ extern "C" fn Bun__StaticCodec__step(
     outcome(with_context!(codec, it => step(it, flush, input.get(), out.get_mut())))
 }
 
+/// Owns the bytes that a `Taker` gets.
+struct Output(Vec<u8>);
+type Taker = extern "C" fn(*mut c_void, *mut u8, usize, usize, Box<Output>);
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__freeOutput(output: Option<Box<Output>>) {
+    drop(output.map(|it| it.0));
+}
+
 /// Calls `take` with the output and what is left of the input, unless the work has to be done in steps.
 #[unsafe(no_mangle)]
 extern "C" fn Bun__StaticCodec__whole(
@@ -143,13 +152,37 @@ extern "C" fn Bun__StaticCodec__whole(
     input: &Lent<u8>,
     max: usize,
     to: *mut c_void,
-    take: extern "C" fn(*mut c_void, *const u8, usize, usize),
+    take: Taker,
 ) {
     let (input, mut out) = (input.get(), Vec::new());
-    let result = with_context!(codec, it => it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max)));
+    let result = with_context!(codec, it => {
+        let may_fit = it.is_encoder() || it.announced_len(input) <= max;
+        // Bytes behind a gzip stream pass for its length, so a short try is still worth it.
+        let max = if may_fit { max } else { max / 16 };
+        it.can_do_all_work(input.len()).then(|| it.do_all_work(input, &mut out, max))
+    });
     if let Some(Some(Ok(left))) = result {
-        take(to, out.as_ptr(), out.len(), left);
+        take(to, out.as_mut_ptr(), out.len(), left, Box::new(Output(out)));
     }
+}
+
+/// What the end of a gzip stream claims, if the codec would take all of it at once. Otherwise 0.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__lengthOfGzip(codec: &Codec, input: &Lent<u8>) -> usize {
+    match codec {
+        Codec::Zlib(it) if it.can_do_all_work(input.1) => it.announced_len(input.get()),
+        _ => 0,
+    }
+}
+
+/// Whether the input is a single gzip stream, which has filled `out`.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticCodec__gunzipExactly(input: &Lent<u8>, out: &mut Lent<u8>) -> bool {
+    use bun_zlib::inflate::{Container, Inflater, Status};
+    let (mut input, mut out) = (input.get(), BorrowedBuf::from(out.get_mut()));
+    let mut inflater = Box::new(Inflater::new(Container::Gzip));
+    let status = inflater.inflate(&mut input, out.unfilled());
+    status == Ok(Status::StreamEnd) && input.is_empty() && out.len() == out.capacity()
 }
 
 /// What `library: "libdeflate"` selects.
@@ -159,14 +192,14 @@ extern "C" fn Bun__StaticCodec__oneShot(
     input: &Lent<u8>,
     level: c_int,
     to: *mut c_void,
-    take: extern "C" fn(*mut c_void, *const u8, usize, usize),
+    take: Taker,
 ) {
     use bun_zlib::deflate::Container::{Gzip, Raw};
     use bun_zlib::one_shot::{Level, compress_to_vec};
     if let Some(level) = Level::new(level)
-        && let Ok(out) = compress_to_vec(input.get(), if is_gzip { Gzip } else { Raw }, level)
+        && let Ok(mut out) = compress_to_vec(input.get(), if is_gzip { Gzip } else { Raw }, level)
     {
-        take(to, out.as_ptr(), out.len(), 0);
+        take(to, out.as_mut_ptr(), out.len(), 0, Box::new(Output(out)));
     }
 }
 

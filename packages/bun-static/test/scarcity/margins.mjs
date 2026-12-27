@@ -40,6 +40,8 @@ async function work() {
     }
     case "letters":
       return digest(("€" + LINE).repeat(sized(5e5)).toUpperCase());
+    case "capitals":
+      return digest("ΐ".repeat(sized(6.34e7)).toUpperCase());
     case "normal":
       return digest(("é€" + LINE).repeat(sized(5e5)).normalize("NFD"));
     case "numbers":

@@ -1,7 +1,9 @@
 // The build-time heap as bytes. It is mapped at a fixed address, so its pointers are constants.
 
+import { types } from "node:util";
 import type { Class } from "./infer";
 import { flagsOf, type Plan, type Rep } from "./plan";
+import { SEES_DEATHS } from "./queues";
 import { RUNTIME } from "./runtime";
 import { NeedsRunTime, type Key } from "./snapshot";
 import { BOX } from "./words";
@@ -44,7 +46,6 @@ const maskFor = (count: number) => 2 ** Math.ceil(Math.log2(3 * count + 1)) - 1;
 const [NO_REFERENCE, LOW_HALF, UNINSPECTED] = [1, 2, 3];
 /** As in mortal.h. */
 const [OBJECT, STORAGE, BYTES] = [0, 1, 2];
-const SEES_DEATHS = /(?<![\w$])(WeakRef|FinalizationRegistry|FFI)(?![\w$])|\bbun:ffi\b|require\("[^"]*\.node"\)/;
 
 /** Stands for an object that is in the image already. */
 export class Address {
@@ -178,6 +179,15 @@ export class Image {
   #setKind(at: number, bytes: number, kind: number) {
     for (let word = (at - IMAGE + 3) >> 2; word < (at - IMAGE + bytes) >> 2; word++)
       this.#kinds[word >> 2] |= kind << (2 * (word & 3));
+  }
+  /** Makes so many elements like the first, which has whole words. */
+  #repeat(at: number, size: number, count: number) {
+    const [words, kinds] = [this.#words, this.#kinds];
+    const end = (at - IMAGE + size * count) >> 2;
+    for (let from = (at - IMAGE) >> 2, to = from + (size >> 2); to < end; from++, to++) {
+      words[to] = words[from];
+      kinds[to >> 2] |= ((kinds[from >> 2] >> (2 * (from & 3))) & 3) << (2 * (to & 3));
+    }
   }
   /** The collector skips these bytes, so nothing may ever store a reference there. */
   holdsNumbers(at: number, bytes: number): number {
@@ -353,13 +363,17 @@ export class Image {
    */
   #keepUnread(values: Set<any>) {
     const { snapshot, globals } = this.plan.inference;
-    for (const { fn, env } of snapshot.closures.values())
-      for (const v of fn.prelude ? [] : fn.free)
-        if (!v.fn.prelude && !globals.has(snapshot.global(v, env))) values.add(snapshot.global(v, env).value);
+    // A bound function is a closure of the prelude.
+    for (const [f, { fn, env }] of snapshot.closures)
+      for (const v of fn.prelude && snapshot.paths.has(f) ? [] : fn.free)
+        if ((!v.fn.prelude || v.fn.parent) && !globals.has(snapshot.global(v, env)))
+          values.add(snapshot.global(v, env).value);
     for (const o of values) {
       if (Object(o) !== o || snapshot.paths.has(o)) continue;
       if (this.#addresses.has(o)) this.address(o);
-      else for (const value of snapshot.valuesIn(o)) values.add(value);
+      else if (snapshot.isOfHost(o) || types.isProxy(o)) continue;
+      else if (snapshot.hidesValues(o)) return this.#addresses.forEach((_, other) => this.address(other));
+      else for (const [, value] of [[, Object.getPrototypeOf(o)], ...snapshot.entriesIn(o)]) values.add(value);
     }
   }
 
@@ -382,8 +396,13 @@ export class Image {
       const isNumeric = /^(B|N|N32|i32|i64|f64)$/.test(rep);
       const data = isNumeric ? this.#reserveBytes(object.length * size) : this.piece(object.length * size);
       this.words(at + 4, object.length, data, object.length * 4);
-      for (let n = 0; n < object.length; n++)
-        this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
+      const indices = size && size % 4 === 0 && plan.inference.snapshot.fewIndices(object);
+      if (indices) {
+        (this.write(data, rep, HOLE), this.#repeat(data, size, object.length));
+        for (const n of indices) this.write(data + n * size, rep, object[n]);
+      } else
+        for (let n = 0; n < object.length; n++)
+          this.write(data + n * size, rep, Object.hasOwn(object, n) ? object[n] : HOLE);
     }
     this.writeLastValues();
     // Apart from the objects, so that large tables do not spread those over more pages.

@@ -216,8 +216,9 @@ fn on_own_loop(function: fn(&mut Call<'_>) -> Outcome, call: &mut Call<'_>) -> O
         return None;
     }
     swap_loops();
+    // All of the time would pass for an address of the static heap, and may get into a frame.
     // SAFETY: it accepts null.
-    let second = unsafe { libc::time(core::ptr::null_mut()) };
+    let second = unsafe { libc::time(core::ptr::null_mut()) } & 0xfff_ffff;
     if STATE.second_of_date.replace(second) != second {
         Loop::get().expire_date_header();
     }

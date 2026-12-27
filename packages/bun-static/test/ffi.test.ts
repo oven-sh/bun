@@ -104,6 +104,13 @@ describe.concurrent.skipIf(!hasTier || isMusl)("bun:ffi", () => {
     }
   });
 
+  test("handles a signal as a task if it interrupts a native or the engine", async () => {
+    using directory = tempDir("bun-static-ffi", {});
+    await build(local("ffi/signals.mjs"), `${directory}/main`, "--without", "inference");
+    for (const name of ["parsers", "requests", "collections"])
+      expect((await run([`${directory}/main`, name])).stdout, name).toBe("as a task\n");
+  });
+
   // A sanitizer defines sigaction() itself.
   test.skipIf(isASAN)("keeps the faults of the engine from a library's handler", async () => {
     using directory = tempDir("bun-static-ffi", {});

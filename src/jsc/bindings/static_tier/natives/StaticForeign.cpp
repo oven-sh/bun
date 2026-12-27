@@ -100,6 +100,15 @@ void prepareProcess()
         bun_note_terminals_early();
 }
 
+bool handlesSignal(uint32_t index, int number)
+{
+    if (number < 1 || number >= NSIG || (number >= SIGILL && number <= SIGFPE) || number == SIGSEGV || number == SIGSYS)
+        return false;
+    SetForScope keepsError(errno, errno);
+    struct sigaction action;
+    return !setSignalAction(number, nullptr, &action) && (uint64_t)action.sa_handler == addressOfEntry(index);
+}
+
 void beforeEngine()
 {
     if (copiedEnvironment && (!environ || !std::ranges::equal(variablesIn(environ), variablesIn(copiedEnvironment))))

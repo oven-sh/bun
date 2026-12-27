@@ -128,12 +128,14 @@ template<typename Action> INLINE void go_outside(const Action& action) {
 RARE void exit_outside(int code) { go_outside([=] { quick_exit(code); }), quick_exit(code); }
 
 // Whether this is the handler of a signal, at a point where no other code of the program can run.
-INLINE B interrupts_program(void) {
+INLINE B interrupts_program(u32 entry, int number) {
   u64 here = (u64)currentStackPointer();
   if (UNLIKELY(here < HEAP || is_on_errand)) return true;
   if (LIKELY(outing && outing->waits_alone)) return false;
+  // Natives such as the parsers run on this stack too, and the engine may be in the middle of a message or a collection.
+  if (!is_connected() || !BRIDGE.is_program_waiting || Natives::Foreign::handlesSignal(entry, number)) return true;
   stack_t alternate;
-  return !is_connected() || (here - stack_limit > 8 * MB && !sigaltstack(nullptr, &alternate) && alternate.ss_flags & SS_ONSTACK);
+  return here - stack_limit > 8 * MB && !sigaltstack(nullptr, &alternate) && alternate.ss_flags & SS_ONSTACK;
 }
 
 struct Visit {
@@ -157,7 +159,9 @@ template<typename Action> INLINE void come_inside(const Action& action) {
     return visit_through_engine({ [](const void* action) { (*(const Action*)action)(); }, &action });
   if (UNLIKELY(o->has_failed)) return;
   auto [waiting, outer] = std::pair(programStack, foreignStack);
-  o->action = &action, o->waits_alone = false;
+  // If this handles a signal, the previous action may not have begun yet.
+  const void* previous = std::exchange(o->action, &action);
+  o->waits_alone = false;
   switchStack(&foreignStack, programStack, [] {
     Outing& o = *outing;
     // The native frames are on another stack, and may not be linked.
@@ -169,8 +173,8 @@ template<typename Action> INLINE void come_inside(const Action& action) {
     *link = caller;
     return foreignStack;
   });
-  programStack = waiting, foreignStack = outer, o->waits_alone = true;
-  note_engine(*o);
+  programStack = waiting, foreignStack = outer, o->action = previous, note_engine(*o);
+  std::atomic_signal_fence(std::memory_order_release), o->waits_alone = true;
 }
 
 // As in runtime/system/outings.js.

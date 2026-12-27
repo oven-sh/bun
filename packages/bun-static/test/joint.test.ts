@@ -34,6 +34,22 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
     },
     600_000,
   );
+
+  test("rings through pending promises", async () => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/promises.mjs")];
+    const built = await run([bunExe(), cli, source, "-o", "main", "--check", "--without", without]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (const seed of ["0", "2", "3"]) {
+      const result = await run(["./main", seed], { BUN_STATIC_STRESS: seed });
+      expect(result).toEqual({ stdout: "freed\n100\n", stderr: "", exitCode: 0 });
+    }
+  }, 600_000);
 });
 
 test.skipIf(!hasTier || isASAN)(

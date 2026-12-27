@@ -952,6 +952,196 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)("the engine's TLS replies to an end without close_notify, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys).listen(0, "127.0.0.1");
+      const relay = net.createServer({ allowHalfOpen: true }, socket => {
+        const upstream = net.connect({ host: "127.0.0.1", port: server.address().port, allowHalfOpen: true });
+        socket.pipe(upstream).on("data", bytes => socket.writable && socket.write(bytes));
+      });
+      await Promise.all([once(server, "listening"), once(relay.listen(0, "127.0.0.1"), "listening")]);
+      for (const sizes of [[3], [1, 2, 3], [30e6, 1]]) {
+        for (const endsBelow of [false, true]) {
+          const socket = net.connect(relay.address().port, "127.0.0.1");
+          const [[relayed]] = await Promise.all([once(relay, "connection"), once(socket, "connect")]);
+          const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+          const [peer] = await once(server, "secureConnection");
+          peer.write("request");
+          await once(secure, "data");
+          if (endsBelow) socket.on("end", () => socket.end());
+          secure.on("end", () => sizes.forEach(size => secure.write(Buffer.alloc(size))));
+          relayed.end();
+          let read = 0;
+          await Promise.all([once(peer.on("data", bytes => (read += bytes.length)), "close"), once(secure, "close")]);
+          console.log(read);
+        }
+      }
+      server.close();
+      relay.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("3\n3\n6\n6\n30000001\n30000001\n");
+  });
+
+  test.each(TWO_TIERS)("a reply of the engine's TLS to a peer that is gone fails, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys, peer => peer.write("request")).listen("server.sock");
+      const relay = net.createServer().listen("relay.sock");
+      const socket = net.connect("relay.sock");
+      const [[relayed]] = await Promise.all([once(relay, "connection"), once(socket, "connect")]);
+      const upstream = relayed.pipe(net.connect("server.sock"));
+      upstream.pipe(relayed);
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+      await once(secure, "data");
+      secure.on("end", () => process.nextTick(() => secure.end(Buffer.alloc(300_000))));
+      secure.on("finish", () => console.log("finish")).on("error", error => console.log(error.code));
+      relayed.destroy();
+      upstream.destroy();
+      server.close();
+      relay.close();`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("EPIPE\n");
+  });
+
+  test.each(TWO_TIERS)(
+    "HTTP/2 over the engine's TLS writes as fast as its peer reads, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import http2 from "node:http2"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const block = Buffer.alloc(100_000);
+      for (const allowHalfOpen of [false, true]) {
+        let [read, mostAhead] = [0, 0];
+        const server = other.createServer(keys, async (request, response) => {
+          for (let written = 0; written < 150e6; written += block.length) {
+            mostAhead = Math.max(mostAhead, written - read);
+            if (!response.write(block)) await once(response, "drain");
+          }
+          response.end();
+        });
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket)).listen("server.sock");
+        const createConnection = () => tls.connect({ path: "server.sock", ca: keys.cert, ALPNProtocols: ["h2"] });
+        const session = http2.connect("https://localhost", { createConnection, settings: { initialWindowSize: 2 ** 30 } });
+        await once(session, "connect");
+        session.setLocalWindowSize(2 ** 30);
+        await once(session.request().on("data", bytes => (read += bytes.length)), "end");
+        console.log(read, mostAhead < 20e6);
+        session.close();
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: (...args) => require("node:http2").createSecureServer(...args) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("150000000 true\n".repeat(2));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "HTTP/2 over the engine's TLS answers the GOAWAY of a peer that has left, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      const front = net.createServer(socket => server.emit("connection", socket)).listen("server.sock");
+      const relay = net.createServer({ allowHalfOpen: true }).listen("relay.sock");
+      const client = tls.connect({ path: "relay.sock", ca: keys.cert, ALPNProtocols: ["h2"] }).on("error", () => {});
+      const [[relayed], upstream] = [await once(relay, "connection"), net.connect("server.sock")];
+      relayed.pipe(upstream).pipe(relayed);
+      const frame = (type, flags, stream, ...bytes) => Buffer.from([0, 0, bytes.length, type, flags, 0, 0, 0, stream, ...bytes]);
+      client.resume().write("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n");
+      client.write(Buffer.concat([frame(4, 0, 0), frame(1, 4, 1, 0x83, 0x87, 0x84, 1, 1, 97)]));
+      const [stream] = await once(server, "stream");
+      const closed = new Promise(done => stream.session.on("close", done));
+      stream.respond();
+      stream.write("answer");
+      await new Promise(done => client.on("data", bytes => bytes.includes("answer") && done()));
+      // GOAWAY, close_notify and the close arrive together. Nothing listens for errors of the stream.
+      const held = [];
+      relayed.unpipe().on("data", bytes => held.push(bytes)).resume();
+      client.end(frame(7, 0, 0, ...Buffer.alloc(8)));
+      await once(relayed, "end");
+      upstream.write(Buffer.concat(held));
+      upstream.destroy();
+      await Promise.all([closed, once(front.close(), "close")]);
+      console.log("closed");
+      relayed.destroy();
+      await once(relay.close(), "close");`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: (...args) => require("node:http2").createSecureServer(...args) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("closed\n");
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "the socket below the engine's TLS shares its descriptor, its count and its activity, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const isEarly of [false, true]) {
+        const front = net.createServer(socket => server.emit("connection", isEarly ? socket.setTimeout(1500) : socket));
+        const client = tls.connect({ path: front.listen("server.sock").address(), ca: keys.cert });
+        const [[below], [secure]] = await Promise.all([once(front, "connection"), once(server, "secureConnection")]);
+        const { bytesRead } = below;
+        client.write(Buffer.alloc(1000));
+        await once(secure, "data");
+        console.log(secure._parent === below, secure._handle.fd === below._handle.fd, below.bytesRead - bytesRead);
+        let isWriting = true;
+        const timeout = once(isEarly ? below : below.setTimeout(1500), "timeout").then(() => isWriting);
+        for (const end = Date.now() + 2000; Date.now() < end; await Bun.sleep(50)) client.write("a");
+        isWriting = false;
+        console.log(await timeout);
+        client.end();
+        await once(front.close(), "close");
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("true true 1022\nfalse\n".repeat(2));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "a client of the engine's TLS does not hear of an end that came before it, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = net.createServer({ allowHalfOpen: true }).listen(0, "127.0.0.1");
+      await once(server, "listening");
+      const socket = net.connect({ host: "127.0.0.1", port: server.address().port, allowHalfOpen: true });
+      const [peer] = await once(server, "connection");
+      peer.end();
+      await once(socket.resume(), "end");
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+      await once(peer, "data");
+      for (let i = 0; i < 10; i++) await new Promise(setImmediate);
+      console.log(secure.destroyed);
+      secure.destroy();
+      server.close();`;
+      const files = {
+        "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("false\n");
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

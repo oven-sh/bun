@@ -809,7 +809,10 @@ private:
             if (!canBeKey(slot.key.get()))
                 continue;
             if (slot.attributes & PropertyAttribute::Accessor) {
-                auto* accessor = uncheckedDowncast<GetterSetter>(slot.value.asCell());
+                auto* accessor = dynamicDowncast<GetterSetter>(slot.value.asCell());
+                // setBaseline() hides an accessor that the builder made.
+                if (!accessor)
+                    continue;
                 if (!accessor->isGetterNull())
                     addName(accessor->getter(), { .edge = Edge::Getter, .parent = parent, .key = slot.key });
                 if (!accessor->isSetterNull())

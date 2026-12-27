@@ -386,6 +386,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Stat.bind.ts": null,
   "StringDecoder.bind.ts": null,
   "StructuredClone.bind.ts": 'typeof globalThis & typeof import("bun:jsc")',
+  "SubtleCrypto.bind.ts": null,
   "TOMLObject.bind.ts": "typeof Bun.TOML",
   "Terminal.bind.ts": "typeof Bun",
   "TextDecoder.bind.ts": "{ TextDecoder: typeof TextDecoder }",
@@ -706,7 +707,7 @@ describe("@types/bun integration test", () => {
       "DOMURL.bind.ts: URL.createObjectURL(object: Blob): `blob:${string}`: object takes Blob | BuildArtifact, not Blob",
       "DOMURL.bind.ts: new URLSearchParams().length is not published",
       // `undefined` only with `maxEditLength`, which has an overload of its own. `arrays` does not write to its arguments.
-      "DiffObject.bind.ts: lines() is Change[] | undefined, not Change<string>[]",
+      "DiffObject.bind.ts: lines() is any[] | undefined, not Change<string>[]",
       "DiffObject.bind.ts: arrays<T>(oldArray: readonly T[], newArray: readonly T[], options?: (Options & { maxEditLength?: undefined; }) | undefined): Change<T[]>[]: oldArray takes any[], not readonly T[]",
       "DiffObject.bind.ts: arrays<T>(oldArray: readonly T[], newArray: readonly T[], options?: Options | undefined): Change<T[]>[] | undefined: oldArray takes any[], not readonly T[]",
       "DiffObject.bind.ts: hunks() is Hunk[] | undefined, not Hunk[]",

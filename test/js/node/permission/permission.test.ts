@@ -559,6 +559,10 @@ describe.concurrent("grants", () => {
          ["CREATE TABLE a (b)"],
          ["VACUUM"],
          ["\\n vacuum main;"],
+         ["/*/ a */ VACUUM"],
+         ["-- a\\n; /**/VACUUM"],
+         ["\\uFEFF \\vVACUUM"],
+         ["/* a */ VACUUM INTO 'x'"],
          ["ATTACH 'x' AS a"],
          ["ATTACH x AS a"],
          ["ATTACH 'x' || 'y' AS a"],
@@ -574,7 +578,7 @@ describe.concurrent("grants", () => {
        ]) ${attempt("!!db.prepare(sql).run(...parameters)")}
        ${attempt(`db.exec("VACUUM; ATTACH '' AS a")`)}`,
     ]);
-    expect(stdout.split("\n"), stderr).toEqual([...Array(3).fill("allowed true"), ...Array(13).fill(code)]);
+    expect(stdout.split("\n"), stderr).toEqual([...Array(6).fill("allowed true"), ...Array(14).fill(code)]);
     expect(readdirSync(String(dir))).toEqual(["rw"]);
     expect(exitCode).toBe(0);
   });
@@ -797,6 +801,22 @@ test("bun:sqlite in an executable opens a read-only database only with a grant",
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
     stdout: ["opened 0", ...Array(3).fill("ERR_ACCESS_DENIED 1")],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.concurrent("FileSystemRouter#reload() throws and keeps its routes once fs.read is dropped", async () => {
+  using dir = tempDir("permission-router", { "pages/a.js": "" });
+  const reload = attempt(`Object.keys(router.reload().routes).join()`);
+  const script = `
+    const router = new Bun.FileSystemRouter({ dir: "pages", style: "nextjs" });
+    ${reload}
+    process.permission.drop("fs.read");
+    ${reload}
+    console.log(router.match("/a")?.name);`;
+  expect(await run(String(dir), ["--permission", "--allow-fs-read=*", "-e", script])).toEqual({
+    stdout: "allowed /a\nFileSystemRead\n/a",
     stderr: "",
     exitCode: 0,
   });

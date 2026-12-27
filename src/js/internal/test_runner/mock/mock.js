@@ -96,7 +96,8 @@ class MockFunctionContext {
   restore() {
     const { descriptor, object, original, methodName } = this.#restore;
 
-    if (typeof methodName === "string") {
+    // Unlike Node, this also restores a method that a symbol names.
+    if (methodName !== undefined) {
       ObjectDefineProperty(object, methodName, { __proto__: null, ...descriptor });
     } else {
       // This is a bare function spy. There isn't much to do here but make

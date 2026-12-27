@@ -57,12 +57,14 @@ const onlyForEngine = (name: string, key: string, value: string) =>
  * So another socket adopts it, as in adoptServerTLS, and TLS runs over that.
  */
 const CARRY_TLS = `function (secure, onReadError) {
+  const isAdoptable = !(this.encrypted || this.destroyed || this[kclosed] || !this._handle || this.writableLength);
   // A client does not hear of an end that came before it.
-  if (!secure.allowHalfOpen || (this[kended] && !secure.isServer)) return;
-  if (this.encrypted || this.destroyed || this[kclosed] || !this._handle || this.writableLength) return this.once(kReadError, onReadError);
+  if (!secure.allowHalfOpen || (this[kended] && !secure.isServer)) return void (isAdoptable && require("./transports").link(secure, this, Socket));
+  if (!isAdoptable) return this.once(kReadError, onReadError);
   const carrier = new Socket({ allowHalfOpen: true });
   [carrier.connecting, carrier[kupgraded], carrier._parent] = [true, this, this];
   destroyWhenUpgradedCloses(carrier, this);
+  require("./transports").link(secure, carrier, Socket);
   // The engine reads this, and would send no close_notify to a peer that has ended its output.
   Object.defineProperty(carrier._readableState, "ended", { __proto__: null, value: false });
   // See endsWithoutError.

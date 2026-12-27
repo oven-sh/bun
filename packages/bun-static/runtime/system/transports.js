@@ -1,0 +1,148 @@
+// The engine's TLS takes a socket of the program for a mere stream. This supplies what adopting its descriptor would have given it.
+const Duplex = require("internal/streams/duplex");
+
+const method = value => ({ __proto__: null, value, writable: true, configurable: true });
+
+/** Gives an object a method of its own. Returns what takes it back, unless the program has replaced it in turn. */
+function replace(object, name, value) {
+  const former = Reflect.getOwnPropertyDescriptor(object, name);
+  Reflect.defineProperty(object, name, method(value));
+  return () => {
+    if (object[name] !== value) return;
+    if (former) Reflect.defineProperty(object, name, former);
+    else Reflect.deleteProperty(object, name);
+  };
+}
+
+/** For each transport, its TLS socket and what `waitForRoom` keeps. */
+const links = new WeakMap();
+
+/** It is not idle while the peer takes what it has written. */
+function countSendingAsActivity(secure, transport) {
+  const { _onTimeout } = secure;
+  let sentBefore = 0;
+  function onTimeout() {
+    const handle = transport._handle;
+    if (!handle?.writeQueueSize) return _onTimeout.call(secure);
+    const sent = handle.bytesWritten - handle.writeQueueSize;
+    if (sent <= sentBefore) return void secure.emit("timeout");
+    sentBefore = sent;
+    secure._unrefTimer();
+  }
+  replace(secure, "_onTimeout", onTimeout);
+}
+
+/** As in onReadEnd, a reset is no uncaught error if only a pipe listens for it, or if it comes behind close_notify. */
+function ignoreUnheardReset(secure, transport) {
+  function onError(error) {
+    const isHeard = secure.listenerCount("error") > 0;
+    if (isHeard && error?.syscall === "read") secure.once("error", () => {});
+    if (!isHeard && error?.syscall && secure._readableState.ended) secure._hadError = true;
+  }
+  transport.prependListener("error", onError).once("close", () => transport.off("error", onError));
+}
+
+const MAX_DISCARDED = 16 << 20;
+/** A close over unread input is a reset, which drops what the kernel has yet to send. A server leaves a body unread until it has answered. */
+function discardInputAtClose(transport) {
+  const { _destroy } = transport;
+  let isOver = false;
+  const restore = replace(transport, "_destroy", (error, ...args) => {
+    const fd = transport._handle?.fd ?? -1;
+    if (!isOver && !error && !transport.resetAndClosing && $sys.socketHasInput(fd))
+      try {
+        const buffer = Buffer.allocUnsafe(64 << 10);
+        let left = MAX_DISCARDED / buffer.length;
+        while (require("node:fs").readSync(fd, buffer) && --left && $sys.socketHasInput(fd));
+      } catch {
+        // The connection is gone already.
+      }
+    isOver = true;
+    restore();
+    return _destroy.call(transport, error, ...args);
+  });
+}
+
+/**
+ * What is held back may have to follow the peer's end, so only TLS hears of that, and the program's own end comes after it.
+ * Returns what to call when there is room again.
+ */
+function outlastEnd(secure, socket, onRoom, onEnd) {
+  const { allowHalfOpen, end, _destroy } = socket;
+  const listeners = socket.rawListeners("end");
+  const passEnd = () => void (socket.destroyed || onEnd());
+  socket.allowHalfOpen = true;
+  socket.removeAllListeners("end").on("end", passEnd);
+  socket.prependOnceListener("close", () => void (secure.writableLength && secure.destroy()));
+
+  const deferredEnds = [];
+  let writtenBeforeEnd;
+  let isOver = false;
+  function endUnlessHeld() {
+    const handle = !isOver && secure.writableLength && secure._handle;
+    const held = handle ? handle.writeQueueSize : 0;
+    if (held && handle.bytesWritten - held < writtenBeforeEnd) return;
+    const ends = deferredEnds.splice(0);
+    for (const args of ends) end.apply(socket, args);
+    // What was written after the program's end fails. TLS passes null for its own.
+    if (held && ends.some(args => args[0] !== null)) onRoom(null);
+  }
+  function endLast(...args) {
+    writtenBeforeEnd ??= secure.bytesWritten;
+    deferredEnds.push(args);
+    endUnlessHeld();
+    return socket;
+  }
+  // The socket may be connected again.
+  function restoreAndDestroy(...args) {
+    if (!isOver) {
+      isOver = true;
+      socket.allowHalfOpen = allowHalfOpen;
+      socket.off("end", passEnd);
+      for (const listener of listeners.reverse()) socket.prependListener("end", listener);
+      for (const restore of replaced) restore();
+      endUnlessHeld();
+    }
+    return _destroy.apply(socket, args);
+  }
+  const replaced = [replace(socket, "end", endLast), replace(socket, "_destroy", restoreAndDestroy)];
+  return () => void (deferredEnds.length && setImmediate(endUnlessHeld));
+}
+
+/** A session that closes would drop the frames that are held back. Each tier has such a symbol of its own. */
+const carriesHttp2 = secure =>
+  Object.getOwnPropertySymbols(secure).some(key => key.description === "kCarriesHttp2" && secure[key]);
+
+/** UpgradedDuplex.rs calls this on a transport. Whether TLS has to hold its writes back until `onRoom` is called. */
+function waitForRoom(onRoom, onEnd) {
+  const link = links.get(this);
+  if (!link || link.isHttp2 || !this.writableLength || !this.writable || this.writableCorked) return false;
+  const { secure } = link;
+  if ((this.readableEnded && !this.allowHalfOpen) || secure.destroyed) return false;
+  if ((link.isHttp2 = carriesHttp2(secure))) return false;
+  if (!link.hasWaited) {
+    link.hasWaited = true;
+    countSendingAsActivity(secure, this);
+    ignoreUnheardReset(secure, this);
+    discardInputAtClose(this);
+    // A carrier, which has a parent, outlasts the end anyway.
+    if (!this._parent) link.afterRoom = outlastEnd(secure, this, onRoom, onEnd);
+  }
+  Duplex.prototype.write.call(this, "", error => {
+    if (error || !this.writable) return;
+    link.afterRoom?.();
+    onRoom(null);
+  });
+  return true;
+}
+
+let hasLinked = false;
+function link(secure, transport, Socket) {
+  if (!hasLinked) {
+    hasLinked = true;
+    Reflect.defineProperty(Socket.prototype, "::bunStaticWaitForRoom::", method(waitForRoom));
+  }
+  links.set(transport, { secure, isHttp2: false, hasWaited: false, afterRoom: undefined });
+}
+
+module.exports = { link };

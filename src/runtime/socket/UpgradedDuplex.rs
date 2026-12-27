@@ -89,7 +89,16 @@ pub(crate) struct UpgradedDuplex {
     paused_origin: Cell<bool>,
     /// Data was written after the peer's close_notify, so a reader waits for ours.
     answered_after_end: Cell<bool>,
+    /// Plaintext taken since [`Self::ask_for_room`] last asked.
+    taken_unasked: Cell<usize>,
+    /// The origin's last `write()` did not return true.
+    origin_may_be_full: Cell<bool>,
+    /// The origin has unsent bytes, and calls the data listener with null once they are gone.
+    waits_for_room: Cell<bool>,
 }
+
+/// How much is taken between two questions to a socket of the static tier, and after it has said to wait.
+const BYTES_PER_QUESTION: usize = 64 * 1024;
 
 /// Server-side peer-certificate policy for a duplex TLS upgrade, resolved in
 /// `UpgradeOptions::server_verify` and applied via `SSLWrapper::set_server_verify`.
@@ -329,8 +338,9 @@ impl UpgradedDuplex {
             };
             buffer.ensure_still_alive();
 
-            if let Err(err) = write_or_end.call(&global, duplex, &[buffer]) {
-                self.on_error(global.take_error(err));
+            match write_or_end.call(&global, duplex, &[buffer]) {
+                Ok(has_room) => self.origin_may_be_full.set(has_room != JSValue::TRUE),
+                Err(err) => self.on_error(global.take_error(err)),
             }
         } else {
             if let Err(err) = write_or_end.call(&global, duplex, &[JSValue::NULL]) {
@@ -355,6 +365,44 @@ impl UpgradedDuplex {
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
         self.call_write_or_end(Some(encoded_data));
+    }
+
+    /// A socket of the static tier has the backpressure of its descriptor: see transports.js in packages/bun-static.
+    fn ask_for_room(&self, taken: usize) {
+        self.taken_unasked.update(|bytes| bytes + taken);
+        let origin = self.origin.get();
+        if self.taken_unasked.get() < BYTES_PER_QUESTION
+            || !self.origin_may_be_full.get()
+            || self.waits_for_room.get()
+            || origin.is_empty()
+            || !origin.is_static_tier_wrapper()
+        {
+            return;
+        }
+        self.taken_unasked.set(0);
+        let global = self.global;
+        let listeners = [self.on_data_callback.get(), self.on_end_callback.get()];
+        let answer = match origin.get(&global, "::bunStaticWaitForRoom::") {
+            Ok(Some(wait)) if wait.is_callable() => wait.call(&global, origin, &listeners),
+            Ok(_) => return,
+            Err(err) => Err(err),
+        };
+        match answer {
+            Ok(waits) => self.waits_for_room.set(waits == JSValue::TRUE),
+            Err(err) => self.on_error(global.take_error(err)),
+        }
+    }
+
+    fn on_room(&self) {
+        if !self.waits_for_room.replace(false) || self.is_shutdown() {
+            return;
+        }
+        // A peer that reads on after its FIN waits for our close_notify.
+        match Self::transport_got_eof(self.origin.get(), &self.global) {
+            Ok(got_eof) => self.answered_after_end.update(|was| was || got_eof),
+            Err(err) => return self.on_error(self.global.take_error(err)),
+        }
+        TLSSocket::dispatch_writable(self.listener());
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -494,6 +542,9 @@ impl UpgradedDuplex {
             pending_shutdown: Cell::new(false),
             paused_origin: Cell::new(false),
             answered_after_end: Cell::new(false),
+            taken_unasked: Cell::new(0),
+            origin_may_be_full: Cell::new(false),
+            waits_for_room: Cell::new(false),
         }));
         LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the ref it was made with.
@@ -601,7 +652,13 @@ impl Transport for UpgradedDuplex {
         if w.flags.received_ssl_shutdown() {
             self.answered_after_end.set(true);
         }
+        if self.waits_for_room.get() && self.taken_unasked.get() + data.len() > BYTES_PER_QUESTION {
+            return (0, 0);
+        }
         let written = w.write_data(&mut &*self, data).unwrap_or(0);
+        if written > 0 && bun_jsc::event_loop::Bun__StaticTier__isRunning() {
+            self.ask_for_room(written);
+        }
         (i32::try_from(written).expect("int cast"), 0)
     }
 
@@ -735,7 +792,7 @@ pub(crate) fn on_received_data<'a>(
         let _keep_alive = this.keep_alive();
         if !this.origin.get().is_empty() {
             match data {
-                DuplexChunk::None => {}
+                DuplexChunk::None => this.on_room(),
                 // The bytes are copied before a handler of the socket runs.
                 DuplexChunk::Bytes(buffer) => buffer.with_bytes(&cx.heap, |payload| {
                     this.on_internal_receive_data(payload);

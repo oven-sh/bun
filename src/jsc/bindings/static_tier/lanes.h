@@ -273,8 +273,9 @@ ON_LANES std::pair<u32, u32> next_pages(u64 from, u64 to) {
   return { first, first_lanes(to - first) & ~0u << (from - first) };
 }
 WITH_LANES u32* find_written_pages(u32* out, u64 from, u64 to, u8 ages) {
-  for (; from < to; from += LANE_COUNT) {
+  for (u64 least = first_own() / PAGE; from < to; from += LANE_COUNT) {
     auto [first, wanted] = next_pages(from, to);
+    if (first >= least && are_unused(first)) continue;
     // Packing halves the lanes that a page has, and leaves one of them set if any was.
     auto* cards = (Lanes*)&BITS_OF_PAGE(CARDS, first);
     auto two = [&](u32 n) LANES_LAMBDA { return _mm256_packs_epi32((__m256i)(cards[2 * n] | cards[2 * n + 1]), (__m256i)(cards[2 * n + 2] | cards[2 * n + 3])); };
@@ -296,11 +297,12 @@ ON_LANES Pages read_pages(u64 from, u64 to) {
   u32 are_spans = lanes_where((w[0] & 0xff) == (u32)SPAN_BIN);
   return { first + LANE_NUMBERS, w[0] >> 16, w[1] & 0xffff, w[1] >> 16, w[2], are_used & wanted & ~are_spans, are_used & wanted & are_spans, have_young & wanted };
 }
+ON_LANES B has_used_pages(u64 from, u64 to) { return !are_unused(next_pages(from, to).first); }
 // The marker's stack is empty before and after marking.
 WITH_LANES void review_survivors(B again) {
   for (u64 n = first_own() / PAGE, top = page_top; n < top;) {
     u32 *pages = mark_stack, *end = pages;
-    for (Pages p; n < top && end < pages + PAGES_AT_ONCE; n += LANE_COUNT) p = read_pages(n, top), end = append_lanes(end, p.numbers, p.have_young);
+    for (Pages p; n < top && end < pages + PAGES_AT_ONCE; n += LANE_COUNT) if (has_used_pages(n, top)) p = read_pages(n, top), end = append_lanes(end, p.numbers, p.have_young);
     for (u64 young : std::span(pages, end)) review_page(young, again);
   }
 }
@@ -317,8 +319,11 @@ WITH_LANES void sweep_pages(Marker& m, Usage& all, Usage& of_spans) {
   for (u64 least = first_own() / PAGE, to = page_top, last_span = to, from; to > least; to = from) {
     from = std::max(to - PAGES_AT_ONCE, least);
     u32 *changed = pages, *heads = others, *in_spans = spans;
+    u64 end = from;
     for (u64 n = from; n < to; n += LANE_COUNT) {
+      if (!has_used_pages(n, to)) continue;
       Pages p = read_pages(n, to);
+      end = std::min(n + LANE_COUNT, to);
       changed = append_lanes(changed, p.numbers, p.are_used & lanes_where(p.size != 0) & (lanes_where(p.swept != 0) | p.have_young | always));
       heads = append_lanes(heads, p.numbers, p.are_used & lanes_where((p.size == 0) & (p.head == p.numbers)));
       medium_pages += std::popcount(p.are_used & lanes_where((p.size >= (u32)MIN_MEDIUM) & (p.used != 0)));
@@ -336,7 +341,8 @@ WITH_LANES void sweep_pages(Marker& m, Usage& all, Usage& of_spans) {
     for (u64 n : std::span(others, heads)) sweep_large_cell(n, reason, usage);
     u32 *with_holes = pages, *empty = others;
     Lanes live {};
-    for (u64 n = from; n < to; n += LANE_COUNT) {
+    for (u64 n = from; n < end; n += LANE_COUNT) {
+      if (!has_used_pages(n, to)) continue;
       Pages p = read_pages(n, to);
       u32 small = p.are_used & lanes_where(p.size != 0), kept = small & lanes_where(p.used != 0);
       Lanes bytes = p.used * p.size;

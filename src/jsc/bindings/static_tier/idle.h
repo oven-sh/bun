@@ -136,6 +136,7 @@ OUTLINE void leave_remains(void) {
   VectorOf<Address> plan = std::exchange(remains, {}), lists {};
   Address* at = plan.items + 1;
   for (; lists.length < *plan.items; at += 1 + *at) vector_push(&lists, !*at ? 0 : *at == 1 && at[1] >= HEAP ? at[1] : make(*at));
+  if (is_feigned(4)) provoke_pressure();
   for (at = plan.items + 1; V list : std::span(lists.items, lists.length))
     if (u32 left = *at++; left == 1 && *at >= HEAP) at++;
     else for (u32 n = 1; left; left--, n++, at++) {

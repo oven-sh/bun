@@ -1747,6 +1747,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
   if (collection_stage == NO_COLLECTION && is_feigned(3, !(reason & FULLY))) provoke_pressure();
   // The calls that have not returned yet.
   NO_ROOT u32 depth;
+  NO_ROOT B was_pressed;
   depth++;
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
@@ -1762,13 +1763,16 @@ OUTLINE void collect_from(u32 reason, P frame) {
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
+    // If the remains make memory short, that takes a full collection of its own.
+    was_pressed = is_pressed;
     // Before any other collection, which would free what they are to keep and add its plan to this one.
     if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
     collection_stage = AFTER_COLLECTION;
     if (!may_repeat || !has_cleared_pieces) break;
   }
+  if (STRESSING && was_pressed && !was_full && !is_marking_long()) die("memory is short, and a young collection is all that is done about it");
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
-  if (UNLIKELY(is_pressed)) {
+  if (UNLIKELY(was_pressed) && is_pressed) {
     end_pressure();
     if (suspects_build(!!(reason & ON_SUSPICION))) is_pressed = true, collect(AMID_OBJECT | FULLY | ON_SUSPICION);
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);

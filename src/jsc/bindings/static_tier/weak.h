@@ -50,8 +50,6 @@ struct Waiting {
   u32 at;
   P place(void) { return DATA(R_P(keys)) + 8ul * at; }
   void each_value(auto visit) { LIKELY(keys.word) ? Elements(R_P(values ?: keys)).each(at + !values, visit) : at & 1 ? visit(+target_of_code(at).object) : (void)0; }
-  // Or 0, unless it is the table of a WeakRef.
-  u32 stamp(void) { return keys.word && !values.word ? STAMP_OF(R_P(keys)) : 0; }
 };
 // Which objects would be dead but for these arrays. "answer" is called when all else is marked.
 static struct Question {
@@ -141,18 +139,34 @@ static void show_weak_lists(Marker& m) {
 OUTLINE void sift(Marker&, List<Waiting>&, List<Hidden*>&, const WTF::ScopedLambda<void()>&);
 // A target waits for its WeakRef if that keeps it, and otherwise for itself.
 OUTLINE void list_targets(Marker& m, ShownTargets& shown, List<Waiting>& waiting) {
+  u64 most = waiting.size() + target_lists[OF_REFERENCES].count(m) + target_lists[OF_REGISTRIES].count(m);
   for (u32 n : { OF_REFERENCES, OF_REGISTRIES })
     target_lists[n].each(m, [&](u32 at, Target t) {
       if (!m.is_dead(t.object)) return;
-      B is_kept = !clears_targets || shown.keeps(t.stamp, t.object);
+      B is_kept = (!clears_targets && !HAS_PARTS) || (n == OF_REFERENCES && shown.keeps(t.stamp, t.object));
+      // Its smaller versions would not be freed.
+      if (UNLIKELY(waiting.size() == waiting.capacity()) && waiting.size() > most / 16) waiting.reserveCapacity(most);
       waiting.append({ is_kept ? t.holder : t.object, 0, 0, code_of_place(n, at, is_kept) });
     });
+}
+// Marks what the marked WeakRefs keep, if that is anything new.
+OUTLINE B mark_kept_targets(Marker& m, ShownTargets& shown) {
+  B has_marked = false;
+  target_lists[OF_REFERENCES].each(m, [&](u32, Target t) {
+    if (!m.is_dead(t.holder) && m.is_dead(t.object) && shown.keeps(t.stamp, t.object)) m.mark(t.object), has_marked = true;
+  });
+  return has_marked;
 }
 OUTLINE void mark_target(Marker& m, Waiting w) { m.mark(w.key), w.each_value([&](V v) { m.mark(v); }); }
 static void settle_weakly(Marker& m) {
   ShownTargets shown { m };
-  B keeps_shown = false;
   List<Waiting> waiting;
+  // Most unmarked targets are dead, and take more memory in that list than they did alive. So they only join it once something reads it.
+  B lacks_targets = false;
+  auto all_waiting = [&]() -> List<Waiting>& {
+    if (UNLIKELY(std::exchange(lacks_targets, false))) list_targets(m, shown, waiting);
+    return waiting;
+  };
   List<Hidden*> unreached;
   for (u64 n = 0; n < hidden_lists.size(); n += 2) unreached.append(&hidden_lists[n]);
   auto mark = [&](V v) { m.mark(v); };
@@ -163,11 +177,11 @@ static void settle_weakly(Marker& m) {
     else mark_target(m, w);
   };
   auto take_entry = [&](Waiting w) __attribute__((noinline)) {
-    if (UNLIKELY(search) && is_new_symbol(w.key) && !shown.keeps(w.stamp(), w.key)) search->entries.append(w);
+    if (UNLIKELY(search) && is_new_symbol(w.key)) search->entries.append(w);
     else mark_entry(w);
   };
   auto try_entry = [&](Waiting w) __attribute__((always_inline)) {
-    if (m.work += 8; m.is_dead(w.key) && !(UNLIKELY(keeps_shown) && shown.keeps(w.stamp(), w.key))) return false;
+    if (m.work += 8; m.is_dead(w.key)) return false;
     return take_entry(w), true;
   };
   auto try_lists = [&](Hidden* h) {
@@ -182,7 +196,7 @@ static void settle_weakly(Marker& m) {
     return true;
   };
   auto link_entries = [&] {
-    m.weak_edges.shrink(0), m.weak_heads.resize(std::bit_ceil(waiting.size() + 1)), std::ranges::fill(m.weak_heads, 0);
+    m.weak_edges.shrink(0), m.weak_heads.resize(std::bit_ceil(all_waiting().size() + 1)), std::ranges::fill(m.weak_heads, 0);
     for (Waiting w : waiting)
       w.each_value([&](V v) { if (m.is_dead(v)) m.weak_edges.append({ w.key, (R)v, std::exchange(m.weak_head(w.key), m.weak_edges.size() + 1) }); });
   };
@@ -191,7 +205,7 @@ static void settle_weakly(Marker& m) {
       // A long chain of entries, or of collections, would take a round for each.
       if (round == 16) for (Hidden* h : unreached) m.mark(h->list);
       if (round >= 4 && std::has_single_bit(round)) link_entries();
-      changes = m.weak_tables.size() ?: waiting.removeAllMatching(try_entry);
+      changes = m.weak_tables.size() ?: all_waiting().removeAllMatching(try_entry);
       changes += unreached.removeAllMatching(try_lists);
       for (R t : m.weak_tables)
         for (u32 n = 0; n < LEN(R_P(t)); n += 2) if (Waiting w { (R)ELEMENT(R_P(t), n), t, 0, n }; !try_entry(w)) waiting.append(w);
@@ -202,22 +216,20 @@ static void settle_weakly(Marker& m) {
   settle_entries();
   B has_targets = UNLIKELY(has_shown_targets || listed_targets()) && !m.verifies;
   if (has_targets) {
-    u64 others = waiting.size();
     // There may be no room to wait for a review.
     clears_targets |= is_pressed || is_relieving_both || marked_bytes + marked_bulk > 1 << 30;
-    list_targets(m, shown, waiting), keeps_shown = has_shown_targets && HAS_PARTS;
-    if (waiting.size() > (keeps_shown ? 0 : others)) {
-      B keeps_all = !clears_targets && !HAS_PARTS, weighs = !m.is_young() && (keeps_all || (has_shown_targets && !showings.is_promising));
-      i64 before = weighs ? most_marked_bytes() : 0;
-      settle_entries();
-      i64 kept = weighs && (keeps_all || shown.is_suspect) ? most_marked_bytes() - before : 0;
-      if (keeps_all && kept > 1 << 20) clears_targets = is_review_overdue = true;
-      showings.is_promising |= kept > before / 8 + (256 << 10);
-    }
+    B keeps_all = !clears_targets && !HAS_PARTS, weighs = !m.is_young() && (keeps_all || (has_shown_targets && !showings.is_promising)), is_settled = false;
+    i64 before = weighs ? most_marked_bytes() : 0;
+    for (u32 round = 0; HAS_PARTS && round < 3 && !(is_settled = !has_shown_targets || !mark_kept_targets(m, shown)); round++) m.finish(), settle_entries();
+    lacks_targets = true;
+    if (u64 others = waiting.size(); !is_settled && all_waiting().size() > others) settle_entries();
+    i64 kept = weighs && (keeps_all || shown.is_suspect) ? most_marked_bytes() - before : 0;
+    if (keeps_all && kept > 1 << 20) clears_targets = is_review_overdue = true;
+    showings.is_promising |= kept > before / 8 + (256 << 10);
   }
-  auto sift_idle = [&] { if (m.idle_limit = 0; m.idle.size()) sift(m, waiting, unreached, [&] { m.finish(), settle_entries(); }); };
+  auto sift_idle = [&] { if (m.idle_limit = 0; m.idle.size()) sift(m, all_waiting(), unreached, [&] { m.finish(), settle_entries(); }); };
   u64 joints = joint_collections;
-  if (UNLIKELY(is_joint)) end_joint(m, waiting, [&] { sift_idle(); }, [&](B links) { m.finish(), settle_entries(), links ? link_entries() : (void)0; });
+  if (UNLIKELY(is_joint)) end_joint(m, all_waiting(), [&] { sift_idle(); }, [&](B links) { m.finish(), settle_entries(), links ? link_entries() : (void)0; });
   sift_idle();
   if (search) {
     std::span bits(live_bits + first_own() / GRANULE / 64, live_bits + page_top * PAGE / GRANULE / 64);
@@ -238,15 +250,14 @@ static void settle_weakly(Marker& m) {
     for (Hidden h : question->lists) if (h.list) m.mark(h.list);
     m.finish();
     for (Hidden h : question->lists) if (h.list) LEN(R_P(h.list)) = h.length;
-    question->answer(m, waiting.mutableSpan());
+    question->answer(m, all_waiting().mutableSpan());
     for (Hidden h : question->lists) if (h.list) *m.top++ = h.list.word;
     m.finish(), settle_entries();
   }
   m.weak_edges.shrink(0);
-  // Only a review asks for that.
-  if (HAS_PARTS && !m.is_young()) for (Waiting w : waiting) showings.cleared += !!w.stamp();
   for (Waiting w : waiting) if (w.keys) clear_entry(w);
   if (shown.is_suspect) showings.is_suspect = true, showings.suspects_engine |= question || joints != joint_collections;
+  if (STRESSING && HAS_PARTS && has_targets && has_shown_targets && mark_kept_targets(m, shown)) report_misuse("a target that has been shown is about to be cleared", 0);
   if (has_targets && has_shown_targets) shown.note_orphans();
   if (has_targets) sweep_targets(m);
 }

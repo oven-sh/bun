@@ -35,6 +35,20 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
     600_000,
   );
 
+  test("with WeakRefs and registries", async () => {
+    using directory = tempDir("bun-static-joint", {});
+    const $ = new Bun.$.Shell().cwd(String(directory)).env(bunEnv);
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/weak.mjs")];
+    await $`${bunExe()} ${cli} ${source} -o main --check --without ${without}`.quiet();
+    for (const seed of [0, 2, 3]) {
+      const lines = await $`BUN_STATIC_STRESS=${seed} ./main ${seed} 100`.text();
+      const { made, left, waiting } = JSON.parse(lines.trim().split("\n").at(-1)!);
+      expect(made).toBeGreaterThan(2000);
+      // The stacks are scanned conservatively.
+      expect(Math.max(left, waiting)).toBeLessThan(100);
+    }
+  }, 600_000);
+
   test("rings through pending promises", async () => {
     using directory = tempDir("bun-static-joint", {});
     async function run(cmd: string[], env = {}) {

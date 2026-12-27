@@ -109,6 +109,7 @@ public:
     }
     for (V t : tables) index_again(t);
     for (auto& made : weak_tables_made) for (R& t : std::span(made.items, made.length)) t = forwarded(t);
+    forward_targets(m, [&](Address p) -> Address { return forwarded(p); });
     Mover::finish(m, left_bits);
   }
 };

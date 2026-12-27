@@ -16,6 +16,7 @@ static B is_between_jobs(void) {
 }
 
 static void list_stale_words(Marker&, const u64* left_bits);
+OUTLINE void forward_targets(Marker&, const WTF::ScopedLambda<Address(Address)>&);
 class Mover {
   friend class UpperMover;
   Marker& m;
@@ -265,6 +266,7 @@ public:
     for (auto [cell, head] : kept) UNTYPED(u64, R_P(cell)) = head, put_bit(left_bits, cell, false);
     for (u32 t : m.hashed_tables) if (t) index_again(t);
     for (auto& tables : weak_tables_made) for (R& t : std::span(tables.items, tables.length)) t = forwarded(t);
+    forward_targets(m, [&](Address p) -> Address { return forwarded(p); });
     if (STRESSING) list_stale_words(m, left_bits);
     finish(m, left_bits);
   }

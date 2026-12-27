@@ -125,6 +125,7 @@ struct DanglingSearch {
       for (auto& entry : BRIDGE.long_strings) add(P_V(entry.string));
       for (P p : BRIDGE.shared.values()) add(P_V(p));
     }
+    for (root = target_lists; auto& list : target_lists) for (Target t : std::span(list.all.items, list.all.length)) for (V v : { t.holder, t.object }) if (is_dropped(v)) add(v);
     // The collector reads the shapes of these, even if they are dead.
     for (root = unique_bodies; R body : std::span(unique_bodies[0].items, unique_bodies[0].length)) if (body >= HEAP && is_dropped(start_of_cell(body))) add(start_of_cell(body));
     for (root = 0; parent < count; parent++) visit(R_P(steps[parent].cell));

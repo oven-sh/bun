@@ -403,6 +403,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_push_far, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
   X(host_take_text, writes) X(symbol_new, writes) X(str_apart, writes) X(symbol_at, reads) X(symbol_behind, writes) X(symbol_weaken, writes) X(symbol_pair, writes) X(symbol_with_id, writes) X(host_symbol, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits) \
   X(part_target_news, writes) X(part_registry_news, writes) X(part_show_target, writes) X(part_end_showings, writes) X(part_review_targets, writes) X(part_has_looked, writes) \
+  X(part_refer_weakly, writes) X(part_peek_at_target, writes) X(part_register_target, writes) X(part_registered_target, writes) X(part_unregister_target, writes) \
+  X(part_gone_targets, writes) X(part_gone_label, writes) X(part_take_gone_target, writes) \
   X(dyn_target_news, writes) X(dyn_review_targets, writes) X(dyn_clear_targets, writes) X(dyn_refer_weakly, writes) X(dyn_show_target, writes) \
   X(dyn_register_target, writes) X(dyn_registered_target, writes) X(dyn_unregister_target, writes) X(dyn_hand_over_turn, writes) X(dyn_gone_targets, writes) X(dyn_take_gone_target, writes)
 

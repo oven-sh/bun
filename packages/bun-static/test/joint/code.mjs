@@ -13,12 +13,13 @@ const SOURCE = `(() => {
     tiedTo: (key, id) => (id % 2 ? ties.get(key) : Stamp.get(key)),
   };
 })()`;
-export function runWith(evaluate) {
+export function runWith(evaluate, watcher) {
   const engine = evaluate(SOURCE + " ".repeat(process.argv.length));
   const { object, array, closure, table } = engine;
   run(
     [...STATIC_KINDS, object, object, object, array, closure, () => new HTMLRewriter()],
     [() => new WeakMap(), table],
     engine,
+    watcher,
   );
 }

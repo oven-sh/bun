@@ -4130,3 +4130,133 @@ describe("GC pressure mid-rewrite", () => {
     });
   });
 });
+
+// An element holds one pending end-tag handler from its start tag to its end tag when a handler calls onEndTag() on
+// it or gives it an end-tag mutation (append, after, replace, remove, removeAndKeepContent, tagName=).
+describe("end tag handler dispatch", () => {
+  const onEach = (selector, element) => new HTMLRewriter().on(selector, { element });
+  const mark = (end, id) => void end.before(`<!--${id}:${end.name}-->`, { html: true });
+  const annotate = onEnd =>
+    onEach("*", el => {
+      const id = el.getAttribute("id");
+      el.onEndTag(end => onEnd(end, id));
+    });
+
+  it("runs the handlers of nested elements innermost first", () => {
+    expect([
+      annotate(mark).transform('<a id="0"><a id="1"><a id="2">x</a></a></a>'),
+      // </div> closes <b>, <span> and <div>: all three handlers run on it.
+      annotate(mark).transform('<div id="0"><span id="1"><b id="2">x</div><p id="3">y</p>'),
+      // The same end tag, with the handler that append() makes for <b> in front of two onEndTag() handlers.
+      onEach("*", el => {
+        const id = el.getAttribute("id");
+        if (id === "2") el.append("[2]");
+        else el.onEndTag(end => mark(end, id));
+      }).transform('<div id="0"><span id="1"><b id="2">x</div>'),
+    ]).toEqual([
+      '<a id="0"><a id="1"><a id="2">x<!--2:a--></a><!--1:a--></a><!--0:a--></a>',
+      '<div id="0"><span id="1"><b id="2">x<!--2:div--><!--1:div--><!--0:div--></div><p id="3">y<!--3:p--></p>',
+      '<div id="0"><span id="1"><b id="2">x[2]<!--1:div--><!--0:div--></div>',
+    ]);
+  });
+
+  it.each([
+    ["append", (el, id) => el.append(`[${id}]`), 'a<i id="0">b<i id="1">c<i id="2">x[2]</i>d[1]</i>e[0]</i>f'],
+    ["after", (el, id) => el.after(`[${id}]`), 'a<i id="0">b<i id="1">c<i id="2">x</i>[2]d</i>[1]e</i>[0]f'],
+    ["tagName=", el => (el.tagName = "b"), 'a<b id="0">b<b id="1">c<b id="2">x</b>d</b>e</b>f'],
+    ["removeAndKeepContent", el => el.removeAndKeepContent(), "abcxdef"],
+    // <i id="2"> is replaced, and <i id="1"> is removed with everything in it. The other elements append.
+    [
+      "replace",
+      (el, id) => (id === "2" ? el.replace("[2]") : el.append(`[${id}]`)),
+      'a<i id="0">b<i id="1">c[2]d[1]</i>e[0]</i>f',
+    ],
+    ["remove", (el, id) => (id === "1" ? el.remove() : el.append(`[${id}]`)), 'a<i id="0">be[0]</i>f'],
+  ])("applies each nested element's own end-tag mutation: %s", (_, mutate, expected) => {
+    const rewriter = onEach("i", el => void mutate(el, el.getAttribute("id")));
+    expect(rewriter.transform('a<i id="0">b<i id="1">c<i id="2">x</i>d</i>e</i>f')).toBe(expected);
+  });
+
+  it("runs the handlers queued behind one that awaits, once each, while an outer one stays pending", async () => {
+    const order = [];
+    const res = annotate(async (end, id) => {
+      order.push(`start ${id}`);
+      await setImmediatePromise();
+      mark(end, id);
+      order.push(`done ${id}`);
+    }).transform(new Response('<p id="0"><div id="1"><span id="2"><b id="3">x</div>y</p>'));
+    expect({ text: await res.text(), order }).toEqual({
+      text: '<p id="0"><div id="1"><span id="2"><b id="3">x<!--3:div--><!--2:div--><!--1:div--></div>y<!--0:p--></p>',
+      order: ["start 3", "done 3", "start 2", "done 2", "start 1", "done 1", "start 0", "done 0"],
+    });
+  });
+
+  // The tests below guard the cost, not the output. lol-html used to visit the pending handler of every open element
+  // on each end tag it dispatched, so n open elements and n end tags cost n^2 visits. With that scan a release build
+  // needs about 30 s or more for each of these documents, and the child is killed after 10 s. Without it the child
+  // needs about 1 s or less. A debug or ASAN build runs the callbacks too slowly for a size that shows the scan (2 s
+  // or more for each test), so there the size is small and only the output is checked. On those builds the guard is
+  // "html/many-nested-body-elements" in test/bundler/bundler_html.test.ts, which runs no JavaScript for an element.
+  const n = isDebug || isASAN ? 4_000 : 400_000;
+  const costGuards = {
+    // Every </a> runs the handler that append() made while the <div>s are open with a pending handler each.
+    "an end tag that runs a handler while outer handlers are pending": [
+      `const divs = Buffer.alloc(n * 5, "<div>").toString(), ends = Buffer.alloc(n * 6, "</div>").toString();
+       let calls = 0;
+       const out = new HTMLRewriter()
+         .on("div", { element(el) { el.onEndTag(() => { calls++; }); } })
+         .on("a", { element(el) { el.append("!"); } })
+         .transform(divs + Buffer.alloc(n * 7, "<a></a>").toString() + ends);
+       console.log(JSON.stringify({ calls, ok: out === divs + Buffer.alloc(n * 8, "<a>!</a>").toString() + ends }));`,
+      { calls: n, ok: true },
+    ],
+    // setInnerContent() makes lol-html dispatch every </a>, and no handler is due on it. The <li>s have no end tags,
+    // so their handlers are pending until </ul>.
+    "an end tag with no handler of its own while outer handlers are pending": [
+      `let calls = 0;
+       const out = new HTMLRewriter()
+         .on("li", { element(el) { el.onEndTag(() => { calls++; }); } })
+         .on("a", { element(el) { el.setInnerContent("y"); } })
+         .transform("<ul>" + Buffer.alloc(n * 12, "<li><a>x</a>").toString() + "</ul>");
+       console.log(JSON.stringify({ calls, ok: out === "<ul>" + Buffer.alloc(n * 12, "<li><a>y</a>").toString() + "</ul>" }));`,
+      { calls: n, ok: true },
+    ],
+    // </ul> closes every <li>. One of their handlers in eight waits for a turn of the event loop, so the rewriter
+    // suspends and resumes on that one end tag with the other handlers queued behind. Before that, every </a> is
+    // dispatched while the <li> handlers are pending.
+    "handlers that await on one end tag": [
+      `const doc = "<ul>" + Buffer.alloc(n * 12, "<li><a>x</a>").toString() + "</ul>";
+       let calls = 0, started = 0, waited = 0, done = 0;
+       const onItemEnd = async () => {
+         if (started++ % 8 === 0) { waited++; await new Promise(setImmediate); }
+         done++;
+       };
+       const res = new HTMLRewriter()
+         .on("a", { element(el) { el.onEndTag(() => { calls++; }); } })
+         .on("li", { element(el) { el.onEndTag(onItemEnd); } })
+         .transform(new Response(doc));
+       const ok = (await res.text()) === doc;
+       console.log(JSON.stringify({ calls, started, waited, done, ok }));`,
+      { calls: n, started: n, waited: n / 8, done: n, ok: true },
+    ],
+  };
+  for (const [name, [fixture, expected]] of Object.entries(costGuards)) {
+    it.concurrent(`stays linear: ${name}`, async () => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", `const n = ${n};\n${fixture}`],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+        timeout: 10_000,
+        killSignal: "SIGKILL",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout.trim(), stderr, exitCode, signal: proc.signalCode }).toEqual({
+        stdout: JSON.stringify(expected),
+        stderr: "",
+        exitCode: 0,
+        signal: null,
+      });
+    });
+  }
+});

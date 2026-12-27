@@ -1123,8 +1123,10 @@ fn on_unhandled_rejection(
     if let Err(err) = format_result {
         error_instance = global_object.take_error(err);
     }
-    // Formatting ran script; if this worker was terminated meanwhile there is no error to dispatch.
-    if error_instance.is_termination_exception() {
+    // Formatting ran script; if this worker was stopped meanwhile there is no error to dispatch. A stop closed the
+    // gate, whatever the printer returned. The termination cell with the gate open is a node:vm timeout that cut
+    // the print beneath script.
+    if error_instance.is_termination_exception() || !vm.script_allowed() {
         return;
     }
     jsc::mark_binding();

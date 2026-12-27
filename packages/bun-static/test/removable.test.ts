@@ -90,12 +90,16 @@ const MORE = {
   ],
 };
 
-async function build(source: string, ...flags: string[]) {
+const build = (source: string, ...flags: string[]) => buildIn(bunEnv, source, flags);
+/** Otherwise, a class only gets such fields if nothing but the engine may delete them. */
+const buildRemovable = (source: string, ...flags: string[]) =>
+  buildIn({ ...bunEnv, BUN_STATIC_REMOVABLE: "1" }, source, flags);
+async function buildIn(env: typeof bunEnv, source: string, flags: string[]) {
   const dir = tempDir("bun-static-removable", { "main.mjs": source });
   const $ = new Bun.$.Shell().cwd(`${dir}`).env(bunEnv);
-  const report = await $`${bunExe()} ${join(import.meta.dir, "../cli.ts")} main.mjs -o main ${flags}`.text();
+  const report = await $`${bunExe()} ${join(import.meta.dir, "../cli.ts")} main.mjs -o main ${flags}`.env(env).text();
   expect(report).not.toContain("dynamic");
-  return { $, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  return { $, report, [Symbol.dispose]: () => dir[Symbol.dispose]() };
 }
 
 describe.concurrent.skipIf(!hasTier)("deleted keys come back at the end", () => {
@@ -108,7 +112,7 @@ describe.concurrent.skipIf(!hasTier)("deleted keys come back at the end", () => 
       if (name.includes("inherit") && suffix.includes("Bun")) continue;
       const steps = [...STEPS, ...more];
       test(`${name} with ${kind}${suffix}`, async () => {
-        using program = await build(
+        using program = await buildRemovable(
           `let seed = 1;
           const random = n => ((seed = (Math.imul(seed, 1103515245) + 12345) | 0) >>> 12) % n;
           const key = () => "abcabcde1"[random(9)], value = () => ${value};
@@ -145,7 +149,7 @@ describe.concurrent.skipIf(!hasTier)("deleted keys come back at the end", () => 
 test.skipIf(!hasTier)(
   "values with one owner are freed once",
   async () => {
-    using program = await build(
+    using program = await buildRemovable(
       `const make = n => ({ a: [n], b: [n + 1], c: [n + 2] }), ring = [];
       let sum = 0;
       for (let n = process.argv.length; n < 20000; n++) {
@@ -183,6 +187,22 @@ describe.concurrent.skipIf(!hasTier)("the data of a socket", () => {
       "--without=parts",
     );
     expect(await program.$`./main`.text()).toBe("1\n");
+  }, 600_000);
+
+  test("has side tables where those are quicker", async () => {
+    const literal = (name: string, length: number) =>
+      `const ${name} = { ${Array.from({ length }, (_, n) => `${name}${n}: 1`)} };`;
+    const source = withSocket(`${["wide", "counted"].map(name => literal(name, 26)).join("")}
+      ${["narrow", "deleted", "hidden"].map(name => literal(name, 3)).join("")}
+      socket.data = [wide, counted, narrow, deleted];
+      for (const key of process.argv) (delete deleted[key], delete hidden[key]);
+      console.log(Object.keys(narrow).length, Object.keys(counted).length, Object.keys(hidden).join());`);
+    const inTables = (report: string) =>
+      report.match(/(?<=\.)(wide|counted|narrow|deleted|hidden)(?=0 \[side table\])/g)?.sort();
+    using usual = await build(source, "--without=parts", "--explain");
+    expect(inTables(usual.report)).toEqual(["counted", "deleted", "hidden"]);
+    using tested = await buildRemovable(source, "--without=parts", "--explain");
+    expect(inTables(tested.report)).toBeUndefined();
   }, 600_000);
 
   test.skipIf(isASAN)(

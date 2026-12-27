@@ -995,6 +995,7 @@ let lastRejection = 0;
 const originalStringify = JSON.stringify;
 function serveObject(request, o, values) {
   "use shared";
+  "use exposure";
   const [, name, value] = values;
   const object = wrapped(o);
   switch (request) {

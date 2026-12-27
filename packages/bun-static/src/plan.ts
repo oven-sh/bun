@@ -41,8 +41,9 @@ const SIZES: Record<Rep, number> = {
   N32: 4,
 };
 const MAX_VALUE_SIZE = 32;
-/** Counting the keys of an object looks at each. */
 const MAX_REMOVABLE_FIELDS = 32;
+/** Counting the keys of an object looks at each of those, while a side table knows its number. */
+const MAX_COUNTED_FIELDS = 4;
 const MAX_OPTIONAL_FIELDS = 8;
 const FIRST_TAG = 16;
 const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swap", "keys"];
@@ -234,6 +235,7 @@ export class Plan {
   ) {
     const seen = new Set<Instance>();
     const active = new Set<Instance>();
+    const counted = new Set<Class>();
     const visit = (instance: Instance) => {
       if (seen.has(instance)) return;
       seen.add(instance);
@@ -243,6 +245,7 @@ export class Plan {
       if (!inference.snapshot.open && !instance.fn.prelude) nameItems(instance);
       for (const i of instance.instrs()) {
         this.owner.set(i, instance);
+        if (i.op === "native" && i.x === "reflect_count") for (const c of i.args[0].type.cls) counted.add(c);
         if (!i.arms.length && !i.cls && !i.error) continue;
         const callees = targets(i);
         if (callees.some(f => active.has(f))) this.recursions.add(i);
@@ -294,7 +297,7 @@ export class Plan {
           c.attributed = true;
           c.fields.get(key)!.external ||= !c.has(key);
         }
-      if (c.enumerated && c.deletesComputed) this.#findRemovable(c);
+      if (c.enumerated && c.deletesComputed) this.#findRemovable(c, counted.has(c));
     }
     this.#dropIdleStores();
     if (!inference.snapshot.parts && usesFFI(inference.snapshot.text)) this.#findKeepers();
@@ -304,9 +307,14 @@ export class Plan {
     if (!options.without.includes("regions")) this.#findArenas();
   }
 
-  /** The keys that every instance begins with need no side table to keep their order, unless one is deleted and comes back. */
-  #findRemovable(c: Class) {
-    if (c.kind !== "object" || c.accessors.size) return;
+  /**
+   * The keys that every instance begins with need no side table to keep their order, unless one is deleted and comes back.
+   * Such a key is slower than one that has always been in the table, so this is for classes that hardly ever lose one.
+   */
+  #findRemovable(c: Class, isCounted: boolean) {
+    const pays = !c.expectsDeletion && !(isCounted && c.ordered?.length! > MAX_COUNTED_FIELDS);
+    // That variable is for test/removable.test.ts.
+    if (c.kind !== "object" || c.accessors.size || !(pays || process.env.BUN_STATIC_REMOVABLE)) return;
     for (const key of c.ordered?.slice(0, MAX_REMOVABLE_FIELDS) ?? []) {
       if (typeof key !== "string" || /^[-\d]/.test(key) || c.unsure.has(key) || !c.definite!.includes(key)) return;
       if (c.statics.some(o => flagsOf(this.inference.snapshot.properties(o).get(key)!))) return;

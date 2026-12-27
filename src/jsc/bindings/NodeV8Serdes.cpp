@@ -7,8 +7,8 @@
 #include "GeneratedBlob.h"
 #include "GeneratedBlockList.h"
 #include "GeneratedHistogram.h"
+#include "GeneratedSubtleCrypto.h"
 #include "JSBuffer.h"
-#include "JSCryptoKey.h"
 #include "JSEnvironmentVariableMap.h"
 #include "JSKeyObject.h"
 #include "GeneratedDOMException.h"
@@ -841,7 +841,7 @@ NEVER_INLINE void JSV8Serializer::writeOtherObject(JSGlobalObject* globalObject,
         return writeBigInt(bigInt->internalValue());
     }
     scope.release();
-    bool isKeyOrCertificate = object->inherits<JSKeyObject>() || object->inherits<WebCore::JSCryptoKey>() || object->inherits<JSX509Certificate>();
+    bool isKeyOrCertificate = object->inherits<JSKeyObject>() || object->inherits<Bindgen::Generated::JSCryptoKey>() || object->inherits<JSX509Certificate>();
     if (isChannel(m_host) && isKeyOrCertificate)
         return m_host == Host::BunChannel ? writeBunClone(globalObject, object) : throwUncloneable(globalObject, object);
     if (isKeyOrCertificate || object->inherits<Bindgen::Generated::JSMessagePort>())

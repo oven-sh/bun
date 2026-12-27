@@ -51,7 +51,7 @@ Bundlers solve several problems:
 
 <Note>
   `bun build` checks types only when you pass [`--check`](/runtime/check#check-before-you-run-build-or-test), or `check:
-  true` to `Bun.build`. It does not generate type declarations. Use `tsc` to produce `.d.ts` files.
+  true` to `Bun.build`. To generate type declarations, pass [`--dts`](#dts) (or `dts: true` to `Bun.build`); [`bun build --library`](/compiler/libraries) also writes `.d.ts` files.
 </Note>
 
 ## Basic example

@@ -518,8 +518,10 @@ struct Marker {
   }
 
   B is_young(void) { return !(reason & FULLY); }
+  // One small cell may hold all of these.
+  u64 bytes_elsewhere = is_young() ? 0 : state.outside_bytes + (is_connected() ? engine_size() : 0);
   // Whether it takes pains to guess less. A small heap has not leaked much yet.
-  B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages > (4 << 20) / PAGE); }
+  B is_thorough(void) { return STRESSING || program.inspects || (reason & FULLY && state.used_pages * PAGE + bytes_elsewhere > 4 << 20); }
   B keeps_marks(void) { return !(reason & (FULLY | AGAIN)); }
   ALWAYS_INLINE B has_survived(Address cell) { return HAS_PARTS ? has_bit(older_bits, cell) || has_bit(ripe_bits, cell) : has_bit(is_young() ? live_bits : older_bits, cell); }
   B is_inside(V v) { return v - low < size; }

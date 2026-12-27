@@ -223,19 +223,12 @@ function takeOver(raw, options) {
   raw.above.channel.acceptor = $optionsIn(raw).listener;
   return [raw, raw.above];
 }
-/** Whether the engine's TLS can do the like for a socket with that handle, once it is connected. See adoption.js. */
-const isAdoptable = handle =>
-  !handle ||
-  (handle instanceof Handle &&
-    !handle.isWriteOnly &&
-    !handle.reader &&
-    (!!handle.above || !handle.channel?.isBorrowed));
-/** Whether it cannot right now. A connection leaves its server of HTTP for that, as in takeOver. */
+/** Whether the engine's TLS cannot do the like, and takes the socket as a stream. See adoption.js. */
 function isBusy(handle) {
-  if (!isAdoptable(handle)) return true;
-  if (!handle || handle.above) return false;
-  if (handle.channel?.isHttp && !handle.writeQueueSize) handle.channel.leaveHttp();
-  return !!handle.channel?.isHttp || handle.writeQueueSize > 0;
+  if (!(handle instanceof Handle) || handle.isWriteOnly || handle.reader) return true;
+  if (!handle.channel || handle.above) return false;
+  if (handle.channel.isHttp && !handle.writeQueueSize) handle.channel.leaveHttp();
+  return !(handle.channel instanceof channels().Channel) || handle.writeQueueSize > 0;
 }
 function openSoon(handle) {
   const { channel } = handle;
@@ -375,4 +368,4 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, bytesOf, endPlainText, isAdoptable, isBusy, listen, sendServer, sendSocket };
+module.exports = { Handle, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };

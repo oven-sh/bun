@@ -49,17 +49,12 @@ const onlyForEngine = (name: string, key: string, value: string) =>
   atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
 /** See kStaticNet in net.ts. */
 const FOR_TLS = `{
-  isPlain: socket => typeof socket[bunTlsSymbol] !== "function" && !socket.encrypted && require("./handles").isAdoptable(socket._handle),
+  kclosed,
+  kReadError,
+  kSessionAccepted,
   isBusy: socket => socket[kWriteReq] !== undefined || require("./handles").isBusy(socket._handle),
-  hasClosed: socket => socket[kclosed],
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
-  // For a socket that TLS takes as a stream, as it does in Bun while plain text waits and over other TLS.
-  keepHalfOpen(socket, secure, onReadError) {
-    // A client does not hear of an end that came before it.
-    if (!secure.allowHalfOpen || (socket[kended] && !secure.isServer)) return false;
-    return (socket.once(kReadError, onReadError), true);
-  },
 }`;
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Notes what the objects of MIRRORED in protocol.js begin with. */

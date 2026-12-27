@@ -1,6 +1,6 @@
 import { heapStats, jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { existsSync, readdirSync, readlinkSync, rmSync } from "node:fs";
 import { builtinModules, isBuiltin } from "node:module";
 import { totalmem } from "node:os";
@@ -920,14 +920,13 @@ describe("DatabaseSync.prototype.function()", () => {
     db.close();
   });
 
-  test("re-entering a statement from a bind-parameter getter is not guarded (Node parity)", () => {
+  test("re-entering a statement from a bind-parameter getter is not guarded", () => {
     // The isStepping() guard only covers the mid-VDBE case above. bindParams
     // runs BEFORE SteppingScope, so a getter that re-enters the same
-    // statement passes the guard: it clears the outer's bindings, binds and
-    // steps its own, then the outer resumes binding. Node has no guard at
-    // all here; assert Bun matches Node's observable behavior (the inner
-    // call's bindings win for keys it binds; the outer's later keys
-    // overwrite).
+    // statement passes the guard: it binds and steps its own values, then
+    // the outer resumes binding. The inner call's bindings win for keys it
+    // binds; the outer's later keys overwrite. Node v26.3 did the same.
+    // Node v26.12 throws ERR_INVALID_STATE for the inner call.
     const db = new DatabaseSync(":memory:");
     const stmt = db.prepare("SELECT :a AS a, :b AS b");
     let inner;
@@ -938,7 +937,7 @@ describe("DatabaseSync.prototype.function()", () => {
         return 2;
       },
     };
-    // Inner call clears+rebinds+steps+resets while :a=1 was already bound;
+    // Inner call rebinds+steps+resets while :a=1 was already bound;
     // outer resumes binding only :b, so :a keeps the inner's value.
     expect(stmt.get(params)).toEqual({ __proto__: null, a: 10, b: 2 });
     expect(inner).toEqual({ __proto__: null, a: 10, b: 20 });
@@ -1161,6 +1160,248 @@ describe("StatementSync.prototype.run()", () => {
     );
     expect(db.prepare("SELECT count(*) AS n FROM child").get()).toEqual({ n: 0 });
     expect(db.isTransaction).toBe(false);
+    db.close();
+  });
+});
+
+// sqlite3_clear_bindings() before the binds expired every statement whose plan had read a bound value. Since
+// SQLite 3.54 the plan of `g = ?` under an ORDER BY does that, and each call compiled the SQL again (#50273).
+describe("binding without sqlite3_clear_bindings()", () => {
+  const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
+  // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
+  // those give wrong rows without it, so there every call compiles the statement again.
+  const keepsTheClear = (() => {
+    if (!isMacOS) return false;
+    using db = new DatabaseSync(":memory:");
+    return /^3\.54\.[01]$/.test(String(db.prepare("SELECT sqlite_version() AS v").get()!.v));
+  })();
+
+  // The authorizer runs whenever SQLite compiles a statement, so also when sqlite3_step() does that again.
+  function compiledIn100Calls(call: (db: DatabaseSync, i: number) => unknown) {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g, pos INTEGER NOT NULL, x)");
+    db.exec("CREATE UNIQUE INDEX t_g_pos ON t (g, pos)");
+    let compiled = 0;
+    db.setAuthorizer(() => (compiled++, constants.SQLITE_OK));
+    call(db, 0);
+    compiled = 0;
+    for (let i = 1; i <= 100; i++) call(db, i);
+    db.close();
+    return compiled;
+  }
+
+  function cached(sql: string, use: (statement: StatementSync, i: number) => unknown) {
+    let statement: StatementSync | undefined;
+    return (db: DatabaseSync, i: number) => use((statement ??= db.prepare(sql)), i);
+  }
+
+  test.skipIf(keepsTheClear).each<[string, string, (i: number) => any[]]>([
+    ["bigints", ORDERED, i => [BigInt(i + 2)]],
+    ["the bigint 0n", ORDERED, () => [0n]],
+    ["the bigint 1n", ORDERED, () => [1n]],
+    ["0n and 1n in turns", ORDERED, i => [BigInt(i & 1)]],
+    ["numbers", ORDERED, i => [i + 2]],
+    ["strings", ORDERED, i => ["g" + i]],
+    ["ORDER BY the rowid", "SELECT id FROM t WHERE g = ? ORDER BY id", i => [BigInt(i + 2)]],
+    ["GROUP BY", "SELECT count(*) FROM t WHERE g = ? GROUP BY pos", i => [BigInt(i + 2)]],
+    ["a named parameter", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ $g: BigInt(i + 2) }]],
+    ["a bare named parameter", "SELECT id FROM t WHERE g = $g ORDER BY pos", i => [{ g: BigInt(i + 2) }]],
+    ["named parameters out of order", "SELECT id FROM t WHERE g = $g AND x IS $x ORDER BY pos", i => [{ x: null, g: BigInt(i + 2) }]], // prettier-ignore
+    ["a named parameter that gets no value", "SELECT id FROM t WHERE g = $g AND x IS $x ORDER BY pos", i => [{ g: BigInt(i + 2) }]], // prettier-ignore
+    ["a named and a positional parameter", "SELECT id FROM t WHERE x IS $x AND g = ? ORDER BY pos", i => [{ x: null }, BigInt(i + 2)]], // prettier-ignore
+    ["a positional parameter after a named one that gets no value", "SELECT id FROM t WHERE x IS $x AND g = ? ORDER BY pos", i => [BigInt(i + 2)]], // prettier-ignore
+  ])("a cached statement is not compiled again for %s", (_, sql, args) => {
+    expect({
+      run: compiledIn100Calls(cached(sql, (statement, i) => statement.run(...args(i)))),
+      get: compiledIn100Calls(cached(sql, (statement, i) => statement.get(...args(i)))),
+      all: compiledIn100Calls(cached(sql, (statement, i) => statement.all(...args(i)))),
+      iterate: compiledIn100Calls(cached(sql, (statement, i) => [...statement.iterate(...args(i))])),
+    }).toEqual({ run: 0, get: 0, all: 0, iterate: 0 });
+  });
+
+  test.skipIf(keepsTheClear)("a cached statement of a tag store is not compiled again", () => {
+    let sql: ReturnType<DatabaseSync["createTagStore"]> | undefined;
+    const tagged = (use: (sql: ReturnType<DatabaseSync["createTagStore"]>, g: bigint) => unknown) =>
+      compiledIn100Calls((db, i) => use((sql = i ? sql! : db.createTagStore()), BigInt(i + 2)));
+    expect({
+      run: tagged((sql, g) => sql.run`SELECT id FROM t WHERE g = ${g} ORDER BY pos`),
+      get: tagged((sql, g) => sql.get`SELECT id FROM t WHERE g = ${g} ORDER BY pos`),
+      all: tagged((sql, g) => sql.all`SELECT id FROM t WHERE g = ${g} ORDER BY pos`),
+      iterate: tagged((sql, g) => [...sql.iterate`SELECT id FROM t WHERE g = ${g} ORDER BY pos`]),
+    }).toEqual({ run: 0, get: 0, all: 0, iterate: 0 });
+  });
+
+  test("the rows are those of the values of each call", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g, pos INTEGER NOT NULL)");
+    db.exec("CREATE UNIQUE INDEX t_g_pos ON t (g, pos)");
+    db.exec("INSERT INTO t (g, pos) VALUES (0, 0), (1, 0), (1, 1), (5, 0), ('five', 0)");
+    const statement = db.prepare(ORDERED);
+    expect([5n, 1n, 0n, 1, 0, "five", 5, 6n, 1n].map(g => statement.all(g).map(row => row.id))).toEqual([
+      [4],
+      [2, 3],
+      [1],
+      [2, 3],
+      [1],
+      [5],
+      [4],
+      [],
+      [2, 3],
+    ]);
+    db.close();
+  });
+
+  test("a parameter that a call gives no value is NULL, also after a call that gave it one", () => {
+    const db = new DatabaseSync(":memory:");
+    const row = (a: unknown, b: unknown, c: unknown, d: unknown) => ({ __proto__: null, a, b, c, d });
+    const statement = db.prepare("SELECT $a AS a, ? AS b, $c AS c, ? AS d");
+    const all = () => statement.get({ a: 1, c: 3 }, 2, 4);
+    expect([
+      all(),
+      statement.get(),
+      statement.get(),
+      all(),
+      statement.get(5),
+      all(),
+      statement.get(5, 6),
+      all(),
+      statement.get({ c: 7 }),
+      all(),
+      statement.get({ c: 7, a: 8 }, 9),
+      all(),
+      statement.get({}),
+    ]).toEqual([
+      row(1, 2, 3, 4),
+      row(null, null, null, null),
+      row(null, null, null, null),
+      row(1, 2, 3, 4),
+      row(null, 5, null, null),
+      row(1, 2, 3, 4),
+      row(null, 5, null, 6),
+      row(1, 2, 3, 4),
+      row(null, null, 7, null),
+      row(1, 2, 3, 4),
+      row(8, 9, 7, null),
+      row(1, 2, 3, 4),
+      row(null, null, null, null),
+    ]);
+    db.close();
+  });
+
+  // A call keeps a record of what it bound from the first key that is not the next parameter. 62 parameters fit inline.
+  describe.each([62, 63, 64, 200])("a statement with %d named parameters", count => {
+    const names = Array.from({ length: count }, (_, i) => `p${i}`);
+    const isSome = (i: number) => i % 3 === 0 || i === count - 1;
+    const some = names.filter((_, i) => isSome(i));
+
+    test.each([
+      ["in the order of the parameters", some],
+      ["in another order", some.toReversed()],
+      ["with two spellings of one", ["$p0", ...some]],
+    ])("a call that names some of them %s leaves the others NULL", (_, keys) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(`SELECT ${names.map(name => `$${name} AS ${name}`).join(", ")}`);
+      statement.setReturnArrays(true);
+      expect(statement.get(Object.fromEntries(names.map((name, i) => [name, i])))).toEqual(names.map((_, i) => i));
+      expect(statement.get(Object.fromEntries(keys.map(name => [name, "some"])))).toEqual(
+        names.map((_, i) => (isSome(i) ? "some" : null)),
+      );
+      db.close();
+    });
+  });
+
+  // As in Node since nodejs/node#66983. Before, the parameters were NULL after a call that threw.
+  describe("a call that throws while it binds", () => {
+    const SQL = "SELECT $a AS a, ? AS b, $c AS c, ? AS d";
+    const nulls = { __proto__: null, a: null, b: null, c: null, d: null };
+    const throwing: [string, (statement: StatementSync) => unknown, string, string][] = [
+      ["a positional value that cannot be bound", s => s.get({ a: "A", c: "C" }, "B", Symbol() as any), "ERR_INVALID_ARG_TYPE", "SELECT 'A' AS a, 'B' AS b, 'C' AS c, NULL AS d"], // prettier-ignore
+      ["a named value that cannot be bound", s => s.get({ a: "A", c: Symbol() as any }, "B", "D"), "ERR_INVALID_ARG_TYPE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["a BigInt that is too large", s => s.get({ a: "A" }, 2n ** 64n), "ERR_INVALID_ARG_VALUE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["an unknown named parameter", s => s.get({ a: "A", nope: 1 }), "ERR_INVALID_STATE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["a getter that throws", s => s.get({ a: "A", get c() { throw Object.assign(new Error("from the getter"), { code: "GETTER" }); } }), "GETTER", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["too many positional values", s => s.get("B", "D", "E"), "ERR_SQLITE_ERROR", "SELECT NULL AS a, 'B' AS b, NULL AS c, 'D' AS d"], // prettier-ignore
+    ];
+
+    test.each(throwing)("on a new statement: %s", (_, call, code, expanded) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(SQL);
+      expect(() => call(statement)).toThrow(expect.objectContaining({ code }));
+      expect(statement.expandedSQL).toBe(expanded);
+      expect(statement.get()).toEqual(nulls);
+      expect(statement.expandedSQL).toBe("SELECT NULL AS a, NULL AS b, NULL AS c, NULL AS d");
+      db.close();
+    });
+
+    test.each(throwing)("keeps the values of the call before it: %s", (_, call, code, expanded) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(SQL);
+      expect(statement.get({ a: "a0", c: "c0" }, "b0", "d0")).toEqual({ __proto__: null, a: "a0", b: "b0", c: "c0", d: "d0" }); // prettier-ignore
+      expect(() => call(statement)).toThrow(expect.objectContaining({ code }));
+      // What the call bound before it threw is over the values of the call before. Nothing is NULL.
+      const kept = { a: "a0", b: "b0", c: "c0", d: "d0" };
+      expect(statement.expandedSQL).toBe(expanded.replace(/NULL AS (\w)/g, (_, name: keyof typeof kept) => `'${kept[name]}' AS ${name}`)); // prettier-ignore
+      expect(statement.get()).toEqual(nulls);
+      db.close();
+    });
+  });
+
+  // SQLite binds, or refuses, only a statement that is not on a row.
+  test.each([
+    ["with values", { a: "inner" }],
+    ["without values, on a statement that never had one", undefined],
+  ])("a call whose values start another run of the statement %s throws", (_, innerValues) => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (n); INSERT INTO t VALUES (1), (2), (3)");
+    const statement = db.prepare("SELECT n, $a AS a FROM t ORDER BY n");
+    let inner: ReturnType<StatementSync["iterate"]> | undefined;
+    const values = new Proxy(
+      {},
+      {
+        ownKeys() {
+          inner = innerValues ? statement.iterate(innerValues) : statement.iterate();
+          inner.next();
+          return [];
+        },
+      },
+    );
+    expect(() => statement.all(values)).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR", errcode: 21 }));
+    db.close();
+  });
+
+  // One cached statement serves every template with the same text around its values. Node v26.12 throws for a `?`
+  // in that text.
+  test("a tag store gives NULL to the parameters that its values do not reach", () => {
+    const db = new DatabaseSync(":memory:");
+    const sql = db.createTagStore();
+    const row = (a: unknown, b: unknown) => ({ __proto__: null, a, b });
+    expect([
+      sql.get`SELECT ${1} AS a, ${2} AS b`,
+      sql.get`SELECT ${3} AS a, ? AS b`,
+      sql.get`SELECT ${4} AS a, ${5} AS b`,
+      sql.get`SELECT ? AS a, ? AS b`,
+      sql.all`SELECT ${6} AS a, ? AS b`,
+    ]).toEqual([row(1, 2), row(3, null), row(4, 5), row(null, null), [row(6, null)]]);
+    expect(sql.size).toBe(1);
+    db.close();
+  });
+
+  // SQLite before 3.55.0 gave the compiled-again statement the old one's record of which parameters its plan had read.
+  // macOS loads the system's SQLite.
+  test.skipIf(isMacOS)("a cached statement sees a partial index that is created on the value of its parameter", () => {
+    const db = new DatabaseSync(":memory:");
+    db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, g INTEGER NOT NULL, pos INTEGER NOT NULL)");
+    db.exec("INSERT INTO t (id, g, pos) VALUES (1, 5, 10), (2, 5, 11), (3, 6, 12), (4, 6, 13)");
+    const statement = db.prepare("SELECT id FROM t WHERE g = ? ORDER BY pos");
+    const ids = (g: bigint) => statement.all(g).map(row => row.id);
+    expect(ids(5n)).toEqual([1, 2]);
+    db.exec("CREATE INDEX t_pos_of_5 ON t (pos) WHERE g = 5");
+    expect([ids(5n), ids(6n), ids(5n), ids(6n)]).toEqual([
+      [1, 2],
+      [3, 4],
+      [1, 2],
+      [3, 4],
+    ]);
     db.close();
   });
 });

@@ -430,6 +430,9 @@ private:
     bool m_returnArrays : 1 = false;
     bool m_allowBareNamedParams : 1 = true;
     bool m_allowUnknownNamedParams : 1 = false;
+    // False while every parameter is NULL: nothing was bound since the statement was prepared, or since a call
+    // that gave no parameter a value set them all to NULL.
+    bool m_mayHaveBindings : 1 = false;
 };
 
 inline JSDatabaseSync::BusyScope::BusyScope(JSDatabaseSync* db, JSStatementSync* statement)

@@ -1475,11 +1475,6 @@ mod _async_tasks {
         fn bytes_read(&self) -> u64 {
             0
         }
-        /// Whether keeping it past one collection shows in the process's memory.
-        #[inline]
-        fn is_large(&self) -> bool {
-            false
-        }
         /// Whether the operation has stopped for [`FsArgument::continue_on_js_thread`].
         #[inline]
         fn continues_on_js_thread(&self) -> bool {
@@ -1597,19 +1592,6 @@ mod _async_tasks {
             match (&self, args.destination_view()) {
                 (Self::IntoBuffer { .. }, Some(view)) => self.into_buffer_to_js(global, view),
                 _ => self.fs_to_js(global),
-            }
-        }
-        #[inline]
-        fn is_large(&self) -> bool {
-            const LARGE: usize = 256 * 1024;
-            match self {
-                Self::Contents(StringOrBytes::String(string)) => string.string_byte_len() >= LARGE,
-                Self::Contents(bytes) => bytes.slice().len() >= LARGE,
-                Self::IntoBuffer {
-                    filled: ret::ReadFileFillResult::Read { bytes_read, .. },
-                    ..
-                } => *bytes_read >= LARGE,
-                Self::TooLarge(_) | Self::IntoBuffer { .. } | Self::NeedsDestination => false,
             }
         }
         #[inline]
@@ -1854,23 +1836,9 @@ mod _async_tasks {
         }
 
         fn then(this: Self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
-            if matches!(&this.result, Ok(result) if result.is_large()) {
-                // Converting it can start a collection, which would find the previous result in the slot for this one.
-                return bun_jsc::VM::on_zeroed_stack(|| this.complete(js, cx));
-            }
-            this.complete(js, cx)
-        }
-    }
-
-    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
-        AsyncFSTask<R, A, F>
-    where
-        Op<{ F }>: NodeFSDispatch<R, A>,
-    {
-        fn complete(self, js: AsyncFSJs, cx: &bun_jsc::JsThread<'_>) -> bun_jsc::JsResult<()> {
             let Self {
                 result, mut args, ..
-            } = self;
+            } = this;
             let global_object = cx.global();
             move_waiting_descriptors();
             if matches!(&result, Ok(result) if result.continues_on_js_thread()) {
@@ -1915,7 +1883,13 @@ mod _async_tasks {
                 None => completion.settle(global_object, converted, success),
             }
         }
+    }
 
+    impl<R: FsReturn + Send + 'static, A: FsArgument + 'static, const F: NodeFSFunctionEnum>
+        AsyncFSTask<R, A, F>
+    where
+        Op<{ F }>: NodeFSDispatch<R, A>,
+    {
         /// NewAsyncFSTask supports cancelable operations via AbortSignal,
         /// so long as a "signal" field exists. The task wrapper will ensure
         /// a promise rejection happens if signaled, but if `function` is

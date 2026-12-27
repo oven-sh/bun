@@ -16,7 +16,6 @@ unsafe extern "C" {
     safe fn JSC__VM__shrinkFootprint(vm: &VM);
     safe fn JSC__VM__runGC(vm: &VM, sync: bool) -> usize;
     safe fn Bun__zeroStackBelow();
-    safe fn Bun__zeroStackForCompletion();
     safe fn JSC__VM__heapSize(vm: &VM) -> usize;
     safe fn JSC__VM__heapCapacity(vm: &VM) -> usize;
     safe fn JSC__VM__extraMemorySize(vm: &VM) -> usize;
@@ -82,16 +81,6 @@ impl VM {
         Bun__zeroStackBelow();
         // A tail call would put its frame above what was zeroed.
         core::hint::black_box(JSC__VM__runGC(self, sync))
-    }
-
-    /// Runs `f` on 16 KB of zeroed stack, so that unwritten slots there hold no cell from an earlier call.
-    pub fn on_zeroed_stack<T>(f: impl FnOnce() -> T) -> T {
-        #[inline(never)]
-        fn call<T>(f: impl FnOnce() -> T) -> T {
-            f()
-        }
-        Bun__zeroStackForCompletion();
-        core::hint::black_box(call(f))
     }
 
     pub(crate) fn heap_size(&self) -> usize {

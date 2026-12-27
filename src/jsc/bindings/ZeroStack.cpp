@@ -18,12 +18,6 @@ extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackBelow()
     zeroStack<3584>();
 }
 
-extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackForCompletion()
-{
-    // The frames from a job's completion down to the collector take 9.5 KB in a debug build.
-    zeroStack<16 * 1024>();
-}
-
 extern "C" NEVER_INLINE SUPPRESS_ASAN void Bun__zeroStackForTestCommand()
 {
     // The frame of TestCommand::exec takes 41 KB in a debug build.

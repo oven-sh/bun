@@ -300,6 +300,7 @@ OUTLINE void end_tour(Marker& m) {
   tour = { .time = is_complete ? tour.time : 0_s }, is_touring = is_napping = false;
 }
 OUTLINE B mark_slice(MonotonicTime deadline, u64 least_work, P frame) {
+  if (CHECKING || STRESSING) check_nothing_pending(IN_SLICE);
   fit_mark_stack(), recall_ages(), end_runs(), forget_piles();
   u64* own_bits = std::exchange(live_bits, tour.tables->marks);
   Slice s { { first_own(), (u32)(page_top * PAGE - first_own() + 1), FULLY | AMID_EPOCH | IN_SLICE }, deadline, least_work, frame };

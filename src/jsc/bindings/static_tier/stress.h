@@ -12,6 +12,7 @@ static void start_stress(void) {
   stress.effort = 2000 * (is_given && strchr(seed, 'x') ? atol(strchr(seed, 'x') + 1) : 1);
   if (getenv("BUN_STATIC_FENCES")) start_fences();
   if (const char* drops = getenv("BUN_STATIC_DROP")) stress.drops = atol(drops);
+  start_feigning();
   // Few programs get to the addresses that have a sign.
   if (!ASAN_ENABLED && !lean.is_on && !program.lower_room && stress.seed && !(stress.seed % 3)) {
     if (program.prebuilt != RESTORES) first_own_page = FIRST_PAGE + (pages_in_gap = HEAP_SLIDE / PAGE);

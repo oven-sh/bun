@@ -570,6 +570,7 @@ BEGIN_UNSANITIZED
 END_UNSANITIZED
 #include "borrowers.h"
 #include "joint.h"
+#include "pending.h"
 #include "webassembly.h"
 
 // Inlined, this would leave foreign addresses in registers, which the program's outer frames would save. Returns the inspector's seed.

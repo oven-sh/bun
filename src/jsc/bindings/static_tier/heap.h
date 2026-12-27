@@ -441,7 +441,14 @@ struct InHeap {
 INLINE void check_in_heap(void) { if (STRESSING && waiting_frame) fprintf(stderr, "a cell is made where malloc may collect\n"), abort(); }
 // Whether memory is so short that a full collection is due, whether one of the engine is, and whether that is under way.
 NO_ROOT B is_pressed, is_engine_pressed, is_relieving_both;
-RARE void check_memory(i64 coming), expect_memory(i64 coming), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void);
+// With BUN_STATIC_PRESSURE, under stress or inspection.
+NO_ROOT B feigns_pressure;
+// Chance then stands in for the level of memory, once in so many times. What comes far more often than a collection needs credit.
+INLINE B is_feigned(u32 times, B needs_credit = false) {
+  if (LIKELY(!feigns_pressure)) return false;
+  return STRESSING ? (!needs_credit || stress.credit > 0) && !stress.below(times) : INSPECTS(THE_REST) && Fast::inspector_feigns(times, needs_credit);
+}
+RARE void check_memory(i64 coming), expect_memory(i64 coming), provoke_pressure(void), relieve_both(void), collect_engine(void), collect_engine_too(void), consider_scavenger(B takes_much = false), park_hosts(void);
 RARE B has_memory_for(i64 bytes), is_much_memory(i64 bytes);
 RARE u64 lasting_room(u64 length, u64 wide, u64 room);
 // Whether it is worth some time not to have so many bytes twice.
@@ -451,7 +458,7 @@ NO_ROOT struct Twins* twins;
 RARE void end_twin(u64 page), free_spent_texts(void);
 // Memory is also taken outside of this heap.
 OUTLINE void shorten_first_credit(void);
-INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale())) check_memory(0); }
+INLINE void watch_memory(void) { if (UNLIKELY(Natives::Memory::isStale() || feigns_pressure)) check_memory(0); }
 // All that have been taken, whether or not they are still in use. See rest.h.
 static u64 pages_since_rest;
 // Under a limit, there is no telling whether the heap can be extended.

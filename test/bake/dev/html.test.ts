@@ -3,7 +3,9 @@ import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import net from "node:net";
-import { devTest, emptyHtmlFile } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("html file is watched", {
   files: {

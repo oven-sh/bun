@@ -1,7 +1,9 @@
 // ESM tests are about various esm features in development mode.
 import { expect } from "bun:test";
 import { isWindows } from "harness";
-import { devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+import { casesAtOnce, devTest, emptyHtmlFile, minimalFramework } from "../bake-harness";
+
+casesAtOnce(3);
 
 devTest("a bytes import has only a default export", {
   framework: minimalFramework,

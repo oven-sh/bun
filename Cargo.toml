@@ -63,6 +63,7 @@ members = [
   "src/telemetry",
   "src/telemetry_cold",
   "src/telemetry_jsc",
+  "src/webcrypto",
   "src/css_jsc",
   "src/dns",
   "src/dns/client",
@@ -456,6 +457,7 @@ bun_csrf = { path = "src/csrf" }
 bun_telemetry = { path = "src/telemetry" }
 bun_telemetry_cold = { path = "src/telemetry_cold" }
 bun_telemetry_jsc = { path = "src/telemetry_jsc" }
+bun_webcrypto = { path = "src/webcrypto" }
 bun_css_jsc = { path = "src/css_jsc" }
 bun_dns = { path = "src/dns" }
 bun_dns_client = { path = "src/dns/client" }

@@ -65,11 +65,13 @@ defineProperties library.js open/objects.js
 defineProperty library.js open/objects.js
 describe library.js open/objects.js
 describeValue open/objects.js prelude.js
+digestOfFinished crypto.js open/streamed-hashes.js
 dispatchInGraph open/events.js open/system.js
 drainJobs loop.js open/system.js
 dropImmediate loop.js open/system.js
 engine host.js open/host.js open/system.js
 enterContext open/node.js open/system.js
+errorOfFinished crypto.js open/streamed-hashes.js
 evaluateText evaluator/entry.js open/host.js
 fieldsOfDescriptor open/objects.js open/system.js
 filled open/arrays.js prelude.js
@@ -177,7 +179,7 @@ mappedSteps collections.js open/parts.js
 mayInheritOptions files.js open/host.js
 mayLoopWait loop.js open/targets.js
 memberForCaller open/replaced.js prelude.js
-memberForEngine open/host.js open/system.js
+memberForEngine open/host.js open/streamed-hashes.js open/system.js
 monitorError node.js open/events.js
 moveHandler open/events.js open/signals.js
 namesInText evaluator/entry.js open/host.js

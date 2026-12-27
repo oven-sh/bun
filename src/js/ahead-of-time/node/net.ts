@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 d6ffda98c2f5ecb791c08dabf35cc3a1b3635ee923321dd6591ffd0034e99f87.
+// Written against that file with the SHA-256 a9f2a296e0670a24ea737bd630a91e16dad354c91ac8d5f65b65ca0cd0a4f250.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -2901,7 +2901,8 @@ Socket.prototype[
     !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    hasUnflushedWrites(connection)
+    // To ask the static tier ends HTTP on its socket. That waits a tick, for the response that the caller may be about to send.
+    ((connection as any)[kStaticNet] === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.

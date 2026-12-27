@@ -2483,7 +2483,8 @@ Socket.prototype[Symbol.for("::bunUpgradeServerTLS::")] = function (
     !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    hasUnflushedWrites(connection)
+    // To ask the static tier ends HTTP on its socket. That waits a tick, for the response that the caller may be about to send.
+    (connection[kStaticNet] === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.

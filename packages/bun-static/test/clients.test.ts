@@ -1376,21 +1376,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
-  test.each(TWO_TIERS)(
+  // Without parts, node:net is the engine's.
+  test.each(TWO_TIERS.filter(([flags]) => !flags.includes("parts")))(
     "the engine's TLS begins behind the response to the request that has asked for it, with %s",
     async (flags, load) => {
       const source = `import http from "node:http"; import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
       const [other, keys] = [${load}, await Bun.file("keys.json").json()];
       const server = other.createServer(keys);
-      for (const when of [end => end(), process.nextTick, setImmediate]) {
+      for (const answer of [response => response.end("body"), ({ socket }) => socket.write("body")]) {
         const front = http.createServer((request, response) => {
           server.emit("connection", request.socket);
-          when(() => response.end("body"));
+          answer(response);
         }).listen("server.sock");
         const socket = net.connect("server.sock");
         socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
         console.log(String(await once(socket, "data")).slice(-4));
-        socket.destroy();
+        const client = tls.connect({ socket, servername: "localhost", ca: keys.cert });
+        const [secure] = await once(server, "secureConnection");
+        secure.resume().end("secure");
+        console.log(String(await Array.fromAsync(client)));
         await once(front.close(), "close");
       }`;
       const files = {
@@ -1398,7 +1402,11 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
         "keys.json": JSON.stringify(tls),
       };
       using program = await built(source, flags.split(" "), files);
-      expect(await program.compare(["/loaded.cjs"])).toBe("body\n".repeat(3));
+      expect(await run(program.cwd, ["./main", "/loaded.cjs"])).toMatchObject({
+        stdout: "body\nsecure\n".repeat(2),
+        stderr: "",
+        exitCode: 0,
+      });
     },
   );
 

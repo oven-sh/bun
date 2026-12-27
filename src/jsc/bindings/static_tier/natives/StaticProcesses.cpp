@@ -149,6 +149,13 @@ static List startupOptions()
         words.push_back(decode(word));
     return words;
 }
+
+extern "C" void Bun__StaticTier__expectPreloads();
+// The program promises to ask the engine about preloads before any of its own code runs.
+static void expectPreloads()
+{
+    Bun__StaticTier__expectPreloads();
+}
 static String invokedName() { return decode(program_invocation_name); }
 static String errnoDescription(int number) { return decode(strerror(number)); }
 static int changeDirectory(std::string path)
@@ -562,7 +569,7 @@ static void noteHandling(bool isHandling) { Bun__setIsHandlingUncaughtException(
 
 std::span<const Native> all()
 {
-    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
+    static constexpr Native natives[] = { STATIC_NATIVE(startupVariable), STATIC_NATIVE(startupOptions), STATIC_NATIVE(expectPreloads), STATIC_NATIVE(invokedName), STATIC_NATIVE(errnoDescription), STATIC_NATIVE(changeDirectory),
         STATIC_NATIVE(swapUmask), STATIC_NATIVE(swapPriority), STATIC_NATIVE(processFact), STATIC_NATIVE(processGroups), STATIC_NATIVE(userEntry), STATIC_NATIVE(processUsage),
         STATIC_NATIVE(kernelText), STATIC_NATIVE(openPressureTrigger), STATIC_NATIVE(interfaceAddresses), STATIC_NATIVE(signalPipe), STATIC_NATIVE(hasHadSignal), STATIC_NATIVE(listenToSignal),
         STATIC_NATIVE(sendSignal), STATIC_NATIVE(streamKind), STATIC_NATIVE(duplicateStream), STATIC_NATIVE(setStreamBlocking), STATIC_NATIVE(writeStream), STATIC_NATIVE(streamKeep), STATIC_NATIVE(streamTakeKept),

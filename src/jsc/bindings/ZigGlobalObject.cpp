@@ -5158,7 +5158,7 @@ extern "C" bool Bun__isMainThreadVM();
 static void noteModuleEvaluation(Zig::GlobalObject* globalObject, JSModuleLoader* moduleLoader)
 {
     void* bunVM = globalObject->bunVM();
-    if (Bun__VM__entryEvaluationStarted(bunVM))
+    if (Bun__VM__entryEvaluationStarted(bunVM) || Bun__StaticTier__holdsEntry())
         return;
     BunString rootKey = Bun__VM__entryRootKey(bunVM);
     auto* entry = moduleLoader->registryEntry(JSC::Identifier::fromString(globalObject->vm(), rootKey.toWTFString(BunString::ZeroCopy)));

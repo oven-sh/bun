@@ -1925,6 +1925,9 @@ BINDING(isCalledByModule) {
     return !file.isEmpty() && ++count == 2 && (file.startsWith("node:"_s) || file.startsWith("internal:"_s));
   }));
 }
+// See HeldEntry.
+BINDING(isInPreload) { return JSC::jsBoolean(heldEntry.stage == HeldEntry::Connected); }
+BINDING(holdEntry) { return heldEntry.hold(ARGUMENT(0)), JSC::jsUndefined(); }
 extern "C" bool Bun__StaticTier__hasResolver();
 BINDING(hasResolver) { return JSC::jsBoolean(Bun__StaticTier__hasResolver()); }
 BINDING(keepsWrappers) { return JSC::jsBoolean(BRIDGE.keeps_wrappers); }
@@ -2069,6 +2072,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange) X(takeTrace) X(wrapperCount) X(sizeOfBoth)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
+  X(isInPreload) X(holdEntry)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(collectJointly) X(keepWrappers) X(markingWork) X(threadTime) X(survivingSize) X(allowScripts) X(addedKeys) X(release) X(releaseBytes)
 #undef X

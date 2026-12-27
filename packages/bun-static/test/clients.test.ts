@@ -947,6 +947,98 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([])).toBe("replaced\n");
   });
 
+  test.each(["--without=inference", "--without=inference --sealed", "--without=parts"])(
+    "preloads with %s",
+    async flags => {
+      const source = `import https from "node:https"; import tls from "node:tls";
+      console.log("main", import.meta.main, globalThis[process.argv[3]], process.env.ADDED, tls.DEFAULT_MIN_VERSION);
+      const ca = await Bun.file("ca.pem").text();
+      console.log(await new Promise((done, fail) => https.get(process.argv[2], { ca }, done).on("error", fail)).then(() => "answered", () => "refused"));
+      process.exit();`;
+      const start = `const tls = require("node:tls"), { prototype } = tls.TLSSocket;`;
+      const pins = {
+        "identity.cjs": `require("node:https").globalAgent.options.checkServerIdentity = () => new Error();`,
+        "connect.cjs": `${start} prototype.connect = function () { return this.destroy(new Error()); };`,
+        "certificate.cjs": `${start} prototype.getPeerCertificate = () => ({ subjectaltname: "DNS:other.test", subject: {} });`,
+        "awaits.mjs": `await Bun.sleep(1); await Bun.file("ca.pem").text(); await import("./identity.cjs");`,
+      };
+      using program = await built(source, ["--allow-code-from-disk", ...flags.split(" ")], {
+        ...pins,
+        "settings.cjs": `${start} tls.DEFAULT_MIN_VERSION = "TLSv1.3"; globalThis.added = process.env.ADDED = "1"; console.log(require.main === module);`,
+        "wraps.cjs": `const Module = require("node:module"), { runMain } = Module;
+        Module.runMain = (...args) => (console.log("wrapped"), runMain(...args));`,
+        "throws.cjs": `throw new Error("of the preload");`,
+        "lazy.cjs": `${start} const { getBuiltinModule } = process;
+        const pin = name => /https$/.test(name) && (getBuiltinModule(name).globalAgent.options.checkServerIdentity = () => new Error());
+        process.getBuiltinModule = name => (pin(name), getBuiltinModule(name));`,
+      });
+      using server = secureServer();
+      const compare = (variables: object) => program.compare([server.url.href, "added"], variables);
+      for (const name in pins) expect(await compare({ BUN_OPTIONS: `--preload ./${name}` })).toEndWith("refused\n");
+      expect(await compare({ BUN_INSPECT_PRELOAD: "./identity.cjs", BUN_OPTIONS: "--smol" })).toEndWith("refused\n");
+      // Without the system library, the program begins before the engine.
+      if (flags !== "--without=parts")
+        expect(await compare({ BUN_OPTIONS: "-r ./settings.cjs --import ./wraps.cjs" })).toEndWith("answered\n");
+      // A hook for the loading of modules gets those of the library too.
+      const lazy = await run(program.cwd, ["./main", server.url.href], { BUN_OPTIONS: "-r ./lazy.cjs" });
+      if (flags !== "--without=parts") expect(lazy.stdout).toEndWith("refused\n");
+      for (const name of ["throws", "missing"])
+        expect(await run(program.cwd, ["./main"], { BUN_OPTIONS: `--require=./${name}.cjs` })).toEqual({
+          stdout: "",
+          stderr: expect.stringContaining("preload"),
+          exitCode: 1,
+        });
+    },
+  );
+
+  test.each([
+    'import "node:path"; const report = console.log;',
+    'module.exports = require("node:path"); const report = console.log;',
+  ])("preloads leave the start of the program as it is: %s", async start => {
+    const source = `${start}
+      Promise.resolve().then(() => report("job"));
+      process.nextTick(() => report("tick"));
+      report("main", typeof (process.argv[3] && require(process.argv[3])));
+      if (process.argv[2] === "throw") throw new Error("of the program");
+      if (process.argv[2]) process.exit();`;
+    const preloads = {
+      "empty.cjs": "",
+      "ticks.cjs": `process.nextTick(() => console.log("tick of the preload"));`,
+      "dns.cjs": `require("node:dns");`,
+      "tls.cjs": `require("node:tls");`,
+      "context.cjs": `const storage = new (require("node:async_hooks").AsyncLocalStorage)();
+        storage.run("store", () => (require("node:tls"), console.log(storage.getStore())));`,
+      "stopped.cjs": `try { require("node:vm").runInNewContext('require("node:dns"); for (;;);', { require }, { timeout: 5 }); } catch {}`,
+      "deep.cjs": `(function descend() { try { descend(); } catch { require("node:diagnostics_channel"); } })();`,
+      "cache.cjs": `console.log(Object.keys(require.cache).length);`,
+      "runs.cjs": `require("node:module").runMain(Bun.main);`,
+      "url.cjs": `const Module = require("node:module"), { runMain } = Module;
+        Module.runMain = () => runMain(require("node:url").pathToFileURL(Bun.main).href);`,
+    };
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], preloads);
+    for (const name in preloads)
+      for (const BUN_OPTIONS of [`-r ./${name}`, `-r ./dns.cjs -r ./${name}`])
+        for (const args of [[], ["exit"]]) expect(await program.compare(args, { BUN_OPTIONS })).toContain("main");
+    expect(await run(program.cwd, ["./main", "throw"], { BUN_OPTIONS: "-r ./runs.cjs" })).toMatchObject({
+      stderr: expect.stringContaining("of the program"),
+      exitCode: 1,
+    });
+  });
+
+  test("a worker of a cluster gets the messages that were sent during its preloads", async () => {
+    const source = `import cluster from "node:cluster"; import { Readable } from "node:stream";
+      if (process.argv[2]) await import(process.argv[2]);
+      if (cluster.isWorker) process.on("message", async text => process.send(await Readable.from([text]).toArray()));
+      else cluster.fork().on("message", list => (console.log(list), cluster.disconnect())).send("early");`;
+    using program = await built(source, ["--allow-code-from-disk", "--without=inference"], {
+      "slow.mjs": `import "node:tls"; await Bun.sleep(50);`,
+      "polyfill.cjs": `const { has } = Map.prototype;
+        Map.prototype.hasNothing = function () { return has.call(this); };`,
+    });
+    const BUN_OPTIONS = "--import ./slow.mjs --import ./polyfill.cjs";
+    expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
+  });
+
   test("a module that the engine loads as it starts", async () => {
     const source = `import http2 from "node:http2"; import tls from "node:tls";
       new Function(process.argv[2])(http2);

@@ -62,10 +62,11 @@ function callOfBridge(
   return `const __givers = ${givers}, __readers = ${readers}, __usesOperators = ${usesOperators};
 const __later = f => f();
 const __module = name => process.getBuiltinModule(name);
-const __running = (() => {
+const __start = () => (() => {
 ${runtime.join("\n")}
 return bridge;
 })()(${roots}, [${units.join(",\n")}], ${open});
+const __running = __start();
 if (__running) await __running;
 export {};
 `;

@@ -3,6 +3,9 @@
 
 function bridge(roots, units, open) {
   const binding = process.binding("static_tier");
+  // Preloads come first. See HeldEntry in BunStaticTier.cpp.
+  if (typeof binding === "function") return binding(__start);
+  let isInPreload = binding.isInPreload();
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect, weight } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
@@ -10,7 +13,7 @@ function bridge(roots, units, open) {
   const [{ reject, withResolvers }, functionText] = [Promise, Function.prototype.toString];
   const newResolvers = () => Reflect.apply(withResolvers, Promise, []);
   const textOfFunction = f => Reflect.apply(functionText, f, []);
-  const { getBuiltinModule } = process;
+  let { getBuiltinModule } = process;
   const { parse, stringify } = JSON;
   /** What a date or a URL was when it was last sent. */
   const times = new WeakMap();
@@ -156,6 +159,8 @@ function bridge(roots, units, open) {
   const loadedRoots = new Set();
   /** Comes before whatever could change a mark, where a path leads, or what a module finds when it loads. Any code but Bun's own could. */
   function nameAll() {
+    // Loading the modules has effects that a preload must not cause, such as connecting a worker of a cluster.
+    if (isInPreload) return void nameMarked(null);
     namesAll = true;
     if (!unnamed.size) return;
     for (const mark of [...unnamed.keys()]) nameMarked(mark);
@@ -271,6 +276,7 @@ function bridge(roots, units, open) {
     if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
+    if (isInPreload) for (const mark of [...unnamed.keys()]) nameMarked(mark, name);
     return module;
   }
   /** What each function that stands for an accessor of static code reads or writes. */
@@ -2677,6 +2683,8 @@ function bridge(roots, units, open) {
       for (; consoleIndent > depth; consoleIndent--) groupEnd();
     },
     prepareTicks(isInJob) {
+      // That is about the start of the program, which has yet to come.
+      if (isInPreload && isInJob !== undefined) return void (startsInJob = isInJob);
       if (!originalNextTick && binding.isDeep()) return;
       originalNextTick ??= process.nextTick;
       if (isInJob) binding.ageTickQueue();
@@ -3266,7 +3274,7 @@ function bridge(roots, units, open) {
     [observer, network] = [observe, { findSymbols, noteModule, noteText }];
     addMirrored("globalThis", globalThis, ["fetch"]);
 
-    Object.assign(OPERATIONS, open.operations, {
+    addOperations(open.operations, {
       warnOfChange,
       takeMember: withoutSearch(takeMember),
       listOfMembers,
@@ -3794,6 +3802,10 @@ function bridge(roots, units, open) {
     }
   }
 
+  /** Object.assign would touch several pages of the engine that nothing else needs. */
+  function addOperations(...tables) {
+    for (const table of tables) for (const name of Object.keys(table)) OPERATIONS[name] = table[name];
+  }
   function serve(name, ...values) {
     if (isTracing) trace(name, values);
     return OPERATIONS[name](...values);
@@ -3808,7 +3820,7 @@ function bridge(roots, units, open) {
   }
   const enqueue = queueMicrotask;
   // The first read of this one has an effect on the order of ticks.
-  let originalNextTick;
+  let originalNextTick, startsInJob;
   let hasTicked = false;
   function nextTick(f) {
     // The first call needs more stack than a request has, and would not work again if it ran out.
@@ -3843,7 +3855,29 @@ function bridge(roots, units, open) {
   let topLevel;
   OPERATIONS.endTopLevel = () => topLevel?.resolve();
   OPERATIONS.failTopLevel = error => (topLevel ??= newResolvers()).reject(error);
+  const promiseOfEntry = isWaiting => (isWaiting ? (topLevel ??= newResolvers()) : topLevel)?.promise;
+  OPERATIONS.isInPreload = () => isInPreload;
   const isWaiting = binding.run();
-  if (isWaiting) topLevel ??= newResolvers();
-  return topLevel?.promise;
+  if (!isInPreload) return promiseOfEntry(isWaiting);
+  /** A hook such as require-in-the-middle only changes a module once that is loaded, which static code does without the engine. */
+  function showModules() {
+    const hook = process.getBuiltinModule;
+    if (hook === getBuiltinModule || typeof hook !== "function") return;
+    getBuiltinModule = hook;
+    const names = ` ${[...roots.keys(), staticModules].join(" ")} `;
+    // A module that a string names is compiled into the executable.
+    for (const name of new Set(names.match(/(?<= (node:)?)(diagnostics_channel|dns|net|tls|http[s2]?)(?= )/g)))
+      try {
+        hook(name);
+      } catch {
+        // The program may never load it.
+      }
+  }
+  // The program waits in $startWithEngine.
+  binding.holdEntry(() => {
+    isInPreload = false;
+    if (open) (nameAll(), showModules());
+    if (startsInJob !== undefined) OPERATIONS.prepareTicks(startsInJob);
+    return promiseOfEntry(binding.resume());
+  });
 }

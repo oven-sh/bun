@@ -45,6 +45,13 @@ extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module
 // The same, for an import. That of a module which AOT has compiled does not pass through the registry.
 extern "C" void Bun__StaticTier__noteImport(const WTF::String& key);
 
+// See HeldEntry in BunStaticTier.cpp.
+extern "C" void Bun__StaticTier__willRunPreloads(JSC::JSGlobalObject*);
+// Whether the entry has only been loaded ahead of the preloads, and has yet to run.
+extern "C" bool Bun__StaticTier__holdsEntry();
+// Takes the promise of a module that is loaded as the main one, and returns the one to wait for.
+extern "C" JSC::JSPromise* Bun__StaticTier__continueEntry(JSC::JSGlobalObject*, const WTF::String& key, JSC::JSPromise*);
+
 // Has to follow the disposal of a Bun.ModuleGraph. May throw.
 extern "C" void Bun__StaticTier__noteDisposal();
 extern "C" void Bun__StaticTier__noteGraph();

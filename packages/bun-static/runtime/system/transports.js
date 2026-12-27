@@ -48,7 +48,7 @@ const MAX_DISCARDED = 16 << 20;
  * A server leaves a body unread until it has answered, and a client may be done before it has read the tickets of its session.
  */
 function discardInput(secure, fd) {
-  if (!$sys.socketHasData(fd) || !secure.bytesWritten) return;
+  if (!$sys.socketHasData(fd) || !secure._bytesDispatched) return;
   try {
     const buffer = Buffer.allocUnsafe(64 << 10);
     let left = MAX_DISCARDED / buffer.length;
@@ -83,11 +83,20 @@ function endCarried(carrier, shutDown) {
     if (!secure.listenerCount("error")) return void secure.end();
     secure.once("error", () => {});
   }
-  const { bytesWritten } = secure;
+  const bytesWritten = bytesWrittenTo(secure);
   failLateWrites(carrier, () => secure._handle?.bytesWritten >= bytesWritten);
   if (!secure.writableLength) return shutDown();
   secure.write("", error => error || setImmediate(() => secure.writable && shutDown()));
   while (secure.writableCorked) secure.uncork();
+}
+
+/** The getter throws in the middle of a write of several chunks. */
+function bytesWrittenTo(secure) {
+  try {
+    return secure.bytesWritten;
+  } catch {
+    return secure._bytesDispatched + secure.writableLength;
+  }
 }
 
 /**
@@ -104,7 +113,7 @@ function defersEnd(socket, ...args) {
   if (!cutsWrites && !link.hasWaited && !link.deferredEnds) return false;
   if (!link.deferredEnds) {
     link.deferredEnds = [];
-    link.writtenBeforeEnd = secure.bytesWritten;
+    link.writtenBeforeEnd = bytesWrittenTo(secure);
     process.nextTick(ignoreErrorsAfterDestroySoon, secure, socket);
   }
   link.deferredEnds.push(args);

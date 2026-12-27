@@ -941,6 +941,8 @@ pub enum BuiltinName {
     fdIsWriteOnly,
     /// Private name (`$detail` in builtins); user code cannot set it.
     detail,
+    /// Private name (`$decode` in builtins); user code cannot set it.
+    decode,
 }
 
 #[allow(non_upper_case_globals)]
@@ -1271,7 +1273,7 @@ pub mod event_loop;
 pub use self::event_loop as EventLoop;
 pub mod job;
 pub use self::event_loop::{
-    ConcurrentCppTask, ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
+    ConcurrentTask, CppTask, DeferredTaskQueue, EventLoopHandle, EventLoopTask,
     GarbageCollectionController, MiniEventLoop, PosixSignalTask, Stopped, Task, WorkPool,
     WorkPoolTask,
 };

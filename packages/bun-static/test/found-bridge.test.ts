@@ -37,6 +37,7 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["timeout-resolving", "--without inference"],
     ["timeout-contexts", "--without closed,parts"],
     ["timeout-contexts", "--without inference"],
+    ["timeout-parsing", "--without inference"],
     ["printed-arguments", "--without parts --check"],
     ["long-arguments", "--without parts --check"],
     ["long-arguments", "--without closed,parts"],

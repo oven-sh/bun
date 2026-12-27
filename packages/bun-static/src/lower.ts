@@ -613,8 +613,8 @@ export class Lowering {
     onError(this.emit("catch", [], takesStops));
     this.fallInto(done);
   }
-  /** Whether a timeout of node:vm runs it on its way out. */
-  runsWhenStopped(_finalizer: Node) {
+  /** Whether a timeout of node:vm runs this finalizer on its way out, or the catch clause before such a one. */
+  runsWhenStopped(_clause: Node) {
     return false;
   }
   within(control: Partial<Control>, body: () => void) {
@@ -1949,12 +1949,14 @@ export class Lowering {
       }
       case "TryStatement": {
         const block = () => this.statement(n.block);
+        const handle = (error: Reg) => {
+          this.enter(n.handler.scope);
+          if (n.handler.param) this.bind(n.handler.param, error, true);
+          this.scoped(n.handler.scope, () => this.statement(n.handler.body));
+        };
+        const takesStops = (n.finalizer && this.runsWhenStopped(n.finalizer)) || undefined;
         const caught = () =>
-          this.try(true, block, error => {
-            this.enter(n.handler.scope);
-            if (n.handler.param) this.bind(n.handler.param, error, true);
-            this.scoped(n.handler.scope, () => this.statement(n.handler.body));
-          });
+          this.try(true, block, handle, (takesStops && this.runsWhenStopped(n.handler)) || undefined);
         if (!n.finalizer) return caught();
         if (sharesFinalizer(n)) return this.#withSharedFinalizer(n.finalizer, n.handler ? caught : block);
         const cleanup = () => this.statement(n.finalizer);
@@ -1964,7 +1966,7 @@ export class Lowering {
           cleanup();
           this.end("throw", [error]);
         };
-        this.try(true, n.handler ? caught : block, onError, this.runsWhenStopped(n.finalizer) || undefined);
+        this.try(true, n.handler ? caught : block, onError, takesStops);
         return cleanup();
       }
     }

@@ -139,6 +139,12 @@ describe.concurrent.skipIf(!hasTier)("static workers", () => {
     expect((await run([output, "backlog"])).stdout).toBe("2000 true\n5000 true\n");
   });
 
+  test("wait for their writes when they exit, but not for their reads", async () => {
+    using directory = tempDir("bun-static-workers", {});
+    const [, output] = await build("main.mjs", String(directory), "--file-calls=threads");
+    expect((await run([output, "pendingReads", String(directory)])).stdout).toBe("left\n");
+  });
+
   test("live and die with the program", async () => {
     using directory = tempDir("bun-static-workers", {});
     const [, output] = await build("main.mjs", String(directory));

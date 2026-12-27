@@ -258,6 +258,8 @@ Object.assign(SYSTEM, {
   },
   sharedBufferIn(window, offset, length, place) {
     const buffer = newSharedBuffer(0);
+    // The engine may keep the bytes for longer than the buffer.
+    buffer.$$bytes.$$window = $any(place);
     $c_parcel_view_window(buffer.$$bytes, window, numberOnly(offset) | 0, numberOnly(length) | 0);
     return ((buffer.$$sharedPlace = $any(place)), buffer);
   },

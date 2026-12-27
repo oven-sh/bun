@@ -421,10 +421,14 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `const query = new Bun.SQL(":memory:").unsafe("select ?1 a, ?2 b, ?3 c", ["a", , "c"]);
         Array.prototype[process.env.INDEX] = "b";
-        await query;`,
+        console.log(JSON.stringify(await query));`,
     });
     const output = `${directory}/main`;
     await build(`${output}.mjs`, output);
+    for (const INDEX of "12")
+      expect(await run([output], { INDEX })).toEqual(await run([bunExe(), `${output}.mjs`], { INDEX }));
+    // The engine's client has a copy of the list.
+    await buildWithout("inference,clients", `${output}.mjs`, output);
     const stderr = expect.stringContaining("does not see a new element of Array.prototype");
     expect(await run([output], { INDEX: "1" })).toMatchObject({ stderr, exitCode: 0 });
     expect(await run([output], { INDEX: "2" })).toMatchObject({ stderr: "", exitCode: 0 });

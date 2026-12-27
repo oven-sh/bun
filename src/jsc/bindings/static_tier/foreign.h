@@ -255,7 +255,7 @@ static u64 enter_callback(u32 index, const u64* passed) {
   // In Bun, another thread waits for the engine's lock, which it never gets.
   while (UNLIKELY(!pthread_equal(pthread_self(), own_thread))) pause();
   RELEASE_ASSERT(entry.record);
-  if (UNLIKELY(interrupts_program())) return defer_signal(entry, passed[0], (siginfo_t*)passed[1]), 0;
+  if (UNLIKELY(interrupts_program(index, passed[0]))) return defer_signal(entry, passed[0], (siginfo_t*)passed[1]), 0;
   come_inside([&] {
     [[maybe_unused]] volatile V record = entry.record;
     V result = call_entry(entry, words, nullptr);

@@ -19,6 +19,9 @@ extern uint64_t (*enter)(uint32_t index, const uint64_t* words);
 // The result replaces the first integer and the first float. The last parameter gets the address that the function returns to.
 void call(uint64_t* words, uint64_t address, uint64_t countOnStack, std::atomic<void*>*);
 
+// Whether that entry is the handler of a signal with that number, and the signal is no fault.
+bool handlesSignal(uint32_t index, int number);
+
 // Does what a library could tell of Bun's own start.
 void prepareProcess();
 

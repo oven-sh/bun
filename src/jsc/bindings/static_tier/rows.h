@@ -29,7 +29,7 @@ INLINE Key key_at(V names, u64 n) {
 INLINE V blank_row(R shape, u64 count, R prototype) {
   if (count < 8 && 10 * (usable_size(20) + usable_size(8 * count + !count)) > 9 * usable_size(20 + 8 * count)) return new_object(shape, count, with_all(0, 0, count), prototype);
   u64 room = usable_size(8 * count) / 8;
-  P slots = alloc(8 * room);
+  P slots = alloc(8 * room, OF_VALUES);
   with_all(0, 0, count)(slots);
   // It is the newer one, so this needs no barrier.
   V o = new_object(shape, 0, with(), prototype);

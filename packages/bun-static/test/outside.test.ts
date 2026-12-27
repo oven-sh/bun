@@ -55,6 +55,8 @@ test("the bytes of a buffer only go to native functions and to these places", as
       "node.js: x instanceof ArrayBuffer) && x.$$bytes",
       "open/node.js: $$primitive ?? x.$$handled ?? x.$$bytes",
       "open/system.js: all = bufferOf(bytes).$$bytes",
+      "open/utilities.js: $any(buffer.$$bytes)",
+      "open/utilities.js: buffer.$$bytes.$$window",
       "open/utilities.js: cloneOfBytes(x.$$bytes)",
       "open/webassembly.js: $hasOwn(source, "$$bytes") ? source.$$bytes : undefined",
       "spelled/language.js: stanceof SharedArrayBuffer && this.$$bytes",

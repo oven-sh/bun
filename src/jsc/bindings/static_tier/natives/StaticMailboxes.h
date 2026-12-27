@@ -149,7 +149,7 @@ struct Waiter {
 
 struct Shared {
     pid_t mainPid, zygotePid, firstParentPid;
-    std::atomic<uint32_t> lastThreadId;
+    std::atomic<uint32_t> lastThreadId, workerCount;
     Thread main;
     Chain<Thread> workers;
     // Microseconds in user and in system mode: of the workers that are gone, and the most that a thread has been told of all.

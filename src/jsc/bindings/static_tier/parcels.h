@@ -135,6 +135,7 @@ struct Writer {
     u64 size = at - (P)steps.begin(), sum = 0;
     for (u32 n = 0; large && n < LEN(large); n++) sum += bytes_to_send(ELEMENT(large, n)).size();
     if (sum != large_bytes) return boolean(false);
+    if (UNLIKELY((fresh_bytes += size + large_bytes) > FIRST_CHECK)) expect_memory(size + large_bytes);
     u8* to = Threads::newDraft(sizeof size + size + large_bytes, attachments);
     if (!to) return 0;
     to = (u8*)mempcpy(mempcpy(to, &size, sizeof size), steps.begin(), size);

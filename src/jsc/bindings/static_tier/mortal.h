@@ -24,7 +24,7 @@ struct ImagePiece {
     R shape = body ? body->shape : R(0);
     if (memset(R_P(at), 0, size); body) body->shape = shape;
     // Its keys would stay with that.
-    if (Shape* s = (Shape*)R_P(shape); (u64)s >= HEAP && s->flags & UNIQUE) forget_tally(s), s->count = 0, s->properties = s->index = 0;
+    if (Shape* s = (Shape*)R_P(shape); (u64)s >= HEAP && s->flags & UNIQUE) forget_tally(s), s->count = 0, s->properties = s->index = 0, s->shares_list = false;
   }
 };
 

@@ -260,6 +260,8 @@ Level measure(int64_t coming = 0);
 void noteComing(int64_t bytes);
 // Memory of its own that the kernel lists as shared.
 inline int64_t sharedBytes;
+// How many static workers the program has. Each is a process that measures for itself.
+inline std::atomic<uint32_t>* workerCount;
 // What dormant pages would take on top of that if they woke, which they may do at any time.
 inline std::atomic<int64_t> dormantBytes;
 // Whether addresses or data have a limit. See lean.h.

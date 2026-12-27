@@ -185,7 +185,8 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "parts,closed", "inference"])
       using cwd = await build("sampling-job", ["--sealed"]);
       await using job = await start(cwd, 150);
       expect(job.printed).toBe(29);
-      await expectToShrink(job.size, undefined, job.size() - 12);
+      // It takes 28 MB with the chains and 3 MB without, and they may be gone already.
+      await expectToShrink(job.size, undefined, Math.max(job.size() - 12, 10));
     },
     300_000,
   );

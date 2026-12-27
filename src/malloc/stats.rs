@@ -269,6 +269,7 @@ fn commas() -> impl FnMut() -> &'static str {
     move || core::mem::replace(&mut next, ",")
 }
 
+#[optimize(size)]
 pub(crate) fn write_json(to: &mut dyn Write) -> fmt::Result {
     let census = Census::take();
     write!(
@@ -305,6 +306,7 @@ pub(crate) fn write_json(to: &mut dyn Write) -> fmt::Result {
     to.write_str("}")
 }
 
+#[optimize(size)]
 pub(crate) fn write_table(to: &mut dyn Write) -> fmt::Result {
     let census = Census::take();
     let line =

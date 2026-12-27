@@ -288,7 +288,8 @@ mod fork {
     static OUTER: [&Lock; 4] = [&INIT_LOCK, &THREADS.lock, &heap_pool::LOCK, &SHARDS.lock];
 
     /// In the order in which they nest.
-    fn inner() -> impl Iterator<Item = &'static Lock> {
+    #[inline(never)]
+    fn for_each_inner(each: fn(&Lock)) {
         (heap::all().map(|it| &it.lock))
             .chain(THREADS.all().map(|it| &it.lock))
             .chain(THREADS.all().map(|it| &it.inbox.lock))
@@ -297,6 +298,12 @@ mod fork {
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
             .chain([&arena::MAP_LOCK])
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
+            .for_each(each);
+    }
+
+    fn unlock_all() {
+        for_each_inner(Lock::unlock);
+        OUTER.into_iter().for_each(Lock::unlock);
     }
 
     /// Only whoever has the allocator's locks uses this.
@@ -315,7 +322,7 @@ mod fork {
             os::_IO_list_lock();
         }
         OUTER.into_iter().for_each(Lock::hold);
-        inner().for_each(Lock::hold);
+        for_each_inner(Lock::hold);
         #[cfg(target_env = "gnu")]
         HAS_STREAM_LIST.set(has_stream_list);
     }
@@ -325,12 +332,12 @@ mod fork {
         if HAS_STREAM_LIST.get() {
             os::_IO_list_unlock();
         }
-        inner().chain(OUTER).for_each(Lock::unlock);
+        unlock_all();
     }
 
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
-        inner().chain(OUTER).for_each(Lock::unlock);
+        unlock_all();
         os::tls::get().take_port_for_locks();
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]

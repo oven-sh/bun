@@ -51,6 +51,10 @@ describe.concurrent.skipIf(!hasTier)("what crosses the bridge in one piece", () 
     await compare("hooks.js", mode);
   });
 
+  test.each<Mode>(["open", "parts", "hosted"])("a replaced toJSON is not passed over, %s", async mode => {
+    expect((await compare("dates.js", mode)).length).toBeLessThan(1000);
+  });
+
   test.each<Mode>(["open", "parts"])("what has been serialized is freed, %s", async mode => {
     await compare("freed.js", mode);
   });

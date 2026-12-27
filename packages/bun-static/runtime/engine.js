@@ -341,6 +341,22 @@ function bridge(roots, units, open) {
   const firstPrototypes = new Map();
   /** By a locked method of such a prototype, an object with what static code reads in its place. */
   const replacements = new WeakMap();
+  function replaceForStatic(method, key, given) {
+    const members = replacements.getOrInsert(method, { __proto__: null });
+    if (!(key in members)) members[key] = method;
+    Reflect.defineProperty(members, key, given ?? { value: undefined });
+    return members;
+  }
+  /** For plain.h. The first is null while the program has replaced it. */
+  const DATE_METHODS = ["toJSON", "toISOString", "valueOf", Symbol.toPrimitive].map(key => Date.prototype[key]);
+  const [dateToJSON] = DATE_METHODS;
+  /** The library has no use for the original of this method, so it is replaced in a built-in too. */
+  function replaceToJSON(method, given) {
+    if (typeof method !== "function") return;
+    const isBack = ownValue(replaceForStatic(method, "toJSON", given), "toJSON") === method;
+    if (isBack) replacements.delete(method);
+    if (method === dateToJSON) DATE_METHODS[0] = isBack ? method : null;
+  }
   const firstPrototypeOf = o =>
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
@@ -2187,6 +2203,7 @@ function bridge(roots, units, open) {
     if (f === fetch) args = args.map(withBody);
     if (READERS.has(f)) args = READERS.get(f)(args);
     if (f === jsonResponse && typeof args[0] === "object" && isWrapper(args[0])) return respondWithJSON(...args);
+    if (f === jsonResponse && !DATE_METHODS[0] && types.isDate(args[0])) return respondWithJSON(...args);
     if (self === performance && f === performance.now) return request(Op.NOW);
     if (f === Object.freeze && isWrapper(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
     if (f === Function.prototype.call && INSPECTORS.has(self)) return call(self, ...args);
@@ -3355,10 +3372,7 @@ function bridge(roots, units, open) {
       changeInterface(o, key, given, isOfLibrary) {
         const method = ownValue(firstPrototypeOf(o), key);
         OPERATIONS.changeMember(o, key, given, undefined, isOfLibrary);
-        if (typeof method !== "function" || ownValue(o, key) !== method) return;
-        const members = replacements.getOrInsert(method, { __proto__: null });
-        if (!(key in members)) members[key] = method;
-        Reflect.defineProperty(members, key, given ?? { value: undefined });
+        if (typeof method === "function" && ownValue(o, key) === method) replaceForStatic(method, key, given);
       },
       /** Returns whether it has saved the "change", which is much slower. */
       changeAgain(o, key, value) {
@@ -3441,6 +3455,8 @@ function bridge(roots, units, open) {
         } catch {
           // AOT has locked it, so only static code sees the change.
         }
+        // To put back the original succeeds even then.
+        if (key === "toJSON" && (!isMade || replacements.has(ownValue(o, key)))) replaceToJSON(ownValue(o, key), given);
         if (isMade) (overwritten ? missed : laterChanges).get(o)?.delete(key);
         else if (overwritten) keepMember(o, key, given, isOfLibrary);
         else changeLater(o, key, given, () => keepMember(o, key, given, isOfLibrary));
@@ -3645,7 +3661,7 @@ function bridge(roots, units, open) {
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
     likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    ["toJSON", "toISOString", "valueOf", Symbol.toPrimitive].map(key => Date.prototype[key]), SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

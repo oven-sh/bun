@@ -5,8 +5,8 @@
 use bun_alloc::AllocError;
 use bun_boringssl::{Charset, MALFORMED_SUBJECT_ALT_NAME};
 use bun_boringssl_sys::{
-    ASN1_TIME, EC_curve_nid2nist, EVP_MD, EVP_sha1, EVP_sha256, EVP_sha512, MarkPopErrorOnReturn,
-    PointConversionForm, X509, X509_NAME,
+    ASN1_TIME, DerOrPem, EC_curve_nid2nist, EVP_MD, EVP_sha1, EVP_sha256, EVP_sha512,
+    MarkPopErrorOnReturn, PointConversionForm, X509, X509_NAME,
 };
 use bun_collections::StringArrayHashMap;
 use bun_collections::smallvec::SmallVec;
@@ -198,7 +198,7 @@ pub fn create_legacy_object<'a>(
         object.modulus = Some(heap.try_create_latin1_string(&modulus)?);
         object.exponent = Some(heap.try_create_latin1_string(&exponent)?);
         object.bits = Some(rsa.bits());
-        object.pubkey = Some(heap.create_buffer(&key.marshal_spki().ok_or(AllocError)?)?);
+        object.pubkey = Some(heap.create_buffer(&key.to_spki(DerOrPem::Der).ok_or(AllocError)?)?);
     } else if let Some(ec_key) = key.ec_key() {
         let group = ec_key.group();
         let point = (ec_key.public_key())

@@ -6,7 +6,7 @@ use bun_boringssl_sys::{
     EVP_aes_256_cbc, EVP_des_ede3_cbc, EVP_get_cipherbyname,
 };
 
-pub(crate) type EvpCipherGetter = extern "C" fn() -> &'static EVP_CIPHER;
+type EvpCipherGetter = extern "C" fn() -> &'static EVP_CIPHER;
 
 /// BoringSSL does not know them.
 const OPENSSL_ALIASES: [(&[u8], EvpCipherGetter); 4] = [

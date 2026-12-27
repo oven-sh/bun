@@ -9,7 +9,8 @@
   },
   "src/jsc/JSArrayBuffer.rs": {
     "unsafe impl Send": [
-      "ArrayBufferContents"
+      "ArrayBufferContents",
+      "UnexposedBuffer"
     ],
     "unsafe impl Sync": [
       "ArrayBufferContents"

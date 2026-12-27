@@ -1,4 +1,3 @@
-import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
 
@@ -68,6 +67,21 @@ describe.concurrent("node:crypto external memory is reported to the GC", () => {
     expect(delta).toBeGreaterThan(256 * 2 * count * 0.5);
   });
 
+  test.each([
+    ["HKDF", 64 * 1024, `"raw", bytes, "HKDF", false, ["deriveBits"]`],
+    ["RSA", 64 * 1024, `"jwk", jwk, { name: "RSA-PSS", hash: "SHA-1" }, true, []`],
+    ["ML-DSA", 31 * 1024, `"raw-seed", bytes.subarray(0, 32), "ML-DSA-87", false, ["sign"]`],
+  ])("a CryptoKey for %s reports its material", async (_, keySize, importArguments) => {
+    const count = 20;
+    const delta = await extraMemoryDelta(
+      `const bytes = Buffer.alloc(${keySize}, 1);
+       const jwk = { kty: "RSA", n: bytes.toString("base64url"), e: "AQAB" };`,
+      `await crypto.subtle.importKey(${importArguments})`,
+      count,
+    );
+    expect(delta).toBeGreaterThan((keySize * count) / 2);
+  });
+
   test("Hash reports XOF outputLength", async () => {
     const outputLength = 64 * 1024;
     const count = 100;
@@ -110,10 +124,4 @@ describe.concurrent("node:crypto external memory is reported to the GC", () => {
     const delta = await extraMemoryDelta(``, `crypto.createVerify("sha256")`, count);
     expect(delta).toBeGreaterThan(100 * count);
   });
-});
-
-test("a secret CryptoKey reports its bytes to the GC", async () => {
-  const bytes = new Uint8Array(1 << 16).fill(1);
-  const key = await crypto.subtle.importKey("raw-secret", bytes, "PBKDF2", false, ["deriveBits"]);
-  expect(estimateShallowMemoryUsageOf(key)).toBeGreaterThanOrEqual(bytes.length);
 });

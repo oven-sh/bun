@@ -289,6 +289,7 @@ dependencies = [
  "bun_alloc",
  "bun_boringssl_sys",
  "bun_core",
+ "bun_opaque",
 ]
 
 [[package]]
@@ -531,10 +532,7 @@ dependencies = [
  "bun_boringssl_sys",
  "bun_core",
  "bun_ptr",
- "bun_simdutf_sys",
- "bun_sort",
- "enumset",
- "hashbrown 0.15.5",
+ "bun_webcrypto",
  "strum",
  "thiserror",
 ]
@@ -1157,6 +1155,7 @@ dependencies = [
  "bun_url",
  "bun_uws",
  "bun_watcher",
+ "bun_webcrypto",
  "bun_wyhash",
  "bun_yarr",
  "libc",
@@ -2290,6 +2289,17 @@ dependencies = [
  "libc",
  "scopeguard",
  "strum",
+ "thiserror",
+]
+
+[[package]]
+name = "bun_webcrypto"
+version = "0.0.0"
+dependencies = [
+ "bitflags",
+ "bun_base64",
+ "bun_boringssl",
+ "bun_core",
  "thiserror",
 ]
 

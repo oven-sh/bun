@@ -131,7 +131,8 @@ interface Answers {
   changesNoOperand: boolean;
 }
 
-// convert<> of these reads the operand and runs its code. What native code gets is a copy, or a function to keep and call. Not so for a dictionary, whose members may be values, or buffers and their memory.
+// convert<> of these reads the operand and runs its code. What native code gets is a copy, or a function to keep and call.
+// Not among them: a dictionary (a member may be the value itself, or the memory of a buffer).
 const conversionsThatOnlyRead = new Set(
   `IDLDOMString IDLUSVString IDLByteString IDLBoolean IDLEnumeration IDLByte IDLOctet IDLShort IDLUnsignedShort IDLLong IDLUnsignedLong IDLLongLong
    IDLUnsignedLongLong IDLFloat IDLUnrestrictedFloat IDLDouble IDLUnrestrictedDouble IDLAtomStringAdaptor IDLRequiresExistingAtomStringAdaptor
@@ -151,7 +152,7 @@ const waysToLookAtOperand = [
   /\bUNUSED_PARAM\(callFrame\);/g,
   // The bodies behind these are read in their turn.
   /\b\w+(?:Body|Dispatcher|Caller)\(lexicalGlobalObject, callFrame\b/g,
-  /::call<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
+  /::call\w*<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
 ];
 
 function changesNoOperand(body: string): boolean {
@@ -186,7 +187,8 @@ const valuesMadeDirectly: Readonly<Record<string, string>> = {
 const emptyValue = /^return (?:\{\s*\}|encodedJSValue\(\)|(?:JSC::)?JSValue::encode\((?:JSC::)?JSValue\s*\{\s*\}\));$/;
 const valueMadeDirectly = /^return (?:(?:JSC::)?JSValue::encode\()?(?:JSC::)?js(\w+)\(/;
 const throwsOnly = /\bthrow\w*\(|\bBun::ERR::\w+\(|\brejectPromiseWith\w*\(/;
-const entersBody = /\bIDLOperation<(\w+)>::call<(\w+)>|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
+const entersBody =
+  /\bIDLOperation<(\w+)>::call<(\w+)>|\bIDLOperation<\w+>::callStatic<(\w+)>|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
 
 // Null unless every `return` of the body, and of the bodies that it hands the call to, is one that this reads.
 function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<string>): Answers | null {
@@ -211,8 +213,8 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
     }
     const entered = Array.from(line.matchAll(entersBody));
     if (entered.length > 0) {
-      for (const [, receiverClass, bodyBehindTest, otherBody] of entered) {
-        const inner = answersOf({ text, cppClass } as WebCoreClass, bodyBehindTest ?? otherBody, seen);
+      for (const [, receiverClass, bodyBehindTest, staticBody, otherBody] of entered) {
+        const inner = answersOf({ text, cppClass } as WebCoreClass, bodyBehindTest ?? staticBody ?? otherBody, seen);
         if (inner === null) return null;
         answers.idlTypes.push(...inner.idlTypes);
         answers.testsReceiver ||= receiverClass === cppClass || inner.testsReceiver;
@@ -256,7 +258,7 @@ interface TypeContext {
   classOfInterface: ReadonlyMap<string, string>;
 }
 
-// Null for what is left undescribed: a dictionary (an object whose keys depend on the values), a callback, an interface that no class of the table stands for.
+// Null for what is left undescribed: a type that is not named here, an interface that no class of the table stands for.
 function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null {
   const open = idlType.indexOf("<");
   const name = open === -1 ? idlType : idlType.slice(0, open);

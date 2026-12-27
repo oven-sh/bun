@@ -37,12 +37,13 @@ pub(super) mod ffi {
     // obj_mac.h
     pub(crate) const NID_ED25519: c_int = 949;
     pub(crate) const NID_ED448: c_int = 960;
-    pub(crate) use super::boringssl::{
-        NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
-    };
+    pub(crate) use super::boringssl::OBJ_nid2sn;
     pub(crate) const NID_id_GostR3410_2001: c_int = 811;
     pub(crate) const NID_id_GostR3410_2012_256: c_int = 979;
     pub(crate) const NID_id_GostR3410_2012_512: c_int = 980;
+    pub(crate) const NID_X9_62_prime256v1: c_int = 415;
+    pub(crate) const NID_secp384r1: c_int = 715;
+    pub(crate) const NID_secp521r1: c_int = 716;
     pub(crate) const NID_X25519: c_int = 948;
     pub(crate) const NID_X25519MLKEM768: c_int = 965;
     pub(crate) const NID_ML_KEM_1024: c_int = 966;

@@ -6,10 +6,11 @@ use core::fmt::Display;
 
 use ::argon2 as rust_argon2;
 use bun_alloc::AllocError;
+use bun_boringssl::digest;
 use bun_boringssl_sys::{
-    self as boringssl, ClearErrorOnReturn, ERR_peek_last_error, EVP_MD, ScryptParams, error_string,
+    self as boringssl, ClearErrorOnReturn, ERR_peek_last_error, EVP_MD, ScryptParams, Secret,
+    error_string,
 };
-use bun_core::SensitiveBytes;
 use bun_core::vec::BorrowedCursor;
 use bun_crypto::hkdf::{MAX_INFO_LENGTH, max_output_length};
 use bun_crypto::key::SecretKey;
@@ -28,7 +29,7 @@ use super::util::{
 };
 use crate::generated_bindgen::node_crypto_binding::{PasswordOrSalt, ScryptOptions};
 
-type KdfResult = core::result::Result<SensitiveBytes, OpensslError>;
+type KdfResult = core::result::Result<Secret, OpensslError>;
 
 /// Uses `message` even if BoringSSL queued an error.
 #[cold]
@@ -42,7 +43,7 @@ fn derive_bytes(
     derive: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
 ) -> KdfResult {
     let failed = || derivation_failed(failure_message);
-    let mut output = SensitiveBytes::try_with_capacity(length).map_err(|_| failed())?;
+    let mut output = Secret::try_with_capacity(length).ok_or_else(failed)?;
     if output.append_with(length, derive) {
         return Ok(output);
     }
@@ -61,16 +62,15 @@ fn kdf_result_to_buffer<'a>(
 
 fn derive_hkdf(md: &EVP_MD, key: &[u8], salt: &[u8], info: &[u8], length: usize) -> KdfResult {
     // OpenSSL rejects a zero length, BoringSSL accepts it.
-    derive_bytes(length, "HKDF derivation failed", |out| {
-        length != 0 && boringssl::hkdf(md, key, salt, info, out)
-    })
+    let bytes = (length != 0).then(|| digest::hkdf(md, key, salt, info, length));
+    (bytes.flatten()).ok_or_else(|| derivation_failed("HKDF derivation failed"))
 }
 
 struct HkdfJob {
     md: &'static EVP_MD,
     key: RefPtr<SecretKey>,
-    salt: SensitiveBytes,
-    info: SensitiveBytes,
+    salt: Secret,
+    info: Secret,
     length: usize,
 }
 
@@ -328,8 +328,8 @@ impl Pbkdf2OrScrypt {
 
 struct Pbkdf2OrScryptJob {
     kdf: Pbkdf2OrScrypt,
-    password: SensitiveBytes,
-    salt: SensitiveBytes,
+    password: Secret,
+    salt: Secret,
     length: usize,
 }
 
@@ -483,16 +483,16 @@ impl Argon2Params {
         };
         // `checkArgon2()` validated the parameters, so only allocation can fail.
         let hash = rust_argon2::hash_raw(message, nonce, &config);
-        hash.map(SensitiveBytes::from).map_err(|_| failed())
+        hash.map(Secret::from).map_err(|_| failed())
     }
 }
 
 struct Argon2Job {
     params: Argon2Params,
-    message: SensitiveBytes,
-    nonce: SensitiveBytes,
-    secret: SensitiveBytes,
-    associated_data: SensitiveBytes,
+    message: Secret,
+    nonce: Secret,
+    secret: Secret,
+    associated_data: Secret,
 }
 
 impl CryptoJob for Argon2Job {
@@ -525,10 +525,10 @@ pub(crate) fn argon2<'a>(
     let heap = &cx.heap;
     let job = Argon2Job {
         params: Argon2Params::new(parallelism, tag_length, memory, passes, variant),
-        message: SensitiveBytes::try_copy(message.get(heap))?,
-        nonce: SensitiveBytes::try_copy(nonce.get(heap))?,
-        secret: SensitiveBytes::try_copy(secret.get(heap))?,
-        associated_data: SensitiveBytes::try_copy(associated_data.get(heap))?,
+        message: Secret::try_copy(message.get(heap)).ok_or(AllocError)?,
+        nonce: Secret::try_copy(nonce.get(heap)).ok_or(AllocError)?,
+        secret: Secret::try_copy(secret.get(heap)).ok_or(AllocError)?,
+        associated_data: Secret::try_copy(associated_data.get(heap)).ok_or(AllocError)?,
     };
     job.schedule(cx, callback);
     Ok(())

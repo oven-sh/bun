@@ -4,8 +4,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use bun_boringssl_sys::{ClearErrorOnReturn, DigestCtx, EVP_MD, EVP_PKEY, OwnedEvpPkey};
-use bun_core::SensitiveBytes;
+use bun_boringssl::pkey::PKey;
+use bun_boringssl_sys::{ClearErrorOnReturn, DigestCtx, EVP_MD, EVP_PKEY, Secret};
 use bun_crypto::sign::{
     self, MAX_CONTEXT_STRING_LENGTH, MessageSignOptions, RsaSignOptions, SignDigestError, SignMode,
 };
@@ -264,7 +264,7 @@ impl SignBase {
 
 struct SignConfiguration {
     mode: SignMode,
-    key: OwnedEvpPkey,
+    key: PKey,
     md: Option<&'static EVP_MD>,
     options: SigningOptions,
 }
@@ -322,9 +322,9 @@ impl SignConfiguration {
 
 struct SignJob {
     params: SignConfiguration,
-    data: SensitiveBytes,
-    context_string: SensitiveBytes,
-    signature: SensitiveBytes,
+    data: Secret,
+    context_string: Secret,
+    signature: Secret,
 }
 
 impl CryptoJob for SignJob {
@@ -386,7 +386,7 @@ fn sign_or_verify_one_shot<'a>(
         view => view.map(|it| StringOrBufferSource::from(it.upcast::<BufferSource>())),
     };
     let (signature, key_context) = match mode {
-        SignMode::Sign => (SensitiveBytes::default(), KeyInputContext::ConsumePrivate),
+        SignMode::Sign => (Secret::default(), KeyInputContext::ConsumePrivate),
         SignMode::Verify => {
             let signature = get_array_buffer_or_view(cx, signature, &"signature", None)?;
             let signature =

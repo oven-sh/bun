@@ -29,15 +29,6 @@ EncodedJSValue createFunctionNamedAsBound(JSGlobalObject* globalObject, unsigned
     return JSValue::encode(result);
 }
 
-EncodedJSValue rejectedPromiseUnlessStopped(JSGlobalObject* globalObject, ThrowScope& scope)
-{
-    if (auto* context = defaultGlobalObject(globalObject)->currentScriptExecutionContext(); context->isStopped() || context->isJSExecutionForbidden()) {
-        TRY_CLEAR_EXCEPTION(scope, {});
-        return JSValue::encode(JSPromise::create(getVM(globalObject), globalObject->promiseStructure()));
-    }
-    return JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
-}
-
 class BoundFunctionReplacement final : public JSFunction {
 public:
     using Base = JSFunction;

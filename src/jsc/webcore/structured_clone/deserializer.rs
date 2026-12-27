@@ -10,7 +10,9 @@ use super::format::{
 use super::message::{Attached, Attachment, Ports};
 use super::table::Hash;
 use super::value::Kind;
-use super::{Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, poll};
+use super::{
+    Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, crypto_key, key_object, poll,
+};
 use crate::bindgen::{Fillable, Fresh, FreshIfFillable, JsHeap, JsLocal};
 use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
@@ -18,7 +20,7 @@ use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
 use crate::js_object::Identifier;
 use crate::js_string::{RacyText, TextEncoding};
-use crate::webcore::{CryptoKey, DOMException};
+use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
     JSArray, JSArrayBuffer, JSBigInt, JSFinalObject, JSMap, JSSet, JSString, JSValue, JsResult,
@@ -1709,8 +1711,8 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 port.ok_or(Failure::Invalid)?
             }
             tag::CRYPTO_KEY => {
-                let key = crypto_key::read_crypto_key(self.input.counted()?)?;
-                self.pooled_since_14(CryptoKey::create(heap, key).as_value())
+                let key = crypto_key::read(heap, self.input.counted()?)?;
+                self.pooled_since_14(key)
             }
             tag::BLOB if self.has_blobs => {
                 let blob =
@@ -1723,7 +1725,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 self.pooled_since_14(serializable::create_x509_certificate(heap, cert))
             }
             tag::KEY_OBJECT => {
-                let key = crypto_key::read_key_object(&mut self.input)?;
+                let key = key_object::read(&mut self.input)?;
                 self.pooled_since_14(serializable::create_key_object(heap, key))
             }
             _ => return Err(Failure::Invalid),

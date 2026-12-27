@@ -2,11 +2,13 @@
 
 use core::ffi::c_int;
 
+use bun_boringssl::curve25519::starts_with_point_of_small_order;
+use bun_boringssl::pkey::{Kind, PKey, Raw};
 use bun_boringssl_sys::{
-    BIGNUM, DSA, DigestCtx, ED25519_PUBLIC_KEY_LEN, EVP_MD, EVP_PKEY, EVP_PKEY_CTX, EVP_PKEY_DSA,
-    EVP_PKEY_EC, EVP_PKEY_ED25519, EVP_PKEY_RSA, EVP_sha256, MessageSigner, MessageVerifier,
-    OpensslBytes, OwnedBignum, OwnedEcdsaSig, PrehashSigner, PrehashVerifier, RSA_PKCS1_PADDING,
-    RSA_PKCS1_PSS_PADDING, RSA_PSS_SALTLEN_AUTO,
+    BIGNUM, DSA, DigestCtx, EVP_MD, EVP_PKEY, EVP_PKEY_CTX, EVP_PKEY_DSA, EVP_PKEY_EC,
+    EVP_PKEY_RSA, EVP_sha256, MessageSigner, MessageVerifier, OpensslBytes, OwnedBignum,
+    OwnedEcdsaSig, PrehashSigner, PrehashVerifier, RSA_PKCS1_PADDING, RSA_PKCS1_PSS_PADDING,
+    RSA_PSS_SALTLEN_AUTO,
 };
 
 use crate::key::AsymmetricKeyType;
@@ -84,51 +86,13 @@ pub fn p1363_to_der(signature: &[u8], bytes_of_rs: usize) -> Option<OpensslBytes
     .to_der()
 }
 
-type Ed25519Point = [u8; ED25519_PUBLIC_KEY_LEN];
-
-/// Every encoding of the points of order 1, 2, 4 and 8, ignoring the sign bit.
-const SMALL_ORDER_ED25519_POINTS: [Ed25519Point; 7] = {
-    const fn point(first: u8, middle: u8, last: u8) -> Ed25519Point {
-        let mut point = [middle; _];
-        (point[0], point[ED25519_PUBLIC_KEY_LEN - 1]) = (first, last);
-        point
-    }
-    [
-        point(0x00, 0x00, 0x00),
-        point(0x01, 0x00, 0x00),
-        point(0xec, 0xff, 0x7f),
-        point(0xed, 0xff, 0x7f),
-        point(0xee, 0xff, 0x7f),
-        [
-            0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef,
-            0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88,
-            0x6d, 0x53, 0xfc, 0x05,
-        ],
-        [
-            0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10,
-            0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77,
-            0x92, 0xac, 0x03, 0x7a,
-        ],
-    ]
-};
-
-fn starts_with_small_order_point(bytes: &[u8]) -> bool {
-    const SIGN_BIT: u8 = 0x80;
-    bytes
-        .first_chunk()
-        .is_some_and(|&(mut point): &Ed25519Point| {
-            point[ED25519_PUBLIC_KEY_LEN - 1] &= !SIGN_BIT;
-            SMALL_ORDER_ED25519_POINTS.contains(&point)
-        })
-}
-
 /// BoringSSL accepts them. WPT: WebCryptoAPI/sign_verify/eddsa_small_order_points.js
-fn has_small_order_eddsa_point(key: &EVP_PKEY, signature: &[u8]) -> bool {
-    key.id() == EVP_PKEY_ED25519
-        && (starts_with_small_order_point(signature)
+fn has_small_order_eddsa_point(key: &PKey, signature: &[u8]) -> bool {
+    key.is(Kind::Ed25519)
+        && (starts_with_point_of_small_order(signature)
             || key
-                .raw_public_key()
-                .is_none_or(|it| starts_with_small_order_point(&it)))
+                .to_raw(Raw::Public)
+                .is_none_or(|it| starts_with_point_of_small_order(&it)))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -156,7 +120,7 @@ pub fn sign_message(
 }
 
 pub fn verify_message(
-    key: &EVP_PKEY,
+    key: &PKey,
     options: MessageSignOptions<'_>,
     signature: &[u8],
     message: &[u8],

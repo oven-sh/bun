@@ -4,10 +4,10 @@ use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use core::ptr::{NonNull, null_mut};
 
+use bun_core::RacyBytes;
 use bun_core::vec::BorrowedCursor;
-use bun_core::{RacyBytes, SensitiveBytes};
 
-use crate::{OpensslBytes, output};
+use crate::{OpensslBytes, Secret, output};
 
 bun_opaque::opaque_handle! {
     /// `struct bignum_st`. Immutable outside this crate.
@@ -47,7 +47,6 @@ unsafe extern "C" {
     safe fn BN_num_bits(bn: &BIGNUM) -> c_uint;
     safe fn BN_num_bytes(bn: &BIGNUM) -> c_uint;
     safe fn BN_is_zero(bn: &BIGNUM) -> c_int;
-    fn BN_mul(r: &BIGNUM, a: &BIGNUM, b: &BIGNUM, ctx: &BN_CTX) -> c_int;
     safe fn BN_CTX_new() -> Option<OwnedBnCtx>;
     fn BN_CTX_free(ctx: *mut BN_CTX);
     fn BN_generate_prime_ex(
@@ -105,10 +104,6 @@ pub enum PrimeKind {
 }
 
 impl OwnedBignum {
-    pub(crate) fn zero() -> Option<Self> {
-        BN_new()
-    }
-
     /// As wide as `bytes`, so that the time of a modular exponentiation does not depend on the value.
     pub fn from_be_bytes<'a>(bytes: impl Into<RacyBytes<'a>>) -> Option<Self> {
         let bytes = bytes.into();
@@ -180,12 +175,6 @@ impl BIGNUM {
         BN_cmp(self, other).cmp(&0)
     }
 
-    pub(crate) fn mul(&self, other: &Self) -> Option<OwnedBignum> {
-        let ctx = BN_CTX_new()?;
-        // SAFETY: nothing else has the product.
-        BN_new().filter(|product| unsafe { BN_mul(product, self, other, &ctx) } == 1)
-    }
-
     /// Fills all of `out` with the absolute value, unless that does not fit.
     pub fn write_be_bytes(&self, out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: it writes `len` bytes, or fails.
@@ -196,20 +185,20 @@ impl BIGNUM {
         }
     }
 
-    pub fn to_be_bytes(&self) -> Option<SensitiveBytes> {
+    pub fn to_be_bytes(&self) -> Option<Secret> {
         self.to_be_bytes_padded(0)
     }
 
     /// At least `len` bytes.
-    pub fn to_be_bytes_padded(&self, len: usize) -> Option<SensitiveBytes> {
+    pub fn to_be_bytes_padded(&self, len: usize) -> Option<Secret> {
         let len = len.max(self.num_bytes());
-        SensitiveBytes::try_new_with(len, |out| self.write_be_bytes(out))
+        Secret::try_new_with(len, |out| self.write_be_bytes(out))
     }
 
     /// `None` if the absolute value does not fit in `len` bytes.
-    pub fn to_le_bytes_padded(&self, len: usize) -> Option<SensitiveBytes> {
+    pub fn to_le_bytes_padded(&self, len: usize) -> Option<Secret> {
         // SAFETY: it writes `len` bytes, or fails.
-        SensitiveBytes::try_new_with(len, |out| unsafe {
+        Secret::try_new_with(len, |out| unsafe {
             output::fill(out, |out, len| {
                 (BN_bn2le_padded(out, len, self) == 1).then_some(len)
             })

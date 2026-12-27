@@ -325,7 +325,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "Cookie.bind.ts": "typeof Bun",
   "Counters.bind.ts": null,
   "Crypto.bind.ts":
-    'typeof Bun & { Crypto: Class<Crypto>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
+    'typeof Bun & { Crypto: Class<Omit<Crypto, "subtle">>; timingSafeEqual: typeof import("node:crypto").timingSafeEqual }',
   "CryptoHasher.bind.ts": "typeof Bun",
   "DOMException.bind.ts": "typeof globalThis",
   "DOMURL.bind.ts": "typeof globalThis & typeof Bun",

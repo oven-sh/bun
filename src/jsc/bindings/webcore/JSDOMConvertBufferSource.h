@@ -25,8 +25,9 @@
 
 #pragma once
 
-#include "root.h"
-
+#include "IDLTypes.h"
+#include "JSDOMConvertBase.h"
+#include "JSDOMWrapperCache.h"
 #include <JavaScriptCore/JSArrayBuffer.h>
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <JavaScriptCore/WeakInlines.h>

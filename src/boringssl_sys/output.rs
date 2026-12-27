@@ -3,7 +3,7 @@
 use core::ffi::c_int;
 use core::ptr::null_mut;
 
-use bun_core::SensitiveBytes;
+use crate::Secret;
 use bun_core::vec::BorrowedCursor;
 
 /// SAFETY: `write` gets a pointer and a capacity, writes at most that many bytes, and returns the count.
@@ -27,16 +27,16 @@ pub(crate) unsafe fn fill(
 pub(crate) unsafe fn alloc_and_fill(
     capacity: usize,
     write: impl FnOnce(*mut u8, usize) -> Option<usize>,
-) -> Option<SensitiveBytes> {
+) -> Option<Secret> {
     // SAFETY: forwarded.
-    SensitiveBytes::try_new_with(capacity, |out| unsafe { fill(out, write) })
+    Secret::try_new_with(capacity, |out| unsafe { fill(out, write) })
 }
 
 /// SAFETY: `write` returns 1 on success. Given null, it sets the length it needs. Otherwise it writes at most that many bytes,
 /// and sets the length to the count.
 pub(crate) unsafe fn query_len_and_fill(
     mut write: impl FnMut(*mut u8, &mut usize) -> c_int,
-) -> Option<SensitiveBytes> {
+) -> Option<Secret> {
     let mut capacity = 0;
     if write(null_mut(), &mut capacity) != 1 {
         return None;

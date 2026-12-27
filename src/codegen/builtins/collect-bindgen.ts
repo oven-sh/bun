@@ -841,7 +841,7 @@ function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccess
   const passesReceiver = getter !== null && (getter.passThis || getter.receiver === "value");
   const touchesNoCell =
     getter !== null && getter.capability === "none" && !passesReceiver && !throwsOwnError && isImmediate(result);
-  const isAssignable = accessor.hasSetter || (getter !== null && (getter.writable || getter.hasLenientSetter));
+  const isAssignable = accessor.hasSetter || (getter?.writable ?? false);
   const isGetterHeld = getter !== null && checkedWordsOf(getter.type) !== null;
   const usesOfReceiver = isPure ? [b.readsContents()] : usesOfGetterReceiver(passesReceiver, result);
   return declareMember(path, isStatic, {

@@ -4,8 +4,8 @@
 use bstr::BStr;
 use bun_crypto::{CryptoErrorStore, OpensslError};
 
-use crate::JSObject;
 use crate::bindgen::{Error, JsLocal, JsScope, Result};
+use crate::{JSObject, JsResult};
 
 impl<'a> JsScope<'a> {
     /// With `default_message` if there is no error to report.
@@ -20,6 +20,11 @@ impl<'a> JsScope<'a> {
     #[cold]
     pub fn openssl_error(&mut self, error: &OpensslError) -> Error<'a> {
         self.crypto_error(&error.errors, error.default_message)
+    }
+
+    pub(crate) fn create_crypto_error(&mut self, packed_error: u32) -> JsResult<JsLocal<'a>> {
+        let errors = CryptoErrorStore::from_primary_error(packed_error);
+        (self.decorated_crypto_error(&errors, "")).map_err(|it| it.into_js_error(self.global()))
     }
 
     /// Node assigns the properties, so an inherited setter runs.

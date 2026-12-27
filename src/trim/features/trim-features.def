@@ -216,7 +216,8 @@ trim-feature node-crypto : NodeCrypto
 
 trim-feature web-crypto : WebCrypto
   about "`crypto.subtle`, `SubtleCrypto` and `CryptoKey`. `crypto.getRandomValues()` and `crypto.randomUUID()` don't need it."
-  saves 0.1 0.0
+  also "receiving a `CryptoKey` from another process"
+  saves 0.2 0.0
 
 trim-feature password : Password
   about "`Bun.password`."

@@ -5,12 +5,12 @@
 use core::ffi::c_int;
 
 use bun_alloc::AllocError;
+use bun_boringssl::pkey::PKey;
 use bun_boringssl_sys::{
     BIGNUM, BN_R_BITS_TOO_SMALL, ClearErrorOnReturn, DH, DH_R_BAD_GENERATOR, EC_GROUP, ERR_LIB_BN,
-    ERR_LIB_DH, OBJ_nid2sn, OwnedBignum, OwnedDh, OwnedEcKey, OwnedEvpPkey, PointConversionForm,
+    ERR_LIB_DH, OBJ_nid2sn, OwnedBignum, OwnedDh, OwnedEcKey, PointConversionForm, Secret,
     builtin_curve_nids, put_error,
 };
-use bun_core::SensitiveBytes;
 use bun_crypto::dh::{self, DhPublicKeyError};
 use bun_crypto::key::{AsymmetricKeyType, KeyType};
 use bun_crypto::{CryptoErrorStore, ec};
@@ -629,12 +629,12 @@ pub(crate) fn get_curves() -> impl IntoIterator<Item = impl AsRef<[u8]>> {
 }
 
 struct DhJob {
-    private_key: OwnedEvpPkey,
-    public_key: OwnedEvpPkey,
+    private_key: PKey,
+    public_key: PKey,
 }
 
 impl CryptoJob for DhJob {
-    type Output = core::result::Result<SensitiveBytes, CryptoErrorStore>;
+    type Output = core::result::Result<Secret, CryptoErrorStore>;
 
     fn run(self, _: &dyn Fn() -> bool) -> Self::Output {
         self.private_key

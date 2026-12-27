@@ -4194,11 +4194,6 @@ JSC::JSPromise* JSC__JSPromise__resolvedPromise(JSC::JSGlobalObject* globalObjec
     promise->markAsHandled();
 }
 
-[[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__fulfill(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
-{
-    promise->fulfill(JSC::getVM(globalObject), JSC::JSValue::decode(value));
-}
-
 [[ZIG_EXPORT(nothrow)]] void JSC__JSPromise__pipeFrom(JSC::JSPromise* promise, JSC::JSGlobalObject* globalObject, JSC::JSPromise* from)
 {
     promise->pipeFrom(JSC::getVM(globalObject), from);

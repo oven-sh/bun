@@ -76,7 +76,6 @@
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
 #include "GeneratedCrypto.h"
-#include "GeneratedSubtleCrypto.h"
 #include "GeneratedHtmlRewriter.h"
 #include "GeneratedPrompt.h"
 #include "GeneratedResolveMessage.h"
@@ -171,6 +170,7 @@
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
 #include "WebCoreJSBuiltins.h"
+#include "GeneratedSubtleCrypto.h"
 #include "ZigSourceProvider.h"
 #include "UtilInspect.h"
 #include "Base64Helpers.h"
@@ -2327,7 +2327,31 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
+JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
+{
+    // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
+    // the crypto global throws ERR_INVALID_THIS. Resolve through
+    // defaultGlobalObject so vm-context lexical globals still find the singleton.
+    auto* global = defaultGlobalObject(lexicalGlobalObject);
+    if (JSValue::decode(thisValue) != global->cryptoObject()) [[unlikely]] {
+        auto& vm = JSC::getVM(lexicalGlobalObject);
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        return Bun::throwError(lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_THIS, "Value of \"this\" must be of type Crypto"_s);
+    }
+    return JSValue::encode(global->subtleCrypto());
+}
+
 extern "C" JSC::EncodedJSValue ExpectMatcherUtils_createSigleton(JSC::JSGlobalObject* lexicalGlobalObject);
+
+// Do nothing.
+// This is consistent with Node.js
+// This makes libraries polyfilling `globalThis.crypto.subtle` not throw.
+JSC_DEFINE_CUSTOM_SETTER(setterSubtleCrypto,
+    (JSC::JSGlobalObject*, JSC::EncodedJSValue,
+        JSC::EncodedJSValue, JSC::PropertyName))
+{
+    return true;
+}
 
 JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetUserAgent, (JSC::JSGlobalObject * globalObject, JSC::CallFrame*))
 {
@@ -2952,7 +2976,20 @@ void GlobalObject::finishCreation(VM& vm)
              init.set(fileConstructor);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_cryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             init.set(JSValue::decode(CryptoObject__create(init.owner)).getObject());
+             JSC::JSGlobalObject* globalObject = init.owner;
+             JSObject* crypto = JSValue::decode(CryptoObject__create(globalObject)).getObject();
+             // Node defines `subtle` on Crypto.prototype with a brand check, not on
+             // the instance; the getter above enforces the brand.
+             JSObject* prototype = crypto->getPrototypeDirect().getObject();
+             // A program compiled ahead of time counts `subtle` among what the prototype has, and may have made it immutable before this first read of `crypto`.
+             AllowLazyMaterializationOfImmutableProperties allowMaterialization(init.vm);
+             prototype->putDirectCustomAccessor(
+                 init.vm,
+                 Identifier::fromString(init.vm, "subtle"_s),
+                 JSC::CustomGetterSetter::create(init.vm, getterSubtleCrypto, setterSubtleCrypto),
+                 PropertyAttribute::DontDelete | PropertyAttribute::CustomAccessor);
+
+             init.set(crypto);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_lazyTestModuleObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(Test, Abort, void)
@@ -3008,6 +3045,9 @@ void GlobalObject::finishCreation(VM& vm)
              // As for `process` below: require("bun") comes to the object without the name.
              if (init.vm.hasCompiledCode()) [[unlikely]]
                  JSC::AOT::hostDidCreateGlobalMember(init.owner, JSC::Identifier::fromString(init.vm, "Bun"_s).impl(), bunObject);
+         } },
+        { OBJECT_OFFSETOF(GlobalObject, m_subtleCryptoObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
+             init.set(Bun::Bindgen::Generated::JSSubtleCrypto::createForRealm(init.owner).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_performanceObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(asObject(Bun::Bindgen::Generated::JSPerformance::createForRealm(init.owner)));
@@ -4011,11 +4051,6 @@ void GlobalObject::visitOutputConstraints(JSCell* cell, Visitor& visitor)
 
 template void GlobalObject::visitOutputConstraints(JSCell*, AbstractSlotVisitor&);
 template void GlobalObject::visitOutputConstraints(JSCell*, SlotVisitor&);
-
-// void GlobalObject::destroy(JSCell* cell)
-// {
-//     uncheckedDowncast<Zig::GlobalObject>(cell)->Zig::GlobalObject::~Zig::GlobalObject();
-// }
 
 void GlobalObject::clearModuleRegistry()
 {

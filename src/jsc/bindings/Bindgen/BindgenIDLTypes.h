@@ -14,7 +14,8 @@ struct MimallocMalloc;
 
 namespace Bun::Bindgen {
 
-// A raw `JSValue`, for where it is stored on the stack.
+// Any value, always stored as a raw `JSValue`. This should only be
+// used in contexts where the `JSValue` will be stored on the stack.
 struct IDLRawAny : WebCore::IDLType<JSC::JSValue> {
     // Storage in a sequence is explicitly unsupported, as this would create a
     // `Vector<JSValue>`, whose contents are invisible to the GC.
@@ -107,6 +108,8 @@ struct IDLNativePromiseContext : WebCore::IDLType<void*> {};
 template<typename T>
 struct IDLStackOnlyDictionary : WebCore::IDLType<T> {
     using SequenceStorageType = void;
+    using ParameterType = const T&;
+    using NullableParameterType = const T&;
 };
 
 // A generated union: a struct with a tag and a member for each alternative, so that the chosen one is converted where it stays. A large one is a std::optional, made when chosen.

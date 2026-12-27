@@ -26,6 +26,7 @@
 #pragma once
 
 #include "IDLTypes.h"
+#include "JSDOMConvertInterface.h"
 #include "JSDOMConvertNumbers.h"
 #include "JSDOMConvertStrings.h"
 #include "BunIDLConvertBase.h"
@@ -57,6 +58,12 @@ template<typename T> struct Converter<IDLNullable<T>> : DefaultConverter<IDLNull
         return Bun::convertIDL<T>(lexicalGlobalObject, value, ctx);
     }
 
+    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
+    {
+        if (value.isUndefinedOrNull())
+            return T::nullValue();
+        return Converter<T>::convert(lexicalGlobalObject, value);
+    }
     static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, JSC::JSObject& thisObject)
     {
         if (value.isUndefinedOrNull())

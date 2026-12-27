@@ -1,5 +1,4 @@
-//! What `node:crypto` and the Web Crypto API compute, without JavaScript.
-#![feature(core_io_borrowed_buf)]
+//! What `node:crypto` computes, without JavaScript.
 #![forbid(unsafe_code)]
 // Keys and certificates come from anywhere and a panic aborts the process.
 #![deny(
@@ -25,7 +24,6 @@ pub mod keygen;
 pub mod prime;
 pub mod sign;
 pub mod spkac;
-pub mod webcrypto;
 pub mod x509;
 
 pub use crypto_error_store::{CryptoErrorStore, ErrorDetails, OpensslError, error_code_prefix};

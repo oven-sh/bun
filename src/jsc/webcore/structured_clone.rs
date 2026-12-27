@@ -23,6 +23,8 @@ mod crypto_key;
 mod deserializer;
 #[path = "structured_clone/format.rs"]
 mod format;
+#[path = "structured_clone/key_object.rs"]
+mod key_object;
 #[path = "structured_clone/message.rs"]
 mod message;
 #[path = "structured_clone/names.rs"]

@@ -3,42 +3,29 @@
 use core::ffi::c_int;
 
 use bun_alloc::AllocError;
+use bun_boringssl::pkey::{Der, Kind, PKey, Raw, Trailing};
 use bun_boringssl_sys::{
     BioBytes, ClearErrorOnReturn, DerOrPem, ERR_LIB_PEM, ERR_PACK, ERR_clear_error, ERR_get_error,
-    ERR_peek_error, EVP_PKEY, EVP_PKEY_DH, EVP_PKEY_DSA, EVP_PKEY_EC, EVP_PKEY_ED25519,
-    EVP_PKEY_ML_DSA_44, EVP_PKEY_ML_DSA_65, EVP_PKEY_ML_DSA_87, EVP_PKEY_ML_KEM_768,
-    EVP_PKEY_ML_KEM_1024, EVP_PKEY_RSA, EVP_PKEY_X25519, KeyEncryption, MarkPopErrorOnReturn,
-    OwnedEvpPkey, OwnedX509, PEM_R_BAD_PASSWORD_READ, PEM_R_NO_START_LINE, PointConversionForm,
-    constant_time_eq, parse_pem, rand_bytes_buf,
+    ERR_peek_error, EVP_PKEY, KeyEncryption, MarkPopErrorOnReturn, OwnedEvpPkey, OwnedX509,
+    PEM_R_BAD_PASSWORD_READ, PEM_R_NO_START_LINE, PointConversionForm, Secret, constant_time_eq,
+    parse_pem,
 };
-use bun_core::{RacyBytes, SensitiveBytes};
+use bun_core::RacyBytes;
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
+pub use bun_webcrypto::KeyType;
+use bun_webcrypto::{self as webcrypto, Attributes, ImportParams};
 use strum::VariantArray as _;
 
 use crate::{CryptoErrorStore, OpensslError, der};
 
-#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
-#[strum(serialize_all = "lowercase")]
-pub enum KeyType {
-    Public,
-    Private,
-    Secret,
-}
-
-impl KeyType {
-    pub fn name(self) -> &'static str {
-        self.into()
-    }
-}
-
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct SecretKey {
     ref_count: ThreadSafeRefCount<Self>,
-    bytes: SensitiveBytes,
+    bytes: Secret,
 }
 
 impl SecretKey {
-    pub fn new(mut bytes: SensitiveBytes) -> RefPtr<Self> {
+    pub fn new(mut bytes: Secret) -> RefPtr<Self> {
         bytes.shrink_if_half_unused();
         RefPtr::new(Self {
             ref_count: ThreadSafeRefCount::init(),
@@ -54,24 +41,45 @@ impl core::ops::Deref for SecretKey {
     }
 }
 
-/// What a `KeyObject` and a `CryptoKey` hold.
+/// What a `KeyObject` holds.
 #[derive(Clone)]
 pub enum KeyObjectData {
     /// It may share the `EVP_PKEY` of the private key that it was made from.
-    Public(OwnedEvpPkey),
-    Private(OwnedEvpPkey),
+    Public(PKey),
+    Private(PKey),
     Secret(RefPtr<SecretKey>),
 }
 
 impl KeyObjectData {
-    pub fn new_secret(bytes: SensitiveBytes) -> Self {
+    pub fn new_secret(bytes: Secret) -> Self {
         Self::Secret(SecretKey::new(bytes))
     }
 
     pub fn generate_secret(len: usize) -> Result<Self, AllocError> {
-        let mut bytes = SensitiveBytes::try_with_capacity(len)?;
-        bytes.append_with(len, rand_bytes_buf);
-        Ok(Self::new_secret(bytes))
+        (Secret::try_random(len).map(Self::new_secret)).ok_or(AllocError)
+    }
+
+    /// Also of one that is not extractable.
+    pub fn from_crypto_key(key: &webcrypto::Key) -> Result<Self, AllocError> {
+        let data = match key.kind() {
+            KeyType::Public => key.to_pkey().map(Self::Public),
+            KeyType::Private => key.to_pkey().map(Self::Private),
+            KeyType::Secret => (key.secret().and_then(Secret::try_copy)).map(Self::new_secret),
+        };
+        data.ok_or(AllocError)
+    }
+
+    pub fn to_crypto_key(
+        &self,
+        attributes: Attributes,
+        params: &ImportParams,
+    ) -> webcrypto::Result<webcrypto::Key> {
+        match self {
+            Self::Public(key) | Self::Private(key) => {
+                webcrypto::Key::from_pkey(attributes, params, self.key_type(), key.clone())
+            }
+            Self::Secret(secret) => webcrypto::Key::from_secret(attributes, params, secret),
+        }
     }
 
     pub fn key_type(&self) -> KeyType {
@@ -89,7 +97,7 @@ impl KeyObjectData {
         }
     }
 
-    pub fn as_asymmetric(&self) -> Option<&OwnedEvpPkey> {
+    pub fn as_asymmetric(&self) -> Option<&PKey> {
         match self {
             Self::Public(key) | Self::Private(key) => Some(key),
             Self::Secret(_) => None,
@@ -113,9 +121,6 @@ impl PartialEq for KeyObjectData {
         }
     }
 }
-
-/// Of `d` for Ed25519 and X25519 (RFC 8037, 2).
-pub(crate) const OKP_PRIVATE_KEY_LENGTH: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 pub enum AsymmetricKeyType {
@@ -146,7 +151,7 @@ pub enum AsymmetricKeyType {
 impl AsymmetricKeyType {
     pub fn from_pkey(key: &EVP_PKEY) -> Option<Self> {
         let id = key.id();
-        (Self::VARIANTS.iter().copied()).find(|it| it.id() == id)
+        (Self::VARIANTS.iter().copied()).find(|it| it.kind() as c_int == id)
     }
 
     pub fn from_name(name: &[u8]) -> Option<Self> {
@@ -158,20 +163,19 @@ impl AsymmetricKeyType {
             .find(|it| it.jwk_crv_or_alg().map(str::as_bytes) == Some(name))
     }
 
-    /// `EVP_PKEY_*`
-    pub(crate) fn id(self) -> c_int {
+    pub(crate) fn kind(self) -> Kind {
         match self {
-            Self::Rsa => EVP_PKEY_RSA,
-            Self::Dsa => EVP_PKEY_DSA,
-            Self::Dh => EVP_PKEY_DH,
-            Self::Ec => EVP_PKEY_EC,
-            Self::Ed25519 => EVP_PKEY_ED25519,
-            Self::X25519 => EVP_PKEY_X25519,
-            Self::MlDsa44 => EVP_PKEY_ML_DSA_44,
-            Self::MlDsa65 => EVP_PKEY_ML_DSA_65,
-            Self::MlDsa87 => EVP_PKEY_ML_DSA_87,
-            Self::MlKem768 => EVP_PKEY_ML_KEM_768,
-            Self::MlKem1024 => EVP_PKEY_ML_KEM_1024,
+            Self::Rsa => Kind::Rsa,
+            Self::Dsa => Kind::Dsa,
+            Self::Dh => Kind::Dh,
+            Self::Ec => Kind::Ec,
+            Self::Ed25519 => Kind::Ed25519,
+            Self::X25519 => Kind::X25519,
+            Self::MlDsa44 => Kind::MlDsa44,
+            Self::MlDsa65 => Kind::MlDsa65,
+            Self::MlDsa87 => Kind::MlDsa87,
+            Self::MlKem768 => Kind::MlKem768,
+            Self::MlKem1024 => Kind::MlKem1024,
         }
     }
 
@@ -180,7 +184,7 @@ impl AsymmetricKeyType {
     }
 
     /// `crv` of an OKP JWK, or `alg` of an AKP JWK.
-    pub(crate) fn jwk_crv_or_alg(self) -> Option<&'static str> {
+    pub fn jwk_crv_or_alg(self) -> Option<&'static str> {
         Some(match self {
             Self::Rsa | Self::Dsa | Self::Dh | Self::Ec => return None,
             Self::Ed25519 => "Ed25519",
@@ -206,16 +210,17 @@ impl AsymmetricKeyType {
         self.is_ml_dsa() || matches!(self, Self::MlKem768 | Self::MlKem1024)
     }
 
-    pub fn import_raw_public(self, raw: &[u8]) -> Option<OwnedEvpPkey> {
-        OwnedEvpPkey::from_raw_public_key(self.id(), raw)
+    pub fn import_raw_public(self, raw: &[u8]) -> Option<PKey> {
+        PKey::from_raw(self.kind(), Raw::Public, raw)
     }
 
-    pub fn import_raw_private_or_seed(self, raw: &[u8]) -> Option<OwnedEvpPkey> {
-        if self.is_pqc() {
-            OwnedEvpPkey::from_private_seed(self.id(), raw)
+    pub fn import_raw_private_or_seed(self, raw: &[u8]) -> Option<PKey> {
+        let part = if self.is_pqc() {
+            Raw::Seed
         } else {
-            OwnedEvpPkey::from_raw_private_key(self.id(), raw)
-        }
+            Raw::Private
+        };
+        PKey::from_raw(self.kind(), part, raw)
     }
 }
 
@@ -246,8 +251,8 @@ fn is_pkcs1_private_key(data: RacyBytes<'_>) -> bool {
     )
 }
 
-pub(crate) const READ_PRIVATE_KEY_FAILED: &str = "Failed to read private key";
-pub(crate) const READ_PUBLIC_KEY_FAILED: &str = "Failed to read asymmetric key";
+const READ_PRIVATE_KEY_FAILED: &str = "Failed to read private key";
+const READ_PUBLIC_KEY_FAILED: &str = "Failed to read asymmetric key";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ParseKeyError {
@@ -261,7 +266,7 @@ pub fn parse_private(
     data: &[u8],
     format: KeyInputFormat,
     passphrase: Option<&[u8]>,
-) -> Result<OwnedEvpPkey, ParseKeyError> {
+) -> Result<PKey, ParseKeyError> {
     let _clear = ClearErrorOnReturn::new();
     let key = match format {
         KeyInputFormat::Pem => {
@@ -283,7 +288,7 @@ pub fn parse_private(
         KeyInputFormat::Der(PkEncodingType::Spki) => None,
     };
     match (key, ERR_peek_error()) {
-        (Some(key), 0) => Ok(key),
+        (Some(key), 0) => Ok(key.into()),
         (_, error)
             if error == ERR_PACK(ERR_LIB_PEM, PEM_R_BAD_PASSWORD_READ) && passphrase.is_none() =>
         {
@@ -295,32 +300,30 @@ pub fn parse_private(
     }
 }
 
-fn parse_public_pem(pem: RacyBytes<'_>) -> Option<OwnedEvpPkey> {
+fn parse_spki(der: &[u8]) -> Option<PKey> {
+    PKey::from_der(Der::Spki, der, Trailing::Ignore)
+}
+
+fn parse_pkcs1_public_key(der: &[u8]) -> Option<PKey> {
+    OwnedEvpPkey::from_pkcs1_public_key_der(der).map(PKey::from)
+}
+
+fn parse_public_pem(pem: RacyBytes<'_>) -> Option<PKey> {
     let pem = crate::skip_byte_order_mark(pem);
-    parse_pem(pem, c"PUBLIC KEY".into(), |mut der| {
-        OwnedEvpPkey::parse_spki(&mut der)
-    })
-    .or_else(|| {
-        parse_pem(
-            pem,
-            c"RSA PUBLIC KEY".into(),
-            OwnedEvpPkey::from_pkcs1_public_key_der,
-        )
-    })
-    .or_else(|| {
-        parse_pem(pem, c"CERTIFICATE".into(), |der| {
-            OwnedX509::from_der(der)?
-                .public_key()
-                .map(OwnedEvpPkey::retain)
+    parse_pem(pem, c"PUBLIC KEY".into(), parse_spki)
+        .or_else(|| parse_pem(pem, c"RSA PUBLIC KEY".into(), parse_pkcs1_public_key))
+        .or_else(|| {
+            parse_pem(pem, c"CERTIFICATE".into(), |der| {
+                Some(OwnedEvpPkey::retain(OwnedX509::from_der(der)?.public_key()?).into())
+            })
         })
-    })
 }
 
 pub fn parse_public_or_private(
     data: &[u8],
     format: KeyInputFormat,
     passphrase: Option<&[u8]>,
-) -> Result<OwnedEvpPkey, ParseKeyError> {
+) -> Result<PKey, ParseKeyError> {
     let _clear = ClearErrorOnReturn::new();
     let key = match format {
         KeyInputFormat::Pem => {
@@ -343,9 +346,9 @@ pub fn parse_public_or_private(
                 result => result,
             };
         }
-        KeyInputFormat::Der(PkEncodingType::Spki) => OwnedEvpPkey::parse_spki(&mut &*data),
+        KeyInputFormat::Der(PkEncodingType::Spki) => parse_spki(data),
         KeyInputFormat::Der(PkEncodingType::Pkcs1) if !is_pkcs1_private_key(data.into()) => {
-            OwnedEvpPkey::from_pkcs1_public_key_der(data)
+            parse_pkcs1_public_key(data)
         }
         KeyInputFormat::Der(_) => return parse_private(data, format, passphrase),
     };
@@ -398,38 +401,37 @@ pub enum ExportRawError {
 }
 
 pub fn export_raw_public(
-    key: &EVP_PKEY,
+    key: &PKey,
     point_form: PointConversionForm,
-) -> Result<Vec<u8>, ExportRawError> {
+) -> Result<Secret, ExportRawError> {
     let _pop = MarkPopErrorOnReturn::new();
     let raw = match AsymmetricKeyType::from_pkey(key) {
-        Some(AsymmetricKeyType::Ec) => {
-            (key.ec_key()).and_then(|ec| ec.group().encode_point(ec.public_key()?, point_form))
-        }
-        Some(it) if it.is_okp() || it.is_pqc() => key.raw_public_key(),
+        Some(AsymmetricKeyType::Ec) => (key.ec_key())
+            .and_then(|ec| ec.group().encode_point(ec.public_key()?, point_form))
+            .map(Secret::from),
+        Some(it) if it.is_okp() || it.is_pqc() => key.to_raw(Raw::Public),
         _ => return Err(ExportRawError::UnsupportedKeyType),
     };
     raw.ok_or(ExportRawError::Failed("Failed to get raw public key"))
 }
 
-pub fn export_raw_private(key: &EVP_PKEY) -> Result<SensitiveBytes, ExportRawError> {
+pub fn export_raw_private(key: &PKey) -> Result<Secret, ExportRawError> {
     let _pop = MarkPopErrorOnReturn::new();
     match AsymmetricKeyType::from_pkey(key) {
         Some(AsymmetricKeyType::Ec) => (key.ec_key())
             .and_then(|ec| (ec.private_key()?).to_be_bytes_padded(ec.group().order().num_bytes()))
             .ok_or(ExportRawError::Failed("Failed to export EC private key")),
-        Some(it) if it.is_okp() => {
-            (key.raw_private_key()).ok_or(ExportRawError::Failed("Failed to get raw private key"))
-        }
+        Some(it) if it.is_okp() => (key.to_raw(Raw::Private))
+            .ok_or(ExportRawError::Failed("Failed to get raw private key")),
         _ => Err(ExportRawError::UnsupportedKeyType),
     }
 }
 
-pub fn export_raw_seed(key: &EVP_PKEY) -> Result<SensitiveBytes, ExportRawError> {
+pub fn export_raw_seed(key: &PKey) -> Result<Secret, ExportRawError> {
     let _pop = MarkPopErrorOnReturn::new();
     match AsymmetricKeyType::from_pkey(key) {
         Some(it) if it.is_pqc() => {
-            (key.private_seed()).ok_or(ExportRawError::Failed("Failed to get raw seed"))
+            (key.to_raw(Raw::Seed)).ok_or(ExportRawError::Failed("Failed to get raw seed"))
         }
         _ => Err(ExportRawError::UnsupportedKeyType),
     }

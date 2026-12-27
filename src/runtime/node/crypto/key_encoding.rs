@@ -2,8 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use bun_boringssl_sys::{DerOrPem, KeyEncryption, PointConversionForm};
-use bun_core::SensitiveBytes;
+use bun_boringssl_sys::{DerOrPem, KeyEncryption, PointConversionForm, Secret};
 use bun_crypto::key::{AsymmetricKeyType, ExportRawError, KeyInputFormat, KeyType, PkEncodingType};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject};
@@ -188,7 +187,7 @@ impl<'a> EncryptionOptions<'a> {
         Ok(this)
     }
 
-    fn parse_passphrase(&self, cx: &mut JsScope<'a>, prefix: &str) -> Result<'a, SensitiveBytes> {
+    fn parse_passphrase(&self, cx: &mut JsScope<'a>, prefix: &str) -> Result<'a, Secret> {
         let Some(passphrase) =
             StringOrBufferSource::from_js(&cx.heap, self.passphrase, self.passphrase_encoding)?
         else {
@@ -205,7 +204,7 @@ pub(super) fn parse_input_key_encoding<'a>(
     options: JsLocal<'a>,
     key_type: Option<KeyType>,
     prefix: &str,
-) -> Result<'a, (KeyInputFormat, Option<SensitiveBytes>)> {
+) -> Result<'a, (KeyInputFormat, Option<Secret>)> {
     let options = cx.validate_object(options, &"options")?;
     let encoding =
         parse_key_format_and_type(cx, options, KeyEncodingContext::Input, key_type, prefix)?;

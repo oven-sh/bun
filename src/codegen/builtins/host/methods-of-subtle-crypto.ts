@@ -1,0 +1,20 @@
+// Of src/jsc/webcore/SubtleCrypto.bind.ts.
+export const methodsOfSubtleCrypto = [
+  "decapsulateBits",
+  "decapsulateKey",
+  "decrypt",
+  "deriveBits",
+  "deriveKey",
+  "digest",
+  "encapsulateBits",
+  "encapsulateKey",
+  "encrypt",
+  "exportKey",
+  "generateKey",
+  "getPublicKey",
+  "importKey",
+  "sign",
+  "unwrapKey",
+  "verify",
+  "wrapKey",
+];

@@ -411,10 +411,6 @@ itAlways("mistakes in a schema are errors when it loads", () => {
       "x: ignoresAssignment is not with looksLikeData",
     ],
     [
-      { static: { x: { getter: b.u32, ignoresAssignment: "lenientSetter" } } },
-      'x: ignoresAssignment: "lenientSetter" is not for a static getter',
-    ],
-    [
       { webIDL: true, static: { x: [{ rustName: "y" }, { rustName: "z", args: { z: b.string } }] } },
       "x: a method of a webIDL class has no overloads yet",
     ],
@@ -3552,11 +3548,6 @@ describe("classes", () => {
       (type as any).essence = "a/b";
       expect(type.essence).toBe("text/plain");
       expect(() => ((new URL("http://a") as any).origin = "b")).toThrow(TypeError);
-      expect(Reflect.set(type, "essence", "a/b")).toBe(false);
-      const { subtle } = crypto;
-      for (const receiver of [crypto, {}, new Proxy(crypto, {})])
-        expect(Reflect.set(crypto, "subtle", 1, receiver)).toBe(true);
-      expect(crypto.subtle).toBe(subtle);
     });
 
     it("a static function that b.fn declares", () => {

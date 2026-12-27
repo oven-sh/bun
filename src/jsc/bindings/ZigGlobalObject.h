@@ -289,6 +289,8 @@ public:
     ALWAYS_INLINE void* bunVM() const { return m_bunVM; }
     bool isThreadLocalDefaultGlobalObject = false;
 
+    JSObject* subtleCrypto() { return m_subtleCryptoObject.getInitializedOnMainThread(this); }
+
     void resetOnEachMicrotaskTick();
 
     // The function to hand to a promise for `handler`, one for each handler in a realm.
@@ -453,6 +455,7 @@ public:
     V(private, LazyPropertyOfGlobalObject<JSFunction>, m_wasmStreamingConsumeStreamFunction)                 \
     V(private, WebCore::JSStreamsRuntime, m_streamsRuntime)                                                  \
     V(private, LazyPropertyOfGlobalObject<JSMap>, m_requireMap)                                              \
+    V(private, LazyPropertyOfGlobalObject<JSObject>, m_subtleCryptoObject)                                   \
     V(public, LazyPropertyOfGlobalObject<Structure>, m_JSBufferSubclassStructure)                            \
     V(private, LazyPropertyOfGlobalObject<Structure>, m_JSResizableOrGrowableSharedBufferSubclassStructure)  \
     V(private, LazyPropertyOfGlobalObject<JSWeakMap>, m_vmModuleContextMap)                                  \
@@ -560,6 +563,7 @@ public:
 
     JSC::JSWeakMap* napiTypeTags() const { return m_napiTypeTags.getInitializedOnMainThread(this); }
 
+    JSObject* cryptoObject() const { return m_cryptoObject.getInitializedOnMainThread(this); }
     JSObject* JSDOMFileConstructor() const { return m_JSDOMFileConstructor.getInitializedOnMainThread(this); }
 
     Bun::MarkdownTagStrings& markdownTagStrings() { return m_markdownTagStrings; }

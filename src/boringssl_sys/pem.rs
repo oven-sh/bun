@@ -3,11 +3,11 @@
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::null_mut;
 
-use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
+use bun_core::{CStrRef, RacyBytes};
 
 use crate::{
     BIO, BioBytes, EVP_CIPHER, MarkPopErrorOnReturn, MemBio, OpensslBytes, PEM_bytes_read_bio,
-    pem_password_cb,
+    Secret, pem_password_cb,
 };
 
 type ReadWithPassphraseFn<T, R> =
@@ -30,7 +30,7 @@ pub enum DerOrPem {
 
 pub struct KeyEncryption {
     pub cipher: &'static EVP_CIPHER,
-    pub passphrase: SensitiveBytes,
+    pub passphrase: Secret,
 }
 
 /// SAFETY: `write` takes its arguments as `PEM_write_bio_PrivateKey` does.

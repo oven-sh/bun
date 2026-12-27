@@ -3,14 +3,18 @@
 #![forbid(unsafe_code)]
 
 use bun_alloc::AllocError;
-use bun_boringssl_sys::{DerOrPem, KeyEncryption, PointConversionForm};
+use bun_base64::Alphabet;
+use bun_boringssl::pkey::{Bignum, Raw};
+use bun_boringssl_sys::{
+    DerOrPem, KeyEncryption, MarkPopErrorOnReturn, PointConversionForm, Secret,
+};
 use bun_core::EncodedSlice;
 use bun_crypto::ec;
-use bun_crypto::jwk::{self, ExportJwkError};
 use bun_crypto::key::{self, AsymmetricKeyType, ExportRawError, KeyObjectData, KeyType};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, JsWrapper, Result};
 use bun_jsc::webcore::{CryptoDeprecation, CryptoKey, GlobalScope};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject, WrapperGuard};
+use bun_simdutf_sys::simdutf::base64;
 
 use super::byte_source::StringOrBufferSource;
 use super::key_encoding::{
@@ -23,8 +27,9 @@ use super::util::{
     operation_failed,
 };
 use crate::generated_bindgen::key_object::{
-    AsymmetricKeyTypeName, DsaKeyDetails, EcKeyDetails, KeyObjectType, RsaKeyDetails,
-    js_PrivateKeyObject, js_PublicKeyObject, js_SecretKeyObject,
+    AkpJwk, AsymmetricKeyTypeName, DsaKeyDetails, EcJwk, EcKeyDetails, JwkKeyType, KeyObjectType,
+    OctJwk, OkpJwk, RsaKeyDetails, RsaPrivateJwk, RsaPublicJwk, js_PrivateKeyObject,
+    js_PublicKeyObject, js_SecretKeyObject,
 };
 
 pub(crate) struct KeyObject {
@@ -128,13 +133,13 @@ impl KeyObject {
         key: JsWrapper<'a, CryptoKey>,
     ) -> Result<'a, Object<'a>> {
         let key = key.payload_guard();
-        if !key.is_extractable() {
+        if !key.get_extractable() {
             GlobalScope::emit_crypto_deprecation_warning(
                 cx,
                 CryptoDeprecation::KeyObjectFromNonExtractableKey,
             )?;
         }
-        Ok(Self::create(&cx.heap, key.handle().clone()))
+        Ok(Self::create(&cx.heap, key.to_key_object_data()?))
     }
 
     pub(crate) fn do_equals<'a>(
@@ -155,9 +160,8 @@ impl KeyObject {
         algorithm: JsLocal<'a>,
         extractable: JsLocal<'a>,
         key_usages: JsLocal<'a>,
-    ) -> Result<'a, JsLocal<'a, JSObject>> {
-        let key = CryptoKey::from_key_object(cx, &self.data, algorithm, extractable, key_usages)?;
-        Ok(key.as_value())
+    ) -> Result<'a, JsLocal<'a>> {
+        CryptoKey::from_key_object(cx, &self.data, algorithm, extractable, key_usages)
     }
 
     pub(crate) fn get_symmetric_key_size<'a>(
@@ -309,15 +313,86 @@ impl KeyObject {
 }
 
 fn export_jwk<'a>(heap: &JsHeap<'a>, data: &KeyObjectData) -> Result<'a, JsLocal<'a>> {
-    let members = jwk::export(data).map_err(|error| {
-        let code = match error {
-            ExportJwkError::UnsupportedKeyType => ErrorCode::CRYPTO_JWK_UNSUPPORTED_KEY_TYPE,
-            ExportJwkError::UnsupportedCurve(_) => ErrorCode::CRYPTO_JWK_UNSUPPORTED_CURVE,
-            ExportJwkError::Failed => ErrorCode::CRYPTO_OPERATION_FAILED,
+    let encode = |bytes: &[u8]| {
+        let len = base64::encode_len(bytes.len(), Alphabet::UrlSafe);
+        heap.try_create_latin1_string_with(len, |out| {
+            base64::encode(bytes, out, Alphabet::UrlSafe);
+        })
+    };
+    let (key, is_private) = match data {
+        KeyObjectData::Public(key) => (key, false),
+        KeyObjectData::Private(key) => (key, true),
+        KeyObjectData::Secret(secret) => {
+            let (kty, k) = (JwkKeyType::Oct, encode(secret)?);
+            return OctJwk { kty, k }.into_js(heap);
+        }
+    };
+    let failed = || operation_failed(heap, "Failed to export JWK");
+    let member = |bytes: Option<Secret>| encode(&bytes.ok_or_else(failed)?);
+    let _pop = MarkPopErrorOnReturn::new();
+    let key_type = data.asymmetric_key_type();
+    if key_type == Some(AsymmetricKeyType::Rsa) {
+        let kty = JwkKeyType::Rsa;
+        let n = member(key.rsa_modulus().and_then(Bignum::to_bytes))?;
+        let e = member(key.rsa_exponent().and_then(Bignum::to_bytes))?;
+        if !is_private {
+            return RsaPublicJwk { kty, n, e }.into_js(heap);
+        }
+        let private = key.rsa_private_numbers().ok_or_else(failed)?;
+        return RsaPrivateJwk {
+            kty,
+            n,
+            e,
+            d: encode(&private.d)?,
+            p: encode(&private.p)?,
+            q: encode(&private.q)?,
+            dp: encode(&private.dp)?,
+            dq: encode(&private.dq)?,
+            qi: encode(&private.qi)?,
+        }
+        .into_js(heap);
+    }
+    if let Some(ec_key) = key.ec_key() {
+        let Some(curve) = key.ec_curve() else {
+            let name = ec::curve_short_name(ec_key.group()).unwrap_or_default();
+            let message = format_args!("Unsupported JWK EC curve: {}.", name.escape_ascii());
+            return Err(heap.error_with_code(ErrorCode::CRYPTO_JWK_UNSUPPORTED_CURVE, message));
         };
-        heap.error_with_code(code, format_args!("{error}"))
-    })?;
-    heap.create_jwk(&members)
+        let point = key.ec_point().ok_or_else(failed)?;
+        let (x, y) = point[1..].split_at(curve.byte_len());
+        let scalar = || key.ec_scalar()?.to_padded_bytes(curve.byte_len());
+        return EcJwk {
+            kty: JwkKeyType::Ec,
+            x: encode(x)?,
+            y: encode(y)?,
+            crv: heap.create_latin1_string(curve.name().as_bytes()),
+            d: is_private.then(|| member(scalar())).transpose()?,
+        }
+        .into_js(heap);
+    }
+    let Some(name) = key_type.and_then(AsymmetricKeyType::jwk_crv_or_alg) else {
+        let message = format_args!("Unsupported JWK Key Type.");
+        return Err(heap.error_with_code(ErrorCode::CRYPTO_JWK_UNSUPPORTED_KEY_TYPE, message));
+    };
+    let name = heap.create_latin1_string(name.as_bytes());
+    let public = member(key.to_raw(Raw::Public))?;
+    let private = |part| is_private.then(|| member(key.to_raw(part))).transpose();
+    if key_type.is_some_and(AsymmetricKeyType::is_okp) {
+        return OkpJwk {
+            kty: JwkKeyType::Okp,
+            crv: name,
+            x: public,
+            d: private(Raw::Private)?,
+        }
+        .into_js(heap);
+    }
+    AkpJwk {
+        kty: JwkKeyType::Akp,
+        alg: name,
+        r#pub: public,
+        r#priv: private(Raw::Seed)?,
+    }
+    .into_js(heap)
 }
 
 pub(super) fn encode_asymmetric_key<'a>(

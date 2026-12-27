@@ -1,13 +1,11 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 
-const js = { capability: "js", throws: true } as const;
-const brandCheck = { invalidThis: "throwAsNode" } as const;
-const cached = { cache: true, passThis: true, capability: "heap", throws: true, ...brandCheck } as const;
+export default b.module({ rustPath: "crate::webcore::subtle_crypto" });
 
-// For their cached strings.
-export const KeyTypeName = b.enumeration(["public", "private", "secret"]);
-const toJS = { toJS: true } as const;
-export const KeyUsageName = b.enumeration(
+const js = { capability: "js", throws: true } as const;
+
+/** In the order in which a key lists them. */
+export const KeyUsage = b.enumeration(
   [
     "encrypt",
     "decrypt",
@@ -22,16 +20,24 @@ export const KeyUsageName = b.enumeration(
     "decapsulateKey",
     "decapsulateBits",
   ],
-  toJS,
-);
-export const JwkMemberName = b.enumeration(
-  ["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "p", "priv", "pub", "q", "qi", "x", "y"],
-  toJS,
-);
-export const JwkKtyOrCrv = b.enumeration(
-  ["oct", "RSA", "EC", "OKP", "AKP", "P-256", "P-384", "P-521", "Ed25519", "X25519"],
   { toJS: true, spellings: true },
 );
+
+export const KeyTypeName = b.enumeration(["public", "private", "secret"], { toJS: true });
+
+/** Of the dictionaries that are read and made. */
+export const CryptoMember = b.enumeration(
+  [
+    ...["name", "additionalData", "context", "counter", "hash", "info", "iterations", "iv", "label", "length"],
+    ...["modulusLength", "namedCurve", "public", "publicExponent", "salt", "saltLength", "tagLength"],
+    ...["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi"],
+    ...["r", "t", "use", "x", "y"],
+    ...["algorithm", "ciphertext", "extractable", "privateKey", "publicKey", "sharedKey", "type", "usages"],
+  ],
+  { toJS: true, spellings: true },
+);
+
+const cached = { cache: true, passThis: true, capability: "heap", throws: true } as const;
 
 export const CryptoKey = b.class({
   rustPath: "crate::webcore::CryptoKey",
@@ -40,9 +46,9 @@ export const CryptoKey = b.class({
   estimatedSize: true,
   construct: "illegal",
   proto: {
-    type: { getter: KeyTypeName, ...brandCheck },
-    extractable: { getter: b.bool, ...brandCheck },
-    algorithm: { getter: b.any, ...cached },
+    type: { getter: KeyTypeName },
+    extractable: { getter: b.bool },
+    algorithm: { getter: b.object, ...cached },
     usages: { getter: b.jsArray, ...cached },
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },
@@ -55,51 +61,45 @@ export const CryptoKey = b.class({
   calledFromCpp: { equals: { args: { other: b.any }, returns: b.bool } },
 });
 
-const name = b.string.local;
-const key = b.instance(() => CryptoKey);
-export const KeyAlgorithm = b.dictionary({ name }, toJS);
-export const AesKeyAlgorithm = b.dictionary({ name, length: b.f64 }, toJS);
-export const EcKeyAlgorithm = b.dictionary({ name, namedCurve: b.string.local }, toJS);
-export const HmacKeyAlgorithm = b.dictionary({ name, hash: b.any, length: b.f64 }, toJS);
-export const RsaHashedKeyAlgorithm = b.dictionary(
-  { name, modulusLength: b.u32, publicExponent: b.bufferSource, hash: b.any },
-  toJS,
-);
-export const CryptoKeyForInspect = b.dictionary(
-  { type: KeyTypeName, extractable: b.bool, algorithm: b.any, usages: b.jsArray },
-  toJS,
-);
-export const CryptoKeyPair = b.dictionary({ privateKey: key, publicKey: key }, toJS);
-export const EncapsulatedBits = b.dictionary({ sharedKey: b.bufferSource, ciphertext: b.bufferSource }, toJS);
-export const EncapsulatedKey = b.dictionary({ ciphertext: b.bufferSource, sharedKey: key }, toJS);
+/**
+ * Which dictionary an algorithm is depends on its name, and on the operation, so the body converts the arguments.
+ * It also checks `this` and how many there are: `rejects` would settle a promise of a disposed `Bun.ModuleGraph`.
+ */
+const operation = (length: number) =>
+  ({ args: { operands: b.any.variadic }, length, returns: b.any, invalidThis: "accept", ...js }) as const;
 
-/** The body converts the arguments, because Node's messages say which one it is. */
-const args = { args: b.any.variadic };
-const method = (length: number) => ({ args, length, returns: b.any, rejects: true, ...brandCheck, ...js }) as const;
+export const supports = b.fn({
+  args: { operation: b.any, algorithm: b.any.ifPassed, lengthOrAdditionalAlgorithm: b.any.ifPassed },
+  length: 2,
+  returns: b.bool,
+  passThis: true,
+  ...js,
+});
 
 export const SubtleCrypto = b.class({
   rustPath: "crate::webcore::SubtleCrypto",
   webIDL: true,
-  outlivesFeature: "accessorsOnly",
+  outlivesFeature: true,
   construct: "illegal",
-  static: { supports: { args, length: 2, returns: b.bool, ...js } },
+  static: { supports: { function: supports } },
   proto: {
-    encrypt: method(3),
-    decrypt: method(3),
-    sign: method(3),
-    verify: method(4),
-    digest: method(2),
-    generateKey: method(3),
-    deriveKey: method(5),
-    deriveBits: method(2),
-    importKey: method(5),
-    exportKey: method(2),
-    wrapKey: method(4),
-    unwrapKey: method(7),
-    getPublicKey: method(2),
-    encapsulateBits: method(2),
-    encapsulateKey: method(5),
-    decapsulateBits: method(3),
-    decapsulateKey: method(6),
+    encrypt: operation(3),
+    decrypt: operation(3),
+    sign: operation(3),
+    verify: operation(4),
+    digest: operation(2),
+    generateKey: operation(3),
+    deriveKey: operation(5),
+    deriveBits: operation(2),
+    importKey: operation(5),
+    exportKey: operation(2),
+    wrapKey: operation(4),
+    unwrapKey: operation(7),
+    getPublicKey: operation(2),
+    encapsulateBits: operation(2),
+    encapsulateKey: operation(5),
+    decapsulateBits: operation(3),
+    decapsulateKey: operation(6),
   },
+  calledFromCpp: { createForRealm: { static: true, returns: b.any, capability: "heap" } },
 });

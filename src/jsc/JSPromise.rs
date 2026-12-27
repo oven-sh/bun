@@ -265,7 +265,7 @@ impl JSPromise {
     /// If you want to create a new Promise that is already resolved, see `resolved_promise_value`.
     // ── the native → promise boundary ─────────────────────────────────────
     //
-    // Every settlement native code performs funnels through `resolve` / `fulfill` / `reject` below (the `Strong`
+    // Every settlement native code performs funnels through `resolve*` / `reject*` below (the `Strong`
     // methods delegate here). Native code that continues the script of a `Bun.ModuleGraph` that was
     // disposed settles nothing: that graph hears no more from the event loop, as a terminated
     // worker does not (`VirtualMachine::reports_to_nobody`). Settling enters JS and can throw (a thenable's `then`, stack overflow,
@@ -288,13 +288,6 @@ impl JSPromise {
         }
         // `[[ZIG_EXPORT(check_slow)]]`
         crate::cpp::JSC__JSPromise__resolve(self, global, value)
-    }
-
-    /// As [`resolve`](Self::resolve), without looking up the `then` of `value`.
-    pub(crate) fn fulfill(&self, global: &JSGlobalObject, value: JSValue) {
-        if !global.bun_vm().reports_to_nobody() {
-            crate::cpp::JSC__JSPromise__fulfill(self, global, value);
-        }
     }
 
     /// See [`Strong::settle`].
@@ -335,6 +328,24 @@ impl JSPromise {
         }
         // `[[ZIG_EXPORT(check_slow)]]`
         crate::cpp::JSC__JSPromise__reject(self, global, err)
+    }
+
+    /// For a caller that has asked the promise's own context: `reports_to_nobody` does not see a `ShadowRealm`'s.
+    pub(crate) fn resolve_for_running_script(
+        &self,
+        global: &JSGlobalObject,
+        value: JSValue,
+    ) -> JsResult<()> {
+        crate::cpp::JSC__JSPromise__resolve(self, global, value)
+    }
+
+    /// See [`resolve_for_running_script`](Self::resolve_for_running_script).
+    pub(crate) fn reject_for_running_script(
+        &self,
+        global: &JSGlobalObject,
+        reason: JSValue,
+    ) -> JsResult<()> {
+        crate::cpp::JSC__JSPromise__reject(self, global, reason)
     }
 
     pub fn reject_as_handled(&self, global: &JSGlobalObject, value: JSValue) -> JsResult<()> {

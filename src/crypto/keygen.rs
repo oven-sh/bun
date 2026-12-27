@@ -2,9 +2,10 @@
 
 use core::ffi::c_int;
 
+use bun_boringssl::pkey::PKey;
 use bun_boringssl_sys::{
     ERR_LIB_EVP, EVP_PKEY_EC, EVP_PKEY_RSA, EVP_R_UNSUPPORTED_ALGORITHM, EcParamEncoding,
-    KeyGenerator, OwnedBignum, OwnedDh, OwnedEvpPkey, RSA_F4, put_error,
+    KeyGenerator, OwnedBignum, OwnedDh, RSA_F4, put_error,
 };
 
 use crate::key::AsymmetricKeyType;
@@ -28,8 +29,8 @@ pub enum KeyPairParams {
 }
 
 impl KeyPairParams {
-    pub fn generate(self) -> Option<OwnedEvpPkey> {
-        match self {
+    pub fn generate(self) -> Option<PKey> {
+        let key = match self {
             Self::Rsa {
                 modulus_bits,
                 exponent,
@@ -57,11 +58,12 @@ impl KeyPairParams {
                 let parameters = OwnedDh::new(prime, OwnedBignum::from_u64(generator)?)?;
                 KeyGenerator::from_dh_parameters(parameters)?.generate()
             }
-            Self::Named(key_type) => KeyGenerator::new(key_type.id())?.generate(),
+            Self::Named(key_type) => KeyGenerator::new(key_type.kind() as c_int)?.generate(),
             Self::Unsupported => {
                 put_error(ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM);
                 None
             }
-        }
+        };
+        key.map(PKey::from)
     }
 }

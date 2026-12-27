@@ -394,7 +394,6 @@ const openers: (Open & { className?: string })[] = [
   () => ({ value: jestOf().expectTypeOf({ a: 1 }), close: noop }),
   () => ({ value: jestOf().test.skip, close: noop }),
   () => ({ value: crypto, close: noop }),
-  () => ({ value: crypto.subtle, close: noop }),
   () => ({ value: new Bun.Transpiler(), close: noop }),
   () => ({ value: new Bun.Glob("*.txt"), close: noop }),
   () => ({ value: new Bun.ArrayBufferSink(), close: noop }),

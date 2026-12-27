@@ -3,9 +3,7 @@
 use core::ffi::{c_int, c_void};
 use core::ptr::null_mut;
 
-use bun_core::SensitiveBytes;
-
-use crate::{BIGNUM, OwnedBignum, output, transfer_ownership};
+use crate::{BIGNUM, OwnedBignum, Secret, output, transfer_ownership};
 
 pub const DH_CHECK_PUBKEY_TOO_SMALL: c_int = 0x1;
 pub const DH_CHECK_PUBKEY_TOO_LARGE: c_int = 0x2;
@@ -105,7 +103,7 @@ impl DH {
         (DH_check_pub_key(self, key, &mut flags) == 1).then_some(flags)
     }
 
-    pub fn compute_key_padded(&self, peer: &BIGNUM) -> Option<SensitiveBytes> {
+    pub fn compute_key_padded(&self, peer: &BIGNUM) -> Option<Secret> {
         // SAFETY: it writes `DH_size` bytes.
         unsafe {
             output::alloc_and_fill(DH_size(self) as usize, |out, _| {

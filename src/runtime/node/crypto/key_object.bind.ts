@@ -31,6 +31,18 @@ export const RsaKeyDetails = b.dictionary({ modulusLength: b.u32, publicExponent
 export const DsaKeyDetails = b.dictionary({ modulusLength: b.u32, divisorLength: b.u32 }, toJS);
 export const EcKeyDetails = b.dictionary({ namedCurve: b.string.local }, toJS);
 
+export const JwkKeyType = b.enumeration(["oct", "RSA", "EC", "OKP", "AKP"]);
+const [kty, text] = [JwkKeyType, b.string.local];
+export const OctJwk = b.dictionary({ kty, k: text }, toJS);
+export const RsaPublicJwk = b.dictionary({ kty, n: text, e: text }, toJS);
+export const RsaPrivateJwk = b.dictionary(
+  { kty, n: text, e: text, d: text, p: text, q: text, dp: text, dq: text, qi: text },
+  toJS,
+);
+export const EcJwk = b.dictionary({ kty, x: text, y: text, crv: text, d: text.optional }, toJS);
+export const OkpJwk = b.dictionary({ kty, crv: text, x: text, d: text.optional }, toJS);
+export const AkpJwk = b.dictionary({ kty, alg: text, pub: text, priv: text.optional }, toJS);
+
 export const KeyObject = b.class({
   rustPath: "crate::node::crypto::key_object::KeyObject",
   final: false,
@@ -59,7 +71,11 @@ export const KeyObject = b.class({
       invalidThis: "accept",
     },
     type: { getter: KeyObjectType, invalidThis: "throwAsNode" },
-    toCryptoKey: { args: { algorithm: b.any, extractable: b.any, keyUsages: b.any }, returns: b.object, ...method },
+    toCryptoKey: {
+      args: { algorithm: b.any, extractable: b.any, keyUsages: b.any },
+      returns: b.any.returning("object"),
+      ...method,
+    },
   },
   calledFromCpp: { equals: { args: { other: b.any }, returns: b.bool } },
 });

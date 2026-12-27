@@ -1532,14 +1532,6 @@ ${cppSetterPrologue(type)}
 }
 `;
 
-const cppLenientSetter = (type: ClassType, getter: Getter) => `
-static JSC_DECLARE_CUSTOM_SETTER(${setterHostFunctionName(type, getter)});
-JSC_DEFINE_CUSTOM_SETTER(${setterHostFunctionName(type, getter)}, (JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::PropertyName))
-{
-    return true;
-}
-`;
-
 function cppInternalFieldAccessor(type: ClassType, accessor: InternalFieldAccessor): string {
   const field = `thisObject->m_${accessor.internalField}`;
   const holdsString = type.internalFieldClasses.get(accessor.internalField)?.typeOfJSValue instanceof LocalStringType;
@@ -1616,7 +1608,7 @@ ${indent(cppReturnIfFailed("!!result", "{}"), 4)}
     return JSC::JSValue::encode(result);`
 }
 }
-${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : getter.hasLenientSetter ? cppLenientSetter(type, getter) : ""}`;
+${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : ""}`;
 }
 
 function cppSourceForClass(type: ClassType, guards: Guards): string {
@@ -1626,12 +1618,10 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   const guardOfMember = (isStatic: boolean, member: string, isAccessor = false): EntryPointGuard => {
     // Reading it gives its value with or without the feature of the class. An instance leads to its constructor.
     const isStaticAccessor = isStatic && isAccessor;
-    const keepsFunctions = type.outlivesFeature === true;
-    if (type.outlivesFeature ? isAccessor || (isStatic && keepsFunctions) : type.webIDL && isStaticAccessor)
-      return null;
+    if (type.outlivesFeature ? isStatic || isAccessor : type.webIDL && isStaticAccessor) return null;
     return (
       guards.ofPath(textOfClassMember(name, isStatic ? "static" : "proto", member, guards)) ??
-      (keepsFunctions || isStaticAccessor ? null : classGuard && { feature: classGuard.feature })
+      (type.outlivesFeature || isStaticAccessor ? null : classGuard && { feature: classGuard.feature })
     );
   };
   const records: string[] = [];
@@ -1666,7 +1656,7 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
     );
   // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function.
   const getterRow = (getter: Getter | InternalFieldAccessor) => {
-    const assignable = getter.hasSetter || (getter instanceof Getter && (getter.writable || getter.hasLenientSetter));
+    const assignable = getter.hasSetter || (getter instanceof Getter && getter.writable);
     const isStatic = getter instanceof Getter && getter.isStatic;
     const isReadOnly = !assignable && !(getter instanceof Getter && getter.ignoresAssignment);
     return row(
@@ -2052,7 +2042,7 @@ ${defineHostFunction}
 ${record}${cppPrologue}
     auto result = ${throwing}(globalObject, callFrame);
     if (scope.exception()) [[unlikely]]
-        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedPromiseUnlessStopped(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
+        return JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope));
     return result;
 }`;
   }

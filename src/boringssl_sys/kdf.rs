@@ -1,4 +1,4 @@
-//! HKDF, PBKDF2 and scrypt.
+//! PBKDF2 and scrypt.
 
 use core::ffi::{c_int, c_uint};
 use core::ptr::{null, null_mut};
@@ -8,17 +8,6 @@ use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use crate::{EVP_MD, output};
 
 unsafe extern "C" {
-    fn HKDF(
-        out_key: *mut u8,
-        out_len: usize,
-        digest: &EVP_MD,
-        secret: *const u8,
-        secret_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        info: *const u8,
-        info_len: usize,
-    ) -> c_int;
     fn EVP_PBE_validate_scrypt_params(
         password: *const u8,
         password_len: usize,
@@ -55,33 +44,6 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// Fills all of `out`, unless that is more than 255 digests.
-pub fn hkdf(
-    digest: &EVP_MD,
-    secret: &[u8],
-    salt: &[u8],
-    info: &[u8],
-    out: BorrowedCursor<'_, u8>,
-) -> bool {
-    // SAFETY: each pointer is valid for the length next to it.
-    unsafe {
-        output::fill(out, |out, len| {
-            let ok = HKDF(
-                out,
-                len,
-                digest,
-                secret.as_ptr(),
-                secret.len(),
-                salt.as_ptr(),
-                salt.len(),
-                info.as_ptr(),
-                info.len(),
-            );
-            (ok == 1).then_some(len)
-        })
-    }
-}
-
 pub fn pbkdf2_hmac(
     password: &[u8],
     salt: &[u8],
@@ -94,6 +56,7 @@ pub fn pbkdf2_hmac(
 }
 
 /// [`pbkdf2_hmac`] for memory that can be uninitialized. Fills all of `out`.
+#[inline(never)]
 pub fn pbkdf2_hmac_buf(
     password: &[u8],
     salt: &[u8],
@@ -101,6 +64,14 @@ pub fn pbkdf2_hmac_buf(
     digest: &EVP_MD,
     out: BorrowedCursor<'_, u8>,
 ) -> bool {
+    // BoringSSL has its `HMAC_CTX` on the stack, and takes 70% longer if that lies across two pages.
+    #[repr(align(4096))]
+    struct AlignsTheFrame {
+        _byte: u8,
+    }
+    let aligned = core::mem::MaybeUninit::<AlignsTheFrame>::uninit();
+    core::hint::black_box(&aligned);
+
     // SAFETY: each pointer is valid for the length next to it.
     unsafe {
         output::fill(out, |out, len| {

@@ -301,7 +301,7 @@ impl X509Certificate {
 
     pub(crate) fn get_public_key<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
         let _clear = ClearErrorOnReturn::new();
-        let key = self.x509.public_key().map(OwnedEvpPkey::retain);
+        let key = (self.x509.public_key()).map(|it| OwnedEvpPkey::retain(it).into());
         let key = key.ok_or_else(|| take_crypto_error(cx))?;
         let key = KeyObject::create(&cx.heap, KeyObjectData::Public(key));
         Ok(key.as_value().as_value())

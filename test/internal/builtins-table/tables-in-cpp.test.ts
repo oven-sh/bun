@@ -103,16 +103,16 @@ test("one return that is not read leaves the member listed and undescribed", () 
     return JSValue::encode(result);`,
       ) +
         operation(
-          "options",
-          `    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLDictionary<Options>>(*lexicalGlobalObject, throwScope, impl.options())));`,
+          "any",
+          `    RELEASE_AND_RETURN(throwScope, JSValue::encode(toJS<IDLAny>(*lexicalGlobalObject, throwScope, impl.any())));`,
         ),
-      [row("all"), row("options")].join("\n"),
+      [row("all"), row("any")].join("\n"),
     ),
   });
   expect(problems).toEqual([]);
-  expect(leftUndescribed).toEqual(["Thing.prototype.all", "Thing.prototype.options"]);
+  expect(leftUndescribed).toEqual(["Thing.prototype.all", "Thing.prototype.any"]);
   expect(results["Thing.prototype.all"]).toBe("listed");
-  expect(results["Thing.prototype.options"]).toBe("listed");
+  expect(results["Thing.prototype.any"]).toBe("listed");
 });
 
 test("a row written by hand wins", () => {

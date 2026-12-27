@@ -30,14 +30,17 @@
 #include <JavaScriptCore/ErrorHandlingScope.h>
 #include <JavaScriptCore/Exception.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
+#include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/ScriptCallStack.h>
 #include <JavaScriptCore/ScriptCallStackFactory.h>
 #include "headers.h"
 
+#include "CachedScript.h"
+
 namespace WebCore {
 using namespace JSC;
 
-static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception)
+void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript, bool fromModule, ExceptionDetails* exceptionDetails)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
@@ -55,9 +58,21 @@ static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception*
     (void)scope.tryClearException();
     vm.clearLastException();
 
+    int lineNumber = 0;
+    int columnNumber = 0;
+    String exceptionSourceURL;
+
     // The listener's realm can be a node:vm context, which isn't a Zig::GlobalObject.
     Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(lexicalGlobalObject, exception);
     RETURN_IF_EXCEPTION(scope, );
+
+    if (exceptionDetails) {
+        auto errorMessage = retrieveErrorMessage(*lexicalGlobalObject, vm, exception->value(), scope);
+        exceptionDetails->message = errorMessage;
+        exceptionDetails->lineNumber = lineNumber;
+        exceptionDetails->columnNumber = columnNumber;
+        exceptionDetails->sourceURL = exceptionSourceURL;
+    }
 }
 
 // False if it took a termination: `exception`, or one that ended a handler.
@@ -110,7 +125,24 @@ extern "C" EncodedJSValue JSC__JSObject__callOrReport(JSObject* function, JSGlob
     return {};
 }
 
-static JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
+String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue exception, TopExceptionScope& topExceptionScope)
+{
+    // FIXME: <http://webkit.org/b/115087> Web Inspector: WebCore::reportException should not evaluate JavaScript handling exceptions
+    // If this is a custom exception object, call toString on it to try and get a nice string representation for the exception.
+    String errorMessage;
+    if (auto* error = dynamicDowncast<ErrorInstance>(exception))
+        errorMessage = error->sanitizedToString(&lexicalGlobalObject);
+    else
+        errorMessage = exception.toWTFString(&lexicalGlobalObject);
+
+    // We need to clear any new exception that may be thrown in the toString() call above.
+    // reportException() is not supposed to be making new exceptions.
+    (void)topExceptionScope.tryClearException();
+    vm.clearLastException();
+    return errorMessage;
+}
+
+JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
 {
     return Bun::Bindgen::Generated::JSDOMException::createWithCode(lexicalGlobalObject, ec, jsString(getVM(lexicalGlobalObject), message));
 }
@@ -173,6 +205,11 @@ template<typename... StringTypes> static String makeArgumentTypeErrorMessage(uns
         "Argument "_s, argumentIndex + 1, " ('"_s, argumentName, "') to "_s,
         functionName ? std::make_tuple(interfaceName, "."_s, functionName) : std::make_tuple("the "_s, interfaceName, " constructor"_s),
         " must be "_s, strings...);
+}
+
+JSC::EncodedJSValue throwArgumentMustBeEnumError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, unsigned argumentIndex, ASCIILiteral argumentName, ASCIILiteral functionInterfaceName, ASCIILiteral functionName, ASCIILiteral expectedValues)
+{
+    return Bun::throwError(&lexicalGlobalObject, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeArgumentTypeErrorMessage(argumentIndex, argumentName, functionInterfaceName, functionName, "one of: "_s, expectedValues));
 }
 
 JSC::EncodedJSValue throwArgumentMustBeObjectError(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope, unsigned argumentIndex, ASCIILiteral argumentName, ASCIILiteral interfaceName, ASCIILiteral functionName)
@@ -242,7 +279,9 @@ NEVER_INLINE EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject& le
 
 JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject& lexicalGlobalObject, ASCIILiteral interfaceName, ASCIILiteral methodName)
 {
-    return JSValue::encode(JSC::JSPromise::rejectedPromise(&lexicalGlobalObject, Bun::createInvalidThisError(&lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, methodName))));
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+    auto* error = Bun::createInvalidThisError(&lexicalGlobalObject, makeThisTypeErrorMessage(interfaceName, methodName));
+    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSPromise::rejectedPromise(&lexicalGlobalObject, error)));
 }
 
 } // namespace WebCore

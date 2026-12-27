@@ -77,7 +77,7 @@ impl CryptoErrorStore {
     }
 
     /// Does not clear the thread's queue.
-    pub(crate) fn from_primary_error(primary_error: u32) -> Self {
+    pub fn from_primary_error(primary_error: u32) -> Self {
         Self {
             primary_error,
             stack: Vec::new(),

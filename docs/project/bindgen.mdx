@@ -211,8 +211,7 @@ A loop that can take long calls `heap.check_termination()?`: a `node:vm` timeout
 
 A function that returns a promise reports an error by rejecting one. With `rejects: true`, what the body
 throws and what the conversion of an argument throws become the reason of a rejected promise
-(`JSPromise::rejectedPromiseWithCaughtException`), so the body returns `Err` like any other. If the context of the script
-has stopped, as after `Bun.ModuleGraph#dispose()`, a function with `webIDL` returns a pending promise instead.
+(`JSPromise::rejectedPromiseWithCaughtException`), so the body returns `Err` like any other.
 
 ### Too few arguments: `requiredArguments`
 
@@ -769,8 +768,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `calledFromRust` | [member functions of `JSName`](#calls-between-c-and-rust) that hand-written C++ defines                                        |
 
 `--trim` removes a class with the feature that it belongs to. With `outlivesFeature: true` it removes the constructor, and the
-methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances. With
-`outlivesFeature: "accessorsOnly"` every function throws `ERR_FEATURE_REMOVED`, and the instances and their getters stay.
+methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances.
 
 Code that has the global object and no capability makes one with `payload.to_js(global)`, which returns a
 `JSValue`, or `payload.into_js_wrapper(global)`, which returns the `JsWrapper`.
@@ -824,7 +822,6 @@ An accessor of `static` ignores its receiver, so a subclass inherits it. `config
 constant override the class's, and so do `enumerable` on an `internalField` and all three attributes on a function. With
 `looksLikeData: true`, a getter of `static` is a data property to JavaScript, whose value is what the getter returns at
 each read. With `ignoresAssignment: true`, assigning to a getter without a setter does nothing in strict mode either.
-With `ignoresAssignment: "lenientSetter"`, a getter of `proto` gets a setter that does nothing, so `Reflect.set()` returns `true` (`[LegacyLenientSetter]`).
 The accessors of `own` are defined when the instance is created. With `webIDL` or `refCounted`, and for a subclass in C++, JavaScriptCore defines them lazily.
 
 `{ function: createObjectURL }` in `static` is a function that a `b.fn` declares. It can be of a crate that depends on the

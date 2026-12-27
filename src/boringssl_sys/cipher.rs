@@ -1,7 +1,6 @@
 //! Symmetric ciphers.
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
-use core::mem::MaybeUninit;
 use core::ptr::{null, null_mut};
 
 use bun_core::vec::BorrowedCursor;
@@ -9,14 +8,7 @@ use bun_core::{CStrRef, RacyBytes};
 
 use crate::{ENGINE, ERR_clear_error, output};
 
-pub const AES_BLOCK_SIZE: usize = 16;
-const AES_MAXNR: usize = 14;
-/// RFC 3394: the input is a multiple of this, and the output is longer by this.
-pub const AES_KEY_WRAP_BLOCK_SIZE: usize = 8;
-// RFC 8439, 2.8
-pub const CHACHA20_POLY1305_KEY_LENGTH: usize = 32;
-pub const CHACHA20_POLY1305_NONCE_LENGTH: usize = 12;
-pub const CHACHA20_POLY1305_TAG_LENGTH: usize = 16;
+const AES_BLOCK_SIZE: usize = 16;
 
 pub const EVP_MAX_BLOCK_LENGTH: usize = 32;
 pub const EVP_MAX_IV_LENGTH: usize = 16;
@@ -59,25 +51,13 @@ struct evp_cipher_ctx_st {
 
 bun_opaque::assert_ffi_layout!(evp_cipher_ctx_st, 144, 8; flags @ 32, final_used @ 108, r#final @ 112);
 
-/// `struct aes_key_st`
-#[repr(C)]
-struct AES_KEY {
-    rd_key: [u32; 4 * (AES_MAXNR + 1)],
-    rounds: c_uint,
-}
-
-bun_opaque::assert_ffi_layout!(AES_KEY, 244, 4);
-
 bun_opaque::opaque_handle! {
     struct EVP_CIPHER_CTX;
-    struct EVP_AEAD;
-    struct EVP_AEAD_CTX;
 }
 
 bun_opaque::owned_handle! {
     /// Always has a cipher outside its constructors.
     OwnedEvpCipherCtx(EVP_CIPHER_CTX) => EVP_CIPHER_CTX_free;
-    OwnedEvpAeadCtx(EVP_AEAD_CTX) => EVP_AEAD_CTX_free;
 }
 
 unsafe extern "C" {
@@ -86,15 +66,9 @@ unsafe extern "C" {
     pub safe fn EVP_aes_128_cbc() -> &'static EVP_CIPHER;
     pub safe fn EVP_aes_192_cbc() -> &'static EVP_CIPHER;
     pub safe fn EVP_aes_256_cbc() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_128_ctr() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_192_ctr() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_256_ctr() -> &'static EVP_CIPHER;
     safe fn EVP_aes_128_ecb() -> &'static EVP_CIPHER;
     safe fn EVP_aes_192_ecb() -> &'static EVP_CIPHER;
     safe fn EVP_aes_256_ecb() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_128_gcm() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_192_gcm() -> &'static EVP_CIPHER;
-    pub safe fn EVP_aes_256_gcm() -> &'static EVP_CIPHER;
     pub safe fn EVP_des_ede3_cbc() -> &'static EVP_CIPHER;
     fn EVP_CIPHER_do_all_sorted(
         callback: unsafe extern "C" fn(
@@ -160,61 +134,6 @@ unsafe extern "C" {
         out: *mut u8,
         out_len: &mut usize,
         max_out_len: usize,
-    ) -> c_int;
-
-    fn AES_set_encrypt_key(key: *const u8, bits: c_uint, aeskey: *mut AES_KEY) -> c_int;
-    fn AES_set_decrypt_key(key: *const u8, bits: c_uint, aeskey: *mut AES_KEY) -> c_int;
-    fn AES_encrypt(
-        input: &[u8; AES_BLOCK_SIZE],
-        out: &mut [u8; AES_BLOCK_SIZE],
-        key: *const AES_KEY,
-    );
-    fn AES_wrap_key(
-        key: *const AES_KEY,
-        iv: *const u8,
-        out: *mut u8,
-        input: *const u8,
-        in_len: usize,
-    ) -> c_int;
-    fn AES_unwrap_key(
-        key: *const AES_KEY,
-        iv: *const u8,
-        out: *mut u8,
-        input: *const u8,
-        in_len: usize,
-    ) -> c_int;
-
-    safe fn EVP_aead_chacha20_poly1305() -> &'static EVP_AEAD;
-    fn EVP_AEAD_CTX_new(
-        aead: &'static EVP_AEAD,
-        key: *const u8,
-        key_len: usize,
-        tag_len: usize,
-    ) -> Option<OwnedEvpAeadCtx>;
-    fn EVP_AEAD_CTX_free(ctx: *mut EVP_AEAD_CTX);
-    fn EVP_AEAD_CTX_seal(
-        ctx: &EVP_AEAD_CTX,
-        out: *mut u8,
-        out_len: &mut usize,
-        max_out_len: usize,
-        nonce: *const u8,
-        nonce_len: usize,
-        input: *const u8,
-        input_len: usize,
-        ad: *const u8,
-        ad_len: usize,
-    ) -> c_int;
-    fn EVP_AEAD_CTX_open(
-        ctx: &EVP_AEAD_CTX,
-        out: *mut u8,
-        out_len: &mut usize,
-        max_out_len: usize,
-        nonce: *const u8,
-        nonce_len: usize,
-        input: *const u8,
-        input_len: usize,
-        ad: *const u8,
-        ad_len: usize,
     ) -> c_int;
 }
 
@@ -469,102 +388,5 @@ impl Aes {
             );
         }
         assert_eq!(written, blocks.len());
-    }
-}
-
-/// A key schedule on the stack, where [`Aes`] allocates. Only borrowed: a move would leave a copy behind.
-pub struct AesKey(MaybeUninit<AES_KEY>);
-
-impl AesKey {
-    /// `None` unless `key` has 16, 24 or 32 bytes.
-    pub fn with<R>(
-        direction: CipherDirection,
-        key: &[u8],
-        f: impl FnOnce(&Self) -> R,
-    ) -> Option<R> {
-        if !matches!(key.len(), 16 | 24 | 32) {
-            return None;
-        }
-        let set_key = match direction {
-            CipherDirection::Encrypt => AES_set_encrypt_key,
-            CipherDirection::Decrypt => AES_set_decrypt_key,
-        };
-        let mut this = Self(MaybeUninit::uninit());
-        // SAFETY: the key has that many bits.
-        let result = unsafe { set_key(key.as_ptr(), key.len() as c_uint * 8, this.0.as_mut_ptr()) };
-        (result == 0).then(|| f(&this))
-    }
-
-    #[inline]
-    pub fn encrypt_block(&self, block: &[u8; AES_BLOCK_SIZE], out: &mut [u8; AES_BLOCK_SIZE]) {
-        // SAFETY: `with` has set the key.
-        unsafe { AES_encrypt(block, out, self.0.as_ptr()) }
-    }
-
-    /// RFC 3394. `out` needs [`AES_KEY_WRAP_BLOCK_SIZE`] bytes more than `data`.
-    pub fn wrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
-        // SAFETY: `with` has set the key, and there is room for what it writes.
-        unsafe {
-            output::fill(out, |out, capacity| {
-                assert!(capacity >= data.len() + AES_KEY_WRAP_BLOCK_SIZE);
-                let len = AES_wrap_key(self.0.as_ptr(), null(), out, data.as_ptr(), data.len());
-                len.try_into().ok()
-            })
-        }
-    }
-
-    /// RFC 3394. `out` needs [`AES_KEY_WRAP_BLOCK_SIZE`] bytes less than `data`, and is written to even on failure.
-    pub fn unwrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
-        // SAFETY: `with` has set the key, and there is room for what it writes.
-        unsafe {
-            output::fill(out, |out, capacity| {
-                assert!(capacity + AES_KEY_WRAP_BLOCK_SIZE >= data.len());
-                let len = AES_unwrap_key(self.0.as_ptr(), null(), out, data.as_ptr(), data.len());
-                len.try_into().ok()
-            })
-        }
-    }
-}
-
-impl Drop for AesKey {
-    fn drop(&mut self) {
-        bun_core::secure_zero_uninit(core::slice::from_mut(&mut self.0));
-    }
-}
-
-/// RFC 8439. The tag follows the ciphertext.
-pub fn chacha20_poly1305(
-    direction: CipherDirection,
-    key: &[u8],
-    nonce: &[u8],
-    input: &[u8],
-    aad: &[u8],
-    out: BorrowedCursor<'_, u8>,
-) -> bool {
-    let operation = match direction {
-        CipherDirection::Encrypt => EVP_AEAD_CTX_seal,
-        CipherDirection::Decrypt => EVP_AEAD_CTX_open,
-    };
-    let aead = EVP_aead_chacha20_poly1305();
-    let mut written = 0;
-    // SAFETY: each pointer is valid for the length next to it.
-    unsafe {
-        output::fill(out, |out, capacity| {
-            let ctx =
-                EVP_AEAD_CTX_new(aead, key.as_ptr(), key.len(), CHACHA20_POLY1305_TAG_LENGTH)?;
-            let ok = operation(
-                &ctx,
-                out,
-                &mut written,
-                capacity,
-                nonce.as_ptr(),
-                nonce.len(),
-                input.as_ptr(),
-                input.len(),
-                aad.as_ptr(),
-                aad.len(),
-            );
-            (ok == 1).then_some(written)
-        })
     }
 }

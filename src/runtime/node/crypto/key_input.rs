@@ -2,8 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use bun_boringssl_sys::OwnedEvpPkey;
-use bun_core::{RacyBytes, SensitiveBytes};
+use bun_boringssl::pkey::PKey;
+use bun_boringssl_sys::Secret;
+use bun_core::RacyBytes;
 use bun_crypto::key::{self, KeyInputFormat, KeyObjectData, KeyType, ParseKeyError, SecretKey};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::webcore::{CryptoDeprecation, CryptoKey, GlobalScope};
@@ -44,7 +45,7 @@ fn data_of_key_object_or_crypto_key<'a>(
         return Ok(None);
     };
     GlobalScope::emit_crypto_deprecation_warning(cx, CryptoDeprecation::CryptoKeyInNodeCrypto)?;
-    Ok(Some(crypto_key.handle().clone()))
+    Ok(Some(crypto_key.to_key_object_data()?))
 }
 
 pub(super) enum PreparedSecretKey<'a> {
@@ -145,7 +146,7 @@ fn validate_asymmetric_key_type<'a>(
     data: KeyObjectData,
     value: JsLocal<'a>,
     context: KeyInputContext,
-) -> Result<'a, OwnedEvpPkey> {
+) -> Result<'a, PKey> {
     match (data, context) {
         (_, KeyInputContext::CreatePrivate) => {
             Err(cx.invalid_arg_type(&"key", EXPECTED_STRING_OR_BUFFER_SOURCE, value))
@@ -166,11 +167,11 @@ fn validate_asymmetric_key_type<'a>(
 }
 
 pub(super) enum PreparedAsymmetricKey<'a> {
-    Key(OwnedEvpPkey),
+    Key(PKey),
     Encoded {
         data: StringOrBufferSource<'a>,
         format: KeyInputFormat,
-        passphrase: Option<SensitiveBytes>,
+        passphrase: Option<Secret>,
         context: KeyInputContext,
     },
 }
@@ -242,7 +243,7 @@ impl<'a> PreparedAsymmetricKey<'a> {
         }
     }
 
-    pub(super) fn into_asymmetric_key(self, cx: &mut JsScope<'a>) -> Result<'a, OwnedEvpPkey> {
+    pub(super) fn into_asymmetric_key(self, cx: &mut JsScope<'a>) -> Result<'a, PKey> {
         let (data, format, passphrase, context) = match self {
             Self::Key(key) => return Ok(key),
             Self::Encoded {
@@ -276,6 +277,6 @@ pub(super) fn parse_asymmetric_key<'a>(
     value: JsLocal<'a>,
     context: KeyInputContext,
     name: &str,
-) -> Result<'a, OwnedEvpPkey> {
+) -> Result<'a, PKey> {
     PreparedAsymmetricKey::from_js(cx, value, context, name)?.into_asymmetric_key(cx)
 }

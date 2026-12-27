@@ -3,9 +3,10 @@
 #![forbid(unsafe_code)]
 
 use bun_alloc::AllocError;
+use bun_boringssl::pkey::PKey;
 use bun_boringssl_sys::{
     ClearErrorOnReturn, EVP_PKEY_ED448, EVP_PKEY_ED25519, EVP_PKEY_X448, EVP_PKEY_X25519,
-    EcParamEncoding, OwnedBignum, OwnedEvpPkey, RSA_F4,
+    EcParamEncoding, OwnedBignum, RSA_F4,
 };
 use bun_crypto::key::{AsymmetricKeyType, KeyObjectData};
 use bun_crypto::keygen::KeyPairParams;
@@ -348,7 +349,7 @@ impl KeyPairGenJob {
 }
 
 impl CryptoJob for KeyPairGenJob {
-    type Output = core::result::Result<(OwnedEvpPkey, KeyPairEncodings), CryptoErrorStore>;
+    type Output = core::result::Result<(PKey, KeyPairEncodings), CryptoErrorStore>;
 
     fn run(self, _: &dyn Fn() -> bool) -> Self::Output {
         let key = self

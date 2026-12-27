@@ -501,28 +501,6 @@ impl<'a> JsHeap<'a> {
         }
     }
 
-    /// As [`type_error_of_parts`](Self::type_error_of_parts), with an own `code`: what Node's Web IDL conversions throw.
-    #[cold]
-    pub(crate) fn coded_type_error<const N: usize>(
-        &self,
-        code: ErrorCode,
-        parts: [bun_core::EncodedSlice<'_>; N],
-    ) -> Error<'a> {
-        Error::with_message_of_parts(&parts, |message| {
-            let error = crate::StringJsc::to_type_error_instance(message, self.global_object());
-            if let Some(object) = JsLocal::new(self, error).downcast::<JSObject>() {
-                let code = self.create_latin1_string(code.code_str().as_bytes());
-                object.define(
-                    self,
-                    crate::BuiltinName::code,
-                    code,
-                    crate::js_object::Enumerable::Yes,
-                );
-            }
-            error
-        })
-    }
-
     /// As [`type_error`](Self::type_error), with these properties. Aborts if a name is an index.
     #[cold]
     pub fn type_error_with(

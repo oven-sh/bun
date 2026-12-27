@@ -170,11 +170,11 @@ console.log(await new Response(Bun.file(ownFile)).text());`,
     text: `import { createHash, createSecretKey, subtle } from "node:crypto";
 console.log(typeof subtle, subtle === crypto.subtle, typeof SubtleCrypto, typeof CryptoKey, createHash("md5").digest().length);
 Bun.gc(true);
-for (const use of [() => subtle.digest("SHA-1", new Uint8Array()), () => (SubtleCrypto as any).supports("digest", "SHA-1"), () => createSecretKey("a", "utf8").toCryptoKey("HKDF", false, ["deriveBits"])]) {
+for (const use of [() => subtle.digest("SHA-1", new Uint8Array()), () => createSecretKey("a", "utf8").toCryptoKey("HKDF", false, ["deriveBits"])]) {
   try { console.log(typeof (await use())); } catch (error) { (${told})(error); }
 }`,
-    whole: "object true function function 16\nobject\nboolean\nobject\n",
-    cut: "object true function function 16\n" + "ERR_FEATURE_REMOVED true\n".repeat(3),
+    whole: "object true function function 16\nobject\nobject\n",
+    cut: "object true function function 16\n" + "ERR_FEATURE_REMOVED true\n".repeat(2),
   },
   { remove: "mmap", text: removedOrTried(`Bun.mmap("./none")`), whole: "tried\n", cut: "removed\n" },
   { remove: "execve", text: removedOrTried(`(process as any).execve(1)`), whole: "tried\n", cut: "removed\n" },

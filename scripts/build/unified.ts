@@ -56,8 +56,6 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunProcess.cpp",
   "src/jsc/bindings/JSBuffer.cpp",
   "src/jsc/bindings/napi.cpp",
-  "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
-  "src/jsc/bindings/sqlite/NodeSqlite.cpp",
   "packages/bun-usockets/src/crypto/openssl.cpp",
 
   // Defines malloc and operator new; nothing else belongs in that translation unit.
@@ -77,6 +75,14 @@ const noUnify: readonly string[] = [
 
   // Only assertions: standalone, so that it moves no other file into another bundle.
   "src/boringssl_sys/boringssl_assertions.cpp",
+
+  // These instantiate JSDOMConvert templates with JSC::* types whose toJS()
+  // overloads live in namespace WebCore — ADL can't find them, so they rely
+  // on ordinary lookup at template definition time. That fails if an earlier
+  // file in the bundle already parsed JSDOMConvertInterface.h /
+  // JSDOMWrapperCache.h before the overload was visible.
+  "src/jsc/bindings/sqlite/JSSQLStatement.cpp",
+  "src/jsc/bindings/sqlite/NodeSqlite.cpp",
 
   // Redefines ~80 errno/EAI_* macros (the EAI_* ones unconditionally, the
   // rest via `#if !defined`) and uses them to build a switch. The defines

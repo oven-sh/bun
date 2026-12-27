@@ -235,9 +235,8 @@ pub struct GENERAL_NAME {
 // OPENSSL_STACK low-level ABI
 // ═══════════════════════════════════════════════════════════════════════════
 
-pub(crate) type OPENSSL_sk_free_func = Option<unsafe extern "C" fn(*mut c_void)>;
-pub(crate) type OPENSSL_sk_call_free_func =
-    Option<unsafe extern "C" fn(OPENSSL_sk_free_func, *mut c_void)>;
+type OPENSSL_sk_free_func = Option<unsafe extern "C" fn(*mut c_void)>;
+type OPENSSL_sk_call_free_func = Option<unsafe extern "C" fn(OPENSSL_sk_free_func, *mut c_void)>;
 pub(crate) type OPENSSL_sk_cmp_func =
     Option<unsafe extern "C" fn(*const *const c_void, *const *const c_void) -> c_int>;
 
@@ -685,7 +684,7 @@ unsafe extern "C" {
     /// `None` past the end.
     #[link_name = "OPENSSL_sk_value"]
     pub safe fn sk_X509_value(sk: &struct_stack_st_X509, i: usize) -> Option<&X509>;
-    pub(crate) fn sk_pop_free_ex(
+    fn sk_pop_free_ex(
         sk: *mut OPENSSL_STACK,
         call_free_func: OPENSSL_sk_call_free_func,
         free_func: OPENSSL_sk_free_func,

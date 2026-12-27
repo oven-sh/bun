@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 
 use bun_base64::Alphabet;
-use bun_boringssl_sys::{MarkPopErrorOnReturn, OwnedEvpPkey, RsaPrivateComponents};
-use bun_core::SensitiveBytes;
+use bun_boringssl::pkey::{PKey, RsaPrivate};
+use bun_boringssl_sys::{MarkPopErrorOnReturn, Secret};
 use bun_crypto::key::{AsymmetricKeyType, KeyObjectData};
 use bun_crypto::{base64, ec, jwk};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
@@ -36,8 +36,8 @@ fn decode_jwk_members<'a, const N: usize>(
     heap: &JsHeap<'a>,
     values: [JsLocal<'a>; N],
     invalid_message: &str,
-) -> Result<'a, [SensitiveBytes; N]> {
-    let mut decoded = core::array::from_fn(|_| SensitiveBytes::default());
+) -> Result<'a, [Secret; N]> {
+    let mut decoded = core::array::from_fn(|_| Secret::default());
     for (bytes, value) in decoded.iter_mut().zip(values) {
         let text = (value.as_string()).ok_or_else(|| invalid_jwk(heap, invalid_message))?;
         *bytes = base64::decode_lenient(text.view(heap)?.to_encoded_slice(), Alphabet::UrlSafe)?;
@@ -49,7 +49,7 @@ fn decode_optional_jwk_member<'a>(
     heap: &JsHeap<'a>,
     value: JsLocal<'a>,
     invalid_message: &str,
-) -> Result<'a, Option<SensitiveBytes>> {
+) -> Result<'a, Option<Secret>> {
     if value.is_undefined() {
         return Ok(None);
     }
@@ -60,7 +60,7 @@ pub(super) fn import_jwk<'a>(
     cx: &mut JsScope<'a>,
     jwk: JsLocal<'a, JSObject>,
     context: KeyInputContext,
-) -> Result<'a, OwnedEvpPkey> {
+) -> Result<'a, PKey> {
     type ImportFn =
         for<'a> fn(&mut JsScope<'a>, JsLocal<'a, JSObject>) -> Result<'a, KeyObjectData>;
     const IMPORTERS: [(&str, ImportFn); 4] = [
@@ -109,15 +109,15 @@ fn import_rsa_jwk<'a>(
     };
     let crt_members = get_jwk_members(cx, jwk, ["p", "q", "dp", "dq", "qi"])?;
     let [p, q, dp, dq, qi] = decode_jwk_members(&cx.heap, crt_members, INVALID_KEY)?;
-    let components = RsaPrivateComponents::<&[u8]> {
-        d: &d,
-        p: &p,
-        q: &q,
-        dp: &dp,
-        dq: &dq,
-        qi: &qi,
+    let private = RsaPrivate {
+        d,
+        p,
+        q,
+        dp,
+        dq,
+        qi,
     };
-    jwk::import_rsa(&n, &e, Some(components)).ok_or_else(|| invalid_jwk(&cx.heap, INVALID_KEY))
+    jwk::import_rsa(&n, &e, Some(&private)).ok_or_else(|| invalid_jwk(&cx.heap, INVALID_KEY))
 }
 
 /// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_ec.cc#L550
@@ -255,7 +255,7 @@ pub(super) fn import_raw<'a>(
     data: StringOrBufferSource<'a>,
     format: KeyFormatName,
     name: &str,
-) -> Result<'a, OwnedEvpPkey> {
+) -> Result<'a, PKey> {
     let type_name = options.get_named(cx, "asymmetricKeyType")?;
     let type_name = cx.validate_string(type_name, &format_args!("{name}.asymmetricKeyType"))?;
     let curve = if type_name.view(&cx.heap)?.eq_ascii(b"ec") {

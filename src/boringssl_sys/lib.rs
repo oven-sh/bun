@@ -16,6 +16,7 @@ mod output;
 mod pem;
 mod pkey;
 mod rsa;
+mod secret;
 mod x509;
 pub use asn1::*;
 pub use bio::*;
@@ -31,6 +32,7 @@ pub use kdf::*;
 pub use pem::*;
 pub use pkey::*;
 pub use rsa::*;
+pub use secret::Secret;
 pub use x509::*;
 
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};

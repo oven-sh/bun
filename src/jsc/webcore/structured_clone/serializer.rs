@@ -12,7 +12,7 @@ use super::table::{Addresses, Hash, Identities, IndexTable, RecentAddresses};
 use super::value::{Class, Kind};
 use super::{
     Context, Failure, LONG_STRING, MAX_NESTED_CALLS, Purpose, Result, STEPS_PER_POLL, crypto_key,
-    poll,
+    key_object, poll,
 };
 use crate::bindgen::{
     BufferSource, Collection, DirectValue, JsHeap, JsHidden, JsLocal, JsScope, OrdinaryElements,
@@ -22,7 +22,7 @@ use crate::js_final_object::{InlineSlots, Listing, OwnProperty, Structure};
 use crate::js_map::JSMapOrSetIterator;
 use crate::js_object::SparseIndices;
 use crate::js_string::TextEncoding;
-use crate::webcore::{CryptoKey, DOMException};
+use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
 use crate::{
     BuiltinName, ErrorInstance, GetterSetter, JSArray, JSArrayBuffer, JSArrayBufferView, JSBigInt,
@@ -2048,18 +2048,16 @@ impl<'a> Serializer<'_, 'a> {
             }
             Class::CryptoKey(key) => {
                 let key = key.payload_guard();
-                let leaves_memory = self.purpose.leaves_memory();
-                if leaves_memory && !key.is_extractable() {
+                let attributes = key.key().attributes();
+                if self.purpose.leaves_memory() && !attributes.is_extractable {
                     return Err(Failure::DataClone);
                 }
-                if !self.record(object) {
-                    return Ok(());
+                if self.record(object) {
+                    let stored = key.key().to_stored().ok_or(Failure::DataClone)?;
+                    self.out.writer.holds_secret = true;
+                    self.out.writer.u8(tag::CRYPTO_KEY);
+                    crypto_key::write(&mut self.out.writer, attributes, &stored);
                 }
-                if leaves_memory {
-                    return crypto_key::write_crypto_key(&mut self.out.writer, &key);
-                }
-                let shared = Box::new(CryptoKey::clone(&key));
-                self.out.attach(tag::ATTACHMENT, Attachment::Native(shared));
             }
             Class::WasmModule(module) => {
                 if self.purpose.context == Context::Default {
@@ -2111,7 +2109,7 @@ impl<'a> Serializer<'_, 'a> {
             }
             serializable::Class::KeyObject if leaves_memory => {
                 let key = serializable::key_object_data_from_js(value).ok_or(Failure::DataClone)?;
-                crypto_key::write_key_object(&mut self.out.writer, &key)?;
+                key_object::write(&mut self.out.writer, &key)?;
             }
             serializable::Class::X509Certificate => {
                 let der = serializable::x509_from_js(value).and_then(|it| it.to_der());

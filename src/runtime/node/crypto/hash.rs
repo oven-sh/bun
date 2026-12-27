@@ -8,9 +8,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_alloc::AllocError;
 use bun_boringssl_sys::{
     ClearErrorOnReturn, DigestCtx, ERR_LIB_EVP, EVP_MD, EVP_R_NOT_XOF_OR_INVALID_LENGTH, HmacCtx,
-    put_error,
+    Secret, put_error,
 };
-use bun_core::{EncodedSlice, SensitiveBytes, strings};
+use bun_core::{EncodedSlice, strings};
 use bun_crypto::digest;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JsCell, WrapperGuard};
@@ -101,8 +101,8 @@ impl HashBackend {
 fn finish_rust_crypto(
     hasher: &mut CryptoHasherZig,
     length: usize,
-) -> core::result::Result<SensitiveBytes, AllocError> {
-    let mut digest = SensitiveBytes::try_zeroed(length)?;
+) -> core::result::Result<Secret, AllocError> {
+    let mut digest = Secret::try_zeroed(length).ok_or(AllocError)?;
     hasher.final_with_len(&mut digest, length);
     Ok(digest)
 }
@@ -121,7 +121,7 @@ enum HashState {
     Evp(DigestCtx),
     RustCrypto(CryptoHasherZig),
     InlineDigest(InlineDigest),
-    HeapDigest(SensitiveBytes),
+    HeapDigest(Secret),
 }
 
 pub(crate) struct Hash {

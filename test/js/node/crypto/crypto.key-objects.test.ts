@@ -2253,6 +2253,58 @@ describe.skipIf(!isASAN)("async crypto jobs: process.exit() in the callback leak
   }
 });
 
+test("workers use a key that they share for the first time at once", async () => {
+  using dir = tempDir("shared-keys", {
+    "main.mjs": `
+      import crypto from "node:crypto";
+      import { once } from "node:events";
+      import { readFileSync } from "node:fs";
+      import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
+
+      const message = Buffer.from("message");
+      const use = ({ rsa, ec, dh }) =>
+        JSON.stringify([
+          crypto.sign("sha256", message, rsa),
+          crypto.verify("sha256", message, ec.publicKey, crypto.sign("sha256", message, ec.privateKey)),
+          crypto.diffieHellman(ec),
+          crypto.diffieHellman(dh),
+          ec.privateKey.export({ format: "der", type: "sec1" }),
+          ec.privateKey.export({ format: "der", type: "pkcs8" }),
+          ec.publicKey.export({ format: "raw-public", type: "compressed" }),
+        ]);
+
+      if (isMainThread) {
+        const keys = {
+          rsa: crypto.createPrivateKey(readFileSync(process.argv[2])),
+          ec: crypto.generateKeyPairSync("ec", { namedCurve: "P-256" }),
+          dh: crypto.generateKeyPairSync("dh", { group: "modp5" }),
+        };
+        const start = new Int32Array(new SharedArrayBuffer(4));
+        const workers = [0, 1, 2].map(() => new Worker(import.meta.path, { workerData: { keys, start } }));
+        const messages = () => Promise.all(workers.map(worker => once(worker, "message")));
+        await messages();
+        const results = messages();
+        Atomics.store(start, 0, 1);
+        Atomics.notify(start, 0);
+        const expected = use(keys);
+        console.log((await results).map(([result]) => result === expected).join());
+      } else {
+        parentPort.postMessage("waiting");
+        Atomics.wait(workerData.start, 0, 0);
+        parentPort.postMessage(use(workerData.keys));
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs", path.join(import.meta.dir, "fixtures", "rsa_private_2048.pem")],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true,true,true\n", stderr: "", exitCode: 0 });
+});
+
 test("worker.terminate() during createPrivateKey from an EC JWK doesn't crash", async () => {
   const rounds = isDebug || isASAN ? 2 : 6;
   using dir = tempDir("ec-jwk-terminate", {

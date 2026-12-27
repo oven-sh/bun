@@ -1358,13 +1358,25 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
   await promise;
 });
 
-it("leading zeros do not count for the size of a number in an RSA JWK, but do in a DH private key", () => {
+describe("leading zeros", () => {
   const tooLongForBignum = 64 * 1024 ** 2 + 8;
-  const padded = Buffer.alloc(tooLongForBignum).fill(7, tooLongForBignum - 1);
-  const key = { kty: "RSA", n: padded.toString("base64url"), e: "Aw" };
-  expect(crypto.createPublicKey({ key, format: "jwk" }).export({ format: "jwk" }).n).toBe("Bw");
+  const padded = () => Buffer.alloc(tooLongForBignum).fill(7, tooLongForBignum - 1);
+  const jwk = () => ({ kty: "RSA", n: padded().toString("base64url"), e: "Aw" });
+
+  it("do not count for the size of a number in an RSA JWK", () => {
+    expect(crypto.createPublicKey({ key: jwk(), format: "jwk" }).export({ format: "jwk" }).n).toBe("Bw");
+  });
+
+  // A debug build takes 6 seconds to decode it.
+  it.skipIf(isDebug)("do not count for subtle.importKey() either", async () => {
+    const key = await crypto.subtle.importKey("jwk", jwk(), { name: "RSA-PSS", hash: "SHA-1" }, true, []);
+    expect(key.algorithm.modulusLength).toBe(3);
+  });
+
   // An exponent stays as wide as it is given, since the time of a computation depends on that.
-  expect(() => crypto.createDiffieHellman(Buffer.from([23])).setPrivateKey(padded)).toThrow("Invalid private key");
+  it("count in a DH private key", () => {
+    expect(() => crypto.createDiffieHellman(Buffer.from([23])).setPrivateKey(padded())).toThrow("Invalid private key");
+  });
 });
 
 it.each(["add", "rem"])("generatePrime(Sync) refuses a detached options.%s", name => {
@@ -1867,7 +1879,7 @@ describe("the BoringSSL error queue", () => {
         crypto
           .generateKeyPairSync("dh", { group: "modp5" })
           .publicKey.toCryptoKey({ name: "ECDH", namedCurve: "P-256" }, true, []),
-      { name: "DataError" },
+      { name: "OperationError" },
     ],
     [
       "getCipherInfo with an impossible key length",
@@ -2544,12 +2556,10 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
   // `big` is never touched, and leaves no room for another one of its size.
   const [limitInKB, bigSize] = [1_500_000, 800e6];
   const outOfMemory = "RangeError: Out of memory";
-  const operationError = "OperationError: The operation failed for an operation-specific reason";
   const noStartLine = "Error: error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE";
   const failedToRead = "Error: Failed to read asymmetric key";
   const ed25519 = `crypto.generateKeyPairSync("ed25519")`;
   const rsa = `crypto.generateKeyPairSync("rsa", { modulusLength: 1024 })`;
-  const importSecret = (name, usage) => `await subtle.importKey("raw", small, ${name}, false, ["${usage}"])`;
   const encryptedPem = `{ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: big }`;
   it.concurrent.each([
     [`crypto.createHmac("sha256", big)`, "returned"],
@@ -2594,26 +2604,9 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
       `crypto.createPublicKey({ key: big, format: "raw-public", asymmetricKeyType: "ed25519" })`,
       "TypeError: Invalid key data",
     ],
-    [
-      `await subtle.decapsulateBits("ML-KEM-768", (await subtle.generateKey("ML-KEM-768", false, ["decapsulateBits"])).privateKey, big).catch(error => { throw error.cause })`,
-      "Error: Decapsulation failed",
-    ],
-    [`await subtle.digest("SHA-256", big)`, outOfMemory],
-    [`await subtle.importKey("raw", big, "PBKDF2", false, ["deriveBits"])`, operationError],
-    [`await subtle.encrypt({ name: "AES-GCM", iv: big }, ${importSecret('"AES-GCM"', "encrypt")}, small)`, outOfMemory],
-    // Where there is room for a copy of this part, there is none for the output.
-    [
-      `await subtle.encrypt({ name: "AES-CBC", iv: small }, ${importSecret('"AES-CBC"', "encrypt")}, big.subarray(0, 400e6))`,
-      outOfMemory,
-      operationError,
-    ],
-    [
-      `await subtle.deriveBits({ name: "HKDF", hash: "SHA-1", salt: small, info: small }, ${importSecret('"HKDF"', "deriveBits")}, 2 ** 32 - 8)`,
-      "OperationError: length exceeds the maximum derived bit length",
-    ],
-  ])("%s", async (call, ...expected) => {
+  ])("%s", async (call, expected) => {
     const script = `
-      const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
+      const crypto = require("node:crypto"), { promisify } = require("node:util");
       const big = new Uint8Array(${bigSize}), small = new Uint8Array(16);
       try { ${call}; console.log("returned"); } catch (error) { console.log(error.name + ": " + error.message); }
     `;
@@ -2624,66 +2617,51 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toBeOneOf(
-      expected.map(line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 })),
-    );
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: `${expected}\n`, stderr: "", exitCode: 0 });
   });
 });
 
 // There is no Bun.mmap() on Windows.
-describe.skipIf(isWindows)("bytes that another thread changes are read once", () => {
-  // The file holds a message, and then a PKCS#8 key whose 32 bytes follow a header of 16.
+it.skipIf(isWindows)("crypto.sign() reads bytes that another thread changes once", async () => {
   const messageLength = 16384;
+  const offset = messageLength / 2;
   const rounds = 300;
-  // One at a time, since each keeps two cores busy. The columns: the byte that changes, and what has to hold.
-  it.each([
-    ["crypto.sign()", messageLength / 2, `validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))`],
-    [
-      "subtle.importKey()",
-      messageLength + 16 + 5,
-      `isKeyPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
-    ],
-  ])("%s", async (_, offset, invariant) => {
-    using dir = tempDir("read-once", {
-      "writer.js": `
-        const bytes = Bun.mmap("bytes");
-        postMessage("writing");
-        for (;;) Atomics.xor(bytes, ${offset}, 1);
-      `,
-      "reader.js": `
-        const crypto = require("node:crypto"), { subtle } = crypto, offset = ${offset};
-        const original = Buffer.alloc(${messageLength}, "abc"), flipped = Buffer.from(original);
-        flipped[offset] ^= 1;
-        const importRaw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
-        const importPkcs8 = key => subtle.importKey("pkcs8", key, "Ed25519", true, ["sign"]);
-        const isKeyPair = ({ d, x }) => importRaw(Buffer.from(d, "base64url")).export({ format: "jwk" }).x === x;
-        const signer = importRaw(Buffer.alloc(32));
-        require("node:fs").writeFileSync("bytes", Buffer.concat([original, signer.export({ format: "der", type: "pkcs8" })]));
-        const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, original.length), pkcs8 = mapped.subarray(original.length);
-        const validSignatures = [original, flipped].map(message => crypto.sign(null, message, signer).toString("hex"));
-        const writer = new Worker("./writer.js");
-        writer.onerror = event => {
-          console.error(event.message);
-          process.exit(1);
-        };
-        writer.onmessage = async () => {
-          // Waits until a write is seen here. The turns keep the compiler from moving the read out of the loop.
-          for (const first = mapped[offset]; mapped[offset] === first; ) await new Promise(setImmediate);
-          let failures = 0;
-          // Only a round counts in which the writer has written, which is rare on one core.
-          for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
-            // Optimized, Atomics.load() is a store-exclusive loop on arm64, which the writer never lets end.
-            const before = mapped[offset];
-            if (!(${invariant})) failures++;
-            if (mapped[offset] !== before) raced++;
-          }
-          console.log(failures);
-          process.exit(0);
-        };
-      `,
-    });
-    expect(await bunRun(join(String(dir), "reader.js"))).toSpawn("0");
+  using dir = tempDir("read-once", {
+    "writer.js": `
+      const bytes = Bun.mmap("bytes");
+      postMessage("writing");
+      for (;;) Atomics.xor(bytes, ${offset}, 1);
+    `,
+    "reader.js": `
+      const crypto = require("node:crypto"), offset = ${offset};
+      const original = Buffer.alloc(${messageLength}, "abc"), flipped = Buffer.from(original);
+      flipped[offset] ^= 1;
+      const signer = crypto.createPrivateKey({ key: Buffer.alloc(32), format: "raw-private", asymmetricKeyType: "ed25519" });
+      require("node:fs").writeFileSync("bytes", original);
+      const bytes = Bun.mmap("bytes");
+      const validSignatures = [original, flipped].map(message => crypto.sign(null, message, signer).toString("hex"));
+      const writer = new Worker("./writer.js");
+      writer.onerror = event => {
+        console.error(event.message);
+        process.exit(1);
+      };
+      writer.onmessage = async () => {
+        // Waits until a write is seen here. The turns keep the compiler from moving the read out of the loop.
+        for (const first = bytes[offset]; bytes[offset] === first; ) await new Promise(setImmediate);
+        let failures = 0;
+        // Only a round counts in which the writer has written, which is rare on one core.
+        for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
+          // Optimized, Atomics.load() is a store-exclusive loop on arm64, which the writer never lets end.
+          const before = bytes[offset];
+          if (!validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))) failures++;
+          if (bytes[offset] !== before) raced++;
+        }
+        console.log(failures);
+        process.exit(0);
+      };
+    `,
   });
+  expect(await bunRun(join(String(dir), "reader.js"))).toSpawn("0");
 });
 
 it("callbacks receive objects of the caller's realm", async () => {
@@ -2754,17 +2732,13 @@ describe.concurrent("temporary copies of secrets", () => {
   // Buffers of more than 1000 bytes come from the allocator, which hands out what has just been freed.
   async function countCopiesInFreedMemory(call) {
     const script = `
-      const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
-      const zeros = new Uint8Array(16), ctr = { name: "AES-CTR", counter: zeros, length: 32 };
-      const pss = { name: "RSA-PSS", hash: "SHA-256" };
-      const aes = await subtle.importKey("raw", zeros, "AES-CTR", false, ["wrapKey", "unwrapKey"]);
+      const crypto = require("node:crypto"), { promisify } = require("node:util");
       const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
       // From the middle, since the allocator writes at the start of what it frees.
       const secret = key.export({ format: "der", type: "pkcs8" }), needle = secret.subarray(600, 632);
       // Only its UTF-8 has the needle, so what the collector frees of it does not count.
       const text = secret.map(byte => byte | 0x80).toString("latin1", 0, secret.length >> 1), textNeedle = Buffer.from(text.slice(300, 316));
-      const hkdf = await subtle.importKey("raw", zeros, "HKDF", false, ["deriveBits"]);
-      const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), retained = [], buffers = [];
+      const retained = [], buffers = [];
       for (let i = 0; i < 20; i++) {
         ${call};
         // The sizes of a copy, of one with a header, and of one in a buffer that has doubled to 2 KiB.
@@ -2790,15 +2764,8 @@ describe.concurrent("temporary copies of secrets", () => {
     `crypto.scryptSync(text, "", 16, { N: 2 })`,
     `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
     `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
-    `await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: secret, info: zeros }, hkdf, 128)`,
-    // The parameters have been copied when the key is refused.
-    `await subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: secret, info: zeros }, aes, 128).catch(() => {})`,
-    `await subtle.deriveBits({ name: "PBKDF2", hash: "SHA-1", salt: secret, iterations: 1 }, aes, 128).catch(() => {})`,
-    `await subtle.encrypt({ name: "AES-GCM", iv: zeros, additionalData: secret }, aes, zeros).catch(() => {})`,
     `retained.push(structuredClone(crypto.createSecretKey(secret)))`,
-    `retained.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
-    `retained.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
-    `await subtle.wrapKey("pkcs8", retained[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
+    `retained.push(crypto.KeyObject.from(crypto.createSecretKey(secret).toCryptoKey({ name: "HMAC", hash: "SHA-1" }, true, ["sign"])))`,
   ])("are zeroed before they are freed: %s", async call => {
     expect(await countCopiesInFreedMemory(call)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });

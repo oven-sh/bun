@@ -5,8 +5,8 @@
 use core::fmt::Display;
 
 use bun_alloc::AllocError;
-use bun_boringssl_sys::{ClearErrorOnReturn, OwnedBignum};
-use bun_core::{RacyBytes, SensitiveBytes, StringView, strings};
+use bun_boringssl_sys::{ClearErrorOnReturn, OwnedBignum, Secret};
+use bun_core::{RacyBytes, StringView, strings};
 use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::js_array_buffer::BufferBytesGuard;
 use bun_jsc::{JSArrayBufferView, JSString, JSStringView};
@@ -211,10 +211,10 @@ impl<'a> StringOrBufferSource<'a> {
         self,
         heap: &JsHeap<'a>,
         too_big_message: &str,
-    ) -> Result<'a, SensitiveBytes> {
+    ) -> Result<'a, Secret> {
         let copy = |bytes: RacyBytes<'_>| {
             check_size_int32(heap, bytes.len(), too_big_message)?;
-            Ok(SensitiveBytes::try_copy(bytes)?)
+            Ok(bytes.try_to_vec()?.into())
         };
         let text = match self.buffer_or_string() {
             BufferOrString::Buffer(buffer) => return buffer.with_racy_bytes(heap, copy),
@@ -316,7 +316,7 @@ pub(super) enum ByteSource<'h, 'a> {
     JsStringView(JSStringView<'a>),
     StringView(StringView<'a>),
     Slice(&'h [u8]),
-    Owned(SensitiveBytes),
+    Owned(Secret),
 }
 
 impl<'a> ByteSource<'_, 'a> {
@@ -374,15 +374,15 @@ impl<'a> ByteSource<'_, 'a> {
     /// Copies the bytes of a buffer, for consumers that read a byte twice.
     pub(super) fn copy_if_buffer(&mut self) -> core::result::Result<&[u8], AllocError> {
         if let Self::Buffer(buffer) = self {
-            *self = Self::Owned(SensitiveBytes::try_copy(buffer.as_racy_bytes())?);
+            *self = Self::Owned(buffer.as_racy_bytes().try_to_vec()?.into());
         }
         Ok(self.as_slice())
     }
 
-    pub(super) fn into_owned(self) -> core::result::Result<SensitiveBytes, AllocError> {
+    pub(super) fn into_owned(self) -> core::result::Result<Secret, AllocError> {
         match self {
             Self::Owned(bytes) => Ok(bytes),
-            _ => SensitiveBytes::try_copy(self.as_racy_bytes()),
+            _ => self.as_racy_bytes().try_to_vec().map(Secret::from),
         }
     }
 }

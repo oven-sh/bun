@@ -6,11 +6,11 @@ use core::mem::MaybeUninit;
 
 use bun_alloc::AllocError;
 use bun_base64::Alphabet;
-use bun_boringssl_sys::EVP_MAX_MD_SIZE;
+use bun_boringssl_sys::{EVP_MAX_MD_SIZE, Secret};
 use bun_core::fmt::bytes_to_hex_lower;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
-use bun_core::{EncodedSlice, SensitiveBytes, secure_zero_uninit};
+use bun_core::{EncodedSlice, secure_zero_uninit};
 use bun_crypto::base64;
 use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, Result};
@@ -155,49 +155,47 @@ pub(super) fn is_stored_as(text: EncodedSlice<'_>, encoding: Encoding) -> bool {
 pub(super) fn string_to_bytes(
     text: EncodedSlice<'_>,
     encoding: Encoding,
-) -> core::result::Result<SensitiveBytes, AllocError> {
+) -> core::result::Result<Secret, AllocError> {
     let mut bytes;
     match (encoding, text.code_units()) {
         (Encoding::Utf8, _) => return string_to_utf8(text),
         (Encoding::Base64, _) => return base64::decode_lenient(text, Alphabet::Standard),
         (Encoding::Base64url, _) => return base64::decode_lenient(text, Alphabet::UrlSafe),
         (Encoding::Hex, digits) => {
-            bytes = SensitiveBytes::try_zeroed(text.len / 2)?;
+            bytes = Secret::try_zeroed(text.len / 2).ok_or(AllocError)?;
             let len = match digits {
                 CodeUnits::U8(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
                 CodeUnits::U16(it) => strings::decode_hex_to_bytes_truncate(&mut bytes, it),
             };
-            bytes.truncate(len);
+            bytes = bytes.truncated(len);
         }
         (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U16(utf16)) => {
-            bytes = SensitiveBytes::try_zeroed(utf16.len())?;
+            bytes = Secret::try_zeroed(utf16.len()).ok_or(AllocError)?;
             strings::copy_u16_into_u8(&mut bytes, utf16);
         }
         (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U8(latin1)) => {
-            bytes = SensitiveBytes::try_zeroed(latin1.len() * size_of::<u16>())?;
+            bytes = Secret::try_zeroed(latin1.len() * size_of::<u16>()).ok_or(AllocError)?;
             write_u8::<{ Encoding::Utf16le as u8 }, false>(latin1, &mut bytes);
         }
         (Encoding::Latin1 | Encoding::Ascii | Encoding::Buffer, CodeUnits::U8(_))
         | (Encoding::Ucs2 | Encoding::Utf16le, CodeUnits::U16(_)) => {
-            return SensitiveBytes::try_copy(text.byte_slice());
+            return Secret::try_copy(text.byte_slice()).ok_or(AllocError);
         }
     }
     Ok(bytes)
 }
 
-pub(super) fn string_to_utf8(
-    text: EncodedSlice<'_>,
-) -> core::result::Result<SensitiveBytes, AllocError> {
+pub(super) fn string_to_utf8(text: EncodedSlice<'_>) -> core::result::Result<Secret, AllocError> {
     let mut utf8;
     match text.code_units() {
         CodeUnits::U16(utf16) => {
             let text = WithUtf8Len::utf16_with_replacement(utf16);
-            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
+            utf8 = Secret::try_with_capacity(text.utf8_len()).ok_or(AllocError)?;
             utf8.append_with(text.utf8_len(), |out| utf16_to_utf8(text, out));
         }
         CodeUnits::U8(latin1) => {
             let text = WithUtf8Len::latin1(latin1);
-            utf8 = SensitiveBytes::try_with_capacity(text.utf8_len())?;
+            utf8 = Secret::try_with_capacity(text.utf8_len()).ok_or(AllocError)?;
             utf8.append_with(text.utf8_len(), |out| {
                 simdutf::convert::latin1::to::utf8(text, out);
             });

@@ -5,8 +5,7 @@
 use core::fmt::Display;
 
 use bun_alloc::AllocError;
-use bun_boringssl_sys::{ClearErrorOnReturn, OwnedBignum, PrimeKind};
-use bun_core::SensitiveBytes;
+use bun_boringssl_sys::{ClearErrorOnReturn, OwnedBignum, PrimeKind, Secret};
 use bun_crypto::{CryptoErrorStore, prime};
 use bun_jsc::bindgen::{JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSBigInt, JSValue};
@@ -37,7 +36,7 @@ fn bignum_from_js<'a>(
         return Err(cx.out_of_range(name, &">= 0", value));
     }
     let len = big_int.digits().len() * size_of::<u64>();
-    let mut bytes = SensitiveBytes::try_with_capacity(len)?;
+    let mut bytes = Secret::try_with_capacity(len).ok_or(AllocError)?;
     bytes.append_with(len, |mut out| {
         big_int
             .digits()

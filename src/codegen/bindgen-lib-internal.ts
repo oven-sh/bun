@@ -3024,7 +3024,7 @@ export interface SignatureOptions extends SignatureColumns, EntryColumns {
   rejects?: boolean;
   /** A call with fewer arguments throws `ERR_MISSING_ARGS`. Defaults to 0: an argument that was not passed is `undefined`. */
   requiredArguments?: number;
-  /** The message of `requiredArguments` is WebCore's, and with `rejects` the promise stays pending in a context that has stopped. Defaults to the class's. */
+  /** The message of `requiredArguments` is WebCore's. Defaults to the class's. */
   webIDL?: boolean;
   /** The body is not called if the script has been asked to stop. See "checksTermination" in the docs. */
   checksTermination?: boolean;
@@ -3538,8 +3538,8 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   looksLikeData?: boolean;
   /** When `this` is not an instance: `"throwAsFunction"` throws what a function of the class does, and the others are as a function's. Defaults to the engine's `TypeError`. */
   invalidThis?: "throwAsFunction" | "throwAsNode" | "undefined" | "accept";
-  /** Without a setter: assigning does nothing in strict mode either. With `"lenientSetter"`, `Reflect.set()` returns `true`, as for `[LegacyLenientSetter]`. */
-  ignoresAssignment?: true | "lenientSetter";
+  /** Without a setter: assigning does nothing in strict mode either. */
+  ignoresAssignment?: true;
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3638,8 +3638,8 @@ export interface ClassOptions extends ClassTableColumns {
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
   immutablePrototype?: boolean;
-  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"accessorsOnly"`, every function goes. */
-  outlivesFeature?: boolean | "accessorsOnly";
+  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. */
+  outlivesFeature?: boolean;
   /** The class inherits from this one, which has `final: false`, as one WebIDL interface does from another. See "extends" in the docs. */
   extends?: ClassType;
   /** The struct is intrusively refcounted and the JS object holds one ref, so it can outlive the object. Every member takes `&self`. */
@@ -3857,7 +3857,6 @@ export class Getter {
   readonly throws: boolean;
   /** Has a setter written in Rust. */
   readonly hasSetter: boolean;
-  readonly hasLenientSetter: boolean;
   readonly writable: boolean;
   readonly internalField: string | undefined;
   readonly declaresInternalField: boolean;
@@ -3873,7 +3872,7 @@ export class Getter {
   readonly isPure: boolean;
   readonly looksLikeData: boolean;
   readonly invalidThis: GetterField["invalidThis"];
-  readonly ignoresAssignment: GetterField["ignoresAssignment"];
+  readonly ignoresAssignment: boolean;
   readonly columns: SignatureColumns & EntryColumns;
   readonly enumerable: boolean | undefined;
   constructor(name: string, options: GetterField, isStatic = false, sharedThis = false) {
@@ -3938,17 +3937,12 @@ export class Getter {
       this.invalidThis !== "undefined" || !(this.hasSetter || this.writable),
       `${name}: invalidThis: "undefined" is for a getter without a setter`,
     );
-    this.ignoresAssignment = options.ignoresAssignment;
-    this.hasLenientSetter = options.ignoresAssignment === "lenientSetter";
+    this.ignoresAssignment = !!options.ignoresAssignment;
     assert(
       !this.ignoresAssignment || !(this.hasSetter || this.writable),
       `${name}: ignoresAssignment is for a getter without a setter`,
     );
     assert(!(this.ignoresAssignment && this.looksLikeData), `${name}: ignoresAssignment is not with looksLikeData`);
-    assert(
-      !(isStatic && this.hasLenientSetter),
-      `${name}: ignoresAssignment: "lenientSetter" is not for a static getter`,
-    );
     if (this.hasSetter) refuseResultType(name, this.type);
     assert(!(isStatic && options.cache), `${name}: a static getter has no cache`);
     assert(
@@ -4078,7 +4072,7 @@ export class ClassType extends NamedType {
   readonly errorCodeIfCalled: string | undefined;
   readonly inheritsToStringTag: boolean;
   readonly immutablePrototype: boolean;
-  readonly outlivesFeature: boolean | "accessorsOnly";
+  readonly outlivesFeature: boolean;
   readonly refCounted: boolean;
   /** No member has `mutates`, so every member takes `&self`. */
   readonly sharedThis: boolean;

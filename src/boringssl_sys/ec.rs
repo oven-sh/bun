@@ -3,21 +3,15 @@
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr::{null, null_mut};
 
-use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
+use bun_core::{CStrRef, RacyBytes};
 
 use crate::asn1::unless_undef;
 use crate::bio::write_to_new_bio;
 use crate::pem::write_private_key;
 use crate::{
-    BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, output,
+    BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, Secret, output,
     pem_password_cb, transfer_ownership,
 };
-
-pub const NID_X9_62_id_ecPublicKey: c_int = 408;
-pub const NID_X9_62_prime256v1: c_int = 415;
-pub const NID_secp384r1: c_int = 715;
-pub const NID_secp521r1: c_int = 716;
-const EC_PKEY_NO_PUBKEY: c_uint = 0x002;
 
 bun_opaque::opaque_handle! {
     /// `struct ec_group_st`
@@ -97,17 +91,9 @@ unsafe extern "C" {
         m: Option<&BIGNUM>,
         ctx: *mut c_void,
     ) -> c_int;
-    fn EC_POINT_get_affine_coordinates(
-        group: &EC_GROUP,
-        point: &EC_POINT,
-        x: &BIGNUM,
-        y: &BIGNUM,
-        ctx: *mut c_void,
-    ) -> c_int;
 
     safe fn EC_KEY_new_by_curve_name(nid: c_int) -> Option<OwnedEcKey>;
     fn EC_KEY_free(key: *mut EC_KEY);
-    safe fn EC_KEY_dup(src: &EC_KEY) -> Option<OwnedEcKey>;
     fn EC_KEY_generate_key(key: &EC_KEY) -> c_int;
     safe fn EC_KEY_check_key(key: &EC_KEY) -> c_int;
     safe fn EC_KEY_get0_group(key: &EC_KEY) -> &EC_GROUP;
@@ -116,9 +102,6 @@ unsafe extern "C" {
     fn EC_KEY_set_private_key(key: &EC_KEY, private: &BIGNUM) -> c_int;
     fn EC_KEY_set_public_key(key: &EC_KEY, public: &EC_POINT) -> c_int;
     fn EC_KEY_set_public_key_affine_coordinates(key: &EC_KEY, x: &BIGNUM, y: &BIGNUM) -> c_int;
-    safe fn EC_KEY_get_enc_flags(key: &EC_KEY) -> c_uint;
-    fn EC_KEY_set_enc_flags(key: &EC_KEY, flags: c_uint);
-    fn EC_KEY_set_conv_form(key: &EC_KEY, form: PointConversionForm);
     fn ECDH_compute_key(
         out: *mut c_void,
         outlen: usize,
@@ -138,22 +121,6 @@ unsafe extern "C" {
         len: c_long,
     ) -> Option<OwnedEcdsaSig>;
     fn ECDSA_SIG_to_bytes(out: &mut *mut u8, out_len: &mut usize, sig: &ECDSA_SIG) -> c_int;
-    fn ECDSA_sign_p1363(
-        digest: *const u8,
-        digest_len: usize,
-        sig: *mut u8,
-        out_sig_len: &mut usize,
-        max_sig_len: usize,
-        key: &EC_KEY,
-    ) -> c_int;
-    fn ECDSA_verify_p1363(
-        digest: *const u8,
-        digest_len: usize,
-        sig: *const u8,
-        sig_len: usize,
-        key: &EC_KEY,
-    ) -> c_int;
-    safe fn ECDSA_size_p1363(key: &EC_KEY) -> usize;
     safe fn i2d_ECPrivateKey_bio(bio: &BIO, eckey: &EC_KEY) -> c_int;
     fn PEM_write_bio_ECPrivateKey(
         bio: &BIO,
@@ -215,14 +182,7 @@ impl EC_GROUP {
                 (*len != 0).into()
             })
         };
-        encoded.map(SensitiveBytes::into_vec_without_zeroing)
-    }
-
-    pub fn affine_coordinates(&self, point: &EC_POINT) -> Option<(OwnedBignum, OwnedBignum)> {
-        let (x, y) = (OwnedBignum::zero()?, OwnedBignum::zero()?);
-        // SAFETY: nothing else has the numbers.
-        let ok = unsafe { EC_POINT_get_affine_coordinates(self, point, &x, &y, null_mut()) };
-        (ok == 1).then_some((x, y))
+        encoded.map(Secret::into_vec_without_zeroing)
     }
 
     pub fn mul_generator(&self, n: &BIGNUM) -> Option<OwnedEcPoint> {
@@ -256,22 +216,9 @@ impl OwnedEcKey {
         // SAFETY: nothing borrows what it replaces, and it copies the number.
         unsafe { EC_KEY_set_private_key(self, scalar) == 1 }
     }
-
-    /// Forgets how the key was encoded when it was parsed: without the public key, or with a compressed one.
-    pub fn include_uncompressed_public_key(&mut self) {
-        // SAFETY: nothing else has the key.
-        unsafe {
-            EC_KEY_set_enc_flags(self, EC_KEY_get_enc_flags(self) & !EC_PKEY_NO_PUBKEY);
-            EC_KEY_set_conv_form(self, PointConversionForm::Uncompressed);
-        }
-    }
 }
 
 impl EC_KEY {
-    pub fn try_clone(&self) -> Option<OwnedEcKey> {
-        EC_KEY_dup(self)
-    }
-
     pub fn group(&self) -> &EC_GROUP {
         EC_KEY_get0_group(self)
     }
@@ -289,7 +236,7 @@ impl EC_KEY {
     }
 
     /// ECDH
-    pub fn compute_key(&self, peer: &EC_POINT) -> Option<SensitiveBytes> {
+    pub fn compute_key(&self, peer: &EC_POINT) -> Option<Secret> {
         // SAFETY: it writes at most `capacity` bytes.
         unsafe {
             output::alloc_and_fill(self.group().field_bytes(), |out, capacity| {
@@ -297,25 +244,6 @@ impl EC_KEY {
                 usize::try_from(written).ok().filter(|&len| len == capacity)
             })
         }
-    }
-
-    pub fn sign_p1363(&self, digest: &[u8]) -> Option<Vec<u8>> {
-        // SAFETY: each pointer is valid for the length next to it.
-        let signature = unsafe {
-            output::alloc_and_fill(ECDSA_size_p1363(self), |out, capacity| {
-                let mut len = 0;
-                let ok =
-                    ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, capacity, self);
-                (ok == 1).then_some(len)
-            })
-        };
-        signature.map(SensitiveBytes::into_vec_without_zeroing)
-    }
-
-    pub fn verify_p1363(&self, signature: &[u8], digest: &[u8]) -> bool {
-        let (sig, sig_len) = (signature.as_ptr(), signature.len());
-        // SAFETY: each pointer is valid for the length next to it.
-        unsafe { ECDSA_verify_p1363(digest.as_ptr(), digest.len(), sig, sig_len, self) == 1 }
     }
 
     pub fn to_sec1_der(&self) -> Option<BioBytes> {

@@ -1,5 +1,5 @@
 #![feature(adt_const_params, allocator_ext, ascii_char)]
-#![feature(core_io, core_io_borrowed_buf, try_with_capacity, vec_split_at_spare)]
+#![feature(core_io, core_io_borrowed_buf, vec_split_at_spare)]
 #![feature(thread_local)] // bare `__thread` slot for `thread_id::current()` cache
 #![allow(non_snake_case)]
 // bun_core is the T0 foundation crate that bun_threading, bun_sys, and

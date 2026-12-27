@@ -9,13 +9,12 @@ use bun_core::RacyBytes;
 
 use crate::{
     EVP_Digest, EVP_DigestFinal_ex, EVP_DigestUpdate, EVP_MAX_MD_SIZE, EVP_MD, EVP_MD_CTX,
-    EVP_MD_size, HMAC, HMAC_CTX, HMAC_Final, HMAC_Init_ex, HMAC_Update,
+    EVP_MD_size, HMAC_CTX, HMAC_Final, HMAC_Init_ex, HMAC_Update,
 };
 
 unsafe extern "C" {
     pub safe fn EVP_md5_sha1() -> &'static EVP_MD;
     safe fn EVP_DigestInit(ctx: &mut MaybeUninit<EVP_MD_CTX>, md: &'static EVP_MD) -> c_int;
-    safe fn EVP_MD_block_size(md: &EVP_MD) -> usize;
     fn EVP_MD_CTX_get0_md(ctx: *const EVP_MD_CTX) -> &'static EVP_MD;
     pub(crate) fn EVP_MD_CTX_cleanse(ctx: *mut EVP_MD_CTX);
     safe fn HMAC_CTX_new() -> Option<NonNull<HMAC_CTX>>;
@@ -31,7 +30,7 @@ pub struct DigestBytes {
 impl DigestBytes {
     /// SAFETY: `write` gets room for `EVP_MAX_MD_SIZE` bytes, and sets the length to what it has written.
     #[inline]
-    pub(crate) unsafe fn new_with(write: impl FnOnce(*mut u8, *mut c_uint)) -> Self {
+    unsafe fn new_with(write: impl FnOnce(*mut u8, *mut c_uint)) -> Self {
         let mut this = Self {
             bytes: [MaybeUninit::uninit(); _],
             len: 0,
@@ -70,26 +69,11 @@ impl EVP_MD {
     }
 
     #[inline]
-    pub fn block_size(&self) -> usize {
-        EVP_MD_block_size(self)
-    }
-
-    #[inline]
     pub fn digest(&self, data: RacyBytes<'_>) -> DigestBytes {
         // SAFETY: BoringSSL reads `data.len()` bytes, whatever they are.
         unsafe {
             DigestBytes::new_with(|out, len| {
                 EVP_Digest(data.as_ptr().cast(), data.len(), out, len, self, null_mut());
-            })
-        }
-    }
-
-    pub fn hmac(&self, key: &[u8], data: &[u8]) -> Option<DigestBytes> {
-        // SAFETY: each pointer is valid for the length next to it.
-        unsafe {
-            DigestBytes::try_new_with(|out, len| {
-                let (key, key_len) = (key.as_ptr().cast(), key.len());
-                !HMAC(self, key, key_len, data.as_ptr(), data.len(), out, len).is_null()
             })
         }
     }

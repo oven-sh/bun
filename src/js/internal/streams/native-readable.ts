@@ -14,7 +14,6 @@ const transferToNativeReadable: (stream: ReadableStream) => NativePtr | undefine
 const { addAbortSignal } = require("internal/streams/add-abort-signal");
 const { errorOrDestroy } = require("internal/streams/destroy");
 
-const kRefCount = Symbol("refCount");
 const kCloseState = Symbol("closeState");
 const kConstructed = Symbol("constructed");
 const kHighWaterMark = Symbol("highWaterMark");
@@ -33,7 +32,6 @@ interface NativeReadable extends $Node.Readable {
   $bunNativePtr: NativePtr | undefined;
   ref: typeof ref;
   unref: typeof unref;
-  [kRefCount]: number;
   [kCloseState]: [boolean];
   [kConstructed]: boolean;
   [kPendingRead]: boolean;
@@ -93,7 +91,6 @@ function fromNativeHandle(bunNativePtr: NativePtr | undefined, options, signal, 
   // Define the own property directly: an ordinary put would walk the prototype
   // chain, which user code can graft onto ReadableStream.prototype's accessors.
   $putByIdDirectPrivate(stream, "bunNativePtr", bunNativePtr);
-  stream[kRefCount] = 0;
   stream[kConstructed] = false;
   stream[kPendingRead] = false;
   stream[kHasResized] = !dynamicallyAdjustChunkSize();
@@ -287,20 +284,15 @@ function dropReadAhead(stream: NativeReadable) {
   state.length = 0;
 }
 
+// Not counted, as net.Socket's: the handle keeps the only state. https://github.com/nodejs/node/blob/v26.3.0/lib/net.js#L1621-L1645
 function ref(this: NativeReadable) {
-  const ptr = this.$bunNativePtr;
-  if (ptr === undefined) return;
-  if (this[kRefCount]++ === 0) {
-    ptr.updateRef(true);
-  }
+  this.$bunNativePtr?.updateRef(true);
+  return this;
 }
 
 function unref(this: NativeReadable) {
-  const ptr = this.$bunNativePtr;
-  if (ptr === undefined) return;
-  if (this[kRefCount]-- === 1) {
-    ptr.updateRef(false);
-  }
+  this.$bunNativePtr?.updateRef(false);
+  return this;
 }
 
 export default { constructNativeReadable, tryConstructNativeReadable };

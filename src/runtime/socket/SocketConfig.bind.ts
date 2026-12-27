@@ -24,7 +24,7 @@ export const SocketHandler = b.dictionary(
     alpnCallback: { type: b.any, rustName: "on_alpn_callback" },
     /** node:net only: `usePsk` turns it on. */
     pskCallback: { type: b.any, rustName: "on_psk_callback" },
-    /** node:net only: how a `$write` that answered "queued" ended. */
+    /** node:net and the inspector's framed socket only: how a `$write` that answered "queued" ended. */
     writeComplete: { type: b.any, rustName: "on_write_complete" },
     binaryType: SocketHandlerBinaryType.default("buffer"),
   },

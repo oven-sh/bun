@@ -31,6 +31,13 @@ const enum FramerState {
   WaitingForMessage,
 }
 
+interface UnsentDataHolder {
+  hasUnsentData: boolean;
+}
+
+// The inspected thread, before it exits, waits a bounded time while a transport holds bytes the kernel has not taken.
+let trackUnsentData: (transport: UnsentDataHolder, hasUnsentData: boolean) => void;
+
 let socketFramerMessageLengthBuffer: Buffer;
 class SocketFramer {
   state: FramerState = FramerState.WaitingForLength;
@@ -38,6 +45,7 @@ class SocketFramer {
   sizeBuffer: Buffer = Buffer.alloc(4);
   sizeBufferIndex: number = 0;
   bufferedData: Buffer = Buffer.alloc(0);
+  hasUnsentData: boolean = false;
 
   constructor(private onMessage: (message: string | string[]) => void) {
     if (!socketFramerMessageLengthBuffer) {
@@ -59,8 +67,14 @@ class SocketFramer {
     }
 
     socketFramerMessageLengthBuffer.writeUInt32BE(Buffer.byteLength(data), 0);
-    socket.$write(socketFramerMessageLengthBuffer);
-    socket.$write(data);
+    const wroteLength = socket.$write(socketFramerMessageLengthBuffer);
+    const wroteData = socket.$write(data);
+    // A negative errno says nothing about earlier queued bytes, so fall back to the earlier write's result; writeComplete or close releases the rest.
+    if (typeof wroteData === "boolean") {
+      trackUnsentData(this, !wroteData);
+    } else if (typeof wroteLength === "boolean") {
+      trackUnsentData(this, !wroteLength);
+    }
   }
 
   onData(socket: FramedSocket, data: Buffer): void {
@@ -139,7 +153,13 @@ export default function (
   urlIsServer: boolean,
   isNodeInspector: boolean,
   reportNodeInspectorServerStarted: (url: string, controlCallback?: (message: string) => void, error?: string) => void,
+  setTransportHasUnsentData: (hasUnsentData: boolean) => void,
 ): void {
+  trackUnsentData = (transport, hasUnsentData) => {
+    if (transport.hasUnsentData === hasUnsentData) return;
+    transport.hasUnsentData = hasUnsentData;
+    setTransportHasUnsentData(hasUnsentData);
+  };
   if (urlIsServer) {
     connectToUnixServer(executionContextId, url, createBackend, send, close);
     return;
@@ -450,14 +470,8 @@ class Debugger {
             }
             socket.data.framer.onData(socket, bytes);
           },
-          close: (socket: FramedSocket) => {
-            const socketData = socket.data;
-            if (socketData) {
-              const { backend, framer } = socketData;
-              backend.close();
-              framer.reset();
-            }
-          },
+          writeComplete: onFramedSocketWriteComplete,
+          close: onFramedSocketClose,
         },
       }) as Promise<FramedSocket>
     ).catch(err => {
@@ -569,7 +583,7 @@ class Debugger {
     }
   }
 
-  #open(connection: ConnectionOwner, writer: Writer): void {
+  #open(connection: ConnectionOwner, writer: FlushableWriter): void {
     const { data } = connection;
     const { refEventLoop } = data;
 
@@ -627,8 +641,11 @@ class Debugger {
 
   #close(connection: ConnectionOwner): void {
     const { data } = connection;
-    const { backend } = data;
+    const { backend, client } = data;
     backend?.close();
+    if (client) {
+      trackUnsentData(client, false);
+    }
   }
 
   #error(connection: ConnectionOwner, error: Error): void {
@@ -636,6 +653,23 @@ class Debugger {
     const { backend } = data;
     console.error(error);
     backend?.close();
+  }
+}
+
+// The socket calls this, not `drain`, once the bytes a `$write` that answered false kept are written or have failed.
+function onFramedSocketWriteComplete(socket: FramedSocket): void {
+  if (socket.data) {
+    trackUnsentData(socket.data.framer, false);
+  }
+}
+
+function onFramedSocketClose(socket: FramedSocket): void {
+  const socketData = socket.data;
+  if (socketData) {
+    const { backend, framer } = socketData;
+    backend.close();
+    framer.reset();
+    trackUnsentData(framer, false);
   }
 }
 
@@ -720,14 +754,9 @@ async function connectToUnixServer(
           socket.data.framer.onData(socket, bytes);
         },
 
-        close: (socket: FramedSocket) => {
-          const socketData = socket.data;
-          if (socketData) {
-            const { backend, framer } = socketData;
-            backend.close();
-            framer.reset();
-          }
-        },
+        writeComplete: onFramedSocketWriteComplete,
+
+        close: onFramedSocketClose,
       },
     }) as Promise<FramedSocket>
   ).catch(error => {
@@ -761,22 +790,28 @@ function nodeVersionInfo(): unknown {
   };
 }
 
-function webSocketWriter(ws: ServerWebSocket<unknown>): Writer {
+function webSocketWriter(ws: ServerWebSocket<unknown>): FlushableWriter {
   return {
     write: message => !!ws.sendText(message),
+    isFlushed: () => ws.getBufferedAmount() === 0,
     close: () => ws.close(),
   };
 }
 
-function bufferedWriter(writer: Writer): Writer {
+function bufferedWriter(writer: FlushableWriter): BufferedWriter {
   let draining = false;
   let pendingMessages: string[] = [];
+  let checkScheduled = false;
 
-  return {
+  const client: BufferedWriter = {
+    hasUnsentData: false,
     write: message => {
+      // Set first: a reply made on the debugger thread has no count in C++, and getBufferedAmount() misses the uWS cork buffer.
+      trackUnsentData(client, true);
       if (draining || !writer.write(message)) {
         pendingMessages.push(message);
       }
+      scheduleFlushedCheck();
       return true;
     },
     drain: () => {
@@ -791,6 +826,7 @@ function bufferedWriter(writer: Writer): Writer {
         pendingMessages.length = 0;
       } finally {
         draining = false;
+        scheduleFlushedCheck();
       }
     },
     close: () => {
@@ -798,6 +834,23 @@ function bufferedWriter(writer: Writer): Writer {
       pendingMessages.length = 0;
     },
   };
+
+  // Not a microtask: inside an inbound `message`, microtasks run before uWS uncorks the socket.
+  function scheduleFlushedCheck() {
+    if (checkScheduled) return;
+    checkScheduled = true;
+    setImmediate(releaseIfFlushed);
+  }
+
+  // While bytes remain, uWS calls `drain` again each time some leave.
+  function releaseIfFlushed() {
+    checkScheduled = false;
+    if (pendingMessages.length === 0 && writer.isFlushed()) {
+      trackUnsentData(client, false);
+    }
+  }
+
+  return client;
 }
 
 const defaultHostname = "localhost";
@@ -937,7 +990,7 @@ type ConnectionOwner = {
 
 type Connection = {
   refEventLoop: boolean;
-  client?: Writer;
+  client?: BufferedWriter;
   backend?: Backend;
   // Present for node:inspector connections, which speak the V8 protocol.
   adapter?: InspectorCDPAdapter;
@@ -948,3 +1001,9 @@ type Writer = {
   drain?: () => void;
   close: () => void;
 };
+
+type FlushableWriter = Writer & {
+  isFlushed: () => boolean;
+};
+
+type BufferedWriter = Writer & UnsentDataHolder;

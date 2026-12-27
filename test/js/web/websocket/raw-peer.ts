@@ -155,6 +155,8 @@ export class RawSocket {
   frames: Frame[] = [];
   /** Socket events in order: `"end"`, `"error ECONNRESET"`, `"close"`. */
   socketEvents: string[] = [];
+  /** When set, receives each frame in place of `frames`, which `nextFrame()` and the methods built on it read. */
+  onFrame?: (frame: Frame) => void;
   /** Resolves when the other side sends FIN or the connection closes. */
   ended: Promise<void>;
   /** Resolves when the connection closes. */
@@ -201,8 +203,10 @@ export class RawSocket {
     this.#chunks.push(chunk);
     this.#size += chunk.length;
     if (this.#size < this.#bytesNeeded) return;
-    let buffer = this.#chunks.length === 1 ? chunk : Buffer.concat(this.#chunks);
+    let buffer: Buffer;
     for (;;) {
+      // Read from the committed state each turn: an `onFrame` that re-enters `push()` has consumed frames meanwhile.
+      buffer = this.#chunks.length === 1 ? this.#chunks[0] : Buffer.concat(this.#chunks);
       this.#bytesNeeded = 2;
       if (buffer.length < 2) break;
       let length = buffer[1] & 127;
@@ -220,17 +224,20 @@ export class RawSocket {
       if (masked) offset += 4;
       this.#bytesNeeded = offset + length;
       if (buffer.length < this.#bytesNeeded) break;
-      this.frames.push(
-        new Frame(
-          (buffer[0] & 0x80) !== 0,
-          (buffer[0] >> 4) & 7,
-          buffer[0] & 15,
-          masked === this.mask,
-          Buffer.from(buffer.subarray(offset, offset + length)),
-          masked ? Buffer.from(buffer.subarray(offset - 4, offset)) : undefined,
-        ),
+      const frame = new Frame(
+        (buffer[0] & 0x80) !== 0,
+        (buffer[0] >> 4) & 7,
+        buffer[0] & 15,
+        masked === this.mask,
+        Buffer.from(buffer.subarray(offset, offset + length)),
+        masked ? Buffer.from(buffer.subarray(offset - 4, offset)) : undefined,
       );
       buffer = buffer.subarray(offset + length);
+      this.#chunks = buffer.length ? [buffer] : [];
+      this.#size = buffer.length;
+      this.#bytesNeeded = 2;
+      if (this.onFrame) this.onFrame(frame);
+      else this.frames.push(frame);
     }
     this.#chunks = buffer.length ? [buffer] : [];
     this.#size = buffer.length;

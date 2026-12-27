@@ -6,8 +6,12 @@ const BUILTINS = [];
 const forwarded = function callee(...args) {
   "use factory";
   "use rare";
-  return new.target ? engine("construct", new.target, callee, ...args) : callInEngine(callee, this, args);
+  return new.target ? newInEngine(new.target, callee, args) : callInEngine(callee, this, args);
 };
+function newInEngine(target, F, args) {
+  const made = target === F ? newFromCopies(F, args) : undefined;
+  return made === undefined ? engine("construct", target, F, ...args) : made;
+}
 const forwardedMethod = function callee(...args) {
   "use rare";
   return callInEngine(callee, this, args);
@@ -40,7 +44,7 @@ function newHandle(id, isFunction) {
         "use rare";
         // By its own name, it would be taken for a static function.
         const callee = $any(self);
-        if (new.target) return engine("construct", new.target, callee, ...args);
+        if (new.target) return newInEngine(new.target, callee, args);
         const given = n => (n < args.length ? $at(args, n) : undefined);
         const result = accessAtOnce(callee, this, given(0), given(1), given(2));
         if (result === result) return result < Infinity ? result : undefined;
@@ -636,7 +640,7 @@ function serveObject(request, o, values) {
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:
-      return copyExposed(o, numberOnly(name));
+      return __mentions.messages && name === Copy.SERIALIZED ? sendPlanned(o) : copyExposed(o, numberOnly(name));
     case Op.KIND:
       return kindOf(o);
     case Op.CONTENTS:

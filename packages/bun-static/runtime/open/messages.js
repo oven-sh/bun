@@ -16,6 +16,8 @@ function partsToPost(x, leaves) {
   if (typeof x !== "object" || !x || $is(x, "indexed") || !isOrdinaryData(x)) return;
   // It may have been marked as uncloneable.
   if ($hasOwn(x, "$$anchor")) return;
+  // The engine's code may have changed its copy just now.
+  if ($hasOwn(x, "$$time") && exposedIds.has(x)) return ($push(leaves, x), [CopyStep.LEAF]);
   if ($hasOwn(x, "$$time")) return [CopyStep.DATE, +timeOf(x)];
   // node:worker_threads calls their methods.
   if (isMap(x) ? $prototypeOf(x) !== Map.prototype : isSet(x) && $prototypeOf(x) !== Set.prototype) return;
@@ -54,8 +56,14 @@ function areInert(x, depth) {
   }
   return true;
 }
+/** Once the engine has run other code, it asks for the copy itself when it gets to the serializer. */
+let asksForCopies = false;
+function sendPlanned(o) {
+  const leaves = listOnly($any([]));
+  return awaitWithCopy("takePlanned", leaves, [o]) !== leaves && Copy.SERIALIZED;
+}
 function postCopy(operands) {
-  if (operands.length < 3 || operands.length > 4 || !isStaticObject(operands[2])) return operands;
+  if (asksForCopies || operands.length < 3 || operands.length > 4 || !isStaticObject(operands[2])) return operands;
   const [f, self, message, options] = operands;
   const serializes = $is(f, "host")
     ? $c_host_serializes(f.$$id | 0)
@@ -64,6 +72,7 @@ function postCopy(operands) {
   const hasList = $is(options, "array");
   const values = listOnly($any([f, self, hasList ? undefined : options]));
   const result = awaitWithCopy("post", values, hasList ? [message, options] : [message]);
+  if (result === f) asksForCopies = true;
   return result === f || result === values ? operands : result;
 }
 function startWorker(operands) {

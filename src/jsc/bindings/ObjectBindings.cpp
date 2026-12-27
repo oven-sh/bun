@@ -90,7 +90,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStaticTierRunning, (JSGlobalObject*, CallFr
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionLikenessOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (callFrame->argument(1).isTrue())
+        return Bun__StaticTier__wholeOf(JSValue::encode(callFrame->argument(0)), true);
     return JSValue::encode(likenessOf(globalObject, callFrame->argument(0)));
+}
+
+extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__wholeOfStaticTierWrapper(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue wrapper)
+{
+    return Bun__StaticTier__wholeOf(wrapper, false);
 }
 
 // Returns empty for exception, returns deleted if not found.

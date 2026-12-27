@@ -198,6 +198,11 @@ const SPELLINGS = {
   tracedTimers: /\bnode\.async_hooks\b/,
   indices: /\bindices\b/,
   rawJSON: /\brawJSON\b/,
+  converters: (text: ProgramText) => !text.hasSystem && text.has(/\bnew (Response|Request|Blob|Headers)\b/),
+  newResponse: /\bnew Response\b/,
+  newRequest: /\bnew Request\b/,
+  newBlob: /\bnew Blob\b/,
+  newHeaders: /\bnew Headers\b/,
   lastMatch:
     /RegExp(\.(\$|last|left|right|input)|\[)|\.\$[1-9]\b|"\$1"\]|\b(lastParen|(left|right)Context)\b|\} = RegExp\b/,
   defining: /definePropert|__define[GS]etter__/,

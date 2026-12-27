@@ -598,6 +598,13 @@ pub(super) fn serialize<'a>(
         transferred,
         attachments,
     } = request;
+    // Only the root may give way to a deep copy: a part could share an object with another.
+    let value = if value.to_js().is_static_tier_wrapper() {
+        let whole = crate::cpp::Bun__wholeOfStaticTierWrapper(cx.global(), value.to_js())?;
+        JsLocal::new(&cx.heap, whole)
+    } else {
+        value
+    };
     let kept = &super::Scratch::get().serializer;
     let mut scratch = kept.take()?;
     let mut writer = Writer::new(&mut scratch.allocation);

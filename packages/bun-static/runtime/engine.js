@@ -993,6 +993,22 @@ function bridge(roots, units, open) {
     const data = !whole ? collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
     return ((lastTurn = binding.turns()), data || o);
   }
+  /** What "wholeOf" has found for the search for buffers. It holds until static code runs. */
+  let searched;
+  /** See BunStaticTierLikeness.h. */
+  function wholeOf(o, isForSearch) {
+    const found = searched?.root === o && searched.turn === binding.turns() ? searched : copyToSerialize(o);
+    searched = isForSearch ? found : undefined;
+    return !found.copy ? o : isForSearch && !found.hasViews ? undefined : found.copy;
+  }
+  function copyToSerialize(root) {
+    if (binding.turns() !== lastTurn) epoch++;
+    const hasPlans = open?.postsMessages;
+    // Only a plan leaves out what has been marked.
+    const mayBePlain = root !== environment && (hasPlans || !markAsUncloneable);
+    const whole = mayBePlain ? copyAtOnce(root, hasPlans ? Copy.SERIALIZED : Copy.SMALL_TREE) : undefined;
+    return { root, turn: (lastTurn = binding.turns()), copy: whole?.[0], hasViews: hasPlans && whole?.[1] };
+  }
   function collectionOfData(o) {
     const kind = typeof o === "object" && (handlerOf(o).shell?.kind ?? request(Op.KIND, o));
     const C = kind === "Map" ? Map : kind === "Set" && Set;
@@ -1285,16 +1301,8 @@ function bridge(roots, units, open) {
   }
   const { __lookupGetter__ } = Object.prototype;
   const isInert = o => !isProxy(o) && !isStatic(o);
-  const dataAt = (o, key) => (__lookupGetter__.call(o, key) ? undefined : o[key]);
-  const isLeaf = x => x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean";
   const listedNames = Object.keys;
-  /** Not with a date or a BigInt, whose toJSON only the program knows. */
-  function isFlat(o) {
-    if (typeof o !== "object" || !o) return isLeaf(o);
-    if (!isInert(o) || Object.getPrototypeOf(o) !== Object.prototype || "toJSON" in o) return false;
-    for (const key in o) if (!isLeaf(dataAt(o, key))) return false;
-    return true;
-  }
+  const { isRawJSON } = JSON;
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
   [console.table, tableOf, Bun.deepMatch, ...TESTS, ...firstMovers].forEach(addInspector);
   if (open) SPECIAL.add(Function.prototype.bind);
@@ -2524,6 +2532,22 @@ function bridge(roots, units, open) {
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
       return made;
     },
+    /** See host.js. The copies have no prototypes, so no code can come by them. */
+    newFromCopies(F, ...items) {
+      // That would make a list of any headers. No option is taken from there.
+      if (Symbol.iterator in Object.prototype) return;
+      let at = 0;
+      function next() {
+        const size = items[at++];
+        if (size === undefined) return items[at++];
+        const copy = size < 0 ? Object.setPrototypeOf([], null) : { __proto__: null };
+        for (let n = 0; n < ~size; n++) copy[n] = items[at++];
+        for (let n = 0; n < size; n++) copy[items[at++]] = next();
+        return copy;
+      }
+      const first = next();
+      return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
+    },
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {
       const copies = binding.followPlan(leaves);
@@ -2548,6 +2572,9 @@ function bridge(roots, units, open) {
     delete: (o, key) => delete o[key],
     instanceof: (o, C) => o instanceof C,
     isAnyArrayBuffer,
+    textOfData: (o, ancestor, gap, indent) => binding.textOfData(o, ancestor, gap, indent) ?? OPERATIONS.rawText(o),
+    textOfElements: binding.textOfData,
+    rawText: o => isRawJSON(o) && o.rawJSON,
     unbox: o => (isBoxedPrimitive(o) && !isSymbolObject(o) ? o.valueOf() : o),
     error: (name, message, frames) =>
       withFrames(
@@ -2579,6 +2606,7 @@ function bridge(roots, units, open) {
       return keys;
     },
     take: (...pair) => void taken.push(pair),
+    takePlanned: (...leaves) => void taken.push([binding.followPlan(leaves, true)[0], leaves.some(ArrayBuffer.isView)]),
     detach: buffer => (isDetached(buffer) || transfer.call(buffer, 0), isDetached(buffer)),
     wasmMemory: address => binding.wasmMemory(address),
     enterWith: (storage, store) => storage.enterWith(store),
@@ -3214,17 +3242,6 @@ function bridge(roots, units, open) {
       /** Static options would need a wrapper, and a request for each of them. */
       newResponse: (body, statusText, headers, method) =>
         OPERATIONS.new(Response, body, { __proto__: null, statusText, headers, method }),
-      /** Undefined unless all items are flat, like the rows of a query. So nothing of the program runs. */
-      textOfRows(list, from = 0, to) {
-        if (!isInert(list) || "toJSON" in list || to > list.length) return;
-        // To ask for the getter of each would make a string of its index.
-        const isPlain = binding.hasPlainElements(list);
-        for (let n = from; n < (to ?? list.length); n++) if (!isFlat(isPlain ? list[n] : dataAt(list, n))) return;
-        if (!to) return stringify(list);
-        const portion = [];
-        for (let n = from; n < to; n++) portion.push(list[n]);
-        return stringify(portion).slice(1, -1);
-      },
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
@@ -3617,8 +3634,8 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
-    likenessOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    ["toJSON", "toISOString", "valueOf", Symbol.toPrimitive].map(key => Date.prototype[key]), SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

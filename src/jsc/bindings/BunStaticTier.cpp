@@ -53,6 +53,7 @@
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSNativeStdFunction.h>
+#include <JavaScriptCore/JSONObject.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSetInlines.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
@@ -65,6 +66,7 @@
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/MicrotaskQueueInlines.h>
 #include <JavaScriptCore/NumberPrototype.h>
+#include <JavaScriptCore/ObjectPrototype.h>
 #include <JavaScriptCore/PreventCollectionScope.h>
 #include <JavaScriptCore/Protect.h>
 #include <JavaScriptCore/StrongInlines.h>
@@ -238,6 +240,7 @@ static struct {
 // Only the thread that has the bridge has this.
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
+static JSC::JSValue (*wholeOf)(JSC::JSObject*, bool);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 static bool (*isNamespace)(JSC::JSObject*);
@@ -617,6 +620,12 @@ extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject* 
     JSC::JSValue copy = JSC::call(globalObject, method, handler, JSC::ArgList(), "not a wrapper"_s);
     RETURN_IF_EXCEPTION(scope, nullptr);
     return JSC::asObject(copy);
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__wholeOf(JSC::EncodedJSValue value, bool isForSearch)
+{
+    JSC::JSObject* object = JSC::JSValue::decode(value).getObject();
+    return object && Bun__StaticTier__isWrapper(value) ? JSC::JSValue::encode(wholeOf(object, isForSearch)) : value;
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
@@ -1141,6 +1150,7 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__optionOf(JSC::JSObject*, JSC::En
 extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObject*, JSC::JSObject*, const JSC::PropertyName&) { return 0; }
 extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject*, JSC::JSObject* object) { return object; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
+extern "C" JSC::EncodedJSValue Bun__StaticTier__wholeOf(JSC::EncodedJSValue value, bool) { return value; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
 extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject*) { return false; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }

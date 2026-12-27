@@ -756,7 +756,8 @@ const ON_HOST = {
     return showTo(callee, this, ...args);
   },
   new: function callee(...args) {
-    return engine("new", callee, ...args);
+    const made = newFromCopies(callee, args);
+    return made === undefined ? engine("new", callee, ...args) : made;
   },
   length() {
     "use shared";
@@ -1149,8 +1150,10 @@ const literalSender = (narrow, isShown) => (root, how) => {
   "use shared";
   "use reserve";
   const [items, sizes] = [[root], []];
-  const isWhole = how === Copy.PRINTED || how === Copy.TREE;
-  const addresses = how === Copy.TREE ? new Set() : undefined;
+  const isTree = how === Copy.TREE || how === Copy.SMALL_TREE;
+  const isWhole = how === Copy.PRINTED || isTree;
+  const addresses = isTree ? new Set() : undefined;
+  const room = how === Copy.SMALL_TREE ? COPIED_ELEMENTS : isWhole ? 2 ** 23 : 2 ** 28;
   for (let n = 0, widest = 0; n < items.length; n++) {
     const [x, from] = [$at(items, n), items.length];
     if (n && (!isWhole || !$is(x, "object") || (!$is(x, "host") && $hasOwn(x, "$$time")))) {
@@ -1161,10 +1164,9 @@ const literalSender = (narrow, isShown) => (root, how) => {
     if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o))) return false;
     const length = how === Copy.PRINTED && $is(o, "array") && !$isSparse(o) ? o.length : 0;
     const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : isWhole ? 2 ** 28 : COPIED_ELEMENTS;
-    if (!pushMembers(o, items, (isWhole ? 2 ** 23 : 2 ** 28) - from, most, how < 0 ? -how & 0x7fffffff : 0))
-      return false;
+    if (!pushMembers(o, items, room - from, most, how < 0 ? -how & 0x7fffffff : 0)) return false;
     widest = $max(widest, $max(length, items.length - from));
-    if (items.length > 256 + (widest < 64 ? 4 : how === Copy.TREE ? 4096 : 32) * widest) return false;
+    if (items.length > 256 + (widest < 64 ? 4 : isTree ? 4096 : 32) * widest) return false;
     if (addresses && addresses.size === addresses.add($c_address_of(o)).size) return false;
     $push(sizes, length > most ? -length : items.length - from);
   }
@@ -1220,6 +1222,56 @@ const orMembers = copy => (o, how) =>
   copy(o, how) ? how : how === Copy.PRINTED && copy(o, Copy.SHALLOW) && Copy.SHALLOW;
 const copyExposed = orMembers(literalSender(onlyWrapped(true), false));
 const copyShown = orMembers(literalSender(onlyWrapped(true), true));
+const plainArgument = onlyWrapped(true);
+/** The most keys or elements of one argument. Each takes some of the engine's stack. */
+const MAX_COPIED_MEMBERS = 256;
+/** What an argument may be besides a primitive. The `headers` of an INIT may be a RECORD. */
+const Argument = { BODY: 0, PARTS: 1, RECORD: 2, INIT: 3, PRIMITIVE: 4 };
+/**
+ * These constructors convert their records and lists, and keep none of them. If all that is in those converts without running code,
+ * nothing can tell them from copies. Returns undefined unless it has made the object.
+ */
+function newFromCopies(F, args) {
+  if (!__mentions.converters) return;
+  const first =
+    (__mentions.newResponse && F === Response) || (__mentions.newRequest && F === Request)
+      ? Argument.BODY
+      : __mentions.newBlob && F === Blob
+        ? Argument.PARTS
+        : __mentions.newHeaders && F === Headers
+          ? Argument.RECORD
+          : -1;
+  if (first < 0 || args.length > 2 || !$is(first === Argument.BODY ? args[1] : args[0], "object")) return;
+  const items = [];
+  if (pushArgument(items, args[0], first) && (args.length < 2 || pushArgument(items, args[1], Argument.INIT)))
+    return engine("newFromCopies", F, ...items);
+}
+const isInertPart = x => $is(x, "typed") || (!$is(x, "object") && typeof x !== "symbol");
+/** Appends undefined and a leaf, the complement of a length and the elements, or a count and the keys with their values. */
+function pushArgument(items, x, kind) {
+  "use shared";
+  if (!$is(x, "object") || kind === Argument.BODY) return ($push(items, undefined), $push(items, x), isInertPart(x));
+  const o = kind === Argument.PRIMITIVE ? undefined : plainArgument(x);
+  if (!o || kindOf(o) !== (kind === Argument.PARTS ? "Array" : "Object") || !isBareLiteral(o)) return false;
+  const members = [];
+  if (!pushMembers(o, members, MAX_COPIED_MEMBERS, 2 ** 28, 0)) return false;
+  if (kind === Argument.PARTS) {
+    $push(items, ~members.length);
+    for (let n = 0; n < members.length; n++)
+      if (isInertPart($at(members, n))) $push(items, $at(members, n));
+      else return false;
+    return true;
+  }
+  if (kind === Argument.RECORD && Symbol.iterator in o) return false;
+  $push(items, members.length >> 1);
+  for (let n = 0; n < members.length; n += 2) {
+    const key = $at(members, n);
+    if (typeof key !== "string") return false;
+    const inner = kind === Argument.INIT && key === "headers" ? Argument.RECORD : Argument.PRIMITIVE;
+    if (($push(items, key), !pushArgument(items, $at(members, n + 1), inner))) return false;
+  }
+  return true;
+}
 const CUSTOM_INSPECT = Symbol.for("nodejs.util.inspect.custom");
 const definesIterators = !__open && __spells(/\bSymbol\.iterator\b/);
 const overridesIteration = definesIterators && __spells(/\bextends (Map|Set)\b/);

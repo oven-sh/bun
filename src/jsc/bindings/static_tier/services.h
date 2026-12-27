@@ -336,3 +336,4 @@ static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
 #include "stepping.h"
 #include "messages.h"
 #include "peeking.h"
+#include "plain.h"

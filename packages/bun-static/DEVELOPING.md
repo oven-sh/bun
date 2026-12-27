@@ -38,13 +38,15 @@ These add a test to a path that such programs take, and are not meant to change 
 The tier's `Bun.serve` (`src/runtime/server/static_tier`) calls some of Bun's server while there is no VM: `StaticRoute`, `write_head` of `FileRoute` and `DirectoryRoute`, `range_request` and `DevErrorPage`. So those must not come to need one, and `jsc_hooks::parse_date` tests for it. `uws_exchange_loop` gives uWS the tier's loop during a call.
 `exchange.rs`, `file.rs` and `serve.js` have to follow changes to `RequestContext`, `FileResponseStream` and `ServerConfig`.
 
+The constructors of `Response`, `Request`, `Headers` and `Blob` may get copies of static records and lists, which have no prototypes (`newFromCopies` in `runtime/host.js`). So they must not come to keep or change those.
+
 The slow paths of the allocator test whether a static program wants to know first (`src/malloc/gate.rs`).
 
 Node-API also tells the tier when an addon wraps or tags an object, adds a finalizer to it or holds it weakly. That does nothing in other programs.
 
 The queue of immediates may have entries that stand for those of static code (`QueuedImmediate::STATIC`), so running or cancelling any immediate tests for that.
 
-`util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object of a static program, so `native-functions.builtins.ts` tells AOT what it does.
+`util.inspect` and the search for buffers call `jsFunctionLikenessOf` for that, the latter for every object of a static program, so `native-functions.builtins.ts` tells AOT what it does. The search and the serializer first ask for a copy of their whole root (`Bun__StaticTier__wholeOf`).
 
 ## Build
 

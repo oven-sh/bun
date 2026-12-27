@@ -43,8 +43,11 @@ const Gift = {
   DEEP: 8,
   STARTED: 9,
 };
-/** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
-const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
+/**
+ * What Op.COPY is to send: the members, all that a printer looks at, all of data that has no object twice, or all that the serializer looks at.
+ * A small tree has no more values than one portion of an array. It answers with what it has sent.
+ */
+const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3, SERIALIZED: 4, SMALL_TREE: 5 };
 /** A shallow copy of an array has at most so many elements. A negated index in place of a Copy asks for the next ones. */
 const COPIED_ELEMENTS = 2 ** 20;
 /** What the engine says to the static program. */

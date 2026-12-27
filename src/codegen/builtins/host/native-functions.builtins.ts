@@ -227,7 +227,7 @@ export default b.declarations(
   // It answers its operand, but for a wrapper of the static tier, which it copies by the code behind that proxy. Only native code without a row makes one.
   b.static(cpp("ObjectBindings.cpp", "jsFunctionLikenessOf"), {
     ...operandCodeOnly,
-    args: { value: b.any.optional },
+    args: { value: b.any.optional, isWhole: b.bool.optional },
     returns: b.anyMadeOf("Object", "Array"),
     runsUnseenCode: false,
     uses: { value: [b.returned, ...b.ownPropertyTraps] },

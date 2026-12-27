@@ -13,7 +13,7 @@ enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
 static constexpr ASCIILiteral WORDS[] = { "return"_s, "throw"_s, "inherit"_s, "list"_s, "get"_s, "set"_s, "call"_s, "watch"_s, "advance"_s, "usual object"_s, "object"_s, "error"_s, "usual array"_s, "array"_s, "function"_s, "method"_s, "shared"_s, "buffer"_s, "view"_s, "promise"_s, "proxy"_s };
 // The arguments of `connect`.
-enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, Count };
+enum class Part { Serve, Answer, Copy, Builtin, Symbol, SymbolKey, BigInt, Target, Owe, Follow, Likeness, Whole, Reader, Option, IsOrdinary, IsNamespace, Reclaim, GiveBack, Update, ExpectRealms, Identify, ExpectChanges, FollowModule, PollSettings, Request, TellChange, TellDisposal, Traps, Copies, Times, Adapted, Special, Inherited, Walkers, DateMethods, Serializers, Replacements, Adopt, NativeHooks, Refuse, Reject, Count };
 // What a wrapper is taken to keep alive.
 constexpr u64 WRAPPER_BYTES = 1024;
 // In case it is far more, the engine also collects when the static heap has doubled and grown by this.
@@ -1292,6 +1292,9 @@ INLINE B is_too_long(JSValue x) {
 }
 static void put_gift(JSValue);
 static B is_tree(JSValue);
+static JSValue text_of_data(JSObject*, JSValue ancestor, JSValue gap, const String& indent), text_of_elements(JSObject*, JSValue ancestor, JSValue gap, const String& indent, u32 from, u32 to);
+// Otherwise the program may have an object of its own for it.
+INLINE B crosses_as_handle(JSObject* o) { return !static_id(o).isNumber() && BRIDGE.hosts.id_of(o) >= 0 && !may_be_unnamed(o); }
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
@@ -1529,6 +1532,12 @@ BINDING(connect) {
     RETURN_IF_EXCEPTION(scope, {});
     return likeness;
   };
+  wholeOf = [](JSObject* o, bool is_for_search) -> JSValue {
+    auto scope = DECLARE_THROW_SCOPE(o->vm());
+    JSValue whole = call_part(PART(Whole), { o, JSC::jsBoolean(is_for_search) });
+    RETURN_IF_EXCEPTION(scope, {});
+    return whole;
+  };
   readerOf = [](JSObject* o, u32 epoch) -> JSValue {
     auto scope = DECLARE_THROW_SCOPE(o->vm());
     JSValue reader = call_part(PART(Reader), { o, JSC::jsNumber(epoch) });
@@ -1615,8 +1624,8 @@ BINDING(request) {
 }
 // Takes the result and the bytes. A handle of it holds about as much, which no look at the object itself would tell.
 BINDING(noteDeserialized) { return BRIDGE.deserialized = { ARGUMENT(0).getObject(), ARGUMENT(1).isObject() ? bytes_behind(JSC::asObject(ARGUMENT(1))) : 0 }, ARGUMENT(0); }
-// See messages.h.
-BINDING(followPlan) { return BRIDGE.runs_code ? JSC::jsUndefined() : follow_plan(JSC::asObject(ARGUMENT(0))); }
+// See messages.h. Takes the leaves, and whether the copy goes straight to the serializer. Otherwise code may have come between the two.
+BINDING(followPlan) { return BRIDGE.runs_code && !ARGUMENT(1).isTrue() ? JSC::jsUndefined() : follow_plan(JSC::asObject(ARGUMENT(0))); }
 // Whoever queues a tick sets this field to 1.
 constexpr i32 MARKED_TICK = 2;
 BINDING(markTick) {
@@ -1762,7 +1771,6 @@ BINDING(packKeys) {
   RETURN_IF_EXCEPTION(scope, {});
   return keys;
 }
-BINDING(hasPlainElements) { return JSC::jsBoolean(JSC::isJSArray(ARGUMENT(0)) && !JSC::asObject(ARGUMENT(0))->anyObjectInChainMayInterceptIndexedAccesses()); }
 BINDING(idOf) { return ARGUMENT(0).isObject() ? static_id(JSC::asObject(ARGUMENT(0))) : JSC::jsUndefined(); }
 BINDING(handlerOf) { return (ARGUMENT(0).isObject() ? handler_of(JSC::asObject(ARGUMENT(0))) : nullptr) ?: JSC::jsUndefined(); }
 BINDING(newWrapper) { return new_wrapper(JSC::asObject(ARGUMENT(0)), ARGUMENT(1).asNumber()); }
@@ -1855,6 +1863,14 @@ BINDING(release) {
   JSObject* o = ARGUMENT(0).getObject();
   if (Wrapper* entry = o && handler_of(o) ? entry_if_new(o) : nullptr) take_for_collected(*entry);
   return JSC::jsUndefined();
+}
+// Takes an object, an ancestor, the gap, the indent and maybe a range of its elements. See plain.h.
+BINDING(textOfData) {
+  auto scope = DECLARE_THROW_SCOPE(realm->vm());
+  String indent = ARGUMENT(3).toWTFString(realm);
+  RETURN_IF_EXCEPTION(scope, {});
+  JSObject* o = JSC::asObject(ARGUMENT(0));
+  RELEASE_AND_RETURN(scope, ARGUMENT(4).isNumber() ? text_of_elements(o, ARGUMENT(1), ARGUMENT(2), indent, ARGUMENT(4).asNumber(), ARGUMENT(5).asNumber()) : text_of_data(o, ARGUMENT(1), ARGUMENT(2), indent));
 }
 // Changes whenever static code has run.
 BINDING(turns) { return JSC::jsNumber(BRIDGE.turns); }
@@ -2112,7 +2128,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
-  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(hasPlainElements) X(packKeys)
+  X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(addedKeys) X(release) X(releaseBytes)

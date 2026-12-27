@@ -144,6 +144,26 @@ static void clear_target(u32 code) {
   else target_lists[OF_REFERENCES].remove(code >> 2), showings.cleared++;
 }
 
+static B has_had_symbol_target;
+// The marker does not see symbols. One is in use while it is in a list, and only "drop_symbol_entries" takes it out. Takes the code and the target.
+INLINE void each_symbol_target(auto visit) {
+  if (!has_had_symbol_target) return;
+  for (u32 n : { OF_REFERENCES, OF_REGISTRIES })
+    for (u32 at = 0; at < target_lists[n].all.length; at++)
+      if (Target t = target_lists[n].all.items[at]; is_new_symbol(t.object)) visit(code_of_place(n, at, false), t);
+}
+static void note_symbol_targets(SymbolSet& is_used) { each_symbol_target([&](u32, Target t) { is_used[symbol_number(t.object)] = true; }); }
+// Returns whether there are others.
+static B note_shown_symbols(SymbolSet& is_used) {
+  B has_others = false;
+  if (has_shown_targets) follow_turns_of_engine();
+  each_symbol_target([&](u32, Target t) {
+    if (t.holder && (showings.is_current(t.stamp) || (showings.orphans && showings.orphans->contains(t.object.word)))) is_used[symbol_number(t.object)] = showings.has_kept = true;
+    else has_others = true;
+  });
+  return has_others;
+}
+
 // For one collection.
 struct ShownTargets {
   Marker& m;
@@ -169,7 +189,7 @@ struct ShownTargets {
     V recent[61] = {};
     each([&](V holder, V target) {
       if (!m.is_dead(holder) || m.is_dead(target) || std::exchange(recent[(u32)target % std::size(recent)], target) == target) return;
-      if (target - HEAP < UPPER_END - HEAP) (orphans = orphans ?: new HashSet<u32>)->add(word_for(target));
+      if (target - HEAP < UPPER_END - HEAP || is_new_symbol(target)) (orphans = orphans ?: new HashSet<u32>)->add(word_for(target));
     });
     if (orphans && !m.is_young()) orphans->removeIf([&](u32 word) { return m.is_dead(address_for(word)) || (m.pin(address_for(word)), false); });
   }
@@ -192,6 +212,7 @@ OUTLINE void sweep_targets(Marker& m) {
 OUTLINE void forward_targets(Marker& m, const WTF::ScopedLambda<Address(Address)>& forwarded) {
   for (auto& list : target_lists) list.each(m, [&](u32, Target& t) { t.holder = forwarded(t.holder), t.object = forwarded(t.object); });
 }
+INLINE B can_be_target(V v) { return is_object(v) || is_tagged(v, SYMBOL_TAG, SYMBOL_TAG); }
 // Under stress, at the end of each collection.
 static void verify_targets(Marker& m) {
   for (auto& [all, young, first_free] : target_lists) {
@@ -201,7 +222,7 @@ static void verify_targets(Marker& m) {
     for (u32 at = 0; at < all.length; at++) {
       Target t = all.items[at];
       for (Address p : { t.holder, t.object })
-        if (p && (m.is_dead(p) || !is_object(p) || (p >= HEAP && start_of_cell(p) != p))) report_misuse("a list of targets has a free cell", R_P(p));
+        if (p && (m.is_dead(p) || !can_be_target(p) || (p >= HEAP && start_of_cell(p) != p))) report_misuse("a list of targets has a free cell", R_P(p));
       if (free += t.is_free(); t.is_young() && !is_listed[at]) report_misuse("a young target is not listed", R_P(t.object));
     }
     for (u32 next = first_free; next && free-- >= 0; next = all.items[next - 1].stamp ^ (next + 1)) RELEASE_ASSERT(next <= all.length && all.items[next - 1].is_free());
@@ -282,14 +303,19 @@ static i64 dyn_take_gone_target(void) {
 
 // For runtime/system/references.js
 
+// It may collect.
+INLINE void admit_target(V object) {
+  RELEASE_ASSERT(!is_framed(object) && can_be_target(object));
+  if (UNLIKELY(!is_object(object))) has_had_symbol_target = true, symbol_weaken(V_P(object));
+}
 // The compiler has no model for these two, so it takes their objects for escaped, and gives them no owner. They return the place.
 static V part_refer_weakly(V holder, V object) {
-  RELEASE_ASSERT(!is_framed(holder) && !is_framed(object) && is_object(object));
+  RELEASE_ASSERT(!is_framed(holder));
   u32 stamp = 0;
-  return note_showing(stamp), i64_V(target_lists[OF_REFERENCES].add({ (R)holder, (R)object, stamp }));
+  return admit_target(object), note_showing(stamp), i64_V(target_lists[OF_REFERENCES].add({ (R)holder, (R)object, stamp }));
 }
 static V part_register_target(V object, V label) {
-  RELEASE_ASSERT(!is_framed(object) && is_object(object));
+  admit_target(object);
   return minds_looks = true, i64_V(target_lists[OF_REGISTRIES].add({ 0, (R)object, (u32)V_i64(label) % Target::LABELS }));
 }
 static V part_show_target(V holder, V at) { return dyn_show_target(V_P(holder), V_i64(at)); }

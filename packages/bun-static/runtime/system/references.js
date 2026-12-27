@@ -2,13 +2,6 @@
 
 const { queueMicrotask, setTimeout } = globalThis;
 const isWeakKey = x => $isObject(x) || (typeof x === "symbol" && Symbol.keyFor(x) === undefined);
-/** The collector does not see symbols. So the target is an object that lives as long as the symbol does. */
-let shadows;
-function shadowOf(symbol) {
-  let shadow = (shadows ??= new WeakMap()).get(symbol);
-  if (!$isObject(shadow)) shadows.set(symbol, (shadow = { symbol }));
-  return shadow;
-}
 
 /** The entries of so many registries keep their callbacks and values. Later registries do that themselves, and may die. */
 const LASTING_REGISTRIES = 256;
@@ -163,24 +156,20 @@ $prelude.hooks.beforeCollection = () => ($sys.endShowings(), (limit = 0), entrie
 /** Only a joint collection takes an object of the engine. */
 let hasShownHost = false;
 class WeakRef {
-  /** The place of an object, or the complement of that of a symbol. */
   #at = 0;
   constructor(target) {
     if (!isWeakKey(target))
       throw new TypeError("First argument to WeakRef should be an object or a non-registered symbol");
     beforeShowing(false);
-    this.#at =
-      typeof target === "symbol" ? ~$sys.referWeakly(this, shadowOf(target)) : $sys.referWeakly(this, target) | 0;
+    this.#at = $sys.referWeakly(this, target) | 0;
   }
   deref() {
     beforeShowing(hasShownHost);
-    const at = this.#at;
-    const target = at < 0 ? $sys.showTarget(this, ~at)?.symbol : $sys.showTarget(this, at);
+    const target = $sys.showTarget(this, this.#at);
     return ((hasShownHost = $prelude.isHost(target)), target);
   }
   static {
-    $prelude.hooks.weakTargetOf = o =>
-      #at in o && [o.#at < 0 ? $sys.peekAtTarget(o, ~o.#at)?.symbol : $sys.peekAtTarget(o, o.#at)];
+    $prelude.hooks.weakTargetOf = o => #at in o && [$sys.peekAtTarget(o, o.#at)];
   }
 }
 class FinalizationRegistry {
@@ -206,7 +195,6 @@ class FinalizationRegistry {
     const cleanup = this.#cleanup;
     if (++newEntries >= 32) noteGrowth();
     if (dueCallbacks()) schedule();
-    if (typeof target === "symbol") target = shadowOf(target);
     const label = (this.#label ??= labels.length > LASTING_REGISTRIES ? 0 : labels.length);
     if (label === labels.length) labels[label] = { cleanup: undefined, count: 0 };
     if (label && !token) (add(target, label, held), (labels[label].cleanup = cleanup));

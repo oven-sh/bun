@@ -93,11 +93,12 @@ RARE void drop_symbol_entries(void) {
   if (the_bridge) for (Address own : BRIDGE.own_symbols.values()) if (is_new_symbol(own)) search.is_used[symbol_number(own)] = true;
   auto is_used = [&](Waiting w) -> B { return search.is_used[symbol_number(w.key)]; };
   auto is_searched = [](Address cell) { return is_marked_cell(cell) && !symbol_search->is_aside(cell); };
+  B has_targets = note_shown_symbols(search.is_used);
   symbol_search = &search;
   // Each round follows some more steps from a value to a key. The last takes all values for alive.
   for (u32 rounds = 6; rounds--;) {
     search.entries.shrink(0), collect(AMID_OBJECT | FULLY);
-    if (search.entries.isEmpty()) break;
+    if (search.entries.isEmpty() && !has_targets) break;
     if (!rounds) search.aside.clear();
     WTF::Vector<std::pair<P, u32>> blanked;
     blanked.reserveInitialCapacity(search.entries.size());
@@ -109,9 +110,11 @@ RARE void drop_symbol_entries(void) {
     for (Waiting w : search.entries) if (blank(w.keys, w.at); rounds) blank(w.values ?: w.keys, w.at + !w.values);
     note_used_symbols(search.is_used, (P)__builtin_frame_address(0), is_searched);
     for (auto [word, was] : blanked) UNTYPED(u32, word) = was;
-    if (std::ranges::all_of(search.entries, is_used)) break;
+    // Their values have not been searched, and may lead to a target.
+    if (!has_targets && std::ranges::all_of(search.entries, is_used)) break;
     if (rounds && std::ranges::any_of(search.entries, is_used)) continue;
     for (rounds = 0; Waiting w : search.entries) if (!is_used(w)) clear_entry(w);
+    each_symbol_target([&](u32 code, Target t) { if (!search.is_used[symbol_number(t.object)]) clear_target(code); });
     // Such a target could bring back a symbol without its entries.
     auto& targets = target_lists[OF_REFERENCES].all;
     for (u32 at = 0; at < targets.length; at++) if (search.is_aside(targets.items[at].object)) clear_target(code_of_place(OF_REFERENCES, at, false));

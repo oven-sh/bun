@@ -49,6 +49,21 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
     }
   }, 600_000);
 
+  test.skipIf(without !== "inference")(
+    "with symbols as targets",
+    async () => {
+      using directory = tempDir("bun-static-joint", {});
+      const $ = new Bun.$.Shell().cwd(String(directory)).env(bunEnv);
+      const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/weak-symbols.mjs")];
+      await $`${bunExe()} ${cli} ${source} -o main --without ${without}`.quiet();
+      for (const seed of [1, 2, 3, 4]) {
+        const { made, called } = await $`./main ${seed} 100000`.json();
+        expect(called).toBeGreaterThan(made / 2);
+      }
+    },
+    600_000,
+  );
+
   test("rings through pending promises", async () => {
     using directory = tempDir("bun-static-joint", {});
     async function run(cmd: string[], env = {}) {

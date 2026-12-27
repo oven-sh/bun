@@ -121,7 +121,7 @@ static void suspect_pairs(u64 least) {
   if (u64 pairs = the_bridge ? BRIDGE.symbols.size() : 0; pairs && pairs > 2 * BRIDGE.lasting_symbols + least)
     BRIDGE.may_have_lost_symbols = 4 * (pages_in_use() * PAGE + 256 * pairs) > engine_size();
 }
-static void drop_symbol_entries(void);
+static void drop_symbol_entries(void), note_symbol_targets(SymbolSet&);
 RARE void find_unused_symbols(B has_much_text = false, u32 reason = FULLY) {
   B has_weak_symbols = weakened_symbols >= MIN_WEAKENED;
   if (has_weak_symbols) drop_symbol_entries(), weakened_symbols = 0, has_much_text = false, reason = FULLY;
@@ -129,6 +129,7 @@ RARE void find_unused_symbols(B has_much_text = false, u32 reason = FULLY) {
   if (!has_much_text) collect(AMID_OBJECT | reason);
   if (has_weak_symbols) weak_symbols_due = UINT64_MAX, lower_weak_symbols_due();
   SymbolSet is_used = no_symbols();
+  note_symbol_targets(is_used);
   if (!note_used_symbols(is_used, (P)__builtin_frame_address(0), collections != earlier ? is_marked_cell : nullptr, has_much_text)) return;
   if (the_bridge) unpair_symbols(is_used);
   if (has_weak_symbols) suspect_pairs(4 * MIN_WEAKENED);
@@ -241,8 +242,8 @@ static P symbol_behind(P example, i64 distance) {
   P symbol = NEW_SYMBOLS + offset;
   return (offset < symbol_bytes || is_far_symbol(offset / 16)) && HEADER(symbol) == HEADER(example) && (UNTYPED(u32, symbol + 4) || UNTYPED(u64, symbol + 8)) ? symbol : 0;
 }
-// It is about to be the key of a weak entry, whose value may be large.
-static P symbol_weaken(P symbol) {
+// It is about to be a target, or the key of a weak entry, whose value may be large.
+OUTLINE P symbol_weaken(P symbol) {
   __builtin_unwind_init();
   static u64 latest = -1;
   if (u64 n = symbol_number(P_V(symbol)); is_new_symbol(P_V(symbol)) && std::exchange(latest, n) != n) weakened_symbols++, new_ties++;

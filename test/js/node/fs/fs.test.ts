@@ -11071,7 +11071,35 @@ it.concurrent.each([
   `readFile("file", { encoding: "utf8", buffer }, done)`,
 ])("a large result does not outlive the next one: %s", async call => {
   const size = 4 * 1024 * 1024;
-  using dir = tempDir("fs-large-result", { file: Buffer.alloc(size, "a") });
+  using dir = tempDir("fs-large-result", {
+    "file": Buffer.alloc(size, "a"),
+    // Smaller reads tell one early result that stays (4 MB) from the previous result of each read (3 MB).
+    "explain.js": `
+      const fs = require("fs");
+      const { generateHeapSnapshotForDebugging } = require("bun:jsc");
+      module.exports = survivors => {
+        console.error("survivors " + survivors);
+        fs.truncateSync("file", 3 << 20);
+        const heapMB = [];
+        fs.${call};
+        function done(error) {
+          if (error) throw error;
+          heapMB.push((process.memoryUsage().heapUsed - buffer.length) >> 20);
+          if (heapMB.length < 16) return fs.${call};
+          console.error("then MB " + heapMB);
+          const snapshot = generateHeapSnapshotForDebugging();
+          const rows = (flat, n) => Array.from({ length: flat.length / n }, (_, i) => flat.slice(i * n, i * n + n));
+          const nodes = rows(snapshot.nodes, 7);
+          const name = id => snapshot.nodeClassNames[nodes.find(node => node[0] === id)[2]];
+          for (const [id, size, , , , address] of nodes.filter(node => node[1] > 1 << 20)) {
+            const edges = rows(snapshot.edges, 4).filter(edge => edge[1] === id).map(edge => name(edge[0]));
+            const roots = rows(snapshot.roots, 3).filter(root => root[0] === id).map(root => snapshot.labels[root[1]]);
+            console.error(name(id), size >> 20, "MB", address, "edges [" + edges + "] roots [" + roots + "]");
+          }
+        }
+      };
+    `,
+  });
   const script = `
     const fs = require("fs");
     globalThis.buffer = Buffer.alloc(${size});
@@ -11081,7 +11109,12 @@ it.concurrent.each([
       if (error) throw error;
       survivors.push(Math.floor((process.memoryUsage().heapUsed - buffer.length) / ${size}));
       if (survivors.length < 24) read();
-      else console.log(survivors.sort()[12]);
+      else report();
+    }
+    function report() {
+      const median = survivors.toSorted()[12];
+      console.log(median);
+      if (median !== 1) require("./explain.js")(survivors);
     }
     read();
   `;

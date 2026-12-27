@@ -87,6 +87,7 @@ async function start(cwd: string, ...args: string[]) {
         await request(count);
       }
     },
+    mappingsOfCode: () => report("maps").match(/ r-xp .*\/main$/gm)!.length,
     async end() {
       const [mappings, faults] = [report("maps").split("/main\n").length, +report("stat").split(" ")[11]];
       proc.kill();
@@ -134,6 +135,23 @@ describe.if(hasTier && !isASAN && isOnDisk && hasSmallPages && !!Bun.which("cc")
     },
     120_000,
   );
+
+  test("code is only read by page if it keeps being evicted", async () => {
+    using directory = tempDir("bun-static-ration", FILES);
+    const cwd = `${directory}`;
+    await build(cwd, ["--without", "inference"]);
+    await using server = await start(cwd);
+    await server.request(250);
+    const whole = server.mappingsOfCode();
+    for (let n = 0; n < 6; n++) {
+      await server.starve(1, 50);
+      // What this tests is a break of more than END_OF_SPELL.
+      await Bun.sleep(1500);
+      expect(server.mappingsOfCode()).toBe(whole);
+    }
+    await server.starve(20, 50);
+    expect(server.mappingsOfCode()).toBeGreaterThan(whole + 200);
+  }, 120_000);
 
   test("not for a file that the program has mapped", async () => {
     using directory = tempDir("bun-static-ration", {

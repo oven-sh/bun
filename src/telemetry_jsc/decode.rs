@@ -1,11 +1,15 @@
 //! An OTLP request as JS objects.
 
 use bun_jsc::bindgen::JsScope;
-use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
+use bun_jsc::{ErrorCode, JSGlobalObject, JSValue, JsResult, bun_string_jsc};
 use bun_telemetry_cold::decode::{self, AnyValue, KeyValue, Repeated, Scope, Span, TraceRequest};
 
 #[allow(clippy::needless_pass_by_value, reason = "the schema asks for a copy")]
 pub(crate) fn decode(cx: &mut JsScope<'_>, request: Vec<u8>) -> JsResult<JSValue> {
+    if !TraceRequest::new(&request).is_well_formed() {
+        let message = format_args!("The request is no protobuf ExportTraceServiceRequest");
+        return Err((cx.global().err(ErrorCode::INVALID_ARG_VALUE, message)).throw());
+    }
     decode_to_js(cx.global(), &request)
 }
 
@@ -28,7 +32,10 @@ fn any_value_to_js(global: &JSGlobalObject, v: AnyValue<'_>) -> JsResult<JSValue
         AnyValue::Empty => JSValue::UNDEFINED,
         AnyValue::String(s) => str_js(global, s)?,
         AnyValue::Bool(b) => JSValue::from(b),
-        AnyValue::Int(i) => JSValue::js_number(i as f64),
+        AnyValue::Int(i) if i.unsigned_abs() <= bun_jsc::MAX_SAFE_INTEGER as u64 => {
+            JSValue::js_number(i as f64)
+        }
+        AnyValue::Int(i) => JSValue::from_int64_no_truncate(global, i)?,
         AnyValue::Double(d) => JSValue::js_number(JSValue::purify_nan(d)),
         AnyValue::Bytes(b) => bun_jsc::JSUint8Array::from_bytes_copy(global, b)?,
         AnyValue::Array(items) => {
@@ -212,7 +219,7 @@ fn span_to_js(
         (&k.dropped_links_count, span.dropped_links_count),
     ] {
         if count != 0 {
-            o.put(global, key, JSValue::js_number_from_int32(count as i32));
+            o.put(global, key, JSValue::js_number(count.into()));
         }
     }
     o.put(global, &k.scope, scope);

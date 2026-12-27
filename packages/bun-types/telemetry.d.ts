@@ -252,7 +252,11 @@ declare module "bun" {
       kind: SpanKind;
       startTime: number;
       endTime: number;
-      attributes: Record<string, string | number | boolean | Array<string | number | boolean | undefined>>;
+      /** An integer beyond `Number.MAX_SAFE_INTEGER` is a `bigint`. */
+      attributes: Record<
+        string,
+        string | number | bigint | boolean | Array<string | number | bigint | boolean | undefined>
+      >;
       events: { name: string; time: number; attributes: ExportedSpan["attributes"] }[];
       links: {
         traceId: string;
@@ -540,7 +544,11 @@ declare module "bun" {
 
     stats(): otel.Stats;
 
-    /** Decode an OTLP protobuf `ExportTraceServiceRequest`. */
+    /**
+     * Decode an OTLP protobuf `ExportTraceServiceRequest`.
+     *
+     * @throws `ERR_INVALID_ARG_VALUE` if `request` does not parse, as when it is cut short, compressed or JSON.
+     */
     decode(request: Uint8Array | ArrayBuffer): otel.ExportedSpan[];
 
     /** `SpanKind` numbering from `@opentelemetry/api`. */

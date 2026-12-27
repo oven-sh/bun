@@ -1680,6 +1680,87 @@ describe("encoding", () => {
     }
   });
 
+  test("an integer that is no safe number comes back as a bigint", async () => {
+    let bytes: Uint8Array | undefined;
+    let exported: any[] = [];
+    Bun.otel.start({
+      exporters: [{ exportProtobuf: (b: Uint8Array) => (bytes = b) }, { export: (b: any[]) => (exported = b) }],
+      instrumentations: [],
+    });
+    const safe = BigInt(Number.MAX_SAFE_INTEGER);
+    const given = [safe, -safe, safe + 1n, -safe - 1n, 1234567890123456789n, 2n ** 63n - 1n, -(2n ** 63n)];
+    const expected = [Number(safe), -Number(safe), ...given.slice(2)];
+    Bun.otel
+      .tracer("d")
+      .startSpan("int64", { attributes: { ...(given as {}), list: given as any } })
+      .end();
+    await Bun.otel.forceFlush();
+    for (const [span] of [exported, Bun.otel.decode(bytes!)])
+      expect(span.attributes).toEqual({ ...expected, list: expected });
+  });
+
+  describe("Bun.otel.decode of what is no request", () => {
+    const len = (n: number, ...body: number[]) => [(n << 3) | 2, body.length, ...body];
+    const inSpan = (...body: number[]) => len(1, ...len(2, ...len(2, ...body)));
+    const inValue = (...body: number[]) => inSpan(...len(9, ...len(2, ...body)));
+    const cut = [(1 << 3) | 2, 9];
+    const whole = inSpan(...len(5, 0x61));
+    test.each<[string, number[]]>([
+      ["gzip", [...Bun.gzipSync(new Uint8Array(whole))]],
+      ["JSON", [...Buffer.from('{"resourceSpans":[]}')]],
+      ["a cut request", whole.slice(0, -1)],
+      ["damage behind a span", [...whole, ...cut]],
+      ["zeros", [0, 0]],
+      ["a number in place of a message", [1 << 3, 1]],
+      ["ResourceSpans", len(1, ...cut)],
+      ["Resource", len(1, ...len(1, ...cut))],
+      ["an attribute of a Resource", len(1, ...len(1, ...len(1, ...cut)))],
+      ["ScopeSpans", len(1, ...len(2, ...cut))],
+      ["InstrumentationScope", len(1, ...len(2, ...len(1, ...cut)))],
+      ["an attribute of an InstrumentationScope", len(1, ...len(2, ...len(1, ...len(3, ...cut))))],
+      ["Span", inSpan(...cut)],
+      ["KeyValue", inSpan(...len(9, ...cut))],
+      ["AnyValue", inValue(...cut)],
+      ["ArrayValue", inValue(...len(5, ...cut))],
+      ["an element of an ArrayValue", inValue(...len(5, ...len(1, ...cut)))],
+      ["KeyValueList", inValue(...len(6, ...cut))],
+      ["an entry of a KeyValueList", inValue(...len(6, ...len(1, ...cut)))],
+      ["Event", inSpan(...len(11, ...cut))],
+      ["an attribute of an Event", inSpan(...len(11, ...len(3, ...cut)))],
+      ["Link", inSpan(...len(13, ...cut))],
+      ["an attribute of a Link", inSpan(...len(13, ...len(4, ...cut)))],
+      ["Status", inSpan(...len(15, ...cut))],
+    ])("throws: %s", (_, bytes) => {
+      expect(() => Bun.otel.decode(new Uint8Array(bytes))).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
+      );
+    });
+
+    test("an empty request, unknown fields and bytes that look like damage are fine", () => {
+      expect(Bun.otel.decode(new Uint8Array())).toEqual([]);
+      const [span] = Bun.otel.decode(
+        new Uint8Array([
+          ...len(14, ...cut),
+          ...inSpan(
+            ...len(5, 0x61),
+            ...len(9, ...len(1, 0x6b), ...len(2, ...len(7, ...cut))),
+            10 << 3,
+            255,
+            255,
+            255,
+            255,
+            15,
+          ),
+        ]),
+      );
+      expect([span.name, span.attributes, span.droppedAttributesCount]).toEqual([
+        "a",
+        { k: new Uint8Array(cut) as any },
+        2 ** 32 - 1,
+      ]);
+    });
+  });
+
   test("Bun.otel.decode caps attribute nesting instead of recursing without bound", () => {
     // Hand-rolled protobuf: one span whose attribute "k" is an array nested `levels` deep.
     const varint = (n: number) => {

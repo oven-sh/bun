@@ -113,6 +113,10 @@ impl<'a> TraceRequest<'a> {
     pub fn resource_spans(&self) -> Repeated<'a, ResourceSpans<'a>> {
         Repeated::new(self.body, f::RESOURCE_SPANS)
     }
+    /// The views end a message where it is damaged.
+    pub fn is_well_formed(&self) -> bool {
+        Kind::Request.is_well_formed(self.body, 0)
+    }
     /// Every span in the request with its enclosing resource and scope.
     #[cfg(test)]
     fn for_each_span(&self, mut each: impl FnMut(&ResourceSpans<'a>, &ScopeSpans<'a>, &Span<'a>)) {
@@ -121,6 +125,68 @@ impl<'a> TraceRequest<'a> {
                 for span in ss.spans() {
                     each(&rs, &ss, &span);
                 }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Request,
+    ResourceSpans,
+    Resource,
+    ScopeSpans,
+    Scope,
+    Span,
+    Event,
+    Link,
+    Status,
+    KeyValue,
+    AnyValue,
+    Array,
+    KvList,
+}
+
+impl Kind {
+    fn message_in(self, field: u32) -> Option<Kind> {
+        Some(match (self, field) {
+            (Kind::Request, f::RESOURCE_SPANS) => Kind::ResourceSpans,
+            (Kind::ResourceSpans, f::RS_RESOURCE) => Kind::Resource,
+            (Kind::ResourceSpans, f::RS_SCOPE_SPANS) => Kind::ScopeSpans,
+            (Kind::ScopeSpans, f::SS_SCOPE) => Kind::Scope,
+            (Kind::ScopeSpans, f::SS_SPANS) => Kind::Span,
+            (Kind::Span, f::EVENTS) => Kind::Event,
+            (Kind::Span, f::LINKS) => Kind::Link,
+            (Kind::Span, f::STATUS) => Kind::Status,
+            (Kind::Resource, f::RES_ATTRIBUTES)
+            | (Kind::Scope, f::SCOPE_ATTRIBUTES)
+            | (Kind::Span, f::ATTRIBUTES)
+            | (Kind::Event, f::EV_ATTRIBUTES)
+            | (Kind::Link, f::LINK_ATTRIBUTES)
+            | (Kind::KvList, f::KVLIST_VALUES) => Kind::KeyValue,
+            (Kind::KeyValue, f::KV_VALUE) | (Kind::Array, f::ARR_VALUES) => Kind::AnyValue,
+            (Kind::AnyValue, f::AV_ARRAY) => Kind::Array,
+            (Kind::AnyValue, f::AV_KVLIST) => Kind::KvList,
+            _ => return None,
+        })
+    }
+
+    fn is_well_formed(self, body: &[u8], depth: u8) -> bool {
+        let depth = depth + u8::from(matches!(self, Kind::Array | Kind::KvList));
+        if depth > MAX_VALUE_DEPTH {
+            return true;
+        }
+        let mut reader = Reader::new(body);
+        loop {
+            let (field, value) = match reader.next() {
+                Ok(None) => return true,
+                Ok(Some((0, _))) | Err(_) => return false,
+                Ok(Some(next)) => next,
+            };
+            match (self.message_in(field), value) {
+                (None, _) => {}
+                (Some(kind), Value::Len(body)) if kind.is_well_formed(body, depth) => {}
+                (Some(_), _) => return false,
             }
         }
     }

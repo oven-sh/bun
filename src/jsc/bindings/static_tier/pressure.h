@@ -131,7 +131,7 @@ RARE void collect_engine_too(void) {
 // After the collection.
 RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
-  rest_tracing(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
+  rest_tracing(), purge_common_room(), Bun__StaticCodec__freeSpare(), mi_on_thread_idle();
   auto level = give_back(0);
   least_own = i64_min(least_own, level.own);
   is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_check(level.left);

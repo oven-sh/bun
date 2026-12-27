@@ -113,7 +113,7 @@ struct Bridge {
   // Parsers pass the same few long strings over and over. The latest is first.
   struct { P string { nullptr }; String text; } long_strings[4];
   // The second is about what the latest literal takes.
-  u64 shared_text_bytes { 0 }, copied_bytes { 0 };
+  u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   HashMap<u64, JSC::Symbol*> symbols;
   HashMap<JSC::Symbol*, i32> symbol_ids;
   HashMap<JSC::Symbol*, String> unsent_symbols;
@@ -167,7 +167,7 @@ struct Bridge {
   // See `host_stops_loop`.
   u64 late_turns { 0 };
   // See `program_has_room`.
-  u64 wanted_room { 0 };
+  u64 wanted_room { 0 }, asked_room { 0 };
   // See `guarded_reaction`.
   JSC::NativeExecutable* reactor { nullptr };
   // See stepping.h.
@@ -245,8 +245,20 @@ RARE P str_of_spent(String&& given) {
 INLINE P take_text(String& text) { return UNLIKELY(text.length() > HUGE_TEXT) ? str_of_spent(WTF::move(text)) : str_of(text); }
 INLINE B copies_form_entry(void) { return LIKELY(BRIDGE.form_entries <= BRIDGE.most_form_entries) || sure_page_limit() > state.used_pages + 2 * LOWER_PAGES; }
 RARE P twin_of(const String&);
+// See common_text.h.
+static B crosses_in_common(P);
+static String common_text(P);
+static P string_in_common(StringView);
+static void release_common(P owner);
+RARE void purge_common_room(void);
+static u64 pages_of_program(void);
+RARE void flatten_in_common(JSC::JSRopeString*);
+// A string with the same memory, or null.
+INLINE P str_without_copy(StringImpl& text) {
+  return (may_be_common(text.length(), !text.is8Bit()) ? string_in_common(text) : nullptr) ?: is_much(text.length() << !text.is8Bit()) ? twin_of(&text) : nullptr;
+}
 // Of a string that something else keeps.
-INLINE P str_of_kept(StringImpl& text) { return (is_much(text.length() << !text.is8Bit()) ? twin_of(&text) : nullptr) ?: str_of(text); }
+INLINE P str_of_kept(StringImpl& text) { return str_without_copy(text) ?: str_of(text); }
 static JSValue call_part(JSObject* f, const JSC::ArgList& args) { return JSC::call(BRIDGE.realm, f, JSC::getCallData(f), JSC::jsUndefined(), args); }
 static JSValue call_part(JSObject* f, std::initializer_list<JSValue> values) {
   JSC::MarkedArgumentBuffer args;
@@ -323,13 +335,13 @@ static u64 engine_size(void) {
 static B has_engine_grown(void) {
   u64 bytes = engine_size();
   BRIDGE.relieved_bytes = std::min(BRIDGE.relieved_bytes, bytes);
-  return bytes > 2 * BRIDGE.relieved_bytes + (pages_in_use() + SPARE_PAGES) * PAGE;
+  return bytes > 2 * BRIDGE.relieved_bytes + (pages_of_program() + SPARE_PAGES) * PAGE;
 }
 // Nor does the weight of a cycle show how much of the engine's heap it holds. That survives the engine's own collections.
 static B have_survivors_grown(void) {
   u64 bytes = BRIDGE.realm->vm().heap.sizeAfterLastFullCollection();
   BRIDGE.surviving_bytes = std::min(BRIDGE.surviving_bytes, bytes);
-  return bytes > 2 * BRIDGE.surviving_bytes + (pages_in_use() + SPARE_PAGES / 4) * PAGE;
+  return bytes > 2 * BRIDGE.surviving_bytes + (pages_of_program() + SPARE_PAGES / 4) * PAGE;
 }
 // The size of an object does not tell what it leads to, so the growth of the engine's heap counts too.
 static B is_sweep_due(void) {
@@ -539,10 +551,10 @@ static void release_later(P owner) {
   BRIDGE.has_released_bytes = true;
 }
 INLINE void note_shared(P owner) { BRIDGE.shared.add(owner); }
-static String share_text(P s) {
+static String share_text(P s, B counts = true) {
   P owner = EXTRA(unowned(s)) & VIEW ? R_P(OWNER(s)) : s;
   auto share = [&](auto* units) -> String { return WTF::ExternalStringImpl::create(std::span(units, LEN(s)), owner, [](void* owner, void*, unsigned) { release_later((P)owner); }); };
-  BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s);
+  if (counts) BRIDGE.shared_text_bytes += LEN(s) << IS_WIDE(s);
   return note_shared(owner), IS_WIDE(s) ? share((const char16_t*)DATA(s)) : share((const Latin1Character*)DATA(s));
 }
 static void forget_long(auto& entry) { entry.text = {}, entry.string = nullptr; }
@@ -877,7 +889,7 @@ struct Message {
       found--;
       for (auto& entry : all) if (!entry.string) forget_long(*(found = &entry));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW)) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
-      forget_long(*found), *found = { s, is_shared ? share_text(s) : text_of(s) };
+      forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
     std::rotate(all, found, found + 1);
     return all->text.impl()->isExternal() ? JSC::jsOwnedString(BRIDGE.realm->vm(), all->text) : JSC::jsString(BRIDGE.realm->vm(), all->text);
@@ -1101,7 +1113,7 @@ static P shared_long_text(const String& text) {
 }
 // Or null. The collections of a small heap are too short to look at the recent texts.
 OUTLINE P long_without_copy(const String& text) {
-  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: is_much(text.sizeInBytes()) ? twin_of(text) : nullptr;
+  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: str_without_copy(*text.impl());
   return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
 }
 static void put_text(const String& text, B may_recur = is_frugal) {
@@ -1168,6 +1180,7 @@ INLINE u64 room_to_cross(JSValue x) {
 // Nothing collects on the engine's stack, so `host_switch` does it. This comes before the message is started.
 RARE B program_has_room(u64 bytes) {
   if (bytes >= UPPER_END) return false;
+  BRIDGE.asked_room = bytes;
   if (!STRESSING && !lacks_pages_for(bytes + ROOM_FOR_ERROR)) return true;
   void* waiting = engineStack;
   BRIDGE.wanted_room = bytes, switchStack(&engineStack, nullptr, [] { return programStack; });
@@ -1182,6 +1195,7 @@ static B is_tree(JSValue);
 static void put_value(JSValue x) {
   if (x.isNumber()) return put(Tag::Number), put(x.asNumber());
   if (x.isUndefinedOrNull() || x.isBoolean()) return put(x.isUndefined() ? Tag::Undefined : x.isNull() ? Tag::Null : x.isTrue() ? Tag::True : Tag::False);
+  if (auto* s = x.isString() ? JSC::asString(x) : nullptr; s && s->isRope() && may_be_common(s->length(), !s->is8Bit())) flatten_in_common(s->asRope());
   if (JSObject* o = x.getObject()) {
     if (UNLIKELY(o == BRIDGE.gift)) return JSC::gcUnprotect(std::exchange(BRIDGE.gift, nullptr)), put_gift(x);
     if (UNLIKELY(BRIDGE.copies) && put_copy(o)) return;
@@ -2088,7 +2102,7 @@ RARE void make_wanted_room(void) {
 OUTLINE void forget_released_bytes(void) {
   Locker locker(BRIDGE.lock);
   BRIDGE.has_released_bytes = false;
-  for (P bytes : std::exchange(BRIDGE.released_bytes, {})) BRIDGE.shared.remove(bytes);
+  for (P bytes : std::exchange(BRIDGE.released_bytes, {})) if (BRIDGE.shared.remove(bytes)) release_common(bytes);
 }
 // Its frame must have no variables. The previous string of the engine would show through them while room is made for the next.
 static void host_switch(u64 jobs, u64 ticks, u64 flags) {

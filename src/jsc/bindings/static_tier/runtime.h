@@ -554,6 +554,7 @@ BEGIN_UNSANITIZED
 #include "tracing.h"
 #include "twins.h"
 #include "targets.h"
+#include "common_text.h"
 #include "weak.h"
 #include "idle.h"
 #include "mortal.h"

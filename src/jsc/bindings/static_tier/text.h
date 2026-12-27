@@ -153,6 +153,13 @@ RARE B has_far_room(P buffer, u64 more, u64 length) {
   u64 end = (u64)DATA(buffer) + ((LEN(buffer) + more) << IS_WIDE(buffer)) + 16;
   return !FENCING && !PAGE_OF(buffer)->size && (u64)buffer >= HEAP && end <= (u64)buffer + PAGE_OF(buffer)->count * PAGE && (note_length(length), true);
 }
+// See common_text.h. Such a string has pages of its own.
+INLINE B may_be_common(u64 length, B is_wide) { return UNLIKELY(length << is_wide > MAX_MEDIUM); }
+constexpr u32 COMMON_CELL = 1, REPORTED_CELL = 2;
+// Zero or one of those. While the engine has the cell, its pages are added to the second. Its third page has no other use for this.
+#define SHARING(owner) (PAGE_OF(owner)[2].next)
+INLINE Address first_own(void);
+INLINE B is_common(P owner) { return may_be_common(LEN(owner), IS_WIDE(owner)) && (u64)owner >= first_own() && SHARING(owner); }
 // Where a sum goes. Its main operand is flat, and gives it "middle" characters.
 struct Growth {
   P main;
@@ -177,9 +184,13 @@ struct Growth {
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= TOO_LONG / 2 ? i64_max(TOO_LONG - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
+    // The collector cannot trim a cell that the engine has, so it only gets room for 16 such appends, and the rest of its last page.
+    B stays_common = growing && is_common(buffer) && may_be_common(length, wide);
+    if (stays_common && length < 32 * HUGE_TEXT) room = ((((((length + std::clamp(16 * (before + after), length / 16, length)) << wide) + 32) | (PAGE - 1)) - 31) >> wide) - length;
     if (UNLIKELY(length > HUGE_TEXT) && growing && length < TOO_LONG) room = lasting_room(length, wide, room);
     if (UNLIKELY(room > MAX_SMALL) && is_near_end((length + room) << wide)) room = affordable_room(length << wide, room << wide) >> wide;
     front = before || front ? room / 2 : 0, buffer = make(length + room, wide);
+    if (stays_common) SHARING(buffer) = COMMON_CELL;
     shift_data(buffer, front << wide), EXTRA(buffer) |= as_buffer(length + room - front), LEN(buffer) = length, data = DATA(buffer);
   }
 };
@@ -465,7 +476,7 @@ OUTLINE P str_extend_any(P a, P b, P own) {
   u64 more = LEN(b), used = LEN(buffer), left = LEN(a);
   if (LIKELY(more <= MAX_COPIED) && grows_own_wide(a, more)) return copy_wide(DATA(a) + 2 * left, b), a;
   if ((EXTRA(buffer) & 7) == (BUFFER | WIDE) && used + more <= EXTRA(buffer) >> 3 && DATA(a) + 2ul * LEN(a) == DATA(buffer) + 2 * used)
-    return str_copy(buffer, used, b), LEN(buffer) += more, LEN(a) += more, EXTRA(a) &= 7, a;
+    return LEN(buffer) += more, str_copy(buffer, used, b), LEN(a) += more, EXTRA(a) &= 7, a;
   return more ? str_extend_all(2, std::array { a, b }.data(), own) : a;
 }
 // The same, unless it is one of the operands.

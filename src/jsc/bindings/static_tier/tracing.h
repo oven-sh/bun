@@ -1264,8 +1264,14 @@ struct Marker {
     auto sort_out = [&] { work += 2 * (out - edges), found.append(std::span(edges, keep_dead(std::exchange(out, edges)))); };
     for (auto [from, to] : std::span(postponed_ranges(), std::exchange(postponed, 0))) {
       if (from < HEAP || reason & MOVING || upper_size || state.outside_bytes || is_asleep(to + 63)) { scan_words(R_P(from), R_P(to)); continue; }
-      // Most are short, so this must not become a call. It reads past the end. The heap is followed by room for that, but it would wake a page.
-      for (u32 n = 0; n < to - from; n += 64) memcpy((P)out + n, R_P(from) + n, 64), ({ asm(""); });
+      // As "may_refer" says for a small cell.
+      typedef V Eight __attribute__((vector_size(64), aligned(1), may_alias));
+      V of_numbers = -(V)(PAGE_OF(from)->bin >= OF_VALUES) << 32;
+      // This reads past the end. The heap is followed by room for that, but it would wake a page.
+      for (u32 n = 0; n < to - from; n += 64) {
+        Eight values = *(Eight*)(R_P(from) + n);
+        *(Eight*)((P)out + n) = values & (Eight)((values & of_numbers) == 0);
+      }
       if ((out += (to - from) / 4) >= edges + MAX_EDGES) sort_out();
     }
     if (out > edges) sort_out();

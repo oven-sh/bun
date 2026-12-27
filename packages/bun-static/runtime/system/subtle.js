@@ -4,7 +4,7 @@
 // prettier-ignore
 const { ABSENT, DERIVE, ENCRYPT, GENERATE, IMPORT, KEY_LENGTH, SIGN, WRAP, algorithmOf, bitsOfUsages, bytes, hash, long, parametersOf, textOfWebKey, webKeyOf } = require("./algorithms");
 const { USAGE_BITS, namesOfUsages, newKey, stateOf } = require("./cryptokey");
-const { LARGE, MAX_INPUT, inBackground } = require("./cryptocommon");
+const { LARGE, MAX_INPUT, startJob, withCopies } = require("./cryptocommon");
 const { subtle } = require("./webcrypto");
 
 /** What "run" throws is a rejection. If it returns no promise, the engine gets the call. */
@@ -84,8 +84,10 @@ function use(operation, key, parameters, finish, data, signature) {
     const rest = $prelude.elementsOf(parameters);
     const isLarge = $prelude.sizeOfView(data) > LARGE;
     if (key.type !== "secret" || key.name === "PBKDF2" || isLarge) {
-      const input = isLarge ? $sys.subtleKeep(data) : data;
-      return inBackground(settle, $sys.subtleUse, operation, key.sealed, input, signature, ...rest);
+      const args = withCopies([operation, key.sealed, isLarge ? 0 : data, signature, ...rest]);
+      // Only the job frees this, so it comes after the copies, which may throw.
+      if (isLarge) args[2] = $sys.subtleKeep(data);
+      return startJob(settle, $sys.subtleUse, args);
     }
     const result = $sys.subtleUse(operation, key.sealed, data, signature, ...rest);
     if (key.name === "AES-KW") settle(result);

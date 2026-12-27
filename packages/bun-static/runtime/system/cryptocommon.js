@@ -86,7 +86,13 @@ function fail(C, code, message) {
 
 /** As "inThread", but the program may change its bytes meanwhile, and it needs no free descriptor. */
 function inBackground(callback, native, ...args) {
+  startJob(callback, native, withCopies(args));
+}
+function withCopies(args) {
   for (let n = 0; n < args.length; n++) if ($isObject(args[n])) args[n] = $sys.bytesCopy(args[n]);
+  return args;
+}
+function startJob(callback, native, args) {
   const finish = result =>
     callback(typeof result === "number" ? $sys.callNumbered(native, ...$prelude.elementsOf(args)) : result);
   require("./loop").inThread($unlessDisposed(finish), native, ...$prelude.elementsOf(args));
@@ -136,4 +142,4 @@ function nativeClass(C, isOurs, holder, areMethodsEnumerable) {
 }
 
 // prettier-ignore
-module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, nativeClass, nativeFunction, ofView, usualName, viewOrText, writableBytesOf };
+module.exports = { DONE, LARGE, MAX_INPUT, MAX_INT32, bufferIs, bytesOf, checked, chunkOf, cryptoFunction, encoded, engineBinding, errorOf, fail, inBackground, inputOf, isBetween, isDetached, isEncoding, isFailure, isHugeText, isOutputEncoding, isRecord, nativeClass, nativeFunction, ofView, startJob, usualName, viewOrText, withCopies, writableBytesOf };

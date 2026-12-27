@@ -19,7 +19,11 @@ pub struct CryptoKey(Arc<Key>);
 
 impl CryptoKey {
     pub(crate) fn create<'a>(heap: &JsHeap<'a>, key: Key) -> JsLocal<'a> {
-        Self(Arc::new(key))
+        Self::share(heap, Arc::new(key))
+    }
+
+    pub fn share<'a>(heap: &JsHeap<'a>, key: Arc<Key>) -> JsLocal<'a> {
+        Self(key)
             .into_js(heap.default_realm())
             .as_value()
             .as_value()

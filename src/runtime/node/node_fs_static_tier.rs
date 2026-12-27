@@ -2,10 +2,12 @@
 //! `packages/bun-static/runtime/system/files.js` checks the arguments and makes objects of the results.
 
 use core::ffi::c_void;
+use core::sync::atomic::AtomicPtr;
 
 use bun_core::String as BunString;
 use bun_core::vec::{BorrowedBuf, append_with};
 use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
+use bun_jsc::{Completion, JSGlobalObject, Job, JobContext, JsResult, JsThread};
 use bun_sys::{self as sys, E, Fd, FileKind, Maybe, Mode, TimeLike};
 
 use super::fs::{
@@ -809,4 +811,42 @@ fn is_only_on_disk(path: &[u8]) -> bool {
     !path.starts_with(b"/$bunfs")
         && !bun_standalone_graph::has_waiting_descriptors()
         && bun_standalone_graph::Graph::get_ref().is_none_or(|graph| !graph.may_answer_for(path))
+}
+
+/// `run` is for the engine's pool, and `finish` for the main thread, where it frees `state`. Only an exit skips that.
+struct PendingRead {
+    state: AtomicPtr<c_void>,
+    run: extern "C" fn(*mut c_void),
+    finish: extern "C" fn(*mut c_void),
+}
+
+impl JobContext for PendingRead {
+    type OffThread = Self;
+    type Js = ();
+    const OUTLIVES_SCRIPT: bool = true;
+
+    fn run(read: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
+        (read.run)(*read.state.get_mut());
+        Some(done)
+    }
+
+    fn then(read: Self, (): (), _: &JsThread<'_>) -> JsResult<()> {
+        (read.finish)(read.state.into_inner());
+        Ok(())
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticFiles__readInPool(
+    global: &JSGlobalObject,
+    state: *mut c_void,
+    run: extern "C" fn(*mut c_void),
+    finish: extern "C" fn(*mut c_void),
+) {
+    let state = AtomicPtr::new(state);
+    Job::<PendingRead>::schedule(
+        &global.js_thread_of_caller(),
+        PendingRead { state, run, finish },
+        (),
+    );
 }

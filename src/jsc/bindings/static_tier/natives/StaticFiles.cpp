@@ -3,7 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
-#include "EventLoopTaskNoContext.h"
+#include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/StrongInlines.h>
@@ -252,26 +252,32 @@ static Contents contentsOf(std::string path, const String& encoding)
     List reply = std::get<List>(fileJob(encoding == "text"_s ? "readPart" : "readFile", { 0, {}, byteCast<uint8_t>(std::span(path)) }, { 0, encoding, {} }, 0, -1, 0, 0).held);
     return { reply.size() == 2 ? std::move(reply[0]) : Value() };
 }
-extern "C" void ConcurrentCppTask__createAndRun(JSC::JSGlobalObject*, EventLoopTaskNoContext*);
+struct PendingRead {
+    std::string path;
+    String encoding;
+    JSC::Strong<JSC::JSPromise> promise;
+    Contents contents;
+
+    static void run(PendingRead* read) { read->contents = contentsOf(read->path, read->encoding); }
+    static void finish(PendingRead* given)
+    {
+        std::unique_ptr<PendingRead> read(given);
+        double number = read->contents.error == -ENOENT ? -ENOENT : 0;
+        if (read->contents.value.held.index())
+            number = Handles<Contents>::add(std::make_unique<Contents>(std::move(read->contents)));
+        read->promise->fulfill(read->promise->vm(), JSC::jsNumber(number));
+    }
+};
+extern "C" void Bun__StaticFiles__readInPool(JSC::JSGlobalObject*, PendingRead*, void (*run)(PendingRead*), void (*finish)(PendingRead*));
 // Offers a promise of a number for fileTakeRead, or of -ENOENT. Either number is 0 if the engine has to read the file.
 static uint64_t fileOfferRead(std::string path, StringView encoding)
 {
     if (path.empty() || path.size() >= 1024 || path.contains('\0') || !Bun__StaticFiles__isOnlyOnDisk({ path.data(), path.size() }))
         return 0;
     return offer([path = std::move(path), encoding = encoding.toString()](JSC::JSGlobalObject* realm) mutable -> JSC::JSValue {
-        using Promise = JSC::Strong<JSC::JSPromise>;
         auto* promise = JSC::JSPromise::create(realm->vm(), realm->promiseStructure());
-        auto id = Handles<Promise>::add(std::make_unique<Promise>(realm->vm(), promise));
-        auto context = defaultGlobalObject(realm)->scriptExecutionContext()->identifier();
-        auto run = [path = std::move(path), encoding = std::move(encoding), id, context] {
-            WebCore::ScriptExecutionContext::postTaskTo(context, [id, contents = std::make_unique<Contents>(contentsOf(path, encoding))](auto& context) mutable {
-                double number = contents->error == -ENOENT ? -ENOENT : 0;
-                if (contents->value.held.index())
-                    number = Handles<Contents>::add(std::move(contents));
-                Handles<Promise>::all().extract(id).mapped()->get()->fulfill(context.globalObject()->vm(), JSC::jsNumber(number));
-            });
-        };
-        return ConcurrentCppTask__createAndRun(realm, new EventLoopTaskNoContext(std::move(run))), promise;
+        auto* read = new PendingRead { std::move(path), std::move(encoding), { realm->vm(), promise }, {} };
+        return Bun__StaticFiles__readInPool(realm, read, PendingRead::run, PendingRead::finish), promise;
     });
 }
 // The text or the bytes, and the room that they take.

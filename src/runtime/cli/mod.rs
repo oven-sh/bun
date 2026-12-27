@@ -145,6 +145,8 @@ mod static_tier_modules;
 mod static_tier_spawn;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod static_tier_utilities;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod static_tier_webcrypto;
 #[path = "upgrade_command.rs"]
 pub(crate) mod upgrade_command;
 // MOVE_UP: `--analyze` branch of

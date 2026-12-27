@@ -1,4 +1,4 @@
-// CryptoKey. StaticWebCrypto.cpp makes what it holds.
+// CryptoKey. static_tier_webcrypto.rs makes what it holds.
 // Spelled: CryptoKey
 
 const { asInterface, constructInEngine, hide, readInEngine, withOwnProperties } = require("./interfaces");
@@ -61,7 +61,7 @@ const { inspect } = {
 };
 hide(CryptoKey.prototype, INSPECT, inspect);
 
-/** Takes what "describe" returns in C++, and the name of the algorithm. */
+/** Takes what "describe" gives in Rust, and the name of the algorithm. */
 const newKey = ({ 0: sealed, 1: type, 2: isExtractable, 3: usages }, name) =>
   new CryptoKey(OURS, { sealed, type: TYPES[type], name, isExtractable, usages });
 

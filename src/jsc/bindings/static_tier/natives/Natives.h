@@ -271,7 +271,7 @@ inline const struct Runtime {
     double (*collectInLull)();
     void (*makeRoomForThreads)(int64_t coming);
     bool (*haveChunksPiledUp)();
-    void (*releaseChunks)();
+    void (*releaseChunks)(int waiting);
 }* runtime;
 }
 namespace Loop {

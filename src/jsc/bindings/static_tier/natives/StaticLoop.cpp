@@ -263,6 +263,12 @@ static bool hasLeftChunks(us_poll_t* poll)
 {
     return hasGivenDescriptor && !callback && mayBeUpgraded(poll) && Memory::runtime->haveChunksPiledUp();
 }
+NEVER_INLINE static void releaseChunks(us_poll_t* poll)
+{
+    int waiting = 0;
+    ioctl(us_poll_fd(poll), FIONREAD, &waiting);
+    Memory::runtime->releaseChunks(waiting);
+}
 static int needsRelief(us_poll_t* poll)
 {
     return isShortFor(poll) || hasLeftChunks(poll);
@@ -270,7 +276,7 @@ static int needsRelief(us_poll_t* poll)
 static void beforeInputOfPoll(us_poll_t* poll)
 {
     if (!isShortFor(poll)) [[likely]]
-        return hasLeftChunks(poll) ? Memory::runtime->releaseChunks() : void();
+        return hasLeftChunks(poll) ? releaseChunks(poll) : void();
     // Below a native, only a callback can collect. This is SHORT_OF_MEMORY in serving.js.
     Value event[] = { -1 };
     callback ? void(callBack(event)) : Relief::collect();

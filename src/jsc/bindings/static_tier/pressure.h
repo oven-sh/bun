@@ -249,20 +249,20 @@ RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pr
 // Amid a turn, where the engine could have called the program.
 RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
 // A handle keeps its chunk until the next sweep. So those of a fast peer would get old in the engine, and wait for a full collection.
-NO_ROOT struct { i64 held, least, credit, delay, last_time; } read_chunks;
+NO_ROOT struct { i64 least, credit, delay, last_time; } read_chunks;
 constexpr i64 LEAST_CHUNKS = 1 << 20;
 static bool have_chunks_piled_up(void) {
   if (!is_connected()) return false;
-  auto& [held, least, credit, delay, last_time] = read_chunks;
-  i64 before = std::exchange(held, BRIDGE.held_bytes);
-  credit = i64_min(credit + i64_max(held - before, 0), 32 << 20), least = i64_min(least, held);
-  // The first few sweeps are slow.
-  return held - least > LEAST_CHUNKS && credit > -8 * LEAST_CHUNKS;
+  read_chunks.least = i64_min(read_chunks.least, BRIDGE.held_bytes);
+  return (i64)BRIDGE.held_bytes - read_chunks.least > LEAST_CHUNKS;
 }
-// Between two reads, where none is in use unless the program keeps it.
-RARE void release_chunks(void) {
-  auto& [held, least, credit, delay, last_time] = read_chunks;
-  i64 half = (held + least) / 2;
+// Between two reads, where none is in use unless the program keeps it. Takes how many bytes the next read will find.
+RARE void release_chunks(int waiting) {
+  auto& [least, credit, delay, last_time] = read_chunks;
+  i64 before = BRIDGE.held_bytes, piled = before - std::exchange(least, before);
+  // Only input pays for a sweep. If there is little, the bytes have come from elsewhere. The first few sweeps are slow.
+  credit = i64_min(credit + i64_min(piled, 16l * waiting), 32 << 20);
+  if (waiting < 8 << 10 || credit < -8 * LEAST_CHUNKS) return;
   f64 start = thread_time();
   if ((u64)__builtin_frame_address(0) >= HEAP && !has_finished && BRIDGE.is_program_waiting && !BRIDGE.start) {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
@@ -270,9 +270,9 @@ RARE void release_chunks(void) {
   }
   // Decrypting 8 bytes takes a few nanoseconds. A single slow sweep has brought on a full collection, which has its own pace.
   i64 took = 1e6 * (thread_time() - start);
-  held = least = BRIDGE.held_bytes, credit -= 8 * i64_min(took, std::exchange(last_time, took));
+  least = BRIDGE.held_bytes, credit -= 8 * i64_min(took, std::exchange(last_time, took));
   // Ever more seldom while it is in vain.
-  delay = held > half ? i64_min(2 * delay + LEAST_CHUNKS, 64 << 20) : 0, credit -= delay;
+  delay = 2 * (before - least) < piled ? i64_min(2 * delay + LEAST_CHUNKS, 64 << 20) : 0, credit -= delay;
 }
 // See lull.h.
 constexpr i64 NO_LULL = 1 << 30;

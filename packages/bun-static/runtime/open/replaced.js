@@ -57,6 +57,9 @@ function keepOriginal(o, key, d) {
   const list = listOnly(REPLACED_MEMBERS[key] ?? $any([]));
   const at = positionOfHolder(list, o);
   const [flags, value] = [$c_dyn_flags(o, key), $c_dyn_own(o, key)];
+  // Other attributes replace nothing. A shortcut of sealed.h that gives up has to find its method as usual.
+  const keepsValue = flags >= 0 && d && !isAccessor(d) && !(flags >= ACCESSOR ? isData(d) : hasValue(d));
+  if (keepsValue && isSealedHolder(o)) return;
   if (at >= 0) {
     if (list[at + 1] ? !d || !restoresOriginal(objectOnly(list[at + 1]), key, d) : d) return;
     for (let n = at + 3; n < list.length; n++) list[n - 3] = list[n];

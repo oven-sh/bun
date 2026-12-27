@@ -2743,9 +2743,10 @@ Socket.prototype.setTimeout = {
 }.setTimeout;
 
 Socket.prototype._unrefTimer = function _unrefTimer() {
-  for (let s = this; s !== null; s = s._parent) {
+  for (let s = this, parent; s !== null; s = parent) {
     if (s[kTimeout]) s[kTimeout].refresh();
-    if (s._parent !== null && s._handle?.[kStaticIsUntimed]) break;
+    parent = s._parent;
+    if (parent !== null && s._handle?.[kStaticIsUntimed]) break;
   }
 };
 

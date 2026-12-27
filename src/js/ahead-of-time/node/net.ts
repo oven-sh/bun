@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 a9f2a296e0670a24ea737bd630a91e16dad354c91ac8d5f65b65ca0cd0a4f250.
+// Written against that file with the SHA-256 5c0bbc274dca578e62cfa1559e443d9d2abf7441f611ca6a54b8f2c8fe96781f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -3165,9 +3165,10 @@ Socket.prototype.setTimeout = {
 }.setTimeout;
 
 Socket.prototype._unrefTimer = function _unrefTimer(this: $Node.Socket) {
-  for (let s: $Node.Socket | null = this; s !== null; s = s._parent) {
+  for (let s: $Node.Socket | null = this, parent: $Node.Socket | null; s !== null; s = parent) {
     if (s[kTimeout]) s[kTimeout].refresh();
-    if (s._parent !== null && (s._handle as any)?.[kStaticIsUntimed]) break;
+    parent = s._parent;
+    if (parent !== null && (s._handle as any)?.[kStaticIsUntimed]) break;
   }
 };
 

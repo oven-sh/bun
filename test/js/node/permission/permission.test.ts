@@ -801,3 +801,19 @@ test("bun:sqlite in an executable opens a read-only database only with a grant",
     exitCode: 0,
   });
 });
+
+test.concurrent("FileSystemRouter#reload() throws and keeps its routes once fs.read is dropped", async () => {
+  using dir = tempDir("permission-router", { "pages/a.js": "" });
+  const reload = attempt(`Object.keys(router.reload().routes).join()`);
+  const script = `
+    const router = new Bun.FileSystemRouter({ dir: "pages", style: "nextjs" });
+    ${reload}
+    process.permission.drop("fs.read");
+    ${reload}
+    console.log(router.match("/a")?.name);`;
+  expect(await run(String(dir), ["--permission", "--allow-fs-read=*", "-e", script])).toEqual({
+    stdout: "allowed /a\nFileSystemRead\n/a",
+    stderr: "",
+    exitCode: 0,
+  });
+});

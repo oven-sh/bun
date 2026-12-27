@@ -121,15 +121,11 @@ size_t simdutf__base64_length_from_binary(size_t length, int is_urlsafe)
     return simdutf::base64_length_from_binary(length, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
 }
 
-SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t length, char* output, size_t outlen_, int is_urlsafe)
+static_assert(simdutf::error_code::OUTPUT_BUFFER_TOO_SMALL == 10, "Status in simdutf.rs");
+
+SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t length, char* output, size_t* outlen, int is_urlsafe)
 {
-    size_t outlen = outlen_;
-    auto res = simdutf::base64_to_binary_safe(input, length, output, outlen, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
-
-    if (res.error == simdutf::error_code::SUCCESS) {
-        return { .error = 0, .count = outlen };
-    }
-
+    auto res = simdutf::base64_to_binary_safe(input, length, output, *outlen, is_urlsafe ? simdutf::base64_url : simdutf::base64_default);
     return { .error = res.error, .count = res.count };
 }
 
@@ -138,17 +134,11 @@ SIMDUTFResult simdutf__base64_decode_from_binary(const char* input, size_t lengt
 // whitespace and any other non-alphabet characters are skipped, and decoding
 // stops at the first '='. This is simdutf's base64_default_or_url_accept_garbage
 // mode combined with loose handling of the final chunk.
-SIMDUTFResult simdutf__base64_decode_from_binary_lenient(const char* input, size_t length, char* output, size_t outlen_)
+SIMDUTFResult simdutf__base64_decode_from_binary_lenient(const char* input, size_t length, char* output, size_t* outlen)
 {
-    size_t outlen = outlen_;
-    auto res = simdutf::base64_to_binary_safe(input, length, output, outlen,
+    auto res = simdutf::base64_to_binary_safe(input, length, output, *outlen,
         simdutf::base64_default_or_url_accept_garbage,
         simdutf::last_chunk_handling_options::loose);
-
-    if (res.error == simdutf::error_code::SUCCESS) {
-        return { .error = 0, .count = outlen };
-    }
-
     return { .error = res.error, .count = res.count };
 }
 }

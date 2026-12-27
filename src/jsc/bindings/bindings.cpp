@@ -3939,7 +3939,8 @@ static ALWAYS_INLINE bool isSubstringCopied(JSC::JSString* string, uint32_t leng
 
 static NEVER_INLINE JSC::JSString* substringOfResolvedSlow(JSC::VM& vm, JSC::JSString* string, uint32_t offset, uint32_t length)
 {
-    if (isSubstringCopied(string, length))
+    // A single character comes from a cache.
+    if (length > 1 && isSubstringCopied(string, length))
         return JSC::jsString(vm, WTF::StringView(*string->tryGetValueImpl()).substring(offset, length).toString());
     return JSC::jsSubstringOfResolved(vm, string, offset, length);
 }

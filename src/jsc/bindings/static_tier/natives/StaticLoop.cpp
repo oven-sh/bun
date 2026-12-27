@@ -248,11 +248,16 @@ static bool isOfClient(us_poll_t* poll)
         return !(us_poll_events(poll) & LIBUS_SOCKET_WRITABLE);
     return type == POLL_TYPE_SOCKET && (socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket));
 }
-// Nothing tells the sockets that the engine has adopted from its others. See adoption.js.
+// See adoption.js.
 static bool hasGivenDescriptor;
+// A socket that has been upgraded to TLS has left the group of its server, and nothing tells it from an outgoing one.
+static bool mayBeUpgraded(us_poll_t* poll)
+{
+    return (hasGivenDescriptor || Network::servingInEngine) && us_internal_poll_type(poll) == POLL_TYPE_SOCKET && reinterpret_cast<us_socket_t*>(poll)->ssl;
+}
 static int needsRelief(us_poll_t* poll)
 {
-    return (isOfClient(poll) || (hasGivenDescriptor && us_internal_poll_type(poll) == POLL_TYPE_SOCKET)) && Relief::isDue();
+    return (isOfClient(poll) || mayBeUpgraded(poll)) && Relief::isDue();
 }
 static void beforeInputOfPoll(us_poll_t* poll)
 {

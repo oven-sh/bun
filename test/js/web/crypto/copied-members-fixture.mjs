@@ -7,7 +7,7 @@ const usages = ["wrapKey", "unwrapKey"];
 let rsaKeys;
 async function keys(name) {
   if (name === "RSA-OAEP") {
-    const algorithm = { name, hash: "SHA-1", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]) };
+    const algorithm = { name, hash: "SHA-1", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]) };
     const { publicKey, privateKey } = await (rsaKeys ??= subtle.generateKey(algorithm, false, usages));
     return [publicKey, privateKey];
   }
@@ -21,11 +21,11 @@ async function deriveKey(name, members, change) {
   const base = await subtle.importKey("raw", new Uint8Array(8).fill(3), name, false, ["deriveKey"]);
   const algorithm = { name, hash: "SHA-256", iterations: 1, ...members() };
   const derived = {
-    name: "AES-GCM",
-    get length() {
+    get name() {
       change(algorithm);
-      return 128;
+      return "AES-GCM";
     },
+    length: 128,
   };
   return subtle.deriveKey(algorithm, base, derived, true, ["encrypt"]);
 }
@@ -95,7 +95,7 @@ for (const { method, name, member, members } of rows) {
       changed = true;
       changes[how](algorithm[member]);
     };
-    row[how] = await method(name, members, change).then(hex, error => error.name);
+    row[how] = await method(name, members, change).then(hex, error => `${error.name}: ${error.message}`);
     if (!changed) row[how] += ", no script";
   }
 }

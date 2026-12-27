@@ -27,6 +27,30 @@ pub enum CipherParams<S> {
     },
 }
 
+impl<S: Source> CipherParams<S> {
+    pub fn copy(self) -> Result<CipherParams<Vec<u8>>> {
+        Ok(match self {
+            Self::Iv { iv } => CipherParams::Iv { iv: iv.copy()? },
+            Self::Counter { counter, length } => CipherParams::Counter {
+                counter: counter.copy()?,
+                length,
+            },
+            Self::Aead {
+                additional_data,
+                iv,
+                tag_length,
+            } => CipherParams::Aead {
+                additional_data: additional_data.map(S::copy).transpose()?,
+                iv: iv.copy()?,
+                tag_length,
+            },
+            Self::Oaep { label } => CipherParams::Oaep {
+                label: label.map(S::copy).transpose()?,
+            },
+        })
+    }
+}
+
 enum Mode {
     Iv(Block),
     Counter {

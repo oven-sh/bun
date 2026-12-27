@@ -355,17 +355,20 @@ describe.each([
   // 24.20 checks the length of `info` before it reads the second algorithm.
   { runtime: "node", exe: nodeExeAtLeast("26.12.0") },
 ])("$runtime", ({ runtime, exe }) => {
-  it.skipIf(!exe)("deriveKey, wrapKey and unwrapKey while other script runs", async () => {
+  it.concurrent.skipIf(!exe)("deriveKey, wrapKey and unwrapKey while other script runs", async () => {
     await using proc = Bun.spawn({
       cmd: [exe!, join(import.meta.dir, "copied-members-fixture.mjs")],
-      env: bunEnv,
+      env: { ...bunEnv, NODE_NO_WARNINGS: "1" },
       stdout: "pipe",
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
 
     const both = (result: string) => ({ overwritten: result, detached: result });
     const secret = both("05050505050505050505050505050505");
+    const tooLong = both("OperationError: algorithm.info must be at most 1024 bytes");
+    const unknown = both("NotSupportedError: Unrecognized algorithm name, no script");
     expect(JSON.parse(stdout)).toEqual({
       "deriveKey PBKDF2 salt[8]": both("60b95f36d8861995c5e6225b3dcc288a"),
       "deriveKey PBKDF2 salt[8] from hash": "9b378574a42e2e9ec727c9284175e8e7",
@@ -373,15 +376,15 @@ describe.each([
       "deriveKey HKDF salt[8] from hash": "53afcdb7b3f2a08f267483ef910bec5c",
       "deriveKey HKDF info[8]": both("94cfb5987142541ea82f125c15194d11"),
       "deriveKey HKDF info[1024]": both("4ca29f5db08139061a1028734ba2ebbc"),
-      "deriveKey HKDF info[1025]": both("OperationError"),
-      "deriveKey HKDF info[2048]": both("OperationError"),
+      "deriveKey HKDF info[1025]": tooLong,
+      "deriveKey HKDF info[2048]": tooLong,
       "wrapKey AES-GCM iv[12]": both("05050505050505050505050505050505, no script"),
       "unwrapKey AES-GCM iv[12]": secret,
       "unwrapKey AES-GCM additionalData[4]": secret,
       "unwrapKey ChaCha20-Poly1305 iv[12]": secret,
       "unwrapKey ChaCha20-Poly1305 additionalData[4]": secret,
       "unwrapKey AES-CBC iv[16]": secret,
-      "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : both("NotSupportedError, no script"),
+      "unwrapKey AES-CFB-8 iv[16]": runtime === "bun" ? secret : unknown,
       "unwrapKey AES-CTR counter[16]": secret,
       "unwrapKey RSA-OAEP label[4]": secret,
       "wrapped secret AES-KW key": true,
@@ -1712,6 +1715,8 @@ describe("exception scope discipline", () => {
         "unwrapKey raw = RESOLVED",
         "unwrapKey jwk = RESOLVED",
         "unwrapKey via decrypt = RESOLVED",
+        "unwrapKey jwk with a throwing inherited getter = REJECTED Error: poisoned getter",
+        "unwrapKey jwk via decrypt with a throwing inherited getter = REJECTED Error: poisoned getter",
         "unwrapKey jwk not json = REJECTED DataError: WrappedKey cannot be converted to a JSON object",
         "unwrapKey bogus unwrap algorithm = REJECTED NotSupportedError: Unrecognized algorithm name",
         "unwrapKey bogus unwrapped type = REJECTED NotSupportedError: Unrecognized algorithm name",
@@ -2292,15 +2297,19 @@ describe.concurrent("a failure rejects no promise of a Bun.ModuleGraph", () => {
     expect(await runScript(script)).toEqual({ stdout: "setter\npending\n", stderr: "", exitCode: 0 });
   });
 
-  it("that is disposed before unwrapKey converts the JWK, and is uncaught", async () => {
+  it.each([
+    ["is no object", "wrapped", "TypeError\n"],
+    ["lacks members", `await subtle.encrypt(gcm, key, Buffer.from("{}"))`, "getter\nDataError\n"],
+  ])("that is disposed before unwrapKey converts a JWK that %s", async (_, data, stdout) => {
     const script = `${prelude}
-      process.on("uncaughtException", error => console.log("uncaught", error.name));
+      const data = ${data};
+      Object.defineProperty(Object.prototype, "qi", { get: () => console.log("getter") });
       const unwrap = () =>
-        subtle.unwrapKey("jwk", wrapped, key, gcm, gcm, true, ["encrypt"]).catch(error => console.log(error.name));
+        subtle.unwrapKey("jwk", data, key, gcm, gcm, true, ["encrypt"]).catch(error => console.log(error.name));
       await graph.run(unwrap);
       graph.run(unwrap);
       graph.dispose();
     `;
-    expect(await runScript(script)).toEqual({ stdout: "TypeError\nuncaught TypeError\n", stderr: "", exitCode: 0 });
+    expect(await runScript(script)).toEqual({ stdout, stderr: "", exitCode: 0 });
   });
 });

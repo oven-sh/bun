@@ -250,6 +250,10 @@ pub(super) fn usage_named(name: EncodedSlice<'_>) -> Option<Usages> {
     each_usage().find_map(|(bit, _, it)| name.eq_ascii(it.as_bytes()).then_some(bit))
 }
 
+pub(super) fn usage_names(usages: Usages) -> impl Iterator<Item = &'static str> {
+    each_usage().filter_map(move |(bit, _, name)| usages.contains(bit).then_some(name))
+}
+
 /// `sequence<KeyUsage>`.
 pub(super) fn usages<'a>(cx: &mut JsScope<'a>, sequence: JsLocal<'a>) -> Result<'a, Usages> {
     let mut usages = Usages::empty();

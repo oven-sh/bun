@@ -168,7 +168,7 @@ fn decode_base64url(padded: &[u8]) -> Option<Secret> {
 }
 
 /// If not, the member is left out.
-pub(crate) fn is_encodable(bytes: &[u8]) -> bool {
+pub fn is_encodable(bytes: &[u8]) -> bool {
     !bytes.is_empty() && (bytes.len() * 4).div_ceil(3) <= crate::max_output_len()
 }
 

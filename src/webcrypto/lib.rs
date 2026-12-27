@@ -89,7 +89,7 @@ pub use bun_boringssl::pkey::{Curve, PKey, RsaPrivate};
 pub use cipher::{Cipher, CipherParams, key_wrap};
 pub use derivation::{Derivation, DeriveParams};
 pub use error::{Cause, Error, ErrorKind, Result};
-pub use jwk::{ExportedJwk, ImportedJwk, Jwk, KeyOps, encode_base64url};
+pub use jwk::{ExportedJwk, ImportedJwk, Jwk, KeyOps, encode_base64url, is_encodable};
 pub use key::{
     Attributes, Details, Exported, GenerateParams, Generated, ImportParams, Key, KeyData,
 };
@@ -106,13 +106,38 @@ pub fn max_output_len() -> usize {
 }
 
 /// A buffer among the parameters. A getter that runs after it has been converted can still change or
-/// detach it, so it is not read until the operation is made.
+/// detach it, so it is not read until its algorithm is normalized.
 pub trait Source {
     fn copy(self) -> Result<Vec<u8>>;
+}
+
+/// It has been read.
+impl Source for Vec<u8> {
+    fn copy(self) -> Result<Vec<u8>> {
+        Ok(self)
+    }
 }
 
 impl<S: Source> Source for Option<S> {
     fn copy(self) -> Result<Vec<u8>> {
         self.map_or_else(|| Ok(Vec::new()), S::copy)
+    }
+}
+
+/// A [`Source`] whose copy is zeroed when it is dropped.
+pub trait SecretSource {
+    fn copy_secret(self) -> Result<Secret>;
+}
+
+impl<S: Source> SecretSource for S {
+    fn copy_secret(self) -> Result<Secret> {
+        self.copy().map(Secret::from)
+    }
+}
+
+/// It has been read.
+impl SecretSource for Secret {
+    fn copy_secret(self) -> Result<Secret> {
+        Ok(self)
     }
 }

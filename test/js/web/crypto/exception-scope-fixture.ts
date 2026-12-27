@@ -32,6 +32,21 @@ const thrower = {
   },
 };
 
+async function unwrapPoisoned(key: CryptoKey, algorithm: string | { name: string; iv: typeof iv }) {
+  const wrapped = await crypto.subtle.wrapKey("jwk", hm, key, algorithm);
+  Object.defineProperty(Object.prototype, "qi", {
+    configurable: true,
+    get() {
+      throw new Error("poisoned getter");
+    },
+  });
+  try {
+    return await crypto.subtle.unwrapKey("jwk", wrapped, key, algorithm, hm.algorithm, false, ["sign"]);
+  } finally {
+    delete (Object.prototype as any).qi;
+  }
+}
+
 const cases: Record<string, () => Promise<unknown>> = {
   "encrypt ok": () => crypto.subtle.encrypt({ name: "AES-GCM", iv }, aes, new Uint8Array(8)),
   "encrypt bogus": () => crypto.subtle.encrypt(bad, aes, new Uint8Array(8)),
@@ -111,6 +126,8 @@ const cases: Record<string, () => Promise<unknown>> = {
       ["sign"],
     );
   },
+  "unwrapKey jwk with a throwing inherited getter": () => unwrapPoisoned(kw, "AES-KW"),
+  "unwrapKey jwk via decrypt with a throwing inherited getter": () => unwrapPoisoned(aes, { name: "AES-GCM", iv }),
   "unwrapKey jwk not json": async () => {
     const wrapped = await crypto.subtle.wrapKey("raw", raw16, kw, "AES-KW");
     return crypto.subtle.unwrapKey("jwk", wrapped, kw, "AES-KW", { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);

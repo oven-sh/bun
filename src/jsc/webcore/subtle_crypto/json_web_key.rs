@@ -1,14 +1,18 @@
 //! <https://w3c.github.io/webcrypto/#JsonWebKey-dictionary>
 
+use core::convert::Infallible;
+
 use bun_alloc::BabyVec;
 use bun_core::{WTFString, WTFStringImplExt as _};
 use bun_webcrypto::ErrorKind::{Data, Operation};
 use bun_webcrypto::{
-    ExportedJwk, ImportedJwk, KeyOps, Secret, Usages, encode_base64url, max_output_len,
+    self as webcrypto, ExportedJwk, ImportedJwk, KeyOps, Secret, Usages, encode_base64url,
+    is_encodable, max_output_len,
 };
 
 use super::convert::{
-    Convert, Dictionary, Member, TOO_LARGE, ascii, object, type_error, usage_named, usages_to_js,
+    Convert, Dictionary, Member, TOO_LARGE, ascii, object, type_error, usage_named, usage_names,
+    usages_to_js,
 };
 use super::settle::Fallible;
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
@@ -96,6 +100,38 @@ pub(super) fn parse<'a>(cx: &mut JsScope<'a>, json: &[u8]) -> Fallible<'a, Impor
     Ok(convert(cx, value)?)
 }
 
+type Members<T> = [(Member, T); 18];
+
+/// In alphabetical order.
+fn members<'k, T, E>(
+    jwk: &'k ExportedJwk,
+    text: impl Fn(Option<&'static str>) -> T,
+    bytes: impl Fn(&'k Option<Secret>) -> core::result::Result<T, E>,
+    ext: T,
+    key_ops: T,
+) -> core::result::Result<Members<T>, E> {
+    Ok([
+        (Member::Alg, text(jwk.alg)),
+        (Member::Crv, text(jwk.crv)),
+        (Member::D, bytes(&jwk.d)?),
+        (Member::Dp, bytes(&jwk.dp)?),
+        (Member::Dq, bytes(&jwk.dq)?),
+        (Member::E, bytes(&jwk.e)?),
+        (Member::Ext, ext),
+        (Member::K, bytes(&jwk.k)?),
+        (Member::KeyOps, key_ops),
+        (Member::Kty, text(jwk.kty)),
+        (Member::N, bytes(&jwk.n)?),
+        (Member::P, bytes(&jwk.p)?),
+        (Member::Priv, bytes(&jwk.r#priv)?),
+        (Member::Pub, bytes(&jwk.r#pub)?),
+        (Member::Q, bytes(&jwk.q)?),
+        (Member::Qi, bytes(&jwk.qi)?),
+        (Member::X, bytes(&jwk.x)?),
+        (Member::Y, bytes(&jwk.y)?),
+    ])
+}
+
 pub(super) fn to_js<'a>(heap: &JsHeap<'a>, jwk: &ExportedJwk) -> Fallible<'a, JsLocal<'a>> {
     let text = |text: Option<&str>| text.map_or(JsLocal::UNDEFINED, |it| ascii(heap, it));
     let bytes = |bytes: &Option<Secret>| -> Fallible<'a, _> {
@@ -110,49 +146,97 @@ pub(super) fn to_js<'a>(heap: &JsHeap<'a>, jwk: &ExportedJwk) -> Fallible<'a, Js
         .key_ops
         .map(|it| usages_to_js(heap, it.usages))
         .transpose()?;
-    let members = [
-        (Member::Alg, text(jwk.alg)),
-        (Member::Crv, text(jwk.crv)),
-        (Member::D, bytes(&jwk.d)?),
-        (Member::Dp, bytes(&jwk.dp)?),
-        (Member::Dq, bytes(&jwk.dq)?),
-        (Member::E, bytes(&jwk.e)?),
-        (
-            Member::Ext,
-            jwk.ext.map_or(JsLocal::UNDEFINED, JsLocal::boolean),
-        ),
-        (Member::K, bytes(&jwk.k)?),
-        (
-            Member::KeyOps,
-            key_ops.map_or(JsLocal::UNDEFINED, JsLocal::as_value),
-        ),
-        (Member::Kty, text(jwk.kty)),
-        (Member::N, bytes(&jwk.n)?),
-        (Member::P, bytes(&jwk.p)?),
-        (Member::Priv, bytes(&jwk.r#priv)?),
-        (Member::Pub, bytes(&jwk.r#pub)?),
-        (Member::Q, bytes(&jwk.q)?),
-        (Member::Qi, bytes(&jwk.qi)?),
-        (Member::X, bytes(&jwk.x)?),
-        (Member::Y, bytes(&jwk.y)?),
-    ];
+    let members = members(
+        jwk,
+        text,
+        bytes,
+        jwk.ext.map_or(JsLocal::UNDEFINED, JsLocal::boolean),
+        key_ops.map_or(JsLocal::UNDEFINED, JsLocal::as_value),
+    )?;
     Ok(object(heap, &members)?.as_value())
 }
 
-/// With spaces after it, up to a multiple of `block_len`. It calls a `toJSON` that objects inherit.
-pub(super) fn stringify<'a>(
-    cx: &mut JsScope<'a>,
-    jwk: &ExportedJwk,
-    block_len: usize,
-) -> Fallible<'a, Secret> {
-    let json = to_js(&cx.heap, jwk)?
-        .to_js()
-        .json_stringify(cx.global(), 0)?;
-    Operation.unless(
-        json.utf8_byte_length().next_multiple_of(block_len) <= max_output_len(),
-        TOO_LARGE,
-    )?;
-    let json = json.to_utf8();
-    let padded = Secret::try_padded(&[&json], b' ', json.len().next_multiple_of(block_len));
-    Ok(padded.ok_or_else(|| Operation.with(TOO_LARGE))?)
+/// None of these has a character that JSON escapes.
+#[derive(Clone, Copy)]
+enum Json<'k> {
+    Text(&'static str),
+    Base64Url(&'k [u8]),
+    Boolean(bool),
+    Usages(Usages),
+}
+
+/// Counts all that is written, and keeps what `out` has room for.
+struct Writer<'o> {
+    out: &'o mut [u8],
+    len: usize,
+}
+
+impl Writer<'_> {
+    fn next(&mut self, len: usize) -> Option<&mut [u8]> {
+        let start = self.len;
+        self.len += len;
+        self.out.get_mut(start..self.len)
+    }
+
+    fn text(&mut self, parts: &[&str]) {
+        for part in parts {
+            if let Some(room) = self.next(part.len()) {
+                room.copy_from_slice(part.as_bytes());
+            }
+        }
+    }
+
+    fn object(mut self, members: &Members<Option<Json<'_>>>) -> usize {
+        self.text(&["{"]);
+        let mut comma = "";
+        for &(member, value) in members {
+            let Some(value) = value else { continue };
+            let (_, [name]) = Member::SPELLINGS[member as usize];
+            self.text(&[comma, "\"", name, "\":"]);
+            comma = ",";
+            match value {
+                Json::Text(text) => self.text(&["\"", text, "\""]),
+                Json::Base64Url(bytes) => {
+                    self.text(&["\""]);
+                    if let Some(room) = self.next(bun_base64::url_safe_encode_len(bytes)) {
+                        let written = bun_base64::encode_url_safe(room, bytes);
+                        debug_assert_eq!(written, room.len());
+                    }
+                    self.text(&["\""]);
+                }
+                Json::Boolean(it) => self.text(&[if it { "true" } else { "false" }]),
+                Json::Usages(usages) => {
+                    self.text(&["["]);
+                    let mut comma = "";
+                    for usage in usage_names(usages) {
+                        self.text(&[comma, "\"", usage, "\""]);
+                        comma = ",";
+                    }
+                    self.text(&["]"]);
+                }
+            }
+        }
+        self.text(&["}"]);
+        self.len
+    }
+}
+
+/// The JSON of [`to_js`], with spaces after it up to a multiple of `block_len`.
+pub(super) fn stringify(jwk: &ExportedJwk, block_len: usize) -> webcrypto::Result<Secret> {
+    let Ok(members) = members(
+        jwk,
+        |text| text.map(Json::Text),
+        |bytes| {
+            let bytes = bytes.as_deref().filter(|it| is_encodable(it));
+            Ok::<_, Infallible>(bytes.map(Json::Base64Url))
+        },
+        jwk.ext.map(Json::Boolean),
+        jwk.key_ops.map(|it| Json::Usages(it.usages)),
+    );
+    let write = |out| Writer { out, len: 0 }.object(&members);
+    let len = write(&mut []).next_multiple_of(block_len);
+    Operation.unless(len <= max_output_len(), TOO_LARGE)?;
+    let mut json = Secret::try_padded(&[], b' ', len).ok_or_else(|| Operation.with(TOO_LARGE))?;
+    write(&mut json);
+    Ok(json)
 }

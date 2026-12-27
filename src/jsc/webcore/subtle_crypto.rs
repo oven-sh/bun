@@ -74,7 +74,8 @@
 //! <https://w3c.github.io/webcrypto/#subtlecrypto-interface>. The algorithms are in `bun_webcrypto`.
 //!
 //! A method converts its arguments and then normalizes its algorithms, both of which run the caller's
-//! code. Only after that does it look at the bytes of a buffer.
+//! code. Only after that does it look at the bytes of a buffer, but those of the first of two
+//! algorithms are copied before the second is normalized.
 
 #[path = "subtle_crypto/convert.rs"]
 mod convert;
@@ -437,7 +438,7 @@ fn generate_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 
 fn derivation(
     key: Arc<Key>,
-    params: DeriveParams<Buffer<'_>>,
+    params: DeriveParams<impl webcrypto::Source, impl webcrypto::SecretSource>,
     bits: Option<u32>,
 ) -> webcrypto::Result<Work> {
     Derivation::new(key, params, bits).map(Work::Derive)
@@ -450,6 +451,7 @@ fn derive_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let new_key = NewKey::of(cx, new_key)?;
 
     let (algorithm, params) = algorithm.for_derivation(cx)?;
+    let params = params.copy()?;
     let import = new_key.normalize(cx)?;
     let length = new_key.algorithm.for_key_length(cx)?;
     call.authorize_derivation(&key, algorithm, Usages::DERIVE_KEY)?;
@@ -523,7 +525,7 @@ fn export_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
 fn cipher_of_key(
     key: Arc<Key>,
     direction: Direction,
-    params: CipherParams<Buffer<'_>>,
+    params: CipherParams<impl webcrypto::Source>,
     data: &[u8],
 ) -> webcrypto::Result<Work> {
     let cipher = Cipher::new(key, direction, params, data.len())?;
@@ -543,10 +545,8 @@ fn wrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     let bytes = match key.export(format)? {
         Exported::Bytes(bytes) => bytes,
         // RFC 3394 wraps blocks of 8 bytes.
-        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => {
-            json_web_key::stringify(cx, &jwk, 8)?
-        }
-        Exported::Jwk(jwk) => json_web_key::stringify(cx, &jwk, 1)?,
+        Exported::Jwk(jwk) if algorithm == Algorithm::AesKw => json_web_key::stringify(&jwk, 8)?,
+        Exported::Jwk(jwk) => json_web_key::stringify(&jwk, 1)?,
     };
     let Some(params) = params else {
         let wrapped = webcrypto::key_wrap(&wrapping_key, Direction::Encrypt, &bytes)?;
@@ -568,6 +568,7 @@ fn unwrap_key<'a>(cx: &mut JsScope<'a>, call: &Call<'a>) -> Started<'a> {
     wrapped.check_len()?;
     let wrapped = webcrypto::Source::copy(wrapped)?;
     let (algorithm, params) = algorithm.for_wrapping(cx)?;
+    let params = params.map(CipherParams::copy).transpose()?;
     let import = new_key.normalize(cx)?;
     call.authorize(&key, algorithm, Usages::UNWRAP_KEY)?;
     let import = import.in_format(format)?;

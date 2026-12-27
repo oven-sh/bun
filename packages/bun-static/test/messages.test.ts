@@ -50,7 +50,8 @@ describe.concurrent.skipIf(!hasTier)("messages between threads", () => {
       using directory = tempDir("bun-static-messages", {});
       await build("texts.js", `${directory}/main`, ...flags);
       const { stderr, exitCode } = await run([`${directory}/main`], { BUN_JSC_logGC: "1" });
-      expect(stderr.split("<posting>")[1]).not.toContain("Collection");
+      // "ca" is the KB that it has counted since the last collection. One for another reason may fall in here too.
+      expect(stderr.split("<posting>")[1]).not.toMatch(/Collection, ca=\d{4}/);
       expect(exitCode).toBe(0);
     },
   );

@@ -24,6 +24,8 @@ export function edited(text: string, edits: Edit[]) {
 /** A round is spoiled if it runs long, makes something large, or changes what other cases use. */
 export const GUARDS = `
 var $fuel = 2500, $targets = [], $shared = new Set();
+// A subclass without a constructor defines its fields on the argument too.
+Returner = class { constructor(x) { return $target(x); } };
 (function add(x) {
   if (Object(x) !== x || $shared.has(x)) return;
   $shared.add(x), add(Object.getPrototypeOf(x));
@@ -87,6 +89,8 @@ export function guarded(text: string) {
         n.type !== "SpreadElement" &&
         (p.callee.type === "Super" || /^(assign|freeze|seal|prevent|define|setProto)/.test(p.callee.property?.name)));
     if (isChanged) wrap(n, "$target(");
+    // Guarded calls are not tail calls. If each passes more arguments, the stack would run out before the fuel.
+    if (p.type === "SpreadElement" && n.type === "Identifier") wrap(n, "$size(");
     const isInChain = (n: any): boolean => !!n && (n.optional || isInChain(n.object ?? n.callee));
     if (/^(Binary|Assignment|Update|Call|Array)Expression|^TemplateLiteral/.test(n.type) && !p.quasi && !isInChain(n))
       wrap(n, "$size(");

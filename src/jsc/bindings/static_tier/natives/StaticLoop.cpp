@@ -248,9 +248,11 @@ static bool isOfClient(us_poll_t* poll)
         return !(us_poll_events(poll) & LIBUS_SOCKET_WRITABLE);
     return type == POLL_TYPE_SOCKET && (socket->group->head_listen_sockets || Bun__StaticTier__isOfHttpServer(socket->kind) || uws_socket_is_h2(socket));
 }
+// Nothing tells the sockets that the engine has adopted from its others. See adoption.js.
+static bool hasGivenDescriptor;
 static int needsRelief(us_poll_t* poll)
 {
-    return isOfClient(poll) && Relief::isDue();
+    return (isOfClient(poll) || (hasGivenDescriptor && us_internal_poll_type(poll) == POLL_TYPE_SOCKET)) && Relief::isDue();
 }
 static void beforeInputOfPoll(us_poll_t* poll)
 {
@@ -1731,6 +1733,11 @@ static void forgetDescriptor(int fd)
         clients->clear(fd);
     awaitOutbox(fd);
 }
+static void leaveDescriptorToEngine(int fd)
+{
+    forgetDescriptor(fd), hasGivenDescriptor = true;
+    us_loop_set_doorman(uws_get_loop(), beforeInputOfPoll, needsRelief);
+}
 static int closeDescriptor(int fd)
 {
     return forgetDescriptor(fd), close(fd) && errno != EINTR ? -errno : 0;
@@ -1742,7 +1749,7 @@ static void expectPlainJob();
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
-        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(forgetDescriptor),
+        STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
         STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
     return natives;
 }

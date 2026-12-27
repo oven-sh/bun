@@ -4,7 +4,8 @@ import { renameSync, writeFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import tls from "node:tls";
+import { bunEnv, bunExe, isASAN, tempDir, tls as keys } from "../../../test/harness";
 import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -211,7 +212,10 @@ describe.skipIf(!hasTier || isASAN)("relief comes before the engine's next read 
           console.error("filled");
         }
         const read = socket => socket.on("data", onData);
-        const server = createServer("node:net", read);
+        const secure = process.argv[2] === "adopted" && createServer("node:tls", ${JSON.stringify(keys)}, read);
+        const server = secure
+          ? require("node:net").createServer(socket => secure.emit("connection", socket))
+          : createServer("node:net", read);
         server.listen(0, "127.0.0.1", () => console.log(String(server.address().port)));`,
     });
     const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
@@ -221,12 +225,13 @@ describe.skipIf(!hasTier || isASAN)("relief comes before the engine's next read 
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
 
-  test.each(["accepted"])(
+  test.each(["accepted", "adopted"])(
     "of a socket that it has %s",
     async kind => {
       await using proc = spawnWatched(["./main", kind], String(directory), { ...bunEnv, BUN_STATIC_MEMORY_MB: "400" });
       const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
-      const socket = net.connect(port, "127.0.0.1");
+      const socket =
+        kind === "adopted" ? tls.connect(port, "127.0.0.1", { ca: keys.cert }) : net.connect(port, "127.0.0.1");
       const bytes = Buffer.alloc(8 * MB);
       const send = () => socket.write(bytes, error => error || setImmediate(send));
       socket.on("error", () => {}).on("connect", send);

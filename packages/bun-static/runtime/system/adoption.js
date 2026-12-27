@@ -89,7 +89,7 @@ function give(plain, own, forStaticTier) {
   const graphs = $optional("./module-graphs");
   if (!(graphs ? graphs.inGraphOf(graphs.contextOfOwner(channel), open) : open())) return raw;
   channel.forget();
-  $sys.forgetDescriptor(fd);
+  $sys.leaveDescriptorToEngine(fd);
   [plain.channel, plain.isOpen] = [undefined, false];
   if (plain.hasLeftHttp) engine.hangupClosesUnsent(own);
   if (isDelayed) own.setNoDelay(false);

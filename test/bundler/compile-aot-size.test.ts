@@ -93,7 +93,8 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // And by 30,000 later in that PR: it measured 70,495,504 in a local link, and varies by a few pages between nearly equal builds.
 // And by 110,000 with the upper heap of the static tier: it measured 70,605,696 in a local link with an order file.
 // And down by 70,000, since the list of sites for that heap now leaves with the tier: it measured 70,527,632 in the same way.
-const mostMappedBytes: Record<string, number> = { "": 70_550_000, "--trim": 27_340_000 };
+// And down by 30,000: it measured 70,323,097 in the same way.
+const mostMappedBytes: Record<string, number> = { "": 70_520_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.

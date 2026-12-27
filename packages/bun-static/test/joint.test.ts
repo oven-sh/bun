@@ -103,6 +103,10 @@ describe.skipIf(!hasTier || isASAN)("tied wrappers", () => {
   test("the weak handles of one are not read for each of its neighbors", async () => {
     expect(await numberOf("pauses", [0, 30000, 500])).toBeLessThan(6);
   }, 600_000);
+
+  test("old weak keys are not looked up", async () => {
+    expect(await numberOf("pauses", [100000, 0, 9000])).toBeLessThan(3);
+  }, 600_000);
 });
 
 test.skipIf(!hasTier || isASAN)(

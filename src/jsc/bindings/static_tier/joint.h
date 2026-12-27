@@ -46,14 +46,16 @@ static B has_own_state(Wrapper& entry) {
 }
 // Visits the entries of at least those that the collection could take, some of them twice.
 template<B is_in_collector> static void each_tied(B is_full, auto visit) {
+  auto& heap = BRIDGE.realm->vm().heap;
   auto tie = [&](JSC::JSCell* o) {
+    // Most keys are old, and finding their entries takes several misses of the cache.
+    if ((is_in_collector || !is_full) && heap.isMarked(o)) return;
     // It may be a likeness or a borrower.
     JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined();
     Wrapper* entry = id.isNumber() ? BRIDGE.wrappers.find(id.asNumber()) : nullptr;
     // By the end of the turn, the program has forgotten what it has only shown.
     if (entry && entry->object && (entry->id > 0 || entry->round == BRIDGE.round)) visit(*entry);
   };
-  auto& heap = BRIDGE.realm->vm().heap;
   i64 others = 0;
   BRIDGE.wrappers.each_at_stake(is_full, [&](Wrapper& entry) {
     if (is_in_collector && heap.isMarked(entry.object)) return;

@@ -18,7 +18,7 @@ async function faultOf(text: string) {
     const [, name, rest] = /^(?:(\w+) = )?(.*)/.exec(line)!;
     const words = rest.split(" ").map(word => names.get(word) ?? word);
     if (name) names.set(name, lines.length);
-    if (words[0] === "Slot") claims.framed.set(lines.length, 16);
+    if (words[0] === "Slot") claims.framed.set(lines.length, text.includes("@i") ? 18 : 16);
     if (words[0] === "need") lines.push(`Branch ${words[1]} ${++block} 1`, `Block ${block}`);
     else lines.push(words.join(" "));
   }
@@ -32,9 +32,14 @@ const IN_FRAME = `
   link = Const i @S1; shape = Load w o 4 1; wanted = Trunc link; hasShape = Equal shape wanted; need hasShape
   header = Const i 20; inside = Add o header; slots = LoadSlots o 12 1; isInside = Equal slots inside; need isInside
   Load i inside 88 0`;
+const CLOSURE = IN_FRAME.replace(/o = .*/, "o = Slot 24; info = Const i @i8; word = Trunc info; Store word o 20 2");
 const CAPTURE = `
   text = Const i @stext; tag = Load8Z text 0 1; wanted = Const w 18; hasTag = Equal tag wanted; need hasTag
   Load i text 24 1`;
+const ITSELF = `
+  f = Get i 0; text = Const i @pany; is = Equal f text; need is
+  tag = Load8Z f 0 1; wanted = Const w 20; hasTag = Equal tag wanted; need hasTag
+  LoadSlots f 32 0`;
 const KEYS = `
   o = Const i ZERO; tag = Load8Z o 0 1; wanted = Const w 16; hasTag = Equal tag wanted; need hasTag
   shape = LoadCell o 4 0; LoadCell shape 12 0`;
@@ -51,7 +56,9 @@ describe.skipIf(!hasTier)("the audit", () => {
   test.each(
     [
       ["a slot that an object in the frame has no room for", IN_FRAME],
+      ["a slot of a closure in the frame", CLOSURE],
       ["a capture of a string", CAPTURE],
+      ["its own function as an array", ITSELF],
       ["the keys of a number", KEYS],
       ["a column for a number", COLUMN],
     ].filter(applies),
@@ -64,11 +71,16 @@ describe.skipIf(!hasTier)("the audit", () => {
       ["need isInside", "need isInside; Invoke i 1 0 0 0", "a place in the frame", IN_FRAME],
       ["Const w 18", "Const w 24", "a place in the frame", IN_FRAME],
       ["inside 88", "inside 96", "a place in the frame", IN_FRAME],
+      ["need hasShape", "", "a place in the frame", CLOSURE],
+      ["need isInside", "", "a place in the frame", CLOSURE],
+      ["Store word o 20 2", "", "a place in the frame", CLOSURE],
       ["need hasTag", "", "a slot in place", CAPTURE],
       ["need hasTag", "Branch hasTag 7 8; Block 7; Jump 8; Block 8", "a slot in place", CAPTURE],
       ["Const w 18", "Const w 8", "a slot in place", CAPTURE],
       ["@stext", "@pany", "a slot in place", CAPTURE],
       ["need hasTag", "n = Get i 2; seven = Const i 7; is = Equal n seven; need is", "a slot in place", CAPTURE],
+      ["need hasTag", "", "a capture", ITSELF],
+      ["Const w 20", "Const w 18", "a capture", ITSELF],
       ["need hasTag", "", "a tag", KEYS],
       ["Const w 16", "Const w 0", "a tag", KEYS],
       ["need fits", "", "a column", COLUMN],

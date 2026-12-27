@@ -121,6 +121,7 @@ const NUMBERS = [0n, 0x3ff00000n, 0x7ff80000n, 0x80000000n, 0xfff80000n].flatMap
 );
 const kindsOfConstant = (n: bigint) => (n < 5n ? 1 << Number(n) : n === BOX ? LEAST : n > BOX ? NUMBER : ALL);
 const isConstant = (term: Term | undefined, n: number | bigint) => term?.op === "Const" && term.x === `${n}`;
+const isInfo = (term?: Term) => term?.op === "Link" && term.x[0] === "i";
 /** Through an extension or a truncation. */
 const bare = (term: Term): Term => (term.op === "ZExt32" || term.op === "Trunc" ? bare(term.args[0]) : term);
 /** The load, if the term is the field of that base at that offset. */
@@ -547,7 +548,10 @@ class Audit extends Terms {
       );
     }
     if (object.op === "Parameter" && !+object.x && offset % 8 === 0 && offset >= CAPTURES)
-      return offset >= CAPTURES + 8 * this.captures && "a capture";
+      // A function is no array, and a cache for one reads there.
+      return (
+        offset >= CAPTURES + 8 * this.captures && (writes || size > 4 || !this.#is(object, INDEXED)) && "a capture"
+      );
     if (object.op === "Parameter" && !+object.x && offset === IDLE_SLOTS && size === 4 && this.captures) return false;
     // No value is equal to the constant for a function that has captures.
     if (size === 8 && offset % 8 === 0 && (this.#records.has(object) || (fixed?.x[0] === "f" && !writes)))
@@ -676,17 +680,21 @@ class Audit extends Terms {
     if (this.#holds("Equal", [f], (a, b, [g]) => a === g && isLink(b, "f"), true)) return true;
     return this.#is(f, FUNCTION) && this.#holds("Equal", [f], (a, b, [g]) => isLink(b, "i") && fieldOf(a, g, 20), true);
   }
-  /** Whether a closure in the frame has passed for one of another function, which it never does. */
-  #isMistaken(slot: Term) {
+  /** The link of its description, if it is a closure in the frame. */
+  #infoOf(slot: Term) {
     const store = new RegExp(`^Store \\d+ ${slot.line} 20 `);
     const [own, ...more] = this.lines.flatMap((text, n) => (store.test(text) ? bare(this.at(n).args[1]) : []));
-    const isInfo = (term?: Term) => term?.op === "Link" && term.x[0] === "i";
+    return isInfo(own) && !more.length && own;
+  }
+  /** Whether a closure in the frame has passed for one of another function, which it never does. */
+  #isMistaken(slot: Term) {
+    const own = this.#infoOf(slot);
     const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
-    return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
+    return !!own && this.#holds("Equal", [slot], isOther, true);
   }
   /**
    * Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out for a struct.
-   * Any other object moves its slots out when it outgrows its room, as it does on the heap.
+   * Any other object moves its slots out when it outgrows its room, as it does on the heap. A closure never has them inside.
    */
   #passesForLarger(slot: Term, offset: number, size: number, writes: boolean) {
     const [shape, room] = [4, 16].map(at => {
@@ -695,7 +703,7 @@ class Audit extends Terms {
     });
     const isLiteral = shape?.op === "Link" && shape.x[0] === "o";
     const hasRoom = room?.op === "Const" && 20 + 8 * (Number(room.x) >> 1) <= +slot.x;
-    if (!isLiteral || !hasRoom) return false;
+    if (!(isLiteral && hasRoom) && !this.#infoOf(slot)) return false;
     if (this.#isInStruct(slot, offset, size, writes)) return true;
     return size === 8 && this.#hasSlot(slot, offset - 20, writes) && this.#hasSlotsInside(slot);
   }

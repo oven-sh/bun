@@ -7,6 +7,7 @@
 
 // As "declared" of a prototype that has no struct.
 constexpr u32 MAX_STRUCTS = 2048, NO_STRUCT = MAX_STRUCTS;
+static_assert(Shape { .declared = NO_STRUCT }.declared == NO_STRUCT);
 // "filled" is the root with the keys of "fields". The root is 0 once the struct has been revoked. Only a class is noted as the constructor.
 static struct Struct { R root, proto, constructor, fields, filled; u32 room, name; } structs[MAX_STRUCTS];
 static u32 struct_count = FIRST_STRUCT;
@@ -42,6 +43,7 @@ static B may_have_shape(const Body* b, const Shape* s) {
 static u32 expected_after(const Shape* above, u32 outgrown) {
   // A shape could count two more, but those would take a cell that is a quarter larger.
   constexpr u32 MAX_LEARNED = (1024 - 20) / 8;
+  static_assert(Shape { .expected = MAX_LEARNED }.expected == MAX_LEARNED);
   u32 room = above->declared >= FIRST_STRUCT && above->declared < NO_STRUCT ? structs[above->declared].room : 0, expected = above->expected;
   B is_first_time = outgrown <= std::max(room, expected);
   if (!is_first_time && room && expected > MAX_EXPECTED) return expected - 1;

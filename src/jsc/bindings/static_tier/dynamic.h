@@ -44,9 +44,9 @@ typedef struct Property { Key key; u32 flags; } Property;
 // Without `has_heap_keys`, no key is a string of the heap. That bit is low enough for its word not to look like an address.
 // A unique shape keeps two answers once they are known: that all of its properties are listed names without attributes, and that it is of no error, date, pattern or wrapper.
 // If it `ascends`, it is unique, and its keys are integers in ascending order. If those are very many, a few others may follow.
-// If it `shares_list`, it is unique, and others have the same `properties` and `index`. See "share_list".
+// If it `shares_list`, it is unique, and others have the same `properties` and `index`. See "share_list". It fills its word, so that no padding makes that look like an address.
 static_assert(1 << 30 <= HEAP);
-typedef struct Shape { u32 flags, count, capacity : 29, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 6, shares_list : 1, has_plain_tag : 1, credit; u16 declared; u32 name; } Shape;
+typedef struct Shape { u32 flags, count, capacity : 29, has_heap_keys : 1, ascends : 1, has_plain_names : 1; R properties, index, parent; u32 uses; u8 expected : 7, has_plain_tag : 1, credit; u16 declared : 12, shares_list : 4; u32 name; } Shape;
 enum { OF_LITERAL = 1, FIRST_STRUCT };
 // Whether all that follows an index among the keys is greater indices.
 enum { ASCENDING = 1, NOT_ASCENDING };
@@ -83,7 +83,6 @@ typedef struct Realm {
 #define INFO(f) ((const FunctionInfo*)R_P(UNTYPED(u32, (f) + 20)))
 #define CAPTURE(f, n) STORED((f) + 24 + 8ul * (n))
 constexpr u32 MAX_SHARED_KEYS = 240, MAX_SHAPES = 1 << 16, MAX_EXPECTED = 48;
-static_assert(MAX_EXPECTED < 1 << 6);
 // A shared shape has no index, so an object with more keys of the heap is better off with a shape of its own.
 constexpr u32 MAX_LATE_KEYS = 128;
 
@@ -610,7 +609,7 @@ static u64 bytes_after_gaps;
 INLINE B has_price(const Shape* from, Key key) { return from->has_heap_keys || key_on_heap(key) || (bytes_after_gaps >= FREE_BYTES_AFTER_GAPS && (is_late(from) || is_late_key(key))); }
 static Shape* new_successor(Shape* from, Key key, u32 flags, B may_go_on) {
   u32 name = name_after(from->name + (key_on_heap(key) ? entry_hash(key) : 0), key, flags);
-  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), false, false, from->properties, 0, key ? P_R((P)from) : 0, 0, 0, false, false, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, name };
+  Shape made { key ? from->flags : flags, from->count, from->capacity, from->has_heap_keys || key_on_heap(key), false, false, from->properties, 0, key ? P_R((P)from) : 0, 0, 0, false, 0, key && from->declared >= FIRST_STRUCT ? from->declared : 0, false, name };
   if (key) extend_properties(&made, may_go_on), PROPERTIES(&made)[made.count++] = Property { key, flags };
   made.credit = key && key == gap_key() ? IS_AFTER_GAP : from->credit & IS_AFTER_GAP;
   u64 bytes = 2 * sizeof(Shape) + (made.properties == from->properties ? 0 : made.capacity * sizeof(Property));

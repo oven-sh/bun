@@ -262,17 +262,18 @@ pub(crate) fn prompt<'a>(
     // *  Not relevant in a server context.
     Output::flush();
 
+    // 7. Pause while waiting for the user's response.
+    let turn = StdinTurn::take(&cx.heap);
+
     // unset `ENABLE_VIRTUAL_TERMINAL_INPUT` on windows. This prevents backspace from
     // deleting the entire line
     #[cfg(windows)]
-    let _restore =
+    let restore =
         bun_sys::windows::StdinModeGuard::set(bun_sys::windows::UpdateStdioModeFlagsOpts {
             unset: bun_sys::windows::ENABLE_VIRTUAL_TERMINAL_INPUT,
             ..Default::default()
         });
 
-    // 7. Pause while waiting for the user's response.
-    let turn = StdinTurn::take(&cx.heap);
     // SAFETY: only this function uses the process-global buffer, and only while it has the turn.
     let reader: &mut bun_core::output::BufferedStdin =
         unsafe { &mut *Output::buffered_stdin_reader() };
@@ -344,6 +345,8 @@ pub(crate) fn prompt<'a>(
 
     input.pop_if(|last| *last == b'\r');
 
+    #[cfg(windows)]
+    drop(restore);
     drop(turn);
 
     debug_assert!(!input.is_empty());

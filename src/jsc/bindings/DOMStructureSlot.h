@@ -5,29 +5,27 @@
 namespace WebCore {
 
 // Every wrapper class whose Structure is cached on the global object gets one fixed slot here.
-#define FOR_EACH_DOM_STRUCTURE_SLOT(macro)                                                                                   \
-    macro(JSByteLengthQueuingStrategy)                                                                                       \
-        macro(JSCompressionStream)                                                                                           \
-            macro(JSCountQueuingStrategy)                                                                                    \
-                macro(JSCryptoKey)                                                                                           \
-                    macro(JSDecompressionStream)                                                                             \
-                        macro(JSEventEmitter)                                                                                \
-                            macro(JSReadableByteStreamController)                                                            \
-                                macro(JSReadableStream)                                                                      \
-                                    macro(JSReadableStreamAsyncIterator)                                                     \
-                                        macro(JSReadableStreamBYOBReader)                                                    \
-                                            macro(JSReadableStreamBYOBRequest)                                               \
-                                                macro(JSReadableStreamDefaultController)                                     \
-                                                    macro(JSReadableStreamDefaultReader)                                     \
-                                                        macro(JSSubtleCrypto)                                                \
-                                                            macro(JSTextDecoderStream)                                       \
-                                                                macro(JSTextEncoderStream)                                   \
-                                                                    macro(JSTransformStream)                                 \
-                                                                        macro(JSTransformStreamDefaultController)            \
-                                                                            macro(JSWasmStreamingCompiler)                   \
-                                                                                macro(JSWritableStream)                      \
-                                                                                    macro(JSWritableStreamDefaultController) \
-                                                                                        macro(JSWritableStreamDefaultWriter)
+#define FOR_EACH_DOM_STRUCTURE_SLOT(macro)                                                                           \
+    macro(JSByteLengthQueuingStrategy)                                                                               \
+        macro(JSCompressionStream)                                                                                   \
+            macro(JSCountQueuingStrategy)                                                                            \
+                macro(JSDecompressionStream)                                                                         \
+                    macro(JSEventEmitter)                                                                            \
+                        macro(JSReadableByteStreamController)                                                        \
+                            macro(JSReadableStream)                                                                  \
+                                macro(JSReadableStreamAsyncIterator)                                                 \
+                                    macro(JSReadableStreamBYOBReader)                                                \
+                                        macro(JSReadableStreamBYOBRequest)                                           \
+                                            macro(JSReadableStreamDefaultController)                                 \
+                                                macro(JSReadableStreamDefaultReader)                                 \
+                                                    macro(JSTextDecoderStream)                                       \
+                                                        macro(JSTextEncoderStream)                                   \
+                                                            macro(JSTransformStream)                                 \
+                                                                macro(JSTransformStreamDefaultController)            \
+                                                                    macro(JSWasmStreamingCompiler)                   \
+                                                                        macro(JSWritableStream)                      \
+                                                                            macro(JSWritableStreamDefaultController) \
+                                                                                macro(JSWritableStreamDefaultWriter)
 
 #define DOM_STRUCTURE_SLOT_FORWARD_DECLARE(name) class name;
 FOR_EACH_DOM_STRUCTURE_SLOT(DOM_STRUCTURE_SLOT_FORWARD_DECLARE)

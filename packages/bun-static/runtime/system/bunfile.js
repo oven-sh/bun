@@ -272,6 +272,7 @@ const MIN_OPEN_FILES = 8;
 // The rest is paid for by waiting so many times as long, and much longer each time. The first milliseconds of that are left out.
 const [CREDIT, FIRST_FACTOR] = [2000, 64];
 let [paidBy, factor] = [0, FIRST_FACTOR];
+const { closeAbandoned } = $prelude.hooks;
 $prelude.hooks.closeAbandoned = () => {
   const start = $prelude.clock(1);
   if (!abandoned.length && openFiles >= MIN_OPEN_FILES && paidBy <= start + CREDIT) {
@@ -286,7 +287,7 @@ $prelude.hooks.closeAbandoned = () => {
   }
   const hasAny = abandoned.length > 0;
   while (abandoned.length) closeOne();
-  return hasAny;
+  return hasAny || !!closeAbandoned?.();
 };
 // The starts of names. A pattern would change RegExp.$1 of the program.
 const OPENS_ONE = "open readFile readPart readdir writeFile writeBlob appendFile appendBlob realpath glob".split(" ");

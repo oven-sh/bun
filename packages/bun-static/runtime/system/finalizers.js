@@ -32,7 +32,8 @@ function lookAtAll() {
   for (const entry of old) entry.look();
   limit = oldBytes + Math.max(oldBytes, LEAST_LIMIT, $sys.processFact(HEAP_SIZE) / 4);
 }
-$prelude.hooks.afterCollection = lookAtAll;
+const { afterCollection } = $prelude.hooks;
+$prelude.hooks.afterCollection = () => (afterCollection?.(), lookAtAll());
 function lookAtSome() {
   for (const entry of young)
     if (entry.look() && ++entry.age === YOUTH) (young.delete(entry), old.add(entry), (oldBytes += entry.bytes));

@@ -103,7 +103,7 @@ pub fn load_program<'s>(
         }
     }
     let with_declarations = |files: Vec<Vec<u8>>| [&first_files[..], &files, &last_files].concat();
-    let list_files = |on_match: &mut dyn FnMut(&[u8])| {
+    let list_files = |on_match: &(dyn Fn(&[u8]) + Sync)| {
         with_declarations(
             unlisted_files
                 .as_ref()
@@ -386,6 +386,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -413,6 +414,7 @@ impl<'a> FileFinder<'a> {
             directory: &self.host.directory_of(importer),
             kind,
             form: CodeImportForm::Macro,
+            attributes: &[],
         });
         match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => Some(file.path.to_vec()),
@@ -472,6 +474,7 @@ fn resolve_entry_points(
             directory: &code.working_directory,
             kind: CodeImportKind::EntryPoint,
             form: CodeImportForm::Static,
+            attributes: &[],
         });
         let failure = match resolution {
             CodeResolution::File(file) if file.host_module.is_none() => {

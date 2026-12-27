@@ -9,11 +9,12 @@ from prover.ir.memory import Pointer, Region, clauses
 from prover.ir.staged import resized
 from prover.values import Value, formula, select
 
-from .tables import INDEXING, bit, steps
-from .world import BEHIND, SPAN, Step, cells, down, least, most, number, order, signed, up, wide
+from .tables import INDEXING, TRAILING, advancing, bit, hopping, is_trail, steps
+from .world import BEHIND, SPAN, Ref, Step, cells, down, least, most, number, order, signed, up, wide
 
 NONE, NEVER, TOP = 4095, 1 << 30, 2500
-WRITING = ["r.found", "r.room", r"r.repeat\d", "writer.anchor", "own.(misses|sequences|literals|shortest)"]
+WRITING = ["r.found", "r.room", r"r.repeat\d", "writer.anchor", "writer.hops"]
+WRITING += ["own.(misses|sequences|literals|shortest)"]
 larger = lambda a, b: If(a < b, b, a)
 rising = lambda *it: And([number(a) <= b for a, b in zip(it, it[1:])])
 
@@ -79,12 +80,13 @@ class Write(Step):
                 | w.all_(s, "marks", 0, s["i"], lambda it, mark: Or(mark != mark, holds(it)))
             )
 
+        counting = lambda s: {"i": ULT(s["i"], 1024), "hops": a.writer.now(s).is_defined}
         touch = lambda s: w.touch("marks", down("i"))(s) | w.touch(a.ends, lambda s: s["i"] - 1)(s)
         is_in = lambda s: {"from": s.offset("from", w.parts["input"]) == a.origin + self.end(s, a, s["i"])}
         return [
             Cut("const auto out =", cases=lambda s: [s["kept"] == 0, s["kept"] != 0], keeps_cases=True),
             Loop("i < count; i++)", writing, up("i"), defined=["end", "unmatched", "0"]),
-            Loop("i += stride)", lambda s: {"i": ULT(s["i"], 1024)}, up("i"), lemmas=touch),
+            Loop("i += stride)", counting, up("i"), lemmas=touch),
             Note("for (uint32_t j = 0; j < 3; j++)", lemmas=is_in),
             Loop("j < most; j++)", variant=up("j"), defined=["most"]),
         ]
@@ -149,18 +151,39 @@ class Searching(Step):
 
     indexes = True
     sets = [*WRITING[:3], r"own.((log|used|is_open)\d+|len0|next|term|misses|sequences|literals|shortest|saved)"]
+    sets += ["own.(followed|reached|trust)"]
 
     def pre(self, s, a):
         return {"nothing yet": self.w.written(s) == 0}
 
     def always(self, s):
-        return self.w.facts(s, True) | {"anchor": order(self.w.start, self.anchor(s), self.w.end)}
+        facts = {"anchor": order(self.w.start, self.anchor(s), self.w.end), "writer": self.ref(s, "writer").is_defined}
+        return self.w.facts(s, True) | facts
+
+    def ref(self, s, name):
+        return Ref(s, s.address_of(name), self.layout(name)[2])
 
     def anchor(self, s):
-        return s.lanes("writer", 8)[2]
+        return self.ref(s, "writer").anchor
+
+    def trail(self, s):
+        return is_trail(self.w, self.ref(s, "trail"))
 
     def given(self, s, name, size):
         return Write.given(self, s, name, size)
+
+
+class Resume(Step):
+    refs, sets = {"trail": "Trail"}, ["writer.hops", *TRAILING]
+
+    def pre(self, s, a):
+        return is_trail(self.w, a.trail)
+
+    def post(self, s, a, result):
+        return is_trail(self.w, a.trail.now(s))
+
+    def cuts(self, a):
+        return [Loop("steps--)", lambda s: self.post(s, a, None), down("steps"), defined=["steps"])]
 
 
 class SearchBriefly(Searching):
@@ -182,10 +205,10 @@ class Recall(Step):
     def cuts(self, a):
         w, at = self.w, lambda s, it: s.offset(it, self.w.parts["found"])
 
-        def best(s):
+        def best(s, shortest=200):
             len_, distance = s.lanes("best", 8)
             is_match = And(ULE(len_, w.end - s["at"]), w.reaches(distance, s["at"]))
-            return {"best": And(order(200, len_, 1 << 32), Or(distance == 0, is_match))}
+            return {"best": And(order(shortest, len_, 1 << 32), Or(distance == 0, is_match))}
 
         def back(s):
             left = [at(s, "it") == at(s, "last") + 12 * it for it in range(33)]
@@ -199,7 +222,8 @@ class Recall(Step):
             ),
             Cut("return len;", lambda s: {"len": ULE(s["len"], w.end - s["at"])}, forget={"len": 8}),
             Loop("it-- != last;", back, lambda s: at(s, "it"), forget={"best": 8, "last": 8}),
-            *(Cut(it, best, forget={"best": 8}) for it in ("FirstSlot(r, ladder, at);", "if (!best.distance ||")),
+            Cut("FirstSlot(r, ladder, at);", best, forget={"best": 8}),
+            Cut("if (!best.distance ||", lambda s: best(s, 192), forget={"best": 8}),
         ]
 
 
@@ -616,8 +640,60 @@ class Choose(Link, DeriveRoughly):
 PATH = dict.fromkeys(["path_starts", "path_ends", "path_distances"])
 
 
-class PreferRepeats(Link):
-    writes, options, small = PATH, {}, ["count", "ceiling"]
+class Further(Link):
+    writes, options, small = {}, {}, ()
+
+    def pre(self, s, a):
+        w, at = self.w, signed(resized(a.at))
+        is_in = And(rising(0, at, TOP), a.c.origin + at >= 0, ULE(a.c.origin + at, w.end))
+        start = signed(resized(a.start))
+        is_in = And(is_in, rising(at, start, TOP), ULE(a.c.origin + start, w.end))
+        is_in = And(is_in, order(8, a.c.start - a.c.origin, BEHIND), w.reaches(a.distance, a.c.origin + start))
+        return {"at": And(is_in, w.has(s, "first", larger(at - 3, a.c.start - a.c.origin - 8)))}
+
+    def filled(self, s, a, to):
+        start = a.c.start - a.c.origin
+        return {"start": order(200, start, least(to, BEHIND))} | self.w.all_(s, "first", start - 8, to)
+
+    def post(self, s, a, result):
+        at = a.c.origin + signed(resized(a.at))
+        is_match = And(order(64, result[0], self.w.end - at), result[1] != 0, self.w.reaches(result[1], at))
+        return {"match": Or(result[0] == 0, is_match)}
+
+    def cuts(self, a):
+        best, left = lambda s: self.post(s, a, [s["most"], s["best"]]), lambda s: s["__end"] - s["__begin"]
+        others = lambda s: [s.pointer(s["__begin"]).offset == it for it in (0, 4, 8)]
+        return [Loop("other : {", best, left, others, defined=["most", "best"])]
+
+
+class Rejoin(Further, DeriveRoughly):
+    refs, sets, writes, options, small = {"trail": "Trail", "paid": 4}, [*TRAILING, "paid.it"], {}, {}, ["i", "last"]
+
+    def pre(self, s, a):
+        w, end = self.w, signed(resized(a.end))
+        is_place = lambda it: rising(0, it, TOP)
+        facts = {"end": And(is_place(end), ULE(a.c.origin + end + 4, w.end), a.c.origin + end >= 0)}
+        for name, it in [("i", a.i), ("next", least(a.i + 1, a.last))]:
+            is_match = [w.has(s, f"path_{it_}", it, is_place, signed) for it_ in ("starts", "ends")]
+            is_match.append(w.has(s, "path_distances", it, lambda it: ULT(it, 1 << 31)))
+            is_in = w.get(s, "path_ends", it, signed) <= w.end - a.c.origin
+            facts[name] = And(ULE(it, SPAN + 600), *is_match, Or(is_in, it == a.last))
+        return facts | is_trail(w, a.trail) | self.priced(s)
+
+    def post(self, s, a, result):
+        now, end, from_ = a.trail.now(s), signed(resized(a.end)), signed(resized(result))
+        at = a.c.origin + from_
+        is_match = And(rising(end, from_, TOP + 1), ULE(at + 4, now.end), now.distance != 0)
+        is_match = And(is_match, self.w.reaches(now.distance, at))
+        return is_trail(self.w, now) | {"from": Or(from_ == -1, is_match)}
+
+    def cuts(self, a):
+        holds, left = lambda s: is_trail(self.w, a.trail.now(s)), lambda s: advancing(a.trail.now(s))
+        return [Loop("while (trail.distance &&", holds, left), hopping(self.w)]
+
+
+class PreferRepeats(Rejoin):
+    refs, sets, writes, small = {"trail": "Trail"}, TRAILING, PATH, ["count", "ceiling"]
 
     def path(self, s, a, from_, to, anchor, also=lambda *_: True, name=""):
         w = self.w
@@ -631,48 +707,53 @@ class PreferRepeats(Link):
 
     def pre(self, s, a):
         w, end = self.w, signed(resized(a.end))
-        facts = {
-            "small": And(ULE(a.count, 600), ULE(a.ceiling, 2432), w.has(s, "mostly_repeats", 0, lambda it: ULE(it, 1)))
-        }
+        facts = {"small": And(ULE(a.count, 600), ULE(a.ceiling, 2432)), "older": self.flags[1] == 1 or w.older_len == 0}
         facts["end"] = And(order(w.start, a.c.origin + end, w.end), end <= TOP, ULE(w.start, a.c.origin + BEHIND))
-        return facts | self.path(s, a, 0, a.count, end)
+        facts |= self.filled(s, a, a.ceiling - 64)
+        return facts | self.path(s, a, 0, a.count, end) | is_trail(w, a.trail) | self.priced(s)
 
     def post(self, s, a, result):
-        return {"few": ULE(result, 1500)} | self.path(s, a, 0, result, signed(resized(a.end)))
+        facts = {"few": ULE(result, 1500)} | is_trail(self.w, a.trail.now(s))
+        return facts | self.path(s, a, 0, result, signed(resized(a.end)))
 
     def cuts(self, a):
         w, get, first = self.w, lambda s, *names: [signed(s[it]) for it in names], lambda: signed(resized(a.end))
 
-        def counted(s, more):
+        def counted(s):
             [covered] = get(s, "covered")
             return And(
                 rising(first(), covered, TOP + 3),
-                ULE(4 * (s["kept"] + SPAN), 4 * (s["i"] + more) + larger(covered, 0) - 4 * more),
+                ULE(3 * (s["kept"] + SPAN), 3 * s["i"] + larger(covered, 0)),
             )
 
         def preferring(s):
             end, covered = get(s, "end", "covered")
-            facts = {"i": And(order(SPAN, s["i"], SPAN + a.count), ULE(s["kept"], 1500), counted(s, 0))}
+            facts = {"i": And(order(SPAN, s["i"], SPAN + a.count + 1), ULE(s["kept"], 1500), counted(s))}
+            last = [("starts", larger(*get(s, "last"), 0)), ("ends", larger(*get(s, "last"), 0) + 3), ("distances", 0)]
+            facts["last"] = And([w.has(s, f"path_{b}", SPAN + a.count, lambda it: it == c) for b, c in last])
             facts["end"] = And(rising(first(), end, TOP), end <= w.end - a.c.origin, covered <= end + 3)
             facts["none"] = Or(end >= 0, And(s["kept"] == 0, *(s[it] == -1 for it in ("recent", "second", "third"))))
             facts["near"] = And([s[it] >= -1 for it in ("recent", "second", "third")])
             facts["recent"] = Or(s["kept"] == 0, w.get(s, "path_distances", s["kept"] - 1) == wide(s["recent"]))
             return (
                 facts
+                | is_trail(w, a.trail.now(s))
                 | self.path(s, a, 0, s["kept"], first())
                 | self.path(s, a, SPAN, SPAN + a.count, first(), name=" left")
             )
 
         def chosen(s):
-            start, stop, covered = get(s, "start", "stop", "covered")
+            start, stop, covered, end = get(s, "start", "stop", "covered", "end")
             facts = {
                 "match": And(
                     rising(0, start, stop, TOP), first() <= start, stop <= w.end - a.c.origin, covered <= stop + 3
                 )
             }
             facts["distance"] = w.reaches(wide(s["distance"]), a.c.origin + start)
-            is_again = And(s["i"] == s["was"] - 1, covered >= larger(s["had"], 0) + 4)
-            return facts | {"on": Or(And(s["i"] == s["was"], covered >= s["had"]), is_again)}
+            is_again = And(s["i"] == s["was"] - 1, covered >= larger(s["had"], 0) + 3, covered == stop + 3)
+            facts["on"] = Or(And(s["i"] == s["was"], covered >= s["had"]), is_again)
+            facts["new"] = Implies(covered == stop + 3, And(end <= start, stop <= a.ceiling + 33))
+            return facts | is_trail(w, a.trail.now(s))
 
         match = dict(
             forget=dict.fromkeys(["start", "stop", "distance", "covered"], 4) | {"i": 8},
@@ -682,19 +763,20 @@ class PreferRepeats(Link):
         others = lambda s: [s.pointer(s["__begin"]).offset == it for it in (0, 4, 8, 12)]
         return [
             Loop(
-                "i < kSpan + count;",
+                "i < kSpan + count ||",
                 preferring,
                 lambda s: ~Concat(s["covered"] + (1 << 20), s["i"]),
-                defined="end covered recent second third enough".split(),
+                defined="end covered paid recent second third enough".split(),
                 note=lambda s: {"was": s["i"], "had": signed(s["covered"])},
             ),
             Loop("other : {", chosen, left, others, **match),
+            *(Cut(it, chosen, **match) for it in ("&& stop - start >= kLong", "const bool is_recent =")),
         ]
 
 
 class Follow(PreferRepeats, Choose):
     small = ["links", "first", "firm"]
-    ghosts, sets, writes = ["links"], WRITING, PATH | Write.writes | {"cuts": None}
+    ghosts, sets, writes = ["links"], WRITING + TRAILING, PATH | Write.writes | {"cuts": None}
 
     def pre(self, s, a):
         w, floor = self.w, larger(a.writer.anchor - a.c.origin, 0)
@@ -705,12 +787,13 @@ class Follow(PreferRepeats, Choose):
         }
         facts["first"] = And(ULE(a.first, NONE), self.leads(a.first, a.links), ULE(w.start, a.c.origin + BEHIND))
         facts |= self.priced(s) | self.links(s, a, a.links, floor, number(TOP)) | self.chained(s, a.links)
+        facts |= self.filled(s, a, a.firm) | is_trail(w, a.trail)
         return facts | self.repeats(s, a, a.links, number(TOP), self.flags[0] == 1)
 
     def post(self, s, a, result):
         anchor = a.writer.now(s).anchor
         is_far = ULE(a.c.origin + a.firm, result + If(a.c.origin + a.firm == self.w.end, number(0), 64))
-        return {
+        return is_trail(self.w, a.trail.now(s)) | {
             "at": And(
                 order(a.c.start + 1, result, self.w.end),
                 order(anchor, result, most(anchor, a.c.origin + a.firm)),
@@ -773,7 +856,9 @@ class Follow(PreferRepeats, Choose):
             Loop("i != kRepeated - 1;", following, left, defined=["i", "count"]),
             Cut(
                 "int32_t latest =",
-                lambda s: {"count": ULE(s["count"], 4416)} | self.path(s, a, 0, s["count"], anchor()),
+                lambda s: {"count": ULE(s["count"], 4416)}
+                | is_trail(w, a.trail.now(s))
+                | self.path(s, a, 0, s["count"], anchor()),
                 forget={"count": 8},
                 note=lambda s: {"all": s["count"]},
             ),
@@ -791,7 +876,7 @@ class Follow(PreferRepeats, Choose):
 
 
 class SearchLinked(Searching, Link, DeriveRoughly):
-    sets, options = [*Searching.sets, "r.max_distance", r"other.(log|used)\d+"], {}
+    sets, options, refs = [*Searching.sets, "r.max_distance", r"other.(log|used)\d+"], {}, {"trail": "Trail"}
     writes = INDEXING | PRICES | Link.writes | Choose.writes | Follow.writes
     writes |= dict.fromkeys(["first", "valid", "attached", "attached_valid"])
     post, small = Step.post, ()
@@ -803,6 +888,8 @@ class SearchLinked(Searching, Link, DeriveRoughly):
     def cuts(self, a):
         w, origin = self.w, lambda s: s.value("c")[16:24].term
         place = lambda s, name: s[name] - origin(s)
+        behind = lambda s: If(ULT(s["known"], s["at"]), number(BEHIND - 8), 192)
+        filled = lambda s, to: w.all_(s, "first", behind(s), to, name=" filled")
 
         def priced(s, applies=True):
             is_parser = And(order(1, s["parser"], 3), Or(s["parser"] != 3, w.get(s, "is_exact") == 1))
@@ -827,7 +914,8 @@ class SearchLinked(Searching, Link, DeriveRoughly):
             }
             facts["len"] = And(Or([s["len"] == 256 << it for it in range(4)]), ULT(s["favorite"], 1 << 31))
             kept = self.valid(s, place(s, "known") - 128, If(goes_on, place(s, "known"), 0))
-            return self.always(s) | facts | priced(s, s["priced"] != 0) | kept
+            kept |= w.all_(s, "first", place(s, "known") - 128, place(s, "known"), applies=goes_on, name=" filled")
+            return self.always(s) | self.trail(s) | facts | priced(s, s["priced"] != 0) | kept
 
         def range_(s):
             from_, to, start = s["from"], s["to"], s["start"]
@@ -836,7 +924,7 @@ class SearchLinked(Searching, Link, DeriveRoughly):
             facts["start"] = And(
                 order(start, from_, start + 64), from_ - start & 7 == 0, Or(start == from_, ULT(s["known"], s["at"]))
             )
-            return facts | self.valid(s, number(0), number(BEHIND), 192)
+            return facts | self.valid(s, number(0), number(BEHIND), 192) | filled(s, BEHIND)
 
         def indexed(s):
             """What is in front of the chunk may yet be dropped."""
@@ -845,15 +933,17 @@ class SearchLinked(Searching, Link, DeriveRoughly):
                 self.always(s)
                 | self.valid(s, first, place(s, "to"), 192)
                 | w.all_(s, "valid", 0, LShR(place(s, "to"), 3) + 8)
+                | filled(s, place(s, "to"))
             )
             marks = Or(w.has_other, And(ULT(1, w.field(s, "own.count")), ULT(w.field(s, "own.spacing1"), 4)))
             return facts | w.all_(s, "levels", 0, s["to"] - s["start"] + 31 & -32, applies=marks)
 
+        needed = lambda s: w.all_(s, "first", place(s, "at") - 8, place(s, "to"), name=" filled")
+
         def clearing(s):
             floor = If(s["i"] == 192, number(192), least(s["i"], most(s["floor"], 192)))
-            return {"i": And(s["i"] & 7 == 0, order(192, s["i"], 328))} | self.valid(
-                s, number(0), place(s, "to"), floor
-            )
+            facts = {"i": And(s["i"] & 7 == 0, order(192, s["i"], 328))} | needed(s)
+            return facts | self.valid(s, number(0), place(s, "to"), floor)
 
         def followed(s):
             is_far = ULE(s["to"], s["at"] + If(s["to"] == w.end, number(0), 80))
@@ -870,6 +960,7 @@ class SearchLinked(Searching, Link, DeriveRoughly):
         merging = lambda s: {"i": steps(s["i"], 8, s["to"] - s["start"])} | indexed(s)
         cuts = [Loop("start + i < to;", merging, up("i"))] * self.flags[0]
         return cuts + [
+            Cut("const size_t recent = r.repeats[0];", self.trail, forget={"trail": 8}),
             Loop(
                 "while (at < r.end)",
                 searching,
@@ -881,7 +972,10 @@ class SearchLinked(Searching, Link, DeriveRoughly):
             Cut("const size_t hits =", self.always),
             Cut("memset(valid, 0xFF,", indexed, defined=["has_time"]),
             Loop("i += 32)", lambda s: {"i": order(s["from"], s["i"], s["to"])} | indexed(s), up("i")),
-            Cut("const size_t floor =", lambda s: priced(s) | self.valid(s, number(0), place(s, "to"), 192)),
+            Cut(
+                "const size_t floor =",
+                lambda s: priced(s) | needed(s) | self.valid(s, number(0), place(s, "to"), 192),
+            ),
             Loop("i < floor;", clearing, up("i")),
             Cut("at = (parser == kLinked ?", chosen),
             *(
@@ -894,4 +988,4 @@ class SearchLinked(Searching, Link, DeriveRoughly):
 
 
 STEPS = {Write: 1, WriteOne: 1, BitsFor: 1, SearchBriefly: 1, Recall: 1, DeriveRoughly: 1, Probe: 1, Link: 2}
-STEPS |= {FindLast: 1, Choose: 3, PreferRepeats: 2, Follow: 2, SearchLinked: 2}
+STEPS |= {Resume: 1, FindLast: 1, Choose: 3, Further: 1, Rejoin: 1, PreferRepeats: 4, Follow: 2, SearchLinked: 2}

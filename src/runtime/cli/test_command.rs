@@ -2590,6 +2590,8 @@ impl TestCommand {
     // pub use bun_options_types::code_coverage_options::{CodeCoverageOptions, Reporter, Reporters};
     // Re-exports moved to top-level `use` per crate map.
 
+    // Its frame has to fit in the 64 KB that `exec_test` zeroed.
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn exec(ctx: Command::Context) -> crate::Result<()> {
         Output::IS_GITHUB_ACTION.store(

@@ -489,6 +489,18 @@ pub fn parse_package_json_utf8(
     Ok(parse_classic(source, log, bump, PACKAGE_JSON_OPTS, false)?.root)
 }
 
+/// Before a package.json is printed again: the parsers stop behind the value, so what follows a `}` too many would be lost.
+pub fn expect_end_after_package_json(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+) -> crate::Result<()> {
+    const OPTS: JSONOptions = JSONOptions {
+        json_warn_duplicate_keys: false,
+        ..PACKAGE_JSON_OPTS
+    };
+    parse_to_rows(source, log, OPTS, true).map(drop)
+}
+
 #[derive(Default)]
 pub struct JsonResult {
     pub root: Expr,
@@ -544,14 +556,13 @@ pub fn parse_env_json(
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
-    if contents.is_empty() {
+    let [first, rest @ ..] = contents else {
         return Ok(empty_object_expr());
-    }
+    };
 
-    if contents.len() >= 2 && contents[0] == b'\\' && matches!(contents[1], b'"' | b'\'') {
-        let quote = contents[1];
+    if let [b'\\', quote @ (b'"' | b'\''), ..] = *contents {
         let mut unescaped: Vec<u8> = Vec::with_capacity(contents.len());
-        unescaped.extend_from_slice(&contents[1..]);
+        unescaped.extend_from_slice(rest);
         let n = unescaped.len();
         if n >= 3 && unescaped[n - 2] == b'\\' && unescaped[n - 1] == quote {
             unescaped.truncate(n - 2);
@@ -562,7 +573,7 @@ pub fn parse_env_json(
         return Ok(parse_classic(&rw_source, log, bump, DOTENV_JSON_OPTS, false)?.root);
     }
 
-    match contents[0] {
+    match first {
         b'{' | b'[' | b'0'..=b'9' | b'"' | b'\'' => {
             Ok(parse_classic(source, log, bump, DOTENV_JSON_OPTS, false)?.root)
         }

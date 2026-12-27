@@ -1,6 +1,6 @@
 use bun_ast::Kind;
 use bun_core::fmt::{QuotedFormatter, escape_control_chars};
-use bun_sema::atom::Interner;
+use bun_sema::atom::{Atom, Interner};
 use bun_sema::check::aot::{Effect, FileOrigin};
 use bun_sema::fold::{FoldError, FoldErrorKind};
 use bun_sema::hir::{self, File, StmtKind};
@@ -27,7 +27,7 @@ use crate::link::LinkError;
 use crate::load::installed_packages::InstalledPackages;
 use crate::load::sources::parsed_source;
 use crate::module_keys::type_attribute_of;
-use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef};
+use crate::modules::{FailureEffect, ModuleFailureKind, ModuleGraph, ModuleRef, is_jsx_site};
 use crate::statistics::{LimitValues, Stage};
 
 impl Diagnostics {
@@ -120,7 +120,12 @@ impl Diagnostics {
         }
     }
 
-    pub(crate) fn add_module_failures(&mut self, view: ProgramView<'_, '_>, modules: &ModuleGraph) {
+    pub(crate) fn add_module_failures(
+        &mut self,
+        view: ProgramView<'_, '_>,
+        modules: &ModuleGraph,
+        can_read: &dyn Fn(&[u8]) -> bool,
+    ) {
         let atoms = &view.files().atoms;
         let mut locator = SpanLocator::new(view);
         let mut files_with_syntax_errors = Vec::new();
@@ -144,6 +149,16 @@ impl Diagnostics {
                 }
                 continue;
             }
+            if let ModuleFailureKind::ExportNotFound { exporter, .. } = failure.kind
+                && let ModuleRef::File(exporter) = exporter
+                && failure.effect() == FailureEffect::StopsBuild
+                && is_empty_file_on_disk(view, exporter)
+                && let path = view.files().module(exporter).file_name()
+                && !can_read(path)
+            {
+                self.add_unreadable_file(path);
+                continue;
+            }
             if failure.effect() == FailureEffect::ThrowsAtSite
                 && view.origin(failure.importer) == FileOrigin::EvaluatedText
             {
@@ -157,7 +172,14 @@ impl Diagnostics {
             let mut diagnostic = match failure.kind {
                 ModuleFailureKind::Unresolved { specifier, reason }
                 | ModuleFailureKind::UnresolvedAtLoad { specifier, reason } => {
-                    Diagnostic::new(code_of_failure(reason), span, &[atoms.bytes(specifier)])
+                    let code = match reason {
+                        CodeFailure::ModuleNotFound if is_jsx_site(failure.site) => {
+                            Code::PackageNotFound
+                        }
+                        reason => code_of_failure(reason),
+                    };
+                    let span = span.map(|span| at_specifier(view, span, specifier));
+                    Diagnostic::new(code, span, &[atoms.bytes(specifier)])
                 }
                 ModuleFailureKind::NotAProgram {
                     is_silent: true, ..
@@ -202,6 +224,17 @@ impl Diagnostics {
                 self.missing_at_load.insert((file, text));
             }
         }
+    }
+
+    fn add_unreadable_file(&mut self, path: &[u8]) {
+        const CANNOT_READ_FILE: u32 = 5083;
+        let mut text = Vec::new();
+        if let Some((_, template)) = messages::message(CANNOT_READ_FILE) {
+            messages::format(&mut text, template, &[to_native(path)]);
+        }
+        let reported = new_driver_diagnostic(CANNOT_READ_FILE, Category::Error, text, &[]);
+        let message = to_log_message(&reported, Severity::Error);
+        self.add_message(CANNOT_READ_FILE, message);
     }
 
     fn add_syntax_errors(&mut self, locator: &mut SpanLocator<'_, '_>, file: FileId) {
@@ -280,6 +313,26 @@ impl Diagnostics {
                 self.add(None, diagnostic);
             }
         }
+    }
+}
+
+fn is_empty_file_on_disk(view: ProgramView<'_, '_>, file: FileId) -> bool {
+    parsed_source(view.files(), file).is_some_and(|source| {
+        source.byte_count == 0 && source.plugin_module.is_none() && source.file_with_query.is_none()
+    })
+}
+
+fn at_specifier(view: ProgramView<'_, '_>, statement: Span, specifier: Atom) -> Span {
+    let uses = view.files().hir(statement.file).specifier_uses.iter();
+    let mut written = uses.filter(|it| !it.kind.is_dynamic() && it.spec == specifier);
+    let start = written.find_map(|it| {
+        (statement.start..statement.end)
+            .contains(&it.pos)
+            .then_some(it.pos)
+    });
+    Span {
+        start: start.unwrap_or(statement.start),
+        ..statement
     }
 }
 
@@ -367,7 +420,7 @@ fn commonjs_notes(
     quoted_specifier: &[u8],
     evidence: CommonJsEvidence,
 ) -> Vec<Diagnostic> {
-    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 3] = [
+    let reasons: [(CommonJsEvidence, Code, &[&[u8]]); 4] = [
         (
             CommonJsEvidence::MODULE,
             Code::CommonJsBecauseModule,
@@ -377,6 +430,11 @@ fn commonjs_notes(
             CommonJsEvidence::EXPORTS,
             Code::CommonJsBecauseExports,
             &[b"exports"],
+        ),
+        (
+            CommonJsEvidence::TOP_LEVEL_RETURN,
+            Code::CommonJsBecauseReturn,
+            &[],
         ),
         (
             CommonJsEvidence::WITH_STATEMENT,

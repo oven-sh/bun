@@ -42,14 +42,15 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, CommonJsVariable};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{Constant, FoldInputs, FoldedValue};
-use bun_sema::hir::{ExprId, ExprKind, MemberKey};
+use bun_sema::hir::{ExprId, ExprKind, ImportPhase, MemberKey};
 use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
 };
 use bun_sema::node::NodeData;
 use bun_sema::program::Run;
 use bun_sema::program::{
-    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, may_name_type_at_run_time,
+    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, has_unread_options,
+    may_name_type_at_run_time,
 };
 use bun_sema::resolve::{CodeHost, CodeOptions};
 use bun_sema::session::Session;
@@ -255,8 +256,16 @@ fn warn_of_guesses_left_out(
             found.is_some_and(|path| held.contains(&path[..]))
         };
         let guessed = files.analysis(file).names_from_data_files.iter();
-        let guessed = guessed.filter(|it| it.2 && !is_held(files.atoms().bytes(it.0)));
-        let guessed: Vec<(ExprId, Atom)> = guessed.map(|it| (it.1, it.0)).collect();
+        let guessed = guessed.filter(|it| it.2).map(|it| (it.1, it.0));
+        let source = parsed_source(files, file);
+        let arms = source.map_or(&[][..], |it| &it.contents.names.guessed_arms);
+        // A word that is handed to a function that has `require` may be no name of a file.
+        let names_file = |name: &[u8]| host.find_file_that_require_finds(&folder, name).is_some();
+        let arms = arms.iter().map(|&(name, argument)| (argument, name));
+        let arms = arms.filter(|it| names_file(files.atoms().bytes(it.1)));
+        let guessed = guessed.chain(arms);
+        let guessed = guessed.filter(|it| !is_held(files.atoms().bytes(it.1)));
+        let guessed: Vec<(ExprId, Atom)> = guessed.collect();
         for of_site in guessed.chunk_by(|one, next| one.0 == next.0) {
             let names: Vec<&[u8]> = of_site.iter().map(|it| files.atoms().bytes(it.1)).collect();
             let span = Span::of_node(files.hir(file), file, NodeData::Expr(of_site[0].0));
@@ -291,18 +300,31 @@ fn warn_of_names_unread_at_loads_found_late(
     }
 }
 
-fn warn_of_types_unread_at_requires(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
+fn warn_of_types_unread_at_loads(diagnostics: &mut Diagnostics, view: ProgramView<'_, '_>) {
     let files = view.files();
     for &file in files.compiled_files() {
         let (analysis, hir) = (files.analysis(file), files.hir(file));
         for site in analysis.import_sites {
-            if matches!(site.specifier, ImportSpecifier::Constant(_))
+            let code = if matches!(site.specifier, ImportSpecifier::Constant(_))
                 && may_name_type_at_run_time(hir, files.bound(file), &analysis.decisions, site)
             {
-                let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
-                let code = Code::RequiredTypeIsNotRead;
-                diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
-            }
+                Code::RequiredTypeIsNotRead
+            } else if let Some(phase) = site.kind.phase_of_written_module(hir)
+                && match site.specifier {
+                    ImportSpecifier::Unknown => false,
+                    ImportSpecifier::Constant(name) if phase == ImportPhase::Source => {
+                        !files.atoms.bytes(name).ends_with(b".wasm")
+                    }
+                    _ => true,
+                }
+                && has_unread_options(hir, site)
+            {
+                Code::TypeOfPhaseImportIsNotRead
+            } else {
+                continue;
+            };
+            let span = Span::of_node(hir, file, NodeData::Expr(site.specifier_node));
+            diagnostics.add(Some(view), Diagnostic::new(code, Some(span), &[]));
         }
     }
 }
@@ -389,11 +411,14 @@ fn find_resolves_that_miss(view: ProgramView<'_, '_>, host: &LoadHost<'_>) -> Ve
                     given.remove(0);
                     object
                 }
-                Some((object, b"apply")) if is_resolver(object) && given.len() > 1 => {
-                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(given[1])].kind {
+                Some((object, b"apply"))
+                    if is_resolver(object)
+                        && let Some(&second) = given.get(1) =>
+                {
+                    if let ExprKind::Array(listed) = hir[hir.skip_type_assertions(second)].kind {
                         given = hir.ids(listed).collect();
                     } else {
-                        given = vec![given[1]];
+                        given = vec![second];
                     }
                     object
                 }
@@ -1057,7 +1082,7 @@ impl<'a> Build<'a> {
             warn_of_files_left_out_by_patterns(&mut self.diagnostics, view, host);
             warn_about_typed_files(&mut self.diagnostics, view, host);
             warn_of_guesses_left_out(&mut self.diagnostics, view, host);
-            warn_of_types_unread_at_requires(&mut self.diagnostics, view);
+            warn_of_types_unread_at_loads(&mut self.diagnostics, view);
             if !options.aot.loads_code_from_disk {
                 warn_of_names_unread_at_loads_found_late(&mut self.diagnostics, view);
                 warn_of_folders_unread_at_resolves(&mut self.diagnostics, view, host);
@@ -1124,6 +1149,9 @@ impl<'a> Build<'a> {
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
             is_held_only_for_loads_by_unknown_names: roots.is_held_only_for_loads_by_unknown_names,
             finish_asset_reads: project.finish_asset_reads,
+            files_read_by_modules: &|| host.files_read_by_modules(),
+            unreached_files: &|| host.unreached_files(),
+            value_sources: &|| host.value_sources(),
             known_library_regions: &|| {
                 let reach = runtime_host.reach.as_ref()?;
                 let files = runtime.files();
@@ -1306,12 +1334,18 @@ impl<'a> Build<'a> {
     ) -> Result<PerProject<Sources>, Stage> {
         let in_parallel = self.parallel_runner();
         let refused = &self.refused_guessed_files;
+        let mut read_differently = Vec::new();
         let frozen_application = frozen_application.map(|mut frozen| {
             frozen
                 .diagnostics
                 .leave_out_errors(|file| refused.binary_search_by_key(&file, |it| it.0).is_ok());
+            // They wait for the files' own errors, which say more.
+            read_differently = frozen
+                .diagnostics
+                .take_all_with(Code::TextIsReadDifferently);
             frozen
         });
+        self.files_read_differently = read_differently;
         let application = self.finish_freeze(programs.application, frozen_application)?;
         let input = self.create_freeze_input(shared, programs.runtime, Some(roots), &[]);
         let runtime = freeze_sources(&input, &in_parallel);

@@ -4,7 +4,6 @@
 #include "ncrypto.h"
 #include <JavaScriptCore/JSGlobalObject.h>
 #include <JavaScriptCore/ThrowScope.h>
-#include "CryptoAlgorithmRegistry.h"
 #include "JSBufferEncodingType.h"
 
 namespace Bun {

@@ -26,7 +26,7 @@ pub(crate) fn size(world: &World, debug_only: &Patterns, data: &BlockData) -> u3
         |it: Span| it.file == data.span.file && data.span.lo <= it.lo && it.hi <= data.span.hi;
     let is_kept = |span| !(is_debug_call && is_in_call(span) || world.macros(span).any(is_debug));
     let is_code = |it: &&Stmt| !matches!(it.kind, StmtKind::StorageDead(_)) && is_kept(it.span);
-    let ends = !matches!(data.term, Term::Goto(_) | Term::Unreachable) && is_kept(data.span);
+    let ends = !matches!(data.term, Term::Goto(..) | Term::Unreachable) && is_kept(data.span);
     data.stmts.iter().filter(is_code).count() as u32 + u32::from(ends)
 }
 

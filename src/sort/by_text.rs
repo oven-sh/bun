@@ -124,7 +124,9 @@ fn sort_entries(entries: &mut [Entry], mut index: usize, depth: usize, texts: &d
     }
     entries.sort_numbers();
     for same in entries.chunk_by_mut(|&a, &b| part_of(a) == part_of(b)) {
-        if same.len() > 1 && has_more(same[0]) {
+        if let [first, _, ..] = *same
+            && has_more(first)
+        {
             sort_entries(same, index, depth + 1, texts);
         }
     }

@@ -1,5 +1,5 @@
 use crate::react::is_react_function_call;
-use crate::util_prop_types::is_in_object_prototype;
+use bun_core::lexer_tables::is_in_object_prototype;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use rustc_hash::FxHashMap;

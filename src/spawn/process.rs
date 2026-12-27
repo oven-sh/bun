@@ -138,6 +138,15 @@ pub enum OwnerLoop {
 }
 
 #[cfg(unix)]
+impl OwnerLoop {
+    fn add_awaited_exits(&self, delta: i32) {
+        if let Self::Js { owner, .. } = self {
+            owner.add_awaited_exits(delta);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl From<EventLoopHandle> for OwnerLoop {
     fn from(handle: EventLoopHandle) -> Self {
         match handle {
@@ -193,6 +202,13 @@ impl ProcessHandle {
 
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
+        // The poll that would have reaped it goes with the handle.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched()
+            && posix_spawn::wait4(self.pid, libc::WNOHANG, None).is_ok_and(|it| it.pid != self.pid)
+        {
+            let _ = self.reap_on_thread();
+        }
         self.detach();
     }
 }
@@ -295,12 +311,19 @@ impl Process {
         if self.has_exited() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        let is_unrefed = self.was_gone_when_watched()
+            && self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::KeepsEventLoopAlive))
+                == Some(false);
         let err_ = self.rewatch_posix().err()?;
         #[cfg(target_os = "macos")]
         if err_.get_errno() == bun_sys::E::ESRCH {
             // ESRCH with nothing to reap: the child has started to exit (`proc_find` fails from then on)
             // but isn't a zombie yet. That can last: see `reap_on_thread`.
             if self.reap_on_thread().is_ok() {
+                if is_unrefed {
+                    self.disable_keeping_event_loop_alive();
+                }
                 return None;
             }
             // No thread could start. Try once more, then report the error rather than block the loop.
@@ -322,7 +345,9 @@ impl Process {
             return Ok(());
         }
         self.leave_to_waiter_thread();
-        waiter_thread_posix::reap_on_thread(self.clone()).inspect_err(|_| self.detach_poller())
+        waiter_thread_posix::reap_on_thread(self.clone())
+            .inspect(|_| self.event_loop.add_awaited_exits(1))
+            .inspect_err(|_| self.detach_poller())
     }
 
     /// As [`Self::watch_or_reap`], with its error as the exit.
@@ -404,6 +429,27 @@ impl Process {
             self.poller.set(Poller::Fd(poll));
             registered
         }
+    }
+
+    /// As [`Self::watch`], but the next poll also reports a child that is gone already, behind the polls that are ready by now.
+    pub fn watch_even_if_gone(self: &RefPtr<Self>) -> bun_sys::Result<()> {
+        let watched = self.watch();
+        #[cfg(target_os = "macos")]
+        if matches!(&watched, Err(err) if err.get_errno() == bun_sys::E::ESRCH) {
+            let registered = self.with_poll(|poll| {
+                poll.enable_keeping_process_alive();
+                poll.register(bun_io::PollKind::GoneProcess, true)
+            });
+            if let Some(Ok(())) = registered {
+                return Ok(());
+            }
+        }
+        watched
+    }
+
+    #[cfg(target_os = "macos")]
+    fn was_gone_when_watched(&self) -> bool {
+        self.with_poll(|poll| poll.has_flag(bun_io::PollFlag::PollGoneProcess)) == Some(true)
     }
 
     #[cfg(unix)]
@@ -517,6 +563,11 @@ impl Process {
     }
 
     pub fn kill(&self, signal: u8) -> Maybe<()> {
+        // It takes no signal anymore, and something else may have reaped it.
+        #[cfg(target_os = "macos")]
+        if self.was_gone_when_watched() {
+            return Ok(());
+        }
         #[cfg(unix)]
         {
             // The pid of a child that is not watched may be another process's by now.
@@ -820,15 +871,12 @@ pub mod waiter_thread_posix {
 
     pub struct NewQueue<T: ProcessLike> {
         pub(crate) queue: ConcurrentQueue<T>,
-        /// Entries in `queue` plus the waiter thread's `active`. Decremented only after the entry's exit is posted.
-        pub(crate) watched: AtomicU32,
     }
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) const fn new() -> Self {
             Self {
                 queue: ConcurrentQueue::new(),
-                watched: AtomicU32::new(0),
             }
         }
     }
@@ -917,6 +965,7 @@ pub mod waiter_thread_posix {
             result: &bun_sys::Result<WaitPidResult>,
             rusage: &mut Rusage,
         ) {
+            self.event_loop.add_awaited_exits(-1);
             if self.is_on_waiter_thread() {
                 self.detach_poller();
             }
@@ -929,7 +978,6 @@ pub mod waiter_thread_posix {
 
     impl<T: ProcessLike> NewQueue<T> {
         pub(crate) fn append(&self, process: RefPtr<T>) {
-            self.watched.fetch_add(1, Ordering::SeqCst);
             self.queue.push(Box::new(TaskQueueEntry {
                 process: SendPtr(process),
                 next: bun_threading::Link::new(),
@@ -956,7 +1004,6 @@ pub mod waiter_thread_posix {
                     }
                     post_wait_result(active.remove(i), result, &rusage);
                 }
-                self.watched.fetch_sub(1, Ordering::SeqCst);
             }
         }
     }
@@ -1038,11 +1085,6 @@ pub mod waiter_thread_posix {
             bun_spawn_sys::waiter_thread_flag::get()
         }
 
-        /// True while any thread's child has an exit still to post. After `false`, the caller must still check its task queue.
-        pub fn is_watching() -> bool {
-            INSTANCE.js_process.watched.load(Ordering::SeqCst) > 0
-        }
-
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn eventfd(&self) -> Fd {
             Fd::from_native(self.eventfd.load(Ordering::Relaxed))
@@ -1082,6 +1124,7 @@ pub mod waiter_thread_posix {
 
         /// Only call this after `start()` returns `Ok`.
         pub(crate) fn append(process: RefPtr<Process>) {
+            process.event_loop.add_awaited_exits(1);
             // `js_process.queue` is an MPSC lock-free queue; `append` is the producer half.
             INSTANCE.js_process.append(process);
 

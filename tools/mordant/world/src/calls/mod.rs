@@ -473,7 +473,7 @@ impl Calls {
 
 impl World {
     /// The function that a closure is written in.
-    fn root(&self, mut def: Def) -> Def {
+    pub(crate) fn root(&self, mut def: Def) -> Def {
         while let Some(parent) = self.func(def).and_then(|it| it.parent) {
             def = parent;
         }

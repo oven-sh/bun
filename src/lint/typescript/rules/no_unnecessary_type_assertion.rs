@@ -6,11 +6,15 @@ use bun_lint::types::tsutils::{
     is_type_reference, union_constituents,
 };
 use bun_lint::types::utils::{
-    get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
+    can_replace_assertion, get_constrained_type_at_location, get_constraint_of_type_parameter, get_contextual_type,
     get_declaration, is_nullable_type, is_type_flag_set,
 };
 use bun_lint::types::{IdSet, Signature, SyntaxKind, TsNode, Type, TypeFlags};
-use bun_lint::utils::ast_utils::is_member_expression;
+use bun_lint::utils::ast_utils::{
+    TokenOrText, UNARY_PRECEDENCE, can_tokens_be_adjacent, get_binary_operator_precedence, get_precedence,
+    is_member_expression, is_start_of_expression_statement, needs_preceding_semicolon, semicolon_in_place_of_type,
+};
+use bun_lint::utils::estree_compat::get_node_by_range_index;
 use bun_lint::utils::ts_utils::{
     is_start_of_arrow_function_body_needing_parentheses,
     is_start_of_expression_statement_needing_parentheses,
@@ -257,16 +261,22 @@ fn get_type_arguments<'a>(ty: Type<'a>) -> impl ExactSizeIterator<Item = Type<'a
     }
 }
 
+/// How many instantiations of one declaration [`type_contains`] follows into each other. TypeScript's comparisons follow as
+/// many of a conditional type, which can also have a few levels and then end. They end after 3 of any other type.
+const MAX_DEPTH: usize = 10;
+
 /// The types [`type_contains`] has visited.
 #[derive(Default)]
 struct Visited<'a> {
     seen: IdSet<Type<'a>>,
+    /// The types around the one being examined, the outermost first.
+    stack: SmallVec<[Type<'a>; 8]>,
     /// The declarations of the signatures currently being examined. Only used for tsgolint.
     active_signatures: SmallVec<[TsNode<'a>; 8]>,
 }
 
-/// `None` if the type is infinite. Upstream runs out of stack, which ends the walk. Continuing with the rest of each
-/// level instead would take exponential time.
+/// `None` if the type is infinite: it contains larger and larger instantiations of one declaration. Upstream runs out of
+/// stack, which ends the walk. Continuing with the rest of each level instead would take exponential time.
 fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return None;
@@ -277,6 +287,17 @@ fn type_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mu
     if predicate(ty) {
         return Some(true);
     }
+    if ty.is_deeply_nested_in(&visited.stack, MAX_DEPTH) {
+        return None;
+    }
+    visited.stack.push(ty);
+    let is_found = part_contains(ty, predicate, visited)?;
+    visited.stack.pop();
+    Some(is_found)
+}
+
+/// [`type_contains`] for what `ty` consists of.
+fn part_contains<'a>(ty: Type<'a>, predicate: fn(Type<'a>) -> bool, visited: &mut Visited<'a>) -> Option<bool> {
     if ty.is_union_or_intersection() {
         for part in ty.types() {
             if type_contains(part, predicate, visited)? {
@@ -1010,6 +1031,146 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
     calls.is_found
 }
 
+/// `a + b as T * c` is `(a + b) * c` without the assertion `node`, and `-a as T ** b` is `(-a) ** b`.
+fn operand_needs_parentheses(node: Expr, mut operand: Expr) -> bool {
+    // The fix of an assertion in the operand can be applied together with the one of `node`.
+    while !operand.is_parenthesized()
+        && !operand.is_angle_bracket_assertion()
+        && let ExprKind::As { expr, .. } | ExprKind::AsConst(expr) | ExprKind::Satisfies { expr, .. } = operand.kind()
+    {
+        operand = expr;
+    }
+    if node.is_parenthesized() || operand.is_parenthesized() {
+        return false;
+    }
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let precedence = match operand.is_angle_bracket_assertion() {
+        true => UNARY_PRECEDENCE,
+        false => get_operand_precedence(operand),
+    };
+    // The left side of `**` is an update expression.
+    let is_lower = precedence < get_precedence(parent) || op == BinOp::Pow && precedence <= UNARY_PRECEDENCE;
+    left == node && is_lower || would_compare_type_arguments(node, operand)
+}
+
+/// `f<A> as T + b` would be `(f < A) > +b` without the assertion `node`.
+fn would_compare_type_arguments(node: Expr, operand: Expr) -> bool {
+    use BinOp::{Add, EqEq, EqEqEq, Ge, Gt, Lt, Shr, Sub, UShr};
+    let Node::Expr(parent) = node.parent() else {
+        return false;
+    };
+    let ExprKind::Binary { op, left, .. } = parent.kind() else {
+        return false;
+    };
+    let file = node.file();
+    let is_before_operator = match op {
+        Add | Sub | Lt | Gt | Ge | Shr | UShr => true,
+        // `>==` is read as `>=` and `=`.
+        EqEq | EqEqEq => file.token_after(node).is_some_and(|it| it.start() == node.span().end),
+        _ => false,
+    };
+    left == node
+        && is_before_operator
+        && !node.is_parenthesized()
+        && operand.tag() != ExprTag::Jsx
+        && file.last_token(operand).is_some_and(|it| it.text().ends_with(b">"))
+}
+
+/// [`get_precedence`], with one for `a!` and `f<T>` too.
+fn get_operand_precedence(operand: Expr) -> i32 {
+    match operand.kind() {
+        ExprKind::NonNull(_) | ExprKind::Instantiation { .. } => get_precedence(operand).max(UNARY_PRECEDENCE + 1),
+        _ => get_precedence(operand),
+    }
+}
+
+fn is_as_or_satisfies(e: Expr) -> bool {
+    matches!(e.kind(), ExprKind::As { .. } | ExprKind::AsConst(_) | ExprKind::Satisfies { .. })
+        && !e.is_angle_bracket_assertion()
+}
+
+/// True for `a as T ** b`, whose `as` would take `c % a` in `c % a as T ** b`.
+fn starts_with_operand_of_as(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { left, .. } = operand.kind()
+        && !left.is_parenthesized()
+    {
+        operand = left;
+    }
+    is_as_or_satisfies(operand)
+}
+
+/// True for `a ^ b as T`, whose type would be `T | c` in `a ^ b as T | c`.
+fn ends_with_type(mut operand: Expr) -> bool {
+    while let ExprKind::Binary { right, .. } = operand.kind()
+        && !right.is_parenthesized()
+    {
+        operand = right;
+    }
+    is_as_or_satisfies(operand)
+}
+
+/// True if `operand`, which is in parentheses, has to stay in them in the place of `node`.
+fn parentheses_are_needed(node: Expr, operand: Expr) -> bool {
+    let highest = match node.parent() {
+        _ if node.is_parenthesized() => return false,
+        Node::Expr(parent) => match parent.kind() {
+            ExprKind::Binary { op: BinOp::Pow, .. }
+            | ExprKind::Unary { .. }
+            | ExprKind::Await(_)
+            | ExprKind::As { .. }
+            | ExprKind::AsConst(_)
+            | ExprKind::Satisfies { .. } => UNARY_PRECEDENCE,
+            // `a && b ?? c` is a syntax error.
+            ExprKind::Binary { op: BinOp::Nullish, .. } => get_binary_operator_precedence(BinOp::And),
+            ExprKind::Binary { .. } | ExprKind::Cond { .. } => get_precedence(parent),
+            _ => get_binary_operator_precedence(BinOp::Comma),
+        },
+        _ => get_binary_operator_precedence(BinOp::Comma),
+    };
+    get_operand_precedence(operand) <= highest
+        || would_compare_type_arguments(node, operand)
+        || starts_with_operand_of_as(operand) && get_binary_operator_precedence(BinOp::Lt) <= highest
+        || ends_with_type(operand) && matches!(node.parent(), Node::Expr(it) if it.tag() == ExprTag::Binary)
+}
+
+/// True if `first`, at the start of `node`, would continue the token before it: `-` and `-a`, `typeof` and `a`.
+fn joins_token_before<'a>(node: Expr<'a>, first: impl Into<TokenOrText<'a>>) -> bool {
+    let before = node.file().token_before(node);
+    before.is_some_and(|it| it.end() == node.span().start && !can_tokens_be_adjacent(it, first))
+}
+
+/// What to write before the operand of `node` to put it in parentheses.
+fn opening_parenthesis(node: Expr) -> &'static str {
+    let needs_semicolon = || needs_preceding_semicolon(node) || follows_assertion(node);
+    match is_start_of_expression_statement(node) && needs_semicolon() {
+        true => ";(",
+        false => "(",
+    }
+}
+
+/// True if the token before `node` ends an `a as T`, whose fix can be applied together with the one of `node` and doesn't
+/// add a `;` itself.
+fn follows_assertion(node: Expr) -> bool {
+    let file = node.file();
+    file.token_before(node).is_some_and(|before| {
+        let at = get_node_by_range_index(file, before.start());
+        // The type in `a as (T)` ends before the `)`.
+        std::iter::once(at)
+            .chain(at.ancestors())
+            .take_while(|it| it.span().end <= before.end())
+            .any(|it| {
+                matches!(it, Node::Expr(e) if matches!(e.tag(), ExprTag::As | ExprTag::AsConst)
+                    && e.span().end == before.end()
+                    && semicolon_in_place_of_type(e).is_empty())
+            })
+    })
+}
+
 fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<Fix>> {
     let file = fixer.file();
     let Assertion {
@@ -1028,7 +1189,8 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
         // can be mistaken for a block or a declaration.
         let first_operand_token = file.token_after(closing_angle_bracket)?;
         let needs_parens = is_start_of_expression_statement_needing_parentheses(node, &first_operand_token)
-            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token);
+            || is_start_of_arrow_function_body_needing_parentheses(node, &first_operand_token)
+            || joins_token_before(node, first_operand_token);
         let remove = fixer.remove(Span::new(opening_angle_bracket.start(), closing_angle_bracket.end()));
         return Some(match needs_parens {
             true => vec![fixer.insert_before(node, "("), remove, fixer.insert_after(node, ")")],
@@ -1037,7 +1199,18 @@ fn fix_assertion<'a>(fixer: Fixer<'a>, assertion: Assertion<'a>) -> Option<Vec<F
     }
     let as_token = file.tokens_after(expression).find(|it| it.kind() == TokenKind::Identifier && it.is("as"))?;
     let token_before_as = file.tokens_before(as_token).with_comments().next()?;
-    Some(vec![fixer.remove(Span::new(token_before_as.end(), node.span().end))])
+    let remove = fixer.replace(
+        Span::new(token_before_as.end(), node.span().end),
+        semicolon_in_place_of_type(node),
+    );
+    Some(match operand_needs_parentheses(node, expression) {
+        true => vec![
+            fixer.insert_before(expression, opening_parenthesis(node)),
+            fixer.insert_after(expression, ")"),
+            remove,
+        ],
+        false => vec![remove],
+    })
 }
 
 /// `node` is the range of a `TSNonNullExpression`, which ends with its `!`.
@@ -1093,7 +1266,9 @@ impl NoUnnecessaryTypeAssertion {
             if !cx.language().is_oxlint() && is_generic_call_with_inferred_type_arguments(expression) {
                 cx.report(node, CONTEXTUALLY_INFERRED_TYPE_ARGUMENTS);
             } else {
-                cx.report(node, UNNECESSARY_ASSERTION).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, UNNECESSARY_ASSERTION);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
             }
             return;
         }
@@ -1126,22 +1301,37 @@ impl NoUnnecessaryTypeAssertion {
                 && (cast_is_any || !generics_mismatch(uncast_type, contextual_type))
                 && (contextual_type_is_any || uncast_type.is_assignable_to(contextual_type));
             if is_contextually_unnecessary {
-                cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_assertion(fixer, assertion));
+                let is_safe = || can_replace_assertion(node, expression);
+                let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+                report.fix_where_safe(is_safe, |fixer| fix_assertion(fixer, assertion));
                 return;
             }
         }
 
         if let Some(message) = is_double_assertion_unnecessary(assertion, contextual_type) {
-            cx.report(node, message).fix(|fixer| {
-                let original_expr = get_original_expression(assertion);
+            let original_expr = get_original_expression(assertion);
+            let is_safe = || can_replace_assertion(node, original_expr);
+            cx.report(node, message).fix_where_safe(is_safe, |fixer| {
                 let text = original_expr.text();
                 let is_body_of_arrow_function = matches!(
                     node.parent(),
                     Node::Func(func) if matches!(func.body(), FnBody::Expr(body) if body == node)
                 );
-                match original_expr.tag() == ExprTag::Object && is_body_of_arrow_function {
-                    true => fixer.replace(node, [&b"("[..], text, b")"].concat()),
-                    false => fixer.replace(node, text),
+                // In `-<T>(a + b as U)` and `(a + b as T) as U as T` the parentheses are around the inner assertion.
+                let is_grouped = node.is_angle_bracket_assertion()
+                    || std::iter::successors(Some(assertion.expression), |it| as_assertion(*it).map(|it| it.expression))
+                        .any(|it| it.is_parenthesized());
+                let needs_parens = original_expr.tag() == ExprTag::Object && is_body_of_arrow_function
+                    || is_grouped && parentheses_are_needed(node, original_expr)
+                    || operand_needs_parentheses(node, original_expr)
+                    || joins_token_before(node, text);
+                let semicolon = semicolon_in_place_of_type(node).as_bytes();
+                match needs_parens {
+                    true => fixer.replace(
+                        node,
+                        [opening_parenthesis(node).as_bytes(), text, b")", semicolon].concat(),
+                    ),
+                    false => fixer.replace(node, [text, semicolon].concat()),
                 }
             });
         }
@@ -1223,7 +1413,9 @@ impl NoUnnecessaryTypeAssertion {
             .into_iter()
             .all(|flag| !is_type_flag_set(constrained_type, flag) || is_type_flag_set(contextual_type, flag));
         if is_valid {
-            cx.report(node, CONTEXTUALLY_UNNECESSARY).fix(|fixer| fix_non_null_assertion(fixer, outermost));
+            let is_safe = || can_replace_assertion(node, expression);
+            let report = cx.report(node, CONTEXTUALLY_UNNECESSARY);
+            report.fix_where_safe(is_safe, |fixer| fix_non_null_assertion(fixer, outermost));
         }
     }
 }

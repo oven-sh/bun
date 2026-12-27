@@ -246,7 +246,11 @@ impl Inbox {
     fn enqueue_task_concurrent(&self, task: Node) {
         // Read before the push, after which a bundle can finish and drop `self`.
         let uws_loop = self.uws_loop.load(Ordering::Relaxed);
-        self.tasks.push(task);
+        let was_empty = self.tasks.push(task);
+        if !was_empty {
+            // Whoever posted the first task wakes the loop, which then takes all of them.
+            return;
+        }
         // SAFETY: the main and bundle threads never call `free_thread_loop`. `Loop` is `!Sync`, but
         // any thread may wake it.
         unsafe { bun_uws::us_wakeup_loop(uws_loop) };

@@ -41,3 +41,21 @@ for (const [what, text] of Object.entries(functions)) {
     );
   }
 }
+
+test(
+  "a call that is dropped does not continue the statement before it",
+  () =>
+    slot(async () => {
+      using dir = tempDir("aot-function-text", {
+        "package.json": "{}",
+        "main.mjs": `console.log(String(function (undefined) {\nString()\nimport.meta?.hot?.accept()\nreturn undefined\n}));\n`,
+      });
+      const outfile = join(String(dir), isWindows ? "main.exe" : "main");
+      const command = [bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", outfile];
+      built(await spawned(command, String(dir), bunEnv));
+      const { stdout, stderr, exitCode } = await spawned([outfile], String(dir), bunEnv);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      expect(new Function(`return (${stdout})(5);`)()).toBe(5);
+    }),
+  300_000,
+);

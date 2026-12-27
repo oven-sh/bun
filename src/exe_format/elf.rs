@@ -9,10 +9,10 @@
 
 use core::mem::size_of;
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::Ordering;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-use bun_core::env_var;
+use bun_core::{AtomicTriState, TriState, env_var};
 use bun_core::{LosslessFrom, slice_to_nul, strings};
 
 use crate::read_struct;
@@ -342,7 +342,7 @@ fn host_uses_nix_store_interpreter() -> bool {
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        static COMPUTED: AtomicU8 = AtomicU8::new(0); // 0 unknown, 1 no, 2 yes
+        static COMPUTED: AtomicTriState = AtomicTriState::unknown();
 
         fn check() -> bool {
             // Test-only override: lets #29290's regression test force the
@@ -417,12 +417,15 @@ fn host_uses_nix_store_interpreter() -> bool {
         }
 
         match COMPUTED.load(Ordering::Acquire) {
-            1 => return false,
-            2 => return true,
-            _ => {}
+            TriState::No => return false,
+            TriState::Yes => return true,
+            TriState::Unknown => {}
         }
         let result = check();
-        COMPUTED.store(if result { 2 } else { 1 }, Ordering::Release);
+        COMPUTED.store(
+            if result { TriState::Yes } else { TriState::No },
+            Ordering::Release,
+        );
         result
     }
 }

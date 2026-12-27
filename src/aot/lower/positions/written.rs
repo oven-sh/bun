@@ -1,4 +1,5 @@
 use bun_sema::bind::Parent;
+use bun_sema::check::spans::skip_trivia;
 use bun_sema::hir::{
     BinOp, Call, CallId, ExprId, ExprKind, File, FnBody, PatId, PatKind, StmtId, StmtKind,
     end_of_expr,
@@ -73,6 +74,11 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn call_position(&self, site: Call) -> u32 {
+        let hir = self.hir;
+        let callee = hir.skip_type_assertions(site.callee);
+        if matches!(hir[callee].kind, ExprKind::Fn(_)) && !self.is_in_known_evaluation(callee) {
+            return skip_trivia(&hir.text, end_of_expr(hir, site.callee) as usize) as u32;
+        }
         self.last_token_position_of(site.callee)
     }
 

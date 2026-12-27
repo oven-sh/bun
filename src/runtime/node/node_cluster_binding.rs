@@ -246,9 +246,7 @@ pub(crate) fn handle_internal_message_primary(
         if let Some(ack) = p.get_int32() {
             let entry = ipc_data.internal_msg_queue.with_mut(|q| {
                 let cb = q.callbacks.get(&ack).and_then(|s| s.get());
-                if q.callbacks.contains_key(&ack) {
-                    q.callbacks.swap_remove(&ack);
-                }
+                q.callbacks.swap_remove(&ack);
                 cb.zip(q.worker.get())
             });
             if let Some((cb, worker)) = entry {

@@ -161,8 +161,11 @@ impl<'a> SourceText<'a> {
             }
             match js_line_break_len_back(before) {
                 0 if before.is_empty() => return 0,
-                0 if count == 0 && !is_after_comma && before.ends_with(b",") => {
-                    before = &before[..before.len() - 1];
+                0 if count == 0
+                    && !is_after_comma
+                    && let [rest @ .., b','] = before =>
+                {
+                    before = rest;
                     is_after_comma = true;
                     continue;
                 }

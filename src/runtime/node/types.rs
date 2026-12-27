@@ -337,17 +337,14 @@ impl StringOrBuffer<'static> {
         Self::from_js_maybe_async(global, value, Flavor::Sync, StringObjects::Allow)
     }
 
-    /// Like [`from_js`](Self::from_js), but copies a buffer that
-    /// [`can_change_under_borrow`](jsc::ArrayBuffer::can_change_under_borrow).
+    /// Like [`from_js`](Self::from_js), but copies a buffer.
     /// Use it for parsers that read a byte more than once.
     pub(crate) fn from_js_stable(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<Self>> {
         let parsed = Self::from_js(global, value)?;
-        if let Some(Self::Buffer(buffer)) = &parsed
-            && buffer.can_change_under_borrow()
-        {
+        if let Some(Self::Buffer(buffer)) = &parsed {
             return match buffer.try_copy_bytes() {
                 Some(copy) => Ok(Some(Self::owned(copy))),
                 None => Err(global.throw_out_of_memory()),
@@ -521,7 +518,7 @@ pub enum Encoding {
 bun_core::comptime_string_map! {
     /// Buffer encoding names → [`Encoding`]. Looked up case-insensitively
     /// ([`Encoding::from`]), so keys must stay lowercase.
-    static ENCODING_MAP: Encoding = {
+    pub(crate) static ENCODING_MAP: Encoding = {
         b"hex" => Encoding::Hex,
         b"utf8" => Encoding::Utf8,
         b"ucs2" => Encoding::Utf16le,
@@ -537,43 +534,6 @@ bun_core::comptime_string_map! {
         b"utf16-le" => Encoding::Utf16le,
         b"base64url" => Encoding::Base64url,
     };
-}
-
-impl From<Encoding> for bun_core::NodeEncoding {
-    fn from(e: Encoding) -> Self {
-        // Both enums are `#[repr(u8)]` with identical discriminant order
-        // (Utf8, Ucs2, Utf16le, Latin1, Ascii, Base64, Base64url, Hex, Buffer).
-        match e {
-            Encoding::Utf8 => Self::Utf8,
-            Encoding::Ucs2 => Self::Ucs2,
-            Encoding::Utf16le => Self::Utf16le,
-            Encoding::Latin1 => Self::Latin1,
-            Encoding::Ascii => Self::Ascii,
-            Encoding::Base64 => Self::Base64,
-            Encoding::Base64url => Self::Base64url,
-            Encoding::Hex => Self::Hex,
-            Encoding::Buffer => Self::Buffer,
-        }
-    }
-}
-
-impl From<bun_core::NodeEncoding> for Encoding {
-    fn from(e: bun_core::NodeEncoding) -> Self {
-        // Reverse of the impl above — both enums are `#[repr(u8)]` with identical
-        // discriminant order; required so `webcore::encoding::{to_string,to_bun_string}`'s
-        // `impl Into<Encoding>` bound accepts `bun_core::NodeEncoding` directly.
-        match e {
-            bun_core::NodeEncoding::Utf8 => Self::Utf8,
-            bun_core::NodeEncoding::Ucs2 => Self::Ucs2,
-            bun_core::NodeEncoding::Utf16le => Self::Utf16le,
-            bun_core::NodeEncoding::Latin1 => Self::Latin1,
-            bun_core::NodeEncoding::Ascii => Self::Ascii,
-            bun_core::NodeEncoding::Base64 => Self::Base64,
-            bun_core::NodeEncoding::Base64url => Self::Base64url,
-            bun_core::NodeEncoding::Hex => Self::Hex,
-            bun_core::NodeEncoding::Buffer => Self::Buffer,
-        }
-    }
 }
 
 pub(crate) fn assert_encoding_valid<'a>(
@@ -1007,7 +967,10 @@ fn may_mean_another_path() -> bool {
 }
 
 /// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
-fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLike<'static>> {
+pub(crate) fn find_path_meant(
+    path: &[u8],
+    relative_paths: RelativePaths,
+) -> Option<PathLike<'static>> {
     let joined = match relative_paths {
         RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
         RelativePaths::StayAsWritten => None,

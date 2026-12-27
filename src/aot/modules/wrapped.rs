@@ -1177,6 +1177,7 @@ impl Finder<'_, '_> {
             return false;
         };
         !is_suspended
+            && !bound.finds_itself(hir, function)
             && matches!(hir[call].kind, ExprKind::Call(site) if hir[site].callee == callee)
     }
 
@@ -1818,6 +1819,21 @@ var __esm = (fn, res) => function __init() {
             });
             assert_eq!(found, 3, "{helpers}");
         }
+    }
+
+    #[test]
+    fn the_wrappers_that_the_bundler_writes_are_found() {
+        let body = r#"var require_a = __commonJS(function (exports) { exports.a = 1; });
+var require_b = __commonJS(function (exports) { exports.b = require_a(); });
+var init_c = __esm(() => { require_b(); });
+var init_d = __esm(() => { init_c(); });
+init_d();
+"#;
+        let main = include_str!("../../runtime.js").replace("export var", "var") + body;
+        assert_eq!(
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs"),
+            ["require_a", "require_b", "init_c!", "init_d!"]
+        );
     }
 
     #[test]

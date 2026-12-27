@@ -11,7 +11,7 @@ use rustc_hir::HirId;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_lint::LateContext;
-use rustc_middle::ty::{self, AdtDef, FieldDef, Ty, TyCtxt, VariantDef};
+use rustc_middle::ty::{self, AdtDef, FieldDef, Ty, TyCtxt};
 use rustc_span::{Symbol, sym};
 
 /// The struct behind `ty` (through any references) when this crate defines
@@ -72,14 +72,6 @@ pub(crate) fn is_option_ty(cx: &LateContext<'_>, ty: Ty<'_>) -> bool {
 pub(crate) fn has_fixed_repr(adt: AdtDef<'_>) -> bool {
     let repr = adt.repr();
     repr.c() || repr.packed() || repr.transparent() || repr.simd() || repr.int.is_some()
-}
-
-/// Tuple fields are named "0", "1", ...; a message that wants field names has
-/// nothing to say about them.
-pub(crate) fn has_positional_fields(v: &VariantDef) -> bool {
-    v.fields
-        .iter()
-        .any(|f| f.name.as_str().starts_with(|c: char| c.is_ascii_digit()))
 }
 
 /// Whether a configured list names `did`. An entry may be the full def path,

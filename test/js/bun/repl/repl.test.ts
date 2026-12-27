@@ -1159,6 +1159,21 @@ describe.todoIf(isWindows).concurrent("Bun REPL (Terminal)", () => {
     });
   });
 
+  test.skipIf(isWindows)("SIGINT interrupts an await when nothing else wakes the event loop", async () => {
+    await withTerminalRepl(
+      async ({ send, waitFor, proc }) => {
+        // Printed from inside the wait, and not part of the echo.
+        send("setTimeout(() => console.log('wait' + 'ing'), 1); await Bun.sleep(600_000)\n");
+        await waitFor("waiting");
+        proc.kill("SIGINT");
+        await waitFor(/\u276f|> /);
+        send("'still ' + 'usable'\n");
+        await waitFor("still usable");
+      },
+      { env: { BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" } },
+    );
+  });
+
   test("require works in terminal", async () => {
     await withTerminalRepl(async ({ send, waitFor }) => {
       send("typeof require\n");

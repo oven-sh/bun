@@ -4,9 +4,10 @@ use super::folder::Folder;
 use crate::atom::{Atom, known};
 use crate::bind::{
     Binding, BindingInitializer, BindingStability, Bound, CommonJsVariable, Decl, Parent, SymbolId,
+    UNREACHABLE,
 };
 use crate::hir::{
-    BinOp, Branches, Call, Chain, ExprId, ExprKind, File, FnBody, FnId, IdList, MemberKey,
+    BinOp, Branches, Call, Chain, ExprId, ExprKind, File, Flags, FnBody, FnId, IdList, MemberKey,
     NodeData, PropKey, PropKind, StmtKind,
 };
 use crate::import_sites::{
@@ -828,6 +829,7 @@ fn walk_to_module(
 ) -> Option<SmallVec<[Atom; 4]>> {
     let mut pending_members: SmallVec<[Atom; 4]> = SmallVec::new();
     let mut came_by: Vec<(SymbolId, usize)> = Vec::new();
+    let mut came_through_function = false;
     let mut e = callee;
     let is_export = loop {
         e = hir.skip_type_assertions(e);
@@ -849,7 +851,7 @@ fn walk_to_module(
             ExprKind::Ident(_) => {
                 if passes.variables_assigned_once
                     && let Some(value) = find_only_assigned_value(hir, bound, e)
-                    && value < e
+                    && hir.ends_before(value, e)
                 {
                     e = value;
                     continue;
@@ -863,7 +865,7 @@ fn walk_to_module(
                 let goes_on = matches!(
                     initializer,
                     BindingInitializer::Expression(source)
-                    | BindingInitializer::PatternProperty { source, .. } if source < e
+                    | BindingInitializer::PatternProperty { source, .. } if hir.ends_before(source, e)
                 );
                 if goes_on && let Some(known) = known {
                     match known.0.borrow().get(&symbol) {
@@ -876,8 +878,12 @@ fn walk_to_module(
                     }
                 }
                 match initializer {
-                    BindingInitializer::Expression(source) if source < e => e = source,
-                    BindingInitializer::PatternProperty { source, path } if source < e => {
+                    BindingInitializer::Expression(source) if hir.ends_before(source, e) => {
+                        e = source
+                    }
+                    BindingInitializer::PatternProperty { source, path }
+                        if hir.ends_before(source, e) =>
+                    {
                         pending_members.extend(path.iter().rev().copied());
                         e = source;
                     }
@@ -900,6 +906,15 @@ fn walk_to_module(
             ExprKind::Call(call) => {
                 if is_module_request(hir, bound, e, hir[call], find_constant, is_module) {
                     break true;
+                }
+                // A function may return what itself returns.
+                if !came_through_function
+                    && hir[call].args.is_empty()
+                    && let Some(returned) = find_name_returned(hir, bound, hir[call].callee)
+                {
+                    came_through_function = true;
+                    e = returned;
+                    continue;
                 }
                 let reads_default = pending_members.last() == Some(&known::default);
                 let is_wrapper = passes.wrappers
@@ -936,6 +951,74 @@ fn walk_to_module(
         }
     }
     is_export.then_some(pending_members)
+}
+
+/// The variable that every function under the name `callee` returns. A module that is loaded when it is first asked for comes from such a function, which then replaces itself:
+/// `function path() { const data = require("path"); path = function () { return data; }; return data; }`
+fn find_name_returned(hir: &File<'_>, bound: &Bound<'_>, callee: ExprId) -> Option<ExprId> {
+    let callee = hir.skip_type_assertions(callee);
+    let Binding::Symbol(symbol) = bound.binding(callee) else {
+        return None;
+    };
+    let [Decl::Fn(declared)] = *bound.symbol(symbol).decls else {
+        return None;
+    };
+    if bound.is_visible_to_eval(symbol)
+        || bound.dynamic_lookup_scope(NodeData::Expr(callee)).is_some()
+    {
+        return None;
+    }
+    let (returned, variable) = find_only_name_returned(hir, bound, declared)?;
+    let mut stores = bound.stores_to(symbol).iter();
+    let returns_the_same = stores.all(|store| {
+        let Parent::Expr(assignment) = bound.parent_of_expr(store.target) else {
+            return false;
+        };
+        let ExprKind::Assign {
+            op: None,
+            target,
+            value,
+        } = hir[assignment].kind
+        else {
+            return false;
+        };
+        let ExprKind::Fn(function) = hir[hir.skip_type_assertions(value)].kind else {
+            return false;
+        };
+        let other = find_only_name_returned(hir, bound, function);
+        target == store.target && other.is_some_and(|it| it.1 == variable)
+    });
+    returns_the_same.then_some(returned)
+}
+
+fn find_only_name_returned(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    function: FnId,
+) -> Option<(ExprId, SymbolId)> {
+    if (hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR) {
+        return None;
+    }
+    let returned = match hir[function].body {
+        FnBody::Expr(returned) => returned,
+        FnBody::Block(_) => {
+            let info = bound.fns[function.idx()];
+            let mut returns = bound.ids(info.returns);
+            let (Some(only), None) = (returns.next(), returns.next()) else {
+                return None;
+            };
+            match hir[only].kind {
+                StmtKind::Return(returned) if info.end == UNREACHABLE => returned.some()?,
+                _ => return None,
+            }
+        }
+        FnBody::None => return None,
+    };
+    let returned = hir.skip_type_assertions(returned);
+    match (hir[returned].kind, bound.binding(returned)) {
+        (ExprKind::Ident(_), Binding::Symbol(variable)) => Some((returned, variable)),
+        _ => None,
+    }
 }
 
 /// A load that a direct eval changes fails as it does without the file.

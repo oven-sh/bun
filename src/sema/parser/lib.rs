@@ -28,9 +28,9 @@ use bun_sema::hir::FileBuilder;
 use parser::ahead::Ahead;
 pub use summarize::{
     COUNTS, CompileParseOptions, Counts, PartError, Parts, Summary, ThreadCaches,
-    parse_appended_expressions, parse_for_compile, parse_for_compile_in, summarize, summarize_as,
-    summarize_head, summarize_in, summarize_top_level, summarize_without_comments, with_summary,
-    with_summary_in_place,
+    parse_appended_expressions, parse_for_compile, parse_for_compile_in,
+    parse_for_compile_with_literals, summarize, summarize_as, summarize_head, summarize_in,
+    summarize_top_level, summarize_without_comments, with_summary, with_summary_in_place,
 };
 
 /// Why the parser rejected a text.
@@ -181,8 +181,8 @@ pub struct Options {
     /// Records what a formatter needs to attach comments to nodes: `enclosing_node`, `preceding_node` and
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
-    /// Accepts `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript rejects since 7.1, as
-    /// `Dialect::is_typescript_5` does.
+    /// Accepts `a + b as T * c`, `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript
+    /// rejects since 7.1 (the first since 7.0), as `Dialect::is_typescript_5` does.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,
@@ -243,6 +243,8 @@ pub struct Scratch {
     ahead: Ahead,
     /// From the last parsed text.
     html_opens: lexer::HtmlOpens,
+    /// Of the last file that was parsed for [`parse_for_compile_with_literals`].
+    literals: Vec<(u32, u32)>,
     /// True if the last parsed text has a top-level `await` and every one of them could be a name: `await (a)`.
     has_only_ambiguous_awaits: bool,
     /// For the next parse.

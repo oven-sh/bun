@@ -654,10 +654,11 @@ impl ResolvedConfig {
                 Json::Array(items) => items,
                 value => std::slice::from_ref(value),
             };
-            let Some(severity) = value.first().and_then(severity_of) else {
-                continue;
-            };
-            config.configure(entry, severity, &value[1..]);
+            if let [severity, options @ ..] = value
+                && let Some(severity) = severity_of(severity)
+            {
+                config.configure(entry, severity, options);
+            }
         }
         config
     }

@@ -361,6 +361,7 @@ pub(crate) fn resolve_in(
         directory: parent_directory(importer),
         kind,
         form: CodeImportForm::Static,
+        attributes: &[],
     }))
 }
 
@@ -660,6 +661,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             })
         };
         assert_eq!(claim(b"node:fs"), HostResolution::Module(HostModuleId(7)));
@@ -681,6 +683,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             };
             (
                 host.resolve_code(&request),
@@ -737,6 +740,7 @@ mod tests {
                 directory: b"/p",
                 kind: Import,
                 form: CodeImportForm::Static,
+                attributes: &[],
             })
         };
         let importers: [&[u8]; 3] = [b"/p/a.ts", b"/p/b.ts", b""];

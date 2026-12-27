@@ -231,7 +231,7 @@ test("Bun.serve's Date header timer is not enrolled in fake timers", async () =>
 
   jest.useFakeTimers();
   try {
-    // Accepting the connection arms the internal 1s Date header timer.
+    // The response arms the internal 1s Date header timer.
     const res = await fetch(`http://127.0.0.1:${server.port}/`);
     await res.text();
 

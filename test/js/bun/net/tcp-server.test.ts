@@ -359,7 +359,7 @@ describe("a long accept queue", () => {
         data() {},
       },
     });
-    // Each call runs connect(2) before it returns, so every connection is queued before the listener's first poll event.
+    // Each call runs connect(2) before it returns, so every connection is normally queued before the listener's first poll event.
     const clients = await Promise.all(
       Array.from({ length: count }, () =>
         Bun.connect({ hostname: "127.0.0.1", port: server.port, socket: { data() {} } }),
@@ -370,15 +370,13 @@ describe("a long accept queue", () => {
     return await acceptedBeforeImmediate.promise;
   }
 
-  it("is taken in batches when its handlers are slow", async () => {
-    // More than the 50 ms that a batch gets at most.
-    expect(await firstBatch(() => Bun.sleepSync(60))).toBeLessThan(count);
-  });
-
-  it("is not held to the smallest batch when they are not", async () => {
-    // A process that loses the CPU in the middle of a batch gets the smallest one.
-    let most = 0;
-    for (let attempt = 0; attempt < 20 && most <= 32; attempt++) most = Math.max(most, await firstBatch(() => {}));
-    expect(most).toBeGreaterThan(32);
+  // What a batch leaves behind waits a whole iteration, so on a busy loop the queue would grow until it overflows.
+  it("is taken at once even when its handlers are slow", async () => {
+    // Long enough to use up a 50 ms limit on the batch, if there were one.
+    const slowHandler = () => Bun.sleepSync(60);
+    // Loopback can finish a handshake late, and then the queue is not yet full.
+    let taken = 0;
+    for (let attempt = 0; attempt < 10 && taken < count; attempt++) taken = await firstBatch(slowHandler);
+    expect(taken).toBe(count);
   });
 });

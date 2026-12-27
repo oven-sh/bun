@@ -1039,7 +1039,7 @@ impl<'a, 'c> Checks<'a, 'c> {
                 digits > 0 && rest.get(digits) == Some(&b'}')
             }
             [b'\\', b'u', rest @ ..] => {
-                rest.len() >= 4 && rest[..4].iter().all(u8::is_ascii_hexdigit)
+                (rest.get(..4)).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
             }
             _ => false,
         }

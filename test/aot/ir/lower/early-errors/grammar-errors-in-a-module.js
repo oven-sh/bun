@@ -27,3 +27,4 @@ class AwaitVariable { static { var { await } = {}; } }
 class AwaitFunction { static { function await() {} } }
 async function asyncFunction() { function await() {} }
 for (let in {}) {}
+export {};

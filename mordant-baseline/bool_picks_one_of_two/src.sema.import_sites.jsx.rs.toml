@@ -1,0 +1,2 @@
+[bun_sema]
+"bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1

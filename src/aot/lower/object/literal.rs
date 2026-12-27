@@ -7,6 +7,7 @@ use bun_sema::hir::{
 };
 use rustc_hash::FxHashSet;
 use smallvec::{SmallVec, smallvec};
+use std::collections::hash_map::Entry;
 
 use super::{ObjectBuilder, builder};
 use crate::builtins::id::BuiltinId;
@@ -622,8 +623,10 @@ pub(in crate::lower) fn is_born_level_by_level(
     }
     let literal = hir.skip_type_assertions(literal);
     let mut known = lowering.lists_inside_literals.borrow_mut();
-    if !known.contains_key(&literal) && is_laid_out_in_line_by_the_walk(hir, literal) {
-        known.insert(literal, ListsInside::None);
+    if let Entry::Vacant(entry) = known.entry(literal)
+        && is_laid_out_in_line_by_the_walk(hir, literal)
+    {
+        entry.insert(ListsInside::None);
     }
     let mut pending: SmallVec<[(ExprId, Step); 8]> = smallvec![(literal, Step::Enter)];
     while let Some((expression, step)) = pending.pop() {

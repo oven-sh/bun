@@ -460,7 +460,9 @@ export default b.declarations(
     uses: { name: b.inspected },
     implementation: b.generic,
   }),
-  ["_preloadModules", "register", "syncBuiltinESMExports"].flatMap(name => b.fn(`node:module.${name}`, doesNothing)),
+  ["_preloadModules", "register"].flatMap(name => b.fn(`node:module.${name}`, doesNothing)),
+  // It reads the members of the built-in modules, which can be getters, and writes the imports of them.
+  b.fn("node:module.syncBuiltinESMExports", b.otherwise),
   b.fn("node:module.enableCompileCache", {
     args: { options: b.any.optional },
     returns: b.plainData.fresh,

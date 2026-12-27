@@ -37,7 +37,7 @@ impl Section<'_> {
 
 fn print_installed_workspace_section<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     writer: &mut W,
     workspace_package_id: PackageID,
     installed: &IdSet<PackageID>,
@@ -145,7 +145,6 @@ fn print_installed_workspace_section<W: Write>(
         }
         if manager.subcommand == Subcommand::Update && !manager.kept_patched_text.is_empty() {
             writer.write_all(&manager.kept_patched_text)?;
-            manager.kept_patched_text.clear();
             *printed_new_install = true;
             printed_update = true;
         }
@@ -318,7 +317,7 @@ fn update_info_of<'a>(
 
 fn print_updated_package<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     update_info: &PackageUpdatePrintInfo,
     writer: &mut W,
     enable_ansi_colors: bool,
@@ -328,12 +327,11 @@ fn print_updated_package<W: Write>(
     let package_id = update_info.package_id;
     let dependency = &this.lockfile.buffers.dependencies.as_slice()[update_info.dependency_id];
     let dep_name = dependency.name.slice(string_buf);
-    let later = later_version_text(
-        manager,
+    let later = manager.format_later_version_in_cache(
         packages.items_name()[package_id].slice(string_buf),
         packages.items_name_hash()[package_id],
         &update_info.resolution,
-    )?;
+    );
     let Some(entry) = update_info_of(manager, dependency, string_buf) else {
         return Ok(());
     };
@@ -344,24 +342,9 @@ fn print_updated_package<W: Write>(
         &entry.original_version_string_buf,
         update_info.resolution.npm().version,
         string_buf,
-        later.as_deref(),
+        later.as_ref(),
         enable_ansi_colors,
     )
-}
-
-fn later_version_text(
-    manager: &mut PackageManager,
-    package_name: &[u8],
-    name_hash: PackageNameHash,
-    resolution: &Resolution,
-) -> Result<Option<Vec<u8>>, crate::Error> {
-    let Some(later) = manager.format_later_version_in_cache(package_name, name_hash, resolution)
-    else {
-        return Ok(None);
-    };
-    let mut text: Vec<u8> = Vec::new();
-    write!(text, "{later}")?;
-    Ok(Some(text))
 }
 
 fn write_updated_row<W: Write>(
@@ -371,7 +354,7 @@ fn write_updated_row<W: Write>(
     from_buf: &[u8],
     to: semver::Version,
     to_buf: &[u8],
-    later: Option<&[u8]>,
+    later: Option<&semver::version::Formatter<'_, u64>>,
     enable_ansi_colors: bool,
 ) -> Result<(), crate::Error> {
     if enable_ansi_colors {
@@ -396,8 +379,8 @@ fn write_updated_row<W: Write>(
         bun_core::write_pretty!(
             writer,
             enable_ansi_colors,
-            " <d>(<blue>v{s} available<r><d>)<r>",
-            bstr::BStr::new(later),
+            " <d>(<blue>v{f} available<r><d>)<r>",
+            later,
         )?;
     }
     writer.write_str("\n")?;
@@ -409,7 +392,7 @@ fn write_updated_row<W: Write>(
 /// catalog entries too.
 fn print_catalog_entry_updates<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     installed: &IdSet<PackageID>,
     pkg_metas: &IdSlice<PackageID, PackageMeta>,
     update_dedupe: &mut HashMap<PackageNameHash, ()>,
@@ -440,7 +423,7 @@ fn print_catalog_entry_updates<W: Write>(
 /// The transitive half of `bun update` registers packages that are rows of no walked workspace.
 fn print_transitive_updates<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     update_owners: &[PackageID],
     installed: &IdSet<PackageID>,
     writer: &mut W,
@@ -502,10 +485,8 @@ fn print_transitive_updates<W: Write>(
         if original.eql(version) {
             continue;
         }
-        let later = later_version_text(manager, name, name_hashes[package_id], resolution)?;
-        let Some(info) = manager.updating_packages.get(name) else {
-            continue;
-        };
+        let later =
+            manager.format_later_version_in_cache(name, name_hashes[package_id], resolution);
         write_updated_row(
             writer,
             name,
@@ -513,7 +494,7 @@ fn print_transitive_updates<W: Write>(
             &info.original_version_string_buf,
             version,
             string_buf,
-            later.as_deref(),
+            later.as_ref(),
             enable_ansi_colors,
         )?;
         printed = true;
@@ -523,7 +504,7 @@ fn print_transitive_updates<W: Write>(
 
 fn print_installed_package<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
     dependency: &Dependency,
     package_id: PackageID,
     writer: &mut W,
@@ -626,7 +607,8 @@ fn print_installed_update_request<W: Write>(
 #[inline(never)]
 pub(crate) fn print<W: Write>(
     this: &Printer,
-    manager: &mut PackageManager,
+    manager: &PackageManager,
+    track_installed_bin: &mut TrackInstalledBin,
     writer: &mut W,
     log_level: install::package_manager::Options::LogLevel,
     enable_ansi_colors: bool,
@@ -878,8 +860,8 @@ pub(crate) fn print<W: Write>(
                 "<r> <d>- <r><b>{s}<r>\n",
                 escape_control_chars(bin_name),
             )?;
-            if matches!(manager.track_installed_bin, TrackInstalledBin::Pending) {
-                manager.track_installed_bin = TrackInstalledBin::Basename(Box::from(bin_name));
+            if matches!(track_installed_bin, TrackInstalledBin::Pending) {
+                *track_installed_bin = TrackInstalledBin::Basename(Box::from(bin_name));
             }
         }
     }

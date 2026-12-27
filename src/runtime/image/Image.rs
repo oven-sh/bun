@@ -14,7 +14,7 @@ use core::mem;
 use crate::webcore::Blob;
 use crate::webcore::BlobExt as _;
 use crate::webcore::blob::store as blob_store;
-use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult};
+use crate::webcore::blob::{ReadBytesHandler, ReadBytesResult, part_of_file};
 use crate::webcore::node_types::PathOrFileDescriptor;
 use bun_core::ZBox;
 use bun_core::base64;
@@ -120,10 +120,8 @@ pub(crate) enum Source {
 
 // Image-specific (pins typed-array storage for the off-thread pipeline); no `bun_jsc` wrapper.
 unsafe extern "C" {
-    /// 0 = detached/null, 1 = FastTypedArray (≤~1 KB, GC-movable — dupe),
-    /// 2 = pinned an existing ArrayBuffer (caller must unpin). 3 = held a
-    /// bufferless OversizeTypedArray: valid for the op, nothing to unpin (the
-    /// caller roots the value as it does for 2).
+    /// 0 = detached/null, 1 = small, or a view of a `WebAssembly.Memory` — dupe,
+    /// 2 = pinned (caller must unpin).
     safe fn JSC__JSValue__borrowBytesForOffThread(
         v: JSValue,
         out_ptr: &mut *const u8,
@@ -702,7 +700,8 @@ impl Image {
                     0 => Err(PinError::Detached),
                     // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
                     // by definition — dupe instead of forcing JSC to copy via
-                    // tryCreate(span()) + allocate a butterfly.
+                    // tryCreate(span()) + allocate a butterfly. Or a view of a
+                    // WebAssembly.Memory.
                     1 => {
                         if len == 0 {
                             Err(PinError::Detached)
@@ -713,22 +712,16 @@ impl Image {
                             Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
-                    // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
-                    // 3: OversizeTypedArray held without adopting an ArrayBuffer; nothing to unpin.
-                    kind @ (2 | 3) => {
+                    // Pinned by the helper (unpin when done).
+                    2 => {
                         if len == 0 {
-                            if kind == 2 {
-                                v.unpin_array_buffer();
-                            }
+                            v.unpin_array_buffer();
                             Err(PinError::Detached)
                         } else {
                             // SAFETY: pinned until the returned `Pin` drops (with the job's
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
-                            Ok((
-                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
-                                if kind == 2 { Pin(v) } else { Pin::NONE },
-                            ))
+                            Ok((Input::Borrowed(bun_ptr::RawSlice::new(bytes)), Pin(v)))
                         }
                     }
                     _ => unreachable!(),
@@ -1073,7 +1066,7 @@ impl Image {
         if let Source::Blob(blob) = self.source.get() {
             return BlobReadChain::start(blob.get(), cx, pending, kind, deliver);
         }
-        Self::schedule_pipeline(cx, pending, kind, deliver)
+        Ok(Self::schedule_pipeline(cx, pending, kind, deliver))
     }
 
     fn schedule_pipeline(
@@ -1081,13 +1074,13 @@ impl Image {
         pending: PendingTask,
         kind: Kind,
         deliver: Deliver,
-    ) -> JsResult<JSValue> {
+    ) -> JSValue {
         let this = pending.image(cx);
         let (input, pin) = match this.pin_for_task(this.this_ref.get_or_undefined(), cx.global()) {
             Ok(i) => i,
             Err(PinError::Detached) => {
                 drop(deliver);
-                return Ok(JSPromise::rejected_promise(
+                return JSPromise::rejected_promise(
                     cx.global(),
                     error_with_code(
                         cx.global(),
@@ -1095,7 +1088,7 @@ impl Image {
                         zstr!("Image: source ArrayBuffer was detached"),
                     ),
                 )
-                .as_value(cx.global()));
+                .as_value(cx.global());
             }
         };
         let work = PipelineTask {
@@ -1118,7 +1111,7 @@ impl Image {
                 image: pending,
             },
         );
-        Ok(promise_value)
+        promise_value
     }
 
     /// Run the full pipeline on the *current* thread. Used when an `Image` is
@@ -1243,8 +1236,10 @@ impl BlobReadChain {
         };
         let (is_file, blob) = (blob.needs_to_read_file(), blob.dupe());
         if is_file {
-            // One byte more than the cap tells that the file is over it.
-            blob.size.set(blob.size.get().min(MAX_INPUT_FILE_BYTES + 1));
+            // One byte more than the cap tells that the file is over it. Only a slice limits what is read.
+            blob.size
+                .set(part_of_file(&blob).1.min(MAX_INPUT_FILE_BYTES + 1));
+            blob.is_file_slice.set(true);
         }
 
         let chain = Box::new(BlobReadChain {
@@ -1294,7 +1289,7 @@ impl BlobReadChain {
                     drop(bytes);
                 }
                 let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
-                outer.settle(global, inner)
+                outer.resolve(global, inner)
             }
             ReadBytesResult::Err(e) => {
                 drop(deliver);

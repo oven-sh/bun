@@ -37,6 +37,7 @@
 //! `mir_flow`; this module owns the def facts, the two slices, the resource
 //! error list, helper summaries and the per-field verdict.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rustc_abi::FieldIdx;
@@ -617,18 +618,15 @@ fn walk_slice<S>(
         }
         let s = enter(&at);
         for def in &defs[at.local] {
-            let (below, rem): (bool, &[u32]) = if at.path.starts_with(&def.dest) {
-                (true, &at.path[def.dest.len()..])
-            } else if def.dest.starts_with(&at.path) {
-                (false, &[])
-            } else {
+            let below = at.path.strip_prefix(&def.dest[..]);
+            if below.is_none() && !def.dest.starts_with(&at.path) {
                 continue;
-            };
+            }
             for r in &def.reads {
                 q.extend(match r {
-                    Read::Same(a) => Some(if below { a.extended(rem) } else { a.clone() }),
-                    Read::AggField(i, a) if below && !rem.is_empty() => {
-                        (rem[0] == *i).then(|| a.extended(&rem[1..]))
+                    Read::Same(a) => Some(below.map_or_else(|| a.clone(), |rem| a.extended(rem))),
+                    Read::AggField(i, a) if let Some([first, rem @ ..]) = below => {
+                        (first == i).then(|| a.extended(rem))
                     }
                     Read::AggField(_, a) => Some(a.clone()),
                     Read::Derived(_)
@@ -844,8 +842,10 @@ fn analyze_body<'tcx>(
                         decision_slice(&facts.defs, &switch_operand_atoms(&body, branch), &opaque)
                     });
                     for (f, ss) in &slices {
-                        if !out.contains_key(f) && slices_meet(ss, ds) {
-                            out.insert(*f, body.basic_blocks[branch].terminator().source_info.span);
+                        if let Entry::Vacant(slot) = out.entry(*f)
+                            && slices_meet(ss, ds)
+                        {
+                            slot.insert(body.basic_blocks[branch].terminator().source_info.span);
                         }
                     }
                 }

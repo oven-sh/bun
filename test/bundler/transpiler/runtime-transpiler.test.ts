@@ -19,6 +19,70 @@ test("ascii regex with escapes", () => {
   expect(/^[-#!$@£%^&*()_+|~=`{}\[\]:";'<>?,.\/ ]$/).toBeInstanceOf(RegExp);
 });
 
+const readFromLiteral = { property: () => {} }.property;
+test("a function keeps the name of the place it is written in", () => {
+  const values = [() => ({ property() {} }).property, () => readFromLiteral, (unnamed = [() => {}][0]) => unnamed];
+  expect(values.map(get => get().name)).toEqual(["property", "property", ""]);
+});
+
+test("a declaration in a switch case is there for the next case", () => {
+  function fallThrough(key: number, seen: unknown[]) {
+    switch (key) {
+      case 0:
+        const constant = 1;
+        const list = Array.of(constant);
+        list.push(2);
+      case 1:
+        seen.push(list, constant);
+    }
+    return seen;
+  }
+  expect(fallThrough(0, [])).toEqual([[1, 2], 1]);
+});
+
+test("an async generator awaits the undefined that it returns", async () => {
+  async function* explicit() {
+    return undefined;
+  }
+  async function* implicit() {
+    return;
+  }
+  const order: string[] = [];
+  await Promise.all(
+    [explicit, implicit].map(async generator => (await generator().next(), order.push(generator.name))),
+  );
+  expect(order).toEqual(["implicit", "explicit"]);
+});
+
+test("an unused object literal converts its keys like a used one", () => {
+  const log: string[] = [];
+  const key: any = { toString: () => log.push("toString"), valueOf: () => log.push("valueOf") };
+  ({ [Symbol.iterator]: 1, [key]: log.push("value") });
+  ({
+    ...log,
+    get [key]() {
+      return 1;
+    },
+  });
+  expect(log.sort()).toEqual(["toString", "toString", "value"]);
+});
+
+test("reading a global that a browser may lack is a feature test", async () => {
+  const names = "Atomics BigInt64Array BigUint64Array FinalizationRegistry Iterator SharedArrayBuffer WeakRef".split(
+    " ",
+  );
+  const probes = names.map(name => `delete globalThis.${name}; try { ${name} } catch { console.log("${name}") }`);
+  using dir = tempDir("feature-tests", { "index.js": probes.join("\n") });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir) });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout.trim().split("\n")).toEqual(names);
+  expect(exitCode).toBe(0);
+});
+
+test("an index into an array literal counts the items of a spread", () => {
+  expect([[...[], 1][0], [...[], 1][1]]).toEqual([1, undefined]);
+});
+
 describe("// @bun", () => {
   beforeEach(() => {
     delete require.cache[require.resolve("./async-transpiler-entry")];
@@ -75,7 +139,7 @@ describe("json imports", () => {
       players,
       version,
       creator,
-      default: { a: 1 },
+      default: defaultExport,
     }).toEqual(obj);
     expect(other).toEqual({});
 
@@ -286,3 +350,72 @@ test.skipIf(isDebug || isASAN)(
     expect(exitCode).toBe(0);
   },
 );
+
+test.concurrent("a function named arguments in a switch replaces the arguments object once it runs", async () => {
+  using dir = tempDir("arguments-in-switch", {
+    "index.cjs": `
+      function f(x) {
+        const before = typeof arguments;
+        switch (x) { case 1: function arguments() {} }
+        return [before, typeof arguments];
+      }
+      module.exports = console.log(...f(1), ...f(2));
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "object function object object\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a block function named arguments does not change what default parameters see", async () => {
+  using dir = tempDir("arguments-in-block", {
+    "index.cjs": `
+      const show = value => (typeof value === "object" ? Object.prototype.toString.call(value).slice(8, -1) : typeof value);
+      const print = (name, values) => console.log(name, ...values.map(show));
+      function closure(a, b = () => arguments) { const before = arguments; { function arguments() {} } return [before, b(), arguments]; }
+      print("closure", closure(1));
+      function store(a, b = value => (arguments = value)) { { function arguments() {} } b(1); return [arguments]; }
+      print("store", store(1));
+      function notReached(a, b = () => arguments) { arguments = 1; if (!a) { function arguments() {} } return [b(), arguments]; }
+      print("not reached", notReached(1));
+      function inSwitch(a, b = () => arguments) { switch (a) { case 1: function arguments() {} } return [b(), arguments]; }
+      print("switch", inSwitch(1));
+      function inWith(a, b = () => arguments) { with ({}) { { function arguments() {} } } return [b(), arguments]; }
+      print("with", inWith(1));
+      function evaluated(a, b = () => eval("arguments")) { "directive"; { function arguments() {} } return [b(), eval("arguments")]; }
+      print("eval", evaluated(1));
+      function pattern({ a }, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      print("pattern", pattern({}));
+      function parameter(arguments, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      print("parameter", parameter(1));
+      function* generator(a, b = value => (arguments = value)) { b(1); const before = arguments; { function arguments() {} } b(2); yield [before, arguments]; }
+      print("generator", generator(1).next().value);
+      function around(a, b = () => arguments) { const arrow = () => { { function arguments() {} } return arguments; }; arguments = 1; return [arrow(), b(), arguments]; }
+      print("arrow", around(1));
+      const object = { method(a, b = () => arguments) { { function arguments() {} } return [b(), arguments]; } };
+      print("method", object.method(1));
+      async function withoutAwait(a, b = () => arguments) { { function arguments() {} } return [b(), arguments]; }
+      async function withAwait(a, b = () => arguments) { await 0; { function arguments() {} } return [b(), arguments]; }
+      withoutAwait(1).then(values => print("async", values)).then(() => withAwait(1)).then(values => print("await", values));
+    `,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.cjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout.trim().split("\n")).toEqual([
+    "closure Arguments Arguments function",
+    "store function",
+    "not reached Arguments number",
+    "switch Arguments function",
+    "with Arguments function",
+    "eval Arguments function",
+    "pattern Arguments function",
+    "parameter number number",
+    "generator Arguments function",
+    "arrow function number number",
+    "method Arguments function",
+    "async Arguments function",
+    "await Arguments function",
+  ]);
+  expect(exitCode).toBe(0);
+});

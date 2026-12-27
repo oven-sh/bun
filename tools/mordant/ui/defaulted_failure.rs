@@ -2,7 +2,7 @@
 // rejection with a fixed value and carries on. The `ui` config lists
 // `from_str_radix` and `listed_by_config` under `defaulted-failure-callees`
 // and `Pending` under `defaulted-failure-ignored-errors`.
-
+#![allow(error_never_returned)]
 enum ParseError {
     Empty,
     TooBig,

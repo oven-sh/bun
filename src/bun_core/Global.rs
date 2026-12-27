@@ -743,6 +743,9 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
                 let _ = kernel32::SetUnhandledExceptionFilter(None);
             }
         }
+        // The `abort()` below is no crash.
+        // SAFETY: the default action is valid for this signal.
+        unsafe { libc::signal(libc::SIGABRT, libc::SIG_DFL) };
     }
 
     #[cfg(not(windows))]

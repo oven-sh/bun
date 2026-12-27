@@ -339,7 +339,8 @@ impl Files<'_> {
                 .into_iter()
                 .map(|it| ((EVERYTHING, &b""[..], u8::MAX), it, false)),
         );
-        imports.shared_sort_unstable_by_key(|it| it.0);
+        // Stable: the references share one key, and another order of them counts as a change.
+        imports.shared_sort_by_key(|it| it.0);
         Resolution {
             format,
             links: links.finish(),

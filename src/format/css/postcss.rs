@@ -585,6 +585,11 @@ fn is_placeholder(name: &[u8]) -> bool {
         .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit))
 }
 
+/// True for the at-rules whose params are media queries.
+pub(crate) fn is_media_at_rule(name: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"media") || name.eq_ignore_ascii_case(b"custom-media")
+}
+
 /// `/^:(\s+)?/`: the start of a Less variable's params that isn't part of its `value`.
 pub(crate) fn leading_colon_len(params: &[u8]) -> Option<usize> {
     Some(1 + text::leading_white_space_len(params.strip_prefix(b":")?))
@@ -849,19 +854,44 @@ impl<'a> Parser<'a> {
         let mut last = false;
         let mut open = false;
         let mut params: Vec<Token> = Vec::new();
-        let mut brackets: Vec<u8> = Vec::new();
+        // The byte that closes each open bracket, and the bracket's offset.
+        let mut brackets: Vec<(u8, u32)> = Vec::new();
+        let is_media = is_media_at_rule(self.texts.of(name));
+        // In a `//` comment, which `postcss-less` reads as code: the number of brackets that were open before it.
+        let mut open_before_comment: Option<usize> = None;
 
         while !self.tokenizer.end_of_file() {
             let token = self
                 .tokenizer
                 .next_token(false)?
                 .ok_or_else(|| self.at_end())?;
+            let (text, at) = (self.text_of(token), token.range.start);
             match token.kind {
-                TokenKind::Control(b'(') => brackets.push(b')'),
-                TokenKind::Control(b'[') => brackets.push(b']'),
-                TokenKind::Control(b'{') if !brackets.is_empty() => brackets.push(b'}'),
-                TokenKind::Control(control) if brackets.last() == Some(&control) => {
+                TokenKind::Control(b'(') => brackets.push((b')', at)),
+                TokenKind::Control(b'[') => brackets.push((b']', at)),
+                TokenKind::Control(b'{') if !brackets.is_empty() => brackets.push((b'}', at)),
+                TokenKind::Control(control)
+                    if brackets.len() > open_before_comment.unwrap_or(0)
+                        && brackets.last().is_some_and(|it| it.0 == control) =>
+                {
                     brackets.pop();
+                }
+                // `postcss-scss` ends an unclosed `url(` at the end of the file.
+                TokenKind::Brackets if self.syntax == Syntax::Scss && !text.ends_with(b")") => {
+                    brackets.push((b')', at))
+                }
+                TokenKind::Word
+                    if is_media
+                        && self.syntax == Syntax::Less
+                        && bun_core::strings::contains(text, b"//") =>
+                {
+                    open_before_comment.get_or_insert(brackets.len());
+                }
+                TokenKind::Space
+                    if open_before_comment.is_some()
+                        && bun_core::strings::contains_char(text, b'\n') =>
+                {
+                    brackets.truncate(open_before_comment.take().unwrap_or(0));
                 }
                 _ => {}
             }
@@ -902,6 +932,11 @@ impl<'a> Parser<'a> {
                 last = true;
                 break;
             }
+        }
+        brackets.truncate(open_before_comment.unwrap_or(usize::MAX));
+        // `postcss` accepts the rest of the file as params, and Prettier prints `@media (a { b { c: d } }` as `@media ;`.
+        if is_media && let Some(&(_, at)) = brackets.first() {
+            return Err(self.reject(Message::UnclosedBracket, at));
         }
 
         let between = self.texts.spaces_and_comments_from_end(&mut params);
@@ -1242,9 +1277,9 @@ impl<'a> Parser<'a> {
             return self.less_each(tokens);
         }
         // `isMixinToken`
-        let is_hash_color = symbol.starts_with(b"#")
-            && matches!(symbol.len(), 4 | 7)
-            && symbol[1..].iter().all(u8::is_ascii_hexdigit);
+        let is_hash_color = symbol.strip_prefix(b"#").is_some_and(|digits| {
+            matches!(digits.len(), 3 | 6) && digits.iter().all(u8::is_ascii_hexdigit)
+        });
         let has_fraction =
             (1..symbol.len()).any(|at| symbol[at - 1] == b'.' && symbol[at].is_ascii_digit());
         if matches!(symbol.first(), Some(b'.' | b'#')) && !is_hash_color && !has_fraction {
@@ -1508,10 +1543,10 @@ impl<'a> Parser<'a> {
         // `/(!\s*important)$/i`
         let important_index = tokens.iter().position(|&token| {
             let text = self.text_of(token);
-            text.len() >= 9
-                && text[text.len() - 9..].eq_ignore_ascii_case(b"important")
-                && bun_core::strings::trim_js_whitespace_end(&text[..text.len() - 9])
-                    .ends_with(b"!")
+            text.split_last_chunk::<9>().is_some_and(|(before, word)| {
+                word.eq_ignore_ascii_case(b"important")
+                    && bun_core::strings::trim_js_whitespace_end(before).ends_with(b"!")
+            })
         });
         let important = important_index
             .filter(|&index| index > 0)

@@ -29,8 +29,8 @@ rustc_lint::declare_lint_pass!(InsertThenUnwrap => [INSERT_THEN_UNWRAP]);
 fn identity(e: &Expr<'_>) -> Option<String> {
     let FieldChain { root, fields } = field_chain(e);
     let head = match &root.kind {
-        ExprKind::Path(QPath::Resolved(None, p)) if p.segments.len() == 1 => {
-            p.segments[0].ident.name.to_string()
+        ExprKind::Path(QPath::Resolved(None, p)) if let [only] = p.segments => {
+            only.ident.name.to_string()
         }
         ExprKind::Lit(lit) => format!("lit:{:?}", lit.node),
         _ => return None,

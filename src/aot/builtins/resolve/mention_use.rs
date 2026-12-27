@@ -376,6 +376,8 @@ impl Resolver<'_, '_> {
                 if is_first
                     && self.input.runs_tests
                     && writes_on_first_operand(builtin)
+                    // Native code makes every member of the object before it deletes one.
+                    && builtin != BuiltinId::ReflectDeleteProperty
                     && !self.is_of_loader(operand)
                     && !self.exposes_first_operand(call, operand, builtin) =>
             {

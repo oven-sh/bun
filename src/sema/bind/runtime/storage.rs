@@ -136,6 +136,7 @@ define_tables! {
             may_require_get_members: std::sync::OnceLock<bool>,
             lets_made_requires_out_of_sight: std::sync::OnceLock<bool>,
             redeclared_own_require: std::sync::OnceLock<Option<SymbolId>>,
+            redeclared_own_module: std::sync::OnceLock<Option<SymbolId>>,
             hoists_top_level_variables: bool,
             jsx_paths: [Option<crate::atom::Atom>; 2],
             first_appended_symbol: u32,

@@ -73,24 +73,24 @@ impl Parser<'_> {
         block_lines: &[VerbatimLine],
         col_count: u32,
     ) -> Result<(), ParserError> {
-        if block_lines.len() < 2 {
+        let [header, underline, body @ ..] = block_lines else {
             return Ok(());
-        }
+        };
 
         // The alignments are those of the table that was analyzed last.
-        let _ = self.match_table_underline(block_lines[1].beg);
+        let _ = self.match_table_underline(underline.beg);
 
         // First line is header, second is underline, rest are body
         self.enter_block(BlockType::Thead, 0, 0)?;
-        self.tell_source(block_lines[0].beg, block_lines[0].end);
+        self.tell_source(header.beg, header.end);
         self.enter_block(BlockType::Tr, 0, 0)?;
-        self.process_table_row(block_lines[0], BlockType::Th, col_count)?;
+        self.process_table_row(*header, BlockType::Th, col_count)?;
         self.leave_block(BlockType::Tr, 0)?;
         self.leave_block(BlockType::Thead, 0)?;
 
-        if block_lines.len() > 2 {
+        if !body.is_empty() {
             self.enter_block(BlockType::Tbody, 0, 0)?;
-            for vline in &block_lines[2..] {
+            for vline in body {
                 self.tell_source(vline.beg, vline.end);
                 self.enter_block(BlockType::Tr, 0, 0)?;
                 self.process_table_row(*vline, BlockType::Td, col_count)?;

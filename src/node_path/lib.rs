@@ -76,12 +76,6 @@ impl PathCharCwd for u16 {
     }
 }
 
-/// Yields a `&'static [T]` for an ASCII literal.
-#[inline]
-fn l<T: PathCharCwd>(s: &'static [u8]) -> &'static [T] {
-    T::lit(s)
-}
-
 /// Compares ASCII values case-insensitively, non-ASCII values are compared directly
 fn eql_ignore_case_t<T: PathCharCwd>(a: &[T], b: &[T]) -> bool {
     if let (CodeUnits::U8(a), CodeUnits::U8(b)) = (T::units(a), T::units(b)) {
@@ -111,10 +105,6 @@ const CHAR_COLON: u8 = b':';
 const CHAR_DOT: u8 = b'.';
 pub const CHAR_FORWARD_SLASH: u8 = b'/';
 const CHAR_QUESTION_MARK: u8 = b'?';
-
-const CHAR_STR_BACKWARD_SLASH: &[u8] = b"\\";
-const CHAR_STR_FORWARD_SLASH: &[u8] = b"/";
-pub const CHAR_STR_DOT: &[u8] = b".";
 
 /// Based on Node v21.6.1 path.parse:
 /// https://github.com/nodejs/node/blob/6ae20aa63de78294b18d5015481485b7cd8fbb60/lib/path.js#L919
@@ -439,7 +429,7 @@ pub fn dirname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     // validateString of `path` is performed in pub fn dirname.
     let len = path.len();
     if len == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     let has_root = path[0] == T::from_u8(CHAR_FORWARD_SLASH);
@@ -462,16 +452,12 @@ pub fn dirname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
 
     if let Some(_end) = end {
         return if has_root && _end == 1 {
-            l::<T>(b"//")
+            T::SLASH_SLASH
         } else {
             &path[0.._end]
         };
     }
-    if has_root {
-        l::<T>(CHAR_STR_FORWARD_SLASH)
-    } else {
-        l::<T>(CHAR_STR_DOT)
-    }
+    if has_root { T::SLASH } else { T::DOT }
 }
 
 /// Based on Node v21.6.1 path.win32.dirname:
@@ -481,7 +467,7 @@ pub fn dirname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     // validateString of `path` is performed in pub fn dirname.
     let len = path.len();
     if len == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     let is_sep_t = is_sep_windows_t::<T>;
@@ -494,11 +480,7 @@ pub fn dirname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     if len == 1 {
         // `path` contains just a path separator, exit early to avoid
         // unnecessary work or a dot.
-        return if is_sep_t(byte0) {
-            path
-        } else {
-            l::<T>(CHAR_STR_DOT)
-        };
+        return if is_sep_t(byte0) { path } else { T::DOT };
     }
 
     // Try to match a root
@@ -581,7 +563,7 @@ pub fn dirname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     if let Some(_root_end) = root_end {
         &path[0.._root_end]
     } else {
-        l::<T>(CHAR_STR_DOT)
+        T::DOT
     }
 }
 
@@ -878,7 +860,7 @@ pub fn join_posix_t<'a, T: PathCharCwd>(
     buf2: &'a mut [T],
 ) -> &'a [T] {
     if paths.is_empty() {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     let mut buf_size: usize = 0;
@@ -912,7 +894,7 @@ pub fn join_posix_t<'a, T: PathCharCwd>(
         }
     }
     if buf_size == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
     normalize_posix_t(&buf2[0..joined_len], buf)
 }
@@ -925,7 +907,7 @@ pub fn join_windows_t<'a, T: PathCharCwd>(
     buf2: &'a mut [T],
 ) -> &'a [T] {
     if paths.is_empty() {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     let is_sep_t = is_sep_windows_t::<T>;
@@ -966,7 +948,7 @@ pub fn join_windows_t<'a, T: PathCharCwd>(
         }
     }
     if buf_size == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     // Make sure that the joined path doesn't start with two slashes, because
@@ -1170,7 +1152,7 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
     // validateString of `path` is performed in pub fn normalize.
     let len = path.len();
     if len == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     // Prefix with _ to avoid shadowing the identifier in the outer scope.
@@ -1183,12 +1165,12 @@ pub fn normalize_posix_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> &'
 
     if buf_size == 0 {
         if _is_absolute {
-            return l::<T>(CHAR_STR_FORWARD_SLASH);
+            return T::SLASH;
         }
         return if trailing_separator {
-            l::<T>(b"./")
+            T::DOT_SLASH
         } else {
-            l::<T>(CHAR_STR_DOT)
+            T::DOT
         };
     }
 
@@ -1254,7 +1236,7 @@ pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> 
     // validateString of `path` is performed in pub fn normalize.
     let len = path.len();
     if len == 0 {
-        return l::<T>(CHAR_STR_DOT);
+        return T::DOT;
     }
 
     let is_sep_t = is_sep_windows_t::<T>;
@@ -1268,7 +1250,7 @@ pub fn normalize_windows_t<'a, T: PathCharCwd>(path: &[T], buf: &'a mut [T]) -> 
         // `path` contains just a single char, exit early to avoid
         // unnecessary work
         return if is_sep_t(byte0) {
-            l::<T>(CHAR_STR_BACKWARD_SLASH)
+            T::BACKSLASH
         } else {
             // Borrowck: copy single char into buf since path may not outlive buf.
             buf[0] = byte0;
@@ -1449,7 +1431,7 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     let _is_absolute = path[0] == T::from_u8(CHAR_FORWARD_SLASH);
     let mut start: usize = 0;
     if _is_absolute {
-        root = l::<T>(CHAR_STR_FORWARD_SLASH);
+        root = T::SLASH;
         start = 1;
     }
 
@@ -1526,7 +1508,7 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     if start_part > 0 {
         dir = &path[0..(start_part - 1)];
     } else if _is_absolute {
-        dir = l::<T>(CHAR_STR_FORWARD_SLASH);
+        dir = T::SLASH;
     }
 
     PathParsed {

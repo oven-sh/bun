@@ -7,7 +7,10 @@ use bun_paths::Path;
 use bun_sema::check::aot::DiagnosticClass;
 use bun_sema::check::{Checker, ExportKind};
 use bun_sema::program::{BuildFiles, FileId, change_to_declaration_extension};
-use bun_sema::resolve::{is_javascript, output_declaration_file_name};
+use bun_sema::resolve::{
+    contains_path, is_declaration_file_name, is_javascript, output_declaration_file_name,
+};
+use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, LinkageOf, Target, describe, resolve_imports,
 };
@@ -21,8 +24,9 @@ use bun_threading::Guarded;
 
 use super::typed_files::NotedModuleTypes;
 use super::{
-    Entries, KillSwitch, Paths, already_read, command_runs_external_code, content_mapper_transport,
-    has_types_with, log_data_of, request, script_kind_of, script_kinds_by_extension, with_pages,
+    Entries, KillSwitch, Paths, already_read, command_runs_external_code, has_types_with,
+    log_data_of, provided_content_mappers, request, script_kind_of, script_kinds_by_extension,
+    with_pages,
 };
 
 /// A package without a configuration file is written for every runtime: it gets the globals that all of them have.
@@ -32,13 +36,16 @@ pub(super) const LIBS_WITHOUT_CONFIGURATION: [&[u8]; 2] =
 /// "'{0}' was also declared here.", "and here."
 const ALSO_DECLARED: [u32; 2] = [6203, 6204];
 
+/// "Cannot find module", its two forms for a missing extension, and "Could not find a declaration file".
+const MODULE_HAS_NO_TYPES: [u32; 4] = [2307, 2834, 2835, 7016];
+
 /// TypeScript also says so for `a.#b` in unchecked JavaScript if JSDoc gives `a` another type. The bundler checks it.
 const PRIVATE_FIELD_IS_NOT_DECLARED: u32 = 1111;
 
 pub(crate) struct DeclarationFile {
     pub(crate) source: Vec<u8>,
     /// `source` with the extension of its declaration file (`ChangeToDeclarationExtension`). Empty unless the checker
-    /// emitted the file.
+    /// emitted the file, or inferred it from data.
     pub(crate) beside_source: Vec<u8>,
     /// The build spells its module specifiers for the place where it writes the file.
     pub(crate) declarations: Declarations,
@@ -147,7 +154,7 @@ pub(crate) fn check_and_emit_declarations_with_external_code(
     emit_declarations(checked, log, writes_package_json, Some(&content_mappers))
 }
 
-/// `content_mappers`: see `content_mapper_transport`.
+/// `content_mappers`: see `provided_content_mappers`.
 fn emit_declarations(
     checked: TypeChecked,
     log: &bun_ast::Log,
@@ -222,7 +229,7 @@ fn emit_declarations(
     let types_named_for = |source: &[u8]| {
         let root_dir = root_dir.filter(|_| is_javascript(source))?;
         let in_root = bun_paths::strip_prefix(source, root_dir).map(bun_paths::to_portable);
-        // As in `find_exported_files`, but `main` is not built from data.
+        // As in `find_exported_files`, but data entry points don't count.
         let published = match is_only {
             true => Some(b".".to_vec()),
             false => in_root.as_deref().map(subpath_named_after),
@@ -274,7 +281,6 @@ fn emit_declarations(
         });
         let request = Request {
             plan_options: PlanOptions {
-                after_file_only_for_checked_files: true,
                 stays_inside_package: true,
                 ..Default::default()
             },
@@ -290,7 +296,7 @@ fn emit_declarations(
         };
         let provided = Provided {
             already_read: already_read(cwd, &mut sources.iter().copied()),
-            content_mapper_transport: content_mapper_transport(content_mappers.cloned()),
+            content_mappers: provided_content_mappers(content_mappers.cloned()),
             build_files: BuildFiles {
                 publishes_types: true,
                 ..build_files.clone()
@@ -301,6 +307,11 @@ fn emit_declarations(
         let mut report = bun_sema_driver::check_provided_then(&request, provided, |report| report);
         // A script declares the globals of the `.d.ts` beside it.
         let are_beside = |a: &[u8], b: &[u8]| declaration_file_beside(a).as_deref() == Some(b);
+        // An earlier build can have left imports there that lead nowhere.
+        let contains = |dir: &[u8], path: &[u8]| contains_path(dir, path, report.case_sensitivity);
+        let only_outputs = (build_files.output_directories.iter())
+            .filter(|dir| !(entry_points.iter()).any(|it| contains(dir, &from_native(&it.source))));
+        let only_outputs: Vec<_> = only_outputs.collect();
         report.diagnostics.retain(|it| {
             let others = (it.related.iter()).filter(|it| ALSO_DECLARED.contains(&it.code));
             let (twins, rest): (Vec<_>, Vec<_>) = others.partition(|other| {
@@ -309,6 +320,9 @@ fn emit_declarations(
             !finished.contains(&it.path)
                 && (twins.is_empty() || !rest.is_empty())
                 && it.code != PRIVATE_FIELD_IS_NOT_DECLARED
+                && !(MODULE_HAS_NO_TYPES.contains(&it.code)
+                    && is_declaration_file_name(&it.path)
+                    && only_outputs.iter().any(|dir| contains(dir, &it.path)))
         });
         // JavaScript can do without a declaration file if no types lead to it.
         let needed = find_needed(&emitted.lock(), &described.lock());
@@ -370,7 +384,10 @@ fn emit_declarations(
         }
         files.push(file);
     }
+    let first = files.len();
     files.extend(std::mem::take(&mut *described.lock()).into_values());
+    // Files with the same name are numbered in this order, and `\` doesn't sort like `/`.
+    files[first..].shared_sort_by_cached_key(|it| bun_paths::to_portable(&it.source).into_owned());
     for inferred in describe_values(cwd, &values) {
         let source = &inferred.entry_points[0];
         let imported = [source, &b".ts"[..]].concat();
@@ -378,7 +395,7 @@ fn emit_declarations(
             it.source == imported && matches!(it.origin, Origin::Described(_))
         };
         if let Some(it) = files.iter_mut().find(|it| it.entry_points.contains(source)) {
-            // The default export of data is all of it.
+            // Hand-written types: their default export is the whole value, even if a key is `default`.
             let names = inferred.exports.into_iter().map(|it| it.0);
             let names = names.filter(|it| it != b"default");
             it.assigned = it.has_default_export().then(|| names.collect());
@@ -447,14 +464,14 @@ impl EntryPoint {
                 || self.kind == EntryKind::Source
                     && !checker.has_exports_at(&from_native(&self.source))
         });
-        // A content mapper can make a source of data.
+        // A content mapper can turn a data file into TypeScript, but the bundle exports the data.
         let source = (self.kind == EntryKind::Source).then_some(&self.source);
         hand_written.or(source).is_some_and(|it| it == path)
     }
 }
 
-/// The checker only reads a value from JSON, and only emits for code. These files have their own project, so that the
-/// options of the other one stay as they are.
+/// The checker only reads JSON and only emits for code, so each entry point is a `.json` that a `.d.cts` imports. They're
+/// in a project of their own, in memory: `resolveJsonModule` would change the real one.
 fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationFile> {
     if values.is_empty() {
         return Vec::new();
@@ -479,9 +496,10 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
         };
         let declarations = describe(checker, file, (json, *what), &|_| None)?;
         let source = Path::resolve(&[cwd, values[index].0]).to_vec();
-        // There can be an `a.yaml.ts`.
+        // Files are told apart by `source`, and the project can have a real `a.yaml.ts`.
         let unique = [&source[..], b"*.ts"].concat();
         let mut types = DeclarationFile::new(unique, declarations, Origin::Described(*what));
+        types.beside_source = [&source[..], b".d.ts"].concat();
         types.entry_points.push(source);
         types.exports = checker.declared_exports(file);
         found.lock().insert(index, types)
@@ -492,7 +510,6 @@ fn describe_values(cwd: &[u8], values: &[&(&[u8], Vec<u8>)]) -> Vec<DeclarationF
     });
     let request = Request {
         plan_options: PlanOptions {
-            after_file_only_for_checked_files: true,
             skips_file_diagnostics: true,
             ..Default::default()
         },

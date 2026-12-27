@@ -695,6 +695,24 @@ describe("Bun.Archive", () => {
       }
     });
 
+    test("does not take an empty path for the working directory", async () => {
+      using dir = tempDir("archive-extract-empty-path", { "a.txt": "keep" });
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `console.log(await new Bun.Archive({ "a.txt": "new", "b.txt": "new" }).extract("").catch(error => error.code))`,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(readdirSync(String(dir))).toEqual(["a.txt"]);
+      expect(readFileSync(join(String(dir), "a.txt"), "utf8")).toBe("keep");
+      expect({ stdout, stderr, exitCode }).toEqual({ stdout: "ENOENT\n", stderr: "", exitCode: 0 });
+    });
+
     test("extracts entries whose mode field has bits above the permission bits", async () => {
       // The tar reader hands back whatever the header's mode field encoded, and a
       // base-256 field can encode far more than the 12 mode bits. Only the

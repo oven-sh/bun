@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, autoInstallTempDir as tempDir, type DirectoryTree } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  bunRun,
+  isASAN,
+  isDebug,
+  isWindows,
+  autoInstallTempDir as tempDir,
+  type DirectoryTree,
+} from "harness";
+import { symlinkSync } from "node:fs";
+import { join } from "node:path";
 
 const WORKERS = 16;
 const ROUNDS = 12;
@@ -96,4 +107,37 @@ test.each([
   expect(stderr).toBe("");
   expect(JSON.parse(stdout)).toEqual(expected);
   expect(exitCode).toBe(0);
+});
+
+// A failed lookup has the directory read again, into the entries that the other threads are looking at.
+// Links to files take a privilege on Windows.
+test.skipIf(isWindows)("threads follow links while another one fails lookups beside them", async () => {
+  using dir = tempDir("resolve-links-during-misses", {
+    "target.js": "",
+    "store/a.js": "",
+    "main.cjs": `
+      const { Worker, isMainThread, workerData } = require("node:worker_threads");
+      if (isMainThread) {
+        const running = new Int32Array(new SharedArrayBuffer(4));
+        running[0] = 3;
+        for (let i = running[0]; i > 0; i--) new Worker(__filename, { workerData: running });
+        while (Atomics.load(running, 0) > 0) {
+          try { Bun.resolveSync("./missing", __dirname + "/linked"); } catch {}
+        }
+        console.log("done");
+      } else {
+        try {
+          for (let i = 0; i < ${isDebug || isASAN ? 300 : 60_000}; i++) {
+            const found = Bun.resolveSync("./link.js", __dirname + "/linked");
+            if (found !== __dirname + "/target.js") console.log(found);
+          }
+        } finally {
+          Atomics.sub(workerData, 0, 1);
+        }
+      }
+    `,
+  });
+  symlinkSync("../target.js", join(String(dir), "store/link.js"));
+  symlinkSync("store", join(String(dir), "linked"));
+  expect(await bunRun(["--no-install", join(String(dir), "main.cjs")])).toSpawn("done");
 });

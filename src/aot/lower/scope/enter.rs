@@ -2,10 +2,10 @@ use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, CodeUnit, InitialState, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::FunctionRef;
 use bun_sema::hir::{FnKind, IdList, StmtId, StmtKind};
+use bun_sema::util::find_by_key;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::analysis::find_by_key;
 use super::state::{EnteredScope, EnvironmentPutOff};
 use super::{
     BindingRef, DeadZone, LocalBinding, ScopeSlot, Storage, bindings, dead_zone, environments,

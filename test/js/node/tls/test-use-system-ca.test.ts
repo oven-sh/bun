@@ -698,8 +698,7 @@ describe.concurrent("--use-openssl-ca", () => {
     expect(await run(cmd, env, join(String(dir), "project"))).toEqual({
       stdout: expect.any(String),
       stderr: expect.stringContaining(`error: ${expected} downloading package manifest ${name}`),
-      // `bun init` has written the project by then.
-      exitCode: cmd[0] === "init" ? 0 : 1,
+      exitCode: 1,
     });
   }
 

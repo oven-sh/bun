@@ -1158,6 +1158,8 @@ fn functions_that_may_run_a_body_twice_wrap_no_modules() {
         "(cb, mod) => () => { try { mod || cb((mod = { exports: {} }).exports, mod); } catch {} return mod.exports; }",
         "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), mod = 0), mod.exports)",
         "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), cb(mod.exports, mod)), mod.exports)",
+        "(cb, mod, done, kept) => () => done ? kept : (mod || (cb((mod = { exports: {} }).exports, mod), kept = mod.exports, done = true), mod.exports)",
+        "(fn, res, done) => () => { var a = 1; var a; if (a) return 7; if (!done) { done = 1; res = fn(); } return res; }",
         "(cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), started(), mod.exports)",
         "(cb, mod) => () => (mod || cb((mod = { exports: {}, id: 1 }).exports, mod), mod.exports)",
         "(cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod)",

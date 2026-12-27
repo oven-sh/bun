@@ -1216,20 +1216,11 @@ fn print_summary_tree(
     install_summary: &PackageInstallSummary,
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
-    // `Tree::print` reads `manager.{subcommand, workspace_name_hash, update_target_workspaces, updating_packages}` and writes `manager.{track_installed_bin, kept_patched_text, manifests}`, none overlapping the `Printer`'s `lockfile` / `options` / `update_requests` borrows.
-    let this = core::ptr::NonNull::from(this);
-    let mgr: *mut PackageManager = this.as_ptr();
-    // `mgr` is the sole provenance root from here through the `Tree::print`
-    // call; the `Printer` reborrows shared `lockfile` / `options` /
-    // `update_requests`, and the `&mut *mgr` passed to `Tree::print` only
-    // touches disjoint `PackageManager` fields. Wrapped once as `ParentRef`
-    // so the three read-only field reborrows go through safe `Deref`
-    // instead of three per-site raw projections.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(this);
+    let mut track_installed_bin = core::mem::take(&mut this.track_installed_bin);
     let printer = Printer {
-        lockfile: &mgr_ref.lockfile,
-        options: &mgr_ref.options,
-        updates: &mgr_ref.update_requests,
+        lockfile: &this.lockfile,
+        options: &this.options,
+        updates: &this.update_requests,
         successfully_installed: install_summary.successfully_installed.as_ref(),
     };
 
@@ -1238,15 +1229,16 @@ fn print_summary_tree(
     // We deliberately do not disable it after this.
     Output::enable_buffering();
     let writer = &mut Output::writer_buffered();
-    LockfilePrinter::Tree::print(
+    let print_result = LockfilePrinter::Tree::print(
         &printer,
-        // SAFETY: `mgr` is the sole provenance root; `Tree::print` writes only fields
-        // disjoint from `printer`'s shared `lockfile`/`options`/`update_requests` borrows.
-        unsafe { &mut *mgr },
+        this,
+        &mut track_installed_bin,
         writer,
         log_level,
         Output::enable_ansi_colors_stdout(),
-    )
+    );
+    this.track_installed_bin = track_installed_bin;
+    print_result
 }
 
 #[cold]

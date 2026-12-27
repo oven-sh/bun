@@ -270,7 +270,8 @@ impl FileBinder<'_, '_> {
         let known = helpers.known_callee_in_any_file(context.files, self.file, call.callee)?;
         let may_be_redefined = match known.shape {
             HelperShape::ExportDefinesGetters => false,
-            HelperShape::ExportDefinesGettersAndBoundSetters => true,
+            HelperShape::ExportDefinesGettersAndBoundSetters
+            | HelperShape::ExportDefinesConfigurableGetters => true,
             _ => return None,
         };
         let object = hir.skip_type_assertions(hir.id_at::<ExprId>(call.args, 0));

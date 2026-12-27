@@ -110,7 +110,7 @@ impl AuditCommand {
         let cli = CommandLineArguments::parse(Subcommand::Audit)?;
         let audit_level = cli.audit_level;
         let audit_ignore_list = cli.audit_ignore_list;
-        let fix = cli.positionals.len() > 1 && cli.positionals[1] == b"fix";
+        let fix = matches!(cli.positionals, [_, b"fix", ..]);
         if fix && cli.positionals.len() > 2 {
             Output::err_generic(
                 "bun audit fix does not take arguments, it always fixes the whole lockfile",
@@ -119,10 +119,10 @@ impl AuditCommand {
             bun_core::note!("run 'bun audit --help' for more information");
             Global::exit(1);
         }
-        if !fix && cli.positionals.len() > 1 {
+        if !fix && let Some(subcommand) = cli.positionals.get(1) {
             Output::err_generic(
                 "unknown subcommand \"{s}\" for bun audit",
-                (BStr::new(cli.positionals[1]),),
+                (BStr::new(subcommand),),
             );
             bun_core::note!("did you mean 'bun audit fix'?");
             Global::exit(1);
@@ -801,10 +801,9 @@ fn find_dependency_paths(
     }
 
     while let Some(current) = queue.pop_front() {
-        if visited.contains_key(&*current) {
+        if visited.fetch_put(&current, ()).is_some() {
             continue;
         }
-        visited.put(&current, ());
 
         let workspace_name_for_dep: Option<&[u8]> = (workspaces.iter())
             .find(|(_, workspace_deps)| depends_on(workspace_deps, &current))
@@ -818,12 +817,11 @@ fn find_dependency_paths(
 
             // Walks dependent → dependency.
             loop {
-                if seen_in_trace.contains_key(&*trace) {
+                if seen_in_trace.fetch_put(&trace, ()).is_some() {
                     break;
                 }
 
                 path.push(trace.clone());
-                seen_in_trace.put(&trace, ());
 
                 if let Some(parent) = parent_map.get(&*trace) {
                     trace.clone_from(parent);

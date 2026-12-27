@@ -457,6 +457,7 @@ function emitCompressedEmbeds(ctx: Ctx): void {
       "src/aot/prelude/array-search.ts",
       "src/aot/prelude/array-sort.ts",
       "src/aot/prelude/decorators.ts",
+      "src/aot/prelude/import-phases.ts",
       "src/aot/prelude/iterator-consumers.ts",
       "src/aot/prelude/rejected-imports.ts",
       "src/aot/prelude/test-files.ts",

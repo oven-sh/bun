@@ -220,6 +220,27 @@ impl Decoder {
         }
     }
 
+    /// Whether the last layer, which is new, starts with a header. A name or a comment in it can have any length, so nothing
+    /// is kept of what the layers below put out, and they have read on.
+    fn last_starts_with_header(&mut self, mut input: &[u8]) -> Result<bool> {
+        loop {
+            let [.., lower, last] = &mut self.layers[..] else {
+                return Ok(false);
+            };
+            let (used, progress) =
+                (last.gzip).decode(lower.unread(), lower.done, &mut last.out, 0)?;
+            lower.pos = lower.pos.saturating_add(used);
+            match progress {
+                Progress::Done => return Ok(false),
+                Progress::OutputFull => return Ok(true),
+                Progress::NeedInput => {}
+            }
+            let lower = self.layers.len().saturating_sub(2);
+            let used = self.refill_source(lower, input, true, Place::InsteadOfTheLast)?;
+            input = input.get(used..).unwrap_or_default();
+        }
+    }
+
     /// Like [`Reader::next`], with `input` being what the outermost layer reads.
     pub fn next<'a>(&'a mut self, input: &'a [u8], eof: bool) -> Result<(usize, Event<'a>)> {
         let Some(top) = self.layers.len().checked_sub(1) else {
@@ -290,6 +311,11 @@ fn inner_output_limit(archive: &[u8]) -> usize {
 impl<'a> MemoryDecoder<'a> {
     /// Fails for what is not an archive, and if the first block of a gzip layer does not decompress.
     pub fn new(data: &'a [u8], options: Options) -> Result<Self> {
+        Self::with_layers(data, options, None)
+    }
+
+    /// `known_layers`: how many there are, if what the last one holds only looks like one more.
+    fn with_layers(data: &'a [u8], options: Options, known_layers: Option<usize>) -> Result<Self> {
         let mut this = Self {
             data,
             pos: 0,
@@ -304,19 +330,24 @@ impl<'a> MemoryDecoder<'a> {
         loop {
             let rest = data.get(this.pos..).unwrap_or_default();
             let layers = &mut this.decoder.layers;
-            if !gzip::starts_like_header(layers.last().map_or(rest, Layer::unread)) {
+            let top = layers.len();
+            if known_layers == Some(top)
+                || !gzip::starts_like_header(layers.last().map_or(rest, Layer::unread))
+            {
                 break;
             }
             layers.push(Layer::new(options.dialect)?);
-            let top = layers.len().saturating_sub(1);
+            if top >= max_layers {
+                if this.decoder.last_starts_with_header(rest)? {
+                    return Err(Error::TooManyLayers);
+                }
+                return Self::with_layers(data, options, Some(top));
+            }
             let (used, is_gzip) = this.decoder.read_first_header(top, rest)?;
             this.pos = this.pos.saturating_add(used);
             if !is_gzip {
                 this.decoder.layers.pop();
                 break;
-            }
-            if top >= max_layers {
-                return Err(Error::TooManyLayers);
             }
             let rest = data.get(this.pos..).unwrap_or_default();
             let (used, _) = this

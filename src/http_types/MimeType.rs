@@ -1258,6 +1258,7 @@ bun_core::comptime_string_map! {
     b"setpay" => t!("application/set-payment-initiation"),
     b"setreg" => t!("application/set-registration-initiation"),
     b"sfd-h" => t!("application/vnd.hydrostatix.sof-data"),
+    b"sfnt" => t!("font/sfnt"),
     b"sfs" => t!("application/vnd.spotfire.sfs"),
     b"sfv" => t!("text/x-sfv"),
     b"sgi" => t!("image/sgi"),

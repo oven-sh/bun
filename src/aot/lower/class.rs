@@ -44,24 +44,13 @@ pub(in crate::lower) enum ClassTransform {
     Legacy,
 }
 
-#[derive(Copy, Clone, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(in crate::lower) enum PrintedConstructor {
-    #[default]
     None,
     Written(FnId),
     Made,
 }
 
-impl PrintedConstructor {
-    fn made_if(is_needed: bool) -> PrintedConstructor {
-        match is_needed {
-            true => PrintedConstructor::Made,
-            false => PrintedConstructor::None,
-        }
-    }
-}
-
-#[derive(Default)]
 pub(in crate::lower) struct PrintedForEachObject {
     pub(in crate::lower) constructor: PrintedConstructor,
     pub(in crate::lower) stands_at_statement: bool,
@@ -69,8 +58,8 @@ pub(in crate::lower) struct PrintedForEachObject {
 }
 
 pub(in crate::lower) struct KeyThatHoldsDecorators {
-    pub(in crate::lower) member: Option<MemberId>,
-    pub(in crate::lower) private_members: SmallVec<[MemberId; 2]>,
+    pub(in crate::lower) member: MemberId,
+    pub(in crate::lower) members_without_a_key: SmallVec<[MemberId; 2]>,
     pub(in crate::lower) lists: usize,
     pub(in crate::lower) stands_behind_text_of_class: bool,
 }
@@ -91,6 +80,8 @@ pub(in crate::lower) enum FieldSemantics {
 pub(in crate::lower) enum InjectionPoint {
     Start,
     AfterSuperCall(ExprId),
+    /// The first `super()` is not a statement of the body.
+    AfterEachSuperCall,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]

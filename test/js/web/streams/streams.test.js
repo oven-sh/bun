@@ -20,9 +20,21 @@ import {
   tmpdirSync,
 } from "harness";
 import { mkfifo } from "mkfifo";
-import { closeSync, createReadStream, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import {
+  closeSync,
+  createReadStream,
+  write as fsWrite,
+  openSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import net from "node:net";
 import { join } from "node:path";
-import { Duplex, PassThrough, Readable, Writable, finished, pipeline } from "node:stream";
+import { Duplex, PassThrough, Readable, Writable, finished, isErrored, pipeline } from "node:stream";
 import {
   consumers as directConsumers,
   expected as directExpected,
@@ -2288,6 +2300,309 @@ it("ReadableStream for File errors", async () => {
   }
 });
 
+describe("ReadableStream for a File that fails to open", () => {
+  // The file opens when the stream is first consumed. A failure there is recorded on the stream,
+  // so a later consumer gets the same error instead of a read that never settles.
+  const missing = join(import.meta.dir, "fetch.js.txt.notfound");
+  const enoent = expect.objectContaining({ code: "ENOENT", syscall: "open" });
+  // label => [makeStream, expected error]
+  const sources = {
+    "Bun.file(missing).stream()": [() => file(missing).stream(), enoent],
+    "Bun.file(missing).slice().stream()": [() => file(missing).slice(0, 10).stream(), enoent],
+    "new Response(Bun.file(missing)).body": [() => new Response(file(missing)).body, enoent],
+    "new Request({ body: Bun.file(missing) }).body": [
+      () => new Request("http://example.com/", { method: "POST", body: file(missing) }).body,
+      enoent,
+    ],
+    "file removed after .stream()": [
+      () => {
+        using dir = tempDir("file-stream-open-fail", { "gone.txt": "gone before the first read" });
+        return file(join(String(dir), "gone.txt")).stream();
+      },
+      enoent,
+    ],
+    // open() succeeds, the fstat() after it reports a directory. POSIX only: that check in open_file_blob is #[cfg(unix)].
+    ...(isWindows
+      ? {}
+      : {
+          directory: [
+            () => file(import.meta.dir).stream(),
+            expect.objectContaining({ code: "EISDIR", syscall: "fstat" }),
+          ],
+        }),
+  };
+  // These throw the open error at the call. A Bun.serve handler reaches error() through that throw.
+  // values() returned up to 1.3.14, and its next() rejected. The others have thrown on every release.
+  const throwingConsumers = {
+    "getReader()": stream => stream.getReader(),
+    "tee()": stream => stream.tee(),
+    "pipeThrough()": stream => stream.pipeThrough(new TransformStream()),
+    "values()": stream => stream.values(),
+    "new ReadableStreamDefaultReader()": stream => new ReadableStreamDefaultReader(stream),
+    "new Response(stream).textStream()": stream => new Response(stream).textStream(),
+  };
+  // Bun.readableStreamToText(), ToJSON(), stream.text() and stream.json() rejected up to 1.3.14 and threw at the call from 1.4.0.
+  const promiseConsumers = {
+    "stream.text()": stream => stream.text(),
+    "stream.json()": stream => stream.json(),
+    "stream.bytes()": stream => stream.bytes(),
+    "stream.blob()": stream => stream.blob(),
+    "Bun.readableStreamToText()": stream => readableStreamToText(stream),
+    "Bun.readableStreamToJSON()": stream => Bun.readableStreamToJSON(stream),
+    "Bun.readableStreamToBlob()": stream => Bun.readableStreamToBlob(stream),
+    "Bun.readableStreamToBytes()": stream => readableStreamToBytes(stream),
+    "Bun.readableStreamToArrayBuffer()": stream => readableStreamToArrayBuffer(stream),
+    "Bun.readableStreamToArray()": stream => readableStreamToArray(stream),
+    "Bun.readableStreamToFormData()": stream => Bun.readableStreamToFormData(stream),
+    "stream.pipeTo()": stream => stream.pipeTo(new WritableStream()),
+  };
+
+  describe.each(Object.entries(sources))("%s", (_label, [makeStream, expected]) => {
+    it.each(Object.entries(throwingConsumers))("%s throws and leaves the stream errored", async (_name, consume) => {
+      const stream = makeStream();
+      let thrown;
+      try {
+        consume(stream);
+      } catch (e) {
+        thrown = e;
+      }
+      // Checked before any read: without the fix the stream stays readable and the reads below never settle.
+      expect({ thrown, errored: isErrored(stream), locked: stream.locked }).toEqual({
+        thrown: expected,
+        errored: true,
+        locked: false,
+      });
+
+      const reader = stream.getReader();
+      const read = await reader.read().catch(e => e);
+      const closed = await reader.closed.catch(e => e);
+      reader.releaseLock();
+      const { promise: fromWeb, resolve } = Promise.withResolvers();
+      Readable.fromWeb(stream).on("error", resolve).on("end", resolve).on("close", resolve).resume();
+      expect({
+        read: read === thrown,
+        closed: closed === thrown,
+        // Not the Streams standard: the consumer already got the error as a throw, so cancel() fulfills, as on every release.
+        cancel: await stream.cancel().then(
+          value => (value === undefined ? "fulfilled" : value),
+          error => error,
+        ),
+        finished: (await new Promise(done => finished(stream, done))) === thrown,
+        "Readable.fromWeb": (await fromWeb) === thrown,
+        "tee()":
+          (await stream
+            .tee()[1]
+            .getReader()
+            .read()
+            .catch(e => e)) === thrown,
+      }).toEqual({
+        read: true,
+        closed: true,
+        cancel: "fulfilled",
+        finished: true,
+        "Readable.fromWeb": true,
+        "tee()": true,
+      });
+    });
+
+    it("promise-returning consumers reject instead of throwing", async () => {
+      const outcomes = {};
+      for (const [name, consume] of Object.entries(promiseConsumers)) {
+        let promise;
+        try {
+          promise = consume(makeStream());
+        } catch (e) {
+          outcomes[name] = `threw at the call: ${e.code ?? e.message}`;
+          continue;
+        }
+        outcomes[name] = await promise.then(
+          () => "resolved",
+          error => error,
+        );
+      }
+      expect(outcomes).toEqual(Object.fromEntries(Object.keys(promiseConsumers).map(name => [name, expected])));
+    });
+
+    it("pipeTo() aborts its destination unless preventAbort, and leaves the stream errored", async () => {
+      async function pipe(options) {
+        const stream = makeStream();
+        const written = [];
+        const aborts = [];
+        const destination = new WritableStream({
+          write(chunk) {
+            written.push(chunk);
+          },
+          abort(reason) {
+            aborts.push(reason);
+          },
+        });
+        const error = await stream.pipeTo(destination, options).catch(e => e);
+        // Only a destination that was not aborted takes a later write.
+        const later = await destination
+          .getWriter()
+          .write("footer")
+          .then(
+            () => "written",
+            e => (e === error ? "rejects with the open error" : e),
+          );
+        // Read only from an errored stream: a stream that the failed open left readable never settles this read.
+        const read = isErrored(stream)
+          ? await stream
+              .getReader()
+              .read()
+              .catch(e => e)
+          : "not errored";
+        return { error, aborted: aborts.length === 1 && aborts[0] === error, later, written, read: read === error };
+      }
+      expect({ default: await pipe(), preventAbort: await pipe({ preventAbort: true }) }).toEqual({
+        default: { error: expected, aborted: true, later: "rejects with the open error", written: [], read: true },
+        preventAbort: { error: expected, aborted: false, later: "written", written: ["footer"], read: true },
+      });
+    });
+
+    it("pipeTo() waits for the destination's abort(), and errors the readable side of a TransformStream", async () => {
+      // The Streams standard: the pipe settles after abort(), with the reason of an abort() that fails.
+      const rollback = new Error("rollback failed");
+      const aborts = [];
+      const failed = await makeStream()
+        .pipeTo(
+          new WritableStream({
+            abort(reason) {
+              aborts.push(reason);
+              throw rollback;
+            },
+          }),
+        )
+        .catch(e => e);
+      // A consumer of the readable side learns of the failure. Without the abort it waits for a chunk that never comes.
+      const { readable, writable } = new TransformStream();
+      const error = await makeStream()
+        .pipeTo(writable)
+        .catch(e => e);
+      const read = isErrored(readable)
+        ? await readable
+            .getReader()
+            .read()
+            .catch(e => e)
+        : "not errored";
+      expect({ failed: failed === rollback, aborts, error, read: read === error }).toEqual({
+        failed: true,
+        aborts: [expected],
+        error: expected,
+        read: true,
+      });
+    });
+
+    it("pipeTo() with an aborted signal rejects with its reason and leaves the stream errored", async () => {
+      async function pipe(options) {
+        const stream = makeStream();
+        const reason = new Error("aborted before the pipe");
+        const aborts = [];
+        const destination = new WritableStream({
+          abort(r) {
+            aborts.push(r);
+          },
+        });
+        const error = await stream.pipeTo(destination, { ...options, signal: AbortSignal.abort(reason) }).catch(e => e);
+        // Read only from an errored stream: a stream that the failed open left readable never settles this read.
+        const read = isErrored(stream)
+          ? await stream
+              .getReader()
+              .read()
+              .catch(e => e)
+          : "not errored";
+        return { reason: error === reason, aborts: aborts.map(r => r === reason), read };
+      }
+      expect({ default: await pipe(), preventAbort: await pipe({ preventAbort: true }) }).toEqual({
+        default: { reason: true, aborts: [true], read: expected },
+        preventAbort: { reason: true, aborts: [], read: expected },
+      });
+    });
+  });
+
+  // clone() and the Request copy tee a body whose file is not a regular file, and tee() starts the stream.
+  // POSIX only, as the directory source above.
+  it.skipIf(isWindows)("a clone of a Response or a Request over a directory stream throws and errors it", () => {
+    const request = stream => new Request("http://example.com/", { method: "POST", body: stream });
+    const copies = {
+      "Response.clone()": stream => new Response(stream).clone(),
+      "Request.clone()": stream => request(stream).clone(),
+      "new Request(request)": stream => new Request(request(stream)),
+    };
+    const outcomes = {};
+    for (const [name, copy] of Object.entries(copies)) {
+      const stream = file(import.meta.dir).stream();
+      let thrown;
+      try {
+        copy(stream);
+      } catch (e) {
+        thrown = e;
+      }
+      outcomes[name] = { thrown, errored: isErrored(stream), locked: stream.locked };
+    }
+    const eisdir = expect.objectContaining({ code: "EISDIR", syscall: "fstat" });
+    expect(outcomes).toEqual(
+      Object.fromEntries(Object.keys(copies).map(name => [name, { thrown: eisdir, errored: true, locked: false }])),
+    );
+  });
+
+  // The first consumer already got the error as a throw, so the cancel() in its cleanup fulfills.
+  // A stream that failed in another way still rejects: cancel() fulfills only after a failed start.
+  it("cancel() fulfills after the failed start, and only then", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const { addAbortSignal } = require("node:stream");
+          const unhandled = [];
+          process.on("unhandledRejection", error => unhandled.push(error.code ?? error.message));
+          const missing = () => Bun.file(${JSON.stringify(missing)}).stream();
+
+          const stream = missing();
+          try {
+            stream.getReader();
+          } catch {
+            stream.cancel();
+          }
+          const chained = missing();
+          try {
+            chained.tee();
+          } catch {
+            chained.cancel().then(() => {});
+          }
+          const text = missing();
+          await text.text().catch(() => {});
+          text.cancel();
+
+          new ReadableStream({
+            start(controller) {
+              controller.error(new Error("own source"));
+            },
+          }).cancel();
+          // Errored before its first use: the file never opens, so this is not a failed start.
+          const aborted = missing();
+          addAbortSignal(AbortSignal.abort(), aborted);
+          aborted.getReader().releaseLock();
+          aborted.cancel();
+
+          await new Promise(resolve => setImmediate(resolve));
+          console.log(JSON.stringify(unhandled));
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+      stdout: JSON.stringify(["own source", "ABORT_ERR"]),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 it("ReadableStream for empty blob closes immediately", async () => {
   var blob = new Blob([]);
   var stream = blob.stream();
@@ -2374,6 +2689,22 @@ it("ReadableStream rejects pending reads when the lock is released", async () =>
 
   reader = stream.getReader();
   expect((await reader.read()).value).toBe("456");
+});
+
+it.concurrent.each([undefined, "byob"])("releaseLock() only makes the error of `closed` (mode %p)", async mode => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const stream = new ReadableStream({ type: "bytes" });
+      for (let i = 0; i < 10; i++) stream.getReader({ mode: ${JSON.stringify(mode)} }).releaseLock();
+      console.log(require("bun:jsc").heapStats().objectTypeCounts.Error);`,
+    ],
+    env: { ...bunEnv, BUN_GC_TIMER_DISABLE: "1", BUN_JSC_useGC: "0" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "10\n", stderr: "", exitCode: 0 });
 });
 
 // A locked stream fails these with a TypeError (WHATWG) that carries Node's
@@ -5626,5 +5957,159 @@ describe.concurrent("a node:vm timeout inside a streams operation", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr }).toEqual({ stdout: "timeouts 100\n", stderr: "" });
     expect(exitCode).toBe(0);
+  });
+});
+
+describe("a byte stream gets a chunk that fs.write() is reading", () => {
+  const content = size => Uint8Array.from({ length: size }, (_, i) => i * 7 + (i >> 8));
+
+  function write(fd, chunk, position) {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    fsWrite(fd, chunk, 0, chunk.byteLength, position, error => (error ? reject(error) : resolve()));
+    return promise;
+  }
+
+  // Saves each chunk of `source` and passes it on at the same time.
+  async function saveAndPassOn(source, path) {
+    let controller;
+    const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+    const passedOn = new Response(stream).bytes();
+    const fd = openSync(path, "w");
+    const writes = [];
+    let position = 0;
+    try {
+      for await (const chunk of source) {
+        const { byteLength } = chunk;
+        writes.push(write(fd, chunk, position));
+        controller.enqueue(chunk);
+        position += byteLength;
+      }
+      controller.close();
+    } catch (error) {
+      controller.error(error);
+      await passedOn.catch(() => {});
+      throw error;
+    } finally {
+      await Promise.all(writes);
+      closeSync(fd);
+    }
+    return { passedOn: Bun.hash(await passedOn), saved: Bun.hash(readFileSync(path)) };
+  }
+
+  async function overSocket(bytes, path) {
+    await using server = net.createServer(socket => socket.end(bytes)).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return await saveAndPassOn(net.connect(server.address().port, "127.0.0.1"), path);
+  }
+
+  async function asRequestBody(bytes, path) {
+    const result = Promise.withResolvers();
+    await using server = http.createServer(async (request, response) => {
+      await saveAndPassOn(request, path).then(result.resolve, result.reject);
+      response.end();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const response = await fetch(`http://127.0.0.1:${server.address().port}`, { method: "POST", body: bytes });
+    await response.arrayBuffer();
+    return await result.promise;
+  }
+
+  async function asBodyForServe(bytes, path) {
+    const result = Promise.withResolvers();
+    await using server = Bun.serve({
+      port: 0,
+      async fetch(request) {
+        await saveAndPassOn(request.body, path).then(result.resolve, result.reject);
+        return new Response();
+      },
+    });
+    await (await fetch(server.url, { method: "POST", body: bytes })).arrayBuffer();
+    return await result.promise;
+  }
+
+  const sources = {
+    "new Uint8Array()": (bytes, path) => saveAndPassOn([new Uint8Array(bytes)], path),
+    "Buffer.alloc()": (bytes, path) => saveAndPassOn([Buffer.alloc(bytes.length, bytes)], path),
+    "Bun.file().stream()": (bytes, path, input) => saveAndPassOn(file(input).stream(), path),
+    "fs.createReadStream()": (bytes, path, input) => saveAndPassOn(createReadStream(input), path),
+    "a node:net socket": overSocket,
+    "a request of node:http": asRequestBody,
+    "a request of Bun.serve()": asBodyForServe,
+  };
+  for (const [name, run] of Object.entries(sources)) {
+    test.each([3000, 1024 * 1024])(`${name}, %d bytes`, async size => {
+      const bytes = content(size);
+      using dir = tempDir("byte-stream-chunk", {});
+      const input = join(String(dir), "input");
+      writeFileSync(input, bytes);
+      const hash = Bun.hash(bytes);
+      expect(await run(bytes, join(String(dir), "saved"), input)).toEqual({ passedOn: hash, saved: hash });
+    });
+  }
+
+  async function duringWrite(run) {
+    using dir = tempDir("byte-stream-pinned", {});
+    const path = join(String(dir), "saved");
+    const fd = openSync(path, "w");
+    const writes = [];
+    try {
+      await run(chunk => void writes.push(write(fd, chunk, 0)));
+    } finally {
+      await Promise.all(writes);
+      closeSync(fd);
+    }
+    return new Uint8Array(readFileSync(path));
+  }
+
+  test("the stream has bytes of its own", async () => {
+    const chunk = content(3000);
+    const saved = await duringWrite(async startWrite => {
+      let controller;
+      const stream = new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+      startWrite(chunk);
+      controller.enqueue(chunk);
+      const { value } = await stream.getReader().read();
+      expect(value).toEqual(content(3000));
+      expect(value.buffer).not.toBe(chunk.buffer);
+    });
+    expect(saved).toEqual(content(3000));
+    expect(chunk).toEqual(content(3000));
+  });
+
+  test("read(view) and respondWithNewView() take such a view", async () => {
+    const view = content(3000);
+    const saved = await duringWrite(async startWrite => {
+      const stream = new ReadableStream({
+        type: "bytes",
+        pull(controller) {
+          const answer = new Uint8Array(3000).fill(5);
+          startWrite(answer);
+          controller.byobRequest.respondWithNewView(answer);
+        },
+      });
+      const { value } = await stream.getReader({ mode: "byob" }).read(view);
+      expect(value).toEqual(new Uint8Array(3000).fill(5));
+    });
+    expect(saved).toEqual(new Uint8Array(3000).fill(5));
+
+    expect(
+      await duringWrite(async startWrite => {
+        const other = content(3000);
+        startWrite(other);
+        const stream = new ReadableStream({ type: "bytes", start: c => c.enqueue(new Uint8Array(10).fill(9)) });
+        const { value } = await stream.getReader({ mode: "byob" }).read(other);
+        expect(value).toEqual(new Uint8Array(10).fill(9));
+      }),
+    ).toEqual(content(3000));
+  });
+
+  test("a chunk that can't be transferred is still refused", () => {
+    let controller;
+    new ReadableStream({ type: "bytes", start: c => void (controller = c) });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    expect(() => controller.enqueue(new Uint8Array(memory.buffer))).toThrow(TypeError);
+    expect(memory.buffer.byteLength).toBe(65536);
+    expect(() => controller.enqueue(new Uint8Array(new SharedArrayBuffer(8)))).toThrow(TypeError);
+    expect(() => controller.enqueue(new Uint8Array(0))).toThrow(TypeError);
   });
 });

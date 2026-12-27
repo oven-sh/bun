@@ -25,6 +25,8 @@ pub(crate) use bun_jsc::ResolveMessage;
 pub(crate) mod archive;
 #[path = "api/BunObject.rs"]
 pub(crate) mod bun_object;
+#[path = "api/bundler_plugin.rs"]
+pub(crate) mod bundler_plugin;
 #[path = "api/crash_handler_jsc.rs"]
 pub(crate) mod crash_handler_jsc;
 #[path = "api/cron.rs"]
@@ -160,6 +162,15 @@ fn with_text_format_source<R>(
     let mut ast_memory_allocator = bun_ast::ASTMemoryAllocator::borrowing(arena);
     let _ast_scope = ast_memory_allocator.enter();
 
+    check_text_format_len(global, bytes)?;
+
+    let mut log = bun_ast::Log::init();
+    let source = bun_ast::Source::init_path_string(path, bytes);
+
+    f(arena, &mut log, &source)
+}
+
+fn check_text_format_len(global: &bun_jsc::JSGlobalObject, bytes: &[u8]) -> bun_jsc::JsResult<()> {
     // Every parser reached from here records source positions as an `i32`
     // (`ast::Loc` via `usize2loc` for JSONC/TOML, JSON5's token locs, YAML's
     // `Pos`), so an input those offsets cannot represent panics inside the
@@ -174,11 +185,17 @@ fn with_text_format_source<R>(
             },
         ));
     }
+    Ok(())
+}
 
-    let mut log = bun_ast::Log::init();
-    let source = bun_ast::Source::init_path_string(path, bytes);
-
-    f(arena, &mut log, &source)
+/// The bytes to parse. A buffer that is too long is rejected before it is copied.
+fn text_format_bytes<'heap, 'a>(
+    global: &bun_jsc::JSGlobalObject,
+    heap: &'heap bun_jsc::bindgen::JsHeap<'a>,
+    input: bun_jsc::bindgen::JsBytes<'a>,
+) -> bun_jsc::JsResult<std::borrow::Cow<'heap, [u8]>> {
+    check_text_format_len(global, input.get(heap))?;
+    input.get_or_copy_if_buffer(heap)
 }
 
 // ─── shared Expr → JS conversion for the text-format parsers ─────────────────

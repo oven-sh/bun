@@ -1,0 +1,2 @@
+[bun_react_compiler]
+"tested_then_indexed:src/react_compiler/validation/validate_no_derived_computations_in_effects.rs" = 3

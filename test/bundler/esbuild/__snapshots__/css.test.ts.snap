@@ -23,9 +23,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/001/rel
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-charset/001/style.css 1`] = `
-"@charset "UTF-8";
-
-/* at-charset/001/a.css */
+"/* at-charset/001/a.css */
 .box {
   background-color: red;
 }
@@ -48,6 +46,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-keyf
     animation-duration: 0s;
     animation-fill-mode: both;
   }
+
   @keyframes BOX {
     0%, 100% {
       background-color: green;
@@ -62,6 +61,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-keyf
     animation-duration: 0s;
     animation-fill-mode: both;
   }
+
   @keyframes BOX {
     0%, 100% {
       background-color: red;
@@ -164,7 +164,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-layer/005/style.css 1`] = `
 "/* at-layer/005/b.css */
-@media (min-width: 1px) {
+@media (width >= 1px) {
   @layer a {
     @media (width: 1px) {
       @layer b {
@@ -177,7 +177,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
 }
 
 /* at-layer/005/a.css */
-@media (min-width: 1px) {
+@media (width >= 1px) {
   @layer a;
 }
 
@@ -187,6 +187,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
     background-color: red;
   }
 }
+
 @layer a.b {
   .box {
     background-color: green;
@@ -197,9 +198,9 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-layer/006/style.css 1`] = `
 "/* at-layer/006/b.css */
-@media (min-width: 1px) {
+@media (width >= 1px) {
   @layer a {
-    @media (min-width: 1px) {
+    @media (width >= 1px) {
       @layer b {
         .box {
           background-color: red;
@@ -210,7 +211,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
 }
 
 /* at-layer/006/a.css */
-@media (min-width: 1px) {
+@media (width >= 1px) {
   @layer a;
 }
 
@@ -220,6 +221,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
     background-color: green;
   }
 }
+
 @layer a.b {
   .box {
     background-color: red;
@@ -231,14 +233,19 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-layer/007/style.css 1`] = `
 "/* at-layer/007/style.css */
 @layer foo {
+  
 }
+
 @layer bar {
+  
 }
+
 @layer bar {
   .box {
     background-color: green;
   }
 }
+
 @layer foo {
   .box {
     background-color: red;
@@ -255,10 +262,8 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-laye
       background-color: red;
     }
   }
-}
 
 /* at-layer/008/a.css */
-@layer {
   .box {
     background-color: green;
   }
@@ -305,7 +310,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-media/003/style.css 1`] = `
 "/* at-media/003/b.css */
 @media screen {
-  @media (min-width: 1px) {
+  @media (width >= 1px) {
     .box {
       background-color: green;
     }
@@ -313,6 +318,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 }
 
 /* at-media/003/a.css */
+
 
 /* at-media/003/style.css */
 
@@ -336,6 +342,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 
 /* at-media/004/a.css */
 
+
 /* at-media/004/style.css */
 
 "
@@ -348,8 +355,8 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 }
 
 /* at-media/005/b.css */
-@media (max-width: 1px) {
-  @media (max-width: 1px) {
+@media (width <= 1px) {
+  @media (width <= 1px) {
     .box {
       background-color: red;
     }
@@ -358,6 +365,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 
 /* at-media/005/a.css */
 
+
 /* at-media/005/style.css */
 
 "
@@ -365,8 +373,8 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-media/006/style.css 1`] = `
 "/* at-media/006/b.css */
-@media (min-height: 1px) {
-  @media (min-width: 1px) {
+@media (height >= 1px) {
+  @media (width >= 1px) {
     .box {
       background-color: green;
     }
@@ -374,6 +382,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 }
 
 /* at-media/006/a.css */
+
 
 /* at-media/006/style.css */
 
@@ -391,6 +400,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
 }
 
 /* at-media/007/a.css */
+
 
 /* at-media/007/style.css */
 
@@ -440,6 +450,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-medi
     background-color: green;
   }
 }
+
 @layer alpha {
   .box {
     background-color: red;
@@ -473,6 +484,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-supp
 
 /* at-supports/002/a.css */
 
+
 /* at-supports/002/style.css */
 
 "
@@ -480,7 +492,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-supp
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-supports/003/style.css 1`] = `
 "/* at-supports/003/b.css */
-@supports ((display: block) or (display: inline)) {
+@supports (display: block) or (display: inline) {
   @supports (width: 10px) {
     .box {
       background-color: green;
@@ -489,6 +501,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-supp
 }
 
 /* at-supports/003/a.css */
+
 
 /* at-supports/003/style.css */
 
@@ -562,6 +575,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/at-supp
     background-color: green;
   }
 }
+
 @layer alpha {
   .box {
     background-color: red;
@@ -591,7 +605,9 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 
 /* cycles/002/b.css */
 
+
 /* cycles/002/a.css */
+
 
 /* cycles/002/style.css */
 
@@ -659,9 +675,12 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 
 /* cycles/006/b.css */
 
+
 /* cycles/006/a.css */
 
+
 /* cycles/006/c.css */
+
 
 /* cycles/006/style.css */
 
@@ -683,7 +702,9 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 
 /* cycles/007/a.css */
 
+
 /* cycles/007/b.css */
+
 
 /* cycles/007/red.css */
 @media not print {
@@ -703,9 +724,12 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 
 /* cycles/007/b.css */
 
+
 /* cycles/007/a.css */
 
+
 /* cycles/007/c.css */
+
 
 /* cycles/007/style.css */
 
@@ -729,7 +753,9 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 
 /* cycles/008/a.css */
 
+
 /* cycles/008/b.css */
+
 
 /* cycles/008/red.css */
 @layer {
@@ -738,22 +764,23 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
       background-color: red;
     }
   }
-}
 
 /* cycles/008/green.css */
-@layer {
   @layer {
     .box {
       background-color: green;
     }
   }
-}
 
 /* cycles/008/b.css */
 
+
 /* cycles/008/a.css */
 
+}
+
 /* cycles/008/c.css */
+
 
 /* cycles/008/style.css */
 
@@ -761,7 +788,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/cycles/
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/data-urls/002/style.css 1`] = `
-"/* <data:text/css;plain,.box%20%7B%0A%09background-color%3A%20green%...> */
+"/* dataurl:data:text/css;plain,.box%20%7B%0A%09background-color%3A%20green%3B%0A%7D%0A */
 .box {
   background-color: green;
 }
@@ -772,7 +799,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/data-ur
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/data-urls/003/style.css 1`] = `
-"/* <data:text/css,.box%20%7B%0A%09background-color%3A%20green%3B%0A%...> */
+"/* dataurl:data:text/css,.box%20%7B%0A%09background-color%3A%20green%3B%0A%7D%0A */
 .box {
   background-color: green;
 }
@@ -817,6 +844,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/duplica
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/empty/001/style.css 1`] = `
 "/* empty/001/empty.css */
 
+
 /* empty/001/style.css */
 .box {
   background-color: green;
@@ -832,6 +860,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/relativ
 
 /* relative-paths/001/a/a.css */
 
+
 /* relative-paths/001/style.css */
 
 "
@@ -845,6 +874,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/relativ
 
 /* relative-paths/002/a/a.css */
 
+
 /* relative-paths/002/style.css */
 
 "
@@ -853,7 +883,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/relativ
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subresource/001/style.css 1`] = `
 "/* subresource/001/something/styles/green.css */
 .box {
-  background-image: url(data:image/png;base64,Li4u);
+  background-image: url("data:image/png;base64,Li4u");
 }
 
 /* subresource/001/style.css */
@@ -864,7 +894,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subreso
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subresource/002/style.css 1`] = `
 "/* subresource/002/styles/green.css */
 .box {
-  background-image: url(data:image/png;base64,Li4u);
+  background-image: url("data:image/png;base64,Li4u");
 }
 
 /* subresource/002/style.css */
@@ -875,7 +905,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subreso
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subresource/004/style.css 1`] = `
 "/* subresource/004/styles/green.css */
 .box {
-  background-image: url(data:image/png;base64,Li4u);
+  background-image: url("data:image/png;base64,Li4u");
 }
 
 /* subresource/004/style.css */
@@ -886,7 +916,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subreso
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subresource/005/style.css 1`] = `
 "/* subresource/005/styles/green.css */
 .box {
-  background-image: url(data:image/png;base64,Li4u);
+  background-image: url("data:image/png;base64,Li4u");
 }
 
 /* subresource/005/style.css */
@@ -897,7 +927,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subreso
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/subresource/007/style.css 1`] = `
 "/* subresource/007/style.css */
 .box {
-  background-image: url(data:image/png;base64,Li4u);
+  background-image: url("data:image/png;base64,Li4u");
 }
 "
 `;
@@ -969,7 +999,7 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/url-for
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/url-fragments/001/style.css 1`] = `
-"/* url-fragments/001/a.css#foo */
+"/* url-fragments/001/a.css */
 .box {
   background-color: green;
 }
@@ -980,17 +1010,12 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/url-fra
 `;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/url-fragments/002/style.css 1`] = `
-"/* url-fragments/002/a.css#1 */
-.box {
-  background-color: green;
-}
-
-/* url-fragments/002/b.css#2 */
+"/* url-fragments/002/b.css */
 .box {
   background-color: red;
 }
 
-/* url-fragments/002/a.css#3 */
+/* url-fragments/002/a.css */
 .box {
   background-color: green;
 }
@@ -999,142 +1024,6 @@ exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /out/url-fra
 
 "
 `;
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /001/default/style.css 1`] = `"@import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /001/relative-url/style.css 1`] = `"@import url("./a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-charset/001/style.css 1`] = `"@charset "utf-8"; @import url("a.css"); @import url("b.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-keyframes/001/style.css 1`] = `"@import url("a.css") screen; @import url("b.css") print;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/001/style.css 1`] = `
-"@import url("a.css") layer(a);
-@import url("b.css") layer(b);
-@import url("a.css") layer(a);"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/002/style.css 1`] = `
-"@import url("a.css") layer(a) print;
-@import url("b.css") layer(b);
-@import url("a.css") layer(a);"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/003/style.css 1`] = `"@import url("a.css"); @import url("b.css"); @import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/004/style.css 1`] = `"@import url("a.css"); @import url("b.css"); @import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/005/style.css 1`] = `
-"@import url("a.css") layer(a) (min-width: 1px);
-@layer a.c { .box { background-color: red; } }
-@layer a.b { .box { background-color: green; } }"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/006/style.css 1`] = `
-"@import url("a.css") layer(a) (min-width: 1px);
-@layer a.c { .box { background-color: green; } }
-@layer a.b { .box { background-color: red; } }"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/007/style.css 1`] = `
-"@layer foo {}
-@layer bar {}
-@layer bar { .box { background-color: green; } }
-@layer foo { .box { background-color: red; } }"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-layer/008/style.css 1`] = `"@import url("a.css") layer;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/001/default/style.css 1`] = `"@import url("a.css") screen;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/002/style.css 1`] = `"@import url("a.css") screen; @import url("b.css") print;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/003/style.css 1`] = `"@import url("a.css") screen;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/004/style.css 1`] = `"@import url("c.css"); @import url("a.css") print;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/005/style.css 1`] = `"@import url("c.css"); @import url("a.css") (max-width: 1px);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/006/style.css 1`] = `"@import url("a.css") (min-height: 1px);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/007/style.css 1`] = `"@import url("a.css") all;"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-media/008/style.css 1`] = `
-"@import url("a.css") layer(alpha) all;
-@import url("b.css") layer(beta) all;
-@layer beta { .box { background-color: green; } }
-@layer alpha { .box { background-color: red; } }"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-supports/001/style.css 1`] = `"@import url("a.css") supports(display: block);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-supports/002/style.css 1`] = `"@import url("a.css") supports(display: block);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-supports/003/style.css 1`] = `"@import url("a.css") supports((display: block) or (display: inline));"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-supports/004/style.css 1`] = `"@import url("a.css") layer(a) supports(display: block);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /at-supports/005/style.css 1`] = `
-"@import url("a.css") layer(alpha) supports(display: block);
-@import url("b.css") layer(beta) supports(display: block);
-@layer beta { .box { background-color: green; } }
-@layer alpha { .box { background-color: red; } }"
-`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/001/style.css 1`] = `"@import url("style.css"); .box { background-color: green; }"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/002/style.css 1`] = `"@import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/003/style.css 1`] = `"@import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/004/style.css 1`] = `"@import url("a.css"); @import url("b.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/005/style.css 1`] = `"@import url("a.css"); @import url("b.css"); @import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/006/style.css 1`] = `"@import url("b.css"); @import url("c.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/007/style.css 1`] = `"@import url("b.css"); @import url("c.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /cycles/008/style.css 1`] = `"@import url("b.css"); @import url("c.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /data-urls/002/style.css 1`] = `"@import url('data:text/css;plain,.box%20%7B%0A%09background-color%3A%20green%3B%0A%7D%0A');"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /data-urls/003/style.css 1`] = `"@import url('data:text/css,.box%20%7B%0A%09background-color%3A%20green%3B%0A%7D%0A');"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /duplicates/001/style.css 1`] = `"@import url("a.css"); @import url("b.css"); @import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /duplicates/002/style.css 1`] = `"@import url("a.css"); @import url("b.css"); @import url("a.css"); @import url("b.css"); @import url("a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /empty/001/style.css 1`] = `"@import url("./empty.css"); .box { background-color: green; }"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /relative-paths/001/style.css 1`] = `"@import url("./a/a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /relative-paths/002/style.css 1`] = `"@import url("./a/a.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /subresource/001/style.css 1`] = `"@import url("./something/styles/green.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /subresource/002/style.css 1`] = `"@import url("./styles/green.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /subresource/004/style.css 1`] = `"@import url("./styles/green.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /subresource/005/style.css 1`] = `"@import url("./styles/green.css");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /subresource/007/style.css 1`] = `".box { background-image: url("./green.png"); }"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/001/default/style.css 1`] = `"@import url(a.css);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/001/relative-url/style.css 1`] = `"@import url(./a.css);"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/002/default/style.css 1`] = `"@import "a.css";"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/002/relative-url/style.css 1`] = `"@import "./a.css";"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/003/default/style.css 1`] = `"@import url("a.css""`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-format/003/relative-url/style.css 1`] = `"@import url("./a.css""`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-fragments/001/style.css 1`] = `"@import url("./a.css#foo");"`;
-
-exports[`esbuild-bundler css/CSSAtImportConditionsFromExternalRepo: /url-fragments/002/style.css 1`] = `"@import url("./a.css#1"); @import url("./b.css#2"); @import url("./a.css#3");"`;
 
 exports[`esbuild-bundler css/CSSAtImportConditionsAtLayerBundle: case1.css 1`] = `
 "@layer first.one;
@@ -1424,26 +1313,6 @@ exports[`esbuild-bundler css/CSSAtImportConditionsAtLayerBundleAlternatingLayerI
 /* case6.css */
 
 "
-`;
-
-exports[`esbuild-bundler css/CSSAndJavaScriptCodeSplittingESBuildIssue1064: /a.js 1`] = `
-"import shared from './shared.js'
-console.log(shared() + 1)"
-`;
-
-exports[`esbuild-bundler css/CSSAndJavaScriptCodeSplittingESBuildIssue1064: /b.js 1`] = `
-"import shared from './shared.js'
-console.log(shared() + 2)"
-`;
-
-exports[`esbuild-bundler css/CSSAndJavaScriptCodeSplittingESBuildIssue1064: /c.css 1`] = `
-"@import "./shared.css";
-body { color: red }"
-`;
-
-exports[`esbuild-bundler css/CSSAndJavaScriptCodeSplittingESBuildIssue1064: /d.css 1`] = `
-"@import "./shared.css";
-body { color: blue }"
 `;
 
 exports[`bundler css/ComposesWithSharedPropertiesError 1`] = `

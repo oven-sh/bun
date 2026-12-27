@@ -149,13 +149,9 @@ static WIN_ALL_EXTENSIONS_W: [&[u16]; 4] = [w!("exe"), w!("cmd"), w!("bat"), w!(
 const WIN_EXTENSIONS: [&[u8]; 4] = [b"exe", b"cmd", b"bat", b"com"];
 
 pub(crate) fn ends_with_extension(str: &[u8]) -> bool {
-    if str.len() < 4 {
+    let Some([b'.', file_ext @ ..]) = str.last_chunk::<4>() else {
         return false;
-    }
-    if str[str.len() - 4] != b'.' {
-        return false;
-    }
-    let file_ext = &str[str.len() - 3..];
+    };
     for ext in WIN_EXTENSIONS {
         // all WIN_EXTENSIONS literals are 3 bytes
         if strings::eql_case_insensitive_asciii_check_length(file_ext, ext) {

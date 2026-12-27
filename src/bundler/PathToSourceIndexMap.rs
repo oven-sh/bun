@@ -1,4 +1,5 @@
 use std::alloc::Global;
+use std::borrow::Cow;
 
 use bun_collections::string_hash_map::EntryRef;
 use bun_collections::{StringHashMap, StringHashMapKey};
@@ -13,7 +14,8 @@ use crate::options::Loader;
 /// the crates converge.
 pub trait PathLike {
     fn path_text(&self) -> &[u8];
-    fn path_namespace(&self) -> &[u8];
+    /// With the ignored suffix, if there is one.
+    fn path_namespace(&self) -> Cow<'_, [u8]>;
 }
 
 // `bun_resolver::fs::Path` is now a re-export of `bun_paths::fs::Path` (D090),
@@ -24,8 +26,12 @@ impl PathLike for bun_paths::fs::Path<'_> {
         self.text
     }
     #[inline]
-    fn path_namespace(&self) -> &[u8] {
-        self.namespace
+    fn path_namespace(&self) -> Cow<'_, [u8]> {
+        match self.ignored_suffix() {
+            b"" => self.namespace.into(),
+            suffix if self.is_file() => suffix.into(),
+            suffix => [self.namespace, suffix].concat().into(),
+        }
     }
 }
 
@@ -136,7 +142,7 @@ impl<V> ModuleMap<V> {
         path: &'k impl PathLike,
         key_loader: Option<Loader>,
     ) -> EntryRef<'_, 'k, V, Global> {
-        self.table_mut(path.path_namespace())
+        self.table_mut(&path.path_namespace())
             .map(key_loader)
             .entry_ref(path.path_text())
     }
@@ -202,7 +208,7 @@ impl<V: Copy + Default> ModuleMap<V> {
     }
 
     pub(crate) fn remove_path(&mut self, path: &impl PathLike) -> bool {
-        let namespace = path.path_namespace();
+        let namespace: &[u8] = &path.path_namespace();
         if is_file_namespace(namespace) {
             return self.files.remove(path.path_text());
         }
@@ -213,7 +219,7 @@ impl<V: Copy + Default> ModuleMap<V> {
     }
 
     pub(crate) fn get_keyed(&self, path: &impl PathLike, key_loader: Option<Loader>) -> Option<V> {
-        self.table(path.path_namespace())?
+        self.table(&path.path_namespace())?
             .get(path.path_text(), key_loader)
     }
 
@@ -226,7 +232,7 @@ impl<V: Copy + Default> ModuleMap<V> {
         path: &impl PathLike,
         key_loader: Option<Loader>,
     ) -> GetOrPutResult<'_, V> {
-        self.get_or_put_key(path.path_namespace(), path.path_text(), key_loader)
+        self.get_or_put_key(&path.path_namespace(), path.path_text(), key_loader)
     }
 
     /// The parts of a key that `drain` gave.

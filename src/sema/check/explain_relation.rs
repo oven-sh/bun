@@ -546,8 +546,8 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTupleElementLabel`
         let index = pos - param_count;
         let element_flags = flags.get(index).copied().unwrap_or_default();
-        if element_flags.label().is_some() {
-            return element_flags.label();
+        if let Some(label) = element_flags.label().some() {
+            return label;
         }
         match declaration {
             Some((file, func)) if rest_parameter.declaration.is_some() => {

@@ -122,6 +122,13 @@ impl DiagnosticBuffer {
         });
     }
 
+    pub(crate) fn take_all_with(&mut self, code: Code) -> Vec<Diagnostic> {
+        let all = std::mem::take(&mut self.diagnostics).into_iter();
+        let (taken, left) = all.partition(|it| it.code == code);
+        self.diagnostics = left;
+        taken
+    }
+
     pub(crate) fn add_int32_flow(&mut self, flow: Int32Flow) {
         self.int32_flows.push(flow);
     }

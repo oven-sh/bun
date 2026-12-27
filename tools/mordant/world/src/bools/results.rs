@@ -18,7 +18,7 @@ impl Scan<'_> {
             match self.body.block(block) {
                 BlockData {
                     stmts,
-                    term: Term::Goto(to),
+                    term: Term::Goto(to, _),
                     ..
                 } if stmts.is_empty() && !self.graph().closes_loop(block, *to) => block = *to,
                 _ => return block,

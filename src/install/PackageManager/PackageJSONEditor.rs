@@ -312,7 +312,7 @@ pub(crate) fn edit_update_no_args(
 
 /// `bun update <name>`: entries declared as `<key>: npm:<name>@…` move like every entry of a bare update does.
 #[must_use]
-fn edit_update_aliases_of_requests(
+pub(super) fn edit_update_aliases_of_requests(
     manager: &mut PackageManager,
     updates: &[UpdateRequest],
     current_package_json: &mut Expr,
@@ -1414,10 +1414,10 @@ pub(crate) fn edit(
 
                 continue;
             };
-            let new_literal: &[u8] = match resolution.tag {
-                resolution::Tag::Npm => 'npm: {
+            let new_literal: &[u8] = match resolution.kind() {
+                resolution::Kind::Npm(npm) => 'npm: {
                     let installed = request.literal(lockfile);
-                    let resolved = resolution.npm().version;
+                    let resolved = npm.version;
                     let string_buf = manager.lockfile.buffers.string_bytes.as_slice();
                     // `bun update <name>` keeps a dist-tag literal as written unless --latest, like the bare path.
                     if manager.subcommand == Subcommand::Update
@@ -1490,10 +1490,12 @@ pub(crate) fn edit(
                 }
 
                 // A range that linked a workspace member has nothing to move to.
-                resolution::Tag::Workspace if manager.subcommand == Subcommand::Update => continue,
+                resolution::Kind::Workspace(_) if manager.subcommand == Subcommand::Update => {
+                    continue;
+                }
                 // Don't use the bound dependency, because an unchanged resolution keeps the old
                 // dependency's literal.
-                resolution::Tag::Workspace => match literal_tag(e_string.data.slice()) {
+                resolution::Kind::Workspace(_) => match literal_tag(e_string.data.slice()) {
                     dependency::Tag::Workspace => e_string.data.slice(),
                     // An `npm:` alias stays as written. `workspace:*` would look the workspace up
                     // by the entry's key, which is the alias and not the workspace's name.

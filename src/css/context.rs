@@ -293,9 +293,16 @@ impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
     ) {
         let mut selectors = selectors.deep_clone();
         for selector in selectors.v.slice_mut() {
-            selector.append(css::Component::NonTsPseudoClass(css::PseudoClass::Dir {
-                direction: dir,
-            }));
+            selector.append(
+                if self
+                    .targets
+                    .is_compatible(css::compat::Feature::DirSelector)
+                {
+                    css::Component::NonTsPseudoClass(css::PseudoClass::Dir { direction: dir })
+                } else {
+                    css::selector::downlevel_dir(dir, &self.targets)
+                },
+            );
         }
 
         dest.push(self.staged_rule(Some(selectors), decls, loc));

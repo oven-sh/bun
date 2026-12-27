@@ -1,5 +1,6 @@
 use super::function::{ArrowOptions, ExprOptions};
 use super::*;
+use crate::js::utils::assignment_like::is_text_on_one_line;
 use crate::js::utils::string::{is_name_without_quotes, is_simple_number};
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -20,16 +21,6 @@ impl Layout {
             Layout::BreakAfterOperator => !is_left_text,
             _ => true,
         }
-    }
-}
-
-fn is_text_on_one_line(element: &FormatElement) -> bool {
-    match element {
-        FormatElement::Token(_) | FormatElement::Space => true,
-        FormatElement::SourceText(text) | FormatElement::OwnedText(text) => {
-            !text.width.is_multiline()
-        }
-        _ => false,
     }
 }
 

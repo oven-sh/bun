@@ -223,9 +223,9 @@ impl PackageManagerCommand {
 
         if strings::eql_comptime(subcommand, b"pm") {
             subcommand = b"";
-            if args_ptr.len() > 1 {
-                *args_ptr = &args_ptr[1..];
-                return args_ptr[0];
+            if let Some(rest @ &[first, ..]) = args_ptr.get(1..) {
+                *args_ptr = rest;
+                return first;
             }
         }
 

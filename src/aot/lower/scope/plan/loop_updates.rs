@@ -1,12 +1,12 @@
 use bun_sema::bind::{Bound, ScopeId};
 use bun_sema::fold::{TreeNode, push_children};
 use bun_sema::hir::{self, ExprId, StmtId, StmtKind, VarKind};
+use bun_sema::util::find_by_key;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::Context;
 use crate::lower::scope::BindingRef;
-use crate::lower::scope::analysis::find_by_key;
 use crate::lower::scope::walk::ScopeWalk;
 
 type StoreTargets = SmallVec<[ExprId; 4]>;

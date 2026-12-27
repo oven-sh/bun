@@ -12,11 +12,13 @@ import { describe, test } from "./supported";
 
 const hotNames = 36_000;
 const namesInFunction = 1_000;
+// The build of a function takes 30 KB for each read, and as many functions are built at once as the machine has processors.
+const namesReadInFunction = 100;
 
 function hotReads() {
   const lines = [`let total = 0;`, `const unknown = JSON.parse('{"n5":1}');`];
-  for (let first = 0; first < hotNames; first += namesInFunction) {
-    const sum = Array.from({ length: namesInFunction }, (_, i) => `(o.n${first + i} | 0)`).join(" + ");
+  for (let first = 0; first < hotNames; first += namesReadInFunction) {
+    const sum = Array.from({ length: namesReadInFunction }, (_, i) => `(o.n${first + i} | 0)`).join(" + ");
     lines.push(
       `function hot${first}(o) { let s = 0; for (let i = 0; i < 2; i++) s += ${sum}; return s; }`,
       `total += hot${first}(unknown);`,
@@ -100,8 +102,8 @@ function namesReadAtPlaces() {
     `let total = 0;`,
     `const unknown = JSON.parse(process.env.TEXT_NOBODY_SETS || '{"n5":1,"n${numberOfNames - 3}":10}');`,
   ];
-  for (let first = 0; first < numberOfNames; first += namesInFunction) {
-    const sum = Array.from({ length: namesInFunction }, (_, i) => `(o.n${first + i} | 0)`).join(" + ");
+  for (let first = 0; first < numberOfNames; first += namesReadInFunction) {
+    const sum = Array.from({ length: namesReadInFunction }, (_, i) => `(o.n${first + i} | 0)`).join(" + ");
     lines.push(
       `function hot${first}(o) { let s = 0; for (let i = 0; i < 2; i++) { ${`s += ${sum}; `.repeat(6)}} return s; }`,
       `total += hot${first}(unknown);`,

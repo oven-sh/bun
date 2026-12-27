@@ -133,6 +133,7 @@ impl<'s, 'r> CodeFiles<'s, 'r> {
             host_module: entry.host_module,
             loader: entry.key.loader,
             is_aot_source: analyzed.is_aot_source,
+            is_in_node_modules: strings::contains(module.file_name(), b"/node_modules/"),
         });
         module.compiled = Some(compiled);
 

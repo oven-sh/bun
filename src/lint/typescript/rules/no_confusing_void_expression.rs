@@ -2,8 +2,8 @@ use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{
     get_call_signatures_of_type, is_intrinsic_void_type, is_type_flag_set, union_constituents,
 };
-use bun_lint::types::utils::get_constrained_type_at_location;
-use bun_lint::types::{Type, TypeFlags};
+use bun_lint::types::utils::{get_constrained_type_at_location, is_certainly_void, is_type_inferred_from};
+use bun_lint::types::{SyntaxKind, TsNode, Type, TypeFlags};
 use bun_lint::utils::ts_utils::get_parent_function_node;
 
 /// Require expressions of type void to appear in statement position.
@@ -137,6 +137,54 @@ fn can_fix<'a>(target_node: Expr<'a>, function_node: Option<Func<'a>>) -> bool {
             || function_node.is_some_and(function_declaration_allows_empty_return))
 }
 
+/// True if nobody can miss what `return_value` gives: it's `undefined`, or the caller expects nothing from `function_node`.
+fn is_ignorable<'a>(return_value: Expr<'a>, function_node: Option<Func<'a>>) -> bool {
+    is_certainly_void(return_value) || function_node.is_some_and(returns_to_nobody)
+}
+
+/// The type that the parameter for `argument` is declared with, where type parameters are still type parameters.
+fn declared_type_of_argument(argument: Expr<'_>) -> Option<Type<'_>> {
+    let Node::Expr(parent) = argument.parent() else {
+        return None;
+    };
+    let (ExprKind::Call(call) | ExprKind::New(call)) = parent.kind() else {
+        return None;
+    };
+    let index = call.args().iter().position(|it| it == argument)?;
+    let declaration = parent.resolved_signature()?.declaration()?;
+    let is_parameter =
+        |it: &TsNode| it.kind() == SyntaxKind::Parameter && it.name().is_none_or(|name| name.text() != b"this");
+    let parameter = declaration.children().filter(is_parameter).nth(index)?;
+    Some(parameter.type_node()?.get_type_from_type_node())
+}
+
+/// True if the type that `function_node` is expected to have, or is written with, returns `void`. An `async` function's
+/// caller can wait for what it returns.
+fn returns_to_nobody(function_node: Func) -> bool {
+    if function_node.is_async() || function_node.is_generator() {
+        return false;
+    }
+    if let Some(return_type) = function_node.return_type() {
+        return is_intrinsic_void_type(return_type.ty());
+    }
+    let returns_void = |ty: Type| {
+        let signatures = get_call_signatures_of_type(ty.get_non_nullable_type());
+        !signatures.is_empty() && signatures.iter().all(|it| is_intrinsic_void_type(it.get_return_type()))
+    };
+    match (function_node.kind(), function_node.owner()) {
+        (FnKind::Arrow | FnKind::Expr, Node::Expr(expression)) => match declared_type_of_argument(expression) {
+            // In `map(() => f())` the `void` comes from `f`, and `map` uses what it gets.
+            Some(declared) => returns_void(declared),
+            None => {
+                !is_type_inferred_from(expression)
+                    && expression.ts_node().get_contextual_type().is_some_and(returns_void)
+            }
+        },
+        (FnKind::Constructor | FnKind::Setter, _) => true,
+        _ => false,
+    }
+}
+
 fn includes_void(ty: Type) -> bool {
     union_constituents(ty).iter().any(is_intrinsic_void_type)
 }
@@ -223,10 +271,11 @@ impl NoConfusingVoidExpression {
             cx.report(node, INVALID_VOID_EXPR_ARROW_WRAP_VOID).fix(|fixer| wrap_void_fix(fixer, node));
             return;
         }
-        cx.report(node, INVALID_VOID_EXPR_ARROW).fix(|fixer| {
-            let FnBody::Expr(body) = arrow_function.body() else {
-                return None;
-            };
+        let FnBody::Expr(body) = arrow_function.body() else {
+            return;
+        };
+        let is_safe = || is_ignorable(body, Some(arrow_function));
+        cx.report(node, INVALID_VOID_EXPR_ARROW).fix_where_safe(is_safe, |fixer| {
             if !can_fix(body, Some(arrow_function)) {
                 return None;
             }
@@ -261,9 +310,10 @@ impl NoConfusingVoidExpression {
             cx.report(node, INVALID_VOID_EXPR_RETURN_WRAP_VOID).fix(|fixer| wrap_void_fix(fixer, node));
             return;
         }
+        let is_safe = || is_ignorable(return_value, get_parent_function_node(statement));
         if is_final_return(statement) {
             // Remove the `return` keyword.
-            cx.report(node, INVALID_VOID_EXPR_RETURN_LAST).fix(|fixer| {
+            cx.report(node, INVALID_VOID_EXPR_RETURN_LAST).fix_where_safe(is_safe, |fixer| {
                 can_fix(return_value, get_parent_function_node(statement)).then(|| {
                     match fixer.file().language().tool() {
                         // tsgolint only touches the keyword, so another rule's fix to the rest still applies.
@@ -275,7 +325,7 @@ impl NoConfusingVoidExpression {
             return;
         }
         // Move it before the `return` keyword.
-        cx.report(node, INVALID_VOID_EXPR_RETURN).fix(|fixer| {
+        cx.report(node, INVALID_VOID_EXPR_RETURN).fix_where_safe(is_safe, |fixer| {
             let mut new_return_stmt_text = match fixer.file().language().tool() {
                 Tool::Oxlint => tsgolint_return_stmt_text(statement, return_value, "; return;"),
                 Tool::Eslint => new_return_stmt_text(return_value, "; return;"),

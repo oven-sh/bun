@@ -430,7 +430,7 @@ impl WorkspaceMap {
             for user_pattern in &workspace_globs {
                 let glob_pattern: &[u8] = &Path::join(&[user_pattern, b"package.json"]);
 
-                let mut walker = match GlobWalker::init_with_cwd(
+                let mut walker = GlobWalker::init_with_cwd(
                     glob_pattern,
                     root_dir,
                     glob::walk::Options {
@@ -438,15 +438,8 @@ impl WorkspaceMap {
                         ..Default::default()
                     },
                     Some(ignored_workspace_paths),
-                ) {
-                    Ok(mut w) => {
-                        w.follow_matched_symlinks();
-                        w
-                    }
-                    Err(e) => {
-                        return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));
-                    }
-                };
+                );
+                walker.follow_matched_symlinks();
                 let mut iter = glob::walk::Iterator::new(&mut walker);
                 if let Err(e) = iter.init()? {
                     return Err(add_glob_error(log, source, loc, user_pattern, root_dir, &e));

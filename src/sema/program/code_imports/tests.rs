@@ -33,9 +33,9 @@ const REQUIRING_KINDS: [ImportSiteKind; 3] = [
     ImportSiteKind::ImportMetaRequire(ExprId(0)),
 ];
 
-const IMPORTER: LoadKey<'static> = LoadKey {
+const IMPORTER: SiteKey<'static> = SiteKey {
     path: b"/p/a.ts",
-    loader: HostLoader(0),
+    resolve_dir: None,
 };
 
 const FILE: CodeFile<'static> = CodeFile {
@@ -489,7 +489,7 @@ fn specifier_is_resolved_from_directory_of_importer() {
     ]);
     with_context(&host, |context| {
         let import = (CodeImportKind::Import, CodeImportForm::Static);
-        let nested = LoadKey {
+        let nested = SiteKey {
             path: b"/p/sub/a.ts",
             ..IMPORTER
         };

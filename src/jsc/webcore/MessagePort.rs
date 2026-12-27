@@ -39,6 +39,8 @@ bitflags::bitflags! {
         const HAS_MESSAGE_LISTENER = 1 << 7;
         const HAS_CLOSE_LISTENER = 1 << 8;
         const UNREFED = 1 << 9;
+        /// Only of `parentPort`: the global scope has listeners of messages.
+        const GLOBAL_SCOPE_LISTENS = 1 << 10;
     }
 }
 
@@ -132,6 +134,9 @@ impl MessagePort {
         let target = EventTarget::new(context.clone(), &OVERRIDES);
         let object = js::create(heap, target, MessagePortRef(port));
         object.set_js_ref_weak();
+        if let Some(stores) = heap.async_local_stores() {
+            js::set_async_context(object, heap, stores);
+        }
         object
     }
 
@@ -149,7 +154,8 @@ impl MessagePort {
 
     #[inline]
     fn is_listening(&self) -> bool {
-        (self.flags.get()).contains(Flags::STARTED | Flags::HAS_MESSAGE_LISTENER)
+        self.has(Flags::STARTED)
+            && self.has(Flags::HAS_MESSAGE_LISTENER | Flags::GLOBAL_SCOPE_LISTENS)
     }
 
     /// It cannot be transferred.
@@ -244,6 +250,14 @@ impl MessagePort {
         }
     }
 
+    /// The global scope of a worker gets the messages of a `parentPort` that has no listener.
+    pub(super) fn set_global_scope_listens(&self, listens: bool) {
+        self.set(Flags::GLOBAL_SCOPE_LISTENS, listens);
+        if listens && self.has(Flags::STARTED) && !self.has(Flags::DETACHED) {
+            self.attach();
+        }
+    }
+
     fn take_message(&self) -> Option<Envelope> {
         let mut taken = self.taken.borrow_mut();
         if taken.is_empty() {
@@ -274,7 +288,15 @@ impl MessagePort {
             let event = envelope.into_event(cx, &self.context)?;
             let was_dispatching = self.has(Flags::DISPATCHING);
             self.set(Flags::DISPATCHING, true);
-            let result = EventTarget::fire(object.base(), cx, event);
+            let is_for_global_scope =
+                self.has(Flags::GLOBAL_SCOPE_LISTENS) && !self.has(Flags::HAS_MESSAGE_LISTENER);
+            let target = if is_for_global_scope {
+                GlobalScope::target(&cx.heap)
+            } else {
+                object.base()
+            };
+            let stores = js::async_context(object, &cx.heap);
+            let result = cx.with_async_context(stores, |cx| EventTarget::fire(target, cx, event));
             self.set(Flags::DISPATCHING, was_dispatching);
             result?;
         }
@@ -468,7 +490,8 @@ impl MessagePort {
                 if self.has(Flags::HAS_CLOSE_LISTENER) && self.context.is_realm_running() =>
             {
                 let event = Event::create(&cx.heap, EventName::Close);
-                EventTarget::fire(object.base(), cx, event)
+                let stores = js::async_context(object, &cx.heap);
+                cx.with_async_context(stores, |cx| EventTarget::fire(object.base(), cx, event))
             }
             _ => Ok(()),
         }

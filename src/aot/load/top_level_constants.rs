@@ -162,8 +162,14 @@ impl Finder<'_, '_> {
             if is_moved_to_file_start(hir, id) {
                 self.moved_to_start.insert(index);
             }
+            let mut unlabeled = statement.kind;
+            while let StmtKind::Labeled { body, .. } = unlabeled {
+                unlabeled = hir[body].kind;
+            }
+            if let StmtKind::Fn(function) = unlabeled {
+                self.add_declared_function(index, function);
+            }
             match statement.kind {
-                StmtKind::Fn(function) => self.add_declared_function(index, function),
                 StmtKind::Class(class) => {
                     let symbol = self.bound.declared_symbol(Decl::Class(class)).some();
                     self.add_class(0, class, symbol);

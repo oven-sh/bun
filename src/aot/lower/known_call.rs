@@ -961,8 +961,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let function = self.lower_expression(site.callee);
             let written = self.lower_expression(written);
             let no_object = self.claim_primitive(on_object.not_taken_value);
+            let unread = self.builder.undefined();
             let arguments = match has_value {
-                true => &[no_object, written, value][..],
+                true => &[no_object, written, unread][..],
                 false => &[no_object, written],
             };
             // `key in object` throws.

@@ -96,14 +96,16 @@ fn find_form_in_build<'a>(
 }
 
 fn loader_by_name_in_build(loaders_given_to_build: &[u8], path: &[u8]) -> Loader {
-    let ending = extension_of(path);
-    let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
-    while let (Some(given), Some(type_attribute)) = (fields.next(), fields.next()) {
-        if given == ending {
-            return Loader::from_string(type_attribute).unwrap_or(Loader::File);
+    Loader::from_file_extension(PathName::init(path).filename, |ending| {
+        let mut fields = bun_core::strings::split(loaders_given_to_build, b"\0");
+        while let (Some(given), Some(type_attribute)) = (fields.next(), fields.next()) {
+            if given == ending {
+                return Some(Loader::from_type_attribute(type_attribute).unwrap_or(Loader::File));
+            }
         }
-    }
-    loader_by_name(path)
+        None
+    })
+    .unwrap_or_else(|| loader_by_name(path))
 }
 
 pub fn loader_by_path_or<E: AsRef<[u8]>>(
@@ -142,12 +144,11 @@ fn compare_bytes(first: &[u8], second: &[u8]) -> Ordering {
 }
 
 pub fn loader_named_by_path<E: AsRef<[u8]>>(table: &[(E, Loader)], path: &[u8]) -> Option<Loader> {
-    let extension = extension_of(path);
-    let place = table.binary_search_by(|(other, _)| compare_bytes(other.as_ref(), extension));
-    let found = match place {
-        Ok(index) => Some(table[index].1),
-        Err(_) => Loader::from_string(extension),
-    };
+    let found = Loader::from_file_extension(PathName::init(path).filename, |extension| {
+        let place = table.binary_search_by(|(other, _)| compare_bytes(other.as_ref(), extension));
+        place.ok().map(|index| table[index].1)
+    })
+    .or_else(|| Loader::from_string(extension_of(path)));
     let may_be_jsonc = matches!(found, None | Some(Loader::Json));
     match may_be_jsonc && is_jsonc_file_name(PathName::init(path).filename) {
         true => Some(Loader::Jsonc),
@@ -169,11 +170,7 @@ pub fn loader_name(loader: Loader) -> &'static str {
 }
 
 pub fn type_attribute_of(loader: Loader) -> &'static str {
-    match loader {
-        Loader::Bunsh => "sh",
-        Loader::SqliteEmbedded => "sqlite",
-        _ => loader_name(loader),
-    }
+    loader.type_attribute()
 }
 
 pub fn path_of_form(path: &[u8], loader: Loader) -> Vec<u8> {
@@ -231,9 +228,13 @@ pub fn makes_values_at_load(loader: Loader) -> bool {
             | Loader::Toml
             | Loader::Yaml
             | Loader::Xml
+            | Loader::Binary
+            | Loader::Empty
             | Loader::File
             | Loader::Wasm
             | Loader::Css
+            | Loader::LocalCss
+            | Loader::GlobalCss
             | Loader::Html
     )
 }
@@ -262,9 +263,10 @@ pub fn places_of_form(
     type_attribute: &[u8],
     loaders_given_to_build: &[u8],
 ) -> Option<PlacesOfForm> {
-    let has_form =
-        |it: Loader| parses_text_as_data(it) || it == Loader::Sqlite || it == Loader::File;
-    let loader = Loader::from_string(type_attribute)?;
+    let has_form = |it: Loader| {
+        parses_text_as_data(it) || matches!(it, Loader::Sqlite | Loader::File | Loader::Binary)
+    };
+    let loader = Loader::from_type_attribute(type_attribute)?;
     if is_code(loader) {
         let found = find_form_in_build(loaders_given_to_build, &path_of_form(path, loader))?;
         return Some(PlacesOfForm {

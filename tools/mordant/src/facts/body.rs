@@ -102,21 +102,18 @@ impl<'tcx> Lowering<'_, 'tcx> {
         let stmts = data.statements.iter().filter_map(|it| self.stmt(it));
         let stmts: Box<[ir::Stmt]> = stmts.collect();
         let mut term = self.term(data.terminator());
+        let span = self.to.span(data.terminator().source_info.span);
         if let ir::Term::Switch {
             on,
             arms,
             otherwise,
         } = &term
-            && let Some(known) = constant_bits(on, &stmts)
+            && let Some(decided) = decided(on, &stmts, span)
         {
-            let arm = arms.iter().find(|arm| arm.0 == known);
-            term = ir::Term::Goto(arm.map_or(*otherwise, |arm| arm.1));
+            let arm = arms.iter().find(|arm| arm.0 == decided.value);
+            term = ir::Term::Goto(arm.map_or(*otherwise, |arm| arm.1), Some(decided));
         }
-        ir::BlockData {
-            stmts,
-            term,
-            span: self.to.span(data.terminator().source_info.span),
-        }
+        ir::BlockData { stmts, term, span }
     }
 
     fn stmt(&mut self, stmt: &mir::Statement<'tcx>) -> Option<ir::Stmt> {
@@ -158,7 +155,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             }
             | T::FalseUnwind {
                 real_target: to, ..
-            } => ir::Term::Goto(to.as_u32()),
+            } => ir::Term::Goto(to.as_u32(), None),
             T::SwitchInt { discr, targets } => ir::Term::Switch {
                 on: self.operand(discr),
                 arms: targets.iter().map(|(n, to)| (n, to.as_u32())).collect(),
@@ -346,14 +343,16 @@ impl<'tcx> Lowering<'_, 'tcx> {
 }
 
 /// What a switch is on, if that is a constant or the block has just set it to one.
-fn constant_bits(on: &ir::Operand, stmts: &[ir::Stmt]) -> Option<u128> {
-    let Some(place) = on.place() else {
-        return on.bits();
+fn decided(on: &ir::Operand, stmts: &[ir::Stmt], switch: ir::Span) -> Option<ir::Decided> {
+    let (condition, value) = match (on.place(), stmts.last()) {
+        (None, _) => (switch, on),
+        (Some(place), last) => match &last?.kind {
+            ir::StmtKind::Assign(to, ir::Rvalue::Use(value)) if to == place => (last?.span, value),
+            _ => return None,
+        },
     };
-    match &stmts.last()?.kind {
-        ir::StmtKind::Assign(to, ir::Rvalue::Use(value)) if to == place => value.bits(),
-        _ => None,
-    }
+    let value = value.bits()?;
+    Some(ir::Decided { condition, value })
 }
 
 fn cast(kind: mir::CastKind) -> ir::Cast {

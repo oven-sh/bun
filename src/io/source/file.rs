@@ -68,6 +68,10 @@ impl File {
         self.0.is_on_disk
     }
 
+    pub(super) fn stat(&self) -> Option<sys::Stat> {
+        sys::fstat(self.0.fd.fd).ok()
+    }
+
     pub(super) fn set_offset(&self, offset: u64) {
         self.0.offset.set(Some(offset));
     }
@@ -112,8 +116,8 @@ impl File {
         self.0.state.set_writing(true);
     }
 
-    pub(super) fn write_sync(&self, bytes: &[u8]) -> sys::Result<()> {
-        sys::File::borrow(&self.0.fd.fd).write_all(bytes)
+    pub(super) fn write_sync(&self, bytes: &mut &[u8]) -> sys::Result<()> {
+        sys::File::borrow(&self.0.fd.fd).write_all_advancing(bytes)
     }
 
     pub(super) fn cancel_unstarted_write(&self) {

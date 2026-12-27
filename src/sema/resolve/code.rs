@@ -14,7 +14,7 @@ mod search;
 #[cfg(test)]
 mod tests;
 
-pub use self::config::{JsxRuntime, JsxSettings, TranspileSettings};
+pub use self::config::{JsxRuntime, JsxSettings, JsxStated, TranspileSettings};
 pub use self::options::{AOT_CONDITION, CodeOptions, ExtensionOrders};
 pub use self::search::{find_file_plainly, join_unrooted};
 
@@ -74,6 +74,8 @@ pub struct CodeRequest<'a> {
     pub directory: &'a [u8],
     pub kind: CodeImportKind,
     pub form: CodeImportForm,
+    /// The keys and values of `with { ... }`.
+    pub attributes: &'a [(Vec<u8>, Vec<u8>)],
 }
 
 #[derive(Copy, Clone, Debug)]

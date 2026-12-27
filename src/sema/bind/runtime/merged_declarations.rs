@@ -347,7 +347,7 @@ impl Declarations<'_, '_> {
         declarations.declared_symbols.push((key, target));
     }
 
-    fn has_body_variables(&self, scope: ScopeId) -> bool {
+    pub(super) fn has_body_variables(&self, scope: ScopeId) -> bool {
         matches!(self.bound.scopes[scope.idx()].kind, ScopeKind::Fn(f)
             if self.bound.runtime.function_flags[f.idx()]
                 .contains(FunctionFlags::HAS_PARAMETER_EXPRESSIONS)
@@ -534,6 +534,20 @@ impl Declarations<'_, '_> {
                         variable: symbol,
                     });
                 }
+            }
+            let appended = self
+                .scopes
+                .appended_bindings
+                .get(&(scope, known::arguments));
+            if let Some(&(variable, _)) = appended
+                && self.begins_as_arguments_object(FnId(index as u32), variable)
+            {
+                let copies = &mut self.bound.runtime.declarations.parameter_var_copies;
+                copies.push(ParameterVarCopy {
+                    function: FnId(index as u32),
+                    parameter: SymbolId::NONE,
+                    variable,
+                });
             }
         }
     }

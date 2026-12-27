@@ -17,8 +17,8 @@ use bun_sema::bind::{
 };
 use bun_sema::fold::{Constant, Decision, Decisions, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, Flags, FnKind, MemberKey, MemberKind, PatId, PatKind,
-    PropKey, StmtKind, TemplatePart, UnOp, VarDeclId, VarKind,
+    self, BinOp, Chain, ExprId, ExprKind, Flags, FnKind, ImportPhase, MemberKey, MemberKind, PatId,
+    PatKind, PropKey, StmtKind, TemplatePart, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::hir_from_data::DataValue;
 use bun_sort::SortByNumber;
@@ -362,8 +362,13 @@ impl Resolver<'_, '_> {
                 self.output.syntax |= SyntaxWithHelpers::ITERATION;
             }
             ExprKind::Await(_) => self.output.syntax |= SyntaxWithHelpers::PROMISE,
-            ExprKind::ImportCall { .. } => {
+            ExprKind::ImportCall { phase, .. } => {
                 self.output.syntax |= SyntaxWithHelpers::PROMISE | SyntaxWithHelpers::IMPORT_CALL;
+                self.output.syntax |= match phase {
+                    ImportPhase::Evaluation => SyntaxWithHelpers::empty(),
+                    ImportPhase::Defer => SyntaxWithHelpers::DEFERRED_IMPORT_CALL,
+                    ImportPhase::Source => SyntaxWithHelpers::SOURCE_IMPORT_CALL,
+                };
             }
             ExprKind::Assign {
                 op: None, target, ..

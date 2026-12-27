@@ -187,6 +187,23 @@ console.log(favicon);
     },
   });
 
+  itBundled("html-import/asset-of-several-modules", {
+    files: {
+      "/server.js": `
+        import url from "./logo.png";
+        import html from "./index.html";
+        console.log(typeof url, html.files.filter(it => it.loader === "file").map(it => it.input).sort().join());`,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `import { user } from "./icons.js"; import logo from "./logo.png"; console.log(user, logo);`,
+      "/icons.js": `export { default as home } from "./sprite.svg#home"; export { default as user } from "./sprite.svg#user";`,
+      "/logo.png": `png`,
+      "/sprite.svg": `<svg />`,
+    },
+    outdir: "out/",
+    target: "bun",
+    run: { stdout: "string logo.png,sprite.svg" },
+  });
+
   // Test that non-JS/CSS assets referenced directly in HTML (favicon, images)
   // are included in the manifest files array (regression test for #27820)
   itBundled("html-import/html-referenced-assets-in-manifest", {
@@ -980,4 +997,29 @@ console.log(page.index, page.files.length > 0);
       });
     }
   }
+
+  itBundled("html-import/copy-loader", {
+    outdir: "out/",
+    files: {
+      "/server.js": `
+        import page from "./index.html";
+        import "./server-only.json";
+        const copies = page.files.filter(file => file.loader === "copy");
+        console.log(copies.map(file => file.input + " " + file.headers["content-type"]).sort().join("\\n"));
+      `,
+      "/index.html": `<script type="module" src="./client.js"></script>`,
+      "/client.js": `
+        import source mod from "./empty.wasm";
+        import data from "./data.json" with { type: "json" };
+        console.log(mod, data);
+      `,
+      "/empty.wasm": Buffer.from("\0asm\x01\0\0\0"),
+      "/data.json": `1`,
+      "/server-only.json": `2`,
+    },
+    entryPoints: ["/server.js"],
+    target: "bun",
+    loader: { ".wasm": "copy", ".json": "copy" },
+    run: { stdout: "data.json application/json;charset=utf-8\nempty.wasm application/wasm" },
+  });
 });

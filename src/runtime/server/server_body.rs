@@ -848,7 +848,7 @@ impl UpgradeOptions {
     }
 }
 
-/// Set once the development-mode idle timeout warning was printed, by any server of the process.
+/// Set once the idle timeout warning was printed, by any server of the process.
 static IDLE_TIMEOUT_WARNED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
@@ -1373,8 +1373,27 @@ impl<const SSL: bool> NewServer<SSL> {
     ) -> JsResult<()> {
         httplog!("onReload");
 
+        if new_config.development != self.config.get().development {
+            bun_core::warn!(
+                "A running server keeps its `development` option. Restart it to change that."
+            );
+        }
+
         // Runs before any route is swapped, so a failure leaves the server as it was.
         self.init_dev_server_for_reload(new_config, global)?;
+
+        if let Some(hosts) = new_config.allowed_hosts.take()
+            && self.config.get().allowed_hosts.as_ref() != Some(&hosts)
+        {
+            self.config
+                .with_mut(|config| config.allowed_hosts = Some(hosts));
+            // The `Host` of a socket is only checked when it connects.
+            self.dev_server.with_mut(|dev_server| {
+                if let Some(dev_server) = dev_server {
+                    dev_server.close_hmr_sockets();
+                }
+            });
+        }
 
         self.clear_routes();
 
@@ -1549,9 +1568,9 @@ impl<const SSL: bool> NewServer<SSL> {
             options.to_js(),
             server_config::FromJSOptions {
                 allow_bake_config: false,
-                may_start_development_server: false,
                 previous_fetch: !self.config.get().on_request.is_empty_or_undefined_or_null(),
                 previous_routes: !self.user_routes.get().is_empty(),
+                previous_development: Some(self.config.get().development),
             },
         )?;
 
@@ -1945,10 +1964,13 @@ impl<const SSL: bool> NewServer<SSL> {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
         if !self.config.get().address.is_unix()
-            && (!bake::is_allowed_host_header(req, Some(&self.config.get().address))
-                || !resp
-                    .get_remote_socket_info()
-                    .is_some_and(|address| address.is_loopback()))
+            && (!bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) || !resp
+                .get_remote_socket_info()
+                .is_some_and(|address| address.is_loopback()))
         {
             req.set_yield(true);
             return;
@@ -2064,8 +2086,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.development.is_development()
-            && !self.config.get().has_idle_timeout
+        !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.cli_args().silent
     }
@@ -2199,13 +2220,15 @@ impl<const SSL: bool> NewServer<SSL> {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));
         }
 
-        let Some(dev_server) = self.dev_server.get().as_deref().filter(|dev_server| {
+        let Some(dev_server) = self.dev_server.get().as_deref().filter(|_| {
             // The loopback source-IP check below is not enough on its own: a
             // DNS-rebound origin connects from 127.0.0.1 but presents the
-            // attacker's hostname in `Host`. Apply the same Host allowlist as
-            // the `/_bun/*` routes before disclosing the project root path.
-            bake::is_allowed_dev_host(dev_server, req)
-                && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
+            // attacker's hostname in `Host`.
+            bake::is_allowed_host_header(
+                req,
+                Some(self.config.get()),
+                &server_config::AllowedHosts::BuiltIn,
+            ) && (resp.get_remote_socket_info()).is_some_and(|address| address.is_loopback())
         }) else {
             req.set_yield(true);
             return;

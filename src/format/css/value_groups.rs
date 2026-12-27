@@ -129,7 +129,7 @@ fn ends_with_escaped_whitespace(node: ValueRef<'_>) -> bool {
 }
 
 fn ends_where_starts(a: ValueRef<'_>, b: ValueRef<'_>) -> bool {
-    a.node().loc.end_offset().is_some() && a.node().loc.end_offset() == b.node().loc.start_offset()
+    (a.node().loc.end_offset()).is_some_and(|end| Some(end) == b.node().loc.start_offset())
 }
 
 /// `isColorAdjusterFuncNode`

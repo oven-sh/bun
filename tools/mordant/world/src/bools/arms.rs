@@ -179,7 +179,7 @@ impl<'a> Scan<'a> {
                 }
             }
             let next = match &data.term {
-                Term::Goto(to) | Term::Drop { to, .. } | Term::Assert { to, .. } => Ok(*to),
+                Term::Goto(to, _) | Term::Drop { to, .. } | Term::Assert { to, .. } => Ok(*to),
                 Term::Call {
                     callee,
                     args,

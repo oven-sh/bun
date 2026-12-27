@@ -100,6 +100,7 @@ fn language_entries() -> impl Iterator<Item = BuiltinId> {
         entry.origin == Origin::Engine || entry.flags.contains(BuiltinFlags::IS_COMPILER_HELPER)
     });
     entries
+        .filter(|id| !HELPERS_THAT_CALL_LOADER.contains(id))
         .map(table::canonical_id)
         .filter(|&id| table::exists_on(id, LINUX))
 }
@@ -142,6 +143,7 @@ fn every_helper_of_the_compiler_comes_with_the_syntax_or_the_built_in_that_picks
     let built_ins: Vec<BuiltinId> = BuiltinId::ALL
         .into_iter()
         .filter(|&id| is_of_language(id) && !is_helper(id))
+        .chain(crate::builtins::resolve::HELPERS_OF_IMPORT_PHASES.map(|it| it.1))
         .collect();
     let by_built_in = uses_of(&built_ins, &[]);
     let mut count = 0;

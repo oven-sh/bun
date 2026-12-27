@@ -276,7 +276,7 @@ pub fn is_only_called(world: &World, func: Def) -> bool {
 /// What is in a cell.
 fn unwrapped(fields: &[Value], domain: Domain) -> &Value {
     match fields {
-        [Value::Adt(def, ..)] if matches!(domain, Domain::Enum(of, _) if of == *def) => &fields[0],
+        [it @ Value::Adt(def, ..)] if matches!(domain, Domain::Enum(of, _) if of == *def) => it,
         [Value::Adt(_, _, inner)] => unwrapped(inner, domain),
         [value] => value,
         _ => &Value::Unknown,

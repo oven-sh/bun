@@ -685,6 +685,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn yield_expression(&mut self) -> ExprId {
         let start = self.pos();
         self.next();
+        self.lx.note_operator(start);
         let (mut value, mut star) = (ExprId::NONE, false);
         if !self.newline_before() && (self.token() == T::Asterisk || self.is_start_of_expression())
         {
@@ -885,33 +886,31 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                                 _ => ExprKind::Satisfies { expr: left, ty },
                             }
                         };
+                    self.lx.note_end_of_type();
                     left = self.finish_expr(kind, start);
                     if self.token() == T::GreaterThan {
                         self.lx.rescan_greater_than();
                     }
                     let options = self.options;
                     // `bun run` doesn't look at what's left when the assertion is erased: it reads `(a + b) * c`, as
-                    // TypeScript 6 does, and `(-a) ** b`.
-                    let checks_erasure = !self.is_flow() && !options.compiles;
-                    // Before TypeScript 7.1, only a higher precedence counted, and `-a as T ** b` was no error.
-                    let is_before_7_1 =
-                        options.dialect.is_typescript_5() || options.is_before_typescript_7_1;
+                    // TypeScript 6 and so the tools that `bun fmt` and `bun lint` follow do, and `(-a) ** b`.
+                    let checks_erasure = !self.is_flow()
+                        && !options.compiles
+                        && !options.dialect.is_typescript_5()
+                        && !options.is_before_typescript_7_1;
                     // "Unary expressions cannot be exposed on the left of '**', but update expressions can."
                     if self.token() == T::AsteriskAsterisk
                         && let Some((operator, at)) = last_unary
                         && checks_erasure
-                        && !is_before_7_1
                     {
                         self.report_invalid_exponentiation_left_operand(operator, at);
                     }
                     // "Stop if the next operator would bind before the last operator when the
                     // assertion is erased": `a + b as T * c`, `a ** b as T ** c`. typescript-go then
                     // reports the operator.
-                    let binds_before = match is_before_7_1 {
-                        true => self.token().binary_precedence() > last_precedence,
-                        false => should_consume_binary_operator(self.token(), last_precedence),
-                    };
-                    if binds_before && checks_erasure {
+                    if checks_erasure
+                        && should_consume_binary_operator(self.token(), last_precedence)
+                    {
                         return left;
                     }
                 }
@@ -1247,6 +1246,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                     self.has_plain_top_level_await = had_plain;
                 }
                 self.next();
+                self.lx.note_operator(start);
                 let operand = match self.has_context(ctx::AWAIT) || !self.options.dialect.is_oxc() {
                     true => self.simple_unary_expression(),
                     false => self.operand_of_await_outside_async(start),
@@ -2206,8 +2206,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let insert_at = self.not_type_arguments.partition_point(|it| *it < at);
             self.not_type_arguments.insert(insert_at, at);
         }
-        if type_arguments.is_none() {
-            self.reject_type_arguments_with_an_error(less_than);
+        match type_arguments {
+            Some(_) => self.lx.note_type_arguments(at.0),
+            None => self.reject_type_arguments_with_an_error(less_than),
         }
         type_arguments
     }

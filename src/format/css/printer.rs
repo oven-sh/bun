@@ -1170,6 +1170,13 @@ impl<'a> Printer<'a, '_> {
         if let Some(selector) = node.selector {
             self.sink.start_indent();
             self.sink.token(" ");
+            // Prettier prints `@custom-selector :--a :is(b));` without the `:--a`.
+            if let Some(name) = &node.custom_selector
+                && statement.selectors.node(selector).kind == SelectorKind::Unknown
+            {
+                self.sink.text(name);
+                self.sink.token(" ");
+            }
             self.print_selector(statement, selector, None, None);
             self.sink.end_indent();
         }

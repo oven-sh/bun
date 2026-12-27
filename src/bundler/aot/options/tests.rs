@@ -185,7 +185,7 @@ fn default_options_convert() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn unsupported_values_report_argument() {
-    let cases: [(Configure, &str); 22] = [
+    let cases: [(Configure, &str); 24] = [
         (
             |o| o.banner = Cow::Borrowed(b"let a;"),
             "--banner with code",
@@ -206,6 +206,14 @@ fn unsupported_values_report_argument() {
         (|o| o.target = Target::ServerComponentsSsr, "this target"),
         (|o| o.bytecode = true, "--bytecode"),
         (|o| o.transform_only = true, "--no-bundle"),
+        (
+            |o| (o.metafile, o.output.abs_paths.metafile) = (true, true),
+            "--abs-paths=metafile",
+        ),
+        (
+            |o| o.output.legal_comments = Some(bun_ast::trivia::LegalComments::LinkedWithComment),
+            "--legal-comments in a separate file",
+        ),
         (|o| o.server_components = true, "--server-components"),
         (
             |o| o.allow_unresolved = AllowUnresolved::None,

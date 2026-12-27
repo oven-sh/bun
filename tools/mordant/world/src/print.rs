@@ -170,7 +170,7 @@ impl World {
                 _ = writeln!(out, "    {text}{}", from(stmt.span));
             }
             let text = match &data.term {
-                Term::Goto(_) => "goto".into(),
+                Term::Goto(..) => "goto".into(),
                 Term::Return => "return".into(),
                 Term::Unreachable => "unreachable".into(),
                 Term::Opaque(_) => "opaque".into(),

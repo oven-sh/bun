@@ -141,6 +141,7 @@ console.log({ a: { b: { c: 1 } } });
     [{ NODE_ENV: "production" }, ["--env=inline", define("development")], inlining(development, ".env.development")],
     [{ NODE_ENV: "production" }, ["--config=development.toml"], development],
     [{}, [define("development"), define("production")], shipped],
+    [{}, [`--define=process.env["NODE_ENV"]="development"`, define("production")], development],
     [{}, ["--development", define("production")], shipped.replace(" production", " development")],
     [
       {},
@@ -168,6 +169,7 @@ console.log({ a: { b: { c: 1 } } });
     [{}, { compile: { aot: true }, define: defined, development: false }, definedOverProduction],
     [{}, { compile: { aot: true, autoloadDotenv: true, autoloadBunfig: true } }, readsBoth],
     [{}, { compile: {}, development: false }, readsBoth],
+    [{}, { compile: {} }, readsBoth],
   ])("%j Bun.build(%j)", (env, { compile, ...others }, stdout) =>
     slot(async () => {
       const command = (outfile: string) => ["api.ts", JSON.stringify({ ...others, compile: { ...compile, outfile } })];

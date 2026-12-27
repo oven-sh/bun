@@ -276,7 +276,7 @@ impl HmrSocket {
     }
 
     /// Drops this socket's visualizer subscriptions, `active_viewers` count and source map refs.
-    pub(super) fn release(&self, dev: &mut DevServer) {
+    fn release(&self, dev: &mut DevServer) {
         Self::on_unsubscribe(dev, self.subscriptions);
 
         if self.inspector_connection_id > -1 {
@@ -375,6 +375,19 @@ impl DevServer {
                 drop(unsafe { bun_core::heap::take(dw) });
             }
         });
+    }
+
+    pub(crate) fn close_hmr_sockets(&mut self) {
+        for &s in ::core::mem::take(&mut self.active_websocket_connections).keys() {
+            // SAFETY: a socket is live until it is closed. The borrow ends before that.
+            let socket = unsafe { &mut *s };
+            socket.release(self);
+            socket.dev = ::core::ptr::null_mut();
+            if let Some(websocket) = socket.underlying {
+                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
+                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
+            }
+        }
     }
 
     pub(crate) fn publish(&self, topic: HmrTopic, message: &[u8], opcode: Opcode) {

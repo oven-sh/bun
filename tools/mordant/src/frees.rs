@@ -16,6 +16,7 @@
 //! lists it, or when its signature proves it returns a `Box` of its pointer
 //! argument (`fn take<T>(p: *mut T) -> Box<T>` with no bounds on `T`).
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -295,10 +296,10 @@ impl<'tcx> Frees<'tcx> {
                 if !passthrough
                     && reached
                     && !is_raw_free_def(tcx, def)
-                    && !summaries.contains_key(&bb)
+                    && let Entry::Vacant(slot) = summaries.entry(bb)
                     && let Some(s) = self.summary(callee, env, depth + 1)
                 {
-                    summaries.insert(bb, s);
+                    slot.insert(s);
                 }
                 let Some(dest) = destination.as_local() else {
                     continue;

@@ -41,6 +41,12 @@ impl<'s> Folder<'_, 's> {
                         roots.in_bun_run.push(TreeNode::Stmt(excluded));
                     }
                 }
+            } else if let StmtKind::Labeled { label, body } = self.hir[stmt].kind
+                && self.inputs.dropped_labels.contains(&label)
+                && !self.counts_unreached(body)
+            {
+                roots.all.push(TreeNode::Stmt(body));
+                roots.in_bun_run.push(TreeNode::Stmt(body));
             } else {
                 self.push_excluded_parts(stmt, &mut roots.all);
             }

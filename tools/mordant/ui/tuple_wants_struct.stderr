@@ -58,20 +58,20 @@ LL | fn split(s: &str) -> Option<(&str, &str)> {
    |                      ^^^^^^^^^^^^^^^^^^^^
    |
 note: one of the calls
-  --> $DIR/tuple_wants_struct.rs:97:24
+  --> $DIR/tuple_wants_struct.rs:98:24
    |
 LL |     let (key, value) = split(s)?;
    |                        ^^^^^^^^
    = help: return a struct with fields `key` and `value`
 
 warning: both of the 2 calls to `bounds` unpack the result as `(low, high)`. The names exist everywhere except in the type, and since both members are `u8` a swapped pair compiles
-  --> $DIR/tuple_wants_struct.rs:125:25
+  --> $DIR/tuple_wants_struct.rs:126:25
    |
 LL |     fn bounds(&self) -> Result<(u8, u8), ()> {
    |                         ^^^^^^^^^^^^^^^^^^^^
    |
 note: one of the calls
-  --> $DIR/tuple_wants_struct.rs:130:27
+  --> $DIR/tuple_wants_struct.rs:131:27
    |
 LL |         let (low, high) = self.bounds().map_err(|()| Unbounded)?;
    |                           ^^^^^^^^^^^^^

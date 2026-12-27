@@ -127,6 +127,11 @@ const REPLACED_AT_AN_END: &[FoldedRow] = &[
 const CONST_READS: &[FoldedRow] = &[
     (
         "a.mjs",
+        "switch (a) { case 1: const X = 1; case 2: v(X); }",
+        OutsideDeadZone(Number(1.0)),
+    ),
+    (
+        "a.mjs",
         "f(); const X = 1; v(X);",
         OutsideDeadZone(Number(1.0)),
     ),
@@ -1464,6 +1469,27 @@ fn initialized_reads() {
         analyzed(path, text, |s| {
             let read = s.analysis.decisions.constant_read(probe(s));
             assert_eq!(read.is_some(), is_initialized, "{text}");
+        });
+    }
+}
+
+#[test]
+fn reads_above_a_declaration_find_its_constant_outside_the_dead_zone() {
+    let cases = [
+        ("function g() { v(X); } const X = 'a';", true),
+        ("function g() { v(X); } let X = 'a';", true),
+        ("class C { m() { v(X); } } const X = 'a' + 'b';", true),
+        ("function g() { v(X); } var X = 'a';", false),
+        ("function g() { v(X); } let X = 'a'; X = 'b';", false),
+        ("function g() { v(X); } const X = f();", false),
+        ("function g() { v(X); } const { X } = { X: 'a' };", false),
+    ];
+    for (text, is_constant) in cases {
+        analyzed("a.mjs", text, |s| {
+            let decisions = &s.analysis.decisions;
+            let found = decisions.constant_outside_dead_zone(probe(s));
+            assert_eq!(found.is_some(), is_constant, "{text}");
+            assert_eq!(constant(s, probe(s)), FoldedValue::Unknown, "{text}");
         });
     }
 }

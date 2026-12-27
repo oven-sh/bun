@@ -335,6 +335,139 @@ test("tsconfig.json is assumed jsonc", async () => {
 `);
 });
 
+describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
+  async function run(files: Record<string, string | Buffer>) {
+    using dir = tempDir("import-attributes", files);
+    if (mode === "bundle") {
+      await Bun.build({
+        entrypoints: [path.join(String(dir), "entry.js")],
+        outdir: path.join(String(dir), "out"),
+        loader: { ".conf": "json5" },
+      });
+    }
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...(mode === "bundle" ? ["out/entry.js"] : [...mode.split(" "), "./entry.js"])],
+      cwd: String(dir),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return exitCode === 0 ? JSON.parse(stdout.trim().split("\n").at(-1)!) : stderr;
+  }
+
+  test("the attributes of a re-export choose the loader", async () => {
+    expect(
+      await run({
+        "entry.js": `import { text, ns, a } from "./middle.js"; console.log(JSON.stringify([text, ns.default, a]));`,
+        "middle.js": `
+          export { default as text } from "./data.abc" with { type: "text" };
+          export * as ns from "./data.abc"
+            with { type: "json" };
+          export * from "./code.abc" assert { type: "js" };`,
+        "code.abc": `export let a = 1;`,
+        "data.abc": `{"a": 1}`,
+      }),
+    ).toEqual([`{"a": 1}`, { a: 1 }, 1]);
+  });
+
+  test(`type: "json" leaves a re-exported data file to its own loader`, async () => {
+    const names = [
+      "./a.jsonc",
+      "./a.json5",
+      "./a.yaml",
+      "./tsconfig.json",
+      "./tsconfig.base",
+      "#alias",
+      "./a.json",
+      "./a.conf",
+      "./sub/bun.lock",
+      "pkg/conf.base",
+      "./c.js?v=1.2",
+    ];
+    const commented = `// comment\n{ "a": 1, }`;
+    expect(
+      await run({
+        "entry.js": `import * as all from "./middle.js"; import a from "./a.json";
+          console.log(JSON.stringify([Object.values(all), all.a6 === a]));`,
+        "middle.js": names.map((it, i) => `export { default as a${i} } from "${it}" with { type: "json" };`).join(""),
+        "package.json": JSON.stringify({ imports: { "#alias": "./b.jsonc" } }),
+        "a.json": `{ "a": 1 }`,
+        "a.jsonc": commented,
+        "b.jsonc": commented,
+        "a.json5": commented,
+        "a.conf": commented,
+        "c.js": `export default { a: 1 };`,
+        "sub/bun.lock": commented,
+        "node_modules/pkg/package.json": JSON.stringify({ exports: { "./conf.base": "./a.jsonc" } }),
+        "node_modules/pkg/a.jsonc": commented,
+        "bunfig.toml": `[loader]\n".conf" = "json5"`,
+        "a.yaml": `a: 1`,
+        "tsconfig.json": commented,
+        "tsconfig.base.json": commented,
+      }),
+    ).toEqual([names.map(() => ({ a: 1 })), true]);
+  });
+
+  test("a file is re-exported with the type of its extension and imported as text", async () => {
+    expect(
+      await run({
+        "entry.js": `
+          import svg from "./a.svg" with { type: "text" };
+          import toml from "./a.toml" with { type: "text" };
+          import { svgPath, table, ymlPath } from "./middle.js";
+          console.log(JSON.stringify([svg, svgPath.slice(-4), toml, table, ymlPath.slice(-4)]));`,
+        "middle.js": `
+          export { default as svgPath } from "./a.svg" with { type: "file" };
+          export { default as table } from "./a.toml" with { type: "toml" };
+          export { default as ymlPath } from "./a.yml" with { type: "file" };`,
+        "a.svg": "<svg/>",
+        "a.toml": "a = 1",
+        "a.yml": "a: 1",
+      }),
+    ).toEqual(["<svg/>", ".svg", "a = 1", { a: 1 }, ".yml"]);
+  });
+
+  test("a re-export whose type changes nothing does not get the text of the file", async () => {
+    expect(
+      await run({
+        "entry.js": `import text from "./a.css" with { type: "text" }; import { styles } from "./middle.js";
+          console.log(JSON.stringify([text, styles]));`,
+        "middle.js": `export { default as styles } from "./a.css" with { type: "css" };`,
+        "a.css": ".a { color: red }",
+      }),
+    ).toEqual([".a { color: red }", {}]);
+  });
+
+  test("a re-export of code with its type does not run it again", async () => {
+    expect(
+      await run({
+        "entry.js": `import { state as plain } from "./code"; import { state } from "./middle.js";
+          console.log(JSON.stringify([state === plain]));`,
+        "middle.js": `export { state } from "./code" with { type: "js" };`,
+        "code.js": "export const state = {};",
+      }),
+    ).toEqual([true]);
+  });
+
+  test(`type: "bytes"`, async () => {
+    expect(
+      await run({
+        "entry.js": `
+          import a from "./utf16.txt" with { type: "bytes" };
+          import text from "./utf16.txt";
+          import b from "./empty.js" with { type: "bytes" };
+          const c = (await import("./blank.json", { with: { type: "bytes" } })).default;
+          import path from "./asset.bytes";
+          console.log(JSON.stringify([...[a, b, c].map(x => x.constructor === Uint8Array && [...x]), text, typeof path]));`,
+        "utf16.txt": Buffer.from([0xff, 0xfe, 0x61, 0]),
+        "empty.js": "",
+        "blank.json": " \n",
+        "asset.bytes": "a",
+      }),
+    ).toEqual([[0xff, 0xfe, 0x61, 0], [], [32, 10], "a", "string"]);
+  });
+});
+
 describe("other loaders do not crash", () => {
   for (const skipped_loader of other_loaders_do_not_crash) {
     test(skipped_loader, async () => {

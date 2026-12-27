@@ -18,7 +18,9 @@ import {
   tmpdirSync,
   withoutAggressiveGC,
 } from "harness";
+import { mkfifo } from "mkfifo";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   fstatSync,
@@ -28,6 +30,7 @@ import {
   readSync,
   realpathSync,
   rmSync,
+  truncateSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
@@ -332,6 +335,188 @@ for (let [gcTick, label] of [
         });
         gcTick();
         expect(await readableStreamToText(stdout!)).toBe("hello there!");
+      });
+
+      describe("a slice of Bun.file() works as stdin", () => {
+        const text = Array.from({ length: 60_000 }, (_, i) => String(i).padStart(6)).join("");
+        const cmd = [bunExe(), "-e", "process.stdin.pipe(process.stdout)"];
+        const slices = [[5, 15], [100], [0, 7], [-12], [300_000, 900_000], [5, 5], [900_000]];
+
+        it.each(slices.map(slice => [slice.join(), slice]))("slice(%s)", async (_, slice) => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const part = () => Bun.file(join(String(dir), "stdin.txt")).slice(...(slice as [number, number]));
+          const expected = text.slice(...(slice as [number, number]));
+          await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stdout: "pipe", stderr: "inherit" });
+          const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: new Response(part()), stderr: "inherit" });
+          const shell = Bun.$`${cmd} < ${new Response(part())}`.env(bunEnv as Record<string, string>).text();
+          const read = [await proc.stdout.text(), stdout.toString(), await shell];
+          expect(read.map(text => [text.length, text === expected])).toEqual(read.map(() => [expected.length, true]));
+        });
+
+        it("of a descriptor", () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            const read = (start: number, end: number) => {
+              const stdin = Bun.file(fd).slice(start, end);
+              return spawnSync({ cmd, env: bunEnv, stdin, stderr: "inherit" }).stdout.toString();
+            };
+            expect(read(6, 12)).toBe("     1");
+            // Where the descriptor stands has no meaning for a slice, and it stays there.
+            expect(readSync(fd, Buffer.alloc(9))).toBe(9);
+            expect([read(0, 6), read(6, 12)]).toEqual(["     0", "     1"]);
+            const next = Buffer.alloc(3);
+            expect([readSync(fd, next), next.toString()]).toEqual([3, "  1"]);
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("of a descriptor, in the shell", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            const env = bunEnv as Record<string, string>;
+            expect(await Bun.$`${cmd} < ${Bun.file(fd).slice(2, 5)}`.env(env).text()).toBe("234");
+            expect(await Bun.$`${cmd} < ${Bun.file(fd).slice(6)}`.env(env).text()).toBe("6789");
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("which proc.stdin does not show", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": text });
+          const file = Bun.file(join(String(dir), "stdin.txt"));
+          const inputs = [file, file.slice(6), file.slice(6, 12), file.slice(5, 5), new Blob([text])];
+          const shown = inputs.map(async stdin => {
+            await using proc = spawn({ cmd, env: bunEnv, stdin, stdout: "ignore", stderr: "inherit" });
+            const before = proc.stdin;
+            return [before, await proc.exited, proc.stdin];
+          });
+          expect(await Promise.all(shown)).toEqual(inputs.map(() => [undefined, 0, undefined]));
+        });
+
+        it("which a child that ends early does not read", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": Buffer.alloc(8_000_000, "x").toString() });
+          const script = `
+            const stdin = Bun.file("stdin.txt").slice(1, 7_000_000);
+            const proc = Bun.spawn({ cmd: [process.execPath, "-e", "process.exit(3)"], stdin });
+            console.log(await proc.exited);
+          `;
+          await using proc = spawn({
+            cmd: [bunExe(), "-e", script],
+            env: bunEnv,
+            cwd: String(dir),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect(result).toEqual(["3\n", "", 0]);
+        });
+
+        it("of a descriptor, which stays where it is", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const fd = openSync(join(String(dir), "stdin.txt"), "r");
+          try {
+            expect(readSync(fd, Buffer.alloc(2))).toBe(2);
+            await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(fd).slice(6), stderr: "inherit" });
+            expect(await proc.stdout.text()).toBe("6789");
+            const rest = Buffer.alloc(8);
+            expect([readSync(fd, rest), rest.toString()]).toEqual([8, "23456789"]);
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        // Windows fills what is skipped with zeros on disk.
+        it.skipIf(isWindows)("without an end, of a file larger than memory", async () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "" });
+          const path = join(String(dir), "stdin.txt");
+          const start = 2 ** 20;
+          truncateSync(path, 2 ** 40);
+          const fd = openSync(path, "r+");
+          writeSync(fd, "here", start);
+          closeSync(fd);
+          const cmd = [
+            bunExe(),
+            "-e",
+            "const b = Buffer.alloc(4); require('fs').readSync(0, b); process.stdout.write(b)",
+          ];
+          await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(path).slice(start), stderr: "inherit" });
+          expect(await proc.stdout.text()).toBe("here");
+        });
+
+        it.skipIf(isWindows)("of a pipe that stays open", async () => {
+          using dir = tempDir("spawn-stdin-slice", {});
+          const path = join(String(dir), "fifo");
+          mkfifo(path);
+          const fd = openSync(path, "r+");
+          try {
+            await using proc = spawn({ cmd, env: bunEnv, stdin: Bun.file(path).slice(4, 8), stderr: "inherit" });
+            // Nothing is there to read yet.
+            await Bun.sleep(1);
+            writeSync(fd, "01");
+            await Bun.sleep(1);
+            writeSync(fd, "23456789");
+            expect(await proc.stdout.text()).toBe("4567");
+            // The first one left "89".
+            writeSync(fd, "0123456789");
+            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: Bun.file(path).slice(4, 8), stderr: "inherit" });
+            expect(stdout.toString()).toBe("2345");
+
+            // The end of the pipe never comes.
+            const readOnce = "process.stdout.write(b.subarray(0, require('fs').readSync(0, b)))";
+            // "6789" is left.
+            for (const [source, skipped] of [
+              [path, 6],
+              [fd, 2],
+            ] as const) {
+              writeSync(fd, "abcdef");
+              const { stdout, exitedDueToTimeout } = spawnSync({
+                cmd: [bunExe(), "-e", `const b = Buffer.alloc(8); ${readOnce}`],
+                env: bunEnv,
+                stdin: Bun.file(source as string).slice(skipped),
+                stderr: "inherit",
+                timeout: 20_000,
+              });
+              expect([stdout.toString(), exitedDueToTimeout]).toEqual(["cdef", false]);
+            }
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        // Nothing can wait for a device that is always ready.
+        it.skipIf(isWindows).each(["path", "descriptor"])("of a device, by its %s", async how => {
+          const fd = openSync("/dev/urandom", "r");
+          try {
+            const part = () => Bun.file((how === "path" ? "/dev/urandom" : fd) as string).slice(16, 48);
+            await using proc = spawn({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+            const { stdout } = spawnSync({ cmd, env: bunEnv, stdin: part(), stderr: "inherit" });
+            const read = [await part().bytes(), await part().stream().bytes(), await proc.stdout.bytes(), stdout];
+            expect(read.map(bytes => bytes.length)).toEqual([32, 32, 32, 32]);
+          } finally {
+            closeSync(fd);
+          }
+        });
+
+        it("which grows while the child waits", () => {
+          using dir = tempDir("spawn-stdin-slice", { "stdin.txt": "0123456789" });
+          const script = `
+            const { appendFileSync, readFileSync } = require("fs");
+            appendFileSync("stdin.txt", "ABCDEF");
+            process.stdout.write(readFileSync(0));
+          `;
+          const stdin = Bun.file(join(String(dir), "stdin.txt")).slice(4, 10);
+          const { stdout } = spawnSync({ cmd: [bunExe(), "-e", script], cwd: String(dir), env: bunEnv, stdin });
+          expect(stdout.toString()).toBe("456789");
+        });
+
+        it("of a file that is not there", () => {
+          const missing = Bun.file(join(tmp, "not-there.txt")).slice(1, 2);
+          expect(() => spawn({ cmd, stdin: missing })).toThrow("ENOENT");
+          expect(() => spawnSync({ cmd, stdin: missing })).toThrow("ENOENT");
+        });
       });
 
       it("Bun.file() works as stdin and stdout", async () => {
@@ -2913,4 +3098,32 @@ it.concurrent.skipIf(!isWindows)("large output is read in 128 KiB chunks", async
   expect(Buffer.concat(chunks).equals(new Uint8Array(createSequence().buffer))).toBe(true);
   expect(chunks.map(chunk => chunk.length)).toContain(128 * 1024);
   expect(await proc.exited).toBe(0);
+});
+
+// The child would start with an empty stdin and end without an error.
+it("throws for a slice of something that can't be read as stdin", async () => {
+  using dir = tempDir("spawn-stdin-unreadable-slice", { "folder/file.txt": "text", "secret.txt": "text" });
+  const codeOf = async (path: string) => {
+    try {
+      const proc = spawn({
+        cmd: [bunExe(), "--version"],
+        env: bunEnv,
+        stdin: Bun.file(path).slice(0, 2),
+        stdout: "ignore",
+      });
+      proc.kill();
+      await proc.exited;
+      return "none";
+    } catch (error: any) {
+      return error.code;
+    }
+  };
+  expect(await codeOf(join(String(dir), "folder"))).toBe("EISDIR");
+  const secret = join(String(dir), "secret.txt");
+  expect(await codeOf(secret)).toBe("none");
+  // Windows has no such mode, and root reads every file.
+  if (!isWindows && !isRoot) {
+    chmodSync(secret, 0);
+    expect(await codeOf(secret)).toBe("EACCES");
+  }
 });

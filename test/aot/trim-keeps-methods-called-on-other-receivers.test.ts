@@ -24,6 +24,17 @@ const programs = [
   [`Object.getOwnPropertyDescriptor(TextDecoder.prototype, "encoding").get.call({})`],
 ];
 
+const calledByNativeCode = [
+  `console.log(Array.prototype.toLocaleString.call([{}, 1, "a", true]));`,
+  `console.log([].toString.call([1].values()));`,
+  `process.unref(setTimeout(() => {}, 100_000)); console.log("ok");`,
+  `process.unref(process.argv.length > 5 ? setTimeout(() => {}, 100_000) : setImmediate(() => {})); console.log("ok");`,
+  `console.log(Array.prototype.toLocaleString.call([process.argv.length > 5 ? new Date(0) : [5]]));`,
+  `console.log(Array.prototype.toLocaleString.call([process.argv.length > 5 ? new Date(0) : new Uint8Array(2)]));`,
+  `console.log(Object.defineProperties({}, Object.getOwnPropertyDescriptors([1])).length);`,
+  `console.log(Object.defineProperties({}, Object.getOwnPropertyDescriptors(new Proxy({ a: 1 }, {}))).a);`,
+];
+
 if (!canTrim)
   console.error(
     "SKIPPED: trim-keeps-methods-called-on-other-receivers.test.ts: this build of Bun doesn't support --trim",
@@ -32,8 +43,9 @@ if (!canTrim)
 describe.skipIf(!canTrim)("--trim keeps a host method that is called on another receiver", () => {
   const { folder, build } = sharedBuilds(
     "aot-trim-other-receivers",
-    Object.fromEntries(
-      programs.map((calls, index) => [
+    Object.fromEntries([
+      ...calledByNativeCode.map((source, index) => [`native${index}.js`, source]),
+      ...programs.map((calls, index) => [
         `program${index}.js`,
         calls
           .map(
@@ -46,7 +58,7 @@ describe.skipIf(!canTrim)("--trim keeps a host method that is called on another 
           )
           .join(""),
       ]),
-    ),
+    ]),
   );
 
   test.concurrent.each(programs.map((calls, index) => [calls.join(", "), index, calls.length] as const))(
@@ -56,6 +68,16 @@ describe.skipIf(!canTrim)("--trim keeps a host method that is called on another 
       expect(plain.stdout).toMatch(new RegExp(`^(throws TypeError .*\\n){${calls}}$`));
       const trimmed = await build(`program${index}.js`, "--aot", "--trim");
       expect(await run([trimmed.executable], folder)).toEqual({ ...plain, stderr: "", exitCode: 0 });
+    },
+  );
+
+  test.concurrent.each(calledByNativeCode.map((source, index) => [source, index] as const))(
+    "called by native code: %s",
+    async (_, index) => {
+      const plain = await run([bunExe(), "run", `native${index}.js`], folder);
+      expect(plain.exitCode).toBe(0);
+      const trimmed = await build(`native${index}.js`, "--aot", "--trim");
+      expect(await run([trimmed.executable], folder)).toEqual({ ...plain, stderr: "" });
     },
   );
 });

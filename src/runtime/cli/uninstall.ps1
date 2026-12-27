@@ -82,14 +82,6 @@ try {
   exit 1
 }
 
-# Delete some tempdir files. Do not fail if an error happens here
-try {
-  Remove-Item "${Temp}\bun-*" -Recurse -Force
-} catch {}
-try {
-  Remove-Item "${Temp}\bunx-*" -Recurse -Force
-} catch {}
-
 # Remove Entry from path
 try {
   $Path = Get-Env -Key 'Path'

@@ -1,6 +1,8 @@
 use bun_sort::SortByNumber;
 use core::cmp::Reverse;
+use core::num::NonZeroU32;
 
+use crate::keep_names::{KeptNames, NameHelper};
 use bun_alloc::Arena as Bump;
 
 use bun_ast as js_ast;
@@ -39,7 +41,7 @@ const SLOT_NAMESPACES: [SlotNamespace; 4] = [
 /// Lifetime-erased name slice used as the `NumberRenamer` interner key. Every
 /// key points either at `Symbol::original_name` (an AST-arena slice that
 /// strictly outlives the renamer), at a pinned name (`'a`) or at bytes from the
-/// renamer's own `arena`, so the borrow contract documented on
+/// renamer's own `arena` or `reserved_names`, so the borrow contract documented on
 /// `StoreStr::slice` is always satisfied.
 #[derive(Clone, Copy)]
 pub struct NameKey(NameStr);
@@ -103,6 +105,19 @@ impl<'a> Renamer<'a> {
             RenamerKind::Minify(r) => r.name_for_symbol(self.symbols, ref_),
         }
     }
+
+    pub(crate) fn name_helper(&self) -> Option<NameHelper<'a>> {
+        let RenamerKind::Minify(r) = self.kind else {
+            return None;
+        };
+        let kept = r.kept_names.as_ref()?;
+        Some(NameHelper {
+            name: r.slots[SlotNamespace::Default][kept.helper_slot]
+                .name
+                .slice(),
+            is_at_top_level: kept.has_top_level_helper,
+        })
+    }
 }
 
 fn original_name_for_symbol<'a>(
@@ -115,9 +130,7 @@ fn original_name_for_symbol<'a>(
             [ref_.source_index() as usize..(ref_.source_index() + ref_.inner_index()) as usize];
     }
 
-    let resolved = symbols.follow(ref_);
-
-    if let Some(symbol) = symbols.get_const(resolved) {
+    if let (_, Some(symbol)) = symbols.follow_and_get(ref_) {
         symbol.original_name
     } else {
         Output::panic(format_args!(
@@ -166,6 +179,7 @@ pub struct MinifyRenamer {
     /// Set once use counts are in; `finish` names the slots with it. Kept
     /// here so the bundler can pin cross-chunk names between the two steps.
     pub name_minifier: Option<js_ast::NameMinifier>,
+    pub(crate) kept_names: Option<KeptNames>,
 }
 
 pub(crate) type TopLevelSymbolSlotMap = HashMap<Ref, usize>;
@@ -192,6 +206,7 @@ impl MinifyRenamer {
             slots,
             top_level_symbol_to_slot: TopLevelSymbolSlotMap::default(),
             name_minifier: None,
+            kept_names: None,
         })
     }
 
@@ -201,11 +216,13 @@ impl MinifyRenamer {
     }
 
     fn name_for_symbol<'a>(&'a self, symbols: &'a symbol::Map<'a>, ref_: Ref) -> &'a [u8] {
-        let ref_ = symbols.follow(ref_);
-        let symbol: &Symbol = symbols.get_const(ref_).unwrap();
+        let (ref_, symbol) = symbols.follow_and_get(ref_);
+        let symbol = symbol.unwrap();
 
         let ns = symbol.slot_namespace();
-        if ns == SlotNamespace::MustNotBeRenamed {
+        if ns == SlotNamespace::MustNotBeRenamed
+            || (self.kept_names.as_ref()).is_some_and(|it| it.is_unrenamed(ref_, symbol))
+        {
             return symbol.original_name;
         }
 
@@ -276,7 +293,7 @@ impl MinifyRenamer {
         &mut self,
         symbols: &symbol::Map,
         top_level_symbols: &[StableSymbolCount],
-    ) -> Result<(), bun_alloc::AllocError> {
+    ) {
         // Upper bound (a ref can repeat across files); sizes the map and the
         // default namespace, where nearly all top-level symbols live, once.
         self.top_level_symbol_to_slot
@@ -288,7 +305,7 @@ impl MinifyRenamer {
             let must_start_with_capital = symbol.must_start_with_capital_letter_for_jsx();
             let slots = &mut self.slots[ns];
 
-            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_)?;
+            let gpe = self.top_level_symbol_to_slot.get_or_put(stable.ref_);
             if gpe.found_existing {
                 let slot = &mut slots[*gpe.value_ptr];
                 slot.count += stable.count;
@@ -305,7 +322,6 @@ impl MinifyRenamer {
                 });
             }
         }
-        Ok(())
     }
 
     /// Names this renamer will not hand out (keywords, unbound globals, pinned names).
@@ -380,16 +396,12 @@ impl MinifyRenamer {
                 // with a "#" character.
                 match ns {
                     symbol::SlotNamespace::Default => {
-                        while self.reserved_names.contains_key(name_buf.as_slice()) {
+                        let needs_capital = slots[data.slot as usize].needs_capital_for_jsx;
+                        while (needs_capital && name_buf[0].is_ascii_lowercase())
+                            || self.reserved_names.contains_key(name_buf.as_slice())
+                        {
                             name_minifier.number_to_minified_name(&mut name_buf, next_name);
                             next_name += 1;
-                        }
-
-                        if slots[data.slot as usize].needs_capital_for_jsx {
-                            while name_buf[0] >= b'a' && name_buf[0] <= b'z' {
-                                name_minifier.number_to_minified_name(&mut name_buf, next_name);
-                                next_name += 1;
-                            }
                         }
                     }
                     symbol::SlotNamespace::Label => {
@@ -459,12 +471,17 @@ pub struct NumberRenamer<'a> {
     /// By file of the chunk, then inner index.
     pub(crate) names: Box<[Vec<NameStr>]>,
     /// Backs top-level renamed-name slices in `names` and interned keys.
-    pub(crate) arena: Bump,
+    pub(crate) arena: LazyArena,
+    /// Backs the interned keys of the reserved names. Never changes after `init`.
+    reserved_names: Vec<u8>,
     /// Every name seen in the chunk's root scope → index into `slots`.
     ids: NameIds,
     /// By name id: who holds that name in the root scope.
     slots: Vec<NameSlot>,
 }
+
+/// An arena takes several pages, and most chunks of a split bundle make up no name.
+type LazyArena = std::sync::LazyLock<Bump>;
 
 type NameIds = bun_collections::hashbrown::HashMap<NameKey, u32, bun_wyhash::BuildHasher>;
 /// Name id -> index into `NestedRenamer::slots`, for the names the file's
@@ -526,6 +543,12 @@ enum NameUse {
 trait NameScopes {
     /// Copies a made-up name (`foo2`) somewhere that outlives printing.
     fn keep_name(&self, name: &[u8]) -> NameStr;
+    fn preferred_name(&self, symbol: &Symbol) -> NameStr {
+        match symbol.capitalized_name_for_jsx() {
+            Some(name) => self.keep_name(&name),
+            None => NameStr::new(symbol.original_name),
+        }
+    }
     /// Serial number of the scope being named.
     fn scope(&self) -> u32;
     fn id_of(&self, name: &[u8]) -> Option<u32>;
@@ -742,17 +765,25 @@ impl<'a> NumberRenamer<'a> {
             .sum();
         let capacity = root_names.len() + symbols_in_chunk / 4;
 
+        // `root_names` owns its keys and is dropped by the caller; copy them.
+        let mut reserved_names = Vec::with_capacity(root_names.len() * 8);
+        for (key, _) in root_names.iter() {
+            reserved_names.extend_from_slice(key);
+        }
+
         let mut r = Box::new(NumberRenamer {
             row_of_source,
             first_row,
             names: vec![Vec::new(); files_in_chunk.len()].into_boxed_slice(),
-            arena: Bump::new(),
+            arena: LazyArena::new(Bump::new),
+            reserved_names,
             ids: NameIds::with_capacity_and_hasher(capacity, Default::default()),
             slots: Vec::with_capacity(capacity),
         });
-        // `root_names` owns its keys and is dropped by the caller; copy them.
+        let mut start = 0;
         for (key, &count) in root_names.iter() {
-            let duped = NameStr::new(r.arena.alloc_slice_copy(&**key));
+            let duped = NameStr::new(&r.reserved_names[start..start + key.len()]);
+            start += key.len();
             let id = r.intern(duped);
             r.slots[id as usize] = NameSlot {
                 scope: ROOT_SCOPE,
@@ -817,7 +848,7 @@ impl<'a> NumberRenamer<'a> {
             return;
         }
 
-        let original_name = NameStr::new(symbol.original_name);
+        let original_name = self.preferred_name(symbol);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -1080,7 +1111,7 @@ impl<'r> NestedRenamer<'r> {
         if symbol.slot_namespace() != SlotNamespace::Default {
             return;
         }
-        let original_name = NameStr::new(symbol.original_name);
+        let original_name = self.preferred_name(symbol);
         let name = self
             .find_unused_name(original_name, ref_)
             .unwrap_or(original_name);
@@ -1094,6 +1125,7 @@ impl<'r> NestedRenamer<'r> {
         span: Option<(u32, u32)>,
         sorted: &mut Vec<u32>,
     ) {
+        scope.prefetch_later_scopes();
         let parent = (self.scope, self.span);
         let undo_mark = self.undo.len();
         let slots_mark = self.slots.len();
@@ -1151,18 +1183,7 @@ impl<'r> NestedRenamer<'r> {
 /// word remap, handled by the caller) but still allocates.
 #[inline]
 fn is_simple_ascii_identifier(s: &[u8]) -> bool {
-    let Some((&first, rest)) = s.split_first() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
-        return false;
-    }
-    for &c in rest {
-        if !(c.is_ascii_alphanumeric() || c == b'_' || c == b'$') {
-            return false;
-        }
-    }
-    true
+    s.is_ascii() && js_lexer::is_identifier(s)
 }
 
 /// One file's `Ast::scope_uses`, indexed on first use so the number renamer
@@ -1182,16 +1203,17 @@ pub struct ScopeUses<'a> {
 #[derive(Default)]
 struct ScopeUseIndex {
     /// `scope_indices[offsets[i]..offsets[i + 1]]`: the scopes that reference
-    /// this file's symbol `i`, ascending.
+    /// row `i`, ascending. The rows are this file's symbols, then `aliased`.
     offsets: Vec<u32>,
     scope_indices: Vec<u32>,
+    /// By row, sorted. `last` is the greatest of the row up to there.
+    spans: Vec<js_ast::ast_result::ScopeUseSpan>,
     /// Printed symbols the linker added uses of: no scope on record, so they
     /// may be printed anywhere in the file.
     everywhere: HashMap<Ref, ()>,
-    /// `(printed symbol, this file's symbol that prints as it)` where the two
-    /// differ (linked import items, hoisted duplicates, namespace members).
-    /// Sorted.
-    aliases: Vec<(u64, u32)>,
+    /// The symbols that other symbols of this file print as (linked import items, hoisted
+    /// duplicates, namespace members). Sorted. The row of each has the uses of all those others.
+    aliased: Vec<u64>,
 }
 
 impl<'a> ScopeUses<'a> {
@@ -1224,40 +1246,27 @@ impl<'a> ScopeUses<'a> {
         if index.everywhere.contains_key(&symbol) {
             return true;
         }
-        if symbol.source_index() == self.source_index
-            && self.sees_own(index, symbol.inner_index(), span)
-        {
+        if symbol.source_index() == self.source_index && index.sees(symbol.inner_index(), span) {
             return true;
         }
-        let key = symbol.to_raw_bits();
-        let i = index.aliases.partition_point(|&(printed, _)| printed < key);
-        index.aliases[i..]
-            .iter()
-            .take_while(|&&(printed, _)| printed == key)
-            .any(|&(_, own)| self.sees_own(index, own, span))
-    }
-
-    /// For a symbol of this file, by inner index.
-    fn sees_own(&self, index: &ScopeUseIndex, symbol: u32, (first, last): (u32, u32)) -> bool {
-        let (lo, hi) = (
-            index.offsets[symbol as usize],
-            index.offsets[symbol as usize + 1],
-        );
-        let scopes = &index.scope_indices[lo as usize..hi as usize];
-        let i = scopes.partition_point(|&at| at < first);
-        if scopes.get(i).is_some_and(|&at| at <= last) {
-            return true;
-        }
-        let spans = self.list.spans.as_slice();
-        let i = spans.partition_point(|s| s.symbol < symbol);
-        spans[i..]
-            .iter()
-            .take_while(|s| s.symbol == symbol)
-            .any(|s| s.first <= last && first <= s.last)
+        let symbols_len = index.offsets.len() - 1 - index.aliased.len();
+        (index.aliased.binary_search(&symbol.to_raw_bits()))
+            .is_ok_and(|i| index.sees((symbols_len + i) as u32, span))
     }
 }
 
 impl ScopeUseIndex {
+    fn sees(&self, row: u32, (first, last): (u32, u32)) -> bool {
+        let (lo, hi) = (self.offsets[row as usize], self.offsets[row as usize + 1]);
+        let scopes = &self.scope_indices[lo as usize..hi as usize];
+        let i = scopes.partition_point(|&at| at < first);
+        if scopes.get(i).is_some_and(|&at| at <= last) {
+            return true;
+        }
+        let i = (self.spans).partition_point(|s| (s.symbol, s.first) <= (row, last));
+        (self.spans[..i].last()).is_some_and(|s| s.symbol == row && first <= s.last)
+    }
+
     fn build(file: &ScopeUses<'_>) -> ScopeUseIndex {
         let mut index = ScopeUseIndex::default();
 
@@ -1280,6 +1289,7 @@ impl ScopeUseIndex {
         }
 
         let file_symbols = &file.symbols.symbols_for_source[file.source_index as usize];
+        let mut aliases: Vec<(u64, u32)> = Vec::new();
         for (inner, symbol) in file_symbols.iter().enumerate() {
             if !symbol.has_link() && symbol.namespace_alias.is_none() {
                 continue;
@@ -1287,39 +1297,67 @@ impl ScopeUseIndex {
             let own = Ref::new(inner as u32, file.source_index, bun_ast::RefTag::Symbol);
             let printed = file.symbols.follow_printed(own);
             if printed != own {
-                index.aliases.push((printed.to_raw_bits(), inner as u32));
+                aliases.push((printed.to_raw_bits(), inner as u32));
             }
         }
-        index.aliases.sort_numbers();
+        aliases.sort_numbers();
+        let mut aliased_row: Vec<Option<NonZeroU32>> = vec![None; file_symbols.len()];
+        for group in aliases.chunk_by(|a, b| a.0 == b.0) {
+            let row = NonZeroU32::new((file_symbols.len() + index.aliased.len()) as u32);
+            index.aliased.push(group[0].0);
+            for &(_, own) in group {
+                aliased_row[own as usize] = row;
+            }
+        }
+        let rows_of = |symbol: u32| {
+            core::iter::once(symbol).chain(aliased_row[symbol as usize].map(NonZeroU32::get))
+        };
 
-        // Bucket the points by symbol (counting sort), then order each
-        // symbol's scopes.
+        // Bucket the points by row (counting sort), then order each
+        // row's scopes.
         let points = file.list.points.as_slice();
+        let rows_len = file_symbols.len() + index.aliased.len();
         // `offsets[i]` = end of bucket `i`; filling each bucket from its end
         // turns it into the start.
-        let mut offsets = vec![0u32; file_symbols.len() + 1];
-        for point in points {
-            offsets[point.symbol as usize] += 1;
+        let mut offsets = vec![0u32; rows_len + 1];
+        for row in points.iter().flat_map(|point| rows_of(point.symbol)) {
+            offsets[row as usize] += 1;
         }
         for i in 1..offsets.len() {
             offsets[i] += offsets[i - 1];
         }
-        let mut scope_indices = vec![0u32; points.len()];
+        let mut scope_indices = vec![0u32; offsets[rows_len] as usize];
         for point in points.iter().rev() {
-            let slot = &mut offsets[point.symbol as usize];
-            *slot -= 1;
-            scope_indices[*slot as usize] = point.scope;
+            for row in rows_of(point.symbol) {
+                let slot = &mut offsets[row as usize];
+                *slot -= 1;
+                scope_indices[*slot as usize] = point.scope;
+            }
         }
-        for symbol in 0..file_symbols.len() {
-            scope_indices[offsets[symbol] as usize..offsets[symbol + 1] as usize].sort_numbers();
+        for row in 0..rows_len {
+            scope_indices[offsets[row] as usize..offsets[row + 1] as usize].sort_numbers();
         }
         index.offsets = offsets;
         index.scope_indices = scope_indices;
+
+        for &span in file.list.spans.iter() {
+            let in_row = |symbol| js_ast::ast_result::ScopeUseSpan { symbol, ..span };
+            index.spans.extend(rows_of(span.symbol).map(in_row));
+        }
+        index.spans.sort_numbers();
+        for row in index.spans.chunk_by_mut(|a, b| a.symbol == b.symbol) {
+            for i in 1..row.len() {
+                row[i].last = row[i].last.max(row[i - 1].last);
+            }
+        }
         index
     }
 }
 
-pub fn compute_initial_reserved_names(output_format: Format) -> StringHashMap<u32> {
+pub fn compute_initial_reserved_names(
+    output_format: Format,
+    keep_names: bool,
+) -> StringHashMap<u32> {
     #[cfg(target_arch = "wasm32")]
     {
         unreachable!();
@@ -1347,11 +1385,11 @@ pub fn compute_initial_reserved_names(output_format: Format) -> StringHashMap<u3
     );
 
     for keyword in Keywords.keys() {
-        names.put_assume_capacity(keyword, 1);
+        names.put_static_key(keyword, 1);
     }
 
     for keyword in StrictModeReservedWords.iter() {
-        names.put_assume_capacity(keyword, 1);
+        names.put_static_key(keyword, 1);
     }
 
     // Node contains code that scans CommonJS modules in an attempt to statically
@@ -1369,6 +1407,12 @@ pub fn compute_initial_reserved_names(output_format: Format) -> StringHashMap<u3
 
     for extra in EXTRAS {
         names.put_assume_capacity(extra, 1);
+    }
+
+    if keep_names {
+        for name in crate::keep_names::NAMING_GLOBALS {
+            names.put(name, 1);
+        }
     }
 
     names

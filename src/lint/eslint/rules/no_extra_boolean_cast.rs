@@ -129,6 +129,10 @@ fn is_rejected_by_typescript<'a>(cast: Expr<'a>, argument: Expr<'a>) -> bool {
             Some(Declaration::ImportDefault(_) | Declaration::ImportSpec(_)) => {
                 argument.symbol().is_some_and(|it| it.references().any(is_called))
             }
+            // Another file declares it.
+            None if argument.symbol().is_none() => {
+                argument.file().unresolved_references_to(argument.text()).any(is_called)
+            }
             _ => visible_function(argument).is_some() || is_visibly_promise(visible_value(argument)),
         },
         ExprKind::Dot { obj, .. } => matches!(declaration_of(obj), Some(Declaration::Enum(_))),

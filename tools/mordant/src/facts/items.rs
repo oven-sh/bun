@@ -292,11 +292,12 @@ impl<'tcx> Recorder<'tcx> {
                 DefKind::Struct | DefKind::Union => {
                     tcx.adt_def(id).all_fields().any(|it| it.vis.is_public())
                 }
-                kind => matches!(kind, DefKind::Enum | DefKind::Fn | DefKind::AssocFn),
+                DefKind::Enum | DefKind::Fn | DefKind::AssocFn | DefKind::Static { .. } => true,
+                _ => false,
             }
     }
 
-    fn path(&mut self, id: DefId) -> String {
+    pub(super) fn path(&mut self, id: DefId) -> String {
         if let Some(path) = self.paths.get(&id) {
             return path.clone();
         }

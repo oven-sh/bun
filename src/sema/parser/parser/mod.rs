@@ -22,7 +22,7 @@ mod skipped_blocks;
 mod stmt;
 mod ty;
 
-use crate::lexer::{Lexer, Mark};
+use crate::lexer::{IF_STRICT, Lexer, Mark};
 use crate::token::T;
 use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
@@ -187,6 +187,7 @@ pub(crate) struct Checkpoint {
     has_top_level_await: bool,
     names_await_at_top_level: bool,
     has_await_identifier: bool,
+    declaration_scan: stmt::DeclarationScan,
     declared: declared::Mark,
     jsdoc: jsdoc::Lens,
     comments: comments::CommentCheckpoint,
@@ -226,13 +227,16 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) declared_private_names: Vec<Atom>,
     pub(crate) declared: Declared,
     ahead: ahead::Ahead,
-    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts.
-    pub(crate) not_arrows: Vec<u32>,
+    /// `notParenthesizedArrow`: the sorted positions where a speculative parse found that no arrow function starts. The
+    /// second number of an entry is `Parser::what_decides_an_arrow`.
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// See `is_at_parameters_of_function_type`. Each entry is a position, the context and the answer, sorted by
     /// position.
     pub(crate) function_type_starts: Vec<(u32, u32, bool)>,
     /// See `try_type_arguments_in_expression`. Each entry is the position of a `<` and the context. Sorted.
     pub(crate) not_type_arguments: Vec<(u32, u32)>,
+    /// See `constraint_of_infer_type`. Each entry is the position of an `extends`, the context and `lists`. Sorted.
+    pub(crate) not_infer_constraints: Vec<(u32, u32, u32)>,
     pub(crate) declaration_scan: stmt::DeclarationScan,
     /// The token where `fail` was last called, and its position.
     failed_at: (T, u32),
@@ -368,7 +372,7 @@ pub(crate) struct FirstParse {
     pub(crate) errors: Vec<Diagnostic>,
     /// For each of `errors`, the largest start of the ones up to it.
     pub(crate) largest_starts: Vec<u32>,
-    pub(crate) not_arrows: Vec<u32>,
+    pub(crate) not_arrows: Vec<(u32, u32)>,
     /// The index of the next span, or of the one that's parsed.
     pub(crate) next: usize,
     /// The index of the next statement. While a span is parsed: of the one after the span.
@@ -449,6 +453,7 @@ pub(crate) fn run<'a>(
     }
     set_up_lexer(&mut lx, &options);
     lx.comments = std::mem::take(&mut file.comments);
+    lx.literals = std::mem::take(&mut file.literals);
     let is_compiled_javascript = options.compiles && lx.is_ecmascript;
     let is_flow = options.dialect.flow && options.language.is_javascript_code();
     let is_general = options.recovers || jsdoc.reads || is_flow || options.attach_comments;
@@ -482,6 +487,7 @@ pub(crate) fn run<'a>(
     let (comment_directives, leading_comments) = (lx.comment_directives, lx.leading_comments);
     let ignore_comments = lx.ignore_comments;
     f.comments = lx.comments;
+    f.literals = lx.literals;
     if scratch.first_parse.stage == FirstParseStage::Recorded {
         scratch.recorded_first_parse = first_parse;
     }
@@ -543,6 +549,7 @@ fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     lx.recovers = options.recovers;
     lx.attach_comments = options.attach_comments;
     lx.family = options.dialect.family;
+    lx.records_literals = options.compiles;
     lx.records_html_opens =
         options.dialect.is_oxc() || lx.is_ecmascript && options.dialect.module_or_script;
     lx.accepts_legacy_octal = options.accepts_legacy_octal;
@@ -831,6 +838,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             not_arrows: Vec::new(),
             function_type_starts: Vec::new(),
             not_type_arguments: Vec::new(),
+            not_infer_constraints: Vec::new(),
             last_nullable_type: (TypeNodeId::NONE, 0),
             speculations: 0,
             has_reported: false,
@@ -1178,6 +1186,10 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// Turns `Lexer::flagged` into diagnostics.
     fn report_scanner_flagged_errors(&mut self) {
         for (code, start, end) in std::mem::take(&mut self.lx.flagged) {
+            if code & IF_STRICT != 0 && !self.is_strict_at(start) {
+                continue;
+            }
+            let code = code & !IF_STRICT;
             let raw = self
                 .lx
                 .src
@@ -1388,6 +1400,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
             has_await_identifier: self.has_await_identifier,
+            declaration_scan: self.declaration_scan,
             declared: self.declared.mark(),
             jsdoc,
             comments: self.comment_checkpoint(),
@@ -1406,6 +1419,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if !self.options.dialect.is_oxc() {
             self.has_await_identifier = to.has_await_identifier;
         }
+        self.declaration_scan = to.declaration_scan;
         self.declared.rollback(to.declared);
         if self.reads_jsdoc() {
             self.rollback_jsdoc(to);
@@ -1733,3 +1747,40 @@ macro_rules! take_span {
     }};
 }
 pub(crate) use take_span;
+
+#[cfg(test)]
+mod rollback_tests {
+    use super::*;
+
+    #[test]
+    fn a_rollback_restores_the_last_answer_about_a_declaration() {
+        let text = b"a;";
+        let options = Options::default();
+        let mut scratch = Scratch::default();
+        scratch.names.begin_own(text.len());
+        let mut declared = Declared::default();
+        declared.begin(text.len(), &options);
+        let stops = scratch.stops.find(text);
+        let atoms = &crate::names::NoInterner;
+        let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
+        set_up_lexer(&mut lx, &options);
+        let jsdoc = jsdoc::State::new(&options, false, false);
+        let (file, stacks) = (FileBuilder::default(), Stacks::default());
+        let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
+        parser.next();
+
+        let scan = |from: u32, answer: bool| stmt::DeclarationScan {
+            from,
+            to: from + 1,
+            context: 0,
+            answer,
+        };
+        parser.declaration_scan = scan(1, true);
+        let checkpoint = parser.checkpoint();
+        parser.declaration_scan = scan(5, false);
+        parser.rollback(&checkpoint);
+
+        let restored = parser.declaration_scan;
+        assert_eq!((restored.from, restored.to, restored.answer), (1, 2, true));
+    }
+}

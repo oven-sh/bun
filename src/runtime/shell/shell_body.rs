@@ -370,7 +370,7 @@ pub(crate) fn handle_template_value(
 
         if crate::webcore::ReadableStream::from_js(template_value, global)?.is_some() {
             return Err(global.throw(format_args!(
-                "ReadableStream is not supported as a shell redirect yet. Buffer it first, e.g. `< ${{await new Response(stream).blob()}}`, or use Bun.spawn({{ stdin: stream }})"
+                "ReadableStream is not supported as a shell redirect yet. Wrap it in a Response, e.g. `< ${{new Response(stream)}}`, or use Bun.spawn({{ stdin: stream }})"
             )));
         }
 

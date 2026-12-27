@@ -220,6 +220,8 @@ ssize_t bsd_recv(LIBUS_SOCKET_DESCRIPTOR fd, void *buf, int length, int flags);
 /* One of the LIBUS_QUEUED_INPUT_* codes. Peeks, so it consumes nothing and the
  * next readable event still reports whatever it found. */
 int bsd_queued_input(LIBUS_SOCKET_DESCRIPTOR fd);
+/* Whether the peer has not acknowledged all that was sent. Windows can't tell, and says no. */
+int bsd_has_undelivered_output(LIBUS_SOCKET_DESCRIPTOR fd);
 /* How many connections wait for accept(), or -1 where that is unknown. */
 int bsd_accept_queue_length(LIBUS_SOCKET_DESCRIPTOR fd);
 /* Whether the peer's FIN has arrived, also behind input that is still unread. */
@@ -297,8 +299,8 @@ us_fd_t bsd_create_listen_socket(const char *host, int port, int options, int* e
 
 us_fd_t bsd_create_listen_socket_unix(const char *path, size_t pathlen, int* error);
 
-/* Creates an UDP socket bound to the hostname and port */
-us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *err);
+/* Creates an UDP socket bound to the hostname and port. See us_socket_group_listen for the out-params. */
+us_fd_t bsd_create_udp_socket(const char *host, int port, int options, int *error, int *dns_error);
 
 us_fd_t bsd_create_connect_socket(struct sockaddr_storage *addr, struct sockaddr_storage *local_addr);
 

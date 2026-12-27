@@ -321,7 +321,7 @@ impl PackageManager {
         }
         self.configure_env_for_scripts();
 
-        let mut script_env = self.env().map.clone_with_allocator()?;
+        let mut script_env = self.env().map.clone_with_allocator();
 
         // `script_env.put` below needs `&mut`; copy PATH out so the
         // shared borrow does not span it.
@@ -363,7 +363,7 @@ impl PackageManager {
         }
         script_env.put(b"PATH", path.slice());
 
-        put_npm_package_env(&mut script_env, cwd, &list.package_name)?;
+        put_npm_package_env(&mut script_env, cwd, &list.package_name);
 
         // Ownership transfers to `LifecycleScriptSubprocess`, which
         // re-uses it across every `spawn_next_script` in the chain. Move the
@@ -424,11 +424,7 @@ impl PackageManager {
 
 /// Sets the same `npm_package_*` variables as `bun run`, replacing the ones that a `bun run` above
 /// this install set.
-fn put_npm_package_env(
-    script_env: &mut bun_dotenv::Map,
-    package_dir: &[u8],
-    package_name: &[u8],
-) -> Result<(), crate::Error> {
+fn put_npm_package_env(script_env: &mut bun_dotenv::Map, package_dir: &[u8], package_name: &[u8]) {
     script_env
         .map
         .retain(|key, _| !key.starts_with(b"npm_package_") && !key.starts_with(b"npm_lifecycle_"));
@@ -439,7 +435,7 @@ fn put_npm_package_env(
 
     let Ok(json_buf) = Syscall::File::read_from(Syscall::Fd::cwd(), package_json_path.as_bytes())
     else {
-        return Ok(());
+        return;
     };
     let json_src =
         bun_ast::Source::init_path_string(package_json_path.as_bytes(), json_buf.as_slice());
@@ -448,7 +444,7 @@ fn put_npm_package_env(
     initialize_store();
 
     let Ok(parsed) = bun_json::ParsedJson::parse_package_json(&json_src, &log) else {
-        return Ok(());
+        return;
     };
     let own: [(&[u8], &[u8]); 2] = [
         (b"npm_package_name", b"name"),
@@ -462,7 +458,7 @@ fn put_npm_package_env(
         }
     }
     let Some(config) = parsed.root.get(b"config") else {
-        return Ok(());
+        return;
     };
 
     config.for_each_property(|key, _, value| {
@@ -473,7 +469,6 @@ fn put_npm_package_env(
             script_env.put(&strings::concat(&[b"npm_package_config_", key]), value);
         }
     });
-    Ok(())
 }
 
 /// Rewrites the `node_modules/.bin` entries of `PATH` to their real paths. A script's `cwd` is a

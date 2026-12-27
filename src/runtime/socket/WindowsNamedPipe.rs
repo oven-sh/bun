@@ -76,8 +76,6 @@ pub(crate) struct WindowsNamedPipe {
     pub(crate) flags: Cell<Flags>,
 }
 
-bun_event_loop::impl_timer_owner!(WindowsNamedPipe; from_timer_ptr => event_loop_timer);
-
 // `close` re-enters `on_close`, which may queue the free of `this`.
 bun_jsc::impl_abort_handle_owner!(WindowsNamedPipe, abort_handle, |this, _cause| {
     // SAFETY: trait contract: `this` is live.

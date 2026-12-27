@@ -2,7 +2,7 @@
 var __defProp = Object.defineProperty;
 var __export = (target, all) => {
   for (var name in all)
-    __defProp(target, name, { get: all[name], enumerable: true, configurable: true });
+    __defProp(target, name, { get: all[name], configurable: true, enumerable: true });
 };
 var space = {};
 __export(space, { n0: () => n0, n1: () => n1, n2: () => n2, n3: () => n3, n4: () => n4, n5: () => n5, n6: () => n6, n7: () => n7, n8: () => n8, n9: () => n9, n10: () => n10, n11: () => n11, n12: () => n12, n13: () => n13, n14: () => n14, n15: () => n15, n16: () => n16, n17: () => n17, n18: () => n18, n19: () => n19, n20: () => n20, n21: () => n21, n22: () => n22, n23: () => n23, n24: () => n24, n25: () => n25, n26: () => n26, n27: () => n27, n28: () => n28, n29: () => n29, n30: () => n30, n31: () => n31, n32: () => n32, n33: () => n33, n34: () => n34, n35: () => n35, n36: () => n36, n37: () => n37, n38: () => n38, n39: () => n39, n40: () => n40, n41: () => n41, n42: () => n42, n43: () => n43, n44: () => n44, n45: () => n45, n46: () => n46, n47: () => n47 });

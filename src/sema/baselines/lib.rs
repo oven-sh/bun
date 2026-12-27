@@ -7,14 +7,16 @@
 mod content_mappers;
 
 use bun_core::strings;
+use bun_sema::atom::Interner;
 use bun_sema::check::compute_ecma_line_starts;
 use bun_sema::check::services::questions::{ask_for_types, ask_like_an_editor};
 use bun_sema::config::{self, Project};
 use bun_sema::json::Json;
 use bun_sema::messages::text;
+use bun_sema::program::Run;
 use bun_sema::resolve::{
-    CaseSensitivity, Host, displayed_path, get_relative_path_from_directory, join,
-    parent_directory, to_path,
+    CaseSensitivity, Host, ProjectFile, ProjectFiles, displayed_path,
+    get_relative_path_from_directory, join, parent_directory, to_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
@@ -466,6 +468,9 @@ impl Host for Virtual<'_> {
     fn content_mapper_processes(&self) -> Option<&bun_sema::content_mapper::Processes> {
         self.content_mapper_processes.as_ref()
     }
+    fn registers_content_mappers(&self) -> bool {
+        true
+    }
     // Runs on one pool thread, like `bun check --threads 1`. That thread has the same stack size as
     // in production and knows its stack limit.
     fn parallel(&self, count: usize, work: &(dyn Fn(usize) + Sync)) {
@@ -644,9 +649,47 @@ fn settings_of(code: &[u8]) -> BTreeMap<String, String> {
     settings
 }
 
-/// `compilerTestVaryBy`: the compiler options that are boolean or enum-valued (`compilerVaryBy`), and `checkOrder`.
+/// `addProjectReferenceTasks`. Unlike `bun check`, the harness builds none of the referenced projects: their declaration
+/// files are those that the test has.
+fn add_project_references(host: &dyn Host, project: &mut Project) {
+    let config_paths = |project: &Project| -> Vec<Vec<u8>> {
+        (project.references.iter().rev())
+            .map(|it| config::resolve_config_file_name_of_project_reference(&it.path))
+            .collect()
+    };
+    let mut pending = config_paths(project);
+    if pending.is_empty() {
+        return;
+    }
+    let (options, mut files) = (&mut project.options, ProjectFiles::default());
+    while let Some(path) = pending.pop() {
+        let mut known = std::iter::once(&*options).chain(&options.referenced_options);
+        if known.any(|it| it.config_path == path) {
+            continue;
+        }
+        let loaded = config::load_overriding(host, &Session::new(), &path, &|_| Vec::new());
+        let Ok(referenced) = loaded else { continue };
+        let index = options.referenced_options.len() as u32;
+        for source in &referenced.files {
+            let file = ProjectFile {
+                project: index,
+                source: source.clone(),
+                output_dts: referenced.output_dts(host, source).unwrap_or_default(),
+            };
+            files.add(file, host.case_sensitivity());
+        }
+        pending.extend(config_paths(&referenced));
+        options.referenced_projects.insert(index, index);
+        options.referenced_options.push(referenced.options);
+    }
+    options.project_files = Some(std::sync::Arc::new(files));
+}
+
+/// `compilerTestVaryBy`: the compiler options that are boolean or enum-valued (`compilerVaryBy`), `checkOrder` and
+/// `runExternalCode`.
 fn varies(option: &str) -> bool {
-    option == "checkorder" || bun_sema::config_options::choices(option.as_bytes()).is_some()
+    matches!(option, "checkorder" | "runexternalcode")
+        || bun_sema::config_options::choices(option.as_bytes()).is_some()
 }
 
 /// `tryGetValueOfOptionString` for an option that `varies`: what `value` stands for. `None` if the option has no such
@@ -1249,8 +1292,8 @@ fn sanitize_trace(lines: &[Vec<u8>], case_sensitivity: CaseSensitivity) -> Vec<u
     for line in lines {
         let is_missing = |file: &[u8]| [b"File '", file, b"' does not exist."].concat();
         let is_found = |file: &[u8]| [b"Found 'package.json' at '", file, b"'."].concat();
-        let sanitized = if strings::contains(line, b"'7.1.1-rc'") {
-            line.replacen("'7.1.1-rc'", "'FakeTSVersion'", 1)
+        let sanitized = if strings::contains(line, b"'7.1.2'") {
+            line.replacen("'7.1.2'", "'FakeTSVersion'", 1)
         } else if let Some(start) =
             line.strip_suffix(b"' does not exist according to earlier cached lookups.")
         {
@@ -1462,6 +1505,8 @@ pub struct Setup<'a> {
     /// The index of the first test to run. Runs with `first` from 0 to `every - 1` split the tests
     /// among them.
     pub first: usize,
+    /// The programs of a thread share TypeScript's libraries, parsed and bound, as those of an `--aot` build do.
+    pub shares_libraries: bool,
 }
 
 impl Setup<'_> {
@@ -1642,6 +1687,7 @@ fn content_mapper_baseline(
 /// Runs one test in one configuration. Returns `None` if typescript-go doesn't run it.
 fn run_one(
     setup: &Setup,
+    libraries: Option<&Run<'_>>,
     path: &str,
     code: &[u8],
     settings: &BTreeMap<String, String>,
@@ -1755,7 +1801,8 @@ fn run_one(
             let refers = |needle: &[u8]| strings::contains(&last.content, needle);
             let has_reference = occurrences(&last.content, b"reference").any(|at| {
                 let rest = &last.content[at + 9..];
-                rest.first().is_some_and(u8::is_ascii_whitespace) && rest[1..].starts_with(b"path")
+                (rest.split_first())
+                    .is_some_and(|(it, rest)| it.is_ascii_whitespace() && rest.starts_with(b"path"))
             });
             if settings
                 .get("noimplicitreferences")
@@ -1839,6 +1886,7 @@ fn run_one(
         }
         project.files.clone_from(&files);
         project.options.files.clone_from(&files);
+        add_project_references(&host, &mut project);
         project.options.captures_suggestions = settings
             .get("capturesuggestions")
             .is_some_and(|v| v.eq_ignore_ascii_case("true"));
@@ -2022,6 +2070,7 @@ fn run_one(
             order: if has_own_schedule { 1 } else { setup.order },
             plan_options: bun_sema_driver::PlanOptions {
                 discards_first_visits: setup.discards_first_visits && !has_own_schedule,
+                visits_unchecked_files: true,
                 ..Default::default()
             },
             script_kinds: &[],
@@ -2032,7 +2081,8 @@ fn run_one(
             after_file,
         };
         let began = std::time::Instant::now();
-        bun_sema_driver::check_project(&host, project, &request, Report::default(), began)
+        let report = Report::default();
+        bun_sema_driver::check_project(&host, project, &request, report, began, libraries)
     };
     let mapped: Guarded<Option<Vec<MappedUnit>>> = Guarded::new(None);
     let collect_mapped = |checker: &bun_sema::check::Checker<'_, '_>| {
@@ -2485,9 +2535,10 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
             let thread = std::thread::Builder::new().stack_size(stack);
             let spawned = thread.spawn_scoped(scope, || {
                 bun_core::StackCheck::configure_thread();
-                loop {
+                // False if none is left.
+                let take_next = |libraries: Option<&Run<'_>>| {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(path) = tests.get(i) else { break };
+                    let Some(path) = tests.get(i) else { return false };
                     let base = base_name(path);
                     // Its larger file commits before its end. The recheck finds those comparisons answered and
                     // explains one error differently.
@@ -2500,7 +2551,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         || setup.only.is_some_and(|only| !contains(path, only))
                         || i % setup.every.max(1) != setup.first
                     {
-                        continue;
+                        return true;
                     }
                     let stem = base
                         .strip_suffix(".tsx")
@@ -2508,17 +2559,10 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         .unwrap();
                     let code = decode(&setup.read(path).unwrap());
                     let settings = settings_of(&code);
-                    let none = BTreeSet::from([""]);
-                    let (known, has_baselines) = match configurations.get(stem) {
-                        Some(known) => (known, true),
-                        None => (&none, false),
-                    };
-                    // typescript-go neither writes nor reads a baseline of another name. One is left from before an
-                    // option of the test listed several values.
-                    let made = configuration_names(&settings);
-                    let is_made =
-                        |name: &&&str| !has_baselines || made.iter().any(|it| it == **name);
-                    for configuration in known.iter().filter(is_made) {
+                    for configuration in &configuration_names(&settings) {
+                        // One without baselines is unsupported, or has `noEmit`, `noTypesAndSymbols` and no error.
+                        let has_baselines = (configurations.get(stem))
+                            .is_some_and(|known| known.contains(configuration.as_str()));
                         let mut settings = settings.clone();
                         let varied: Vec<(&str, &str)> = split(configuration, ",")
                             .filter_map(|pair| find(pair, "=").map(|at| (&pair[..at], &pair[at + 1..])))
@@ -2542,6 +2586,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 run_one(
                                     setup,
+                                    libraries,
                                     path,
                                     &code,
                                     settings,
@@ -2809,6 +2854,17 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
                         };
                         outcomes.lock().push(outcome);
                     }
+                    true
+                };
+                let folder = bun_sema_driver::host::from_native(setup.lib_dir.as_bytes());
+                loop {
+                    // It keeps the names in the tests' own files too, so it serves some 64 tests.
+                    let session = Session::new();
+                    let share = || Run::of_libraries(&session, Interner::in_common(&session), &folder);
+                    let libraries = setup.shares_libraries.then(share);
+                    if !(0..64 * setup.every.max(1)).all(|_| take_next(libraries.as_ref())) {
+                        break;
+                    }
                 }
             });
             spawned.unwrap();
@@ -2865,7 +2921,7 @@ impl Drop for Watched {
 }
 
 /// `[--bundle=file] --lib=<dir> --testlib=<dir> [--only=substring] [--every=n [--first=i]] [--threads=n] [--report=file]
-/// [--out=dir] [--types-and-symbols] [--declarations] [--traces]
+/// [--out=dir] [--types-and-symbols] [--declarations] [--traces] [--share-libraries]
 /// <name>=<tests>=<baselines>=<file with the names of all the baselines> ..`
 ///
 /// With `--bundle`, the directories and the file with the names are paths inside the bundle.
@@ -2922,6 +2978,7 @@ pub fn run_from_command_line(args: &[&[u8]]) -> bool {
         threads: number("threads").unwrap_or(8),
         every: number("every").unwrap_or(1),
         first: number("first").unwrap_or(0),
+        shares_libraries: args.iter().any(|it| it == "--share-libraries"),
     };
     let mut all = Vec::new();
     for spec in args.iter().filter(|a| !a.starts_with("--")) {

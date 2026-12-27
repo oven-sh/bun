@@ -170,13 +170,6 @@ impl<T: ?Sized, P> core::ops::Deref for BackRef<T, P> {
     }
 }
 
-impl<T: ?Sized> From<core::ptr::NonNull<T>> for BackRef<T, Shared> {
-    #[inline]
-    fn from(p: core::ptr::NonNull<T>) -> Self {
-        BackRef(p, core::marker::PhantomData)
-    }
-}
-
 impl<T: ?Sized, P> From<BackRef<T, P>> for core::ptr::NonNull<T> {
     #[inline]
     fn from(b: BackRef<T, P>) -> Self {

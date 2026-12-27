@@ -57,9 +57,10 @@ const inPackage = (
   addons: string[],
   others: Record<string, string> = {},
 ): Program => ({
-  entry: "main.cjs",
+  // node_modules lies above the folder of the entry point, as in most projects.
+  entry: "src/main.cjs",
   files: {
-    "main.cjs": prints(name, `require(${JSON.stringify(name)})`),
+    "src/main.cjs": prints(name, `require(${JSON.stringify(name)})`),
     ...Object.fromEntries(Object.entries(files).map(([path, text]) => [`node_modules/${name}/${path}`, text])),
     ...others,
   },
@@ -148,9 +149,9 @@ const programs: Record<string, Program> = {
     [`node_modules/my-app/${beside}`],
   ),
   "a template in a package that an ES module imports": {
-    entry: "main.mjs",
+    entry: "src/main.mjs",
     files: {
-      "main.mjs": `import addon from "my-app";\n` + prints("imported", "addon"),
+      "src/main.mjs": `import addon from "my-app";\n` + prints("imported", "addon"),
       "node_modules/my-app/package.json": manifest("my-app"),
       "node_modules/my-app/index.js": `module.exports = require(${name});\n`,
     },

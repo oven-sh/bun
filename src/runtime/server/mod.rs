@@ -508,9 +508,11 @@ impl<const SSL: bool> NewServer<SSL> {
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
-                if unix.len() > 1 && unix[0] == 0 {
+                if let [0, name @ ..] = unix
+                    && !name.is_empty()
+                {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter::Abstract(&unix[1..])
+                    URLFormatter::Abstract(name)
                 } else {
                     URLFormatter::Unix(unix)
                 }
@@ -1087,7 +1089,7 @@ impl<const SSL: bool> NewServer<SSL> {
                 // The socket file of an inherited descriptor belongs to the process that bound it.
                 server_config::Address::Unix(path) if self.config.get().listen_fd.is_none() => {
                     let bytes = path.as_bytes();
-                    if !bytes.is_empty() && bytes[0] != 0 {
+                    if bytes.first().is_some_and(|&first| first != 0) {
                         let _ = bun_sys::unlink(path.as_zstr());
                     }
                 }
@@ -1219,6 +1221,31 @@ impl<const SSL: bool> NewServer<SSL> {
             },
             (None, server_config::Address::Unix(path)) => ListenTarget::Unix(path.as_bytes()),
         };
+        let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
+    }
+
+    /// Whether the UDP bind failed because of its port: the port is taken, or the process may not bind it.
+    /// No other failure, such as a denied socket() or the descriptor limit, is different for another port.
+    fn is_h3_port_refused(failure: uws_sys::app::ListenError) -> bool {
+        use bun_sys::SystemErrno;
+        failure.dns_error == 0
+            && matches!(
+                uws_sys::SocketGroup::errno(failure.error),
+                Some(SystemErrno::EADDRINUSE | SystemErrno::EACCES)
+            )
+    }
+
+    /// The UDP socket of the HTTP/3 listener did not bind to `port`.
+    #[cold]
+    fn on_h3_listen_failed(&self, port: u16, failure: uws_sys::app::ListenError) {
+        use crate::socket::uws_jsc::{ListenApi, ListenTarget, throw_listen_error};
+        let hostname = match &self.config.get().address {
+            server_config::Address::Tcp { hostname, .. } => {
+                hostname.as_ref().map(|hostname| hostname.as_bytes())
+            }
+            server_config::Address::Unix(_) => None,
+        };
+        let target = ListenTarget::Udp { hostname, port };
         let _ = throw_listen_error(self.global_this(), ListenApi::BunServe, &target, failure);
     }
 
@@ -2001,22 +2028,22 @@ impl<const SSL: bool> NewServer<SSL> {
                                 Some(ls) => ls.get_local_port().unwrap_or(port),
                                 None => port,
                             };
-                            if let Some(socket) = this_ref.h3.listen(host, h3_port, options) {
-                                this_ref.on_h3_listen(socket);
-                            } else {
-                                // Only retry if TCP actually succeeded.
-                                if tcp
-                                    && port == 0
-                                    && refused_ports.len() < MAX_REFUSED_PORTS
-                                    && let Some(ls) = this_ref.listener.take()
-                                {
-                                    refused_ports.push(ls);
-                                    continue;
-                                }
-                                if !global.has_exception() {
-                                    let _ = global.throw(format_args!(
-                                        "Failed to listen on UDP port {h3_port} for HTTP/3"
-                                    ));
+                            match this_ref.h3.listen(host, h3_port, options) {
+                                Ok(socket) => this_ref.on_h3_listen(socket),
+                                Err(failure) => {
+                                    // Only retry if TCP actually succeeded, and if another port can bind.
+                                    if tcp
+                                        && port == 0
+                                        && refused_ports.len() < MAX_REFUSED_PORTS
+                                        && Self::is_h3_port_refused(failure)
+                                        && let Some(ls) = this_ref.listener.take()
+                                    {
+                                        refused_ports.push(ls);
+                                        continue;
+                                    }
+                                    if !global.has_exception() {
+                                        this_ref.on_h3_listen_failed(h3_port, failure);
+                                    }
                                 }
                             }
                         }

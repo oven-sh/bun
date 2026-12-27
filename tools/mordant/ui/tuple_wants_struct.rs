@@ -90,6 +90,7 @@ fn split(s: &str) -> Option<(&str, &str)> {
     s.split_once('=')
 }
 
+#[allow(found_then_looked_up)]
 fn key_len(s: &str) -> Option<usize> {
     if split(s).is_none() {
         return None;

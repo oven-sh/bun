@@ -23,6 +23,7 @@ const moduleLoaders = [
   "%PrivateGlobals%.createInternalModuleById",
   "Bun.ModuleGraph",
   "Bun.plugin",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportDeferredByName",
   "node:module._extensions",
   "node:module._load",
   "node:module.runMain",
@@ -50,7 +51,6 @@ const seenCodeEntries = [
   ...nativeCodeOfLoaders,
   "%NodeVMBinding%.createContext",
   "%NodeVMBinding%.isContext",
-  "%NodeVMBinding%.isModuleNamespaceObject",
   "%PrivateGlobals%.createFIFO",
   "Bun.Transpiler",
   "Worker",
@@ -62,6 +62,9 @@ const seenCodeEntries = [
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_openNodeInspector",
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_postNodeInspectorControl",
   "native:NewCppFunction:BunDebugger.cpp:jsFunction_waitForNodeInspectorConnection",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionImportSourceByName",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionLoadModuleSource",
+  "native:NewCppFunction:BunModuleSource.cpp:jsFunctionThrowWithoutModuleSource",
   "native:NewCppFunction:BunProcess.cpp:jsFunctionIsStandardOutputStream",
   "native:NewCppFunction:BunProcess.cpp:jsFunctionReportUncaughtException",
   "native:NewCppFunction:ModuleGraph.cpp:jsFunctionIsFrameOfStoppedModuleGraph",
@@ -79,6 +82,7 @@ const seenCodeEntries = [
   "node:module._resolveLookupPaths",
   "node:module.constants",
   "node:module.globalPaths",
+  "node:module.syncBuiltinESMExports",
   "process.binding",
 ];
 

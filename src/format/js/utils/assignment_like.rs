@@ -928,7 +928,7 @@ impl<'a> AssignmentLike<'a> {
 }
 
 /// True if `element` is text without a line break, or a space.
-fn is_text_on_one_line(element: &FormatElement) -> bool {
+pub(crate) fn is_text_on_one_line(element: &FormatElement) -> bool {
     match element {
         FormatElement::Token(_) | FormatElement::Space => true,
         FormatElement::SourceText(text) | FormatElement::OwnedText(text) => {

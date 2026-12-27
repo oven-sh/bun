@@ -133,6 +133,8 @@ where
 
         let endpoint: &[u8] = if !credentials.endpoint.is_empty() {
             &credentials.endpoint
+        } else if credentials.endpoint_is_refused() {
+            b"<no host>"
         } else if credentials.virtual_hosted_style {
             b"https://<bucket>.s3.<region>.amazonaws.com"
         } else {

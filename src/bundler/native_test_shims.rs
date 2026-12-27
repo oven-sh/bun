@@ -53,7 +53,8 @@ not_called_by_tests! {
     JSBundlerPlugin__hasOnBeforeParsePlugins
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
-    JSBundlerPlugin__anyMatches
+    JSBundlerPlugin__anyLoadMatches
+    JSBundlerPlugin__anyResolveMatches
     Yarr__RegularExpression__deinit
 }
 
@@ -93,6 +94,12 @@ extern "C" fn URL__getHrefJoin(
     _relative: &bun_core::String,
     _exclude_fragment: bool,
 ) -> bun_core::String {
+    bun_core::String::DEAD
+}
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+extern "C" fn URL__pathFromFileURL(_url: &bun_core::String) -> bun_core::String {
     bun_core::String::DEAD
 }
 

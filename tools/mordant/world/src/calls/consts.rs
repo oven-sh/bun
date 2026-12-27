@@ -67,7 +67,7 @@ impl Builder<'_> {
             }
         }
         match &data.term {
-            Term::Goto(to) => Some(*to),
+            Term::Goto(to, _) => Some(*to),
             Term::Switch {
                 on,
                 arms,

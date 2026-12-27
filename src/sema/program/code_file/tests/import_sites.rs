@@ -476,6 +476,26 @@ fn implied_imports_follow_site_targets() {
 }
 
 #[test]
+fn target_outside_resolve_dir_is_not_recorded() {
+    let mut host = host_of(&[
+        (
+            "/p/a.js",
+            "import.meta.require(\"./b.js\")\nrequire(\"./b.js\")",
+        ),
+        ("/p/b.js", ""),
+        ("/p/lib/b.js", ""),
+    ]);
+    host.resolve_dir = Some("/p/lib");
+    with_context(&host, |context| {
+        let code = load(context, "/p/a.js").code;
+        let key = (context.atoms.intern(b"./b.js"), CodeImportKind::Require);
+        assert_eq!(code.targets[0].key.path, b"/p/b.js");
+        assert_eq!(code.targets[1].key.path, b"/p/lib/b.js");
+        assert_eq!(code.targets_by_specifier[&key], 1);
+    });
+}
+
+#[test]
 fn first_target_of_specifier_and_kind_is_recorded() {
     let host = host_of(&[
         (

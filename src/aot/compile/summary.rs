@@ -17,6 +17,7 @@ use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer, find_type_attribute};
 use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
 use bun_ast::Loader;
+use bun_paths::to_portable;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
@@ -213,7 +214,7 @@ fn find_folder_looked_from(
     };
     let from_file = |known: FileId| {
         let name = files.module(known).file_name();
-        find_public_folder(&looked_from, name, sources.public_path(known))
+        find_public_folder(&looked_from, name, &to_portable(sources.public_path(known)))
     };
     from_file(file).or_else(|| from_file(found))
 }
@@ -306,7 +307,8 @@ pub(super) fn collect_names_followed(
         {
             continue;
         }
-        let folder = list_folders(sources.public_path(load.asked_in)).join(&b'/');
+        let public_path = to_portable(sources.public_path(load.asked_in));
+        let folder = list_folders(&public_path).join(&b'/');
         let found = || Some(sources.public_path(load.leads_to).to_vec());
         names.push(FollowedName {
             folder_and_name_as_written: [&folder[..], b"//", &load.name[..]].concat(),

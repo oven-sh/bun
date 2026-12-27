@@ -72,7 +72,7 @@ use crate::atom::{Atom, Interner};
 use crate::bind::{Bound, SymbolId};
 use crate::file_analysis::FileInputs;
 use crate::fold::{Decisions, FoldError, FoldInputs};
-use crate::hir::{ExportId, ExprId, File, ImportEqualsId, ImportId, StmtId};
+use crate::hir::{ExportId, ExprId, ExprKind, File, ImportEqualsId, ImportId, ImportPhase, StmtId};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum ImportSiteKind {
@@ -101,6 +101,22 @@ impl ImportSiteKind {
                 | ImportSiteKind::ImportMetaResolve(_)
                 | ImportSiteKind::MockModule(_)
         )
+    }
+
+    /// The phase of a site that loads a module of `CodeHost::create_module_of_phase`. An `import defer` statement needs none.
+    pub fn phase_of_written_module(self, hir: &File<'_>) -> Option<ImportPhase> {
+        match self {
+            ImportSiteKind::Import(import) if hir[import].phase == ImportPhase::Source => {
+                Some(ImportPhase::Source)
+            }
+            ImportSiteKind::ImportCall(call) => match hir[call].kind {
+                ExprKind::ImportCall { phase, .. } if phase != ImportPhase::Evaluation => {
+                    Some(phase)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn call(self) -> Option<ExprId> {
@@ -165,6 +181,8 @@ pub struct CallerRelativeRead {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum DiskUse {
     Path,
+    /// A process is started from it, and an executable that holds the file writes it to the disk for that.
+    Program,
     /// A process starts in it.
     WorkingFolder,
 }
@@ -225,6 +243,18 @@ pub struct ImportSite {
     pub attributes: ExprId,
     pub consults_resolver: bool,
     pub is_host_value: bool,
+}
+
+impl ImportSite {
+    pub fn specifier_of_re_export(&self) -> Option<Atom> {
+        match (self.kind, self.specifier) {
+            (
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_),
+                ImportSpecifier::Constant(specifier),
+            ) => Some(specifier),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct ScanInputs<'a, 's> {

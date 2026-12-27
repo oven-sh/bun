@@ -16,7 +16,7 @@ use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
 use bun_install::package_manager_real::PackageManager;
 use bun_install::package_manager_real::directories::{self, TemporaryDirectory};
-use bun_install::resolution::{Resolution, Tag as ResolutionTag};
+use bun_install::resolution::{Kind as ResolutionKind, Resolution, Tag as ResolutionTag};
 use bun_resolver::fs::FileSystem;
 
 use crate::cache_publish::{self, StagedEntry};
@@ -443,8 +443,8 @@ impl ExtractTarball {
         let tmpdir = self.temp_dir.handle.fd();
         TL_BUFS.with_borrow_mut(|bufs| {
             // The entire body lives inside the thread_local borrow closure.
-            let folder_name_z: &ZStr = match self.resolution.tag {
-                ResolutionTag::Npm => {
+            let folder_name_z: &ZStr = match self.resolution.kind() {
+                ResolutionKind::Npm(npm) => {
                     if !bun_install::package_installer::alias_is_safe_install_target(name) {
                         log.add_error_fmt(
                             None,
@@ -459,12 +459,12 @@ impl ExtractTarball {
                     directories::cached_npm_package_folder_name_print(
                         &mut bufs.folder_name_buf,
                         name,
-                        self.resolution.npm().version,
+                        npm.version,
                         self.registry,
                         None,
                     )
                 }
-                ResolutionTag::Github => {
+                ResolutionKind::Github(_) => {
                     if !bun_install::repository::is_safe_resolved_tag(resolved) {
                         log.add_error_fmt(
                             None,
@@ -483,7 +483,7 @@ impl ExtractTarball {
                         None,
                     )
                 }
-                ResolutionTag::LocalTarball | ResolutionTag::RemoteTarball => {
+                ResolutionKind::LocalTarball(_) | ResolutionKind::RemoteTarball(_) => {
                     // A hash computed from these bytes is as good as a checked one.
                     let unchecked = self.skip_verify && self.integrity.tag.is_supported();
                     // `.bun-tag` does not claim a hash that `--no-verify` left unchecked.

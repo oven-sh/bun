@@ -372,15 +372,11 @@ impl<'tcx> LateLintPass<'tcx> for ParallelParams {
 
 /// Up to four names, then a count of the rest.
 fn listed(names: &[String]) -> String {
-    const SHOWN: usize = 4;
-    if names.len() <= SHOWN {
-        join(names, "and")
-    } else {
-        format!(
-            "{} and {} more functions",
-            names[..SHOWN].join(", "),
-            names.len() - SHOWN
-        )
+    match names.split_first_chunk::<4>() {
+        Some((shown, rest @ [_, ..])) => {
+            format!("{} and {} more functions", shown.join(", "), rest.len())
+        }
+        _ => join(names, "and"),
     }
 }
 

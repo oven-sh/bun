@@ -114,6 +114,18 @@ pub enum Code {
 }
 
 impl Code {
+    /// "a = () => {}" gives the function the name "a".
+    #[inline]
+    pub fn names_anonymous_function(self) -> bool {
+        matches!(
+            self,
+            Code::BinAssign
+                | Code::BinLogicalOrAssign
+                | Code::BinLogicalAndAssign
+                | Code::BinNullishCoalescingAssign
+        )
+    }
+
     pub fn unary_assign_target(code: Code) -> AssignTarget {
         if (code as u8) >= (Code::UnPreDec as u8) && (code as u8) <= (Code::UnPostInc as u8) {
             return AssignTarget::Update;

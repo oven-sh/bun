@@ -20,7 +20,7 @@ enum Continuation {
 type CResult = core::result::Result<Continuation, Error>;
 
 impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
-    fn sfx_handle_typescript_as(p: &mut Self, level: Level) -> CResult {
+    fn sfx_handle_typescript_as(p: &mut Self, level: Level, left: &Expr) -> CResult {
         if Self::IS_TYPESCRIPT_ENABLED
             && level.lt(Level::Compare)
             && !p.lexer.has_newline_before
@@ -28,6 +28,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         {
             p.lexer.next()?;
             p.skip_type_script_type(Level::Lowest)?;
+            p.lexer.record_end_of_type();
 
             // These tokens are not allowed to follow a cast expression. This isn't
             // an outright error because it may be on a new line, in which case it's
@@ -53,6 +54,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             if p.lexer.token.is_assign() {
                 p.forbid_suffix_after_as_loc = p.lexer.loc();
                 return Ok(Continuation::Done);
+            }
+            if let ExprData::EBinary(binary) = left.data
+                && binary.right.loc != p.latest_parenthesized_right_loc
+                && p.warns_about_weird_code()
+            {
+                p.warn_about_operator_after_cast(binary.op);
             }
             return Ok(Continuation::Next);
         }
@@ -128,6 +135,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         optional_chain: &mut Option<OptionalChain>,
         left: &mut Expr,
     ) -> CResult {
+        if level == Level::Member {
+            p.log().add_range_error(
+                Some(p.source),
+                p.lexer.range(),
+                b"Cannot use an unparenthesized optional chain inside the target of \"new\"",
+            );
+        }
         p.lexer.next()?;
         let mut optional_start: Option<OptionalChain> = Some(OptionalChain::Start);
 
@@ -195,7 +209,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     return Err(crate::Error::SyntaxError);
                 }
 
+                let less_than = p.lexer.loc();
                 let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
+                p.lexer.record_type_arguments(less_than);
                 if p.lexer.token != T::TOpenParen {
                     p.lexer.expected(T::TOpenParen)?;
                 }
@@ -286,6 +302,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         p.lexer.next()?;
 
@@ -317,6 +334,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             );
         }
         // p.markSyntaxFeature(compat.TemplateLiteral, p.lexer.Range());
+        p.save_loc_of_called_function(left);
         let head = E::Str::new(p.lexer.raw_template_contents());
         let (parts, _tail_loc) = p.parse_template_parts(true)?;
         let tag = *left;
@@ -389,6 +407,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             return Ok(Continuation::Done);
         }
 
+        p.note_call_of(left);
+        p.save_loc_of_called_function(left);
         let list_loc = p.parse_call_args()?;
         let loc = left.loc;
         let target = *left;
@@ -517,6 +537,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let loc = left.loc;
         let value = *left;
+        p.note_assignment_to(&value);
         *left = p.new_expr(
             E::Unary {
                 op: OpCode::UnPostDec,
@@ -536,6 +557,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         p.lexer.next()?;
         let loc = left.loc;
         let value = *left;
+        p.note_assignment_to(&value);
         *left = p.new_expr(
             E::Unary {
                 op: OpCode::UnPostInc,
@@ -589,25 +611,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_plus_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinAddAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_minus(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Add) {
             return Ok(Continuation::Done);
@@ -619,25 +622,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinSub,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_minus_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinSubAssign,
                 left: prev,
                 right,
             },
@@ -684,44 +668,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_asterisk_asterisk_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinPowAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_asterisk_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinMulAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_percent(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Multiply) {
             return Ok(Continuation::Done);
@@ -741,25 +687,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_percent_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinRemAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_slash(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Multiply) {
             return Ok(Continuation::Done);
@@ -771,25 +698,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinDiv,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_slash_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinDivAssign,
                 left: prev,
                 right,
             },
@@ -1001,25 +909,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_less_than_less_than_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinShlAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_greater_than_greater_than(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::Shift) {
             return Ok(Continuation::Done);
@@ -1031,29 +920,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinShr,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_greater_than_greater_than_equals(
-        p: &mut Self,
-        level: Level,
-        left: &mut Expr,
-    ) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinShrAssign,
                 left: prev,
                 right,
             },
@@ -1085,29 +951,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_greater_than_greater_than_greater_than_equals(
-        p: &mut Self,
-        level: Level,
-        left: &mut Expr,
-    ) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinUShrAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_question_question(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::NullishCoalescing) {
             return Ok(Continuation::Done);
@@ -1119,25 +962,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinNullishCoalescing,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_question_question_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinNullishCoalescingAssign,
                 left: prev,
                 right,
             },
@@ -1178,25 +1002,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             }
         }
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_bar_bar_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinLogicalOrAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
         Ok(Continuation::Next)
     }
 
@@ -1241,25 +1046,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_ampersand_ampersand_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinLogicalAndAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_bar(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::BitwiseOr) {
             return Ok(Continuation::Done);
@@ -1271,25 +1057,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         *left = p.new_expr(
             E::Binary {
                 op: OpCode::BinBitwiseOr,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_bar_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinBitwiseOrAssign,
                 left: prev,
                 right,
             },
@@ -1317,25 +1084,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_ampersand_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinBitwiseAndAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
     fn sfx_t_caret(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
         if level.gte(Level::BitwiseXor) {
             return Ok(Continuation::Done);
@@ -1355,36 +1103,18 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
-    fn sfx_t_caret_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
+    fn sfx_assign(p: &mut Self, level: Level, left: &mut Expr, op: OpCode) -> CResult {
         if level.gte(Level::Assign) {
             return Ok(Continuation::Done);
         }
         p.lexer.next()?;
+        p.note_assignment_to(left);
         let loc = left.loc;
         let prev = *left;
         let right = p.parse_expr(Level::Assign.sub(1))?;
         *left = p.new_expr(
             E::Binary {
-                op: OpCode::BinBitwiseXorAssign,
-                left: prev,
-                right,
-            },
-            loc,
-        );
-        Ok(Continuation::Next)
-    }
-
-    fn sfx_t_equals(p: &mut Self, level: Level, left: &mut Expr) -> CResult {
-        if level.gte(Level::Assign) {
-            return Ok(Continuation::Done);
-        }
-        p.lexer.next()?;
-        let loc = left.loc;
-        let prev = *left;
-        let right = p.parse_expr(Level::Assign.sub(1))?;
-        *left = p.new_expr(
-            E::Binary {
-                op: OpCode::BinAssign,
+                op,
                 left: prev,
                 right,
             },
@@ -1451,6 +1181,25 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(Continuation::Next)
     }
 
+    /// "1 + 2 as number * 3" is "(1 + 2) * 3": https://github.com/microsoft/TypeScript/issues/63527
+    #[cold]
+    fn warn_about_operator_after_cast(&self, before: OpCode) {
+        let level = match self.lexer.token {
+            T::TLessThanLessThan
+            | T::TGreaterThanGreaterThan
+            | T::TGreaterThanGreaterThanGreaterThan => Level::Shift,
+            T::TPlus | T::TMinus => Level::Add,
+            T::TAsterisk | T::TSlash | T::TPercent => Level::Multiply,
+            // Right-associative
+            T::TAsteriskAsterisk => Level::Prefix,
+            _ => return,
+        };
+        let before = bun_ast::op::TABLE.get_ptr_const(before);
+        if level.gt(before.level) {
+            self.log().add_range_warning_fmt(Some(self.source), self.lexer.range(), format_args!("Operator \"{}\" should not directly follow a TypeScript type cast after the \"{}\" operator", bstr::BStr::new(self.lexer.raw()), bstr::BStr::new(before.text)));
+        }
+    }
+
     pub(crate) fn parse_suffix(
         &mut self,
         left: &mut Expr,
@@ -1512,20 +1261,24 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let continuation = match p.lexer.token {
                 T::TAmpersand => Self::sfx_t_ampersand(p, level, left),
                 T::TAmpersandAmpersandEquals => {
-                    Self::sfx_t_ampersand_ampersand_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinLogicalAndAssign)
                 }
-                T::TAmpersandEquals => Self::sfx_t_ampersand_equals(p, level, left),
+                T::TAmpersandEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinBitwiseAndAssign)
+                }
                 T::TAsterisk => Self::sfx_t_asterisk(p, level, left),
                 T::TAsteriskAsterisk => Self::sfx_t_asterisk_asterisk(p, level, left),
-                T::TAsteriskAsteriskEquals => Self::sfx_t_asterisk_asterisk_equals(p, level, left),
-                T::TAsteriskEquals => Self::sfx_t_asterisk_equals(p, level, left),
+                T::TAsteriskAsteriskEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinPowAssign)
+                }
+                T::TAsteriskEquals => Self::sfx_assign(p, level, left, OpCode::BinMulAssign),
                 T::TBar => Self::sfx_t_bar(p, level, left),
-                T::TBarBarEquals => Self::sfx_t_bar_bar_equals(p, level, left),
-                T::TBarEquals => Self::sfx_t_bar_equals(p, level, left),
+                T::TBarBarEquals => Self::sfx_assign(p, level, left, OpCode::BinLogicalOrAssign),
+                T::TBarEquals => Self::sfx_assign(p, level, left, OpCode::BinBitwiseOrAssign),
                 T::TCaret => Self::sfx_t_caret(p, level, left),
-                T::TCaretEquals => Self::sfx_t_caret_equals(p, level, left),
+                T::TCaretEquals => Self::sfx_assign(p, level, left, OpCode::BinBitwiseXorAssign),
                 T::TComma => Self::sfx_t_comma(p, level, left),
-                T::TEquals => Self::sfx_t_equals(p, level, left),
+                T::TEquals => Self::sfx_assign(p, level, left, OpCode::BinAssign),
                 T::TEqualsEquals => Self::sfx_t_equals_equals(p, level, left),
                 T::TEqualsEqualsEquals => Self::sfx_t_equals_equals_equals(p, level, left),
                 T::TExclamationEquals => Self::sfx_t_exclamation_equals(p, level, left),
@@ -1536,32 +1289,34 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 T::TGreaterThanEquals => Self::sfx_t_greater_than_equals(p, level, left),
                 T::TGreaterThanGreaterThan => Self::sfx_t_greater_than_greater_than(p, level, left),
                 T::TGreaterThanGreaterThanEquals => {
-                    Self::sfx_t_greater_than_greater_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinShrAssign)
                 }
                 T::TGreaterThanGreaterThanGreaterThan => {
                     Self::sfx_t_greater_than_greater_than_greater_than(p, level, left)
                 }
                 T::TGreaterThanGreaterThanGreaterThanEquals => {
-                    Self::sfx_t_greater_than_greater_than_greater_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinUShrAssign)
                 }
                 T::TIn => Self::sfx_t_in(p, level, left),
                 T::TInstanceof => Self::sfx_t_instanceof(p, level, left),
                 T::TLessThanEquals => Self::sfx_t_less_than_equals(p, level, left),
                 T::TLessThanLessThanEquals => {
-                    Self::sfx_t_less_than_less_than_equals(p, level, left)
+                    Self::sfx_assign(p, level, left, OpCode::BinShlAssign)
                 }
                 T::TMinus => Self::sfx_t_minus(p, level, left),
-                T::TMinusEquals => Self::sfx_t_minus_equals(p, level, left),
+                T::TMinusEquals => Self::sfx_assign(p, level, left, OpCode::BinSubAssign),
                 T::TMinusMinus => Self::sfx_t_minus_minus(p, level, left),
                 T::TPercent => Self::sfx_t_percent(p, level, left),
-                T::TPercentEquals => Self::sfx_t_percent_equals(p, level, left),
+                T::TPercentEquals => Self::sfx_assign(p, level, left, OpCode::BinRemAssign),
                 T::TPlus => Self::sfx_t_plus(p, level, left),
-                T::TPlusEquals => Self::sfx_t_plus_equals(p, level, left),
+                T::TPlusEquals => Self::sfx_assign(p, level, left, OpCode::BinAddAssign),
                 T::TPlusPlus => Self::sfx_t_plus_plus(p, level, left),
                 T::TQuestionQuestion => Self::sfx_t_question_question(p, level, left),
-                T::TQuestionQuestionEquals => Self::sfx_t_question_question_equals(p, level, left),
+                T::TQuestionQuestionEquals => {
+                    Self::sfx_assign(p, level, left, OpCode::BinNullishCoalescingAssign)
+                }
                 T::TSlash => Self::sfx_t_slash(p, level, left),
-                T::TSlashEquals => Self::sfx_t_slash_equals(p, level, left),
+                T::TSlashEquals => Self::sfx_assign(p, level, left, OpCode::BinDivAssign),
                 T::TExclamation => {
                     Self::sfx_t_exclamation(p, &mut optional_chain, old_optional_chain)
                 }
@@ -1604,7 +1359,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     old_optional_chain,
                     left,
                 ),
-                _ => Self::sfx_handle_typescript_as(p, level),
+                _ => Self::sfx_handle_typescript_as(p, level, left),
             };
 
             match continuation? {

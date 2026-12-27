@@ -8,7 +8,7 @@
 // CHECK-NEXT: = Call {{*}}, [[marked]],
 // CHECK-LABEL: function {{*}}name="Kept" {{*}}kind=BaseConstructor
 // CHECK-LABEL: function {{*}}name="Marked" {{*}}kind=BaseConstructor
-// CHECK-NOT: name="Bare"
+// CHECK-LABEL: function {{*}}name="Bare" {{*}}kind=BaseConstructor
 
 declare const d: any;
 

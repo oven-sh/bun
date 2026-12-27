@@ -1,0 +1,2 @@
+[bun_lint]
+"generic_body_not_generic:src/lint/types/id_set.rs" = 1

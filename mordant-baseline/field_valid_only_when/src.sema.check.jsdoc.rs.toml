@@ -1,0 +1,2 @@
+[bun_sema]
+"field_valid_only_when:src/sema/check/jsdoc.rs" = 1

@@ -465,7 +465,7 @@ impl<'h> Graph<'h> {
             // Match hidden entries and directories too.
             let is_ignored = |name: &[u8]| name == b"node_modules";
             let (cwd, is_ignored) = (typescript_path(cwd), Some(is_ignored as fn(&[u8]) -> bool));
-            let walker = BunGlobWalker::init_with_cwd(
+            let mut walker = BunGlobWalker::init_with_cwd(
                 project,
                 cwd,
                 bun_glob::walk::Options {
@@ -475,9 +475,6 @@ impl<'h> Graph<'h> {
                 },
                 is_ignored,
             );
-            let Ok(mut walker) = walker else {
-                continue;
-            };
             let mut matches = bun_glob::walk::Iterator::new(&mut walker);
             if matches!(matches.init(), Ok(Ok(()))) {
                 while let Ok(Ok(Some(path))) = matches.next() {

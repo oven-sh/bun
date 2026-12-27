@@ -19,6 +19,7 @@ bun_alloc.workspace = true
 bun_base64.workspace = true
 bun_core.workspace = true
 bun_collections.workspace = true
+bun_hash.workspace = true
 bun_highway.workspace = true
 bun_parsers.workspace = true
 bun_io.workspace = true

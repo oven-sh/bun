@@ -276,11 +276,14 @@ env = "PUBLIC_*"  # only inline env vars starting with PUBLIC_ (recommended)
 ```
 
 <Note>
-  Inlining only works with literal `process.env.FOO` references, not `import.meta.env` or indirect access like `const env =
-  process.env; env.FOO`.
+  Inlining only works with literal `process.env.FOO` references, not indirect access like `const env = process.env;
+  env.FOO`. The dev server also inlines `import.meta.env.FOO`, but `bun build` doesn't.
 
 If an environment variable is not set, you may see runtime errors like `ReferenceError: process
-  is not defined` in the browser.
+  is not defined` in the browser. In the dev server, `import.meta.env.FOO` is `undefined` then.
+
+A `define` for `import.meta.env` wins over `env`. A `define` for `process.env.FOO` also keeps the variable out of
+`import.meta.env.FOO`, and one for all of `process.env` keeps every variable out of `import.meta.env`.
 
 </Note>
 
@@ -365,6 +368,45 @@ Press h + Enter to show shortcuts
 Bun broadcasts each `console.log` or `console.error` call to the terminal that started the server, so browser errors show up in the same place you run your server. This also helps AI agents that watch terminal output.
 
 Internally, Bun reuses the existing WebSocket connection from hot module replacement (HMR) to send the logs.
+
+## Reach the dev server by another name
+
+When HMR is on (the default), the dev server only answers requests whose `Host` header is `localhost`, a `*.localhost` name, an IP address, or the `--host` you passed. Any other `Host` gets a `403 Forbidden` response. This protects your bundled source code from DNS rebinding attacks.
+
+To open the dev server through an mDNS name (`mybox.local`), a tunnel (ngrok, cloudflared), or an entry in `/etc/hosts`, list that name in `bunfig.toml`:
+
+```toml title="bunfig.toml" icon="settings"
+[serve.static]
+# Hostnames without a port. A leading "." also allows every subdomain.
+allowedHosts = ["mybox.local", ".ngrok-free.app"]
+```
+
+A tunnel that runs on the same machine connects to `localhost`, so it needs nothing else. To reach the server directly from another device, listen on every interface. Anyone on that network can then read your source code.
+
+```bash
+bun ./index.html --host 0.0.0.0
+```
+
+`allowedHosts = true` turns the check off. This removes the DNS rebinding protection, so prefer an explicit list. The tunnel or proxy must pass the `Host` header through unchanged.
+
+In a `Bun.serve()` call, the same option is `development.allowedHosts`:
+
+```ts title="server.ts" icon="/icons/typescript.svg"
+import homepage from "./index.html";
+
+Bun.serve({
+  development: {
+    hmr: true,
+    allowedHosts: ["mybox.local", ".ngrok-free.app"],
+  },
+
+  routes: {
+    "/": homepage,
+  },
+});
+```
+
+See [Allowed hosts](/bundler/fullstack#allowed-hosts) for the full rules.
 
 ## Edit files in the browser
 

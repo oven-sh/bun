@@ -8,7 +8,7 @@ use core::ffi::{c_int, c_uint};
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::webcore;
+use crate::webcore::{self, BlobSizeType};
 use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_core::{String as BunString, Utf8WithString, ZBox, ZStr};
 use bun_event_loop::AnyTaskWithExtraContext::MiniTask;
@@ -67,13 +67,7 @@ impl<R> MaybeSysResultExt<R> for Maybe<R> {
 
 use bun_event_loop::ConcurrentTask;
 
-/// `webcore.Blob.SizeType` — logically a 52-bit unsigned integer.
-/// Rust has no native `u52`, so the *storage* width is `u64`, but **never** use
-/// `BlobSizeType::MAX` to mean the spec maximum — that yields `u64::MAX`, which
-/// wraps to `-1` under `as i64` and silently breaks bounds checks. Use
-/// [`BLOB_SIZE_MAX`] instead.
-type BlobSizeType = u64;
-/// `maxInt(u52)` == 2^52 - 1.
+/// The largest size. `BlobSizeType::MAX` is `u64::MAX`, which wraps to `-1` under `as i64` and breaks bounds checks.
 const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
 
 use bun_jsc::PendingAbortSignal;
@@ -84,8 +78,8 @@ use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
-    PathLike, PathLikeExt as _, PathOrFdExt as _, StringObjects, StringOrBuffer, ThreadIsolated,
-    ThreadIsolatedArg, VectorArrayBuffer,
+    PathLike, PathLikeExt as _, PathOrFdExt as _, RelativePaths, StringObjects, StringOrBuffer,
+    ThreadIsolated, ThreadIsolatedArg, VectorArrayBuffer, find_path_meant,
 };
 // Re-exported publicly: `crate::node::fs::PathOrFileDescriptor` is the
 // canonical path used by `cli/build_command.rs` et al., and `node_fs::Flavor`
@@ -392,6 +386,16 @@ pub(crate) fn read_descriptor(fd: FD, buffer: BorrowedCursor<'_, u8>) -> Maybe<u
     sys::read_buf(fd, buffer)
 }
 
+/// As `pread()`, of what may be open of an embedded file.
+#[cfg(not(windows))]
+pub(crate) fn pread_descriptor(
+    fd: FD,
+    buffer: BorrowedCursor<'_, u8>,
+    position: i64,
+) -> Maybe<usize> {
+    bun_standalone_graph::read_descriptor(fd, || sys::pread_buf(fd, buffer, position))
+}
+
 /// In front of each call of `node:fs` and behind each that a thread of the pool has made.
 #[inline]
 pub(crate) fn move_waiting_descriptors() {
@@ -582,7 +586,7 @@ fn is_below_replaced_folder(path: &[u8]) -> bool {
     let program = graph.compiled_program.as_ref();
     let root = program.and_then(|program| program.root_on_build_machine());
     let below = root.and_then(|root| root.strip_prefix(on_disk));
-    below.is_some_and(|below| below.is_empty() || below[0] == b'/') || graph.find_dir(on_disk)
+    matches!(below, Some([] | [b'/', ..])) || graph.find_dir(on_disk)
 }
 
 /// Below a file that the disk has at the path of a folder of the executable, what neither has is not there: ENOENT.
@@ -622,7 +626,7 @@ pub(crate) fn error_for_caller(
             // Some calls on Windows hand the system the path behind `\\?\`.
             let joined = paths::without_nt_prefix(shown);
             if let Some(below) = joined.strip_prefix(path.joined.as_slice())
-                && (below.is_empty() || bun_paths::is_sep(below[0]))
+                && below.first().is_none_or(|&first| bun_paths::is_sep(first))
             {
                 *shown = [path.written.as_slice(), below].concat().into_boxed_slice();
             }
@@ -738,6 +742,32 @@ fn read_file_in_graph(
         return Some(Err(sys::Error::from_code(E::EISDIR, sys::Tag::read)));
     }
     None
+}
+
+pub(crate) enum EmbeddedFile {
+    Bytes(StringOrBytes),
+    /// The program means a file on disk that the system finds only under this path.
+    OnDisk(Box<[u8]>),
+}
+
+/// What the program means by `path`, where the system finds no file or cannot reach it: as for `readFile`, the path can start at a folder of the
+/// executable. The folder of the build can also be on the machine without being readable to this user.
+pub(crate) fn find_embedded_file(path: &[u8]) -> Option<EmbeddedFile> {
+    if standalone_module_graph().is_none() || strings::contains_char(path, 0) {
+        return None;
+    }
+    let meant = find_path_meant(path, RelativePaths::StartAtWorkingDirectory);
+    let path = meant.as_ref().map_or(path, PathLike::slice);
+    let graph = match graph_before_disk(path) {
+        Some(graph) => graph,
+        None if sys::stat(&bun_core::ZBox::from_bytes(path)).is_ok() => {
+            return meant.is_some().then(|| EmbeddedFile::OnDisk(path.into()));
+        }
+        None => graph_after_disk(path)?,
+    };
+    let file = graph.find_data(path)?;
+    let bytes = embedded_file_bytes(graph, file.utf8_contents());
+    Some(EmbeddedFile::Bytes(StringOrBytes::Bytes(bytes)))
 }
 
 fn embedded_file_of_compiled_program(path: &[u8]) -> Option<&'static bun_standalone_graph::File> {
@@ -887,26 +917,6 @@ fn with_path_like(err: sys::Error, p: &PathOrFileDescriptor) -> sys::Error {
     match p {
         PathOrFileDescriptor::Path(p) => err.with_path(p.slice()),
         PathOrFileDescriptor::Fd(fd) => sys::Error { fd: *fd, ..err },
-    }
-}
-
-/// `node::Encoding` → `bun_core::NodeEncoding`. Both are `#[repr(u8)]` with the
-/// identical discriminant layout (`Utf8..Buffer`); `webcore::encoding` was ported
-/// against the upstream copy, so adapt at the boundary instead of changing
-/// either definition.
-#[inline]
-fn encoding_to_node(e: Encoding) -> bun_core::NodeEncoding {
-    use bun_core::NodeEncoding as N;
-    match e {
-        Encoding::Utf8 => N::Utf8,
-        Encoding::Ucs2 => N::Ucs2,
-        Encoding::Utf16le => N::Utf16le,
-        Encoding::Latin1 => N::Latin1,
-        Encoding::Ascii => N::Ascii,
-        Encoding::Base64 => N::Base64,
-        Encoding::Base64url => N::Base64url,
-        Encoding::Hex => N::Hex,
-        Encoding::Buffer => N::Buffer,
     }
 }
 
@@ -4819,6 +4829,28 @@ impl NodeFS {
         })
     }
 
+    /// A device has no size, so its copy is an empty file, as in libuv.
+    #[cfg(unix)]
+    fn copy_device(
+        dest: &ZStr,
+        mode: Mode,
+        copy_mode: constants::Copyfile,
+    ) -> Maybe<ret::CopyFile> {
+        if copy_mode.is_force_clone() {
+            return Err(sys::Error::from_code(E::ENOTSUP, sys::Tag::copyfile));
+        }
+        let exclusive = if copy_mode.shouldnt_overwrite() {
+            sys::O::EXCL
+        } else {
+            0
+        };
+        let dest = sys::open(dest, sys::O::CREAT | sys::O::WRONLY | exclusive, mode)?;
+        let dest = sys::File::from_fd(dest);
+        sys::ftruncate(dest.fd(), 0)?;
+        let _ = sys::fchmod(dest.fd(), mode);
+        Ok(())
+    }
+
     /// https://github.com/libuv/libuv/pull/2233
     /// https://github.com/pnpm/pnpm/issues/2761
     /// https://github.com/libuv/libuv/pull/2578
@@ -4846,6 +4878,12 @@ impl NodeFS {
                     Err(err) => return Err(err.with_path(src)),
                 };
 
+                if is_device(stat_.st_mode as Mode) {
+                    // A device that can't be read has no copy. A serial port must not block, nor a tty become ours.
+                    let flags = sys::O::RDONLY | sys::O::NONBLOCK | sys::O::NOCTTY;
+                    drop(sys::File::from_fd(sys::open(src, flags, 0)?));
+                    return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+                }
                 if !sys::S::ISREG(stat_.st_mode as u32) {
                     return Err(sys::Error {
                         errno: SystemErrno::ENOTSUP as _,
@@ -4940,6 +4978,9 @@ impl NodeFS {
                 Ok(result) => result,
                 Err(err) => return Err(err),
             };
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::EOPNOTSUPP as _,
@@ -5033,6 +5074,9 @@ impl NodeFS {
 
             let stat_ = sys::fstat(src_fd)?;
 
+            if is_device(stat_.st_mode as Mode) {
+                return Self::copy_device(dest, stat_.st_mode as Mode, args.mode);
+            }
             if !sys::S::ISREG(stat_.st_mode as u32) {
                 return Err(sys::Error {
                     errno: SystemErrno::ENOTSUP as _,
@@ -5326,32 +5370,7 @@ impl NodeFS {
     }
 
     pub(crate) fn lstat(&mut self, args: &args::Lstat, _: Flavor) -> Maybe<ret::Lstat> {
-        let path = args.path.slice_z(&mut self.sync_error_buf);
-        if let Some(graph) = graph_before_disk(path.as_bytes()) {
-            if let Some(result) = graph.stat(path.as_bytes()) {
-                return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &PosixStat::init(&result),
-                    args.stats_kind,
-                ))));
-            }
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                    &result,
-                    args.stats_kind,
-                )))),
-                Err(err) => stat_failure(err, path.as_bytes(), args),
-            };
-        }
-        match sys::lstat(path) {
-            Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
-                &PosixStat::init(&result),
-                args.stats_kind,
-            )))),
-            Err(err) => stat_failure(err, path.as_bytes(), args),
-        }
+        self.stat_path(args, FollowSymlink::No)
     }
 
     pub(crate) fn mkdir(&mut self, args: &args::Mkdir, _: Flavor) -> Maybe<ret::Mkdir> {
@@ -5877,7 +5896,7 @@ impl NodeFS {
                         PathLike::Joined(path) => &path.written,
                         _ => basename,
                     },
-                    encoding_to_node(args.encoding),
+                    args.encoding,
                 );
             }
 
@@ -5919,10 +5938,8 @@ impl NodeFS {
             };
 
             if T::IS_DIRENT && dirent_path.is_empty() {
-                dirent_path = webcore::encoding::to_bun_string(
-                    &path_to_show(basename),
-                    encoding_to_node(args.encoding),
-                );
+                dirent_path =
+                    webcore::encoding::to_bun_string(&path_to_show(basename), args.encoding);
             }
 
             let utf16_name = current.name.slice();
@@ -6165,7 +6182,7 @@ impl NodeFS {
                     let joined = Path::join(&[root_basename.as_bytes(), name_to_copy]);
                     dirent_path = webcore::encoding::to_bun_string(
                         &path_to_show(paths::dirname_or_root(&joined)),
-                        encoding_to_node(args.encoding),
+                        args.encoding,
                     );
                 }
                 // sync path: uses `webcore::encoding::to_bun_string(.., args.encoding)`.
@@ -7026,6 +7043,11 @@ impl NodeFS {
     }
 
     pub(crate) fn stat(&mut self, args: &args::Stat, _: Flavor) -> Maybe<ret::Stat> {
+        self.stat_path(args, FollowSymlink::Yes)
+    }
+
+    #[inline(always)]
+    fn stat_path(&mut self, args: &args::Stat, follow: FollowSymlink) -> Maybe<StatOrNotFound> {
         let path = args.path.slice_z(&mut self.sync_error_buf);
         if let Some(graph) = graph_before_disk(path.as_bytes()) {
             if let Some(result) = graph.stat(path.as_bytes()) {
@@ -7037,7 +7059,11 @@ impl NodeFS {
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::SUPPORTS_STATX_ON_LINUX.load(Ordering::Relaxed) {
-            return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
+            let result = match follow {
+                FollowSymlink::Yes => sys::statx(path, sys::STATX_MASK_FOR_STATS),
+                FollowSymlink::No => sys::lstatx(path, sys::STATX_MASK_FOR_STATS),
+            };
+            return match result {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
                     args.stats_kind,
@@ -7045,7 +7071,11 @@ impl NodeFS {
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
         }
-        match sys::stat(path) {
+        let result = match follow {
+            FollowSymlink::Yes => sys::stat(path),
+            FollowSymlink::No => sys::lstat(path),
+        };
+        match result {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
                 args.stats_kind,
@@ -8092,6 +8122,12 @@ pub(crate) enum RealpathVariant {
     Emulated,
 }
 
+#[derive(Copy, Clone)]
+enum FollowSymlink {
+    Yes,
+    No,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum ReadFileStringType {
     Default,
@@ -8458,6 +8494,11 @@ fn dt_delete_file(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
 #[inline]
 fn dt_delete_dir(parent: &sys::Dir, name: &ZStr) -> Result<(), E> {
     sys::rmdirat(parent.fd, name).map_err(|err| err.get_errno())
+}
+
+#[cfg(unix)]
+fn is_device(mode: Mode) -> bool {
+    sys::S::ISCHR(mode) || sys::S::ISBLK(mode)
 }
 
 /// A copy's destination, opened without `O_TRUNC`: cut to what was written however the copy ends.

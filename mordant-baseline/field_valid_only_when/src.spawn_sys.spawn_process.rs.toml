@@ -1,0 +1,2 @@
+[bun_spawn_sys]
+"field_valid_only_when:src/spawn_sys/spawn_process.rs" = 1

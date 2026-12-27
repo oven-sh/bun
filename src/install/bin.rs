@@ -945,7 +945,7 @@ impl<'a> Linker<'a> {
 
         // 123 4 5
         // #!a\r\n
-        if chunk.len() < 5 || chunk[0] != b'#' || chunk[1] != b'!' {
+        if !matches!(chunk, [b'#', b'!', _, _, _, ..]) {
             return;
         }
 

@@ -2,10 +2,6 @@
 // Submodule tree (files use PascalCase basenames; wired via `#[path]`).
 // ──────────────────────────────────────────────────────────────────────────
 
-#[path = "postgres/PostgresSQLContext.rs"]
-pub mod postgres_sql_context;
-pub use postgres_sql_context::PostgresSQLContext;
-
 #[path = "postgres/command_tag_jsc.rs"]
 pub mod command_tag_jsc;
 

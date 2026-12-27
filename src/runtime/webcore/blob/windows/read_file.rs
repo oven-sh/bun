@@ -13,7 +13,7 @@ use crate::node::fs::error_for_caller;
 use crate::webcore::blob::read_file::{
     PendingReadFileCompletion, ReadFileCompletion, directory_error,
 };
-use crate::webcore::blob::{Blob, SizeType, Store, stat_to_js_mtime};
+use crate::webcore::blob::{Blob, SizeType, Store, part_of_file, stat_to_js_mtime};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 const MAX_BUFFER_LEN: usize = bun_jsc::ArrayBuffer::MAX_SIZE as usize;
@@ -83,11 +83,12 @@ fn pathlike(store: &Store) -> &PathOrFileDescriptor<'static> {
 impl ReadFile {
     pub(crate) fn start(blob: &Blob, completion: Box<dyn ReadFileCompletion>, cx: &JsThread<'_>) {
         let store = blob.store().expect("infallible: store present").clone();
+        let (offset, max_length) = part_of_file(blob);
         let read = ReadFile {
             target: Target::new(pathlike(&store)),
             store,
-            offset: blob.offset.get(),
-            max_length: blob.size.get(),
+            offset,
+            max_length,
             result: Ok(Vec::new()),
             last_modified: None,
         };

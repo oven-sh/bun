@@ -738,9 +738,9 @@ fn is_conditional_import_redundant<'a>(
     earlier: &[ImportConditionsRef<'a>],
     later: &[ImportConditionsRef<'a>],
 ) -> bool {
-    if later.len() > earlier.len() {
+    let Some(only_in_earlier) = earlier.get(later.len()..) else {
         return false;
-    }
+    };
 
     for (a, b) in earlier.iter().zip(later) {
         // Only compare "@supports" and "@media" if "@layers" is equal
@@ -787,7 +787,7 @@ fn is_conditional_import_redundant<'a>(
         return false;
     }
 
-    earlier[later.len()..]
+    only_in_earlier
         .iter()
         .all(|conditions| conditions.layer.is_none())
 }

@@ -583,6 +583,34 @@ test.skipIf(!isLinux || !cc)("a child that moves from its pidfd to the waiter th
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });
 
+// The waiter thread posted the exit to the loop of the call that had ended, and the program kept waiting for it.
+test.skipIf(!isLinux || !cc)("a child that Bun.spawnSync gave up doesn't keep the program waiting", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const env = { PATH: process.env.PATH };
+       try {
+         Bun.spawnSync({ cmd: ["sleep", "0.2"], env, stdin: Buffer.from("text"), stdout: "ignore" });
+       } catch (error) {
+         console.log(error.code);
+       }
+       await new Promise(() => {});`,
+    ],
+    env: {
+      ...bunEnv,
+      BUN_FEATURE_FLAG_DISABLE_MEMFD: "1",
+      BUN_FEATURE_FLAG_FORCE_WAITER_THREAD: "1",
+      FAIL_SIGKILL: "1",
+      LD_PRELOAD: join(String(dir), "shim.so"),
+    },
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "ENOSPC\n", exitCode: 13 });
+});
+
 // The event loop watched fd 0 for its exit.
 test.skipIf(!isLinux || !cc).concurrent.each([
   ["Bun.spawn", `Bun.spawn({ cmd: ["sh", "-c", "exit 3"], env, onExit: (_, code) => console.log(code) });`],

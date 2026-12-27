@@ -96,6 +96,30 @@ console.log(await show(path), await show(require("./table.json")));`,
     options: `loader: { ".json": "file" }`,
     prints: "string 10 string 10\n",
   },
+  "a plugin answers WebAssembly for a source phase import": {
+    files: {
+      "main.ts": `// @ts-ignore
+import "./sources.js";`,
+      "sources.js": `import source text from "./text.wat";
+import source late from "./late.wat";
+import source carried from "./carried.wasm";
+import source code from "./assembly.js";
+console.log([text, late, carried, code, await import.source("virtual")].map(it => it instanceof WebAssembly.Module).join());`,
+      "text.wat": "(module)",
+      "late.wat": "(module)",
+      "carried.wasm": "",
+      "assembly.js": "throw 1;",
+    },
+    plugins: [
+      `const contents = Buffer.from("AGFzbQEAAAA=", "base64");
+build.onResolve({ filter: /^virtual$/ }, ({ path }) => ({ path, namespace: "made" }));
+build.onLoad({ filter: /./, namespace: "made" }, () => ({ contents, loader: "wasm" }));
+build.onLoad({ filter: /(text.wat|assembly.js)$/ }, () => ({ contents, loader: "wasm" }));
+build.onLoad({ filter: /late.wat$/ }, ({ defer }) => defer().then(() => ({ contents, loader: "wasm" })));
+build.onLoad({ filter: /carried.wasm$/ }, () => ({ contents, loader: "file" }));`,
+    ],
+    prints: "true,true,true,true,true\n",
+  },
   "a plugin answers the file loader for code": {
     files: {
       "main.ts": `// @ts-ignore

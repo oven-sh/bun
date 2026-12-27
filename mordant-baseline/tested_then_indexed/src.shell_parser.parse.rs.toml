@@ -1,0 +1,2 @@
+[bun_shell_parser]
+"tested_then_indexed:src/shell_parser/parse.rs" = 4

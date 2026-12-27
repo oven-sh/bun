@@ -1,0 +1,2 @@
+[bun_js_parser]
+"duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1

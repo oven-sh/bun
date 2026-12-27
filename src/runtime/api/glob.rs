@@ -325,17 +325,17 @@ impl Glob {
         }
         let match_opts = ScanOpts::new(argument, fn_name)?;
 
-        fn init_walker<'a, A: walk::Accessor>(
+        fn init_walker<A: walk::Accessor>(
             pattern: &[u8],
             opts: &ScanOpts,
-        ) -> Result<Box<walk::GlobWalker<A, false>>, ScanError<'a>> {
-            let result = match &opts.cwd {
+        ) -> Box<walk::GlobWalker<A, false>> {
+            let walker = match &opts.cwd {
                 Some(cwd) => {
                     walk::GlobWalker::<A, false>::init_with_cwd(pattern, cwd, opts.walk, None)
                 }
                 None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
-            result.map(Box::new).map_err(ScanError::Sys)
+            Box::new(walker)
         }
 
         // Match the walker's root choice (`Iterator::init`): an absolute
@@ -365,13 +365,13 @@ impl Glob {
 
         if in_standalone_graph {
             return Ok(AnyGlobWalker::Standalone(
-                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts)?,
+                init_walker::<StandaloneAccessor>(self.pattern.slice(), &match_opts),
             ));
         }
         Ok(AnyGlobWalker::Fs(init_walker::<walk::SyscallAccessor>(
             self.pattern.slice(),
             &match_opts,
-        )?))
+        )))
     }
 }
 

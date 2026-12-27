@@ -1,5 +1,5 @@
 // A place range-checked at one narrowing must not be truncated with `as` at another.
-
+#![allow(tested_then_unwrapped)]
 use std::convert::{TryFrom, TryInto};
 
 struct Buf {

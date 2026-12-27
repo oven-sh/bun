@@ -131,7 +131,8 @@ pub(super) struct Folder<'a, 's> {
     pub(super) short_circuited_links: PositionSet,
     pub(super) constant_reads: Vec<(ExprId, Constant)>,
     pub(super) initialized_reads: PositionSet,
-    pub(super) constants_of_lets: Vec<(ExprId, Constant)>,
+    pub(super) constants_outside_dead_zones: Vec<(ExprId, Constant)>,
+    pub(super) reads_above_declarations: Vec<(ExprId, ExprId)>,
     pub(super) goes_on_to_the_right: Vec<ExprId>,
     pub(super) stands_alone_in_bun_run: PositionSet,
     pub(super) is_main_of_import_meta_written: OnceCell<bool>,
@@ -198,7 +199,8 @@ pub(super) fn run<'s>(
         short_circuited_links: PositionSet::new(hir.exprs.len()),
         constant_reads: Vec::new(),
         initialized_reads: PositionSet::new(hir.exprs.len()),
-        constants_of_lets: Vec::new(),
+        constants_outside_dead_zones: Vec::new(),
+        reads_above_declarations: Vec::new(),
         goes_on_to_the_right: Vec::new(),
         stands_alone_in_bun_run: PositionSet::new(hir.exprs.len()),
         is_main_of_import_meta_written: OnceCell::new(),
@@ -364,6 +366,16 @@ impl<'s> Folder<'_, 's> {
         constants
     }
 
+    fn collect_constants_outside_dead_zones(&self) -> Vec<(ExprId, Constant)> {
+        let mut reads = self.constants_outside_dead_zones.clone();
+        for &(read, initializer) in &self.reads_above_declarations {
+            if let FoldedValue::Constant(constant) = self.folded_value(initializer) {
+                reads.push((read, constant));
+            }
+        }
+        Self::collect_reads(&reads)
+    }
+
     fn collect_reads(reads: &[(ExprId, Constant)]) -> Vec<(ExprId, Constant)> {
         let mut reads = reads.to_vec();
         reads.shared_sort_unstable_by_key(|read| read.0);
@@ -497,7 +509,10 @@ impl<'s> Folder<'_, 's> {
             dead_functions: NodeBits::freeze(&dead.functions, arena),
             short_circuited_links: NodeBits::freeze(&self.short_circuited_links, arena),
             constant_reads: slice_in(&Self::collect_reads(&self.constant_reads), arena),
-            constants_of_lets: slice_in(&Self::collect_reads(&self.constants_of_lets), arena),
+            constants_outside_dead_zones: slice_in(
+                &self.collect_constants_outside_dead_zones(),
+                arena,
+            ),
             truthy_without_effects: NodeBits::freeze(&self.collect_truthy_without_effects(), arena),
             member_reads: NodeBits::freeze(&self.collect_member_reads(), arena),
             folded_under_minify_syntax: NodeBits::freeze(

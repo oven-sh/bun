@@ -10,7 +10,7 @@ use crate::bind::{Binding, BindingKind, CommonJsVariable};
 use crate::check::spans::skip_trivia;
 use crate::hir::{
     BinOp, Chain, ExprId, ExprKind, File, Flags, MemberKey, NameKind, PatId, PatKind, PropKey,
-    PropKind, StmtId, StmtKind, UnOp, VarKind,
+    PropKind, StmtId, StmtKind, Strictness, UnOp, VarKind,
 };
 use crate::import_sites::is_in_with_scope;
 use smallvec::SmallVec;
@@ -350,11 +350,7 @@ impl Folder<'_, '_> {
         let mut e = e;
         loop {
             match hir[e].kind {
-                ExprKind::Dot {
-                    obj,
-                    chain: Chain::No,
-                    ..
-                } => {
+                ExprKind::Dot { obj, .. } => {
                     let Some((_, MemberKey::Name(name))) = hir.member_key(e) else {
                         return false;
                     };
@@ -448,8 +444,10 @@ pub fn is_removed_where_never_run(hir: &File<'_>, statement: StmtId) -> bool {
             let declaration = hir[declaration];
             declaration.kind != VarKind::Var || !binds_a_name(hir, declaration.pat)
         }),
+        // In sloppy mode it also declares a `var`.
         StmtKind::Fn(function) => {
-            !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
+            hir[function].strictness == Strictness::BySyntax
+                && !(hir[function].flags).intersects(Flags::ASYNC | Flags::GENERATOR)
         }
         StmtKind::Block(list) => hir.ids(list).all(is_removed),
         StmtKind::If { yes, no, .. } => is_removed(yes) && is_removed(no),

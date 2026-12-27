@@ -850,7 +850,7 @@ impl<'a> Context<'a> {
             && let Some(BeforeLineComment { head, comment }) =
                 self.split_line_comment(text, root_offset, self.of(raw.between))
             && match &*name.to_ascii_lowercase() {
-                b"media" | b"custom-media" => true,
+                _ if postcss::is_media_at_rule(name) => true,
                 b"import" | b"use" | b"forward" => is_comment_attached(head),
                 _ if parses_params_as_value(name) => is_comment_attached(head),
                 _ => !raw.has_block,
@@ -900,7 +900,7 @@ impl<'a> Context<'a> {
                 text = Cow::Owned(moved);
             }
             node.value = Value::Parsed(value(&text, values, selectors)?);
-        } else if matches!(&*name.to_ascii_lowercase(), b"media" | b"custom-media") {
+        } else if postcss::is_media_at_rule(name) {
             node.params = if bun_core::strings::contains(&params, b"#{") {
                 // Prettier's result for this case is discarded, so the string from `postcss` stays.
                 Params::Text(match &raw.clean_params {

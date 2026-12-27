@@ -5,11 +5,11 @@
 use crate::bunfig::BunfigRule;
 use crate::cli::{Options, Wildcard};
 use crate::configs::{CATEGORIES, is_category, plugin_longhand, severity_name};
-use crate::print_config::object;
 use crate::{Linter, fs, paths};
 use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::js_plugin::Plugin as JsPlugin;
+use bun_lint::json::object;
 use bun_lint::language::Tool;
 use bun_lint::linter::{
     EntryPart, Missing, NamedPlugin, Registry, RuleId, Step, mistake_in_options, oxlint_category,
@@ -505,7 +505,7 @@ pub(crate) fn split_pairs(registry: &Registry, objects: Vec<Json>, types: Types)
         first.retain(|it| it.0 != b"rules");
         first.push((b"rules".to_vec(), Json::Object(everywhere)));
         split.push(Json::Object(first));
-        split.push(crate::print_config::object(second));
+        split.push(bun_lint::json::object(second));
     }
     split
 }

@@ -1,7 +1,7 @@
 use core::fmt;
 
 use bstr::BStr;
-use bun_collections::HashMap;
+use bun_collections::{HashMap, MapEntry};
 use bun_core::{Global, Output};
 use bun_semver as Semver;
 
@@ -398,10 +398,10 @@ impl WorkspaceManifests {
         // `workspace:` also links the root package by its name, unless a member has that name.
         let root_name_hash = scratch.root.name_hash;
         let lockfile = &mut scratch.lockfile;
-        if root_name_hash != 0 && !lockfile.workspace_paths.contains(&root_name_hash) {
-            lockfile
-                .workspace_paths
-                .put(root_name_hash, Semver::String::from(b"."));
+        if root_name_hash != 0
+            && let MapEntry::Vacant(path) = lockfile.workspace_paths.entry(root_name_hash)
+        {
+            path.insert(Semver::String::from(b"."));
             let version = fetch_entry(manager, &WorkspaceTarget::root())
                 .root
                 .get(b"version");

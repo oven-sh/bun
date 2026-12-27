@@ -289,6 +289,7 @@ dependencies = [
  "bun_alloc",
  "bun_boringssl_sys",
  "bun_core",
+ "bun_opaque",
 ]
 
 [[package]]
@@ -503,7 +504,6 @@ dependencies = [
  "bun_removable_features",
  "bun_sys",
  "bun_threading",
- "bun_zlib",
  "const_format",
  "libc",
  "scopeguard",
@@ -548,7 +548,6 @@ dependencies = [
  "bun_sort",
  "bun_wyhash",
  "strum",
- "thiserror",
 ]
 
 [[package]]
@@ -1137,6 +1136,7 @@ dependencies = [
  "bun_url",
  "bun_uws",
  "bun_watcher",
+ "bun_webcrypto",
  "bun_wyhash",
  "bun_yarr",
  "libc",
@@ -1949,6 +1949,7 @@ dependencies = [
  "bun_base64",
  "bun_collections",
  "bun_core",
+ "bun_hash",
  "bun_highway",
  "bun_io",
  "bun_opaque",
@@ -2246,6 +2247,7 @@ dependencies = [
 name = "bun_valkey"
 version = "0.0.0"
 dependencies = [
+ "bun_alloc",
  "bun_collections",
  "bun_core",
  "strum",
@@ -2267,6 +2269,17 @@ dependencies = [
  "libc",
  "scopeguard",
  "strum",
+ "thiserror",
+]
+
+[[package]]
+name = "bun_webcrypto"
+version = "0.0.0"
+dependencies = [
+ "bitflags",
+ "bun_base64",
+ "bun_boringssl",
+ "bun_core",
  "thiserror",
 ]
 

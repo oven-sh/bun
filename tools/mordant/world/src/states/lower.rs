@@ -756,8 +756,8 @@ impl Lowering<'_, '_> {
                 name if name.contains("zeroed") => self.show_anything(made, 1),
                 "write_bytes" => self.show_anything(made, Set::MAX),
                 "transmute_copy" => self.show_anything(self.paths[to].ty, Set::MAX),
-                "cast" if args.len() == 1 => self.reinterpret(
-                    world.operand_ty(self.body, &args[0]),
+                "cast" if let [from] = args => self.reinterpret(
+                    world.operand_ty(self.body, from),
                     world.place_ty(self.body, dest),
                 ),
                 _ => {}
@@ -976,7 +976,7 @@ impl Lowering<'_, '_> {
                 } else {
                     self.write_any(to);
                 }
-                args[1..].iter().for_each(|it| self.hand_over(it));
+                args.iter().skip(1).for_each(|it| self.hand_over(it));
                 self.push(Op::Escape(of, Mutability::Mut));
                 self.push(Op::Reenter);
                 self.write_set(of, SOME);

@@ -158,44 +158,33 @@ impl DirectDependencies {
 }
 
 /// One row per `(old, new)` npm pair, with the `(vX available)` hint of the `+` rows.
-fn rows_between(manager: &mut PackageManager, pairs: Vec<(PackageID, PackageID)>) -> Vec<Row> {
+fn rows_between(manager: &PackageManager, pairs: Vec<(PackageID, PackageID)>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(pairs.len());
     for (old, new) in pairs {
-        let (name, from, to) = {
-            let lockfile: &Lockfile = &manager.lockfile;
-            let buf = lockfile.buffers.string_bytes.as_slice();
-            let pkg_res = lockfile.packages.items_resolution();
-            let ResolutionKind::Npm(old_npm) = pkg_res[old].kind() else {
-                continue;
-            };
-            (
-                Box::<[u8]>::from(lockfile.packages.items_name()[old].slice(buf)),
-                text(old_npm.version.fmt(buf)),
-                text(pkg_res[new].npm().version.fmt(buf)),
-            )
+        let lockfile: &Lockfile = &manager.lockfile;
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let pkg_res = lockfile.packages.items_resolution();
+        let ResolutionKind::Npm(old_npm) = pkg_res[old].kind() else {
+            continue;
         };
-        let later = later_in_cache(manager, new);
         rows.push(Row {
-            name,
-            from,
-            to,
-            later,
+            name: lockfile.packages.items_name()[old].slice(buf).into(),
+            from: text(old_npm.version.fmt(buf)),
+            to: text(pkg_res[new].npm().version.fmt(buf)),
+            later: later_in_cache(manager, new),
         });
     }
     rows
 }
 
-fn later_in_cache(manager: &mut PackageManager, pkg_id: PackageID) -> Box<[u8]> {
-    let (name, name_hash, resolution) = {
-        let lockfile: &Lockfile = &manager.lockfile;
-        let buf = lockfile.buffers.string_bytes.as_slice();
-        (
-            Box::<[u8]>::from(lockfile.packages.items_name()[pkg_id].slice(buf)),
-            lockfile.packages.items_name_hash()[pkg_id],
-            lockfile.packages.items_resolution()[pkg_id],
-        )
-    };
-    match manager.format_later_version_in_cache(&name, name_hash, &resolution) {
+fn later_in_cache(manager: &PackageManager, pkg_id: PackageID) -> Box<[u8]> {
+    let lockfile: &Lockfile = &manager.lockfile;
+    let buf = lockfile.buffers.string_bytes.as_slice();
+    match manager.format_later_version_in_cache(
+        lockfile.packages.items_name()[pkg_id].slice(buf),
+        lockfile.packages.items_name_hash()[pkg_id],
+        &lockfile.packages.items_resolution()[pkg_id],
+    ) {
         Some(later) => text(later),
         None => Box::default(),
     }
@@ -678,7 +667,7 @@ fn print_kept_rows(rows: &[Row]) {
     }
 }
 
-/// Once after resolution, before the lockfile is cleaned: the patched packages a move was held back for, rendered for the install summary (`tree_printer` flushes `kept_patched_text` after the update rows); `print_plan` prints them itself when it runs first.
+/// Once after resolution, before the lockfile is cleaned: the patched packages a move was held back for, rendered for the install summary (`tree_printer` prints `kept_patched_text` after the update rows); `print_plan` prints them itself when it runs first.
 pub(crate) fn print_kept_patched(manager: &mut PackageManager) {
     if manager.kept_patched.is_empty() {
         return;

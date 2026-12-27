@@ -2,7 +2,7 @@ use bun_sema::bind::{CodeUnit, InitialState, ScopeId, ScopeKind, SymbolId};
 use bun_sema::check::aot::ClassRef;
 use bun_sema::hir::{ExprId, FnKind};
 use bun_sema::program::Sym;
-use bun_sema::util::SharedSort;
+use bun_sema::util::{SharedSort, find_by_key};
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
@@ -12,7 +12,7 @@ use super::{BindingSharing, Context, NormalizedUses};
 use crate::ir::{ClassSlot, VariableKey};
 use crate::lower::captures::{CapturedBinding, is_initialized_before};
 use crate::lower::class;
-use crate::lower::scope::analysis::{find_by_key, sort_unique};
+use crate::lower::scope::analysis::sort_unique;
 use crate::lower::scope::dead_zone::find_constant_initializer;
 use crate::lower::scope::{
     BindingForm, BindingRef, Initialization, ScopeSlot, WalkedFunctionId, order_by_number,

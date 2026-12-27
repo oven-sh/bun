@@ -19,7 +19,7 @@ use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
 #[cfg(windows)]
-use bun_exe_format::pe_unwind::PayloadRow;
+use bun_exe_format::pe_unwind::PayloadRows;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
@@ -147,24 +147,11 @@ pub fn apply_standalone_runtime_flags(
     b.resolver.opts.load_package_json = !graph.flags.contains(Flags::DISABLE_AUTOLOAD_PACKAGE_JSON);
 }
 
-// A runtime `suffix: &[u8]` parameter cannot be
-// const-concatenated. All callers pass either `""` or `"root/"`, so the runtime
-// variant special-cases those two literals (`unreachable!` guards anything new).
-pub fn target_base_public_path(
-    target: bun_core::Environment::OperatingSystem,
-    suffix: &'static [u8],
-) -> &'static [u8] {
+/// [`BASE_PUBLIC_PATH_WITH_DEFAULT_SUFFIX`] of `target`.
+pub fn target_base_public_path(target: bun_core::Environment::OperatingSystem) -> &'static [u8] {
     match target {
-        bun_core::Environment::OperatingSystem::Windows => match suffix {
-            b"" => b"B:/~BUN/",
-            b"root/" => b"B:/~BUN/root/",
-            _ => unreachable!("target_base_public_path: unsupported suffix literal"),
-        },
-        _ => match suffix {
-            b"" => b"/$bunfs/",
-            b"root/" => b"/$bunfs/root/",
-            _ => unreachable!("target_base_public_path: unsupported suffix literal"),
-        },
+        bun_core::Environment::OperatingSystem::Windows => b"B:/~BUN/root/",
+        _ => b"/$bunfs/root/",
     }
 }
 
@@ -1605,10 +1592,9 @@ impl StandaloneModuleGraph {
             let mut rest: &[u8] = key;
             while let Some(sep) = strings::last_index_of_char(rest, b'/') {
                 rest = &rest[..sep as usize];
-                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.contains_key(rest) {
+                if rest.len() < BASE_PUBLIC_PATH.len() || dirs.insert(rest, ()).is_some() {
                     break;
                 }
-                dirs.put(rest, ());
             }
         }
         if let Some(program) = &compiled_program {
@@ -2704,7 +2690,22 @@ pub(crate) fn inject(
         CompileTargetOs::Windows => {
             let code = find_code_range(payload);
             let bytes = payload.joined();
-            let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
+            let read = || {
+                let template = bun_sys::File::openat(Fd::cwd(), self_exe, bun_sys::O::RDONLY, 0)?;
+                // What goes behind the payload is at most a copy of the unwind table, a small part of the file.
+                const PARTS: usize = 8;
+                let size = template.get_end_pos()?;
+                let mut input_bytes = Vec::new();
+                input_bytes
+                    .try_reserve_exact(size + bytes.len() + size / PARTS)
+                    .map_err(|_| bun_sys::Error::oom())?;
+                template.read_to_end_with_array_list(
+                    &mut input_bytes,
+                    bun_sys::SizeHint::ProbablySmall,
+                )?;
+                bun_sys::Result::Ok(input_bytes)
+            };
+            let mut input_bytes = match read() {
                 Ok(b) => b,
                 Err(err) => {
                     bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
@@ -2720,7 +2721,7 @@ pub(crate) fn inject(
             if !additions.edit_template(&mut input_bytes) {
                 return None;
             }
-            let mut pe_file = match bun_pe::PEFile::init(&input_bytes) {
+            let mut pe_file = match bun_pe::PEFile::from_vec(input_bytes) {
                 Ok(f) => f,
                 Err(e) => {
                     bun_core::pretty_errorln!("Error initializing PE file: {}", e);
@@ -2738,7 +2739,6 @@ pub(crate) fn inject(
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }
-            drop(input_bytes);
 
             if let Err(err) = Syscall::set_file_offset(cloned_executable_fd, 0) {
                 bun_core::pretty_errorln!("Error seeking to start of temporary file: {}", err);
@@ -3221,15 +3221,15 @@ fn place_of_image(
 
 /// Resources that have grown move the sections behind them.
 #[cfg(windows)]
-fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
+fn write_unwind_rows(executable: &path::Path, rows: &PayloadRows) -> bool {
     let read = || {
         let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
-        bun_pe::PEFile::init(&bytes).ok()
+        bun_pe::PEFile::from_vec(bytes).ok()
     };
     let Some(mut file) = read() else {
         return false;
     };
-    match file.write_payload_row(row) {
+    match file.write_payload_rows(rows) {
         Ok(true) => {}
         unchanged => return unchanged.is_ok(),
     }
@@ -3394,8 +3394,8 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
-            let unwind_row = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
-                Ok(bytes) => PayloadRow::find(&bytes),
+            let unwind_rows = match bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes()) {
+                Ok(bytes) => PayloadRows::find(&bytes),
                 Err(err) => {
                     return Ok(CompileResult::fail_fmt(format_args!(
                         "failed to read {}: {}",
@@ -3418,7 +3418,7 @@ pub fn to_executable(
                     e
                 )));
             }
-            if unwind_row.is_some_and(|row| !write_unwind_row(&output_path, &row)) {
+            if unwind_rows.is_some_and(|rows| !write_unwind_rows(&output_path, &rows)) {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "Failed to update the unwind information of {}",
                     bstr::BStr::new(output_path.as_bytes())

@@ -25,11 +25,12 @@ const MAX_NESTED_CONSTANTS: usize = 32;
 fn is_about_target(predicate: &str) -> bool {
     let unquoted = predicate.split('"').step_by(2);
     let mut words = unquoted.flat_map(|it| it.split(|c: char| !c.is_alphanumeric() && c != '_'));
-    !predicate.contains('$')
-        && words.all(|it| {
-            ["", "all", "any", "not", "unix", "windows", "true", "false"].contains(&it)
-                || it.starts_with("target_") && it != "target_feature"
-        })
+    !predicate.contains('$') && words.all(|it| it.is_empty() || is_word_about_target(it))
+}
+
+pub(super) fn is_word_about_target(word: &str) -> bool {
+    ["all", "any", "not", "unix", "windows", "true", "false"].contains(&word)
+        || word.starts_with("target_") && word != "target_feature"
 }
 
 /// The constants of a body.

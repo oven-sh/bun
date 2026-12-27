@@ -143,6 +143,10 @@ impl ReadSource {
         self.0.update_ref(value);
     }
 
+    pub(crate) fn stat(&self) -> Option<sys::Stat> {
+        self.0.disk_file()?.stat()
+    }
+
     /// Requests one event of at most `max_len` bytes.
     pub(crate) fn read(&self, max_len: usize) {
         match &self.0 {
@@ -267,8 +271,8 @@ impl WriteSource {
         self.0.disk_file().is_some()
     }
 
-    /// `None` unless it is a disk file.
-    pub(crate) fn write_disk(&self, bytes: &[u8]) -> Option<sys::Result<()>> {
+    /// `None` unless it is a disk file. `bytes` is left with what did not reach it.
+    pub(crate) fn write_disk(&self, bytes: &mut &[u8]) -> Option<sys::Result<()>> {
         Some(self.0.disk_file()?.write_sync(bytes))
     }
 

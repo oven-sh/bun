@@ -7,7 +7,7 @@ use super::stores::find_outermost_cast;
 use super::type_only_code::TypeOnlyCode;
 use super::{Binding, BindingKind, CodeUnit, EvalScope, RuntimeScopes};
 use crate::atom::{Atom, Intern, known};
-use crate::bind::{BoundBuilder, Parent, ScopeId, ScopeKind, SymbolId};
+use crate::bind::{BoundBuilder, Parent, ScopeId, ScopeKind, SymbolId, UNREACHABLE};
 use crate::hir::*;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_core::strings::contains;
@@ -52,6 +52,7 @@ pub(super) fn find_direct_evals(
         }
         if let Some(call) = find_call_of_name(hir, bound, ident)
             && !matches!(hir[call].kind, ExprKind::Call(site) if hir.is_settled_eval(site))
+            && !is_never_reached(hir, bound, ident, call)
         {
             direct_evals.push(DirectEval {
                 call,
@@ -61,6 +62,12 @@ pub(super) fn find_direct_evals(
         }
     }
     direct_evals
+}
+
+/// Whether control never comes to the eval: `return value; eval(value);`.
+fn is_never_reached(hir: &File<'_>, bound: &BoundBuilder, name: ExprId, call: ExprId) -> bool {
+    bound.flow_of_expr(name) == UNREACHABLE
+        && matches!(hir[call].kind, ExprKind::Call(site) if hir.known_evaluations_of(site).is_empty())
 }
 
 pub(super) fn find_call_of_name(
@@ -326,9 +333,12 @@ impl ReferencePass<'_, '_> {
         }
         let first_appended = appended.partition_point(|entry| entry.0 < at);
         for &(_, symbol) in appended[first_appended..].iter().take_while(|e| e.0 == at) {
-            if is_appended_visible(from) && seen.insert(bound.symbols[symbol.idx()].name) {
+            let name = bound.symbols[symbol.idx()].name;
+            if is_appended_visible(from) && seen.insert(name) {
                 let own = bound.own_binding_of_decorated_class(symbol);
-                self.list_eval_binding(Binding::Symbol(own.unwrap_or(symbol)));
+                let symbol = own.unwrap_or(symbol);
+                let binding = self.lookup.appended_binding(scope.kind, from, name, symbol);
+                self.list_eval_binding(binding);
             }
         }
     }
@@ -354,7 +364,9 @@ impl ReferencePass<'_, '_> {
                 }
                 let first_appended = appended.partition_point(|entry| entry.0 < at);
                 for &(_, symbol) in appended[first_appended..].iter().take_while(|e| e.0 == at) {
-                    self.list_eval_binding(Binding::Symbol(symbol));
+                    let (from, name) = (ScopeKind::Block, bound.symbols[symbol.idx()].name);
+                    let binding = self.lookup.appended_binding(scope.kind, from, name, symbol);
+                    self.list_eval_binding(binding);
                 }
                 self.has_direct_eval.push(constructor);
             }

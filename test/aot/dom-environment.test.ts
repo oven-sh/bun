@@ -47,7 +47,9 @@ async function report(directory: string, flags: string[]) {
   const { stdout, stderr, exitCode } = await run([bunExe(), "test", ...flags, "."], directory, env);
   const all = (stdout + "\n" + stderr).split("\n").map(line => line.replaceAll(directory, "<project>"));
   return {
-    printed: all.filter(line => /^(\| |error: |warn: Cannot set up|note: to install)/.test(line)).sort(),
+    printed: all
+      .filter(line => /^(\| |error: |warn: Cannot set up|note: to install|\d+ writes? to read-only)/.test(line))
+      .sort(),
     counts: stderr.match(/^ *\d+ (pass|fail)$/gm)?.map(line => line.trim()),
     exitCode,
   };
@@ -217,7 +219,7 @@ test("the build knows every name that the runner defines for a window", () => {
   const source = join(import.meta.dir, "../../src");
   const runner = readFileSync(join(source, "js/internal/test/environment.ts"), "utf8");
   const quoted = (text: string) => [...text.matchAll(/"([^"]+)"/g)].map(match => match[1]);
-  const lists = [...runner.matchAll(/(?:const (?:SELF_)?KEYS = |windowProperties\(win, )\[([^\]]*)\]/g)];
+  const lists = [...runner.matchAll(/(?:const (?:SELF_|HAPPY_DOM_)?KEYS = |windowProperties\(win, )\[([^\]]*)\]/g)];
   const defined = [
     ...lists.flatMap(match => quoted(match[1])),
     ...[...runner.matchAll(/addProperty\(globals, "([^"]+)"/g)].map(match => match[1]),

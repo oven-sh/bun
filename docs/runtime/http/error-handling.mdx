@@ -3,25 +3,33 @@ title: Error Handling
 description: Learn how to handle errors in Bun's development server
 ---
 
-`Bun.serve()` runs in development mode by default. It is turned off when `NODE_ENV=production` is set or when you pass `development: false`.
+`Bun.serve()` runs in production mode unless you opt into development with `development: true`, `--hot` or `--watch`.
 
 ```ts title="server.ts" icon="/icons/typescript.svg"
 Bun.serve({
-  development: false, // [!code ++]
+  development: true, // [!code ++]
   fetch(req) {
     throw new Error("woops!");
   },
 });
 ```
 
-In development mode, when a request handler throws and no `error` handler returns a response, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
+Without that option, the command decides.
+
+```bash terminal icon="terminal"
+bun server.ts                           # production
+bun --hot server.ts                     # development, also with --watch
+NODE_ENV=production bun --hot server.ts # production
+NODE_ENV=development bun server.ts      # production
+```
+
+The mode decides what happens when a request handler throws and you have no `error` handler. In production mode, Bun logs the error and responds with a plain `500`. In development mode, Bun responds with a built-in error page that includes the error message, stack trace, source code around each frame, and file paths. This is meant for debugging locally.
 
 <Frame>![Bun's built-in 500 page](/images/exception_page.png)</Frame>
 
 <Warning>
-  The development error page sends source code and file paths to whoever made the request. Set `NODE_ENV=production` (or
-  `development: false`) when deploying so uncaught errors return a plain `500` instead. The `--production` flag does not
-  turn it off: `bun build` and `bun install` have that flag, and `bun run` ignores it.
+  The development error page sends source code and file paths to whoever made the request. Don't deploy with
+  `development: true`, `--hot` or `--watch`.
 </Warning>
 
 ### `error` callback
@@ -37,7 +45,7 @@ Bun.serve({
   },
   error(error) {
     console.error(error);
-    if (process.env.NODE_ENV === "production") {
+    if (process.env.NODE_ENV === "production" || !this.development) {
       return new Response("Internal Server Error", { status: 500 });
     }
     return new Response(`<pre>${Bun.escapeHTML(`${error}\n${error.stack}`)}</pre>`, {

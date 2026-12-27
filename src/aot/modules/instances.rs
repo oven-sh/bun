@@ -11,6 +11,7 @@ use super::{ExportBinding, ImportBinding, ModuleKind, ModuleRef, RequestForm};
 use crate::builtins::RuntimeModule;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
+use std::collections::hash_map::Entry;
 
 pub struct InstanceLayout {
     exports: Vec<SymbolId>,
@@ -170,8 +171,8 @@ impl ModuleGraph {
                 file: next, rest, ..
             } = self.path_step(path);
             let is_direct = rest.is_none() && links.binary_search(&next).is_ok();
-            if !is_direct && !places_of_reexports.contains_key(&path) {
-                places_of_reexports.insert(path, reexports.len() as u32);
+            if !is_direct && let Entry::Vacant(entry) = places_of_reexports.entry(path) {
+                entry.insert(reexports.len() as u32);
                 reexports.push(path);
             }
         }

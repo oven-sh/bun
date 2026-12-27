@@ -289,7 +289,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
         // out so the refresh runtime is registered at index 0 in all builds.
         let idx = dev
             .graphs
-            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client)?;
+            .insert_stale::<{ Side::Client }>(&rfr.import_source, bake::Graph::Client);
         debug_assert!(idx == incremental_graph::FileIndex::<{ bake::Side::Client }>::init(0));
     }
 
@@ -316,7 +316,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 &fsr.entry_server,
                 bake::Graph::Server,
                 incremental_graph::RouteKind::Route,
-            )?;
+            );
 
             // Types with a missing root were skipped above, so this can differ from the index in the config.
             let type_index = router::TypeIndex::init(u8::try_from(types.len()).expect("int cast"));
@@ -337,14 +337,12 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 allow_layouts: fsr.allow_layouts,
                 client_pages: fsr.client_pages,
                 server_file: to_opaque_file_id::<{ bake::Side::Server }>(server_file),
-                client_file: if let Some(client) = &fsr.entry_client {
-                    Some(to_opaque_file_id::<{ bake::Side::Client }>(
+                client_file: fsr.entry_client.as_ref().map(|client| {
+                    to_opaque_file_id::<{ bake::Side::Client }>(
                         dev.graphs
-                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client)?,
-                    ))
-                } else {
-                    None
-                },
+                            .insert_stale::<{ Side::Client }>(client, bake::Graph::Client),
+                    )
+                }),
                 server_file_string: jsc::StrongOptional::empty(),
             });
 
@@ -433,16 +431,7 @@ impl Drop for DevServer {
         }
 
         // WebSockets should be deinitialized before other parts.
-        for &s in ::core::mem::take(&mut self.active_websocket_connections).keys() {
-            // SAFETY: a socket is live until it is closed. The borrow ends before that.
-            let socket = unsafe { &mut *s };
-            socket.release(self);
-            socket.dev = ::core::ptr::null_mut();
-            if let Some(websocket) = socket.underlying {
-                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
-                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
-            }
-        }
+        self.close_hmr_sockets();
 
         self.graph_safety_lock.lock();
 
@@ -558,9 +547,6 @@ impl DevServer {
             &mut self.server_transpiler.resolver,
             router::InsertionContext::wrap(&mut self.graphs),
         )?;
-
-        self.graphs.server.ensure_stale_bit_capacity(true)?;
-        self.graphs.client.ensure_stale_bit_capacity(true)?;
         Ok(())
     }
 

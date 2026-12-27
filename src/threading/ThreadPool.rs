@@ -224,6 +224,8 @@ pub struct ThreadPool {
     run_queue: node::Queue,
     threads: AtomicPtr<Thread>,
     stats: PoolStats,
+    #[cfg(any(test, feature = "test_support"))]
+    before_wait: fn(),
 }
 
 /// Configuration options for the thread pool.
@@ -265,7 +267,16 @@ impl ThreadPool {
                 last_dump_ns: AtomicU64::new(if stats_enabled() { now_ns() } else { 0 }),
                 ..PoolStats::default()
             },
+            #[cfg(any(test, feature = "test_support"))]
+            before_wait: || {},
         }
+    }
+
+    /// The same pool, whose threads call `pause` when they have found no task and don't count as idle yet.
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn with_pause_before_wait(mut self, pause: fn()) -> ThreadPool {
+        self.before_wait = pause;
+        self
     }
 
     /// The same pool, whose threads are called `name` and a number. Before any is started.
@@ -371,10 +382,9 @@ impl ThreadPool {
     /// when it is next idle, and wakes them. Does not wait for any of them.
     pub fn push_idle_task_to_each_thread(&self, mut new_task: impl FnMut() -> Batch) {
         let mut next = self.threads.load(Ordering::Acquire);
-        while let Some(thread) = NonNull::new(next) {
-            // A registered worker stays in the list, and alive, until the pool shuts down:
-            // `Thread::pop` walks the same links.
-            let thread = bun_ptr::BackRef::from(thread);
+        // SAFETY: a registered worker stays in the list, and alive, until the pool shuts down:
+        // `Thread::pop` walks the same links.
+        while let Some(thread) = unsafe { next.as_ref() } {
             thread.push_idle_task(new_task());
             next = thread.next.get();
         }
@@ -702,31 +712,14 @@ impl ThreadPool {
             return;
         };
 
-        let current: *mut Thread = 'blk: {
-            if !try_current {
-                break 'blk ptr::null_mut();
-            }
-            let Some(current) = NonNull::new(Thread::current()) else {
-                break 'blk ptr::null_mut();
-            };
+        if try_current
+            // SAFETY: the pointer is null or this worker's `Thread`, a local of `Thread::run` further up the stack.
+            && let Some(current) = unsafe { Thread::current().as_ref() }
             // Make sure thread is part of this thread pool, not a different one.
-            // `current` is the calling worker's own stack-local `Thread` (set in
-            // `ThreadRegistration::new`); BackRef invariant — pointee outlives
-            // this read — holds for the `thread_pool` field load.
-            if bun_ptr::BackRef::from(current).thread_pool.as_const_ptr()
-                == std::ptr::from_ref::<ThreadPool>(self)
-            {
-                current.as_ptr()
-            } else {
-                ptr::null_mut()
-            }
-        };
-        if !current.is_null() {
-            // SAFETY: current is the calling thread's own Thread; exclusive access.
-            unsafe {
-                if (*current).run_buffer.push(&mut list).is_err() {
-                    (*current).run_queue.push(&list);
-                }
+            && ptr::eq(current.thread_pool.as_const_ptr(), self)
+        {
+            if current.run_buffer.push(&mut list).is_err() {
+                current.run_queue.push(&list);
             }
         } else {
             self.run_queue.push(&list);
@@ -1073,7 +1066,10 @@ impl ThreadPool {
     }
 
     #[inline(never)]
-    fn wait(&self, is_waking: bool) -> Result<Woken, WaitError> {
+    fn wait(&self, worker: &Thread, is_waking: bool) -> Result<Woken, WaitError> {
+        #[cfg(any(test, feature = "test_support"))]
+        (self.before_wait)();
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum Waiter {
             Waking,
@@ -1157,16 +1153,12 @@ impl ThreadPool {
                     self.stats.sleeps.fetch_add(1, Ordering::Relaxed);
                 }
 
-                // `current` is the calling worker's own stack-local `Thread`;
-                // BackRef invariant (pointee outlives holder) holds for the
-                // `&self` `drain_idle_events` calls in `Event::wait`.
-                let current = NonNull::new(Thread::current()).map(bun_ptr::BackRef::from);
                 // A thread that was woken for a notification may have answered a summons instead, and the other way round.
                 let is_wanted = || {
                     let sync = self.sync.load(Ordering::Relaxed);
                     sync.summoned() > 0 || sync.notified()
                 };
-                self.idle_event.wait(current.as_deref(), &is_wanted);
+                self.idle_event.wait(Some(worker), &is_wanted);
                 sync = self.sync.load(Ordering::Relaxed);
             }
         }
@@ -1236,13 +1228,10 @@ impl ThreadPool {
         // After receiving the shutdown signal, shutdown the next thread in the pool.
         // We have to do that without touching the thread pool itself since its memory is invalidated by now.
         // So just follow our .next link.
-        let Some(next_thread) = NonNull::new(thread.next.get()) else {
-            return;
-        };
-        // `next_thread` is a registered worker still blocked in
-        // `join_event.wait()`; the BackRef invariant (pointee outlives holder)
-        // holds for the duration of this `notify()` call.
-        bun_ptr::BackRef::from(next_thread).join_event.notify();
+        // SAFETY: a registered worker does not return from its `join_event.wait()` before this `notify()`.
+        if let Some(next_thread) = unsafe { thread.next.get().as_ref() } {
+            next_thread.join_event.notify();
+        }
     }
 
     /// For a pool that had threads at `shutdown()`.
@@ -1257,13 +1246,11 @@ impl ThreadPool {
 
         // If there are threads, start off the chain sending it the shutdown signal.
         // The thread receives the shutdown signal and sends it to the next thread, and the next..
-        let Some(thread) = NonNull::new(self.threads.load(Ordering::Acquire)) else {
-            return;
-        };
-        // `thread` is a registered worker blocked in `join_event.wait()`;
-        // BackRef invariant (pointee outlives holder) holds for this
-        // `notify()` call.
-        bun_ptr::BackRef::from(thread).join_event.notify();
+        // SAFETY: a registered worker does not return from its `join_event.wait()` before this `notify()`.
+        // Acquire pairs with the Release CAS in `ThreadRegistration::new`.
+        if let Some(thread) = unsafe { self.threads.load(Ordering::Acquire).as_ref() } {
+            thread.join_event.notify();
+        }
     }
 }
 
@@ -1444,14 +1431,16 @@ impl Thread {
         loop {
             let wait_start = if stats { now_ns() } else { 0 };
             let mut own = first_task.take();
+            let mut took_notification = own.is_none();
             let woken = match own {
                 Some(_) => Ok(Woken::Notified { is_waking: false }),
-                None => pool.wait(is_waking),
+                None => pool.wait(&self_, is_waking),
             };
             is_waking = match woken {
                 Ok(Woken::Notified { is_waking }) => is_waking,
                 Ok(Woken::Summoned) => {
                     own = pool.run_queue.pop_one();
+                    took_notification = false;
                     false
                 }
                 Err(_) => {
@@ -1478,10 +1467,12 @@ impl Thread {
                 pushed: false,
             };
             while let Some(result) = own.take().map(not_stolen).or_else(|| self_.pop(pool)) {
-                if result.pushed || is_waking {
+                // The notification may have been for several tasks, and this thread takes only one of them.
+                if result.pushed || is_waking || (took_notification && pool.has_waiting_task()) {
                     pool.notify(is_waking);
                 }
                 is_waking = false;
+                took_notification = false;
 
                 let task = Task::from_node(result.node.as_ptr());
                 let task_start = if stats { now_ns() } else { 0 };

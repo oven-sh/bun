@@ -537,7 +537,6 @@ fn check_and_lint_in(
         progress: None,
         order: 1,
         plan_options: bun_sema_driver::PlanOptions {
-            after_file_only_for_checked_files: true,
             // Like an editor, which is how typescript-eslint's `projectService` works.
             checks_only_requested_paths: true,
             reads_sources_of_references: true,

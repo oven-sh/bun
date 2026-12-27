@@ -1,7 +1,7 @@
 //! One compilation's facts, as the driver collects and writes them.
 
 use crate::codec::{Codec, Writer};
-use crate::ir::{Adt, Body, DefInfo, Func, Generics, Header, Impl, LevelAt, Sym, TyInfo};
+use crate::ir::{Adt, Body, DefInfo, Func, Generics, Header, Impl, LevelAt, Sym, Syntax, TyInfo};
 
 /// Entry 0 of `syms` is the empty string, and entry 0 of `expns` the empty list. A type comes
 /// after the types that it is made of.
@@ -17,11 +17,12 @@ pub struct Unit {
     pub funcs: Vec<Func>,
     pub generics: Vec<Generics>,
     pub levels: Vec<LevelAt>,
+    pub syntax: Vec<Syntax>,
     bodies: Vec<u8>,
 }
 
 /// The last byte is the version of the format. The length of the facts follows.
-const MAGIC: &[u8; 8] = b"mordant\x04";
+const MAGIC: &[u8; 8] = b"mordant\x07";
 
 /// Where the facts of a file start, if it is whole and of this format.
 pub(crate) fn facts_start(bytes: &[u8]) -> Option<usize> {
@@ -52,6 +53,7 @@ impl Unit {
         table(&mut out, &self.funcs);
         table(&mut out, &self.generics);
         table(&mut out, &self.levels);
+        table(&mut out, &self.syntax);
         out.extend(self.bodies);
         let len = (out.len() as u64).to_le_bytes();
         out.splice(..0, MAGIC.iter().copied().chain(len));

@@ -21,7 +21,11 @@ use crate::shell::io::{InKind, OutKind};
 use crate::shell::io_reader::IOReader;
 use crate::shell::io_writer::{self, IOWriter};
 use crate::shell::states::cmd::{Cmd, CmdState, Exec, JsRedirect};
+use crate::shell::stdin_pipe::StdinPipe;
 use crate::shell::yield_::Yield;
+use crate::webcore::blob::store::Data;
+use crate::webcore::file_reader::Lazy;
+use crate::webcore::node_types::PathOrFileDescriptor;
 
 pub(crate) type Arg = Vec<u8>;
 /// Arguments not yet processed.
@@ -450,12 +454,12 @@ impl Builtin {
         None
     }
 
-    /// JS object redirect (`> ${arraybuf}` / `> ${blob}`).
+    /// JS object redirect (`> ${arraybuf}` / `> ${blob}`). `Some` if the command failed.
     pub(crate) fn init_js_redirect(
         interp: &ShellInterpreter,
         cmd: NodeId,
         (redirect, jsbuf): JsRedirect,
-    ) -> crate::jsc::JsResult<()> {
+    ) -> crate::jsc::JsResult<Option<Yield>> {
         let (global, jsval) = interp.global_and_jsobj(jsbuf.idx)?;
         let set_stdin = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdin = it);
         let set_stdout = |it| interp.with_mut(|interp| Self::of_mut(interp, cmd).stdout = it);
@@ -485,6 +489,57 @@ impl Builtin {
                 return Err(global.throw(format_args!(
                     "Cannot redirect stdout/stderr to an immutable blob. Expected a file"
                 )));
+            }
+            if redirect.stdin() {
+                body.to_blob_if_possible();
+            }
+            let store = match body {
+                crate::webcore::body::Value::Blob(blob) => blob.store().cloned(),
+                _ => None,
+            };
+            let piped = match redirect.stdin() {
+                true => StdinPipe::open(interp, global, body, true),
+                false => Ok(None),
+            };
+            let piped = match piped {
+                Ok(piped) => piped,
+                Err(thrown) => {
+                    let Some(Data::File(file)) = store.as_ref().map(|store| &store.data) else {
+                        return Err(thrown);
+                    };
+                    let (PathOrFileDescriptor::Path(path), Err(err)) =
+                        (&file.pathlike, Lazy::open_file_blob(file))
+                    else {
+                        return Err(thrown);
+                    };
+                    if !matches!(thrown, crate::jsc::JsError::Thrown)
+                        || !global.clear_exception_except_termination()
+                    {
+                        return Err(thrown);
+                    }
+                    // As for `< path`.
+                    return Ok(Some(interp.with_mut(|interp| {
+                        let message = err.to_shell_system_error().message;
+                        let (message, path) = (message.byte_slice(), path.slice());
+                        Self::cmd_write_failing_error(
+                            interp,
+                            cmd,
+                            format_args!(
+                                "bun: {}: {}",
+                                bstr::BStr::new(message),
+                                bstr::BStr::new(path)
+                            ),
+                        )
+                    })));
+                }
+            };
+            if let Some((pipe, stdin)) = piped {
+                interp.with_mut(|interp| {
+                    let reader = interp.init_exclusive_reader(stdin);
+                    Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(reader);
+                    interp.as_cmd_mut(cmd).stdin_pipe = Some(pipe);
+                });
+                return Ok(None);
             }
             let blob = body.use_();
             if redirect.stdin() {
@@ -516,7 +571,7 @@ impl Builtin {
             )));
         }
 
-        Ok(())
+        Ok(None)
     }
 
     /// Sets the owning Cmd's state to

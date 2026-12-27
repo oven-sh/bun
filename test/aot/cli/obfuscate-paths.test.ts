@@ -537,6 +537,23 @@ console.log(quiet(1), loaded.default);
       "seenFolder/seenSubject.ts": 'export const value = "subject";\n',
     },
   },
+  "import-of-a-name-that-may-be-absent": {
+    held: ["seenFolder", "seenSubject"],
+    files: {
+      "main.ts": `import { made } from "./quietFolder/quietBystander.mjs";
+console.log(made(1));
+`,
+      "quietFolder/quietBystander.mjs": `import { make } from "../seenFolder/seenSubject.cjs";
+export const made = n => make(n);
+`,
+      "seenFolder/seenSubject.cjs": `module.exports = require(process.argv[99] ? "./first.cjs" : "./second.cjs");
+`,
+      "seenFolder/first.cjs": `exports.make = n => n + 1;
+`,
+      "seenFolder/second.cjs": `exports["ma" + "ke"] = n => n + 2;
+`,
+    },
+  },
   "worker-by-a-constant-path": {
     held: ["seenFolder", "seenSubject"],
     files: {

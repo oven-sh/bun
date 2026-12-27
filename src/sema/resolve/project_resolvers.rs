@@ -43,6 +43,7 @@ impl<'h> ProjectResolvers<'h> {
             redirected: Vec::new(),
             redirect: first_redirect + places.len() as u32,
             code: None,
+            content_mappers: program.content_mappers.clone(),
         });
         places.insert(key, at);
         self.0.values.get(at)

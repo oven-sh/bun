@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { bunEnv, bunExe } from "harness";
 
 describe("DOMException in Node.js environment", () => {
   it("exists globally", () => {
@@ -71,4 +72,41 @@ describe("DOMException in Node.js environment", () => {
     const abortError = new DOMException("Aborted", "AbortError");
     expect(abortError.code).toBe(20); // ABORT_ERR
   });
+
+  it.concurrent.each([6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])(
+    "has its async callers in its stack with a collection every %d slow allocations",
+    async period => {
+      const source = `
+        const run = () => (0, eval)(\`(async () => {
+          async function a() { await 1; structuredClone(() => {}); }
+          async function b() { await a(); }
+          async function c() { await b(); }
+          await c();
+        })()\`);
+        const callers = new Set();
+        for (let i = 0; i < 20; i++) await run().catch(error => callers.add(error.name + ": " + error.stack.match(/async \\w+/g)));
+        console.log([...callers].join("; "));
+      `;
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "-e", source],
+        env: {
+          ...bunEnv,
+          BUN_JSC_forceCodeBlockToJettisonDueToOldAge: "1",
+          BUN_JSC_scribbleFreeCells: "1",
+          BUN_JSC_slowPathAllocsBetweenGCs: String(period),
+          BUN_JSC_sweepSynchronously: "1",
+          BUN_JSC_useZombieMode: "1",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr, signalCode: proc.signalCode }).toEqual({
+        stdout: "DataCloneError: async b,async c\n",
+        stderr: "",
+        signalCode: null,
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
 });

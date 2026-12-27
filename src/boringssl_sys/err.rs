@@ -59,7 +59,8 @@ pub fn reason_error_string(packed_error: u32) -> Vec<u8> {
     reason.to_cstr().to_bytes().to_vec()
 }
 
-fn clear_error_if_any() {
+#[inline]
+pub fn clear_error_if_any() {
     // `ERR_clear_error` visits every slot.
     if ERR_peek_error() != 0 {
         ERR_clear_error();

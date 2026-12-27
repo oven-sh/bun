@@ -129,13 +129,6 @@ pub(crate) fn lookup_ignore_case(bytes: &[u8]) -> Option<Algorithm> {
     ALGORITHM_MAP.get_ascii_case_insensitive(bytes).copied()
 }
 
-/// Empties this thread's list of BoringSSL errors. The peek is 0 only if it is empty already, which saves a walk over its 16 slots.
-pub(crate) fn clear_errors() {
-    if boringssl::ERR_peek_last_error() != 0 {
-        boringssl::ERR_clear_error();
-    }
-}
-
 impl EVP {
     pub(crate) fn algorithm(&self) -> Algorithm {
         self.algorithm
@@ -150,7 +143,7 @@ impl EVP {
     }
 
     pub(crate) fn reset(&mut self) {
-        clear_errors();
+        boringssl::clear_error_if_any();
         // SAFETY: self.ctx was initialized in init() and remains valid for the lifetime of
         // EVP; self.md is a static singleton. BoringSSL never reads the `ENGINE`.
         unsafe {
@@ -159,7 +152,7 @@ impl EVP {
     }
 
     pub(crate) fn hash(&mut self, input: &[u8], output: &mut Digest) -> Option<u32> {
-        clear_errors();
+        boringssl::clear_error_if_any();
         let mut outsize: c_uint = 0;
         // SAFETY: `input` is valid for its length, and every digest fits in a `Digest`.
         // BoringSSL never reads the `ENGINE`.
@@ -181,7 +174,7 @@ impl EVP {
     }
 
     pub(crate) fn r#final<'a>(&mut self, output: &'a mut [u8]) -> &'a mut [u8] {
-        clear_errors();
+        boringssl::clear_error_if_any();
         let output = &mut output[..self.size() as usize];
         // SAFETY: self.ctx is initialized with self.md, so this writes `size()` bytes.
         if unsafe {
@@ -201,7 +194,7 @@ impl EVP {
     }
 
     pub(crate) fn update(&mut self, input: &[u8]) {
-        clear_errors();
+        boringssl::clear_error_if_any();
         // SAFETY: self.ctx is initialized; input.as_ptr() is valid for input.len() bytes.
         unsafe {
             let _ =
@@ -214,7 +207,7 @@ impl EVP {
     }
 
     pub(crate) fn copy(&self) -> Result<EVP, AllocError> {
-        clear_errors();
+        boringssl::clear_error_if_any();
         let mut new = EVP::init(self.algorithm, self.md);
         // SAFETY: FFI into BoringSSL; both new.ctx and self.ctx are initialized EVP_MD_CTX
         // values (new.ctx via EVP::init above, self.ctx via the invariant on EVP).

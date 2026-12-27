@@ -1154,7 +1154,7 @@ impl<'a> JsLocal<'a, JSString> {
     ) -> Result<'a, T> {
         const MAX_CHARACTERS: usize = 64;
         let copy;
-        let characters = match self.flat_latin1() {
+        let characters = match self.resolved_latin1(heap)? {
             Some(latin1) => latin1.characters(),
             None => {
                 copy = self.utf8_prefix(heap, MAX_CHARACTERS)?;

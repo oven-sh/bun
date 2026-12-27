@@ -4,7 +4,7 @@ use bun_alloc::AllocError;
 use bun_base64::Alphabet;
 use bun_core::strings::{self, CodeUnits};
 use bun_core::{EncodedSlice, SensitiveBytes};
-use bun_simdutf_sys::simdutf::base64;
+use bun_simdutf_sys::simdutf::base64::{self, DecodeError};
 
 /// Node decodes the low byte of each UTF-16 code unit.
 fn with_narrowed_bytes<T>(
@@ -45,10 +45,12 @@ pub(crate) fn decode_forgiving(
         let text = strings::trim_right(text, b"= \t\n\x0c\r");
         let len = bun_base64::decode_lenient_len(text.len());
         let mut bytes = SensitiveBytes::try_with_capacity(len)?;
-        let is_decoded = [Alphabet::UrlSafe, Alphabet::Standard]
-            .into_iter()
-            .map(|alphabet| bytes.append_with(len, |out| base64::decode(text, out, alphabet)))
-            .any(|result| result.is_ok());
-        Ok(is_decoded.then_some(bytes))
+        let mut decode =
+            |alphabet| bytes.append_with(len, |out| base64::decode(text, out, alphabet));
+        let result = match decode(Alphabet::UrlSafe) {
+            Err(DecodeError::Invalid) => decode(Alphabet::Standard),
+            result => result,
+        };
+        Ok(result.is_ok().then_some(bytes))
     })
 }

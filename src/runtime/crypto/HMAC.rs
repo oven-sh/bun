@@ -25,7 +25,7 @@ impl HMAC {
 
     pub(crate) fn init(algorithm: evp::Algorithm, key: &[u8]) -> Option<ApartBox<HMAC>> {
         // The caller reads the error queue to learn why this failed.
-        evp::clear_errors();
+        boringssl::clear_error_if_any();
         let md = algorithm.md()?;
         let mut hmac = HMAC::empty(algorithm);
         // SAFETY: ctx is initialized; key.ptr/len are a valid readable region; md is non-null.
@@ -56,7 +56,7 @@ impl HMAC {
     }
 
     pub(crate) fn copy(&self) -> crate::Result<ApartBox<HMAC>> {
-        evp::clear_errors();
+        boringssl::clear_error_if_any();
         let mut hmac = HMAC::empty(self.algorithm);
         // SAFETY: both are initialized HMAC_CTX values.
         if unsafe { boringssl::HMAC_CTX_copy(&raw mut hmac.ctx, &raw const self.ctx) } != 1 {

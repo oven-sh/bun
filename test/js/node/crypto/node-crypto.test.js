@@ -2402,6 +2402,16 @@ describe("an input encoding", () => {
       );
     });
   });
+  it.each(Object.keys(representations))("is known by a name %s, and so is an algorithm", representation => {
+    const name = representations[representation];
+    const sha1 = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    expect(crypto.createHash(name("sha1")).update("YWJj", name("base64")).digest(name("hex"))).toBe(sha1);
+    expect(crypto.hash(name("sha1"), "abc", name("hex"))).toBe(sha1);
+    expect(crypto.getCipherInfo(name("aes-128-cbc")).name).toBe("aes-128-cbc");
+    for (const unknown of ["sha", "sha1\u00e9", "sha1\u4f60", "sha1".padEnd(80, "x")]) {
+      expect(() => crypto.createHash(name(unknown))).toThrow("Digest method not supported");
+    }
+  });
 });
 
 describe("crypto.diffieHellman()", () => {

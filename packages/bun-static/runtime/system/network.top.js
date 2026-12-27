@@ -26,6 +26,8 @@ function $lazyMembers(exports, keys, valueOf) {
 function $isClusterWorker() {
   return !!($sys.startupVariable("NODE_UNIQUE_ID") || process.env.NODE_UNIQUE_ID);
 }
+/** transports.js sets this once the engine's TLS runs over a socket of the library. */
+var $noteEndOfSocket;
 /** They take their proxies when their modules are imported, and the program may remove the variables before it uses those. */
 function $makeGlobalAgents() {
   for (const id of "http https".split(" ")) {

@@ -63,6 +63,42 @@ function discardInputAtClose(transport) {
   });
 }
 
+/** The program has ended the socket below. From when `isBehindEnd` holds, writes fail as they would on its descriptor. */
+function failLateWrites(transport, isBehindEnd) {
+  const link = links.get(transport);
+  if (link.failsLateWrites) return;
+  link.failsLateWrites = true;
+  const { secure } = link;
+  const { _writeGeneric } = secure;
+  replace(secure, "_writeGeneric", (writev, chunk, encoding, callback) => {
+    const fails = secure.writableLength && !secure.destroyed && isBehindEnd();
+    if (!fails) return _writeGeneric.call(secure, writev, chunk, encoding, callback);
+    // After destroySoon(), a descriptor would be closed by now, which is no uncaught error.
+    if (transport.listenerCount("finish", transport.destroy)) secure.once("error", () => {});
+    const error = Object.assign(new Error("write EPIPE"), { errno: -32, code: "EPIPE", syscall: "write" });
+    // A response of HTTP would emit "finish" if its last write failed before the close.
+    secure.once("close", () => callback(error)).destroy(error);
+  });
+}
+
+/** It has ended the socket whose descriptor the carrier has. What was written so far is sent before `shutDown` is called. */
+function endCarried(carrier, shutDown) {
+  const { secure } = links.get(carrier);
+  if (!secure.writable || carriesHttp2(secure)) return void secure.end();
+  const { bytesWritten } = secure;
+  failLateWrites(carrier, () => secure._handle?.bytesWritten >= bytesWritten);
+  if (!secure.writableLength) return shutDown();
+  secure.write("", error => error || setImmediate(() => secure.writable && shutDown()));
+  while (secure.writableCorked) secure.uncork();
+}
+
+/** For each call of a socket's `end`. TLS passes null for its own, and a socket that is not half-open ends itself behind its peer. */
+function noteEnd(socket, data) {
+  const link = links.get(socket);
+  if (!link || data === null || (socket.readableEnded && !socket.allowHalfOpen)) return;
+  if (link.secure.writable || link.secure.writableLength) failLateWrites(socket, () => true);
+}
+
 /**
  * What is held back may have to follow the peer's end, so only TLS hears of that, and the program's own end comes after it.
  * Returns what to call when there is room again.
@@ -153,11 +189,19 @@ let hasLinked = false;
 function link(secure, transport, Socket) {
   if (!hasLinked) {
     hasLinked = true;
+    $noteEndOfSocket = noteEnd;
     Reflect.defineProperty(Socket.prototype, "::bunStaticWrite::", method(writeRecords));
     Reflect.defineProperty(Socket.prototype, "::bunStaticWaitForRoom::", method(waitForRoom));
     $prelude.showToEngine(Socket.prototype, Symbol.for("::bunStaticTellAddress::"), tellAddress);
   }
-  links.set(transport, { secure, isHttp2: false, hasWaited: false, isWaiting: false, afterRoom: undefined });
+  links.set(transport, {
+    secure,
+    isHttp2: false,
+    hasWaited: false,
+    isWaiting: false,
+    failsLateWrites: false,
+    afterRoom: undefined,
+  });
 }
 
-module.exports = { link };
+module.exports = { endCarried, link };

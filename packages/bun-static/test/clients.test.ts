@@ -769,6 +769,68 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)(
+    "the engine's TLS fails the writes behind the end of the socket below, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const [server, block] = [other.createServer(keys), Buffer.alloc(100_000)];
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        const [[below], [secure]] = await Promise.all([once(front, "connection"), once(server, "secureConnection")]);
+        let [confirmed, read, hasFailed] = [0, 0, false];
+        function flood() {
+          while (secure.write(block, error => error || (confirmed += block.length)));
+        }
+        secure.on("drain", flood).on("error", () => (hasFailed = true)).resume();
+        flood();
+        below.end();
+        client.on("data", bytes => (read += bytes.length)).on("error", () => {});
+        await Promise.all([secure, client].map(socket => new Promise(done => socket.once("close", done))));
+        console.log(hasFailed, confirmed <= read);
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:tls").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("true true\n".repeat(2));
+    },
+  );
+
+  test.each(TWO_TIERS)(
+    "a response over the engine's TLS does not finish behind the end of the socket below, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = other.createServer(keys);
+      for (const allowHalfOpen of [false, true]) {
+        const front = net.createServer({ allowHalfOpen }, socket => server.emit("connection", socket));
+        await once(front.listen(0, "127.0.0.1"), "listening");
+        const client = tls.connect({ host: "127.0.0.1", port: front.address().port, ca: keys.cert });
+        client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+        const [[below], [, response]] = await Promise.all([once(front, "connection"), once(server, "request")]);
+        response.on("drain", () => response.end("last")).on("finish", () => console.log("finish"));
+        response.write(Buffer.alloc(50e6));
+        await once(client, "readable");
+        below.end();
+        client.on("error", () => {}).on("data", () => {}).resume();
+        await once(response, "close");
+        console.log("close");
+        front.close();
+      }`;
+      const files = {
+        "loaded.cjs": `module.exports = { createServer: keys => require("node:https").createServer(keys) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe("close\n".repeat(2));
+    },
+  );
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

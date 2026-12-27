@@ -70,10 +70,10 @@ const CARRY_TLS = `function (secure, onReadError) {
   // See endsWithoutError.
   if (this[kHandleClosed]) carrier[kHandleClosed] = noop;
   // It is no error if close_notify is all that cannot be written.
-  let unsent = 0;
+  let unsent = 0, isShutDown = false;
   const { write, _destroy } = carrier;
   const onWritten = error => void (error || unsent--);
-  carrier.write = bytes => write.call(carrier, bytes, secure._secureEstablished && secure._writableState.finalCalled ? noop : (unsent++, onWritten));
+  carrier.write = bytes => write.call(carrier, bytes, isShutDown || (secure._secureEstablished && secure._writableState.finalCalled) ? noop : (unsent++, onWritten));
   carrier._destroy = (error, done) => _destroy.call(carrier, error?.syscall === "write" && !unsent ? null : error, done);
   const pass = bytes => carrier.push(bytes);
   const close = (handle, error) => {
@@ -93,7 +93,8 @@ const CARRY_TLS = `function (secure, onReadError) {
     const pair = !this.destroyed && require("./handles").handOver(this._handle, carrier, { ...AcceptedHandlers, close });
     if (!pair) return carrier.destroy();
     [pair[0][kAdoptedTLSRaw], carrier._handle] = [carrier, pair[1]];
-    pair[0].shutdown = () => (secure._secureEstablished ? void secure.end() : pair[1].shutdown());
+    const shutDown = () => void ((isShutDown = true), secure._handle?.shutdown());
+    pair[0].shutdown = () => (secure._secureEstablished ? require("./transports").endCarried(carrier, shutDown) : pair[1].shutdown());
     secure.once("end", () => carrier[kCloseRawConnection]());
     onUpgradedConnect(carrier, this);
     if (this[kended]) finishSocketEnd(carrier);
@@ -163,6 +164,7 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Socket", "CarryTLS", CARRY_TLS),
+    [/^Socket\.prototype\.end = .*/m, `$& $noteEndOfSocket?.(this, data);`],
     onlyForEngine("Server", "Send", `function () { return require("./handles").sendServer(this); }`),
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),

@@ -215,10 +215,12 @@ class H2FrameParser {
     if (this.#hasRejectedSend) return;
     this.#hasRejectedSend = true;
     const [handle, readsOn] = [this.#handle, !this.#isServer || !this.#reads];
-    $prelude.soon(() => {
+    const { Channel } = require("./channels");
+    // The event that is being read would go on to the end of the input. In Bun, only TLS gets that far.
+    (readsOn || !(handle.channel instanceof Channel) ? $prelude.soon : afterJobs)(() => {
       // A peer that refuses the rest of a request may have said why. TLS has already waited for that.
       const channel = readsOn && handle === this.#handle && handle.channel;
-      if (channel instanceof require("./channels").Channel) channel.readWaiting();
+      if (channel instanceof Channel) channel.readWaiting();
       if (handle === this.#handle) handle.close();
     });
   }

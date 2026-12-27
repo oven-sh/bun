@@ -298,8 +298,8 @@ class SecureChannel {
   owesDrain = false;
   /** What is written between a bad record and the report of it only waits. */
   hasFailed = false;
-  /** A write has failed, and the report of that waits for the input. */
-  failsSoon = false;
+  /** The errno of a write that has failed, while the report of that waits for the input. */
+  lateErrno = 0;
   /** Whether it says no goodbye, which would tell the peer that the stream is whole. */
   isCut = false;
   /** Whether the end of the handshake was kept from the peer, which can then read nothing more. */
@@ -450,7 +450,7 @@ class SecureChannel {
     this.staysHalfOpen ? this.onEnd() : this.onClose(0);
   }
   onDrain(errno) {
-    if (this.isClosed || this.failsSoon) return;
+    if (this.isClosed || this.lateErrno) return;
     const status = errno || this.#flush();
     if (status < 0 && this.#failsAfterInput(status)) return;
     // Any later poll would have found the reset first.
@@ -461,6 +461,9 @@ class SecureChannel {
   }
   onEnd() {
     if (this.feeds > 1) return queueMicrotask(() => this.onEnd());
+    // One event may bring both the input and what looks like its end.
+    const errno = this.hasReadGoodbye || this.isClosed ? 0 : this.lateErrno;
+    if (errno) ((this.lateErrno = 0), this.#finishWrite(errno));
     if (!this.isEstablished && !this.isClosed && has(this.owner, "onEarlyEnd")) this.owner.onEarlyEnd();
     if (!this.isEstablished || (this.wantsEnd && !this.unsent)) this.onClose(0);
     else if (!this.hasEnded && !this.isClosed) ((this.hasEnded = true), this.owner.onEnd());
@@ -495,10 +498,11 @@ class SecureChannel {
   #failsAfterInput(errno) {
     if (errno === EPROTO || this.fd < 0 || !(this.feeds || this.#hasInput)) return false;
     $prelude.soon(() => {
-      this.failsSoon = false;
+      if (!this.lateErrno) return;
+      this.lateErrno = 0;
       if (!this.isClosed && !this.#failsAfterInput(errno)) this.#finishWrite(errno);
     });
-    return (this.failsSoon = true);
+    return ((this.lateErrno = errno), true);
   }
   end() {
     if (this.wantsEnd || this.isClosed) return;

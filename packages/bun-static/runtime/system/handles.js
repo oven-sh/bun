@@ -55,6 +55,8 @@ class Handle {
   onClose(errno) {
     const { isOpen, channel } = this;
     [this.channel, this.isOpen] = [undefined, false];
+    // A session of node:http2 reports a read that fails, but not the reset that a write has found.
+    if (this.reader?.hasRejectedSend()) errno = 0;
     this.reader?.onClose();
     if (!isOpen) return (errno || channel) && this.handlers.connectError(this, { errno: errno || ECANCELED });
     this.#cancelWrite();

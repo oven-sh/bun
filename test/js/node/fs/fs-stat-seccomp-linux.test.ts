@@ -163,6 +163,22 @@ function runUnderSeccomp(bin: string, errno: number, snippet: string, args: stri
   return runBunUnderSeccomp(bin, errno, ["-e", snippet, ...args]);
 }
 
+describe.skipIf(!isLinux)("copying a tree when fchmod fails", () => {
+  const helperBin = tryBuildHelper("__NR_fchmod");
+
+  test.skipIf(!helperBin).concurrent.each(["cpSync", "promises.cp"])("%s() reports it", async method => {
+    using dir = tempDir("cp-seccomp", { "from/file": "a" });
+    const script = `try {
+        await fs.${method}("from", "to", { recursive: true });
+      } catch ({ code, syscall, path, dest }) {
+        console.log(code, syscall, path, dest);
+      }`;
+    const out = await runBunUnderSeccomp(helperBin!, EPERM, ["-e", script], { cwd: String(dir) });
+    if (out === null) return console.warn("SKIP: seccomp is not permitted in this environment");
+    expect(out).toEqual({ stdout: "EPERM copyfile from/file to/file\n", stderr: "", exitCode: 0 });
+  });
+});
+
 describe.skipIf(!isLinux)("fs.promises with `flush` when fsync fails", () => {
   const helperBin = tryBuildHelper("__NR_fsync");
   const EIO = 5;

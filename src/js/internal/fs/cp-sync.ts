@@ -193,15 +193,15 @@ function passesFilter(src: string, dest: string, opts: CpOptions) {
 }
 
 function checkPathsSync(src: string, dest: string, opts: CpOptions & { filter: undefined }): CheckedPaths;
-function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPaths | SkippedPaths;
-function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPaths | SkippedPaths {
+function checkPathsSync(src: string, dest: string, opts: CpOptions, inNewDir?: boolean): CheckedPaths | SkippedPaths;
+function checkPathsSync(src: string, dest: string, opts: CpOptions, inNewDir = false): CheckedPaths | SkippedPaths {
   if (!passesFilter(src, dest, opts)) return { __proto__: null, skipped: true };
   if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {
     const { check } = require("internal/process/permission");
     check("fs.read", toNamespacedPath(Buffer.from(src).toString()));
     check("fs.write", toNamespacedPath(Buffer.from(dest).toString()));
   }
-  const { srcStat, destStat } = getStatsSync(src, dest, opts);
+  const { srcStat, destStat } = getStatsSync(src, dest, opts, inNewDir);
 
   if (destStat) {
     if (areIdentical(srcStat, destStat)) {
@@ -245,13 +245,14 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
   return { __proto__: null, srcStat, destStat, skipped: false };
 }
 
-function getStatsSync(src: string, dest: string, opts: CpOptions) {
+function getStatsSync(src: string, dest: string, opts: CpOptions, inNewDir: boolean) {
   const statFunc = opts.dereference ? statSync : lstatSync;
   const srcStat = statFunc(src, { bigint: true });
   let destStat: BigIntStats | undefined;
   try {
     // Unlike lstatSync(), a statSync() that does not throw for ENOENT hides ENOTDIR too.
-    destStat = statFunc(dest, { bigint: true, throwIfNoEntry: opts.dereference }) as BigIntStats | undefined;
+    const throwIfNoEntry = opts.dereference && !inNewDir;
+    destStat = statFunc(dest, { bigint: true, throwIfNoEntry }) as BigIntStats | undefined;
   } catch (err: any) {
     if (err.code !== "ENOENT") throw err;
   }
@@ -473,7 +474,7 @@ function onDir(srcStat: Stats, destStat: BigIntStats | null | undefined, src: st
       code: "EEXIST",
     });
   }
-  copyDir(src, dest, opts);
+  copyDir(src, dest, opts, false);
   if (opts.preserveTimestamps) setDestTimestamps(src, dest);
 }
 
@@ -491,9 +492,9 @@ function canCopyNewTreeNatively(opts: CpOptions) {
   );
 }
 
-// `NodeFS::cp_new_tree` says ENOTSUP to every special file.
+// `NodeFS::cp_new_tree` says ENOTSUP to a special file, or ENXIO to a socket that was listed as a file.
 function newTreeError(err: any) {
-  if (err.code !== "ENOTSUP") return err;
+  if (err.code !== "ENOTSUP" && err.code !== "ENXIO") return err;
   const { path, dest } = err;
   const stats = lstatSync(path, { throwIfNoEntry: false });
   const context = { path: dest, syscall: "cp", errno: EINVAL, code: "EINVAL" };
@@ -512,7 +513,7 @@ function mkDirAndCopy(srcMode: number, src: string, dest: string, opts: CpOption
     }
   }
   mkdirSync(dest);
-  copyDir(src, dest, opts);
+  copyDir(src, dest, opts, true);
   if (opts.preserveTimestamps) setDestTimestamps(src, dest);
   return setDestMode(dest, srcMode);
 }
@@ -546,7 +547,7 @@ function areLinksToOneFile(src: string, dest: string) {
   }
 }
 
-function copyDir(src: string, dest: string, opts: CpOptions) {
+function copyDir(src: string, dest: string, opts: CpOptions, isNew: boolean) {
   for (const dirent of readdirSync(src, { withFileTypes: true })) {
     const { name } = dirent;
     // Without a filter, Node walks the tree natively and passes over these (CpSyncCopyDir in src/node_file.cc).
@@ -573,7 +574,7 @@ function copyDir(src: string, dest: string, opts: CpOptions) {
       !makeRoomForLinkTarget(srcItem, destItem, opts)
     )
       continue;
-    const { srcStat, destStat, skipped } = checkPathsSync(srcItem, destItem, opts);
+    const { srcStat, destStat, skipped } = checkPathsSync(srcItem, destItem, opts, isNew);
     if (skipped) continue;
     if (srcStat.isFile()) onFile(srcStat, destStat, srcItem, destItem, opts);
     else getStats(destStat, srcItem, destItem, opts);

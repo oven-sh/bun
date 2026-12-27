@@ -1021,3 +1021,47 @@ test.skipIf(isWindows).each([
     expect.objectContaining({ code: "ENOTDIR", syscall, path }),
   );
 });
+
+test.skipIf(isWindows)("cpSync with dereference reports a nested link that leads below a file", () => {
+  using dir = tempDir("cp-below-file", { "from/link": "a", "to/file": "b" });
+  const path = `${dir}/to/link`;
+  fs.symlinkSync("file/x", path);
+  expect(() => fs.cpSync(`${dir}/from`, `${dir}/to`, { recursive: true, dereference: true })).toThrow(
+    expect.objectContaining({ code: "ENOTDIR", syscall: "stat", path }),
+  );
+});
+
+const canMount =
+  isLinux &&
+  Bun.which("unshare") !== null &&
+  Bun.spawnSync(["unshare", "-Urm", "mount", "--bind", "/dev/null", import.meta.path]).success;
+
+describe.each(["cpSync", "promises.cp"])("%s to a new directory", method => {
+  test.concurrent.skipIf(!canMount).each([
+    ["fifo", "ERR_FS_CP_FIFO_PIPE"],
+    ["socket", "ERR_FS_CP_SOCKET"],
+    ["/dev/null", '""'],
+    ["other", '"b"'],
+  ])("with %s mounted over a file", async (mounted, expected) => {
+    using dir = tempDir("cp-mount", { "from/file": "a", "other": "b" });
+    mkfifo(`${dir}/fifo`, 0o666);
+    using _listener = Bun.listen({ unix: `${dir}/socket`, socket: { data() {} } });
+    const script = `
+      try {
+        await fs.${method}("from", "to", { recursive: true });
+        console.log(JSON.stringify(fs.readFileSync("to/file", "utf8")));
+      } catch (error) {
+        console.log(error.code);
+      }
+    `;
+    const shell = `mount --bind ${mounted} from/file && exec "$@"`;
+    await using proc = Bun.spawn({
+      cmd: ["unshare", "-Urm", "sh", "-c", shell, "sh", bunExe(), "-e", script],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected + "\n", stderr: "", exitCode: 0 });
+  });
+});

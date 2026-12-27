@@ -97,6 +97,22 @@ function give(plain, own, forStaticTier) {
   return raw;
 }
 
+/** If plain writes are pending, calls `adopt` behind them and returns true. The socket reads nothing until then. */
+function awaitsWrites(socket, adopt) {
+  const handle = socket._handle;
+  if (!(handle instanceof Handle) || handle.isWriteOnly || !socket.writable) return false;
+  if (!socket.writableLength && !handle.writeQueueSize) return false;
+  const early = socket.read(socket.readableLength);
+  (handle.pause(), (handle.isWriteOnly = true));
+  function proceed() {
+    ((handle.isWriteOnly = false), handle.resume());
+    if (early && !socket.readableEnded) socket.pause().unshift(early);
+    adopt();
+  }
+  socket.write("", error => error || process.nextTick(proceed));
+  return true;
+}
+
 const closeWithTLSSocket = (socket, raw) => engine.closeWithTLSSocket(socket, raw);
 
-module.exports = { closeWithTLSSocket, give };
+module.exports = { awaitsWrites, closeWithTLSSocket, give };

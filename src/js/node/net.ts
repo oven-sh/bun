@@ -603,7 +603,7 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
 }
 // The socket whose upgradeTLS() is feeding `initialData`.
 let adoptedByUpgrade;
-function adoptServerTLS(self, connection, options) {
+function adoptServerTLS(self, connection, options, asStream = false) {
   if (self.destroyed) return;
   const handle = connection._handle;
   if (connection.destroyed || hasClosed(connection) || !handle) {
@@ -613,7 +613,9 @@ function adoptServerTLS(self, connection, options) {
   const adopter = handle[kAdoptedTLSRaw];
   try {
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
-    if (hasUnflushedWrites(connection)) {
+    if (asStream || hasUnflushedWrites(connection)) {
+      const adopt = () => adoptServerTLS(self, connection, options, !connection.writable);
+      if (connection[kStaticNet]?.awaitsWrites(connection, adopt)) return;
       attachTLSEngine(self, connection, options);
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
@@ -2481,7 +2483,7 @@ Socket.prototype[Symbol.for("::bunUpgradeServerTLS::")] = function (
     !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    hasUnflushedWrites(connection)
+    (connection[kStaticNet] === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.

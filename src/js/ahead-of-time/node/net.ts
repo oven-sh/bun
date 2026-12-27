@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9251a8102f11af5072ef5b0a30bab0bfb5c2f750e0d03aa75709b65abdffdf41.
+// Written against that file with the SHA-256 38da0f660e33691dfcf9046cbb99c0285b35fc3fa58db803fb4cf6cda7ada3cf.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -983,7 +983,12 @@ function attachClientTLS(
 }
 // The socket whose upgradeTLS() is feeding `initialData`.
 let adoptedByUpgrade: $Node.Socket | undefined;
-function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $Node.TLSUpgradeOptions<$Node.Socket>) {
+function adoptServerTLS(
+  self: $Node.Socket,
+  connection: $Node.Socket,
+  options: $Node.TLSUpgradeOptions<$Node.Socket>,
+  asStream = false,
+) {
   if (self.destroyed) return;
   const handle = connection._handle;
   if (connection.destroyed || hasClosed(connection) || !handle) {
@@ -993,7 +998,9 @@ function adoptServerTLS(self: $Node.Socket, connection: $Node.Socket, options: $
   const adopter = handle[kAdoptedTLSRaw];
   try {
     // A user 'connection' listener that ran after the wrap may have queued plain writes, which must flush first.
-    if (hasUnflushedWrites(connection)) {
+    if (asStream || hasUnflushedWrites(connection)) {
+      const adopt = () => adoptServerTLS(self, connection, options, !connection.writable);
+      if ((connection as any)[kStaticNet]?.awaitsWrites(connection, adopt)) return;
       attachTLSEngine(self, connection, options);
     } else {
       // What was read off the fd before the wrap sits in the connection's readable buffer.
@@ -2899,7 +2906,7 @@ Socket.prototype[
     !isNetSocket(connection) ||
     connection.encrypted ||
     isNamedPipeSocket(socket) ||
-    hasUnflushedWrites(connection)
+    ((connection as any)[kStaticNet] === undefined ? hasUnflushedWrites(connection) : connection.writableLength > 0)
   ) {
     // No adoptable fd (generic Duplex, named pipe, never dialed, closed under a half-open socket), TLS over TLS (the fd belongs to the
     // outer SSL layer), or pending plain writes that must flush first.

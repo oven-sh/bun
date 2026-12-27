@@ -362,7 +362,7 @@ function sendSocket(socket, keepsOpen) {
   return { native, type: "net.Socket", fd: native.fd, closes: !keepsOpen };
 }
 
-/** The engine's TLS reads one of these sockets as a stream. Those who have read it so far must not hear what follows. */
+/** The engine's TLS may read one of these sockets as a stream. Those who have read it so far must not hear what follows. */
 function endPlainText(socket, wrap) {
   const names = socket?._handle instanceof Handle ? ["data", "readable"] : [];
   const earlier = names.map(name => socket.rawListeners(name));

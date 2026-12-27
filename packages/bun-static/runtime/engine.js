@@ -1022,7 +1022,8 @@ function bridge(roots, units, open) {
     const C = kind === "Object" && ownValue(o, "constructor");
     const isPrototype = typeof C === "function" && isWrapper(C) && !isCutOff(C) && ownValue(C, "prototype") === o;
     const copy = isPrototype ? shellOf(C).copy.prototype : kind >= 0 ? blankFunction(o, kind) : BLANKS[kind](o);
-    return (handler.shell ??= { copy: standFor(o, copy ?? {}), kind });
+    // The wrapper of the class has to stay while "fill" replaces the constructor. A new one would get a likeness with another prototype.
+    return (handler.shell ??= { copy: standFor(o, copy ?? {}), kind, owner: isPrototype && C });
   }
   const areSame = (a, b) => a.length === b.length && a.every((x, n) => Object.is(x, b[n]));
   /** Native code may be in the middle of the copy, so what has not changed stays where it is. */

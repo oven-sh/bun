@@ -52,6 +52,10 @@ describe.skipIf(!hasTier).each(readdirSync(join(import.meta.dir, "spelled")))("%
       expected.stdout.split("\n").forEach((line, n) => expect(lines[n]).toBe(line));
       if (args.length < 2 && kind !== "parts") expect(actual.stderr).not.toContain("starting the engine");
       expect([expected.exitCode, actual.exitCode]).toEqual([0, 0]);
+      // A collection in the middle of printing must not take the name of a class.
+      if (name === "shown-methods.js" && args.length > 1)
+        for (let seed = 1; seed <= 40; seed++)
+          expect((await run([exe, ...args], { TZ, BUN_STATIC_STRESS: `${seed}` })).stdout).toBe(expected.stdout);
     }
     rmSync(exe);
   });

@@ -48,7 +48,7 @@ pub(crate) fn decode_forgiving(
         let is_decoded = [Alphabet::UrlSafe, Alphabet::Standard]
             .into_iter()
             .map(|alphabet| bytes.append_with(len, |out| base64::decode(text, out, alphabet)))
-            .any(|result| result.is_successful());
+            .any(|result| result.is_ok());
         Ok(is_decoded.then_some(bytes))
     })
 }

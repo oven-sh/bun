@@ -5,7 +5,9 @@ use bun_core::strings;
 use bun_paths::{Path, fs};
 use bun_resolver::fs::PathResolverExt as _;
 use bun_resolver::{Error, Result as ResolveResult};
+use std::borrow::Cow;
 
+use crate::bundle_v2::FileMap;
 use crate::options::{BundleOptions, ImportSuffix, ModuleType};
 use crate::transpiler::Transpiler;
 
@@ -37,6 +39,7 @@ pub(crate) fn is_bare_import_of_unknown_builtin(record: &ImportRecord) -> bool {
 
 pub(crate) fn resolve_import<'a>(
     transpiler: &mut Transpiler<'_>,
+    files: Option<&FileMap>,
     arena: &'a bun_alloc::Arena,
     source_dir: &[u8],
     record: &mut ImportRecord<'a>,
@@ -79,31 +82,45 @@ pub(crate) fn resolve_import<'a>(
         record.loader = Some(Loader::Empty);
     }
 
-    // `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+    load_required_program_as_javascript(&transpiler.options, files, record, &mut result);
+    Ok(result)
+}
+
+/// `require("yargs/yargs")`. Unlike in esbuild, "./CNAME" or "pkg/LICENSE" is an asset.
+pub(crate) fn load_required_program_as_javascript(
+    options: &BundleOptions<'_>,
+    files: Option<&FileMap>,
+    record: &mut ImportRecord<'_>,
+    result: &mut ResolveResult<'_>,
+) {
+    let path = &result.path_pair.primary;
     if record.kind == ImportKind::Require
         && record.loader.is_none()
         && !result.flags.is_external()
         && path.is_file()
         && !strings::contains_char(path.name().filename, b'.')
-        && path.loader(&transpiler.options.loaders).is_none()
+        && path.loader(&options.loaders).is_none()
         && path.is_node_module()
-        && is_javascript_module(path.text)
+        && is_javascript_module(path.text, files)
     {
         record.loader = Some(Loader::Js);
         // The "type" of its package is only for ".js" files.
         result.module_type = ModuleType::Unknown;
     }
-
-    Ok(result)
 }
 
-/// Parsing is not enough: "1.0" and "example.com" are valid JavaScript.
+/// Parsing is not enough: "1.0" and "example.com" are valid JavaScript. The text is the one that the parse worker
+/// compiles: that of `files` for a key.
 #[optimize(size)]
-fn is_javascript_module(path: &[u8]) -> bool {
-    if is_binary_file(path) {
-        return false;
-    }
-    let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path).unwrap_or_default();
+fn is_javascript_module(path: &[u8], files: Option<&FileMap>) -> bool {
+    let contents: Cow<'_, [u8]> = match files.and_then(|files| files.get(path)) {
+        Some(text) if strings::contains_char(&text[..text.len().min(64)], 0) => return false,
+        Some(text) => Cow::Borrowed(text),
+        None if is_binary_file(path) => return false,
+        None => bun_sys::File::read_from(bun_sys::Fd::cwd(), path)
+            .unwrap_or_default()
+            .into(),
+    };
     // Saves parsing a big data file. A top-level `this` and a direct `eval` use `exports` too.
     let signs: [&[u8]; 5] = [b"export", b"module", b"this", b"eval", b"\\u"];
     if !signs.iter().any(|sign| strings::contains(&contents, sign)) {

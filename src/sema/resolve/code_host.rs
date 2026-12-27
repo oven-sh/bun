@@ -173,6 +173,8 @@ pub trait CodeHost: Host {
         None
     }
 
+    /// Whether the build was given the text of the file and the disk has no file at `path`. No tsconfig.json says how such a
+    /// file is transpiled. A file that was given in place of one on disk is transpiled as that one is.
     fn is_given_in_memory(&self, _path: &[u8]) -> bool {
         false
     }

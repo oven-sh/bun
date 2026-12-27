@@ -113,6 +113,56 @@ pub enum ParseTaskStage<'a> {
     NeedsParse(CacheEntry<'a>),
 }
 
+/// What a module is compiled with, apart from its path and its text. A `ParseTask` takes these from one of two
+/// places: the resolver's result for the path of the module, or the options of the build for a file in memory.
+pub(crate) struct ModuleSettings {
+    pub(crate) side_effects: bun_ast::SideEffects,
+    pub(crate) module_type: options::ModuleType,
+    pub(crate) jsx: options::jsx::Pragma,
+    pub(crate) ts_config: bun_options_types::tsconfig::TSConfig,
+    pub(crate) package_json: Option<&'static _resolver::PackageJSON>,
+    pub(crate) dirname_fd: Fd,
+    pub(crate) file_fd: Fd,
+    pub(crate) plugin_data: Option<_resolver::PluginData>,
+}
+
+impl ModuleSettings {
+    /// What the resolver found for the path of the module, or what stands in for that: the answer of an
+    /// `onResolve` callback.
+    pub(crate) fn of_resolved(result: &_resolver::Result<'_>) -> ModuleSettings {
+        ModuleSettings {
+            side_effects: result.primary_side_effects_data,
+            module_type: result.module_type,
+            // Resolver-side and bundler-side `jsx::Pragma` are the same type. This keeps
+            // jsxImportSource, the runtime and the rest from tsconfig.json.
+            jsx: result.jsx.clone(),
+            ts_config: result.ts_config,
+            package_json: result.package_json,
+            dirname_fd: result.dirname_fd,
+            file_fd: result.file_fd,
+            plugin_data: result.plugin_data,
+        }
+    }
+
+    /// For a key of `files` with no file on disk. The resolver is not asked about it, so no package.json and no
+    /// directory's tsconfig.json applies to it: it has the options of the build.
+    pub(crate) fn of_file_in_memory(
+        transpiler: &mut crate::transpiler::Transpiler<'_>,
+    ) -> ModuleSettings {
+        let (jsx, ts_config) = transpiler.virtual_module_settings();
+        ModuleSettings {
+            side_effects: bun_ast::SideEffects::HasSideEffects,
+            module_type: options::ModuleType::Unknown,
+            jsx,
+            ts_config,
+            package_json: None,
+            dirname_fd: Fd::INVALID,
+            file_fd: Fd::INVALID,
+            plugin_data: None,
+        }
+    }
+}
+
 // ───────────────────────────────────────────────────────────────────────────
 // Result
 // ───────────────────────────────────────────────────────────────────────────
@@ -225,7 +275,7 @@ impl<'a> ParseTask<'a> {
     }
 
     pub(crate) fn init(
-        resolve_result: &_resolver::Result<'_>,
+        settings: ModuleSettings,
         path: Fs::Path<'a>,
         source_index: Index,
         // Take `&mut` so the stored BACKREF retains
@@ -233,7 +283,7 @@ impl<'a> ParseTask<'a> {
         // provenance to read-only, making the later `&mut *ctx` UB).
         ctx: &mut BundleV2<'a>,
     ) -> ParseTask<'a> {
-        let (package_name, package_version) = match resolve_result.package_json {
+        let (package_name, package_version) = match settings.package_json {
             Some(pj) => (
                 ast::StoreStr::new(&pj.name[..]),
                 ast::StoreStr::new(&pj.version[..]),
@@ -248,18 +298,15 @@ impl<'a> ParseTask<'a> {
             contents_or_fd: match path.namespace {
                 crate::resolve_import::DISABLED_NAMESPACE => ContentsOrFd::Contents(b""),
                 _ => ContentsOrFd::Fd {
-                    dir: resolve_result.dirname_fd,
-                    file: resolve_result.file_fd,
+                    dir: settings.dirname_fd,
+                    file: settings.file_fd,
                 },
             },
-            side_effects: resolve_result.primary_side_effects_data,
-            // D042: resolver-side and bundler-side `jsx::Pragma` are the SAME
-            // nominal type (`bun_options_types::jsx::Pragma`). Preserves
-            // jsxImportSource/runtime/etc. from tsconfig.json.
-            jsx: resolve_result.jsx.clone(),
+            side_effects: settings.side_effects,
+            jsx: settings.jsx,
             source_index,
-            module_type: resolve_result.module_type,
-            ts_config: resolve_result.ts_config,
+            module_type: settings.module_type,
+            ts_config: settings.ts_config,
             package_version,
             package_name,
             known_target,
@@ -279,7 +326,7 @@ impl<'a> ParseTask<'a> {
             is_entry_point: false,
             on_load_decides_html_import: false,
             import_attributes: None,
-            plugin_data: resolve_result.plugin_data,
+            plugin_data: settings.plugin_data,
             resolve_dir: None,
         }
     }

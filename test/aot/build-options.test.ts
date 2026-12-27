@@ -34,6 +34,28 @@ buildBothWays("compile/aot/options of Bun.build", {
     options: `files: { [join(folder, "memory.ts")]: ${JSON.stringify(countsStoresOfField)} }`,
     prints: "0 1\n",
   },
+  // The file in memory replaces the text of the file on disk and nothing else, whether an import spells its key or not.
+  "files: the tsconfig.json of a file on disk says how a module in memory in its place is compiled": {
+    files: {
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false, "allowImportingTsExtensions": true, "noEmit": true } }`,
+      "main.ts": `import { stores as spelled } from "./spelled.ts"; import { stores as found } from "./found"; console.log(spelled, found);`,
+      "spelled.ts": `export const stores: string = "disk";`,
+      "found.ts": `export const stores: string = "disk";`,
+    },
+    options: `files: { [join(folder, "spelled.ts")]: ${JSON.stringify(countsStoresOfField)}, [join(folder, "found.ts")]: ${JSON.stringify(countsStoresOfField)} }`,
+    prints: "1 1\n",
+  },
+  // Neither key is the path that the disk has for a file: one is the path of a directory and one is relative.
+  "files: no tsconfig.json says how a module in memory at a path that is no file is compiled": {
+    files: {
+      "tsconfig.json": `{ "compilerOptions": { "useDefineForClassFields": false, "allowImportingTsExtensions": true, "noEmit": true }, "files": ["main.ts"] }`,
+      "main.ts": `import { stores as directory } from "./directory.ts"; import { stores as relative } from "./relative.ts"; console.log(directory, relative);`,
+      "directory.ts/keep.txt": "",
+      "relative.ts": `export const stores: number = -1;`,
+    },
+    options: `files: { [join(folder, "directory.ts")]: ${JSON.stringify(countsStoresOfField)}, "./relative.ts": ${JSON.stringify(countsStoresOfField)} }`,
+    prints: "0 0\n",
+  },
   "files: the entry point is in memory": {
     alone: true,
     files: { "lib.ts": `export const a = "disk lib";` },
@@ -47,6 +69,13 @@ buildBothWays("compile/aot/options of Bun.build", {
     },
     options: `files: { "./note.txt": "text", "./bytes.txt": new TextEncoder().encode("bytes"), "./blob.txt": new Blob(["blob"]), "./raw.bin": new Uint8Array([0, 255, 7]) }`,
     prints: "text bytes blob 0,255,7\n",
+  },
+  // The path of the file, as for the file on disk: on Windows that is with backslashes, and a key has none.
+  "files: what plugins are told about a module in memory in place of a file": {
+    files: { "main.ts": `import { a } from "./lib.ts"; console.log(a);`, "lib.ts": `export const a: string = "disk";` },
+    options: `files: { [join(folder, "lib.ts")]: "export const a: string = 'memory';" }`,
+    plugins: [tellEverything],
+    prints: "memory\n",
   },
   "files: what plugins are told about them": {
     files: { "main.ts": `import { a } from "./memory.ts"; import { b } from "./changed.ts"; console.log(a, b);` },

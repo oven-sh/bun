@@ -603,14 +603,19 @@ impl<'a> Transpiler<'a> {
         }
     }
 
-    /// For a module from a plugin or from `files`. No directory's tsconfig.json applies to it, but an override does.
-    pub(crate) fn configure_virtual_module(&mut self, result: &mut bun_resolver::Result<'_>) {
-        result.jsx = self.options.jsx.clone();
+    /// For a module that the resolver is not asked about: one that a plugin names, or a key of `files` with no file
+    /// on disk. No directory's tsconfig.json applies to it, but an override does.
+    pub(crate) fn virtual_module_settings(
+        &mut self,
+    ) -> (options::jsx::Pragma, bun_options_types::tsconfig::TSConfig) {
+        let mut jsx = self.options.jsx.clone();
+        let mut ts_config = Default::default();
         if let Some(Some(tsconfig)) = self.resolver.tsconfig_override() {
-            merge_tsconfig_jsx_into(&tsconfig, &mut result.jsx);
-            result.ts_config = tsconfig.settings();
+            merge_tsconfig_jsx_into(&tsconfig, &mut jsx);
+            ts_config = tsconfig.settings();
         }
-        result.jsx.development = self.options.forced_jsx_development();
+        jsx.development = self.options.forced_jsx_development();
+        (jsx, ts_config)
     }
 
     /// [`bun_resolver::Resolver::aot_package_config`]. It fills caches of the resolver, so only the thread that owns this

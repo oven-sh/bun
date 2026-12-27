@@ -54,7 +54,7 @@ pub(crate) mod js_bundler {
 
     /// A map of file paths to their in-memory contents.
     /// LAYERING: the data-only struct (`map: StringHashMap<Box<[u8]>>`) and
-    /// `get`/`contains`/`resolve` live in `bun_bundler::bundle_v2` so the
+    /// `get`/`contains`/`module` live in `bun_bundler::bundle_v2` so the
     /// bundler thread can read it without depending on `bun_runtime`. Only
     /// the JS-aware `from_js` constructor lives here.
     pub(crate) use bun_bundler::bundle_v2::api::JSBundler::FileMap;

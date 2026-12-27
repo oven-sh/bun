@@ -2553,6 +2553,8 @@ function bridge(roots, units, open) {
       const first = next();
       return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
     },
+    /** The operands have got their wrappers. */
+    wrap() {},
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {
       const copies = binding.followPlan(leaves);

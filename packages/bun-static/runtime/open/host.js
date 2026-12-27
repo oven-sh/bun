@@ -714,6 +714,25 @@ function replyAboutKey(request, count) {
   }
   send(result);
 }
+/** Whether it only needs a wrapper to cross. */
+function isRow(x) {
+  if (typeof x !== "object" || !x || $is(x, "host") || !isOrdinaryData(x) || $c_dyn_has_slots(x)) return false;
+  return $is(x, "array") || !$is(x, "indexed");
+}
+/**
+ * The engine reads an element in place once that has a wrapper. See static_tier/peeking.h. So while it walks over a list,
+ * it gets about as many wrappers at once as it has used. It keeps none of them, and always reads what the list has by then.
+ */
+function wrapAhead(list, index) {
+  "use shared";
+  if (index < 8 || !$is(list, "array") || !isOrdinaryData(list) || $isSparse(list) || index + 2 >= list.length) return;
+  let used = 0;
+  for (let back = 1; back <= 64 && back <= index && exposedIds.has($at(list, index - back)); back *= 2) used = back;
+  if (used < 8 || exposedIds.has($at(list, index + 1))) return;
+  const rows = [];
+  for (let n = index; n < index + used && n < list.length && isRow($at(list, n)); n++) $push(rows, $at(list, n));
+  if (rows.length > 2) engine("wrap", ...rows);
+}
 function serveKey(request, count, given, name, value, last) {
   "use shared";
   const o = $is(given, "object") && given.$$handler === LONG_WRAPPER ? withCharacters(given.$$target, "0") : given;
@@ -734,6 +753,7 @@ function serveKey(request, count, given, name, value, last) {
       if (key === Symbol.toStringTag && o === value && $is(o, "list") && !$is(o, "array") && !(key in o))
         return "Arguments";
       const holder = holderOf(o, key);
+      if (__inParts && holder === o && $is(o, "array") && typeof key !== "symbol") wrapAhead(o, +key | 0);
       // The engine's Array.prototype gets no elements.
       const isElement = holder === Array.prototype && typeof key !== "symbol" && +key >= 0;
       return isOurs(holder) || isElement

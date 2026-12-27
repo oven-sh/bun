@@ -591,7 +591,9 @@ function attachClientTLS(self, connection, tls, upgradeDuplex) {
     if (upgradeDuplex || isNamedPipeSocket(handle) || hasUnflushedWrites(connection)) {
       attachTLSEngine(self, connection, options);
     } else if (connection[kStaticNet] !== undefined) {
-      adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
+      // A client does not hear of an end that came before it. A new handle would read that once more.
+      if (connection[kStaticNet].hasEnded(connection)) attachTLSEngine(self, connection, options);
+      else adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
     } else {
       adoptTLSPair(self, connection, upgradeTLSDeferred(handle, options));
     }

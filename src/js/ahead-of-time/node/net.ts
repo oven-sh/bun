@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f020195c49c78567e20f75123f163c4b45576fdfbe1a21e2fe5fb55a0404e872.
+// Written against that file with the SHA-256 9251a8102f11af5072ef5b0a30bab0bfb5c2f750e0d03aa75709b65abdffdf41.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -971,7 +971,9 @@ function attachClientTLS(
     if (upgradeDuplex || isNamedPipeSocket(handle) || hasUnflushedWrites(connection)) {
       attachTLSEngine(self, connection, options);
     } else if ((connection as any)[kStaticNet] !== undefined) {
-      adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
+      // A client does not hear of an end that came before it. A new handle would read that once more.
+      if ((connection as any)[kStaticNet].hasEnded(connection)) attachTLSEngine(self, connection, options);
+      else adoptTLSPair(self, connection, adoptStaticHandle(connection, upgradeTLSDeferred, options));
     } else {
       adoptTLSPair(self, connection, upgradeTLSDeferred(handle!, options));
     }

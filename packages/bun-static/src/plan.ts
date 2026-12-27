@@ -41,6 +41,8 @@ const SIZES: Record<Rep, number> = {
   N32: 4,
 };
 const MAX_VALUE_SIZE = 32;
+/** Counting the keys of an object looks at each. */
+const MAX_REMOVABLE_FIELDS = 32;
 const MAX_OPTIONAL_FIELDS = 8;
 const FIRST_TAG = 16;
 const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swap", "keys"];
@@ -292,6 +294,7 @@ export class Plan {
           c.attributed = true;
           c.fields.get(key)!.external ||= !c.has(key);
         }
+      if (c.enumerated && c.deletesComputed) this.#findRemovable(c);
     }
     this.#dropIdleStores();
     if (!inference.snapshot.parts && usesFFI(inference.snapshot.text)) this.#findKeepers();
@@ -299,6 +302,16 @@ export class Plan {
     for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
+  }
+
+  /** The keys that every instance begins with need no side table to keep their order, unless one is deleted and comes back. */
+  #findRemovable(c: Class) {
+    if (c.kind !== "object" || c.accessors.size) return;
+    for (const key of c.ordered?.slice(0, MAX_REMOVABLE_FIELDS) ?? []) {
+      if (typeof key !== "string" || /^[-\d]/.test(key) || c.unsure.has(key) || !c.definite!.includes(key)) return;
+      if (c.statics.some(o => flagsOf(this.inference.snapshot.properties(o).get(key)!))) return;
+      Object.assign(c.fields.get(key)!, { external: false, removable: true });
+    }
   }
 
   /** A store checks the attributes of its own object only. */

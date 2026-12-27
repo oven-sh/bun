@@ -12,7 +12,9 @@ export function allocates({ plan, onStack }: Ownership, i: Instr) {
   if (["push", "reserve", "keys", "copy"].includes(i.op) || i.arms.some(a => a.how === "computed")) return true;
   if (created(i).some(c => plan.layout(c).table)) return true;
   if (i.op === "set")
-    return i.arms.some(a => (a.field ? a.field.external : a.type.cls[0]?.kind === "array" && !a.safe));
+    return i.arms.some(a =>
+      a.field ? a.field.external || a.field.removable : a.type.cls[0]?.kind === "array" && !a.safe,
+    );
   if (i.op === "get") return i.arms.some(a => a.how === "element" && !a.type.cls.length);
   if (i.op === "tostring") return !T.within(i.args[0].type, T.STRING);
   return ["binary", "concat", "native"].includes(i.op) && !!(i.type.bits & T.STR);

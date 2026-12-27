@@ -59,6 +59,8 @@ export class Field extends Slot {
   offset = 0;
   /** Lives in the object's side table instead of at an offset. */
   external = false;
+  /** Is at an offset until it is deleted. That leaves a hole for good, and from then on it is as if external. */
+  removable = false;
   constructor(
     public cls: Class,
     public key: Key,

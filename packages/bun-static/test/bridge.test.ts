@@ -183,7 +183,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
   }
 
   test("slow young collections do not come early", async () => {
-    // It is about 50 if none is early, and 130 if all are. One may be early every 100 ms.
+    // It is 98 if their time does not count, and otherwise about 65 on a fast machine.
     const { count, time } = await countCollections("young");
     expect(count).toBeWithin(20, 70 + time / 100);
   });

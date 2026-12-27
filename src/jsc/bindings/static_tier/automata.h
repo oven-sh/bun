@@ -19,9 +19,14 @@ static P map_spare_room(u64 size) {
   P room = (P)mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   return room == MAP_FAILED ? nullptr : (madvise(room, size, MADV_NOHUGEPAGE), room);
 }
+// Takes the bytes on credit, and does not collect. See budget.h.
+static B affords_aid(u64 bytes) {
+  if ((fresh_bytes += bytes) > FIRST_CHECK) check_memory(bytes);
+  return std::abs(known_level.left) >= known_level.reserve;
+}
 // They are cleared. Null if there is no room. Without an owner, they are for a new automaton.
 static P take_blocks(u64 size, Spot owner) {
-  if (!automata_room && !(automata_room = map_spare_room(AUTOMATA_SIZE))) return 0;
+  if (!affords_aid(size) || (!automata_room && !(automata_room = map_spare_room(AUTOMATA_SIZE)))) return 0;
   auto owners = owners_of_blocks();
   auto first = std::search_n(owners.begin() + owners.size_bytes() / AUTOMATON_BLOCK, owners.end(), size / AUTOMATON_BLOCK, 0);
   if (first == owners.end()) return 0;

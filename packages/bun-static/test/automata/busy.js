@@ -81,6 +81,15 @@ const CASES = {
     }
     note(kept.map(texts => pick(texts).slice(-12)));
   },
+  // Making room for such a text may collect.
+  ropes(rounds) {
+    const made = new RegExp("(.{0,30})(\\w+) (\\w{0," + (20 + rounds) + "})=key");
+    const rest = word(40).repeat(500);
+    for (let n = 0; n < 40 * rounds; n++) {
+      const line = some(8, () => word()).join(pick([" ", "→a "])) + "=key";
+      for (const pattern of [/(.{0,30})(\w+) (\w*)=key/, made]) note(pattern.exec(line + rest + n));
+    }
+  },
   // A search forgets where such a match has started.
   long(rounds) {
     for (let n = 0; n < 10 * rounds; n++) {

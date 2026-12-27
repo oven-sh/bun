@@ -33,7 +33,7 @@ use bun_boringssl_sys as boringssl_sys;
 use bun_core::String as BunString;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sys as sys;
-use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, SpanCell};
+use bun_telemetry_jsc::{Failed, Instrument, NativeSpan, SpanCell, Thrown};
 use bun_uws::vtable::SocketWithExt;
 use bun_uws::{self as uws, SocketOwner, SocketOwnerRef, SocketWithOwner, TlsRole};
 use bun_uws_sys::udp::SocketBuffer;
@@ -2009,6 +2009,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         let transport_unusable = reject_unauthorized || (SSL && success == 0);
 
         match (self.verify_error.get(), transport_unusable) {
+            // node:tls has the last word: `accept_connect_span`, `refuse_connect_span`.
+            (_, false)
+                if flags.contains(Flags::BELONGS_TO_NODE_NET) && !self.acts_as_tls_server() => {}
             (problem, false) => self.end_connect_span(problem.as_ref().map(|e| &*e.code)),
             (Some(e), true) => self.connect_span.take().settle(Failed(&e.code, &e.reason)),
             (None, true) => (self.connect_span.take())
@@ -3898,6 +3901,37 @@ pub(crate) fn check_server_identity_in_handshake(socket: SocketHandle<'_>, in_ha
     if let SocketHandle::Tls(this) = socket {
         this.update_flags(|f| f.set(Flags::DEFERS_SERVER_IDENTITY, !in_handshake));
     }
+}
+
+/// Not of an attempt that `checkServerIdentity` has started on the same handle.
+fn after_handshake(socket: SocketHandle<'_>, f: impl FnOnce(&TLSSocket)) {
+    if let SocketHandle::Tls(this) = socket
+        && this.flags.get().contains(Flags::HANDSHAKE_COMPLETE)
+    {
+        f(this);
+    }
+}
+
+pub(crate) fn accept_connect_span(
+    socket: SocketHandle<'_>,
+    is_authorized: bool,
+    authorization_error: Option<&[u8]>,
+) {
+    after_handshake(socket, |this| {
+        this.end_connect_span((!is_authorized).then(|| authorization_error.unwrap_or_default()));
+    });
+}
+
+pub(crate) fn refuse_connect_span<'a>(
+    heap: &JsHeap<'a>,
+    socket: SocketHandle<'a>,
+    error: JsLocal<'a>,
+) {
+    // SAFETY: `Thrown` runs no JavaScript.
+    let global = unsafe { heap.global() };
+    after_handshake(socket, |this| {
+        (this.connect_span.take()).settle(Thrown(global, error.to_js()));
+    });
 }
 
 /// `tls.connect()`'s first 'connect' listener, where node sends the ClientHello.

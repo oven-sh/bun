@@ -174,6 +174,10 @@ export const upgradeDuplexToTLS = b.fn({
 });
 export const releaseHeldFlight = b.fn({ args: { socket: SocketHandle } });
 export const checkServerIdentityInHandshake = b.fn({ args: { socket: SocketHandle, inHandshake: b.bool } });
+export const acceptConnectSpan = b.fn({
+  args: { socket: SocketHandle, isAuthorized: b.bool.loose, authorizationError: b.string.utf8.otherAsNull },
+});
+export const refuseConnectSpan = b.fn({ args: { socket: SocketHandle, error: b.any }, capability: "heap" });
 export const firstFlightBeforeFin = b.fn({ args: { socket: SocketHandle } });
 export const usePsk = b.fn({ args: { socket: SocketHandle, identityHint: b.string.utf8 }, returns: b.bool });
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });

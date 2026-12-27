@@ -519,8 +519,10 @@ export default b.declarations(
     ...nativeBindings(
       "Bindgen",
       "socket_body.bind.ts",
+      "acceptConnectSpan",
       "checkServerIdentityInHandshake",
       "firstFlightBeforeFin",
+      "refuseConnectSpan",
       "releaseHeldFlight",
       "usePsk",
     ),

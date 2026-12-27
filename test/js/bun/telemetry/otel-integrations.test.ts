@@ -330,6 +330,66 @@ describe("net", () => {
     ]);
   });
 
+  const mine = () => Object.assign(new Error("mine"), { code: "MINE" });
+  const altname = "ERR_TLS_CERT_ALTNAME_INVALID";
+  test.each<[string, tls.ConnectionOptions, unknown[]]>([
+    ["an IP that is refused", {}, [2, undefined, undefined, altname]],
+    ["an IP that is accepted", { rejectUnauthorized: false }, [0, false, altname, undefined]],
+    ["a servername that is refused", { servername: "other" }, [2, undefined, undefined, altname]],
+    [
+      "a servername that is accepted",
+      { servername: "other", rejectUnauthorized: false },
+      [0, false, altname, undefined],
+    ],
+    ["the right servername", { servername: "agent1" }, [0, true, undefined, undefined]],
+    ["checkServerIdentity accepts", { checkServerIdentity: () => undefined }, [0, true, undefined, undefined]],
+    ["checkServerIdentity refuses", { checkServerIdentity: mine }, [2, undefined, undefined, "MINE"]],
+    [
+      "checkServerIdentity refuses, to no effect",
+      { checkServerIdentity: mine, rejectUnauthorized: false },
+      [0, false, "MINE", undefined],
+    ],
+  ])("tls.connect: the span has the verdict on the name of a trusted certificate: %s", async (_, options, expected) => {
+    const pem = (name: string) => fs.readFileSync(path.join(import.meta.dir, "../../node/tls/fixtures", name), "utf8");
+    using listener = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pem("agent1-cert.pem"), key: pem("agent1-key.pem") },
+      socket: { data() {}, open() {} },
+    });
+    Bun.otel.start({ exporters: [{ export: (b: any[]) => spans.push(...b) }], instrumentations: { net: "always" } });
+    const socket = tls.connect({ host: "127.0.0.1", port: listener.port, ca: pem("ca1-cert.pem"), ...options });
+    const { promise, resolve } = Promise.withResolvers<unknown[]>();
+    socket.once("error", (e: any) => resolve([2, undefined, undefined, e.code]));
+    socket.once("secureConnect", () =>
+      resolve([0, socket.authorized, socket.authorizationError ?? undefined, undefined]),
+    );
+    const seen = await promise;
+    socket.destroy();
+    const got = (await collect()).filter(s => s.name === "tls.connect");
+    expect({
+      seen,
+      got: got.map(s => [
+        s.status.code,
+        s.attributes["tls.authorized"],
+        s.attributes["tls.authorization_error"],
+        s.attributes["error.type"],
+      ]),
+    }).toEqual({ seen: expected, got: [expected] });
+  });
+
+  test("tls.connect: a socket whose authorized is redefined connects", async () => {
+    using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, tls: tlsCert, socket: { data() {} } });
+    const socket = tls.connect({ host: "127.0.0.1", port: listener.port, ca: tlsCert.cert });
+    Object.defineProperty(socket, "authorized", { get: () => "yes", set() {} });
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    socket.once("secureConnect", resolve).once("error", reject);
+    await promise;
+    socket.destroy();
+    const got = (await collect()).filter(s => s.name === "tls.connect");
+    expect(got.map(s => [s.status.code, s.attributes["tls.authorized"]])).toEqual([[0, true]]);
+  });
+
   test("a connect attempt destroyed before it opens is not exported (and a later attempt on the wrapper is not 'replaced')", async () => {
     using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {}, open() {} } });
     const s = net.connect(listener.port, "127.0.0.1");

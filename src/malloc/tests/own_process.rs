@@ -1,10 +1,8 @@
 //! Each test has a process of its own, in which nothing has allocated before.
 #![cfg(all(target_os = "linux", not(miri)))]
-#![expect(
-    clippy::disallowed_methods,
-    clippy::disallowed_types,
-    reason = "bun_core depends on this crate"
-)]
+#![expect(clippy::disallowed_methods, reason = "bun_core depends on this crate")]
+
+mod process;
 
 use core::ptr::with_exposed_provenance_mut as at;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -12,29 +10,13 @@ use core::time::Duration;
 use std::thread;
 
 use bun_malloc::*;
+use process::in_own_process;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
 const SLICE: usize = 64 * KIB;
 /// Some builds put this much after a block.
 const TRAILER: usize = 8;
-
-fn in_own_process(body: impl FnOnce()) {
-    const VARIABLE: &str = "BUN_MALLOC_TEST_CHILD";
-    /// Not 0, which a child that finds no such test also exits with.
-    const PASSED: i32 = 42;
-    if std::env::var_os(VARIABLE).is_some() {
-        body();
-        // SAFETY: no preconditions.
-        unsafe { libc::_exit(PASSED) };
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-        .env(VARIABLE, "1")
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(PASSED), "{output:?}");
-}
 
 /// `count` blocks that take `size` bytes each and are resident.
 fn allocate(count: usize, size: usize) -> Vec<usize> {

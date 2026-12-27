@@ -32,7 +32,7 @@ pub mod inlined {
     /// `slowly` takes over wherever the fast path does not apply.
     #[inline(always)]
     pub fn malloc_or_else(size: usize, slowly: fn(usize) -> *mut c_void) -> *mut c_void {
-        block::allocate_if_quick(size).unwrap_or_else(|| {
+        block::allocate_if_quick::<false>(None, size, 1).unwrap_or_else(|| {
             core::hint::cold_path();
             slowly(size)
         })
@@ -458,6 +458,7 @@ pub unsafe extern "C" fn mi_manage_os_memory_ex(
         is_pinned,
         is_zero,
         is_exclusive,
+        has_objects: false,
         sparse_in: None,
     };
     // SAFETY: caller contract.

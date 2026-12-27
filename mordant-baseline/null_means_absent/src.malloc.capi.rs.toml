@@ -1,2 +1,2 @@
 [bun_malloc]
-"null_means_absent:src/malloc/capi.rs" = 7
+"null_means_absent:src/malloc/capi.rs" = 4

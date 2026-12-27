@@ -26,6 +26,8 @@ const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
 /** Whole frames, and a multiple of 32 bytes, since other offsets are slow to copy from. */
 const MAX_PIECE = 16 * MAX_DATA;
+/** The size of that frame without debug data. */
+const EMPTY_GO_AWAY = 17;
 
 const clamped = x => Math.min(Math.max(Math.trunc(x) || 0, 0), 2 ** 32 - 1);
 const latin1 = text => Buffer.from(text, "latin1");
@@ -170,7 +172,19 @@ class H2FrameParser {
     if (typeof callback === "function") this.#call(callback);
   }
   #fail(code, debug) {
-    this.#tell(this.#handlers.error, code, this.#run(DESCRIBE)[1], debug && latin1(debug));
+    this.#tellError(code, this.#run(DESCRIBE)[1], debug && latin1(debug), this.#hasRejectedSend);
+  }
+  /** If the client has gone, a stream gets the error only while its input arrives or is read. "wasGone" is whether that is no news. */
+  #tellError(code, lastId, debug, wasGone) {
+    const keepsError = stream =>
+      stream.listenerCount("error")
+        ? !stream._readableState.ended || (stream.readableFlowing !== null && !stream.readableEnded)
+        : !stream._readableState.ended && !wasGone;
+    this.#tell(session => {
+      if (this.#isServer && code < 0 && this.isPeerGone())
+        this.forEachStream(stream => keepsError(stream) || stream.destroyed || stream.destroy());
+      this.#handlers.error(session, code, lastId, debug);
+    });
   }
 
   // The transport
@@ -210,6 +224,19 @@ class H2FrameParser {
   }
   onClose() {
     (this.#leave(), (this.#hasHandleClosed = true));
+    if (this.#hasRejectedSend && this.#isServer) $prelude.soon(() => this.#endSocket());
+  }
+  /** Ends a half-open socket, unless the program has more to read or to send. */
+  #endSocket() {
+    if (!this.#session || this.#handle) return;
+    const isInUse = stream =>
+      $isObject(stream) &&
+      !stream.destroyed &&
+      (!stream.writableEnded || !stream._readableState.ended || !stream.readableFlowing || stream.readableLength);
+    for (const { context, waitsForTrailers, queue } of this.#streams.values())
+      if (isInUse(context) || (waitsForTrailers && !queue && !context.sentTrailers && !context.destroyed)) return;
+    for (const weak of this.#unread) if (isInUse(weak.deref())) return;
+    this.#tell(this.#handlers.write, Buffer.alloc(0), true);
   }
   #reject() {
     if (this.#hasRejectedSend) return;
@@ -224,8 +251,16 @@ class H2FrameParser {
       if (handle === this.#handle) handle.close();
     });
   }
+  /** For the handler of errors. #tellError sees to that case. */
   hasRejectedSend() {
-    return this.#hasRejectedSend;
+    return false;
+  }
+  isPeerGone() {
+    const channel = this.#handle?.channel;
+    // TLS tells of it only after the input.
+    return (
+      this.#hasRejectedSend || (!!channel && require("./channels").has(channel, "lateErrno") && channel.lateErrno < 0)
+    );
   }
 
   // Output
@@ -663,7 +698,10 @@ class H2FrameParser {
     const handlers = this.#handlers;
     switch (event) {
       case ON_ERROR:
-        return (a && this.#tell(handlers.error, a, b, x), this.#tell(handlers.end, b, x));
+        const wasGone = this.#hasRejectedSend;
+        // Bun has sent what precedes the GOAWAY by now, which may find the client gone.
+        if (this.#isServer && this.#isDirect && this.#run(OUTPUT_SIZE) > EMPTY_GO_AWAY + (x?.length ?? 0)) this.#send();
+        return (a && this.#tellError(a, b, x, wasGone), this.#tell(handlers.end, b, x));
       case ON_INVALID_FRAMES:
         return this.#fail("ERR_HTTP2_TOO_MANY_INVALID_FRAMES");
       case ON_LOCAL_SETTINGS:

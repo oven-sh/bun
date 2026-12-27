@@ -1153,12 +1153,12 @@ impl<'a> JsLocal<'a, JSString> {
         f: impl FnOnce(&[u8]) -> T,
     ) -> Result<'a, T> {
         const MAX_CHARACTERS: usize = 64;
-        let copy;
-        let characters = match self.resolved_latin1(heap)? {
+        let resolved;
+        let characters = match self.flat_latin1() {
             Some(latin1) => latin1.characters(),
             None => {
-                copy = self.utf8_prefix(heap, MAX_CHARACTERS)?;
-                &copy
+                resolved = self.latin1_or_utf8_prefix(heap, MAX_CHARACTERS)?;
+                &resolved
             }
         };
         let result = f(&characters[..characters.len().min(MAX_CHARACTERS)]);
@@ -1167,9 +1167,17 @@ impl<'a> JsLocal<'a, JSString> {
     }
 
     #[cold]
-    fn utf8_prefix(self, heap: &JsHeap<'a>, max_units: usize) -> Result<'a, Vec<u8>> {
+    fn latin1_or_utf8_prefix(
+        self,
+        heap: &JsHeap<'a>,
+        max_units: usize,
+    ) -> Result<'a, Cow<'a, [u8]>> {
+        if let Some(latin1) = self.resolved_latin1(heap)? {
+            return Ok(Cow::Borrowed(latin1.characters()));
+        }
         let text = self.view(heap)?;
-        Ok(text.to_encoded_slice().trunc(max_units).to_utf8().to_vec())
+        let prefix = text.to_encoded_slice().trunc(max_units);
+        Ok(Cow::Owned(prefix.to_utf8().to_vec()))
     }
 
     /// The characters `start..end` of a string of either width, shared with it. Panics for a rope.

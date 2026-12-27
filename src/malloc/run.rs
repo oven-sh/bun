@@ -211,9 +211,9 @@ impl Runs {
     /// The units of resident granules that have no live block.
     pub(crate) fn idle_units(self, granule: usize) -> u64 {
         let (words, start) = (self.words(), self.page.start());
-        let per_granule = granule.div_ceil(self.unit_size());
+        let per_granule = (granule >> self.shift()).max(1);
         // A page only starts at a multiple of a slice.
-        let skipped = ((start.next_multiple_of(granule) - start) >> self.shift()) as u32;
+        let skipped = ((start.wrapping_neg() & (granule - 1)) >> self.shift()) as u32;
         let free = (words[EXISTS].get() & !self.occupied()).unbounded_shr(skipped);
         let resident = words[RESIDENT].get().unbounded_shr(skipped);
         let idle = free & bits::touched_groups(resident, per_granule);

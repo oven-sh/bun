@@ -409,7 +409,7 @@ impl Arena {
         let _guard = GROW_LOCK.lock();
         // Granules of free slices count from the start, and those in pages from address zero.
         let skipped = match size >= 8 * GROUP {
-            true => start.wrapping_neg() % granule_after(|| usize::MAX),
+            true => start.wrapping_neg() & (granule_after(usize::MAX) - 1),
             false => 0,
         };
         Arena::add(start.checked_add(skipped)?, size - skipped, traits)
@@ -1225,16 +1225,17 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
 
 /// Memory goes back to the system in multiples of this. A power of two, and at least a system page.
 pub(crate) fn purge_granule() -> usize {
-    granule_after(|| REACHED.get())
+    granule_after(REACHED.get())
 }
 
 /// It depends on the groups that were reached if the option is negative.
-fn granule_after(reached: impl FnOnce() -> usize) -> usize {
+#[inline(never)]
+fn granule_after(reached: usize) -> usize {
     let size = match Opt::MinimalPurgeSize.amount() {
         0 if Opt::AllowThp.get() == 2 => TRANSPARENT_HUGE_PAGE,
         0 if Opt::MinimalPurgeSize.get() < 0 => match domain::ENABLED {
             true => GRANULE * SLICE,
-            false => (reached().saturating_mul(GROUP / MOST_GROWING_GRANULES))
+            false => (reached.saturating_mul(GROUP / MOST_GROWING_GRANULES))
                 .clamp(SLICE, MAPPED_BY_GVISOR),
         },
         size => size.min(GROUP),
@@ -1248,9 +1249,9 @@ fn slices_in_granule() -> usize {
 }
 
 pub(crate) fn whole_granules(range: Range<usize>) -> Range<usize> {
-    let granule = purge_granule();
-    let start = range.start.next_multiple_of(granule);
-    start..(range.end / granule * granule).max(start)
+    let mask = purge_granule() - 1;
+    let start = (range.start + mask) & !mask;
+    start..(range.end & !mask).max(start)
 }
 
 /// Gives the system the slices that were already free at the last call, or all free ones.

@@ -108,9 +108,9 @@ impl Hole {
 
 /// Returns the whole granules at `addresses` to the system, discarding their contents.
 fn discard_granules(addresses: core::ops::Range<usize>) {
-    let granule = mimalloc::mi_os_minimal_purge_size();
-    let start = addresses.start.next_multiple_of(granule);
-    let Some(size @ 1..) = (addresses.end / granule * granule).checked_sub(start) else {
+    let mask = mimalloc::mi_os_minimal_purge_size() - 1;
+    let start = (addresses.start + mask) & !mask;
+    let Some(size @ 1..) = (addresses.end & !mask).checked_sub(start) else {
         return;
     };
     #[cfg(any(target_os = "linux", target_os = "android"))]

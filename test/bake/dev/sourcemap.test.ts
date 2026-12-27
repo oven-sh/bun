@@ -57,7 +57,7 @@ devTest("source map emitted for hmr chunk", {
   },
   async test(dev) {
     await using c = await dev.client("/", { storeHotChunks: true });
-    await dev.write("App.tsx", "// yay\nconsole.log('magic');\nimport.meta.hot.accept();");
+    await dev.write("App.tsx", "// yay\nconsole.log('magic');\nexport default 'world';\nimport.meta.hot.accept();");
     const chunk = await c.getMostRecentHmrChunk();
     using sourceMap = await extractSourceMap(dev, chunk);
     expect(sourceMap.sources.slice(1).map(Bun.fileURLToPath)) //

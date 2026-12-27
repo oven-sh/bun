@@ -211,6 +211,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) allow_private_identifiers: bool,
 
     pub(crate) has_top_level_return: bool,
+    /// Also set for the dev server, where the file stays an ES module.
+    pub(crate) has_live_top_level_return: bool,
     pub(crate) did_warn_about_commonjs_in_esm: bool,
     pub(crate) has_commonjs_check_in_esm: bool,
     pub(crate) latest_return_had_semicolon: bool,
@@ -7903,6 +7905,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 exports: Vec::new(),
                 stmts: Vec::new(),
                 namespace_ref: Ref::NONE,
+                clause_exports: Vec::new(),
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be
@@ -7931,6 +7934,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     wrap_mode != WrapMode::None,
                     Some(&mut hmr_transform_ctx),
                 )?;
+            }
+
+            // As the second pass below, for the other formats.
+            for ref_ in &hmr_transform_ctx.clause_exports {
+                if let Some(import) = self.named_imports.get_ptr_mut(ref_) {
+                    import.is_exported = true;
+                }
             }
 
             hmr_transform_ctx.finalize(self, head_parts)?;
@@ -8341,6 +8351,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             force_cjs_to_esm,
             commonjs_lifted_to_esm: force_cjs_to_esm && !self.has_es_module_syntax,
+            has_top_level_return: self.has_live_top_level_return,
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
@@ -8630,6 +8641,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             // ─── all remaining fields default ───
             allow_private_identifiers: false,
             has_top_level_return: false,
+            has_live_top_level_return: false,
             did_warn_about_commonjs_in_esm: false,
             has_commonjs_check_in_esm: false,
             latest_return_had_semicolon: false,

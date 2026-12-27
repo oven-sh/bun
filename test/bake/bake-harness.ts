@@ -1926,6 +1926,7 @@ export function indexHtmlScript(htmlFiles: string[]) {
             `    ${JSON.stringify(
               "/" +
                 file
+                  .replaceAll(path.sep, "/")
                   .replace(/\.html$/, "")
                   .replace("/index", "")
                   .replace(/\/$/, ""),

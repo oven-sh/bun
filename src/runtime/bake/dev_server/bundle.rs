@@ -79,6 +79,7 @@ impl DevServer {
 #[derive(Copy, Clone)]
 pub(crate) struct CacheEntry {
     pub(crate) kind: FileKind,
+    pub(crate) can_export_types: bool,
 }
 
 impl DevServer {
@@ -102,6 +103,7 @@ impl DevServer {
         };
         (!file.is_stale() && bundled_for_side).then(|| CacheEntry {
             kind: file.file_kind(),
+            can_export_types: file.can_export_types,
         })
     }
 

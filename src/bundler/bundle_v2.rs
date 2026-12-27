@@ -460,6 +460,8 @@ pub mod bv2_impl {
         #[derive(Copy, Clone)]
         pub struct CacheEntry {
             pub kind: CacheKind,
+            /// Whether the loader of the file is TypeScript.
+            pub can_export_types: bool,
         }
         /// INTERNAL_PREFIX ++ "/asset" = "/_bun/asset".
         pub(crate) const ASSET_PREFIX: &str = "/_bun/asset";
@@ -6634,6 +6636,11 @@ pub mod bv2_impl {
                         if !matches!(ctx.plugin_answer, PluginAnswer::Path(_))
                             && let Some(entry) = dev_server.is_file_cached(path.text, bake_graph)
                         {
+                            if !entry.can_export_types {
+                                import_record.flags.insert(
+                                    bun_ast::ImportRecordFlags::IMPORTS_CACHED_NON_TYPESCRIPT,
+                                );
+                            }
                             let rel = bun_paths::Path::relative(
                                 Fs::FileSystem::get().top_level_dir(),
                                 path.text,
@@ -7574,7 +7581,10 @@ pub mod bv2_impl {
                                 is_client != is_browser
                             }
                         } {
-                        Some(result.ast.named_exports.clone())
+                        Some((
+                            result.ast.named_exports.clone(),
+                            result.ast.exports_kind.is_dynamic(),
+                        ))
                     } else {
                         None
                     };
@@ -7592,7 +7602,7 @@ pub mod bv2_impl {
                         .expect("oom");
                     }
 
-                    if let Some(named_exports) = named_exports_for_scb {
+                    if let Some((named_exports, has_unlisted_exports)) = named_exports_for_scb {
                         if result.use_directive == crate::UseDirective::Server {
                             bun_core::todo_panic!("\"use server\"");
                         }
@@ -7629,6 +7639,7 @@ pub mod bv2_impl {
                                         crate::ServerComponentParseTask::ReferenceProxy {
                                             other_source,
                                             named_exports,
+                                            has_unlisted_exports,
                                         },
                                     ),
                                     scb_source,

@@ -16,6 +16,8 @@ pub(crate) struct ConvertESMExportsForHmr<'a> {
     pub stmts: Vec<Stmt>,
     /// The local that holds the namespace object for the stores of the body, once one needs it.
     pub namespace_ref: Ref,
+    /// What the `export { ... }` statements name. This removes the statements, and an import can come after one.
+    pub clause_exports: Vec<Ref>,
 }
 
 pub(crate) enum HmrExport {
@@ -257,12 +259,18 @@ impl<'a> ConvertESMExportsForHmr<'a> {
             js_ast::StmtData::SExportClause(st) => {
                 for item in st.items.iter() {
                     let ref_ = item.name.ref_;
+                    self.clause_exports.push(ref_);
                     self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc);
                 }
 
                 return Ok(()); // do not emit a statement here
             }
             js_ast::StmtData::SExportFrom(st) => {
+                // The items become those of an import statement, where `alias` is the name in the other module.
+                // `deduplicated_import` can copy them, so this comes first.
+                for item in st.items.slice_mut().iter_mut() {
+                    core::mem::swap(&mut item.alias, &mut item.original_name);
+                }
                 let deduped = self.deduplicated_import(
                     p,
                     st.import_record_index,
@@ -272,7 +280,7 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     None,
                     stmt.loc,
                 );
-                for item in st.items.slice_mut().iter_mut() {
+                for item in st.items.iter() {
                     let ref_ = item.name.ref_;
                     let symbol = &mut p.symbols[ref_.inner_index() as usize];
                     // Always set the namespace alias using the deduplicated import
@@ -283,18 +291,11 @@ impl<'a> ConvertESMExportsForHmr<'a> {
                     // the now-unused record, so we must update it.
                     symbol.namespace_alias = Some(bun_alloc::ast_box(G::NamespaceAlias {
                         namespace_ref: deduped.namespace_ref,
-                        alias: item.original_name,
+                        alias: item.alias,
                         import_record_index: deduped.import_record_index,
                         ..Default::default()
                     }));
-                    self.visit_ref_to_export(p, ref_, Some(item.alias), item.name.loc);
-
-                    // imports and export statements have their alias +
-                    // original_name swapped. this is likely a design bug in
-                    // the parser but since everything uses these
-                    // assumptions, this hack is simpler than making it
-                    // proper
-                    core::mem::swap(&mut item.alias, &mut item.original_name);
+                    self.visit_ref_to_export(p, ref_, Some(item.original_name), item.name.loc);
                 }
                 return Ok(());
             }
@@ -371,10 +372,14 @@ impl<'a> ConvertESMExportsForHmr<'a> {
         default_name: Option<js_ast::LocRef>,
         loc: bun_ast::Loc,
     ) -> DeduplicatedImportResult {
-        let path_text = p.import_records.items()[import_record_index as usize]
-            .path
-            .text;
-        let gop = self.imports_seen.get_or_put(path_text);
+        let record = &p.import_records.items()[import_record_index as usize];
+        let gop = match record.loader {
+            None => self.imports_seen.get_or_put(record.path.text),
+            // Another `type` can make it another module.
+            Some(loader) => {
+                (self.imports_seen).get_or_put(&[record.path.text, &[0, loader as u8]].concat())
+            }
+        };
         if gop.found_existing {
             let stmt_index = gop.value_ptr.stmt_index;
             // Disable this one since an older record is getting used.  It isn't

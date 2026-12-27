@@ -1806,3 +1806,44 @@ devTest("an open tab is offered an unchanged client component that a new route r
     }
   },
 });
+
+// The dev server links the imports of each file alone. A name that a file exports again from TypeScript can be a type.
+devTest("a JavaScript file can export a type again from a file that onLoad gives the TypeScript loader", {
+  framework: minimalFramework,
+  pluginFile: `
+    export default [
+      {
+        name: 'foo',
+        setup(build) {
+          build.onLoad({ filter: /\\.foo$/ }, async args => {
+            return { contents: await Bun.file(args.path).text(), loader: 'ts' };
+          });
+        },
+      }
+    ];
+  `,
+  files: {
+    "lib.foo": `
+      export const a: string = 'Apple';
+      export interface T {}
+    `,
+    "mid.js": `export { a, T } from './lib.foo';`,
+    "routes/index.ts": `
+      import { a } from '../mid.js';
+      export default () => new Response(a);
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("Apple");
+    // This update does not bundle `lib.foo` again.
+    await dev.write("mid.js", `export { a, T } from './lib.foo'; export const b = 'Banana';`);
+    await dev.write(
+      "routes/index.ts",
+      `
+        import { a, b } from '../mid.js';
+        export default () => new Response(a + b);
+      `,
+    );
+    await dev.fetch("/").equals("AppleBanana");
+  },
+});

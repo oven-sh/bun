@@ -7695,16 +7695,27 @@ pub(crate) mod __gated_printer {
                 for &star in ast.export_star_import_records {
                     let record = self.import_record(star as usize);
                     // The runtime defines names from this list, so not for a module the barrel optimization left out.
-                    if record.path.is_disabled
-                        || record.flags.contains(ImportRecordFlags::IS_UNUSED)
-                    {
+                    if record.flags.contains(ImportRecordFlags::IS_UNUSED) {
                         continue;
                     }
                     had_any_stars = true;
                     self.print_newline();
                     self.print_indent();
-                    self.print_string_literal_utf8(record.path.pretty, false);
+                    if record.path.is_disabled {
+                        // A stylesheet, or a module that the target leaves out. The runtime has no module
+                        // for it, and takes the list of this module's export names as not complete.
+                        self.print(b"\"\"");
+                    } else {
+                        self.print_string_literal_utf8(record.path.pretty, false);
+                    }
                     self.print(b",");
+                }
+                // The runtime takes the list of names as not complete.
+                if ast.has_unlisted_exports {
+                    had_any_stars = true;
+                    self.print_newline();
+                    self.print_indent();
+                    self.print(b"\"\",");
                 }
                 self.unindent();
                 if had_any_stars {
@@ -8472,6 +8483,8 @@ pub struct BundledAstView<'a> {
     pub exports_kind: js_ast::ExportsKind,
     pub named_exports: &'a js_ast::NamedExports,
     pub export_star_import_records: &'a [u32],
+    /// `bun build` can find an export of the file that `named_exports` lacks, or reports no missing one.
+    pub has_unlisted_exports: bool,
 }
 
 /// Without a source map.

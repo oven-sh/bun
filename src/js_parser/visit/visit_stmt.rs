@@ -1590,6 +1590,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             } else if !p.is_control_flow_dead {
                 // The dev server puts each file in a function already
                 p.has_top_level_return = !p.options.features.hot_module_reloading;
+                p.has_live_top_level_return = true;
             }
         }
 

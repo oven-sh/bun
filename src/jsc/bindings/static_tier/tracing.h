@@ -1752,6 +1752,8 @@ OUTLINE void collect_from(u32 reason, P frame) {
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
+    // Before any other collection, which would free what they are to keep and add its plan to this one.
+    if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
     if (!may_repeat || !has_cleared_pieces) break;
   }
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
@@ -1761,7 +1763,6 @@ OUTLINE void collect_from(u32 reason, P frame) {
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
-  if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   errno = error;

@@ -96,3 +96,25 @@ test.skipIf(!hasTier || isASAN)(
   },
   600_000,
 );
+
+test.skipIf(!hasTier || isASAN)(
+  "idle parameters get their remains before a collection starts another",
+  async () => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/idle.mjs")];
+    const built = await run([bunExe(), cli, source, "-o", "main", "--check", "--without", "inference"]);
+    expect(built).toMatchObject({ exitCode: 0 });
+    for (let seed = 2; seed < 18; seed++)
+      expect(await run(["./main"], { BUN_STATIC_STRESS: `${seed}` })).toEqual({
+        stdout: "4000\n",
+        stderr: "",
+        exitCode: 0,
+      });
+  },
+  600_000,
+);

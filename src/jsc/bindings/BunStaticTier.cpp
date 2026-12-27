@@ -13,6 +13,7 @@
 #include "BunString.h"
 #include "ErrorCode.h"
 #include "ErrorStackTrace.h"
+#include "GeneratedBlob.h"
 #include "GeneratedDOMURL.h"
 #include "GeneratedEventTarget.h"
 #include "GeneratedTextEncoder.h"

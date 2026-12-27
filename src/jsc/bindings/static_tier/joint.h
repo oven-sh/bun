@@ -26,6 +26,13 @@ static B has_own_field(JSObject* handler) {
   }
   return false;
 }
+extern "C" bool Blob__isFreshFile(void* blob);
+// Whether it is just as Bun.file makes it from a path.
+static B is_fresh_file(JSObject* o) {
+  auto* file = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(o);
+  static_assert(sizeof *file == sizeof(JSC::JSDestructibleObject) + 3 * sizeof(void*), "each field has to be tested");
+  return file && !file->m_stream && !file->m_name && Blob__isFreshFile(file->wrapped());
+}
 // Whether a new one could not take its place, even if it is no weak key.
 static B has_own_state(Wrapper& entry) {
   JSObject* o = entry.object;
@@ -42,7 +49,7 @@ static B has_own_state(Wrapper& entry) {
   if (o->type() == JSC::JSDateType) return may_be_ahead(o);
   if (entry.round == BRIDGE.round) return true;
   // It is not held, so only Bun's own code has seen it. That has handed back its changes to a pattern, a URL or a query.
-  return o->type() != JSC::ProxyObjectType && !uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o);
+  return o->type() != JSC::ProxyObjectType && !is_fresh_file(o) && !uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o);
 }
 // Visits the entries of at least those that the collection could take, some of them twice.
 template<B is_in_collector> static void each_tied(B is_full, auto visit) {

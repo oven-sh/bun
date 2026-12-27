@@ -55,7 +55,13 @@ describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])("graphs over bo
 describe.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
   "a lost wrapper does not show, --without %s",
   without => {
-    test.concurrent.each(["joint/tied.mjs", "joint/tied-open.mjs", "joint/owners.mjs", "spelled/shown-methods.js"])(
+    test.concurrent.each([
+      "joint/tied.mjs",
+      "joint/tied-open.mjs",
+      "joint/tied-files.mjs",
+      "joint/owners.mjs",
+      "spelled/shown-methods.js",
+    ])(
       "%s",
       async name => {
         using directory = tempDir("bun-static-joint", {});
@@ -106,6 +112,10 @@ describe.skipIf(!hasTier || isASAN)("tied wrappers", () => {
 
   test("old weak keys are not looked up", async () => {
     expect(await numberOf("pauses", [100000, 0, 9000])).toBeLessThan(3);
+  }, 600_000);
+
+  test("the copy of a file does not stay if it has no state", async () => {
+    expect(await numberOf("fresh-files")).toBeLessThan(0.1);
   }, 600_000);
 });
 

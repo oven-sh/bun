@@ -2639,6 +2639,9 @@ function bridge(roots, units, open) {
       if (owner) takenReactions.set(promise, owner);
       binding.settle(promise, fulfilled, value);
     },
+    /** As "settle", for the follower of Op.RESULT. It has no id. */
+    settleInTurn: (promise, fulfilled, value, early) =>
+      binding.settleInTurn(promise, fulfilled, value, -1, early + earlyJobs, runJob),
     run(unit, id, callee, self, ...args) {
       let f = instances.get(id);
       if (!f) {

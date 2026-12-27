@@ -908,11 +908,14 @@ function callMethod(collection, name, a, b) {
 }
 const serveTick = isLast => runAnnouncedTick();
 const beforeServing = request => {};
-function serve(request, values) {
+function serve(given, values) {
   "use shared";
+  const request = given === Op.HANDLE ? Op.CALL : given;
   beforeServing(request);
   const [o, name, value] = values;
   switch (request) {
+    case Op.RESULT:
+      return takeResult(numberOnly(o), name);
     case Op.JOB:
       return runAnnouncedJob();
     case Op.TICK:
@@ -942,7 +945,40 @@ function serve(request, values) {
   }
   if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
   if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
-  return serveObject(request, o, values);
+  const result = serveObject(request, o, values);
+  if (given !== Op.HANDLE || !$is(result, "object") || $is(result, "host")) return result;
+  if (__open && $hasOwn(result, "$$handled")) return keepResult(result);
+  return !__open && result instanceof Promise ? keepResult(result) : result;
+}
+/**
+ * The promises that handlers have returned to Bun's server, which runs the microtasks before it looks at one.
+ * It then only wants the outcome, so the promise need not be exposed.
+ */
+const results = [];
+/** A request for one may have failed. */
+function dropResultsBehind(count) {
+  while (results.length > count) $pop(results);
+}
+function keepResult(promise) {
+  "use shared";
+  (dropResultsBehind($c_host_keep_result()), $push(results, promise));
+}
+/**
+ * Returns the value of the promise, or else keeps that. The engine then asks again, for a promise.
+ * It offers one of its own if the server is about to subscribe, and otherwise null.
+ */
+function takeResult(place, offer) {
+  "use shared";
+  const o = (dropResultsBehind(place + 1), $pop(results));
+  if (offer === undefined) return o.$$state === FULFILLED ? $load(o, "value") : keepResult(o);
+  const follower = hostOnly(offer);
+  if (o.$$state !== PENDING || !follower) return o;
+  if (HAS_LEADS) noteLead(o, o);
+  subscribe(o, () => {
+    const isFulfilled = o.$$state === FULFILLED;
+    engine("settleInTurn", follower, isFulfilled, isFulfilled ? $load(o, "value") : rejectionOf(o), earlyJobs);
+  });
+  return follower;
 }
 /** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
 function serveThen(o, name, id) {

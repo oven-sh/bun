@@ -2062,11 +2062,7 @@ impl<const SSL: bool> NewServer<SSL> {
         debug_assert!(!on_request.is_empty());
         let global = self.global_this();
         let request = DispatchedRequest(request.wrap(global));
-        let response_value = match on_request.call(global, server_js, &[request.to_js(), server_js])
-        {
-            Ok(v) => v,
-            Err(err) => global.take_exception(err),
-        };
+        let response_value = request.call(on_request, global, server_js);
 
         self.handle_request(&request, ctx, req, response_value);
     }

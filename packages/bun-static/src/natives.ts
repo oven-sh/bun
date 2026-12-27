@@ -299,6 +299,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   native_take_room: native("t", VOID),
   native_take_content: native("", OPTIONAL_STRING),
   host_end_of_elements: native("", T.int(0, 2 ** 27)),
+  host_keep_result: native("", T.int(0, 2 ** 27)),
   host_length: native("i", T.int(-1, 2 ** 29)),
   host_method: native("is", T.LENGTH),
   host_walker: native("i", T.int(0, 8)),

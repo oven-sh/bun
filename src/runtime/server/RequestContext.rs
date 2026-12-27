@@ -2357,11 +2357,16 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     ) {
         let ctx = self;
         request_value.ensure_still_alive();
-        // For a promise, this also roots what it settled with.
         let _keep = jsc::EnsureStillAlive(response_value);
         if ctx.drain_microtasks().is_err() {
             return;
         }
+        let is_wanted = !ctx.is_aborted_or_ended()
+            && !ctx.resp.get().is_some_and(|resp| resp.is_closed())
+            && !ctx.did_upgrade_web_socket();
+        let response_value = super::take_result(this.global_this(), response_value, is_wanted);
+        // For a promise, this also roots what it settled with.
+        let _keep = jsc::EnsureStillAlive(response_value);
         if ctx.is_aborted_or_ended() {
             ctx.discard_handler_result(this.global_this(), response_value);
             return;

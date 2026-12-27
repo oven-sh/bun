@@ -38,6 +38,8 @@ These add a test to a path that such programs take, and are not meant to change 
 The tier's `Bun.serve` (`src/runtime/server/static_tier`) calls some of Bun's server while there is no VM: `StaticRoute`, `write_head` of `FileRoute` and `DirectoryRoute`, `range_request` and `DevErrorPage`. So those must not come to need one, and `jsc_hooks::parse_date` tests for it. `uws_exchange_loop` gives uWS the tier's loop during a call.
 `exchange.rs`, `file.rs` and `serve.js` have to follow changes to `RequestContext`, `FileResponseStream` and `ServerConfig`.
 
+Bun's own server tells the tier when it calls a handler (`DispatchedRequest::call`). A static one keeps its promise, so `on_response` must not use the result before it has passed that to `take_result`.
+
 The constructors of `Response`, `Request`, `Headers` and `Blob` may get copies of static records and lists, which have no prototypes (`newFromCopies` in `runtime/host.js`). So they must not come to keep or change those.
 
 The slow paths of the allocator test whether a static program wants to know first (`src/malloc/gate.rs`).

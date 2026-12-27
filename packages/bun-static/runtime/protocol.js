@@ -127,6 +127,9 @@ const Op = {
   FREEZE_BUILTIN: 90,
   /** Whether core-js has made a function pass for a built-in. */
   IS_POLYFILL: 91,
+  /** As CALL, by Bun's server. If the result is a promise, the server asks for it with RESULT once the microtasks have run. */
+  HANDLE: 92,
+  RESULT: 93,
 };
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };

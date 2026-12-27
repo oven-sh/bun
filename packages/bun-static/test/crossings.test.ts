@@ -55,6 +55,16 @@ describe.concurrent.skipIf(!hasTier)("what crosses the bridge in one piece", () 
     await compare("freed.js", mode);
   });
 
+  test.each<Mode>(["closed", "open", "hosted"])("a server takes the outcome of a promise, %s", async mode => {
+    const requests = await compare("handlers.js", mode, ["--check"]);
+    const count = (name: string) => requests.filter(line => line.startsWith(`request: ${name}`)).length;
+    expect(count("THEN")).toBeLessThan(count("RESULT") / 2);
+  });
+
+  test("a rejection that the server handles is not reported", async () => {
+    expect(await compare("rejections.js", "closed")).toContain("request: RESULT");
+  });
+
   test.each<[string, Mode]>([
     ["arguments.js", "closed"],
     ["arguments.js", "open"],

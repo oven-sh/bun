@@ -7,7 +7,7 @@ using JSC::JSObject, JSC::JSValue;
 
 // As in protocol.js.
 enum class Tag { Undefined, Null, False, True, Number, String, BigInt, Symbol, Host, HostFunction, Static, Shared, HostLarge, SomeObject, Builtin, End, Record = 40, List, Bytes, Borrower };
-enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86 };
+enum { RETURN_OP, THROW_OP, CALL_OP = 8, NEW_OP, INSPECT_OP = 20, DETACH_OP = 26, SWEEP_OP = 30, TICK_OP, SETTLED_OP = 33, RENEW_OP = 54, JSON_OP = 56, PASS_TIMER_OP = 86, HANDLE_OP = 92, RESULT_OP };
 enum { HAS_REJECTIONS = 1, IS_QUESTION = 2 };
 // The operations and the kinds of object that are handled here. engine.js has the others.
 enum class Word { Return, Throw, Inherit, List, Get, Set, Call, Watch, Advance, UsualObject, Object, Error, UsualArray, Array, Function, Method, Shared, Buffer, View, Promise, Proxy, Other };
@@ -107,6 +107,9 @@ struct Bridge {
   struct Run { u64 behind, length; };
   HashMap<u64, WTF::Vector<Run, 1>> static_reactions;
   B runs_code { false }, keeps_wrappers { false };
+  // Whether the next call of a wrapper is that of a handler by Bun's server, and the length of "results" in host.js.
+  B expects_handler { false };
+  u32 results { 0 };
   // Whether native code may know where the bytes of a view are.
   B has_addresses { false };
   // See watch_real. A change fires the set of all, and that of the object's group of ids.
@@ -500,7 +503,8 @@ RARE JSC::Structure* new_function_structure(JSC::Structure* usual) {
   info->parentClass = JSC::ProxyObject::info();
   info->methodTable.getCallData = [](JSC::JSCell* cell) {
     auto data = JSC::ProxyObject::info()->methodTable.getCallData(cell);
-    if (LIKELY(!uncheckedDowncast<JSC::ProxyObject>(cell)->isRevoked())) data.native.function = Binding::call_wrapper;
+    // The trap traces a call.
+    if (LIKELY(!uncheckedDowncast<JSC::ProxyObject>(cell)->isRevoked() && (!BRIDGE.is_tracing || BRIDGE.expects_handler))) data.native.function = Binding::call_wrapper;
     return data;
   };
   BRIDGE.function_structure = JSC::Structure::create(usual->vm(), BRIDGE.realm, usual->storedPrototype(), usual->typeInfo(), BRIDGE.function_info = info, usual->indexingModeIncludingHistory());
@@ -516,7 +520,7 @@ static JSObject* new_wrapper(JSObject* target, i32 id, B is_error = false) {
   handler->putDirectOffset(vm, 3, JSC::jsNumber(0));
   auto* proxy = JSC::ProxyObject::create(BRIDGE.realm, target, handler);
   RETURN_IF_EXCEPTION(scope, nullptr);
-  if (id >= 0 && !BRIDGE.is_tracing && proxy->isCallable()) proxy->setStructureIDDirectly((BRIDGE.function_structure ?: new_function_structure(proxy->structure()))->id());
+  if (id >= 0 && proxy->isCallable()) proxy->setStructureIDDirectly((BRIDGE.function_structure ?: new_function_structure(proxy->structure()))->id());
   JSObject* wrapper = JSC::isJSArray(target) ? (JSObject*)StaticTierArray::create(vm, BRIDGE.array_structure, proxy) : proxy;
   if (is_error) wrapper = StaticTierError::create(vm, BRIDGE.error_structure, proxy);
   handler->putDirectOffset(vm, 1, wrapper);
@@ -1502,6 +1506,8 @@ static JSValue await_reply(void* (*start)()) {
 #define ARGUMENT(n) frame->argument(n)
 #include "reactions.h"
 namespace Binding {
+static void expect_handler(JSValue);
+static JSValue take_result(JSValue, B subscribes);
 // Takes the parts, the first limit of the weight, and whether engine.js has to see every request.
 BINDING(connect) {
   auto& vm = realm->vm();
@@ -1538,6 +1544,7 @@ BINDING(connect) {
     RETURN_IF_EXCEPTION(scope, {});
     return whole;
   };
+  expectHandler = expect_handler, takeResult = [](JSValue given, bool subscribes) { return take_result(given, subscribes); };
   readerOf = [](JSObject* o, u32 epoch) -> JSValue {
     auto scope = DECLARE_THROW_SCOPE(o->vm());
     JSValue reader = call_part(PART(Reader), { o, JSC::jsNumber(epoch) });
@@ -1573,7 +1580,7 @@ BINDING(resume) {
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
 BINDING(isTooLong) { return JSC::jsBoolean(is_too_long(ARGUMENT(0))); }
 BINDING(isJobOfPause) { return JSC::jsBoolean(is_job_of_pause()); }
-INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto value_at) {
+INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto value_at, B is_handler = false) {
   auto scope = DECLARE_THROW_SCOPE(realm->vm());
   // An overflow between a request and its reply would leave the program waiting in the wrong call.
   if ((P)currentStackPointer() < (P)realm->vm().softStackLimit() + StaticTierGuard::roomForRequest) return JSC::throwStackOverflowError(realm, scope), JSValue();
@@ -1603,7 +1610,7 @@ INLINE JSValue make_request(JSC::JSGlobalObject* realm, i32 op, u64 count, auto 
   start_message();
   JSValue id = count && value_at(0).isObject() ? static_id(JSC::asObject(value_at(0))) : JSC::jsUndefined();
   B is_shown = id.isNumber() && id.asNumber() < 0;
-  is_shown ? (put(INSPECT_OP), put(count + 1), put_value(id), put_value(JSC::jsNumber(op))) : (put(op), put(count));
+  is_shown ? (put(INSPECT_OP), put(count + 1), put_value(id), put_value(JSC::jsNumber(op))) : (put(is_handler ? HANDLE_OP : op), put(count));
   for (u64 n = is_shown; n < count; n++) {
     JSValue x = value_at(n);
     // It is usually the receiver too.
@@ -1655,7 +1662,31 @@ static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES call_wrapper(JSC::JSGlobalOb
   if (UNLIKELY(BRIDGE.crumbs) && ARGUMENT(0).isObject()) BRIDGE.hosts.prefetch(JSC::asObject(ARGUMENT(0)));
   JSValue self = frame->thisValue().toThis(realm, JSC::ECMAMode::strict());
   if (UNLIKELY(BRIDGE.copies) && frame->argumentCount() == 2) offer_copy(ARGUMENT(0), ARGUMENT(1));
-  return JSValue::encode(make_request(realm, CALL_OP, 2 + frame->argumentCount(), [&](u64 n) { return n > 1 ? frame->uncheckedArgument(n - 2) : n ? self : frame->jsCallee(); }));
+  B is_handler = std::exchange(BRIDGE.expects_handler, false);
+  u32 results = BRIDGE.results;
+  if (UNLIKELY(is_handler && BRIDGE.is_tracing)) fputs("request: HANDLE\n", stderr);
+  JSValue result = make_request(realm, CALL_OP, 2 + frame->argumentCount(), [&](u64 n) { return n > 1 ? frame->uncheckedArgument(n - 2) : n ? self : frame->jsCallee(); }, is_handler);
+  if (is_handler && result && BRIDGE.results > results) return JSValue::encode(PART(Inherited));
+  return BRIDGE.results = results, JSValue::encode(result);
+}
+// See "results" in host.js. An object that no code has stands for the last of them.
+static void expect_handler(JSValue f) {
+  if (auto* in_context = dynamicDowncast<AsyncContextFrame>(f)) f = in_context->callback.get();
+  BRIDGE.expects_handler = f.isCell() && f.asCell()->classInfo() == BRIDGE.function_info && !uncheckedDowncast<JSC::ProxyObject>(f)->isRevoked();
+}
+static JSValue take_result(JSValue given, B subscribes) {
+  if (given != PART(Inherited)) return given;
+  auto scope = DECLARE_THROW_SCOPE(BRIDGE.realm->vm());
+  u32 place = --BRIDGE.results;
+  if (UNLIKELY(BRIDGE.is_tracing)) fputs("request: RESULT\n", stderr);
+  auto* promise = JSC::JSPromise::create(BRIDGE.realm->vm(), BRIDGE.realm->promiseStructure());
+  JSValue operands[] = { JSC::jsNumber(place), subscribes ? promise : JSC::jsNull() };
+  JSValue value = make_request(BRIDGE.realm, RESULT_OP, 1, [&](u64 n) { return operands[n]; });
+  B is_fulfilled = std::exchange(BRIDGE.results, place) == place;
+  RETURN_IF_EXCEPTION(scope, {});
+  scope.release();
+  if (is_fulfilled) return settle_copy(promise, true, value), promise;
+  return make_request(BRIDGE.realm, RESULT_OP, 2, [&](u64 n) { return operands[n]; });
 }
 // The part of a "then" whose realm its resolving functions have, as in the engine's realmForThenableJob. Null stands for the main one.
 static JSObject* origin_of(JSObject* f) {

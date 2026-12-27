@@ -5,6 +5,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include "AsyncContextFrame.h"
 #include "BunStaticTierArray.h"
 #include "BunStaticTierGuard.h"
 #include "BunStaticTierLikeness.h"
@@ -241,6 +242,8 @@ static struct {
 static thread_local JSC::JSValue (*likenessOf)(JSC::JSObject*);
 static thread_local JSC::JSValue (*readerOf)(JSC::JSObject*, uint32_t);
 static JSC::JSValue (*wholeOf)(JSC::JSObject*, bool);
+static void (*expectHandler)(JSC::JSValue);
+static JSC::JSValue (*takeResult)(JSC::JSValue, bool);
 static JSC::JSValue (*optionOf)(JSC::JSObject*, JSC::JSValue, JSC::JSValue);
 static bool (*isOrdinary)(JSC::JSObject*);
 static bool (*isNamespace)(JSC::JSObject*);
@@ -626,6 +629,17 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__wholeOf(JSC::EncodedJSValue valu
 {
     JSC::JSObject* object = JSC::JSValue::decode(value).getObject();
     return object && Bun__StaticTier__isWrapper(value) ? JSC::JSValue::encode(wholeOf(object, isForSearch)) : value;
+}
+
+extern "C" void Bun__StaticTier__expectHandler(JSC::EncodedJSValue handler)
+{
+    if (likenessOf)
+        expectHandler(JSC::JSValue::decode(handler));
+}
+
+extern "C" JSC::EncodedJSValue Bun__StaticTier__takeResult(JSC::EncodedJSValue given, bool subscribes)
+{
+    return likenessOf ? JSC::JSValue::encode(takeResult(JSC::JSValue::decode(given), subscribes)) : given;
 }
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue wrapper, uint32_t epoch)
@@ -1151,6 +1165,8 @@ extern "C" JSC::EncodedJSValue Bun__StaticTier__ownOrPrototype(JSC::JSGlobalObje
 extern "C" JSC::JSObject* Bun__StaticTier__withoutElements(JSC::JSGlobalObject*, JSC::JSObject* object) { return object; }
 extern "C" bool Bun__StaticTier__isOrdinary(JSC::JSObject*) { return true; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__wholeOf(JSC::EncodedJSValue value, bool) { return value; }
+extern "C" void Bun__StaticTier__expectHandler(JSC::EncodedJSValue) {}
+extern "C" JSC::EncodedJSValue Bun__StaticTier__takeResult(JSC::EncodedJSValue given, bool) { return given; }
 extern "C" JSC::EncodedJSValue Bun__StaticTier__readerOf(JSC::EncodedJSValue, uint32_t) { return JSC::encodedJSUndefined(); }
 extern "C" bool Bun__StaticTier__isNamespace(JSC::JSObject*) { return false; }
 extern "C" bool Bun__StaticTier__hasLikeness(JSC::EncodedJSValue) { return false; }

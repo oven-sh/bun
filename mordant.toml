@@ -94,6 +94,7 @@ reentry-points = [
     "JSC__JSObject__copyEnumerableProperties", "JSC__JSObject__forEachWithIteratorMethod",
     "JSC__JSObject__iteratorMethod", "JSC__JSObject__valueOfIteratorResult",
     "JSC__JSObject__isOwnEnumerable", "JSC__JSObject__own*", "JSC__JSObject__prototype",
+    "JSC__JSObject__defineOwnByBuiltinName",
     "JSC__JSObject__setProperty", "JSC__ErrorInstance__materialize",
     "Bun__CommonStringsForRust__getProperty", "Bun__JSArray__collectBufferSpans",
     "Bun__JSPropertyIterator__create", "Bun__JSPropertyIterator__getNameAndValue",

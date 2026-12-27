@@ -1205,8 +1205,10 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
-  test.each(TWO_TIERS)("a client of TLS adopts the descriptor of the engine's socket, with %s", async (flags, load) => {
-    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+  test.each(TWO_TIERS)(
+    "a client of TLS over the engine's socket keeps the program's classes, with %s",
+    async (flags, load) => {
+      const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
       const [other, keys] = [${load}, await Bun.file("keys.json").json()];
       const server = tls.createServer(keys, peer => peer.end("answer")).listen("server.sock");
       const options = { servername: "localhost", ca: keys.cert };
@@ -1221,21 +1223,33 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
         const socket = other.connect("server.sock");
         await once(socket, "connect");
         const secure = wrap(socket);
-        console.log(secure._handle.fd === socket._handle.fd, secure instanceof tls.TLSSocket, secure instanceof net.Socket);
+        console.log(Object.getPrototypeOf(secure) === tls.TLSSocket.prototype, secure instanceof tls.TLSSocket, secure instanceof net.Socket);
         console.log(await Array.fromAsync(secure).then(String, error => error.code ?? error.message));
       }
+      function Old(socket) {
+        tls.TLSSocket.call(this, socket, options);
+      }
+      Object.setPrototypeOf(Old.prototype, tls.TLSSocket.prototype);
+      for (const Class of [Old, class extends tls.TLSSocket {}]) {
+        const socket = other.connect("server.sock");
+        await once(socket, "connect");
+        const secure = new Class(socket, options);
+        console.log(secure instanceof Class, secure.encrypted);
+        await once(secure.destroy(), "close");
+      }
       server.close();`;
-    const files = {
-      "loaded.cjs": `module.exports = { connect: path => require("node:net").connect(path) };`,
-      "keys.json": JSON.stringify(tls),
-    };
-    using program = await built(source, flags.split(" "), files);
-    expect(await program.compare(["/loaded.cjs"])).toBe(
-      ["answer", "answer", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_TLS_CERT_ALTNAME_INVALID", "refused"]
-        .map(result => `true true true\n${result}\n`)
-        .join(""),
-    );
-  });
+      const files = {
+        "loaded.cjs": `module.exports = { connect: path => require("node:net").connect(path) };`,
+        "keys.json": JSON.stringify(tls),
+      };
+      using program = await built(source, flags.split(" "), files);
+      expect(await program.compare(["/loaded.cjs"])).toBe(
+        ["answer", "answer", "DEPTH_ZERO_SELF_SIGNED_CERT", "ERR_TLS_CERT_ALTNAME_INVALID", "refused"]
+          .map(result => `true true true\n${result}\n`)
+          .join("") + "true true\n".repeat(2),
+      );
+    },
+  );
 
   test.each(TWO_TIERS)(
     "the engine's TLS in a tunnel begins behind the last messages of HTTP, with %s",

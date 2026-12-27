@@ -121,10 +121,6 @@ function $classOfServers(key, Ours) {
   // Other code may have frozen it.
   return (Reflect.defineProperty(Real, Symbol.hasInstance, { __proto__: null, value, configurable: true }), Real);
 }
-/** Whether it is a plain socket of the engine, whose descriptor only the engine's TLS can adopt. */
-function $isAdoptableByEngine(socket) {
-  return $prelude.isHost(socket) && !!socket._handle?.upgradeTLS && !socket.encrypted && !socket.writableLength;
-}
 /** What a constructor returns for arguments that only the engine's takes. The members of subclasses are copied. */
 function $madeByEngine(key, args, target, Ours) {
   const made = new ($inEngine(key))(...args);

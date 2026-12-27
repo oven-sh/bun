@@ -897,6 +897,27 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(TWO_TIERS)("a client of the engine's TLS is destroyed with input unread, with %s", async (flags, load) => {
+    const source = `import net from "node:net"; import tls from "node:tls"; import { once } from "node:events";
+      const [other, keys] = [${load}, await Bun.file("keys.json").json()];
+      const server = tls.createServer(keys);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const socket = net.connect(server.address().port, "127.0.0.1");
+      await once(socket, "connect");
+      const secure = other.connect({ socket, servername: "localhost", ca: keys.cert });
+      const [peer] = await once(server, "secureConnection");
+      let read = 0;
+      peer.on("data", bytes => (read += bytes.length)).on("error", error => console.log(error.code));
+      peer.on("close", () => (console.log(read), server.close()));
+      peer.write("unread", () => secure.write(Buffer.alloc(300_000), () => secure.destroy()));`;
+    const files = {
+      "loaded.cjs": `module.exports = { connect: options => require("node:tls").connect(options) };`,
+      "keys.json": JSON.stringify(tls),
+    };
+    using program = await built(source, flags.split(" "), files);
+    expect(await program.compare(["/loaded.cjs"])).toBe("300000\n");
+  });
+
   describe("a request, its agent and its socket may be of different tiers", () => {
     const tier = `if (process.env.FIRST === "https") require("node:https");
       const [http, https, net] = [require("node:http"), require("node:https"), require("node:net")];

@@ -43,13 +43,16 @@ function ignoreUnheardReset(secure, transport) {
 }
 
 const MAX_DISCARDED = 16 << 20;
-/** A close over unread input is a reset, which drops what the kernel has yet to send. A server leaves a body unread until it has answered. */
-function discardInput(fd) {
-  if (!$sys.socketHasInput(fd)) return;
+/**
+ * A close over unread input is a reset, which drops what the kernel has yet to send.
+ * A server leaves a body unread until it has answered, and a client may be done before it has read the tickets of its session.
+ */
+function discardInput(secure, fd) {
+  if (!$sys.socketHasData(fd) || !secure.bytesWritten) return;
   try {
     const buffer = Buffer.allocUnsafe(64 << 10);
     let left = MAX_DISCARDED / buffer.length;
-    while (require("node:fs").readSync(fd, buffer) && --left && $sys.socketHasInput(fd));
+    while (require("node:fs").readSync(fd, buffer) && --left && $sys.socketHasData(fd));
   } catch {
     // The connection is gone already.
   }
@@ -128,7 +131,7 @@ function beforeClose(socket, error) {
   link.isClosed = true;
   link.restore?.();
   if (link.deferredEnds) endUnlessHeld(link, socket);
-  if (link.hasWaited && !error && !socket.resetAndClosing) discardInput(socket._handle?.fd ?? -1);
+  if (!error && !socket.resetAndClosing) discardInput(link.secure, socket._handle?.fd ?? -1);
 }
 
 /** What is held back may have to follow the peer's end, so only TLS hears of that. Returns what takes this back. */

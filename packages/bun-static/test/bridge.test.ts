@@ -113,16 +113,20 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     expect(large).toBeGreaterThan(4000);
   });
 
-  async function resultOf(file: string, mode: "open" | "parts") {
+  async function resultOf(file: string, mode: "open" | "parts", ...args: string[]) {
     using directory = tempDir("bun-static-bridge", {});
     const [entry, exe] = [join(import.meta.dir, "bridge", file), `${directory}/main`];
     const { flags, note } = MODES[mode];
     const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...flags);
     expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
-    const { stdout, ...rest } = await run(exe);
+    const { stdout, ...rest } = await run(exe, ...args);
     expect(rest).toEqual({ stderr: "", exitCode: 0 });
     return JSON.parse(stdout);
   }
+
+  test.each(["open", "parts"] as const)("joint collections come before the engine's own, %s", async mode => {
+    expect(await resultOf("aging.js", mode, "24000")).toBeLessThan(isASAN ? Infinity : 22);
+  });
 
   test.each(["open", "parts"] as const)("tracing finds the paths of random graphs, %s", async mode => {
     const { live, lost, dead, kept } = await resultOf("graphs.js", mode);
@@ -179,7 +183,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
   }
 
   test("slow young collections do not come early", async () => {
-    // It is about 50 if none is early, and 130 if all are. One may be early every 100 ms.
+    // It is 98 if their time does not count, and otherwise about 65 on a fast machine.
     const { count, time } = await countCollections("young");
     expect(count).toBeWithin(20, 70 + time / 100);
   });

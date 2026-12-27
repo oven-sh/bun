@@ -288,8 +288,9 @@ describe.skipIf(!hasTier || isASAN)("the cost of a build", () => {
   const each = (length: number, text: (n: number) => string, by = "\n") =>
     Array.from({ length }, (_, n) => text(n)).join(by);
   /** Of all its processes, so the load of the machine matters little. */
-  async function usageOf(cwd: string, ...flags: string[]) {
-    const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags];
+  const usageOf = (cwd: string, ...flags: string[]) => usageWith([], cwd, ...flags);
+  async function usageWith(prefix: string[], cwd: string, ...flags: string[]) {
+    const cmd = [...prefix, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags];
     await using proc = Bun.spawn({ cmd, cwd: String(cwd), env: bunEnv, stdout: "ignore", stderr: "ignore" });
     expect(await proc.exited).toBe(0);
     return proc.resourceUsage()!;
@@ -314,13 +315,16 @@ describe.skipIf(!hasTier || isASAN)("the cost of a build", () => {
 
   test("does not grow with what short functions lead to", async () => {
     const [count, sizes] = [12007, [] as number[]];
+    // The ratio grows with the number of processors: 1.4 with four, and 1.9 with sixteen.
+    const first = +/Cpus_allowed_list:\s*(\d+)/.exec(readFileSync("/proc/self/status", "latin1"))![1];
+    const onFour = ["taskset", "-c", `${first}-${first + 3}`];
     for (const reach of [4, count]) {
       const calls = (n: number) => each(8, k => `f${(8 * n + k) % reach}(o, n - 1) * o.x${k}`, " + ");
       using cwd = tempDir("bun-static-building", {
         "main.mjs": `${each(count, n => `function f${n}(o, n) { return n && ${calls(n)}; }`)}
           for (const f of [${each(count, n => "f" + n, ",")}]) f({}, process.argv.length);`,
       });
-      sizes.push((await usageOf(cwd, "--without", "inference")).maxRSS);
+      sizes.push((await usageWith(onFour, cwd, "--without", "inference")).maxRSS);
     }
     expect(sizes[1]).toBeLessThan(2 * sizes[0]);
   });

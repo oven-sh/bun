@@ -15,6 +15,7 @@ import { annotations, headerOf, placesOf, structIn, typeOfHeader, type Struct } 
 import { MAY, type Known as Proven } from "./facts";
 import * as types from "./flow";
 import { CAPTURES } from "./lower";
+import { LAYOUTS } from "./optimize";
 import { guessed, guessedIn } from "./packing";
 import { claimsOf, offsetOfPosition } from "./rosters";
 import { Terms, valueOf, type Known, type Term } from "./terms";
@@ -127,7 +128,10 @@ function fieldOf(term: Term, base: Term, offset: number) {
   const load = bare(term);
   return load.op === "Load" && load.args[0] === base && +load.x === offset ? load : undefined;
 }
-const isPointer = ({ op, args: [load] }: Term) => op === "ZExt32" && load.op === "Load" && load.args[0].op !== "Const";
+/** Any other constant is a value, and has the rules of a variable. */
+const isFixedAddress = (term: Term) => term.op === "Const" && kindsOfConstant(valueOf(term) as bigint) === ALL;
+const isPointer = ({ op, args: [load] }: Term) =>
+  op === "ZExt32" && load.op === "Load" && !isFixedAddress(load.args[0]);
 const hasBase = (term: Term): boolean =>
   term.op === "Add" ? term.args.some(hasBase) : term.op === "Link" || isPointer(term);
 /** Of an address, with its base first. */
@@ -559,15 +563,18 @@ class Audit extends Terms {
     if (!writes && offset >= 0 && offset < (size < 8 ? 32 : 20)) return false;
     if (this.#isInStruct(object, offset, size, writes)) return false;
     if (writes && size === 4 && offset === 4) return !this.#pushed.delete(object) && "a new length";
-    const inside = (a: Term, b: Term, [o]: Term[]) =>
-      bare(b).op === "Add" && bare(b).args[0] === o && isConstant(bare(b).args[1], 20) && fieldOf(a, o, 12);
     return (
       !(
         size === 8 &&
         this.#hasSlot(object, offset - 20, writes) &&
-        (this.#hasProven(object, claim => claim.isInline) || this.#holds("Equal", [object], inside))
+        (this.#hasProven(object, claim => claim.isInline) || this.#hasSlotsInside(object))
       ) && "a slot in place"
     );
+  }
+  #hasSlotsInside(object: Term) {
+    const inside = (a: Term, b: Term, [o]: Term[]) =>
+      bare(b).op === "Add" && bare(b).args[0] === o && isConstant(bare(b).args[1], 20) && fieldOf(a, o, 12);
+    return this.#holds("Equal", [object], inside);
   }
   /** The same for what a field points at. */
   #behind(pointer: Term, offset: number, rest: Term[], size: number, writes: boolean, isFloat: boolean) {
@@ -677,7 +684,10 @@ class Audit extends Terms {
     const isOther = (a: Term, b: Term, [f]: Term[]) => isInfo(bare(b)) && bare(b) !== own && fieldOf(a, f, 20);
     return isInfo(own) && !more.length && this.#holds("Equal", [slot], isOther, true);
   }
-  /** Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out. */
+  /**
+   * Whether an object in the frame has passed for one with more room inside. "may_have_shape" of structs.h rules that out for a struct.
+   * Any other object moves its slots out when it outgrows its room, as it does on the heap.
+   */
   #passesForLarger(slot: Term, offset: number, size: number, writes: boolean) {
     const [shape, room] = [4, 16].map(at => {
       const store = new RegExp(`^Store \\d+ ${slot.line} ${at} `);
@@ -685,7 +695,9 @@ class Audit extends Terms {
     });
     const isLiteral = shape?.op === "Link" && shape.x[0] === "o";
     const hasRoom = room?.op === "Const" && 20 + 8 * (Number(room.x) >> 1) <= +slot.x;
-    return isLiteral && hasRoom && this.#isInStruct(slot, offset, size, writes);
+    if (!isLiteral || !hasRoom) return false;
+    if (this.#isInStruct(slot, offset, size, writes)) return true;
+    return size === 8 && this.#hasSlot(slot, offset - 20, writes) && this.#hasSlotsInside(slot);
   }
   /** What is claimed of the runtime's result has to be shown of its fast paths. */
   #hasType(phi: Term, kinds: number) {
@@ -747,6 +759,20 @@ class Audit extends Terms {
   #isRuledOut({ op, args, block }: Term): boolean {
     return op === "Load" ? this.#is(args[0], 0) : !block && args.some(arg => this.#isRuledOut(arg));
   }
+  /** Whether no path leads to the line: constants rule each out, or a value whose tag has been read has no kind left. */
+  #isUnreachable() {
+    if (this.proves(this.#line, [], 1, { after: () => 1 })) return true;
+    // Only values have tags. The samples of kinds would say nothing about an index.
+    const tried = new Set<Term>();
+    for (let n = this.#line; n--;) {
+      const value = READS_TAG.test(this.lines[n]) && this.blockOf[n].order && this.at(n).args[0];
+      if (!value || tried.has(value)) continue;
+      // The result of a call that never returns has no kind, even where that call has not been made.
+      if (this.#kindsOf(value) && this.#is(value, 0)) return true;
+      tried.add(value);
+    }
+    return false;
+  }
   /** What the first line that is not known to be safe needs. */
   run() {
     for (const [n, text] of this.lines.entries()) {
@@ -759,8 +785,7 @@ class Audit extends Terms {
           .some(at => this.#isRuledOut(at))
       )
         continue;
-      // A path that constants rule out may do anything.
-      if (lack && !this.proves(n, [], 1, { after: () => 1 }))
+      if (lack && !this.#isUnreachable())
         return `line ${n}, "${text}", has no proof of ${lack}\n${this.lines
           .map((line, k) => `${k}: ${line}`)
           .slice(Math.max(0, n - 120), n)
@@ -770,6 +795,7 @@ class Audit extends Terms {
     }
   }
 }
+const READS_TAG = new RegExp(`^Load8Z \\d+ 0 ${LAYOUTS}$`);
 const OF_FLOATS = /^(Add|Sub|Mul|Div|Floor|Ceil|FTrunc|Abs|Sqrt|FMin|FMax|FloatToDouble|DoubleToFloat)$/;
 const isLoaded = (term: Term): boolean =>
   term.op === "FloatToDouble" ? isLoaded(term.args[0]) : term.op === "Load" && !!term.float;

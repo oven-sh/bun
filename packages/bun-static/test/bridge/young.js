@@ -4,7 +4,7 @@
 const engine = new Function(`
   /* bun:jsc */
   return class Engine${process.pid} {
-    static list = new Array(2e6).fill({});
+    static list = new Array(3e6).fill({});
     static ignore(o) { this.list[0] = {}; }
     // Each round has a new one, since a stale word of the stack may keep one until it is old.
     static hasCollected() {

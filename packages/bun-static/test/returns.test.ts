@@ -52,7 +52,7 @@ describe.skipIf(!hasTier || isASAN)("a loop that only reads ropes collects them"
     expect(await run(build, {}, 600)).toMatchObject({ code: 0 });
     const [expected, found] = await Promise.all([run([process.execPath, source], {}, 600), run([exe], {}, 600)]);
     expect(found).toMatchObject({ out: expected.out, code: 0 });
-    expect(parseInt(found.errors) / 1024).toBeLessThan(200);
+    expect(parseInt(found.errors) / 1024).toBeLessThan(160);
   });
 });
 

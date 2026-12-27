@@ -383,6 +383,7 @@ void Held::didGarbageCollect(JSC::CollectionScope scope) {
   B is_full = scope == JSC::CollectionScope::Full;
   BRIDGE.wrappers.forget_unmarked(*heap, is_full);
   if (is_full) BRIDGE.heirs.forget_unmarked(*heap);
+  has_aged |= !BRIDGE.joint && all.size() > old, allocated = heap->totalBytesAllocated();
   if (BRIDGE.joint && BRIDGE.joint->is_marking) BRIDGE.joint->take_back();
   // In Bun, this one would have taken the wrappers.
   else if (is_full && (BRIDGE.may_tie || BRIDGE.keeps_wrappers) && BRIDGE.limit != UINT64_MAX)
@@ -400,6 +401,16 @@ static B can_engine_collect(void) {
   if (is_in_malloc || BRIDGE.taken != BRIDGE.incoming.size()) return false;
   return JSC::Options::useGC() && vm.currentThreadIsHoldingAPILock() && vm.heap.hasAccess() && !vm.heap.isDeferred() && !vm.heap.currentThreadIsDoingGCWork();
 }
+// A collection that the engine begins by itself takes the held wrappers for roots, so all that is behind them waits for a full joint one.
+// Then a little more allowance, as on a slower machine, takes several times the memory. So while the pairs lead to enough for a joint collection,
+// and most of the new ones die in it, the allowance ends before the engine's does. What has been allocated must pay for the roots and the pages.
+NO_ROOT i64 static_cost;
+OUTLINE void forestall_engine(void) {
+  B are_most_held = 2 * (BRIDGE.held.all.size() - BRIDGE.held.old) > BRIDGE.wrappers.young.size();
+  if (!are_most_held || until_collection < 0 || grace || allowance - until_collection < static_cost) return;
+  // Only once, since the collection may come where the engine cannot take part.
+  allowance -= until_collection + 1, until_collection = -1, static_cost = INT64_MAX;
+}
 OUTLINE void begin_joint(Marker& m) {
   if (!BRIDGE.joint) {
     // Without a message, no pair is young.
@@ -415,7 +426,16 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   NO_ROOT i64 times[2];
   Joint& joint = *BRIDGE.joint;
   B is_tested = STRESSING || program.inspects;
-  i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + i64_min(times[0], times[1]), i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
+  Held& held = BRIDGE.held;
+  static_cost = (64 << 10) + m.work + 128 * state.used_pages;
+  B is_late = std::exchange(held.has_aged, false);
+  // One that is asked for only looks at what the pairs lead to if the engine has come first.
+  B are_heavy = held.soon || !joint.is_asked_for || (is_late && !joint.extent && joint.leads_to(m, std::clamp<i64>((allowance - until_collection) / 4, 64 << 10, 1 << 20)));
+  u64 halfway = (held.old + held.all.size() + 1) / 2;
+  // The engine's time does not count if it is about to take that anyway. Only then does it show whether the pairs still lead to enough.
+  i64 engine_cost = i64_min(times[0], times[1]);
+  if (held.is_collection_near()) engine_cost = held.soon = 0;
+  i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + engine_cost, i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
   if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
@@ -426,6 +446,7 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
     sift(), joint.answer(m);
     if (!joint.extent) times[1] = std::exchange(times[0], 1e6 * (thread_time() - start));
     BRIDGE.script_limit = std::max<u64>(BRIDGE.script_limit, joint.vm.heap.totalBytesAllocated() + (4 << 20));
+    held.soon = are_heavy && held.all.size() <= halfway ? joint.vm.heap.allocationBudgetThisCycle() * 3 / 4 : 0;
     // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance, except that large cells take none.
     i64 most = (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2 + std::exchange(large_since_joint, 0);
     joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most);

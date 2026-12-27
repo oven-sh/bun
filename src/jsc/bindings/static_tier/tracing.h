@@ -1816,7 +1816,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
     if (std::exchange(unpaid_work, 16 * m.work) < 0) m.work = i64_min(m.work, full_work);
   } else if (!m.is_young() && !(m.reason & TOURED) && (unpaid_work -= (i64)m.work) < 0) complete_at = 64 << 20;
   if (m.is_young()) settling_work -= m.reason & FOR_OWNERS || HAS_PARTS ? m.work : 0;
-  else full_work = m.work, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
+  else full_work = m.work, fully_marked_bytes = usage.live, settling_work = m.reason & FOR_OWNERS ? m.work : 0;
   if (!m.is_young() && is_marking_long() && start) note_long_collection(before + usage.newcomers, m.reason, start, was_full && young <= 0);
   if (i64 gone = m.is_young() ? 0 : i64_min(std::exchange(trimmed_bytes, 0), before - usage.live); gone > 0 && !HAS_PARTS) before -= gone, peak_bytes -= gone, peak_live -= gone;
   lately_trimmed -= std::clamp<i64>(young / 32, 0, lately_trimmed);
@@ -1967,6 +1967,8 @@ OUTLINE void collect_from(u32 reason, P frame) {
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
+    // Before any other collection, which would free what they are to keep and add its plan to this one.
+    if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
     if (!may_repeat || !has_cleared_pieces) break;
   }
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
@@ -1976,7 +1978,6 @@ OUTLINE void collect_from(u32 reason, P frame) {
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
-  if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
   if (UNLIKELY(page_sleep) && do_sleepers_hold_much()) collect(reason | FULLY);
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;

@@ -59,6 +59,11 @@ struct Held final : JSC::HeapObserver {
   u64 old = 0;
   // Since "find_collected".
   B has_collected = false, has_collected_fully = false;
+  // Whether one that was not joint has made some old, since "end_joint".
+  B has_aged = false;
+  // The engine's bytes up to its last collection, and so many more are most of what it takes for the next. That is 0 unless "forestall_engine" is wanted.
+  u64 allocated = 0, soon = 0;
+  B is_collection_near(void) const { return UNLIKELY(soon) && heap->totalBytesAllocated() > allocated + soon; }
   void connect(JSC::VM&);
   template<typename Visitor> void mark(Visitor&);
   void willGarbageCollect(void) final {}
@@ -516,6 +521,7 @@ static void sweep_engine(void) {
 static i64 marking_work(void);
 RARE u64 pace_joint(B has_grown);
 RARE void take_census(B is_on_engine), drop_wrappers(void);
+OUTLINE void forestall_engine(void);
 OUTLINE B provokes_joint(void), is_list_of_pairs(P);
 // See webassembly.h.
 struct Marker;
@@ -1131,6 +1137,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(STRESSING || program.inspects)) take_census(true);
   if (STRESSING && stress.drops && !(flags & IS_QUESTION) && !BRIDGE.start) drop_wrappers();
   if (BRIDGE.turns % 16 == 0) watch_memory(), watch_paging();
+  if (BRIDGE.held.is_collection_near()) forestall_engine();
   if (STRESSING && stress.seed > 1 && !(flags & IS_QUESTION) && !BRIDGE.start && !stress.below(64 + BRIDGE.turns / 8)) park_hosts();
   if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());

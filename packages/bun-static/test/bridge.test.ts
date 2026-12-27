@@ -195,7 +195,7 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
 });
 
 describe.concurrent.skipIf(!hasTier).each(["parts", "inference"])("the engine's collections without %s", without => {
-  /** Returns the kind of each. */
+  /** Returns the kind of each, and the KB that the engine has counted since the last. */
   async function collectionsOf(name: string, prefix: string, ...args: string[]) {
     const source = await Bun.file(join(import.meta.dir, "bridge", name)).text();
     using directory = tempDir("bun-static-bridge", { "main.js": prefix + source });
@@ -203,7 +203,7 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "inference"])("the engine's 
     expect(await run(bunExe(), cli, `${exe}.js`, "-o", exe, "--without", without)).toMatchObject({ exitCode: 0 });
     const { stderr, ...rest } = await run("env", "BUN_JSC_logGC=1", "BUN_GARBAGE_COLLECTOR_LEVEL=0", exe, ...args);
     expect(rest).toEqual({ stdout: (await run(bunExe(), `${exe}.js`, ...args)).stdout, exitCode: 0 });
-    return Array.from(stderr.matchAll(/=> (Eden|Full)Collection/g), match => match[1]);
+    return Array.from(stderr.matchAll(/=> (Eden|Full)Collection, ca=(\d+)/g), ([, kind, size]) => ({ kind, size }));
   }
 
   test.each([
@@ -215,5 +215,16 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "inference"])("the engine's 
     ["beside another realm", 'import vm from "node:vm"; vm.runInNewContext("x.y", { x: {} });'],
   ])("do not come with each view of a memory %s", async (_, prefix) => {
     expect((await collectionsOf("same-bytes.js", prefix)).length).toBeWithin(1, 80);
+  });
+
+  test("are not brought on by large buffers of the program", async () => {
+    const all = await collectionsOf("fresh-bytes.js", "");
+    expect(all).not.toBeEmpty();
+    expect(all.filter(({ size }) => +size > 1000).length).toBeLessThan(20);
+  });
+
+  test("are not all full if it keeps the latest of those", async () => {
+    const all = await collectionsOf("fresh-bytes.js", "", "kept");
+    expect(all.filter(({ kind }) => kind === "Full").length).toBeWithin(1, 350);
   });
 });

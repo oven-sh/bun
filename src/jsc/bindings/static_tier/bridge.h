@@ -679,7 +679,9 @@ static JSObject* share_bytes(P bytes, B is_shared, u64 counted = 0) {
   if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
   // Near the limit, each collection that the engine starts is a full one, and its heap is so small that a few buffers start one. Their weight counts anyway.
-  u64 uncounted = is_near_limit() ? buffer->byteLength() : counted;
+  // A few large ones also do elsewhere. That one would come before the joint one, and only make their wrappers old.
+  B is_large = LEN(bytes) > PAGE && LEN(bytes) > BRIDGE.realm->vm().heap.allocationBudgetThisCycle() / 8;
+  u64 uncounted = is_large || is_near_limit() ? buffer->byteLength() : counted;
   BRIDGE.uncounted_bytes += uncounted - counted;
   return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer), uncounted);
 }

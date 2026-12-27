@@ -488,6 +488,7 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
+    i64 large = large_since_joint;
     // Later, it could mark a handle whose object has gone.
     sift(), joint.answer(m);
     if (!joint.extent) times[1] = std::exchange(times[0], 1e6 * (thread_time() - start));
@@ -497,6 +498,10 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
     i64 most = (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2 + std::exchange(large_since_joint, 0);
     joint_allowance = i64_min((1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most), 2 * room_for_pairs());
     if (STRESSING) Joint::verify();
+    // If a large cell survives each, many are full, and the time of the young ones says little. This has a bit for each of the last eight.
+    NO_ROOT u8 fulls;
+    fulls = 2 * fulls + (joint.extent && !joint.is_asked_for);
+    if (!has_little_memory) joint_allowance += std::clamp<i64>((std::popcount(fulls) - 1) * (1 << 20), 0, 2 * large);
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
 }

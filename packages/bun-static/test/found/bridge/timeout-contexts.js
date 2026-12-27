@@ -32,5 +32,6 @@ storage.run("caller", stop, "pull", () => direct.getReader().read());
 // And it ends the dispatch of an event.
 const [target, event] = [new EventTarget(), new Event("a")];
 target.addEventListener("a", spin, { once: true });
+target.addEventListener("a", () => console.log("next listener"), { once: true });
 storage.run("caller", stop, "event", () => target.dispatchEvent(event));
 console.log(event.eventPhase, target.dispatchEvent(event));

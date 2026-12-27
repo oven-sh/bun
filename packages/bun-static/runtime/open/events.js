@@ -121,8 +121,9 @@ function findListener(target, type, callback, capture) {
   }
 }
 const listenersChanged = target => {};
+let hasListenerTimedOut = false;
 const reportFromListener = error =>
-  void ((__mentions.vm && $c_host_is_stopping()) || forward(reportError, undefined, error));
+  void ((__mentions.vm && (hasListenerTimedOut = $c_host_is_stopping())) || forward(reportError, undefined, error));
 /** It belongs to the realm of the listener. */
 function reporterBeside(listener) {
   "use shared";
@@ -156,7 +157,8 @@ function listenersFor(listeners, type, captures) {
   }
   return found;
 }
-const waitsForScript = (target, state, entry) => false;
+/** After a timeout of node:vm, the remaining listeners are not called, and those with "once" stay. */
+const waitsForScript = (target, state, entry) => hasListenerTimedOut && $c_host_is_stopping();
 /** The last comes first. With "slice", the list would become dynamic, and each dispatch slower. */
 function entriesBehind(found, entry) {
   "use rare";

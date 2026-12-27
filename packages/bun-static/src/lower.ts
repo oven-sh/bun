@@ -601,7 +601,7 @@ export class Lowering {
     this.block = done;
     return result;
   }
-  try(guarded: boolean, body: () => void, onError: (error: Reg) => void) {
+  try(guarded: boolean, body: () => void, onError: (error: Reg) => void, takesStops?: true) {
     const outer = this.handling;
     const handler = this.newBlock();
     const done = this.newBlock();
@@ -610,8 +610,12 @@ export class Lowering {
     this.handling = outer;
     this.jump(done);
     this.block = handler;
-    onError(this.emit("catch"));
+    onError(this.emit("catch", [], takesStops));
     this.fallInto(done);
+  }
+  /** Whether a timeout of node:vm runs it on its way out. */
+  runsWhenStopped(_finalizer: Node) {
+    return false;
   }
   within(control: Partial<Control>, body: () => void) {
     this.controls.push({ ...control, ...this.handling });
@@ -1955,11 +1959,12 @@ export class Lowering {
         if (sharesFinalizer(n)) return this.#withSharedFinalizer(n.finalizer, n.handler ? caught : block);
         const cleanup = () => this.statement(n.finalizer);
         this.controls.push({ cleanup, ...this.handling });
-        this.try(true, n.handler ? caught : block, error => {
+        const onError = (error: Reg) => {
           this.controls.pop();
           cleanup();
           this.end("throw", [error]);
-        });
+        };
+        this.try(true, n.handler ? caught : block, onError, this.runsWhenStopped(n.finalizer) || undefined);
         return cleanup();
       }
     }

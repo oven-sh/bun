@@ -213,7 +213,7 @@ export interface Surroundings {
   polls: boolean;
   /** Whether it has to go on while other code stops. The stub "check_stack" would not. */
   outlastsLimits: boolean;
-  /** The system library is not stopped, but its handlers let the exception pass too. */
+  /** The system library is not stopped, but its handlers let the exception pass too. See runsWhenStopped. */
   passesStops: boolean;
   /** Whether the program asks for collections. It may then call a function so that what that makes is gone with its frame. */
   collects: boolean;
@@ -4928,7 +4928,7 @@ export class PartEmitter {
         return this.#made(i.x === "pattern" ? this.#pattern(i, args, instrs[position + 1]) : this.#runtime(i.x, args));
       case "catch":
         return this.#made(
-          this.around.passesStops ? this.#stub("catch_unless_stopped", UNDEFINED) : this.#stub("catch"),
+          this.around.passesStops && !i.x ? this.#stub("catch_unless_stopped", UNDEFINED) : this.#stub("catch"),
         );
       case "typeof":
       case "delete":

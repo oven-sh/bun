@@ -223,6 +223,30 @@ function readerOf(fn: Fn, { isSystem, outline }: Part) {
   return fn.node === top || name.endsWith("primordials") ? FOR_NATIVE : OF_BUNS_MODULES;
 }
 
+/** It only assigns, or calls a native that does. */
+function onlyRestores(n: Node): boolean {
+  switch (n.type) {
+    case "BlockStatement":
+      return n.body.every(onlyRestores);
+    case "ExpressionStatement":
+      return onlyRestores(n.expression);
+    case "IfStatement":
+      return !n.alternate && [n.test, n.consequent].every(onlyRestores);
+    case "SequenceExpression":
+      return n.expressions.every(onlyRestores);
+    case "AssignmentExpression":
+      return [n.left, n.right].every(onlyRestores);
+    case "UpdateExpression":
+      return onlyRestores(n.argument);
+    case "MemberExpression":
+      return n.property.type === "PrivateIdentifier" && onlyRestores(n.object);
+    case "CallExpression":
+      return RESTORERS.has(n.callee.object?.name + "." + n.callee.property?.name) && n.arguments.every(onlyRestores);
+  }
+  return /^(Identifier|Literal|ThisExpression)$/.test(n.type);
+}
+const RESTORERS = new Set(["$sys.setContext", "$sys.addQuietly", "$sys.noteHandling", "$prelude.endMaking"]);
+
 export class PartLowering extends OpenLowering {
   captured: Var[] = [];
   /** The one that it constructs. */
@@ -1061,6 +1085,10 @@ export class PartLowering extends OpenLowering {
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;
+  }
+  /** Native code has destructors for that, whereas Bun's own modules skip their finalizers. */
+  runsWhenStopped(finalizer: Node) {
+    return this.part.isSystem && standsForNative(topOf(this.fn)[1]) && onlyRestores(finalizer);
   }
   protected override takeRequest(mode: Reg, sent: Reg) {
     this.move(mode, this.helper("METHODS.mode", this.promise));

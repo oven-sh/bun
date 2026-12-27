@@ -1827,10 +1827,13 @@ const SYSTEM = {
     if (!ticks.length && !jobs.length && !hasDeferred && !engineLeads) return;
     const outer = $c_dyn_context();
     $c_dyn_enter(undefined);
-    const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(), tookLeadInJob);
-    // One of them may have started it.
-    if (engineLeads) finishEngineTurn(isAmongJobs);
-    $c_dyn_enter(outer);
+    try {
+      const isAmongJobs = engineLeads ? finishAlone() : (finishTurn(), tookLeadInJob);
+      // One of them may have started it.
+      if (engineLeads) finishEngineTurn(isAmongJobs);
+    } finally {
+      $c_dyn_enter(outer);
+    }
   },
   /** Behind "runJobs", those that are left count as unhandled. */
   reportRejections(engineHasSome) {

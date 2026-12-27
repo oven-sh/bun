@@ -121,7 +121,8 @@ function findListener(target, type, callback, capture) {
   }
 }
 const listenersChanged = target => {};
-const reportFromListener = error => void forward(reportError, undefined, error);
+const reportFromListener = error =>
+  void ((__mentions.vm && $c_host_is_stopping()) || forward(reportError, undefined, error));
 /** It belongs to the realm of the listener. */
 function reporterBeside(listener) {
   "use shared";

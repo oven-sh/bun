@@ -32,7 +32,7 @@ static B has_own_state(Wrapper& entry) {
   if (has_changed(o->structure())) return true;
   // Each of these has a weak handle.
   if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
-  if (has_weak_handle(o)) return true;
+  if (may_have_weak_handle(o)) return true;
   // Native code holds some callbacks weakly.
   if (BRIDGE.keeps_wrappers && (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure())) return true;
   if (JSObject* handler = handler_of(o)) return has_own_field(handler);

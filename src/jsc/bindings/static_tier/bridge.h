@@ -474,14 +474,15 @@ template<B is_in_collector = false> static i64 each_weak_key(auto visit, i64 mos
 u64 live_atoms(JSC::WeakBlock*);
 template<auto member> struct LiveAtoms { friend u64 live_atoms(JSC::WeakBlock* block) { return (block->*member)(); } };
 template struct LiveAtoms<&JSC::WeakBlock::liveAtoms>;
-// Whether native code has a JSC::Weak of it.
-static B has_weak_handle(JSObject* o) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
+// Whether native code may have a JSC::Weak of it. Its neighbors' are in the same list, and one listener may have too many to read for each of them.
+static B may_have_weak_handle(JSObject* o) WTF_IGNORES_THREAD_SAFETY_ANALYSIS {
   auto& set = o->cellContainer().weakSet();
   // Another thread only takes empty blocks away.
   if (LIKELY(!set.head())) return false;
   Locker locker { set.weakBlockLock() };
+  u32 count = 0;
   for (auto* block = set.head(); block; block = block->next())
-    for (u64 left = live_atoms(block); left; left &= left - 1) if (((JSC::WeakImpl*)block)[std::countr_zero(left)].jsValue() == o) return true;
+    for (u64 left = live_atoms(block); left; left &= left - 1) if (++count > 512 || ((JSC::WeakImpl*)block)[std::countr_zero(left)].jsValue() == o) return true;
   return false;
 }
 // If a URL and its query both have a copy, one is the `searchParams` of the other, and "times" leads back. Their changes are all told as the URL's.

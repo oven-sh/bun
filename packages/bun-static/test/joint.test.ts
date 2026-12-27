@@ -99,6 +99,10 @@ describe.skipIf(!hasTier || isASAN)("tied wrappers", () => {
   test("a young collection that the engine makes full keeps the old ones", async () => {
     expect(await numberOf("unasked", [], { BUN_JSC_useGenerationalGC: "0" })).toBe(100);
   }, 600_000);
+
+  test("the weak handles of one are not read for each of its neighbors", async () => {
+    expect(await numberOf("pauses", [0, 30000, 500])).toBeLessThan(6);
+  }, 600_000);
 });
 
 test.skipIf(!hasTier || isASAN)(

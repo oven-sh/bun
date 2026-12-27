@@ -352,10 +352,11 @@ static B allows_huge_pages(void) {
   return !strstr(setting, "[never]");
 }
 // In milliseconds.
-static f64 thread_time(void) {
+static f64 processor_time(clockid_t clock) {
   timespec time;
-  return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time), time.tv_sec * 1e3 + time.tv_nsec / 1e6;
+  return clock_gettime(clock, &time), time.tv_sec * 1e3 + time.tv_nsec / 1e6;
 }
+static f64 thread_time(void) { return processor_time(CLOCK_THREAD_CPUTIME_ID); }
 static B fills_huge_page(u64 first) {
   for (u64 n = first, absent = 0; n < first + PER_HUGE_PAGE; n++) if ((absent += page_state[n] == CLEAN || (n < LOWER_PAGES && blank_pages[n])) > PER_HUGE_PAGE / 32) return false;
   return true;

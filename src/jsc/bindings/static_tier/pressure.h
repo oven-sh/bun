@@ -182,10 +182,13 @@ RARE void park_hosts(void) {
 RARE void park_newcomers(void) {
   Hosts& hosts = BRIDGE.hosts;
   auto start = MonotonicTime::now();
+  f64 work = processor_time(CLOCK_PROCESS_CPUTIME_ID);
   u64 count = hosts.newcomers.size(), parked = 0;
   consider_parking(hosts.newcomers, count / 4, [&](u64) { parked = hosts.park_newcomers(); });
+  // Waiting for the collector's threads is a cost of parking, but waiting for a processor is not.
+  Seconds took = std::min(MonotonicTime::now() - start, Seconds::fromMilliseconds(processor_time(CLOCK_PROCESS_CPUTIME_ID) - work));
   // A single collection may have been a full one, or have come too late.
-  hosts.failures = STRESSING || (MonotonicTime::now() - start).microseconds() < parked ? 0 : i64_min(hosts.failures + 1, 10);
+  hosts.failures = STRESSING || took.microseconds() < parked ? 0 : i64_min(hosts.failures + 1, 10);
   hosts.skipped = count * ((1 << hosts.failures) / 8), hosts.newcomers.shrink(0);
   // Those that came first or were missed take a full collection.
   if ((hosts.parked_young += parked) > hosts.size() / 2 + engine_size() / 64 && hosts.indexed > 1 << 15) hosts.parked_young = 0, park_hosts();

@@ -419,6 +419,8 @@ static B have_survivors_grown(void) {
   BRIDGE.surviving_bytes = std::min(BRIDGE.surviving_bytes, bytes);
   return bytes > 2 * BRIDGE.surviving_bytes + (pages_of_program() + SPARE_PAGES / 4) * PAGE;
 }
+// See joint.h.
+OUTLINE B lacks_room_for_pairs(void);
 // The size of an object does not tell what it leads to, so the growth of the engine's heap counts too.
 static B is_sweep_due(void) {
   u64 bytes = engine_size();
@@ -1161,7 +1163,7 @@ static void take_message(JSC::MarkedArgumentBuffer& values) {
   if (UNLIKELY(BRIDGE.hosts.newcomers.size() > (STRESSING ? 8 + BRIDGE.turns / 16 : 1 << 14)) && !(flags & IS_QUESTION) && !BRIDGE.start) park_newcomers();
   if (UNLIKELY(is_engine_pressed) && !(flags & IS_QUESTION)) RELEASE_AND_RETURN(scope, relieve_both());
   B has_grown = pages_in_use() > BRIDGE.page_limit || ((BRIDGE.keeps_wrappers || BRIDGE.may_tie) && BRIDGE.page_limit != UINT64_MAX && has_engine_grown());
-  B has_survivors = have_survivors_grown() && BRIDGE.page_limit != UINT64_MAX;
+  B has_survivors = (have_survivors_grown() || (UNLIKELY(has_little_memory) && lacks_room_for_pairs())) && BRIDGE.page_limit != UINT64_MAX;
   // A collection that the engine began by itself would take the new pairs for roots, and make all that is behind them old.
   if (UNLIKELY(BRIDGE.keeps_wrappers) && BRIDGE.turns % 16 == 0 && BRIDGE.wrappers.young.size() > 16 && BRIDGE.limit != UINT64_MAX)
     if (auto& heap = BRIDGE.realm->vm().heap; heap.totalBytesAllocated() > BRIDGE.script_limit + heap.sizeAfterLastCollection() / 4) BRIDGE.limit = 0;

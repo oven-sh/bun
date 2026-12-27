@@ -14,6 +14,16 @@
 // The weight that the last joint collection has left which was full in the engine, and whether the next has to be.
 NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
+// About the bytes that the pairs may be keeping in the engine.
+static i64 size_of_pairs(void) { return BRIDGE.realm->vm().heap.sizeAfterLastCollection() + BRIDGE.weight; }
+// Since the last joint collection that was full in both heaps: the least of that, and of what has been marked in the static heap.
+NO_ROOT i64 least_of_pairs, least_marked;
+// Usually a few megabytes of dead pairs wait. That may be all the memory that a server has left, and the kernel needs it at once if many clients connect.
+// With more left, collecting sooner does not pay, since the engine goes on counting bytes that it has let go of, as those of a response.
+static i64 room_for_pairs(void) {
+  B is_tight = has_little_memory && known_level.left < 32 << 20 && known_level.left > -known_level.reserve;
+  return is_tight && Natives::Memory::hasServed ? known_level.left / 16 : PLENTY;
+}
 
 // Which wrappers are tied. Each collection of the engine goes by this, joint or not. What is not listed here as replaceable stays, and "drop_wrappers" tests the rest.
 
@@ -220,7 +230,9 @@ struct Joint final : JSC::HeapAnalyzer {
     mark_under_way(m);
     if (!(extent & WITHOUT_ENGINE)) joint_collections++, switchStack(&programStack, engineStack, [] { return BRIDGE.joint->collect_engine(), programStack; });
     put_back(m, false), mark_storage(m);
-    if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) weight_after_full = BRIDGE.weight, owes_full = false;
+    if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) != OLD_IN_ENGINE) return;
+    weight_after_full = BRIDGE.weight, owes_full = false;
+    if (!m.is_young()) least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
   }
   UNSANITIZED void keep_all(Marker& m) {
     put_back(m, true), mark_heirs(m), is_joint = false;
@@ -469,7 +481,10 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + engine_cost, i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
-  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
+  // Those that are asked for come often, so there only what has been added since the last full one pays.
+  i64 survived = marked_bytes + marked_bulk;
+  least_marked = i64_min(least_marked, survived), survived -= joint.is_asked_for * least_marked;
+  if (!joint.extent && !m.is_young() && survived > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
   if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
@@ -480,7 +495,7 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
     held.soon = are_heavy && held.all.size() <= halfway ? joint.vm.heap.allocationBudgetThisCycle() * 3 / 4 : 0;
     // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance, except that large cells take none.
     i64 most = (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2 + std::exchange(large_since_joint, 0);
-    joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most);
+    joint_allowance = i64_min((1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most), 2 * room_for_pairs());
     if (STRESSING) Joint::verify();
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
@@ -570,6 +585,12 @@ OUTLINE B provokes_joint(void) {
   // At ever fewer messages.
   return ((STRESSING && stress.seed) || program.inspects) && !(WTF::intHash((uint64_t)(BRIDGE.turns + (collections << 32))) % (16 + BRIDGE.turns / 256));
 }
+// If the pairs outgrow "room_for_pairs", both heaps are collected fully, unless that would be a long pause. It gets a sixth of the time at most.
+NO_ROOT MonotonicTime whole_paid_at;
+OUTLINE B lacks_room_for_pairs(void) {
+  i64 size = size_of_pairs(), growth = size - (least_of_pairs = i64_min(least_of_pairs, size)), work = least_of_pairs + full_work;
+  return growth > i64_max(room_for_pairs(), (512 << 10) + work / 4) && work < 16 << 20 && MonotonicTime::now() > whole_paid_at;
+}
 // Takes whether a heap has grown by more than the weight explains. Returns the weight at which to do this again.
 RARE u64 pace_joint(B has_grown) {
   constexpr i64 ALLOWANCE = 4 << 20;
@@ -594,6 +615,7 @@ RARE u64 pace_joint(B has_grown) {
   B is_whole = has_grown || (is_full && takes_whole);
   collect_jointly(is_full * OLD_IN_ENGINE | is_whole * OLD_IN_PROGRAM | has_grown * SWEEPING, has_grown * (ON_REQUEST | AMID_WORK));
   lasting_weight = BRIDGE.weight, is_sweep_next = is_full && !has_grown, BRIDGE.releases_left = has_grown ? INT64_MAX : 8192;
+  if (has_grown) whole_paid_at = MonotonicTime::now() + 5_ms * (thread_time() - start);
   i64 after = size();
   if (is_whole) after_whole = after, wholes_left--;
   else if (is_full && 4 * (before - after) < before - after_full) wholes_left = 8;

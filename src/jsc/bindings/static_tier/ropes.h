@@ -83,8 +83,10 @@ static u64 repeated_length(P s, Growth sum) {
 }
 // A rope that gets no room to grow, and that stays one unless a copy fits or it needs none.
 static struct { P rope; B fits; } cramped;
+// What the last full collection has left. A young one also keeps the characters of each old rope that has been read and dropped.
+NO_ROOT i64 fully_marked_bytes;
 // A loop may read and drop one rope after another, and allocate nothing else.
-INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * (i64)marked_bytes; }
+INLINE B is_collection_overdue(void) { return is_pressed || -until_collection > (32 << 20) + 2 * fully_marked_bytes; }
 RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   InHeap in_heap;
   if (is_collection_overdue() && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);

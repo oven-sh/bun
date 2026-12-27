@@ -143,9 +143,8 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
          * `next` at the closed-socket list), so no pointer into the queue
          * survives a dispatch: re-scan from the head after every close. The
          * group->iterator trick from the walk above doesn't apply here — the
-         * low-prio close branch never touches it. `budget` keeps a deferred
-         * TLS close (never observed for parked mid-handshake sockets; the
-         * assert below encodes that) from turning the re-scan into a spin. */
+         * low-prio close branch never touches it. `budget` bounds the
+         * re-scan. A close that is deferred ends here, as in the walk above. */
         struct us_internal_loop_data_t *ld = &group->loop->data;
         for (uint32_t budget = group->low_prio_count; budget && group->low_prio_count; budget--) {
             struct us_socket_t *q = ld->low_prio_head;
@@ -156,6 +155,9 @@ void us_socket_group_close_all_ex(struct us_socket_group_t *group, int also_list
                 break;
             }
             us_socket_close(q, thread_ends ? LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN : LIBUS_SOCKET_CLOSE_CODE_CLEAN_SHUTDOWN, 0);
+            if (!us_socket_is_closed(q)) {
+                us_internal_socket_close_raw(q, LIBUS_SOCKET_CLOSE_CODE_CONNECTION_RESET, 0);
+            }
         }
         US_ASSERT(group->low_prio_count == 0);
     }
@@ -751,6 +753,12 @@ static struct addrinfo *pick_lead(struct addrinfo *head, const struct sockaddr_s
     return family_match ? family_match : head;
 }
 
+/* A refusal says nothing about other ports, so the address that connected after refusals alone is recorded with its port. 0 is any port. */
+static int is_recorded_for(const struct sockaddr_storage *last, uint16_t port) {
+    uint16_t recorded = last->ss_family == AF_INET ? ((const struct sockaddr_in *) last)->sin_port : ((const struct sockaddr_in6 *) last)->sin6_port;
+    return recorded == 0 || recorded == htons(port);
+}
+
 void us_internal_connect_sweep(struct us_loop_t *loop) {
     long long now = (long long) us_internal_monotonic_ns();
     long long next = -1;
@@ -816,7 +824,7 @@ void us_internal_socket_after_resolve(struct us_connecting_socket_t *c) {
         /* The list is in the result order with families interleaved; lead
          * with what connected last time through this cache entry, if recorded. */
         struct sockaddr_storage last;
-        c->lead = Bun__addrinfo_getLastAddress(c->addrinfo_req, &last) ? pick_lead(c->addrinfo_head, &last) : c->addrinfo_head;
+        c->lead = Bun__addrinfo_getLastAddress(c->addrinfo_req, &last) && is_recorded_for(&last, c->port) ? pick_lead(c->addrinfo_head, &last) : c->addrinfo_head;
         c->next_address = c->lead;
         struct addrinfo *other = c->addrinfo_head;
         while (other && other->ai_family == c->lead->ai_family) {
@@ -876,10 +884,19 @@ void us_internal_socket_after_open(struct us_socket_t *s, int error) {
                 /* Not from getpeername, which can block for milliseconds on Windows this soon after a connect. */
                 struct addrinfo *ai = c->addrinfo_head;
                 for (int number = 1; number < s->address_number; number++) ai = ai->ai_next;
-                /* Zeroed: only the family's prefix is filled, and Rust copies all of it. */
-                struct sockaddr_storage won = {};
-                init_addr_with_port(ai, c->port, &won);
-                Bun__addrinfo_setLastAddress(c->addrinfo_req, &won);
+                if (ai != c->lead) {
+                    /* The newest attempt is at the head of the list, so one behind s started earlier and is still silent.
+                     * Only silence costs a wait, and the address that connected saves it on every port. */
+                    int port = !s->connect_next && c->last_candidate_error == LIBUS_ECONNREFUSED ? c->port : 0;
+                    struct sockaddr_storage last;
+                    /* An address that leads on every port stays. Where it refuses, the next one is dialed at once. */
+                    if (!port || !Bun__addrinfo_getLastAddress(c->addrinfo_req, &last) || !is_recorded_for(&last, 0)) {
+                        /* Zeroed: only the family's prefix is filled, and Rust copies all of it. */
+                        struct sockaddr_storage won = {};
+                        init_addr_with_port(ai, port, &won);
+                        Bun__addrinfo_setLastAddress(c->addrinfo_req, &won);
+                    }
+                }
             }
             Bun__addrinfo_freeRequest(c->addrinfo_req, 0);
             us_connecting_socket_free(c);

@@ -99,6 +99,11 @@ v8::MaybeLocal<v8::Value> MakeCallback(v8::Isolate* isolate,
     return isolate->currentHandleScope()->createLocal<Value>(vm, result);
 }
 
+#if OS(DARWIN)
+// The linker sets MH_WEAK_DEFINES in the executable's header for an exported weak definition. Only with that does dyld put
+// the executable's Node-API functions in the place of an addon's weak stubs of them.
+__attribute__((weak))
+#endif
 void node_module_register(void* opaque_mod)
 {
     // TODO unify this with napi_module_register

@@ -603,6 +603,37 @@ describe("a stream of a Bun.file() ends at the size that was asked for", () => {
       expect(actual).toEqual(expected);
     });
 
+    it("also a built-in command of Bun.$", async () => {
+      using dir = tempDir("bun-file-builtin", {
+        "cat.js": `
+          const { appendFileSync, writeFileSync } = require("node:fs");
+          const bodies = {
+            file: file => new Response(file),
+            stream: file => new Response(file.stream()),
+            body: file => new Response(new Response(file).body),
+            slice: file => new Response(file.slice(10, 20)),
+          };
+          const lengths = {};
+          for (const [name, make] of Object.entries(bodies)) {
+            writeFileSync("source", Buffer.alloc(3000, "a"));
+            const file = Bun.file("source");
+            file.size;
+            appendFileSync("source", Buffer.alloc(3000, "b"));
+            lengths[name] = (await Bun.$\`cat < \${make(file)}\`.text()).length;
+          }
+          console.log(JSON.stringify(lengths));
+        `,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "cat.js"],
+        env: { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" },
+        cwd: String(dir),
+        stderr: "inherit",
+      });
+      expect(JSON.parse(await proc.stdout.text())).toEqual({ file: 6000, stream: 6000, body: 6000, slice: 10 });
+      expect(await proc.exited).toBe(0);
+    });
+
     it.each(["a path", "Bun.file().write()", "S3"])("Bun.write() of a stream to %s", async target => {
       using dir = tempDir("bun-file-stream-copied", {});
       const [source, path] = ["source", "target"].map(name => join(String(dir), name));

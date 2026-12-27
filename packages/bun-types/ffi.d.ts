@@ -990,9 +990,12 @@ declare module "bun:ffi" {
    *
    * The pointer is a number, so it does not keep the view alive. Bun keeps the
    * view alive until the function that called `ptr()` returns, awaits or yields.
-   * In a loop, or where the function calls itself in its `return`, that holds
-   * only for the latest view. Keep a reference to the view if native code uses
-   * the pointer for longer.
+   * In a loop, that holds only for the latest view. A function that ends with
+   * `return call(...)` can count as returned when the call starts. Keep a
+   * reference to the view if native code uses the pointer for longer.
+   *
+   * Call `ptr()` after the last use of the view's `.buffer` or `subarray()`, or
+   * create the view from an `ArrayBuffer`.
    *
    * @param view The typed array, `ArrayBuffer`, or `DataView` to get the pointer of
    * @param byteOffset Optional offset into the view, in bytes

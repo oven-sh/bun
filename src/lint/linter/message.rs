@@ -182,6 +182,8 @@ pub struct Extras {
     /// [`Report::comments_apply_at`](crate::context::Report::comments_apply_at). Only oxlint has such messages, and
     /// it's only used with an oxlint config.
     pub comments_apply_at: Option<((u32, u32), (u32, u32))>,
+    /// The end of [`Report::fix_reaches`](crate::context::Report::fix_reaches).
+    pub fix_reaches: Option<(u32, u32)>,
 }
 
 impl Extras {
@@ -190,7 +192,8 @@ impl Extras {
         let is_empty = self.claim.is_none()
             && self.suggestions.is_empty()
             && self.suppressions.is_empty()
-            && self.comments_apply_at.is_none();
+            && self.comments_apply_at.is_none()
+            && self.fix_reaches.is_none();
         (!is_empty).then(|| Box::new(self))
     }
 }
@@ -249,6 +252,10 @@ impl LintMessage {
 
     pub fn suppressions(&self) -> &[Suppression] {
         self.extras.as_deref().map_or(&[], |it| &it.suppressions)
+    }
+
+    pub(crate) fn fix_reaches(&self) -> Option<(u32, u32)> {
+        self.extras.as_deref()?.fix_reaches
     }
 
     pub fn extras_mut(&mut self) -> &mut Extras {

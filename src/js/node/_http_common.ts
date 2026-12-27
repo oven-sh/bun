@@ -237,16 +237,15 @@ function parserOnMessageComplete() {
   const parser = this;
   const stream = parser.incoming;
 
+  // The trailers of this message, if it has any. The next message starts empty.
+  const headers = parser._headers;
+  const headersLength = headers.length;
+  if (headersLength) parser._headers = [];
+  parser._url = "";
+
   if (stream !== null && !stream[kSkipPendingData]) {
     stream.complete = true;
-    // Emit any trailing headers.
-    const headers = parser._headers;
-    const headersLength = headers.length;
-    if (headersLength) {
-      stream._addHeaderLines(headers, headersLength);
-      parser._headers = [];
-      parser._url = "";
-    }
+    if (headersLength) stream._addHeaderLines(headers, headersLength);
 
     // JS feeds this parser, so user frames can be on the stack and no queue has run. A read that the 'request' listener scheduled counts as begun.
     const state = stream._readableState;

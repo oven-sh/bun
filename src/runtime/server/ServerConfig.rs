@@ -23,6 +23,7 @@ use super::{AnyRoute, AnyServer};
 use crate::generated_bindgen::server::{NodeHTTPServeOptions, ServeSwitches};
 use crate::server::jsc::{JSGlobalObject, JSPropertyIterator, JSValue, JsResult, Strong};
 use bun_core::fmt as bun_fmt;
+use bun_jsc::js_value::Protected;
 pub(crate) use bun_options_types::schema::api::AllowedHosts;
 
 use crate::api::bun_secure_context::SecureContext;
@@ -86,6 +87,9 @@ pub(crate) struct ServerConfig {
     pub(crate) on_error: JSValue,
     pub(crate) on_request: JSValue,
     pub(crate) on_node_http_request: JSValue,
+    /// Holds each handler from the moment it is read until the wrapper's slots do. `serve()` and `reload()` take it.
+    /// A getter or a Proxy can return a function that nothing else holds, and being in this struct doesn't keep it alive.
+    pub(crate) handler_pins: Vec<Protected>,
     /// Created with `onNodeHTTPRequest`; unlike the handler above, `reload()` never clears this.
     pub(crate) is_node_http_server: bool,
 
@@ -126,6 +130,7 @@ impl Default for ServerConfig {
             on_error: JSValue::ZERO,
             on_request: JSValue::ZERO,
             on_node_http_request: JSValue::ZERO,
+            handler_pins: Vec::new(),
             is_node_http_server: false,
             websocket: None,
             reuse_port: false,
@@ -1061,6 +1066,7 @@ impl ServerConfig {
             args.websocket = Some(super::web_socket_server_context::on_create(
                 global,
                 websocket_object,
+                &mut args.handler_pins,
             )?);
         }
 
@@ -1210,6 +1216,7 @@ impl ServerConfig {
             // site (`serve_with!` / `apply_reload`) so the wrapped fn is
             // rooted by the wrapper's WriteBarrier slot the moment it exists.
             args.on_error = on_error;
+            args.handler_pins.push(on_error.protected());
         }
 
         if let Some(on_request_) = arg.get_truthy(global, "onNodeHTTPRequest")? {
@@ -1219,6 +1226,7 @@ impl ServerConfig {
                 )));
             }
             args.on_node_http_request = on_request_;
+            args.handler_pins.push(on_request_.protected());
             args.is_node_http_server = true;
 
             args.listen_fd = NodeHTTPServeOptions::from_js(global, arg)?.fd;
@@ -1230,6 +1238,7 @@ impl ServerConfig {
                     .throw_invalid_arguments(format_args!("Expected fetch() to be a function")));
             }
             args.on_request = on_request_;
+            args.handler_pins.push(on_request_.protected());
         } else if args.bake.is_none()
             && !args.is_node_http_server
             && (args.static_routes.len() + args.user_routes_to_build.len()) == 0

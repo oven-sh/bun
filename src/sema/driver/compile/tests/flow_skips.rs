@@ -122,6 +122,72 @@ fn a_walk_that_skips_whole_statements_finds_what_a_walk_through_them_finds() {
     }
 }
 
+/// Every query of a discarded visit is rejected, and no result that follows from one is cached.
+#[test]
+fn a_discarded_visit_passes_each_branch_behind_a_call_that_never_returns_once() {
+    let branches = "  if (size) tool.step();\n".repeat(20);
+    let text = unchecked(&format!(
+        "declare function fail(): never;
+declare const tool: {{ step(): void }};
+export function first(): void {{ fail(); }}
+export function dead(size: number): void {{
+  fail();
+{branches}}}
+export function alive(size: number): void {{
+{branches}}}
+"
+    ));
+    let files = [("main.ts", &*text), ("other.ts", &*text)];
+    let entry_points = ["./main.ts", "./other.ts"];
+    let answers = Mutex::new(Vec::new());
+    with_program(&files, &entry_points, 2, |program| {
+        check(program, &|checker, file| {
+            let found = checker.find_reachable_ends_of_discarded_visit(file);
+            answers.lock().unwrap().extend(found);
+        });
+    });
+    let answers = answers.into_inner().unwrap();
+    assert!(!answers.is_empty());
+    for ends in answers {
+        let are_reachable: Vec<bool> = ends.iter().map(|it| it.0).collect();
+        assert_eq!(are_reachable, [false, false, true]);
+        assert!(ends.iter().all(|it| it.1 < 200), "{ends:?}");
+    }
+}
+
+/// The type of `tool.step` is rejected, so nothing about the code behind that call is settled.
+#[test]
+fn a_discarded_visit_keeps_no_answer_about_code_behind_a_rejected_call() {
+    let text = unchecked(
+        "declare function fail(): never;
+declare const tool: { step(): void };
+export function first(): void { fail(); }
+export function dead(size: number): void {
+  fail();
+  tool.step();
+  if (size === 1) size; else if (size === 2) size; else if (size === 3) size; else size;
+}
+",
+    );
+    let files = [("main.ts", &*text), ("other.ts", &*text)];
+    let entry_points = ["./main.ts", "./other.ts"];
+    let visits = Mutex::new(Vec::new());
+    with_program(&files, &entry_points, 2, |program| {
+        check(program, &|checker, file| {
+            if let Some(ends) = checker.find_reachable_ends_of_discarded_visit(file) {
+                let kept = checker.count_kept_answers_about_reachability(file);
+                visits.lock().unwrap().push((ends, kept));
+            }
+        });
+    });
+    let visits = visits.into_inner().unwrap();
+    assert!(!visits.is_empty());
+    for (ends, kept) in visits {
+        assert!(ends.iter().all(|it| !it.0), "{ends:?}");
+        assert_eq!(kept, 0);
+    }
+}
+
 const FAR_WALK_OF_A_BUILD: u32 = 1024;
 
 const STATEMENTS_BETWEEN_LISTS_THAT_GROW: &[&str] = &[

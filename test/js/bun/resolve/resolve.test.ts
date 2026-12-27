@@ -3880,3 +3880,36 @@ describe.concurrent("after a failed lookup", () => {
     });
   });
 });
+
+// The target is in another directory, so the one that the link is in doesn't change.
+test.concurrent.each(["local.js", "local"])("%s is found once the target of the symlink exists", async name => {
+  using dir = tempDir("resolve-later-symlink-target", {
+    "app/main.cjs": `
+      const { mkdirSync, writeFileSync } = require("node:fs");
+      const { join } = require("node:path");
+      // A compiled program finds a file that comes later only by its absolute path.
+      const find = () => {
+        try {
+          require.resolve(join(__dirname, "${name}"));
+          return "found";
+        } catch (error) {
+          return error.code;
+        }
+      };
+      const before = find();
+      mkdirSync(join(__dirname, "../made"));
+      writeFileSync(join(__dirname, "../made/later.js"), "");
+      console.log(before, find());
+    `,
+  });
+  const app = join(String(dir), "app");
+  symlinkSync(join("..", "made", "later.js"), join(app, "local.js"), "file");
+  // Bun reads a directory again if its inode has changed within the last 3 seconds, and no call sets that time.
+  await Bun.sleep(3_500);
+
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.cjs"], env: bunEnv, cwd: app, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout).toBe("MODULE_NOT_FOUND found\n");
+  expect(exitCode).toBe(0);
+});

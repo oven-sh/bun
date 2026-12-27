@@ -126,15 +126,16 @@ fn place_from(text: &[u8], first: usize) -> Option<Place> {
         if line.len() < first || !matches!(line.last(), Some(b'}' | b';')) {
             continue;
         }
-        let Some(next) = skip_trivia(text, from) else {
-            continue;
-        };
+        // Without one, the rest is a comment.
+        let next = skip_trivia(text, from)?;
         if is_declaration(&text[next..]) {
             return Some(Place {
                 at: line.len() as u32,
                 is_in_namespace: text[next - 1] != b'\n',
             });
         }
+        // The same token comes after each line in between, and those may be thousands that are commented out.
+        from = next;
     }
 }
 

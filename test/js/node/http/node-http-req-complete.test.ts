@@ -415,6 +415,36 @@ describe("a connection given to the server with emit('connection')", () => {
     assert.ok(mostHeld < length / 4, `the request held ${mostHeld} of ${length} bytes`);
   });
 
+  for (const isReadToItsEnd of [true, false]) {
+    test(`each request has its own url, headers and trailers, if the first is read ${isReadToItsEnd ? "to its end" : "in part"}`, async () => {
+      const { promise: second, resolve: onSecond, reject } = Promise.withResolvers<void>();
+      const requests: object[] = [];
+      let count = 0;
+      const server = http.createServer(async (req, res) => {
+        const isFirst = ++count === 1;
+        req.on("end", () => {
+          requests.push({ url: req.url, headers: req.rawHeaders, trailers: req.rawTrailers });
+          if (!isFirst) onSecond();
+        });
+        for await (const _ of req) if (isFirst && !isReadToItsEnd) break;
+        res.end("ok");
+      });
+      const chunked = ["Host", "x", "Transfer-Encoding", "chunked"];
+      const head = (url: string) => `POST ${url} HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n`;
+      await withForwarder(server, async port => {
+        const socket = send(port, head("/one") + (isReadToItsEnd ? "0\r\nA: 1\r\n\r\n" : ""), reject);
+        await once(socket, "data");
+        socket.write((isReadToItsEnd ? "" : "0\r\nA: 1\r\n\r\n") + head("/two") + "0\r\nB: 2\r\n\r\n");
+        await second;
+        socket.destroy();
+      });
+      assert.deepStrictEqual(requests, [
+        ...(isReadToItsEnd ? [{ url: "/one", headers: chunked, trailers: ["A", "1"] }] : []),
+        { url: "/two", headers: chunked, trailers: ["B", "2"] },
+      ]);
+    });
+  }
+
   // Resolves with the body that the server got. `feed` hands it the socket and the bytes.
   async function bodyFedBy(payload: string, feed: (socket: Socket, handOver: () => void) => void) {
     const { promise, resolve, reject } = Promise.withResolvers<string>();

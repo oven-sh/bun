@@ -31,6 +31,9 @@ impl StdinPipe {
             && let body::Value::Blob(blob) = body
             && (blob.needs_to_read_file() || blob.is_s3())
         {
+            if blob.needs_to_read_file() {
+                crate::webcore::blob::read_to_its_end(blob);
+            }
             stream = ReadableStream::from_js(body.to_readable_stream(&cx)?, global)?;
         }
         let Some(mut stream) = stream else {

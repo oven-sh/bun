@@ -2992,3 +2992,73 @@ test.skipIf(isWindows)("an http server on port 0 keeps its port when bun --hot r
     exitCode: 0,
   });
 });
+
+test.each(["http", "https"])("a %s server in a worker keeps the AsyncLocalStorage store of listen()", async name => {
+  using dir = tempDir(`cluster-${name}-async-local-storage`, {
+    "main.mjs": `
+      import { AsyncLocalStorage } from "node:async_hooks";
+      import cluster from "node:cluster";
+      import net from "node:net";
+      import { createServer, request } from "node:${name}";
+
+      if (cluster.isPrimary) {
+        cluster.fork().on("message", message => {
+          console.log(JSON.stringify(message));
+          process.exit();
+        });
+      } else {
+        const storage = new AsyncLocalStorage();
+        const stores = {};
+        const note = event => (stores[event] = storage.getStore() ?? "none");
+        const listen = (place, port, host) => {
+          const { promise, resolve } = Promise.withResolvers();
+          const server = createServer(${name === "https" ? JSON.stringify(tlsCerts) : "{}"}, (_, response) => {
+            note("request to " + place);
+            response.end();
+          });
+          const done = event => {
+            note(event + " of " + place);
+            resolve();
+          };
+          server.on("error", () => done("error")).on("close", () => done("close"));
+          storage.run("store", () =>
+            server.listen(port, host, () => {
+              note("listening on " + place);
+              const options = { port: server.address().port, agent: false, rejectUnauthorized: false };
+              storage.exit(() => request(options, response => response.resume().on("end", () => server.close())).end());
+            }),
+          );
+          return promise;
+        };
+        await listen("port 0", 0);
+        await listen("a foreign address", 0, "203.0.113.7");
+        const port = ${await reservedPort()};
+        const first = net.createServer();
+        await new Promise(resolve => first.listen(port, resolve));
+        first.close();
+        // listen() waits until the primary has closed the first server.
+        await listen("the port of a closed server", port);
+        process.send(stores);
+      }
+    `,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "main.mjs"],
+    cwd: String(dir),
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(JSON.parse(stdout)).toEqual({
+    "listening on port 0": "store",
+    "request to port 0": "store",
+    "close of port 0": "store",
+    "error of a foreign address": "store",
+    "listening on the port of a closed server": "store",
+    "request to the port of a closed server": "store",
+    "close of the port of a closed server": "store",
+  });
+  expect(exitCode).toBe(0);
+});

@@ -34,12 +34,13 @@ static ALLOC: std::alloc::System = std::alloc::System;
 #[rustc_std_internal_symbol]
 fn __rust_no_alloc_shim_is_unstable_v2() {}
 
+unsafe extern "C" {
+    safe fn Bun__outOfMemory() -> !;
+}
+
 /// Without exceptions, `operator new` cannot throw.
 #[inline]
 fn or_crash(block: *mut c_void) -> *mut c_void {
-    unsafe extern "C" {
-        safe fn Bun__outOfMemory() -> !;
-    }
     if block.is_null() {
         Bun__outOfMemory()
     } else {
@@ -67,12 +68,12 @@ pub extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
     bun_malloc::mi_malloc(size)
 }
 
+/// WebKit calls it (bmalloc/MimallocDomains.h).
+#[cfg(windows)]
 #[unsafe(no_mangle)]
 extern "C" fn mi_new_aligned(size: usize, align: usize) -> *mut c_void {
-    or_crash(bun_malloc::patient::mi_malloc_aligned(size, align))
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn mi_new_aligned_nothrow(size: usize, align: usize) -> *mut c_void {
-    bun_malloc::mi_malloc_aligned(size, align)
+    match bun_malloc::patient::mi_malloc_aligned(size, align) {
+        Some(block) => block.as_ptr(),
+        None => Bun__outOfMemory(),
+    }
 }

@@ -1017,8 +1017,7 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
     // all trigger a GC in that window, so gcProtect each handler for its
     // duration. `Protected`'s `Drop` unprotects on every exit path (including
     // a thrown `listen()` and the hot-reload early return).
-    let _handler_pins: [bun_jsc::js_value::Protected; 10] =
-        crate::server::protect_handler_shadows(&config);
+    let _handler_pins = core::mem::take(&mut config.handler_pins);
 
     let vm = global_object.bun_vm();
 

@@ -105,6 +105,8 @@ struct Inner {
     should_drain_eagerly: Cell<bool>,
     inflight_read: Cell<Option<InflightRequest>>,
     inflight_write: Cell<Option<InflightRequest>>,
+    /// Where the write in flight began in its buffer. `None` unless it is overlapped and owns the buffer.
+    owned_write_offset: Cell<Option<usize>>,
     eof_timer: Cell<EofTimer>,
     /// The flush, and then the timer.
     inflight_shutdown: Cell<Option<Request>>,
@@ -137,6 +139,7 @@ impl Pipe {
             should_drain_eagerly: Cell::new(false),
             inflight_read: Cell::new(None),
             inflight_write: Cell::new(None),
+            owned_write_offset: Cell::new(None),
             eof_timer: Cell::new(EofTimer::Off),
             inflight_shutdown: Cell::new(None),
         }))
@@ -321,6 +324,7 @@ impl Pipe {
         let Some(IoMode::Overlapped(file)) = this.io_mode.get() else {
             return self.write(Payload::Owned(buffer)).map(|()| None);
         };
+        this.owned_write_offset.set(Some(0));
         match file.try_write(buffer, this.make_owned_write_callback(0)) {
             Ok(request) => this.set_inflight_write(request.into()),
             Err(completion) if NT_ERROR(completion.status) => {
@@ -334,6 +338,46 @@ impl Pipe {
             }
         }
         Ok(None)
+    }
+
+    /// Takes back a write that completed synchronously, so it is not reported, and returns its buffer. `None` if an event is yet to come: for a write that is still under way, which may be that of the bytes that the first one left, or for one that failed.
+    pub(super) fn finish_sync_write(&self) -> Option<Vec<u8>> {
+        let this = &self.0;
+        loop {
+            let offset = this.owned_write_offset.get()?;
+            let inflight = this.inflight_write.take()?;
+            let completion = match inflight.request.take_sync_completion() {
+                Ok(completion) => completion,
+                Err(request) => {
+                    this.inflight_write.set(Some(request.into()));
+                    return None;
+                }
+            };
+            this.state.set_writing(false);
+            if NT_ERROR(completion.status) {
+                this.report_write_error_later(map_write_error(completion.status));
+                return None;
+            }
+            let offset = offset + completion.transferred;
+            if offset >= completion.buffer.len() {
+                return Some(completion.buffer);
+            }
+            if completion.transferred == 0 && named_pipe::set_blocking(this.handle.raw()).is_err() {
+                this.report_write_error_later(map_write_error(NTSTATUS::RETRY));
+                return None;
+            }
+            if let Err(err) = this.start_write(Payload::Owned(completion.buffer), offset) {
+                this.report_write_error_later(err);
+                return None;
+            }
+        }
+    }
+
+    /// Like `write`, but the event loop also reports a write that fails at once.
+    pub(super) fn write_reporting_errors_later(&self, payload: Payload) {
+        if let Err(err) = self.write(payload) {
+            self.0.report_write_error_later(err);
+        }
     }
 
     /// A pipe has no half-close. Like `uv_shutdown`, this waits for the peer to read what was written, and reports `Eof` to the reader once there has been no input for `EOF_TIMEOUT`.
@@ -781,6 +825,7 @@ impl Inner {
     }
 
     fn start_write(self: &Rc<Self>, payload: Payload, offset: usize) -> sys::Result<()> {
+        self.owned_write_offset.set(None);
         let inflight = match self.io_mode.get() {
             Some(IoMode::Overlapped(file)) => self.write_overlapped(file, payload, offset)?.into(),
             Some(IoMode::Synchronous) => self.spawn_blocking_write(payload.into_vec(), offset),
@@ -788,6 +833,14 @@ impl Inner {
         };
         self.set_inflight_write(inflight);
         Ok(())
+    }
+
+    /// Takes the place of the write in flight, whose event is the error.
+    fn report_write_error_later(self: &Rc<Self>, err: sys::Error) {
+        self.owned_write_offset.set(None);
+        let callback = self.make_write_callback(|this, err| this.end_write(WriteEvent::Err(err)));
+        let request = Request::defer(&self.state.port, move || callback(err));
+        self.set_inflight_write(request.into());
     }
 
     fn set_inflight_write(&self, inflight: InflightRequest) {
@@ -813,6 +866,7 @@ impl Inner {
     ) -> sys::Result<Request> {
         let result = match payload {
             Payload::Owned(buffer) => {
+                self.owned_write_offset.set(Some(offset));
                 file.write(buffer, offset, self.make_owned_write_callback(offset))
             }
             Payload::Shared(bytes) => {

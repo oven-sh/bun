@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_common.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dd10190f02729fc74566c3328a01d6738fd628dae45459823472c568f445add.
+// Written against that file with the SHA-256 8406216065e24d1b86bc5dfe9cab2d06fa87b192313a63e7e1b945dae20ab433.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // This is a port of Node.js's lib/_http_common.js
@@ -227,16 +227,15 @@ function parserOnMessageComplete(this: $Node.HTTPParser) {
   const parser = this;
   const stream = parser.incoming;
 
+  // The trailers of this message, if it has any. The next message starts empty.
+  const headers = parser._headers;
+  const headersLength = headers.length;
+  if (headersLength) parser._headers = [];
+  parser._url = "";
+
   if (stream !== null && !stream[kSkipPendingData]) {
     stream.complete = true;
-    // Emit any trailing headers.
-    const headers = parser._headers;
-    const headersLength = headers.length;
-    if (headersLength) {
-      stream._addHeaderLines(headers, headersLength);
-      parser._headers = [];
-      parser._url = "";
-    }
+    if (headersLength) stream._addHeaderLines(headers, headersLength);
 
     // JS feeds this parser, so user frames can be on the stack and no queue has run. A read that the 'request' listener scheduled counts as begun.
     const state = stream._readableState;

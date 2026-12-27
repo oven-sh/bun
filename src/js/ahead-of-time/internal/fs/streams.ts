@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b2bcaf42d1059300878ec6c47dedc64de6db893d3b9b84de78f4b5209a0f5d8d.
+// Written against that file with the SHA-256 c3bcacf20023e9f276c70396f24427e77fe2fb29c9da52f3a961c9a250b1a274.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -83,6 +83,7 @@ declare global {
       close(callback?: ErrorCallback): void;
       [kFs]: StreamFs;
       [kIsPerformingIO]: boolean;
+      [kLeavesOpen]?: true;
       /** true: the path must be opened; a sink: a FileSink. */
       [kWriteStreamFastPath]?: undefined | true | FileSink;
     }
@@ -113,6 +114,8 @@ const kIoDone = Symbol("kIoDone");
 // using `node:fs`, `Bun.file(...).writer()` is used instead.
 const kWriteStreamFastPath = Symbol("kWriteStreamFastPath");
 const kFs = Symbol("kFs");
+// Set for a caller's descriptor 0, the process's stdin: the next file that is opened would get the number 0.
+const kLeavesOpen = Symbol("kLeavesOpen");
 
 let FileHandle: FileHandleInternals["FileHandle"] | undefined;
 let kRef: FileHandleInternals["kRef"];
@@ -310,6 +313,7 @@ function ReadStream(
     }
     this.fd = fd as number;
     this[kFs] = customFs || fs;
+    if (fd === 0 && (!customFs || customFs.close === fs.close)) this[kLeavesOpen] = true;
   } else if (typeof fd === "object" && FileHandle !== undefined && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");
@@ -510,7 +514,7 @@ function close(stream: FileStream, err: Error | null | undefined, cb: ErrorCallb
     return;
   }
 
-  if (stream.fd == null) {
+  if (stream.fd == null || stream[kLeavesOpen]) {
     cb(err);
   } else if (stream.flush) {
     stream[kFs].fsync!(stream.fd, flushErr => {
@@ -573,6 +577,7 @@ function WriteStream(
     }
     this.fd = fd as number;
     this[kFs] = customFs || fs;
+    if (fd === 0 && (!customFs || customFs.close === fs.close)) this[kLeavesOpen] = true;
   } else if (typeof fd === "object" && FileHandle !== undefined && fd instanceof FileHandle) {
     if (options.fs) {
       throw $ERR_METHOD_NOT_IMPLEMENTED("FileHandle with fs");

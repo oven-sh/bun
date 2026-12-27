@@ -12,6 +12,13 @@
 #include <atomic>
 #include <cassert>
 
+#if OS(LINUX)
+#include <sys/auxv.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
 static_assert(WTF::maxECMAScriptTime == 8.64e15, "bun_jsc::wtf::MAX_ECMASCRIPT_TIME in WTF.rs must match");
 
 #include "wtf/SIMDUTF.h"
@@ -301,6 +308,22 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__StackCheck__initialize()
     if (!stackBoundsForCurrentThread.isEmpty())
         return;
     stackBoundsForCurrentThread = WTF::StackBounds::currentThreadStackBoundsForEmbedder();
+#if OS(LINUX)
+    // The size of the main thread's stack comes from getrlimit(), and WTF doesn't look whether that failed. A sandbox may deny prlimit64, which it calls.
+    static const bool isLimitDenied = [] {
+        struct rlimit limit;
+        return !!getrlimit(RLIMIT_STACK, &limit);
+    }();
+    if (isLimitDenied && getpid() == static_cast<pid_t>(syscall(SYS_gettid))) [[unlikely]] {
+        struct rlimit limit;
+        if (syscall(SYS_getrlimit, RLIMIT_STACK, &limit) || limit.rlim_cur == RLIM_INFINITY)
+            limit.rlim_cur = 8 * MB;
+        // The path of the executable lies at the very top of the stack. A tracer may have put it elsewhere.
+        uintptr_t top = std::max<uintptr_t>(getauxval(AT_EXECFN), reinterpret_cast<uintptr_t>(currentStackPointer()));
+        uintptr_t end = top - limit.rlim_cur + static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+        stackBoundsForCurrentThread = stackBoundsForCurrentThread.withSoftEnd(reinterpret_cast<void*>(end));
+    }
+#endif
 }
 
 extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((__always_inline__)) void* Bun__StackCheck__getMaxStack()

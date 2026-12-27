@@ -6100,6 +6100,60 @@ describe.concurrent("bundler", () => {
       },
     });
   }
+  for (const format of ["esm", "cjs", "iife"] as const) {
+    itBundled(`default/TypeScriptStoresItsOwnExportOnExports_${format}`, {
+      files: {
+        "/entry.js": `import { a } from './stores.ts'; console.log(a)`,
+        "/stores.ts": /* ts */ `
+          export function f() { return 1 }
+          export const a = 2
+          if (typeof exports !== "undefined") exports.f = f
+        `,
+      },
+      format,
+      // In sloppy code a store that fails is no error.
+      banner: '"use strict";',
+      run: { stdout: "2" },
+    });
+  }
+  itBundled("default/TypeReExportedByTwoFilesFromOneThatStoresOnExports", {
+    files: {
+      "/entry.ts": /* ts */ `
+        export { Type, value } from './both'
+        import * as namespace from './both'
+        console.log(Object.keys(namespace).join(), namespace.value)
+      `,
+      "/both.ts": `export * from './one'; export * from './two'`,
+      "/one.ts": `export { Type } from './stores'; export const value = 1`,
+      "/two.ts": `export { Type } from './stores'`,
+      "/stores.ts": /* ts */ `
+        export interface Type { value: number }
+        export const other = 2
+        if (typeof exports === "object") exports.stored = 3
+      `,
+    },
+    run: { stdout: "value 1" },
+  });
+  itBundled("default/CatchTellsThatExportsIsNotDefinedInESM", {
+    files: {
+      "/entry.js": /* js */ `
+        import { kind as direct } from './direct.js'
+        import { kind as called } from './called.js'
+        console.log(direct, called)
+      `,
+      "/direct.js": /* js */ `
+        export let kind
+        try { exports.a = 1; kind = "CommonJS" } catch { kind = "ES module" }
+      `,
+      "/called.js": /* js */ `
+        export let kind
+        function store() { exports.a = 1 }
+        try { store(); kind = "CommonJS" } catch { kind = "ES module" }
+      `,
+    },
+    format: "esm",
+    run: { stdout: "ES module ES module" },
+  });
   itBundled("default/NoWarningForCheckedCommonJSExportsInESM", {
     files: {
       "/entry.js": `export let a = 1; if (typeof module !== 'undefined') module.exports = { a }; console.log(a)`,

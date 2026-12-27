@@ -368,7 +368,7 @@ impl Request {
         callback.is_some()
     }
 
-    /// For a read that completed synchronously. On `Ok` the callback does not run.
+    /// For a read or a write that completed synchronously. On `Ok` the callback does not run.
     pub fn take_sync_completion(self) -> Result<Completion, Request> {
         let requests = &self.port.requests;
         let slot = match requests.get(self.token) {

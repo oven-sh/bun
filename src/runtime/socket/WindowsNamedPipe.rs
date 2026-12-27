@@ -496,6 +496,7 @@ impl WindowsNamedPipe {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
         }
+        self.writer.submit_queued_early();
         self.writer.end(self);
     }
 
@@ -599,13 +600,14 @@ impl Transport for WindowsNamedPipe {
     fn shutdown(&self) {
         if let Some(w) = self.wrapper_ref() {
             let _ = w.shutdown(&mut &*self, false);
-            return;
+            return self.writer.submit_queued_early();
         }
         let flags = self.flags.get();
         if flags.contains(Flags::SHUTDOWN_REQUESTED) || flags.is_closed() {
             return;
         }
         self.update_flags(|f| f.insert(Flags::SHUTDOWN_REQUESTED));
+        self.writer.submit_queued_early();
         self.send_shutdown_if_drained();
     }
 

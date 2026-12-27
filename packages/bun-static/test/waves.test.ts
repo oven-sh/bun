@@ -91,6 +91,30 @@ console.log(returns);`,
     for (const size of ["400", "600", "800"]) expect(+(await run(cwd, "./main", size)).stdout).toBeLessThan(12);
   }, 300_000);
 
+  test("counts on free pages outside of the heap too", async () => {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `const row = id => ({ id, name: "row " + id, tags: [id, id + 1] });
+const rows = Array.from({ length: +process.argv[2] }, (_, id) => row(id));
+let last;
+for (let n = 0; n < 1e5; n++) {
+  for (let k = 0; k < 10; k++) rows[((10 * n + k) * 7919) % rows.length] = row(n);
+  (last = new Uint8Array(16384)).fill(n);
+}
+console.log(last[0]);`,
+    });
+    await build(cwd, "--without", "inference");
+    // The rows have over an eighth of that memory, so the buffers go outside.
+    const count = async (...variables: string[]) =>
+      (await run(cwd, "env", "BUN_STATIC_MEMORY_MB=256", ...variables, "./main", "6e5")).collections;
+    const inside: number[] = [];
+    const outside: number[] = [];
+    for (let n = 0; n < 3; n++) {
+      inside.push(await count("BUN_STATIC_BYTES_INSIDE=1"));
+      outside.push(await count());
+    }
+    expect(Math.min(...outside) / Math.max(...inside)).toBeLessThan(1.1);
+  }, 300_000);
+
   test("does not mark all that is left for every few buffers", async () => {
     using cwd = tempDir("bun-static-waves", {
       "main.mjs": `const make = n => { const a = []; for (let i = 0; i < n; i++) a.push({ id: i, tags: [i, i + 1], child: { v: i, w: null } }); return a; };

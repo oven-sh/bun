@@ -146,12 +146,14 @@ static i64 pace_spurt(u32 reason, i64 live, i64 garbage) {
 static i64 pace_waves(Marker& m, Usage usage, i64 young, i64 spare) {
   static i64 crest, work;
   work = m.is_young() ? work + m.work : 0;
+  // The free memory outside only counts while buffers take it. Objects cannot, and would spread over ever more pages.
+  i64 for_buffers = outside ? std::min(outside->dirty_bytes(), std::exchange(outside->lately_taken, outside->lately_taken / 2)) : 0;
   // Many free pages are given back right after this.
   if (has_leisure || m.reason & TIGHTLY || has_many_dirty_pages()) return crest = 0;
   crest = i64_max(crest - young / (is_collecting_much ? 256 : 8), 0);
   // One of strings and buffers takes no time to climb.
   if (!m.is_young()) crest = i64_max(crest, i64_min((last_live + 3 * usage.used) / 4, 4 * m.work) + spare / 2);
-  i64 free = i64_min(crest - usage.used, dirty_pages * PAGE);
+  i64 free = i64_min(crest - usage.used, dirty_pages * PAGE + for_buffers);
   // With little that is old, a full collection costs hardly more, and leaves no old garbage on top of the next crest.
   // Bulky cells do not wait for the allowance, so what has really been allocated must pay for it.
   if (free > spare && free > 2 * last_live && young > last_live) full_at = -1;

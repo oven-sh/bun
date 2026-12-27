@@ -331,6 +331,10 @@ pub(crate) fn diff_numbers(actual: &[u8], expected: &[u8]) -> Vec<i32> {
     let [a, b] =
         [actual, expected].map(|it| bun_core::vec_from_bytes::<u32>(it).unwrap_or_default());
     let distinct = a.iter().chain(&b).max().map_or(0, |&max| max as usize + 1);
+    if distinct > a.len() + b.len() {
+        // `diff_ids` scans a table of `distinct` entries. Replacing everything is a valid diff too.
+        return vec![0, a.len() as i32, 0, b.len() as i32];
+    }
     let hunks = bun_text_diff::tokens::diff_ids(&a, &b, distinct, usize::MAX).unwrap_or_default();
     let ends = |h: bun_text_diff::Hunk| [h.a_lo, h.a_hi, h.b_lo, h.b_hi].map(|end| end as i32);
     hunks.into_iter().flat_map(ends).collect()

@@ -425,7 +425,10 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         hir.for_each_child(node, &mut |child| {
             let range = match hir.data(child) {
-                NodeData::Expr(e) if self.cached_type_of_expr(file, e).is_some() => {
+                NodeData::Expr(e)
+                    if self.cached_type_of_expr(file, e).is_some()
+                        || self.is_passed_over(file, e) =>
+                {
                     Some((self.start_of(file, e), self.end_of_expr(file, e)))
                 }
                 NodeData::Type(t)

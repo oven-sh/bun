@@ -22,8 +22,8 @@ pub(crate) struct Thread {
     pub(crate) main: Shard,
     /// From 1. New for each thread, which would otherwise take the orphans of the record's last one for its own.
     pub(crate) number: AtomicU32,
-    /// From 1. For locks: `number` wraps around, so two live threads can share it.
-    pub(crate) record_number: AtomicU32,
+    /// From 1. For locks: `number` wraps around, so two live threads can share it. See `take_port_for_locks`.
+    pub(crate) lock_number: AtomicU32,
     pub(crate) park: AtomicU32,
     pub(crate) spares: Spares,
     /// For single slices and for runs of them, so that the two take new memory in different places.
@@ -63,7 +63,7 @@ impl Pooled for Thread {
     }
 
     fn init(&self, number: u32) {
-        self.record_number.set(number);
+        self.lock_number.set(number);
     }
 }
 
@@ -151,6 +151,7 @@ impl Thread {
         }
         let thread = THREADS.take()?;
         thread.number.set(orphans::new_thread_number());
+        thread.take_port_for_locks();
         thread.attach(&thread.main, &MAIN);
         #[cfg(windows)]
         thread.waits_from.set(0);
@@ -161,6 +162,13 @@ impl Thread {
             scavenger::start();
         }
         Some(thread)
+    }
+
+    /// macOS finds the holder of a lock by its Mach port. For the calling thread's record, while it has no lock by it.
+    fn take_port_for_locks(&self) {
+        if os::IS_MACH && self.is_started() {
+            self.lock_number.set(os::thread_id() >> 2);
+        }
     }
 
     pub(crate) fn end(&'static self) {
@@ -322,6 +330,7 @@ mod fork {
     pub(super) extern "C" fn child() {
         scavenger::did_fork();
         inner().chain(OUTER).for_each(Lock::unlock);
+        os::tls::get().take_port_for_locks();
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]
         if HAS_STREAM_LIST.get() {

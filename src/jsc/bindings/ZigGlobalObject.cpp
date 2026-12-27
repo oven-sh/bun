@@ -94,7 +94,6 @@
 #include "GeneratedWebSocket.h"
 #include "GeneratedWorker.h"
 #include "CallSite.h"
-#include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
 #include "AsyncStackTrace.h"
 #include "JavaScriptCore/ModuleProgramCodeBlock.h"
@@ -143,7 +142,6 @@
 #include "BunMarkdownMeta.h"
 #include "JSSQLStatement.h"
 #include "sqlite/NodeSqlite.h"
-#include "JSStringDecoder.h"
 #include "ModuleGraph.h"
 #include "PathInlines.h"
 #include "NodeAsyncHooks.h"
@@ -2822,25 +2820,10 @@ void GlobalObject::finishCreation(VM& vm)
              init.setConstructor(constructor);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_callSiteStructure), [](LazyClassStructure::Initializer& init) {
-             auto* prototype = CallSitePrototype::create(init.vm, CallSitePrototype::createStructure(init.vm, init.global, init.global->objectPrototype()), init.global);
-             auto* structure = CallSite::createStructure(init.vm, init.global, prototype);
-             init.setPrototype(prototype);
-             init.setStructure(structure);
+             initCallSiteClassStructure(init);
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSModuleGraphClassStructure), [](LazyClassStructure::Initializer& init) {
              Bun::initJSModuleGraphClassStructure(init);
-         } },
-        { OBJECT_OFFSETOF(GlobalObject, m_JSStringDecoderClassStructure), [](LazyClassStructure::Initializer& init) {
-             BUN_BEGIN_REMOVABLE_ENTRY_POINT(StringDecoder, Abort, void)
-             auto* prototype = JSStringDecoderPrototype::create(
-                 init.vm, init.global, JSStringDecoderPrototype::createStructure(init.vm, init.global, init.global->objectPrototype()));
-             auto* structure = JSStringDecoder::createStructure(init.vm, init.global, prototype);
-             auto* constructor = JSStringDecoderConstructor::create(
-                 init.vm, init.global, JSStringDecoderConstructor::createStructure(init.vm, init.global, init.global->functionPrototype()), prototype);
-             init.setPrototype(prototype);
-             init.setStructure(structure);
-             init.setConstructor(constructor);
-             BUN_END_REMOVABLE_ENTRY_POINT
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_JSDatabaseSyncClassStructure), [](LazyClassStructure::Initializer& init) {
              BUN_BEGIN_REMOVABLE_ENTRY_POINT(Sqlite, Abort, void)

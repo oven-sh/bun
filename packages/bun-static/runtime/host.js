@@ -972,7 +972,8 @@ function takeResult(place, offer) {
   const o = (dropResultsBehind(place + 1), $pop(results));
   if (offer === undefined) return o.$$state === FULFILLED ? $load(o, "value") : keepResult(o);
   const follower = hostOnly(offer);
-  if (o.$$state !== PENDING || !follower) return o;
+  // Many requests may wait for the same promise, and a follower takes more memory than a reaction to its copy.
+  if (o.$$state !== PENDING || o.$$handled || !follower) return o;
   if (HAS_LEADS) noteLead(o, o);
   subscribe(o, () => {
     const isFulfilled = o.$$state === FULFILLED;

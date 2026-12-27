@@ -18,6 +18,23 @@ function watched(promise) {
   setImmediate(() => void promise.then(note("third"), note("third failed")));
   return promise;
 }
+/** The server is the first to subscribe, and its reaction has jobs on both sides. */
+function amidJobs(start, settle) {
+  const own = Promise.withResolvers();
+  const chain = name =>
+    void Promise.resolve(name + 1)
+      .then(log)
+      .then(() => log(name + 2));
+  start(() => {
+    own.promise.then(
+      () => log("behind " + server.pendingRequests),
+      () => log("behind failure"),
+    );
+    (chain("before"), settle(own), chain("after"));
+  });
+  return own.promise;
+}
+const afterPause = f => void pause(1).then(f);
 let gate, client;
 const HANDLERS = {
   plain: () => new Response("plain"),
@@ -41,6 +58,12 @@ const HANDLERS = {
   watchedFailure: () => watched(failing(2, "job")),
   watchedLateFailure: () =>
     watched(new Promise(resolve => setImmediate(() => setImmediate(resolve))).then(() => failing(0, "later"))),
+  fulfilledInTask: () => amidJobs(setImmediate, own => own.resolve(new Response("in a task"))),
+  rejectedInTask: () => amidJobs(setImmediate, own => own.reject(new Error("in a task"))),
+  adoptedInTask: () => amidJobs(setImmediate, own => own.resolve(failing(0, "adopted"))),
+  fulfilledAmidJobs: () => amidJobs(afterPause, own => own.resolve(new Response("amid jobs"))),
+  rejectedAmidJobs: () => amidJobs(afterPause, own => own.reject(new Error("amid jobs"))),
+  adoptedAmidJobs: () => amidJobs(afterPause, own => own.resolve(failing(0, "adopted"))),
   async handledLate() {
     throw new Error("late");
   },

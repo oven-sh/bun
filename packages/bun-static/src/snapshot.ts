@@ -249,7 +249,7 @@ const SPELLINGS = {
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,
-  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)\(|\[|")/,
+  changesOptions: /\bexecArgv( =|\.(push|unshift|splice)(\?\.)?\(|\[|")/,
   listsHidden: /getOwnProperty(Names|Descriptors)|ownKeys/,
   showsHidden: /showHidden\b(?!: (false|!1))|%o|inspect\d*\(.{1,200}?, (true|!0)[,)]/,
   returnThis: /"return this"/,
@@ -269,6 +269,7 @@ const SPELLINGS = {
   otherCode: (text: ProgramText) => text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own),
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
+const makesHashes = (text: ProgramText) => text.has(/\bcreateH(ash|mac)\b/) && text.has("crypto");
 export const SHARES_HASHES = /\bpipe(line)?\(|\.end\(|\.copy\(/;
 const ASYNC_ITERATOR = Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype);
 const STACKS = [DisposableStack, AsyncDisposableStack];
@@ -288,7 +289,7 @@ export const LINKED_GLOBAL = /^__(module|later|annotations|evalIn|parts)$/;
 export const SMALL_SPELLINGS = {
   timeLimits: new RegExp(`^(?=[^]*(${NAMES_VM.source}))[^]*\\b(timeout|breakOnSigint)\\b`),
   limitsFromDisk: new RegExp(RegExp.escape(LIMITS_FROM_DISK)),
-  entersContext: /\.enterWith\(/,
+  entersContext: /\.enterWith(\?\.)?\(/,
   fakeTime: /^(?=[^]*("bun:test"|\bBun\.jest\b))[^]*(useFakeTimers|setSystemTime)/,
 };
 /** The prelude has this as `__mentions`. "smallSource" is that of a program for which SMALL_SPELLINGS count. */
@@ -806,6 +807,8 @@ export class Snapshot {
       : this.text.has(MAKES_WEAK_REFERENCES)
         ? ["open/targets.js"]
         : [];
+    if (open && !this.parts?.hasSystem && makesHashes(this.text) && !this.text.has(SHARES_HASHES))
+      layers.push("open/streamed-hashes.js");
     this.hasEvaluator = open && (this.parts ? mayEvaluate : evaluates)(this.text.own);
     const top = read(...layers) + (this.hasEvaluator ? evaluatorPrelude(read) : "");
     const preludeSource = (

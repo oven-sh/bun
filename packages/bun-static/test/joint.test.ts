@@ -118,3 +118,28 @@ test.skipIf(!hasTier || isASAN)(
   },
   600_000,
 );
+
+test.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
+  "a search for symbols keeps the engine's objects in their entries, --without %s",
+  async without => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout, stderr, exitCode };
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/symbols.mjs")];
+    const build = [bunExe(), cli, source, "-o", "main", "--without", without];
+    expect(await run(build)).toMatchObject({ exitCode: 0 });
+    for (let limit = 30; limit < 70; limit += 5) {
+      const result = await run(["./main", "10000"], { BUN_STATIC_MEMORY_MB: `${limit}` });
+      expect(result).toEqual({ stdout: "0 10000\n", stderr: "", exitCode: 0 });
+    }
+    expect(await run([...build, "--check"])).toMatchObject({ exitCode: 0 });
+    for (let seed = 2; seed < 18; seed++) {
+      const result = await run(["./main", "200"], { BUN_STATIC_STRESS: `${seed}` });
+      expect(result).toEqual({ stdout: "0 200\n", stderr: "", exitCode: 0 });
+    }
+  },
+  600_000,
+);

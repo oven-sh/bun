@@ -36,8 +36,13 @@ function inFront(hash, real) {
   if (__open || __sharesHashes) return hostOnly(real);
   return ((hash.$$algorithm = 0), (hash.$$realHash = hostOnly(real)), hash);
 }
+const digestAlreadyCalled = () => withCode(new Error("Digest already called"), "ERR_CRYPTO_HASH_FINALIZED");
+const errorOfFinished = hash => digestAlreadyCalled();
+const digestOfFinished = hash => {
+  throw digestAlreadyCalled();
+};
 function contextOf(hash) {
-  if (hash.$$finished) throw withCode(new Error("Digest already called"), "ERR_CRYPTO_HASH_FINALIZED");
+  if (hash.$$finished) throw errorOfFinished(hash);
   return hash.$$context ?? badReceiver();
 }
 const inEncoding = (bytes, encoding) =>
@@ -88,8 +93,8 @@ for (const name of ["Hash", "Hmac"])
       if ($is(this, "host") || hasMovedToEngine(this)) return forward(digest, this, encoding);
       if (!__open && this.$$realHash) return inEncoding(bytesOf(hostOnly(showTo(digest, this.$$realHash))), encoding);
       const [size, outer] = [this.$$algorithm | 0, this.$$outer];
-      if (outer && this.$$finished) return inEncoding($typed("Buffer", 0), encoding);
-      const inner = digestOf(contextOf(this), size);
+      if (this.$$finished) return inEncoding(outer ? $typed("Buffer", 0) : digestOfFinished(this), encoding);
+      const inner = digestOf(this.$$context ?? badReceiver(), size);
       this.$$finished = true;
       return inEncoding(outer ? digestOf(outer, size, inner) : inner, encoding);
     },

@@ -39,6 +39,13 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
         expect(await run([output, ...args])).toEqual({ ...(await run([...inBun, ...args])), exitCode: 0 });
       }
   });
+  test.each(["closed,parts", "inference,system"])("copies and streams a hash without %s", async without => {
+    using directory = tempDir("bun-static-crypto", {});
+    const [source, output] = [sourceOf("unannounced.js"), directory + "/main"];
+    const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", output, "--check", "--without", without];
+    expect(await run(cmd)).toMatchObject({ exitCode: 0 });
+    expect(await run([output])).toEqual({ ...(await run([bunExe(), source])), exitCode: 0 });
+  });
   test("ignores what the program replaces", () => compare("replaced.js", [], [environments[0]]));
   test("keeps keys and states from what the program replaces", () => compare("watched.js", [], [environments[0]]));
   test("takes no defaults from Object.prototype", () => compare("inherited.js", [], [environments[0]]));

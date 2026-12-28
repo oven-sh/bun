@@ -338,6 +338,8 @@ export class Lessons {
   kept?: { paths: Set<string>; contents: Contents };
   /** Short files that export what they require, and the names that they do that by. */
   forwarding = new Map<string, string[]>();
+  /** As in `Guesses`. */
+  neighbors = new Set<string>();
   /** The HTML files that the program imports. */
   pages?: Pages;
   constructor(
@@ -471,6 +473,7 @@ class Revealer {
       addWorker: this.addWorker,
       embed: (file, hasContents) => (this.read.add(file), data.set(file, data.get(file) || hasContents)),
       listed: this.listed,
+      neighbors: this.lessons.neighbors,
       named: (isRequired = false) => this.#named(path, isRequired),
       admitsData: (file, isLikely) => {
         this.hasData = true;
@@ -1154,6 +1157,15 @@ async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, cont
     );
   return made;
 }
+/** The build cannot tell which of these the program is going to read. */
+function withWarningsOfNeighbors(made: ReturnType<typeof load>, { neighbors, assets }: Lessons) {
+  for (const path of [...neighbors].sort())
+    if (made.data?.get(path) && !assets.some(asset => `${path}/`.startsWith(`${asset}/`)))
+      (made.warnings ??= []).push(
+        `"${relative("", path)}" is outside the project, but is in the executable since a computed path matches it. Spell out the paths that the program reads, or confirm this one with --asset`,
+      );
+  return made;
+}
 /** The linker takes a program that could tell a bundle from Bun's loader, or that the bundler refuses. */
 async function combine(entry: string, options: FlattenOptions) {
   const { without = [], otherEntries = [] } = options;
@@ -1184,7 +1196,8 @@ async function combine(entry: string, options: FlattenOptions) {
     if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons, options);
     return { ...loaded, warnings: warningsIf(false) };
   }
-  const finish = (chosen: ReturnType<typeof load>) => withWarningsOfMode(chosen, lessons);
+  const finish = (chosen: ReturnType<typeof load>) =>
+    withWarningsOfMode(withWarningsOfNeighbors(chosen, lessons), lessons);
   if (made && (assignsToEnum(made.source) || lessons.takesNameOfWrapper)) return choose().then(finish);
   // The bundler lets a bad pattern through.
   return choose(made)

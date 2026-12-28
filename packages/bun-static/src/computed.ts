@@ -200,6 +200,13 @@ export async function hasUnknownName(entrypoints: string[]) {
   return success && logs.some(({ message }) => message.startsWith("TS100064"));
 }
 
+/** The directory of its nearest manifest, or else its own, with a slash at the end. */
+function projectOf(path: string) {
+  for (let directory = dirname(path); directory !== "/"; directory = dirname(directory))
+    if (existsSync(join(directory, "package.json"))) return join(directory, "/");
+  return join(dirname(path), "/");
+}
+
 export interface Guesses {
   entry: string;
   /** The linker sees to `require` and `import()`. */
@@ -228,6 +235,8 @@ export interface Guesses {
   /** Of a compiled file, only the name is needed. */
   embed(file: string, hasContents: boolean): void;
   listed: Set<Listing>;
+  /** The manifests of other projects that a computed directory has matched. */
+  neighbors: Set<string>;
 }
 
 export function revealComputed(path: string, source: string, guesses: Guesses) {
@@ -336,6 +345,8 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
         : READER.test(nameOfCall(n.parent));
       if (!hasMeta && !admitsData(file, name === wanted && isLikely)) continue;
       embed(file, true);
+      if (name !== wanted && !homeOf(file) && ![path, entry].some(own => file.startsWith(projectOf(own))))
+        guesses.neighbors.add(file);
       const there = virtualPath(file, entry);
       if (!hasMeta || name !== wanted || join(virtual, name) === there) continue;
       const isURL = /URL$/.test(n.callee ? text(n.callee) : "");

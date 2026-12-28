@@ -216,4 +216,11 @@ describe.skipIf(!hasTier)("the names", () => {
   agrees("of helpers that an eval declares", {
     "main.cjs": `function f() { eval("var __esm = 1; var init_x = 2"); return __esm + init_x; } console.log(f());`,
   });
+
+  agrees(
+    "of the globals that added code uses",
+    { "main.mjs": `class Math {} class ReferenceError {} console.log(Math, ReferenceError); ${LOADS}` },
+    "--without",
+    "linker",
+  );
 });

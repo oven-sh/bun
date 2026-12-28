@@ -5,7 +5,7 @@ import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Bundle } from "./bundle";
 import type { MarkedNamespaces } from "./modules/exports";
-import { helpersOf, usualVariables } from "./modules/names";
+import { helpersOf, usualVariables, withGlobals } from "./modules/names";
 import type { ModuleObjects } from "./modules/objects";
 import type { DeadZones } from "./modules/zones";
 import { marking } from "./namespaces";
@@ -197,6 +197,8 @@ export function emulateLoader(
 ) {
   const isBundled = !!metafile;
   const [undeclared, topLevel] = [new Map<string, boolean>(), new Set<string>()];
+  /** The variables that the entry has at the top level once it has lost its function. */
+  const ofEntry = new Set<string>();
   const sloppyFiles = new Map<string, boolean>();
   const isSloppy = (path: string) => sloppyFiles.getOrInsertComputed(path, readsAsSloppy);
   function readsAsSloppy(path: string) {
@@ -292,6 +294,7 @@ export function emulateLoader(
     const declared = new Set(wrapper.body.body.map((n: Node) => n.type === "FunctionDeclaration" && n.id.name));
     const patterns = variablesIn(wrapper.body).flatMap(n => n.declarations);
     if (patterns.some(d => boundNames(d.id).some(id => declared.has(id.name)))) return false;
+    for (const { name } of variables) ofEntry.add(name);
     // The text of a function shows the first, also for `this`.
     const names = [wrapper.params[0]?.name ?? "__entry0", "__entry1"];
     const head: Edit = [s.start, wrapper.body.start + 1, ""];
@@ -488,10 +491,10 @@ export function emulateLoader(
 
   if (exportsValue) exported.set("default", isUnwrapped ? "__thisModule.exports" : `${main}()`);
   const served = /\bfetch\b/.test(source) && exported.get("default");
-  const tail = served ? SERVE.replaceAll("__default", () => served) : "";
-  return (
-    applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits, ...(zones?.edits(top) ?? [])]) +
-    keeper +
-    tail
-  );
+  const variables = topLevel.union(ofEntry);
+  const tail = served ? withGlobals(SERVE, source, variables).replaceAll("__default", () => served) : "";
+  const checks = zones?.edits(top) ?? [];
+  for (const edit of checks.concat(described?.edits ?? []))
+    if (edit[1] === top) edit[2] = withGlobals(edit[2], source, variables);
+  return applyEdits(source, [[top, top, declarationsOf(undeclared, source)], ...edits, ...checks]) + keeper + tail;
 }

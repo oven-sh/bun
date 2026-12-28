@@ -1,8 +1,10 @@
 // The edits of a bundle know its helpers by name, and add names of their own. The program may have taken any of those.
 
 import type { Origins } from "../origins";
+import { parse } from "../parse";
+import { children, type Node } from "../scope";
 import { findInCode } from "../skim";
-import { applyEdits, type Edit } from "../sloppy";
+import { applyEdits, resolveAlone, type Edit } from "../sloppy";
 import { ToolFailure } from "../tools";
 
 /** The bundler prints only ASCII. */
@@ -80,3 +82,20 @@ export const freeNames = (source: string) => new Exchange(spareNames(source));
 /** The variables of a helper get numbers for the same reasons as the helper does. */
 export const usualVariables = (helper: string) =>
   new Exchange(Array.from(helper.matchAll(/\b([a-z][A-Za-z]*)\d+\b/g), ([name, usual]) => [usual, name]));
+
+const usesIn = (n: Node): Node[] => (n.isUse && n.name ? [n] : children(n).flatMap(usesIn));
+/** For statements that are added to a source with those variables at its top level, and mean the globals. */
+export function withGlobals(added: string, source: string, variables: Set<string>) {
+  const isAlias = (name: string) =>
+    RegExp(
+      String.raw`\b${name}((,.*)?( from | = (__toESM\()?__require\()"(node:)?${name.toLowerCase()}"| = globalThis\.${name}\b)`,
+    ).test(source);
+  const hidden = [...variables.intersection(new Set(added.match(NAME)))].filter(
+    name => name in globalThis && !isAlias(name),
+  );
+  const uses = hidden.length ? usesIn(resolveAlone(parse(added))).filter(n => !n.v && hidden.includes(n.name)) : [];
+  return applyEdits(
+    added,
+    uses.map(({ start }) => [start, start, "globalThis."]),
+  );
+}

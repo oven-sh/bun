@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 831b3b145c2c7a96d918d10cdbc41bb022c1e25a957438b91d3eb17208231e7f.
+// Written against that file with the SHA-256 20539a0002b538ed276ec53b628ae704dd8caa0118c3b560e01495495151fd6a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -6444,7 +6444,7 @@ class ClientHttp2Session extends Http2Session {
       }
 
       if (this.destroyed) {
-        // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
+        // Callers can read `session.socket` right after request().
         const closingSocket = this.#closingSocket;
         if (closingSocket) {
           (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);

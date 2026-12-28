@@ -6320,7 +6320,7 @@ class ClientHttp2Session extends Http2Session {
       }
 
       if (this.destroyed) {
-        // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
+        // Callers can read `session.socket` right after request().
         const closingSocket = this.#closingSocket;
         if (closingSocket) {
           (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);

@@ -645,7 +645,7 @@ function serveObject(request, o, values) {
     case Op.PAIR:
       return name ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
     case Op.IMPORTED:
-      return importedMembers(textOnly(name), value);
+      return values[3] ? settleImports(textOnly(name), textOnly(values[3])) : importedMembers(textOnly(name), value);
     case Op.IS_POLYFILL:
       return (
         !!o["__core-js_shared__"]?.state?.has(name) ||
@@ -1118,6 +1118,7 @@ function keepExport(o, key, d, old) {
   else if (!d && exported[key] === undefined) delete exported[key];
 }
 const formerExports = module => {};
+const settleImports = (name, accessors) => {};
 /** What the members were that have changed. That is undefined for a new one, and may be for an original. */
 function importedMembers(name, standIn) {
   "use shared";

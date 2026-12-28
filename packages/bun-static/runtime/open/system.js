@@ -425,17 +425,20 @@ function syncExports() {
   exportsAge++;
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
-    if (!module) continue;
-    module.$$imports = isBuiltin(module) ? undefined : laterExports(objectOnly(module));
-    const namespace = NAMESPACES[id];
-    if (namespace)
-      for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
-        // The `wrapper` of node:module is a new object each time.
-        if (key !== "default" && key !== "wrapper" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
-          $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
+    if (module) renewExports(module, id);
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
+function renewExports(module, id) {
+  module.$$imports = isBuiltin(module) ? undefined : laterExports(objectOnly(module));
+  const namespace = NAMESPACES[id];
+  if (namespace)
+    for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
+      // The `wrapper` of node:module is a new object each time.
+      if (key !== "default" && key !== "wrapper" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
+        $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
+}
+const loadedModules = () => [...Object.entries(MODULES), ...Object.entries(LOADED_MODULES)];
 /** The library hears of each change to it from now on. It is no twin otherwise. */
 function mirror(o, path) {
   [o.$$twinIn, o.$$mirrored] = [path, true];

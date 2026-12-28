@@ -2336,6 +2336,33 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([])).toBe("replaced\n");
   });
 
+  test("named imports have what a module had when a preload imported it, or else behind the preloads", async () => {
+    const source = `import { readFileSync } from "node:fs";
+      import * as os from "node:os";
+      import { runInNewContext } from "node:vm";
+      import { connect } from "node:net";
+      import { join } from "node:path";
+      import { Glob } from "bun";
+      const kept = { readFileSync, join, runInNewContext };
+      console.log([readFileSync, os.homedir, runInNewContext, connect, join, ...Object.values(kept), Glob].map(f => +(f.name === "hook")).join(""));`;
+    const imports = ["fs", "os", "vm", "net", "path"].map(name => `import "node:${name}";`).join("");
+    const hooks = `for (const [name, key] of Object.entries({ "node:fs": "readFileSync", os: "homedir", vm: "runInNewContext", net: "connect", path: "join", bun: "Glob" })) {
+        const old = require(name)[key];
+        require(name)[key] = function hook() { return old.apply(this, arguments); };
+      }`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", "inference"], {
+      "hooks.cjs": hooks,
+      "imports.mjs": imports,
+      "sync.mjs": `import { syncBuiltinESMExports } from "node:module"; syncBuiltinESMExports();`,
+    });
+    const after = (...files: string[]) =>
+      program.compare([], { BUN_OPTIONS: files.map(file => `--preload=./${file}`).join(" ") });
+    expect(await after("hooks.cjs")).toBe("111111111\n");
+    expect(await after("hooks.cjs", "imports.mjs")).toBe("111111111\n");
+    expect(await after("imports.mjs", "hooks.cjs")).toBe("000000001\n");
+    expect(await after("imports.mjs", "hooks.cjs", "sync.mjs")).toBe("111111111\n");
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

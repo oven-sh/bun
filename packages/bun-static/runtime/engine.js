@@ -1822,6 +1822,8 @@ function bridge(roots, units, open) {
     network?.noteModule(name, module);
     if (Object(module) !== module || isProxy(module) || followedModules.has(module)) return;
     followedModules.add(module);
+    const isLazy = key => Object.hasOwn(Reflect.getOwnPropertyDescriptor(module, key), "get");
+    if (isInPreload && open) lazyExports.set(module, Object.keys(module).filter(isLazy));
     // See nameAll.
     if (isInPreload && roots.has(name)) moduleAt(name);
     // Static code may know it as a member of that one.
@@ -1895,7 +1897,15 @@ function bridge(roots, units, open) {
   }
   /** By module, what Op.IMPORTED has given for the import that is under way. */
   const importedMembers = new Map();
+  /** For each module that followModule has heard of in a preload, the keys of its first accessors. */
+  const lazyExports = new Map();
+  function settleImports(module, name) {
+    // For the other modules, this also comes before a require.
+    if (name.startsWith("node:") && lazyExports.has(module))
+      unlessThrown(Op.IMPORTED, process, name, undefined, ` ${lazyExports.get(module).join(" ")} `);
+  }
   function expectImport(module, name) {
+    if (isInPreload) return settleImports(module, name);
     const members = places.has(module) && staticModules !== undefined && request(Op.IMPORTED, process, name, module);
     if (!members) return void importedMembers.delete(module);
     importedMembers.set(module, members);
@@ -4068,6 +4078,17 @@ function bridge(roots, units, open) {
   };
   const isWaiting = binding.run();
   if (!isInPreload) return promiseOfEntry(isWaiting);
+  /** Nothing leads to followModule for this module. */
+  function followSync(module, key) {
+    module[key] = new Proxy(module[key], {
+      apply(f, self, args) {
+        Reflect.apply(f, self, args);
+        if (isInPreload) request(Op.IMPORTED, process, "*", undefined, " ");
+      },
+    });
+    binding.forgetChange(module, key);
+  }
+  if (open) followSync(require("node:module"), "syncBuiltinESMExports");
   /** A hook such as require-in-the-middle only changes a module once that is loaded, which static code does without the engine. */
   function showModules() {
     const hook = process.getBuiltinModule;
@@ -4085,7 +4106,7 @@ function bridge(roots, units, open) {
   // The program waits in $startWithEngine.
   binding.holdEntry(() => {
     isInPreload = false;
-    if (open) (nameAll(), showModules());
+    if (open) (nameAll(), showModules(), unlessThrown(Op.IMPORTED, process, "", undefined, " "));
     if (startsInJob !== undefined) OPERATIONS.prepareTicks(startsInJob);
     return promiseOfEntry(binding.resume());
   });

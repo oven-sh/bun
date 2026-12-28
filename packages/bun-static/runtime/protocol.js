@@ -121,7 +121,7 @@ const Op = {
   ACCEPT: 87,
   /** Other code has the engine's version of a module or a class, and is to hear of what the program does to its own. */
   PAIR: 88,
-  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. */
+  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. With a third value, it is for settleImports. */
   IMPORTED: 89,
   /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
   FREEZE_BUILTIN: 90,

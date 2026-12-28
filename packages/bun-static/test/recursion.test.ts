@@ -57,6 +57,50 @@ describe.skipIf(!hasTier).each(MODES)("a deep recursion, --without %s", mode => 
     expect(await recurse(args)).toMatchObject({ outcome: "returned" });
   });
 
+  test.each([
+    ["is asked on the way", "yield depthOf(process.argv.length);", "ask(); return dive() + 1;"],
+    ["is part of it", "yield dive();", "ask();"],
+  ])(
+    "leaves no async generator busy that %s",
+    async (_, items, dive) => {
+      await Bun.write(
+        join(String(directory), "generators.mjs"),
+        `const depthOf = n => (n ? depthOf(n - 1) + 1 : 0);
+        async function* items() { ${items} }
+        const all = [];
+        let unanswered = 0;
+        function ask() { const g = items(); all.push(g); g.next().catch(() => {}); }
+        function dive() { ${dive} }
+        for (let n = 0; n < 12; n++) {
+          try { dive(); } catch {}
+          for (const g of all.splice(0).slice(-3)) unanswered++, g.return().finally(() => unanswered--);
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        console.log(unanswered);`,
+      );
+      const cli = join(import.meta.dir, "../cli.ts");
+      await run([bunExe(), cli, "generators.mjs", "-o", "generators", "--without", ...mode.split(" ")]);
+      expect(await run(["./generators"])).toEqual(["0", ""]);
+    },
+    300_000,
+  );
+
+  test.skipIf(isSanitized)(
+    "of nothing but async generators ends before the memory does",
+    async () => {
+      await Bun.write(
+        join(String(directory), "delegates.mjs"),
+        `let calls = 0;
+      async function* items() { const held = new Array(200).fill(calls++ + 0.5); yield* items(); yield held; }
+      try { for await (const item of items()); } catch (error) { console.log(error.name, calls < 50000); }`,
+      );
+      const cli = join(import.meta.dir, "../cli.ts");
+      await run([bunExe(), cli, "delegates.mjs", "-o", "delegates", "--without", ...mode.split(" ")]);
+      expect(await run(["./delegates"], { BUN_STATIC_MEMORY_MB: "100" })).toEqual(["RangeError", "true", ""]);
+    },
+    300_000,
+  );
+
   test.skipIf(isSanitized)("may use most of the memory", async () => {
     expect(await recurse("holds 1000 21000", 200)).toMatchObject({ outcome: "returned" });
   });

@@ -2017,21 +2017,30 @@ export class PartEmitter {
   #below(line: Line, n: number) {
     return this.#op("Below", line, this.#int(n));
   }
+  /** An async generator has checked for room before it took a request. If recursion.h refused its frame, it would stay busy. */
+  get #hasLibraryStack() {
+    const { part, fn } = this.flow.lowering;
+    return (
+      part.isSystem ||
+      (!!this.#body.slots && this.#nextBlock === 1 && !(~flagsOf(idOf(fn)) & (IS_ASYNC | IS_GENERATOR)))
+    );
+  }
   #checkStack() {
-    return this.#stub(this.flow.lowering.part.isSystem ? "check_stack" : "check_own_stack");
+    return this.#stub(this.#hasLibraryStack ? "check_stack" : "check_own_stack");
   }
   #isStackLow() {
     // x64.ts shortens the check at the entry, which it has to tell from the others.
     const frame = this.#nextBlock === 1 ? this.#line("Frame") : this.#op("Add", this.#line("Frame"), this.#int(8));
     if (this.flow.lowering.part.isSystem) return this.#op("Below", frame, this.#int(RUNTIME.STACK_BOTTOM + (8 << 20)));
     // With a heap of its own, no earlier load stands for this one.
-    if (!this.around.polls) {
+    if (!this.around.polls && !this.#hasLibraryStack) {
       // See "fuseStackChecks". ARM64 takes one instruction for a round address.
       const address = RUNTIME["&state.own_stack_limit"];
       const base = process.arch === "x64" ? address : RUNTIME.STATE;
       return this.#op("Below", frame, this.#line(`Load i ${this.#int(base)} ${address - base} ${this.lines.length}`));
     }
     const limit = this.#line(`Load i ${this.#state("stack_limit")} 0 ${this.lines.length}`);
+    if (this.#hasLibraryStack) return this.#op("Below", frame, limit);
     return this.#op("Below", this.#op("Add", frame, this.#int(-RUNTIME.LIBRARY_STACK)), limit);
   }
   #refuse(condition: Line, name: string, ...args: Operand[]) {

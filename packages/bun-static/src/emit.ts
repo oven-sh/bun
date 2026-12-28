@@ -1599,8 +1599,12 @@ export class Emitter {
         return;
       case "hold":
         return [a && this.share(a), store(place("i64", slot(`held ${i.x}`, 8), 0), a ? as(a, "V") : 0)];
-      case "needStack":
-        return when(this.#lacksStack(RUNTIME.SEGMENT + RUNTIME.LIBRARY_STACK), this.#throw(call("stack_overflow", [])));
+      case "needStack": {
+        const lacksRoom = this.#lacksStack(RUNTIME.SEGMENT + RUNTIME.LIBRARY_STACK);
+        // A recursion of inferred async generators has no other check that ends it early.
+        const endsEarly = this.hasParts ? NO : this.#lacksStack(0, true);
+        return when(or(lacksRoom, endsEarly), this.#throw(call("stack_overflow", [])));
+      }
       case "fold":
         return this.result(this.literal(i.x));
       case "freeze":
@@ -2336,9 +2340,13 @@ export class Emitter {
     // The prelude may count on the room that it has checked for, but not on what the program's functions do.
     const isOwn = !this.instance.fn.prelude || (i.op !== "entry" && targets(i).every(f => !f.fn.prelude));
     this.#allocating ??= this.hasParts ? new Set() : allocatingInstances(this.ownership);
+    // An async generator has taken its request by the time that its frame runs, and would stay busy. See "$$request".
+    const isAsked = ({ fn, callee }: Instance) =>
+      fn.node.async && fn.node.generator && callee.code!.resume && !callee.code!.isEntry;
+    const calls = i.op === "entry" ? this.instance.instrs() : [i];
     const lacksStack = this.#lacksStack(
       isOwn ? RUNTIME.LIBRARY_STACK : 0,
-      isOwn && this.#allocating.has(this.instance),
+      isOwn && this.#allocating.has(this.instance) && !calls.flatMap(targets).some(isAsked),
     );
     return when(or(lacksStack, stops ? IN_LINE.host_may_stop() : NO), this.#throw(call("stack_overflow", [])));
   }

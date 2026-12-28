@@ -6,6 +6,10 @@ extern "C" bool Bun__StaticTier__isRunning();
 
 extern "C" JSC::EncodedJSValue Bun__StaticTier__likenessOf(JSC::JSGlobalObject*, JSC::EncodedJSValue);
 
+// For the value that is about to be serialized: a deep copy if it is plain data of the static tier, and otherwise the value itself. May throw.
+// The search for buffers, which comes right before, gets undefined if it would find none.
+extern "C" JSC::EncodedJSValue Bun__StaticTier__wholeOf(JSC::EncodedJSValue, bool isForSearch);
+
 // Whether an object stands for one of the static tier.
 extern "C" bool Bun__StaticTier__isWrapper(JSC::EncodedJSValue);
 

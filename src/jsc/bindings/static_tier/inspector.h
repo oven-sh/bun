@@ -548,6 +548,9 @@ public:
     auto check_list = [&](auto* v) { for (u32 p : std::span(v->items, v->length)) check(p, "a list of the collector has a free cell"); };
     for (auto* v : { permanent_cells, weak_tables_made, weak_tables_made + 1, &weak_lists, &shapes_of_owned, &retired_shapes }) check_list(v);
     check_list(unique_bodies), check_list(&arena_chunks);
+    for (auto& list : target_lists)
+      for (work += 8 * list.all.length; Target t : std::span(list.all.items, list.all.length))
+        for (u32 p : { t.holder.word, t.object.word }) need(p < HEAP || (is_value(p) && !has_bit(gone, p)), "a list of targets has a free cell", p);
     for (TrayStep step : std::span(tray_steps, tray_steps ? TRAY_STEPS : 0)) for (u32 keys : { step.from, step.to }) if (keys) shared_keys(keys);
     for (u64 n : std::span(far_symbols.items, far_symbols.length)) check(P_R(numbered_symbol(n)), "a symbol on the heap is free");
     if (outside) check_blocks();
@@ -664,7 +667,7 @@ public:
     void string(P s) { is_rope(s) && !is_compressed(s) ? (add(LEN(s)), add(ROPE(s)->split), value(0, ROPE(s)->left), value(0, ROPE(s)->right)) : characters(s); }
     void take(void) {
       u64 next = 0, taken = 0;
-      auto end_with = [&](u32 o) { in.phase == BEFORE ? before.add(hash) : in.need(taken < before.size() && before.first[taken++] == hash, "a collection has changed an object", o); };
+      auto end_with = [&](u32 o, const char* what = "a collection has changed an object") { in.phase == BEFORE ? before.add(hash) : in.need(taken < before.size() && before.first[taken++] == hash, what, o); };
       for (u32 o : in.image_objects) number_of(o);
       for (Edge root : in.roots) if (in.is_value(root.to) && has_objects(*PAGE_OF(root.to)) && !has_bit(in.gone, root.to) && (root.to >= first_own() || !(in.reason & COMPLETELY))) number_of(root.to);
       for (u64 n = FIRST_PAGE; n * PAGE < HEAP + program.heap_size && !(in.reason & COMPLETELY); n++)
@@ -681,6 +684,12 @@ public:
             if (V key = ELEMENT(R_P(t), n); V_is_ref(key) && (key < HEAP || numbers[key / 8])) value(0, key), value(0, ELEMENT(R_P(t), n + 1));
           end_with(t);
         }
+      }
+      auto is_seen = [&](u32 p) { return p < HEAP || numbers[p / 8]; };
+      for (auto& list : target_lists) {
+        for (u32 at = hash = 0; at < list.all.length; at++)
+          if (Target t = list.all.items[at]; t.object && is_seen(t.holder) && is_seen(t.object)) add(at), value(0, t.holder), value(0, t.object);
+        end_with(0, "a collection has changed the target of a weak reference");
       }
       for (u32 o : order) numbers[o / 8] = 0;
       for (u32 s : texts) digests[s / 8] = 0;

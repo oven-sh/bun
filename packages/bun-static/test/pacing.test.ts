@@ -180,3 +180,27 @@ console.log(ring[0][0]);`,
   },
   300_000,
 );
+
+describe.skipIf(!hasTier || isASAN)("the collections for handles", () => {
+  test("take no longer once a large heap has died", async () => {
+    using cwd = tempDir("bun-static-pacing", {
+      "main.mjs": `const length = process.argv.length && 150000;
+const held = [Array.from({ length }, (_, id) => ({ id, name: "n" + id, tags: [id] }))];
+const recent = [];
+function time() {
+  const start = process.cpuUsage();
+  for (let n = 0; n < 30000; n++) recent[n % 4] = new Response("a");
+  const { user, system } = process.cpuUsage(start);
+  return user + system;
+}
+const best = () => Math.min(...Array.from({ length: 5 }, time));
+const before = best();
+held.push(Array.from({ length: 300 }, () => new Uint8Array(1 << 20)));
+held.pop();
+Bun.gc(true);
+console.log(best() / before, held[0][before % 1000].name);`,
+    });
+    await run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--without", "parts");
+    expect(parseFloat((await run(cwd, "./main")).stdout)).toBeLessThan(4);
+  }, 300_000);
+});

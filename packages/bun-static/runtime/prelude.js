@@ -8,6 +8,7 @@
 // "use single": one instance of it and of each function in it, in an open program. "use prototype": as a closure, it has one.
 // "use frame": a stack trace shows it as a built-in.
 // "use method": a function expression that is no constructor.
+// "use exposure": it does all that the engine might ask of an object, most of which never happens.
 // "use inline": always inlined. "use list": in parts, it is not compiled once more for each small count of arguments.
 // "use rare": never inlined. "use dense": the length of a sparse array is that of its dense part. "use sparse": it is the whole one,
 // and `$at`, `$present` and stores reach the rest. Without either, reading the length makes the array dense.
@@ -2648,6 +2649,10 @@ function lengthToWrite(list) {
   if (length > 2 ** 27) throw new RangeError("Out of memory");
   return length;
 }
+/** The id of the last element that the engine has left out of the text of its list. It is not asked about that one again. */
+let mixedId = 0;
+/** The engine is not told of that. See "lacksAddition" in open/objects.js. */
+const allHaveToJSON = () => __open && $c_dyn_flags(Object.prototype, "toJSON") >= 0;
 function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   "use shared";
   if (typeof x === "bigint") return throwTypeError("JSON.stringify cannot serialize BigInt.");
@@ -2660,26 +2665,32 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   // A cycle soon leads back to the one at the last depth that is a power of two.
   if (!(depth & (depth - 1))) ancestor = x;
   const inner = gap && indent + gap;
+  // See static_tier/plain.h. That only looks so deep.
+  const mayBePlain = $is(x, "host") && !replacer && !names && depth < 30000 && !gap.includes("\n") && !allHaveToJSON();
+  if ($is(x, "host")) {
+    const text =
+      mayBePlain && idOf(x) !== mixedId
+        ? engine("textOfData", x, hostOnly(ancestor), gap, indent)
+        : !kindOfHost(x) && engine("rawText", x);
+    if (typeof text === "string") return $c_text_add(at, text);
+  }
   if ($is(x, "array") || ((__open ? isExotic(x) : $is(x, "host")) && isArray(x))) {
     if ($isSparse(x)) SPARSE.limit(x);
     const n = $is(x, "array") && (!__open || $isRegular(x)) ? x.length : lengthToWrite(x);
-    const mayBeRows = __inParts && $is(x, "host") && n > 3 && !gap && !replacer && !names;
-    if (__inParts && mayBeRows && n <= 2 ** 16) {
-      const text = engine("textOfRows", x);
-      if (typeof text === "string") return $c_text_add(at, text);
-    }
     const first = (at = $c_text_unit(at, 91));
-    let i = 0;
-    // All of a long text would be in both heaps.
-    if (__inParts && mayBeRows && n > 2 ** 16)
-      for (; i < n && at < TOO_LONG; i += 2 ** 13) {
-        const text = engine("textOfRows", x, i, $min(i + 2 ** 13, n));
-        if (typeof text !== "string") break;
-        at = $c_text_add(i ? $c_text_unit(at, 44) : at, text);
+    for (let i = 0, misses = 0; i < n; i++) {
+      // If several in a row are not plain, few of the rest will be.
+      if ($is(x, "host") && mayBePlain && at < TOO_LONG && !(misses & ++misses)) {
+        const text = engine("textOfElements", x, hostOnly(ancestor), gap, indent, i, n);
+        if (typeof text === "string") {
+          at = $c_text_add(i ? $c_text_unit(at, 44) : at, text);
+          [i, misses] = [$c_host_end_of_elements() - 1, 0];
+          continue;
+        }
       }
-    for (; i < n; i++) {
       at = $c_text_add(i ? $c_text_unit(at, 44) : at, inner);
       const given = !$is(x, "array") || (__open && !$isRegular(x)) ? x[i] : i < x.length ? $at(x, i) : undefined;
+      if ($is(x, "host") && $is(given, "host") && kindOfHost(x) === HostKind.LIST) mixedId = idOf(given) | 0;
       if (!replacer && typeof given === "number") at = $c_text_number(at, given);
       else if (!replacer && typeof given === "string") at = $c_text_quote(at, given);
       else at = writeJSON(at, jsonValue(x, given, i, replacer), gap, inner, depth + 1, replacer, names, ancestor);
@@ -3056,7 +3067,6 @@ class Promise {
     this.$$reason = this.$$first = this.$$others = undefined;
     if (HAS_LEADS) this.$$lead = this.$$leads = undefined;
     if (!__open) this.$$copyId = undefined;
-    if (!__open && __mentions.lateHandlers) this.$$isOnlyListed = false;
     if (this.constructor !== Promise) $unsupported("extending Promise");
     if (executor !== INTERNAL) execute(this, executor);
   }

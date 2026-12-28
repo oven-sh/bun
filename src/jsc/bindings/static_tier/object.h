@@ -522,7 +522,7 @@ typedef struct Description {
   u32 inherited;
   // `delegate` is the offset of a prototype made at run time, or 0.
   u32 delegate;
-  // The number of listed members and their keys. 0 if one of them may be an index, or for an error.
+  // The number of listed members and their keys. 0 if one of them may be an index, or for an error. With `loses_members`, all are listed.
   R listed;
   // Unless it is 0, a store under any key but this one meets no attributes and no prototype of the program.
   Key guarded;
@@ -530,7 +530,9 @@ typedef struct Description {
   Key guarded_at_first;
   // Whether it has no elements in its side table, which may then be a tray.
   u32 is_record;
-  u32 padding[2];
+  // Whether a member that has been deleted is no member of that object any more. Its key may come back in the side table.
+  u32 loses_members;
+  u32 padding;
 } Description;
 #define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
 // What a plain object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
@@ -540,7 +542,6 @@ INLINE const Description* DESCRIPTION(P o) {
   if (UNLIKELY(!DESCRIPTIONS[TAG(o)].index)) die("unsupported: a computed member of a host API");
   return &DESCRIPTIONS[TAG(o)];
 }
-#define EACH_MEMBER(m, o) for (const Member* m = (Member*)R_P(DESCRIPTION(o)->members); m->key; m++)
 
 INLINE V member_get(P o, const Member* m) {
   if (m->flags & ACCESSOR) dead_code();
@@ -568,7 +569,19 @@ static void member_set(P o, const Member* m, V value) {
   default: UNTYPED(N, o) = V_N(value);
   }
 }
-INLINE const Member* find_member(P o, Key key) { return DESCRIPTION(o), key_on_heap(key) ? 0 : (Member*)R_P(image_lookup(DESCRIPTION(o)->index, key)); }
+INLINE B has_lost(P o, const Member* m) {
+  if (LIKELY(!DESCRIPTIONS[TAG(o)].loses_members)) return false;
+  P at = o + m->offset;
+  return m->rep == REP_V ? UNTYPED(V, at) == HOLE : m->rep == REP_N ? UNTYPED(N, at) == V_N(HOLE) : UNTYPED(u32, at) == (m->rep == REP_R ? (u32)HOLE : (u32)N_N32(V_N(HOLE)));
+}
+#define EACH_MEMBER(m, o) \
+  for (const Member* m = (Member*)R_P(DESCRIPTION(o)->members); m->key; m++) \
+    if (!has_lost(o, m))
+INLINE const Member* find_member(P o, const Description* d, Key key) {
+  const Member* m = key_on_heap(key) ? 0 : (Member*)R_P(image_lookup(d->index, key));
+  return m && !has_lost(o, m) ? m : 0;
+}
+INLINE const Member* find_member(P o, Key key) { return find_member(o, DESCRIPTION(o), key); }
 INLINE TableRef* table_ref(P o) { return (TableRef*)(o + DESCRIPTION(o)->table); }
 INLINE Table* table_or_tray(P o) { return DESCRIPTION(o)->table ? TABLE(table_ref(o)) : 0; }
 // Of a tray, it only has the keys.
@@ -623,7 +636,13 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
     Entry* e = table_search(t, key);
     return e ? found(o, key, mode, t, e) : not_own(o, key, mode);
   }
-  OUTLINE Result in_member(P o, Key key, u32 mode, const Member* m) { return found(o, key, mode, member_get(o, m)); }
+  INLINE Result no_member(P o, Key key, u32 mode, const Description* d) {
+    Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
+    return t ? in_table(o, key, mode, t) : not_own(o, key, mode);
+  }
+  OUTLINE Result hole(P o, Key key, u32 mode) { return DESCRIPTIONS[TAG(o)].loses_members ? no_member(o, key, mode, &DESCRIPTIONS[TAG(o)]) : anywhere(o, key, mode); }
+  INLINE Result member(P o, Key key, u32 mode, V value) { return UNLIKELY(value == HOLE) ? hole(o, key, mode) : presence ? 1 : value; }
+  OUTLINE Result in_member(P o, Key key, u32 mode, const Member* m) { return member(o, key, mode, member_get(o, m)); }
   OUTLINE Result in_tray(P o, Key key, u32 mode, Table* tray) {
     i64 n = next_listed(keys_of(tray)->entries, keys_of(tray)->length, key);
     V value = n < 0 ? tray_get(tray, key, 0) : ((Tray*)tray)->values[n];
@@ -641,12 +660,11 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
     if (const Member* m = (Member*)R_P(image_lookup(d->index, key))) {
       P at = o + m->offset;
       if (UNLIKELY(m->flags & ACCESSOR)) return anywhere(o, key, mode);
-      if (LIKELY(m->rep == REP_R)) return found(o, key, mode, UNTYPED(R, at));
-      return m->rep == REP_V ? found(o, key, mode, UNTYPED(V, at)) : m->rep == REP_i32 ? found(o, key, mode, i64_V(UNTYPED(i32, at))) : in_member(o, key, mode, m);
+      if (LIKELY(m->rep == REP_R)) return member(o, key, mode, UNTYPED(R, at));
+      return m->rep == REP_V ? member(o, key, mode, UNTYPED(V, at)) : m->rep == REP_i32 ? member(o, key, mode, i64_V(UNTYPED(i32, at))) : in_member(o, key, mode, m);
     }
     if (is_name && UNLIKELY(!is_own_key(R_P(key)))) return by_any(o, key, mode);
-    Table* t = d->table ? TABLE((TableRef*)(o + d->table)) : 0;
-    return t ? in_table(o, key, mode, t) : not_own(o, key, mode);
+    return no_member(o, key, mode, d);
   }
   OUTLINE Result by_any(P o, V name, u32 mode) {
     Key key = key_of(name);
@@ -749,7 +767,7 @@ INLINE Key guarded_key(P o) {
 INLINE u32 store_plainly(P o, Key key, V value, B defines) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
   if (Key guarded = guarded_key(o); !guarded || key == guarded) return store_key(o, key, value, defines);
-  if (R own = key_on_heap(key) ? 0 : image_lookup(d->index, key)) return member_set(o, (Member*)R_P(own), value), 0;
+  if (const Member* own = find_member(o, d, key)) return member_set(o, own, value), 0;
   if (!d->table) dead_code();
   return set_entry(o, (TableRef*)(o + d->table), key, value);
 }
@@ -820,7 +838,10 @@ INLINE B plain_keys(P out, P o) {
   u64 n = UNTYPED(u32, R_P(d->listed));
   array_reserve(out, LEN(out) + n + (t ? t->length : 0) + 4, 4);
   P keys = DATA(out) + 4ul * LEN(out);
-  copy_chunks(keys, R_P(d->listed) + 4, 4 * n);
+  if (UNLIKELY(d->loses_members)) {
+    n = 0;
+    EACH_MEMBER(m, o) UNTYPED(Key, keys + 4 * n++) = m->key;
+  } else copy_chunks(keys, R_P(d->listed) + 4, 4 * n);
   EACH_ENTRY(e, t) note_card(keys + 4 * n), UNTYPED(Key, keys + 4 * n++) = e->key;
   LEN(out) += n;
   return true;
@@ -869,7 +890,9 @@ static i64 reflect_count(P o) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
   if (!d->index || !d->listed || (d->attributes && attributes_ref(o)->table)) return -1;
   Table* t = table_of(o);
-  return UNTYPED(u32, R_P(d->listed)) + (t ? count_listed(t, t->length, [t](u32 n) { return is_text_key(t->entries[n].key); }) : 0);
+  u32 members = d->loses_members ? 0 : UNTYPED(u32, R_P(d->listed));
+  if (UNLIKELY(d->loses_members)) EACH_MEMBER(m, o) members++;
+  return members + (t ? count_listed(t, t->length, [t](u32 n) { return is_text_key(t->entries[n].key); }) : 0);
 }
 // Adds nothing unless that is quick to find.
 OUTLINE void reflect_first_key(P out, P o) {
@@ -877,7 +900,9 @@ OUTLINE void reflect_first_key(P out, P o) {
   if (!d->listed || (d->attributes && attributes_ref(o)->table)) return;
   Table* t = table_of(o);
   Key key = t ? first_listed(t, t->length, [t](u32 n) { return is_text_key(t->entries[n].key) ? t->entries[n].key : Key(0); }) : Key(0);
-  if ((key || !t) && UNTYPED(u32, R_P(d->listed))) key = UNTYPED(Key, R_P(d->listed) + 4);
+  if (UNLIKELY(d->loses_members)) {
+    if (key || !t) EACH_MEMBER(m, o) { key = m->key; break; }
+  } else if ((key || !t) && UNTYPED(u32, R_P(d->listed))) key = UNTYPED(Key, R_P(d->listed) + 4);
   if (key) array_reserve(out, LEN(out) + 1, 4), note_store(DATA(out) + 4ul * LEN(out)), UNTYPED(Key, DATA(out) + 4ul * LEN(out)++) = key;
 }
 OUTLINE void list_keys(P out, P o, u32 mode) {
@@ -887,7 +912,7 @@ OUTLINE void list_keys(P out, P o, u32 mode) {
 }
 static void reflect_keys(P out, P o, u32 mode) {
   const Description* d = &DESCRIPTIONS[TAG(o)];
-  if (mode > INHERITED || !d->guarded || !d->listed || (d->table && UNTYPED(R, o + d->table))) return list_keys(out, o, mode);
+  if (mode > INHERITED || !d->guarded || !d->listed || d->loses_members || (d->table && UNTYPED(R, o + d->table))) return list_keys(out, o, mode);
   // The object has the keys of its class and no others.
   u64 count = UNTYPED(u32, R_P(d->listed)), length = LEN(out);
   if (length + count + 4 > EXTRA(out) >> 2) return list_keys(out, o, mode);

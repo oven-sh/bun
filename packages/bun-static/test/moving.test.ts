@@ -57,6 +57,12 @@ describe.concurrent.skipIf(!hasTier)("the collector", () => {
       );
   });
 
+  test("still moves after full collections have freed the long texts", async () => {
+    using cwd = tempDir("bun-static-moving", {});
+    await build(cwd, "parts.mjs", "--without", "inference");
+    expect(await run(cwd, ["./main"])).toBe("true 1 7\n");
+  });
+
   test.skipIf(isASAN)("survives a full heap", async () => {
     using cwd = tempDir("bun-static-moving", {});
     await build(cwd, "full.mjs", "--sealed", "--without", "inference");

@@ -14,6 +14,18 @@
 // The weight that the last joint collection has left which was full in the engine, and whether the next has to be.
 NO_ROOT u64 weight_after_full;
 NO_ROOT B owes_full;
+// About the bytes that the pairs may be keeping in the engine.
+static i64 size_of_pairs(void) { return BRIDGE.realm->vm().heap.sizeAfterLastCollection() + BRIDGE.weight; }
+// Since the last joint collection that was full in both heaps: the least of that, and of what has been marked in the static heap.
+NO_ROOT i64 least_of_pairs, least_marked;
+// Usually a few megabytes of dead pairs wait. That may be all the memory that a server has left, and the kernel needs it at once if many clients connect.
+// With more left, collecting sooner does not pay, since the engine goes on counting bytes that it has let go of, as those of a response.
+static i64 room_for_pairs(void) {
+  B is_tight = has_little_memory && known_level.left < 32 << 20 && known_level.left > -known_level.reserve;
+  return is_tight && Natives::Memory::hasServed ? known_level.left / 16 : PLENTY;
+}
+
+// Which wrappers are tied. Each collection of the engine goes by this, joint or not. What is not listed here as replaceable stays, and "drop_wrappers" tests the rest.
 
 // Whether it has a field that a new handler would not get again. See Wrapper in engine.js.
 static B has_own_field(JSObject* handler) {
@@ -23,6 +35,53 @@ static B has_own_field(JSObject* handler) {
     if (std::ranges::none_of(CACHES, [&](auto name) { return WTF::equal(s->transitionPropertyName(), name); })) return true;
   }
   return false;
+}
+extern "C" bool Blob__isFreshFile(void* blob);
+// Whether it is just as Bun.file makes it from a path.
+static B is_fresh_file(JSObject* o) {
+  auto* file = dynamicDowncast<Bun::Bindgen::Generated::JSBlob>(o);
+  static_assert(sizeof *file == sizeof(JSC::JSDestructibleObject) + 3 * sizeof(void*), "each field has to be tested");
+  return file && !file->m_stream && !file->m_name && Blob__isFreshFile(file->wrapped());
+}
+// Whether a new one could not take its place, even if it is no weak key.
+static B has_own_state(Wrapper& entry) {
+  JSObject* o = entry.object;
+  if (has_changed(o->structure())) return true;
+  // Each of these has a weak handle.
+  if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
+  if (may_have_weak_handle(o)) return true;
+  // Native code holds some callbacks weakly.
+  if (BRIDGE.keeps_wrappers && (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure())) return true;
+  if (JSObject* handler = handler_of(o)) return has_own_field(handler);
+  // The buffer of a detached one may not be the wrapper of the program's buffer.
+  if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
+  if (o->type() == JSC::JSPromiseType) return false;
+  if (o->type() == JSC::JSDateType) return may_be_ahead(o);
+  if (entry.round == BRIDGE.round) return true;
+  // It is not held, so only Bun's own code has seen it. That has handed back its changes to a pattern, a URL or a query.
+  return o->type() != JSC::ProxyObjectType && !is_fresh_file(o) && !uncheckedDowncast<JSC::JSWeakMap>(PART(Times))->has(o);
+}
+// Visits the entries of at least those that the collection could take, some of them twice.
+template<B is_in_collector> static void each_tied(B is_full, auto visit) {
+  auto& heap = BRIDGE.realm->vm().heap;
+  auto tie = [&](JSC::JSCell* o) {
+    // Most keys are old, and finding their entries takes several misses of the cache.
+    if ((is_in_collector || !is_full) && heap.isMarked(o)) return;
+    // It may be a likeness or a borrower.
+    JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined();
+    Wrapper* entry = id.isNumber() ? BRIDGE.wrappers.find(id.asNumber()) : nullptr;
+    // By the end of the turn, the program has forgotten what it has only shown.
+    if (entry && entry->object && (entry->id > 0 || entry->round == BRIDGE.round)) visit(*entry);
+  };
+  i64 others = 0;
+  BRIDGE.wrappers.each_at_stake(is_full, [&](Wrapper& entry) {
+    if (is_in_collector && heap.isMarked(entry.object)) return;
+    if (has_own_state(entry)) tie(entry.object);
+    else others++;
+  });
+  // If there are too many keys to read for so few wrappers, those all count as keys.
+  i64 most = MAX_WEAK_KEYS + 8 * others;
+  if (others && each_weak_key<is_in_collector>(tie, most) > most) BRIDGE.wrappers.each_at_stake(is_full, [&](Wrapper& entry) { tie(entry.object); });
 }
 
 struct Joint final : JSC::HeapAnalyzer {
@@ -174,7 +233,9 @@ struct Joint final : JSC::HeapAnalyzer {
       RUN_ERRAND([] { return BRIDGE.joint->collect_engine(), programStack; });
     }
     put_back(m, false), mark_storage(m);
-    if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) == OLD_IN_ENGINE) weight_after_full = BRIDGE.weight, owes_full = false;
+    if ((extent & (OLD_IN_ENGINE | WITHOUT_ENGINE)) != OLD_IN_ENGINE) return;
+    weight_after_full = BRIDGE.weight, owes_full = false;
+    if (!m.is_young()) least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
   }
   UNSANITIZED void keep_all(Marker& m) {
     put_back(m, true), mark_heirs(m), is_joint = false;
@@ -183,38 +244,11 @@ struct Joint final : JSC::HeapAnalyzer {
 
   // On the engine's stack
 
-  // Whether a new one could not take its place, even if it is no weak key.
-  static B has_own_state(JSObject* o) {
-    if (has_changed(o->structure())) return true;
-    JSObject* handler = handler_of(o);
-    if (handler && has_own_field(handler)) return true;
-    // Native code holds some callbacks weakly.
-    if (o->structure() == BRIDGE.function_structure || o->structure() == BRIDGE.realm->callableProxyObjectStructure()) return BRIDGE.keeps_wrappers;
-    // The buffer of a detached one may not be the wrapper of the program's buffer.
-    if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(o)) return view->isDetached();
-    if (handler || o->type() == JSC::JSPromiseType) return false;
-    if (auto* buffer = dynamicDowncast<JSC::JSArrayBuffer>(o)) return buffer->impl()->isDetached();
-    return o->type() != JSC::JSDateType || may_be_ahead(o);
-  }
-  std::span<JSObject*> candidates(void) { return BRIDGE.held.all.mutableSubspan(extent & OLD_IN_ENGINE ? 0 : BRIDGE.held.old); }
-  // Sets "is_tied" of their entries.
-  WTF::Vector<Wrapper*> find_tied(void) {
-    WTF::Vector<Wrapper*> tied;
-    // It may be a likeness.
-    auto tie = [&](JSC::JSCell* o) {
-      if (JSValue id = o->isObject() && !is_heir(o) ? static_id(JSC::asObject(o)) : JSC::jsUndefined(); id.isNumber())
-        if (auto* entry = entry_of(id.asNumber()); entry && entry->object && !entry->is_tied) entry->is_tied = true, tied.append(entry);
-    };
-    auto all = candidates();
-    B ties_all = all.size() && each_weak_key(tie) > MAX_WEAK_KEYS;
-    for (u64 n = 0; n < all.size(); n++)
-      if (__builtin_prefetch(all[std::min(n + 8, all.size() - 1)]); ties_all || has_own_state(all[n])) tie(all[n]);
-    return tied;
-  }
   // Its frame has addresses, so it ends before the collection.
   NEVER_INLINE void let_go(void) {
     JSC::DeferGCForAWhile deferred(vm);
-    auto tied = find_tied();
+    WTF::Vector<Wrapper*> tied;
+    each_tied<false>(extent & OLD_IN_ENGINE, [&](Wrapper& entry) { if (!entry.is_tied) entry.is_tied = true, tied.append(&entry); });
     if (HAS_PARTS) views->reserveCapacity(pairs[WRAPPERS].all.size());
     pairs[WRAPPERS].all.removeAllMatching([&](Pair& pair) {
       // Until here, a collection that was under way could have taken the wrapper.
@@ -309,7 +343,7 @@ struct Joint final : JSC::HeapAnalyzer {
     for (Pair pair : pairs[HOSTS].all) hosts.slots[pair.id].object = pair.theirs, hosts.occupied[pair.id / Hosts::RUN] = true;
     for (Pair pair : pairs[HOSTS].all.subspan(0, pairs[HOSTS].open)) hosts.clear(pair.id);
     auto& held = BRIDGE.held.all;
-    held.shrink(held.size() - std::ranges::remove_if(candidates(), [&](JSObject* o) { return !vm.heap.isMarked(o); }).size());
+    held.shrink(held.size() - std::ranges::remove_if(held.mutableSubspan(extent & OLD_IN_ENGINE ? 0 : BRIDGE.held.old), [&](JSObject* o) { return !vm.heap.isMarked(o); }).size());
     for (u64 key : unanchored) if (auto* entry = entry_of(key - 1)) hold_wrapper(*entry);
   }
 
@@ -374,10 +408,22 @@ template<typename Visitor> void Held::mark(Visitor& visitor) {
   JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
   for (JSObject* o : all.subspan(from, to - from)) visitor.appendUnbarriered(o);
 }
+// Only a joint collection can tell whether their objects are alive. To any other they are roots, unless all are held anyway.
+// So they are to one that is full unasked, which has not looked at the old ones.
+template<typename Visitor> void Held::mark_tied(Visitor& visitor) {
+  B is_full = heap->collectionScope() == JSC::CollectionScope::Full;
+  if (!std::same_as<Visitor, JSC::SlotVisitor> || !BRIDGE.wrappers.size()) return;
+  if (BRIDGE.joint && BRIDGE.joint->is_marking ? !is_full || BRIDGE.joint->extent & OLD_IN_ENGINE : BRIDGE.may_tie || BRIDGE.keeps_wrappers) return;
+  JSC::SetRootMarkReasonScope reason(visitor, JSC::RootMarkReason::StrongHandles);
+  each_tied<true>(is_full, [&](Wrapper& entry) { visitor.appendUnbarriered(entry.object); });
+}
 void Held::connect(JSC::VM& vm) {
   (heap = &vm.heap)->addObserver(this);
   heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stw"_s, "Static tier's wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark(visitor); })),
     JSC::ConstraintVolatility::GreyedByExecution, JSC::ConstraintConcurrency::Sequential));
+  // This one comes last, when few wrappers are left unmarked.
+  heap->addMarkingConstraint(makeUnique<JSC::SimpleMarkingConstraint>("Stt"_s, "Static tier's tied wrappers"_s, MAKE_MARKING_CONSTRAINT_EXECUTOR_PAIR(([this](auto& visitor) { mark_tied(visitor); })),
+    JSC::ConstraintVolatility::SeldomGreyed, JSC::ConstraintConcurrency::Sequential));
 }
 void Held::didGarbageCollect(JSC::CollectionScope scope) {
   B is_full = scope == JSC::CollectionScope::Full;
@@ -438,10 +484,14 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
   i64 young_cost = is_tested ? collections % 3 * 1000 : i64_max((64 << 10) + engine_cost, i64_min(allowance / 4, 1 << 20)), full_cost = is_tested ? collections % 5 * 1000 : joint.vm.heap.objectSpace().capacity();
   // Only what has survived before can be old in the engine because of an earlier joint collection.
   // So a few new buffers, which a young one frees too, do not pay for a full one.
-  if (!joint.is_asked_for && !m.is_young() && marked_bytes + marked_bulk > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
+  // Those that are asked for come often, so there only what has been added since the last full one pays.
+  i64 survived = marked_bytes + marked_bulk;
+  least_marked = i64_min(least_marked, survived), survived -= joint.is_asked_for * least_marked;
+  if (!joint.extent && !m.is_young() && survived > full_cost && joint.leads_to(m, full_cost + i64_min(large_since_joint, 8 << 20) - BRIDGE.heirs.bytes)) joint.extent = OLD_IN_ENGINE;
   if (joint.go_on = &go_on, joint.waiting = &waiting; joint.is_asked_for || joint.extent || joint.leads_to(m, young_cost)) {
     if (!joint.is_asked_for && is_full_due(joint.vm.heap)) joint.extent = OLD_IN_ENGINE;
     f64 start = thread_time();
+    i64 large = large_since_joint;
     // Later, it could mark a handle whose object has gone.
     sift(), joint.answer(m);
     if (!joint.extent) times[1] = std::exchange(times[0], 1e6 * (thread_time() - start));
@@ -449,8 +499,12 @@ OUTLINE void end_joint(Marker& m, const List<Waiting>& waiting, const WTF::Scope
     held.soon = are_heavy && held.all.size() <= halfway ? joint.vm.heap.allocationBudgetThisCycle() * 3 / 4 : 0;
     // Only the time for what lasts is saved by collecting less often. That for the garbage grows with the allowance, except that large cells take none.
     i64 most = (full_work + joint.vm.heap.sizeAfterLastFullCollection()) / 2 + std::exchange(large_since_joint, 0);
-    joint_allowance = (1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most);
+    joint_allowance = i64_min((1 << 20) + i64_min(8 * i64_min(times[0], times[1]), most), 2 * room_for_pairs());
     if (STRESSING) Joint::verify();
+    // If a large cell survives each, many are full, and the time of the young ones says little. This has a bit for each of the last eight.
+    NO_ROOT u8 fulls;
+    fulls = 2 * fulls + (joint.extent && !joint.is_asked_for);
+    if (!has_little_memory) joint_allowance += std::clamp<i64>((std::popcount(fulls) - 1) * (1 << 20), 0, 2 * large);
   } else joint.keep_all(m);
   go_on(false), delete std::exchange(BRIDGE.joint, nullptr);
 }
@@ -539,6 +593,12 @@ OUTLINE B provokes_joint(void) {
   // At ever fewer messages.
   return ((STRESSING && stress.seed) || program.inspects) && !(WTF::intHash((uint64_t)(BRIDGE.turns + (collections << 32))) % (16 + BRIDGE.turns / 256));
 }
+// If the pairs outgrow "room_for_pairs", both heaps are collected fully, unless that would be a long pause. It gets a sixth of the time at most.
+NO_ROOT MonotonicTime whole_paid_at;
+OUTLINE B lacks_room_for_pairs(void) {
+  i64 size = size_of_pairs(), growth = size - (least_of_pairs = i64_min(least_of_pairs, size)), work = least_of_pairs + full_work;
+  return growth > i64_max(room_for_pairs(), (512 << 10) + work / 4) && work < 16 << 20 && MonotonicTime::now() > whole_paid_at;
+}
 // Takes whether a heap has grown by more than the weight explains. Returns the weight at which to do this again.
 RARE u64 pace_joint(B has_grown) {
   constexpr i64 ALLOWANCE = 4 << 20;
@@ -563,6 +623,7 @@ RARE u64 pace_joint(B has_grown) {
   B is_whole = has_grown || (is_full && takes_whole);
   collect_jointly(is_full * OLD_IN_ENGINE | is_whole * OLD_IN_PROGRAM | has_grown * SWEEPING, has_grown * (ON_REQUEST | AMID_WORK));
   lasting_weight = BRIDGE.weight, is_sweep_next = is_full && !has_grown, BRIDGE.releases_left = has_grown ? INT64_MAX : 8192;
+  if (has_grown) whole_paid_at = MonotonicTime::now() + 5_ms * (thread_time() - start);
   i64 after = size();
   if (is_whole) after_whole = after, wholes_left--;
   else if (is_full && 4 * (before - after) < before - after_full) wholes_left = 8;

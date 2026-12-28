@@ -1570,6 +1570,7 @@ template<typename Visit> INLINE void each_cell(u64 n, Visit visit) {
 template<typename Visit> static void each_object(u64 from, Visit visit) {
   for (u64 n = from / PAGE; (n = past_gap(n)) < page_top; n++) if (page_state[n] == USED && has_objects(state.pages[n])) each_cell(n, visit);
 }
+static void verify_targets(Marker&);
 // Nothing that is marked may point at what is not.
 static void verify_marks(Marker m) {
   auto verify = [&](P p) { if (!m.is_unfinished(P_R(p))) stress.holder = p, *m.top++ = word_for(P_R(p)), m.drain(), settle_weakly(m); };
@@ -1577,6 +1578,7 @@ static void verify_marks(Marker m) {
   each_object(HEAP, [&](P p, B) { if (!m.is_dead(P_V(p))) verify(p); });
   for (u32* o = (u32*)R_P(program.objects); *o; o++) verify(R_P(*o));
   for (auto& tables : weak_tables_made) for (Address t : std::span(tables.items, tables.length)) m.set(t);
+  verify_targets(m);
   stress.holder = 0, m.settle_shapes(unique_bodies[0], 0), m.settle_shapes(unique_bodies[1], 0);
   stress.credit -= 2000 + m.work / 4 + 64 * state.used_pages;
 }

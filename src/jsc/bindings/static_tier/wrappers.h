@@ -51,11 +51,15 @@ struct Wrappers {
     all.removeLast();
     if (UNLIKELY(heads.size() > 8 * size() + (1 << 15))) all.shrinkCapacity(2 * size()), rehash();
   }
-  // As a collection of the engine ends. An object that has survived one is old.
+  // Those whose object a collection of the engine may take. One that has survived a collection is old.
+  void each_at_stake(B is_full, auto visit) {
+    if (!is_full) for (i32 id : young.subspan(tried)) if (Wrapper* entry = find(id); entry && entry->object) visit(*entry);
+    for (u64 n = 0; is_full && n < size(); n++)
+      if (__builtin_prefetch(all[std::min(n + 8, size() - 1)].object); all[n].object) visit(all[n]);
+  }
+  // As a collection of the engine ends.
   void forget_unmarked(JSC::Heap& heap, B is_full) {
-    auto check = [&](Wrapper& entry) { if (entry.object && !heap.isMarked(entry.object)) entry.object = nullptr; };
-    if (is_full) std::ranges::for_each(all, check);
-    else for (i32 id : young.subspan(tried)) if (Wrapper* entry = find(id)) check(*entry);
+    each_at_stake(is_full, [&](Wrapper& entry) { if (!heap.isMarked(entry.object)) entry.object = nullptr; });
     tried = young.size();
   }
 };

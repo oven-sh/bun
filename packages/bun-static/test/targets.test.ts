@@ -70,6 +70,23 @@ const PROMISES = {
     let count = 0;
     while (last?.deref()) ((last = last.deref().next), count++);
     return count;`,
+  "new WeakRefs that only the engine has keep their targets for the turn": `const wrap = inEngine();
+    (Bun.gc(true), await turn());
+    const wrapped = Array.from({ length: 100 }, (_, n) => wrap([new WeakRef({ n }), make(n)]));
+    for (let n = 0; n < 3000; n++) wrap(make(n));
+    return wrapped.filter(({ inner }, n) => inner[0].deref()?.n === n).length;`,
+  "new WeakRefs that only symbols lead to keep their targets for the turn": `const bySymbol = new WeakMap();
+    (Bun.gc(true), await turn());
+    const symbols = Array.from({ length: 100 }, () => Symbol());
+    symbols.forEach((symbol, n) => bySymbol.set(symbol, new WeakRef({ n })));
+    for (let n = 0; n < 3e5; n++) bySymbol.set(Symbol(), [n]);
+    return symbols.filter((symbol, n) => bySymbol.get(symbol).deref()?.n === n).length;`,
+  "symbols stay while the entries of other symbols have them": `const bySymbol = new WeakMap();
+    const symbols = Array.from({ length: 100 }, () => Symbol());
+    const made = symbols.map(symbol => new WeakRef(bySymbol.set(symbol, [Symbol()]).get(symbol)[0]));
+    (Bun.gc(true), await turn());
+    for (let n = 0; n < 3e5; n++) last = new WeakRef(Symbol());
+    return symbols.filter((symbol, n) => made[n].deref() === bySymbol.get(symbol)[0]).length;`,
   "targets stay while the engine goes on with the jobs behind a tick": `const wrap = inEngine();
     let count = (Bun.gc(true), 0);
     for (let n = 0; n < 4; n++) {
@@ -181,6 +198,37 @@ describe.concurrent.skipIf(!hasTier).each(["--without=parts", "--without=inferen
       });`);
     expect(await program.$`./main`.text()).toBe(await program.$`${bunExe()} main.mjs`.text());
   }, 600_000);
+
+  test.skipIf(isASAN || flag !== "--without=inference")(
+    "a WeakRef or a registration takes little memory",
+    async () => {
+      using program = await build(`import { readFileSync } from "node:fs";
+        const registry = new FinalizationRegistry(() => {}), targets = Array.from({ length: 1e6 }, (_, n) => ({ n }));
+        const made = targets.map([o => o, o => new WeakRef(o), o => registry.register(o, o.n)][process.argv[2]]);
+        (Bun.gc(true), await new Promise(done => setImmediate(done)), Bun.gc(true));
+        const bytes = 1024 * parseInt(readFileSync("/proc/self/status", "utf8").split("RssAnon:")[1]);
+        console.log(bytes / Math.min(targets.length, made.length) + registry.unregister(made));`);
+      const [none, refs, registered] = await Promise.all([0, 1, 2].map(n => program.$`./main ${n}`.json()));
+      expect(refs - none).toBeLessThan(60);
+      expect(registered - none).toBeLessThan(45);
+    },
+    600_000,
+  );
+
+  test.skipIf(isASAN || flag !== "--without=inference")(
+    "a WeakRef of a symbol takes no more",
+    async () => {
+      using program = await build(`import { readFileSync } from "node:fs";
+        const targets = Array.from({ length: 5e5 }, () => Symbol());
+        const made = targets.map([o => o, o => new WeakRef(o)][process.argv[2]]);
+        (Bun.gc(true), await new Promise(done => setImmediate(done)), Bun.gc(true));
+        const bytes = 1024 * parseInt(readFileSync("/proc/self/status", "utf8").split("RssAnon:")[1]);
+        console.log(bytes / Math.min(targets.length, made.length));`);
+      const [none, refs] = await Promise.all([0, 1].map(n => program.$`./main ${n}`.json()));
+      expect(refs - none).toBeLessThan(90);
+    },
+    600_000,
+  );
 
   test("the class may have another name", async () => {
     using program = await build(`import { readFileSync } from "node:fs";

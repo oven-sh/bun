@@ -1079,15 +1079,19 @@ export class Emitter {
       ]),
     );
   }
-  #loadField(object: Value, f: Field): Value {
+  #loadField(object: Value, f: Field, followsHole = true): Value {
     const type = this.plan.fieldType(f);
     const rep = this.plan.fieldRep(f);
-    if (f.external)
-      return this.typed(
-        tableGet(load(this.#table(object, f.cls)), ...this.#keyAndHint(f), this.#expectsMember),
-        type,
-        "V",
-      );
+    const inTable = () =>
+      this.typed(tableGet(load(this.#table(object, f.cls)), ...this.#keyAndHint(f), this.#expectsMember), type, "V");
+    if (f.external) return inTable();
+    if (f.removable && followsHole) {
+      const v = this.typed(load(this.fieldPlace(object, f)), type, rep);
+      return {
+        ...v,
+        code: once(v.code, code => choose(likely(this.#isPresent({ ...v, code })), code, inTable().code)),
+      };
+    }
     if (isNever(f.type)) return HOLE;
     if (!STRUCTS.has(object.rep)) return this.typed(load(this.fieldPlace(object, f)), type, rep);
     const first = STRUCTS.get(object.rep)!.findIndex(word => word.offset >= f.offset);
@@ -1105,13 +1109,16 @@ export class Emitter {
     return [drop !== NOTHING && set(old, read()), write, drop];
   }
   #storeField(object: Value, f: Field, v: Value, fresh = false): Code {
-    if (f.external)
-      return native("table_put", addressOf(this.#table(object, f.cls)), ...this.#keyAndHint(f), as(v, "V"));
+    const inTable = () =>
+      native("table_put", addressOf(this.#table(object, f.cls)), ...this.#keyAndHint(f), as(v, "V"));
+    if (f.external) return inTable();
     if (this.plan.fieldRep(f) === "none") return;
     const at = this.fieldPlace(object, f);
     // A collection sets the cards of what the stack points at, as it does at an object that is being constructed.
     const isNew = !!this.instr.init && !this.plan.arena.has(f.cls);
-    return this.#replace(at, fresh ? T.NEVER : this.plan.fieldType(f), this.put(at, v, isNew));
+    const inPlace = this.#replace(at, fresh ? T.NEVER : this.plan.fieldType(f), this.put(at, v, isNew));
+    if (!f.removable || fresh) return inPlace;
+    return when(likely(this.#isPresent(this.typed(load(at), this.plan.fieldType(f), at.rep))), inPlace, inTable());
   }
   /** Copies one field after the other if `source` is of the class `from`, and nothing can hide or refuse a property. */
   #copyFields(target: Value, to: Class, source: Value, from: Class, otherwise: Node): Node {
@@ -1131,8 +1138,8 @@ export class Emitter {
     const fields = this.plan.inlineFields(from).filter(f => !isHidden(f.key));
     const isFree = ({ key }: Field) =>
       this.instr.x || (to.proto === snapshot.realm.Object.prototype ? key !== "__proto__" : !to.proto);
-    if (fields.length > 32 || fields.some(f => isNever(f.type) || !from.ordered?.includes(f.key) || !isFree(f)))
-      return otherwise;
+    const isFixed = (f: Field) => !isNever(f.type) && !f.removable && from.ordered?.includes(f.key);
+    if (fields.length > 32 || !fields.every(f => isFixed(f) && isFree(f))) return otherwise;
     const o = pointerTo(from, as(source, "P"));
     const tables = [this.#table(o, from), this.#attributes(o, from), this.#attributes(target, to)].filter(
       at => at.offset,
@@ -1330,7 +1337,10 @@ export class Emitter {
       plan
         .inlineFields(c)
         .filter(f => !filled.includes(f.key))
-        .map(f => store(this.fieldPlace(o, f), c.has(f.key) ? zero(plan.fieldRep(f)) : as(HOLE, plan.fieldRep(f)))),
+        .map(f => {
+          const at = this.fieldPlace(o, f);
+          return store(at, c.has(f.key) || f.removable ? zero(plan.fieldRep(f)) : as(HOLE, plan.fieldRep(f)));
+        }),
       body(o),
     ];
   }
@@ -2433,7 +2443,8 @@ export class Emitter {
     const [c] = o.type.cls;
     const element = c.indexed ? each(this.#loadElement(o, c)) : NOTHING;
     return [
-      this.plan.inlineFields(c).map(f => each(this.#loadField(o, f))),
+      // What is in the side table is left to the collector.
+      this.plan.inlineFields(c).map(f => each(this.#loadField(o, f, false))),
       element !== NOTHING &&
         when(this.#holdsUnique(c), [set(INDEX, 0), loop(inBounds(o), element, set(INDEX, add(INDEX, 1)))]),
     ];
@@ -2536,6 +2547,7 @@ export class Emitter {
       attributes ? 0 : guarded,
       guarded,
       +!c.indexed,
+      +fields.some(f => f.removable),
     ];
   }
 

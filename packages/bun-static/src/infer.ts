@@ -59,6 +59,8 @@ export class Field extends Slot {
   offset = 0;
   /** Lives in the object's side table instead of at an offset. */
   external = false;
+  /** Is at an offset until it is deleted. That leaves a hole for good, and from then on it is as if external. */
+  removable = false;
   constructor(
     public cls: Class,
     public key: Key,
@@ -103,6 +105,8 @@ export class Class {
   reflected = false;
   enumerated = false;
   deletesComputed = false;
+  /** That is not only because the engine may do anything to what it has been shown. */
+  expectsDeletion = false;
   /** It may get a property in front of an accessor that it inherits, under a computed key. */
   hidesAccessors = false;
   frozen = false;
@@ -1567,6 +1571,7 @@ export class Inference {
       if (arm.how === "computed") {
         this.#reflect(c, keys, false);
         this.#learn(c, "deletesComputed", true);
+        c.expectsDeletion ||= !hasDirective(i.instance.fn, "use exposure");
       } else if (arm.how === "element") {
         if (c.kind !== "array") return this.#refuse(arm, "deleteFromPrimitive");
         if (mayThin(i, c)) (this.#learn(c, "strays", true), this.#learn(c, "sparse", true));

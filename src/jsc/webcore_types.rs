@@ -494,6 +494,45 @@ unsafe extern "C" fn Blob__ref(this: ManuallyDrop<RefPtr<RefCountedBlob>>) {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn Blob__deref(_: RefPtr<RefCountedBlob>) {}
 
+/// Whether another `Bun.file(path)` could take its place. For `static_tier/joint.h`, while the thread that owns it is stopped.
+/// Neither this nor `Store::is_fresh_file` may skip fields with `..`: a new one has to be compared too.
+#[unsafe(no_mangle)]
+extern "C" fn Blob__isFreshFile(this: &RefCountedBlob) -> bool {
+    let RefCountedBlob { blob, ref_count } = this;
+    let Blob {
+        reported_estimated_size: _,
+        size,
+        offset,
+        asked_size,
+        store,
+        content_type,
+        content_type_was_set,
+        charset,
+        interface,
+        body_facts,
+        is_file_slice,
+        ends_like_stream,
+        last_modified,
+        name,
+    } = blob;
+    ref_count.get() == 1
+        && store
+            .get()
+            .as_ref()
+            .is_some_and(|store| store.is_fresh_file(content_type.get()))
+        && size.get() == MAX_SIZE
+        && offset.get() == 0
+        && asked_size.get() == MAX_SIZE
+        && !content_type_was_set.get()
+        && charset.get() == AsciiStatus::Unknown
+        && interface.get() == BlobInterface::Blob
+        && body_facts.get().is_empty()
+        && !is_file_slice.get()
+        && !ends_like_stream.get()
+        && last_modified.get() == 0.0
+        && name.get().is_dead()
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Store
 // ──────────────────────────────────────────────────────────────────────────
@@ -911,6 +950,39 @@ pub mod store {
         #[inline]
         fn has_one_ref(&self) -> bool {
             self.ref_count.has_one_ref()
+        }
+
+        /// Whether it has one owner, and is of a path that has this type and of which nothing has been seen.
+        pub(super) fn is_fresh_file(&self, content_type: &BlobContentType) -> bool {
+            let Store {
+                data:
+                    Data::File(File {
+                        pathlike: PathOrFileDescriptor::Path(_),
+                        mime_type,
+                        is_atty,
+                        mode,
+                        has_stat,
+                        max_size,
+                        last_modified,
+                        mode_seen_by_clone,
+                    }),
+                mime_type: _,
+                ref_count,
+                is_all_ascii,
+            } = self
+            else {
+                return false;
+            };
+            // From here on, no other thread can change it.
+            ref_count.has_one_ref()
+                && matches!(content_type, BlobContentType::Static(name) if **name == *mime_type.value)
+                && !is_atty.load(Relaxed)
+                && mode.load(Relaxed) == 0
+                && !has_stat.load(Relaxed)
+                && max_size.load(Relaxed) == MAX_SIZE
+                && last_modified.load(Relaxed) == crate::INIT_TIMESTAMP
+                && mode_seen_by_clone.load(Relaxed) == Mode::MAX
+                && is_all_ascii.get().is_none()
         }
 
         /// As `Arc::get_mut`.

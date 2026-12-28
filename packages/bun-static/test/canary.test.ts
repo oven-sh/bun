@@ -23,7 +23,7 @@ describe.concurrent.skipIf(!canRun)("the stack protector's canary", () => {
       async function leaks(canary: bigint) {
         // In any one run, another number may look like the address.
         for (let tries = 0; tries < 3; tries++) {
-          const [first, peak] = await run("env", "LD_PRELOAD=./canary.so", `CANARY=${canary}`, "./main", "10000000");
+          const [, first, peak] = await run("env", "LD_PRELOAD=./canary.so", `CANARY=${canary}`, "./main", "10000000");
           expect(first).toBe("9999000");
           if (+peak < 100) return false;
         }

@@ -260,8 +260,7 @@ function bridge(roots, units, open) {
       SPECIAL.add((runScript ??= (Script ??= module.Script).prototype.runInThisContext));
     if (open && /^(node:)?vm$/.test(name)) SourceTextModule ??= module.SourceTextModule;
     if (open && /^(node:)?worker_threads$/.test(name))
-      for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addWeakUser(f);
-    if (open && /^(node:)?util$/.test(name)) addWeakUser(module.aborted, 1);
+      for (const f of [module.markAsUntransferable, (markAsUncloneable ??= module.markAsUncloneable)]) addMarker(f);
     if (/^(node:)?(util|v8)$/.test(name)) findReaders(name.replace("node:", ""), module);
     if (/^(node:)?assert(\/|$)/.test(name)) addInspector(module.partialDeepStrictEqual);
     // Nothing tells "observe" of a module that this file loads by its name. These two connect, and need the program's changes.
@@ -342,6 +341,22 @@ function bridge(roots, units, open) {
   const firstPrototypes = new Map();
   /** By a locked method of such a prototype, an object with what static code reads in its place. */
   const replacements = new WeakMap();
+  function replaceForStatic(method, key, given) {
+    const members = replacements.getOrInsert(method, { __proto__: null });
+    if (!(key in members)) members[key] = method;
+    Reflect.defineProperty(members, key, given ?? { value: undefined });
+    return members;
+  }
+  /** For plain.h. The first is null while the program has replaced it. */
+  const DATE_METHODS = ["toJSON", "toISOString", "valueOf", Symbol.toPrimitive].map(key => Date.prototype[key]);
+  const [dateToJSON] = DATE_METHODS;
+  /** The library has no use for the original of this method, so it is replaced in a built-in too. */
+  function replaceToJSON(method, given) {
+    if (typeof method !== "function") return;
+    const isBack = ownValue(replaceForStatic(method, "toJSON", given), "toJSON") === method;
+    if (isBack) replacements.delete(method);
+    if (method === dateToJSON) DATE_METHODS[0] = isBack ? method : null;
+  }
   const firstPrototypeOf = o =>
     firstPrototypes.getOrInsertComputed(o, () =>
       Object.create(Object.getPrototypeOf(o), Object.getOwnPropertyDescriptors(o)),
@@ -994,6 +1009,27 @@ function bridge(roots, units, open) {
     const data = !whole ? collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
     return ((lastTurn = binding.turns()), data || o);
   }
+  /**
+   * What "wholeOf" has found for the search for buffers. It holds until static code runs.
+   * If there is a buffer, the serializer gets another root and does not ask, so this must not keep any data then.
+   */
+  let searched;
+  /** See BunStaticTierLikeness.h. */
+  function wholeOf(o, isForSearch) {
+    if (o === environment) return o;
+    const found = searched?.id === handlerOf(o).id && searched.turn === binding.turns() ? searched : copyToSerialize(o);
+    searched = isForSearch && !found.hasViews ? found : undefined;
+    return !found.copy ? o : isForSearch && !found.hasViews ? undefined : found.copy;
+  }
+  function copyToSerialize(root) {
+    if (binding.turns() !== lastTurn) epoch++;
+    const hasPlans = open?.postsMessages;
+    // Only a plan leaves out what has been marked.
+    const mayBePlain = hasPlans || !markAsUncloneable;
+    const whole = mayBePlain ? copyAtOnce(root, hasPlans ? Copy.SERIALIZED : Copy.SMALL_TREE) : undefined;
+    lastTurn = binding.turns();
+    return { id: handlerOf(root).id, turn: lastTurn, copy: whole?.[0], hasViews: hasPlans && whole?.[1] };
+  }
   function collectionOfData(o) {
     const kind = typeof o === "object" && (handlerOf(o).shell?.kind ?? request(Op.KIND, o));
     const C = kind === "Map" ? Map : kind === "Set" && Set;
@@ -1286,16 +1322,8 @@ function bridge(roots, units, open) {
   }
   const { __lookupGetter__ } = Object.prototype;
   const isInert = o => !isProxy(o) && !isStatic(o);
-  const dataAt = (o, key) => (__lookupGetter__.call(o, key) ? undefined : o[key]);
-  const isLeaf = x => x === null || typeof x === "string" || typeof x === "number" || typeof x === "boolean";
   const listedNames = Object.keys;
-  /** Not with a date or a BigInt, whose toJSON only the program knows. */
-  function isFlat(o) {
-    if (typeof o !== "object" || !o) return isLeaf(o);
-    if (!isInert(o) || Object.getPrototypeOf(o) !== Object.prototype || "toJSON" in o) return false;
-    for (const key in o) if (!isLeaf(dataAt(o, key))) return false;
-    return true;
-  }
+  const { isRawJSON } = JSON;
   const addInspector = f => typeof f === "function" && (INSPECTORS.add(f), SPECIAL.add(f));
   [console.table, tableOf, Bun.deepMatch, ...TESTS, ...firstMovers].forEach(addInspector);
   if (open) SPECIAL.add(Function.prototype.bind);
@@ -2135,19 +2163,11 @@ function bridge(roots, units, open) {
       binding.followGlobal(key, false);
   }
 
-  /** Functions that hold an argument weakly. Its static object then keeps its wrapper, in a cycle that `relieve` can free. */
-  const WEAK_USERS = new Map();
-  const addWeakUser = (f, position = 0) => (WEAK_USERS.set(f, position), SPECIAL.add(f));
+  /** Functions that mark their argument. Static code then leaves it to the engine to clone that. */
+  const MARKERS = new Set();
+  const addMarker = f => (MARKERS.add(f), SPECIAL.add(f));
   const anchor = o => isStatic(o) && request(Op.ANCHOR, o, [o]);
-  if (open) for (const f of [WeakMap.prototype.set, WeakSet.prototype.add]) addWeakUser(f);
-  // An entry must not go when its key's wrapper is collected.
-  const pinned = new Set();
-  const pin = o => (isStatic(o) && !binding.anchorWrapper(o) && pinned.add(o), o);
-  // prettier-ignore
-  const adapters = new Map([
-    [WeakMap, class WeakMap extends globalThis.WeakMap { set(key, value) { return super.set(pin(key), value); } }],
-    [WeakSet, class WeakSet extends globalThis.WeakSet { add(key) { return super.add(pin(key)); } }],
-  ]);
+  const adapters = new Map();
   const adapted = new WeakMap();
   /** A version of a built-in that the engine can call with wrappers. */
   function adapt(f) {
@@ -2176,7 +2196,7 @@ function bridge(roots, units, open) {
     if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
     if (f === runScript && scriptTexts.has(self)) (expectChanges(scriptTexts.get(self)), scriptTexts.delete(self));
-    if (WEAK_USERS.has(f)) anchor(args[WEAK_USERS.get(f)]);
+    if (MARKERS.has(f)) anchor(args[0]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
       if (isWrapper(args[0])) f(shellOf(args[0]).copy);
@@ -2185,6 +2205,7 @@ function bridge(roots, units, open) {
     if (f === fetch) args = args.map(withBody);
     if (READERS.has(f)) args = READERS.get(f)(args);
     if (f === jsonResponse && typeof args[0] === "object" && isWrapper(args[0])) return respondWithJSON(...args);
+    if (f === jsonResponse && !DATE_METHODS[0] && types.isDate(args[0])) return respondWithJSON(...args);
     if (self === performance && f === performance.now) return request(Op.NOW);
     if (f === Object.freeze && isWrapper(args[0])) return (request(Op.FREEZE, args[0], 6), args[0]);
     if (f === Function.prototype.call && INSPECTORS.has(self)) return call(self, ...args);
@@ -2535,6 +2556,24 @@ function bridge(roots, units, open) {
       if (F === Response && typeof args[0] === "object" && !undecorated.size) binding.releaseBytes(args[0]);
       return made;
     },
+    /** See host.js. The copies have no prototypes, so no code can come by them. */
+    newFromCopies(F, ...items) {
+      // That would make a list of any headers. No option is taken from there.
+      if (Symbol.iterator in Object.prototype) return;
+      let at = 0;
+      function next() {
+        const size = items[at++];
+        if (size === undefined) return items[at++];
+        const copy = size < 0 ? Object.setPrototypeOf([], null) : { __proto__: null };
+        for (let n = 0; n < ~size; n++) copy[n] = items[at++];
+        for (let n = 0; n < size; n++) copy[items[at++]] = next();
+        return copy;
+      }
+      const first = next();
+      return at < items.length ? OPERATIONS.new(F, first, next()) : OPERATIONS.new(F, first);
+    },
+    /** The operands have got their wrappers. */
+    wrap() {},
     /** As "construct". It follows a plan for the copy of `data`. */
     startWorker(target, F, file, options, data, ...leaves) {
       const copies = binding.followPlan(leaves);
@@ -2559,6 +2598,9 @@ function bridge(roots, units, open) {
     delete: (o, key) => delete o[key],
     instanceof: (o, C) => o instanceof C,
     isAnyArrayBuffer,
+    textOfData: (o, ancestor, gap, indent) => binding.textOfData(o, ancestor, gap, indent) ?? OPERATIONS.rawText(o),
+    textOfElements: binding.textOfData,
+    rawText: o => isRawJSON(o) && o.rawJSON,
     unbox: o => (isBoxedPrimitive(o) && !isSymbolObject(o) ? o.valueOf() : o),
     error: (name, message, frames) =>
       withFrames(
@@ -2576,7 +2618,6 @@ function bridge(roots, units, open) {
       const promise = rejections.get(x) ?? x;
       if (isPromise(promise)) (rejections.delete(x), binding.handle(promise, () => {}));
     },
-    reportHandler: ({ promise }) => binding.reportHandler(promise),
     originOf: binding.originOf,
     callThen: binding.callThen,
     /** A plain promise for one of another realm or class. */
@@ -2591,6 +2632,7 @@ function bridge(roots, units, open) {
       return keys;
     },
     take: (...pair) => void taken.push(pair),
+    takePlanned: (...leaves) => void taken.push([binding.followPlan(leaves, true)[0], leaves.some(ArrayBuffer.isView)]),
     detach: buffer => (isDetached(buffer) || transfer.call(buffer, 0), isDetached(buffer)),
     wasmMemory: address => binding.wasmMemory(address),
     enterWith: (storage, store) => storage.enterWith(store),
@@ -2618,6 +2660,9 @@ function bridge(roots, units, open) {
       if (owner) takenReactions.set(promise, owner);
       binding.settle(promise, fulfilled, value);
     },
+    /** As "settle", for the follower of Op.RESULT. It has no id. */
+    settleInTurn: (promise, fulfilled, value, early) =>
+      binding.settleInTurn(promise, fulfilled, value, -1, early + earlyJobs, runJob),
     run(unit, id, callee, self, ...args) {
       let f = instances.get(id);
       if (!f) {
@@ -3226,17 +3271,6 @@ function bridge(roots, units, open) {
       /** Static options would need a wrapper, and a request for each of them. */
       newResponse: (body, statusText, headers, method) =>
         OPERATIONS.new(Response, body, { __proto__: null, statusText, headers, method }),
-      /** Undefined unless all items are flat, like the rows of a query. So nothing of the program runs. */
-      textOfRows(list, from = 0, to) {
-        if (!isInert(list) || "toJSON" in list || to > list.length) return;
-        // To ask for the getter of each would make a string of its index.
-        const isPlain = binding.hasPlainElements(list);
-        for (let n = from; n < (to ?? list.length); n++) if (!isFlat(isPlain ? list[n] : dataAt(list, n))) return;
-        if (!to) return stringify(list);
-        const portion = [];
-        for (let n = from; n < to; n++) portion.push(list[n]);
-        return stringify(portion).slice(1, -1);
-      },
       bytesInMemory: blob => Bun.peek(new Blob([blob]).bytes()),
       giveNative: (file, name, list) => binding.native(file + ":" + name)([...list]),
       /** A call of the wrapper itself is slower, and has a frame that would show in the stacks of errors. */
@@ -3340,10 +3374,7 @@ function bridge(roots, units, open) {
       changeInterface(o, key, given, isOfLibrary) {
         const method = ownValue(firstPrototypeOf(o), key);
         OPERATIONS.changeMember(o, key, given, undefined, isOfLibrary);
-        if (typeof method !== "function" || ownValue(o, key) !== method) return;
-        const members = replacements.getOrInsert(method, { __proto__: null });
-        if (!(key in members)) members[key] = method;
-        Reflect.defineProperty(members, key, given ?? { value: undefined });
+        if (typeof method === "function" && ownValue(o, key) === method) replaceForStatic(method, key, given);
       },
       /** Returns whether it has saved the "change", which is much slower. */
       changeAgain(o, key, value) {
@@ -3426,6 +3457,8 @@ function bridge(roots, units, open) {
         } catch {
           // AOT has locked it, so only static code sees the change.
         }
+        // To put back the original succeeds even then.
+        if (key === "toJSON" && (!isMade || replacements.has(ownValue(o, key)))) replaceToJSON(ownValue(o, key), given);
         if (isMade) (overwritten ? missed : laterChanges).get(o)?.delete(key);
         else if (overwritten) keepMember(o, key, given, isOfLibrary);
         else changeLater(o, key, given, () => keepMember(o, key, given, isOfLibrary));
@@ -3629,8 +3662,8 @@ function bridge(roots, units, open) {
   if (!isTracing) [traps.apply, traps.applySlowly] = [binding.apply, traps.apply];
   // prettier-ignore
   binding.connect(serve, answer, open ? lend : copy, builtinAt, symbolOf, keyOfSymbol, convertBigInt, newTarget, owe, follow,
-    likenessOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
-    SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
+    likenessOf, wholeOf, readerOf, optionOf, isOrdinary, isNamespace, reclaim, giveBack, handBack, expectRealms, identify, expectModuleText, followModule, poll, request, tellChange, () => onDisposal?.(), traps, copyIds, times, adapted, SPECIAL, INHERITED, Object.keys(Walk).map(name => [][name]),
+    DATE_METHODS, SERIALIZERS, replacements, adopt, nativeHooks, refuseLength, rejectFollower, 3 << 19, isTracing);
   binding.watchSources(copyIds, originals, times, decorations);
   if (open) binding.observe(observer);
   if (open && units.length) (binding.expectCode(false), followAll());

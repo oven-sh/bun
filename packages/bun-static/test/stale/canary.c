@@ -12,9 +12,23 @@ long syscall(long number, long a, long b, long c, long d, long e, long f) {
   return ((typeof(&syscall))dlsym(RTLD_NEXT, "syscall"))(number, a, b, c, d, e, f);
 }
 
+static unsigned long wanted_canary(void) { return strtoul(getenv("CANARY"), 0, 0); }
+
+// Which frames have a canary is up to the compiler, and perhaps none of those that a collection searches.
+// So when the program prints, one takes the place of the address that it would return to in the end.
+long write(int fd, const void* bytes, size_t count) {
+  struct Frame { struct Frame* caller; unsigned long return_address; }* frame = __builtin_frame_address(0);
+  // The program's stack has 32-bit addresses, and its first frame links to the thread's stack.
+  if (fd == 1 && !((size_t)frame >> 32)) {
+    while (!((size_t)frame->caller->caller >> 32)) frame = frame->caller;
+    frame->return_address = wanted_canary();
+  }
+  return syscall(SYS_write, fd, (long)bytes, count, 0, 0, 0);
+}
+
 // Only the loader has frames by now, and those have no canary.
 __attribute__((constructor)) static void plant(void) {
-  unsigned long canary = strtoul(getenv("CANARY"), 0, 0);
+  unsigned long canary = wanted_canary();
 #ifdef __x86_64__
   __asm__ volatile("mov %0, %%fs:0x28" : : "r"(canary));
 #else

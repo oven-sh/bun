@@ -132,12 +132,9 @@ struct Scout {
     return next_handle < length;
   }
   [[gnu::noinline]] B find_lost_target(void) {
-    auto& [young, old] = weak_tables_made;
     auto& registered = target_lists[OF_REGISTRIES].all;
-    u64 length = !minds_targets || has_lost_target ? 0 : HAS_PARTS ? old.length + young.length : registered.length;
-    for (u64 &n = next_target, stop = std::min(n + 4 * BATCH, length); n < stop; n++)
-      if (!HAS_PARTS) has_lost_target |= !is_reached(registered.items[n].object);
-      else if (V t = n < old.length ? old.items[n] : young.items[n - old.length]; is_reached(t) && LEN(t) == 2 && !STAMP_OF(t)) has_lost_target |= !is_reached(ELEMENT(t, 0));
+    u64 length = !minds_targets || has_lost_target ? 0 : registered.length;
+    for (u64 &n = next_target, stop = std::min(n + 4 * BATCH, length); n < stop; n++) has_lost_target |= !is_reached(registered.items[n].object);
     return next_target < length;
   }
 

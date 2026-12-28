@@ -396,7 +396,7 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(bytes_random, writes) X(num_radix, writes) X(bytes_find, reads) X(str_utf16, writes) X(bytes_utf16, writes) X(str_normalize, writes) X(str_collate, writes) \
   X(native_number, writes) X(native_text, writes) X(native_bytes, writes) X(native_call, writes) X(native_take_number, writes) X(native_take_text, writes) \
   X(native_take_bytes, writes) X(bytes_encode, writes) X(num_half, none) X(num_fused, none) X(sys_zone_offset_anywhen, writes) \
-  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_runs_code, writes) X(host_poll_stream, writes) X(host_move_word, writes) \
+  X(host_read_element, writes) X(host_read_member, writes) X(host_write_element, writes) X(host_lacks_global, writes) X(host_runs_code, writes) X(host_end_of_elements, writes) X(host_keep_result, writes) X(host_poll_stream, writes) X(host_move_word, writes) \
   X(host_length, writes) X(host_method, writes) X(host_walker, writes) X(host_is_walkable, writes) X(host_access, writes) X(host_access_as, writes) \
   X(dyn_plan_copy, writes) X(dyn_offer_plan, writes) X(dyn_show_tables, writes) X(dyn_send_view, writes) X(dyn_note_buffer, writes) X(host_serializes, writes) X(host_is_leaf, writes) \
   X(dyn_note_instance_test, writes) X(dyn_note_replaced, writes) X(dyn_is_for_library, writes) X(dyn_note_absent_global, writes) X(dyn_forget_absent_globals, writes) X(dyn_copy_pattern, writes) X(typed_copy_pair, writes) X(typed_atomically, writes) X(host_atomically, writes) \
@@ -406,6 +406,8 @@ constexpr u64 WIDE_UNITS = CODE - 21 * SEGMENT;
   X(dyn_copy_numbers, writes) X(dyn_append, writes) X(dyn_push_far, writes) X(dyn_reverse, writes) X(dyn_fill, writes) X(dyn_move, writes) X(dyn_find, reads) \
   X(host_take_text, writes) X(symbol_new, writes) X(str_apart, writes) X(symbol_at, reads) X(symbol_behind, writes) X(symbol_weaken, writes) X(symbol_pair, writes) X(symbol_with_id, writes) X(host_symbol, writes) X(dead_code, exits) X(out_of_bounds, exits) X(sys_exit, exits) X(sys_trap, exits) X(sys_broken, exits) \
   X(part_target_news, writes) X(part_registry_news, writes) X(part_show_target, writes) X(part_end_showings, writes) X(part_review_targets, writes) X(part_has_looked, writes) \
+  X(part_refer_weakly, writes) X(part_peek_at_target, writes) X(part_register_target, writes) X(part_registered_target, writes) X(part_unregister_target, writes) \
+  X(part_gone_targets, writes) X(part_gone_label, writes) X(part_take_gone_target, writes) \
   X(dyn_target_news, writes) X(dyn_review_targets, writes) X(dyn_clear_targets, writes) X(dyn_refer_weakly, writes) X(dyn_show_target, writes) \
   X(dyn_register_target, writes) X(dyn_registered_target, writes) X(dyn_unregister_target, writes) X(dyn_hand_over_turn, writes) X(dyn_gone_targets, writes) X(dyn_take_gone_target, writes)
 

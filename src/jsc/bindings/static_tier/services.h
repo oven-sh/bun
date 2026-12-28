@@ -187,6 +187,8 @@ static i64 host_move_word(u64 id, u64 n, P bytes, B writes) {
   P word = (P)view->vector() + 8 * n;
   return memcpy(writes ? word : BYTES_OF(bytes), writes ? BYTES_OF(bytes) : word, 8), view->type() == JSC::BigInt64ArrayType;
 }
+// Returns its place among the "results" of host.js.
+static i64 host_keep_result(void) { return BRIDGE.results++; }
 // As `HostKind` in host.js.
 static i64 host_kind(u64 id) {
   JSObject* o = BRIDGE.hosts[id].get();
@@ -336,3 +338,4 @@ static f64 host_atomically(u64 id, u64 at, u64 operation, f64 x, f64 y) {
 #include "stepping.h"
 #include "messages.h"
 #include "peeking.h"
+#include "plain.h"

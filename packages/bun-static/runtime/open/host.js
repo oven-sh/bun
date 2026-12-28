@@ -6,8 +6,12 @@ const BUILTINS = [];
 const forwarded = function callee(...args) {
   "use factory";
   "use rare";
-  return new.target ? engine("construct", new.target, callee, ...args) : callInEngine(callee, this, args);
+  return new.target ? newInEngine(new.target, callee, args) : callInEngine(callee, this, args);
 };
+function newInEngine(target, F, args) {
+  const made = target === F ? newFromCopies(F, args) : undefined;
+  return made === undefined ? engine("construct", target, F, ...args) : made;
+}
 const forwardedMethod = function callee(...args) {
   "use rare";
   return callInEngine(callee, this, args);
@@ -40,7 +44,7 @@ function newHandle(id, isFunction) {
         "use rare";
         // By its own name, it would be taken for a static function.
         const callee = $any(self);
-        if (new.target) return engine("construct", new.target, callee, ...args);
+        if (new.target) return newInEngine(new.target, callee, args);
         const given = n => (n < args.length ? $at(args, n) : undefined);
         const result = accessAtOnce(callee, this, given(0), given(1), given(2));
         if (result === result) return result < Infinity ? result : undefined;
@@ -636,7 +640,7 @@ function serveObject(request, o, values) {
     case Op.FRAMES:
       return lacksStack(o) ? framesOf(o, 0) : "";
     case Op.COPY:
-      return copyExposed(o, numberOnly(name));
+      return __mentions.messages && name === Copy.SERIALIZED ? sendPlanned(o) : copyExposed(o, numberOnly(name));
     case Op.KIND:
       return kindOf(o);
     case Op.CONTENTS:
@@ -710,6 +714,25 @@ function replyAboutKey(request, count) {
   }
   send(result);
 }
+/** Whether it only needs a wrapper to cross. */
+function isRow(x) {
+  if (typeof x !== "object" || !x || $is(x, "host") || !isOrdinaryData(x) || $c_dyn_has_slots(x)) return false;
+  return $is(x, "array") || !$is(x, "indexed");
+}
+/**
+ * The engine reads an element in place once that has a wrapper. See static_tier/peeking.h. So while it walks over a list,
+ * it gets about as many wrappers at once as it has used. It keeps none of them, and always reads what the list has by then.
+ */
+function wrapAhead(list, index) {
+  "use shared";
+  if (index < 8 || !$is(list, "array") || !isOrdinaryData(list) || $isSparse(list) || index + 2 >= list.length) return;
+  let used = 0;
+  for (let back = 1; back <= 64 && back <= index && exposedIds.has($at(list, index - back)); back *= 2) used = back;
+  if (used < 8 || exposedIds.has($at(list, index + 1))) return;
+  const rows = [];
+  for (let n = index; n < index + used && n < list.length && isRow($at(list, n)); n++) $push(rows, $at(list, n));
+  if (rows.length > 2) engine("wrap", ...rows);
+}
 function serveKey(request, count, given, name, value, last) {
   "use shared";
   const o = $is(given, "object") && given.$$handler === LONG_WRAPPER ? withCharacters(given.$$target, "0") : given;
@@ -730,6 +753,7 @@ function serveKey(request, count, given, name, value, last) {
       if (key === Symbol.toStringTag && o === value && $is(o, "list") && !$is(o, "array") && !(key in o))
         return "Arguments";
       const holder = holderOf(o, key);
+      if (__inParts && holder === o && $is(o, "array") && typeof key !== "symbol") wrapAhead(o, +key | 0);
       // The engine's Array.prototype gets no elements.
       const isElement = holder === Array.prototype && typeof key !== "symbol" && +key >= 0;
       return isOurs(holder) || isElement

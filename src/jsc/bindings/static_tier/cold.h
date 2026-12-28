@@ -172,7 +172,7 @@ static i64 old_text(void) {
     else if (page.bin < BINS && page.size >= MIN_COMPRESSED) bytes += count_bits(ripe_bits, n) * page.size;
   return bytes;
 }
-// The least of that since the last move, and when that was.
+// The least of that since the last move, less what "note_freed_text" has counted. And when that move was.
 static i64 text_after_move;
 static MonotonicTime text_moved_at;
 static u32 text_moves;
@@ -187,6 +187,9 @@ static i64 compression_credit(u32 reason) {
   if (reason & MOVING && old_text() > MAX_TEXT_AT_WORK) return 0;
   return std::min(MonotonicTime::now() - text_moved_at, 1_s).seconds() * (8 << 20);
 }
+// For what owners.h frees. It counts as if it had stayed, or a program that keeps parts of its texts would seldom get a move, which also merges strings and closes holes.
+// A server needs that time for its clients.
+static void note_freed_text(i64 bytes) { if (HAS_PARTS && (typed_at || !Natives::Network::hasAccepted)) text_after_move -= bytes; }
 static B is_compression_due(void) {
   i64 step = (384 << 10) + marked_bytes / 32;
   if (compression_credit(0) < 2 * step) return false;

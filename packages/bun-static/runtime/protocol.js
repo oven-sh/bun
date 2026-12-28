@@ -43,8 +43,11 @@ const Gift = {
   DEEP: 8,
   STARTED: 9,
 };
-/** What Op.COPY is to send: the members, all that a printer looks at, or all of data that has no object twice. It answers with what it has sent. */
-const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3 };
+/**
+ * What Op.COPY is to send: the members, all that a printer looks at, all of data that has no object twice, or all that the serializer looks at.
+ * A small tree has no more values than one portion of an array. It answers with what it has sent.
+ */
+const Copy = { SHALLOW: 1, PRINTED: 2, TREE: 3, SERIALIZED: 4, SMALL_TREE: 5 };
 /** A shallow copy of an array has at most so many elements. A negated index in place of a Copy asks for the next ones. */
 const COPIED_ELEMENTS = 2 ** 20;
 /** What the engine says to the static program. */
@@ -124,8 +127,11 @@ const Op = {
   FREEZE_BUILTIN: 90,
   /** Whether core-js has made a function pass for a built-in. */
   IS_POLYFILL: 91,
+  /** As CALL, by Bun's server. If the result is a promise, the server asks for it with RESULT once the microtasks have run. */
+  HANDLE: 92,
+  RESULT: 93,
   /** Native code calls the program. See static_tier/outings.h. */
-  VISIT: 92,
+  VISIT: 94,
 };
 /** What a member was before such a change. */
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };

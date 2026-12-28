@@ -13,8 +13,10 @@ static i64 survivors[2];
 static B is_room_short;
 static B is_full_due(u32 reason) {
   if (is_room_short) return true;
+  // One for the handles may come when next to nothing of a large allowance has been spent.
+  i64 paid = reason & FOR_OWNERS ? allowance - i64_max(until_collection - (12 << 20), 0) : allowance;
   // A tiny heap is marked faster than its cards are read, and then has no old garbage.
-  if (full_work + (program.realm ? (memo_masks[READS] + memo_masks[STORES]) / 8 : 0) < allowance / 6) return true;
+  if (full_work + (program.realm ? (memo_masks[READS] + memo_masks[STORES]) / 8 : 0) < paid / 6) return true;
   // If most of what is young survives, marking only that gains nothing.
   i64 expected = marked_bytes + (allowance - until_collection) * survivors[!!(reason & BETWEEN_TURNS)] / 256;
   return expected > full_at && expected > peak_live + peak_live / 8;

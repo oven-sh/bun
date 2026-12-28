@@ -30,14 +30,16 @@ export const STATIC_KINDS = [
 /**
  * The kinds make objects. "engine" has functions that run there.
  * With "tie", it keeps a value for as long as a key is alive, where static code cannot see it.
+ * A "watcher" hears of each new object, and of those that can be reached.
  */
-export async function run(kinds, tables, engine) {
+export async function run(kinds, tables, engine, watcher) {
   const roots = [undefined, undefined, undefined, undefined];
   const model = { roots: [0, 0, 0, 0], nodes: [undefined] };
   function make() {
     const isTable = tables.length > 0 && !below(6);
     const o = pick(isTable ? tables : kinds)();
     o.tag = new Tag(model.nodes.push({ slots: [0, 0], tied: 0, entries: isTable ? new Map() : undefined }) - 1);
+    watcher?.made(o, below);
     return o;
   }
   /** Follows the model and the objects together. */
@@ -56,6 +58,7 @@ export async function run(kinds, tables, engine) {
         if (tied) visit(tied, engine.tiedTo(o, id));
         for (const [key, value] of entries ?? []) if (found.has(key)) visit(value, o.get(found.get(key)));
       }
+    watcher?.reached(found, below);
     return found;
   }
   function change() {
@@ -85,4 +88,5 @@ export async function run(kinds, tables, engine) {
     writeSync(1, "model " + (model.nodes.length - 1) + ": " + alive + "\n");
   }
   reach();
+  if (watcher) (roots.fill(undefined), setImmediate(watcher.ended));
 }

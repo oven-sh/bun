@@ -1,5 +1,6 @@
 // What arrives while the program is busy comes before an overdue timeout, and what arrives later does not hold that up.
 import { execFile, spawn } from "node:child_process";
+import { pbkdf2 } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, readFileSync, writeSync } from "node:fs";
 import { connect, createServer } from "node:net";
@@ -54,6 +55,37 @@ async function takesPortions(path) {
   });
   (send(), later(() => resolve(false), 1), Bun.sleepSync(3));
   return promise;
+}
+/** How many bytes of the answers come between a busy spell and its timeout. With "after", the spell waits for so many. */
+async function streamed(query, { count = 1, spell = 300, after = 0, onChunk = () => Bun.sleepSync(1) } = {}) {
+  const each = f => Promise.all(Array.from({ length: count }, f));
+  // A new connection takes little at a time.
+  await each(async () => (await fetch(`${url}/?size=10000000`)).bytes());
+  await Bun.sleep(1);
+  let [size, start, isOver] = [0, 0, false];
+  const { promise, resolve } = Promise.withResolvers();
+  const beBusy = () => (later(() => resolve(size - start), 5), (start = size), Bun.sleepSync(spell));
+  const done = each(async () => {
+    for await (const { length } of (await fetch(`${url}/?${query}`)).body) {
+      if ((size += length) > after && after && !start) (await Bun.sleep(1), beBusy());
+      if (!isOver) onChunk(length);
+    }
+  });
+  if (!after) beBusy();
+  const result = await promise;
+  isOver = true;
+  return (await done, result);
+}
+/** The server may fall behind, and the machine may be busy. */
+async function isStreamedInTime(size, query, options) {
+  for (let n = 0; n < 20; n++) if ((await streamed(query, options)) === size) end("in time");
+  end("timeout");
+}
+/** For the bounds of the refills, so only with the engine. Bun's thread may get more. */
+async function isStreamedLess(most, query, options) {
+  const sizes = [];
+  while (sizes.length < 5) if (sizes[sizes.push(await streamed(query, options)) - 1] < most) end("in time");
+  end(`after ${sizes} bytes`);
 }
 /** One for which the kernel keeps most of that unread. Its buffer does not always grow, least of all once the engine has started. */
 async function connectedWithRoomFor(size) {
@@ -138,6 +170,45 @@ await {
     // A turn only has so long, and the machine may be busy.
     for (let n = 0; n < 20; n++) if (await takesPortions(mark + n)) end("in time");
     end("timeout");
+  },
+  "a streamed answer": () => isStreamedInTime(3e6, "size=3000000"),
+  "a streamed answer without a length": () => isStreamedInTime(3e6, "size=3000000&chunked=1"),
+  async "a streamed answer that is passed on"() {
+    const server = createServer().listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const socket = connect(server.address().port, "127.0.0.1");
+    const onChunk = () => (socket.write("a"), setImmediate(() => {}), Bun.sleepSync(1));
+    await isStreamedInTime(3e6, "size=3000000", { onChunk });
+  },
+  "two streamed answers": () => isStreamedInTime(6e6, "size=3000000", { count: 2 }),
+  "many streamed answers": () => isStreamedLess(2.8e7, "size=4000000", { count: 8, spell: 1000 }),
+  "a long streamed answer": () => isStreamedLess(5e6, "size=20000000"),
+  "a long streamed answer without a length": () => isStreamedLess(5e6, "size=20000000&chunked=1", { after: 5e6 }),
+  "a streamed answer that is read slowly": () =>
+    isStreamedLess(4.5e6, "size=4500000", { spell: 100, onChunk: () => Bun.sleepSync(50) }),
+  "a streamed answer that is encoded": () => isStreamedLess(4e6, "size=4000000&encoded=1"),
+  async "tasks beside a streamed answer"() {
+    for (let n = 0; n < 20; n++) {
+      let [size, most] = [0, 0];
+      // Each step has one more of these.
+      const repeat = () => ((size = 0), most < Infinity && pbkdf2("", "", 1, 1, "sha1", repeat));
+      const onChunk = length => (most || repeat(), (most = Math.max(most, (size += length))), Bun.sleepSync(2));
+      if ((await streamed("size=4000000", { onChunk })) === 4e6 && most < 1.2e6) end("in time");
+      most = Infinity;
+    }
+    end("timeout");
+  },
+  async "a chain behind a streamed answer"() {
+    await (await fetch(`${url}/?size=10000000`)).bytes();
+    await Bun.sleep(1);
+    let count = 0;
+    const response = fetch(`${url}/?size=2500000`);
+    (later(() => end(count <= 3 ? "in time" : `after ${count} steps`), 5), Bun.sleepSync(500));
+    for await (const _ of (await response).body) Bun.sleepSync(1);
+    for (; ; count++) {
+      const next = fetch(`${url}/?size=100000`);
+      (Bun.sleepSync(20), await (await next).bytes());
+    }
   },
   async "an upload"() {
     const server = createServer().listen(0, "127.0.0.1");

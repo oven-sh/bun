@@ -61,6 +61,13 @@ let pass = 0;
 /** See afterWholeTurn. */
 let [firstPass, awaitsSignal, turnTask] = [0, false];
 
+/** How much is left of the downloads that this step has not kept up with, and that may end soon. */
+let arrears = 0;
+/** What a download can get in the refills of one turn, and the most that they are made for. */
+const [MOST_OF_REFILLS, MAX_ARREARS] = [6 * READ_SIZE_OF_BUN, 12 * READ_SIZE_OF_BUN];
+$prelude.hooks.beginStep = () => void (arrears = 0);
+$prelude.hooks.needsRefill = () => arrears > 0 && arrears <= MAX_ARREARS;
+
 /** Calls back with the events of a descriptor for as long as it has them, in the context that made it. */
 class Watch {
   #events = 0;
@@ -75,6 +82,8 @@ class Watch {
   takesStaleInput = false;
   /** Whether another thread has the descriptor in Bun, so that its events are tasks there. */
   isOfThread = false;
+  /** Of a download: how much of its body may yet come. Between two of those it is zero. */
+  restOfBody = 0;
   /** Those that wait for their task. */
   #arrived = 0;
   /** When it has had its last two events, and a time at which it had none at all. */
@@ -206,19 +215,33 @@ class Watch {
     [this.#arrived, areLate] = [events, areLate || !!this.round];
   }
   static #call(watch) {
-    let events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
+    const events = watch.#events && watch.#arrived & (watch.#events | FAILED | HUNG_UP);
     const isLate = areLate;
     watch.#beginShare();
     [watch.#arrived, areLate] = [0, --arrivals > 0 && areLate];
+    if (!events) return;
+    $prelude.isRefill() ? watch.#takeChunk(events) : watch.#takeStep(events, isLate);
+    if (isLate && watch.#isBehind() && watch.restOfBody <= MOST_OF_REFILLS) arrears += watch.restOfBody;
+  }
+  /** Whether it has had a full read of a body, or so much has piled up that it pauses until the jobs have run. */
+  #isBehind() {
+    return this.restOfBody > 0 && (this.#shortReads < 2 || !this.#events);
+  }
+  /** As in Bun, a refill has one chunk, so that other tasks get as far. A long download would gain nothing by it. */
+  #takeChunk(events) {
+    const isBehind = this.#isBehind();
+    if (!isBehind || this.restOfBody <= MOST_OF_REFILLS) ((this.#readsMuch = isBehind), this.deliver(events));
+  }
+  #takeStep(events, isLate) {
     for (let isSlow = false, count = 1; events; count++) {
-      watch.deliver(events);
-      if (!isLate || !watch.#isSource || !watch.#events || !watch.#goesOn(count, 0)) return;
+      this.deliver(events);
+      if (!isLate || !this.#isSource || !this.#events || !this.#goesOn(count, 0)) return;
       // Without the jobs, the input that has piled up becomes one chunk, as in Bun.
-      if (isSlow && events === READABLE && watch.#eventsByNow(POLLRDHUP) === READABLE) continue;
+      if (isSlow && events === READABLE && this.#eventsByNow(POLLRDHUP) === READABLE) continue;
       const start = $prelude.clock(1);
       $prelude.runJobs();
       isSlow = $prelude.clock(1) > start + SLOW_JOBS;
-      events = watch.#eventsByNow(0);
+      events = this.#eventsByNow(0);
     }
   }
   #eventsByNow(others) {
@@ -233,7 +256,12 @@ class Watch {
   /** Whether a top-level await waits for it, even if it is not held. */
   expect(isSource) {
     if (isSource !== this.#isSource && this.#events) $prelude.expectEvents(isSource ? 1 : -1);
-    return ((this.#isSource = isSource), this);
+    // A connection goes through here between two answers.
+    return ((this.#isSource = isSource), (this.restOfBody = 0), this);
+  }
+  /** A body without a length may end soon, until it has had the nine chunks of a turn. */
+  noteBody(left, received) {
+    this.restOfBody = left ?? (received < 9 * READ_SIZE_OF_BUN ? MOST_OF_REFILLS : Infinity);
   }
   inBackground() {
     return this.expect(false).hold(false);

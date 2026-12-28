@@ -343,6 +343,9 @@ class Connection {
     if (!this.channel) for (const channel of this.#attempts) channel.watch?.expect(isExpected);
     this.hold((this.#isExpected = isExpected));
   }
+  noteBody(left, received) {
+    this.#watch?.noteBody(left, received);
+  }
   close(resets) {
     this.#isClosed = true;
     (this.#giveUp(), this.channel?.close(resets));

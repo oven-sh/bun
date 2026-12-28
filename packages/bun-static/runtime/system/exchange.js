@@ -1008,6 +1008,9 @@ class Exchange {
     while (at < bytes.length && this.stage !== DONE && this.link === link)
       at = this.stage <= HEAD ? this.readHead(bytes, at) : this.readBody(bytes, at);
     this.received += this.unreadSize - unreadSize;
+    // Nothing tells how large an encoded body is.
+    if (this.stage > HEAD && $prelude.engineLeads())
+      this.link?.socket.noteBody(this.coding ? Infinity : this.hasLength ? this.left : undefined, this.received);
     if (this.stage === DONE) this.finish(at === bytes.length || isLastChunk(bytes, at));
     else if (this.source) this.movedAt ??= $prelude.clock(1);
     if (this.source) this.deliver();

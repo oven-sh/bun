@@ -18,6 +18,8 @@
  * - tick(f, args) comes before a tick is queued.
  * - beforePoll() tells that the immediates have run early, so that the next batch counts as the poll of a turn.
  * - urgeArrivals() tells that a timeout is due. It returns whether events wait for their tasks, and no other descriptor needs a poll.
+ * - beginStep() comes before each step that a timeout waits for while the engine leads.
+ * - needsRefill() tells whether the last one has left downloads that a few more chunks would finish.
  * - hasLeftOutAfter(time) tells whether an event has been left for later, since it came after timeouts were due by that time.
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
@@ -1450,19 +1452,45 @@ let stepsLeft = 0;
 /** Returns whether the turn is to end. If that is known, the poll of the next one will do. */
 function putsArrivalsFirst(time, needsPoll) {
   dueBy = time;
+  SYSTEM_HOOKS.beginStep?.();
   while (!needsPoll && freshUntil && pollOnce(0, 0, true));
   needsPoll ||= $c_sys_clock(1) > freshUntil;
   freshUntil = 0;
   const endsTurn = (!needsPoll && !isEnding() && !!SYSTEM_HOOKS.urgeArrivals?.()) || takeArrivals(true);
-  if (!endsTurn) dueBy = 0;
+  if (!endsTurn) dueBy = refillsLeft = 0;
   return endsTurn;
+}
+// Bun refills its tasks before the timeouts, and meanwhile its thread has read another chunk of each download.
+// After a busy spell, so many steps follow the others for that. They only begin for as long as the timeout was late anyway.
+let refillsLeft = 0;
+/** The "dueBy" of the latest step, if that is one of these. */
+let dueOfRefill = 0;
+let lateness = 0;
+let endOfRefills = 0;
+/** In milliseconds. An ordinary turn is shorter. */
+const MIN_LATENESS = 10;
+/** The steps for one timeout are no busy spell for the next. */
+let lastStepAt = 0;
+function noteStep(isFirst, due) {
+  const now = $c_sys_clock(1);
+  if (isFirst) refillsLeft = (lateness = now - $max(due, lastStepAt)) < MIN_LATENESS ? 0 : MAX_REFILLS;
+  [lastStepAt, dueOfRefill] = [now, 0];
+}
+/** Returns whether the turn is to end for one. */
+function refillsTasks(time) {
+  if (refillsLeft === MAX_REFILLS) endOfRefills = lastStepAt + lateness;
+  if (!refillsLeft || lastStepAt > endOfRefills || isEnding() || !SYSTEM_HOOKS.needsRefill?.())
+    return ((refillsLeft = 0), false);
+  (refillsLeft--, (dueOfRefill = time));
+  return putsArrivalsFirst(time, true) && ((guestNews |= Guest.PUTS_TASKS_FIRST), true);
 }
 let dueInEngineBy = 0;
 /** Before a timeout of the engine's own. */
-function takeArrivalsForEngine(step, hasPolled) {
+function takeArrivalsForEngine(step, hasPolled, sinceDue) {
+  noteStep(!step, $c_sys_clock(1) - sinceDue);
   // As in Bun, it need not wait for what has come during the poll.
   if (!step) dueInEngineBy = hasPolled ? startOfPoll : $c_sys_clock(1);
-  if (step >= STEPS_BEFORE_TIMEOUTS) freshUntil = dueBy = 0;
+  if (step >= STEPS_BEFORE_TIMEOUTS) refillsTasks(dueInEngineBy) || (freshUntil = dueBy = 0);
   else if (putsArrivalsFirst(dueInEngineBy, step + 1 === STEPS_BEFORE_TIMEOUTS)) guestNews |= Guest.PUTS_TASKS_FIRST;
 }
 /** The engine calls this for as long as the first timeout is due, and comes before its own, by "spare" milliseconds. */
@@ -1470,6 +1498,7 @@ function fireForEngine(spare) {
   if (!timeouts.length) return;
   if ($at(timeouts, 0) === restTimer) return void $at(timeouts, 0).$$fire();
   const first = $at(timeouts, 0).$$due;
+  noteStep(!hasDueTimeout(), first);
   if (!hasDueTimeout()) stepsLeft = STEPS_BEFORE_TIMEOUTS;
   if (stepsLeft > 0) {
     // The last step may not poll, so what has become due since the one before gets steps of its own.
@@ -1478,6 +1507,7 @@ function fireForEngine(spare) {
     putsArrivalsFirst(dueUntil, false) ? (guestNews |= Guest.PUTS_TASKS_FIRST) : (stepsLeft = 0);
     return restInEngine(false);
   }
+  if (refillsTasks(dueUntil)) return restInEngine(false);
   if (!mayFireTimeout()) return;
   freshUntil = dueBy = 0;
   do $at(timeouts, 0).$$fire();
@@ -1564,7 +1594,7 @@ function takeTurn(turn, detail) {
   else if (reason === Turn.TASKS) runBatchForEngine(detail);
   else if (reason === Turn.RESULTS) takeResultsForEngine();
   else if (reason === Turn.EARLY_TASKS) ((hasFailed = !!detail), isEnding() || runTasksForEngine(endOfTasks()));
-  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 2, detail & 1);
+  else if (reason === Turn.ARRIVALS) takeArrivalsForEngine(detail >> 18, detail & 1, (detail >> 2) & 0xffff);
   else if (reason === Turn.TIMEOUTS) fireForEngine(detail);
   else runImmediatesForEngine(reason === Turn.IMMEDIATES, detail);
   $c_dyn_enter(outer);
@@ -1672,6 +1702,8 @@ const SYSTEM = {
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
   timeoutsWait: () => dueBy > 0,
+  /** Whether they wait for a refill of the tasks. */
+  isRefill: () => dueBy > 0 && dueBy === dueOfRefill,
   /** That includes its ticks and jobs. */
   isInTask: () => openTaskBegan >= 0,
   hasTimeoutBy: time => timeouts.length > 0 && $at(timeouts, 0).$$due <= numberOnly(time),

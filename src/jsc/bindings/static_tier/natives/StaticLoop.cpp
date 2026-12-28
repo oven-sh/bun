@@ -2187,7 +2187,9 @@ extern "C" bool Bun__StaticTier__takeArrivals(uint64_t due, uint64_t until)
 {
     if (due > arrivalsUntil)
         stepsOfArrivals = 0, arrivalsUntil = until;
-    give(Turn::Arrivals, 4 * stepsOfArrivals++ + 2 * hasArrivals + hasPolled);
+    // In milliseconds. "until" is one from now.
+    int64_t lateness = std::clamp<int64_t>(static_cast<int64_t>(until - due) / 1000000 - 1, 0, 0xffff);
+    give(Turn::Arrivals, (stepsOfArrivals++ << 18) + 4 * lateness + 2 * hasArrivals + hasPolled);
     if (!(isCatchingUp = std::exchange(putsTasksFirst, false)))
         stepsOfArrivals = 0, hasArrivals = false;
     return isCatchingUp;

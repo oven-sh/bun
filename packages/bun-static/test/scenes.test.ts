@@ -130,13 +130,22 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     await using server = createServer(socket => {
       socket.on("error", () => {});
       socket.on("data", request => {
-        const { size, mark, cut, trickle } = Object.fromEntries(
+        const { size, mark, cut, trickle, chunked, encoded } = Object.fromEntries(
           new URL(`${request}`.split(" ")[1], "http://a").searchParams,
         );
         // The second request ends the connection of the first.
         if (cuts.has(cut)) return cuts.get(cut)!();
         const head = Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${size ?? 1}\r\n\r\n`);
         if (cut) return (cuts.set(cut, () => socket.end()), void socket.write(head));
+        if (chunked) {
+          const start = `HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n${(+size).toString(16)}\r\n`;
+          return socket.write(Buffer.concat([Buffer.from(start), Buffer.alloc(+size), Buffer.from("\r\n0\r\n\r\n")]));
+        }
+        if (encoded) {
+          const body = Bun.gzipSync(Buffer.alloc(+size), { level: 0 });
+          const start = `HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${body.length}\r\n\r\n`;
+          return socket.write(Buffer.concat([Buffer.from(start), body]));
+        }
         const answer = Buffer.concat([head, Buffer.alloc(+size - 1, 1), Buffer.alloc(1)]);
         socket.write(answer, () => mark && writeFileSync(mark, ""));
         if (!trickle) return;
@@ -157,10 +166,25 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
       "an upload",
       "a peer that waits for room",
       "a trickle behind a large answer",
+      "a streamed answer",
+      "a streamed answer without a length",
+      "a streamed answer that is passed on",
+      "two streamed answers",
+    ];
+    const ofRefills = [
+      "many streamed answers",
+      "a long streamed answer",
+      "a long streamed answer without a length",
+      "a streamed answer that is read slowly",
+      "a streamed answer that is encoded",
+      "tasks beside a streamed answer",
+      "a chain behind a streamed answer",
     ];
     const where = [(server.address() as AddressInfo).port, directory];
     const calls = product([...kinds, "a reader of the engine", "a late reader"], ["none", "static", "engine"], [where]);
-    await compare("spells.mjs", PARTS, calls, Object.fromEntries(kinds.map(kind => [kind, ["in time"]])));
+    calls.push(...product(ofRefills, ["static", "engine"], [where]));
+    const fixed = Object.fromEntries([...kinds, ...ofRefills].map(kind => [kind, ["in time"]]));
+    await compare("spells.mjs", PARTS, calls, fixed);
   });
 
   test("a top level that waits for nothing", async () => {

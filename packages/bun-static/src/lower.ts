@@ -441,6 +441,13 @@ export class Lowering {
         ? this.is(this.receiver, expected)
         : this.emit("instanceof", [this.receiver, this.const(expected)]);
     this.if(fits, undefined, otherwise);
+    if (
+      expected === "%typed" &&
+      this.snapshot.detaches &&
+      this.fn.node.parent.kind !== "get" &&
+      !/^(set|subarray|sort|toSorted)$/.test(this.fn.name)
+    )
+      this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
     // A copy of an object can have its prototype without its slots.
     if (!this.snapshot.open && /^(Map|Set)$/.test((expected as Function).name))
       this.if(this.emit("has", [this.receiver, this.const(HIDDEN + "table")], "own"), undefined, otherwise);
@@ -476,7 +483,7 @@ export class Lowering {
     return this.if(
       this.emit("lt", [index, this.denseLength(list)]),
       () => this.emit("present", [list, index]),
-      () => this.const(false),
+      () => (this.snapshot.detaches && !this.snapshot.open ? this.is(list, "%typed") : this.const(false)),
     );
   }
   /** `$item`: the element that it finds there. */

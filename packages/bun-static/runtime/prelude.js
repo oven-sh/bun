@@ -934,7 +934,7 @@ function sortList(list, compare) {
         ? undefined
         : mergeSort(from, compare, !$is(list, "typed"));
 
-  if (__mentions.transfer && $is(list, "typed") && !list.length) return list;
+  if (__mentions.detaches && $is(list, "typed") && !list.length) return list;
   const isOdd =
     $isSparse(list) ||
     (__open && isDynamicArray(list) && (!$isRegular(list) || (holes > 0 && !!($state(list) & CLOSED))));
@@ -1335,7 +1335,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       const value = $is(this, "typed") ? +given : given;
       const start = relative(from, this.length, 0);
       const end = $min(relative(to, this.length, this.length), this.length);
-      if (__open && $is(this, "typed")) checkAttached(this);
+      if ((__open || __mentions.byteStreams) && $is(this, "typed") && !end) checkAttached(this);
       if ($is(this, "typed") && end - start > 64)
         ($put(this, start, value), $c_typed_repeat(this, start, end, this.$$size));
       else if (__open && isDynamicArray(this)) $c_dyn_fill(this, value, start, end);
@@ -1355,7 +1355,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
         throwTypeError(
           `${$is(this, "typed") ? "Typed" : ""}Array.prototype.sort requires the comparator argument to be a function or undefined`,
         );
-      if (__open && $is(this, "typed")) checkAttached(this);
+      if ((__open || __mentions.byteStreams) && $is(this, "typed")) checkAttached(this);
       if (this.length < 2) return this;
       return $is(this, "typed") && compare === undefined && (__open || proto !== Array.prototype)
         ? ($c_typed_sort(this, this.$$format), this)
@@ -1603,6 +1603,11 @@ function setItems(view, at, source) {
   if (at < 0 || at + length > view.length) throwOutOfRange();
   for (let i = 0; i < length; i++) view[at + i] = +source[i];
 }
+function throwNoRoom(view) {
+  "use shared";
+  "use rare";
+  (checkAttached(view), throwOutOfRange());
+}
 function convertCopy(view, items, from) {
   "use rare";
   for (const item of tail(items, from)) view[from++] = +item;
@@ -1612,7 +1617,8 @@ implement(TypedArray.prototype, {
     if ($is(source, "host")) return void showTo(TypedArray.prototype.set, this, source, offset);
     const at = indexOf(offset);
     if (!$is(source, "indexed")) return setItems(this, at, source);
-    if (at < 0 || at + ($isSparse(source) ? SPARSE.length(source) : source.length) > this.length) throwOutOfRange();
+    if (at < 0 || at + ($isSparse(source) ? SPARSE.length(source) : source.length) > this.length)
+      !__open && __mentions.byteStreams ? throwNoRoom(this) : throwOutOfRange();
     if (!$is(source, "typed")) for (let i = 0; i < source.length; i++) this[at + i] = +source[i];
     else if (source.$$format === this.$$format) $c_bytes_copy(this, at, source, this.$$size);
     else $c_typed_convert(this, this.$$format, at, source, source.$$format);

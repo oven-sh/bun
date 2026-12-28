@@ -524,9 +524,6 @@ implement(Array, {
 
 // Typed arrays
 
-const DETACHED = "Underlying ArrayBuffer has been detached from the view or out-of-bounds";
-const checkAttached = view =>
-  void (__mentions.transfer && !view.length && view.$$buffer?.$$detached && throwTypeError(DETACHED));
 const NO_VIEW = "Receiver should be a typed array view";
 const NO_VIEW_AT_ALL = `${NO_VIEW} but was not an object`;
 const viewOnly = x => ($is(x, "typed") ? x : throwTypeError($is(x, "object") ? NO_VIEW : NO_VIEW_AT_ALL));
@@ -561,7 +558,7 @@ const viewOfSpecies = (view, length) => checkedView(new (speciesOfView(view))(le
 function partOfSpecies(x, from, count) {
   const view = viewOnly(x);
   const buffer = bufferOf(view);
-  const start = __mentions.transfer && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
+  const start = __mentions.detaches && buffer.$$detached ? 0 : $c_bytes_offset(view, buffer.$$bytes);
   const offset = start + from * view.$$size;
   return checkedView(new (speciesOfView(view))(buffer, offset, count), 0);
 }

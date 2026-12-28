@@ -945,6 +945,7 @@ function serve(given, values) {
   }
   if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
   if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
+  if (!__open && __mentions.byteStreams && request === Op.DETACH) return giveUpBytes(o);
   const result = serveObject(request, o, values);
   if (given !== Op.HANDLE || !$is(result, "object") || $is(result, "host")) return result;
   if (__open && $hasOwn(result, "$$handled")) return keepResult(result);
@@ -980,6 +981,12 @@ function takeResult(place, offer) {
     engine("settleInTurn", follower, isFulfilled, isFulfilled ? $load(o, "value") : rejectionOf(o), earlyJobs);
   });
   return follower;
+}
+function giveUpBytes(buffer) {
+  "use shared";
+  if (!$is(buffer, "object") || $is(buffer, "host") || !(buffer instanceof ArrayBuffer)) return;
+  $c_bytes_detach(buffer.$$bytes, buffer.$$epoch | 0);
+  buffer.$$detached = true;
 }
 /** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
 function serveThen(o, name, id) {

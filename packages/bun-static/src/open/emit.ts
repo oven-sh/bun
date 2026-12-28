@@ -1316,7 +1316,9 @@ export class OpenEmitter extends Emitter {
           when(
             and(this.isKind(a, "%typed"), below(this.index(b), lengthOf(boxed(a)))),
             this.#found(native("typed_get", boxed(a), this.index(b))),
-            native("out_of_bounds"),
+            this.mayFindDetached(i)
+              ? when(this.isKind(a, "%typed"), this.detachedElement(), native("out_of_bounds"))
+              : native("out_of_bounds"),
           ),
         );
     }

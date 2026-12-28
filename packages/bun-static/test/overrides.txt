@@ -45,7 +45,6 @@ callerOf open/webassembly.js prelude.js
 callers open/webassembly.js prelude.js
 callsOf open/targets.js open/weak.js
 changeMirrored open/host.js open/system.js
-checkAttached library.js open/arrays.js
 checkExport open/parts.js open/system.js
 cloneLeaf open/node.js open/utilities.js
 clonePlainly open/node.js open/parts.js

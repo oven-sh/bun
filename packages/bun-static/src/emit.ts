@@ -1172,6 +1172,14 @@ export class Emitter {
       return this.typed(purify(convert(load(at), at.rep, "f64")), c.elements.type);
     return this.typed(load(at), c.elements.type, at.rep);
   }
+  /** A built-in may have called back since it read the length. The program's own loops read it each time, unless it is a constant. */
+  protected mayFindDetached({ instance, args }: Instr) {
+    return this.plan.inference.snapshot.detaches && (instance.fn.prelude || !!args[0].type.only);
+  }
+  /** See "detaches" of Snapshot. */
+  protected detachedElement() {
+    return this.result(this.typed(int(0), T.int(0, 0), "i64"));
+  }
   #asElement(c: Class, v: Value) {
     const rep = this.plan.elementRep(c);
     if (c.kind === "array") return as(v, rep);
@@ -1968,6 +1976,8 @@ export class Emitter {
       case "at":
         return elements((array, cls) => {
           const inside = this.#unlessHole(this.#loadElement(array, cls), absent());
+          if (cls.kind === "typed" && this.mayFindDetached(i))
+            return [index(), when(likely(inBounds(array)), inside, this.detachedElement())];
           if (!cls.sparse) return [checkedIndex(array), inside];
           return [
             index(),

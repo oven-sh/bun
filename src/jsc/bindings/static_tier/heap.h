@@ -1241,7 +1241,7 @@ static struct { WTF::Vector<IndexedView>* entries; u32 epoch, view_count, pages,
 INLINE void drop_view_index(void) { delete std::exchange(view_index, {}).entries; }
 INLINE void age_view_index(void) { if (view_index.idle_collections++ > 2) drop_view_index(); }
 INLINE void note_view(P view) {
-  if (program.realm) has_views[(u64)view >> PAGE_BITS] = true;
+  if (program.realm || UNLIKELY(view_epoch)) has_views[(u64)view >> PAGE_BITS] = true;
   if (UNLIKELY(view_epoch)) view_epochs[(u64)view >> PAGE_BITS] = view_epoch, view_count++, latest_view(0) = { P_R(view), view_epoch };
 }
 INLINE void keep_data(P view) { set_bytes(view, LEN(view), BYTES_OF(view), KEEPS_BYTES); }

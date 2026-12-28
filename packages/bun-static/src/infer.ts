@@ -1326,6 +1326,24 @@ export class Inference {
     const named = names.map((name): [Key, Type] => [name, this.#given(value, index, { names: [name] }, sources)]);
     return { named, rest, open: keys.strings || keys.symbols };
   }
+  #leavingBuffers = new Map<unknown, Slot>();
+  #leaving({ only }: Type) {
+    if (this.snapshot.detaches && ArrayBuffer.isView(only))
+      return this.#leavingBuffers.getOrInsertComputed(only.buffer, () => new Slot());
+  }
+  /** Whether it is a view from the build whose bytes seem to go to the engine. Built-ins expect that of any. */
+  #mayLeave(view: Type) {
+    const slot = this.#leaving(view);
+    return !!slot && (this.current.fn.prelude || this.read(slot) !== NEVER);
+  }
+  #noteLeaving({ op, args }: Instr) {
+    const isShared = op === "get" && (args[1].x === "buffer" || args[1].x === "subarray");
+    const isSent = op === "call" && args[0].type.cls.some(c => c.host);
+    for (const { type } of isShared || isSent ? args : []) {
+      const slot = this.#leaving(type);
+      if (slot) this.write(slot, UNDEFINED);
+    }
+  }
   /** Whether `index` was compared against the length of `array`, and the array cannot have shrunk since. */
   #inBounds(array: Instr, index: Instr, c?: Class) {
     if (!T.within(index.type, T.INT) || index.type.lo < 0 || c?.shrinks) return false;
@@ -1366,7 +1384,7 @@ export class Inference {
         t = c?.tuple
           ? T.primitive(c.tuple.length)
           : c?.kind === "typed" && type.only && !c.shrinks
-            ? T.primitive(type.only.length)
+            ? join(T.primitive(type.only.length), this.#mayLeave(type) ? T.primitive(0) : NEVER)
             : c && (this.read(c.facts), c.sparse) && this.seesSparse(i)
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
@@ -1545,7 +1563,7 @@ export class Inference {
         if (mayBeFar(value)) this.#makeSparse(c, i.args[2]);
         this.#changeElements(c, constantOf(value)?.value === 0 ? NEVER : make(T.HOLE), true);
       } else if (arm.how === "element") {
-        arm.safe = this.#inBounds(object, index, c);
+        arm.safe = this.#inBounds(object, index, c) && !(c.kind === "typed" && this.snapshot.detaches);
         if (c.kind === "typed" && value.cls.length) return this.#refuse(arm, "storeNumber");
         if (c.kind === "array" && +(key as string) >= T.LENGTH.hi && +(key as string) < 2 ** 32 - 1)
           return void this.fail("a sparse array", arm);
@@ -2075,6 +2093,7 @@ export class Inference {
           i.arms = [];
           i.error = undefined;
           const before = i.type;
+          if (this.snapshot.detaches) this.#noteLeaving(i);
           const type = this.transfer(i);
           if (i.x === ABOVE && this.findsAccessor(i, type))
             this.fail("an accessor above super that is defined at run time");

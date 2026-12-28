@@ -164,7 +164,7 @@ function ownBuffer(size) {
   "use inline";
   const buffer = $create(ArrayBuffer.prototype);
   buffer.$$bytes = newBytes(size);
-  if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
+  if (__mentions.detaches && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
   return buffer;
 }
 const DECODING = { ArrayBuffer, Uint8Array, setFromHex: Uint8Array.prototype.setFromHex };

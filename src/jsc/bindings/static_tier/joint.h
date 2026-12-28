@@ -148,6 +148,8 @@ struct Joint final : JSC::HeapAnalyzer {
       if (bytes <= 0 || !m.is_dead(v)) return;
       put_bit(live_bits, v, true), found.append((R)v), bytes -= size_of_cell(v);
       if (P p = V_P(v); TAG(p) == STRING_TAG) bytes -= EXTRA(p) & VIEW ? LEN(p) : 0;
+      // A detached one has lost its length, but not its storage.
+      else if (view_epoch && is_typed(p) && HEADER(p) & (OWNS_BYTES | KEEPS_BYTES) && !LEN(p)) bytes -= is_outside(BYTES_OF(p)) ? bytes : size_of_cell(P_R(BYTES_OF(p)));
       else if (is_indexed(p)) bytes -= LEN(p) * (is_typed(p) ? owns_bytes(p) : 8l);
     };
     u64 next = 0;

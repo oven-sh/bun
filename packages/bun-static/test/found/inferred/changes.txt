@@ -34,4 +34,5 @@ const names = o => Object.getOwnPropertyNames(o); | return [{ a: 1 }, new Error(
 const has = Object.prototype.hasOwnProperty; | return has.call(new Error(zero), "stack");
 class Failure extends Error {} | return new Failure(zero).hasOwnProperty("stack");
 const pick = (o, keys) => keys.filter(key => Object.hasOwn(o, key)); | return pick(new Error(zero), ["name", "message", "stack"]);
+const hasOwnProp = Reflect.has, read = (o, k) => hasOwnProp(o, k) && o[k]; | return typeof read({ a: 1 }, "toString".slice(zero));
 const Async = (async () => {}).constructor, task = { async run() {} }; | return task.run.bind(task, zero) instanceof Async;

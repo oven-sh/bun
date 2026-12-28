@@ -714,7 +714,7 @@ Known bugs:
   [test/fuzzers/builtins/known.ts](test/fuzzers/builtins/known.ts) has the other corners in which built-ins differ.
 - `test/test262.ts` lists the tests that give a wrong answer.
 - In a closed program, a store to a constructor's `prototype` under a key that the build does not know is ignored if the source never has `new F` or `F.prototype` for that function.
-- A closed program may take a function with a name like `hasOwn` for a test of own keys. If that also accepts inherited ones, as `Reflect.has` does, the read that it guards may miss a member of `Object.prototype`.
+- A closed program may take a function with a name like `hasOwn` for a test of own keys. If that is a bound function or the engine's, and also accepts inherited ones, the read that it guards may miss a member of `Object.prototype`.
 - The build refuses a function that keeps more than about 1,000 values across a suspension, or captures that many from the head of a loop.
 - Bun's bundler takes exponential time for modules that all `export *` from each other, and with sixteen the build does not end.
 - Without the linker, a top-level `let` may lack its dead zone if it is declared beside another, by a pattern or without a value, and so may a class. The checks would double the time of a loop over such variables. A function in a sloppy block is hoisted as Bun's bundler does it, and one that the bundler has renamed may keep its number.

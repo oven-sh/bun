@@ -370,7 +370,7 @@ function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
     instance.blocks
       .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
       .flatMap(i => i.args[at].type.cls)
-      .flatMap(({ code }) => (code && !code.fn.prelude ? code.fn.node : []));
+      .flatMap(({ code }) => (code && (!code.fn.prelude || code.fn.name === "has") ? code.fn.node : []));
   const tests = (n: Node) => testsOwnKey(n, object, key, helpersOf);
   for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {
     const lists =

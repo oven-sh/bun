@@ -888,10 +888,12 @@ class ModuleLinker {
     );
     out.add(
       `function(${params.join(", ")}${this.#features.RELATIVES ? ", __thisModule" : ""}) {${file.isSloppy ? `"use sloppy";` : ""}\n`,
+      file,
     );
     for (const [module, twin] of this.#twins) {
       const k = this.#numbers.get(module);
-      if (twin === file && this.#live.has(module)) out.add(`if (!__runsAs(${n}, ${n})) return __loadNow(${k});\n`);
+      if (twin === file && this.#live.has(module))
+        out.add(`if (!__runsAs(${n}, ${n})) return __loadNow(${k});\n`, file);
     }
     if (data && !isModule(file)) out.add(`module.exports = ${data}(${file.isOwn});`);
     else if (isModule(file)) {
@@ -905,7 +907,7 @@ class ModuleLinker {
       );
       out.add(`(function(${params[0]}, require, ${params[1]}, __filename, __dirname) {`).copy(file, whole);
       out.add(`}).call(${params[0]}, ${params[0]}, ${require}, ${params[1]}, ${filename}, ${directory});`);
-    } else out.add([...(this.#locals.get(file) ?? [])].join("")).copy(file, whole);
+    } else out.add([...(this.#locals.get(file) ?? [])].join(""), file).copy(file, whole);
     out.add(`}, ${n}, ${isModule(file)});\n`);
   }
 
@@ -1106,10 +1108,8 @@ class ModuleLinker {
         this.#emitRequirer(file, !!makes.get(file));
     };
     this.#emitHostImports();
-    out.add(
-      declarationsOf(undeclared, undeclared.size ? this.#files.map(file => file.text).join("") : "") +
-        [...this.#declarations].join(""),
-    );
+    out.addOwn(declarationsOf(undeclared, undeclared.size ? this.#files.map(file => file.text).join("") : ""));
+    out.add([...this.#declarations].join(""));
     // A cycle comes in the order in which it is entered, for zones.ts.
     const starts = [...live].reverse().filter(file => file.isOwn || !isWrapped(file) || !this.graph.isCyclic(file));
     for (const file of inOrder([...starts, ...live])) if (live.has(file) && file !== entry) emitWrapped(file);
@@ -1201,7 +1201,7 @@ class ModuleLinker {
       READS_REQUIRERS: spells(READS_REQUIRERS),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
-    return { origins, names: names.originalNames };
+    return { origins, names: names.originalNames, renamed: out.renamed };
   }
 }
 

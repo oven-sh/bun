@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { emulateLoader } from "../src/loader";
 import { Exchange } from "../src/modules/names";
+import { loaderDeclarations } from "../src/modules/output";
 import { Origins } from "../src/origins";
 import { parse } from "../src/parse";
 import { boundNames, children, type Node } from "../src/scope";
@@ -165,5 +166,44 @@ describe.skipIf(!hasTier)("the names", () => {
     },
     "--without",
     "linker",
+  );
+
+  for (const [way, text] of waysToTake([...loaderDeclarations().keys(), "__thisModule"]))
+    agrees(`of the loader ${way}`, { "main.cjs": text + LOADS }, "--without", "bundler");
+  agrees(
+    "of the loader around its calls",
+    {
+      "main.mjs": `import "./other.cjs";`,
+      "other.cjs": `let __thisModule = [1]; ((${[...loaderDeclarations().keys()]}) => { ${LOADS} })(); console.log(__thisModule);`,
+    },
+    "--without",
+    "bundler",
+  );
+  agrees(
+    "of the loader, assigned without a declaration",
+    { "main.cjs": `__modules = [1]; ${LOADS} console.log(__modules);` },
+    "--without",
+    "bundler",
+  );
+
+  agrees(
+    "that several files have",
+    {
+      "main.mjs": `import a from "./a/index.mjs"; import b from "./b/index.mjs";
+          const { default: c } = await import("./c/index.mjs");
+          console.log(a(), b(), c(), "__dirname2 __assign2", typeof __esm);
+          await import("zone");`,
+      ...Object.fromEntries(
+        ["a", "b", "c"].flatMap(name => [
+          [
+            `${name}/index.mjs`,
+            `import { __assign } from "./helpers.cjs"; export default () => [__dirname.at(-1), __filename.slice(-11), __assign()];`,
+          ],
+          [`${name}/helpers.cjs`, `module.exports = { __assign: () => "${name}" };`],
+        ]),
+      ),
+    },
+    "--without",
+    "bundler",
   );
 });

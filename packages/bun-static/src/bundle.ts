@@ -58,6 +58,7 @@ import { linkModules } from "./modules/link";
 import { errorOfImport, missingExports, withErrorsOfRequire } from "./modules/missing";
 import {
   apartFrom,
+  Exchange,
   freeNames,
   helpersOf,
   NAME,
@@ -1015,7 +1016,7 @@ async function link(
       .flatMap(s => s.declarations ?? [s])
       .flatMap((d: Node) => boundNames(d.id).map(id => stemOf(id.name))),
   );
-  const { origins, names } = await linkModules({
+  const { origins, names, renamed } = await linkModules({
     entry,
     script: options.script,
     hasAssets: lessons.assets.length > 0,
@@ -1065,11 +1066,13 @@ async function link(
   });
   useNames(names);
   listModules([...revealer.listed], revealer.data, bundled.keys(), entry);
+  const exchange = new Exchange(renamed);
+  const usual = exchange.inTextOf(origins);
   // The program's own files have all of theirs.
-  const zones = new DeadZones(origins.text, origins, /(^|\/)node_modules\//);
-  if (origins.text.includes(" = __esm(")) for (const s of statementsOf(origins.text)) zones.add(s);
+  const zones = new DeadZones(usual.text, usual, /(^|\/)node_modules\//);
+  if (usual.text.includes(" = __esm(")) for (const s of statementsOf(usual.text)) zones.add(s);
   return withLinks({
-    source: applyEdits(origins.text, zones.edits(0)),
+    source: exchange.in(applyEdits(usual.text, zones.edits(0))),
     workers: revealer.workers,
     data: revealer.data,
     listed: [...revealer.listed],

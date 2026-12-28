@@ -1827,6 +1827,15 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       expect(await program.compare([`${server.port}`, ...indices], variables)).toBe("proxy\n");
   });
 
+  test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
+    const source = `const [stream, net] = [require("node:stream"), require("node:net")];
+      new Function("given", process.argv[2])(${given});
+      new net.Socket().push("a");`;
+    using program = await built(source);
+    const text = "/* bun:jsc */ given.Readable.prototype.push = x => console.log(x)";
+    expect(await program.compare([text])).toBe("a\n");
+  });
+
   test("a proxy that is set after the engine has seen an agent or a socket", async () => {
     const loaded = `module.exports = { see: o => ({ ...o }), get: name => require("node:" + name).get(name + "://localhost:1") };`;
     const source = `import net from "node:net";

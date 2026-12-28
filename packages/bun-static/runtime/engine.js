@@ -1478,6 +1478,8 @@ function bridge(roots, units, open) {
         : key === root || STREAMS.includes(key);
     if (!isHolder && !HOLDERS.has(key)) return;
     followedBuiltins.add(o);
+    // The library's classes of streams cross as these. Nothing else would lead to followModule.
+    if (root === "node:stream" && staticModules !== undefined) getBuiltinModule(root);
     if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o);
   }
   const followedBuiltins = new Set();

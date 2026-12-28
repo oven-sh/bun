@@ -251,8 +251,12 @@ function unfaithful(plan: Plan): [Instr, string][] {
   const ofGlobals = [...plan.owner]
     .filter(([i, { fn }]) => !fn.prelude && i.args[0]?.type.only === realm)
     .map(([i]) => i);
+  // That variable may be "Function", and what its code does to the copy of a URL would be lost.
+  const exposesURL = classesIn("exposed").some(c =>
+    ["URL", "URLSearchParams"].some(name => inference.inherits(c, realm[name].prototype)),
+  );
   const hidesGlobals =
-    (added(realm) || ofGlobals.some(i => i.op === "set")) &&
+    (added(realm) || exposesURL || ofGlobals.some(i => i.op === "set")) &&
     ofGlobals.some(i => (i.op === "get" || i.op === "has") && i.args[1].op !== "const");
   const constructed = new Set(
     plan.owner.keys().flatMap(i => (i.op === "new" || (i.op === "call" && i.x.super) ? i.args[0].type.cls : [])),

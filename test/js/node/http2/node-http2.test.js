@@ -11451,3 +11451,24 @@ describe("pskCallback", () => {
     });
   });
 });
+
+it.each([
+  ["false", false],
+  ["a function", () => {}],
+])(
+  "a client reports the error of a Proxy around a stream that answers unknown symbols with %s",
+  async (_, fallback) => {
+    const { promise: written, resolve } = Promise.withResolvers();
+    const socket = new Proxy(new Duplex({ read() {}, write: (chunk, encoding, done) => resolve(done()) }), {
+      get: (target, key, receiver) =>
+        typeof key === "symbol" && Symbol.keyFor(key) && !(key in target)
+          ? fallback
+          : Reflect.get(target, key, receiver),
+    });
+    const session = http2.connect("http://localhost", { createConnection: () => socket });
+    await written;
+    const error = new Error("lost");
+    socket.destroy(error);
+    expect((await once(session, "error"))[0]).toBe(error);
+  },
+);

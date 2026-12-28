@@ -41,19 +41,26 @@ var $mirrored;
 var $wantedMirrors;
 /** The exports of mirrors.js. */
 var $mirrors;
+/** By path, the library's prototypes that may have hooks and are not in MIRRORED. Its modules may export the engine's classes instead. */
+var $hooked;
+function $noteHooked(name, C) {
+  ($hooked ??= { __proto__: null })[name + ".prototype"] = C.prototype;
+  $mirrors?.forgetHooks(true);
+}
 function $mirror(path, o, keys, first, load) {
   if (keys.includes(",emit")) first.emit = o.emit;
-  $mirrored = { path, o, keys, first, load, copy: undefined, replaced: undefined, earlier: $mirrored };
-  if ($wantedMirrors) $startMirrors($wantedMirrors);
+  $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
+  if ($wantedMirrors) $startMirrors($wantedMirrors, true);
 }
 /** The members that such an object began with. */
 function $firstMembers(path) {
   for (let it = $mirrored; ; it = it.earlier) if (it.path === path) return it.first;
 }
-function $startMirrors(wanted) {
+function $startMirrors(wanted, isNew) {
   $wantedMirrors = wanted;
   for (let it = $mirrored; it; it = it.earlier)
-    if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
+    if (wanted === "all" || it.path === "http2" || !it.path.includes("http"))
+      ($mirrors ??= it.load()).follow(it, isNew);
 }
 /** The last of the prototypes that acceptInstances in engine.js asks about. Each has the one before. */
 var $accepted;
@@ -69,16 +76,20 @@ function $extendsOtherVersion(o, key) {
   while ($isObject(o) && !$prelude.isHost(o)) o = Object.getPrototypeOf(o);
   return $isObject(o) && (o === $inEngine(key).prototype || $prelude.engine("instanceof", o, $inEngine(key)));
 }
+/** Whether the engine goes by what it has last been told of the hooks here. Undefined until it has asked. */
+var $areHooksCompared;
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
   if (path === "channels") return void $optional("./followers");
   if (path === "input")
     return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
   if (path === "methods") return $mirrors.METHODS;
-  if (path === "replaced") return $mirrors?.replacedMethods(key);
+  if (path === "hook") return $mirrors.isHook(key, d.value);
+  if (path === "hooks") return (($areHooksCompared = true), $mirrors?.hooksAt(key));
   if (path === "compares") return !!$optional("./identity") && !!$mirrors;
   if (d && "prototype" in d) return $isAccepted(path, d.prototype);
   if (d && "receiver" in d) return $mirrors?.ownMethodFor(path, key, d.receiver) ?? false;
+  if (d && "instance" in d) return $mirrors.isOwnOrInherits(path, d.instance);
   // A program may only have "fetch".
   if (d && "setting" in d) {
     const defaults = () => $optional("./contexts")?.defaults ?? {};

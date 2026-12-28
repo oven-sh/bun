@@ -1,4 +1,5 @@
-import { ClientRequest, STATUS_CODES } from "node:http";
+import { ClientRequest, IncomingMessage, ServerResponse, STATUS_CODES } from "node:http";
+import { Agent, Server } from "node:https";
 import { Readable } from "node:stream";
 import { TLSSocket } from "node:tls";
 import { MIRRORED } from "../../src/library";
@@ -12,9 +13,14 @@ const { HTTPParser, methods, allMethods } = (process as any).binding("http_parse
 const keysOfChain = (o: object): string[] =>
   o === Object.prototype ? [] : [...Object.getOwnPropertyNames(o), ...keysOfChain(Object.getPrototypeOf(o))];
 // node:stream adds the operators.
-const methodsOfClients = new Set([TLSSocket, ClientRequest, Readable].flatMap(C => keysOfChain(C.prototype)).sort());
+const ofClasses = [TLSSocket, ClientRequest, IncomingMessage, ServerResponse, Agent, Server, Readable].flatMap(C =>
+  keysOfChain(C.prototype),
+);
+/** What other modules take from node:net and node:tls. */
+const ofModules = ["Socket", "TLSSocket", "Server", "_normalizeArgs", "isIP", "convertALPNProtocols"];
+const methodsOfNetwork = new Set([...ofClasses, ...ofModules].sort());
 export const data = {
-  methodsOfClients: ` ${[...methodsOfClients].join(" ")} `,
+  methodsOfNetwork: ` ${[...methodsOfNetwork].join(" ")} `,
   parserConstants: { ...HTTPParser },
   parserMethods: { methods, allMethods },
   statusTexts: STATUS_CODES,
@@ -47,7 +53,38 @@ const forEngine = (name: string, key: string, value: string) =>
 /** The like for a member that the program does not see, and that a trap of its proxies therefore does not find. */
 const onlyForEngine = (name: string, key: string, value: string) =>
   atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
-/** See kStaticNet in net.ts. */
+/**
+ * The engine's node:http2 cannot take the handle, so it writes to the socket and hears its errors. In Bun the writes of a session
+ * raise no EPIPE, and clients know a lost connection by ECONNRESET. The socket keeps its error, since a session hides a reset that
+ * nothing listens for.
+ */
+const ERROR_FOR_HTTP2 = `error => errorsOfHttp2?.has(error) && error.code === "EPIPE" ? new ErrnoException(uv().UV_ECONNRESET, "write") : error`;
+/** With TLS over another stream, Bun's session hears the errors of that too. */
+const WRITE_FOR_HTTP2 = `(socket, chunk) => {
+  const below = socket[kupgraded];
+  if (!below || (below instanceof Socket && !below.encrypted))
+    (unsentOfHttp2 ??= new WeakMap()).set(socket, (unsentOfHttp2.get(socket) ?? 0) + chunk.length);
+  return socket.write(chunk);
+}`;
+/** Notes the errors that a handle raises while nothing but such a session has written. After any other write, its count is NaN. */
+const notesErrorsOfHttp2: Patch[] = [
+  [
+    "function onWriteComplete(",
+    `let unsentOfHttp2, errorsOfHttp2;
+    function takeOfHttp2(socket, chunk) {
+      const unsent = unsentOfHttp2.get(socket);
+      if (unsent === undefined) return false;
+      const isAlone = unsent === socket.writableLength;
+      return (unsentOfHttp2.set(socket, isAlone ? unsent - chunk.length : NaN), isAlone);
+    }
+    $&`,
+  ],
+  ["const status = socket.writeBuffered(", "const isOfHttp2 = !!unsentOfHttp2 && takeOfHttp2(this, chunk); $&"],
+  ["writeHandle: socket, writeCallback: callback,", "$& isOfHttp2,"],
+  ['new ErrnoException(status, "write", reason);', "$& if (req.isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
+  ['uv().UV_EPIPE : status, "write");', "$& if (isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
+];
+/** See kStaticNet in net.ts and http2.ts. */
 const FOR_TLS = `{
   kclosed,
   kReadError,
@@ -56,6 +93,8 @@ const FOR_TLS = `{
   hasEnded: socket => !!socket[kended] && !socket[kclosed],
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
+  writeForHttp2: ${WRITE_FOR_HTTP2},
+  errorForHttp2: ${ERROR_FOR_HTTP2},
 }`;
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Notes what the objects of MIRRORED in protocol.js begin with. */
@@ -67,7 +106,7 @@ const mirrors = (module: string) =>
         const o = path.replace(module, "module.exports");
         // $mirror adds that one. A read of an inherited method here would change the predictions for the whole module.
         const own = keys.filter(key => key !== "emit");
-        const first = path.includes("globalAgent") ? `...o` : own.map(key => `${key}: o.${key}`);
+        const first = path.includes("globalAgent") ? `...o, ...o._events` : own.map(key => `${key}: o.${key}`);
         return `{ const o = ${o}; $mirror("${path}", o, "${keys}", { ${first} }, () => require("./mirrors")); }`;
       })
       .join(""),
@@ -80,6 +119,9 @@ const acceptsOthers = (path: string): Patch => [
   ),
   `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.apply(this, arguments);`,
 ];
+const hooked = (module: string, names: string) =>
+  atEnd(names.replace(/\w+/g, name => `$noteHooked("${module}.${name}", ${name});`));
+const checksServer: Patch = [/^Server\.prototype\.listen = .*/m, "$& $mirrors?.checkServer(this);"];
 /** See NETWORK_SYMBOLS in engine.js. */
 const sharedSymbols = (names: string) =>
   names.split(" ").map((name): Patch => [`Symbol("${name}")`, `__annotations.symbol("network", "${name}")`]);
@@ -95,6 +137,11 @@ export const patches: Area["patches"] = {
     tierIsRunning,
     [/Bun\.SHA1\.hash\((.*?) \+ GUID, "base64"\)/g, "$sys.framesAcceptValue($1)"],
     [/globalThis\.(?=(set|clear)Timeout)/g, ""],
+    // Otherwise each agent of the engine would seem to have its own way to connect.
+    [
+      "agent[kStaticAgents]?.()",
+      `$& ?? ($$extendsOtherVersion(agent, "node:http.Agent") ? $$prelude.engine("agentClasses") : undefined)`,
+    ],
     ["value instanceof Blob", "!$$isPlainBytes(value) && $&"],
     [/error\.\$detail/g, `require("./frames").detailOf(error)`],
     ["Buffer.from(crypto.getRandomValues(new Uint8Array(16)).buffer)", `require("node:crypto").randomBytes(16)`],
@@ -110,10 +157,12 @@ export const patches: Area["patches"] = {
     ["socket.$write(", "socket.writeBuffered("],
     ["Bun.listen(", `require("./handles").listen(`],
     [/\$bindgen\("SocketAddress.*\)/, `$inEngine("node:net.SocketAddress")`],
+    checksServer,
     acceptsOthers("net.Server.prototype"),
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Socket", "Net", FOR_TLS),
+    ...notesErrorsOfHttp2,
     ["this[kTimeout] = setTimeout(", "if (this._handle?.above === this._handle) this._handle?.noteTimeout(); $&"],
     [
       /^function closeWithTLSSocket\(.*\n.*/m,
@@ -123,7 +172,10 @@ export const patches: Area["patches"] = {
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),
     // The constructor does not know yet whether a socket is a client.
-    ['const isTLS = typeof this[bunTlsSymbol] === "function";', "$& if (isTLS) $mirrors?.checkClient();"],
+    [
+      'const isTLS = typeof this[bunTlsSymbol] === "function";',
+      "$& if ($mirrors && options.fd == null) $mirrors.checkSocket(this); if (isTLS) $mirrors?.checkClient();",
+    ],
     accepted("net", "Socket"),
     mirrors("net"),
   ],
@@ -150,10 +202,11 @@ export const patches: Area["patches"] = {
     // Only the engine can use a context that it has made.
     [
       /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
-      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkClient(); $&`,
+      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkSocket(TLSSocket.prototype); $mirrors?.checkClient(); $&`,
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
+    hooked("tls", "Server"),
     accepted("tls", "TLSSocket"),
     mirrors("tls"),
   ],
@@ -174,6 +227,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    hooked("http", "IncomingMessage OutgoingMessage"),
     accepted("http", "ClientRequest"),
     mirrors("http"),
   ],
@@ -185,7 +239,7 @@ export const patches: Area["patches"] = {
     // A client does not load the servers.
     [
       /^function Server\([^]*?(?=^function createServer)/m,
-      `let made; function makeServer() { require("node/_http_server");\n$&return (linkServerClass(), Server); }\n`,
+      `let made; function makeServer() { require("node/_http_server");\n$&return (linkServerClass(), $leavesTlsServers() || $noteHooked("https.Server", Server), Server); }\n`,
     ],
     ["new Server(options, requestListener);\n}", "new (serverClass())(options, requestListener);\n}"],
     [/^  get Server\(\)[^]*?(?=^  createServer)/m, "Server: undefined,\n"],
@@ -201,6 +255,7 @@ export const patches: Area["patches"] = {
     [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
     agentForAll,
     fillsOtherAgents("http"),
+    [/^Agent\.prototype\.addRequest = .*/m, "$& $mirrors?.checkAgent(this, req);"],
     acceptsOthers("_http_agent.Agent.prototype"),
     accepted("_http_agent", "Agent"),
     mirrors("_http_agent"),
@@ -219,11 +274,14 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
+    checksServer,
+    hooked("http", "Server ServerResponse"),
     // An https.Server is no http.Server.
     onlyForEngine(`require("node:events")`, "LeaveHttp", LEAVE_HTTP),
   ],
   "node/http2": [
     ownParts,
+    tierIsRunning,
     [/^const \{ \$data \} = .*\n.*/m, ""],
     // It needs the listener even if it has others, since that of pipe() throws the error again.
     [`this[kPush] && this.listenerCount("error") === 0`, "(($&) || H2FrameParser.isCutOff(session, this))"],
@@ -240,6 +298,7 @@ export const patches: Area["patches"] = {
     ownParts,
     // The engine counts up, and an agent shares a connection between requests with the same number.
     [/\+\+(?=perRequestCheckServerIdentityIndex)/g, "--"],
+    [/^ClientRequest\.prototype\.onSocket = .*/m, "$& $mirrors?.checkRequest(this, socket);"],
     acceptsOthers("http.ClientRequest.prototype"),
   ],
   "node/_http_common": [

@@ -163,6 +163,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_may_stop: native("", T.make(T.BOOL)),
   host_is_stopping: native("", T.make(T.BOOL)),
   host_has_realms: native("", T.make(T.BOOL)),
+  host_has_finding: native("i", T.make(T.BOOL)),
   host_has_changed_texts: native("", T.make(T.BOOL)),
   host_change_text: native("iiss", T.make(T.BOOL)),
   host_sync_time: native("idi", DOUBLE),

@@ -16,8 +16,12 @@ function $hasEngineOptions() {
   return $sys.startupOptions().some(word => !$data.options.includes(word.split("=")[0]));
 }
 function $startWithEngine() {
-  // The reply comes once they have all run.
-  if ($prelude.engine("isInPreload")) $prelude.engine("return", false);
+  $prelude.engine("copyVariables", $firstEnv);
+  if ($prelude.engine("isInPreload")) {
+    // The reply comes once they have all run.
+    $prelude.engine("return", false);
+    $prelude.engine("copyVariables", $firstEnv);
+  }
   if ($inEngine("process.noDeprecation")) process.noDeprecation = true;
   if ($inEngine("process.throwDeprecation")) process.throwDeprecation = true;
 }

@@ -12,9 +12,7 @@ import {
   COMPUTES_MODULES,
   ERROR_CALL,
   isProvided,
-  mayEvaluate,
   NAMES_MODULE,
-  NAMES_VM,
   replaceInCode,
   SUPPORT,
   TESTS_FOR_WORKER,
@@ -246,8 +244,8 @@ function filesFor({ spelled, providers, allModules, allMembers, top, files }: Ca
   }
   for (const id of needed) {
     for (const other of found.getOrInsert(id, files.get(id)!).needs) needed.add(other);
-    // Evaluated text may subscribe to the channels of the network.
-    if (id === "node:net" && program && (mayEvaluate(program) || program.has(NAMES_VM))) needed.add("./followers");
+    // The build cannot tell whether the engine will evaluate text that subscribes.
+    if (id === "node:net" || id === "node:diagnostics_channel") needed.add("./followers");
   }
   return new Map([...needed].sort().map(id => [id, found.get(id)!]));
 }

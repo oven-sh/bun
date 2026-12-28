@@ -145,6 +145,8 @@ struct Recorder<'a> {
     parser: &'a mut RequestParser,
     input: &'a [u8],
     is_lenient: bool,
+    /// With more, they are passed as one text. That costs another copy if they are read.
+    max_separate_fields: usize,
     results: *mut c_void,
     add: extern "C" fn(*mut c_void, *const u8, usize),
 }
@@ -176,9 +178,31 @@ impl Connection for &mut Recorder<'_> {
             request.has_transfer_encoding().into(),
             request.after_head().len(),
         ];
-        let mut texts = Vec::with_capacity(32);
-        texts.extend([request.method(), request.target()]);
-        texts.extend(request.fields().flat_map(|field| [field.name, field.value]));
+        if request.fields().len() <= self.max_separate_fields {
+            let mut texts = Vec::with_capacity(32);
+            texts.extend([request.method(), request.target()]);
+            texts.extend(request.fields().flat_map(|field| [field.name, field.value]));
+            self.event(RequestEvent::Head, &numbers, &texts);
+            return Some(self);
+        }
+        // A string for each takes several times the memory. Not even a lenient value has a line feed.
+        // The form is that of `joinedFields` in responses.js.
+        const LONG_VALUE: usize = 512;
+        let sizes = request.fields().map(|f| f.name.len() + f.value.len() + 2);
+        let mut lines = Vec::with_capacity(sizes.sum());
+        let mut texts = vec![request.method(), request.target(), b""];
+        for field in request.fields() {
+            lines.extend_from_slice(field.name);
+            if field.value.len() < LONG_VALUE {
+                lines.push(b'\n');
+                lines.extend_from_slice(field.value);
+            } else {
+                lines.extend_from_slice(b":\n");
+                texts.push(field.value);
+            }
+            lines.push(b'\n');
+        }
+        texts[2] = &lines;
         self.event(RequestEvent::Head, &numbers, &texts);
         Some(self)
     }
@@ -213,6 +237,7 @@ unsafe extern "C" fn Bun__StaticHTTP__readForServer(
     max_header_size: u32,
     max_headers_count: u32,
     leniency: u32,
+    max_separate_fields: u32,
     results: *mut c_void,
     add: extern "C" fn(*mut c_void, *const u8, usize),
 ) {
@@ -229,6 +254,7 @@ unsafe extern "C" fn Bun__StaticHTTP__readForServer(
         parser,
         input,
         is_lenient: leniency & 3 != 0,
+        max_separate_fields: max_separate_fields as usize,
         results,
         add,
     };

@@ -2,6 +2,7 @@
 
 const { answerOf, receivedRequest } = require("./bodies");
 const { Inflow } = require("./inflow");
+const { withFewRepetitions } = require("./repetitions");
 const { receivers, call } = require("./serving");
 const { discard, isSendable, send, sendError, sendNothing, reportError } = require("./answers");
 
@@ -57,7 +58,7 @@ class Exchange {
     this.mayUpgrade = mayUpgrade;
     this.#url = url;
     this.#shownTarget = oddTarget;
-    this.#lines = lines;
+    this.#lines = withFewRepetitions(lines);
     receivers.set(id, this);
   }
 
@@ -81,7 +82,7 @@ class Exchange {
     const at = $sys.serverField(this.#lines, key, false);
     return at >= 0 ? this.#lineAt(at) : at === -1 ? undefined : null;
   }
-  /** As it has arrived, whatever the program has done to the headers. */
+  /** As it has arrived, whatever the program has done to the headers. The key has to be in NEED_FIRST_VALUE of repetitions.js. */
   firstField(key) {
     const at = $sys.serverField(this.#lines, key, true);
     if (at >= 0) return this.#lineAt(at);

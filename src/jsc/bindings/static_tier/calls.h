@@ -92,6 +92,17 @@ static V part_take_input(V wants_buffer) {
   V bytes = buffer_with(Natives::Input::untaken(), wants_buffer != boolean(true), true);
   return Natives::Input::dropUntaken(), bytes;
 }
+// The names and values of a request, from a line for each. They are copies, since a slice would keep all of the text.
+static V part_fields_of_lines(V text) {
+  if (!is_text(text) || IS_WIDE(text)) return 0;
+  std::string_view rest(CHARS(text), LEN(text));
+  u64 count = 0;
+  for (size_t at = 0; (at = rest.find('\n', at)) != rest.npos; at++) count++;
+  V list = new_list(count);
+  for (size_t size; (size = rest.find('\n')) != rest.npos; rest.remove_prefix(size + 1))
+    part_push(list, P_V(str_of(std::span((const Latin1Character*)rest.data(), size))));
+  return keep(text), list;
+}
 // The headers of a request, from its names and values. Undefined if one of them is unusual, comes twice or becomes an array.
 static V part_object_of_fields(V list) {
   if (!is_plain_list(list)) return 0;

@@ -252,9 +252,14 @@ function tellOfMember(pair, key, d, isEarlier) {
   const kind = isOriginal ? Member.ORIGINAL : isOwn ? Member.OF_LIBRARY : Member.CHANGED;
   engine("takeMember", pair.id, key, d && fromDescriptor(d), kind, isEarlier);
 }
-function reparentVersion(o, proto) {
+/** Returns whether the engine has no object that takes the new prototype too. */
+function reparentVersion(o) {
   "use rare";
+  if ($hasOwn(o, "$$mayHaveHooks")) SYSTEM_HOOKS.changeHooks(o);
   if ($hasOwn(o, "$$pair") && !making) engine("missPrototype", o.$$pair.id);
+  return (
+    $hasOwn(o, "$$interface") || $hasOwn(o, "$$mirrored") || $hasOwn(o, "$$pair") || $hasOwn(o, "$$isOnlyForHooks")
+  );
 }
 /** It is about to be made, and may leave out fields. */
 function changePaired(o, key, given) {
@@ -436,6 +441,12 @@ function mirror(o, path) {
   [o.$$twinIn, o.$$mirrored] = [path, true];
   $c_dyn_watch(objectOnly(o));
 }
+/** The like for any object that such a one inherits from. Returns whether that can be done. */
+function watchForHooks(o) {
+  if (!$is(o, "object") || isExotic(o)) return false;
+  if (!isWatched(o)) (([o.$$twinIn, o.$$isOnlyForHooks] = ["", true]), $c_dyn_watch(objectOnly(o)));
+  return (o.$$mayHaveHooks = true);
+}
 /** The last of the members of prototypes that only the engine finds. Each has the one before. A string stands for the private symbol with that description, and has a getter. */
 let engineMembers;
 function memberForEngine(o, key) {
@@ -464,6 +475,7 @@ function fallBackToInterface(made, F, target) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  if ($hasOwn(o, "$$mayHaveHooks")) SYSTEM_HOOKS.changeHooks(o, key, d, heldMember(o, key));
   if ($hasOwn(o, "$$pair") && (changePaired(o, key, d), !$hasOwn(o, "$$mirrored"))) return true;
   if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
   if ($hasOwn(o, "$$interface")) {
@@ -472,7 +484,8 @@ function changeMirrored(o, key, d) {
     tellEngine("change", SYSTEM.original(o.$$interface).prototype, key, d && fromDescriptor(d), isOwn, true);
     return true;
   }
-  return $hasOwn(o, "$$mirrored") && (SYSTEM_HOOKS.changeMirrored(o.$$twinIn, key, d), true);
+  if ($hasOwn(o, "$$mirrored")) return (SYSTEM_HOOKS.changeMirrored(o.$$twinIn, key, d), true);
+  return $hasOwn(o, "$$isOnlyForHooks");
 }
 function takeMirrored(o, key, d) {
   if (typeof o === "string") return SYSTEM_HOOKS.takeMirrored(o, key, d);
@@ -1732,7 +1745,10 @@ const SYSTEM = {
   /** The engine's Bun.stdin.stream(), if it has made that. Otherwise it will call the function for it. */
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
-  isOfLibrary: o => isOfLibrary(o),
+  watchForHooks: o => watchForHooks(o),
+  /** Whether static code is known to have all hooks of the engine, and with true, the engine all of static code. */
+  hasAllHooks: inBoth => $c_host_has_finding(inBoth ? Hooks.ALL_IN_BOTH : Hooks.ALL_IN_PROGRAM),
+  isOfLibrary: f => isOfLibrary(f) && !$hasOwn(f, "$$boundTarget"),
   noteStream: () => ($c_dyn_changes_builtin(), noteStream()),
   askForKeys: () => void $c_sys_note_keys(),
   /** Someone at a terminal waits for what the program does next. */

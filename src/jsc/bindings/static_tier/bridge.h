@@ -122,6 +122,7 @@ struct Bridge {
   struct BufferWatches* buffer_watches { nullptr };
   // See changes.h.
   struct Changes* changes { nullptr };
+  struct Remembered* remembered { nullptr };
   // See callForTimer.
   u64 timer_depth { ~0ul };
   // Whether code may tie something to a wrapper, as a weak key or as the private field of a subclass.
@@ -841,7 +842,8 @@ static void weigh_text(JSObject* copy, u32 id, u64 added) {
 }
 INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
 static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
-  if (change.is_whole) return false;
+  // A closed program has no observer, and takes no changes.
+  if (change.is_whole || !observer) return false;
   // For steps, static code parses the query of a URL. That only pays if it changes again and again.
   return !is_url || std::exchange(told_url(id), id) == id;
 }
@@ -2001,6 +2003,9 @@ static void note_source(const String& text) {
 BINDING(expectElements) { return expect_elements(), JSC::jsUndefined(); }
 // See changes.h. A key is a string or a symbol.
 BINDING(followObject) { return follow_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
+BINDING(rememberObject) { return remember_object(JSC::asObject(ARGUMENT(0))), JSC::jsUndefined(); }
+BINDING(takeChangedObject) { return take_changed_object(); }
+BINDING(rememberFinding) { return remembered().finding = ARGUMENT(0).asNumber(), JSC::jsUndefined(); }
 BINDING(followGetter) { return CHANGES.getter.set(realm->vm(), JSC::asObject(ARGUMENT(0))), CHANGES.call = JSC::getCallData(ARGUMENT(0)), JSC::jsUndefined(); }
 BINDING(pollAfter) { return CHANGES.wants_texts = true, CHANGES.switches_to_poll = ARGUMENT(0).asNumber(), JSC::jsUndefined(); }
 // Takes a word that is not empty, and a text. Or undefined for all code, or null for what has been evaluated.
@@ -2162,7 +2167,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(connect) X(run) X(resume) X(request) X(idOf) X(handlerOf) X(newWrapper) X(wrapperAt) X(hostAt) X(setKnownLength) X(setPosition) X(setMarks) X(makeError) X(native) X(joinLoop) X(expectRealms) X(askPlugins) X(settle) X(collect)
   X(turns) X(finishJobs) X(reportRejections) X(isIdle) X(microtasks) X(settleInTurn) X(takeReactions) X(followLater) X(blankError) X(lend) X(isTooLong) X(isJobOfPause) X(trackContexts) X(ageTickQueue) X(pinBuffer) X(watchReal) X(wasmMemory) X(watchSources) X(anchorWrapper)
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
-  X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
+  X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(rememberObject) X(takeChangedObject) X(rememberFinding) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
   X(isInPreload) X(holdEntry)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
@@ -2302,6 +2307,8 @@ static void end_setup(void) {
   if (!is_prebuilding && !--setups && defers_termination) BRIDGE.realm->vm().traps().undoDeferTermination(JSC::VMTraps::DeferAction::DeferForAWhile);
 }
 static B host_has_realms(void) { return BRIDGE.has_realms; }
+// Whether it is at least that one. This saves a trip for each connection.
+static B host_has_finding(u64 least) { return BRIDGE.remembered && BRIDGE.remembered->finding >= least && !BRIDGE.remembered->containsIf(has_remembered_changed); }
 static B host_has_changed_texts(void) { return !BRIDGE.changed_texts.isEmpty(); }
 // As "giveBack" of engine.js. A stream of bytes needs it for each chunk.
 static void request_detach(JSObject* buffer) { Binding::make_request(BRIDGE.realm, DETACH_OP, 1, [&](u64) -> JSValue { return buffer; }); }

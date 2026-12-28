@@ -312,6 +312,10 @@ const RANDOM_REPEATS = `
     // These append to a unit.
     s => { s += "."; for (let n = below(9); n--; ) { put(s.repeat(3)); s += word(2); put("".padEnd(size(), s)); s += "-"; } return s; },
     s => { for (let n = 0; n < 3; n++) { s += "ab"; s += "cd"; s += s.repeat(2); } return s; },
+    // Under stress, these share their texts.
+    s => s.replace(word(2), word(below(3))), s => any().replace(/b"é/, s), s => any().replaceAll(word(5, 4), word(3)), s => any().replace(/ab"éb|^$/g, "€"),
+    s => any().replace(/$/g, s), s => any().replace(/(a)b"é/g, "[$1$&]"),
+    s => text.substr(below(9000), below(2000)) + word(2), s => \`\${s}-\${any()}-\${any()}\`,
   ];
   const reads = [s => s, s => s.charAt(below(s.length + 1)), s => "" + s.codePointAt(below(s.length + 1)), s => s.substr(below(s.length + 1), below(300)),
     s => { let sum = 0; for (let n = below(s.length + 1), end = Math.min(n + below(5), s.length); n < end; n++) sum = 31 * sum + s.charCodeAt(n); return "" + sum; },
@@ -362,6 +366,14 @@ const READ_REPEATS = `
   const dropped = process.memoryUsage.rss() - before;
   for (let n = 0; n < 2e5; n++) { const s = lazy("ab", 550); if (!s.includes("c") && n % 8 === 0) kept.push(s); }
   console.log(state, dropped < 30e6, process.memoryUsage.rss() - before < 70e6, kept.length);`;
+// Each of these would take 300 MB or more.
+const SHARED_TEXTS = `
+  const head = flat("abc", 800), foot = flat("de", 1200), page = [head, foot].join("@"), text = flat("abcdefg", 9000), kept = [];
+  for (const make of [n => \`\${head}\${n}\${foot}\`, n => text.substr(n % 999, 4800) + n, n => page.replace("@", "" + n), n => page.replace(/@/g, "" + n)]) {
+    for (let n = 0; n < 7e4; n++) kept.push(make(n));
+    console.log(process.memoryUsage.rss() < 300e6);
+  }
+  console.log(kept.length, kept.at(-1) === head + 69999 + foot);`;
 const JOINED_HOLES = `
   const list = new Array(999), see = separator => console.log(digest(list.join(separator)), state);
   see(), see(""), see("ab");
@@ -401,6 +413,8 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
     agrees(UNREAD_REPEATS, flags, [{}, { BUN_STATIC_MEMORY_MB: "1000" }], "true\n", 60));
   test("repetitions that are read leave no more garbage than other strings", () =>
     agrees(READ_REPEATS, flags, [{}], "1 true true 25000\n", 60));
+  test("templates, excerpts and edits that fill the heap share their texts", () =>
+    agrees(SHARED_TEXTS, flags, [{}], "true\n".repeat(4) + "280000 true\n", 60));
   if (mode === "open" || mode === "parts") test("holes are joined", () => agrees(JOINED_HOLES, checked));
   if (flags.includes("inference")) {
     test("random texts of JSON", () => agrees(TEXTS_OF_JSON, checked, [{}, { BUN_STATIC_STRESS: "2" }, PORTABLE]));

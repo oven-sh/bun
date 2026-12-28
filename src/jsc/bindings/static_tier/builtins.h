@@ -1679,6 +1679,7 @@ template<B is_quiet = false> OUTLINE P replace_matches(V s, V target, V given, B
     if (!is_text(target)) return search_on<is_quiet>(target, s, behind_match());
     return range[0] = str_find(V_P(s), V_P(target), from), range[1] = range[0] + LEN(target), range[0] >= 0;
   };
+  i64 first = range[0];
   do {
     i64 done = 0;
     copy(V_P(s), from, range[0]), from = range[1];
@@ -1696,6 +1697,10 @@ template<B is_quiet = false> OUTLINE P replace_matches(V s, V target, V given, B
     }
     copy(how, done, LEN(how));
   } while (all && finds_next());
+  if (is_shared_by_edits(V_P(s), first + LEN(s) - from, at - start - first)) {
+    P edited = text_end(start + first, at);
+    return text_reset(start), edited ? spliced_rope(V_P(s), first, from, edited) : nullptr;
+  }
   return copy(V_P(s), from, LEN(s)), text_end(start, at);
 }
 template<B all> OUTLINE V replace_quietly(SIX) {

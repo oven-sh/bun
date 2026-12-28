@@ -246,6 +246,8 @@ OUTLINE B is_frequent_operand(P s) {
   u32& copied = operand_areas.copied[((u64)DATA(s) >> 20) % std::size(operand_areas.copied)];
   return copied > 4 << 20 || (copied += LEN(s), false);
 }
+// Keeping a text costs less than many copies of its long parts, such as those around each of its edits.
+OUTLINE B is_part_often_copied(P s) { return is_marked_cell(OWNER(s)) && exceeds_copies(OWNER(s) + 1ul, 4ul * LEN(R_P(OWNER(s))), LEN(s)); }
 // Of an operand that cannot grow: whether that is since its buffer goes on in another way.
 static B is_branching(P s, u64 length) {
   if (!(EXTRA(s) & VIEW && EXTRA(R_P(OWNER(s))) & BUFFER) || length - LEN(s) > length / 8 || !is_most_of_text(s)) return false;
@@ -257,11 +259,11 @@ INLINE B is_worth_sharing(auto& sums, P s, u64 length, auto is_common) {
   // The next collection may only come when they have filled the heap.
   sums.seem_kept |= (sums.taken += length) > room_in_heap();
   if (!sums.seem_kept && !STRESSING) return false;
-  if (length > 2ul * LEN(s) || is_rope(s) || !program.has_ropes || is_prebuilding || !is_common()) return false;
+  if (is_rope(s) || !program.has_ropes || is_prebuilding || !is_common()) return false;
   if (STRESSING) return stress.below(2);
   return copying_credit < 0 ? (sums.taken -= length - sizeof(Rope), true) : (copying_credit -= length, false);
 }
-OUTLINE B has_many_copies(P s, u64 length) { return is_worth_sharing(long_sums, s, length, [&] { return is_branching(s, length) || is_frequent_operand(s); }); }
+OUTLINE B has_many_copies(P s, u64 length) { return is_worth_sharing(long_sums, s, length, [&] { return is_branching(s, length) || is_frequent_operand(s) || (EXTRA(s) & VIEW && is_part_often_copied(s)); }); }
 // Only a long buffer counts that by itself.
 OUTLINE B is_often_outgrown(P s, u64 length) { return LEN(s) < MAX_SMALL && is_frequent_operand(s) && is_worth_sharing(growing_sums, s, length, [] { return true; }); }
 INLINE B may_share_operands(void) { return marked_bytes > 128 << 20 || (marked_bytes > 16 << 20 && has_little_memory) || (STRESSING && stress.seed > 1); }
@@ -269,8 +271,6 @@ INLINE B are_sums_kept(void) { return long_sums.seem_kept && may_share_operands(
 INLINE B is_shared_operand(P s, u64 length, B is_growing = false) {
   return UNLIKELY(may_share_operands()) && LEN(s) > MAX_COPIED && (is_growing ? is_often_outgrown(s, length) : has_many_copies(s, length));
 }
-// Keeping a text costs less than many copies of its long parts, such as those around each of its edits.
-OUTLINE B is_part_often_copied(P s) { return is_marked_cell(OWNER(s)) && exceeds_copies(OWNER(s) + 1ul, 4ul * LEN(R_P(OWNER(s))), LEN(s)); }
 INLINE B suits_piece(P s) { return is_most_of_text(s) || (UNLIKELY(may_share_operands()) && LEN(s) > MAX_SMALL && is_part_often_copied(s)); }
 // Sums with one part of a text after another may never be read. Once their copies have cost far more than all of it, they keep it instead.
 OUTLINE B is_often_copied(P part) {

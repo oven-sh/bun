@@ -1004,6 +1004,14 @@ static P str_add_up(P a, P b, P c, P d) {
   u64 length = (u64)LEN(a) + LEN(b) + LEN(c) + LEN(d), wide = IS_WIDE(a) | IS_WIDE(b) | IS_WIDE(c) | IS_WIDE(d);
   return length >= TOO_LONG ? 0 : is_tight_sum(length, a, b, c, d) ? tight_sum(a, b, c, d) : concat_quickly(4, std::array { a, b, c, d }.data(), length | wide * ANY_WIDE);
 }
+// Many edits of one text share it, as many sums do. "rest" is how much of it stays, and "more" how much is new.
+INLINE B is_shared_by_edits(P s, u64 rest, u64 more) { return UNLIKELY(rest > MAX_COPIED) && rest >= LEN(s) / 4 * 3 && is_shared_operand(s, rest) && may_defer(rest + more); }
+OUTLINE P spliced_rope(P s, u64 from, u64 to, P piece) {
+  auto add = [](P a, P b) { return LEN(a) && LEN(b) && LEN(a) + LEN(b) > MAX_COPIED ? rope_of_two(a, b) : str_add(a, b); };
+  if (from + LEN(piece) + LEN(s) - to >= TOO_LONG) return 0;
+  collect_before_rope(LEN(s) << IS_WIDE(s));
+  return add(add(str_slice(s, 0, from), as_piece(piece)), str_slice(s, to, LEN(s)));
+}
 // With "piece" in place of a range. Null if that is too long, or does not fit.
 static P str_splice(P s, u64 from, u64 to, P piece) {
   if (from > to || to > LEN(s)) return 0;
@@ -1014,6 +1022,7 @@ static P str_splice(P s, u64 from, u64 to, P piece) {
   if (!more && (!from || !rest)) return without_owner(from ? str_slice(s, 0, from) : str_slice(s, to, LEN(s)));
   if (!from && !rest) return without_owner(unowned(piece));
   if (length > MAX_COPIED || IS_WIDE(s) | IS_WIDE(piece) || is_rope(s)) {
+    if (is_shared_by_edits(s, from + rest, more)) return spliced_rope(s, from, to, piece);
     if (is_tight_sum(length, s, piece)) return tight_sum(str_slice(s, 0, from), piece, str_slice(s, to, LEN(s)));
     return str_add(str_add(str_slice(s, 0, from), piece), str_slice(s, to, LEN(s)));
   }

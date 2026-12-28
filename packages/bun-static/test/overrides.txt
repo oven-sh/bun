@@ -99,6 +99,7 @@ hasNewArrivals host.js open/signals.js
 hasOtherZone host.js open/utilities.js
 hasOwn library.js open/objects.js
 hasOwnExit host.js open/host.js
+hasPendingGetter library.js open/host.js
 hasReplacedMembers open/replaced.js prelude.js
 hasStep collections.js open/parts.js
 hasTag open/utilities.js spelled/types.js

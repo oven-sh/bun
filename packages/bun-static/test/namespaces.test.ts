@@ -485,6 +485,49 @@ describe.concurrent.skipIf(!hasTier)("the descriptor of a built-in's member", ()
     },
     TIME,
   );
+  test(
+    "does not refuse the engine to such a getter behind a star",
+    async () => {
+      const main = `import os from "node:os"; import * as ns from "star"; import { copy } from "look";
+      let failures = 0;
+      Object.defineProperty(os, "EOL", { get() { try { return new Bun.Transpiler(); } catch { failures++; } } });
+      console.log(copy(process.argv.length && ns).own, failures);`;
+      await agrees(main, { look: COPY, star: 'export * from "node:os"; export const own = 1;' }, OPEN);
+    },
+    TIME,
+  );
+  test.each([
+    [
+      "esbuild",
+      "Object.defineProperty(to, k, { get: () => m[k], enumerable: !(d = describe(m, k)) || d.enumerable });",
+    ],
+    [
+      "Rollup",
+      "d = Object.getOwnPropertyDescriptor(m, k); Object.defineProperty(to, k, d.get ? d : { get: () => m[k] });",
+    ],
+    [
+      "TypeScript",
+      `d = Object.getOwnPropertyDescriptor(m, k);
+      if (!d || ("get" in d ? !m.__esModule : d.writable)) d = { get: () => m[k] };
+      Object.defineProperty(to, k, d);`,
+    ],
+  ])(
+    "does not end the build's run in the helper of %s",
+    async (_, step) => {
+      const main = `import * as ns from "star"; import { copy, one } from "look";
+      const text = ["made", copy(ns).own, "early"].join("-");
+      console.log(process.argv.length && text, one);`;
+      const look = `var describe = Object.getOwnPropertyDescriptor;
+      export const one = Object.getOwnPropertyDescriptor([1], 0).value;
+      export function copy(m) { var to = {}, d; for (const k of Object.keys(m)) { ${step} } return to; }`;
+      using dir = directoryFor(main, { look, star: 'export * from "node:fs"; export const own = 1;' });
+      const build = await run(dir, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "program");
+      expect(build).toMatchObject({ exitCode: 0 });
+      expect(await run(dir, "./program")).toEqual({ stdout: "made-1-early 1\n", stderr: "", exitCode: 0 });
+      expect(Buffer.from(await Bun.file(join(`${dir}`, "program")).arrayBuffer()).includes("made-1-early")).toBe(true);
+    },
+    TIME,
+  );
   test.each(FORMS)(
     "keeps a copy of exports prebuilt %s",
     async (_, head) => {

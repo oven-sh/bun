@@ -428,6 +428,7 @@ function exportOf(o, key, isGetter) {
   const at = rules.length > 1 ? rules.indexOf(`<${key}>`) : -1;
   const rule = isGetter ? rules[at < 0 ? 0 : at - 1] : DATA;
   try {
+    if (rule === BUILT_IN && __open && !__inParts && hasPendingGetter(key)) return;
     if (rule === BUILT_IN)
       return { value: builtinExport(o, key), writable: true, enumerable: true, configurable: false };
     const value = rule === GETTER ? undefined : __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
@@ -436,6 +437,8 @@ function exportOf(o, key, isGetter) {
 }
 /** While it is set, a request that would give the engine the lead throws instead. */
 let refusesEngine = false;
+/** Whether the program has given a built-in a getter of that name before the engine leads. It would see the refusal. */
+const hasPendingGetter = key => false;
 function builtinExport(o, key) {
   const outer = refusesEngine;
   try {

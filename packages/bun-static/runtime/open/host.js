@@ -799,6 +799,13 @@ function replayChanges() {
   ($truncate(changes, 0), (changesByName = undefined), (voidChanges = 0), (hasReplayed = true));
   for (const change of pending) if (change.length) engine(...change);
 }
+function hasPendingGetter(key) {
+  "use shared";
+  "use rare";
+  for (const change of changes)
+    if (change[0] === "change" && change[2] === key && change[3] && !hasValue(change[3])) return true;
+  return false;
+}
 let changesByName;
 let [voidChanges, hasReplayed, deletedNames] = [0, false, 0];
 function tellEngine(...change) {

@@ -1,4 +1,5 @@
-import { ClientRequest, STATUS_CODES } from "node:http";
+import { ClientRequest, IncomingMessage, ServerResponse, STATUS_CODES } from "node:http";
+import { Agent, Server } from "node:https";
 import { Readable } from "node:stream";
 import { TLSSocket } from "node:tls";
 import { MIRRORED } from "../../src/library";
@@ -12,9 +13,14 @@ const { HTTPParser, methods, allMethods } = (process as any).binding("http_parse
 const keysOfChain = (o: object): string[] =>
   o === Object.prototype ? [] : [...Object.getOwnPropertyNames(o), ...keysOfChain(Object.getPrototypeOf(o))];
 // node:stream adds the operators.
-const methodsOfClients = new Set([TLSSocket, ClientRequest, Readable].flatMap(C => keysOfChain(C.prototype)).sort());
+const ofClasses = [TLSSocket, ClientRequest, IncomingMessage, ServerResponse, Agent, Server, Readable].flatMap(C =>
+  keysOfChain(C.prototype),
+);
+/** What other modules take from node:net and node:tls. */
+const ofModules = ["Socket", "TLSSocket", "Server", "_normalizeArgs", "isIP", "convertALPNProtocols"];
+const methodsOfNetwork = new Set([...ofClasses, ...ofModules].sort());
 export const data = {
-  methodsOfClients: ` ${[...methodsOfClients].join(" ")} `,
+  methodsOfNetwork: ` ${[...methodsOfNetwork].join(" ")} `,
   parserConstants: { ...HTTPParser },
   parserMethods: { methods, allMethods },
   statusTexts: STATUS_CODES,
@@ -100,7 +106,7 @@ const mirrors = (module: string) =>
         const o = path.replace(module, "module.exports");
         // $mirror adds that one. A read of an inherited method here would change the predictions for the whole module.
         const own = keys.filter(key => key !== "emit");
-        const first = path.includes("globalAgent") ? `...o` : own.map(key => `${key}: o.${key}`);
+        const first = path.includes("globalAgent") ? `...o, ...o._events` : own.map(key => `${key}: o.${key}`);
         return `{ const o = ${o}; $mirror("${path}", o, "${keys}", { ${first} }, () => require("./mirrors")); }`;
       })
       .join(""),
@@ -113,6 +119,9 @@ const acceptsOthers = (path: string): Patch => [
   ),
   `$& const theirs = $mirrors?.otherMethodFor("${path}", "$1", this); if (theirs) return theirs.apply(this, arguments);`,
 ];
+const hooked = (module: string, names: string) =>
+  atEnd(names.replace(/\w+/g, name => `$noteHooked("${module}.${name}", ${name});`));
+const checksServer: Patch = [/^Server\.prototype\.listen = .*/m, "$& $mirrors?.checkServer(this);"];
 /** See NETWORK_SYMBOLS in engine.js. */
 const sharedSymbols = (names: string) =>
   names.split(" ").map((name): Patch => [`Symbol("${name}")`, `__annotations.symbol("network", "${name}")`]);
@@ -143,6 +152,7 @@ export const patches: Area["patches"] = {
     ["socket.$write(", "socket.writeBuffered("],
     ["Bun.listen(", `require("./handles").listen(`],
     [/\$bindgen\("SocketAddress.*\)/, `$inEngine("node:net.SocketAddress")`],
+    checksServer,
     acceptsOthers("net.Server.prototype"),
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
@@ -157,7 +167,10 @@ export const patches: Area["patches"] = {
     [/^function (setDefaultAutoSelectFamily\w*)\([^]*?Default = value;/gm, `$& $prelude.setLater("net", "$1", value);`],
     acceptsOthers("net.Socket.prototype"),
     // The constructor does not know yet whether a socket is a client.
-    ['const isTLS = typeof this[bunTlsSymbol] === "function";', "$& if (isTLS) $mirrors?.checkClient();"],
+    [
+      'const isTLS = typeof this[bunTlsSymbol] === "function";',
+      "$& if ($mirrors && options.fd == null) $mirrors.checkSocket(this); if (isTLS) $mirrors?.checkClient();",
+    ],
     accepted("net", "Socket"),
     mirrors("net"),
   ],
@@ -184,10 +197,11 @@ export const patches: Area["patches"] = {
     // Only the engine can use a context that it has made.
     [
       /^  const \w+ = new TLSSocket\((?=.*connectOptions)/m,
-      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkClient(); $&`,
+      `if ($prelude.isHost(connectOptions.secureContext?.context)) return $inEngine("node:tls.connect")(connectOptions, normal[1]); $mirrors?.checkSocket(TLSSocket.prototype); $mirrors?.checkClient(); $&`,
     ],
     standsFor("tls", "TLSSocket"),
     atEnd(`$lazyMembers(tlsExports, ["Server"], () => $classOfServers("node:tls.Server", Server));`),
+    hooked("tls", "Server"),
     accepted("tls", "TLSSocket"),
     mirrors("tls"),
   ],
@@ -208,6 +222,7 @@ export const patches: Area["patches"] = {
       $lazyMembers(http_exports, Object.keys(messages), key => $classOfServers("node:http." + key, messages[key]));
       $lazyMembers(http_exports, ["_connectionListener", "Server", "ServerResponse"], key => require("./servers").memberOfHttp(key));`,
     ),
+    hooked("http", "IncomingMessage OutgoingMessage"),
     accepted("http", "ClientRequest"),
     mirrors("http"),
   ],
@@ -219,7 +234,7 @@ export const patches: Area["patches"] = {
     // A client does not load the servers.
     [
       /^function Server\([^]*?(?=^function createServer)/m,
-      `let made; function makeServer() { require("node/_http_server");\n$&return (linkServerClass(), Server); }\n`,
+      `let made; function makeServer() { require("node/_http_server");\n$&return (linkServerClass(), $leavesTlsServers() || $noteHooked("https.Server", Server), Server); }\n`,
     ],
     ["new Server(options, requestListener);\n}", "new (serverClass())(options, requestListener);\n}"],
     [/^  get Server\(\)[^]*?(?=^  createServer)/m, "Server: undefined,\n"],
@@ -235,6 +250,7 @@ export const patches: Area["patches"] = {
     [/\.\.\.this\.options\b/g, "...($mirrors ? $mirrors.toSpread(this.options) : this.options)"],
     agentForAll,
     fillsOtherAgents("http"),
+    [/^Agent\.prototype\.addRequest = .*/m, "$& $mirrors?.checkAgent(this, req);"],
     acceptsOthers("_http_agent.Agent.prototype"),
     accepted("_http_agent", "Agent"),
     mirrors("_http_agent"),
@@ -253,6 +269,8 @@ export const patches: Area["patches"] = {
     [/\$newArrayWithSize\(/g, "new Array("],
     [/\$putByValDirect\((\w+), (\w+), /g, "($1[$2] = "],
     [/defineProperty\(server, "\w+", \{|function assignablePeerMember.*\s*return \{/g, "$& __proto__: null,"],
+    checksServer,
+    hooked("http", "Server ServerResponse"),
     // An https.Server is no http.Server.
     onlyForEngine(`require("node:events")`, "LeaveHttp", LEAVE_HTTP),
   ],
@@ -274,6 +292,7 @@ export const patches: Area["patches"] = {
     ownParts,
     // The engine counts up, and an agent shares a connection between requests with the same number.
     [/\+\+(?=perRequestCheckServerIdentityIndex)/g, "--"],
+    [/^ClientRequest\.prototype\.onSocket = .*/m, "$& $mirrors?.checkRequest(this, socket);"],
     acceptsOthers("http.ClientRequest.prototype"),
   ],
   "node/_http_common": [

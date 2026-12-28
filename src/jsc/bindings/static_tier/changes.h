@@ -43,7 +43,7 @@ struct Changes {
     WTF::Vector<JSC::Strong<JSC::JSCell>> held;
     WTF::Bag<JSC::ChainedWatchpoint> watchpoints;
     JSC::Strong<JSC::Unknown> prototype {};
-    B began_with_elements { false }, has_gained_elements { false }, is_extensible { true };
+    B began_with_elements { false }, has_gained_elements { false }, is_extensible { true }, has_watchpoints { true };
   };
   struct Change { JSC::Strong<JSObject> object; Member was; B is_tried { false }; u32 failures { 0 }; };
   std::optional<JSC::InlineWatchpointSet> alarm { std::in_place, JSC::IsWatched };
@@ -105,7 +105,7 @@ static void check_fields(Changes::Followed& f, const u64* at, u64 count) { f.che
 static void guard_properties(Changes::Followed& f, JSObject* holder) {
   auto& vm = holder->vm();
   auto* structure = holder->structure();
-  B is_watchable = holder == f.object.get() && !structure->isUncacheableDictionary();
+  B is_watchable = f.has_watchpoints && holder == f.object.get() && !structure->isUncacheableDictionary();
   // Most prototypes are dictionaries until the engine first caches an access to them.
   if (is_watchable && holder != BRIDGE.realm && structure->isDictionary() && !structure->hasBeenFlattenedBefore()) holder->flattenDictionaryObject(vm);
   // Listing the keys of an object may set off the alarm.
@@ -316,4 +316,32 @@ static void forget_change(JSObject* o, const JSC::Identifier& key) {
   find_changes();
   u64 n = 0;
   CHANGES.untold.removeAllMatching([&](auto& change) { return n++ >= CHANGES.is_telling && change.object.get() == o && change.was.key == key; });
+}
+
+// These cost nothing at a switch, since they are only compared when a connection is made. See unsharedHooks in engine.js.
+struct Remembered : WTF::Vector<Changes::Followed> {
+  // What engine.js has concluded from them, for as long as they stay the same. Otherwise 0.
+  u32 finding { 0 };
+};
+static Remembered& remembered(void) { return *(BRIDGE.remembered ? BRIDGE.remembered : BRIDGE.remembered = new Remembered); }
+static void remember_object(JSObject* o) {
+  JSC::DeferTerminationForAWhile whole(o->vm());
+  remembered().append({ { o->vm(), o }, present_members(o), {}, {}, {} });
+  auto& f = remembered().last();
+  f.has_watchpoints = false, f.prototype.set(o->vm(), o->getPrototypeDirect());
+  guard_followed(f);
+}
+// Other than from one integer to another, since an agent counts its sockets.
+static B has_remembered_changed(const Changes::Followed& f) {
+  auto is_alike = [](u64 a, u64 b) { return a == b || (JSValue::decode(a).isInt32() && JSValue::decode(b).isInt32()); };
+  return f.prototype.get() != f.object->getPrototypeDirect() || !std::ranges::all_of(f.checks.forms, &Changes::Form::holds)
+    || !std::ranges::all_of(f.checks.fields, [&](auto& fields) { return fields.holds() || std::ranges::equal(std::span(fields.at, fields.values.size()), fields.values, is_alike); })
+    || !std::ranges::all_of(f.checks.words, [&](auto& word) { return is_alike(*word.at, word.value); });
+}
+// Returns one of those that has changed, and forgets it.
+static JSValue take_changed_object(void) {
+  u64 at = remembered().findIf(has_remembered_changed);
+  if (at == notFound) return JSC::jsUndefined();
+  JSObject* o = remembered()[at].object.get();
+  return remembered().finding = 0, remembered().removeAt(at), o;
 }

@@ -1542,6 +1542,155 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       },
     );
 
+    describe("that only one version of a class has", () => {
+      const UNSHARED = {
+        write: `wrap(net().Socket.prototype, "write", refuse)`,
+        method: `wrap(tls().TLSSocket.prototype, "_releaseControl", stop)`,
+        bound: `tls().TLSSocket.prototype._releaseControl = fail.bind()`,
+        symbol: `wrap(tls().TLSSocket.prototype, Symbol.for("::buntls::"), stop)`,
+        setter: `Object.defineProperty(tls().TLSSocket.prototype, "authorized", { set() { stop(this); } })`,
+        prototype: `Object.setPrototypeOf(tls().TLSSocket.prototype, { __proto__: net().Socket.prototype, cork() { refuse(this); } })`,
+        OutgoingMessage: `wrap(require("node:http").OutgoingMessage.prototype, "end", refuse)`,
+        session: `wrap(https().Agent.prototype, "_getSession", fail)`,
+        listener: `https().globalAgent.on("keylog", (line, socket) => refuse(socket))`,
+      };
+      const text = `${tier(UNSHARED)}
+        const [net, refuse] = [() => require("node:net"), stream => stream.destroy(error)];
+        function fail() { throw error; }
+        const headers = process.env.POOL ? {} : { connection: "close" };
+        module.exports.get = (url, ca) => new Promise(done =>
+          https().get(url, { ca, headers }, answer => answer.resume().on("end", () => setImmediate(done, answer.statusCode))).on("error", done))
+          .catch(error => error).then(x => x.message ?? x);`;
+
+      test.each(TWO_TIERS)("is not missed in silence by a client, %s", async (flags, other) => {
+        using server = secureServer();
+        using main = await built(program(other), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+        for (const indices of ["00", "01", "10", "11"]) {
+          async function check(name: string, variables: object) {
+            const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", "/loaded.cjs", server.url.href, name, ...indices];
+            const { stdout } = await run(main.cwd, cmd, { ...variables, NODE_NO_WARNINGS: undefined });
+            expect(stdout, `${name} ${indices}`).toMatch(/^stopped$|has replaced|was replaced|^warn: .* of node:/m);
+          }
+          for (const name in UNSHARED) for (const WARM of ["", "1"]) await check(name, { WARM });
+          await check("write", { WARM: "1", POOL: "1" });
+        }
+      });
+
+      test.each([
+        ["net", "Socket", "write"],
+        ["net", "Server", "emit"],
+      ])("is not missed in silence by a server that is sent its sockets: %s.%s", async (module, name, key) => {
+        const source = `const [cluster, net] = [require("node:cluster"), require("node:net")];
+          if (cluster.isPrimary) {
+            const worker = cluster.fork().on("exit", () => process.exit());
+            const front = net.createServer({ pauseOnConnect: true }, socket => worker.send("", socket));
+            front.listen(0, "127.0.0.1", () => net.connect(front.address().port, "127.0.0.1").on("error", () => {}));
+          } else {
+            const { createServer, ${name}: { prototype } } = require("node:${module}");
+            const original = prototype.${key};
+            prototype.${key} = function (...args) { return original.apply(this, args); };
+            const server = createServer();
+            process.on("message", (_, socket) => (server.emit("connection", socket), process.exit()));
+          }`;
+        using program = await built(source);
+        const { stdout } = await run(program.cwd, ["sh", "-c", "./main 2>&1"], { NODE_NO_WARNINGS: undefined });
+        expect(stdout).toContain(`"${key}" of node:${module}.${name}.prototype`);
+      });
+
+      test("includes a class that code from the disk replaces before node:http2 is loaded", async () => {
+        const loaded = `const tls = require("node:tls");
+          tls.Server = new Proxy(tls.Server, {});`;
+        const source = `require(process.cwd() + process.argv[2]);
+          require("node:http2").createSecureServer().listen(0).unref();`;
+        using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": loaded });
+        const cmd = ["sh", "-c", "./main /loaded.cjs 2>&1"];
+        expect((await run(program.cwd, cmd, { NODE_NO_WARNINGS: undefined })).stdout).toContain("tls.Server");
+      });
+
+      test("includes a class that has replaced net.Server", async () => {
+        const source = `const net = require("node:net");
+      net.Server = new Proxy(net.Server, {});
+      require("node:tls").createServer().listen(0).unref();`;
+        using program = await built(source, ["--allow-code-from-disk"]);
+        const { stdout } = await run(program.cwd, ["sh", "-c", "./main 2>&1"], { NODE_NO_WARNINGS: undefined });
+        expect(stdout).toMatch(/"Server" of node:net|net\.Server/);
+      });
+
+      test("is looked for by code that only loads node:https, whose server still extends the latest tls.Server", async () => {
+        const source = `if (process.argv[3]) require("node:https").Server.prototype.emit = () => {};
+          new Function(process.argv[2])();`;
+        using program = await built(source);
+        const start = `/* bun:jsc */ const https = process.getBuiltinModule("https");`;
+        const replaces = `${start} const tls = process.getBuiltinModule("tls");
+          tls.Server = class extends tls.Server {};
+          console.log(https.createServer() instanceof tls.Server);`;
+        expect(await program.compare([replaces])).toBe("true\n");
+        const cmd = ["sh", "-c", './main "$0" 1 2>&1', start + "https.createServer().listen(0).unref()"];
+        const { stdout } = await run(program.cwd, cmd, { NODE_NO_WARNINGS: undefined });
+        expect(stdout).toContain('"emit" of node:https.Server.prototype');
+      });
+
+      test("is not a listener that both tiers have wrapped", async () => {
+        const source = `const { prototype, prototype: { on } } = require("node:events");
+          prototype.on = function (name, f) { return on.call(this, name, function (...args) { return f.apply(this, args); }); };
+          for (const http of [require("node:http"), new Function(process.argv[2])()])
+            http.get("http://127.0.0.1:1").on("error", error => console.log(error.code));`;
+        using program = await built(source);
+        const cmd = ["sh", "-c", './main "$0" 2>&1', `/* bun:jsc */ return process.getBuiltinModule("http")`];
+        const { stdout } = await run(program.cwd, cmd, { NODE_NO_WARNINGS: undefined });
+        expect(stdout).not.toContain("globalAgent");
+      });
+
+      test("is not what other code adds to https.Server.prototype", async () => {
+        const source = `new Function(process.argv[2])();
+          console.log(require("node:https").createServer().emit("a"));`;
+        using program = await built(source);
+        const text = `/* bun:jsc */ process.getBuiltinModule("https").Server.prototype.emit = () => "hook"`;
+        expect(await program.compare([text])).toBe("hook\n");
+      });
+
+      test("may be a mock", async () => {
+        const source = `require("node:test").mock.method(require("node:net").Socket.prototype, "_read", () => {});
+          new Function(process.argv[2])();`;
+        using program = await built(source);
+        const text = `/* bun:jsc */ process.getBuiltinModule("net").connect(1).on("error", () => {})`;
+        const { stdout } = await run(program.cwd, ["sh", "-c", './main "$0" 2>&1', text], {
+          NODE_NO_WARNINGS: undefined,
+        });
+        expect(stdout).toContain('"_read" of node:net.Socket.prototype');
+      });
+
+      test.each(TWO_TIERS)("is not found in servers that have none, %s", async (flags, other) => {
+        const text = `const modules = [require("node:net"), require("node:tls"), require("node:http"), require("node:https")];
+          ${tier({ none: "0" })}
+          module.exports.get = () => modules.map(module => module.createServer().listen(0)).length;`;
+        using main = await built(program(other), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
+        for (const indices of ["0 1", "1 0"]) {
+          const cmd = ["sh", "-c", `./main /loaded.cjs "" none ${indices} 2>&1 > /dev/null`];
+          expect(await run(main.cwd, cmd, { NODE_NO_WARNINGS: undefined })).toMatchObject({ stdout: "", exitCode: 0 });
+        }
+      });
+
+      test.each([
+        [
+          "_read",
+          `wrap(net.Socket.prototype, "_read", () => {})`,
+          `new net.Socket().connect(new URL(url).port, "127.0.0.1")`,
+        ],
+        ["setHeader", `wrap(http.OutgoingMessage.prototype, "setHeader", () => {})`, `http.createServer().listen(0)`],
+      ])("gives a warning if it is missed: %s", async (key, hook, use) => {
+        const text = `const [net, http] = [require("node:net"), require("node:http")];
+          ${tier({ hook })}
+          module.exports.get = url => Promise.try(() => ${use}).then(() => "made", error => error.message);`;
+        using main = await built(program(evaluated), undefined, { "compiled.cjs": text, "loaded.cjs": text });
+        for (const indices of ["01", "10"]) {
+          const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", "", "http://localhost:1", "hook", ...indices];
+          const { stdout } = await run(main.cwd, cmd, { NODE_NO_WARNINGS: undefined });
+          expect(stdout).toMatch(new RegExp(`^warn: .*"${key}"[^]*^made$`, "m"));
+        }
+      });
+    });
+
     test("is called in a program whose node:http2 is the engine's", async () => {
       using server = secureServer();
       const text = tier({ connect: HOOKS.connect });

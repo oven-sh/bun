@@ -164,6 +164,10 @@ _http_agent.globalAgent.options https.globalAgent.options:
 http2: connect
 dgram: createSocket
 dns dns/promises: lookup lookupService resolve resolve4 resolve6`;
+/** What is known of the hooks that are not in MIRRORED. See host_has_finding. */
+const Hooks = { UNKNOWN: 0, ALL_IN_PROGRAM: 1, ALL_IN_BOTH: 2 };
+/** The names that Bun's own functions have if they call one of the program's. As in system/mirrors.js. */
+const WRAPS_FUNCTION = /^(bound|deprecated|timerified|runBound|runIntercepted)\b|Callbackified$/;
 /** The pattern of system/identity.js. */
 const COMPARES_TLS_SOCKET =
   "\\bTLSSocket\\b((?<=\\bconstructor\\s*[!=]==?\\s*([^\\s;,]{1,60}\\.)?TLSSocket)|\\s*[!=]==?\\s*[\\w$.?]*\\.constructor\\b|\\.prototype(\\.isPrototypeOf\\b|\\s*[!=]=|(?![\\w.[])(?<=([!=]=\\s*|isPrototypeOf\\.call\\()([^\\s;,]{1,60}\\.)?TLSSocket\\.prototype)))";

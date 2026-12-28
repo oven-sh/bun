@@ -137,9 +137,7 @@ function changePrototype(o, proto) {
   keepKind(o, proto);
   if (__inParts && ($hasOwn(o, "$$makeReal") || $hasOwn(o, "$$isCopied")) && !$hasOwn(o, "$$firstPrototype"))
     o.$$firstPrototype = $prototypeOf(o);
-  if (isWatched(o) && !$hasOwn(o, "$$interface") && !$hasOwn(o, "$$mirrored") && !$hasOwn(o, "$$pair"))
-    tellEngine("reparent", o, proto);
-  else if (isWatched(o)) reparentVersion(o, proto);
+  if (isWatched(o) && !reparentVersion(o)) tellEngine("reparent", o, proto);
   if (engineLeads) reparentWithEngine(o, proto);
   else if (!isRemote(o)) $c_dyn_set_prototype(o, proto);
   return "";
@@ -389,7 +387,7 @@ function deleteProperty(o, key) {
   return !hasLastIndex(o, key) && $c_dyn_remove(o, key);
 }
 /** The engine's has an accessor there too, at least until that is used. */
-const reparentVersion = (o, proto) => {};
+const reparentVersion = o => false;
 const isLazyMember = getter => !engineLeads && getter.$$isLazy;
 function needRoomForIndices(o) {
   "use shared";

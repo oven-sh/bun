@@ -229,8 +229,8 @@ NEVER_INLINE Level measure(int64_t coming)
     static uint64_t limitFoundAt, othersAreDue;
     SetForScope error(errno, errno);
     int64_t own = ownBytes();
-    // A short run of a small program does not look for the limit.
-    if (!own || (!limit.bytes && own + coming < 16 << 20 && ++count < 8))
+    // A short run of a small program does not look for the limit. A server is no such run, and may reach a small limit in fewer calls.
+    if (!own || (!limit.bytes && !hasServed && own + coming < 16 << 20 && ++count < 8))
         return trustFor(own ? 4_ms : 50_ms), level = { 32 << 20, 0, false };
     uint64_t now = us_internal_coarse_ms();
     // A container may be resized.

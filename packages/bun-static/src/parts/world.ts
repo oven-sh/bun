@@ -64,7 +64,8 @@ export function describeWorld() {
   const builtins = new Set<string>();
   function declare(code: string, type = "function", how = "closed") {
     if (builtins.size === builtins.add(code).size) return;
-    lines.push(["builtin", code, type, how]);
+    // As COMMON_METHODS of runtime/open/parts.js.
+    lines.push(["builtin", code, type, /^Object\.prototype\.\w+$/.test(code) ? "open" : how]);
     if (how === "closed") lines.push(["inherits", code, "Function.prototype"]);
   }
   for (const name of Object.getOwnPropertyNames(Symbol))

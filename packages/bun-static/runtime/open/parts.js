@@ -611,21 +611,31 @@ function functionsIn(o) {
   }
   return found;
 }
+/** A plain object that serves as a table gives these for some keys, and the program may take them for its entries. */
+const COMMON_METHODS = Object.getOwnPropertyNames(Object.prototype).map(key => Object.prototype[key]);
 const isSealedHolder = o =>
   areBuiltinsSealed &&
   (isFixedGlobal(o) ||
     isSealedPromise(o) ||
+    hasGained(o) ||
     SEALED_HOLDERS.includes(o) ||
     (isBareFunction(o) && SEALED_HOLDERS.some(holder => functionsIn(objectOnly(holder)).includes(o))));
 /** The engine does not hear of a change to it. */
 const isOnlySealed = o => $hasOwn(objectOnly(o), "$$isOnlySealed");
 /** Whether a new member would go against src/parts/world.ts. No built-in of the language looks for a registered symbol. */
 const isNoticed = (o, key, d) =>
-  isBareFunction(o) ||
-  !SEALED_OWNERS.includes(o) ||
+  (isBareFunction(o) ? !COMMON_METHODS.includes(o) || key === "prototype" : !SEALED_OWNERS.includes(o)) ||
   isAccessor(d) ||
   key in o ||
   (typeof key === "symbol" && Symbol.keyFor(key) === undefined);
+const hasGained = o => $hasOwn(objectOnly(o), "$$gainedKeys");
+/** No proof knows what the program has added, so that may change again. */
+function mayGain(o, key, d, flags) {
+  if (flags >= 0) return hasGained(o) && !!o.$$gainedKeys[key] && !(d && isAccessor(d));
+  if (isNoticed(o, key, d)) return false;
+  if (!hasGained(o)) $any(o).$$gainedKeys = Object.create(null);
+  return (o.$$gainedKeys[key] = true);
+}
 let areBuiltinsSealed = false;
 function watchSealed(o) {
   if (!isWatched(o)) (($any(o).$$isOnlySealed = true), $c_dyn_watch(o));
@@ -673,7 +683,7 @@ function refuseIfSealed(o, key, d) {
       ? $c_dyn_flags(SEALED, key) >= 0 || $c_dyn_flags(FIXED_GLOBALS, key) >= 0 || key === "globalThis"
       : isFixedGlobal(o)
         ? key in Function.prototype
-        : isSealedHolder(o) && (flags >= 0 || isNoticed(o, key, d))
+        : isSealedHolder(o) && !mayGain(o, key, d, flags)
   )
     throwTypeError(`Cannot change "${String(key)}" of a built-in in a sealed program`);
 }

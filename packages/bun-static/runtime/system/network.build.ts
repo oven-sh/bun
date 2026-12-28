@@ -281,6 +281,7 @@ export const patches: Area["patches"] = {
   ],
   "node/http2": [
     ownParts,
+    tierIsRunning,
     [/^const \{ \$data \} = .*\n.*/m, ""],
     // It needs the listener even if it has others, since that of pipe() throws the error again.
     [`this[kPush] && this.listenerCount("error") === 0`, "(($&) || H2FrameParser.isCutOff(session, this))"],

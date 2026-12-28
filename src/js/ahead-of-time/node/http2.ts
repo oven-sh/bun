@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 399f87f1da68f8e8ab807d796a78188d92cdbc7e855c662d0f6cc99d08b79fde.
+// Written against that file with the SHA-256 5ec84205aab0460cd83900c89c59d2d7d4c92516377693a525a197cf424d6efb.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -413,6 +413,11 @@ const kSettingsAckGraceTimer = Symbol("settingsAckGraceTimer");
 const kBoundSession = Symbol("boundSession");
 // On a socket of the static tier's own node:net. See FOR_TLS in network.build.ts.
 const kStaticNet = Symbol.for("::bunStaticNet::");
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
+// As in net.ts.
+function staticNetOf(stream: any) {
+  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+}
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 let addAbortListener: typeof import("internal/abort_listener").default.addAbortListener | undefined; // lazy internal/abort_listener
 let priorityDeprecationWarned = false;
@@ -5680,7 +5685,7 @@ class ClientHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        const writeStatic = (self.#writeStatic ??= (socket as any)[kStaticNet]?.writeForHttp2 ?? false);
+        const writeStatic = (self.#writeStatic ??= staticNetOf(socket)?.writeForHttp2 ?? false);
         return (writeStatic ? writeStatic(socket, buffer) : socket.write(buffer)) === false ? 0 : 1;
       }
       return -1;
@@ -5785,7 +5790,7 @@ class ClientHttp2Session extends Http2Session {
       destroySessionInternally(this);
       return;
     }
-    this.destroy((this[bunHTTP2Socket] as any)?.[kStaticNet]?.errorForHttp2(error) ?? error);
+    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2(error) ?? error);
   }
   #onDrain() {
     const parser = this.#parser;

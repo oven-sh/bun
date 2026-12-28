@@ -403,6 +403,11 @@ const kSettingsAckGraceTimer = Symbol("settingsAckGraceTimer");
 const kBoundSession = Symbol("boundSession");
 // On a socket of the static tier's own node:net. See FOR_TLS in network.build.ts.
 const kStaticNet = Symbol.for("::bunStaticNet::");
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
+// As in net.ts.
+function staticNetOf(stream) {
+  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+}
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 let util; // lazy node:util (only needed for the custom inspect output)
 let addAbortListener; // lazy internal/abort_listener
@@ -5557,7 +5562,7 @@ class ClientHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        const writeStatic = (self.#writeStatic ??= socket[kStaticNet]?.writeForHttp2 ?? false);
+        const writeStatic = (self.#writeStatic ??= staticNetOf(socket)?.writeForHttp2 ?? false);
         return (writeStatic ? writeStatic(socket, buffer) : socket.write(buffer)) === false ? 0 : 1;
       }
       return -1;
@@ -5661,7 +5666,7 @@ class ClientHttp2Session extends Http2Session {
       destroySessionInternally(this);
       return;
     }
-    this.destroy(this[bunHTTP2Socket]?.[kStaticNet]?.errorForHttp2(error) ?? error);
+    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2(error) ?? error);
   }
   #onDrain() {
     const parser = this.#parser;

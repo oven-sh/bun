@@ -54,7 +54,10 @@ class Memory {
     this.$$instance = state;
   }
   get buffer() {
-    return memoryOf(this.$$instance).buffer;
+    const { buffer } = memoryOf(this.$$instance);
+    // The engine must not take it away. But a memory that may grow does so by a transfer.
+    if (__open ? __mentions.detaches && !__mentions.transfer : __mentions.byteStreams) buffer.$$isMemory = true;
+    return buffer;
   }
   grow(delta) {
     const [state, more] = [this.$$instance, Math.trunc(delta)];

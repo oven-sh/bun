@@ -1,0 +1,160 @@
+// Sends streams to a server that answers at once, and later adds their sizes. Prints how many have gone wrong.
+import { closeSync, openSync, promises, writeFileSync } from "node:fs";
+const [url, kind, tier] = process.argv.slice(2);
+if (tier === "engine") new Function("/* bun:jsc */ " + tier);
+async function send(path, use, signal) {
+  const upload = {};
+  const body = new ReadableStream({
+    start: controller => (upload.controller = controller).enqueue(new Uint8Array(1)),
+    cancel: reason => void (upload.reasons = [reason]),
+  });
+  upload.text = await fetch(url + path, { method: "POST", body, signal }).then(use);
+  return upload;
+}
+const ignore = () => {};
+async function readAll(reader) {
+  let text = "";
+  for (let step; !(step = await reader.read()).done;) text += Buffer.from(step.value);
+  return text;
+}
+const later = (x, finish) => () => finish(x);
+const KEEPERS = [
+  r => later(r, r => r.text()),
+  r => later(r.clone(), r => r.text()),
+  r => later(r.body, body => new Response(body).text()),
+  r => later(r.body.getReader(), readAll),
+  r => later(r.body.tee()[1].getReader(), readAll),
+  r => later(r.body.pipeThrough(new TextDecoderStream()).getReader(), readAll),
+  r => later(r.text(), text => text),
+  r => later(r.blob(), async blob => (await blob).text()),
+];
+async function crowd(path, use = ignore) {
+  const [kept, dropped, aborter] = [[], [], new AbortController()];
+  for (let n = 0; n < 1200; n++) {
+    if (n % 30) dropped.push(await send(path, use, aborter.signal));
+    else kept.push(await send(path, KEEPERS[kept.length % KEEPERS.length]));
+  }
+  for (const { controller, text } of kept) {
+    (controller.enqueue(new Uint8Array(2)), controller.close());
+    if (+(await text()) !== 3) throw new Error("a kept response is wrong");
+  }
+  aborter.abort("stop");
+  await new Promise(setImmediate);
+  // Most were cut, and the others have heard of the signal.
+  if (dropped.at(-1).reasons[0] !== "stop") throw new Error("the newest was cut");
+  console.log(dropped.filter(({ reasons }) => !reasons || (reasons[0] ?? "stop") !== "stop").length);
+  process.exit();
+}
+/** In Bun, the scope of the result keeps the response. */
+function inScope(response) {
+  const isFine = [200, 201].some(status => status === response.status);
+  return () => isFine;
+}
+async function outlast(count, path, meanwhile) {
+  const uploads = [];
+  while (uploads.length < count) uploads.push(await send(path, inScope));
+  await meanwhile?.(uploads);
+  await new Promise(setImmediate);
+  console.log(uploads.filter(upload => upload.reasons || !upload.text()).length);
+  process.exit();
+}
+function countFree() {
+  const all = [];
+  try {
+    for (;;) all.push(openSync("/dev/null"));
+  } catch {}
+  return all.map(fd => closeSync(fd)).length;
+}
+const kinds = {
+  fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
+  few: () => outlast(5, "", countFree),
+  async copies() {
+    writeFileSync("original", "a");
+    const kept = [];
+    while (kept.length < 300) await send("", r => kept.push(r));
+    for (let free = countFree(); free--;) openSync("/dev/null");
+    kept.length = 0;
+    // A search in vain is not repeated at once.
+    await Bun.sleep(3000);
+    await promises.cp("original", "copy");
+    console.log(0);
+    process.exit();
+  },
+  apart: () =>
+    outlast(20, "log", async () => {
+      for (let n = 0; n < 1200; n++) (await send("item/" + n, ignore), await Bun.sleep(3));
+    }),
+  busy: () =>
+    outlast(20, "", async uploads => {
+      for (let n = 0; n < 1200; n++) {
+        const { reasons, controller } = uploads[n % uploads.length];
+        if (!reasons) controller.enqueue(new Uint8Array(1));
+        (await send("", ignore), await Bun.sleep(3));
+      }
+    }),
+  idle: () => crowd(""),
+  paused: () => crowd("paused"),
+  /** What has arrived is freed, but they all go on. */
+  async heavy() {
+    const [uploads, before] = [[], process.memoryUsage.rss()];
+    while (uploads.length < 400) uploads.push(await send("paused", ignore));
+    if (process.memoryUsage.rss() > before + 2 ** 26) throw new Error("their bodies are kept");
+    console.log(uploads.filter(upload => upload.reasons).length);
+    process.exit();
+  },
+  crossed() {
+    KEEPERS.push(new Function("{ body }", "/* bun:jsc */ with ({}) return () => body.text(); //" + tier));
+    return crowd("", new Function("r", "/* bun:jsc */ with (r) body.locked; //" + tier));
+  },
+  /** Nothing is left that could write more. */
+  starved: async () => (await send("", ignore), console.log(0)),
+  async touched() {
+    const { controller, text: response } = await send("", r => r);
+    await Bun.sleep(10);
+    const { body } = response;
+    setTimeout(async () => (controller.close(), console.log((await readAll(body.getReader())) - 1)), 100).unref();
+  },
+  async full() {
+    let left = 20;
+    const { promise, resolve } = Promise.withResolvers();
+    async function pull(controller) {
+      await promise;
+      left-- ? controller.enqueue(new Uint8Array(2 ** 23)) : (console.log(0), process.exit());
+    }
+    await fetch(url, { method: "POST", body: new ReadableStream({ pull }) });
+    resolve();
+  },
+  /** It has 128 MB. */
+  async limited() {
+    const before = process.memoryUsage.rss();
+    for (let n = 0; n < 450; n++) {
+      const source = {
+        rest: Buffer.alloc(2 ** 19, 1),
+        start: c => c.enqueue(new Uint8Array(1)),
+        cancel: () => source.rest.fill(0),
+      };
+      await fetch(url, { method: "POST", body: new ReadableStream(source) });
+      if (process.memoryUsage.rss() > before + 2 ** 27) throw new Error("their streams are kept");
+    }
+    console.log(0);
+    process.exit();
+  },
+  /** So has this, and it needs them after its last request. */
+  async "limited-later"() {
+    const [uploads, kept] = [[], []];
+    while (uploads.length < 1200) uploads.push(await send("", ignore));
+    if (uploads[0].reasons) throw new Error("they are cut early");
+    while (!uploads[0].reasons && kept.push(Buffer.alloc(2 ** 20, 1)) < 128) await Bun.sleep(20);
+    console.log(+!uploads[0].reasons);
+    process.exit();
+  },
+  /** Other responses go first. */
+  async mixed() {
+    const uploads = [];
+    while (uploads.length < 50) uploads.push(await send("", ignore));
+    for (let n = 0; n < 1200; n++) await fetch(url);
+    console.log(uploads.filter(upload => upload.reasons).length);
+    process.exit();
+  },
+};
+kinds[kind]();

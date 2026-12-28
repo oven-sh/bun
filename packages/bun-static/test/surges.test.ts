@@ -1,5 +1,8 @@
 // Much work that becomes ready in one turn of the loop.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
@@ -18,7 +21,7 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
     directory = tempDir("bun-static-surges", {});
     const [cli, source] = ["../cli.ts", "scarcity/surges.mjs"].map(name => join(import.meta.dir, name));
     await run([bunExe(), cli, source, "-o", "surges", "--without", "inference"]);
-    for (const name of ["unfinished", "forgotten"])
+    for (const name of ["unfinished", "forgotten", "duplex"])
       await run([bunExe(), cli, join(source, "..", name + ".mjs"), "-o", name, "--without", "inference"]);
   }, 600_000);
   afterAll(() => directory[Symbol.dispose]());
@@ -79,7 +82,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
-    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed"])(
+    const slow = tier === "static" ? ["late"] : [];
+    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed", ...slow])(
       "forgotten requests go on unless they are in the way: %s",
       async kind => {
         /** Until when each has to last. */
@@ -109,6 +113,39 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
         });
         const command = `ulimit -n 900 && exec ./forgotten http://127.0.0.1:${server.port}/ ${kind} ${tier}`;
         expect(await run(["sh", "-c", command])).toBe(0);
+      },
+      60_000,
+    );
+    test.each([
+      "idle",
+      "paused",
+      "heavy",
+      "crossed",
+      "mixed",
+      "starved",
+      "touched",
+      "full",
+      "fitting",
+      "few",
+      "copies",
+      "apart",
+      "busy",
+      "limited",
+      "limited-later",
+    ])(
+      "a stream that is sent behind an early response: %s",
+      async kind => {
+        await using server = createServer((request, response) => {
+          let size = 0;
+          response.write(Buffer.alloc(request.url === "/paused" ? 300_000 : 1, " "));
+          if (request.method === "GET") return;
+          request.on("data", bytes => (size += bytes.length)).on("end", () => response.end(String(size)));
+        });
+        await once(server.listen(0, "127.0.0.1"), "listening");
+        using _ = { [Symbol.dispose]: () => server.closeAllConnections() };
+        const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
+        const limit = kind.startsWith("limited") ? "1500 && export BUN_STATIC_MEMORY_MB=128" : "500";
+        expect(await run(["sh", "-c", ["ulimit -n", limit, "&& exec ./duplex", url, kind, tier].join(" ")])).toBe(0);
       },
       60_000,
     );

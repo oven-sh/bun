@@ -1,9 +1,9 @@
 // Which namespaces of a bundle get the mark of src/namespaces.ts, and by which rules.
-// A descriptor calls only getters that read a variable. Any code may have given a getter to the exports of a CommonJS file.
+// A descriptor calls only getters that read a variable or a member of a built-in module. Any code may have given a getter to the exports of a CommonJS file.
 
 import { resolve } from "node:path";
 import { contentsOf, type Contents } from "../computed";
-import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
+import { DESCRIBES, isPassed, Rule, ruleForBuiltins, rulesOf } from "../namespaces";
 import { lastUpTo } from "../origins";
 import { statementsOf } from "../parse";
 import { boundNames, children, isFunction, type Node } from "../scope";
@@ -32,6 +32,7 @@ export class MarkedNamespaces {
   /** By namespace, where it gets its names. */
   #exports = new Map<string, Node[]>();
   #stars = new Map<string, Node[]>();
+  #starSources = new Map<string, string[]>();
   #parsed = new Map<number, Node>();
   #places?: Map<string, number[]>;
   /** The variables that import a CommonJS file. */
@@ -41,14 +42,15 @@ export class MarkedNamespaces {
   #formats: Map<string, string | undefined>;
 
   /** Nothing if the program cannot tell. The bundler's helpers come before the first file. */
-  static of(source: string, metafile: Bun.BuildMetafile, runsDisk: boolean) {
+  static of(source: string, metafile: Bun.BuildMetafile, runsDisk: boolean, sealed?: boolean) {
     const files = source.slice(Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
     if (/__(export|reExport|toESM)\(/.test(files) && (runsDisk || DESCRIBES.test(files)))
-      return new MarkedNamespaces(source, metafile);
+      return new MarkedNamespaces(source, metafile, ruleForBuiltins(sealed));
   }
   constructor(
     private source: string,
     metafile: Bun.BuildMetafile,
+    private builtinRule: Rule,
   ) {
     this.#contents = contentsOf(metafile);
     this.#formats = new Map(Object.entries(metafile.inputs).map(([name, { format }]) => [resolve(name), format]));
@@ -63,7 +65,9 @@ export class MarkedNamespaces {
   }
   /** A call of __reExport. */
   addStar({ arguments: [target, from] }: Node) {
-    if (from) this.#stars.getOrInsert(target.name, []).push(target);
+    if (!from) return;
+    this.#stars.getOrInsert(target.name, []).push(target);
+    this.#starSources.getOrInsert(target.name, []).push(from.name ?? "");
   }
   targetsOfStars = (name: string) => this.#stars.get(name) ?? [];
 
@@ -111,12 +115,17 @@ export class MarkedNamespaces {
     this.#imports ??= new Set(this.source.matchAll(IMPORT).map(found => unescaped(found[1])));
     return this.#imports.has(name);
   }
-  #ruleOf(value: Node): Rule {
-    if (value.type === "Literal") return Rule.DATA;
+  /** Whether all that its stars add comes from outside of the bundle. */
+  #hasOnlyOuterStars(name: string) {
+    const next = (from: string) => this.#starSources.get(from) ?? [];
+    return [...reach(next(name), next)].every(from => from && (!this.#fileOf(from) || this.#starSources.has(from)));
+  }
+  #ruleOf(value: Node, limit: Rule): Rule {
+    if (value.type === "Literal") return limit;
     const { name } = value;
-    if (!this.#fileOf(name)) return Rule.GETTER;
+    if (!this.#fileOf(name)) return name ? this.builtinRule : Rule.GETTER;
     const isNamespace = name.startsWith("exports_") || this.#isImport(name);
-    return isNamespace || this.#formats.get(this.#fileOf(name)) !== "esm" ? Rule.ONCE_DEFINED : Rule.DATA;
+    return isNamespace || this.#formats.get(this.#fileOf(name)) !== "esm" ? Rule.ONCE_DEFINED : limit;
   }
   /** Other than by one statement in the body of its module. */
   #isAssigned({ name }: Node) {
@@ -140,14 +149,14 @@ export class MarkedNamespaces {
     const mayBeCopied =
       uses.some(isRequire) && !passed.every(isRequire) && this.source.includes(".__esModule", this.#starts[0]);
     const limit = this.#isInCycle(file) ? Rule.ONCE_DEFINED : Rule.DATA;
-    const usual = this.#stars.has(name) ? Rule.GETTER : limit;
+    const usual = !this.#stars.has(name) ? limit : this.#hasOnlyOuterStars(name) ? this.builtinRule : Rule.GETTER;
     return rulesOf(
       usual,
       this.#exports
         .get(name)
         ?.map(({ key, value: { body } }) => [
           key.name ?? key.value,
-          mayBeCopied && this.#isAssigned(body) ? Rule.GETTER : (Math.min(limit, this.#ruleOf(body)) as Rule),
+          mayBeCopied && this.#isAssigned(body) ? Rule.GETTER : this.#ruleOf(body, limit),
         ]),
     );
   }

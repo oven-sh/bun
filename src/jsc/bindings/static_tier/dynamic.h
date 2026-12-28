@@ -1143,6 +1143,7 @@ INLINE B is_object_place(Address at) {
   const Page& page = state.pages[at >> PAGE_BITS];
   return page_state[at >> PAGE_BITS] == USED && has_objects(page) && at % PAGE < page.carved && !(at % PAGE % page.size);
 }
+INLINE B is_view_cell(P o) { return program.realm ? has_tag(P_V(o), I8_TAG, BYTES_TAG) : is_typed(o); }
 INLINE IndexedView indexed_view(P view) { return { (u64)BYTES_OF(view), P_R(view) }; }
 // Adds the views that have been made since the last call, if those are still known. Returns whether the index then has all.
 static UNSANITIZED B complete_view_index(void) {
@@ -1151,7 +1152,7 @@ static UNSANITIZED B complete_view_index(void) {
   if (!entries || !view_epoch || missing > std::size(latest_views)) return false;
   if (entries->size() > view_index.limit) return drop_view_index(), false;
   while (missing--)
-    if (Address view = latest_view(missing).view; is_object_place(view) && has_tag(P_V(R_P(view)), I8_TAG, BYTES_TAG) && !entries->tryAppend(indexed_view(R_P(view)))) return drop_view_index(), false;
+    if (Address view = latest_view(missing).view; is_object_place(view) && is_view_cell(R_P(view)) && !entries->tryAppend(indexed_view(R_P(view)))) return drop_view_index(), false;
   if (auto* rest = entries->begin() + view_index.sorted; entries->end() - rest > 512)
     std::sort(rest, entries->end()), std::inplace_merge(entries->begin(), rest, entries->end()), view_index.sorted = entries->size();
   return view_index.view_count = view_count, view_index.epoch = view_epoch, true;
@@ -1159,12 +1160,12 @@ static UNSANITIZED B complete_view_index(void) {
 // Empties the storage of a buffer and every view of it. Each of those keeps the bytes allocated, for threads, and for loops that have checked a length already.
 // Returns false if they cannot, and the buffer has to.
 static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
-  if (TAG(bytes) != BYTES_TAG) return false;
+  if (program.realm && TAG(bytes) != BYTES_TAG) return false;
   view_epoch += !is_prebuilding && view_epoch < MAX_LENGTH - 1;
   u64 from = (u64)BYTES_OF(bytes), size = LEN(bytes);
   B is_kept_by_views = owns_bytes(bytes) && !is_prebuilding;
   auto empty = [=](P o) __attribute__((always_inline)) {
-    if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !LEN(o) || (u64)BYTES_OF(o) - from >= size) return;
+    if (!is_view_cell(o) || !LEN(o) || (u64)BYTES_OF(o) - from >= size) return;
     if (is_kept_by_views && !owns_bytes(o)) keep_data(o);
     LEN(o) = 0;
   };
@@ -1195,7 +1196,7 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
     if (view_epochs[n] < epoch || !std::exchange(*at, false) || page_state[n] != USED || !has_objects(state.pages[n])) continue;
     view_index.searched_pages++;
     for (P o = PAGE_START(n), end = o + state.pages[n].carved; o < end; o += state.pages[n].size) {
-      if (!has_tag(P_V(o), I8_TAG, BYTES_TAG) || !(empty(o), LEN(o)) || owns_bytes(o)) continue;
+      if (!is_view_cell(o) || !(empty(o), LEN(o)) || owns_bytes(o)) continue;
       has_views[n] = true;
       if (makes_index && !view_index.entries->tryAppend(indexed_view(o))) drop_view_index(), makes_index = false;
     }
@@ -1204,6 +1205,12 @@ static UNSANITIZED B dyn_detach(P bytes, u64 epoch) {
   return is_kept_by_views;
 }
 static i64 dyn_view_epoch(void) { return view_epoch; }
+// The same two for a closed program, which only notes its views from the first time on. None of them is in a frame or a region.
+static void bytes_detach(P bytes, u64 epoch) {
+  if (!view_epoch) memset(has_views + first_own_page, true, page_top - first_own_page);
+  dyn_detach(bytes, epoch);
+}
+static i64 bytes_epoch(void) { return view_epoch; }
 
 // Own properties, with no checks. `name` is a primitive. An accessor is an array of its two functions.
 

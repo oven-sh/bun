@@ -233,13 +233,6 @@ export class OpenLowering extends Lowering {
       );
     }
     super.checkReceiver(expected, () => (this.#forwardIfBigView(expected), otherwise()));
-    if (
-      expected === "%typed" &&
-      this.#detaches &&
-      this.fn.node.parent.kind !== "get" &&
-      !/^(set|subarray|sort|toSorted)$/.test(this.fn.name)
-    )
-      this.if(this.denseLength(this.receiver), undefined, () => void this.helper("checkAttached", this.receiver));
   }
   /** A view of BigInts that the system library has made is a proxy, which the engine has a real view for. */
   #forwardIfBigView(expected: string) {
@@ -252,7 +245,7 @@ export class OpenLowering extends Lowering {
     );
   }
   get #detaches(): boolean {
-    return this.snapshot.realm.__mentions.transfer;
+    return this.snapshot.parts ? this.snapshot.detaches : this.snapshot.realm.__mentions.transfer;
   }
   override leaveIfIrregular({ regs, spread }: Args) {
     const { root } = this.code;
@@ -285,7 +278,7 @@ export class OpenLowering extends Lowering {
     return this.if(
       super.hasItem(list, index),
       () => this.const(true),
-      () => this.if(this.is(list, "%typed"), () => this.const(this.#detaches), isElsewhere),
+      () => this.if(this.is(list, "%typed"), () => this.const(this.snapshot.detaches), isElsewhere),
     );
   }
   override item(list: Reg, index: Reg): Reg {

@@ -162,7 +162,9 @@ class Sink {
   name = "FetchRequestBodySink";
   blocked;
   #unblock;
-  #isFull = false;
+  isFull = false;
+  onFull;
+  wroteAt = 0;
   #writes = 0;
   #load;
   #socket;
@@ -236,10 +238,11 @@ class Sink {
     const hasRoom = this.#socket.write(
       joinBytes(framing && size === undefined ? [`${count.toString(16)}\r\n`, chunk, "\r\n"] : [chunk]),
     );
-    this.#isFull = !hasRoom;
+    this.wroteAt = $prelude.clock(1);
+    if ((this.isFull = !hasRoom)) this.onFull();
     if (this.blocked || (hasRoom && ++this.#writes % WRITES_PER_TURN)) return count;
     ({ promise: this.blocked, resolve: this.#unblock } = Promise.withResolvers());
-    if (hasRoom) $prelude.soon(() => this.#isFull || this.resume());
+    if (hasRoom) $prelude.soon(() => this.isFull || this.resume());
     return count;
   }
   resultOfWrite(count) {
@@ -261,6 +264,7 @@ class Sink {
   }
   /** The socket has room again. */
   resume() {
+    this.isFull = false;
     this.#unblock?.(0);
     this.blocked = this.#unblock = undefined;
     this.sendFile();

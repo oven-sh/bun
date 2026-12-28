@@ -164,7 +164,7 @@ function ownBuffer(size) {
   "use inline";
   const buffer = $create(ArrayBuffer.prototype);
   buffer.$$bytes = newBytes(size);
-  if (__mentions.transfer && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
+  if (__mentions.detaches && $c_dyn_view_epoch()) buffer.$$epoch = $c_dyn_view_epoch();
   return buffer;
 }
 const DECODING = { ArrayBuffer, Uint8Array, setFromHex: Uint8Array.prototype.setFromHex };
@@ -190,7 +190,8 @@ function keepAttached(bytes, receive) {
   return (count(1), length => void (soon(() => count(-1)), receive(length)));
 }
 const isOnThread = buffer => writersOfBuffers.size > 0 && writersOfBuffers.has(buffer);
-const staysAttached = buffer => isOnThread(buffer);
+const staysAttached = buffer =>
+  isOnThread(buffer) || (__mentions.detaches && !__mentions.transfer && !!buffer.$$isMemory);
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);

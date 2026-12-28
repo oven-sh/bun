@@ -432,3 +432,117 @@ test.skipIf(!hasTier)(
   },
   TIME,
 );
+
+describe.concurrent.skipIf(!hasTier)("the descriptor of a built-in's member", () => {
+  const look = `export const look = (ns, keys) => keys.map(key => {
+    const d = Object.getOwnPropertyDescriptor(ns, key);
+    return [key, d.writable, d.value === ns[key]].join();
+  }).join(" ");`;
+  for (const flags of [PARTS, SEALED]) {
+    test(
+      `has the value of one that is not loaded yet with ${flags.join(" ")}`,
+      async () => {
+        const main = `import * as fs from "node:fs"; import * as util from "node:util"; import * as self from "node:process";
+        import { look } from "look";
+        const seen = [look(fs, ["promises"]), look(util, ["promisify", "inspect"]), look(self, ["argv", "pid", "exitCode"])];
+        console.log(seen.join(), self.pid === process.pid);`;
+        expect(await agrees(main, { look }, flags)).toMatchObject({ hasEngine: false });
+      },
+      TIME,
+    );
+    test(
+      `leaves one of the engine's for later with ${flags.join(" ")}`,
+      async () => {
+        const main = `import * as net from "node:net"; import * as vm from "node:vm"; import * as zlib from "node:zlib";
+        import { copy } from "look";
+        const [a, b, c] = [net, vm, zlib].map(copy);
+        console.log(new a.SocketAddress().address, b.constants === vm.default.constants, typeof c.ZipFile);`;
+        await agrees(main, { look: COPY }, flags);
+      },
+      TIME,
+    );
+  }
+  for (const flags of [[], OPEN, PARTS])
+    test.each(FORMS)(
+      `has the value of one that a module exports again %s ${flags.join(" ")}`,
+      async (_, head) => {
+        const main = `${head} import * as named from "named"; import * as star from "star"; import { look } from "look";
+        const both = () => look(named, ["join", "EOL"]) + look(star, ["sep", "resolve"]), early = both();
+        console.log(early, process.argv.length && both());`;
+        const named = 'export { join } from "node:path"; export { EOL } from "node:os";';
+        await agrees(main, { look, named, star: 'export * from "node:path"; export const own = 1;' }, flags);
+      },
+      TIME,
+    );
+  test(
+    "does not refuse the engine to a getter of the program",
+    async () => {
+      const main = `import fs, * as ns from "node:fs"; import { copy } from "look";
+      let failures = 0;
+      Object.defineProperty(fs, "Utf8Stream", { get() { try { return new Bun.Transpiler(); } catch { failures++; } } });
+      console.log(typeof copy(ns).open, failures);`;
+      await agrees(main, { look: COPY }, PARTS);
+    },
+    TIME,
+  );
+  test(
+    "does not refuse the engine to such a getter behind a star",
+    async () => {
+      const main = `import os from "node:os"; import * as ns from "star"; import { copy } from "look";
+      let failures = 0;
+      Object.defineProperty(os, "EOL", { get() { try { return new Bun.Transpiler(); } catch { failures++; } } });
+      console.log(copy(process.argv.length && ns).own, failures);`;
+      await agrees(main, { look: COPY, star: 'export * from "node:os"; export const own = 1;' }, OPEN);
+    },
+    TIME,
+  );
+  test.each([
+    [
+      "esbuild",
+      "Object.defineProperty(to, k, { get: () => m[k], enumerable: !(d = describe(m, k)) || d.enumerable });",
+    ],
+    [
+      "Rollup",
+      "d = Object.getOwnPropertyDescriptor(m, k); Object.defineProperty(to, k, d.get ? d : { get: () => m[k] });",
+    ],
+    [
+      "TypeScript",
+      `d = Object.getOwnPropertyDescriptor(m, k);
+      if (!d || ("get" in d ? !m.__esModule : d.writable)) d = { get: () => m[k] };
+      Object.defineProperty(to, k, d);`,
+    ],
+  ])(
+    "does not end the build's run in the helper of %s",
+    async (_, step) => {
+      const main = `import * as ns from "star"; import { copy, one } from "look";
+      const text = ["made", copy(ns).own, "early"].join("-");
+      console.log(process.argv.length && text, one);`;
+      const look = `var describe = Object.getOwnPropertyDescriptor;
+      export const one = Object.getOwnPropertyDescriptor([1], 0).value;
+      export function copy(m) { var to = {}, d; for (const k of Object.keys(m)) { ${step} } return to; }`;
+      using dir = directoryFor(main, { look, star: 'export * from "node:fs"; export const own = 1;' });
+      const build = await run(dir, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", "-o", "program");
+      expect(build).toMatchObject({ exitCode: 0 });
+      expect(await run(dir, "./program")).toEqual({ stdout: "made-1-early 1\n", stderr: "", exitCode: 0 });
+      expect(Buffer.from(await Bun.file(join(`${dir}`, "program")).arrayBuffer()).includes("made-1-early")).toBe(true);
+    },
+    TIME,
+  );
+  test.each(FORMS)(
+    "keeps a copy of exports prebuilt %s",
+    async (_, head) => {
+      const main = `${head} import { copied } from "user"; console.log(typeof copied.promises);`;
+      const user = 'import * as ns from "named"; import { copy } from "look"; export const copied = copy(ns);';
+      async function leftWith(look: string) {
+        using dir = directoryFor(main, { look, user, named: 'export { promises } from "node:fs";' });
+        const flags = ["-o", "program", "--keep", "kept", ...SEALED];
+        expect(await run(dir, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags)).toMatchObject({
+          exitCode: 0,
+        });
+        return await Bun.file(join(`${dir}`, "kept/left.txt")).text();
+      }
+      expect(await leftWith(COPY)).toBe(await leftWith("export const copy = o => Object.keys(o);"));
+    },
+    TIME,
+  );
+});

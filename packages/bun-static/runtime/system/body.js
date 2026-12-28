@@ -188,7 +188,7 @@ class Body {
     const { kind, mime } = this;
     const inflow = this.#inflow;
     if (this.isForeign) return require("./readable").sourceOf(this.#stream);
-    if (this.#source) return this.#source;
+    if (this.#source) return (this.#isFetched && this.#source.origin?.noteUse?.(), this.#source);
     if (kind === NULL) return endedSource();
     if (kind === USED || this.#hasConsumer) {
       const source = inflow?.isDone === false ? require("./readable").lazySource() : endedSource();

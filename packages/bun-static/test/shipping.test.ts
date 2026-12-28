@@ -24,6 +24,25 @@ const packageWithSecrets = (name: string, head: string, here: string) => ({
   [`node_modules/${name}/yarn.lock`]: SECRET,
   [`node_modules/${name}/debug.log`]: SECRET,
 });
+const OPTIONAL = `module.exports = name => { try { return require(name); } catch {} };`;
+const PASSED = {
+  "main.js": `const optional = require("optional"), p = require("p");
+  console.log(optional("driver"), optional("@a/b/c"), optional("shared"), require("./load.js")("other"), p.part(), String("unused"));
+  p.later(0, "modern").then(m => console.log(m.default));`,
+  "load.js": OPTIONAL,
+  "node_modules/optional/index.js": OPTIONAL,
+  "node_modules/p/index.js": `require("shared"); const load = require("./load.js"); exports.part = () => load("./part.js"); exports.later = (_, name) => import(name);`,
+  "node_modules/p/load.js": OPTIONAL,
+  "node_modules/p/part.js": `module.exports = "part";`,
+  "node_modules/driver/index.js": `exports.a = 1; exports.b = require("./cycle.js");`,
+  "node_modules/driver/cycle.js": `module.exports = require("./index.js").a;`,
+  "node_modules/@a/b/c.js": `module.exports = "c";`,
+  "node_modules/shared/index.js": `console.log("once"); module.exports = "shared";`,
+  "node_modules/other/index.js": `module.exports = "other";`,
+  "node_modules/modern/index.mjs": `export default "modern";`,
+  "node_modules/unused/index.js": `console.log("never");`,
+};
+
 /** The first file is the entry, and one with an arrow is a link. The flags follow the files. */
 const PROGRAMS: Record<string, [Record<string, string>, ...string[]]> = {
   "built-in modules that run from their texts": [
@@ -181,6 +200,18 @@ console.log(old === require, old.main.require("os").EOL);`,
       "node_modules/p/locale/de.js": `module.exports = "de";`,
       "node_modules/p/rules/a/b.js": `module.exports = "rule";`,
       "node_modules/data/sets/x.js": `module.exports = "set";`,
+      "node_modules/driver/index.js": `module.exports = "driver";`,
+    },
+  ],
+  "names that are passed to the file which loads them": [PASSED],
+  "such names without the linker": [PASSED, "--without", "linker"],
+  "such a name in a large program": [
+    {
+      "main.js": `console.log(require("large").length, require("p"));`,
+      "node_modules/large/index.js": `module.exports = "${Buffer.alloc(1_600_000, "x")}";`,
+      "node_modules/p/package.json": `{ "name": "p", "optionalDependencies": { "driver": "*" } }`,
+      "node_modules/p/index.js": `module.exports = require("optional")("driver");`,
+      "node_modules/optional/index.js": OPTIONAL,
       "node_modules/driver/index.js": `module.exports = "driver";`,
     },
   ],

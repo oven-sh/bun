@@ -27,7 +27,9 @@ globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runParts());
 function keepImport(o, key) {
   if (IMPORTS[key]?.includes(o)) (o.$$imports ??= $create(null))[key] = imported(o, key);
 }
-const imported = (o, key) => (o.$$imports && key in o.$$imports ? o.$$imports[key] : presentExport(o, key));
+const imported = (o, key) =>
+  o.$$imports && key in o.$$imports ? o.$$imports[key] : (refusesEngine && checkExport(o, key), presentExport(o, key));
+const checkExport = (o, key) => {};
 const presentExport = (o, key) => o[key];
 __native(__module, name => {
   "use generic";
@@ -531,8 +533,13 @@ const HELPERS = [
   source => ($is(source, "array") && iteratesPlainly(source) ? source : take(source)),
   taker => taker.$$next(),
   (value, frame) => {
+    // A getter of "then" may enter another. That one is for the caller.
+    const context = $c_dyn_context();
     const promise = toAwaited(value);
-    return (subscribe(promise, frame), promise);
+    const entered = $c_dyn_context();
+    if (entered === context) subscribe(promise, frame);
+    else ($c_dyn_enter(context), subscribe(promise, frame), $c_dyn_enter(entered));
+    return promise;
   },
   settledValue,
   () => (__mentions.context && engineLeads ? handleFor($c_host_context(), false) : undefined),

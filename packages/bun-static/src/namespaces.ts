@@ -4,16 +4,21 @@
 // Not every getter stands for a variable. Some put off work that Bun has done by then, so the mark has a rule for each.
 
 import { isFunction, type Node } from "./scope";
+import { testForCode } from "./skim";
 
 /** As "exportOf" of the prelude. */
 export const Rule = {
-  /** It may load a part of a built-in module, or run code of the program. It is described as the getter that it is. */
+  /** It may run code of the program, or keep statements from being prebuilt. It is described as the getter that it is. */
   GETTER: 0,
   /** In a cycle, it may get its value later than in Bun, or lack its dead zone. Until then it is described as a getter, so that a copy gets that too. */
   ONCE_DEFINED: 1,
   DATA: 2,
+  /** A member of a built-in module. It is data, unless the engine would have to start for it. */
+  BUILT_IN: 3,
 } as const;
 export type Rule = (typeof Rule)[keyof typeof Rule];
+/** For what a module exports from a built-in one. A sealed build cannot load most of those, and would leave all that depends on the descriptor. */
+export const ruleForBuiltins = (sealed?: boolean) => (sealed ? Rule.GETTER : Rule.BUILT_IN);
 /** The literal for a mark. */
 export const rulesOf = (usual: Rule, all: [string, Rule][] = []) =>
   JSON.stringify(usual + all.map(([key, rule]) => (rule === usual ? "" : `${rule}<${key}>`)).join(""));
@@ -91,18 +96,30 @@ export function isPassed(start: Node, usesOf: (id: Node) => Iterable<Node> | und
   return follow(start, isPromise);
 }
 
-/** Nothing moves. */
-export const withMarksOfBuild = (program: string) => program.replace(new RegExp(MARKS_NAMESPACES, "g"), "__build_");
+const CALL_OF_COPIER = new RegExp(
+  String.raw` = (?:Object\.getOwnPropertyDescriptor(?:${COPIERS})|(?<=enumerable: !\([\w$]+ = )[\w$]+)\([\w$]+, [\w$]+\)`,
+  "g",
+);
+/** Nothing moves. A helper that copies passes -0, since it needs no value, and reading a built-in's member may end the build's run. */
+export function withMarksOfBuild(program: string) {
+  let isCode: ReturnType<typeof testForCode>;
+  return program
+    .replace(CALL_OF_COPIER, (call, _, at) =>
+      (isCode ??= testForCode(program))(at) ? call.replaceAll(" ", "").replace(")", ",-0)") : call,
+    )
+    .replace(new RegExp(MARKS_NAMESPACES, "g"), "__build_");
+}
 /** The build has the engine's built-ins, which this teaches the same before the prelude runs. By tail calls, no frame is added. */
 export const WATCH_NAMESPACES = `(__build_marks, refusedExport) => {
   "use strict";
-  const { apply, getOwnPropertyDescriptor: describe } = Reflect, { defineProperty, defineProperties, keys } = Object;
-  function described(o, key, d) {
+  const { apply, getOwnPropertyDescriptor: describe } = Reflect, { defineProperty, defineProperties, is, keys } = Object;
+  function described(o, key, d, isForCopy) {
     if (typeof key === "symbol" || !d?.enumerable || d.configurable) return d;
     const rules = __build_marks.get(o), at = rules.indexOf("<" + key + ">"), rule = d.get ? +rules[at < 0 ? 0 : at - 1] : ${Rule.DATA};
+    if (isForCopy && rule === ${Rule.BUILT_IN}) return d;
     try {
       const value = rule === ${Rule.GETTER} ? undefined : o[key];
-      if (value !== undefined || rule === ${Rule.DATA}) return { value, writable: true, enumerable: true, configurable: false };
+      if (value !== undefined || rule >= ${Rule.DATA}) return { value, writable: true, enumerable: true, configurable: false };
     } catch {}
     return d;
   }
@@ -126,7 +143,7 @@ export const WATCH_NAMESPACES = `(__build_marks, refusedExport) => {
     holder[name] = defineProperty(watched, "length", { value: original.length });
   }
   for (const holder of [Object, Reflect]) {
-    watch(holder, "getOwnPropertyDescriptor", (original, o, { 1: key }) => described(o, key, original()));
+    watch(holder, "getOwnPropertyDescriptor", (original, o, { 1: key, 2: mark }) => described(o, key, original(), is(mark, -0)));
     watch(holder, "defineProperty", (original, o, { 1: key, 2: d }) =>
       isExport(o, key) ? define(o, key, d, holder === Reflect) : original());
   }

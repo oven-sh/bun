@@ -54,12 +54,13 @@ import {
 } from "./modules/file";
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
+import { errorOfImport, missingExports, withErrorsOfRequire } from "./modules/missing";
 import { ModuleObjects } from "./modules/objects";
 import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
-import { bareNamesOf } from "./modules/subpaths";
+import { bareNamesOf, mayBeGivenPackage } from "./modules/subpaths";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
@@ -390,8 +391,8 @@ class Revealer {
   /** What only AOT can say may be in the executable, and whether that was assumed. */
   doubts = new Map<string, boolean>();
   needsNames = false;
-  /** The packages that load whatever they are told to. */
-  askers = new Set<string | undefined>();
+  /** The files of packages that load whatever they are told to. */
+  askers = new Set<string>();
   /** Whether AOT could find a name for one of them. */
   hasHints = false;
   /** Whether a package reads a file, perhaps in code that never runs. */
@@ -452,7 +453,7 @@ class Revealer {
       },
       drivers: (wanted, isRequired) => {
         const { drivers = [], present } = this.lessons;
-        this.askers.add(packageOf(path));
+        this.askers.add(path);
         this.hasHints ||= /^[\w@]/.test(wanted) || (hasNames ??= namesPackage(path, source));
         // A package may have a second copy of itself for the other kind of load.
         return drivers.filter(name => name !== packageOf(path) && present.has(resolveName(name, path, isRequired)!));
@@ -690,6 +691,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     }
     for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
     for (const path of forwardersOfModules(metafile!, lessons)) lessons.wrapped.add(path);
+    const graph = contentsOf(metafile!);
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
@@ -698,9 +700,13 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       .filter(addon => addon.includes("$ORIGIN"));
     const hasLibraries = linked.length > 0;
     revealer.needsNames ||= hasLibraries || (isCheap && revealer.hasData);
+    const hasHintsAbove = () =>
+      !lessons.hasAsked &&
+      source.length < MAX_ASKED_SOURCE &&
+      revealer.askers.values().some(path => mayBeGivenPackage(path, graph));
     revealer.needsNames ||=
       revealer.askers.size > 0 &&
-      (revealer.hasHints || isCheap) &&
+      (revealer.hasHints || isCheap || hasHintsAbove()) &&
       /(\b__require|\bimport|__(require|import)Own\d*)\((?!"[^"]*"\))/.test(source);
     if (!lessons.hasAsked && (revealer.needsNames || doubts.size || hidesWorkers)) {
       lessons.hasAsked = true;
@@ -720,7 +726,6 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         lessons.workers.length > 0 ||
         doubts.entries().some(([file, fits]) => !fits && lessons.bundled.has(file));
     }
-    const graph = contentsOf(metafile!);
     const own = [...graph.keys().filter(path => !path.includes("/node_modules/") && existsSync(path))];
     if (revealer.askers.size && !lessons.drivers) {
       const scripts = new Set(inputs.flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])));
@@ -735,7 +740,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       for (const { file, kind } of asked) if (kind === "require-resolve" && graph.has(file)) names.push(file);
       lessons.present = new Set([...graph.keys(), ...(lessons.contents?.keys() ?? []), ...lessons.entries]);
       lessons.drivers = [...new Set([...names, ...lessons.entries.slice(1).flatMap(namesInPackage)])];
-      findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(other => other !== name));
+      findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(path => packageOf(path) !== name));
     }
     if (revealer.wishes.size && !lessons.words) {
       const texts = await Promise.all(
@@ -782,9 +787,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       const bytes = Buffer.from(edited.get(file) ?? (await Bun.file(file).text()));
       lessons.missing.add(`${file} ${bytes.subarray(offset + 1, offset + length - 1)} async`);
     } else if (file !== entry && (specifier || /^(No matching export|Ambiguous import)/.test(message))) {
-      const error = specifier
-        ? `Object.assign(new Error(${JSON.stringify(`Cannot find ${specifier[0] === "." ? "module" : "package"} '${specifier}'`)}), { code: "ERR_MODULE_NOT_FOUND" })`
-        : `new SyntaxError(${JSON.stringify(message)})`;
+      const error = specifier ? errorOfImport(specifier, file, entry) : `new SyntaxError(${JSON.stringify(message)})`;
       const cause = lessons.failing.get(resolve(/ in "(.*?)"/.exec(message)?.[1] ?? ""));
       lessons.failing.set(file, cause ?? `throw ${error}; export {};`);
       lessons.firstFailure ??= failure;
@@ -904,24 +907,18 @@ const filesIn = ({ metafile }: Bundle) =>
   new Set(
     Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
   );
-const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
-function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, runsDisk = false) {
+function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, options?: FlattenOptions) {
   useNames(bundle.origins.names());
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
   const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
-  const marks = bundle.metafile && MarkedNamespaces.of(bundle.source, bundle.metafile, runsDisk);
+  const marks =
+    bundle.metafile &&
+    MarkedNamespaces.of(bundle.source, bundle.metafile, !!options?.allowCodeFromDisk, options?.sealed);
   let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects, marks));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
-  source = applyEdits(
-    source,
-    Array.from(findInCode(source, REFUSED_REQUIRE), ({ 0: found, 1: name, index }) => [
-      index,
-      index + found.length,
-      `(()=>{const error=new Error("Cannot find module '"+${name}+"'");error.code="MODULE_NOT_FOUND";throw error})()`,
-    ]),
-  );
+  source = withErrorsOfRequire(source, entry, bundle.metafile);
   const pieces = source.split(LINK);
   source = pieces.join("");
   let at = 0;
@@ -943,6 +940,7 @@ export interface FlattenOptions {
   script: string;
   assetNaming?: string;
   allowCodeFromDisk?: boolean;
+  sealed?: boolean;
   otherEntries?: string[];
   assets?: string[];
   without?: string[];
@@ -977,6 +975,7 @@ async function link(
     hasAssets: lessons.assets.length > 0,
     forwarding: lessons.forwarding,
     runsDisk: !!options.allowCodeFromDisk,
+    sealed: options.sealed,
     readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
     reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
     async embed(path) {
@@ -1082,12 +1081,11 @@ async function combine(entry: string, options: FlattenOptions) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
     const ordered = (made: Bundle) => withCyclesInOrder(made, entry, options, lessons);
-    let loaded = load(await ordered(await bundling), entry, false, lessons, options.allowCodeFromDisk);
+    let loaded = load(await ordered(await bundling), entry, false, lessons, options);
     for (const path of loaded.unwrapped ?? []) lessons.wrapped.add(path);
     const again = loaded.unwrapped && (await bundle(entry, options.assetNaming, lessons).then(ordered, () => {}));
     // A module object is no reason for another file to be in the executable.
-    if (again && filesIn(again).isSubsetOf(filesIn(loaded)))
-      loaded = load(again, entry, false, lessons, options.allowCodeFromDisk);
+    if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons, options);
     return { ...loaded, warnings: warningsIf(false) };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
@@ -1150,7 +1148,18 @@ export async function flatten(
     mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
   if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
-  return { source: withDefaultMode(flat, files.origins), ...files };
+  // The linker throws for those of a module that is loaded later.
+  const missing = missingExports(source)
+    .filter(({ name }) => !source.includes(`Export named '${name}' not found`))
+    .map(
+      ({ name, module }) =>
+        `"${module}" has no export named "${name}". It may be undefined, and Bun throws a SyntaxError unless the program adds it`,
+    );
+  return {
+    source: withDefaultMode(flat, files.origins),
+    ...files,
+    warnings: [...(files.warnings ?? []), ...new Set(missing)],
+  };
 }
 
 /** The declarations that stand for an import. */

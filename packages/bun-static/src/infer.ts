@@ -324,7 +324,7 @@ export const filledHoles = (t: Type) => (t.bits & T.HOLE ? join(filter(t, ~T.HOL
 const commonPrefix = (a: Key[], b: Key[]) => a.slice(0, a.findIndex((k, n) => k !== b[n]) >>> 0);
 
 /** The name of a function of the program proves nothing, so it has to return such a test too. */
-function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at: number) => Node[]): boolean {
+export function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at: number) => Node[]): boolean {
   if (n?.operator === "&&") return [n.left, n.right].some(side => testsOwnKey(side, object, key, helpersOf));
   if (n?.type !== "CallExpression") return false;
   const name = (f: Node) => (f?.property ?? f)?.name;
@@ -346,6 +346,11 @@ function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at
     })
   );
 }
+export const helpersIn = (instance: Instance) => (call: Node, at: number) =>
+  instance.blocks
+    .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
+    .flatMap(i => i.args[at].type.cls)
+    .flatMap(({ code }) => (code && (!code.fn.prelude || code.fn.name === "has") ? code.fn.node : []));
 /** Whether a read is of a key that was just listed from its object, or tested for. */
 function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   const list = /^(get|at)$/.test(base(args[1]).op) && base(base(args[1]).args[0]);
@@ -366,12 +371,7 @@ function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   const [object, key] = [node?.object?.v, node?.property?.v];
   if (!object || !key) return false;
   const declares = ({ left }: Node) => (left.declarations?.[0].id ?? left).v === key;
-  const helpersOf = (call: Node, at: number) =>
-    instance.blocks
-      .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
-      .flatMap(i => i.args[at].type.cls)
-      .flatMap(({ code }) => (code && (!code.fn.prelude || code.fn.name === "has") ? code.fn.node : []));
-  const tests = (n: Node) => testsOwnKey(n, object, key, helpersOf);
+  const tests = (n: Node) => testsOwnKey(n, object, key, helpersIn(instance));
   for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {
     const lists =
       p.type === "ForInStatement"
@@ -389,6 +389,9 @@ function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   }
   return false;
 }
+/** Whether a call is made by `call`, `apply` or a bound function. */
+export const givesReceiver = ({ instance: { fn }, x }: Instr) =>
+  fn.prelude ? /^(call|apply)$/.test(fn.name) || fn.node.parent?.arguments?.[0]?.name === "callWith" : !!x.explicitThis;
 export function keyOf(v: Instr): Key | undefined {
   const c = constantOf(v.type);
   return c && (typeof c.value === "symbol" ? c.value : v.type.cls.length ? undefined : String(c.value));
@@ -437,6 +440,8 @@ const seemsConstructor = ({ prelude, classNode, node }: Fn): boolean =>
 export class Inference {
   /** For a second attempt: past MAX_COPIES, calls of a built-in on mixed operands share an instance. */
   sharesCopies = false;
+  /** The function of the prelude that "call", "apply" and "bind" use for a built-in method that a computed key finds. */
+  callerOfFound = "callLeftOut";
   #copied = new Map<Fn, Set<Instr>>();
   classes = new Map<string, Class>();
   instances = new Map<string, Instance>();
@@ -1328,6 +1333,24 @@ export class Inference {
     const named = names.map((name): [Key, Type] => [name, this.#given(value, index, { names: [name] }, sources)]);
     return { named, rest, open: keys.strings || keys.symbols };
   }
+  #leavingBuffers = new Map<unknown, Slot>();
+  #leaving({ only }: Type) {
+    if (this.snapshot.detaches && ArrayBuffer.isView(only))
+      return this.#leavingBuffers.getOrInsertComputed(only.buffer, () => new Slot());
+  }
+  /** Whether it is a view from the build whose bytes seem to go to the engine. Built-ins expect that of any. */
+  #mayLeave(view: Type) {
+    const slot = this.#leaving(view);
+    return !!slot && (this.current.fn.prelude || this.read(slot) !== NEVER);
+  }
+  #noteLeaving({ op, args }: Instr) {
+    const isShared = op === "get" && (args[1].x === "buffer" || args[1].x === "subarray");
+    const isSent = op === "call" && args[0].type.cls.some(c => c.host);
+    for (const { type } of isShared || isSent ? args : []) {
+      const slot = this.#leaving(type);
+      if (slot) this.write(slot, UNDEFINED);
+    }
+  }
   /** Whether `index` was compared against the length of `array`, and the array cannot have shrunk since. */
   #inBounds(array: Instr, index: Instr, c?: Class) {
     if (!T.within(index.type, T.INT) || index.type.lo < 0 || c?.shrinks) return false;
@@ -1368,7 +1391,7 @@ export class Inference {
         t = c?.tuple
           ? T.primitive(c.tuple.length)
           : c?.kind === "typed" && type.only && !c.shrinks
-            ? T.primitive(type.only.length)
+            ? join(T.primitive(type.only.length), this.#mayLeave(type) ? T.primitive(0) : NEVER)
             : c && (this.read(c.facts), c.sparse) && this.seesSparse(i)
               ? T.int(0, 2 ** 32 - 1)
               : c?.kind === "typed"
@@ -1547,7 +1570,7 @@ export class Inference {
         if (mayBeFar(value)) this.#makeSparse(c, i.args[2]);
         this.#changeElements(c, constantOf(value)?.value === 0 ? NEVER : make(T.HOLE), true);
       } else if (arm.how === "element") {
-        arm.safe = this.#inBounds(object, index, c);
+        arm.safe = this.#inBounds(object, index, c) && !(c.kind === "typed" && this.snapshot.detaches);
         if (c.kind === "typed" && value.cls.length) return this.#refuse(arm, "storeNumber");
         if (c.kind === "array" && +(key as string) >= T.LENGTH.hi && +(key as string) < 2 ** 32 - 1)
           return void this.fail("a sparse array", arm);
@@ -1723,6 +1746,12 @@ export class Inference {
     if (!this.#regions.has(key)) this.#regions.set(key, { id: this.#regions.size, parent });
     return this.#regions.get(key)!;
   }
+  #callerOfLeftOut(i: Instr, receiver: Type) {
+    if (i.op !== "call") return "throwLeftOut";
+    if (this.callerOfFound === "callLeftOut" || !givesReceiver(i)) return "callLeftOut";
+    const plain = [null, this.snapshot.realm.Object.prototype];
+    return parts(receiver).every(part => plain.includes(this.builtinAbove(part))) ? "callLeftOut" : this.callerOfFound;
+  }
   #callsComputed(i: Instr) {
     const read = base(i.args[0]);
     // Where it may find an accessor, that read has become a call.
@@ -1767,7 +1796,7 @@ export class Inference {
       c = this.classOf(this.snapshot.prelude(i.op === "new" ? "constructInherited" : "callInherited"));
     // Leaving every such call to the engine would expose the arguments of any function that comes out of a table.
     else if (c.inherited && !this.#callsComputed(i))
-      c = this.classOf(this.snapshot.prelude(i.op === "call" ? "callLeftOut" : "throwLeftOut"));
+      c = this.classOf(this.snapshot.prelude(this.#callerOfLeftOut(i, receiver)));
     else if (i.op === "new" && !this.snapshot.open && this.snapshot.prelude("WRAPPERS").has(c.singleton))
       c = this.classOf(this.snapshot.prelude("WRAPPERS").get(c.singleton));
     else if (i.x?.super && !this.snapshot.open && c.singleton === this.snapshot.realm.Object)
@@ -2071,6 +2100,7 @@ export class Inference {
           i.arms = [];
           i.error = undefined;
           const before = i.type;
+          if (this.snapshot.detaches) this.#noteLeaving(i);
           const type = this.transfer(i);
           if (i.x === ABOVE && this.findsAccessor(i, type))
             this.fail("an accessor above super that is defined at run time");

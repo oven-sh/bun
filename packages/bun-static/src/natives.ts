@@ -45,6 +45,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   bytes_adopt: native("tti", VOID),
   bytes_view: native("ttiii", T.make(T.BOOL)),
   bytes_offset: native("tt", T.int(0, T.MAX_BUFFER)),
+  bytes_detach: native("ti", VOID),
+  bytes_epoch: native("", T.LENGTH),
   bytes_lengthen: native("ti", VOID),
   bytes_copy: native("titi", VOID),
   bytes_get: native("tiii", T.int(0, 2 ** 32 - 1)),

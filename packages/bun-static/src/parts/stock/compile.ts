@@ -26,9 +26,9 @@ import { StockEmitter } from "./graph";
 const SPELLED = `"node:assert" "node:buffer" "node:crypto" "node:events" "node:path/posix" "node:util" "node:util/types"
   deepMatch inspect.colors parseArgs species ${READS_ANNOTATIONS}`;
 /** The system library mentions these, and the code is faster for knowing it. */
-const MENTIONED = `bigViews closing context defining embedded emitterOptions errorPlace frameNames gifts hooksTraces
-  iteratorPrototypes listsHidden moduleGraphs ownPatterns patternProtocol restoresPrototype stack stackKey transfer
-  showsHidden uncaught unhandled warning`.split(/\s+/);
+const MENTIONED = `bigViews closing context defining detaches embedded emitterOptions errorPlace frameNames gifts
+  hooksTraces iteratorPrototypes listsHidden moduleGraphs ownPatterns patternProtocol restoresPrototype stack stackKey
+  transfer showsHidden uncaught unhandled warning`.split(/\s+/);
 /** The build reads these, but what it makes of this answer is right for either, or the linker corrects it. */
 const FITS_ALL: Record<string, boolean> = { weak: true, lastMatch: false, tickHooks: false };
 

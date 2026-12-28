@@ -79,7 +79,7 @@ for (const encoding of ["utf8", "latin1", "ascii", "hex", "base64", "base64url",
 
 const { toBase64, toHex } = Uint8Array.prototype;
 const { fromBase64, fromHex } = Uint8Array;
-const hasBytes = x => isBytes(x) && (x.length > 0 || !__mentions.transfer);
+const hasBytes = x => isBytes(x) && (x.length > 0 || !__mentions.detaches);
 function alphabetIn(options, name) {
   if ($is(options, "object")) return options.alphabet;
   if (options !== undefined) throwTypeError(`Uint8Array.${name} requires that options be an object`);

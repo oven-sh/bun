@@ -230,9 +230,10 @@ function handOver() {
   "use reserve";
   "use shared";
   "use rare";
+  if (hasMarks && refusesEngine) throwTypeError("Only the engine has this export");
   engineLeads = true;
   if (__open && !__inParts ? __mentions.timeLimits : __mentions.vm) $c_host_allow_timeouts();
-  if (__open && __mentions.transfer) $c_host_allow_detaching(__mentions.byteStreams ? 1 : 0);
+  if (__open ? __mentions.detaches : __mentions.byteStreams) $c_host_allow_detaching(__mentions.byteStreams ? 1 : 0);
   beforeHandOver();
   const now = $c_sys_clock(1);
   for (; hasDueTimeout() && !keepsTimeouts(); timersOfTurn++) nextTimeout().$$moveToEngine(-1);

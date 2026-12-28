@@ -3,8 +3,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Contents } from "../computed";
-import { nearest } from "../loader";
-import { resolveName } from "./graph";
+import { nearest, packageOf } from "../loader";
+import { isOfBun, reach, resolveName } from "./graph";
 
 /** The start of a name that goes on, or else a whole one that is not simply loaded. */
 const SPELLED =
@@ -12,13 +12,15 @@ const SPELLED =
 const targetsIn = (value: unknown): string[] =>
   typeof value === "string" ? [value] : Object.values(value ?? {}).flatMap(targetsIn);
 
-/** The names other than paths that a file may compute, of modules that AOT has. */
+/** The names that a file may compute or be given, of modules that AOT has. Only a package gets paths. */
 export function bareNamesOf(path: string, contents: Contents, isRequired: boolean) {
   const unnamed = unnamedIn(contents);
   // The entry is one.
   const words = unnamed.size > 1 && existsSync(path) ? readFileSync(path, "utf8").match(PACKAGE) : [];
   const packages = [...new Set(words)].filter(name => unnamed.has(resolveName(name, path, isRequired)!));
-  return [...new Set(subpathsOf(path, contents)), ...packages].filter(name => {
+  return [
+    ...new Set([...subpathsOf(path, contents), ...packages, ...namesFromCallers(path, contents, isRequired)]),
+  ].filter(name => {
     const file = resolveName(name, path, isRequired);
     return file && contents.has(file) && !contents.data?.has(file) && !mayBePartial(file, contents);
   });
@@ -29,6 +31,53 @@ const unnamedIn = (contents: Contents) =>
   allUnnamed.getOrInsertComputed(contents, () => {
     const named = new Set(contents.values().flatMap(list => list.map(({ file }) => file)));
     return new Set(contents.keys().filter(file => !named.has(file) && !contents.data?.has(file)));
+  });
+
+/** A constant argument that is not simply loaded. */
+const ARGUMENT = /["'\x60](?<=(?:,|(?<!\b(?:import|require|resolve))\()\s*.)([\w@.][\w./-]{0,200})["'\x60]\s*[,)]/g;
+const indexes = new WeakMap<Contents, { importers: Map<string, string[]>; words: Map<string, Set<string>> }>();
+/** The constant arguments in the files that lead to that one. */
+function* argumentsAbove(path: string, contents: Contents) {
+  const { importers, words } = indexes.getOrInsertComputed(contents, () => {
+    const importers = new Map<string, string[]>();
+    for (const [from, list] of contents) for (const { file } of list) importers.getOrInsert(file, []).push(from);
+    return { importers, words: new Map() };
+  });
+  const read = (file: string) =>
+    new Set(
+      existsSync(file)
+        ? readFileSync(file, "utf8")
+            .matchAll(ARGUMENT)
+            .map(match => match[1])
+        : [],
+    );
+  const direct = new Set(importers.get(path));
+  for (const caller of reach(direct, file => importers.get(file) ?? []))
+    for (const name of words.getOrInsertComputed(caller, read)) yield { caller, name, isDirect: direct.has(caller) };
+}
+const packageNamed = (name: string) => /^(@[^/]*\/)?[^/]*/.exec(name)![0];
+
+/** AOT follows a name into the function that loads it, as in tryRequire("driver"), and only reports the file. */
+function namesFromCallers(path: string, contents: Contents, isRequired: boolean) {
+  const { unreached = new Set(), scripts = new Set() } = contents;
+  const [own, packages, names] = [packageOf(path), new Set(unreached.values().map(packageOf)), new Set<string>()];
+  for (const { caller, name, isDirect } of argumentsAbove(path, contents)) {
+    const isPath = name[0] === ".";
+    // A word may only happen to name what the program has anyway, and an ES module would lose its tree shaking.
+    const mayBeLoaded = isDirect && !isPath && ![own, packageOf(caller)].includes(packageNamed(name));
+    if (!mayBeLoaded && !(isPath ? own && packages.has(own) : packages.has(packageNamed(name)))) continue;
+    const file = resolveName(name, path, isRequired)!;
+    if (unreached.has(file) || (mayBeLoaded && scripts.has(file))) names.add(name);
+  }
+  return names;
+}
+/** Whether a file that leads to that one passes the name of a dependency which the bundle lacks. */
+export const mayBeGivenPackage = (path: string, bundled: Contents) =>
+  argumentsAbove(path, bundled).some(({ caller, name }) => {
+    if (name[0] === "." || !nearest("package.json", caller).includes('"' + packageNamed(name) + '":') || isOfBun(name))
+      return false;
+    const files = [true, false].flatMap(isRequired => resolveName(name, path, isRequired) ?? []);
+    return files.length > 0 && !files.some(file => bundled.has(file));
   });
 
 function subpathsOf(path: string, contents: Contents): string[] {

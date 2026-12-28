@@ -76,6 +76,7 @@ __native(ArrayBuffer, function (length, options) {
   const size = Math.trunc(length) || 0;
   if ($fold(isTooLarge, size, MAX_BYTES)) $unsupported("a buffer this long");
   this.$$bytes = newBytes(size >= 0 && size <= MAX_BUFFER ? size >>> 0 : refuseLength(size, "length"));
+  if (!__open && __mentions.byteStreams) this.$$epoch = $c_bytes_epoch();
 });
 function newBytes(size) {
   "use inline";
@@ -84,7 +85,9 @@ function newBytes(size) {
   return (size > 2 ** 29 && $c_bytes_lengthen(bytes, size), bytes);
 }
 const isSharedBuffer = x => false;
-const checkAttached = view => {};
+const DETACHED = "Underlying ArrayBuffer has been detached from the view or out-of-bounds";
+const checkAttached = view =>
+  void (__mentions.detaches && !view.length && view.$$buffer?.$$detached && throwTypeError(DETACHED));
 function bufferOf(view) {
   "use shared";
   if (!$is(view, "typed")) return throwTypeError("Receiver should be a typed array view");
@@ -99,7 +102,7 @@ function bufferOf(view) {
 function attach(view, buffer, offset, count) {
   if (!$is(view, "typed") || view.length || view.$$buffer)
     return throwTypeError("Receiver should be a typed array view");
-  if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is already detached");
+  if (__mentions.detaches && buffer.$$detached) throwTypeError("Buffer is already detached");
   if (!$c_bytes_view(view, buffer.$$bytes, offset, count, view.$$size))
     throw new RangeError(
       count > 2 ** 29 && offset + count * view.$$size <= buffer.$$bytes.length
@@ -136,6 +139,7 @@ implement(ArrayBuffer.prototype, {
     return this.$$bytes.length;
   },
   slice(start, end) {
+    if (!__open && __mentions.byteStreams && this.$$detached) throwTypeError("Receiver is detached");
     const { length } = this.$$bytes;
     const from = relative(start, length, 0);
     const out = new ArrayBuffer($max(relative(end, length, length) - from, 0));
@@ -145,6 +149,9 @@ implement(ArrayBuffer.prototype, {
 const copyOfView = view => (view instanceof Buffer ? new Uint8Array(view) : new view.constructor(view));
 implement(TypedArray, {
   from(source, f, self) {
+    // The callback may detach it.
+    if (!__open && __mentions.byteStreams && f !== undefined && $is(source, "typed"))
+      source = (checkAttached(source), copyOfView(source));
     return f === undefined && $is(source, "typed") ? new this(source) : new this(Array.from(source, f, self));
   },
   of(...items) {
@@ -166,14 +173,14 @@ implement(TypedArray.prototype, {
   },
   get byteOffset() {
     const buffer = this.$$buffer;
-    return buffer && !(__mentions.transfer && buffer.$$detached) ? $c_bytes_offset(this, buffer.$$bytes) : 0;
+    return buffer && !(__mentions.detaches && buffer.$$detached) ? $c_bytes_offset(this, buffer.$$bytes) : 0;
   },
   subarray(start, end) {
     const from = relative(start, this.length, 0);
     const count = $max(relative(end, this.length, this.length) - from, 0);
     // A conversion may have changed the species.
     if (__open && !$isRegular(this)) return partOfSpecies($any(this), from, count);
-    if (__open) checkAttached(this);
+    if (__open || __mentions.byteStreams) checkAttached(this);
     const buffer = bufferOf(this);
     return attach(viewLike(this, 0), buffer, $c_bytes_offset(this, buffer.$$bytes) + from * this.$$size, count);
   },
@@ -241,8 +248,8 @@ __native(DataView, function (buffer, start, length) {
   if (!(buffer instanceof ArrayBuffer) && !(__open && isAnyBuffer(buffer)))
     return throwTypeError("Expected ArrayBuffer for the first argument.");
   const offset = toIndex(start, "byteOffset");
-  if (__mentions.transfer && $is(length, "object") && buffer.$$detached) throwTypeError("Buffer is already detached");
-  if (offset > buffer.$$bytes.length && !(__mentions.transfer && buffer.$$detached))
+  if (__mentions.detaches && $is(length, "object") && buffer.$$detached) throwTypeError("Buffer is already detached");
+  if (offset > buffer.$$bytes.length && !(__mentions.detaches && buffer.$$detached))
     throw new RangeError("byteOffset exceeds source ArrayBuffer byteLength");
   const count = length === undefined ? buffer.byteLength - offset : farPosition(+length);
   if (isForEngine(buffer, count, 1)) return engine("new", DataView, buffer, offset, count);
@@ -252,7 +259,7 @@ function throwOutOfView(view, at) {
   "use shared";
   "use rare";
   if (at <= -1 || at > Number.MAX_SAFE_INTEGER) refuseLength(at, "byteOffset");
-  if (__open) checkAttached(view);
+  if (__open || __mentions.byteStreams) checkAttached(view);
   throw new RangeError("Out of bounds access");
 }
 function positionIn(view, position, size) {
@@ -264,7 +271,7 @@ function positionIn(view, position, size) {
 for (const key of ["buffer", "byteLength", "byteOffset"]) {
   implement(DataView.prototype, {
     get [key]() {
-      if (__open && key !== "buffer") checkAttached(this.$$view);
+      if ((__open || __mentions.byteStreams) && key !== "buffer") checkAttached(this.$$view);
       return this.$$view[key];
     },
   });
@@ -422,15 +429,31 @@ const isExport = (o, key, flags) =>
   (flags & (UNLISTED | PERMANENT)) === PERMANENT && typeof key !== "symbol" && isMarked(o);
 /** Its descriptor, unless it is to be seen as the getter that it is. So is one that throws. */
 function exportOf(o, key, isGetter) {
-  const [GETTER, DATA] = ["0", "2"];
+  const [GETTER, DATA, BUILT_IN] = ["0", "2", "3"];
   const rules = o.$$exportRules;
   if (typeof rules !== "string") return;
   const at = rules.length > 1 ? rules.indexOf(`<${key}>`) : -1;
   const rule = isGetter ? rules[at < 0 ? 0 : at - 1] : DATA;
   try {
+    if (rule === BUILT_IN && __open && !__inParts && hasPendingGetter(key)) return;
+    if (rule === BUILT_IN)
+      return { value: builtinExport(o, key), writable: true, enumerable: true, configurable: false };
     const value = rule === GETTER ? undefined : __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
     if (value !== undefined || rule === DATA) return { value, writable: true, enumerable: true, configurable: false };
   } catch {}
+}
+/** While it is set, a request that would give the engine the lead throws instead. */
+let refusesEngine = false;
+/** Whether the program has given a built-in a getter of that name before the engine leads. It would see the refusal. */
+const hasPendingGetter = key => false;
+function builtinExport(o, key) {
+  const outer = refusesEngine;
+  try {
+    refusesEngine = true;
+    return __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
+  } finally {
+    refusesEngine = outer;
+  }
 }
 /** Why an export with that value cannot become `d`, or "". */
 function refusedExport(d, value) {
@@ -971,14 +994,14 @@ const bufferSearch = (step, convert) =>
       return throwTypeError("Invalid arguments for searching a Buffer");
     }
   };
-const isEmptied = x => __mentions.transfer && $is(x, "typed") && !x.length && !!x.$$buffer?.$$detached;
+const isEmptied = x => __mentions.detaches && $is(x, "typed") && !x.length && !!x.$$buffer?.$$detached;
 function refuseBounds(name) {
   "use rare";
   throw new CodedRangeError(`"${name}" is outside of buffer bounds`, "ERR_BUFFER_OUT_OF_BOUNDS");
 }
 /** emit.ts looks for this name. */
 function bufferOver(buffer, start, count) {
-  if (__mentions.transfer && buffer.$$detached) throwTypeError("Buffer is detached");
+  if (__mentions.detaches && buffer.$$detached) throwTypeError("Buffer is detached");
   const size = buffer.$$bytes.length;
   const offset = +start || 0;
   if (offset <= -1 || offset > size) return refuseBounds("offset");

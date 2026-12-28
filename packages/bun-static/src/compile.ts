@@ -58,6 +58,7 @@ import { Linker } from "./parts/link";
 import { prebuild } from "./parts/prebuilt";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
+import { blursMany, exactReads, passesPattern, reflectiveCalls } from "./reflection";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
@@ -170,9 +171,10 @@ function planClosed(
     leavesBytes?: boolean;
     makesReaders?: boolean;
     avoidsHoles?: boolean;
+    callerOfFound?: string;
   } = {},
 ): Plan {
-  const { sharesHashes = false, sharesCopies = false, leavesBytes = false } = learned;
+  const { sharesHashes = false, sharesCopies = false, leavesBytes = false, callerOfFound = "callLeftOut" } = learned;
   const retry = (more: typeof learned) => planClosed(flat, signatures, options, { ...learned, ...more });
   if (flat.length > MAX_CLOSED_SOURCE && !options.strict && !signatures) throw new Error("a program this large");
   // Only an open program finds out when it is done with an object that an addon has wrapped.
@@ -190,7 +192,7 @@ function planClosed(
     avoidsHoles: !!learned.avoidsHoles,
     script: EMBEDDED + options.script,
   });
-  const inference = Object.assign(new Inference(snapshot), { sharesCopies });
+  const inference = Object.assign(new Inference(snapshot), { sharesCopies, callerOfFound });
   let plan: Plan;
   try {
     plan = planOf(inference, options);
@@ -307,6 +309,24 @@ function planOpen(
     if (runsNothing || !(error instanceof NeedsRunTime || error instanceof RangeError)) throw error;
     return planOpen(flat, signatures, options, true, (error as NeedsRunTime).changed, avoidsHoles);
   }
+}
+/** Infers a closed program again if it may call any method that a computed key has found. */
+function withFoundMethods(first: Plan, flat: string, options: CompileOptions) {
+  const calls = reflectiveCalls(first);
+  if (!calls.length) return first;
+  const attempt = (callerOfFound: string) => {
+    try {
+      const plan = planClosed(flat, "", options, { callerOfFound });
+      if (!plan.errors.length) return plan;
+    } catch {
+      // The methods that it has so far will have to do.
+    }
+  };
+  const exact = exactReads(first);
+  const whole = !calls.some(i => passesPattern(first, i)) && attempt("forwardFound");
+  if (whole && !blursMany(exact, whole)) return whole;
+  // Only the latest snapshot can be compiled.
+  return attempt("callFound") ?? planClosed(flat, "", options);
 }
 /** Otherwise the memory of what has been tried in vain would add to that of what comes next. */
 async function releaseAttempts() {
@@ -425,6 +445,9 @@ export async function compileProgram(entry: string, signatures: string, options:
         // That may have made a snapshot, and only the latest one can be compiled.
         plan = planClosed(bundle.source, signatures, options);
       }
+      // Other types could break a rule that holds now.
+      const hasRules = options.strict || signatures || USES_NO_HEAP.test(bundle.source);
+      if (!forSystem && !hasRules && !plan.errors.length) plan = withFoundMethods(plan, bundle.source, options);
       if (!forSystem) return { ...bundle, ...(await compileImage(bundle, plan, options)), reason: undefined };
       reason = forSystem;
     } catch (error: any) {

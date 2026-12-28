@@ -30,6 +30,7 @@ export interface Host {
   readsDisk: boolean;
   /** `--allow-code-from-disk` */
   runsDisk: boolean;
+  sealed?: boolean;
   hasAssets: boolean;
   /** The files that may do no more than export what they require, with those names. */
   forwarding: Map<string, string[]>;

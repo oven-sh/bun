@@ -181,6 +181,12 @@ const SYMBOL_OF_PATTERNS =
 /** Without the system library, that is the engine's, which detaches each chunk. */
 const makesByteStream = (text: ProgramText) =>
   !text.hasSystem && text.has(/\btype(:| =) "bytes"/) && text.has(/\benqueue\b/);
+const transfers = (text: ProgramText) =>
+  text.has(/\btransfer|postMessage|"byob"/) ||
+  (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||
+  runsWebAssembly(text);
+const runsOtherCode = (text: ProgramText) =>
+  text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own);
 /** Code from a string may use these as well, which runtime/evaluator/texts.js looks out for. */
 const SPELLINGS = {
   spreadable: /isConcatSpreadable/,
@@ -220,10 +226,8 @@ const SPELLINGS = {
       /group((?<=\bconsole\.group)|End\(\)(?<=\.groupEnd..)|(?<=\bgroup)(End|Collapsed)?\b[^{}]{0,200}\} = console\b)/,
     ),
   byteStreams: makesByteStream,
-  transfer: (text: ProgramText) =>
-    text.has(/\btransfer|postMessage|"byob"/) ||
-    (text.has(/\bWebAssembly\b/) && text.has(".grow(")) ||
-    runsWebAssembly(text),
+  transfer: transfers,
+  detaches: (text: ProgramText) => transfers(text) || makesByteStream(text) || runsOtherCode(text),
   wasm: runsWebAssembly,
   nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|(?<!(With\(|[=!]== )")\.node["`]/,
   moduleGraphs: (text: ProgramText) => text.has(/\bModuleGraph\b/) || text.has(READS_DISK),
@@ -267,7 +271,7 @@ const SPELLINGS = {
   abortController: /["'\x60]abort-controller["'\x60]/,
   vm: (text: ProgramText) => text.own.has(NAMES_VM),
   /** The engine may run code that keeps what it is given. */
-  otherCode: (text: ProgramText) => text.own.has(NAMES_VM) || text.has(LIMITS_FROM_DISK) || mayEvaluate(text.own),
+  otherCode: runsOtherCode,
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 const makesHashes = (text: ProgramText) => text.has(/\bcreateH(ash|mac)\b/) && text.has("crypto");
@@ -657,6 +661,13 @@ const declaredIn = (v: Var, statements: Node[]) =>
   v.kind === "function" || statements.some(s => s.start < v.ready && v.ready <= s.end);
 
 export class Snapshot {
+  /**
+   * Whether the engine may detach a buffer. Unless the program spells a transfer, types do not allow for that, to keep its loops fast:
+   * a read whose index was checked before then still gives a number. No store reaches the bytes, which stay allocated.
+   */
+  get detaches(): boolean {
+    return this.realm.__mentions[this.open ? "detaches" : "byteStreams"];
+  }
   main: Fn;
   signatures: Signatures;
   /** Top-level statements that ran during the build, and those that are left. */

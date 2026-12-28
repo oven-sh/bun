@@ -655,6 +655,7 @@ function __notFound(name, from, isImport) {
   error.code = isImport ? "ERR_MODULE_NOT_FOUND" : "MODULE_NOT_FOUND";
   error.specifier = name;
   error.referrer = from;
+  if (READS_REQUIRERS && !isImport) error.requireStack = [from];
   return error;
 }
 function __throw(error) {

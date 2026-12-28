@@ -206,7 +206,10 @@ function sender(objects, ids, writes) {
     // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
     if ($is(o, "typed")) sendView(o, o.constructor.name);
     else if (o instanceof DataView && o.$$view) sendView(o.$$view, "DataView");
-    else if (o instanceof ArrayBuffer && o.$$bytes) ($c_host_text("buffer"), $c_host_bytes(o.$$bytes));
+    else if (__mentions.byteStreams && o instanceof ArrayBuffer && o.$$isMemory) {
+      ($c_host_text("pinned"), $c_host_reference(Tag.STATIC, id));
+      ($c_host_text("buffer"), $c_host_bytes(o.$$bytes), $c_host_number(Tag.END));
+    } else if (o instanceof ArrayBuffer && o.$$bytes) ($c_host_text("buffer"), $c_host_bytes(o.$$bytes));
     else if (o instanceof RegExp && o.$$pattern)
       sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
     else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));
@@ -945,6 +948,7 @@ function serve(given, values) {
   }
   if (__open && request === Op.THEN && $is(o, "object") && $hasOwn(o, "$$handled")) return serveThen(o, name, value);
   if (!__open && request === Op.THEN && o instanceof Promise) return serveThen(o, name, value);
+  if (!__open && __mentions.byteStreams && request === Op.DETACH) return giveUpBytes(o);
   const result = serveObject(request, o, values);
   if (given !== Op.HANDLE || !$is(result, "object") || $is(result, "host")) return result;
   if (__open && $hasOwn(result, "$$handled")) return keepResult(result);
@@ -980,6 +984,12 @@ function takeResult(place, offer) {
     engine("settleInTurn", follower, isFulfilled, isFulfilled ? $load(o, "value") : rejectionOf(o), earlyJobs);
   });
   return follower;
+}
+function giveUpBytes(buffer) {
+  "use shared";
+  if (!$is(buffer, "object") || $is(buffer, "host") || !(buffer instanceof ArrayBuffer)) return;
+  $c_bytes_detach(buffer.$$bytes, buffer.$$epoch | 0);
+  buffer.$$detached = true;
 }
 /** A closure would undo the test for a promise, and all that the engine may send would get the slots of one. */
 function serveThen(o, name, id) {
@@ -1704,11 +1714,10 @@ const callInherited = function callee(x) {
  */
 const callLeftOut = function callee(a, b) {
   "use rare";
-  if (typeof this === "string") return callOnString(nameIn("String", callee), this, simpleOnly(a), simpleOnly(b));
-  if (typeof this === "number") return callOnNumber(nameIn("Number", callee), this, simpleOnly(a));
-  if ($is(this, "object") && !$is(this, "remote") && $hasOwn(this, "$$time"))
-    return callOnDate(nameIn("Date", callee), +this.$$time);
-  if (!$is(this, "array")) return throwLeftOut();
+  if (!$is(this, "array")) {
+    const result = callOnValue(callee, this, a, b);
+    return result === null ? throwLeftOut() : result;
+  }
   // prettier-ignore
   switch (nameIn("Array", callee)) {
     case "at": return $call(Array.prototype.at, this, simpleOnly(a));
@@ -1719,6 +1728,89 @@ const callLeftOut = function callee(a, b) {
   }
   return throwLeftOut();
 };
+/** Takes its place where the program may mean any method. See reflection.ts. */
+// prettier-ignore
+const callerOfFound = otherwise => function callee(...args) {
+  "use rare";
+  const [a, b] = [args[0], args[1]];
+  if ($is(this, "array")) switch (nameIn("Array", callee)) {
+    case "at": return $call(Array.prototype.at, this, a);
+    case "includes": return $call(Array.prototype.includes, this, a, b);
+    case "indexOf": return $call(Array.prototype.indexOf, this, a, b);
+    case "slice": return $call(Array.prototype.slice, this, a, b);
+    case "join": return $call(Array.prototype.join, this, a);
+    case "push": return $call(Array.prototype.push, this, ...args);
+    case "pop": return $call(Array.prototype.pop, this);
+    case "shift": return $call(Array.prototype.shift, this);
+    case "sort": return $call(Array.prototype.sort, this, a);
+    case "map": return $call(Array.prototype.map, this, a, b);
+    case "filter": return $call(Array.prototype.filter, this, a, b);
+    case "forEach": return $call(Array.prototype.forEach, this, a, b);
+    case "find": return $call(Array.prototype.find, this, a, b);
+    case "findIndex": return $call(Array.prototype.findIndex, this, a, b);
+    case "some": return $call(Array.prototype.some, this, a, b);
+    case "every": return $call(Array.prototype.every, this, a, b);
+    case "reverse": return $call(Array.prototype.reverse, this);
+    case "reduce": return $call(Array.prototype.reduce, this, ...args);
+    case "concat": return $call(Array.prototype.concat, this, ...args);
+    case "splice": return $call(Array.prototype.splice, this, ...args);
+    case "unshift": return $call(Array.prototype.unshift, this, ...args);
+    case "reduceRight": return $call(Array.prototype.reduceRight, this, ...args);
+    case "lastIndexOf": return $call(Array.prototype.lastIndexOf, this, ...args);
+    case "toSpliced": return $call(Array.prototype.toSpliced, this, ...args);
+    case "fill": return $call(Array.prototype.fill, this, a, b, args[2]);
+    case "copyWithin": return $call(Array.prototype.copyWithin, this, a, b, args[2]);
+    case "flatMap": return $call(Array.prototype.flatMap, this, a, b);
+    case "findLast": return $call(Array.prototype.findLast, this, a, b);
+    case "findLastIndex": return $call(Array.prototype.findLastIndex, this, a, b);
+    case "with": return $call(Array.prototype.with, this, a, b);
+    case "flat": return $call(Array.prototype.flat, this, a);
+    case "toSorted": return $call(Array.prototype.toSorted, this, a);
+    case "toReversed": return $call(Array.prototype.toReversed, this);
+    case "toString": return $call(Array.prototype.toString, this);
+    case "keys": return $call(Array.prototype.keys, this);
+    case "values": return $call(Array.prototype.values, this);
+    case "entries": return $call(Array.prototype.entries, this);
+  }
+  if (!$is(this, "remote") && this instanceof Map) switch (nameIn("Map", callee)) {
+    case "get": return $call(Map.prototype.get, this, a);
+    case "has": return $call(Map.prototype.has, this, a);
+    case "delete": return $call(Map.prototype.delete, this, a);
+    case "set": return $call(Map.prototype.set, this, a, b);
+    case "forEach": return $call(Map.prototype.forEach, this, a, b);
+    case "keys": return $call(Map.prototype.keys, this);
+    case "values": return $call(Map.prototype.values, this);
+    case "entries": return $call(Map.prototype.entries, this);
+  }
+  if (!$is(this, "remote") && this instanceof Set) switch (nameIn("Set", callee)) {
+    case "add": return $call(Set.prototype.add, this, a);
+    case "has": return $call(Set.prototype.has, this, a);
+    case "delete": return $call(Set.prototype.delete, this, a);
+    case "forEach": return $call(Set.prototype.forEach, this, a, b);
+    case "values": return $call(Set.prototype.values, this);
+    case "entries": return $call(Set.prototype.entries, this);
+  }
+  if (!$is(this, "remote") && this instanceof RegExp) switch (nameIn("RegExp", callee)) {
+    case "test": return $call(RegExp.prototype.test, this, a);
+    case "exec": return $call(RegExp.prototype.exec, this, a);
+  }
+  if (typeof this === "string" && nameIn("String", callee) === "concat") return this.concat(...args);
+  if (typeof this === "boolean" && nameIn("Boolean", callee) === "toString") return String(this);
+  const result = callOnValue(callee, this, a, b);
+  return result === null ? otherwise(callee, this, ...args) : result;
+};
+const callFound = callerOfFound(() => throwLeftOut());
+const forwardFound = callerOfFound(forward);
+/** Null if it does not have the method. */
+function callOnValue(f, x, a, b) {
+  "use rare";
+  if ($is(x, "object"))
+    return !$is(x, "remote") && $hasOwn(x, "$$time") ? callOnDate(nameIn("Date", f), +x.$$time) : null;
+  if ($is(a, "object") || typeof a === "symbol" || typeof a === "bigint") return null;
+  if (typeof x === "number") return callOnNumber(nameIn("Number", f), x, a);
+  if ($is(b, "object") || typeof b === "symbol" || typeof b === "bigint") return null;
+  return typeof x === "string" ? callOnString(nameIn("String", f), x, a, b) : null;
+}
 const nameIn = (type, method) => (method.$$path.startsWith(`["${type}",["value","prototype"]`) ? method.name : "");
 const simpleOnly = x => ($is(x, "object") || typeof x === "symbol" || typeof x === "bigint" ? throwLeftOut() : x);
 function callOnString(name, s, a, b) {
@@ -1751,7 +1843,7 @@ function callOnString(name, s, a, b) {
     case "replace": return s.replace(a, b);
     case "replaceAll": return s.replaceAll(a, b);
   }
-  return throwLeftOut();
+  return null;
 }
 /** Local time would bring the engine into the executable. */
 function callOnDate(name, time) {
@@ -1759,7 +1851,7 @@ function callOnDate(name, time) {
   "use shared";
   if (name === "getTime" || name === "valueOf") return time;
   if (name === "toISOString" || name === "toUTCString") return textOfDate(time, name === "toISOString");
-  if (!name.startsWith("getUTC")) return throwLeftOut();
+  if (!name.startsWith("getUTC")) return null;
   return time === time ? dateField(time, DATE_FIELDS.indexOf(name.slice(6))) : NaN;
 }
 function callOnNumber(name, x, a) {
@@ -1773,7 +1865,7 @@ function callOnNumber(name, x, a) {
     case "toPrecision": return x.toPrecision(a);
     case "toExponential": return x.toExponential(a);
   }
-  return throwLeftOut();
+  return null;
 }
 const constructInherited = function callee(x) {
   return callee.name === "Object" ? Object(x) : throwNoConstructor();

@@ -317,9 +317,86 @@ function findDropped() {
 }
 const hasRemains = link => link.user instanceof Remains;
 /** The oldest go first. */
-function cutRemains(most) {
+function cutRemains(most, before = Infinity) {
   const all = most > 0 ? [...links].filter(hasRemains).sort((a, b) => a.user.movedAt - b.user.movedAt) : [];
-  for (const link of all.slice(0, most)) link.user.expire();
+  for (const link of all.slice(0, most)) if (link.user.movedAt < before) link.user.expire();
+}
+// The connection has to keep an exchange that sends a stream. One whose response has been collected is an orphan, and goes on.
+const usersWhere = test => [...links].map(link => link.user).filter(user => user && test(user));
+function findWith(collect, senders) {
+  const hidden = senders.filter(sender => !sender.isOrphan);
+  const cells = hidden.map(sender => sender.hideSource());
+  try {
+    collect();
+  } finally {
+    hidden.forEach((sender, n) => sender.restoreSource(cells[n]));
+  }
+  findDropped();
+}
+let [hasCutOrphans, searchPaidAt] = [false, 0];
+/** The last resort, since Bun may keep their responses through the scope of a closure. Takes a part of them, and returns how many. */
+function cutOrphans(part) {
+  const [senders, now] = [usersWhere(user => user.mayBeOrphan), $prelude.clock(1)];
+  if (senders.length <= CROWD) return 0;
+  const orphans = () => senders.filter(sender => sender.isOrphan);
+  if (now >= searchPaidAt) {
+    const search = collect => 2 * (orphans().length - CROWD) < senders.length && findWith(collect, senders);
+    (search(() => $prelude.collectYoung()), search(() => $prelude.releaseUnused(true)));
+    if ($prelude.engineLeads()) search(() => ($prelude.engine("collect"), $prelude.releaseUnused(true)));
+    if (orphans().length <= CROWD) searchPaidAt = now + 50 * ($prelude.clock(1) - now);
+  }
+  // Those go first that have stood still, and whose like have piled up.
+  const groups = new Map();
+  const all = orphans().map(orphan => ({
+    orphan,
+    group: groups.getOrInsert(orphan.link.key + /^[^\d?]*/.exec(targetOf(orphan.plan.url))[0], { size: 0 }),
+    time: now - Math.max(orphan.movedAt, orphan.upload?.wroteAt ?? 0),
+  }));
+  for (const { group } of all) group.size++;
+  const rank = ({ group, time }) => group.size * Math.min(time, FAST_TICK);
+  const count = Math.min(Math.max(Math.ceil(part * all.length), CROWD), all.length - CROWD);
+  if (count <= 0) return 0;
+  for (const { orphan } of all.sort((a, b) => rank(b) - rank(a) || b.time - a.time).slice(0, count)) orphan.cut();
+  return ($prelude.hooks.reliefs++, (hasCutOrphans = true), count);
+}
+/** The first leaves local ports for others. The kernel takes the second for each. */
+const [MAX_SENDERS, SIZE_OF_SOCKET] = [2 ** 14, 2 ** 12];
+const isShortOfMemory = () => $sys.isShortOfMemory(links.size * SIZE_OF_SOCKET);
+let [mostSenders, memoryTimer] = [0];
+const [PILE, MEMORY_TICK] = [2 ** 10, 100];
+/** So many also make way for whatever else grows. */
+function watchMemory() {
+  memoryTimer = undefined;
+  if (links.size < PILE) return;
+  if (isShortOfMemory()) {
+    if (usersWhere(user => user.mayBeOrphan).length < PILE) return;
+    ($prelude.releaseUnused(true), $sys.releaseMemory());
+    if (isShortOfMemory() && !cutOrphans(3 / 4)) return;
+  }
+  memoryTimer = inBackground(watchMemory, MEMORY_TICK);
+}
+/** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
+function limitSenders(count) {
+  if (count >= PILE) memoryTimer ??= inBackground(watchMemory, MEMORY_TICK);
+  if (count >= CROWD) untilCount = Math.min(untilCount, CROWD / 4 + (count >> 4) + (links.size - count));
+  if (count <= CROWD || (count < MAX_SENDERS && !isShortOfMemory())) mostSenders = count;
+  if (count <= mostSenders) return;
+  const cut = cutOrphans(1 / 2);
+  if (!cut) mostSenders = count + count / 16;
+  else if (cut > 2 * CROWD) mostSenders = count - cut / 2;
+}
+/** Of those that may be orphans, after the latest search. */
+let wantedBytes = 0;
+/** Frees what has arrived for orphans. */
+function lighten(senders) {
+  for (const { isOrphan, unread } of senders) if (isOrphan) unread.length = 0;
+  const weigh = () => senders.reduce((sum, { isOrphan, unreadSize }) => sum + (isOrphan ? 0 : unreadSize), 0);
+  wantedBytes = Math.min(wantedBytes, weigh());
+  const least = LEAST_STUCK + ($prelude.heapSize() - $prelude.sizeOfBuffers()) / 4;
+  if (weigh() < least + 2 * wantedBytes) return;
+  findWith(() => $prelude.collectYoung(), senders);
+  if (weigh() > 4 * least - 3 * LEAST_STUCK) findWith(() => $prelude.releaseUnused(true), senders);
+  wantedBytes = weigh();
 }
 const { afterCollection, afterDemandedCollection, closeAbandoned } = $prelude.hooks;
 $prelude.hooks.afterCollection = () => (afterCollection?.(), findDropped());
@@ -388,7 +465,9 @@ const [CROWD, LEAST_STUCK, WEIGHT_OF_LINK, SMALL_HEAP, MAX_REMAINS] = [16, 2 ** 
 /** Bun cuts a dropped response when it collects. Its timer starts with the first period, and may change to the second after that long. */
 const [FAST_TICK, SLOW_TICK] = [1000, 30000];
 /** How long one may go on that is dropped at that time. */
-const graceAt = time => (time + 2 * FAST_TICK < SLOW_TICK ? FAST_TICK : 2 * SWEEP_TIME);
+const graceAt = time => (time + 2 * FAST_TICK < SLOW_TICK ? FAST_TICK : SLOW_TICK);
+/** But only so many of them for longer than that, and for so many more reads. */
+const [MAX_OLD_REMAINS, SHORT_GRACE, LATE_READS] = [2 ** 10, 2 * SWEEP_TIME, 4];
 let [untilCount, lastCount, crowdedSince, survivors] = [0, 0, 0, 0];
 /** So many unread bytes do not wait for a tick. It grows while none of them were dropped. */
 let mostStuck = LEAST_STUCK;
@@ -397,11 +476,12 @@ const mayBeDropped = link => link.dozer || link.user?.isIdle?.(STALL_TIME);
 const loosen = time => links.forEach(link => link.user?.isIdle?.(time) && link.user.doze(true));
 let recount;
 function countNeglected(isRecount) {
-  let [count, stuck, ofUploads, remains] = [0, 0, 0, 0];
+  let [count, stuck, ofUploads, remains, senders] = [0, 0, 0, 0, 0];
   links.forEach(link => {
     link.lookAtDozer();
     const { user } = link;
     if (hasRemains(link)) return void remains++;
+    if (user?.mayBeOrphan) return void senders++;
     if (!mayBeDropped(link) && !user?.isNeglected) return;
     count++;
     if (user) user.isSent ? (stuck += user.unreadSize) : (ofUploads += user.unreadSize + user.unsent / 16);
@@ -410,15 +490,17 @@ function countNeglected(isRecount) {
   // It may be another crowd.
   if (count + remains < CROWD || 2 * count < lastCount || !crowdedSince) crowdedSince = now;
   [untilCount, lastCount, survivors] = [CROWD + (links.size >> 4), count, Math.min(survivors, count)];
-  cutRemains(remains - MAX_REMAINS);
-  if (2 * (count + remains) < CROWD || keepReserve() || !count) return;
+  cutRemains(remains - MAX_OLD_REMAINS, now - SHORT_GRACE);
+  cutRemains(remains > MAX_REMAINS ? [...links].filter(hasRemains).length - MAX_REMAINS : 0);
+  if (senders) (lighten(usersWhere(user => user.mayBeOrphan)), limitSenders(senders));
+  if (2 * (count + remains + senders) < CROWD || keepReserve(senders) || !count) return;
   // No more connections may follow.
   if (!isRecount && count >= CROWD)
     (clearTimeout(recount), (recount = inBackground(() => countNeglected(true), 1.1 * FAST_TICK)));
   const size = $prelude.heapSize() - $prelude.sizeOfBuffers();
   // Bun would have collected by now.
   if (ofUploads > Math.max(2 * mostStuck, size / 6)) ($prelude.hooks.loosen(), loosen(STALL_TIME));
-  else if (now > crowdedSince + FAST_TICK) (loosen(graceAt(now)), (crowdedSince = now));
+  else if (now > crowdedSince + FAST_TICK) (loosen(Math.min(graceAt(now), SHORT_GRACE)), (crowdedSince = now));
   else if (stuck > mostStuck)
     links.forEach(({ user }) => user?.isSent && user.unreadSize > WEIGHT_OF_LINK && user.doze());
   else return;
@@ -430,14 +512,20 @@ function countNeglected(isRecount) {
   else if (stuck + ofUploads > mostStuck) mostStuck = Math.min(2 * mostStuck, 8 * LEAST_STUCK);
   lastCount = Math.max(count, 0);
 }
+const LEAST_RESERVE = 4;
 /** Not all that opens a descriptor can try again. Returns whether it has closed any. */
-function keepReserve() {
+function keepReserve(senders) {
   const reserve = CROWD + (links.size >> 6);
   const free = $sys.countFreeDescriptors(reserve + 3 * untilCount, 1024 + 4 * links.size);
   // An upload takes two, and so does a server that passes a request on.
   untilCount = Math.max(Math.ceil((free - reserve) / 3), reserve >> 2);
+  if (free >= reserve) return false;
   // A large program that keeps them all pays for no full collection.
-  return free < reserve && nearLimit(CROWD + (links.size >> 1), hasDropped || $prelude.heapSize() < SMALL_HEAP);
+  if (nearLimit(CROWD + (links.size >> 1), hasDropped || $prelude.heapSize() < SMALL_HEAP)) return true;
+  if (senders <= CROWD) return false;
+  // They may all fit, but the lookup of a name needs a few.
+  if (hasCutOrphans || free <= LEAST_RESERVE) return cutOrphans(1 / 4) > 0;
+  return ((untilCount = Math.min(untilCount, free - LEAST_RESERVE)), false);
 }
 /** Its result closes about so many links, and returns whether there was any. A program may keep them all, so time has to pay for a search in vain. */
 function newSearch() {
@@ -462,7 +550,7 @@ function newSearch() {
   };
 }
 const [nearLimit, atLimit] = [newSearch(), newSearch()];
-const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true));
+const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true) || cutOrphans(1 / 4) > 0);
 $prelude.hooks.reliefs = 0;
 $prelude.hooks.closeAbandoned = () => closeAbandoned?.() || relieve();
 
@@ -518,15 +606,21 @@ const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3
 class Download {
   /** Only the reader gets them. */
   ownsChunks = true;
+  /** So that what has only the feed keeps it while it is hidden. */
+  source;
   #exchange;
   constructor(exchange) {
     this.#exchange = exchange;
   }
   open(source) {
-    source.start();
+    (this.noteUse(), source.start());
   }
   cancel(reason) {
     this.#exchange.fail(reason, true);
+  }
+  noteUse() {
+    const exchange = this.#exchange;
+    if (exchange.isUntouched) ((exchange.isUntouched = false), exchange.upload && exchange.hold(true));
   }
   /** A reader would first get what has arrived. */
   showFailure() {
@@ -584,6 +678,9 @@ class Exchange {
   isReused;
   isPaused;
   isCutShort;
+  isOrphan;
+  /** Whether it sends a stream, and nothing has asked for the body of its response. */
+  isUntouched;
   hasBody;
   hasTurn;
   isQueued;
@@ -802,16 +899,19 @@ class Exchange {
     const { load, link } = this;
     const end = hasRoom => {
       this.upload = undefined;
+      if (this.isUntouched) this.hold(true);
       if (this.source) load.close();
       if (hasRoom) this.drain();
       if (this.link && this.isPaused) this.pause();
     };
-    (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
+    this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error));
+    this.upload.onFull = () => this.isUntouched && this.hold(true);
+    this.upload.begin(isBlocked);
   }
   drain() {
     (this.watchTime(), this.stallTimer?.refresh());
     if (this.source) this.movedAt = $prelude.clock(1);
-    if (this.upload) this.upload.resume();
+    if (this.upload) (this.upload.resume(), this.isUntouched && this.hold(false));
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
 
@@ -844,9 +944,10 @@ class Exchange {
   stopStallTimer() {
     this.stallTimer &&= clearTimeout(this.stallTimer);
   }
-  /** Keeps the process alive if that is wanted, or there is an upload. */
+  /** Keeps the process alive if that is wanted, or there is an upload. Behind an untouched response, a stream that has nothing to send has to see to that itself. */
   hold(isWanted) {
-    this.link?.socket.hold(!this.isPaused && (isWanted || !!this.upload));
+    const { upload } = this;
+    this.link?.socket.hold(!this.isPaused && (isWanted || (!!upload && (!this.isUntouched || upload.isFull))));
   }
   resume() {
     const { socket } = this.link;
@@ -913,6 +1014,29 @@ class Exchange {
     this.letGo(true);
     // That waits for the end, and has the stream.
     if (source.mirror) this.trace.outcomes[0] = undefined;
+  }
+  /** Or is one. A mirror always waits for the end. */
+  get mayBeOrphan() {
+    const { source } = this;
+    if (!this.streams || this.isSent || !source) return false;
+    return this.isUnwanted || (!!source.mirror && !source.isDisturbed && !source.isLocked);
+  }
+  /** For one collection, during which no code of the program runs. */
+  hideSource() {
+    const cell = new WeakSet().add(this.source);
+    return ((this.source = undefined), cell);
+  }
+  restoreSource(cell) {
+    if ((this.source = $prelude.firstKey(cell))) return;
+    this.source = new Source(nothing, nothing, 0);
+    this.coding = this.firstPiece = this.decoder = this.decoder?.close();
+    this.isOrphan = hasDropped = true;
+    ((this.unread = []), offerTurn(this.link));
+  }
+  /** The stream of its request is cancelled in a later task. */
+  cut() {
+    this.link.close(true);
+    $prelude.soon(() => ($sys.setContext(this.context), this.stage === DONE || this.finish(false)));
   }
   wake() {
     const { link } = this;
@@ -1026,6 +1150,7 @@ class Exchange {
       0,
     );
     this.source.feed = this.source.origin = feed;
+    if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
     this.source.onWaitForEnd = () => {
@@ -1305,6 +1430,7 @@ class Exchange {
 }
 /** Skips the rest of a response that has been collected. Bun may not have found it yet, and its server may still be at work. */
 class Remains extends Exchange {
+  lateReads = 0;
   static stateOf({ stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan }) {
     return [stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan.pool];
   }
@@ -1332,7 +1458,8 @@ class Remains extends Exchange {
     } catch {
       return this.expire();
     }
-    if (this.stage !== DONE) return;
+    if (this.stage !== DONE)
+      return $prelude.clock(1) > this.movedAt + SHORT_GRACE && ++this.lateReads >= LATE_READS && this.expire();
     if (at < bytes.length || !this.lifetime) return this.expire();
     this.trace.signal?.removeEventListener("abort", this.trace.abort);
     this.link.rest(this.pool, this.lifetime);

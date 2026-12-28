@@ -12,7 +12,7 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
-import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
+import { DESCRIBES, isPassed, Rule, ruleForBuiltins, rulesOf } from "../namespaces";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { mentions } from "../parse";
@@ -34,6 +34,7 @@ import {
   type Request,
 } from "./file";
 import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
+import { fullName, isMissing, mayExtend, READS_REQUIRERS } from "./missing";
 import { loaderDeclarations, Output } from "./output";
 import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 
@@ -551,7 +552,7 @@ class ModuleLinker {
         `__importName(${quote(this.#pathOf(file))}, ${file.defers(n) ? null : this.#gated(file, n)}, `,
       );
     if (file.freeNames.has("eval") && !this.#isWrapper(file)) this.#showNames(file);
-    if (file.isOwn) this.#checkImports(file);
+    if (file.isOwn || this.#lacksBuiltin(file)) this.#checkImports(file);
   }
   /** The text of an `eval` knows the variables as they were written. */
   #showNames(file: File) {
@@ -577,6 +578,18 @@ class ModuleLinker {
       if (wanted.length) this.#out.edit(file, p.end - 1, p.end, `, { ${RENAMED}: true, ${wanted} })`);
     }
   }
+  #lacksBuiltin({ imports }: File) {
+    const texts = () => this.#files.map(file => file.text);
+    return imports
+      .values()
+      .some(
+        ({ name, request: { target } }) =>
+          name &&
+          target.format === "host" &&
+          isMissing(name, target.path, texts) &&
+          !texts().some(text => mayExtend(text, target.path)),
+      );
+  }
   #checkImports(file: File) {
     const check = ({ which }: Resolution, missing: string, ambiguous: string) => {
       if (typeof which === "number" && which > 0) return;
@@ -597,7 +610,7 @@ class ModuleLinker {
     for (const [local, imported] of file.imports) {
       const [{ name }, { target }] = [imported, imported.request];
       if (!file.identifiers.some(n => n.name === local) && (isTyped || !target.isOwn)) continue;
-      const where = `in module '${this.#pathOf(target)}'.`;
+      const where = `in module '${fullName(this.#pathOf(target))}'.`;
       const missing =
         name === "default" ? `Missing 'default' export ${where}` : `Export named '${name}' not found ${where}`;
       if (name === "default" && this.#shares && target.isOwn && target.format === "cjs")
@@ -621,7 +634,8 @@ class ModuleLinker {
     const members = [...keys].sort().flatMap(key => {
       const found = this.#names.resolve(file, key);
       for (const b of found.candidates) if (b.isNamespace) this.#passed.add(b.file);
-      if (found.candidates.some(b => b.file.format === "host")) rules.push([key, Rule.GETTER]);
+      if (found.candidates.some(b => b.file.format === "host"))
+        rules.push([key, ruleForBuiltins(this.graph.host.sealed)]);
       return found.which ? { key: keyOf(key), which: found.which, value: this.#read(found, file, key) } : [];
     });
     const copies = sources
@@ -1184,6 +1198,7 @@ class ModuleLinker {
       MARKS: this.#requiresModules || setsMarks,
       SETS_MARKS: setsMarks,
       ASKS_IF_FROZEN: spells(ASKS_IF_FROZEN),
+      READS_REQUIRERS: spells(READS_REQUIRERS),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
     return { origins, names: names.originalNames };

@@ -30,6 +30,7 @@ import {
   nearest,
   packageOf,
   READS_DISK,
+  TAKES_PRELOADS,
   returns,
   rewrite,
 } from "./loader";
@@ -1245,6 +1246,7 @@ export async function flatten(
   // These settings have their defaults in a program that does not spell them.
   if (open && options.allowCodeFromDisk)
     mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
+  else if (options.allowCodeFromDisk) mark += `\n${TAKES_PRELOADS}\n`;
   if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
   // The linker throws for those of a module that is loaded later.

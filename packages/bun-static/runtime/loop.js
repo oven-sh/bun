@@ -41,6 +41,7 @@ function endModules() {
   if (expectsPreloads && engine("isInPreload")) engine("return", false);
   expectsPreloads = false;
 }
+const warnOfPreloads = () => $c_host_warn_of_preloads();
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
 function runJob(job) {

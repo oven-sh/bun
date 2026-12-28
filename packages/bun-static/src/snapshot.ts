@@ -33,7 +33,7 @@ import {
   TWINS,
   USES_HASHES,
 } from "./library";
-import { COMMON_JS_ENTRY, READS_DISK, runsScripts } from "./loader";
+import { COMMON_JS_ENTRY, READS_DISK, runsScripts, TAKES_PRELOADS } from "./loader";
 import { declarationsOf, makerOf, WATCH_FUNCTION } from "./made";
 import { MARKS_NAMESPACES, WATCH_NAMESPACES, withMarksOfBuild } from "./namespaces";
 import { mayName, renamedFor } from "./open/eval";
@@ -278,7 +278,7 @@ const SPELLINGS = {
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
-  preloads: (text: ProgramText) => !text.hasSystem && text.has(READS_DISK),
+  preloads: (text: ProgramText) => !text.hasSystem && (text.has(READS_DISK) || text.has(TAKES_PRELOADS)),
   endsModules: /^__annotations\.endModules\(\);$/m,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,

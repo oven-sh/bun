@@ -2277,6 +2277,10 @@ static B has_preloads(void) {
   return false;
 }
 static B host_expect_preloads(void) { return has_preloads() && (heldEntry.stage = HeldEntry::Expected, true); }
+// Inference takes built-ins for constants, so such a program cannot wait for preloads.
+static void host_warn_of_preloads(void) {
+  if (has_preloads()) fputs("warn: a preload may run late or not at all, and this program may miss its changes. Build with \"--without inference\" to make it apply\n", stderr);
+}
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }

@@ -2568,6 +2568,19 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
   });
 
+  test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
+    using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
+      "preload.cjs": "",
+    });
+    const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
+    for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
+      expect(await outputWith(option + "./preload.cjs")).toBe(
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without inference" to make it apply\nmain\n',
+      );
+    for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
+      expect(await outputWith(options)).toBe("main\n");
+  });
+
   test.each([
     'import "node:path"; const report = console.log;',
     'module.exports = require("node:path"); const report = console.log;',

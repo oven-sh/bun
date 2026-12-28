@@ -234,6 +234,7 @@ public:
       if (pages++; is_span(page)) return check_span(n, page);
       if (page.size) return need(page.size == cell_size(page.bin) && page.carved == PAGE / page.size * page.size && SWEPT(page) <= page.carved, "a page has the wrong size", n * PAGE);
       need(page.head <= n && page_state[page.head] == USED && !state.pages[page.head].size && n < page.head + state.pages[page.head].count, "a page is not part of its cell", n * PAGE);
+      need(!page.is_string || page.has_only_numbers, "a text was searched for references while it was written", n * PAGE);
       for (u64 k = n; page.head == n && k < n + page.count; k++) need(page_state[k] == USED && !state.pages[k].size && state.pages[k].head == n, "large cells overlap", k * PAGE);
     });
     need(pages == state.used_pages + (HAS_WASM ? pages_of_windows() : 0), "pages are miscounted");

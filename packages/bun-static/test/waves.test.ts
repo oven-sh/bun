@@ -190,3 +190,24 @@ console.log(peaks.at(-1) / peaks[1]);`,
   },
   300_000,
 );
+
+test.skipIf(!hasTier)(
+  "the text that JSON.stringify is writing is not searched for references",
+  async () => {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `const texts = [];
+for (let n = 0; n < +process.argv[2]; n++) {
+  // It is the result as it is, or gets filled in, or stays a draft.
+  const note = id => [() => "short", () => "€" + id, () => ("long " + id).padEnd(2000, "ab")][n % 3]();
+  texts[n % 4] = JSON.stringify(Array.from({ length: 4000 }, (_, id) => ({ id, note: note(id) })));
+  if (n > 2) console.log(JSON.parse(texts[(n + 1) % 4]).reduce((sum, { note }) => sum + note.length + note.charCodeAt(1), 0));
+}`,
+    });
+    const inspected = ["env", "BUN_STATIC_INSPECT=1"];
+    const cli = join(import.meta.dir, "../cli.ts");
+    await run(cwd, ...inspected, bunExe(), cli, "main.mjs", "-o", "main", "--without", "inference");
+    const { stdout } = await run(cwd, ...inspected, "./main", "12");
+    expect(stdout).toBe((await run(cwd, bunExe(), "main.mjs", "12")).stdout);
+  },
+  300_000,
+);

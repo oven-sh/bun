@@ -16,6 +16,8 @@ struct Sheet {
       B is_refused = !most || !has_room(bytes) || (STRESSING && stress.seed > 1 && !FENCING && !stress.below(16));
       if (is_refused && start + 16 + more <= end) return most = 0, start + 16;
       P pages = (collect_before(bytes), alloc_pages(bytes, false));
+      // Or each collection would search all of it. The strings that a draft refers to stay alive with the value.
+      PAGE_OF(pages)->has_only_numbers = true;
       has_pages ? hand_over(pages, start, used) : (void)memcpy(pages, start, used);
       abandon(), start = pages;
     }

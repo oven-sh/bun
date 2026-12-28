@@ -76,6 +76,17 @@ function $extendsOtherVersion(o, key) {
   while ($isObject(o) && !$prelude.isHost(o)) o = Object.getPrototypeOf(o);
   return $isObject(o) && (o === $inEngine(key).prototype || $prelude.engine("instanceof", o, $inEngine(key)));
 }
+/** For each NodeEntryObserver of the engine that observes something, the one that passes on the library's entries. */
+var $entryFollowers;
+function $followObserver(listener, add) {
+  const follower =
+    ($entryFollowers ??= new Map()).get(listener) ?? new (require("internal/shared").NodeEntryObserver)();
+  const types = [...listener.types];
+  if (!types.length) return ($entryFollowers.delete(listener), follower.disconnect());
+  follower.bufferEntry = ({ name, entryType, startTime, duration, detail }) =>
+    void (types.includes(entryType) && add(name, entryType, startTime, duration, detail));
+  ($entryFollowers.set(listener, follower), follower.observe(types));
+}
 /** Whether the engine goes by what it has last been told of the hooks here. Undefined until it has asked. */
 var $areHooksCompared;
 function $takeMirrored(path, key, d) {
@@ -84,6 +95,7 @@ function $takeMirrored(path, key, d) {
   if (path === "files") return void $optional("./served-files");
   if (path === "input")
     return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
+  if (path === "observer") return $followObserver(d.value, d.add);
   if (path === "methods") return $mirrors.METHODS;
   if (path === "hook") return $mirrors.isHook(key, d.value);
   if (path === "hooks") return (($areHooksCompared = true), $mirrors?.hooksAt(key));

@@ -82,10 +82,12 @@ function observerClass(key) {
     }
 
     observe(options = undefined) {
+      if ($prelude.isHost(this)) return $inEngine(key).prototype.observe.call(this, options);
       const observed = !this.#real && typesAfter(options, this.#observed);
       // Code in the engine makes its marks there. The engine lacks the earlier ones, though.
       if (!observed || ($prelude.isHost(this.#callback) && !observed.bufferedType)) {
-        (this.#real ??= this.#moveToEngine()).observe(options);
+        $prelude.engine("noteObserver", (this.#real ??= this.#moveToEngine()));
+        this.#real.observe(options);
         if (key === "PerformanceObserver") return;
         const { entryTypes, type } = options;
         const { NodeEntryObserver, PerformanceNodeEntry } = require("internal/shared");
@@ -106,6 +108,7 @@ function observerClass(key) {
       }
     }
     disconnect() {
+      if ($prelude.isHost(this)) return $inEngine(key).prototype.disconnect.call(this);
       marks.observers.delete(this.#add);
       [this.#observed, this.#entries] = [undefined, []];
       this.#real?.disconnect();

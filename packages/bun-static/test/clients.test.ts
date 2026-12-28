@@ -2429,6 +2429,48 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
   });
 
+  test("the program has a PerformanceObserver before any module of the network", async () => {
+    const source = `const { PerformanceObserver, performance } = require("node:perf_hooks");
+      const other = ${required};
+      const report = list => console.log(list.getEntries().map(entry => entry.name + (entry instanceof PerformanceEntry)).join());
+      new PerformanceObserver(report).observe({ type: "function" });
+      performance.timerify(function timed() {})();
+      await new Promise(setImmediate);
+      let observer;
+      const list = new Promise(done => (observer = new other.PerformanceObserver(done)));
+      PerformanceObserver.prototype.observe.call(observer, { type: "dns" });
+      require("node:dns").lookup("localhost", () => {});
+      report(await list);
+      PerformanceObserver.prototype.disconnect.call(observer);`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `exports.PerformanceObserver = class extends require("node:perf_hooks").PerformanceObserver {};`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("timedtrue\nlookuptrue\n");
+  });
+
+  test("a PerformanceObserver of other code gets the entries of the program's clients", async () => {
+    using server = rawServer(() => ok("body"));
+    const observe = `module.exports = seen => {
+      const observer = new (require("node:perf_hooks").PerformanceObserver)(list =>
+        seen.push(...list.getEntries().map(({ name, detail }) => name + " " + (detail.host ?? detail.res.statusCode))));
+      observer.observe({ type: "net" }), observer.observe({ type: "http" });
+      return observer;
+    };`;
+    const source = `const other = ${required}, seen = [];
+      const observer = (process.argv[3] ? require("./compiled.cjs") : other)(seen);
+      for (const step of [() => observer.disconnect(), () => observer.observe({ entryTypes: ["net"] }), process.exit]) {
+        await new Promise(done => require("node:http").get("http://127.0.0.1:${server.port}", { agent: false }, done));
+        await new Promise(setImmediate);
+        console.log(seen.splice(0).join());
+        step();
+      }`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": observe, "compiled.cjs": observe });
+    for (const isCompiled of ["", "1"])
+      expect(await program.compare(["/loaded.cjs", isCompiled])).toBe(
+        "connect 127.0.0.1,HttpClient 200\n\nconnect 127.0.0.1\n",
+      );
+  });
+
   test.each(["--without=inference", "--without=inference --sealed", "--without=inference --allow-code-from-disk"])(
     "a hook of require changes the program's module, %s",
     async flags => {

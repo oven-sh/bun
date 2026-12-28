@@ -1812,7 +1812,7 @@ function bridge(roots, units, open) {
     if (module === null) return expectImport(getBuiltinModule(name), name);
     // Its namespace is being made.
     if (!name) return importedExports(module);
-    network?.noteModule(name);
+    network?.noteModule(name, module);
     if (Object(module) !== module || isProxy(module) || followedModules.has(module)) return;
     followedModules.add(module);
     // See nameAll.
@@ -2997,12 +2997,39 @@ function bridge(roots, units, open) {
       find(original("createConnection"), spy, {});
     }
     let followsChannels = false;
-    /** Takes the name of a built-in module that code has got. */
-    function noteModule(name) {
+    /** Those that the library's observers have made. They get its entries already. */
+    const observersOfLibrary = new WeakSet();
+    /** An observer of the engine has to get the entries of the library's modules too. */
+    function followObservers(module) {
+      const prototype = firstAt(module, "PerformanceObserver")?.prototype;
+      const ofEntries = {
+        __proto__: firstAt(module, "PerformanceEntry")?.prototype,
+        toJSON() {
+          return { ...this };
+        },
+      };
+      const adderFor = listener => (name, entryType, startTime, duration, detail) =>
+        listener.bufferEntry({ __proto__: ofEntries, name, entryType, startTime, duration, detail });
+      const listenerOf = self =>
+        self[Object.getOwnPropertySymbols(self).find(key => key.description === "kNodeObserver")];
+      function apply(f, self, args) {
+        if (!inherits(self, prototype) || observersOfLibrary.has(self)) return Reflect.apply(f, self, args);
+        const [earlier, result] = [listenerOf(self), Reflect.apply(f, self, args)];
+        const listener = listenerOf(self) ?? earlier;
+        if (listener) request(Op.MIRROR, "observer", "", "value", listener, "add", adderFor(listener));
+        return result;
+      }
+      for (const key of ["observe", "disconnect"])
+        if (prototype && isOwnFunction(ownValue(prototype, key)))
+          putMember(prototype, key, { value: withApply(prototype[key], apply) });
+    }
+    /** Takes the name of a built-in module that code has got, and the module if there is other code. */
+    function noteModule(name, module) {
       if (!hasCopies || isFindingSymbols) return;
       noteBases();
       if (unobserved.size && /^(node:)?(_?http|net)/.test(name)) observeRest();
       if (/^(node:)?http2$/.test(name)) request(Op.MIRROR, "files", "");
+      if (/^(node:)?perf_hooks$/.test(name) && module) followObservers(module);
       // Their classes are compared as those of node:http.
       if (/^(node:)?_http_(incoming|outgoing|server|common)$/.test(name)) loadHolder("http");
       if (!followsChannels && /^(node:)?diagnostics_channel$/.test(name) && !isSubscribing)
@@ -3488,6 +3515,7 @@ function bridge(roots, units, open) {
       forgetHooks,
       isHook,
       isProxy,
+      noteObserver: o => void observersOfLibrary.add(o),
       checkSocket,
       checkAgent,
       checkRequest,

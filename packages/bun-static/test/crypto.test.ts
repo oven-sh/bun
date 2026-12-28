@@ -87,6 +87,16 @@ describe.concurrent.skipIf(!hasTier)("cryptography", () => {
     await build("remains.js", `${directory}/main`, ["--sealed"]);
     expect(Buffer.from(await Bun.file(`${directory}/main`).arrayBuffer()).indexOf("a secreta secret")).toBe(-1);
   });
+  // ASAN has too many pages to look at.
+  test.skipIf(isASAN)("a key stays sealed between the steps of a method", async () => {
+    using directory = tempDir("bun-static-crypto", {});
+    await build("passing.js", `${directory}/main`, []);
+    const stdout = "deriveKey 0\n" + "wrapKey 0\nunwrapKey 0\n".repeat(2) + "exportKey true true\n";
+    for (const derivation of ["0", "1"]) {
+      const key = (await run([bunExe(), sourceOf("passing.js"), derivation])).stdout.trim();
+      expect(await run([`${directory}/main`, derivation, key])).toEqual({ stdout, stderr: "", exitCode: 0 });
+    }
+  });
   test("accepts and refuses what Bun does", async () => {
     const fuzzer = [bunExe(), join(import.meta.dir, "fuzzers/crypto/run.ts"), "0", "1", "3000"];
     expect(await run(fuzzer)).toEqual({ stdout: "", stderr: "", exitCode: 0 });

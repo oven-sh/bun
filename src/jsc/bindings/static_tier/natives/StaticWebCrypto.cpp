@@ -61,6 +61,7 @@ InRust Bun__StaticTier__subtleGenerate;
 InRust Bun__StaticTier__subtleImport;
 InRust Bun__StaticTier__subtleExport;
 InRust Bun__StaticTier__subtleContents;
+InRust Bun__StaticTier__subtleUnseal;
 InRust Bun__StaticTier__subtleKeyLength;
 InRust Bun__StaticTier__subtleUse;
 void Bun__StaticTier__subtleKeep(uint64_t serial, FfiSlice<uint8_t>);
@@ -97,6 +98,7 @@ static Value subtleGenerate(Arguments given) { return run(Bun__StaticTier__subtl
 static Value subtleImport(Arguments given) { return run(Bun__StaticTier__subtleImport, given); }
 static Value subtleExport(Arguments given) { return run(Bun__StaticTier__subtleExport, given); }
 static Value subtleContents(Arguments given) { return run(Bun__StaticTier__subtleContents, given); }
+static Value subtleUnseal(Arguments given) { return run(Bun__StaticTier__subtleUnseal, given); }
 static Value subtleKeyLength(Arguments given) { return run(Bun__StaticTier__subtleKeyLength, given); }
 
 static uint64_t subtleKeep(Bytes data)
@@ -121,7 +123,7 @@ static uint64_t subtleOffer(Bytes sealed)
 std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(subtleAlgorithm), STATIC_NATIVE(subtleGenerate), STATIC_NATIVE(subtleImport),
-        STATIC_NATIVE(subtleExport), STATIC_NATIVE(subtleContents), STATIC_NATIVE(subtleKeyLength), STATIC_NATIVE(subtleKeep), STATIC_NATIVE(subtleUse), STATIC_NATIVE(subtleOffer) };
+        STATIC_NATIVE(subtleExport), STATIC_NATIVE(subtleContents), STATIC_NATIVE(subtleKeyLength), STATIC_NATIVE(subtleKeep), STATIC_NATIVE(subtleUse), STATIC_NATIVE(subtleOffer), STATIC_NATIVE(subtleUnseal) };
     return natives;
 }
 

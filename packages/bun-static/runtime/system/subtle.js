@@ -143,26 +143,28 @@ function formatFor(format, name) {
   if (format === "raw-secret") return onlyDerives(name) ? "raw" : /^(AES|HMAC|ChaCha)/.test(name) ? format : undefined;
 }
 
-function callImport(format, data, p, isExtractable, usages) {
-  const result = $sys.subtleImport(FORMATS[format], data, !!isExtractable, usages, p[0], p[1], p[2], p[3], p[4]);
+function callImport(format, data, p, isExtractable, usages, isSealed = false) {
+  const number = FORMATS[format];
+  const result = $sys.subtleImport(number, data, !!isExtractable, usages, isSealed, p[0], p[1], p[2], p[3], p[4]);
   // This failure is the same for every caller.
   return typeof result === "string" && result.startsWith("SyntaxError:Usages") ? checked(result) : result;
 }
-function imported(format, source, parameters, isExtractable, usages) {
+function imported(format, source, parameters, isExtractable, usages, isSealed) {
   const data = format === "jwk" ? textOfWebKey(source) : bytes(source);
-  const result = data && callImport(format, data, parameters, isExtractable, usages);
+  const result = data && callImport(format, data, parameters, isExtractable, usages, isSealed);
   // These failures may have a cause.
   if (!result || (typeof result === "string" && isPostQuantum(nameIn(parameters)))) return;
   return newKey(checked(result), nameIn(parameters));
 }
-/** For the second step of a method. Only that may still go to the engine. */
+/** For the second step of a method. Only that may still go to the engine. Takes a JWK, or sealed bytes. */
 function importedAnyway(format, source, parameters, isExtractable, usages) {
-  return (
-    imported(format, source, parameters, isExtractable, usages) ??
-    $prelude
-      .original("SubtleCrypto.prototype.importKey")
-      .call(subtle, format, source, algorithmOf(parameters), isExtractable, namesOfUsages(usages))
-  );
+  const isSealed = format !== "jwk";
+  const key = imported(format, source, parameters, isExtractable, usages, isSealed);
+  if (key) return key;
+  const contents = isSealed ? checked($sys.subtleUnseal(source)) : source;
+  return $prelude
+    .original("SubtleCrypto.prototype.importKey")
+    .call(subtle, format, contents, algorithmOf(parameters), isExtractable, namesOfUsages(usages));
 }
 function importKey(formatName, source, algorithm, isExtractable, usageNames) {
   const usages = bitsOfUsages(usageNames);
@@ -192,21 +194,21 @@ function deriveKey(algorithm, given, derivedAlgorithm, isExtractable, usageNames
   if (!ofLength) return;
   checkDerivation(key, parameters, "deriveKey");
   const bits = $sys.subtleKeyLength(...ofLength);
-  if (bits === undefined) return;
+  if (bits === undefined || bits > 8 * MAX_INPUT) return;
   const format = formatFor("raw-secret", nameIn(ofImport));
   const finish = secret => importedAnyway(format, secret, ofImport, isExtractable, usages);
-  return use("deriveBits", key, parameters, finish, bits);
+  return use("deriveKey", key, parameters, finish, bits);
 }
 $provide("SubtleCrypto.prototype.deriveKey", subtleMethod("deriveKey", deriveKey));
 
 // Moving a key
 
-function exported(formatName, key) {
+function exported(formatName, key, seals = false) {
   const format = formatFor(formatName, key.name);
   if (!format || onlyDerives(key.name) || (formatName === "raw-public" && key.type !== "public")) return;
   if (!key.isExtractable) deny("key is not extractable");
-  const result = checked($sys.subtleExport(FORMATS[format], key.sealed));
-  return result && (format === "jwk" ? webKeyOf(result) : result.buffer);
+  const result = checked($sys.subtleExport(FORMATS[format], key.sealed, seals));
+  return result && (format === "jwk" ? webKeyOf(result) : seals ? result : result.buffer);
 }
 function exportKey(format, given) {
   const result = stateOf(given) && exported(format, stateOf(given));
@@ -220,14 +222,12 @@ function wrapKey(format, givenKey, givenWrapper, algorithm) {
   const parameters = isFormat(format) && key && wrapper && parametersOf(algorithm, WRAP);
   if (!parameters) return;
   checkUse(wrapper, parameters, "wrapKey");
-  let contents = exported(format, key);
+  const contents = exported(format, key, true);
   if (!contents) return;
-  const onlyWraps = wrapper.name === "AES-KW";
-  if (format === "jwk") {
-    contents = $prelude.stringify(contents) ?? "";
-    if (onlyWraps) contents += " ".repeat(-Buffer.byteLength(contents) & 7);
-  }
-  return use(onlyWraps ? "wrapKey" : "encrypt", wrapper, parameters, bufferOf, Buffer.from(contents));
+  if (format !== "jwk") return use("wrapKey", wrapper, parameters, bufferOf, contents);
+  let text = $prelude.stringify(contents) ?? "";
+  if (wrapper.name === "AES-KW") text += " ".repeat(-Buffer.byteLength(text) & 7);
+  return use("encrypt", wrapper, parameters, bufferOf, Buffer.from(text));
 }
 $provide("SubtleCrypto.prototype.wrapKey", subtleMethod("wrapKey", wrapKey));
 
@@ -244,11 +244,11 @@ function unwrapKey(formatName, source, given, algorithm, keyAlgorithm, isExtract
   const parameters = data && wrapper && usages !== undefined && parametersOf(algorithm, WRAP);
   const ofImport = parameters && parametersOf(keyAlgorithm, IMPORT);
   const format = ofImport && formatFor(formatName, nameIn(ofImport));
-  if (!format) return;
+  if (!format || $prelude.sizeOfView(data) > MAX_INPUT) return;
   checkUse(wrapper, parameters, "unwrapKey");
   const finish = contents =>
     importedAnyway(format, format === "jwk" ? parseWebKey(contents) : contents, ofImport, isExtractable, usages);
-  return use(wrapper.name === "AES-KW" ? "unwrapKey" : "decrypt", wrapper, parameters, finish, data);
+  return use(format === "jwk" ? "decrypt" : "unwrapKey", wrapper, parameters, finish, data);
 }
 $provide("SubtleCrypto.prototype.unwrapKey", subtleMethod("unwrapKey", unwrapKey));
 

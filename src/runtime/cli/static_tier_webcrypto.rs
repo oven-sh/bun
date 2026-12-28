@@ -236,6 +236,40 @@ impl Caller {
         // SAFETY: it changes these bytes, and keeps no pointer to them.
         unsafe { (self.apply_cipher)(bytes.as_mut_ptr(), bytes.len(), serial) }
     }
+
+    /// Gives the bytes and the facts, encrypted behind a new serial number. Returns that.
+    fn sealed(&self, bytes: &[u8], facts: &[u8]) -> Result<u64> {
+        let serial = (self.next_serial)();
+        let mut sealed =
+            Secret::try_concat(&[&serial.to_ne_bytes(), bytes, facts]).ok_or_else(out_of_memory)?;
+        self.apply_cipher(&mut sealed[size_of::<u64>()..], serial);
+        self.bytes(&sealed);
+        Ok(serial)
+    }
+
+    /// The bytes of a key are sealed if they are only for the next step of a method.
+    fn result(&self, bytes: &[u8], is_sealed: bool) -> Result<()> {
+        if is_sealed {
+            self.sealed(bytes, &[])?;
+        } else {
+            self.bytes(bytes);
+        }
+        Ok(())
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<Secret> {
+        let (serial, rest) = split_sealed(sealed);
+        let mut plain = Secret::try_copy(rest).ok_or_else(out_of_memory)?;
+        self.apply_cipher(&mut plain, serial);
+        Ok(plain)
+    }
+}
+
+fn split_sealed(sealed: &[u8]) -> (u64, &[u8]) {
+    let (serial, rest) = sealed
+        .split_first_chunk()
+        .expect("a sealed key starts with its serial number");
+    (u64::from_ne_bytes(*serial), rest)
 }
 
 /// A list of pairs of a name and a value.
@@ -354,15 +388,11 @@ fn recall(serial: u64) -> Option<Arc<Key>> {
 }
 
 fn key_of(caller: &Caller, sealed: &[u8]) -> Result<Arc<Key>> {
-    let (serial, rest) = sealed
-        .split_first_chunk()
-        .expect("a sealed key starts with its serial number");
-    let serial = u64::from_ne_bytes(*serial);
+    let (serial, _) = split_sealed(sealed);
     if let Some(key) = recall(serial) {
         return Ok(key);
     }
-    let mut plain = Secret::try_copy(rest).ok_or_else(out_of_memory)?;
-    caller.apply_cipher(&mut plain, serial);
+    let plain = caller.unseal(sealed)?;
     let (material, facts) = plain
         .split_last_chunk()
         .expect("a sealed key ends with its facts");
@@ -425,12 +455,9 @@ fn describe(caller: &Caller, key: Key, origin: Origin<'_>) -> Result<()> {
     };
     // Each of its forms has to fit a static Buffer or string.
     ErrorKind::Type.unless(material.len() <= 1 << 28, "")?;
-    let (serial, facts) = ((caller.next_serial)(), facts_of(&key, format));
+    let facts = facts_of(&key, format);
     debug_assert!(parse(material, facts).is_ok());
-    let mut sealed =
-        Secret::try_concat(&[&serial.to_ne_bytes(), material, &facts]).ok_or_else(out_of_memory)?;
-    caller.apply_cipher(&mut sealed[size_of::<u64>()..], serial);
-    caller.bytes(&sealed);
+    let serial = caller.sealed(material, &facts)?;
     caller.give(Item::Number, key.kind() as u8);
     caller.give(Item::Boolean, key.attributes().is_extractable);
     caller.give(Item::Number, key.attributes().usages.bits());
@@ -506,7 +533,7 @@ fn generate(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     Ok(())
 }
 
-/// Takes a format, the bytes or the text of a JWK, whether it is extractable, and its usages.
+/// Takes a format, the bytes or the text of a JWK, whether it is extractable, its usages, and whether the bytes are sealed.
 fn import(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     let (algorithm, [first, second, _]) = parameters(given)?;
     let params = match algorithm.family() {
@@ -524,15 +551,18 @@ fn import(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     };
     let (format, input) = (FORMATS[given[0].number as usize], &given[1]);
     let attributes = attributes(algorithm, &given[2], &given[3]);
+    let plain = (given[4].number != 0.0).then(|| caller.unseal(input.bytes()));
+    let plain = plain.transpose()?;
+    let bytes = plain.as_deref().unwrap_or_else(|| input.bytes());
     let key = match input.utf16.as_slice() {
-        [] => import_bytes(attributes, &params, format, input.bytes()),
+        [] => import_bytes(attributes, &params, format, bytes),
         text => Key::import(
             attributes,
             &params,
             KeyData::Jwk(&web_key_of(text, utf16_string)?),
         ),
     };
-    describe(caller, key?, Origin::Imported(format, input.bytes()))
+    describe(caller, key?, Origin::Imported(format, bytes))
 }
 
 /// In no order. Its "key_ops" are a list of positions in the bitmap.
@@ -577,9 +607,10 @@ fn give_web_key(caller: &Caller, key: &ExportedJwk) -> Result<()> {
     Ok(())
 }
 
+/// Takes a format, the key, and whether to seal the bytes.
 fn export(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     match key_of(caller, given[1].bytes())?.export(FORMATS[given[0].number as usize])? {
-        Exported::Bytes(bytes) => caller.bytes(&bytes),
+        Exported::Bytes(bytes) => caller.result(&bytes, given[2].number != 0.0)?,
         Exported::Jwk(key) => give_web_key(caller, &key)?,
     }
     Ok(())
@@ -593,6 +624,12 @@ fn contents(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
         Some(secret) => caller.bytes(secret),
         None => caller.bytes(&readable_der_of(&key).ok_or(ErrorKind::Type)?.1),
     }
+    Ok(())
+}
+
+/// For an import that only the engine can finish.
+fn unseal(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
+    caller.bytes(&caller.unseal(given[0].bytes())?);
     Ok(())
 }
 
@@ -637,15 +674,20 @@ extern "C" fn Bun__StaticTier__subtleKeep(serial: u64, data: FfiSlice<'_>) {
 }
 
 /// Takes the name of an operation, the key, the data or the number of bits, and the signature to verify.
+/// The data of "wrapKey" and the results of "deriveKey" and "unwrapKey" are sealed.
 fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
     let operation = &given[0];
-    let derives = operation.is("deriveBits");
+    let derives = operation.is("deriveBits") || operation.is("deriveKey");
+    let wraps = operation.is("wrapKey");
+    let seals = operation.is("deriveKey") || operation.is("unwrapKey");
     let data = match given[2].number as u64 {
         serial @ 1.. if !derives => Input(Cow::Owned(
             KEPT.lock().remove(&serial).ok_or_else(out_of_memory)?,
         )),
         _ => given[2].input(),
     };
+    let plain = wraps.then(|| caller.unseal(&data.0)).transpose()?;
+    let data = plain.as_deref().map_or(data, |it| Input(Cow::Borrowed(it)));
     let (algorithm, [first, second, third]) = parameters(given)?;
     let key = key_of(caller, given[1].bytes())?;
     assert!(key.attributes().algorithm == algorithm);
@@ -665,7 +707,8 @@ fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
                 public: key_of(caller, first.bytes())?,
             },
         };
-        caller.bytes(&Derivation::new(key, params, given[2].optional())?.run()?);
+        let bytes = Derivation::new(key, params, given[2].optional())?.run()?;
+        caller.result(&bytes, seals)?;
     } else if operation.is("sign") || operation.is("verify") {
         let params = match algorithm {
             Algorithm::Hmac => SignParams::Hmac,
@@ -690,14 +733,14 @@ fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
             );
         }
     } else {
-        let direction = if operation.is("encrypt") || operation.is("wrapKey") {
+        let direction = if operation.is("encrypt") || wraps {
             Direction::Encrypt
         } else {
             Direction::Decrypt
         };
         let params = match algorithm {
             Algorithm::AesKw => {
-                return key_wrap(&key, direction, &data.0).map(|it| caller.bytes(&it));
+                return caller.result(&key_wrap(&key, direction, &data.0)?, seals);
             }
             Algorithm::AesCbc | Algorithm::AesCfb8 => CipherParams::Iv { iv: first.input() },
             Algorithm::AesCtr => CipherParams::Counter {
@@ -715,6 +758,11 @@ fn use_key(caller: &Caller, given: &[Given<'_>]) -> Result<()> {
         };
         let cipher = Cipher::new(key, direction, params, data.0.len())?;
         let mut buffer = data.padded(cipher.buffer_len().ok_or(ErrorKind::Operation)?)?;
+        if wraps || seals {
+            let mut buffer = Secret::from(buffer);
+            let len = cipher.run(&mut buffer)?;
+            return caller.result(&buffer[..len], seals);
+        }
         let len = cipher.run(&mut buffer)?;
         caller.bytes(&buffer[..len]);
     }
@@ -738,6 +786,7 @@ natives! {
     Bun__StaticTier__subtleImport: import;
     Bun__StaticTier__subtleExport: export;
     Bun__StaticTier__subtleContents: contents;
+    Bun__StaticTier__subtleUnseal: unseal;
     Bun__StaticTier__subtleKeyLength: key_length;
     Bun__StaticTier__subtleUse: use_key;
 }

@@ -129,6 +129,10 @@ export const startsThread = ({ type, callee }: Node, path: string, source: strin
 export type Contents = Map<string, { name: string; file: string; kind: string; type?: string }[]> & {
   /** Those that are only there to be read. */
   data?: Set<string>;
+  /** The modules to which no reported name leads from an entry. */
+  unreached?: Set<string>;
+  /** Those that are CommonJS. */
+  scripts?: Set<string>;
 };
 export const contentsOf = ({ inputs }: Bun.BuildMetafile): Contents =>
   new Map(
@@ -171,7 +175,11 @@ export async function contentsByAOT(entrypoints: string[]): Promise<Contents | u
   for (const path of data) contents.set(path, []);
   const ofProgram = reach([...entrypoints, ...contents.keys().filter(path => !ofBrowser.has(path))], next);
   for (const path of ofBrowser.difference(ofProgram)) (contents.delete(path), data.delete(path));
-  return Object.assign(contents, { data });
+  const unreached = new Set(contents.keys()).difference(reach(entrypoints, next)).difference(data);
+  const scripts = new Set(
+    Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])),
+  );
+  return Object.assign(contents, { data, unreached, scripts });
 }
 /** Whether AOT cannot tell what some name is, so that it keeps all of each file. To know that, it has to compile the program. */
 export async function hasUnknownName(entrypoints: string[]) {

@@ -60,7 +60,7 @@ import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
-import { bareNamesOf } from "./modules/subpaths";
+import { bareNamesOf, mayBeGivenPackage } from "./modules/subpaths";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
@@ -391,8 +391,8 @@ class Revealer {
   /** What only AOT can say may be in the executable, and whether that was assumed. */
   doubts = new Map<string, boolean>();
   needsNames = false;
-  /** The packages that load whatever they are told to. */
-  askers = new Set<string | undefined>();
+  /** The files of packages that load whatever they are told to. */
+  askers = new Set<string>();
   /** Whether AOT could find a name for one of them. */
   hasHints = false;
   /** Whether a package reads a file, perhaps in code that never runs. */
@@ -453,7 +453,7 @@ class Revealer {
       },
       drivers: (wanted, isRequired) => {
         const { drivers = [], present } = this.lessons;
-        this.askers.add(packageOf(path));
+        this.askers.add(path);
         this.hasHints ||= /^[\w@]/.test(wanted) || (hasNames ??= namesPackage(path, source));
         // A package may have a second copy of itself for the other kind of load.
         return drivers.filter(name => name !== packageOf(path) && present.has(resolveName(name, path, isRequired)!));
@@ -691,6 +691,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     }
     for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
     for (const path of forwardersOfModules(metafile!, lessons)) lessons.wrapped.add(path);
+    const graph = contentsOf(metafile!);
     let findsMore = false;
     const hidesWorkers = source.length < MAX_ASKED_SOURCE && NAMES_WORKER.test(source) && HIDES_WORKERS.test(source);
     const isCheap = source.length < MAX_CHEAP_SOURCE;
@@ -699,9 +700,13 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       .filter(addon => addon.includes("$ORIGIN"));
     const hasLibraries = linked.length > 0;
     revealer.needsNames ||= hasLibraries || (isCheap && revealer.hasData);
+    const hasHintsAbove = () =>
+      !lessons.hasAsked &&
+      source.length < MAX_ASKED_SOURCE &&
+      revealer.askers.values().some(path => mayBeGivenPackage(path, graph));
     revealer.needsNames ||=
       revealer.askers.size > 0 &&
-      (revealer.hasHints || isCheap) &&
+      (revealer.hasHints || isCheap || hasHintsAbove()) &&
       /(\b__require|\bimport|__(require|import)Own\d*)\((?!"[^"]*"\))/.test(source);
     if (!lessons.hasAsked && (revealer.needsNames || doubts.size || hidesWorkers)) {
       lessons.hasAsked = true;
@@ -721,7 +726,6 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         lessons.workers.length > 0 ||
         doubts.entries().some(([file, fits]) => !fits && lessons.bundled.has(file));
     }
-    const graph = contentsOf(metafile!);
     const own = [...graph.keys().filter(path => !path.includes("/node_modules/") && existsSync(path))];
     if (revealer.askers.size && !lessons.drivers) {
       const scripts = new Set(inputs.flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])));
@@ -736,7 +740,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       for (const { file, kind } of asked) if (kind === "require-resolve" && graph.has(file)) names.push(file);
       lessons.present = new Set([...graph.keys(), ...(lessons.contents?.keys() ?? []), ...lessons.entries]);
       lessons.drivers = [...new Set([...names, ...lessons.entries.slice(1).flatMap(namesInPackage)])];
-      findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(other => other !== name));
+      findsMore ||= lessons.drivers.some(name => revealer.askers.values().some(path => packageOf(path) !== name));
     }
     if (revealer.wishes.size && !lessons.words) {
       const texts = await Promise.all(

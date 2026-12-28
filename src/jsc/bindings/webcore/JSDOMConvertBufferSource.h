@@ -25,7 +25,6 @@
 
 #pragma once
 
-#include "BufferSource.h"
 #include "IDLTypes.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMWrapperCache.h"
@@ -34,9 +33,6 @@
 #include <JavaScriptCore/WeakInlines.h>
 
 namespace WebCore {
-
-struct IDLUint8Array : IDLTypedArray<JSC::Uint8Array> {
-};
 
 inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobalObject*, JSC::ArrayBuffer& buffer)
 {
@@ -52,152 +48,11 @@ inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobal
     return view.wrap(lexicalGlobalObject, globalObject);
 }
 
-inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobalObject* globalObject, JSC::ArrayBuffer* buffer)
-{
-    if (!buffer)
-        return JSC::jsNull();
-    return toJS(lexicalGlobalObject, globalObject, *buffer);
-}
-
 inline JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSGlobalObject* globalObject, JSC::ArrayBufferView* view)
 {
     if (!view)
         return JSC::jsNull();
     return toJS(lexicalGlobalObject, globalObject, *view);
 }
-
-namespace Detail {
-
-enum class BufferSourceConverterAllowSharedMode { Allow,
-    Disallow };
-template<typename BufferSourceType, BufferSourceConverterAllowSharedMode mode>
-struct BufferSourceConverter {
-    using WrapperType = typename Converter<BufferSourceType>::WrapperType;
-    using ReturnType = typename Converter<BufferSourceType>::ReturnType;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        auto& vm = JSC::getVM(&lexicalGlobalObject);
-        auto scope = DECLARE_THROW_SCOPE(vm);
-        ReturnType object {};
-        if constexpr (mode == BufferSourceConverterAllowSharedMode::Allow)
-            object = WrapperType::toWrappedAllowShared(vm, value);
-        else
-            object = WrapperType::toWrapped(vm, value);
-        if (!object) [[unlikely]]
-            exceptionThrower(lexicalGlobalObject, scope);
-        return object;
-    }
-};
-
-}
-
-template<> struct Converter<IDLArrayBuffer> : DefaultConverter<IDLArrayBuffer> {
-    using WrapperType = JSC::JSArrayBuffer;
-    using ReturnType = JSC::ArrayBuffer*;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        return Detail::BufferSourceConverter<IDLArrayBuffer, Detail::BufferSourceConverterAllowSharedMode::Disallow>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
-    }
-};
-
-template<> struct JSConverter<IDLArrayBuffer> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const U& value)
-    {
-        return toJS(&lexicalGlobalObject, &globalObject, Detail::getPtrOrRef(value));
-    }
-};
-
-template<> struct Converter<IDLDataView> : DefaultConverter<IDLDataView> {
-    using WrapperType = JSC::JSDataView;
-    using ReturnType = RefPtr<JSC::DataView>;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        return Detail::BufferSourceConverter<IDLDataView, Detail::BufferSourceConverterAllowSharedMode::Disallow>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
-    }
-};
-
-template<> struct JSConverter<IDLDataView> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const U& value)
-    {
-        return toJS(&lexicalGlobalObject, &globalObject, Detail::getPtrOrRef(value));
-    }
-};
-
-template<> struct Converter<IDLUint8Array> : DefaultConverter<IDLUint8Array> {
-    using WrapperType = JSC::JSUint8Array;
-    using ReturnType = RefPtr<JSC::Uint8Array>;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        return Detail::BufferSourceConverter<IDLUint8Array, Detail::BufferSourceConverterAllowSharedMode::Disallow>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
-    }
-};
-
-template<> struct JSConverter<IDLUint8Array> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const U& value)
-    {
-        return toJS(&lexicalGlobalObject, &globalObject, Detail::getPtrOrRef(value));
-    }
-
-    template<typename U>
-    static JSC::JSValue convertNewlyCreated(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, U&& value)
-    {
-        return convert(lexicalGlobalObject, globalObject, std::forward<U>(value));
-    }
-};
-
-template<> struct Converter<IDLArrayBufferView> : DefaultConverter<IDLArrayBufferView> {
-    using WrapperType = JSC::JSArrayBufferView;
-    using ReturnType = RefPtr<JSC::ArrayBufferView>;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        return Detail::BufferSourceConverter<IDLArrayBufferView, Detail::BufferSourceConverterAllowSharedMode::Disallow>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
-    }
-};
-
-template<> struct JSConverter<IDLArrayBufferView> {
-    static constexpr bool needsState = true;
-    static constexpr bool needsGlobalObject = true;
-
-    template<typename U>
-    static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, const U& value)
-    {
-        return toJS(&lexicalGlobalObject, &globalObject, Detail::getPtrOrRef(value));
-    }
-};
-
-template<typename T>
-struct Converter<IDLAllowSharedAdaptor<T>> : DefaultConverter<T> {
-    using ConverterType = Converter<T>;
-    using WrapperType = typename ConverterType::WrapperType;
-    using ReturnType = typename ConverterType::ReturnType;
-
-    template<typename ExceptionThrower = DefaultExceptionThrower>
-    static ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower = ExceptionThrower())
-    {
-        return Detail::BufferSourceConverter<T, Detail::BufferSourceConverterAllowSharedMode::Allow>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
-    }
-};
 
 } // namespace WebCore

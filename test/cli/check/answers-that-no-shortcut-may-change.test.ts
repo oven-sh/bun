@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of a check.
 import { afterAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { measureCommand, workRatio } from "../../aot/analysis-scaling/measure-check";

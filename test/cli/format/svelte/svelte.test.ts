@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor seconds of a run.
 // Tests for Svelte components. The formatter is a port of prettier-plugin-svelte 4.1.1, which oxfmt calls too, and of
 // Svelte 5.57's parser. cases.json has inputs with the output of Prettier 3.9.9 with the plugin, and of oxfmt 0.72.
 // test/cli/format/oracle/svelte/make-fixtures.ts generates it. A case without an output is one that they reject.

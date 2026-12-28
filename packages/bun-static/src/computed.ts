@@ -133,6 +133,8 @@ export type Contents = Map<string, { name: string; file: string; kind: string; t
   unreached?: Set<string>;
   /** Those that are CommonJS. */
   scripts?: Set<string>;
+  /** The modules whose names AOT has followed to a call, even if a statement imports them too. */
+  followed?: Set<string>;
 };
 export const contentsOf = ({ inputs }: Bun.BuildMetafile): Contents =>
   new Map(
@@ -141,7 +143,7 @@ export const contentsOf = ({ inputs }: Bun.BuildMetafile): Contents =>
       imports.map(i => ({ name: i.original ?? i.path, file: resolve(i.path), kind: i.kind, type: i.with?.type })),
     ]),
   );
-async function buildWithAOT(entrypoints: string[], aotTesting: string[] = []) {
+async function buildWithAOT(entrypoints: string[], aotTesting: string[] = [], plugins: Bun.BunPlugin[] = []) {
   const directory = mkdtempSync(join(tmpdir(), "bun-static-"));
   const withoutChecks = async ({ path, loader }: Bun.OnLoadArgs) => ({
     contents: (await Bun.file(path).text()).replace(/^(#!.*\n)?/, "$&// @ts-nocheck\n"),
@@ -155,6 +157,7 @@ async function buildWithAOT(entrypoints: string[], aotTesting: string[] = []) {
       compile: { aot: true, aotTesting, outfile: join(directory, "program") },
       plugins: [
         { name: "types", setup: build => void build.onLoad({ filter: /(?<!\.d)\.[cm]?tsx?$/ }, withoutChecks) },
+        ...plugins,
       ],
       metafile: true,
       throw: false,
@@ -165,7 +168,12 @@ async function buildWithAOT(entrypoints: string[], aotTesting: string[] = []) {
 }
 /** Undefined if AOT cannot load the program. */
 export async function contentsByAOT(entrypoints: string[]): Promise<Contents | undefined> {
-  const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"]);
+  // AOT adds them as entries, which the metafile does not show.
+  const followed = new Set<string>();
+  const note = ({ path, kind }: Bun.OnResolveArgs) =>
+    void (kind === "entry-point-build" && !entrypoints.includes(path) && followed.add(path));
+  const plugin: Bun.BunPlugin = { name: "entries", setup: build => void build.onResolve({ filter: /^\// }, note) };
+  const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"], [plugin]);
   if (!success) return;
   const data = new Set(Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))));
   const contents = contentsOf(metafile!);
@@ -179,7 +187,7 @@ export async function contentsByAOT(entrypoints: string[]): Promise<Contents | u
   const scripts = new Set(
     Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : [])),
   );
-  return Object.assign(contents, { data, unreached, scripts });
+  return Object.assign(contents, { data, unreached, scripts, followed });
 }
 /** Whether AOT cannot tell what some name is, so that it keeps all of each file. To know that, it has to compile the program. */
 export async function hasUnknownName(entrypoints: string[]) {
@@ -204,6 +212,8 @@ export interface Guesses {
   isSpelled(word: string): boolean;
   /** The files that AOT has found for the calls of this one. */
   found: string[];
+  /** Whether it is data of a package that AOT has found for some call. */
+  isFollowed(file: string): boolean;
   /** Those of `--asset`. */
   assets: string[];
   /** The addons that its package looks for when it runs. */
@@ -527,7 +537,8 @@ export function revealComputed(path: string, source: string, guesses: Guesses) {
           wanted[0] === "."
             ? !DATA.test(file) || wanted.endsWith(extname(file))
             : passed.includes(name) || given.has(name) || (kind === "import" && imported.has(name));
-        const isData = DATA.test(file) && kind !== "worker" && (fits || (!type && found.includes(file)));
+        const isFound = found.includes(file) || guesses.isFollowed(file);
+        const isData = DATA.test(file) && kind !== "worker" && (fits || (!type && isFound));
         // This has AOT asked, so that the next attempt knows.
         if (!CODE.test(file) && DATA.test(file) && !isData) named();
         const isLoadable =

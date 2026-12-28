@@ -22,9 +22,13 @@ export function bareNamesOf(path: string, contents: Contents, isRequired: boolea
     ...new Set([...subpathsOf(path, contents), ...packages, ...namesFromCallers(path, contents, isRequired)]),
   ].filter(name => {
     const file = resolveName(name, path, isRequired);
-    return file && contents.has(file) && !contents.data?.has(file) && !mayBePartial(file, contents);
+    if (!file || !contents.has(file)) return false;
+    return isFollowedData(file, contents) || (!contents.data?.has(file) && !mayBePartial(file, contents));
   });
 }
+/** Such as "driver/package.json". AOT has all of it. */
+export const isFollowedData = (file: string, contents?: Contents) =>
+  !!contents?.followed?.has(file) && file.endsWith(".json") && !!packageOf(file);
 const PACKAGE = /(?<=["'\x60])[\w@][\w./-]{0,200}(?=["'\x60])/g;
 const allUnnamed = new WeakMap<Contents, Set<string>>();
 const unnamedIn = (contents: Contents) =>
@@ -59,25 +63,26 @@ const packageNamed = (name: string) => /^(@[^/]*\/)?[^/]*/.exec(name)![0];
 
 /** AOT follows a name into the function that loads it, as in tryRequire("driver"), and only reports the file. */
 function namesFromCallers(path: string, contents: Contents, isRequired: boolean) {
-  const { unreached = new Set(), scripts = new Set() } = contents;
-  const [own, packages, names] = [packageOf(path), new Set(unreached.values().map(packageOf)), new Set<string>()];
+  const { unreached = new Set(), scripts = new Set(), followed = new Set() } = contents;
+  const wanted = unreached.union(followed);
+  const [own, packages, names] = [packageOf(path), new Set(wanted.values().map(packageOf)), new Set<string>()];
   for (const { caller, name, isDirect } of argumentsAbove(path, contents)) {
     const isPath = name[0] === ".";
     // A word may only happen to name what the program has anyway, and an ES module would lose its tree shaking.
     const mayBeLoaded = isDirect && !isPath && ![own, packageOf(caller)].includes(packageNamed(name));
     if (!mayBeLoaded && !(isPath ? own && packages.has(own) : packages.has(packageNamed(name)))) continue;
     const file = resolveName(name, path, isRequired)!;
-    if (unreached.has(file) || (mayBeLoaded && scripts.has(file))) names.add(name);
+    if (wanted.has(file) || (mayBeLoaded && scripts.has(file))) names.add(name);
   }
   return names;
 }
-/** Whether a file that leads to that one passes the name of a dependency which the bundle lacks. */
+/** Whether a file that leads to that one passes the name of a dependency. If the bundle has that, only an importer counts. */
 export const mayBeGivenPackage = (path: string, bundled: Contents) =>
-  argumentsAbove(path, bundled).some(({ caller, name }) => {
+  argumentsAbove(path, bundled).some(({ caller, name, isDirect }) => {
     if (name[0] === "." || !nearest("package.json", caller).includes('"' + packageNamed(name) + '":') || isOfBun(name))
       return false;
     const files = [true, false].flatMap(isRequired => resolveName(name, path, isRequired) ?? []);
-    return files.length > 0 && !files.some(file => bundled.has(file));
+    return files.length > 0 && (isDirect || !files.some(file => bundled.has(file)));
   });
 
 function subpathsOf(path: string, contents: Contents): string[] {

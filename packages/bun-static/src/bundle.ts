@@ -60,7 +60,7 @@ import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
-import { bareNamesOf, mayBeGivenPackage } from "./modules/subpaths";
+import { bareNamesOf, isFollowedData, mayBeGivenPackage } from "./modules/subpaths";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
@@ -458,6 +458,7 @@ class Revealer {
         // A package may have a second copy of itself for the other kind of load.
         return drivers.filter(name => name !== packageOf(path) && present.has(resolveName(name, path, isRequired)!));
       },
+      isFollowed: file => isFollowedData(file, this.lessons.contents),
       isSpelled: word => (this.wishes.add(word), !!this.lessons.words?.has(word)),
       found:
         this.lessons.contents

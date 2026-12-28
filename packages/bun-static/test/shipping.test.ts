@@ -42,6 +42,14 @@ const PASSED = {
   "node_modules/modern/index.mjs": `export default "modern";`,
   "node_modules/unused/index.js": `console.log("never");`,
 };
+const passesImported = (size: number, use: string) => ({
+  "main.js":
+    `import { next, count } from "modern"; import p from "p"; next(); console.log(p.text.length, ` + use + ", count);",
+  "package.json": `{ "dependencies": { "modern": "*", "p": "*" } }`,
+  "node_modules/p/index.js": `exports.text = "${Buffer.alloc(size, "x")}"; exports.now = name => require(name); exports.later = name => import(name);`,
+  "node_modules/modern/package.json": `{ "version": "1.2.3", "type": "module" }`,
+  "node_modules/modern/index.js": `console.log("once"); export let count = 0; export const next = () => ++count, other = () => next();`,
+});
 
 /** The first file is the entry, and one with an arrow is a link. The flags follow the files. */
 const PROGRAMS: Record<string, [Record<string, string>, ...string[]]> = {
@@ -205,6 +213,9 @@ console.log(old === require, old.main.require("os").EOL);`,
   ],
   "names that are passed to the file which loads them": [PASSED],
   "such names without the linker": [PASSED, "--without", "linker"],
+  "such a name of a manifest": [passesImported(1, `p.now("modern/package.json").version`)],
+  "such a name of an imported ES module": [passesImported(1, `(await p.later("modern")).other()`)],
+  "such a name of an imported ES module in a large program": [passesImported(1_600_000, `p.now("modern").other()`)],
   "such a name in a large program": [
     {
       "main.js": `console.log(require("large").length, require("p"));`,

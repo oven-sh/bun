@@ -33,6 +33,8 @@ describe.skipIf(!hasTier)("a server", () => {
     ["does not read as much again before an immediate if a timeout is due", "overdue"],
     ["reads datagrams before a timeout of the engine", "datagrams"],
     ["streams one file before the next", "files"],
+    ["has the result of a thread before it closes the response to a client that has left", "departure"],
+    ["has that result before it reports the rejection of the body", "rejection"],
   ])(
     "%s",
     async (_, name) => {

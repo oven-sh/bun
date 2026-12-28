@@ -399,7 +399,8 @@ class NodeHTTPServerSocket {
     this.#channel.close(resets);
     this.#closeError = errno;
     this.#closing = this.#release();
-    const report = () => this.#reportClose();
+    // A handler that waits for a file has yet to listen to the "close" of its response.
+    const report = () => (this.#reportClose(), require("./loop").refillTasks());
     $prelude.engineLeads() ? require("./mail").postOwn(report) : $prelude.soon(report);
   }
   #reportClose() {

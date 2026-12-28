@@ -335,15 +335,17 @@ $prelude.pollWith((timeout, round, hasImmediates, onlyOfBatch, timeoutsDueBy) =>
 const jobs = $prelude.newPrivateMap();
 let [jobCount, jobWatch] = [0];
 const withFile = callback => number => callback($sys.takeFile(number)[1]);
-/** Returns whether any had finished. */
-function takeJobs(isOfPoll) {
+/** Returns whether any had finished. A task leaves the signal to the next poll. */
+function takeJobs(isOfPoll, isOfTask = false) {
   const before = jobs.size;
   try {
     // The signal may come after its job has been taken.
-    for (let done = $sys.takeJob(true); done; done = jobs.size && $sys.takeJob(false)) {
+    for (let done = $sys.takeJob(!isOfTask); done; done = jobs.size && $sys.takeJob(false)) {
       const { callback, context, peek } = jobs.get(done[0]);
       const task = done.length > 2 ? callback : withFile(callback);
-      ($sys.setContext(context), isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]));
+      $sys.setContext(context);
+      if (isOfTask) $prelude.post(task, done[1]);
+      else isOfPoll ? $prelude.afterPoll(task, done[1]) : $prelude.soon(task, done[1]);
       (jobs.delete(done[0]), $prelude.hold(-1));
       peek?.(done[1]);
     }
@@ -356,6 +358,10 @@ function takeJobs(isOfPoll) {
   return jobs.size < before;
 }
 $prelude.hooks.takeJobs = takeJobs;
+/** As in `EventLoop::tick`, what the threads have finished by the end of a task comes before its immediates. */
+function refillTasks() {
+  if (jobs.size && !awaitsSignal) $prelude.engineLeads() ? takeJobs(false, true) : $prelude.askForRefill();
+}
 $prelude.hooks.someJobHas = (test, most) => {
   if (jobs.size > most) return true;
   const passes = x => (!$prelude.isTypedArray(x) && Array.isArray(x) ? x.some(test) : test(x));
@@ -423,6 +429,7 @@ module.exports = {
   inThread,
   awaitFileJob,
   peekAtLatestJob,
+  refillTasks,
   countOfJobs,
   someJob,
   noteSent,

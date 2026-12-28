@@ -1110,15 +1110,16 @@ function awaitsImmediate() {
   return ((awaitedImmediate = immediateOfTasks), (immediateOfTasks = undefined), (waitedUntil = dueUntil), true);
 }
 const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImmediate());
+let wantsRefill = false;
 function runTasks() {
   "use shared";
-  ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
+  ((hasPosted = wantsRefill = false), (openTaskBegan = timerCount), beginTask());
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     if (SYSTEM_HOOKS.takeSignals?.() && hasMail && runMail() && engineLeads) return leaveTasks();
     for (endOfBatch = endOfTasks(); tasksTaken < endOfBatch && !engineLeads; finishTurn()) runTask();
     if (engineLeads) return leaveTasks();
-    if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
+    if (!(rejections.length || (wantsRefill && batches > 1)) || !SYSTEM_HOOKS.takeJobs?.()) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -1919,6 +1920,8 @@ const SYSTEM = {
     ((hasPosted = true), SYSTEM.soon(f, value));
     if (hasJoined) guestNews |= Guest.HAS_ARRIVALS;
   },
+  /** What the threads have finished by the end of this batch of tasks follows at once. */
+  askForRefill: () => void (wantsRefill = true),
   noteMail: isThere => void (hasMail = !!isThere),
   /** The present event is a task in Bun, where another thread has the socket. */
   noteTask: beginTask,

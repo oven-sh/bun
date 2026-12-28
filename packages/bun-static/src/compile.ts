@@ -273,7 +273,9 @@ async function tryInParts(bundle: Bundle, program: string, options: CompileOptio
       ...(prebuilds && front.profile ? caveatsOfProfile(front.profile.unsteady) : []),
       ...caveats,
     ],
-    summary,
+    summary: linker.omittedPatterns
+      ? `left out ${linker.omittedPatterns} of the profile's patterns, which may have input of its runs. --keep-recorded-patterns compiles them\n${summary}`
+      : summary,
     toPrebuild,
     emitter: undefined,
     inParts: linker.descriptions.size,

@@ -462,7 +462,7 @@ console.log(anonymous() - before < 5, subjects.map(s => patterns.map(p => +p.tes
     });
     await build(cwd, "--without", "inference", "--record", "profile");
     await run(cwd, "./main", "one");
-    await build(cwd, "--without", "inference", "--profile", "profile");
+    await build(cwd, "--without", "inference", "--profile", "profile", "--keep-recorded-patterns");
     const subjects = ["one€one", "oneAone", "7btwo", "tenaone", "7aten"];
     expect(await run(cwd, "./main", "one", ...subjects)).toBe("true 11000,01000,00111,00000,00000\n");
     // These have the same length, and differ at one end.

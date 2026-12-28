@@ -267,8 +267,10 @@ A sealed build with `--record` compares in the same way, and a build with its pr
 That only covers what the recorded runs do. A recording that was made without `--sealed` has compared nothing, and the build does not say so.
 The differences are in `<profile>.mismatches`, so keep the files beside a recording with it. A saved profile needs none of them.
 
-A profile also has the patterns that its runs made with `new RegExp` and used, as well as all those of more than 8,192 characters, and the build compiles those like literals. That
-needs no `--sealed`. Their text ends up in the executable, and in a saved profile, so do not record with private input.
+A recording also has the patterns that its runs made with `new RegExp` and used, as well as all those of more than 8,192 characters. They are in `<profile>.patterns`, which is as private as the input of those runs.
+The build only compiles and saves those that are the program's own text: a whole string or pattern of it, or what it plainly puts together from constants. That needs no `--sealed`.
+`--keep-recorded-patterns` takes all of them, which is faster if a library computes its patterns. Their text then ends up in the executable, and in a saved profile, so do not record with private input.
+Both the build that saves a profile and those that use it need that flag.
 
 ### Sealed built-ins
 

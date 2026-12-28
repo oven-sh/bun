@@ -94,7 +94,9 @@ async function compare(job: Job, cases: Case[], isFirst = false): Promise<(Findi
   // A negative seed repeats one choice, so the profile has not seen the others.
   if (job.mode === "sealed" && !(await build("--record", profile)).code)
     await linesOf([exe], -1 - seed, cases.length, 20);
-  const { out, errors, code } = await (existsSync(profile) ? build("--profile", profile) : build());
+  const { out, errors, code } = await (existsSync(profile)
+    ? build("--profile", profile, "--keep-recorded-patterns")
+    : build());
   if (code) {
     // The solver may well take each half.
     if (cases.length === 1 || errors.includes("error: the solver"))

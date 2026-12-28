@@ -936,6 +936,34 @@ test.concurrent.skipIf(!hasTier)("patterns that the profile has seen being made"
   await build(directory, "--record", profile);
   await run([join(`${directory}`, "main")]);
   expect(await Bun.file(profile + ".patterns").text()).toContain('"gi/a/b"\n');
-  await build(directory, "--profile", profile, "--check");
-  await agrees(directory);
+  for (const flags of [[], ["--keep-recorded-patterns"]]) {
+    await build(directory, "--profile", profile, "--check", ...flags);
+    await agrees(directory);
+  }
+});
+
+test.concurrent.skipIf(!hasTier)("only the program's own patterns are taken from a profile, unless asked", async () => {
+  using directory = tempDir("bun-static-prebuilt", {
+    "main.js": `
+      const WORD = "[a-z]+", [, , input, short] = process.argv;
+      const test = (source, flags) => new RegExp(source, flags).test(input);
+      console.log(new RegExp("^" + WORD, "ig").test(input), test("pin 1234"), test(/lit+eral/, "i"));
+      console.log(test(input), test(WORD + input), test(input.repeat(1000)), test(short), !!short.match(input + "?"));`,
+  });
+  const [exe, profile, own, all] = ["main", "profile", "own", "all"].map(name => join(`${directory}`, name));
+  const input = "only-in-the-input";
+  const textOf = async (saved: string) => `${Bun.zstdDecompressSync(await Bun.file(saved).bytes())}`;
+  async function hasInput(...flags: string[]) {
+    await build(directory, "--profile", ...flags);
+    expect(await run([exe, input, "1234"])).toEqual(expected);
+    return Buffer.from(await Bun.file(exe).arrayBuffer()).includes(input);
+  }
+  await build(directory, "--record", profile);
+  const expected = await run([exe, input, "1234"]);
+  expect(await hasInput(profile, "--save-profile", own)).toBe(false);
+  expect(await textOf(own)).not.toContain(input);
+  expect(await textOf(own)).toContain('"patterns":["gi/^[a-z]+","/pin 1234","i/lit+eral"]');
+  expect(await hasInput(profile, "--save-profile", all, "--keep-recorded-patterns")).toBe(true);
+  expect(await hasInput(all)).toBe(false);
+  expect(await hasInput(all, "--keep-recorded-patterns")).toBe(true);
 });

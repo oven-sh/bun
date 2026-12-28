@@ -244,7 +244,8 @@ async function batch(kind: string, number: number, cwd: string, lane: string) {
 
   const variants = once ? [{ DOUBT: 1 }, { ...COLD, RECHECK: 1 }] : KINDS[kind].variants(random);
   for (const variant of variants) {
-    const flags = kind === "facts" ? [] : ["--profile", variant === STALE ? "saved" : "profile"];
+    const flags =
+      kind === "facts" ? [] : ["--profile", variant === STALE ? "saved" : "profile", "--keep-recorded-patterns"];
     if (variant === STALE) {
       // They keep their names, and many of their lines.
       for (let n = 1; n < cases.length; n += 2 + random.below(2))

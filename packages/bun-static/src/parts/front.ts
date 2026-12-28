@@ -42,6 +42,8 @@ export interface PartOptions {
   profile?: string;
   /** Write what the build reads of that recording as a small profile, which also serves other versions of the program. */
   saveProfile?: string;
+  /** Also compile and save those patterns of the profile that are not known to be the program's own text. */
+  keepsPatterns?: boolean;
   /** Leave the source out, as Bun's --no-compile-function-source does. The engine then loads no code from the disk either. */
   noFunctionSource?: boolean;
   noFunctionNames?: boolean;

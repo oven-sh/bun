@@ -152,7 +152,7 @@ class Trial {
     let built = await build(...(this.mode === "sealed" ? ["--record", profile] : []));
     if (this.mode === "sealed" && !built.code) {
       await this.spawn([exe, "0", "" + this.seed * 256, "" + (1 + (rounds >> 3))]);
-      built = await build("--profile", profile);
+      built = await build("--profile", profile, "--keep-recorded-patterns");
     }
     if (built.code) return [{ at: -1, sort: "build", detail: built.errors.slice(-900) }];
     if (this.mode === "usual")

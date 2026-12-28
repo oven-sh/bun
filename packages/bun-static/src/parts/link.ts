@@ -69,6 +69,7 @@ const MAX_WORD = 80;
 const MAX_HOT_PATTERN = 4096;
 /** Of the patterns that are only guessed, and of all their texts. Even a short one takes kilobytes of code. */
 const [MAX_GUESSES, MAX_GUESSED_LENGTH] = [256, 2 ** 16];
+const textOfPattern = (name: string) => name.slice(name.indexOf("/") + 1);
 /** Of the batches that one process assembles. */
 const MAX_COST = 2 ** 15;
 /** Columns overlap, and are so many entries apart. As bytes, that has to be a multiple of COLUMN_ABSENT + 1. */
@@ -230,8 +231,12 @@ export class Linker {
     }
     for (const name of FIXED_LINKS) this.#need(name.replaceAll("$$", HIDDEN), 0);
     for (const id of front.starts) this.#need(`f${id}`, 0);
-    this.#expected = this.#profile ? (this.#profile.patterns ?? []) : this.#guessedPatterns();
-    await this.#take(first, this.#expected);
+    // The text of any other pattern may have come from the input of a run.
+    const { sure = [], unsure } = Object.groupBy(this.#profile?.patterns ?? [], name =>
+      front.options.keepsPatterns || front.guessedPatterns.has(name) ? "sure" : "unsure",
+    );
+    this.#expected = this.#profile ? sure : this.#guessedPatterns();
+    await this.#take(first, this.#expected, unsure);
     this.#withdraw(await front.withdrawals);
     await this.#awaitPrelude();
     this.#image = new ShapedImage(this.prelude.image);
@@ -259,7 +264,7 @@ export class Linker {
     if (entries) {
       const { unsteady } = this.#profile!;
       const whereabouts = unsteady?.length ? whereaboutsOf(unsteady, this.#declarations(), front.source) : undefined;
-      saveProfile(path, { ...this.#profile!, whereabouts }, await entries);
+      saveProfile(path, { ...this.#profile!, patterns: this.#expected, whereabouts }, await entries);
     }
     return true;
   }
@@ -278,6 +283,10 @@ export class Linker {
       }
     return all;
   }
+  /** How many patterns of the profile are left to run time. */
+  get omittedPatterns() {
+    return this.#profile?.patterns ? this.#profile.patterns.length - this.#expected.length : 0;
+  }
   #guessedPatterns() {
     const { record, without } = this.front.options;
     // A recording only notes the patterns that it does not have.
@@ -286,8 +295,8 @@ export class Linker {
     const names = [...this.front.guessedPatterns].sort((a, b) => a.length - b.length);
     return names.slice(0, MAX_GUESSES).filter(name => (length += name.length) <= MAX_GUESSED_LENGTH);
   }
-  /** "recorded" are the patterns that are made at run time. */
-  async #take(round: AsyncGenerator<CompiledPart>, recorded: string[] = []) {
+  /** "recorded" are the patterns that are made at run time. It gets those of "unsure" whose whole text the program has. */
+  async #take(round: AsyncGenerator<CompiledPart>, recorded: string[] = [], unsure: string[] = []) {
     const [{ front }, first] = [this, this.#addresses.length];
     const compiling: Promise<void>[] = [];
     const compile = (names: string[]) => {
@@ -308,6 +317,12 @@ export class Linker {
         this.descriptions.set(d.id, d);
       }
     }
+    const literals = new Set(unsure.length ? this.#names.filter(name => name[0] === "r").map(textOfPattern) : []);
+    const own = unsure.filter(
+      name => literals.has(textOfPattern(name)) || this.#numbers.has("s" + textOfPattern(name)),
+    );
+    compile(own);
+    for (const name of own) recorded.push(name);
     await Promise.all(compiling);
     // Those come behind the literals, which get matchers first.
     const last =
@@ -378,7 +393,7 @@ export class Linker {
     const keys = this.#keys();
     this.prelude = await front.dataOfPrelude(this.#named("p"), keys.has, keys.all, recording?.laneSize);
     // It is found by its source as the program spells that.
-    for (const name of this.#expected) this.#patterns.get(name)!.source = name.slice(name.indexOf("/") + 1);
+    for (const name of this.#expected) this.#patterns.get(name)!.source = textOfPattern(name);
     progress(`has the prelude and ${this.#patterns.size} patterns`);
   }
 

@@ -663,6 +663,15 @@ function newPattern(source, flags) {
   if (pattern.error) checkPattern(source, flags);
   return pattern;
 }
+/** One that has dropped out of the recent ones may still be in use. */
+function sharedPattern(source, flags) {
+  const pattern = newPattern(source, flags);
+  if (!$c_re_shares()) return pattern;
+  const list = [];
+  ($push(list, pattern), $c_re_share(list, pattern.source, pattern.flags));
+  for (const other of list) if (other.source === pattern.source && other.flags === pattern.flags) return other;
+  return pattern;
+}
 const recentPatterns = new Map();
 function recentPattern(source, flags) {
   "use shared";
@@ -671,7 +680,7 @@ function recentPattern(source, flags) {
   for (const entry of known) if (entry.flags === flags) return entry.pattern;
   if (recentPatterns.size === 256) recentPatterns.clear();
   source = $c_str_excerpt(source, 0, source.length);
-  const pattern = newPattern(source, flags);
+  const pattern = sharedPattern(source, flags);
   $push(known, { flags, pattern });
   recentPatterns.set(source, known);
   return pattern;

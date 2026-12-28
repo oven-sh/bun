@@ -121,6 +121,7 @@ struct DanglingSearch {
     for (R at : std::span(cards_of_build.items, cards_of_build.length)) guess(R_P(at), R_P(at) + CARD);
     guess_variables(), root = &state, add(state.waiter & -4);
     for (auto& recent : recent_texts) root = &recent, add(recent.string);
+    for (auto& entry : live_patterns.all) root = &entry, add(entry.pattern);
     if (root = the_bridge; root) {
       for (auto& entry : BRIDGE.long_strings) add(P_V(entry.string));
       for (P p : BRIDGE.shared.values()) add(P_V(p));

@@ -549,6 +549,7 @@ public:
       for (Memo& memo : std::span(memos + access * MEMOS, program.realm ? memo_masks[access] / 16 + 1 : 0))
         if (work++; memo.shape) check(memo.proto, "a memo has a free prototype"), check(memo.shape, "a memo has a free shape");
     for (auto recent : std::span(recent_texts, has_recent_texts * std::size(recent_texts))) check(recent.string, "a recent text is free");
+    for (auto entry : live_patterns.all) check(entry.pattern, "a pattern that may be shared is free");
     for (u32 s : small_integers) check(s, "the text of an integer is free");
     for (Mold mold : all_molds()) for (u32 p : { mold.target, mold.root, mold.proto }) check(p, "a mold has a free cell");
     for (Struct s : std::span(structs, struct_count)) for (u32 p : { s.root, s.proto, s.constructor, s.filled }) check(p, "a struct has a free cell");

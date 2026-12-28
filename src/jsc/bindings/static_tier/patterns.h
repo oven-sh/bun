@@ -337,3 +337,23 @@ static P re_problem(P source, P flags) {
   if (!JSC::Yarr::parseFlags(view_of(flags))) return str_ascii("Invalid flags supplied to RegExp constructor.");
   return str_of(JSC::Yarr::errorMessage(JSC::Yarr::checkSyntax(view_of(source), view_of(flags))));
 }
+
+// The program may keep more different patterns than "recentPattern" of the prelude does, and would then get each of them over and over.
+// These are no roots. The collector takes out those that die or may move, and leaves their hashes. See "re_share" in weak.h.
+NO_ROOT struct LivePatterns {
+  struct Entry { R pattern; u32 hash; };
+  std::span<Entry> all;
+  // Of the entries with a pattern, and of those with a hash.
+  u32 count, taken;
+
+  Entry& find(u32 hash) {
+    for (u32 n = mix(hash);; n++) if (Entry& entry = all[n & (all.size() - 1)]; !entry.hash || entry.hash == hash) return entry;
+  }
+  void make_room(void) {
+    if (2 * taken < all.size()) return;
+    u64 size = std::bit_ceil(3ul * count + 256);
+    auto old = std::exchange(all, { (Entry*)fastZeroedMalloc(size * sizeof(Entry)), size });
+    for (Entry entry : old) if (entry.pattern) find(entry.hash) = entry;
+    fastFree(old.data()), taken = count;
+  }
+} live_patterns;

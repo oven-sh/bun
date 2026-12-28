@@ -23,6 +23,19 @@ struct Elements {
   void set(u64 n, V o) { size == 4 ? (void)(UNTYPED(R, at(n)) = o) : (void)(UNTYPED(V, at(n)) = o); }
   void each(u64 n, auto visit) { for (auto step : steps) visit(follow(at(n), step)); }
 };
+// Takes a list with a new pattern, and puts in its place one that is still alive and has the same hash, if there is any.
+static void re_share(P list, P source, P flags) {
+  if (!is_indexed(list)) return;
+  Elements elements(list);
+  u32 hash = (31 * str_hash(source) + str_hash(flags)) << 1 | 1;
+  V pattern = elements.first(0);
+  // Only the collector may free it.
+  if (elements.steps.size() != 1 || elements.size > 8 || !V_is_ref(pattern) || pattern < first_own()) return;
+  auto& entry = (live_patterns.make_room(), live_patterns.find(hash));
+  if (!entry.pattern) live_patterns.count++, live_patterns.taken += !entry.hash, entry = { pattern, hash };
+  else if (SHORT_TAG(R_P(entry.pattern)) == SHORT_TAG(pattern)) elements.set(0, entry.pattern), note_store(DATA(list));
+}
+static B re_shares(void) { return saves_room; }
 static B weak_is_dead(P key) { return (V)key == DEAD_KEY; }
 // Or -1.
 static i64 weak_next_dead(P list, u64 from) {

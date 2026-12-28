@@ -310,7 +310,7 @@ function recentPattern(source, flags) {
     if (recentPatterns.size === 256) (recentPatterns.clear(), (otherFlags = 0));
     source = first ? textOnly(first.source) : $c_str_excerpt(source, 0, source.length);
     const next = first && recentPatterns.size && otherFlags < MAX_OTHER_FLAGS ? first : undefined;
-    (entry = $any({ flags, source, next })).$$pattern = newPattern(source, flags);
+    (entry = $any({ flags, source, next })).$$pattern = sharedPattern(source, flags);
     if (next) otherFlags++;
     recentPatterns.set(source, entry);
   }

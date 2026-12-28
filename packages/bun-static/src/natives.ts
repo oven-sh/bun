@@ -138,6 +138,8 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   re_is_valid: native("ss", T.make(T.BOOL)),
   re_search: native("psii", IN_TEXT),
   re_adopt: native("p", VOID),
+  re_share: native("pss", VOID),
+  re_shares: native("", T.make(T.BOOL)),
   array_append: native("ppii", T.make(T.BOOL)),
   array_find_integer: native("pi", T.int(-2, T.MAX_LENGTH)),
   wasm_run: native("itt", VOID),

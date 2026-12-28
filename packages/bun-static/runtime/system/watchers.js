@@ -22,7 +22,8 @@ let notifier = -1;
 /** For each watch of the kernel: its watchers, with the name that each has for it. */
 const owners = new Map();
 function openNotifier() {
-  if (notifier >= 0 || (notifier = $sys.notifierOpen()) < 0) return notifier;
+  if (notifier >= 0) return notifier;
+  if ((notifier = $sys.notifierOpen()) < 0) return $prelude.mayOpenAgain(notifier, true) ? openNotifier() : notifier;
   const { Watch, READABLE } = require("./loop");
   const watch = new Watch(notifier, readEvents).inBackground();
   const error = ((watch.context = undefined), watch.want(READABLE));
@@ -66,6 +67,7 @@ class Watcher {
   /** Returns an errno. */
   start(path, isRecursive) {
     const [real, status] = [$sys.fileCall("realpathNative", path, "latin1"), $sys.fileCall("stat", path, "", true)];
+    if ($prelude.mayOpenAgain(real.at(-1), true)) return this.start(path, isRecursive);
     [this.root, this.isFile, this.isRecursive] = [real[0], status[2] >> 12 !== 4, isRecursive];
     const errno = real.at(-1) || status.at(-1) || Math.min(openNotifier(), 0) || this.#add("");
     if (!errno && isRecursive && !this.isFile) this.#addTree("", false);
@@ -84,7 +86,9 @@ class Watcher {
     const add = place => {
       const [path, errno] = [bytesOf(below(this.root, place)), place && this.#add(place)];
       if (errno && errno !== ENOENT && errno !== ENOTDIR) failure ??= watchError(errno, `${path}`);
-      const entries = $sys.fileCall("readdir", path, "latin1", false, true);
+      let entries;
+      do entries = $sys.fileCall("readdir", path, "latin1", false, true);
+      while ($prelude.mayOpenAgain(entries.at(-1), true));
       for (let n = entries.pop() ? Infinity : 0; n < entries.length; n += 3) {
         if (isNew) this.#emit("rename", below(place, entries[n]));
         if (entries[n + 1] === 2) add(below(place, entries[n]));

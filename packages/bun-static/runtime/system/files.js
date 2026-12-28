@@ -359,7 +359,7 @@ function request(name, call, callback) {
 const closeUnclaimed = fd => $sys.closeDescriptor(fd);
 const EMFILE = -24;
 /** Of many calls that fail together, the first makes room for others. */
-const hasHadRelief = before => before !== $prelude.hooks.reliefs || !!$prelude.hooks.relieve?.();
+const hasHadRelief = before => before !== $prelude.hooks.reliefs || $prelude.mayOpenAgain(EMFILE, true);
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;

@@ -67,6 +67,7 @@ function lookUp(host, callback) {
     typeof found !== "number" || found === EAI_AGAIN
       ? finish(found)
       : inThread(finish, $sys.lookUpHost, host, family, 0);
+  $prelude.hooks.makeRoomFor?.("lookUp");
   inThread(again, $sys.lookUpHost, host, family, isDisabled("ADDRCONFIG") ? 0 : AI_ADDRCONFIG);
   peekAtLatestJob(found => typeof found === "number" || finish(found));
 }

@@ -597,7 +597,9 @@ $provide("Bun.listen", function listen(options) {
   const config = configOf(options, true);
   if (!config) return $leaveToEngine("Bun.listen", options);
   const { unix, hostname: address = unix, port } = config;
-  const fd = $sys.socketListen(address, port ?? -1, config.flags);
+  let fd;
+  do fd = $sys.socketListen(address, port ?? -1, config.flags);
+  while ($prelude.mayOpenAgain(fd, true));
   if (typeof fd !== "number") throw nameFailure(fd[0], address);
   if (fd < 0)
     throw Object.assign(failure(`Failed to listen at ${address}`, fd, "listen", unix), { address }, !unix && { port });

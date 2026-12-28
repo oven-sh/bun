@@ -559,9 +559,9 @@ function newSearch() {
   };
 }
 const [nearLimit, atLimit] = [newSearch(), newSearch()];
-const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true) || cutOrphans(1 / 4) > 0);
+const relieve = () => atLimit(Infinity, true) || cutOrphans(1 / 4) > 0;
 $prelude.hooks.reliefs = 0;
-$prelude.hooks.closeAbandoned = () => closeAbandoned?.() || relieve();
+$prelude.hooks.closeAbandoned = isRareCall => closeAbandoned?.(isRareCall) || relieve();
 
 /** As in Bun, a request has a turn until its response, and then its link has one from a read of the body until the reader lets go. */
 let waiting = 0;

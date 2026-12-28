@@ -411,11 +411,67 @@ NEVER_INLINE static void wakeEngineWithin(us_loop_t* loop, uint64_t milliseconds
         us_wakeup_loop(loop);
     }
 }
+// An estimate, from a few hundred descriptors at most. It takes about ten system calls while few are open.
+struct DescriptorUse {
+    int limit = 0, free = 0, open = 0;
+    // Those that are no sockets, if many are open.
+    int files = 0;
+    int calls = 0;
+    explicit DescriptorUse(bool countsFiles)
+    {
+        // Any process with the engine has about so many.
+        constexpr int usual = 16;
+        rlimit limits;
+        limit = getrlimit(RLIMIT_NOFILE, &limits) ? 0 : std::min<rlim_t>(limits.rlim_cur, INT_MAX / 2);
+        // It is odd, since sockets and files often take turns.
+        int stride = limit >> 8 | 1;
+        Vector<int, 512> found;
+        for (int64_t fd = usual, step, leap = stride; fd < limit; fd += step, calls++) {
+            if (fcntl(fd, F_GETFD) < 0)
+                step = std::min(leap, limit - fd), free += step, leap *= 2;
+            else
+                step = leap = stride, open += step, found.append(fd);
+        }
+        if (!countsFiles || open < limit / 32)
+            return;
+        for (int fd : found) {
+            int type;
+            socklen_t size = sizeof type;
+            if (calls++, getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK)
+                files += stride;
+        }
+    }
+};
+// About how many have static owners. Those of children are sockets.
+static int ownedDescriptors;
+static List descriptorUse(bool countsFiles, int owned)
+{
+    ownedDescriptors = owned;
+    DescriptorUse use(countsFiles);
+    return { use.limit, use.free, use.files };
+}
+static double sizeOfEngine() { return Memory::runtime->sizeOfEngine(); }
+// The engine cannot collect the owner of a file while a dead object of the program has that. See runtime/system/descriptors.js.
+static uint64_t nextLookAtDescriptors;
+NEVER_INLINE static void lookAtDescriptors(us_loop_t* loop)
+{
+    uint64_t start = coarseTime();
+    DescriptorUse use(true);
+    int held = std::max(use.files, ownedDescriptors);
+    bool areMany = held >= 8 && (held >= use.limit / 32 || use.free < 16);
+    // In a sandbox, system calls may be slow.
+    uint64_t end = coarseTime();
+    nextLookAtDescriptors = end + 100 * std::min<uint64_t>(end - start, 10) + (areMany ? 30 + use.calls / 16 : 100 + use.calls / 2);
+    if (areMany)
+        Memory::runtime->tellOfDescriptors(), us_wakeup_loop(loop);
+}
 // See lull.h.
 static void watchLull(us_loop_t* loop)
 {
     if (double wait = Memory::runtime->collectInLull(); wait < 1 << 30) [[unlikely]]
         wait ? wakeEngineWithin(loop, wait) : us_wakeup_loop(loop);
+    if (coarseTime() >= nextLookAtDescriptors) [[unlikely]]
+        lookAtDescriptors(loop);
 }
 // Of node:http2. It may copy what the program has written to all streams in one turn, while no static code runs that could free that.
 extern "C" void Bun__StaticTier__beforeWrite()
@@ -1829,7 +1885,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

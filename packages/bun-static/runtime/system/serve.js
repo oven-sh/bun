@@ -209,6 +209,7 @@ class Listener {
   listen() {
     const { unix, hostname, port, reusePort, ipv6Only } = this.place;
     const fd = $sys.serverListen(this.id, unix, hostname, port, reusePort, ipv6Only);
+    if ($prelude.mayOpenAgain(fd, true)) return this.listen();
     if (fd < 0) throw listenError(fd, this.place);
     if (!(fd >= 0)) return false;
     this.#register(true, this.#routes);

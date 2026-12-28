@@ -4,6 +4,8 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, statfsSync, symlinkSync } from "node:fs";
 import { release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { Readable } from "node:stream";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -234,6 +236,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
           connect: async () => (await Bun.connect({ hostname, port, socket: { data() {} } })).unref(),
           net: () => new Promise((resolve, reject) => void net.connect(port, hostname, resolve).on("error", reject).unref()),
         };
+        globalThis.objects = Array.from({ length: +process.env.OBJECTS }, (_, n) => ({ n, next: [n] }));
         const inUse = await begin("large");
         await Bun.write("/dev/null", large);
         for (const name in calls) {
@@ -256,8 +259,59 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       "append 3000000\novertaken 5\nwrite 2\ncopy 3\nwriter 0\nglob small\nspawn 7\n" +
       "fetch 204\nconnect undefined\nnet undefined\n3000000\n";
     const cmd = ["/bin/sh", "-c", 'ulimit -n 160; exec "$0"', output];
-    for (const variables of [{}, { CODE: "x => typeof x" }])
+    for (const variables of [{}, { CODE: "x => typeof x" }, { CODE: "Object", OBJECTS: "2e5" }])
       expect(await run(cmd, variables)).toMatchObject({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isASAN)(
+    "owners that stay do not make each search for descriptors a full collection",
+    async () => {
+      using directory = tempDir("bun-static-storage", {});
+      const output = join(String(directory), "main");
+      await build(join(import.meta.dir, "scarcity/held-descriptors.mjs"), output);
+      const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$0"', output];
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), env: bunEnv });
+      expect(parseInt(await proc.stdout.text())).toBeLessThan(40);
+      expect(await proc.exited).toBe(0);
+    },
+    600_000,
+  );
+
+  test("any kind of owner that was dropped gives up its descriptor for any kind of call", async () => {
+    const source = join(import.meta.dir, "scarcity/descriptors.mjs");
+    using directory = tempDir("bun-static-storage", {});
+    const output = join(String(directory), "main");
+    await build(source, output);
+    const env = {
+      ...bunEnv,
+      WRITER: "Bun.file('out').writer()",
+      OPENER:
+        "(length, fs = process.getBuiltinModule('fs')) => { for (const fd of Array.from({ length }, () => fs.openSync('large'))) fs.closeSync(fd) }",
+    };
+    const calls = "open serve listen net udp watch database tree cp lookup accept".split(" ");
+    const cases = ["stream", "device", "writer", "database", "child"].flatMap(kind => [
+      [kind, ...calls],
+      [kind, "start", "accept"],
+      [kind, "busy"],
+      [kind, "idle"],
+    ]);
+    cases.push(
+      ["engine", "open"],
+      ["engine", "accept"],
+      ["engine", "idle"],
+      ["stream", "start", "open", "grow", "open"],
+    );
+    cases.push(["stream", "grow", "insist"]);
+    for (const [kind, ...uses] of cases) {
+      using cwd = tempDir("bun-static-storage", {});
+      const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$@"', "", ...(isASAN ? ["setarch", "-R"] : []), output];
+      await using proc = Bun.spawn({ cmd: [...cmd, kind, ...uses], cwd: String(cwd), env, timeout: 60_000 });
+      const lines: string[] = [];
+      for await (const line of createInterface(Readable.from(proc.stdout)))
+        if (line.startsWith("http:")) fetch(line, { keepalive: false }).catch(() => {});
+        else lines.push(line);
+      expect([kind, lines, await proc.exited]).toEqual([kind, [...uses, "true"], 0]);
+    }
   });
 
   test("a form's file without a name has none in the engine", async () => {

@@ -1,7 +1,7 @@
 // Bun.spawn and Bun.spawnSync, which node:child_process is built on. Channels, new terminals, and files and streams as input are the engine's.
 
 const { Watch, READABLE } = require("./loop");
-const { SOCKET, Source, bytesOf, guardOf } = require("./pipes");
+const { SOCKET, Source, bytesOf, guardOf, unguard } = require("./pipes");
 const { abandon, sinkToChild } = require("./sinks");
 
 const SIGNALS = Object.setPrototypeOf($data.signalNumbers, null);
@@ -320,7 +320,7 @@ class Subprocess {
     return this.#standard(0);
   }
   get stdio() {
-    for (const guard of this.#guards) guard.release = undefined;
+    for (const guard of this.#guards) unguard(guard);
     return this.#slots.map((slot, n) => (n < 3 ? null : slot >= 0 ? slot : (this.#ends[n] ?? null)));
   }
   get stdout() {

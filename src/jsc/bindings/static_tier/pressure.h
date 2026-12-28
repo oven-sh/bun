@@ -302,4 +302,5 @@ static f64 sys_lull(void) {
   wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
   return until_end_of_refills(until_end_of_spell(wait));
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads, have_chunks_piled_up, release_chunks };
+RARE void tell_of_descriptors(void);
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, tell_of_descriptors, []() -> size_t { return is_connected() ? BRIDGE.realm->vm().heap.objectSpace().capacity() : 0; }, make_room_for_threads, have_chunks_piled_up, release_chunks };

@@ -1,7 +1,7 @@
 // Much work that becomes ready in one turn of the loop.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir, tls } from "../../../test/harness";
@@ -171,6 +171,25 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
+    test.each([1, 300_000])("a slow server gets the end of a relayed download behind %d unread bytes", async unread => {
+      const received = Promise.withResolvers<number>();
+      let download: ServerResponse;
+      await using server = createServer(async (request, response) => {
+        if (request.url === "/go") return void (download.end(Buffer.alloc(2 ** 21 - 1)), response.end());
+        if (request.method === "GET") return void (download = response).write("a");
+        response.write(Buffer.alloc(unread));
+        let size = 0;
+        try {
+          for await (const bytes of request)
+            ((size += bytes.length), response.write("a"), await Bun.sleep(bytes.length >> 15));
+        } catch {}
+        (response.end(), received.resolve(size));
+      });
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      using _ = { [Symbol.dispose]: () => server.closeAllConnections() };
+      const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
+      expect([await run(["./duplex", url, "tail", tier]), await received.promise]).toEqual([0, 2 ** 21]);
+    });
     test("a new request does not pass those that wait", async () => {
       expect(await run(["./surges", "fair", tier])).toBe(300);
     }, 60_000);

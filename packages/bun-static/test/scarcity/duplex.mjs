@@ -107,6 +107,11 @@ const kinds = {
     const body = new ReadableStream({ pull: c => c.enqueue(new Uint8Array(2 ** 16)) });
     (await fetch(url + "slow", { method: "POST", body }), console.log(0));
   },
+  async tail() {
+    await fetch(url, { method: "POST", body: (await fetch(url)).body });
+    await fetch(url + "go");
+    console.log(0);
+  },
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
   async copies() {

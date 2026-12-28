@@ -448,6 +448,8 @@ $prelude.hooks.requests = {
 
 /** An upload behind an unread response keeps the process alive for so long after its latest progress. */
 const STALL_TIME = 500;
+/** Bun takes about that much longer from an early response to its exit, and its server reads on meanwhile. */
+const EXIT_TIME = 2;
 /** Behind an untouched one, it does for so many ticks without progress. Bun does not wait at all. */
 const MAX_STILL_TICKS = 5;
 let stillTimer;
@@ -722,6 +724,7 @@ class Exchange {
   load;
   upload;
   stallTimer;
+  lingerTimer;
   /** When the response has begun, or the upload behind it has last made progress, and what the socket had of that. */
   movedAt;
   unsent = 0;
@@ -976,7 +979,16 @@ class Exchange {
     };
     this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error));
     this.upload.onFull = () => this.isUntouched && this.hold(true);
+    this.upload.beforeEnd = size => this.source && !this.source.lock && this.linger(size);
     this.upload.begin(isBlocked);
+  }
+  /** Once the process has ended, the kernel answers more of the response with a reset, and the server loses what it has not read. */
+  linger(size) {
+    if (!(size > 2 ** 16) || !this.link) return;
+    // Bun passes a download on in larger chunks, so its server may be far ahead. The end of the response ends the wait.
+    const isRelayed = this.load?.isRelayed;
+    if (isRelayed || this.link.socket.hasOutput)
+      this.lingerTimer = inBackground(nothing, isRelayed ? STALL_TIME : EXIT_TIME).ref();
   }
   drain() {
     (this.watchTime(), this.stallTimer?.refresh());
@@ -1229,6 +1241,7 @@ class Exchange {
     const codings = encoding ? tokensIn(encoding).filter(name => name !== "identity") : NO_TOKENS;
     this.coding = codings.length === 1 && CODINGS[codings[0]];
     if (this.room && this.isSent) leaveRoom(this.room);
+    if (this.stage !== DONE && !this.upload && !this.streams) this.linger(this.content?.length ?? this.load?.size);
     this.content = this.room = undefined;
     if (!this.upload) this.load?.close();
     if (!this.isSent) this.unsent = this.link.socket.unsent;
@@ -1561,6 +1574,7 @@ class Exchange {
     const { link, upload } = this;
     this.link = this.upload = undefined;
     this.stopStallTimer();
+    this.lingerTimer &&= clearTimeout(this.lingerTimer);
     // A proxy that has stopped reading notices the end at once, but a reset only when it writes.
     const isTunnel = this.proxy && this.plan.url.protocol === "https:";
     if (this.failure && this.plan.signal?.aborted && this.hasBody && this.isSent && !isTunnel) link?.socket.end();

@@ -279,6 +279,12 @@ class Connection {
   get unsent() {
     return this.#lost + this.channel.unsent;
   }
+  /** Whether the peer has yet to acknowledge something. */
+  get hasOutput() {
+    let { channel } = this;
+    while (channel.below) channel = channel.below;
+    return this.channel.unsent > 0 || $sys.socketHasOutput(channel.fd ?? -1);
+  }
   /** As write, for the whole of a message, which a thread may send. */
   post(bytes) {
     const plain = this.channel.below ?? this.channel;

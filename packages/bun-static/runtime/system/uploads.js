@@ -167,6 +167,7 @@ class Sink {
   #unblock;
   isFull = false;
   onFull;
+  beforeEnd;
   wroteAt = 0;
   #writes = 0;
   #load;
@@ -259,6 +260,7 @@ class Sink {
     const { size, framing } = this.#load;
     if (!framing) return (this.#socket.end(), this.#onEnd(!this.blocked));
     if (this.#written < size) return this.#mismatch();
+    this.beforeEnd(this.#written);
     this.#onEnd(size === undefined ? this.#socket.write(joinBytes(["0\r\n\r\n"])) : !this.blocked);
   }
   fail(error) {

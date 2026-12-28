@@ -46,6 +46,22 @@ describe.concurrent.skipIf(!hasTier).each([
   );
 });
 
+test.concurrent.skipIf(!hasTier).each([
+  ["the search for dead objects of the image misses no reference", "parts", "layouts"],
+  ["the search for dead objects of the image misses no reference", "closed,parts", "layouts"],
+  ["a collection in malloc frees no text of the engine", "parts", "dropped"],
+])(
+  "the inspector finds that %s, --without %s",
+  async (_, without, name) => {
+    using directory = tempDir("bun-static-holders", {});
+    const exe = `${directory}/main`;
+    await build({ BUN_STATIC_INSPECT: "1" }, name, exe, "--without", without);
+    const expected = await run({}, bunExe(), sourceOf(name));
+    for (const seed of ["1", "2", "3"]) expect(await run({ BUN_STATIC_INSPECT: seed }, exe)).toBe(expected);
+  },
+  300_000,
+);
+
 test.concurrent.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
   "a long text that only the engine has kept is not copied for each read, --without %s",
   async without => {

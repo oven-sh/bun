@@ -359,6 +359,7 @@ A program that was built without the variable ignores it. When it runs, the valu
 - Each store to a survivor has set a card, and no card is forgotten too soon. It has a copy of all memory from the last collection, and gaps keep cells out of each other's cards.
 - All objects are well formed, garbage too, and storage has one owner. No long text has been taken for storage while it was written. It reads them without the marker, before and after a collection.
 - What a root points at stays, also storage that spells a header, and no cache has a free cell. An object that is said to have one owner has no more.
+- The search for dead objects of the image finds each reference of each object, and trusts no layout of an unfinished one. A collection in malloc frees no text of the engine.
 - A collection or a move changes nothing that the program can see. Idle slots are left out: `gc/waits.ts` has a model of what they must keep.
 - No cell in use is handed out, and no free or unfilled one is read or written. Those are filled with an address that nothing maps, which is `0x68efdbe0` in a crash. A clean page is zeroed, also if some are locked.
 

@@ -706,9 +706,62 @@ public:
     }
   } picture { *this };
 
+  // The search for dead objects of the image
+
+  // mortal.h clears what it has not reached, so it has to find all that "walk" does. Here each word of the image is a piece, and none is a constant.
+  std::span<ImagePiece> words_of_image;
+  struct Search : ImageSearch {
+    Inspector& in;
+    Search(Inspector& in) : in(in) {
+      if (u32 count = program.data_size / 4; in.words_of_image.empty())
+        for (u32 at = IMAGE; auto& word : in.words_of_image = { (ImagePiece*)map_room(count * sizeof(ImagePiece)), count }) word = { at, ImagePiece::STORAGE, 4 }, at += 4;
+      pieces = in.words_of_image, is_suspect = (B*)Scratch::blank(pieces.size()), memset(unreached, -1, pieces.size() / 8 + 1);
+    }
+    u64 found(void) { return pending.size() + (top - (R*)mark_stack); }
+    void value(P at, V v) {
+      u64 before = found();
+      mark(v), in.need(found() == before, "the search for dead objects of the image misses a reference", v, P_R(at));
+    }
+    B storage(P at, u64, u64 room, B, B = false) { return UNTYPED(u32, at) >= low || (value(at, room ? UNTYPED(u32, at) : 0), false); }
+    B shape(Body* b) { return value((P)&b->shape, b->shape), true; }
+    void string(P s) { if (is_rope(s)) value(s, ROPE(s)->left), value(s, ROPE(s)->right); }
+    void tray(P at, Table* t) { EACH_ENTRY(e, keys_of(t)) value(at, e->key & 1 ? Key(0) : e->key); }
+    B list(P) { return true; }
+    void inside(P) {}
+    void block(P, u64) {}
+
+    // By itself, so that no other object makes up for it.
+    void check_object(u32 o) {
+      read(o);
+      for (R cell : std::span((R*)mark_stack, top)) if (!has_objects(*PAGE_OF(cell))) read(cell);
+      walk(in.holder = R_P(o), *this), in.holder = 0;
+      while (top > (R*)mark_stack) put_bit(seen, *--top, false);
+      while (pending.size()) flip(*pending.takeLast());
+    }
+    void check_unfinished(P frame) {
+      // Nothing is left of the image to search.
+      ImagePiece all { IMAGE, ImagePiece::BYTES, (u32)(program.objects - IMAGE) };
+      pieces = { &all, 1 }, scan_roots(frame);
+      for (R cell : std::span((R*)mark_stack, top)) in.need(!has_objects(*PAGE_OF(cell)) || !in.is_unfinished(cell), "an unfinished object is read by its layout", cell);
+      for (u64 before = found(); u32 o : in.pins)
+        if (o >= low && has_objects(*PAGE_OF(o)) && in.is_unfinished(o) && has_bit(seen, o))
+          scan(R_P(o), R_P(o) + size_of_cell(o)), in.need(found() == before, "an unfinished object is not searched", o);
+    }
+  };
+  u32 looks = 0;
+  [[gnu::noinline]] void check_search(void) {
+    Search search(*this);
+    each_page([&](u64 n, Page& page) {
+      if (has_objects(page)) each_bit(n, [&](u64 at) { return used[at]; }, [&](u32 o) { if (!is_unfinished(o)) search.check_object(o); });
+    });
+    search.check_unfinished((P)__builtin_frame_address(0));
+  }
+
   // Collections
 
   B looks_before, looks_after, compares;
+  static u32 count_long_texts(void) { return the_bridge ? std::ranges::count_if(BRIDGE.long_strings, [](auto& entry) { return !entry.text.isNull(); }) : 0; }
+  u32 long_texts;
   // Through the variables that the collector goes by.
   u32 choose(u32 asked) {
     if (std::exchange(is_provoked, false)) {
@@ -721,7 +774,7 @@ public:
     return reason = asked | (asked & FULLY && program.heap_size && first_own() <= 1u << 31 && chance(completes) ? COMPLETELY : 0);
   }
   [[gnu::noinline]] void before(P frame) {
-    phase = BEFORE, work = lost_keys = 0;
+    phase = BEFORE, work = lost_keys = 0, long_texts = count_long_texts();
     // Looks come in streaks, since the shadow is only of use to the next collection.
     looks_after = looking_credit > (always_looks ? -16 * looking_cost : has_shadow || reason & (MOVING | COMPLETELY) ? 0 : 4 * looking_cost), looks_before = has_shadow || looks_after;
     compares = looks_after && HAS_PARTS && !question && !(the_bridge && BRIDGE.joint) && chance(reason & MOVING ? 2 : 16);
@@ -739,7 +792,9 @@ public:
     // The caller of malloc may have their lock.
     if (!is_in_malloc) Natives::Loop::eachTextOfJobs([&](const void* text) { need((u64)text < first_own() || (u64)text >> 32 || cell_with((u64)text), "another thread has a free text", (u64)text); });
     if (the_bridge) each_loan([&](V v) { need(v < HEAP || !V_is_ref(v) || cell_with(v), "the runtime has a free cell", v); });
+    need(!is_in_malloc || count_long_texts() == long_texts, "a collection in malloc has freed a text of the engine");
     if (looks_after) check_objects(), check_caches();
+    if (looks_after && program.piece_count && !(looks++ % 4)) check_search(), Scratch::release();
     if (compares) picture.take();
     if ((has_shadow = looks_after)) {
       for (u32 at : written_cards) memcpy(shadow + at, R_P(at), CARD);

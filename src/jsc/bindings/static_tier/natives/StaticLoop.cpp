@@ -282,6 +282,12 @@ static void beforeInputOfPoll(us_poll_t* poll)
     callback ? void(callBack(event)) : Relief::collect();
 }
 static bool hasMuchMemory() { return Memory::level.hasMoreThan(4l << 30); }
+// Takes the bytes that the measurement misses.
+static bool isShortOfMemory(int64_t unlisted)
+{
+    auto level = Memory::measure(16 << 20);
+    return level.reserve && level.room() > -level.reserve && level.room() - unlisted < level.reserve * 3 / 2;
+}
 static void reviewTurn(bool hasEnded)
 {
     // The engine's calls get here too, in the middle of its turn.
@@ -1769,7 +1775,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

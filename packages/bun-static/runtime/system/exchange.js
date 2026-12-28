@@ -359,6 +359,32 @@ function cutOrphans(part) {
   for (const { orphan } of all.sort((a, b) => rank(b) - rank(a) || b.time - a.time).slice(0, count)) orphan.cut();
   return ($prelude.hooks.reliefs++, (hasCutOrphans = true), count);
 }
+/** The first leaves local ports for others. The kernel takes the second for each. */
+const [MAX_SENDERS, SIZE_OF_SOCKET] = [2 ** 14, 2 ** 12];
+const isShortOfMemory = () => $sys.isShortOfMemory(links.size * SIZE_OF_SOCKET);
+let [mostSenders, memoryTimer] = [0];
+const [PILE, MEMORY_TICK] = [2 ** 10, 100];
+/** So many also make way for whatever else grows. */
+function watchMemory() {
+  memoryTimer = undefined;
+  if (links.size < PILE) return;
+  if (isShortOfMemory()) {
+    if (usersWhere(user => user.mayBeOrphan).length < PILE) return;
+    ($prelude.releaseUnused(true), $sys.releaseMemory());
+    if (isShortOfMemory() && !cutOrphans(3 / 4)) return;
+  }
+  memoryTimer = inBackground(watchMemory, MEMORY_TICK);
+}
+/** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
+function limitSenders(count) {
+  if (count >= PILE) memoryTimer ??= inBackground(watchMemory, MEMORY_TICK);
+  if (count >= CROWD) untilCount = Math.min(untilCount, CROWD / 4 + (count >> 4) + (links.size - count));
+  if (count <= CROWD || (count < MAX_SENDERS && !isShortOfMemory())) mostSenders = count;
+  if (count <= mostSenders) return;
+  const cut = cutOrphans(1 / 2);
+  if (!cut) mostSenders = count + count / 16;
+  else if (cut > 2 * CROWD) mostSenders = count - cut / 2;
+}
 /** Of those that may be orphans, after the latest search. */
 let wantedBytes = 0;
 /** Frees what has arrived for orphans. */
@@ -466,7 +492,7 @@ function countNeglected(isRecount) {
   [untilCount, lastCount, survivors] = [CROWD + (links.size >> 4), count, Math.min(survivors, count)];
   cutRemains(remains - MAX_OLD_REMAINS, now - SHORT_GRACE);
   cutRemains(remains > MAX_REMAINS ? [...links].filter(hasRemains).length - MAX_REMAINS : 0);
-  if (senders) lighten(usersWhere(user => user.mayBeOrphan));
+  if (senders) (lighten(usersWhere(user => user.mayBeOrphan)), limitSenders(senders));
   if (2 * (count + remains + senders) < CROWD || keepReserve(senders) || !count) return;
   // No more connections may follow.
   if (!isRecount && count >= CROWD)

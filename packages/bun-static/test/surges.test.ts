@@ -129,6 +129,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       "few",
       "apart",
       "busy",
+      "limited",
+      "limited-later",
     ])(
       "a stream that is sent behind an early response: %s",
       async kind => {
@@ -141,7 +143,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
         await once(server.listen(0, "127.0.0.1"), "listening");
         using _ = { [Symbol.dispose]: () => server.closeAllConnections() };
         const url = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/";
-        expect(await run(["sh", "-c", ["ulimit -n 500 && exec ./duplex", url, kind, tier].join(" ")])).toBe(0);
+        const limit = kind.startsWith("limited") ? "1500 && export BUN_STATIC_MEMORY_MB=128" : "500";
+        expect(await run(["sh", "-c", ["ulimit -n", limit, "&& exec ./duplex", url, kind, tier].join(" ")])).toBe(0);
       },
       60_000,
     );

@@ -112,6 +112,30 @@ const kinds = {
     await fetch(url, { method: "POST", body: new ReadableStream({ pull }) });
     resolve();
   },
+  /** It has 128 MB. */
+  async limited() {
+    const before = process.memoryUsage.rss();
+    for (let n = 0; n < 450; n++) {
+      const source = {
+        rest: Buffer.alloc(2 ** 19, 1),
+        start: c => c.enqueue(new Uint8Array(1)),
+        cancel: () => source.rest.fill(0),
+      };
+      await fetch(url, { method: "POST", body: new ReadableStream(source) });
+      if (process.memoryUsage.rss() > before + 2 ** 27) throw new Error("their streams are kept");
+    }
+    console.log(0);
+    process.exit();
+  },
+  /** So has this, and it needs them after its last request. */
+  async "limited-later"() {
+    const [uploads, kept] = [[], []];
+    while (uploads.length < 1200) uploads.push(await send("", ignore));
+    if (uploads[0].reasons) throw new Error("they are cut early");
+    while (!uploads[0].reasons && kept.push(Buffer.alloc(2 ** 20, 1)) < 128) await Bun.sleep(20);
+    console.log(+!uploads[0].reasons);
+    process.exit();
+  },
   /** Other responses go first. */
   async mixed() {
     const uploads = [];

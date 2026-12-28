@@ -391,7 +391,7 @@ public:
   void value(P at, V v) {
     if (work += 2; !V_is_ref(v)) return;
     if (Page* page = is_in_pages((u64)at) ? PAGE_OF(start_of_cell(P_R(at))) : nullptr)
-      need(!has_no_references(*page) && (v < HEAP || (!page->has_only_numbers && may_refer(v, at))), "a search would miss a reference", v, P_R(at));
+      need(!has_no_references(*page) && (v < HEAP || !page->has_only_numbers) && may_refer(v, at), "a search would miss a reference", v, P_R(at));
     if (v < HEAP) {
       need(is_in_image(v) || is_framed(v) || v - WIDE_UNITS < CODE - WIDE_UNITS || v - STATE < sizeof(State) || v < IMAGE, "a value has never been stored, or comes from a free cell", v, P_R(at));
       return need(v < (u64)NEW_SYMBOLS || !has_bit(unused, v), "a symbol in use is free", v, P_R(at));

@@ -288,6 +288,15 @@ describe.concurrent.skipIf(!hasTier)("nothing is kept by", () => {
       if (n === 5) sum += new WeakRef({ n }).deref().n;`,
     count: 1e7,
   });
+  lasts("the first node of a queue, among numbers that look like its address", "closed open", 60, {
+    start: `let head = { n: 0, next: null }, tail = head;
+      const rows = [];`,
+    step: `if (!n) for (let at = 0x30000000; at < 0x30040000; at += 4) rows.push({ at, large: 2 ** 52 + at, mixed: [at, "" + n] });
+      tail = tail.next = { n, next: null };
+      sum += (head = head.next).n;`,
+    count: 1e7,
+    end: "JSON.stringify(rows).length",
+  });
 });
 
 describe.concurrent.skipIf(!hasTier)("the targets of weak references in a queue are kept by", () => {

@@ -787,6 +787,14 @@ struct Outline {
   B has_storage, is_typed : 1;
   // Of the elements. Even without steps, they may refer to the image.
   B are_numbers : 1, are_values : 1;
+  // Whether more steps follow, to what can only refer to the image. The first has their two counts.
+  B has_fixed_steps : 1;
+  std::span<const Step> traced_steps(B of_element) const { return { (Step*)R_P(steps) + of_element * fields, of_element ? element_steps : fields }; }
+  std::span<const Step> fixed_steps(B of_element) const {
+    if (!has_fixed_steps) return {};
+    const Step* counts = (Step*)R_P(steps) + fields + element_steps;
+    return { counts + 1 + of_element * counts->offset, of_element ? counts->shift : counts->offset };
+  }
 };
 #define OUTLINE_OF(p) ((const Outline*)R_P(program.outlines))[TAG(p)]
 

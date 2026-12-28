@@ -2471,25 +2471,30 @@ export class Emitter {
   #outline(c: Class): number[] {
     const { plan } = this;
     const { table, attributes } = plan.layout(c);
-    const ofFields = (c: Class, at: number) =>
-      plan.inlineFields(c).flatMap(f => steps(f.type, plan.fieldRep(f), at + f.offset));
-    const steps = (type: Type, rep: Rep, at: number): number[] =>
-      !plan.isTraced(type)
-        ? []
-        : STRUCTS.has(rep)
-          ? ofFields(plan.classOfRep(rep)!, at)
-          : [at | (rep === "V" ? 0 : 32 << 16)];
+    /** Those of the fields, and those of an element. */
+    const stepsTo = (isWanted: (type: Type) => boolean) => {
+      const ofFields = (c: Class, at: number) =>
+        plan.inlineFields(c).flatMap(f => steps(f.type, plan.fieldRep(f), at + f.offset));
+      const steps = (type: Type, rep: Rep, at: number): number[] =>
+        !isWanted(type)
+          ? []
+          : STRUCTS.has(rep)
+            ? ofFields(plan.classOfRep(rep)!, at)
+            : [at | (rep === "V" ? 0 : 32 << 16)];
+      return [ofFields(c, 0), c.kind === "array" ? steps(c.elements.type, plan.elementRep(c), 0) : []];
+    };
     const isNumeric = (type: Type, rep: Rep): boolean =>
       STRUCTS.has(rep)
         ? plan.inlineFields(plan.classOfRep(rep)!).every(f => isNumeric(f.type, plan.fieldRep(f)))
         : !T.hasRef(type);
     const areNumbers = c.kind === "array" && isNumeric(c.elements.type, plan.elementRep(c));
     const areValues = c.kind === "array" && plan.elementRep(c) === "V";
-    const flags = +(c.kind === "typed") | (+areNumbers << 1) | (+areValues << 2);
-    const fields = ofFields(c, 0);
-    const element = c.kind === "array" ? steps(c.elements.type, plan.elementRep(c), 0) : [];
+    const [fields, element] = stepsTo(type => plan.isTraced(type));
+    const fixed = stepsTo(T.hasRef).map((all, n) => [...new Set(all).difference(new Set(n ? element : fields))]);
+    const counts = fixed[0].length | (fixed[1].length << 16);
+    const flags = +(c.kind === "typed") | (+areNumbers << 1) | (+areValues << 2) | (+!!counts << 3);
     return [
-      this.image.array([...fields, ...element]),
+      this.image.array([...fields, ...element, ...(counts ? [counts, ...fixed.flat()] : [])]),
       fields.length | (element.length << 16),
       (c.indexed ? this.#elementSize(c) : 0) | (table << 16),
       attributes | (c.indexed || table || attributes ? 1 << 16 : 0) | (flags << 24),

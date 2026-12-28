@@ -2,7 +2,8 @@
 // The cards of the image are roots, even in an object that has died. The first node of a linked queue would keep all later ones.
 // So as the heap of a closed or open program grows, a search finds the dead objects of the image and clears them. In parts, a complete collection does that.
 //
-// The marker cannot tell, since a reference to the image needs neither a barrier nor a step in an outline. So here, any word may be one.
+// The marker cannot tell, since a reference to the image needs no barrier, and it does not follow those.
+// A single number that passes for the address of a dead node keeps the queue, and a large heap always has one. So the search only guesses where the marker does.
 
 // See "piece" in src/image.ts. They are in the order of their addresses. The rest of the image is always in use.
 struct ImagePiece {
@@ -52,11 +53,13 @@ struct ImageSearch {
     const ImagePiece* piece = &std::ranges::upper_bound(pieces, p, {}, &ImagePiece::at)[-1];
     flip(*piece), (piece->size > PAGE ? long_pending : pending).append(piece), suspects -= std::exchange(is_suspect[piece - pieces.data()], false);
   }
+  static B may_be_at(Address p, P at) { return !at || (!is_number(at) && !is_in_canary(at) && may_refer(p, at)); }
+  // A guess comes with its place.
   ALWAYS_INLINE void reach(Address p, P at = nullptr) {
-    if (u64 n = (p - IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && !is_number(at) && !is_in_canary(at) ? reach_piece(p) : void();
+    if (u64 n = (p - IMAGE) / 4; n < program.data_size / 4) return unreached[n / 8] >> n % 8 & 1 && may_be_at(p, at) ? reach_piece(p) : void();
     if (p - low >= size || page_state[p / PAGE] != USED) return;
     Address cell = start_of_cell(p);
-    if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && !is_number(at) && !is_in_canary(at)) put_bit(seen, cell, true), *top++ = cell;
+    if (has_bit(live_bits, cell) && !has_bit(seen, cell) && !has_no_references(*PAGE_OF(cell)) && may_be_at(p, at)) put_bit(seen, cell, true), *top++ = cell;
   }
   [[gnu::noinline]] UNSANITIZED void scan(const void* from, const void* to) {
     work += 64 + ((P)to - (P)from);
@@ -69,7 +72,39 @@ struct ImageSearch {
   // For "mark_bridge".
   B is_inside(V v) { return V_is_ref(v); }
   void guess(Address p) { reach(p); }
-  void mark(V v) { if (V_is_ref(v)) reach(v); }
+  [[gnu::noinline]] void mark(V v) { if (work += 8; V_is_ref(v)) reach(v); }
+
+  // Returns whether its owner is to read it. Any other is a piece or a root.
+  B is_own_storage(Address p) { return p >= low || (reach(p), false); }
+  UNSANITIZED void read_values(P at, u64 count) { for (; count--; at += 8) mark(UNTYPED(V, at)); }
+  UNSANITIZED void read_inferred(P o) {
+    const Outline& outline = OUTLINE_OF(o);
+    for (auto steps : { outline.traced_steps(false), outline.fixed_steps(false) }) for (auto step : steps) mark(follow(o, step));
+    if (outline.element_size && !outline.is_typed && is_own_storage(P_V(DATA(o))))
+      for (auto steps : { outline.traced_steps(true), outline.fixed_steps(true) })
+        for (auto step : steps) for (u64 n = 0; n < LEN(o); n++) mark(follow(DATA(o) + n * outline.element_size, step));
+    for (u32 offset : outline.tables)
+      if (Table* t = offset ? TABLE((TableRef*)(o + offset)) : 0; is_own_storage(P_V((P)t))) each_in_table(t, [&](Key key, V value) { mark(key & 1 ? 0 : +key), mark(value); });
+  }
+  UNSANITIZED void read_dynamic(P o) {
+    Body* b = body_of(o);
+    if (reach(b->shape), reach(b->proto); b->room && is_own_storage(b->slots)) read_values(R_P(b->slots), SHAPE(b)->count);
+    if (is_function(P_V(o))) read_values(o + 24, INFO(o)->captures);
+    else if (is_list(o) && is_own_storage(P_V(DATA(o)))) read_values(DATA(o), LEN(o));
+  }
+  // An object has to be finished. Storage only gets here if something other than its owner points at it.
+  UNSANITIZED void read(Address cell) {
+    P o = R_P(cell);
+    Page& page = *PAGE_OF(cell);
+    if (work += 64; page.size && page.bin == bin_of(VIEW_SIZE)) return EXTRA(o) & VIEW ? mark(OWNER(o)) : void();
+    u32 tag = has_objects(page) ? TAG(o) : 0;
+    if (tag >= OBJECT_TAG && is_typed(o) && (u64)BYTES_OF(o) < low) reach((u64)BYTES_OF(o));
+    if (tag == STRING_TAG) is_rope(o) ? (mark(ROPE(o)->left), mark(ROPE(o)->right)) : EXTRA(o) & VIEW ? mark(OWNER(o)) : void();
+    else if (tag == CELL_TAG) read_values(o + 8, LEN(o));
+    else if (tag >= OBJECT_TAG && !is_dynamic(o)) read_inferred(o);
+    else if (tag >= OBJECT_TAG && !is_bodiless(o) && !has_fields(o)) read_dynamic(o);
+    else scan(o, o + size_of_cell(cell));
+  }
 
   B find_suspects(B suspects_all) {
     for (u64 n = 0; n < pieces.size(); n++) suspects += is_suspect[n] = pieces[n].kind != ImagePiece::BYTES && (suspects_all || pieces[n].is_root()) && !pieces[n].is_cleared_object();
@@ -106,6 +141,10 @@ struct ImageSearch {
     SkippedWords skipped { frame };
     each_stale_word([&](P at) { if (skipped.covers(at)) skipped.add(at); });
     skipped.each_range_between([&](P start, P end) { scan(start, end); });
+    // The objects that the stack points at may be unfinished.
+    List<R> pinned;
+    top = std::remove_if((R*)mark_stack, top, [&](R cell) { return has_objects(*PAGE_OF(cell)) && (pinned.append(cell), true); });
+    for (R cell : pinned) scan(R_P(cell), R_P(cell) + size_of_cell(cell));
     scan_between_pieces(), scan(NEW_SYMBOLS, NEW_SYMBOLS + symbol_bytes);
     scan(KEPT(start, bss), KEPT(stop, bss)), scan(KEPT(start, data), KEPT(stop, data)), scan(state.pair, &state.region);
     scan_vector(arena_chunks), scan_vector(permanent_cells[0]), scan_vector(remains);
@@ -120,7 +159,7 @@ struct ImageSearch {
     R* next = top = (R*)mark_stack;
     u32 depth = 0;
     for (scan(R_P(piece.at), R_P(piece.at) + piece.size); next < top && depth < LONG; depth++)
-      for (R* end = top; next < end; next++) scan(R_P(*next), R_P(*next) + size_of_cell(*next));
+      for (R* end = top; next < end; next++) read(*next);
     // Another piece may lead there too.
     if (depth == LONG) for (R cell : std::span((R*)mark_stack, top)) put_bit(seen, cell, false);
     return depth == LONG;
@@ -137,7 +176,7 @@ struct ImageSearch {
       }
       R batch[32], *end = batch;
       while (end < std::end(batch) && top > (R*)mark_stack) __builtin_prefetch(R_P(*end++ = *--top));
-      for (R cell : std::span(batch, end)) scan(R_P(cell), R_P(cell) + size_of_cell(cell));
+      for (R cell : std::span(batch, end)) read(cell);
     }
     // See "keepUnread" in src/image.ts, which cannot look into every object.
     if (suspects && program.sees_deaths) {

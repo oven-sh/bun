@@ -400,7 +400,8 @@ OUTLINE B is_in_row(Address word, P at) {
     const Outline& o = ((const Outline*)R_P(program.outlines))[tag];
     if (o.element_size == sizeof(R)) return true;
     u64 offset = (u64)(at - cell) % o.element_size;
-    return std::ranges::any_of(std::span((Outline::Step*)R_P(o.steps) + o.fields, o.element_steps), [&](auto step) { return step.offset == offset && follow(at - offset, step) == word; });
+    auto has_it = [&](auto step) { return step.offset == offset && follow(at - offset, step) == word; };
+    return std::ranges::any_of(o.traced_steps(true), has_it) || (word < HEAP && std::ranges::any_of(o.fixed_steps(true), has_it));
   }
   Table* t = (Table*)cell;
   u64 offset = at - (P)t->entries;

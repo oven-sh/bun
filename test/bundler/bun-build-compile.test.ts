@@ -6,6 +6,7 @@ import {
   isArm64,
   isASAN,
   isDebug,
+  isGlibc,
   isLinux,
   isMacOS,
   isMusl,
@@ -2898,6 +2899,35 @@ if (isLinux) {
         const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
         expect(stdout.trim()).toBe("patchelf-regression-ok");
         expect(exitCode).toBe(0);
+      },
+      180_000,
+    );
+
+    // See src/relocated.lds.
+    test.skipIf(!patchelf || !isGlibc || isHardened || !existsSync(ldso) || hostLooksNix())(
+      "bun runs and compiles after patchelf has set its rpath",
+      async () => {
+        using dir = tempDir("build-compile-patchelf-rpath", { "app.js": "console.log('ok');" });
+        const [cwd, bun] = [String(dir), join(String(dir), "bun")];
+        async function run(...cmd: string[]) {
+          await using proc = Bun.spawn({ cmd, cwd, env: bunEnv, stderr: "inherit" });
+          const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+          expect({ cmd, exitCode }).toEqual({ cmd, exitCode: 0 });
+          return stdout;
+        }
+        function addressOfVersions() {
+          const elf = readFileSync(bun);
+          let header = Number(elf.readBigUInt64LE(40));
+          while (elf.readUInt32LE(header + 4) !== 0x6ffffffd /* SHT_GNU_verdef */) header += 64;
+          return elf.readBigUInt64LE(header + 16);
+        }
+        cpSync(bunExe(), bun);
+        const address = addressOfVersions();
+        await run(patchelf!, "--set-rpath", "/opt/lib", bun);
+        // Whether ld.so survives their move depends on the bytes that take their place.
+        expect(addressOfVersions()).toBe(address);
+        await run(bun, "build", "--compile", "app.js", "--outfile", "app");
+        expect(await run(join(cwd, "app"))).toBe("ok\n");
       },
       180_000,
     );

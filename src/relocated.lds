@@ -13,3 +13,8 @@ SECTIONS {
     HIDDEN(bun_relocated_end = .);
   }
 } INSERT BEFORE .bss;
+
+/* patchelf 0.18 moves all sections up to .dynstr. For this one it leaves the old address in DT_VERDEF, where ld.so then reads something else. */
+SECTIONS {
+  .gnu.version_d : { }
+} INSERT AFTER .dynstr;

@@ -5,6 +5,7 @@ import { isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import type { Bundle } from "./bundle";
 import type { MarkedNamespaces } from "./modules/exports";
+import { helpersOf, usualVariables } from "./modules/names";
 import type { ModuleObjects } from "./modules/objects";
 import type { DeadZones } from "./modules/zones";
 import { marking } from "./namespaces";
@@ -61,6 +62,12 @@ export const LINK = `/*${crypto.randomUUID()}*/`;
 /** Only for such a source do module objects have the paths of the build. */
 export const READS_PATHS =
   /\b__(dir|file)name\b|(?<!\bmeta)\.filename\b|(\bmodule\d*|\bparent|\bmain|mainModule)\)?\??\.(id|paths?|children)\b/;
+const unknownHelper = (text: string) => new ToolFailure(`unknown helper of the bundler: ${text}`);
+/** A helper that lacks the text would silently stay as it is, and its callers would get the arguments for another. */
+export function rewrite(helper: string, old: string | RegExp, by: string | ((old: string) => string)) {
+  if (!(typeof old === "string" ? helper.includes(old) : old.test(helper))) throw unknownHelper(helper);
+  return helper.replace(old, by as string);
+}
 const OF_COMPILER = /^__(module|later|require)$/;
 /** A file that has thrown runs again. */
 const PLAIN_HELPER = `(cb, mod) => () => {
@@ -93,12 +100,11 @@ export const SETS_MARK =
   /(?:\.__esModule(?<!exports\d*\.__esModule)|\["__esModule"\](?<!exports\d*\["__esModule"\])) (?:\?\?|\|\|)?= |\.assign\([\w$]+, \{\s*__esModule:/;
 /** For `__toCommonJS`. To change the prototype at run time would take dynamic objects. */
 const withClosedResult = (helper: string) =>
-  helper
-    .replace("__defProp({}, ", "__defProp(Object.isFrozen(from) ? Object.create(__aboveExports()) : {}, ")
-    .replace(
-      "__moduleCache.set(",
-      `if (Object.isFrozen(from)) Object.freeze(__defProp(entry, Symbol.toStringTag, { value: "Module" })); $&`,
-    );
+  rewrite(
+    rewrite(helper, "__defProp({}, ", "__defProp(Object.isFrozen(from) ? Object.create(__aboveExports()) : {}, "),
+    "__moduleCache.set(",
+    `if (Object.isFrozen(from)) Object.freeze(__defProp(entry, Symbol.toStringTag, { value: "Module" })); $&`,
+  );
 /** The bundler makes an import of a `require` of or in these packages. */
 const REACT = /\/node_modules\/(react(-dom|-is|-refresh|-client|-server)?|scheduler)\//;
 /** An import from CommonJS has the value that the file left. A getter still waits for its first use. */
@@ -123,7 +129,8 @@ const IMPORT_HELPER = `(mod, isNodeMode, isClosed) => {
   return isClosed ? Object.freeze(to) : to;
 }`;
 /** An import does not see the mark of a namespace. */
-const IMPORT_HELPER_FOR_NAMESPACES = IMPORT_HELPER.replace(
+const IMPORT_HELPER_FOR_NAMESPACES = rewrite(
+  IMPORT_HELPER,
   "if (!hasDefault)",
   `if (isObject && Object.getPrototypeOf(mod) === __aboveExports())
     isMarked = false, keys = keys.filter((key) => key !== "__esModule");
@@ -131,16 +138,27 @@ const IMPORT_HELPER_FOR_NAMESPACES = IMPORT_HELPER.replace(
 );
 /** For a program with a namespace that needs the mark of namespaces.ts. The helpers of any other stay as they are. */
 const markingExporter = (helper: string) =>
-  helper.replace("isOpen)", "isOpen, rules)").replace("isOpen ||", `if (rules) ${marking("target", "rules")}; $&`);
+  rewrite(rewrite(helper, "isOpen)", "isOpen, rules)"), "isOpen ||", `if (rules) ${marking("target", "rules")}; $&`);
 const markingImporter = (helper: string) =>
-  helper
-    .replace("isClosed)", "isClosed, rules)")
-    .replace("if (isObject) cache.set", `if (rules) ${marking("to", "rules")}; $&`);
+  rewrite(
+    rewrite(helper, "isClosed)", "isClosed, rules)"),
+    "if (isObject) cache.set",
+    `if (rules) ${marking("to", "rules")}; $&`,
+  );
 const markingConverter = (helper: string) =>
-  helper
+  rewrite(
     // To describe an export would read it.
-    .replace(/enumerable: !\(.*/, "enumerable: Object.prototype.propertyIsEnumerable.call(from, key)")
-    .replace("__moduleCache.set(", `${marking("entry", "from")}; $&`);
+    rewrite(helper, /enumerable: !\(.*/, "enumerable: Object.prototype.propertyIsEnumerable.call(from, key)"),
+    "__moduleCache.set(",
+    `${marking("entry", "from")}; $&`,
+  );
+/** What the helpers that are replaced or edited have to be. */
+const KNOWN_HELPERS = new Map([
+  ["__commonJS", /^\(cb, mod\) => \(\) => \(mod \|\|/],
+  ["__export", /^\(target, all\) => [^]*get: all\[name\]/],
+  ["__toESM", /^\(mod, isNodeMode, target\) => /],
+  ["__toCommonJS", /^\(from\) => [^]*\bkey of [^]*__moduleCache\.set\(from, entry\)/],
+]);
 export const SERVE = `if (__default && typeof __default.fetch === "function" && typeof __default.stop !== "function") {
   const { development, protocol, hostname, port } = Bun.serve(__default);
   console.debug("Started " + (development ? "development " : "") + "server: " + protocol + "://" + hostname + ":" + port);
@@ -327,6 +345,7 @@ export function emulateLoader(
   /** Whether the exports of a CommonJS file may be the result of that converter. */
   let exportsNamespace = false;
 
+  const endOfHelpers = helpersOf(source).length;
   for (const s of statementsOf(source)) {
     const comment =
       isBundled &&
@@ -338,20 +357,28 @@ export function emulateLoader(
     if (/^(Import|Export)/.test(s.type)) edits.push([s.start, s.start, LINK]);
     const { id, init } = (isBundled && s.declarations?.[0]) || {};
     // A file that is a bundle itself may have brought helpers of the same names.
-    const helper = !(isInFiles ||= !!comment) && id?.name;
-    helpers.add(helper);
+    const helper = !(isInFiles ||= !!comment) && s.start < endOfHelpers && id?.name;
+    if (helper) helpers.add(helper);
+    if (KNOWN_HELPERS.get(helper)?.test(usualVariables(text(init)).in(text(init))) === false)
+      throw unknownHelper(text(s));
     if (isInFiles) (zones?.add(s), marks?.add(s, file));
     const wrapper =
       helpers.has("__commonJS") &&
       init?.callee?.name === "__commonJS" &&
       init.arguments[0].type === "FunctionExpression" &&
       init.arguments[0];
+    if (
+      id?.name?.startsWith("require_") &&
+      helpers.has(init?.callee?.name) &&
+      !wrapper &&
+      isFunction(init.arguments[0])
+    )
+      throw unknownHelper(source.slice(s.start, init.arguments[0].body.start));
     if (isInFiles) objects?.add(s, file, wrapper || undefined);
     const earlierImports = imports.length;
-    if (helper === "__commonJS" && text(init).startsWith("(cb, mod) => () => (mod ||")) requirer = init;
-    else if (helper === "__export" && text(init).includes("get: all[name]")) exporter = init;
-    else if (helper === "__toESM" && IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name)))
-      importer = init;
+    if (helper === "__commonJS") requirer = init;
+    else if (helper === "__export") exporter = init;
+    else if (helper === "__toESM") importer = init;
     else if (helper === "__toCommonJS") converter = init;
     else if (s.type === "ExportDefaultDeclaration" && isUnwrapped) replace(s, "");
     else visit(s, !!wrapper);
@@ -398,15 +425,16 @@ export function emulateLoader(
   }
   if (exporter) replace(exporter, restricted(hasMarks ? markingExporter(EXPORT_HELPER) : EXPORT_HELPER));
   exportsNamespace &&= !!exporter;
-  if (converter) {
-    let helper = text(converter);
+  function editConverter(helper: string) {
     if (marks?.hasRequired) helper = markingConverter(helper);
     if (exporter) helper = withClosedResult(helper);
-    if (exportsNamespace) helper = helper.replace("Object.isFrozen(from) ?", 'from[Symbol.toStringTag] === "Module" ?');
+    if (exportsNamespace)
+      helper = rewrite(helper, "Object.isFrozen(from) ?", 'from[Symbol.toStringTag] === "Module" ?');
     if (marksNamespaces || (exportsNamespace && /\.__esModule = |\b__esModule: /.test(source)))
-      helper = helper.replace("{ value: true }", "{ value: true, writable: true }").replace(".freeze(", ".seal(");
-    replace(converter, restricted(helper));
+      helper = rewrite(helper, "{ value: true }", "{ value: true, writable: true }").replace(".freeze(", ".seal(");
+    return restricted(helper);
   }
+  if (converter) replace(converter, usualVariables(text(converter)).around(text(converter), editConverter));
   for (const [name, at] of throwing)
     if (tried.has(name) && requests.get(name)! > 1 && name !== main) edits.push([at, at, `"${RUNS_AGAIN}";`]);
   // The bundler may use these without declaring them.
@@ -438,6 +466,7 @@ export function emulateLoader(
     if (rules) markedFiles.set(path, rules);
   }
   if (importer) {
+    if (!IMPORT_HELPER.match(/(?<![".])__\w+/g)!.every(name => topLevel.has(name))) throw unknownHelper(text(importer));
     const helper = exportsNamespace ? IMPORT_HELPER_FOR_NAMESPACES : IMPORT_HELPER;
     replace(importer, restricted(markedFiles.size ? markingImporter(helper) : helper));
   }

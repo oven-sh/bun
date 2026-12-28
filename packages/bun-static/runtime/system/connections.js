@@ -15,7 +15,8 @@ const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
 const corkable = new Set();
-$prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
+const uncorkOthers = $prelude.hooks.uncork;
+$prelude.hooks.uncork = () => (uncorkOthers?.(), corkable.forEach(connection => connection.uncork()));
 $prelude.hooks.mayCork?.();
 
 /** The first way does not clear the bytes that it is about to fill. */

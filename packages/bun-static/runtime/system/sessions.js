@@ -55,6 +55,7 @@ const flushing = [];
 let pass = 1;
 /** Since the last turn of the event loop. Streams of the program need no such turn to answer, so the third pass waits for one. */
 let passesInRow = 0;
+let sendsAtExit = false;
 
 class Stream {
   /** The stream of the module. Until there is one, its handlers get the id. */
@@ -216,6 +217,7 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
+    if (this.#isServer && !sendsAtExit) H2FrameParser.#sendAtExit();
     this.#fromSocket(() => this.read(bytes));
   }
   onDrain(errno) {
@@ -286,6 +288,15 @@ class H2FrameParser {
   static #endPass() {
     pass++;
     for (const parser of flushing.splice(0)) parser.#afterJobs();
+  }
+  /** The process may exit before the jobs have run. This calls no code of the program. */
+  static #sendAtExit() {
+    const { uncork } = $prelude.hooks;
+    $prelude.hooks.uncork = () => {
+      uncork?.();
+      for (const parser of flushing) if (parser.#isServer && parser.#isDirect) parser.#send();
+    };
+    ((sendsAtExit = true), $prelude.hooks.mayCork?.());
   }
   #afterJobs() {
     this.#willFlush = false;

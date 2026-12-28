@@ -1336,7 +1336,9 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       const start = relative(from, this.length, 0);
       const end = $min(relative(to, this.length, this.length), this.length);
       if ((__open || __mentions.byteStreams) && $is(this, "typed") && !end) checkAttached(this);
-      if ($is(this, "typed") && end - start > 64)
+      // The earlier call makes up for the checks of a view that may be detached.
+      const fewest = (__open ? __mentions.detaches && !__inParts : __mentions.byteStreams) ? 16 : 65;
+      if ($is(this, "typed") && end - start >= fewest)
         ($put(this, start, value), $c_typed_repeat(this, start, end, this.$$size));
       else if (__open && isDynamicArray(this)) $c_dyn_fill(this, value, start, end);
       else if ($isSparse(this)) for (let i = start; i < end; i++) this[i] = value;

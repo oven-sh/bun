@@ -1262,7 +1262,15 @@ static void typed_move(P to, u64 at, P source, u64 from, i64 count, u64 size) {
   if (at < LEN(to) && from < LEN(source) && count > 0) memmove(BYTES_OF(to) + at * size, BYTES_OF(source) + from * size, i64_min(count, i64_min(LEN(to) - at, LEN(source) - from)) * size);
 }
 static void typed_repeat(P a, u64 from, i64 to, u64 size) {
-  for (i64 done = 1, count = i64_min(to, LEN(a)) - from; done < count; done *= 2) typed_move(a, from + done, a, from, i64_min(done, count - done), size);
+  i64 count = i64_min(to, LEN(a)) - from;
+  if (i64 bytes = count * size; bytes >= 16 && bytes <= 512) {
+    P at = BYTES_OF(a) + from * size, last = at + bytes - 16;
+    u64 word = size == 1 ? (u8)*at * 0x0101010101010101ul : size == 2 ? UNTYPED(u16, at) * 0x0001000100010001ul : size == 4 ? UNTYPED(u32, at) * 0x100000001ul : UNTYPED(u64, at);
+    u64 __attribute__((vector_size(16))) both = { word, word };
+    for (; at < last; at += 16) memcpy(at, &both, 16);
+    return (void)memcpy(last, &both, 16);
+  }
+  for (i64 done = 1; done < count; done *= 2) typed_move(a, from + done, a, from, i64_min(done, count - done), size);
 }
 static void bytes_move_within(u64 memory, u64 to, u64 from, u64 count) { memmove((P)(memory + to), (P)(memory + from), count); }
 static void wasm_fill(P memory, u64 to, u64 byte, u64 count) { memset(memory + to, byte, count); }

@@ -1548,8 +1548,16 @@ export class Lowering {
       );
       return this.afterAsyncYield(isUsed);
     }
+    return this.afterYield(this.suspendWith(value));
+  }
+  /** The frame only has the value while it waits, since a generator may be kept long after its end. */
+  protected suspendWith(value: Reg) {
     this.emit("store", [this.frame, value], VALUE);
-    return this.afterYield(this.suspend());
+    const sent = this.suspend();
+    return (this.dropYielded(), sent);
+  }
+  protected dropYielded() {
+    this.emit("take", [this.frame], VALUE);
   }
   #receiverOfSteps(iterator: Reg) {
     return this.snapshot.open ? iterator : this.helper("receiverOfSteps", iterator);
@@ -2485,8 +2493,7 @@ export class Lowering {
         // The test would make each result possibly undefined, and a call hardly gives a generator that has run.
         const wasDone = n.argument.callee ? this.const(false) : this.helper("isFinishedGenerator", value);
         const inner = this.iterate(value, [], item => {
-          this.emit("store", [this.frame, item], VALUE);
-          const sent = this.suspend();
+          const sent = this.suspendWith(item);
           this.helper("checkDelegated", this.sentMode, sent);
           this.afterYield(sent);
         });

@@ -1131,6 +1131,8 @@ export class PartLowering extends OpenLowering {
     const ready = this.runtime("go_on", this.isJob, value, this.frame, this.const(isYielded));
     return this.if(this.#isHole(ready), wait, () => ready);
   }
+  /** Whoever reads the value takes it out of the frame. */
+  protected override dropYielded() {}
   /** emit.ts does that, once it knows which registers are live. These are the way out of the first call, and the resumption of a finished frame. */
   coroutine?: { start: RegBlock; finished: RegBlock };
   override splitCoroutine() {

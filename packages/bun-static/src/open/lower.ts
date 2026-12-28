@@ -893,8 +893,7 @@ export class OpenLowering extends Lowering {
     this.fallInto(head);
     const step = this.helper("delegateStep", iterator, next, mode, sent);
     this.if(member(step, "done"), () => this.jump(done));
-    this.emit("store", [this.frame, member(step, "value")], HIDDEN + "value");
-    this.move(sent, this.suspend());
+    this.move(sent, this.suspendWith(member(step, "value")));
     this.move(mode, this.sentMode);
     this.jump(head);
     this.block = done;

@@ -311,6 +311,15 @@ group("calls", () => {
     new AsyncFunction("state", "await 1; state.n++")(state);
     setImmediate(() => console.log(state.n));`),
   );
+  agrees(
+    "an async function that a helper makes from a string",
+    [USUAL],
+    esm(`
+    const AsyncFunction = (async () => {}).constructor, state = { n: 0 };
+    function run(text) { new AsyncFunction("state", text)(state); }
+    run("await 1; state.n++");
+    setImmediate(() => console.log(state.n));`),
+  );
 });
 
 group("scopes", () => {

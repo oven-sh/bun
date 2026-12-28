@@ -113,8 +113,6 @@ export interface Global {
 export type Key = string | symbol;
 /** Keys, by the path of a built-in. */
 export type Changes = Map<string, Key[]>;
-const NAMES_ASYNC_FUNCTION =
-  /\b(\w+) = (?:Object\.getPrototypeOf)?\(?async (?:function ?\(\)|\(\) =>) \{\s*\}\)?\.constructor\b/g;
 /** The build has made something that the image cannot hold. Made at run time, it would be fine. */
 export class NeedsRunTime extends Error {
   constructor(
@@ -894,14 +892,6 @@ export class Snapshot {
     for (const [, name] of runsNothing ? [] : source.matchAll(/\b(?:globalThis|global|window)\.((?:\$|__)\w+)/g))
       if (Object.hasOwn(this.library.get(this.realm), name) && !this.hasGlobal(name) && !this.missingGlobals.has(name))
         this.refuse("a global whose name the build has a use for");
-    // Such a function would not stop the build at its first await.
-    for (const [, name] of runsNothing ? [] : source.matchAll(NAMES_ASYNC_FUNCTION))
-      if (
-        program.statements
-          .slice(0, count)
-          .some((s: Node) => !isFunction(s) && RegExp(`\\b${name}\\(`).test(source.slice(s.start, s.end)))
-      )
-        this.refuse("an async function from a string");
     for (const [o, { keys, isPassedOn }] of this.iteratorPrototypes)
       if (Reflect.ownKeys(o as object).length !== keys && (open || !isPassedOn)) this.refuse("changing a built-in");
     this.#findHostChanges();
@@ -1182,7 +1172,12 @@ export class Snapshot {
       } catch {}
       return ((stopped = true), new Promise(() => {}));
     };
-    vm.runInContext(WATCH_JOBS, context)(never);
+    const originalEval = realm.eval;
+    const remakeWithStops = (text: string) => {
+      const stopping = stopInsideOf(text);
+      return stopping && originalEval(stopping);
+    };
+    vm.runInContext(WATCH_JOBS, context)(never, remakeWithStops);
     if (!this.parts && MARKS_NAMESPACES.test(program)) {
       const refusal = (d: object, value: unknown) => this.prelude("refusedExport")(d, value);
       vm.runInContext(WATCH_NAMESPACES, context)(this.#exportRules, refusal);
@@ -1192,7 +1187,6 @@ export class Snapshot {
       `[(async function* () {}).prototype.__proto__, [].keys().take(0), "".matchAll(/a/g)].map(o => o.__proto__)`,
       context,
     );
-    const originalEval = realm.eval;
     this.#texts.clear();
     if ((this.#evaluates ??= !this.parts && evaluates(this.text)))
       vm.runInContext(
@@ -1202,8 +1196,7 @@ export class Snapshot {
         if (/\bimport\(/.test(text)) return outside();
         if (this.source.includes(makerOf(text))) return this.env(makerOf(text))();
         this.#texts.add(text);
-        const stopping = stopInsideOf(text);
-        return stopping && originalEval(stopping);
+        return remakeWithStops(text);
       });
     this.builtins = new Set();
     const counterparts = new Map<object, object>();

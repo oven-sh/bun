@@ -12,3 +12,4 @@ let error; function down() { try { down(); } catch (e) { error = e; } } down(); 
 const Async = (async () => {}).constructor; | return [async () => zero, () => zero].map(f => f instanceof Async);
 const Plain = function* () {}.constructor, Async = async function* () {}.constructor; | return [function* () { yield zero; }, async function* () { yield zero; }].map(f => [f instanceof Plain, f instanceof Async, f instanceof Function]);
 const proto = Object.getPrototypeOf(async () => {}); | return [async () => zero, () => zero].map(f => Object.getPrototypeOf(f) === proto);
+const Async = (async () => {}).constructor; function parses(text) { try { return !!new Async(text); } catch { return false; } } const found = ["await 1", "("].map(parses); | return found.slice(zero);

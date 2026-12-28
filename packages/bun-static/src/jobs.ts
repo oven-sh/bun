@@ -5,7 +5,7 @@ import { children, isFunction, type Node } from "./scope";
 import { applyEdits, type Edit } from "./sloppy";
 
 /** Replaces the built-ins that queue one. The program's own `Promise` is the prelude's. */
-export const WATCH_JOBS = `__build_stop => {
+export const WATCH_JOBS = `(__build_stop, remake) => {
   const { then } = Promise.prototype, stack = AsyncDisposableStack.prototype, generator = (async function* () {}).prototype.__proto__;
   for (const [o, key] of [[Promise.prototype, "then"], [stack, "disposeAsync"], [generator, "return"], [generator, "throw"]]) {
     // An unhandled rejection would fail the build.
@@ -13,6 +13,17 @@ export const WATCH_JOBS = `__build_stop => {
     o[key] = Object.defineProperty(watched, "length", { value: o[key].length });
   }
   stack[Symbol.asyncDispose] = stack.disposeAsync;
+  // What these make of a string would not stop at its first await.
+  for (const f of [async () => {}, async function* () {}]) {
+    const original = f.constructor, { name, prototype } = original, { toString } = prototype, { construct } = Reflect;
+    const watched = function (_) {
+      "use strict";
+      const text = toString.call(construct(original, arguments));
+      return ((new.target ?? watched) === watched && remake(text)) || __build_stop();
+    };
+    Object.defineProperties(watched, { name: { value: name }, prototype: { value: prototype, writable: false } });
+    Object.defineProperty(prototype, "constructor", { value: Object.setPrototypeOf(watched, Function) });
+  }
 }`;
 
 /** For a parameter of an async function: one that counts the same for `length`, and cannot reject before the body has stopped. */

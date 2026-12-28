@@ -1,4 +1,5 @@
 class A { kept = 0; get v() { return this.kept; } set v(x) { this.kept = x; } } | return JSON.parse('["other", "more"]'.slice(zero)).map(key => { const a = Object.defineProperty(new A(), key, { value: 1, writable: true }); a.v = 2; return [a.v, a.kept]; });
+const text = "export let a"; | const found = new Bun.Transpiler({ env: process.env }).scan(text + zero); for (const key of process.argv.slice(2)) found[key] = 1; return found.exports[0];
 const cause = 1; | const e = new Error("a" + zero, { cause }); delete e.cause; return e.message + e.cause;
 function f(a) {} | delete f.length; return f.length + zero;
 const seen = [], a = async () => seen.push("a"), b = async () => seen.push("b"), Async = a.constructor; | const f = zero ? a : b.bind(null); if (f.constructor === Async) f(); return seen;

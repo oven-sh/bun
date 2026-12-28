@@ -1358,10 +1358,15 @@ function inspect(subject, request, name, a, b) {
 const DAY = 86400000;
 const DATE_FIELDS = ["FullYear", "Month", "Date", "Hours", "Minutes", "Seconds", "Milliseconds", "Day"];
 let hasTakenZone = false;
+/** Whether TZ differs from what it was at the start, since its name may come from data. A closed program that may change it has no local time. */
+let hasOtherZoneVariable = false;
+/** After SHARE_ENV, nothing notes a store. */
+let sharesEnvironment = false;
+const hasStoredZone = () => hasOtherZoneVariable || (sharesEnvironment && $c_host_has_other_zone());
 const hasOtherZone = () =>
   hasTakenZone ||
-  (__mentions.timeZone && engineLeads) ||
-  ((__mentions.timeZone || __mentions.loadsEnvironment) && !!environment && environment.TZ !== firstZone());
+  hasStoredZone() ||
+  (__mentions.timeZone && (engineLeads || (!!environment && environment.TZ !== firstZone())));
 /** One that the engine has set or deleted in its process.env. */
 function takeVariable(name, value) {
   "use shared";

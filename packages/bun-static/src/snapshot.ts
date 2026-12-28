@@ -217,7 +217,6 @@ const SPELLINGS = {
   weak: MAKES_WEAK_REFERENCES,
   matchesPrivately: (text: ProgramText) => text.has(/\bdeepMatch\b/) && text.has(/^\s*(static )?#[\w$]+( =|;)/m),
   timeZone: /\bTZ\b|setTimeZone/,
-  loadsEnvironment: /[eE]nv\d*\[[\w$.[\]]+\] (\?\?|\|\|)?= |assign\(process\.env\b|\bloadEnvFile\b/,
   groups: (text: ProgramText) =>
     text.own.has(
       /group((?<=\bconsole\.group)|End\(\)(?<=\.groupEnd..)|(?<=\bgroup)(End|Collapsed)?\b[^{}]{0,200}\} = console\b)/,

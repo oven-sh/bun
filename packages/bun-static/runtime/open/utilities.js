@@ -63,7 +63,7 @@ const hasOtherZone = () =>
   __mentions.timeZone || hasTakenZone
     ? (engineLeads && $c_host_has_other_zone()) ||
       changes.some(change => change[0] === "environment" && change[1] === "TZ")
-    : __mentions.loadsEnvironment && !!environment && environment.TZ !== firstZone();
+    : hasStoredZone();
 
 // Hashes are in hashes.js and system/crypto.js. A program without those has the engine's.
 for (const name of ["createHash", "createHmac", "Hash.prototype", "Hmac.prototype"]) delete HOST[`node:crypto.${name}`];

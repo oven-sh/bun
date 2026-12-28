@@ -48,6 +48,25 @@ const PROGRAMS: Record<string, Program> = {
     source: `const list = process.argv; list.push("--unknown");
       try { require("util").parseArgs({}); } catch (error) { console.log(error.code); }`,
   },
+  ...Object.fromEntries(
+    [
+      `for (const name in settings) process.env[name.trim()] = settings[name]`,
+      `Object.assign(Bun.env, settings)`,
+      `console.log(require("worker_threads").SHARE_ENV), Object.assign(process.env, settings)`,
+      `(target => { for (const name in settings) target[name] = settings[name]; })(process.env)`,
+    ].flatMap(load =>
+      [undefined, "inference"].map(without => [
+        `a time zone after ${load}, without ${without}`,
+        {
+          source: `const settings = JSON.parse(require("fs").readFileSync("input.json", "utf8"));
+            ${load};
+            console.log(new Date(0).getHours(), new Date(2020, 0).toISOString());`,
+          input: `{ "TZ": "Asia/Tokyo" }`,
+          without,
+        },
+      ]),
+    ),
+  ),
   "a time zone from a file": {
     source: `for (const [name, value] of JSON.parse(require("fs").readFileSync("input.json", "utf8"))) process.env[name] = value;
       console.log(new Date(0).getHours());`,

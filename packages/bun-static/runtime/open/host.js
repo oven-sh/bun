@@ -1153,20 +1153,29 @@ function sharedArguments(list) {
 const isPolluted = () => $c_dyn_inherits_keys(Array.prototype);
 /** Whether a store is to an object that only inherits from process.env. */
 const isHeir = receiver => receiver !== environment && !isProxy(receiver);
+function noteZoneVariable(value) {
+  "use shared";
+  "use rare";
+  hasOtherZoneVariable = value !== firstZone();
+}
 const ENVIRONMENT_HANDLER = {
   __proto__: null,
   set(variables, name, value, receiver = environment) {
     if (isHeir(receiver)) return Reflect.set(variables, name, value, receiver);
     if (name === "") return true;
     const isNew = !$hasOwn(variables, name);
-    return (tellEngine("environment", `${name}`, (variables[name] = `${value}`), isNew), true);
+    tellEngine("environment", `${name}`, (variables[name] = `${value}`), isNew);
+    if (name === "TZ") noteZoneVariable(variables[name]);
+    return true;
   },
   defineProperty: (variables, name, d) =>
     d.writable && d.enumerable && d.configurable && "value" in d
       ? ENVIRONMENT_HANDLER.set(variables, name, d.value)
       : inEngine("defineProperty", engine("get", process, "env"), name, d),
-  deleteProperty: (variables, name) =>
-    typeof name === "symbol" || (tellEngine("environment", name, undefined), delete variables[name]),
+  deleteProperty(variables, name) {
+    if (name === "TZ") noteZoneVariable(undefined);
+    return typeof name === "symbol" || (tellEngine("environment", name, undefined), delete variables[name]);
+  },
 };
 const watchedEnvironment = variables => (
   $c_dyn_set_prototype(variables, Object.prototype),
@@ -1176,6 +1185,7 @@ const watchedEnvironment = variables => (
 /** Where the engine may change the variables at any time, static code has none of its own. */
 function shareEnvironment() {
   const [ours, theirs] = [readEnvironment(), engine("sharedEnvironment")];
+  sharesEnvironment = true;
   // Code in parts remembers where the variables were.
   $c_forget_everything();
   ours.$$target = theirs;
@@ -1195,6 +1205,7 @@ addMembers("node:worker_threads", {
 HOST["process.loadEnvFile"] = function loadEnvFile(path) {
   ($runtimeOnly(), forward(loadEnvFile, process, path));
   Object.assign(readEnvironment().$$target, engine("get", process, "env"));
+  noteZoneVariable(environment.TZ);
 };
 
 // Modules, code from strings and asynchronous context

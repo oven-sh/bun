@@ -1,4 +1,5 @@
 const p = { set a(v) {} }, m = Object.create(p, { a: { value: 1, writable: true, configurable: true } }), o = Object.create(m); | delete m.a; o.a = 2; return Object.keys(o);
+const name = "TZ".toLowerCase(); | (zero ? new Bun.Transpiler({ env: process.env }) : process.env)[name.toUpperCase()] = "Asia/Tokyo"; return new Date(zero).getHours();
 const o = Object.create({ set a(v) {} }, { a: { value: 1, writable: true } }); | o.a = 2; return o.a;
 const p = Object.defineProperty({}, "a", { value: 1, configurable: true }), o = Object.create(p); | delete p.a; o.a = 2; return o.a;
 const o = Object.defineProperty({}, "a", { value: 1, configurable: true }); | delete o["xa".slice(1 + zero)]; o.a = 2; return o.a;

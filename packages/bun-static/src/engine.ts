@@ -229,17 +229,25 @@ function unfaithful(plan: Plan): [Instr, string][] {
   });
   const iterators = ["Steps", "AsyncGenerator"].map(name => snapshot.prelude(name).prototype);
   const environment = snapshot.prelude("ENVIRONMENT");
+  const changers = [
+    ...[realm.Object.assign, realm.Object.defineProperty, realm.Object.defineProperties],
+    ...[realm.Reflect.set, realm.Reflect.defineProperty, realm.Reflect.deleteProperty],
+  ];
+  const changedBy = ({ op, args: [subject, , first] }: Instr) =>
+    op === "set" || op === "delete"
+      ? subject.type.cls
+      : op === "call" && first && changers.includes(subject.type.only)
+        ? first.type.cls
+        : [];
+  const ofEnvironment = [...plan.owner]
+    .filter(([i, { fn }]) => !fn.prelude && changedBy(i).some(c => c.proto === environment))
+    .map(([i]) => i);
+  // Whatever comes from the engine is inferred to be all that it has been given. Only a date minds that doubt.
   const changesEnvironment =
-    /\bassign\(process\.env,|\bloadEnvFile\b/.test(snapshot.source) ||
-    plan.owner
-      .entries()
-      .some(
-        ([i, { fn }]) =>
-          !fn.prelude &&
-          (i.op === "set" || i.op === "delete") &&
-          i.args[0].type.cls.some(c => c.proto === environment) &&
-          !i.args[0].type.cls.some(c => c.host),
-      );
+    /\bassign\(process\.env\b|\bloadEnvFile\b/.test(snapshot.source) ||
+    ofEnvironment.some(i => !changedBy(i).some(c => c.host));
+  const mayChangeZone =
+    changesEnvironment || ofEnvironment.some(i => i.op === "call" || admits(keysOf(i.args[1].type), "TZ"));
   const ofGlobals = [...plan.owner]
     .filter(([i, { fn }]) => !fn.prelude && i.args[0]?.type.only === realm)
     .map(([i]) => i);
@@ -418,7 +426,7 @@ function unfaithful(plan: Plan): [Instr, string][] {
     )
       out.push([i, "changing a built-in object at run time"]);
     if (keepsObjectOfEngine(i)) out.push([i, KEPT_OBJECT]);
-    if (changesEnvironment && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
+    if (mayChangeZone && fn.prelude && /^(zoneOffset|parseDate|timeOf)$/.test(fn.name))
       out.push([i, "a date, in a program that changes process.env"]);
     if (
       /^node:(events|stream).*,setMaxListeners$/.test(callee) &&

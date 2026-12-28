@@ -28,7 +28,7 @@ declare module "bun" {
       arrayBuffer(): ReturnType<UndiciBody["arrayBuffer"]>;
       blob(): ReturnType<UndiciBody["blob"]>;
       bytes(): ReturnType<UndiciBody["bytes"]>;
-      formData(): ReturnType<UndiciBody["formData"]>;
+      formData(): Promise<FormData>;
       json(): ReturnType<UndiciBody["json"]>;
       text(): ReturnType<UndiciBody["text"]>;
     }

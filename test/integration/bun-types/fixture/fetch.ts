@@ -397,3 +397,18 @@ if (typeof process !== "undefined") {
   const request: Request = new Request("https://example.com").clone();
   request.textStream();
 }
+// formData() returns the global FormData, with and without lib.dom
+{
+  async function checkFormData(request: Request, response: Response, blob: Blob) {
+    const fromRequest: FormData = await request.formData();
+    const fromResponse: FormData = await response.formData();
+    const fromBlob: FormData = await blob.formData();
+    const entries: Bun.FormDataEntryValue[] = [
+      ...fromRequest.values(),
+      ...fromResponse.values(),
+      ...fromBlob.values(),
+    ];
+    void entries;
+  }
+  void checkFormData;
+}

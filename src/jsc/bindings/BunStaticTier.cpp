@@ -180,6 +180,7 @@ extern "C" void Bun__ensureICUDefaultLocale();
 extern "C" const char* Bun__errnoName(int);
 extern "C" uint64_t* Bun__getStandaloneModuleGraphELFVaddr();
 extern "C" void Bun__StaticTier__startCrashHandler();
+extern "C" size_t Bun__Feature__static_tier;
 extern "C" bool CrashHandler__getAction(struct sigaction*);
 
 namespace Bun {
@@ -400,6 +401,7 @@ static NEVER_INLINE const CheckedEntries* entriesOfChecked() { return IF_CHECKED
 // Bun's crash handler is on other pages, so it is only set up for a crash.
 RARE void reportCrash(int number, siginfo_t* info, void* context)
 {
+    Bun__Feature__static_tier = 1;
     Bun__StaticTier__startCrashHandler();
     if (struct sigaction action; CrashHandler__getAction(&action))
         action.sa_sigaction(number, info, context);
@@ -1093,6 +1095,9 @@ static void Bun__StaticTier__denyWriteExecute()
 
 extern "C" void Bun__StaticTier__runEmbedded(int argc, char** argv, bool isEntryKnown)
 {
+    // Before main, that would take a page. reportCrash sees to it then.
+    if (!isBeforeMain && hasOwnImage())
+        Bun__Feature__static_tier = 1;
     if (arguments || !hasOwnImage() || (!isEntryKnown && mayRunOtherEntry(argc, argv)))
         return;
     planPages();

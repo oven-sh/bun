@@ -283,6 +283,9 @@ pub mod features {
         59 => (cross_compiled_bytecode, "cross_compiled_bytecode"),
         /// A program whose functions were compiled to machine code ahead of time (`--aot`).
         60 => (aot, "aot"),
+        /// An executable of packages/bun-static.
+        #[unsafe(export_name = "Bun__Feature__static_tier")]
+        61 => (static_tier, "static_tier"),
     }
 
     // C++ declares these as `extern "C" size_t Bun__...;` and

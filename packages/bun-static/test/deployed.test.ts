@@ -36,10 +36,18 @@ describe.concurrent.skipIf(!hasTier || isASAN).each(Object.entries(MODES))("a pr
       await using proc = start(cwd, ["sh", "-c", "ulimit -c 0; exec ./main"]);
       await proc.stdout.getReader().read();
       proc.kill(signal);
-      expect(await proc.stderr.text()).toMatch(/^panic[^]*Bun has crashed/m);
+      expect(await proc.stderr.text()).toMatch(/^Features: .*\bstatic_tier $[^]*^panic[^]*Bun has crashed/m);
       await proc.exited;
       expect(proc.signalCode).toBe(signal);
     }
+  });
+
+  test("does not pass for an AOT program if it crashes with the engine", async () => {
+    using cwd = await build("if (process.argv.length) new HTMLRewriter().transform(process.argv[0]);" + WAITS);
+    await using proc = start(cwd, ["sh", "-c", "ulimit -c 0; exec ./main"]);
+    await proc.stdout.getReader().read();
+    proc.kill("SIGSEGV");
+    expect(await proc.stderr.text()).toMatch(/^Features: .*\baot static_tier $/m);
   });
 
   test("ends with its parent if orphans are not wanted", async () => {

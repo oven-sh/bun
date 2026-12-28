@@ -266,7 +266,11 @@ PROCESS_VARIABLES
 // See "purge_surplus". Of the pages that it has last given back, how many are still absent, and how many have been filled again by that time.
 static u64 returned_pages, refilled_pages;
 static MonotonicTime refill_deadline;
+// The same, as "earlier_allocated".
+static i64 refill_paid_at;
 KEPT_VARIABLES
+// The bytes up to the last collection.
+NO_ROOT i64 earlier_allocated;
 INLINE u64 dirty_pages_outside(void);
 INLINE u64 all_dirty_pages(void) { return dirty_pages + HAS_PARTS * dirty_pages_outside(); }
 INLINE B is_purge_due(void) { return all_dirty_pages() > most_dirty_bytes() / PAGE + refilled_pages; }
@@ -309,9 +313,12 @@ static void stop_refilling(void) { if (returned_pages = 0; std::exchange(refille
 // So as many as have come back at once stay from then on, for as long as the heap keeps coming back for them.
 OUTLINE void purge_surplus(u64 freed) {
   if (is_prebuilding || has_finished) return is_purge_due() ? purge() : (void)0;
-  // After that, the faults would take under 5% of the time.
-  auto wait = [] { refill_deadline = MonotonicTime::now() + 50_us * (returned_pages + refilled_pages); };
-  if (returned_pages + refilled_pages && MonotonicTime::now() > refill_deadline) stop_refilling();
+  // After that, the faults would take under 5% of the time. A fast machine has done enough other work to pay for them sooner.
+  auto wait = [] {
+    u64 pages = returned_pages + refilled_pages;
+    refill_deadline = MonotonicTime::now() + 50_us * pages, refill_paid_at = earlier_allocated + 16 * PAGE * pages;
+  };
+  if (returned_pages + refilled_pages && (MonotonicTime::now() > refill_deadline || (HAS_PARTS && earlier_allocated > refill_paid_at))) stop_refilling();
   if (refilled_pages && all_dirty_pages() < freed + refilled_pages / 2) wait();
   if (is_purge_due()) returned_pages = all_dirty_pages(), refilled_pages = 0, wait(), purge_all();
 }

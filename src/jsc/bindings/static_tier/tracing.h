@@ -1625,8 +1625,6 @@ RARE void sweep_patterns(Marker& m) {
   if (m.reason & (FULLY | MOVING)) std::ranges::for_each(live_patterns.all, sweep);
   else for (u32 hash : young) sweep(live_patterns.find(hash));
 }
-// The bytes up to the last collection.
-NO_ROOT i64 earlier_allocated;
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   i64 room = plan_room(m);
   i64 before = std::exchange(marked_bytes, usage.live), young = allowance - until_collection;

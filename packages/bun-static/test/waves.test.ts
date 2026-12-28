@@ -70,7 +70,7 @@ console.log(n < 2000);`,
   }, 300_000);
 
   /** The sizes whose pages stay, however long the small waves after so many crests go on. */
-  async function lastingSizes(crests: number) {
+  async function lastingSizes(crests: number, preloaded?: string) {
     using cwd = tempDir("bun-static-waves", {
       "main.mjs": `${WAVE}
 for (let n = 0; n < +process.argv[3]; n++) wave(+process.argv[2]);
@@ -79,15 +79,25 @@ while (status("RssAnon") > status("VmHWM") / 3 && ++n < 10000) wave(2e4);
 console.log(n < 10000);`,
     });
     await build(cwd, "--without", "inference");
+    if (preloaded) await run(cwd, "cc", "-shared", "-fPIC", join(import.meta.dir, preloaded), "-o", "first.so");
+    const env = preloaded ? ["env", "LD_PRELOAD=./first.so"] : [];
     const sizes: number[] = [];
     for (let size = 56e4; size <= 70e4; size += 2e4)
-      if ((await run(cwd, "./main", `${size}`, `${crests}`)).stdout !== "true\n") sizes.push(size);
+      if ((await run(cwd, ...env, "./main", `${size}`, `${crests}`)).stdout !== "true\n") sizes.push(size);
     return sizes;
   }
 
   test("gives back the pages of crests that die young", async () => {
     expect(await lastingSizes(12)).toEqual([]);
   }, 300_000);
+
+  test.skipIf(!Bun.which("cc"))(
+    "gives back pages that have once come back, however fast the machine",
+    async () => {
+      expect(await lastingSizes(2, "scarcity/swift.c")).toEqual([]);
+    },
+    300_000,
+  );
 
   test("does not count on pages that it gives back", async () => {
     using cwd = tempDir("bun-static-waves", {

@@ -51,6 +51,8 @@ export const isInModulePackage = (path: string) => /"type":\s*"module"/.test(nea
 export const COMMON_JS_ENTRY = "/* CommonJS */";
 /** Ends a program whose engine may load modules that the compiler has not seen. */
 export const READS_DISK = "/* code from disk */";
+/** In its place in a closed program. */
+export const TAKES_PRELOADS = "/* preloads from disk */";
 /** Text that the build has not seen may replace the methods of the built-ins. */
 export const FOLDS_NO_METHOD = "/* methods may be replaced */";
 /** Whether something may declare global variables that the global object lacks. */

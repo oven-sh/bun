@@ -6,9 +6,11 @@ const { Fields } = require("./headers");
 /** Of "Head" in static_tier.rs. */
 const WITH_BODY = 1;
 
-/** See src/runtime/webcore/static_tier.rs. */
+/** See src/runtime/webcore/static_tier.rs. Undefined for what only inherits from Response. */
 function described(response) {
-  const [lines, facts, head, ...content] = $prelude.engine("describeResponse", response);
+  const description = $prelude.engine("describeResponse", response);
+  if (!description) return;
+  const [lines, facts, head, ...content] = description;
   const fields = new Fields({ headerLines: () => lines.split("\n").slice(0, -1), headerValue: undefined });
   return ((fields.facts = facts), [fields, content, head]);
 }
@@ -50,7 +52,8 @@ function partOfBlob(blob) {
 function answerOfEngine(response) {
   const { BLOB, EMPTY, USED, NO_BODY, Body } = require("./body");
   const read = key => readInEngine("Response", key, response);
-  const [fields, content, earlyHead] = described(response);
+  const [fields, content, earlyHead] = described(response) ?? [];
+  if (!fields) return;
   let body;
   if (content.length) {
     body = content[0] ? new Body(BLOB, partOfEngine(content)) : new Body(EMPTY);

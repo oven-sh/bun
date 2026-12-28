@@ -6,6 +6,8 @@ function bridge(roots, units, open) {
   // Preloads come first. See HeldEntry in BunStaticTier.cpp.
   if (typeof binding === "function") return binding(__start);
   let isInPreload = binding.isInPreload();
+  /** Static code only hears of their last changes with the request behind them. */
+  let tellsOfPreloads = isInPreload;
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
@@ -132,14 +134,23 @@ function bridge(roots, units, open) {
    */
   const unnamed = new Map();
   for (let n = 0; open && n < open.marks.length; n++) unnamed.set(open.marks[n], n);
-  let namesAll = false;
+  let [namesAll, namesGlobals] = [false, false];
+  /**
+   * In the place of a root: all globals, the modules that followModule does not hear of, and their classes.
+   * Their other members may read the environment when they are made.
+   */
+  const GLOBALS = "*";
+  const isOfGlobals = ([root, ...steps]) =>
+    /^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) &&
+    steps.every(([how, key]) => how === "value" && (key === "prototype" || isCapital(key[0])));
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
     const left = unnamed.get(mark);
     const listed = typeof left === "number" ? open.named(left) : left;
-    if (!listed || (root && !listed.includes(`,["${root}"`))) return false;
+    if (!listed || (root && root !== GLOBALS && !listed.includes(`,["${root}"`))) return false;
     // An object that is only above a member may have a better path elsewhere.
-    const isDue = path => !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
+    const isDue = path =>
+      root === GLOBALS ? isOfGlobals(path) : !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
     const { now = [], later } = Object.groupBy(parse(listed), x => (isDue(x[1]) ? "now" : "later"));
     unnamed.delete(mark);
     let isFound = false;
@@ -155,12 +166,27 @@ function bridge(roots, units, open) {
     if (later && namesAll) nameMarked(mark);
     return isFound;
   }
+  /** Each path leads back to nameAllOf. With a full stack, every level would try all marks again. */
+  const rootsBeingNamed = new Set();
+  function nameAllOf(root) {
+    if (rootsBeingNamed.has(root)) return;
+    try {
+      rootsBeingNamed.add(root);
+      for (const mark of [...unnamed.keys()]) nameMarked(mark, root);
+    } finally {
+      rootsBeingNamed.delete(root);
+    }
+  }
   /** The modules that have been loaded. */
   const loadedRoots = new Set();
   /** Comes before whatever could change a mark, where a path leads, or what a module finds when it loads. Any code but Bun's own could. */
   function nameAll() {
     // Loading the modules has effects that a preload must not cause, such as connecting a worker of a cluster.
-    if (isInPreload) return void nameMarked(null);
+    if (isInPreload) {
+      nameMarked(null);
+      if (!namesGlobals) ((namesGlobals = true), nameAllOf(GLOBALS));
+      return;
+    }
     namesAll = true;
     if (!unnamed.size) return;
     for (const mark of [...unnamed.keys()]) nameMarked(mark);
@@ -274,7 +300,7 @@ function bridge(roots, units, open) {
     if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
-    if (isInPreload) for (const mark of [...unnamed.keys()]) nameMarked(mark, name);
+    if (isInPreload) nameAllOf(name);
     return module;
   }
   /** What each function that stands for an accessor of static code reads or writes. */
@@ -380,6 +406,8 @@ function bridge(roots, units, open) {
     currentVariables ??= () => variables;
     return (environment = binding.noteEnvironment(new Proxy(variables, handler)));
   }
+  /** The paths of the library's classes of which an instance has crossed, and for the others, what is to run then. */
+  const [crossedClasses, atFirstInstance] = [new Set(), new Map()];
   /** Makes or renews what stands for a static object of a kind that a plain wrapper will not do for. */
   function copy(kind, o, id, a, b, c, d) {
     switch (kind) {
@@ -396,6 +424,10 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
+      case "instance":
+        for (let n = 4; n < arguments.length; n++)
+          (crossedClasses.add(arguments[n]), atFirstInstance.get(arguments[n])?.());
+        return a;
       case "pinned":
         return (pinBuffer(a, true), a);
       case "pattern":
@@ -1548,7 +1580,8 @@ function bridge(roots, units, open) {
   const remedyFor = owner =>
     /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
   function warnOfMissed(key, owner) {
-    if (isQuiet()) return;
+    // Warnings are mostly turned off for the sake of deprecations, and a missed hook of the network may be a check of access.
+    if (isQuiet() && (!remedyFor(owner) || /STATUS_CODES|METHODS/.test(owner + String(key)))) return;
     warnOnce(
       `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${owner}${remedyFor(owner)}`,
     );
@@ -1788,9 +1821,13 @@ function bridge(roots, units, open) {
     if (module === null) return expectImport(getBuiltinModule(name), name);
     // Its namespace is being made.
     if (!name) return importedExports(module);
-    network?.noteModule(name);
+    network?.noteModule(name, module);
     if (Object(module) !== module || isProxy(module) || followedModules.has(module)) return;
     followedModules.add(module);
+    const isLazy = key => Object.hasOwn(Reflect.getOwnPropertyDescriptor(module, key), "get");
+    if (isInPreload && open) lazyExports.set(module, Object.keys(module).filter(isLazy));
+    // See nameAll.
+    if (isInPreload && roots.has(name)) moduleAt(name);
     // Static code may know it as a member of that one.
     if (/\/(strict|win32)$/.test(name)) getBuiltinModule(name.split("/")[0]);
     const hasVersion = followedBuiltins.has(module) || (staticModules?.includes(` ${name.split("/")[0]}`) ?? true);
@@ -1862,7 +1899,15 @@ function bridge(roots, units, open) {
   }
   /** By module, what Op.IMPORTED has given for the import that is under way. */
   const importedMembers = new Map();
+  /** For each module that followModule has heard of in a preload, the keys of its first accessors. */
+  const lazyExports = new Map();
+  function settleImports(module, name) {
+    // For the other modules, this also comes before a require.
+    if (name.startsWith("node:") && lazyExports.has(module))
+      unlessThrown(Op.IMPORTED, process, name, undefined, ` ${lazyExports.get(module).join(" ")} `);
+  }
   function expectImport(module, name) {
+    if (isInPreload) return settleImports(module, name);
     const members = places.has(module) && staticModules !== undefined && request(Op.IMPORTED, process, name, module);
     if (!members) return void importedMembers.delete(module);
     importedMembers.set(module, members);
@@ -2043,6 +2088,10 @@ function bridge(roots, units, open) {
     o === Function.prototype
       ? key === "toString"
       : COLLECTIONS.includes(o) && methods.has(firstValues.get(o)?.get(key));
+  /** The same goes for most of util.types, and for these interfaces, whose instances of the system library cross as wrappers. */
+  const staysInLibrary = name =>
+    typeof name === "string" &&
+    /Stream.|(Transform|coder|ompression)Stream$|QueuingStrategy$|^DOMException$/.test(name);
   /** It may run a getter of the program's. Only a full stack is worth another try. */
   function unlessThrown(...args) {
     try {
@@ -2051,6 +2100,17 @@ function bridge(roots, units, open) {
       if (isOverflow(error)) throw error;
     }
   }
+  /** For other code's wrapper of a module's class, and for the prototype of both, the system library's version of that prototype. */
+  const ownPrototypes = new WeakMap();
+  /** Comes before static code has the wrapper in the place of its class. */
+  function noteClass(C) {
+    const { prototype } = C;
+    if (!places.has(prototype)) return;
+    const own = ownPrototypes.get(prototype) ?? unlessThrown(Op.OWN_VERSION, process, ...places.get(prototype));
+    if (own) ownPrototypes.set(prototype, own).set(C, own);
+  }
+  const { isPrototypeOf } = Object.prototype;
+  const isOfOwnVersion = (o, C) => ownPrototypes.has(C) && Reflect.apply(isPrototypeOf, ownPrototypes.get(C), [o]);
   /** The change may be to getOrInsert, which AOT does not lock. */
   const entryOf = (map, key, first) => (map.has(key) || map.set(key, first), map.get(key));
   function tellChange(o, key, how, old) {
@@ -2101,10 +2161,19 @@ function bridge(roots, units, open) {
       given !== functionText &&
       !methods.has(given)
     ) {
-      // Each module of core-js wraps toString, only to disguise its own functions.
-      if (o !== Function.prototype || !("__core-js_shared__" in globalThis))
+      // Each module of core-js wraps toString, only to disguise its own functions. So does Sentry.
+      if (
+        o !== Function.prototype ||
+        !("__core-js_shared__" in globalThis || (key === "toString" && "__SENTRY__" in globalThis))
+      )
         request(Op.CHANGED, o, key, Change.IS_UNSEEN, undefined, "value", given);
       return;
+    }
+    if (tellsOfPreloads && former !== Former.ABSENT && typeof given === "function" && !isStatic(given)) {
+      const tag = ownValue(o, Symbol.toStringTag);
+      if (o === types && key !== "isEventTarget") how |= Change.IS_UNSEEN;
+      else if (tag === "Intl.PluralRules" && key === "select" && !places.has(o)) how |= Change.IS_UNSEEN;
+      else if (key !== "constructor" && staysInLibrary(tag)) how |= Change.IS_UNSEEN_BY_LIBRARY;
     }
     const place = twins.includes(o) ? undefined : places.get(o);
     // Each has its own copy of a patch.
@@ -2123,16 +2192,14 @@ function bridge(roots, units, open) {
       ((first ?? former) !== Former.ABSENT || inheritsOwnMethod(o, key))
     ) {
       const name = [place[0], place[1], String(key)].join(".");
-      if (first === undefined)
-        process.emitWarning(
-          name +
-            " was replaced by code outside of this executable, and its own code goes on using the original" +
-            remedyFor(name),
-        );
+      const text = `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
+      if (first === undefined) isQuiet() && remedyFor(name) ? warnOnce(text) : process.emitWarning(text);
       return void entryOf(earlier, key, former);
     }
     if (former === Former.ABSENT && first === undefined) entryOf(additions, o, new Set()).add(key);
     const wasAdded = !d && additions.get(o)?.delete(key);
+    if (holder !== o && typeof d?.value === "function" && typeof key === "string" && isClassName(key))
+      noteClass(d.value);
     const taken = tell(holder);
     // Nothing else tells of the length of a list.
     if (!d && Array.isArray(o) && o !== Array.prototype)
@@ -2610,7 +2677,7 @@ function bridge(roots, units, open) {
     set: (o, key, value) => void (o[key] = value),
     has: (o, key) => key in o,
     delete: (o, key) => delete o[key],
-    instanceof: (o, C) => o instanceof C,
+    instanceof: (o, C) => o instanceof C || (!!overwritten && isStatic(o) && isOfOwnVersion(o, C)),
     isAnyArrayBuffer,
     textOfData: (o, ancestor, gap, indent) => binding.textOfData(o, ancestor, gap, indent) ?? OPERATIONS.rawText(o),
     textOfElements: binding.textOfData,
@@ -2851,7 +2918,6 @@ function bridge(roots, units, open) {
         });
       }
     }
-    const { isPrototypeOf } = Object.prototype;
     const inherits = (o, prototype) => Reflect.apply(isPrototypeOf, prototype, [o]);
     /** What replaces a method gets the objects of both tiers, but only has the original of its own. */
     function acceptStaticObjects({ path, o, first }) {
@@ -2895,30 +2961,47 @@ function bridge(roots, units, open) {
       }
     }
     const hasInstance = Function.prototype[Symbol.hasInstance];
+    const acceptingTests = new WeakSet();
+    /** The Symbol.hasInstance that a class would have without acceptInstances. */
+    function inheritedTest(C) {
+      let test;
+      do test = (C = Reflect.getPrototypeOf(C))?.[Symbol.hasInstance];
+      while (acceptingTests.has(test));
+      return test ?? hasInstance;
+    }
     /**
      * Makes "instanceof" true for the objects of the system library's version of a class too.
-     * Code goes by that to choose between TLS and plain text, and to keep the settings of an agent.
+     * Code goes by that to choose between TLS and plain text, to keep the settings of an agent, and to tell which events to check.
+     * Takes the name of the module for the class of its clients, and otherwise the path of the class.
      */
     function acceptInstances(C, name) {
       const [{ prototype }, known] = [C, new WeakMap()];
       const isVersion = o => request(Op.MIRROR, name, "", "prototype", o);
-      // Bun's modules would take over the handle of a net.Socket, and cannot use a static one.
+      // Bun's modules would take over the handle of a socket or a server, and cannot use a static one.
+      const isForModules = name !== "net" && !name.includes(".");
       const { value } = {
         value(o) {
+          const test = inheritedTest(C);
           // A proxy of the class has its prototype too.
-          if (this?.prototype !== prototype || !Object.hasOwn(this, "prototype"))
-            return Reflect.apply(hasInstance, this, [o]);
+          if (this?.prototype !== prototype || !Object.hasOwn(this, "prototype")) return Reflect.apply(test, this, [o]);
+          if (test !== hasInstance && Reflect.apply(test, this, [o])) return true;
           if (Object(o) !== o) return false;
           while ((o = Reflect.getPrototypeOf(o))) {
-            if (o === prototype) return true;
+            if (o === prototype) return test === hasInstance;
             if (isWrapper(o) && known.getOrInsertComputed(o, isVersion))
-              return name !== "net" || !binding.isCalledByModule();
+              return isForModules || !binding.isCalledByModule();
           }
           return false;
         },
       };
       if (Object.hasOwn(C, Symbol.hasInstance)) return;
+      acceptingTests.add(value);
       putMember(C, Symbol.hasInstance, { value, configurable: true });
+    }
+    /** Bun's compiled modules leave their fast paths for a class with a new member. So this waits until there is a need. */
+    function expectInstances(C, path) {
+      if (crossedClasses.has(path)) acceptInstances(C, path);
+      else atFirstInstance.set(path, () => acceptInstances(C, path));
     }
     /** The modules that have only been loaded for their symbols. Static code need not keep up with those until other code has one. */
     const unobserved = new Map();
@@ -2972,11 +3055,41 @@ function bridge(roots, units, open) {
       find(original("createConnection"), spy, {});
     }
     let followsChannels = false;
-    /** Takes the name of a built-in module that code has got. */
-    function noteModule(name) {
+    /** Those that the library's observers have made. They get its entries already. */
+    const observersOfLibrary = new WeakSet();
+    /** An observer of the engine has to get the entries of the library's modules too. */
+    function followObservers(module) {
+      const prototype = firstAt(module, "PerformanceObserver")?.prototype;
+      const ofEntries = {
+        __proto__: firstAt(module, "PerformanceEntry")?.prototype,
+        toJSON() {
+          return { ...this };
+        },
+      };
+      const adderFor = listener => (name, entryType, startTime, duration, detail) =>
+        listener.bufferEntry({ __proto__: ofEntries, name, entryType, startTime, duration, detail });
+      const listenerOf = self =>
+        self[Object.getOwnPropertySymbols(self).find(key => key.description === "kNodeObserver")];
+      function apply(f, self, args) {
+        if (!inherits(self, prototype) || observersOfLibrary.has(self)) return Reflect.apply(f, self, args);
+        const [earlier, result] = [listenerOf(self), Reflect.apply(f, self, args)];
+        const listener = listenerOf(self) ?? earlier;
+        if (listener) request(Op.MIRROR, "observer", "", "value", listener, "add", adderFor(listener));
+        return result;
+      }
+      for (const key of ["observe", "disconnect"])
+        if (prototype && isOwnFunction(ownValue(prototype, key)))
+          putMember(prototype, key, { value: withApply(prototype[key], apply) });
+    }
+    /** Takes the name of a built-in module that code has got, and the module if there is other code. */
+    function noteModule(name, module) {
       if (!hasCopies || isFindingSymbols) return;
       noteBases();
       if (unobserved.size && /^(node:)?(_?http|net)/.test(name)) observeRest();
+      if (/^(node:)?http2$/.test(name)) request(Op.MIRROR, "files", "");
+      if (/^(node:)?perf_hooks$/.test(name) && module) followObservers(module);
+      // Their classes are compared as those of node:http.
+      if (/^(node:)?_http_(incoming|outgoing|server|common)$/.test(name)) loadHolder("http");
       if (!followsChannels && /^(node:)?diagnostics_channel$/.test(name) && !isSubscribing)
         ((followsChannels = true), request(Op.MIRROR, "channels", ""));
     }
@@ -3165,8 +3278,7 @@ function bridge(roots, units, open) {
         if (other.key === key && other.f === f) reported.add(idOfHook(other));
       comparison = undefined;
       if (isOfProgram) warnOfMissed(key, "node:" + path);
-      else if (!isQuiet())
-        warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}${remedyFor("node:" + path)}`);
+      else warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}${remedyFor("node:" + path)}`);
     }
     function refusalOfTier(isOfProgram, reason) {
       const names = ["statically compiled code", "code that is not statically compiled"];
@@ -3242,7 +3354,7 @@ function bridge(roots, units, open) {
     function checkBases() {
       for (const [name, bases] of foundBases)
         for (const [path, found] of bases)
-          if (classAt(path) !== found && isHook("value", classAt(path)) && !isQuiet())
+          if (classAt(path) !== found && isHook("value", classAt(path)))
             warnOnce(`node:${name} was loaded before ${path} was replaced, and goes on using the original`);
     }
     /** The proxy for each "listen". Two classes have the same. */
@@ -3259,11 +3371,15 @@ function bridge(roots, units, open) {
     let ofHttpsServers;
     /** The class extends what tls.Server is when it is first used, so this must not read it sooner. */
     function checkServersOfHttps(module) {
+      function note(prototype) {
+        const C = (checkServers((ofHttpsServers = prototype)), prototype && ownValue(prototype, "constructor"));
+        if (isOwnFunction(C)) expectInstances(C, "https.Server");
+      }
       function follow(key, field, prototypeOf) {
         const f = ownMember(module, key)?.[field];
         function apply(f, self, args) {
           const result = Reflect.apply(f, self, args);
-          if (!ofHttpsServers) (serverComparisons.clear(), checkServers((ofHttpsServers = prototypeOf(result))));
+          if (!ofHttpsServers) (serverComparisons.clear(), note(prototypeOf(result)));
           return result;
         }
         if (!f || isHook(field, f)) return;
@@ -3271,7 +3387,7 @@ function bridge(roots, units, open) {
         if (field === "get") followingGetters.add(proxy);
         putMember(module, key, { [field]: proxy });
       }
-      if (isOwnFunction(ownValue(module, "Server"))) checkServers((ofHttpsServers = module.Server.prototype));
+      if (isOwnFunction(ownValue(module, "Server"))) note(module.Server.prototype);
       follow("Server", "get", C => C.prototype);
       follow("createServer", "value", Reflect.getPrototypeOf);
     }
@@ -3306,7 +3422,7 @@ function bridge(roots, units, open) {
           refuseWith(refusalOfParts(self) || refusalOfClient(false));
           // node:tls keeps the class that it finds, and may have been loaded sooner than in Bun.
           const Socket = ownValue(loadedModules.get("net") ?? {}, "Socket");
-          if (Socket !== Reflect.getPrototypeOf(TLSSocket) && isHook("value", Socket) && !isQuiet())
+          if (Socket !== Reflect.getPrototypeOf(TLSSocket) && isHook("value", Socket))
             warnOnce("node:tls was loaded before net.Socket was replaced, and goes on using the original");
           seen.add(self);
         }
@@ -3333,6 +3449,10 @@ function bridge(roots, units, open) {
       const C = Object.hasOwn(classes, name) && firstAt(module, classes[name]);
       ((comparison = undefined), serverComparisons.clear(), binding.rememberFinding(Hooks.UNKNOWN));
       if (isOwnFunction(C)) acceptInstances(C, name);
+      const keys = name === "http" ? ["IncomingMessage", "OutgoingMessage", "ServerResponse"] : [];
+      if (name === "net" || name === "tls" || name === "http")
+        for (const key of ["Server", ...keys])
+          if (isOwnFunction(firstAt(module, key))) expectInstances(firstAt(module, key), `${name}.${key}`);
       noteBases();
       if (name === "tls") {
         if (isOwnFunction(C)) checkClients(C);
@@ -3458,9 +3578,13 @@ function bridge(roots, units, open) {
       refusalOfClient,
       hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),
       forgetHooks,
+      isHook,
+      isProxy,
+      noteObserver: o => void observersOfLibrary.add(o),
       checkSocket,
       checkAgent,
       checkRequest,
+      followFiles: () => void (expectChanges(), getBuiltinModule("fs")),
       checkServer,
       warnOfLostHook: (path, key) => warnOfMissed(key, "node:" + path),
       /** Another module may load that one, which nothing would tell of. */
@@ -3992,6 +4116,17 @@ function bridge(roots, units, open) {
   };
   const isWaiting = binding.run();
   if (!isInPreload) return promiseOfEntry(isWaiting);
+  /** Nothing leads to followModule for this module. */
+  function followSync(module, key) {
+    module[key] = new Proxy(module[key], {
+      apply(f, self, args) {
+        Reflect.apply(f, self, args);
+        if (isInPreload) request(Op.IMPORTED, process, "*", undefined, " ");
+      },
+    });
+    binding.forgetChange(module, key);
+  }
+  if (open) followSync(require("node:module"), "syncBuiltinESMExports");
   /** A hook such as require-in-the-middle only changes a module once that is loaded, which static code does without the engine. */
   function showModules() {
     const hook = process.getBuiltinModule;
@@ -4006,10 +4141,11 @@ function bridge(roots, units, open) {
         // The program may never load it.
       }
   }
-  // The program waits in $startWithEngine.
+  // The program waits in $startWithEngine or endModules.
   binding.holdEntry(() => {
     isInPreload = false;
-    if (open) (nameAll(), showModules());
+    if (open) (nameAll(), showModules(), unlessThrown(Op.IMPORTED, process, "", undefined, " "));
+    tellsOfPreloads = false;
     if (startsInJob !== undefined) OPERATIONS.prepareTicks(startsInJob);
     return promiseOfEntry(binding.resume());
   });

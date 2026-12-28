@@ -112,6 +112,7 @@ function sendObject(o) {
   // See static_tier/borrowers.h. Once `staysAttached` has returned, a view that a native call has also has its buffer.
   if (__inParts && $is(o, "typed") && (staysAttached(o), $c_dyn_send_view(o))) return;
   let id = exposedIds.get(o);
+  const isNew = id === undefined;
   if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
   if (isDecorated) ($c_host_reference(Tag.STATIC, id), $c_host_text("decorated"));
@@ -133,11 +134,29 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
   else if ($hasOwn(o, "$$handled")) sendPromise(o);
+  else if (__inParts && isNew && awaitedClasses && awaitedClassOf(o)) sendInstance(o, id);
   else $c_host_text(isRealError(o) ? "error" : "object");
   // A copy must not have its prototype of the main realm again, not even until it has asked.
   if (!isDecorated) return;
   send($is(prototype, "host") ? prototype : prototype && undefined);
   (sendPrimitive(!!($state(o) & CLOSED)), $c_host_number(Tag.END));
+}
+/** The last of the classes of the library that the engine hears of with their first instance. Each has the one before. */
+let awaitedClasses;
+function awaitedClassOf(o) {
+  "use reserve";
+  "use shared";
+  for (; $is(o, "object") && !$is(o, "host"); o = $prototypeOf(o))
+    for (let it = awaitedClasses; it; it = it.earlier) if (it.prototype === o) return it;
+}
+/** See expectInstances in engine.js. */
+function sendInstance(o, id) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  ($c_host_text("instance"), $c_host_reference(Tag.STATIC, id), $c_host_text(isRealError(o) ? "error" : "object"));
+  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined) sendPrimitive(it.path);
+  $c_host_number(Tag.END);
 }
 const isForeign = x => $is(x, "host") && $c_host_origin(x.$$id | 0) === Origin.FOREIGN;
 function innermostOf(f) {
@@ -626,7 +645,7 @@ function serveObject(request, o, values) {
     case Op.PAIR:
       return name ? pairModule(textOnly(name), textOnly(value), values[3], values[4]) : pairVersions();
     case Op.IMPORTED:
-      return importedMembers(textOnly(name), value);
+      return values[3] ? settleImports(textOnly(name), textOnly(values[3])) : importedMembers(textOnly(name), value);
     case Op.IS_POLYFILL:
       return (
         !!o["__core-js_shared__"]?.state?.has(name) ||
@@ -983,6 +1002,7 @@ function takeChange(o, key, how, old, given) {
   if (how & Change.IS_ALIAS && $c_dyn_flags(o, key) >= 0) return Taken.BACK;
   if (isLocked(o, key)) return (reportLocked(key), Taken.NOT);
   settleMember(o, key);
+  if (how & Change.IS_UNSEEN_BY_LIBRARY && $hasOwn(o, "$$interface")) how |= Change.IS_UNSEEN;
   if (!isBuiltin(o) && (how & 3) !== Former.ACCESSOR && hasValue(given) && hasOnlyGetter(o, key)) return Taken.NOT;
   const isVariable = isGlobal && typeof key === "string" && !isNamedGlobal(key);
   const d = isVariable || how & Change.IS_UNSEEN ? given : memberAfter(o, key, how, old, given);
@@ -1099,6 +1119,7 @@ function keepExport(o, key, d, old) {
   else if (!d && exported[key] === undefined) delete exported[key];
 }
 const formerExports = module => {};
+const settleImports = (name, accessors) => {};
 /** What the members were that have changed. That is undefined for a new one, and may be for an original. */
 function importedMembers(name, standIn) {
   "use shared";

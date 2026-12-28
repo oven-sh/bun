@@ -121,7 +121,7 @@ const Op = {
   ACCEPT: 87,
   /** Other code has the engine's version of a module or a class, and is to hear of what the program does to its own. */
   PAIR: 88,
-  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. */
+  /** The engine is about to make the namespace of a built-in module. Gives what has changed since the program has imported that. With a third value, it is for settleImports. */
   IMPORTED: 89,
   /** Other code has frozen or sealed a built-in, or has prevented its extension. Without the answers to the first two, whether the program has. */
   FREEZE_BUILTIN: 90,
@@ -135,7 +135,7 @@ const Op = {
 const Former = { ABSENT: 0, LAZY: 1, ACCESSOR: 2, DATA: 3 };
 /** These are added to that. The first is for a new value that the engine has made itself, the second if static code may have heard of it,
  * and the third for a new name of a built-in function, which either the engine or other code may have added. Static code cannot take one with the fourth. */
-const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32 };
+const Change = { IS_ORIGINAL: 4, IS_REPEATED: 8, IS_ALIAS: 16, IS_UNSEEN: 32, IS_UNSEEN_BY_LIBRARY: 64 };
 /** What the program has put into its version of an object of Op.PAIR. The last is another function of the system library. */
 const Member = { CHANGED: 0, ORIGINAL: 1, OF_LIBRARY: 2 };
 /** What static code has made of it. After the last, each tier has its own value again. */
@@ -148,7 +148,7 @@ const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInter
  * With "isOriginal", the value is the one that the tier itself began with.
  */
 const MIRRORED = `net: connect createConnection
-net.Socket.prototype: connect emit
+net.Socket.prototype: connect emit blockList
 net.Server.prototype: listen
 tls: connect createSecureContext checkServerIdentity
 tls.TLSSocket.prototype: connect emit _start

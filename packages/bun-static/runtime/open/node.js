@@ -94,6 +94,7 @@ Object.assign(__annotations, {
   own: (name, module) => void (OWN_MODULES[name] = module),
   realm: () => globalThis,
   symbol: symbolOfModule,
+  endModules,
   engineModule: name => ($runtimeOnly(), engine("module", name)),
   engineCall: (...args) => ($runtimeOnly(), engine("callMember", ...args)),
   engineError: (...args) => ($runtimeOnly(), engine("makeError", ...args)),

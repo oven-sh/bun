@@ -425,17 +425,20 @@ function syncExports() {
   exportsAge++;
   for (const id in IS_IMPORTED) {
     const module = knownModule(id) ?? knownModule(`node:${id}`);
-    if (!module) continue;
-    module.$$imports = isBuiltin(module) ? undefined : laterExports(objectOnly(module));
-    const namespace = NAMESPACES[id];
-    if (namespace)
-      for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
-        // The `wrapper` of node:module is a new object each time.
-        if (key !== "default" && key !== "wrapper" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
-          $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
+    if (module) renewExports(module, id);
   }
   for (let n = 0; n < importers.length; n++) $call(importers[n], undefined);
 }
+function renewExports(module, id) {
+  module.$$imports = isBuiltin(module) ? undefined : laterExports(objectOnly(module));
+  const namespace = NAMESPACES[id];
+  if (namespace)
+    for (const key of $c_dyn_keys(objectOnly(namespace), WITH_NAMES))
+      // The `wrapper` of node:module is a new object each time.
+      if (key !== "default" && key !== "wrapper" && $c_dyn_flags(objectOnly(namespace), key) < ACCESSOR)
+        $c_dyn_put(objectOnly(namespace), key, imported(module, key), READ_ONLY | PERMANENT);
+}
+const loadedModules = () => [...Object.entries(MODULES), ...Object.entries(LOADED_MODULES)];
 /** The library hears of each change to it from now on. It is no twin otherwise. */
 function mirror(o, path) {
   [o.$$twinIn, o.$$mirrored] = [path, true];
@@ -446,6 +449,10 @@ function watchForHooks(o) {
   if (!$is(o, "object") || isExotic(o)) return false;
   if (!isWatched(o)) (([o.$$twinIn, o.$$isOnlyForHooks] = ["", true]), $c_dyn_watch(objectOnly(o)));
   return (o.$$mayHaveHooks = true);
+}
+function beforeEachChange(o, f) {
+  if (!isWatched(o)) (([o.$$twinIn, o.$$isOnlyForHooks] = ["", true]), $c_dyn_watch(o));
+  o.$$beforeChange = f;
 }
 /** The last of the members of prototypes that only the engine finds. Each has the one before. A string stands for the private symbol with that description, and has a getter. */
 let engineMembers;
@@ -475,6 +482,15 @@ function fallBackToInterface(made, F, target) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
+  // See $checkOriginal in system/network.top.js.
+  if (
+    (key === "listen" || key === "serve" || key === "spawn" || key === "spawnSync") &&
+    isBuiltin(o) &&
+    o.$$path === '["Bun"]' &&
+    (hasValue(d) || d?.get)
+  )
+    SYSTEM_HOOKS["Bun." + key] = hasValue(d) ? d.value : d.get;
+  if ($hasOwn(o, "$$beforeChange")) $call(o.$$beforeChange, undefined, key, d && fromDescriptor(d));
   if ($hasOwn(o, "$$mayHaveHooks")) SYSTEM_HOOKS.changeHooks(o, key, d, heldMember(o, key));
   if ($hasOwn(o, "$$pair") && (changePaired(o, key, d), !$hasOwn(o, "$$mirrored"))) return true;
   if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
@@ -1752,6 +1768,7 @@ const SYSTEM = {
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
   watchForHooks: o => watchForHooks(o),
+  beforeEachChange: (o, f) => beforeEachChange(objectOnly(o), f),
   /** Whether static code is known to have all hooks of the engine, and with true, the engine all of static code. */
   hasAllHooks: inBoth => $c_host_has_finding(inBoth ? Hooks.ALL_IN_BOTH : Hooks.ALL_IN_PROGRAM),
   isOfLibrary: f => isOfLibrary(f) && !$hasOwn(f, "$$boundTarget"),
@@ -1781,6 +1798,7 @@ const SYSTEM = {
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
   isInBoth: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$twinAt"),
+  awaitInstance: (path, prototype) => void (awaitedClasses = { path, prototype, earlier: awaitedClasses }),
   showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),

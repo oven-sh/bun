@@ -45,6 +45,7 @@ var $mirrors;
 var $hooked;
 function $noteHooked(name, C) {
   ($hooked ??= { __proto__: null })[name + ".prototype"] = C.prototype;
+  $accept(name, C.prototype);
   $mirrors?.forgetHooks(true);
 }
 function $mirror(path, o, keys, first, load) {
@@ -66,6 +67,7 @@ function $startMirrors(wanted, isNew) {
 var $accepted;
 function $accept(module, prototype) {
   $accepted = { module, prototype, earlier: $accepted };
+  if (module.includes(".")) $prelude.awaitInstance(module, prototype);
 }
 function $isAccepted(module, prototype) {
   for (let it = $accepted; it; it = it.earlier) if (it.module === module) return it.prototype === prototype;
@@ -76,13 +78,26 @@ function $extendsOtherVersion(o, key) {
   while ($isObject(o) && !$prelude.isHost(o)) o = Object.getPrototypeOf(o);
   return $isObject(o) && (o === $inEngine(key).prototype || $prelude.engine("instanceof", o, $inEngine(key)));
 }
+/** For each NodeEntryObserver of the engine that observes something, the one that passes on the library's entries. */
+var $entryFollowers;
+function $followObserver(listener, add) {
+  const follower =
+    ($entryFollowers ??= new Map()).get(listener) ?? new (require("internal/shared").NodeEntryObserver)();
+  const types = [...listener.types];
+  if (!types.length) return ($entryFollowers.delete(listener), follower.disconnect());
+  follower.bufferEntry = ({ name, entryType, startTime, duration, detail }) =>
+    void (types.includes(entryType) && add(name, entryType, startTime, duration, detail));
+  ($entryFollowers.set(listener, follower), follower.observe(types));
+}
 /** Whether the engine goes by what it has last been told of the hooks here. Undefined until it has asked. */
 var $areHooksCompared;
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
   if (path === "channels") return void $optional("./followers");
+  if (path === "files") return void $optional("./served-files");
   if (path === "input")
     return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
+  if (path === "observer") return $followObserver(d.value, d.add);
   if (path === "methods") return $mirrors.METHODS;
   if (path === "hook") return $mirrors.isHook(key, d.value);
   if (path === "hooks") return (($areHooksCompared = true), $mirrors?.hooksAt(key));
@@ -110,6 +125,20 @@ function $takeMirrored(path, key, d) {
   if (id === "_http_agent") $optional("node/_http_agent");
   return $mirrors?.take(path, key, d);
 }
+/** Bun's modules go through "Bun.listen", "Bun.spawn" and the like, and so call what has replaced those. The library's do not. */
+function $checkOriginal(users, key) {
+  const f = $prelude.hooks[key];
+  if (typeof f !== "function" || $prelude.isOfLibrary(f)) return;
+  $prelude.hooks[key] = undefined;
+  const isHost = $prelude.isHost(f);
+  if (isHost && !$prelude.engine("isHook", "value", f)) return;
+  // Sentry puts a proxy there to wrap "fetch" and "routes", which node:http does not pass.
+  const mayBeSentry = key === "Bun.serve" && "__SENTRY__" in globalThis;
+  if (mayBeSentry && (isHost ? $prelude.engine("isProxy", f) : $prelude.partsOfProxy(f))) return;
+  $prelude.printError(
+    `warn: the statically compiled ${users} do not call what has replaced ${key}. Build with "--without system" to make it apply\n`,
+  );
+}
 /** See sharing.js. */
 function $sharesObjects() {
   return !!$optional("./sharing");
@@ -125,7 +154,9 @@ function $leavesHttpClasses(makesPlainServer = false) {
 /** Frameworks put the prototypes of a module under each request, so they have to see the classes that their servers use. */
 function $classOfServers(key, Ours) {
   if (!(key.startsWith("node:http.") ? $leavesHttpClasses() : $leavesTlsServers())) return $standsFor(Ours, key);
-  const [Real, test] = [$inEngine(key), Function.prototype[Symbol.hasInstance]];
+  const Real = $inEngine(key);
+  // Other code may have given it one.
+  const test = (Object.hasOwn(Real, Symbol.hasInstance) ? Real : Function.prototype)[Symbol.hasInstance];
   function value(o) {
     return test.call(this, o) || (this === Real && o instanceof Ours);
   }

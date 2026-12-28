@@ -22,7 +22,7 @@ __native(rangesOfProperty, name => {
   for (let n = 0; n < ranges.length; n++) ranges[n] = halves.charCodeAt(2 * n) | (halves.charCodeAt(2 * n + 1) << 16);
   return ranges;
 });
-globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runParts());
+globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), awaitPreloads(), runParts());
 /** A named import is read when it is first used, or before its member changes. IMPORTS has the modules for each name. */
 function keepImport(o, key) {
   if (IMPORTS[key]?.includes(o)) (o.$$imports ??= $create(null))[key] = imported(o, key);
@@ -31,6 +31,36 @@ const imported = (o, key) =>
   o.$$imports && key in o.$$imports ? o.$$imports[key] : (refusesEngine && checkExport(o, key), presentExport(o, key));
 const checkExport = (o, key) => {};
 const presentExport = (o, key) => o[key];
+/** Each with one of its names. */
+const loadedModules = () => Object.entries(MODULES);
+const renewExports = (module, id) => void (module.$$imports = undefined);
+/** For each, the keys of its accessors between spaces. An import only reads those when it is used. */
+const importsOfPreloads = Object.create(null);
+/**
+ * A module exports what it has when a preload imports it, or else when the preloads are over.
+ * The name is empty for that, and "*" if a preload brings all exports up to date.
+ */
+function settleImports(name, accessors) {
+  "use shared";
+  "use rare";
+  const idOf = name => name.replace("node:", "").replace("thirdparty:", "");
+  const isImport = name !== "" && name !== "*";
+  const modules = loadedModules();
+  const settled = name === "*" ? [] : modules.filter(([other]) => importsOfPreloads[idOf(other)]);
+  if (isImport) importsOfPreloads[idOf(name)] ??= accessors;
+  for (const [other, module] of modules) {
+    if ((isImport && idOf(name) !== idOf(other)) || !$is(module, "object") || isExotic(module)) continue;
+    const earlier = settled.find(entry => entry[1] === module);
+    if (!earlier) {
+      if ($hasOwn(module, "$$exportsAge")) module.$$exportsAge = -1;
+      renewExports(module, other.replace("node:", ""));
+    } else if (module.$$imports) {
+      const [unread, kept] = [textOnly(importsOfPreloads[idOf(earlier[0])]), $create(null)];
+      for (const key in module.$$imports) if (!unread.includes(` ${key} `)) kept[key] = module.$$imports[key];
+      module.$$imports = kept;
+    }
+  }
+}
 __native(__module, name => {
   "use generic";
   return (

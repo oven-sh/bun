@@ -13,6 +13,8 @@ export const data = {
 export const patches: Area["patches"] = {
   "builtins/ProcessObjectInternals": [
     [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
+    ["new fs.WriteStream(", `new ($$classOfStdio(fs, "WriteStream"))(`],
+    [`require("node:fs").ReadStream`, `$$classOfStdio(require("node:fs"), "ReadStream")`],
     ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
     ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
     ["native.getReader()", `require("./standardInput").lockInputFor(stream)`],
@@ -28,7 +30,7 @@ export const patches: Area["patches"] = {
   "node:child_process": [
     // That of a worker of node:cluster is the engine's.
     [/^  ChildProcess,$/m, `ChildProcess: $$standsFor(ChildProcess, "node:child_process.ChildProcess"),`],
-    [/\bBun\.(?=spawn)/g, `require("./spawn").`],
+    [/\bBun\.(?=(spawn\w*))/g, `($$checkOriginal("functions of child_process", "Bun.$1"), require("./spawn")).`],
     ["handle?.[fdToStdioName(i)]", `handle && require("./spawn").outputOf(handle, i)`],
     [`require("internal/streams/native-readable").constructNativeReadable`, `require("./pipes").readableOf`],
     [`require("internal/util/inspect")`, `require("node:util")`],

@@ -174,6 +174,7 @@ listOf open/arrays.js prelude.js
 listedBy host.js open/parts.js
 listenersChanged open/events.js open/signals.js
 loadArrivals host.js open/signals.js
+loadedModules open/parts.js open/system.js
 local open/library.js prelude.js
 makeSlot open/node.js text.js
 mappedSteps collections.js open/parts.js
@@ -236,6 +237,7 @@ registeredSymbol host.js open/parts.js
 rejectModule open/system.js prelude.js
 removeAbortAlgorithm open/events.js open/signals.js
 removeTimeout loop.js open/system.js
+renewExports open/parts.js open/system.js
 reparentVersion open/objects.js open/system.js
 replaceElements open/arrays.js prelude.js
 replayChanges host.js open/host.js
@@ -263,6 +265,7 @@ serveOwnTask host.js open/system.js
 serveTick host.js open/system.js
 setLastIndex open/patterns.js regexp.js
 setWatchLimits open/targets.js open/weak.js
+settleImports open/host.js open/parts.js
 settleMember open/objects.js open/system.js
 sharedArguments library.js open/host.js
 show host.js open/host.js

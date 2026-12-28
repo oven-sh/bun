@@ -26,6 +26,11 @@ async function built(source: string, flags = ["--without", "inference"], files =
   }
   return { cwd, compare, [Symbol.dispose]: () => directory[Symbol.dispose]() };
 }
+/** Returns both outputs together. */
+async function withWarnings({ cwd }: { cwd: string }, args: string[], variables = {}) {
+  const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", ...args];
+  return (await run(cwd, cmd, { NODE_NO_WARNINGS: undefined, ...variables })).stdout;
+}
 /** It answers with the port of the client. */
 const secureServer = (more = {}) =>
   Bun.serve({
@@ -1861,6 +1866,32 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([text])).toBe("0\n");
   });
 
+  test.each([
+    ["with code from the disk", "--allow-code-from-disk", ""],
+    [
+      "in a worker",
+      "--without=inference",
+      'if (require("node:cluster").isPrimary) require("node:cluster").fork(); else',
+    ],
+  ])("respondWithFile does not miss a hook of node:fs in silence %s", async (_, flag, start) => {
+    const source = `const [fs, http2] = [require("node:fs"), require("node:http2")];
+      const [key, path] = process.argv.slice(2), old = fs[key];
+      if (old) fs[key] = (...args) => old(...args);
+      function respond(stream) {
+        if (path) stream.respondWithFile(path);
+        else stream.respond(), stream.end();
+      }
+      ${start} http2.createServer().on("stream", respond).listen(0, "127.0.0.1", function () {
+        http2.connect("http://127.0.0.1:" + this.address().port).request().resume().on("end", () => process.exit());
+      });`;
+    using program = await built(source, [flag]);
+    for (const key of ["open", "createReadStream"]) {
+      expect(await withWarnings(program, [key, "ca.pem"])).toContain(`has done to "${key}" of node:fs`);
+      expect(await withWarnings(program, [key])).toBe("");
+    }
+    expect(await withWarnings(program, ["none", "ca.pem"])).toBe("");
+  });
+
   test("a context trusts the same in the engine if its options or the defaults have changed since", async () => {
     using server = secureServer();
     const source = `const tls = require("node:tls");
@@ -1883,6 +1914,45 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const text = `/* bun:jsc */ return process.getBuiltinModule("tls").connect(port, "127.0.0.1", { secureContext })`;
     for (const last of ["", "1"])
       expect(await program.compare([text, `${server.port}`, last])).toBe("0\n1\n1\n0\n0\n0\n1\n");
+  });
+
+  test("a context trusts the same in the engine if its files have changed since", async () => {
+    using server = secureServer({ ca: tls.cert, requestCert: true, rejectUnauthorized: true });
+    const source = `const [fs, tls] = [require("node:fs"), require("node:tls")];
+      const [ours, other] = [fs.readFileSync("ca.pem"), tls.rootCertificates[0]];
+      const get = new Function("url", "secureContext", process.argv[2]);
+      for (const [first, later] of [[other, ours], [ours, other], [ours], [ours, ours]]) {
+        fs.writeFileSync("a", first + "\\n" + (process.argv[4] ?? "")), fs.writeFileSync("b", ours), fs.copyFileSync("key.pem", "c");
+        const context = tls.createSecureContext({ caFile: "a", certFile: "b", keyFile: "c" });
+        if (later) fs.writeFileSync("a", later);
+        else for (const name of "abc") fs.unlinkSync(name);
+        console.log(await new Promise(done =>
+          get(process.argv[3], context).on("response", () => done(1)).on("error", () => done(0))));
+      }
+      process.exit();`;
+    using program = await built(source, undefined, { "key.pem": tls.key });
+    const text = `/* bun:jsc */ return process.getBuiltinModule("https").get(url, { secureContext, agent: false })`;
+    expect(await program.compare([text, server.url.href])).toBe("0\n1\n1\n1\n");
+    const block = "-----BEGIN OTHER-----\nAAAA\n-----END OTHER-----\n";
+    expect(await withWarnings(program, [text, server.url.href, block])).toContain(
+      "warn: the caFile of a TLS context has changed",
+    );
+  });
+
+  test("a context does not keep a large file, and warns if the engine finds it changed", async () => {
+    using server = secureServer();
+    const source = `const [fs, tls] = [require("node:fs"), require("node:tls")];
+      const get = new Function("url", "secureContext", process.argv[2]);
+      fs.writeFileSync("a", tls.rootCertificates.join("\\n"));
+      const context = tls.createSecureContext({ caFile: "a" });
+      if (process.argv[4]) fs.writeFileSync("a", tls.rootCertificates[0]);
+      await new Promise(done => get(process.argv[3], context).on("error", done));`;
+    using program = await built(source);
+    const text = `/* bun:jsc */ return process.getBuiltinModule("https").get(url, { secureContext, agent: false })`;
+    expect(await withWarnings(program, [text, server.url.href])).toBe("");
+    expect(await withWarnings(program, [text, server.url.href, "change"])).toBe(
+      "warn: the caFile of a TLS context has changed, and code that is not statically compiled reads it again\n",
+    );
   });
 
   test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
@@ -2208,12 +2278,216 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     for (const args of [[], ["http2"]]) expect(await program.compare(args)).toBe("called\n");
   });
 
+  test("a server does not miss a replacement of Bun.listen or Bun.serve in silence", async () => {
+    const replace = `const [key, form] = process.argv.slice(3), old = Bun[key];
+      if (form === "sentry") globalThis.__SENTRY__ = {};
+      Bun[key] = form !== "function" ? new Proxy(old, {}) : options => old({ ...options, hostname: "127.0.0.2" });
+      if (form === "restored") Bun[key] = old;`;
+    const source = `if (process.argv[2]) ${required}; else { ${replace} }
+      for (const module of [require("node:net"), require("node:http")])
+        for (const _ of "ab") await new Promise(done => module.createServer().listen(0, "127.0.0.1", done));
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": replace });
+    for (const [key, module] of Object.entries({ listen: "net", serve: "http" }))
+      for (const file of ["", "/loaded.cjs"])
+        for (const form of ["function", "proxy", "sentry", "restored"]) {
+          const isQuiet = form === "restored" || (form === "sentry" && key === "serve");
+          const warning = `warn: the statically compiled servers of ${module} do not call what has replaced Bun.${key}. Build with "--without system" to make it apply\n`;
+          expect(await withWarnings(program, [file, key, form]), `${file} ${key} ${form}`).toBe(isQuiet ? "" : warning);
+        }
+  });
+
+  test.each(TWO_TIERS)(
+    "a check knows the other tier's servers and messages by their classes, %s",
+    async (flags, other) => {
+      const tier = `const modules = { net: require("node:net"), tls: require("node:tls"), http: require("node:http"), https: require("node:https") };
+      const paths = "net.Server tls.Server http.Server https.Server http.IncomingMessage http.OutgoingMessage http.ServerResponse";
+      const classesOf = o => paths.split(" ").filter(path => o instanceof path.split(".").reduce((o, key) => o[key], modules)).join();
+      module.exports = { modules, classesOf };`;
+      const source = `const tiers = [require("./compiled.cjs"), ${other}];
+      const [{ modules }, { classesOf }] = process.argv[3] ? tiers.reverse() : tiers;
+      const server = modules.http.createServer((request, response) => {
+        const servers = Object.values(modules).map(module => module.createServer());
+        for (const o of [server, request, response, request.socket, {}, ...servers]) console.log(classesOf(o));
+        process.exit();
+      });
+      server.listen(0, "127.0.0.1", () => fetch("http://127.0.0.1:" + server.address().port));`;
+      using program = await built(source, flags.split(" "), { "compiled.cjs": tier, "loaded.cjs": tier });
+      for (const isReversed of ["", "1"])
+        expect(await program.compare(["/loaded.cjs", isReversed])).toContain("http.Server\nhttp.IncomingMessage\n");
+    },
+  );
+
+  test("the classes of the engine stay as they are until it has an instance of the library", async () => {
+    const source = `const { server, marked } = ${required};
+      server.listen(0, "127.0.0.1", () => void require("node:http").get("http://127.0.0.1:" + server.address().port, response => {
+        console.log(marked(), marked(response));
+        process.exit();
+      }));`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const http = require("node:http");
+        exports.server = http.createServer((request, response) => response.end());
+        exports.marked = () => JSON.stringify(["Server", "IncomingMessage", "OutgoingMessage", "ServerResponse"]
+          .filter(key => Object.hasOwn(http[key], Symbol.hasInstance)));`,
+    });
+    expect(await withWarnings(program, ["/loaded.cjs"])).toBe('[] ["IncomingMessage"]\n');
+  });
+
+  test("the classes of the network keep the Symbol.hasInstance that they inherit", async () => {
+    const source = `const check = ${required}, { IncomingMessage } = require("node:http"), { Socket } = require("node:net");
+      console.log(check(new IncomingMessage(), new Socket()));`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const classes = [require("node:http").IncomingMessage, require("node:net").Socket, require("node:tls").TLSSocket];
+        const usual = Function.prototype[Symbol.hasInstance], refused = new classes[1]();
+        Object.defineProperty(require("node:stream"), Symbol.hasInstance, {
+          value(o) { return o === 1 || (o !== refused && usual.call(this, o)); },
+        });
+        module.exports = (...given) => classes.map(C => [1, 2, refused, ...given].map(o => +(o instanceof C)).join("")).join();`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("10010,10001,10000\n");
+  });
+
+  test("a class of servers keeps the Symbol.hasInstance that other code has given it", async () => {
+    using program = await built(
+      `${required}; console.log(1 instanceof require("node:http").Server);`,
+      ["--allow-code-from-disk"],
+      {
+        "loaded.cjs": `Object.defineProperty(require("node:http").Server, Symbol.hasInstance, { value: x => x === 1 });`,
+      },
+    );
+    expect(await program.compare(["/loaded.cjs"])).toBe("true\n");
+  });
+
   test("the engine's ws calls what has replaced https.request", async () => {
     const source = `import https from "node:https"; import WebSocket from "ws";
       https.request = () => (console.log("replaced"), process.exit());
       new WebSocket("wss://127.0.0.1:1", { finishRequest: request => request.end() }).on("error", error => console.log(error.code));`;
     using program = await built(source, ["--allow-code-from-disk"]);
     expect(await program.compare([])).toBe("replaced\n");
+  });
+
+  test.each(["inference", "inference,system"])(
+    "named imports see the changes of preloads, without %s",
+    async without => {
+      // Only the system library has real namespaces.
+      const withOs =
+        without === "inference"
+          ? 'import * as os from "node:os";'
+          : 'import { homedir } from "node:os"; const os = { homedir };';
+      const source = `import { readFileSync, ReadStream } from "node:fs";
+      ${withOs}
+      import { runInNewContext } from "node:vm";
+      import { connect } from "node:net";
+      import { join } from "node:path";
+      import { Glob } from "bun";
+      const kept = { readFileSync, join, runInNewContext };
+      console.log([readFileSync, os.homedir, runInNewContext, connect, join, ...Object.values(kept), Glob, ReadStream].map(f => +(f.name === "hook")).join(""));`;
+      const imports = ["fs", "os", "vm", "net", "path"].map(name => `import "node:${name}";`).join("");
+      const hooks = `for (const [name, key] of Object.entries({ "node:fs": "readFileSync", fs: "ReadStream", os: "homedir", vm: "runInNewContext", net: "connect", path: "join", bun: "Glob" })) {
+        const old = require(name)[key];
+        require(name)[key] = function hook() { return old.apply(this, arguments); };
+      }`;
+      using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+        "hooks.cjs": hooks,
+        "imports.mjs": imports,
+        "sync.mjs": `import { syncBuiltinESMExports } from "node:module"; syncBuiltinESMExports();`,
+      });
+      const after = (...files: string[]) =>
+        program.compare([], { BUN_OPTIONS: files.map(file => `--preload=./${file}`).join(" ") });
+      expect(await after("hooks.cjs")).toBe("1111111111\n");
+      expect(await after("hooks.cjs", "imports.mjs")).toBe("1111111111\n");
+      expect(await after("imports.mjs", "hooks.cjs")).toBe("0000000011\n");
+      expect(await after("imports.mjs", "hooks.cjs", "sync.mjs")).toBe("1111111111\n");
+    },
+  );
+
+  test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
+    const source = `const { spawnSync } = Bun;
+      if (process.argv[2]) Bun.spawnSync = (...args) => spawnSync(...args);
+      for (const text of "ab") console.log(require("node:child_process").execSync("echo " + text).toString().trim());`;
+    using program = await built(source, ["--without", "inference"]);
+    expect(await withWarnings(program, [])).toBe("a\nb\n");
+    expect(await withWarnings(program, ["1"])).toBe(
+      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system" to make it apply\na\nb\n',
+    );
+  });
+
+  test("static code keeps a function whose wrapper in a preload would not take its objects", async () => {
+    const source = `console.log(require("node:util").types.isMap(new Map()));
+      console.log((await new ReadableStream({ pull: c => c.enqueue(1) }).getReader().read()).value);`;
+    using program = await built(source + "export {};", ["--allow-code-from-disk", "--without", "inference"], {
+      "preload.cjs": `for (const [o, key] of [[require("node:util").types, "isMap"], [ReadableStreamDefaultReader.prototype, "read"]]) {
+        const old = o[key];
+        o[key] = function () { return old.apply(this, arguments); };
+      }
+      // As core-js does.
+      DOMException.prototype.constructor = function DOMException() {};`,
+    });
+    const warning = (key: string) =>
+      `warn: statically compiled code does not see what other code has done to "${key}" of a built-in\n`;
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+      warning("read") + warning("isMap") + "true\n1\n",
+    );
+  });
+
+  test("the library's objects are instances of other code's wrapper of their class", async () => {
+    const source = `const fs = require("node:fs");
+      ${required};
+      const made = [fs.statSync("/"), fs.readdirSync("/", { withFileTypes: true })[0], {}];
+      console.log([fs.Stats, fs.Dirent, fs.Dir].map(C => made.map(o => +(o instanceof C)).join("")).join());`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const fs = require("node:fs");
+        fs.Stats = Object.assign(function () {}, { prototype: fs.Stats.prototype });
+        fs.Dirent = new Proxy(fs.Dirent, {});
+        fs.Dir = class extends fs.Dirent {};`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
+  });
+
+  test("a server refuses an object of the engine that only inherits from Response", async () => {
+    const source = `const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: ${required} });
+      console.log((await fetch(server.url)).status);
+      server.stop(true);`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `module.exports = () => ({ __proto__: Response.prototype, [Bun.inspect.custom]: () => "other" });`,
+    });
+    expect(await withWarnings(program, ["/loaded.cjs"])).toBe(
+      "error: Expected a Response object, but received 'other'\n204\n",
+    );
+  });
+
+  test("the standard streams work if other code has replaced the streams of node:fs", async () => {
+    const replace = `const fs = require("node:fs");
+      for (const key of ["ReadStream", "WriteStream"]) {
+        const Old = fs[key];
+        fs[key] = function (...args) { Old.apply(this, args); };
+        fs[key].prototype = Object.create(Old.prototype);
+      }`;
+    const source = `if (process.argv[2]) ${required};
+      if (process.argv[3]) require("./compiled.cjs");
+      await process.stdin.toArray();
+      for (const text of "abc") process.stdout.write(text);
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": replace, "compiled.cjs": replace });
+    for (const twice of ["", "1"]) {
+      expect(await program.compare(["/loaded.cjs", twice])).toBe("abc");
+      expect(await program.compare(["", twice], { BUN_OPTIONS: "--preload ./loaded.cjs" })).toBe("abc");
+    }
+  });
+
+  test("the engine's requests heed a list of blocked addresses that all sockets inherit", async () => {
+    using server = rawServer(() => ok("body"));
+    const source = `const net = require("node:net");
+      (net.Socket.prototype.blockList = new net.BlockList()).addAddress(process.argv[3]);
+      if (process.argv[4]) Object.defineProperty(net.Socket.prototype, "blockList", { writable: false });
+      ${required};`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const end = x => (console.log(x.code ?? "answered"), process.exit());
+        if (process.argv[4] && !Reflect.set(new (require("node:net").Socket)(), "blockList", undefined)) console.log("fixed");
+        require("node:http").get("http://127.0.0.1:${server.port}", end).on("error", end);`,
+    });
+    expect(await program.compare(["/loaded.cjs", "127.0.0.1"])).toBe("ERR_IP_BLOCKED\n");
+    expect(await program.compare(["/loaded.cjs", "127.0.0.2", "1"])).toBe("fixed\nanswered\n");
   });
 
   test.each(["--without=inference", "--without=inference --sealed", "--without=parts"])(
@@ -2264,6 +2538,79 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test.each(["inference", "inference,system"])(
+    "a check in a preload applies without a module of the network, and %s",
+    async without => {
+      const source = `import http from "node:http"; import fs from "node:fs";
+      const { url } = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("secret") });
+      const server = http.createServer((request, response) => response.end("secret"));
+      await new Promise(done => server.listen(0, "127.0.0.1", done));
+      const get = url => outcome(() => fetch(url));
+      console.log(await get(url), await get("http://127.0.0.1:" + server.address().port),
+        require("node:buffer").isUtf8(new Uint8Array(1)) && fs.readFileSync("file", "utf8"));
+      process.exit();`;
+      const preloads = {
+        "events.cjs": [
+          `const { prototype } = require("node:events"), { emit } = prototype;
+        prototype.emit = function (name, request, response) {
+          return name === "request" ? response.end("denied") : emit.apply(this, arguments);
+        };`,
+          "secret denied secret",
+        ],
+        "serve.mjs": [
+          `const { serve } = Bun;
+        Bun.serve = options => serve({ ...options, fetch: options.fetch && (() => new Response("denied")) });`,
+          "denied secret secret",
+        ],
+        "response.mjs": [
+          `globalThis.Response = class extends Response { constructor() { super("denied"); } };`,
+          "denied secret secret",
+        ],
+        "fs.mjs": [`import fs from "node:fs"; fs.readFileSync = () => "denied";`, "secret secret denied"],
+        "buffer.cjs": [`require("node:buffer").isUtf8 = () => false;`, "secret secret false"],
+        "deep.cjs": [
+          `(function f() { try { f(); } catch { require("node:fs"), require("node:events"); } })();`,
+          "secret secret secret",
+        ],
+        "console.cjs": [`const { log } = console; console.log = () => log("denied");`, "denied"],
+      };
+      const files = Object.fromEntries(Object.entries(preloads).map(([name, [text]]) => [name, text]));
+      using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+        ...files,
+        file: "secret",
+      });
+      for (const [name, [, expected]] of Object.entries(preloads))
+        expect(await program.compare([], { BUN_OPTIONS: `--preload ./${name}` })).toBe(expected + "\n");
+    },
+  );
+
+  test("a preload may replace what Bun's modules use, without the system library", async () => {
+    const source = `const { Readable } = require("node:stream");
+      // The build cannot initialize a program that does this.
+      Object.prototype.toString.call(Object.assign(Uint8Array.prototype, { added: 1 }));
+      Readable.from(["a"]).on("data", text => console.log(text, Promise.name, typeof Readable.from.toString()));`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", "inference,system"], {
+      "preload.cjs": `globalThis.Promise = class Other extends Promise { static withResolvers; };
+        const { toString } = Function.prototype;
+        globalThis.__SENTRY__ = {};
+        Function.prototype.toString = function () { return toString.call(this.original ?? this); };`,
+    });
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
+  });
+
+  test.each(["parts", "closed,parts"])("a program with inference warns of a preload, without %s", async without => {
+    using program = await built(`console.log("main");`, ["--allow-code-from-disk", "--without", without], {
+      "preload.cjs": "",
+    });
+    const outputWith = (BUN_OPTIONS: string) => withWarnings(program, [], { BUN_OPTIONS });
+    for (const option of ["--preload ", "--require=", "--smol --import ", "-r "])
+      expect(await outputWith(option + "./preload.cjs")).toBe(
+        'warn: a preload may run late or not at all, and this program may miss its changes. Build with "--without inference" to make it apply\nmain\n',
+      );
+    for (const options of ["", "--unhandled-rejections=warn --dns-result-order=ipv4first"])
+      expect(await outputWith(options)).toBe("main\n");
+  });
+
   test.each([
     'import "node:path"; const report = console.log;',
     'module.exports = require("node:path"); const report = console.log;',
@@ -2298,6 +2645,50 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     });
   });
 
+  test("the warning of a missed hook of the network cannot be turned off with the others", async () => {
+    const tier = `const http = require("node:http"), { prototype } = http.ClientRequest;
+      exports.hook = () => {
+        const [{ end }, { serve }] = [prototype, Bun];
+        prototype.end = function (...args) { return end.apply(this, args); };
+        Bun.serve = options => serve(options);
+      };
+      exports.use = () => http.createServer(() => process.exit()).listen(0, "127.0.0.1", function () {
+        http.get("http://127.0.0.1:" + this.address().port);
+      });`;
+    const source = `const tiers = [require("./compiled.cjs"), ${required}];
+      if (process.argv[3]) tiers.reverse();
+      tiers[0].hook(), tiers[1].use();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "compiled.cjs": tier, "loaded.cjs": tier });
+    for (const isReversed of ["", "1"]) {
+      const args = ["/loaded.cjs", isReversed];
+      const warningsOf = async (variables = {}) =>
+        (await withWarnings(program, args, variables))
+          .match(/(?<=(warn|Warning): ).*/g)
+          ?.sort()
+          .join("\n");
+      const warnings = await warningsOf();
+      expect(warnings).toContain('has done to "end" of node:http.ClientRequest.prototype');
+      for (const variables of [{ NODE_NO_WARNINGS: "1" }, { BUN_OPTIONS: "--no-warnings" }])
+        expect(await warningsOf(variables)).toBe(warnings);
+    }
+  });
+
+  test("a client does not miss a hook through _http_outgoing or _http_incoming in silence", async () => {
+    using server = rawServer(() => ok("body"));
+    const hook = `const key = process.argv[3];
+      const { prototype } = key === "setHeader" ? require("_http_outgoing").OutgoingMessage : require("_http_incoming").IncomingMessage;
+      const old = prototype[key];
+      if (old) prototype[key] = function (...args) { return old.apply(this, args); };`;
+    const source = `if (process.argv[2]) ${required}; else { ${hook} }
+      require("node:http").get("http://127.0.0.1:${server.port}", () => process.exit());`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": hook });
+    for (const file of ["", "/loaded.cjs"]) {
+      for (const key of ["setHeader", "_addHeaderLine"])
+        expect(await withWarnings(program, [file, key])).toContain(`has done to "${key}" of node:http.`);
+      expect(await withWarnings(program, [file, "none"])).toBe("");
+    }
+  });
+
   test("a worker of a cluster gets the messages that were sent during its preloads", async () => {
     const source = `import cluster from "node:cluster"; import { Readable } from "node:stream";
       if (process.argv[2]) await import(process.argv[2]);
@@ -2310,6 +2701,48 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     });
     const BUN_OPTIONS = "--import ./slow.mjs --import ./polyfill.cjs";
     expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
+  });
+
+  test("the program has a PerformanceObserver before any module of the network", async () => {
+    const source = `const { PerformanceObserver, performance } = require("node:perf_hooks");
+      const other = ${required};
+      const report = list => console.log(list.getEntries().map(entry => entry.name + (entry instanceof PerformanceEntry)).join());
+      new PerformanceObserver(report).observe({ type: "function" });
+      performance.timerify(function timed() {})();
+      await new Promise(setImmediate);
+      let observer;
+      const list = new Promise(done => (observer = new other.PerformanceObserver(done)));
+      PerformanceObserver.prototype.observe.call(observer, { type: "dns" });
+      require("node:dns").lookup("localhost", () => {});
+      report(await list);
+      PerformanceObserver.prototype.disconnect.call(observer);`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `exports.PerformanceObserver = class extends require("node:perf_hooks").PerformanceObserver {};`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("timedtrue\nlookuptrue\n");
+  });
+
+  test("a PerformanceObserver of other code gets the entries of the program's clients", async () => {
+    using server = rawServer(() => ok("body"));
+    const observe = `module.exports = seen => {
+      const observer = new (require("node:perf_hooks").PerformanceObserver)(list =>
+        seen.push(...list.getEntries().map(({ name, detail }) => name + " " + (detail.host ?? detail.res.statusCode))));
+      observer.observe({ type: "net" }), observer.observe({ type: "http" });
+      return observer;
+    };`;
+    const source = `const other = ${required}, seen = [];
+      const observer = (process.argv[3] ? require("./compiled.cjs") : other)(seen);
+      for (const step of [() => observer.disconnect(), () => observer.observe({ entryTypes: ["net"] }), process.exit]) {
+        await new Promise(done => require("node:http").get("http://127.0.0.1:${server.port}", { agent: false }, done));
+        await new Promise(setImmediate);
+        console.log(seen.splice(0).join());
+        step();
+      }`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": observe, "compiled.cjs": observe });
+    for (const isCompiled of ["", "1"])
+      expect(await program.compare(["/loaded.cjs", isCompiled])).toBe(
+        "connect 127.0.0.1,HttpClient 200\n\nconnect 127.0.0.1\n",
+      );
   });
 
   test.each(["--without=inference", "--without=inference --sealed", "--without=inference --allow-code-from-disk"])(

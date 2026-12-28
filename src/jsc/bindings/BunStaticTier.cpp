@@ -268,19 +268,16 @@ static JSC::JSValue (*noteModule)(JSC::JSValue, const WTF::String&);
 static void (*noteStore)(JSC::JSObject*, const JSC::PropertyName&);
 // The same goes for "observe" of engine.js.
 static JSC::JSObject* observer;
-// The bridge has to be connected before a preload gets a module of the network, or the system library would miss its hooks.
-// The entry cannot be loaded in the middle of that. So it is loaded ahead of the preloads, and only leaves a function here.
+// The bridge has to be connected before a preload runs, or static code would miss what that changes.
+// So the entry is loaded ahead of the preloads. It leaves a function here that connects, and that leaves one for the rest.
 static thread_local struct HeldEntry {
     enum { Unexpected,
         Expected,
         Loading,
-        Held,
         Connected } stage;
     JSC::JSObject* rest;
     // What all wait for that load it as the main module. A preload may be the first.
     JSC::JSPromise* result;
-    // Of the modules that have run before the bridge.
-    WTF::Vector<String>* sources;
 
     void hold(JSC::JSValue f) { JSC::gcProtect(rest = JSC::asObject(f)); }
     JSC::JSValue run()
@@ -674,8 +671,6 @@ extern "C" void Bun__StaticTier__noteSource(const WTF::String& text)
 {
     if (likenessOf && noteSource)
         noteSource(text);
-    else if (heldEntry.stage == HeldEntry::Held)
-        heldEntry.sources->append(text);
 }
 
 extern "C" void Bun__StaticTier__noteStore(JSC::JSObject* object, const JSC::PropertyName& key)
@@ -780,54 +775,28 @@ extern "C" void Bun__StaticTier__willRunPreloads(JSC::JSGlobalObject* globalObje
     if (heldEntry.stage != HeldEntry::Expected)
         return;
     heldEntry.stage = HeldEntry::Loading;
-    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
-    JSC::VM::SynchronousModuleQueueScope queue(globalObject->vm());
-    JSC::loadAndEvaluateModule(globalObject, keyOfEntry(globalObject), nullptr, nullptr);
-    scope.releaseAssertNoException();
-    JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
-    scope.releaseAssertNoException();
-    RELEASE_ASSERT(heldEntry.rest);
-    heldEntry.stage = HeldEntry::Held;
-    heldEntry.sources = new WTF::Vector<String>;
-}
-
-static NEVER_INLINE bool connectHeldEntry(const String& module)
-{
-    auto starts = { "node:net"_s, "node:tls"_s, "node:_tls"_s, "node:http"_s, "node:_http"_s, "node:dns"_s, "node:dgram"_s, "node:diagnostics_channel"_s };
-    if (std::ranges::none_of(starts, [&](auto start) { return module.startsWith(start); }))
-        return true;
-    auto* globalObject = heldEntry.rest->globalObject();
     auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    // It must not stop halfway.
-    if (static_cast<char*>(currentStackPointer()) < static_cast<char*>(vm.softStackLimit()) + 640 * KB)
-        return JSC::throwStackOverflowError(globalObject, scope), false;
-    JSC::DeferTerminationForAWhile uninterrupted(vm);
-    auto* contexts = globalObject->m_asyncContextData.get();
-    auto context = contexts->getInternalField(0);
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    {
+        JSC::VM::SynchronousModuleQueueScope queue(vm);
+        JSC::loadAndEvaluateModule(globalObject, keyOfEntry(globalObject), nullptr, nullptr);
+        scope.releaseAssertNoException();
+        JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
+        scope.releaseAssertNoException();
+    }
+    RELEASE_ASSERT(heldEntry.rest);
     heldEntry.stage = HeldEntry::Connected;
     heldEntry.run();
-    for (auto& text : *heldEntry.sources) {
-        if (!scope.exception())
-            Bun__StaticTier__noteSource(text);
-    }
-    contexts->putInternalField(vm, 0, context);
     auto* exception = scope.exception();
     if (!exception)
-        return true;
-    // The preload may catch it, but the program cannot run.
+        return;
+    // The program cannot run.
     JSC::gcProtect(exception);
+    scope.clearExceptionExceptTermination();
     heldEntry.hold(JSC::JSNativeStdFunction::create(vm, globalObject, 0, {}, [exception](JSC::JSGlobalObject* globalObject, JSC::CallFrame*) {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
         return JSC::throwVMError(globalObject, scope, exception->value());
     }));
-    return false;
-}
-
-// Returns false if it has thrown.
-static ALWAYS_INLINE bool connectForPreload(const String& module)
-{
-    return heldEntry.stage != HeldEntry::Held || connectHeldEntry(module);
 }
 
 extern "C" bool Bun__StaticTier__holdsEntry()
@@ -846,7 +815,6 @@ static NEVER_INLINE JSC::JSPromise* continueHeldEntry(JSC::JSGlobalObject* globa
         // A module does not run in the context of what has loaded it.
         globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, JSC::jsUndefined());
         heldEntry.stage = HeldEntry::Unexpected;
-        delete heldEntry.sources;
         return JSC::JSValue::encode(heldEntry.run());
     });
     auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
@@ -863,7 +831,7 @@ extern "C" JSC::JSPromise* Bun__StaticTier__continueEntry(JSC::JSGlobalObject* g
 
 extern "C" void Bun__StaticTier__noteModule(JSC::EncodedJSValue module, const WTF::String& name)
 {
-    if (connectForPreload(name) && likenessOf && noteModule)
+    if (likenessOf && noteModule)
         noteModule(JSC::JSValue::decode(module), name);
 }
 
@@ -875,7 +843,7 @@ extern "C" JSC::JSObject* Bun__StaticTier__importedExports(JSC::JSObject* module
 
 extern "C" void Bun__StaticTier__noteImport(const WTF::String& key)
 {
-    if (connectForPreload(key) && likenessOf && noteModule && (key.startsWith("node:"_s) || key == "bun:sqlite"_s || key == "ws"_s))
+    if (likenessOf && noteModule && (key.startsWith("node:"_s) || key == "bun:sqlite"_s || key == "ws"_s))
         noteModule(JSC::jsNull(), key);
 }
 

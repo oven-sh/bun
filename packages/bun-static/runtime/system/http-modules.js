@@ -1,7 +1,8 @@
 // The modules named node:_http_*, which have the classes of node:http.
 // Spelled: _http_
 
-const ofServers = (id, load) => () => ($leavesHttpClasses() ? $inEngine(id) : load());
+/** The engine only compares the hooks of these classes once it has node:http. */
+const ofServers = (id, load) => () => ($leavesHttpClasses() ? ($inEngine("node:http"), $inEngine(id)) : load());
 $provideLazily("node:_http_agent", () => require("node/_http_agent"));
 $provideLazily("node:_http_client", () => require("node/_http_client"));
 $provideLazily(

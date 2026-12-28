@@ -265,7 +265,7 @@ export function withCompiledModules(source: string, readsDisk = false) {
   return `const [${[...used].map(identifier)}] = (() => {
 const { ${globals} } = __annotations.realm();
 const once = (run, module = {}) => (first = run) => ((run = undefined), first?.(module), module.exports);
-${code}${[...all].map(load)};
+${code}${[...all].map(load)};${readsDisk ? "\n__annotations.endModules();" : ""}
 return [${[...used].map(load)}];
 })();\n${rest}`;
 }

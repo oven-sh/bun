@@ -211,3 +211,23 @@ for (let n = 0; n < +process.argv[2]; n++) {
   },
   300_000,
 );
+
+test.skipIf(!hasTier || isASAN)(
+  "frequent collections do not fault their lists in each time",
+  async () => {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `const slots = Array.from({ length: 600 }, () => Array.from({ length: 100 }, () => ({ text: "", next: null })));
+for (const row of slots) for (const slot of row) slot.next = row[0];
+const state = { texts: ["", "", "", ""] };
+const count = +process.argv[2];
+// Each full collection lists all that the objects of the image refer to.
+for (const row of slots) for (const slot of row) slot.text = "slot " + count;
+const start = process.resourceUsage().minorPageFault;
+for (let n = 0; n < count; n++) state.texts[n % 4] = slots[n % 600][0].next.text.repeat(30000).toUpperCase();
+console.log((process.resourceUsage().minorPageFault - start) / count, state.texts.join().length);`,
+    });
+    await build(cwd);
+    expect(parseFloat((await run(cwd, "./main", "3000")).stdout)).toBeLessThan(25);
+  },
+  300_000,
+);

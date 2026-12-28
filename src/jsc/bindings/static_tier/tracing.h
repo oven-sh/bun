@@ -293,11 +293,15 @@ static void fit_mark_stack(void) {
   mark_stack = (u32*)(map_room(SEGMENT + mark_stack_size) + SEGMENT);
 }
 #include "growth.h"
-// All of it is given back after a collection. A small program would otherwise start "malloc" for these.
+// All of it is free after a collection. A small program would otherwise start "malloc" for these.
 constexpr u64 SCRATCH_SIZE = 16 << 20;
 static P scratch;
 static u64 scratch_size, scratch_used;
 static struct Overflow { Overflow* next; u64 size; }* scratch_overflow;
+// The most that has been used since it was last given back, and when that was.
+NO_ROOT u64 scratch_dirty;
+NO_ROOT MonotonicTime scratch_purged_at;
+static void purge_scratch(void) { advise((u64)scratch + std::max(scratch_used, SEGMENT), (u64)scratch + std::exchange(scratch_dirty, 0), MADV_DONTNEED); }
 struct Scratch {
   static void* malloc(size_t size) {
     if (size = (size + 15) & -16; scratch_used + size <= scratch_size) return scratch + std::exchange(scratch_used, scratch_used + size);
@@ -305,8 +309,10 @@ struct Scratch {
   }
   // Zeros that take no memory until they are written to.
   static void* blank(size_t size) { return size += sizeof(Overflow), (scratch_overflow = new (map_room(size)) Overflow { scratch_overflow, size }) + 1; }
-  static void release(void) {
-    advise((u64)scratch + SEGMENT, (u64)scratch + std::exchange(scratch_used, 0), MADV_DONTNEED);
+  // If the pages are needed again, they only go so often that the faults take under 1% of the time, as in "purge_unneeded".
+  static void release(B is_needed_again = false) {
+    scratch_dirty = std::max(scratch_dirty, std::exchange(scratch_used, 0));
+    if (scratch_dirty > SEGMENT && (!is_needed_again || MonotonicTime::now() > scratch_purged_at + 500_us * (scratch_dirty / PAGE))) purge_scratch(), scratch_purged_at = MonotonicTime::now();
     while (Overflow* last = scratch_overflow) scratch_overflow = last->next, munmap(last, last->size);
   }
   static void* calloc(size_t size) { return memset(malloc(size), 0, size); }
@@ -1740,7 +1746,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   is_collecting = false, full_collections += was_full = !m.is_young(), collected_at = start, loop_turns = 0;
   if (was_full) plan_review();
   if (!(reason & TIGHTLY)) join_small_pages();
-  Scratch::release();
+  Scratch::release(!(reason & (TIGHTLY | MOVING | ON_REQUEST)));
   if (reason & TIGHTLY || (reason & (ON_REQUEST | AMID_WORK)) == ON_REQUEST) stop_refilling();
   purge_surplus(i64_max(used_before - pages_in_use(), 0));
   if (outside) outside->purge_surplus();
@@ -1901,7 +1907,7 @@ static void start_tracing(void) {
   advise(CODE + program.code_size, STATE, MADV_NOHUGEPAGE);
   until_collection = allowance = headroom = program.prebuilt == PREBUILDS ? 0 : least_heap();
 }
-static void rest_tracing(void) { advise((u64)mark_stack, (u64)mark_stack + mark_stack_size, MADV_DONTNEED); }
+static void rest_tracing(void) { advise((u64)mark_stack, (u64)mark_stack + mark_stack_size, MADV_DONTNEED), purge_scratch(); }
 // What the build has dropped must not get into the executable, so it only hands out cells that are wiped.
 // That leaves what a copy in chunks has put behind a string, and the elements that an array no longer has.
 static void wipe_spare_room(P p) {

@@ -1679,6 +1679,8 @@ const SYSTEM = {
   },
   uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
+  requiresLibrary: (f, name) =>
+    textOnly(f.$$path).startsWith('["node:module",') && typeof name === "string" && name in SYSTEM_MODULES,
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
   original: path => ORIGINALS[path] ?? engine("original", path),

@@ -2294,6 +2294,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
   });
 
+  test.each(["--without=inference", "--without=inference --sealed", "--without=inference --allow-code-from-disk"])(
+    "a hook of require changes the program's module, %s",
+    async flags => {
+      const source = `const Module = require("node:module"), { require: original } = Module.prototype;
+      let count = 0;
+      Module.prototype.require = function (name) {
+        const exports = original.apply(this, arguments), { get } = exports;
+        if (name === "http" && !count++) exports.get = (url, f) => get(url, { headers: { traced: "yes" } }, f);
+        return exports;
+      };
+      Module.prototype.require.call(module, "http");
+      const http = require("node:http");
+      const server = http.createServer(request => (console.log(request.headers.traced), process.exit()));
+      server.listen(0, "127.0.0.1", () => http.get("http://127.0.0.1:" + server.address().port));`;
+      using program = await built(source, flags.split(" "));
+      expect(await program.compare([])).toBe("yes\n");
+    },
+  );
+
   test("a module that the engine loads as it starts", async () => {
     const source = `import http2 from "node:http2"; import tls from "node:tls";
       new Function(process.argv[2])(http2);

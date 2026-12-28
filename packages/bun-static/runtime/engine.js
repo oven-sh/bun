@@ -664,7 +664,7 @@ function bridge(roots, units, open) {
     const mayDiffer = binding.hasOtherCode();
     if (mayDiffer) giveProperties(o);
     const [known, items, keys] = [decorations.get(o), request(Op.DECORATIONS, o), []];
-    const isTimer = mayDiffer && timerCopies.has(o);
+    const isTimer = timerCopies.has(o);
     if (!isTimer) reparentCopy(o, items[0]);
     for (let at = 1; at < items.length;) {
       const [key, flags, x] = [items[at++], items[at++], items[at++]];
@@ -3443,6 +3443,8 @@ function bridge(roots, units, open) {
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),
       shareProxy,
       askForChanges,
+      /** Static code is about to get a module of which the library has a copy. Changes have to hold for both tiers. */
+      prepareForProgram: name => void (expectChanges(), getBuiltinModule(name)),
       refusalOfClient,
       hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),
       forgetHooks,

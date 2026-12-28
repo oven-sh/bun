@@ -67,6 +67,11 @@ function callBuiltin(f, self, a, b, c, d) {
       return `<Buffer ${self.toString("hex", 0, 50).replace(/..(?!$)/g, "$& ")}${self.length > 50 ? ` ... ${self.length - 50} more byte${self.length > 51 ? "s" : ""}` : ""}>`;
     case "decode":
       return $optional("./decoders")?.decodeWith(self, a, b);
+    // A hook of `require` changes what it gets.
+    case "require":
+      if ($prelude.isHost(self) || !$prelude.requiresLibrary(f, a)) return;
+      // Code from the disk would get the library's module from the hook's cache.
+      return $optional("./external") ? $prelude.engine("prepareForProgram", a) : $prelude.knownModule(a);
     case "anonymous":
       return require("./urls").inspected(f, self, a, b);
     case "hexSlice":

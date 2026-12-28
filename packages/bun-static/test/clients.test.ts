@@ -1536,7 +1536,10 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       async flag => {
         using server = secureServer();
         const other = evaluated.replace("new Function", "globalThis[process.env.NAME]");
-        using main = await built(program(other), [flag], { "compiled.cjs": tier({}), "loaded.cjs": tier(HOOKS) });
+        // An engine that is compiled for one program only has the modules that it names.
+        const kept = `if (process.env.NEVER) require("node:diagnostics_channel");`;
+        const files = { "compiled.cjs": tier({}) + kept, "loaded.cjs": tier(HOOKS) };
+        using main = await built(program(other), [flag], files);
         for (const name in HOOKS)
           expect(await main.compare(["", server.url.href, name, "1", "0"], { NAME: "Function" })).toBe("stopped\n");
       },

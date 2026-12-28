@@ -2406,6 +2406,18 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
   });
 
+  test("a server refuses an object of the engine that only inherits from Response", async () => {
+    const source = `const server = Bun.serve({ port: 0, hostname: "127.0.0.1", development: false, fetch: ${required} });
+      console.log((await fetch(server.url)).status);
+      server.stop(true);`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `module.exports = () => ({ __proto__: Response.prototype, [Bun.inspect.custom]: () => "other" });`,
+    });
+    expect(await withWarnings(program, ["/loaded.cjs"])).toBe(
+      "error: Expected a Response object, but received 'other'\n204\n",
+    );
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

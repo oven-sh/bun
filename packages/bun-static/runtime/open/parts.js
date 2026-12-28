@@ -533,8 +533,13 @@ const HELPERS = [
   source => ($is(source, "array") && iteratesPlainly(source) ? source : take(source)),
   taker => taker.$$next(),
   (value, frame) => {
+    // A getter of "then" may enter another. That one is for the caller.
+    const context = $c_dyn_context();
     const promise = toAwaited(value);
-    return (subscribe(promise, frame), promise);
+    const entered = $c_dyn_context();
+    if (entered === context) subscribe(promise, frame);
+    else ($c_dyn_enter(context), subscribe(promise, frame), $c_dyn_enter(entered));
+    return promise;
   },
   settledValue,
   () => (__mentions.context && engineLeads ? handleFor($c_host_context(), false) : undefined),

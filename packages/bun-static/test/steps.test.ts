@@ -19,6 +19,7 @@ describe.concurrent.skipIf(!hasTier).each([
   ["relays", ["relay_step"]],
   ["loops", ["inherits_steps", "inherits_return", "blank_frame"]],
   ["contexts", []],
+  ["getters", []],
   ["others", []],
 ])("%s", (name, stubs) => {
   const source = join(import.meta.dir, "steps", `${name}.mjs`);

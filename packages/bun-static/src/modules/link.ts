@@ -870,7 +870,9 @@ class ModuleLinker {
   }
   /** The members of data that nothing reads stay out of the executable. */
   #dataOf(file: File) {
-    const [keys, value] = [this.#names.members.get(file) ?? new Map(), file.value as any];
+    const [keys, value] = [new Map(this.#names.members.get(file)), file.value as any];
+    // Its uses may all have been in branches that are gone.
+    for (const [key, b] of keys) if (!this.#keysRead.has(b)) keys.delete(key);
     const isWhole = this.#required.has(file) || keys.has("default");
     if (keys.has("default") && file.isOwn && !file.text && !this.#required.has(file)) {
       const uses = [...keys].flatMap(([key, b]) => (key === "default" ? (this.#keysRead.get(b) ?? []) : [[key]]));

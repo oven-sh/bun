@@ -119,6 +119,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
             return false;
         }
+        if self.define.has_static_tier_mode
+            && matches!(key, [.., name] if matches!(name.borrow(), b"NODE_ENV" | b"BUN_ENV"))
+        {
+            self.mode_read_count += 1;
+        }
         *e = new;
         true
     }

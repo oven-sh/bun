@@ -81,6 +81,54 @@ test.concurrent.skipIf(!hasTier).each([
   600_000,
 );
 
+const TESTS_CONSTANT = `
+  import { sep } from "node:path";
+  console.log(sep);
+  function early() { return isDev; }
+  try { local(); } catch (error) { console.log(error.name); }
+  try {
+    switch (sep) {
+      case "": const skipped = process.env.NODE_ENV === "test";
+      default: console.log(skipped);
+    }
+  } catch (error) { console.log(error.name); }
+  const mode = process.env.NODE_ENV || "development";
+  export const isDev = mode !== "production", isProd = !isDev;
+  if (isDev) console.log(require("./dev.json"));
+  function local() {
+    console.log(isProd ? 1 : "only-for-developers", isDev && "only-for-developers");
+    if (!isProd) require("./dev.json");
+    const debugs = process.env.BUN_ENV === "development";
+    return debugs && import("./dev.json");
+  }
+  console.log(early(), mode + "!", mode + "?", { mode, isDev }, isDev.toString());
+  let changed = isDev;
+  const asked = isDev || process.argv.length > 0;
+  changed = true;
+  console.log(local(), changed, asked, (isDev => isDev)("inner"));`;
+
+test.concurrent
+  .skipIf(!hasTier)
+  .each(["alone.js", "main.ts --without bundler", "main.ts --without linker", "main.ts --without inference"])(
+  "a branch that tests a constant is left out: %s",
+  async command => {
+    using cwd = tempDir("bun-static-mode", {
+      ...FILES,
+      "alone.js": TESTS_CONSTANT,
+      "named.json": '{ "unused": "only-for-developers", "used": 1 }',
+      "list.json": '["only-for-developers"]',
+      "main.ts": `import { unused, used } from "./named.json"; import list from "./list.json"; ${TESTS_CONSTANT}
+        namespace Flags { console.log(); export const debugs = isDev, read = () => debugs; }
+        Object.assign(Flags, { debugs: true });
+        console.log(isDev ? [unused, list] : used, Flags.read());`,
+    });
+    await build(`${cwd}`, command);
+    expect(await run(`${cwd}`, ["./main"])).toBe(await run(`${cwd}`, [bunExe(), command.split(" ")[0]], "production"));
+    expect(readFileSync(`${cwd}/main`).includes("only-for-developers")).toBe(false);
+  },
+  600_000,
+);
+
 test.concurrent.skipIf(!hasTier).each(["main.js --without bundler", "main.js --without linker", "0.js"])(
   "a branch for development still decides the format of its file: %s",
   async command => {

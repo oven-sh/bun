@@ -31,7 +31,7 @@ unsafe extern "C" {
     fn uws_loop_has_corked_socket(of: &Loop) -> bool;
     safe fn us_loop_next_tick_ns(of: &Loop) -> i64;
     safe fn Bun__StaticTier__lodge(own: &Loop, fd: i32) -> bool;
-    safe fn Bun__StaticTier__runLodger(own: &Loop);
+    fn Bun__StaticTier__runLodger(own: &Loop, other: *const Loop);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -309,7 +309,13 @@ fn tick(call: &mut Call<'_>) -> Outcome {
         let _ = bun_sys::read(bun_sys::Fd::from_native(STATE.timer.get()), &mut [0; 8]);
         STATE.timer_due.set(i64::MAX);
     }
-    Bun__StaticTier__runLodger(Loop::get());
+    // A function that this one is nested in may be using a connection.
+    let other = match STATE.depth.get() == 1 && server::has_any_moved() {
+        true => STATE.other_loop.get(),
+        false => core::ptr::null(),
+    };
+    // SAFETY: it is the engine's loop or null.
+    unsafe { Bun__StaticTier__runLodger(Loop::get(), other) };
     STATE.has_published.set(false);
     DONE
 }

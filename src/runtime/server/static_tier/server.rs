@@ -1,6 +1,7 @@
 //! Listening, routes and stopping.
 
 use core::cell::{Cell, RefCell};
+use core::ffi::c_void;
 use std::rc::Rc;
 
 use bun_core::{Utf8Bytes, ZBox, ip_address};
@@ -10,7 +11,7 @@ use bun_uws::{AnyResponse, WebSocketBehavior};
 use bun_uws_sys::app::{Address, App, AppBuilder};
 use bun_uws_sys::router::{Routes, clear_routes, with_router};
 use bun_uws_sys::web_socket::{WebSocketUpgradeContext, WebSockets};
-use bun_uws_sys::{OwnedListenSocket, Request, SslCtx};
+use bun_uws_sys::{ListenSocket, OwnedListenSocket, Request, SslCtx};
 
 use super::calls::{Call, Lent, fields_in};
 use super::exchange::Exchange;
@@ -23,6 +24,16 @@ use crate::webcore::{AnyBlob, Blob};
 
 unsafe extern "C" {
     fn Bun__StaticTier__tlsContext(id: u64) -> *const SslCtx;
+    safe fn Bun__StaticTier__noteMove(listener: &ListenSocket) -> FormerListener;
+}
+
+/// A listening socket that a server of the engine has taken over.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct FormerListener {
+    /// Of the connections that it has accepted here.
+    group: *const c_void,
+    inode: u64,
 }
 
 enum AnyApp {
@@ -42,6 +53,7 @@ macro_rules! with_app {
 pub(super) struct Server {
     pub(super) id: Id,
     listener: RefCell<Option<OwnedListenSocket>>,
+    former_listener: Cell<Option<FormerListener>>,
     app: AnyApp,
     /// The app points to these.
     routes: RefCell<Vec<Route>>,
@@ -136,6 +148,7 @@ pub(super) fn create(call: &mut Call<'_>) -> Outcome {
     let server = Rc::new(Server {
         id: Id::next(),
         listener: RefCell::default(),
+        former_listener: Cell::new(None),
         app,
         routes: RefCell::default(),
         next_routes: RefCell::default(),
@@ -262,7 +275,11 @@ pub(in crate::server) fn lent_socket(address: Address<'_>) -> Option<Address<'_>
 pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     let server = STATE.servers.named_by(call)?;
     let (closes_all, has_successor, path) = (call.flag(), call.flag(), call.utf8());
-    let was_listening = server.listener.take().is_some();
+    let listener = server.listener.take();
+    let was_listening = listener.is_some();
+    let moved = listener.filter(|_| has_successor);
+    let former = moved.map(|it| Bun__StaticTier__noteMove(&it));
+    server.former_listener.set(former);
     if was_listening {
         STATE.stopping.borrow_mut().push(Rc::clone(&server));
         if path.first().is_some_and(|&first| first != 0) {
@@ -271,12 +288,24 @@ pub(super) fn stop(call: &mut Call<'_>) -> Outcome {
     }
     if closes_all {
         with_app!(server, |app| app.close());
-    } else if has_successor {
-        with_app!(server, |app| app.close_after_pipelines());
-    } else {
+    } else if !has_successor {
         with_app!(server, |app| app.close_idle_connections(true));
     }
     DONE
+}
+
+/// Only those count that still have connections.
+pub(super) fn has_any_moved() -> bool {
+    let stopping = STATE.stopping.borrow();
+    stopping.iter().any(|it| it.former_listener.get().is_some())
+}
+
+/// Returns its inode, or 0 if the connections of this group stay here.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__formerListener(group: *const c_void) -> u64 {
+    let stopping = STATE.stopping.borrow();
+    let mut all = stopping.iter().filter_map(|it| it.former_listener.get());
+    all.find(|it| it.group == group).map_or(0, |it| it.inode)
 }
 
 pub(super) fn announce_drained() {

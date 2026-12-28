@@ -1932,6 +1932,19 @@ void us_internal_ssl_attach(struct us_socket_t *s, SSL_CTX *ctx,
   s->ssl_shutdown_after_first_flight = 0;
 }
 
+void us_internal_ssl_move(struct us_socket_t *s, struct us_loop_t *loop) {
+  us_internal_init_loop_ssl_data(loop);
+  struct loop_ssl_data *from = (struct loop_ssl_data *)s->group->loop->data.ssl_data;
+  struct loop_ssl_data *to = (struct loop_ssl_data *)loop->data.ssl_data;
+  if (s->ssl_spilled && us_ssl_rare(s_ssl(s))->spill->is_batch) {
+    from->ssl_batch_spills--;
+    to->ssl_batch_spills++;
+  }
+  SSL_set_bio(s_ssl(s), to->shared_rbio.get(), to->shared_wbio.get());
+  BIO_up_ref(to->shared_rbio.get());
+  BIO_up_ref(to->shared_wbio.get());
+}
+
 void us_internal_ssl_detach(struct us_socket_t *s) {
   ssl_release_batch(s->group->loop, s);
   if (s->ssl) {

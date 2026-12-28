@@ -2960,6 +2960,14 @@ function bridge(roots, units, open) {
       }
     }
     const hasInstance = Function.prototype[Symbol.hasInstance];
+    const acceptingTests = new WeakSet();
+    /** The Symbol.hasInstance that a class would have without acceptInstances. */
+    function inheritedTest(C) {
+      let test;
+      do test = (C = Reflect.getPrototypeOf(C))?.[Symbol.hasInstance];
+      while (acceptingTests.has(test));
+      return test ?? hasInstance;
+    }
     /**
      * Makes "instanceof" true for the objects of the system library's version of a class too.
      * Code goes by that to choose between TLS and plain text, to keep the settings of an agent, and to tell which events to check.
@@ -2972,12 +2980,13 @@ function bridge(roots, units, open) {
       const isForModules = name !== "net" && !name.includes(".");
       const { value } = {
         value(o) {
+          const test = inheritedTest(C);
           // A proxy of the class has its prototype too.
-          if (this?.prototype !== prototype || !Object.hasOwn(this, "prototype"))
-            return Reflect.apply(hasInstance, this, [o]);
+          if (this?.prototype !== prototype || !Object.hasOwn(this, "prototype")) return Reflect.apply(test, this, [o]);
+          if (test !== hasInstance && Reflect.apply(test, this, [o])) return true;
           if (Object(o) !== o) return false;
           while ((o = Reflect.getPrototypeOf(o))) {
-            if (o === prototype) return true;
+            if (o === prototype) return test === hasInstance;
             if (isWrapper(o) && known.getOrInsertComputed(o, isVersion))
               return isForModules || !binding.isCalledByModule();
           }
@@ -2985,6 +2994,7 @@ function bridge(roots, units, open) {
         },
       };
       if (Object.hasOwn(C, Symbol.hasInstance)) return;
+      acceptingTests.add(value);
       putMember(C, Symbol.hasInstance, { value, configurable: true });
     }
     /** Bun's compiled modules leave their fast paths for a class with a new member. So this waits until there is a need. */

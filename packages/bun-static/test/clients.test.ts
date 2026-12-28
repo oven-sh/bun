@@ -2317,6 +2317,20 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await withWarnings(program, ["/loaded.cjs"])).toBe('[] ["IncomingMessage"]\n');
   });
 
+  test("the classes of the network keep the Symbol.hasInstance that they inherit", async () => {
+    const source = `const check = ${required}, { IncomingMessage } = require("node:http"), { Socket } = require("node:net");
+      console.log(check(new IncomingMessage(), new Socket()));`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const classes = [require("node:http").IncomingMessage, require("node:net").Socket, require("node:tls").TLSSocket];
+        const usual = Function.prototype[Symbol.hasInstance], refused = new classes[1]();
+        Object.defineProperty(require("node:stream"), Symbol.hasInstance, {
+          value(o) { return o === 1 || (o !== refused && usual.call(this, o)); },
+        });
+        module.exports = (...given) => classes.map(C => [1, 2, refused, ...given].map(o => +(o instanceof C)).join("")).join();`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("10010,10001,10000\n");
+  });
+
   test("a class of servers keeps the Symbol.hasInstance that other code has given it", async () => {
     using program = await built(
       `${required}; console.log(1 instanceof require("node:http").Server);`,

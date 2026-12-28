@@ -111,6 +111,9 @@ class Served extends Peer {
   onLastFrame(kind, payload, code) {
     this.tell(this.handlers.close, kind < 0 ? kind : code, payload);
   }
+  get closesAtFailure() {
+    return true;
+  }
   onDrain(errno) {
     if (errno) return this.terminate();
     ((this.#isBehind = false), this.#handle.onDrain(0));

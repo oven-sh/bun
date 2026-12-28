@@ -1189,7 +1189,9 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       client.write(Buffer.alloc(secure.readableHighWaterMark + 1000));
       while (secure.readableLength < secure.readableHighWaterMark) await Bun.sleep(1);
       secure.on("error", () => {}).write(Buffer.alloc(50e6));
-      while (client.readableLength < client.readableHighWaterMark) await Bun.sleep(1);
+      // This makes room for the records that TLS has sealed.
+      let missing = 300e3;
+      await new Promise(done => client.on("data", bytes => (missing -= bytes.length) > 0 || done(client.pause())));
       await once(below.end(), "finish");
       socket.end();
       await new Promise(done => secure.on("close", done));

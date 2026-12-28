@@ -26,6 +26,7 @@ const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
 const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
 const [SOL_SOCKET, SO_ERROR] = [1, 4];
+const POLLRDHUP = 0x2000;
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
 /** Whole frames, and a multiple of 32 bytes, since other offsets are slow to copy from. */
 const MAX_PIECE = 16 * MAX_DATA;
@@ -37,6 +38,7 @@ const latin1 = text => Buffer.from(text, "latin1");
 const withLength = text => String.fromCharCode(text.length >> 8, text.length & 255) + text;
 const afterJobs = f => queueMicrotask(() => process.nextTick(f));
 const hasError = handle => $sys.socketOption(handle.fd, SOL_SOCKET, SO_ERROR, -1) > 0;
+const hasHungUp = handle => !!handle && $sys.socketEvents(handle.fd, POLLRDHUP) > 0;
 const releaser = id => () => $sys.h2Free(id);
 /** Its client has gone. The stream gets the error of the session only while its input arrives or is read, and never throws it. */
 function prepareForError(stream) {
@@ -757,8 +759,8 @@ class H2FrameParser {
     this.#hasLostOnlyAnswers = false;
     const closes = this.#hasRejectedSend && this.#learns === AT_ONCE;
     if (this.#isSendingQueues || !(closes ? this.#isFrameOver : this.#owesFlush || this.#run(OUTPUT_SIZE))) return;
-    // Two sends find a client that had gone before the read. The other answers to a flood can share one.
-    if (onlyAnswers && ++this.#answerFlushes > 2) return;
+    // The answers to a flood can share a send, unless one of their own could find the client gone. It may go during the read.
+    if (onlyAnswers && ++this.#answerFlushes > 2 && !hasHungUp(this.#handle)) return;
     const outer = $sys.context();
     $sys.setContext(undefined);
     closes ? this.#handle?.close() : this.#afterJobs();

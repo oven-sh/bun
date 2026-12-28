@@ -2,6 +2,7 @@
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { writeFileSync, writeSync } from "node:fs";
+import { stat } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 
@@ -154,6 +155,28 @@ const CASES = {
     for (let n = 0; n < 20 && log.length !== 2; n++)
       ((log.length = 0), await Bun.sleep(100 * n), await Promise.all([1, 2].map(read)));
     flush();
+  },
+  async departure() {
+    const server = http.createServer();
+    const port = await portOf(server);
+    for (const prepare of [() => {}, startEngine])
+      for (const ending of ["shutdown", "terminate"]) {
+        (prepare(), sends(port, "GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0, ending));
+        const [, response] = await once(server, "request");
+        const events = [stat(".").then(() => note("stat")), once(response, "close").then(() => note("close"))];
+        (Bun.sleepSync(200), await Promise.all(events), flush());
+      }
+  },
+  async rejection() {
+    const server = http.createServer();
+    const port = await portOf(server);
+    for (const ending of ["shutdown", "terminate"]) {
+      sends(port, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\n", 2, ending);
+      const [request] = await once(server, "request");
+      const [body, file] = [request.toArray(), stat(".")];
+      (Bun.sleepSync(200), await file);
+      console.log(await body.catch(error => error.message));
+    }
   },
 };
 await CASES[name]();

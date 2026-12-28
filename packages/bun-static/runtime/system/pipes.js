@@ -7,7 +7,8 @@ const [FILE, PIPE, SOCKET, TERMINAL] = [0, 1, 2, 3];
 const EAGAIN = -11;
 const failure = (errno, syscall) => require("./errors").systemError(errno, syscall);
 /** Closes a descriptor whose owner is gone. */
-const guardOf = fd => $prelude.whenUnused(() => $sys.closeDescriptor(fd));
+const guardOf = fd => require("./descriptors").guard(() => $sys.closeDescriptor(fd));
+const unguard = guard => require("./descriptors").unguard(guard);
 
 /** It only reads what has been asked for. */
 class Source {
@@ -50,7 +51,7 @@ class Source {
   }
   close() {
     this.#callback = void this.#watch.want(0);
-    if (this.fd > 0) ($sys.closeDescriptor(this.fd), (this.#guard.release = undefined));
+    if (this.fd > 0) ($sys.closeDescriptor(this.fd), unguard(this.#guard));
     this.fd = -1;
   }
 }
@@ -83,4 +84,4 @@ function bytesOf(data) {
         : data instanceof ArrayBuffer && new Uint8Array(data);
   return $prelude.isHost(view) && !$hugeBytes(view) ? Buffer.from(view) : view;
 }
-module.exports = { FILE, PIPE, SOCKET, TERMINAL, Source, bytesOf, guardOf, readableOf };
+module.exports = { FILE, PIPE, SOCKET, TERMINAL, Source, bytesOf, guardOf, unguard, readableOf };

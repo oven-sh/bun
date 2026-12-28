@@ -7,10 +7,12 @@ export interface Section {
   end: number;
 }
 export function sectionsOf(source: string, { inputs }: Bun.BuildMetafile, isCode = (at: number) => true): Section[] {
+  // The line break after this is part of its comment.
+  const top = /^(#!.*\n)?\/\/ @bun.*/.exec(source)?.[0].length;
   // A name that is not ASCII is in a block comment.
   const heads = [...source.matchAll(/\n\/(?:\/ (.+)|\* (.+) \*\/$)/gm)].filter(
     ({ 0: { length }, 1: plain, 2: name = plain, index }) =>
-      Object.hasOwn(inputs, name) && (isCode(index) || isCode(index + length + 1)),
+      Object.hasOwn(inputs, name) && (index === top || isCode(index) || isCode(index + length + 1)),
   );
   return heads.map(({ 1: plain, 2: name = plain, index }, n) => ({
     path: resolve(name),

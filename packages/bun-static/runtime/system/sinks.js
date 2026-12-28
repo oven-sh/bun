@@ -1,7 +1,7 @@
 // FileSink, as in FileSink.rs and PipeWriter.rs: for file.writer(), the standard streams and the input of a child.
 
 const { Watch, WRITABLE } = require("./loop");
-const { FILE, TERMINAL, guardOf } = require("./pipes");
+const { FILE, TERMINAL, guardOf, unguard } = require("./pipes");
 
 const [ENOENT, EBADF, EAGAIN, EINVAL, EPIPE, ENOTCONN] = [-2, -9, -11, -22, -32, -107];
 const failure = (errno, syscall = "write", path) => require("./errors").systemError(errno, syscall, path);
@@ -75,7 +75,7 @@ class Writer {
     $sys.closeDescriptor(this.#fd);
     this.#fd = -1;
     if (this.#willFlush) ((this.#willFlush = false), unflushed.delete(this));
-    this.#guard.release = undefined;
+    unguard(this.#guard);
   }
   /** Returns 0 once all of it is written, or else an errno. */
   #send(bytes) {

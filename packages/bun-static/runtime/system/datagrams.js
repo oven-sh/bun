@@ -275,7 +275,9 @@ function nameOf(fd, ofPeer) {
 
 function udpSocket(options) {
   const config = $isInModuleGraph() ? undefined : configOf(options);
-  const fd = config && $sys.udpOpen(config.hostname, config.port, config.flags);
+  let fd;
+  do fd = config && $sys.udpOpen(config.hostname, config.port, config.flags);
+  while ($prelude.mayOpenAgain(fd, true));
   if (fd < 0) {
     const [code, address] = [errnoName(fd), config.hostname];
     throw Object.assign(new Error(`bind ${code} ${address}`), { code, syscall: "bind", errno: -fd, address });

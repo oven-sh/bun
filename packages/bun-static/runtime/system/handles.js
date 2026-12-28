@@ -333,12 +333,15 @@ function listen(given) {
   const { unix, port } = options;
   const hostname = `${options.hostname}`;
   const tls = options.tls && require("./tls").optionsOfListener(options.tls, !options.socket);
-  const fd =
-    options.fd !== undefined
-      ? $sys.socketAdopt(options.fd, true)
-      : !unix && !$sys.addressBytes(hostname.replace(/%[^\0]*$/, "")) && !HOSTNAME.test(hostname)
-        ? [EAI_NONAME]
-        : $sys.socketListen(unix ?? hostname, unix ? -1 : port, flagsOf(options));
+  let fd;
+  do
+    fd =
+      options.fd !== undefined
+        ? $sys.socketAdopt(options.fd, true)
+        : !unix && !$sys.addressBytes(hostname.replace(/%[^\0]*$/, "")) && !HOSTNAME.test(hostname)
+          ? [EAI_NONAME]
+          : $sys.socketListen(unix ?? hostname, unix ? -1 : port, flagsOf(options));
+  while ($prelude.mayOpenAgain(fd, true));
   if (typeof fd !== "number")
     throw new (require("internal/dns").DNSException)(require("./addresses").nameError(fd[0]), "getaddrinfo", hostname);
   if (fd < 0) throw require("./errors").systemError(fd, "listen");

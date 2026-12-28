@@ -22,9 +22,9 @@
  * - takeSignals() makes mail of those that have come. Bun does that whenever it refills its queue of tasks. It returns whether any has yet to be delivered.
  * - mail has the queues of mail.js.
  * - requests lets a call that blocks send those of fetch. See exchange.js.
- * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
- * - relieve() does that only for connections of fetch, and "reliefs" changes whenever it has.
- * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
+ * - closeAbandoned(isRareCall) comes when there are no descriptors left. It returns whether it has closed any. "reliefs" changes whenever it has.
+ * - makeRoomFor(name) does that before a call on a thread, if the call would find none.
+ * - lookAtDescriptors() comes between turns of the engine while many are open, and untilSearch() between those of a static loop.
  * - mindPorts() comes before the loop waits, and when the engine takes the lead.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
@@ -675,6 +675,7 @@ function serveOwnTask(request, values) {
   try {
     leaveContexts(undefined);
     if (request === Op.TIMER && values[0] === -2) SYSTEM_HOOKS.eachTurn?.($c_sys_clock(1));
+    if (request === Op.TIMER && values[0] === -3) return void SYSTEM_HOOKS.lookAtDescriptors?.();
     return serve(request, values);
   } finally {
     leaveContexts(outer);
@@ -1110,15 +1111,16 @@ function awaitsImmediate() {
   return ((awaitedImmediate = immediateOfTasks), (immediateOfTasks = undefined), (waitedUntil = dueUntil), true);
 }
 const mayFireTimeout = () => hasDueTimeout() && !(immediates.length && awaitsImmediate());
+let wantsRefill = false;
 function runTasks() {
   "use shared";
-  ((hasPosted = false), (openTaskBegan = timerCount), beginTask());
+  ((hasPosted = wantsRefill = false), (openTaskBegan = timerCount), beginTask());
   // As in Bun, a rejection counts as unhandled only after all that has finished with it, here or on a thread.
   for (let batches = 2; batches > 0 && tasks.length; batches--) {
     if (SYSTEM_HOOKS.takeSignals?.() && hasMail && runMail() && engineLeads) return leaveTasks();
     for (endOfBatch = endOfTasks(); tasksTaken < endOfBatch && !engineLeads; finishTurn()) runTask();
     if (engineLeads) return leaveTasks();
-    if (!rejections.length || !SYSTEM_HOOKS.takeJobs?.()) break;
+    if (!(rejections.length || (wantsRefill && batches > 1)) || !SYSTEM_HOOKS.takeJobs?.()) break;
   }
   finishTask();
   if (openTaskBegan >= 0 && !engineLeads) noteEndOfTask();
@@ -1286,8 +1288,10 @@ function runTimers() {
   ($c_sys_wipe(), $c_sys_pause());
   const isLast = !isBusy();
   let untilLull = 0;
-  if (!(immediates.length && startOfPoll < nextLull) && !isLast)
+  if (!(immediates.length && startOfPoll < nextLull) && !isLast) {
     ((nextLull = startOfPoll + 0.1), (untilLull = $c_sys_lull()));
+    if (SYSTEM_HOOKS.untilSearch) untilLull = $min(untilLull, numberOnly(SYSTEM_HOOKS.untilSearch()));
+  }
   const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
@@ -1679,6 +1683,8 @@ const SYSTEM = {
   },
   uninterrupted: f => uninterrupted(f, undefined),
   knownModule: name => knownModule(name),
+  requiresLibrary: (f, name) =>
+    textOnly(f.$$path).startsWith('["node:module",') && typeof name === "string" && name in SYSTEM_MODULES,
   codesWarned: { has: code => warnedCodes.has(code) || !claimsCode(code), add: code => void warnedCodes.add(code) },
   /** The built-in function that the library has replaced. It may be static too. */
   original: path => ORIGINALS[path] ?? engine("original", path),
@@ -1919,6 +1925,8 @@ const SYSTEM = {
     ((hasPosted = true), SYSTEM.soon(f, value));
     if (hasJoined) guestNews |= Guest.HAS_ARRIVALS;
   },
+  /** What the threads have finished by the end of this batch of tasks follows at once. */
+  askForRefill: () => void (wantsRefill = true),
   noteMail: isThere => void (hasMail = !!isThere),
   /** The present event is a task in Bun, where another thread has the socket. */
   noteTask: beginTask,
@@ -1943,5 +1951,5 @@ const SYSTEM = {
   },
   releaseUnused: isForced => void releaseUnused(!!isForced),
   /** Whether the result is EMFILE, and there is now room for another try. It runs no code of the program. */
-  mayOpenAgain: result => result === -24 && !!SYSTEM_HOOKS.closeAbandoned?.(),
+  mayOpenAgain: (result, isRareCall = false) => result === -24 && !!SYSTEM_HOOKS.closeAbandoned?.(isRareCall),
 };

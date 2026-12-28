@@ -26,6 +26,7 @@ function askSystem(finish, name, family, flags, isPromise) {
     }
     ($sys.setContext(context), finish(found));
   }
+  $prelude.hooks.makeRoomFor?.("lookUp");
   require("./loop").inThread(finishAll, $sys.lookUpHost, name, family, flags);
   joined.set(key, others);
 }

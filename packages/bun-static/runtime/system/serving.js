@@ -104,7 +104,7 @@ function whileCorked(id, f) {
 function start() {
   if ($prelude.hooks.isServing) return true;
   const timer = $sys.serverLoop();
-  if (!(timer >= 0)) return false;
+  if (!(timer >= 0)) return require("./descriptors").makesRoom(4) && start();
   // A tick serves every socket that is ready, so timers and immediates come before the next.
   const tick = isDue => (call($sys.serverTick, [isDue], true), (watch.turns = Infinity));
   const watch = new Watch(timer, tick).inBackground();

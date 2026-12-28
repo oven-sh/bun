@@ -3,7 +3,7 @@
 // Bun.SQL uses the engine's classes. So does a program that has it and may change their methods.
 // Spelled: ^(?=[^]*?bun:sqlite)(?!(?=[^]*?\b(Database|Statement)\d*\.prototype\b)[^]*?(\bBun\.(SQL|sql)\b|\b(SQL|sql)\b.{0,200}\} = (globalThis\.)?Bun\b))
 
-const { releaseWith } = require("./finalizers");
+const { releaseWith, lookAtAll } = require("./finalizers");
 
 const [SAFE_INTEGERS, STRICT, OWNED] = [2, 4, 8];
 const [PERSISTENT, MAX_PREPARE_FLAGS] = [1, 7];
@@ -241,6 +241,7 @@ class Connection {
   /** It has had a function or a hook. Without one, it is never calling and has no orphans. */
   canCall = false;
   hasHadHook = false;
+  hasFile = false;
   finalizer;
   constructor(id) {
     this.id = id;
@@ -278,6 +279,7 @@ class Connection {
     if (!this.isClosed || !this.id || this.statements.size) return;
     this.finalizeOrphans();
     $sys.sqliteClose(this.id);
+    if (this.hasFile) require("./descriptors").noteClosed();
     this.id = 0;
     this.finalizer.cancel();
   }
@@ -541,7 +543,17 @@ for (const key of Object.getOwnPropertyNames(SQLStatement.prototype))
 const ON_CLOSED = "Can't do this on a closed database";
 const SQL = {
   open(path, flags) {
-    return new Handle(checked($sys.sqliteOpen(withoutNul("filename", path), flags | 0)), 0);
+    const name = withoutNul("filename", path);
+    const id = $sys.sqliteOpen(name, (flags |= 0));
+    if (id < 0) {
+      const error = sqliteError();
+      if (error.code !== "SQLITE_CANTOPEN" || !require("./descriptors").makesRoom(1)) throw error;
+      return SQL.open(name, flags);
+    }
+    const handle = new Handle(id, 0);
+    if (name === "" || name === ":memory:") return handle;
+    require("./descriptors").noteOpened(lookAtAll);
+    return ((handle.connection.hasFile = true), handle);
   },
   close(handle, isForced) {
     const connection = handle.enter();

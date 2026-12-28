@@ -2,6 +2,7 @@
 
 import { relative } from "node:path";
 import { types } from "node:util";
+import type { Edit } from "./sloppy";
 
 export interface SourceMap {
   /** Relative to the directory of the build. */
@@ -242,6 +243,19 @@ export class Origins {
       edited,
       starts.map((at, n) => ({ at, origins: this, from: at + shifts[n], to: ends[n] + shifts[n] })),
     );
+  }
+  /** The same if the edits are known. They have to be in order. */
+  afterEdits(edited: string, edits: Edit[]) {
+    if (!edits.length) return this;
+    const [{ map, earlier, commonJS }, [positions, ...rest]] = [this, this.#columns];
+    let [n, shift] = [0, 0];
+    const moved = positions.map(position => {
+      for (; edits[n]?.[1] <= position; n++) shift += edits[n][0] + edits[n][2].length - edits[n][1];
+      return position + shift;
+    });
+    const origins = Object.assign(new Origins(edited, { ...map, mappings: "" }), { earlier, commonJS });
+    origins.#columns = [moved, ...rest];
+    return origins;
   }
 
   #lines = new Map<number, number[]>();

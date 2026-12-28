@@ -31,7 +31,9 @@ import {
   packageOf,
   READS_DISK,
   returns,
+  rewrite,
 } from "./loader";
+import { withOwnDirnames } from "./modules/dirnames";
 import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import { MarkedNamespaces } from "./modules/exports";
 import {
@@ -59,6 +61,19 @@ import {
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
 import { errorOfImport, missingExports, withErrorsOfRequire } from "./modules/missing";
+import {
+  apartFrom,
+  Exchange,
+  freeNames,
+  helpersOf,
+  NAME,
+  OF_REVEALER,
+  renamedHelpers,
+  spells,
+  unusedName,
+  usualNames,
+  withUsualNames,
+} from "./modules/names";
 import { ModuleObjects } from "./modules/objects";
 import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
@@ -292,6 +307,7 @@ export class Lessons {
   respelled = new Set<string>();
   /** The helpers of the bundler that had to give way to a variable near an `eval`. Later stages know them by name. */
   helpers = new Set<string>();
+  takesNameOfWrapper = false;
   /** Modules that cannot be linked, and the statement that says so when one is loaded. */
   failing = new Map<string, string>();
   firstFailure?: Error;
@@ -436,6 +452,9 @@ class Revealer {
     return EMBEDDED + workerName(file, this.entry);
   };
   reveal(path: string, source: string, isLinked = false) {
+    return apartFrom(source, OF_REVEALER).around(source, text => this.#reveal(path, text, isLinked));
+  }
+  #reveal(path: string, source: string, isLinked: boolean) {
     const { entry, workers, data } = this;
     let hasNames: boolean | undefined;
     this.hasHints ||= !packageOf(path) && source.includes("require.resolve(");
@@ -498,19 +517,40 @@ function withoutSourcePhase(source: string) {
   ]);
   return edits.length ? applyEdits(source, edits) + SOURCE_HELPERS : source;
 }
-const helpersOf = (source: string) => source.slice(0, Math.max(source.search(/\n\/\/ (?!@bun)/), 0));
+const OF_SOURCE_PHASE = /__(?:module|later)Source\b/g;
+/** The bundler puts the name of a file in a block comment if it is not ASCII. Later stages look for the usual one. */
+function withLineComments(source: string, { inputs }: Bun.BuildMetafile) {
+  if (!/[^ -~]/.test(Object.keys(inputs).join())) return source;
+  const blocks = findInCode(source, /^\/\* (.+) \*\/$/gm).filter(([, name]) => Object.hasOwn(inputs, name));
+  return applyEdits(
+    source,
+    Array.from(blocks, ({ 0: found, 1: name, index }) => [index, index + found.length, "// " + name]),
+  );
+}
+const helperIn = (helpers: string, name: string) => RegExp(`^var (${name}\\d*) = `, "m").exec(helpers)?.[1];
 /** The bundler has other helpers for a file that is required in a `try`, and `emulateLoader` has one for all. The source map stays true. */
 function withOneWrapper(source: string) {
   const helpers = helpersOf(source);
   let files = source.slice(helpers.length);
-  const hasWrapper = helpers.includes("var __commonJS = ");
-  if (!helpers.includes("var __commonJSRetry = ") || (!hasWrapper && /\b__commonJS\b/.test(files))) return source;
-  files = replaceInCode(files, /__commonJSRetry(?<=^var \S+ = \w+)(?=\()/gm, all => "__commonJS".padStart(all.length));
-  if (helpers.includes("var __importOnce = "))
-    files = replaceInCode(files, /\b__importOnce\((require_[\w$]+)\)/g, (all, name) => `${name}()`.padEnd(all.length));
-  const wrapper = "var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);";
-  const replace = (all: string) => (hasWrapper ? "" : wrapper) + all.replace(/.+/g, "");
-  return helpers.replace(/^var __commonJSRetry = [^]*?^\};/m, replace) + files;
+  const [own, retry, once] = ["__commonJS", "__commonJSRetry", "__importOnce"].map(name => helperIn(helpers, name));
+  if (!retry) return source;
+  const plain = own ?? unusedName("__commonJS", files);
+  files = replaceInCode(files, RegExp(`${retry}(?<=^var \\S+ = ${retry})(?=\\()`, "gm"), () =>
+    plain.padStart(retry.length),
+  );
+  if (once)
+    files = replaceInCode(files, RegExp(`\\b${once}\\((require_${NAME.source})\\)`, "g"), (all, name) =>
+      `${name}()`.padEnd(all.length),
+    );
+  const wrapper = `var ${plain} = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);`;
+  const replace = (all: string) => (own ? "" : wrapper) + all.replace(/.+/g, "");
+  return rewrite(helpers, /^var __commonJSRetry\d* = [^]*?^\};/m, replace) + files;
+}
+/** Whether that one has to take another name, which later stages do not know. The linker's keeps its own. */
+function takesNameOfWrapper(source: string, helpers = helpersOf(source)) {
+  return (
+    !!helperIn(helpers, "__commonJSRetry") && !helpers.includes("var __commonJS = ") && spells(source, "__commonJS")
+  );
 }
 /** Under `"type": "module"`, the bundler gives blank data the value `undefined`, which no text or path is. The source map stays true. */
 function withBlankData(source: string, { inputs }: Bun.BuildMetafile) {
@@ -683,14 +723,16 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       lessons.pages = await bundlePages(pages, entry, EMBEDDED);
       return bundle(entry, assetNaming, lessons);
     }
-    const output = (await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, "");
+    const output = withLineComments((await outputs[0].text()).replace(/\n\/\/# debugId=\w+\n$/, ""), metafile!);
     lessons.deferring ??= logs.find(log => log.message.startsWith("Bundling deferred imports"))?.position?.file;
     const plain = withEnums(lessons.deferring ? withMarkedPhase(output) : output, metafile!);
-    const source = withoutSourcePhase(withOneWrapper(withBlankData(plain, metafile!)));
+    const unified = withOneWrapper(withBlankData(plain, metafile!));
+    const source = apartFrom(unified, OF_SOURCE_PHASE).around(unified, withoutSourcePhase);
+    const usual = withUsualNames(source);
+    lessons.takesNameOfWrapper = takesNameOfWrapper(plain);
     const learned = () => lessons.wrapped.size + lessons.helpers.size + +lessons.hasDevelopment;
     const [inputs, before] = [Object.entries(metafile!.inputs), learned()];
-    const helpers = helpersOf(source);
-    for (const [, name] of helpers.matchAll(/^(?:var|function) (__[A-Za-z_]+)\d+\b/gm)) lessons.helpers.add(name);
+    for (const [name] of renamedHelpers(plain)) if (!spells(plain, name + "_")) lessons.helpers.add(name);
     let isLacking: boolean | undefined;
     const unwrapped = new Set(source.matchAll(/\/\/ (?<=^...)(.+)(?=\n(?!var require_))/gm).map(match => match[1]));
     const hasWith = hasInCode(source, WITH);
@@ -703,11 +745,11 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       // The bundler does not declare the object of a file whose exports it has made variables, unless another file needs it.
       if (
         !saysUseStrict(text) ||
-        (/\bmodule\.exports(?![.\w]| ?=(?!=))/.test(text) && (isLacking ??= lacksExports(source)))
+        (/\bmodule\.exports(?![.\w]| ?=(?!=))/.test(text) && (isLacking ??= lacksExports(usual)))
       )
         lessons.wrapped.add(path);
     }
-    for (const path of new Order(source, metafile!, entry).unwrapped) lessons.wrapped.add(path);
+    for (const path of new Order(usual, metafile!, entry).unwrapped) lessons.wrapped.add(path);
     for (const path of forwardersOfModules(metafile!, lessons)) lessons.wrapped.add(path);
     const graph = contentsOf(metafile!);
     let findsMore = false;
@@ -725,7 +767,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     revealer.needsNames ||=
       revealer.askers.size > 0 &&
       (revealer.hasHints || isCheap || hasHintsAbove()) &&
-      /(\b__require|\bimport|__(require|import)Own\d*)\((?!"[^"]*"\))/.test(source);
+      /(\b__require|\bimport|__(require|import)Own\d*)\((?!"[^"]*"\))/.test(usual);
     if (!lessons.hasAsked && (revealer.needsNames || doubts.size || hidesWorkers)) {
       lessons.hasAsked = true;
       lessons.bundled = new Set(inputs.map(([name]) => resolve(name)));
@@ -926,8 +968,14 @@ const filesIn = ({ metafile }: Bundle) =>
   new Set(
     Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
   );
-function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, options?: FlattenOptions) {
-  useNames(bundle.origins.names());
+function load(printed: Bundle, entry: string, isScript = false, lessons?: Lessons, options?: FlattenOptions) {
+  const names = printed.origins.names();
+  for (const name of lessons?.helpers ?? []) names.set(name + "_", name);
+  useNames(names);
+  const exchange = (printed.metafile ? usualNames : freeNames)(printed.source);
+  const separate = withOwnDirnames(printed.origins, printed.metafile);
+  const origins = exchange.inTextOf(separate);
+  const bundle = { ...printed, source: origins.text, origins };
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
   const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
   const marks =
@@ -939,13 +987,14 @@ function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   source = withErrorsOfRequire(source, entry, bundle.metafile);
-  const pieces = source.split(LINK);
+  const pieces = exchange.in(source).split(LINK);
   source = pieces.join("");
   let at = 0;
   const marked = pieces.slice(0, -1).flatMap(({ length }) => [...statementsOf(source, (at += length), at + 1)]);
   return {
-    ...bundle,
+    ...printed,
     source,
+    origins: separate,
     ...(objects?.unwrapped.length ? { unwrapped: objects.unwrapped } : {}),
     links: marked.filter((s, n) => /^(Import|Export)/.test(s.type) && s.start !== marked[n - 1]?.start),
   };
@@ -989,7 +1038,7 @@ async function link(
       .flatMap(s => s.declarations ?? [s])
       .flatMap((d: Node) => boundNames(d.id).map(id => stemOf(id.name))),
   );
-  const { origins, names, inputs } = await linkModules({
+  const { origins, names, inputs, renamed } = await linkModules({
     entry,
     script: options.script,
     hasAssets: lessons.assets.length > 0,
@@ -1039,11 +1088,13 @@ async function link(
   });
   useNames(names);
   listModules([...revealer.listed], revealer.data, bundled.keys(), entry);
+  const exchange = new Exchange(renamed);
+  const usual = exchange.inTextOf(origins);
   // The program's own files have all of theirs.
-  const zones = new DeadZones(origins.text, origins, /(^|\/)node_modules\//);
-  if (origins.text.includes(" = __esm(")) for (const s of statementsOf(origins.text)) zones.add(s);
+  const zones = new DeadZones(usual.text, usual, /(^|\/)node_modules\//);
+  if (usual.text.includes(" = __esm(")) for (const s of statementsOf(usual.text)) zones.add(s);
   return withLinks({
-    source: applyEdits(origins.text, zones.edits(0)),
+    source: exchange.in(applyEdits(usual.text, zones.edits(0))),
     workers: revealer.workers,
     data: revealer.data,
     listed: [...revealer.listed],
@@ -1076,7 +1127,7 @@ function assignsToEnum(source: string) {
 }
 async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOptions, lessons: Lessons) {
   for (let paths = new Set<string>(); ;) {
-    const ways = Order.waysIn(made.source, made.metafile!, entry);
+    const ways = Order.waysIn(withUsualNames(made.source), made.metafile!, entry);
     if (ways.isSubsetOf(paths)) return made;
     lessons.kept = { paths: (paths = paths.union(ways)), contents: contentsOf(made.metafile!) };
     // It has files that the bundler did not look at before.
@@ -1113,9 +1164,13 @@ async function combine(entry: string, options: FlattenOptions) {
   const bundling = bundle(entry, options.assetNaming, lessons);
   const made = await bundling.catch(error => void failOnMacro([error]));
   refuseToReplace(Object.keys(made?.metafile?.inputs ?? {}), options);
-  const warningsIf = (isLinked: boolean) => made && caveatsOfModules(made, lessons, isLinked);
+  const warningsIf = (isLinked: boolean) =>
+    made && caveatsOfModules({ ...made, source: withUsualNames(made.source) }, lessons, isLinked);
   async function choose(made?: Bundle): Promise<ReturnType<typeof load>> {
-    if (!without.includes("linker") && (!made || without.includes("bundler") || showsLoader(made, lessons)))
+    if (
+      !without.includes("linker") &&
+      (!made || without.includes("bundler") || showsLoader({ ...made, source: withUsualNames(made.source) }, lessons))
+    )
       try {
         return { ...(await link(entry, options, lessons, made ?? {})), warnings: warningsIf(true) };
       } catch (error) {
@@ -1130,8 +1185,7 @@ async function combine(entry: string, options: FlattenOptions) {
     return { ...loaded, warnings: warningsIf(false) };
   }
   const finish = (chosen: ReturnType<typeof load>) => withWarningsOfMode(chosen, lessons);
-  if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry")))
-    return choose().then(finish);
+  if (made && (assignsToEnum(made.source) || lessons.takesNameOfWrapper)) return choose().then(finish);
   // The bundler lets a bad pattern through.
   return choose(made)
     .catch(error => (made && error instanceof SyntaxError ? choose() : Promise.reject(error)))

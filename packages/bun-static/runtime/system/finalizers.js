@@ -98,4 +98,4 @@ function releaseWith(owner, resource, bytes) {
   return (young.add(entry), entry);
 }
 
-module.exports = { releaseWith };
+module.exports = { releaseWith, lookAtAll };

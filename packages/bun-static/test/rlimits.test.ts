@@ -393,6 +393,45 @@ describe.skipIf(!hasTier || isASAN)("a long data: URL or MIME type throws until 
   });
 });
 
+test.skipIf(!hasTier || isASAN)("a huge URL has no copies but those of the parser", async () => {
+  const source = `import ${JSON.stringify(join(import.meta.dir, "scarcity/huge-urls.mjs"))};`;
+  using cwd = await build(source, "--without=inference");
+  for (const [name, most] of Object.entries({ kept: 0, rewritten: 2, relative: 2, port: 1, hash: 1 })) {
+    const { stdout, stderr, exitCode } = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=400", "./main", name);
+    const [isRight, copies] = stdout.split(" ");
+    expect([name, isRight, Math.max(+copies, most), stderr, exitCode]).toEqual([name, "true", most, "", 0]);
+  }
+  const nearLimit = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=130", "./main", "decoded");
+  expect(nearLimit).toEqual({ stdout: "true 1\n", stderr: "", exitCode: 0 });
+});
+
+test.skipIf(!hasTier || isASAN)("a long URL that has hardly grown shares no pages with the parser", async () => {
+  const source = `import ${JSON.stringify(join(import.meta.dir, "scarcity/many-urls.mjs"))};`;
+  using cwd = await build(source, "--without=inference");
+  const { stdout, stderr, exitCode } = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=200", "./main");
+  const [areRight, megabytes] = stdout.split(" ");
+  expect([areRight, +megabytes < 12, stderr, exitCode]).toEqual(["true", true, "", 0]);
+});
+
+test.skipIf(!hasTier || isASAN)("the parser of URLs gets the addresses of the heap's free pages", async () => {
+  using cwd = await build(
+    `const text = Buffer.alloc(2 ** 25, "a ").toString("latin1");
+    const held = [];
+    try {
+      while (true) held.push(new ArrayBuffer(2 ** 25));
+    } catch {}
+    for (let n = 0; n < 19; n++) held.pop().transfer(0);
+    Bun.gc(true);
+    console.log(String(URL.canParse(text, "http://a/")));`,
+    "--without=inference",
+  );
+  expect(await run(cwd, "sh", "-c", "ulimit -v 4194304 && exec ./main")).toEqual({
+    stdout: "true\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // The text would take the free end of the heap, and more. Each length is a little closer to the limit.
 test.skipIf(!hasTier || isASAN)("a URL that is a sum throws at every length that just does not fit", async () => {
   using cwd = await build(

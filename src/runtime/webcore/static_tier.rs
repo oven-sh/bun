@@ -3,6 +3,7 @@
 
 use core::ffi::c_void;
 use core::ptr::NonNull;
+use std::borrow::Cow;
 
 use bun_core::form_data::Encoding;
 use bun_core::{EncodedSlice, WTFString, WTFStringImplExt as _, strings};
@@ -43,6 +44,8 @@ pub(crate) struct Results {
     text: extern "C" fn(*mut c_void, *const u8, usize),
     bytes: extern "C" fn(*mut c_void, *const u8, usize),
     units: extern "C" fn(*mut c_void, *const u16, usize),
+    /// Like `bytes`, but it may overwrite them.
+    spent_bytes: extern "C" fn(*mut c_void, *mut u8, usize),
 }
 
 impl Results {
@@ -242,7 +245,10 @@ extern "C" fn Bun__StaticWeb__contentOfDataURL(href: &Lent, out: &Results) -> bo
         return false;
     };
     out.text(&mime_type);
-    out.buffer(&body);
+    match body {
+        Cow::Borrowed(body) => out.buffer(body),
+        Cow::Owned(mut body) => (out.spent_bytes)(out.list, body.as_mut_ptr(), body.len()),
+    }
     true
 }
 

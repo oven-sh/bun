@@ -270,13 +270,16 @@ static B review_targets_if_due(void) {
 }
 // Only the program can let go of what waits for a callback, or of the engine's targets. If it has any such, lull.h gives it a turn for that.
 NO_ROOT B minds_looks, has_looked;
-OUTLINE void tell_of_look(void) {
-  // As in runtime/protocol.js.
-  constexpr i32 TIMER_OP = 32, TIMER_OF_LULL = -2;
-  if (has_looked = true; (u64)__builtin_frame_address(0) < HEAP || BRIDGE.start) return;
+// As in runtime/protocol.js, and in "serveOwnTask".
+constexpr i32 TIMER_OP = 32, TIMER_OF_LULL = -2, TIMER_OF_DESCRIPTORS = -3;
+// Between two turns of the engine.
+static void give_turn(i32 timer) {
+  if ((u64)__builtin_frame_address(0) < HEAP || BRIDGE.start) return;
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
-  if (!scope.exception()) call_part(PART(Request), { JSC::jsNumber(TIMER_OP), JSC::jsNumber(TIMER_OF_LULL) }), scope.clearExceptionExceptTermination();
+  if (!scope.exception()) call_part(PART(Request), { JSC::jsNumber(TIMER_OP), JSC::jsNumber(timer) }), scope.clearExceptionExceptTermination();
 }
+OUTLINE void tell_of_look(void) { has_looked = true, give_turn(TIMER_OF_LULL); }
+RARE void tell_of_descriptors(void) { if (program.has_system && is_connected() && !has_finished) give_turn(TIMER_OF_DESCRIPTORS); }
 // As in runtime/open/targets.js and runtime/system/references.js.
 enum { NEEDS_REVIEW = 1, HAS_GONE_TARGETS = 2, NEEDS_JOB = 4 };
 

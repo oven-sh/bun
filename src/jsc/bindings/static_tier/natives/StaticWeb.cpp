@@ -3,6 +3,7 @@
 
 #ifdef HAS_STATIC_TIER
 
+#include <sys/mman.h>
 #include <wtf/UUID.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/unicode/UTF8Conversion.h>
@@ -38,6 +39,23 @@ static Value tryBytes(std::span<const uint8_t> bytes)
 {
     Buffer copy;
     return copy.tryReserveInitialCapacity(bytes.size()) ? (copy.append(bytes), Value(std::move(copy))) : Value();
+}
+// Near a limit on memory, the system gets back each piece that has been copied.
+static Value trySpentBytes(std::span<uint8_t> bytes)
+{
+    constexpr size_t step = 2 << 20;
+    if (bytes.size() < 2 * step)
+        return tryBytes(bytes);
+    if (auto level = Memory::measure(bytes.size()); !level.reserve || level.hasMoreThan(2 * bytes.size()))
+        return tryBytes(bytes);
+    Buffer copy;
+    if (!copy.tryReserveInitialCapacity(bytes.size()))
+        return {};
+    for (size_t size; (size = std::min(bytes.size(), step - reinterpret_cast<uintptr_t>(bytes.data()) % step)); bytes = bytes.subspan(size)) {
+        if (copy.append(bytes.first(size)); size == step)
+            madvise(bytes.data(), size, MADV_DONTNEED);
+    }
+    return copy;
 }
 static Value ifComplete(List&& list)
 {
@@ -81,6 +99,7 @@ struct Results {
     void (*text)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(decode({ data, length })); };
     void (*bytes)(List*, const char*, size_t) = [](List* list, const char* data, size_t length) { list->emplace_back(tryBytes({ byteCast<uint8_t>(data), length })); };
     void (*units)(List*, const char16_t*, size_t) = [](List* list, const char16_t* data, size_t length) { list->emplace_back(tryUnits({ data, length })); };
+    void (*spentBytes)(List*, uint8_t*, size_t) = [](List* list, uint8_t* data, size_t length) { list->emplace_back(trySpentBytes({ data, length })); };
 };
 // For a list in which a text may be as long as the input.
 static Results longResults(List& list)

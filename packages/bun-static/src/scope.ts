@@ -191,9 +191,12 @@ export const isInField = (n: Node, ctor: Fn): boolean =>
 
 export const contains = (n: Node, test: (n: Node) => boolean): boolean =>
   test(n) || children(n).some(c => contains(c, test));
+/** The program may have a function of its own by such a name. */
+const makesModule = (call?: Node) =>
+  /^__(commonJS|esm)$/.test(call?.callee?.name) && /^(require|init)_/.test(call.parent.id?.name);
 function isRepeated(n: Node) {
   for (let p = n.parent; p; p = p.parent) {
-    const runsOnce = !p.id && (p.parent?.callee === p || /^__(commonJS|esm)$/.test(p.parent?.callee?.name));
+    const runsOnce = !p.id && (p.parent?.callee === p || makesModule(p.parent));
     if (isFunction(p) ? !runsOnce : /^(For|While|DoWhile|PropertyDefinition)/.test(p.type)) return true;
   }
   return false;

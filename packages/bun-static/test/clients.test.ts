@@ -1567,6 +1567,24 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
           https().get(url, { ca, headers }, answer => answer.resume().on("end", () => setImmediate(done, answer.statusCode))).on("error", done))
           .catch(error => error).then(x => x.message ?? x);`;
 
+      test("applies with the flag that the warning or the error names", async () => {
+        using server = secureServer();
+        const files = { "compiled.cjs": text, "loaded.cjs": text };
+        using main = await built(program(evaluated), ["--without=inference"], files);
+        using remedied = await built(program(evaluated), ["--without", "system"], files);
+        for (const name of ["session", "method"])
+          for (const indices of ["01", "10"]) {
+            const args = ["/loaded.cjs", server.url.href, name, ...indices];
+            const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", ...args];
+            const { stdout } = await run(main.cwd, cmd, { WARM: "1", NODE_NO_WARNINGS: undefined });
+            const messages = stdout.match(/^.*(does not see|has replaced|was replaced).*$/gm);
+            expect(messages, `${name} ${indices}`).not.toBeNull();
+            for (const message of messages!)
+              expect(message).toEndWith('Build with "--without system" to make it apply');
+            expect(await remedied.compare(args)).toBe("stopped\n");
+          }
+      });
+
       test.each(TWO_TIERS)("is not missed in silence by a client, %s", async (flags, other) => {
         using server = secureServer();
         using main = await built(program(other), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });
@@ -2293,6 +2311,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     const BUN_OPTIONS = "--import ./slow.mjs --import ./polyfill.cjs";
     expect(await program.compare([], { BUN_OPTIONS })).toBe('[ "early" ]\n');
   });
+
+  test.each(["--without=inference", "--without=inference --sealed", "--without=inference --allow-code-from-disk"])(
+    "a hook of require changes the program's module, %s",
+    async flags => {
+      const source = `const Module = require("node:module"), { require: original } = Module.prototype;
+      let count = 0;
+      Module.prototype.require = function (name) {
+        const exports = original.apply(this, arguments), { get } = exports;
+        if (name === "http" && !count++) exports.get = (url, f) => get(url, { headers: { traced: "yes" } }, f);
+        return exports;
+      };
+      Module.prototype.require.call(module, "http");
+      const http = require("node:http");
+      const server = http.createServer(request => (console.log(request.headers.traced), process.exit()));
+      server.listen(0, "127.0.0.1", () => http.get("http://127.0.0.1:" + server.address().port));`;
+      using program = await built(source, flags.split(" "));
+      expect(await program.compare([])).toBe("yes\n");
+    },
+  );
 
   test("a module that the engine loads as it starts", async () => {
     const source = `import http2 from "node:http2"; import tls from "node:tls";

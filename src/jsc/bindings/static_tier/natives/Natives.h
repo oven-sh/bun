@@ -269,6 +269,9 @@ inline const struct Runtime {
     void (*collectIfPressed)();
     void (*runParser)(size_t length, const std::function<void()>&);
     double (*collectInLull)();
+    // For runtime/system/descriptors.js.
+    void (*tellOfDescriptors)();
+    size_t (*sizeOfEngine)();
     void (*makeRoomForThreads)(int64_t coming);
     bool (*haveChunksPiledUp)();
     void (*releaseChunks)(int waiting);

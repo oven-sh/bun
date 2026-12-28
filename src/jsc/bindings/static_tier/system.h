@@ -415,34 +415,51 @@ static P url_as_given(P s) {
 struct EagerPurging {
   static constexpr int PURGE_DELAY = 15;
   long delay = 0;
-  EagerPurging(u64 length) { if (UNLIKELY(length > HUGE_TEXT) && is_much(9 * length)) consider_scavenger(true), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0); }
+  EagerPurging(u64 length) { if (UNLIKELY(length > HUGE_TEXT)) begin(9 * length); }
+  NEVER_INLINE void begin(u64 most) {
+    // Under a limit, it also needs the addresses of this heap's free pages. To grow a buffer takes those of both.
+    if (lean.is_on) makes_room_beside_heap(3 * most);
+    if (is_much(most)) consider_scavenger(true), delay = mi_option_get(PURGE_DELAY), mi_option_set(PURGE_DELAY, 0);
+  }
   ~EagerPurging() { if (UNLIKELY(delay)) mi_option_set(PURGE_DELAY, delay); }
 };
 RARE void run_parser(size_t length, const std::function<void()>& parse) {
   EagerPurging eagerly(length);
   parse();
 }
-// This needs no copy.
-RARE B is_valid_url(P text, P base, B has_base) {
-  B is_valid = Bun__StaticTier__parseURL(view_of(text).toStringWithoutCopying().impl(), has_base ? text_of(base).impl() : 0);
-  return forget_url(), keep(P_V(text)), is_valid;
+// Such a text is neither copied for the parser, nor left to it.
+INLINE B is_huge_url(u64 length) { return UNLIKELY(length > (STRESSING && stress.seed % 2 ? 16 : HUGE_TEXT)); }
+// The parser may keep it, so "forget_url" has to follow if it is lent.
+INLINE String text_for_parser(P s, B lends) { return lends ? view_of(s).toStringWithoutCopying() : text_of(s); }
+// What the parser has made of "text", which it has got as "given", and of "more_units". It forgets all that. Empty if there is no room.
+RARE P take_from_parser(StringImpl* result, P text, const String& given, u64 more_units = 0) {
+  String made = result;
+  forget_url();
+  B is_same = made.impl() == given.impl();
+  // A piece would keep what it was cut from.
+  if (is_same && made.is8Bit() && (!(EXTRA(text) & VIEW) || LEN(R_P(OWNER(text))) <= LEN(text) + LEN(text) / 16ul)) return text;
+  // That may collect, and move the characters of the text.
+  if (!str_fits(made.length(), 0)) return EMPTY;
+  if (made.is8Bit() && is_same) return str_of(view_of(text));
+  // With shared pages, a program that parses one long URL after another needs a higher limit. They only pay if escapes have multiplied the length.
+  B may_share = made.length() > 2 * (LEN(text) + more_units) && is_last_owner(made);
+  if (made.is8Bit()) return (may_share ? str_without_copy(*made.impl()) : nullptr) ?: str_of_spent(WTF::move(made));
+  return str_narrowed((is_same ? view_of(text) : StringView(made)).span16().data(), made.length());
 }
-static P url_parse_fully(P text, P base, B has_base, B may_refuse = false) {
-  // The parser only keeps a text that needs no escapes. For another, it takes many times the memory.
-  B is_lent = UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII();
-  if (is_lent) expect_memory(24ul * LEN(text));
+// It cannot fail, so garbage has to go first.
+INLINE void make_room_for_parser(u64 length) { if (UNLIKELY(length > HUGE_TEXT) && lean.is_on) make_room_for_engine(4 * length); }
+static P url_parse_fully(P text, P base, B has_base) {
+  // For a text that needs escapes, the parser takes many times the memory.
+  if (UNLIKELY(LEN(text) > HUGE_TEXT) && !view_of(text).containsOnlyASCII()) expect_memory(24ul * LEN(text));
+  make_room_for_parser(LEN(text));
   EagerPurging eagerly(LEN(text));
-  String given = is_lent ? view_of(text).toStringWithoutCopying() : UNLIKELY(LEN(text) > HUGE_TEXT) && may_refuse ? try_text_of(text) : text_of(text);
-  if (UNLIKELY(given.isNull())) return is_valid_url(text, base, has_base) ? EMPTY : 0;
+  String given = text_for_parser(text, is_huge_url(LEN(text)));
   StringImpl* url = Bun__StaticTier__parseURL(given.impl(), has_base ? text_of(base).impl() : 0);
-  if (is_lent && !given.impl()->hasOneRef()) url = Bun__StaticTier__parseURL(text_of(text).impl(), has_base ? text_of(base).impl() : 0);
-  keep(P_V(text));
-  if (!url) return 0;
-  last_url = url;
   // No URL is empty, so that stands for one without room.
-  return str_fits(last_url->length(), 0) ? last_href() : EMPTY;
+  P href = !url ? 0 : is_huge_url(LEN(text)) ? take_from_parser(url, text, given) : str_fits((last_url = url)->length(), 0) ? last_href() : EMPTY;
+  return keep(P_V(text)), href;
 }
-static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base, lean.is_on), LEN(base)); }
+static P url_parse(P text, P base, B has_base) { return (has_base ? 0 : url_as_given(text)) ?: done_with_url(url_parse_fully(text, base, has_base), LEN(base)); }
 // Cuts a part out of the text, which the parser has written. Null for an origin that is not in it.
 static P url_cut(P href, u64 part) {
   enum { PROTOCOL, USERNAME, PASSWORD, HOST, HOSTNAME, PORT, PATHNAME, HASH, SEARCH };
@@ -482,11 +499,22 @@ static P url_cut(P href, u64 part) {
 static P url_part(P href, u64 part, B changes, P given) {
   if (!changes && !IS_WIDE(href))
     if (P cut = url_cut(href, part)) return cut;
-  if (!last_url || StringView(*last_url) != view_of(href))
-    if (!url_parse_fully(href, EMPTY, false)) die("unsupported: a URL that does not parse again");
-  EagerPurging eagerly(LEN(given));
-  StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_of(given).impl()) : Bun__StaticTier__partOfURL(part);
-  if (!result) die("out of memory");
+  if (changes) flatten(given), make_room_for_parser(LEN(given) + LEN(href));
+  B is_parsed = last_url && StringView(*last_url) == view_of(href);
+  u64 new_units = LEN(given) + (is_parsed ? 0 : LEN(href));
+  // The next change then has to parse it again.
+  B lends = is_huge_url(new_units) && is_much_memory(new_units);
+  EagerPurging eagerly(new_units);
+  String whole = is_parsed ? String() : text_for_parser(href, lends);
+  if (!is_parsed && !(last_url = Bun__StaticTier__parseURL(whole.impl(), 0))) die("unsupported: a URL that does not parse again");
+  StringImpl* result = changes ? Bun__StaticTier__changeURL(part, text_for_parser(given, lends).impl()) : Bun__StaticTier__partOfURL(part);
+  if (keep(P_V(given)); !result) die("out of memory");
+  if (lends) {
+    u64 length = result->length();
+    P taken = take_from_parser(result, href, whole, LEN(given));
+    if (keep(P_V(href)); LEN(taken) != length) die("out of memory");
+    return taken;
+  }
   if (!changes) return done_with_url(str_of(*result));
   last_url = result;
   return done_with_url(last_href());

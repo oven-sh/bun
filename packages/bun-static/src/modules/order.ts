@@ -13,6 +13,7 @@ import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
 import { AwaitingModules, HAS_CONTEXTS, LEAVE_CONTEXT, unitsIn, unitsReached } from "./awaits";
 import { cyclesIn, waysIntoCycles, withBarrels } from "./cycles";
 import { reach } from "./graph";
+import { helpersOf } from "./names";
 import { sectionsOf, type Section } from "./sections";
 
 /** What two modules can share without importing each other. */
@@ -93,18 +94,16 @@ export class Order {
     const scripts = Object.entries(metafile.inputs)
       .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
       .filter(path => imported.has(path));
-    const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
-    this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
+    this.#awaits = helpersOf(source).includes("var __esm = ") && source.includes(" = __esm(async ");
     this.#hasContexts =
       source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !/__later(?!\.markNamespace\?)/.test(source);
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
-    // Those sections are parsed, so one must not start in a template.
-    const isCode = this.#awaits || forCycles ? testForCode(source) : undefined;
-    const all = Map.groupBy(sectionsOf(source, metafile, isCode), ({ path }) => path);
+    // Sections are parsed and edited, so one must not start in a template.
+    const all = Map.groupBy(sectionsOf(source, metafile, testForCode(source)), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
       const text = sections.map(({ start, end }) => source.slice(start, end)).join("");
-      const [wrapper] = isCode ? findInCode(text, RegExp(WRAPPER, "gm")) : [WRAPPER.exec(text)];
+      const [wrapper] = this.#awaits || forCycles ? findInCode(text, RegExp(WRAPPER, "gm")) : [WRAPPER.exec(text)];
       modules.set(path, { path, sections, text, wrapper: wrapper?.[1], imports: [], scripts: 0n });
     }
     for (const [n, m] of scripts.map(path => modules.get(path)!).entries())

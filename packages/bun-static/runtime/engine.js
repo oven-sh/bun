@@ -664,7 +664,7 @@ function bridge(roots, units, open) {
     const mayDiffer = binding.hasOtherCode();
     if (mayDiffer) giveProperties(o);
     const [known, items, keys] = [decorations.get(o), request(Op.DECORATIONS, o), []];
-    const isTimer = mayDiffer && timerCopies.has(o);
+    const isTimer = timerCopies.has(o);
     if (!isTimer) reparentCopy(o, items[0]);
     for (let at = 1; at < items.length;) {
       const [key, flags, x] = [items[at++], items[at++], items[at++]];
@@ -1544,10 +1544,13 @@ function bridge(roots, units, open) {
   const isMirrored = (path, key) =>
     MIRRORED.split("\n").some(line => line.split(":").every((words, n) => words.split(" ").includes(n ? key : path)));
   const isQuiet = () => ownValue(env, "NODE_NO_WARNINGS") === "1" || ownValue(process, "noProcessWarnings");
+  /** Without the system library, there is only one copy of the network's modules. */
+  const remedyFor = owner =>
+    /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
   function warnOfMissed(key, owner) {
     if (isQuiet()) return;
     warnOnce(
-      `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${owner}`,
+      `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${owner}${remedyFor(owner)}`,
     );
   }
   /** For each proxy that warns: the function behind it, and whether that is inherited. */
@@ -2122,7 +2125,9 @@ function bridge(roots, units, open) {
       const name = [place[0], place[1], String(key)].join(".");
       if (first === undefined)
         process.emitWarning(
-          name + " was replaced by code outside of this executable, and its own code goes on using the original",
+          name +
+            " was replaced by code outside of this executable, and its own code goes on using the original" +
+            remedyFor(name),
         );
       return void entryOf(earlier, key, former);
     }
@@ -3139,7 +3144,10 @@ function bridge(roots, units, open) {
       for (const hook of unsharedHooks()) {
         if (!parts.some(o => o && misses(o, hook))) continue;
         if (isRefused(hook))
-          return refusalOfTier(!hook.isOfProgram, `has replaced "${String(hook.key)}" of TLSSocket.prototype`);
+          return refusalOfTier(
+            !hook.isOfProgram,
+            `has replaced "${String(hook.key)}" of TLSSocket.prototype${remedyFor("node:tls")}`,
+          );
         warnOfHook(hook);
       }
     }
@@ -3156,7 +3164,8 @@ function bridge(roots, units, open) {
         if (other.key === key && other.f === f) reported.add(idOfHook(other));
       comparison = undefined;
       if (isOfProgram) warnOfMissed(key, "node:" + path);
-      else if (!isQuiet()) warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}`);
+      else if (!isQuiet())
+        warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}${remedyFor("node:" + path)}`);
     }
     function refusalOfTier(isOfProgram, reason) {
       const names = ["statically compiled code", "code that is not statically compiled"];
@@ -3443,6 +3452,8 @@ function bridge(roots, units, open) {
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),
       shareProxy,
       askForChanges,
+      /** Static code is about to get a module of which the library has a copy. Changes have to hold for both tiers. */
+      prepareForProgram: name => void (expectChanges(), getBuiltinModule(name)),
       refusalOfClient,
       hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),
       forgetHooks,

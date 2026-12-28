@@ -19,8 +19,9 @@ async function run(cwd: string, ...cmd: string[]) {
 }
 
 const UNFROZEN = "warn: statically compiled code does not see that other code has frozen or sealed a built-in\n";
+const REMEDY = '. Build with "--without system" to make it apply';
 const unseen = (name: string, key: string) =>
-  `warn: code that is not statically compiled does not see what the program has done to "${key}" of ${name}\n`;
+  `warn: code that is not statically compiled does not see what the program has done to "${key}" of ${name}${/^node:(net|tls|http)/.test(name) ? REMEDY : ""}\n`;
 
 describe.concurrent.skipIf(!hasTier)("changes", () => {
   test.each([

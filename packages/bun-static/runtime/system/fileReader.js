@@ -2,7 +2,7 @@
 // When Bun reads, and when it waits, decides which input a program gets, which is left for others, and when the process ends.
 
 const { Watch, READABLE, FAILED, HUNG_UP, countOfJobs, someJob, polling } = require("./loop");
-const { TERMINAL, guardOf } = require("./pipes");
+const { TERMINAL, guardOf, unguard } = require("./pipes");
 const { joinOwned } = require("./interfaces");
 const { DONE, react, Deferred } = require("./readable");
 
@@ -359,7 +359,7 @@ class FileReader {
   #close() {
     ((this.isDone = true), this.#disarm());
     if (this.#type !== FILE && this.#guard) $optional("./module-graphs")?.disown(this);
-    if (this.#guard) this.#guard = this.#guard.release = void this.#guard.release();
+    if (this.#guard) this.#guard = void (unguard(this.#guard), $sys.closeDescriptor(this.#fd));
   }
   #takePending() {
     const pending = this.#pending;

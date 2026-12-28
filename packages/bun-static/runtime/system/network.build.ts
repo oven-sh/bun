@@ -47,7 +47,38 @@ const forEngine = (name: string, key: string, value: string) =>
 /** The like for a member that the program does not see, and that a trap of its proxies therefore does not find. */
 const onlyForEngine = (name: string, key: string, value: string) =>
   atEnd(`$prelude.showToEngine(${name}.prototype, Symbol.for("::bunStatic${key}::"), ${value});`);
-/** See kStaticNet in net.ts. */
+/**
+ * The engine's node:http2 cannot take the handle, so it writes to the socket and hears its errors. In Bun the writes of a session
+ * raise no EPIPE, and clients know a lost connection by ECONNRESET. The socket keeps its error, since a session hides a reset that
+ * nothing listens for.
+ */
+const ERROR_FOR_HTTP2 = `error => errorsOfHttp2?.has(error) && error.code === "EPIPE" ? new ErrnoException(uv().UV_ECONNRESET, "write") : error`;
+/** With TLS over another stream, Bun's session hears the errors of that too. */
+const WRITE_FOR_HTTP2 = `(socket, chunk) => {
+  const below = socket[kupgraded];
+  if (!below || (below instanceof Socket && !below.encrypted))
+    (unsentOfHttp2 ??= new WeakMap()).set(socket, (unsentOfHttp2.get(socket) ?? 0) + chunk.length);
+  return socket.write(chunk);
+}`;
+/** Notes the errors that a handle raises while nothing but such a session has written. After any other write, its count is NaN. */
+const notesErrorsOfHttp2: Patch[] = [
+  [
+    "function onWriteComplete(",
+    `let unsentOfHttp2, errorsOfHttp2;
+    function takeOfHttp2(socket, chunk) {
+      const unsent = unsentOfHttp2.get(socket);
+      if (unsent === undefined) return false;
+      const isAlone = unsent === socket.writableLength;
+      return (unsentOfHttp2.set(socket, isAlone ? unsent - chunk.length : NaN), isAlone);
+    }
+    $&`,
+  ],
+  ["const status = socket.writeBuffered(", "const isOfHttp2 = !!unsentOfHttp2 && takeOfHttp2(this, chunk); $&"],
+  ["writeHandle: socket, writeCallback: callback,", "$& isOfHttp2,"],
+  ['new ErrnoException(status, "write", reason);', "$& if (req.isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
+  ['uv().UV_EPIPE : status, "write");', "$& if (isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
+];
+/** See kStaticNet in net.ts and http2.ts. */
 const FOR_TLS = `{
   kclosed,
   kReadError,
@@ -56,6 +87,8 @@ const FOR_TLS = `{
   hasEnded: socket => !!socket[kended] && !socket[kclosed],
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
+  writeForHttp2: ${WRITE_FOR_HTTP2},
+  errorForHttp2: ${ERROR_FOR_HTTP2},
 }`;
 const LEAVE_HTTP = `function (socket, request) { this[kLeaveHttp]?.(socket, request); if (this[kLeaveHttp] && socket.encrypted && socket._handle) require("./connections").isolateCallbacks(socket); }`;
 /** Notes what the objects of MIRRORED in protocol.js begin with. */
@@ -114,6 +147,7 @@ export const patches: Area["patches"] = {
     standsFor("net", "Socket Server"),
     forEngine("Socket", "Send", `function (keepsOpen) { return require("./handles").sendSocket(this, keepsOpen); }`),
     onlyForEngine("Socket", "Net", FOR_TLS),
+    ...notesErrorsOfHttp2,
     ["this[kTimeout] = setTimeout(", "if (this._handle?.above === this._handle) this._handle?.noteTimeout(); $&"],
     [
       /^function closeWithTLSSocket\(.*\n.*/m,

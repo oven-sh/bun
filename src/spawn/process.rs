@@ -1064,6 +1064,8 @@ pub mod waiter_thread_posix {
     pub(crate) fn reap_on_thread(process: RefPtr<Process>) -> Result<(), std::io::Error> {
         let pid = process.pid;
         let process = SendPtr(process);
+        let watched = &INSTANCE.js_process.watched;
+        watched.fetch_add(1, Ordering::SeqCst);
         let thread = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
             .spawn(move || {
@@ -1071,6 +1073,10 @@ pub mod waiter_thread_posix {
                 let mut rusage = rusage_zeroed();
                 let result = posix_spawn::wait4(pid, 0, Some(&mut rusage));
                 post_wait_result(process.get(), result, &rusage);
+                watched.fetch_sub(1, Ordering::SeqCst);
+            })
+            .inspect_err(|_| {
+                watched.fetch_sub(1, Ordering::SeqCst);
             })?;
         drop(thread); // detach
         Ok(())

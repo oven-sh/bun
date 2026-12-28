@@ -455,6 +455,18 @@ const watchStill = () => (stillTimer ??= inBackground(countStill, FAST_TICK));
 function countStill() {
   stillTimer = undefined;
   links.forEach(link => (link.user ?? link.dozer?.exchange)?.countStill?.());
+  countLonely();
+}
+let lonelyTicks = 0;
+/** Bun exits when it has nothing to wait for but room for such streams. This does at the fifth tick that finds it so. */
+function countLonely() {
+  const senders = usersWhere(user => user.isUntouched && user.streams && user.upload && !user.load.isRelayed);
+  const waiting = senders.filter(({ upload }) => upload.isFull);
+  for (const sender of senders) sender.setLonely(true);
+  const isAlone =
+    waiting.length > 0 && !$prelude.isHeld() && !($prelude.engineLeads() && $prelude.engine("isLoopAlive"));
+  for (const sender of senders) sender.setLonely(false);
+  if (isAlone && ++lonelyTicks >= MAX_STILL_TICKS) for (const sender of waiting) sender.setLonely(true);
 }
 const SWEEP_TIME = 5000;
 let sweeper;
@@ -634,6 +646,7 @@ class Download {
     const exchange = this.#exchange;
     if (!exchange.isUntouched) return;
     exchange.isUntouched = false;
+    if (exchange.isLonely) exchange.setLonely(false);
     if (exchange.upload || exchange.stillTicks) exchange.hold(true);
   }
   get isUntouched() {
@@ -729,6 +742,8 @@ class Exchange {
   /** Whether it sends a stream or a file, and nothing has asked for the body of its response. */
   isUntouched;
   hasDelayedEnd;
+  /** See "countLonely". */
+  isLonely = false;
   /** For how long the socket has had that many bytes to send. */
   stillTicks = 0;
   stillSize = 0;
@@ -1005,8 +1020,12 @@ class Exchange {
   hold(isWanted) {
     const { upload, isUntouched } = this;
     const sends = !!upload && (!isUntouched || ((upload.isFull || !this.streams) && this.stillTicks < MAX_STILL_TICKS));
-    this.link?.socket.hold(!this.isPaused && (isWanted || sends));
+    this.link?.socket.hold(!this.isPaused && (isWanted || sends) && !(this.isLonely && isUntouched && upload));
     if (isUntouched && (isWanted || sends)) watchStill();
+  }
+  setLonely(isLonely) {
+    ((this.isLonely = isLonely), this.hold(false));
+    isLonely ? this.stallTimer?.unref() : this.stallTimer?.ref();
   }
   countStill() {
     if (!this.isUntouched || !this.link) return;

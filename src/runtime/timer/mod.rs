@@ -828,6 +828,11 @@ extern "C" fn Bun__StaticTier__passCheckpoint() {
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn Bun__StaticTier__isLoopAlive() -> bool {
+    VirtualMachine::get().is_event_loop_alive()
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn Bun__StaticTier__holdLoop(is_held: bool) {
     let vm = VirtualMachine::get();
     crate::jsc_hooks::timer_all().increment_timer_ref(if is_held { 1 } else { -1 }, vm.uws_loop());

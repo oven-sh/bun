@@ -1883,6 +1883,8 @@ const SYSTEM = {
   },
   /** Whether static code has nothing to do, and no more holds than these. */
   isOnlyHeldBy: count => holds === numberOnly(count) && !heldTimers && !immediates.length && !hasTasks(),
+  /** Whether more than its tasks keep static code going. */
+  isHeld: () => holds + heldTimers + immediates.length > 0 || waitsForAnything(),
   /** The next turn must not skip its poll. */
   awaitNextPoll() {
     $c_dyn_changes_builtin();

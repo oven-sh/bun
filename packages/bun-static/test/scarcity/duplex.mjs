@@ -103,6 +103,10 @@ const kinds = {
   "stalled-engine": () => leave(inEngine("new ReadableStream({ start: c => c.enqueue(new Uint8Array(x)) })", LARGE)),
   "relayed-engine": async () => waitForServer((await inEngine("fetch(x)", url + "large")).body),
   "relayed-engine-text": async () => waitForServer(inEngine("x.textStream()", await fetch(url + "large"))),
+  async endless() {
+    const body = new ReadableStream({ pull: c => c.enqueue(new Uint8Array(2 ** 16)) });
+    (await fetch(url + "slow", { method: "POST", body }), console.log(0));
+  },
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
   async copies() {

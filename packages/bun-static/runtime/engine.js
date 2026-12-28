@@ -3564,6 +3564,7 @@ function bridge(roots, units, open) {
       lendInput: binding.lendInput,
       lendStream: (blob, getStream) => binding.lendStream(blob, getStream),
       mayHaveNativeSource: binding.mayHaveNativeSource,
+      isLoopAlive: binding.isLoopAlive,
       handleOfStream: binding.handleOfStream,
       continueStream: binding.continueStream,
       /** Static options would need a wrapper, and a request for each of them. */

@@ -141,6 +141,7 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       "stalled-engine",
       "relayed-engine",
       "relayed-engine-text",
+      "endless",
       "fitting",
       "few",
       "copies",
@@ -157,6 +158,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
           response.write(Buffer.alloc(request.url === "/paused" ? 300_000 : 1, " "));
           if (request.method === "GET") return;
           if (request.url === "/deaf" || request.url === "/late") request.pause();
+          if (request.url === "/slow")
+            request.on("data", () => (request.pause(), setTimeout(() => request.resume(), 2)));
           if (request.url === "/late") setTimeout(() => request.resume(), 10_000);
           request.on("data", bytes => (size += bytes.length)).on("end", () => response.end(String(size)));
         });

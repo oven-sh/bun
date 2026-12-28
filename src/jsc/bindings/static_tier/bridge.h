@@ -1852,6 +1852,8 @@ extern "C" JSC::EncodedJSValue WritableStream__storedError(JSC::EncodedJSValue p
 BINDING(errorOfWritable) { return JSValue::decode(WritableStream__storedError(JSValue::encode(ARGUMENT(0)))) ?: JSC::jsUndefined(); }
 BINDING(claimInput) { return Natives::Input::claim(realm); }
 BINDING(lendInput) { return Natives::Input::lend(realm, ARGUMENT(0)); }
+extern "C" bool Bun__StaticTier__isLoopAlive();
+BINDING(isLoopAlive) { return JSC::jsBoolean(Bun__StaticTier__isLoopAlive()); }
 BINDING(handleOfStream) { return Natives::Input::handleOf(ARGUMENT(0)); }
 BINDING(continueStream) { return Natives::Input::continueStream(realm, frame); }
 BINDING(adoptEvent) {
@@ -2171,7 +2173,7 @@ static JSObject* new_binding(JSC::JSGlobalObject* realm) {
   X(apply) X(noteDeserialized) X(followPlan) X(markTick) X(isLastTick) X(give) X(handle) X(expectCode) X(store) X(isDeep) X(noteEnvironment) X(revoke) X(foreignBuffers) X(forgetBuiltins) X(countReparenting) X(describeResponse) X(amend) X(seenOfFile) X(lendStream) X(takeQueueOfStream) X(showUseOfStream) X(endingOfStream) X(startWritable) X(errorOfWritable) X(offered)
   X(observe) X(followText) X(joinQuery) X(queryOfCopy) X(isUntold) X(networkSymbol) X(isCalledByModule) X(hasResolver) X(hasOtherCode) X(originOf) X(callThen) X(blankBeside) X(followObject) X(rememberObject) X(takeChangedObject) X(rememberFinding) X(holds) X(followGlobal) X(followGetter) X(pollAfter) X(expectElements) X(hasWord) X(shareTimers) X(callForTimer) X(forgetChange)
   X(claimInput) X(lendInput) X(handleOfStream) X(mayHaveNativeSource) X(continueStream) X(watch) X(advance) X(expectForms) X(copiesEntry) X(isTree) X(textOfData) X(packKeys)
-  X(isInPreload) X(holdEntry)
+  X(isInPreload) X(holdEntry) X(isLoopAlive)
   X(adoptEvent) X(followDispatch) X(adoptPort) X(followPort) X(finishDispatch) X(addAbortAlgorithm) X(resistingOptions) X(removeAbortAlgorithm) X(addTask)
   X(addedKeys) X(release) X(releaseBytes)
 #undef X

@@ -3505,6 +3505,8 @@ function bridge(roots, units, open) {
       copyOfBlob: (Blob, blob) => new Blob([blob]),
       seenOfFile: (blob, step, argument) => binding.seenOfFile(blob, step, argument),
       beforeWrite: (stream, check) => void checksOfStreams.set(stream, check),
+      /** For `start_static_download` in ReadableStream.rs. */
+      watchBodies: () => void (nativeHooks.onUseOfBody = stream => checksOfStreams.get(stream)?.(false, true)),
       eachTick: f => void (eachTick = f),
       isRegularArray(list) {
         if (isProxy(list)) return false;

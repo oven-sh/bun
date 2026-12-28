@@ -297,8 +297,15 @@ class Body {
   showFailure() {
     this.#source?.feed?.showFailure?.();
   }
-  noteMoveOfFetched() {
-    if (this.#source?.mirror) this.#source.mirror.isOfFetch = true;
+  noteMoveOfFetched(wasUntouched) {
+    const mirror = this.#source?.mirror;
+    if (!mirror) return;
+    mirror.isOfFetch = true;
+    if (wasUntouched) this.#source.origin.awaitUseInEngine();
+  }
+  /** Whether it has come before the end of an upload, and nothing has asked for it. */
+  get isUntouched() {
+    return !!this.#source?.origin?.isUntouched;
   }
   clone() {
     (this.#source?.feed?.stopDelayingEnd?.(), this.showFailure());

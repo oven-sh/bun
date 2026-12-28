@@ -254,6 +254,14 @@ impl ReadableStream {
         Ok(())
     }
 
+    /// If this stream reads a download of the static tier, that now keeps the process alive, as after `on_start_streaming`.
+    pub(crate) fn start_static_download(&self, global: &JSGlobalObject) -> JsResult<()> {
+        if let Some(hook) = global.bun_vm().static_tier_hook("onUseOfBody")? {
+            hook.call(global, JSValue::UNDEFINED, &[self.value])?;
+        }
+        Ok(())
+    }
+
     /// The error of a stream that has failed before anybody has read it.
     pub(crate) fn error_if_failed(&self, global: &JSGlobalObject) -> Option<JSValue> {
         match self.source().get() {

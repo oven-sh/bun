@@ -93,9 +93,9 @@ class Message {
     // No stream of the engine has a type.
     const own = kind === STREAM && body.type ? this.ensureFields() : fields;
     const pairs = own && !own.movedWith ? initOf(own) : undefined;
-    const { stream, type } = body;
+    const { stream, type, isUntouched } = body;
     const real = (this.real = withBodyInEngine(name, body, content => make(content, pairs)));
-    if (name === "Response" && this.url) body.noteMoveOfFetched();
+    if (name === "Response" && this.url) body.noteMoveOfFetched(isUntouched);
     if (fields && pairs && type && !fields.has("content-type"))
       callInEngine("Headers", "delete", headersOf(real), ["content-type"]);
     // The engine has a copy, and the two objects may be collected much later.

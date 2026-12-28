@@ -1428,6 +1428,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         readable: ReadableStream,
         global: &JSGlobalObject,
     ) -> JsResult<Option<(ReadableStream, ReadableStream)>> {
+        readable.start_static_download(global)?;
         let set_is_being_cloned = |to| {
             if let Value::Locked(locked) = self.get_body_value() {
                 locked.is_being_cloned = to;
@@ -1600,6 +1601,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         }
         if matches!(body, Value::Locked(_)) {
             if let Some(readable) = self.get_body_readable_stream() {
+                readable.start_static_download(global_this)?;
                 return Ok(readable.value());
             }
         }
@@ -1623,6 +1625,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         // on that existing stream.
         if matches!(self.get_body_value(), Value::Locked(_)) {
             if let Some(readable) = self.get_body_readable_stream() {
+                readable.start_static_download(global_this)?;
                 let text = ReadableStream::text_decode_from(global_this, readable.value())?;
                 self.detach_readable_stream(global_this);
                 *self.get_body_value() = Value::Used;

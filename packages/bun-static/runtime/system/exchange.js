@@ -613,6 +613,7 @@ function watchQueue(time = leastStall) {
 }
 
 const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3, 4, 5, 6];
+let watchesBodies = false;
 /** The feed of the stream of a response. */
 class Download {
   /** Only the reader gets them. */
@@ -634,6 +635,15 @@ class Download {
     if (!exchange.isUntouched) return;
     exchange.isUntouched = false;
     if (exchange.upload || exchange.stillTicks) exchange.hold(true);
+  }
+  get isUntouched() {
+    return this.#exchange.isUntouched && !!this.#exchange.link;
+  }
+  /** The move of its response has made a stream, which the program has not asked for. */
+  awaitUseInEngine() {
+    const exchange = this.#exchange;
+    ((exchange.isUntouched = true), exchange.upload ? exchange.hold(false) : watchStill());
+    if (!watchesBodies) ((watchesBodies = true), $prelude.engine("watchBodies"));
   }
   /** A reader would first get what has arrived. */
   showFailure() {
@@ -959,6 +969,7 @@ class Exchange {
     this.stillTicks = 0;
     if (this.upload) (this.upload.resume(), this.isUntouched && this.upload && this.hold(false));
     else if (this.stage !== TUNNEL) this.isSent = true;
+    if (this.isSent && this.isUntouched && this.source.mirror) watchStill();
   }
 
   // Receiving
@@ -998,7 +1009,11 @@ class Exchange {
     if (isUntouched && (isWanted || sends)) watchStill();
   }
   countStill() {
-    if (!this.isUntouched || this.isSent || !this.link || this.load.isRelayed) return;
+    if (!this.isUntouched || !this.link) return;
+    // One with a mirror never dozes, which is when the others let go.
+    if (this.isSent)
+      return this.source.mirror && (++this.stillTicks < 2 * MAX_STILL_TICKS ? watchStill() : this.hold(false));
+    if (this.load.isRelayed) return;
     const { unsent } = this.link.socket;
     if (!unsent || unsent !== this.stillSize) [this.stillSize, this.stillTicks] = [unsent, 0];
     if (!unsent && this.streams) return;

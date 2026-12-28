@@ -55,11 +55,12 @@ class SourceMirror {
       source.chunkSize,
     );
     if (source.origin || source.feed?.statusOfFile)
-      $prelude.engine("beforeWrite", this.real, hasTakenBody =>
-        hasTakenBody
+      $prelude.engine("beforeWrite", this.real, (hasTakenBody, isOnlyUse) => {
+        if (isOnlyUse) return source.origin?.noteUse?.();
+        return hasTakenBody
           ? this.isOfFetch && source.origin?.noteWrite?.()
-          : (source.origin?.showFailure(), source.origin?.descriptor?.()),
-      );
+          : (source.origin?.showFailure(), source.origin?.descriptor?.());
+      });
     (this.#poll(), this.update(), this.end());
     // Something in the engine may wait for the end, which a download would not know of.
     const end = () => this.end();

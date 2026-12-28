@@ -75,6 +75,14 @@ async function waitForServer(body, use) {
   setTimeout(async () => console.log((await response.text()) - LARGE), 7500).unref();
   await use?.(response);
 }
+const inEngine = (code, x) => new Function("x", `/* bun:jsc */ with ({}) return ${code}; //${tier}`)(x);
+/** The engine gets the response first. Only that use of it keeps the process alive. */
+async function useCrossed(code) {
+  const { controller, text: response } = await send("", r => (inEngine("x.status", r), r));
+  await Bun.sleep(10);
+  const used = inEngine(code, response);
+  setTimeout(async () => (controller.close(), console.log((await readAll(used.getReader())) - 1)), 100).unref();
+}
 const kinds = {
   stalled: () => leave(large(false)),
   "stalled-end": () => leave(large(true)),
@@ -82,6 +90,14 @@ const kinds = {
   "late-use": () => waitForServer(large(true), async r => (await Bun.sleep(6500), r.body)),
   "relayed-text": async () => waitForServer((await fetch(url + "large")).textStream()),
   relayed: async () => waitForServer((await fetch(url + "large")).body),
+  async "crossed-sent"() {
+    const { controller } = await send("deaf", r => inEngine("x.status", (globalThis.kept = r)));
+    (controller.close(), console.log(0));
+  },
+  "crossed-starved": async () => (await send("", r => inEngine("x.status", r)), console.log(0)),
+  "crossed-body": () => useCrossed("x.body"),
+  "crossed-text": () => useCrossed("x.textStream()"),
+  "crossed-clone": () => useCrossed("x.clone().body"),
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
   async copies() {

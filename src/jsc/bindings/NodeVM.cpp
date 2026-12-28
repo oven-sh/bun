@@ -1434,6 +1434,18 @@ void NodeVMGlobalObject::destroy(JSCell* cell)
 
 NodeVMGlobalObject::~NodeVMGlobalObject() = default;
 
+void NodeVMGlobalObject::keepUntilJobEnds()
+{
+    struct Owner final : JSC::WeakHandleOwner {
+        bool isReachableFromOpaqueRoots(JSC::Handle<JSC::Unknown> context, void* job, JSC::AbstractSlotVisitor&, ASCIILiteral*) final
+        {
+            return reinterpret_cast<uintptr_t>(job) == context.get().asCell()->vm().currentWeakRefVersion();
+        }
+    };
+    static NeverDestroyed<Owner> owner;
+    m_keptForJob = JSC::Weak<NodeVMGlobalObject>(this, &owner.get(), reinterpret_cast<void*>(vm().currentWeakRefVersion()));
+}
+
 void NodeVMGlobalObject::drainOwnMicrotasks()
 {
     if (!m_contextOptions.ownMicrotaskQueue)

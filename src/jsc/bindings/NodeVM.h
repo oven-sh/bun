@@ -143,6 +143,8 @@ public:
     // Performs a microtask checkpoint on this context's own queue
     // (microtaskMode: "afterEvaluate" contexts only; no-op otherwise).
     void drainOwnMicrotasks();
+    // Does what a new WeakRef does for its target.
+    void keepUntilJobEnds();
     JSValue dynamicImportCallback() const { return m_dynamicImportCallback.get(); }
     Structure* callSiteStructure() const { return m_callSiteStructure.getInitializedOnMainThread(this); }
 
@@ -165,6 +167,7 @@ private:
     WriteBarrier<Unknown> m_dynamicImportCallback;
     LazyClassStructure m_callSiteStructure;
     NodeVMContextOptions m_contextOptions {};
+    JSC::Weak<NodeVMGlobalObject> m_keptForJob;
 
     NodeVMGlobalObject(VM& vm, Structure* structure, NodeVMContextOptions contextOptions, JSValue importer);
 };

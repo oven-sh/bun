@@ -9,6 +9,7 @@
 #include "ZigGlobalObject.h"
 #include "GeneratedDomContext.h"
 #include "ModuleGraph.h"
+#include "NodeVM.h"
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 
 using Ticket = JSC::DeferredWorkTimer::Ticket;
@@ -69,6 +70,9 @@ void JSCTaskScheduler::onAddPendingWork(WebCore::JSVMClientData* clientData, Ref
         auto* context = defaultGlobalObject(ticket->target()->globalObject())->currentScriptExecutionContext();
         if (context->isForModuleGraph())
             pending.graphContext = context->identifier();
+        // The work of a context that dies is cancelled.
+        if (auto* realm = dynamicDowncast<NodeVMGlobalObject>(ticket->target()->globalObject()))
+            realm->keepUntilJobEnds();
     }
     Locker<Lock> holder { scheduler.m_lock };
     if (scheduler.m_isShuttingDown) [[unlikely]]

@@ -10,6 +10,19 @@ test("a context can be collected before the job that has made it ends", () => {
   expect(count() - before).toBeLessThan(10);
 });
 
+// Its promise would never settle.
+test.each([
+  "WebAssembly.compile(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))",
+  "Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1).value",
+])("a context is not collected in the job in which it has started %s", code => {
+  const count = () => (fullGC(), heapStats().objectTypeCounts.Int16Array ?? 0);
+  const before = count();
+  for (let n = 0; n < 50; n++) vm.runInContext(code, vm.createContext({ held: new Int16Array(1) }));
+  expect(count() - before).toBeGreaterThan(40);
+  Bun.gc(true);
+  expect(count() - before).toBeLessThan(10);
+});
+
 test("measureMemory() has an entry for each context", async () => {
   const count = async () => (Bun.gc(true), ((await vm.measureMemory({ mode: "detailed" })) as any).other.length);
   const kept = Array.from({ length: 40 }, (_, n) => vm.createContext(n % 2 ? {} : vm.constants.DONT_CONTEXTIFY));

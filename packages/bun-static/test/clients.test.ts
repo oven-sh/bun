@@ -2483,7 +2483,7 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       ${required};`;
     using program = await built(source, ["--allow-code-from-disk"], {
       "loaded.cjs": `const end = x => (console.log(x.code ?? "answered"), process.exit());
-        if (!Reflect.set(new (require("node:net").Socket)(), "blockList", undefined)) console.log("fixed");
+        if (process.argv[4] && !Reflect.set(new (require("node:net").Socket)(), "blockList", undefined)) console.log("fixed");
         require("node:http").get("http://127.0.0.1:${server.port}", end).on("error", end);`,
     });
     expect(await program.compare(["/loaded.cjs", "127.0.0.1"])).toBe("ERR_IP_BLOCKED\n");

@@ -372,3 +372,26 @@ describe.concurrent.skipIf(!hasTier)("once the engine has started", () => {
     expect(secondVersions.size).toBeLessThan(paths.length / 2);
   });
 });
+
+test.skipIf(!hasTier)(
+  "ports that have been collected do not keep the process alive",
+  async () => {
+    using directory = tempDir("bun-static-ports", {});
+    const [, output] = await build("dropped-ports.js", `${directory}`, "--without=inference");
+    const cases = {
+      once: ["done"],
+      often: ["done"],
+      beforeTimer: ["done"],
+      again: ["done", "again"],
+      besideLive: ["done", "closing"],
+      sender: ["0", "done", "late"],
+      referenced: ["done", "alive"],
+      unused: ["done", "alive"],
+      both: ["done", "alive"],
+    };
+    for (const [name, lines] of Object.entries(cases))
+      for (const when of ["never", "first", "last"])
+        expect({ name, when, ...(await run([output, name, when])) }).toMatchObject({ name, when, lines });
+  },
+  300_000,
+);

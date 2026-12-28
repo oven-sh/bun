@@ -25,6 +25,7 @@
  * - closeAbandoned() comes when there are no descriptors left. It returns whether it has closed any.
  * - relieve() does that only for connections of fetch, and "reliefs" changes whenever it has.
  * - makeRoomFor(name) does that before an asynchronous call on a file, if the call would find none.
+ * - mindPorts() comes before the loop waits, and when the engine takes the lead.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */
 const SYSTEM_HOOKS = Object.create(null);
@@ -1277,6 +1278,7 @@ function runTimers() {
   const now = $c_sys_clock(1);
   if (!isLast) SYSTEM_HOOKS.eachTurn?.(now);
   const mayWait = !isLast && !immediates.length && !hasTasks() && !hasJobs();
+  if (mayWait && !heldTimers) SYSTEM_HOOKS.mindPorts?.();
   let timeout = !mayWait ? 0 : timeouts.length ? $max($at(timeouts, 0).$$due - now, 0) : 2 ** 30;
   if (timeout && !(timeout = $min(timeout, $c_sys_until_rest(now)))) return true;
   if (timeout) timeout = $min(timeout, untilLull);
@@ -1558,6 +1560,7 @@ function afterHandOver(began) {
   SYSTEM_HOOKS.takeSignals?.();
   SYSTEM_HOOKS.shareChannels?.();
   SYSTEM_HOOKS.numberListeners?.();
+  SYSTEM_HOOKS.mindPorts?.();
   if (hasDeferred) deferInEngine();
   if (hasDrained) guestNews |= Guest.HAS_DRAINED;
   if (hasPrintedError) noteError(hasFailed);
@@ -1862,6 +1865,8 @@ const SYSTEM = {
     $c_dyn_changes_builtin();
     holds += numberOnly(difference);
   },
+  /** Whether static code has nothing to do, and no more holds than these. */
+  isOnlyHeldBy: count => holds === numberOnly(count) && !heldTimers && !immediates.length && !hasTasks(),
   /** The next turn must not skip its poll. */
   awaitNextPoll() {
     $c_dyn_changes_builtin();

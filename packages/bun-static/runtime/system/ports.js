@@ -50,6 +50,39 @@ class End {
 }
 const drain = (owner, task) => owner.drain(task);
 const hearOfClose = owner => owner.hearOfClose();
+
+// A port that has been collected does not keep the process alive. That only matters once all have been, so they need no list:
+// each refers to the same token while it holds the loop, and that dies with the last of them.
+
+const tokens = new WeakSet();
+/** Spares a look at that set, until the next "lookAtPorts". */
+let latestToken;
+/** How many ports have a token, or had one when they died. */
+let tokenHolds = 0;
+const [LEAST_PAUSE, LONGEST_PAUSE] = [10, 30000];
+let [pause, willLook] = [LEAST_PAUSE, false];
+function findToken() {
+  const token = $prelude.firstKey(tokens) ?? {};
+  return (tokens.add(token), token);
+}
+/** The engine's loop does not say when it waits. */
+function lookLater() {
+  if (!tokenHolds || willLook || !($prelude.engineLeads() || $prelude.isOnlyHeldBy(tokenHolds))) return;
+  ($prelude.afterInBackground(lookAtPorts, pause, false), (willLook = true));
+}
+$prelude.hooks.mindPorts = lookLater;
+function lookAtPorts() {
+  ((willLook = false), (latestToken = undefined));
+  pause = Math.max(pause, Math.min(2 * pause, LONGEST_PAUSE));
+  if (tokenHolds && $prelude.isOnlyHeldBy(tokenHolds)) {
+    const start = $prelude.clock(1);
+    $prelude.collectFully();
+    if (!$prelude.firstKey(tokens)) ($prelude.hold(-tokenHolds), (tokenHolds = 0));
+    pause = Math.max(Math.min(pause, LONGEST_PAUSE), 1000 * ($prelude.clock(1) - start));
+  }
+  lookLater();
+}
+
 class State {
   context = $sys.context();
   handlers = new Map();
@@ -67,6 +100,8 @@ class State {
   /** What was last asked for, if anything. */
   #wantsRef;
   isHeld = false;
+  /** Null if it may not have one. */
+  #token;
   constructor(port) {
     this.port = port;
   }
@@ -78,12 +113,17 @@ class State {
     const before = this.#messageListeners;
     this.#messageListeners = $prelude.listenersOf(this.port, "message").length;
     if (!this.isDetached && this.#messageListeners > before) ((this.isStarted = true), this.end.attach());
-    if (!this.isDetached && $prelude.mayHaveListener(this.port, "close")) this.end.watchOther();
+    if (!this.isDetached && $prelude.mayHaveListener(this.port, "close")) (this.end.watchOther(), this.#dropToken());
     this.#updateHold();
   }
   #updateHold() {
     const isHeld = !this.hasMoved && (this.#wantsRef ?? this.#messageListeners > 0);
     if (isHeld !== this.isHeld) $prelude.hold((this.isHeld = isHeld) ? 1 : -1);
+    if (this.#token !== undefined && !(isHeld && this.#messageListeners)) this.#dropToken();
+  }
+  #dropToken() {
+    if (this.#token) tokenHolds--;
+    this.#token = undefined;
   }
   ref(isWanted) {
     if (this.hasMoved) return inEngine(this.port, isWanted ? "ref" : "unref");
@@ -105,7 +145,17 @@ class State {
   drain(task) {
     this.#dispatch(MESSAGES_PER_TURN);
     if (this.#canTake) postNextTurn(task);
-    else if (!this.isDetached) this.end.endDrain();
+    else if (!this.isDetached) (this.end.endDrain(), this.#token === undefined && this.isHeld && this.#takeToken());
+  }
+  /** Not before a message, since the port may only be there to keep the process alive. */
+  #takeToken() {
+    this.#token = null;
+    // Bun keeps the hold of a port without a listener, and of two that both listen. One that awaits the close is not collected.
+    if (!this.#messageListeners || this.end.other.owner.#messageListeners) return;
+    if ($prelude.mayHaveListener(this.port, "close")) return;
+    const isFirst = !latestToken;
+    ((this.#token = latestToken ??= findToken()), tokenHolds++);
+    if (isFirst) lookLater();
   }
   #fire(event) {
     const outer = $sys.context();

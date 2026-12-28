@@ -128,7 +128,7 @@ describe.skipIf(!hasTier || isASAN)("brim, the wrappers of bodies", () => {
 describe.skipIf(!hasTier || isASAN)("the headers of requests that wait in Bun.serve", () => {
   let directory: ReturnType<typeof tempDir>;
   beforeAll(async () => {
-    directory = tempDir("bun-static-headers", {});
+    directory = tempDir("bun-static-headers", { digits: "0123456789" });
     const here = (path: string) => join(import.meta.dir, path);
     const cmd = [bunExe(), here("../cli.ts"), here("scarcity/listed.mjs"), "-o", "server", "--without", "inference"];
     await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
@@ -189,4 +189,21 @@ describe.skipIf(!hasTier || isASAN)("the headers of requests that wait in Bun.se
     },
     120_000,
   );
+
+  test("do not keep a repeated name each time", async () => {
+    using server = await start();
+    function repeated(n: number) {
+      const fields: Fields = Array.from({ length: 150 }, (_, k) => [
+        n + (k % 2 ? "X" : "x").repeat(90),
+        k % 3 ? "" : "v",
+      ]);
+      for (const name of ["cookie", "set-cookie", "range"])
+        fields.push([name, "bytes=1-2"], [name, "bytes=3-4"], [name, "bytes=5-6"]);
+      return fields;
+    }
+    const all = Array.from({ length: 4000 }, (_, n): [string, Fields] => [n % 100 ? "/read" : "/file", repeated(n)]);
+    const { size, answers } = await server.hold(all);
+    expect(answers).toEqual(all.map(([path, fields]) => (path === "/file" ? 12 : [null, ...new Headers(fields)])));
+    expect(size).toBeLessThan(40);
+  }, 120_000);
 });

@@ -14,6 +14,7 @@ async function fetch({ url, headers }) {
   if (path === "/count" || path === "/size") return new Response(answer(path));
   if (path === "/read")
     return (headers.forEach(() => {}), await wait(), Response.json([headers.get("twice"), ...headers]));
+  if (path === "/file") return (await wait(), new Response(Bun.file("digits")));
   if (path === "/copy" || path === "/rebuild") {
     const copy = new Headers(path === "/copy" ? headers : [...headers]);
     (copy.delete("a"), copy.append("twice", ""), copy.set("new", "n"));

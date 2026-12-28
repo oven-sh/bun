@@ -138,11 +138,6 @@ extern "C"
     return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
   }
 
-  void uws_app_close_after_pipelines(const uws_any_app_t *app)
-  {
-    withApp(app, [](auto *uwsApp) { uwsApp->closeIdle(true, true); });
-  }
-
   void uws_app_set_on_clienterror(const uws_any_app_t *app, void (*handler)(void *user_data, struct us_socket_t *rawSocket, uint8_t errorCode, const us_iovec_t *rawPacket), void *user_data)
   {
     withApp(app, [&](auto *uwsApp) {
@@ -696,3 +691,11 @@ extern "C" void uws_listen_socket_ask_filter(us_listen_socket_t *listener)
   else
     uWS::HttpContext<false>::askFilter(&listener->s);
 }
+
+#ifdef LIBUS_USE_EPOLL
+// For the static tier.
+extern "C" void uws_listen_socket_take_over(us_listen_socket_t *listener, us_socket_t *s)
+{
+  withSSL(listener->accept_kind == US_SOCKET_KIND_UWS_HTTP_TLS, [&](auto isSSL) { uWS::HttpContext<isSSL>::fromSocket(&listener->s)->takeOver(s); });
+}
+#endif

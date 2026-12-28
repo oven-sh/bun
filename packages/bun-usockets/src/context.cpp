@@ -281,6 +281,33 @@ void us_internal_socket_init(struct us_socket_t *s, struct us_socket_group_t *gr
 
 /* ── Adopt ──────────────────────────────────────────────────────────────── */
 
+#ifdef LIBUS_USE_EPOLL
+int us_socket_move(struct us_socket_t *s, struct us_socket_group_t *group) {
+    struct us_loop_t *from = s->group->loop, *to = group->loop;
+    if (us_socket_is_closed(s) || us_socket_is_shut_down(s) || s->lingering || s->flags.low_prio_state == 1 ||
+        (s->ssl && (s->ssl_close_after_spill || s->ssl_shutdown_after_spill))) {
+        return 0;
+    }
+    for (int i = 0; i < from->data.num_unresumable_sockets; i++) {
+        if (from->data.unresumable_sockets[i].socket == s) return 0;
+    }
+    if (us_poll_start_rc(&s->p, to, us_poll_events(&s->p))) return 0;
+    us_poll_stop(&s->p, from);
+    from->num_polls--;
+    to->num_polls++;
+
+    if (s->ssl) us_internal_ssl_move(s, to);
+    /* Each loop counts its own sweeps. */
+    if (s->timeout != LIBUS_NO_TIMEOUT) {
+        const uint32_t sweeps = s->timeout > from->data.sweep_tick ? s->timeout - from->data.sweep_tick : 1;
+        s->timeout = us_internal_timeout_tick(to, sweeps * LIBUS_TIMEOUT_GRANULARITY);
+    }
+    us_internal_socket_group_unlink_socket(s->group, s);
+    us_internal_socket_group_link_socket(group, s);
+    return 1;
+}
+#endif
+
 struct us_socket_t *us_socket_adopt(struct us_socket_t *s, struct us_socket_group_t *group,
                                     unsigned char kind, int old_ext_size, int ext_size) {
     if (us_socket_is_closed(s) || us_socket_is_shut_down(s)) {

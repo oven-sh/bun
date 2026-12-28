@@ -633,6 +633,9 @@ int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.
  * The data of each of its events is a pointer. Returns 0 if successful. */
 int us_loop_lodge(struct us_loop_t *loop, int poller);
+/* With epoll, moves an established socket to a group of another loop on this thread. No call on the stack may be using the socket.
+ * Returns 0 and changes nothing if it is closing, waits in a queue of its loop, or cannot be polled there. */
+int us_socket_move(struct us_socket_t *s, struct us_socket_group_t *group);
 struct epoll_event;
 /* A tick of a lodger, with fewer than 1024 events that a wait has found since anything last used it. */
 void us_loop_run_events(struct us_loop_t *loop, const struct epoll_event *events, int count);

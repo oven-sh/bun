@@ -113,7 +113,7 @@ function readsDestination(source, file) {
     return false;
   }
 }
-function writeStream(to, body) {
+function writeStream(to, body, message) {
   const { ERRORED, refusal } = require("./readable");
   const source = body.source();
   source.origin?.showFailure();
@@ -130,19 +130,20 @@ function writeStream(to, body) {
     const { writerOf, StreamSink } = require("./sinks");
     const writer = withParents(to, () => writerOf(to.file, O_TRUNC, to.mode));
     (source.feed?.extendToEnd?.(), body.take());
+    if (message && require("./bodies").stateOfResponse(message)?.url) source.origin?.noteWrite?.();
     new StreamSink(writer, resolve, reject).take(source);
   });
 }
 function writePart(to, { range, bytes }) {
   return range ? copyFile(to, range) : bytes.length ? writeLater(to, bytes) : writeNothing(to);
 }
-function writeBody(to, body, isOfMessage) {
+function writeBody(to, body, message) {
   const { BLOB, STREAM, FAILED, alreadyUsed } = require("./body");
   if (body.isForeign) return IN_ENGINE;
   if (!body.isUsable) return Promise.reject(alreadyUsed("Body already used"));
-  if (isOfMessage) body.lift();
+  if (message) body.lift();
   const { kind } = body;
-  if (kind === STREAM) return writeStream(to, body);
+  if (kind === STREAM) return writeStream(to, body, message);
   const content = body.take();
   if (kind === FAILED) return Promise.reject(content);
   if (kind === BLOB) return writePart(to, content);
@@ -165,7 +166,7 @@ function writeTo(file, range, data, createPath, mode) {
   if (part) return writePart(to, part);
   const source = $readableStateOf?.(data);
   const body = source ? require("./body").Body.ofSource(source, data) : require("./bodies").bodyOf(data);
-  return body ? writeBody(to, body, !source) : IN_ENGINE;
+  return body ? writeBody(to, body, source ? undefined : data) : IN_ENGINE;
 }
 const areOptions = x => x === undefined || typeof x === "object";
 

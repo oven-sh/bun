@@ -1,6 +1,7 @@
 // No client is refused in a reload, even if that moves the server to the engine.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
+import { connect as connectSecurely } from "node:tls";
 import { key, leaf } from "../system/peers/network.json";
 import { ask, brief, head, open, serve, show, until } from "./common.js";
 
@@ -86,6 +87,34 @@ for (const first of [
   show(client.text.match(/HTTP\/1.1 \d+|content(?!-)|^\/[a-z]+/gm));
   await Promise.all([server.stop(), client.closed]);
 }
+// So do those that are still on their way, since the connection stays open.
+for (const tls of [undefined, { key, cert: leaf }])
+  for (const first of ["/now", "/later", "/large"])
+    for (const cut of [0, 5, post("/new").length - 1]) {
+      const fetch = async request => new Response(new URL(request.url).pathname + (await request.text()));
+      const routes = { "/huge": new Response(Buffer.alloc(2e6, "-")) };
+      const reload = size => (
+        server.reload({ fetch, routes: unusual(routes) }),
+        new Response("-".repeat(size) + "old")
+      );
+      const server = serve({
+        tls,
+        routes: { "/now": () => reload(0), "/later": () => Bun.sleep(1).then(reload), "/large": () => reload(8e6) },
+      });
+      const socket = tls
+        ? connectSecurely({ host: "127.0.0.1", port: server.port, rejectUnauthorized: false })
+        : open(server).socket;
+      let text = "";
+      socket.on("data", bytes => (text += `${bytes}`.replace(/-+/g, ""))).on("error", () => {});
+      // Behind a request that the static server has begun to answer, that route would be a redirect.
+      const rest = post("/new") + head(cut > 5 ? "GET /small" : "GET /huge") + head("GET /last");
+      socket.write(head(`GET ${first}`) + rest.slice(0, cut));
+      await until(() => socket.closed || text.endsWith("old"));
+      socket.write(rest.slice(cut));
+      await until(() => socket.closed || text.endsWith("/last"));
+      show(text.match(/HTTP\/1.1 \d+|close|^\/[a-z]+/gm), server.pendingRequests);
+      await Promise.all([server.stop(), until(() => socket.closed)]);
+    }
 {
   using server = serve({ routes: { "/": new Response(Buffer.alloc(2e7)) } });
   const { socket } = open(server, head("GET /"));

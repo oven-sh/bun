@@ -33,6 +33,24 @@ async function agrees(body: string, rules = "", top = "", flags: string[] = []) 
 }
 const RENAME = `Object.defineProperty(f, "name", { value: "f" + n });`;
 
+test.concurrent.skipIf(!hasTier).each([
+  ["{}", "Object.freeze(table)"],
+  ["[]", ""],
+  ["make()", ""],
+  ["new Map()", ""],
+  ["new Error()", ""],
+  ["new Uint8Array(1)", ""],
+])("a computed key reads back what %s was given as __proto__", async (table, end) => {
+  const body = `const table = ${table};
+  for (const word of "a __proto__ toString __proto__ valueOf".slice(n >> 3).split(" ")) {
+    if (!Object.hasOwn(table, word)) table[word] = [n + 0.5];
+    table[word].push(word);
+    show(table[word], typeof table["hasOwnProperty".slice(n >> 3)]);
+  }
+  ${end}`;
+  expect((await agrees(body)).isClosed).toBe(true);
+});
+
 describe.concurrent.skipIf(!hasTier)("the name and length of a closure", () => {
   test.each([
     `show(f.name); ${RENAME} show(f.name, make().name, f.length, f(1));`,

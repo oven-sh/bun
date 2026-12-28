@@ -535,7 +535,7 @@ typedef struct Description {
   u32 padding;
 } Description;
 #define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
-// What a plain object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
+// What an object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
 // Nothing is inherited from it, since no read has the types of its members.
 #define GIVEN_PROTOTYPE ((Key)program.descriptions)
 INLINE const Description* DESCRIPTION(P o) {
@@ -588,6 +588,16 @@ INLINE Table* table_or_tray(P o) { return DESCRIPTION(o)->table ? TABLE(table_re
 INLINE Table* table_of(P o) { return keys_of(table_or_tray(o)); }
 #include "trays.h"
 INLINE P prototype_of(P o) { return R_P(UNLIKELY(DESCRIPTION(o)->delegate) ? UNTYPED(R, o + DESCRIPTION(o)->delegate) : DESCRIPTION(o)->proto); }
+// For a key that has found a member of a built-in prototype.
+OUTLINE V given_or_inherited(P o, Key key, V member) {
+  Entry* given = table_find(table_of(o), GIVEN_PROTOTYPE);
+  if (!given || !(image_lookup(DESCRIPTION(o)->builtins, key) & PROTO_SETTER)) return member;
+  return given->value == 1 ? 0 : given->value;
+}
+INLINE V builtin_member(P o, const Description* d, Key key) {
+  V member = image_lookup(d->inherited, key);
+  return UNLIKELY(member && d->table) ? given_or_inherited(o, key, member) : member;
+}
 INLINE V lookup(P o, Key key, B own, B presence, B skips_builtins = false) {
   for (;; o = prototype_of(o)) {
     const Member* m = find_member(o, key);
@@ -600,7 +610,7 @@ INLINE V lookup(P o, Key key, B own, B presence, B skips_builtins = false) {
     if (key_on_heap(key)) return HOLE;
     if (UNLIKELY(key == DESCRIPTION(o)->guarded) && (e = table_find(table_of(o), GIVEN_PROTOTYPE))) return e->value == 1 ? HOLE : e->value;
     if (presence) return image_lookup(DESCRIPTION(o)->builtins, key) ? 0 : HOLE;
-    return skips_builtins ? 0 : image_lookup(DESCRIPTION(o)->inherited, key);
+    return skips_builtins ? 0 : builtin_member(o, DESCRIPTION(o), key);
   }
 }
 enum { ANYWHERE, OWN, WITHOUT_BUILTINS };
@@ -630,7 +640,7 @@ template<typename Result, B presence = std::is_same_v<Result, B>> struct Reflect
     const Description* d = &DESCRIPTIONS[TAG(o)];
     if ((mode != OWN && (d->proto || d->delegate || key == d->guarded)) || (presence && d->implicit)) return anywhere(o, key, mode);
     if (mode != ANYWHERE || key_on_heap(key)) return 0;
-    return presence ? !!image_lookup(d->builtins, key) : image_lookup(d->inherited, key);
+    return presence ? !!image_lookup(d->builtins, key) : builtin_member(o, d, key);
   }
   OUTLINE Result searched(P o, Key key, u32 mode, Table* t) {
     Entry* e = table_search(t, key);

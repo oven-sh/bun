@@ -420,3 +420,15 @@ describe.concurrent.skipIf(!hasTier)("the mark of a namespace", () => {
     TIME,
   );
 });
+
+test.skipIf(!hasTier)(
+  "text that looks like the escape of no code point builds",
+  async () => {
+    const texts = ["abc\\u{110000}", "\\u{FFFFFFFF}", "\\u{XXXX}", "\\u{0000000041}"];
+    await agrees(
+      `import * as ns from "esm"; import { copy } from "look"; console.log(copy(ns).db, ${JSON.stringify(texts)});`,
+      { look: COPY },
+    );
+  },
+  TIME,
+);

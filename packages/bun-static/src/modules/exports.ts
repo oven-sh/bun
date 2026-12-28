@@ -15,8 +15,10 @@ const WHOLE_NAME = RegExp(String.raw`(?<![\w$]|[^.]\.)${NAME}(?![\w$([\\]|\??\.(
 const IMPORT = RegExp(String.raw` = __toESM\((?<=(${NAME}) = __toESM\()`, "g");
 /** The bundler prints only ASCII. */
 const escaped = (name: string) => name.replace(/[^\0-\x7f]/gu, c => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+/** What looks like a name may be in a string, with anything between the braces. */
+const CODE_POINT = /\\u\{(10[\da-fA-F]{4}|[\da-fA-F]{1,5})\}/g;
 const unescaped = (name: string) =>
-  name.includes("\\") ? name.replace(/\\u\{(\w+)\}/g, (_, code) => String.fromCodePoint(parseInt(code, 16))) : name;
+  name.includes("\\") ? name.replace(CODE_POINT, (_, code) => String.fromCodePoint(parseInt(code, 16))) : name;
 
 export class MarkedNamespaces {
   /** Whether a module whose namespace has the mark is required. */

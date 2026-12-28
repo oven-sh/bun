@@ -121,6 +121,22 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     expect(result).toEqual({ stdout: "ipv6first 7\n", stderr: "", exitCode: 0 });
   });
 
+  test("the answers to pings share a send if the client has only ended its output", async () => {
+    const text = `import http2 from "node:http2";
+      import net from "node:net";
+      const frame = (type, size) => Buffer.from([0, 0, size, type, ...Buffer.alloc(5 + size)]);
+      const start = [Buffer.from("PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n"), frame(4, 0)];
+      const input = Buffer.concat([...start, ...Array(100).fill(frame(6, 8))]);
+      const server = http2.createServer().listen(0, () => net.connect(server.address().port).resume().end(input));
+      server.on("session", session => {
+        const sizes = [];
+        session.on("ping", () => sizes.push(session.socket.bytesWritten));
+        session.on("close", () => (console.log(sizes.length, new Set(sizes).size < 10), server.close()));
+      });`;
+    const result = await printed(text, ["--without", "inference"]);
+    expect(result).toEqual({ stdout: "100 true\n", stderr: "", exitCode: 0 });
+  });
+
   test("the statistics of Bun.dns count the lookups of fetch and of a WebSocket", async () => {
     const text = `const server = Bun.serve({ port: 0, fetch: () => new Response() });
       const count = () => console.log(Bun.dns.getCacheStats().totalCount);

@@ -176,13 +176,54 @@ test.concurrent
       for (const key in names)
         for (const name of names[key].split(" "))
           show(name, [[], [2], [-1], [8, 3], ["a"], ["-", "$&+"], [null, true]].map(args => invoke(path([key, name], data), data[key], args)));`,
-      "",
+      "closed",
       "function path(keys, o) { for (const key of keys) o = o?.[key]; return o; }",
     );
     // The method of a string that has the same name does not stand in.
     expect({ isClosed, stdout }).toEqual({ isClosed: true, stdout: '["TypeError"]\n' });
   },
 );
+
+describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has found", () => {
+  const evaluator = (data: string, texts: string, call = "f.apply(self, [x])", guard = "") =>
+    `const data = { ${data}, n, twice: x => 2 * x }, invoke = (f, self, x) => ${call};
+    function at(...keys) { let o = data; for (const key of keys) { ${guard}; o = o?.[key]; } return o; }
+    for (const text of "${texts}".slice(n >> 3).split(" ")) {
+      const [self, name, x] = text.split(".");
+      show(invoke(at(self, name), at(self), at(x)));
+    }`;
+  const ROWS = "const rows = [1, 2, 3].map(x => ({ x: x + n, y: 0.5 }));";
+  const SUMS = "for (const a of rows) for (const b of rows) a.y += a.x * b.x + b.y; show(rows[0].y);";
+
+  test.each(["f.call(self, x)", "f.apply(self, [x])", "f.bind(self)(x)", "Reflect.apply(f, self, [x])"])(
+    "can be called by %s",
+    async call => {
+      const data = `list: [3, n], map: new Map([[n, 1]]), set: new Set(), text: "a" + n`;
+      const texts = "list.push.n list.map.twice list.sort list.fill.n map.get.n set.add.n set.has.n text.concat.n";
+      expect((await agrees(evaluator(data, texts, call))).isClosed).toBe(true);
+    },
+  );
+  test("recurs as deeply as the program's own functions", async () => {
+    const data = `list: [n], down: () => (depth++ < 3000 ? invoke(at("list", method), data.list, data.down) : depth)`;
+    await agrees(`let depth = 0; const method = "flatMap".slice(n >> 3);` + evaluator(data, "list.flatMap.down"));
+  });
+  test("advances a pattern", async () => {
+    await agrees(evaluator(`pattern: /a/y, text: "a" + n`, "pattern.test.text pattern.test.text"));
+  });
+  test("leaves a program closed that computes with other data", async () => {
+    expect((await agrees(ROWS + SUMS + evaluator("list: [n, 1]", "list.toSorted"))).isClosed).toBe(true);
+  });
+  test("leaves a program closed that computes with the same data", async () => {
+    expect((await agrees(ROWS + SUMS + evaluator("rows", "rows.toReversed"))).isClosed).toBe(true);
+  });
+  test.each(["if (!o || !Object.hasOwn(o, key)) return", "if (!{}.hasOwnProperty.call(o, key)) { throw key; }"])(
+    "is not expected after %s",
+    async guard => {
+      const body = ROWS + SUMS + evaluator("rows, own: { f }", "own.f.n", undefined, guard);
+      expect((await agrees(body)).isClosed).toBe(true);
+    },
+  );
+});
 
 test.concurrent.skipIf(!hasTier)(
   "a built-in method stays a function after a computed key has looked into it",

@@ -324,7 +324,7 @@ export const filledHoles = (t: Type) => (t.bits & T.HOLE ? join(filter(t, ~T.HOL
 const commonPrefix = (a: Key[], b: Key[]) => a.slice(0, a.findIndex((k, n) => k !== b[n]) >>> 0);
 
 /** The name of a function of the program proves nothing, so it has to return such a test too. */
-function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at: number) => Node[]): boolean {
+export function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at: number) => Node[]): boolean {
   if (n?.operator === "&&") return [n.left, n.right].some(side => testsOwnKey(side, object, key, helpersOf));
   if (n?.type !== "CallExpression") return false;
   const name = (f: Node) => (f?.property ?? f)?.name;
@@ -346,6 +346,11 @@ function testsOwnKey(n: Node, object: Var, key: Var, helpersOf?: (call: Node, at
     })
   );
 }
+export const helpersIn = (instance: Instance) => (call: Node, at: number) =>
+  instance.blocks
+    .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
+    .flatMap(i => i.args[at].type.cls)
+    .flatMap(({ code }) => (code && !code.fn.prelude ? code.fn.node : []));
 /** Whether a read is of a key that was just listed from its object, or tested for. */
 function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   const list = /^(get|at)$/.test(base(args[1]).op) && base(base(args[1]).args[0]);
@@ -366,12 +371,7 @@ function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   const [object, key] = [node?.object?.v, node?.property?.v];
   if (!object || !key) return false;
   const declares = ({ left }: Node) => (left.declarations?.[0].id ?? left).v === key;
-  const helpersOf = (call: Node, at: number) =>
-    instance.blocks
-      .flatMap(b => b.instrs.filter(i => i.op === "call" && i.node === call))
-      .flatMap(i => i.args[at].type.cls)
-      .flatMap(({ code }) => (code && !code.fn.prelude ? code.fn.node : []));
-  const tests = (n: Node) => testsOwnKey(n, object, key, helpersOf);
+  const tests = (n: Node) => testsOwnKey(n, object, key, helpersIn(instance));
   for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {
     const lists =
       p.type === "ForInStatement"
@@ -389,6 +389,9 @@ function isOwnKey({ node, args, instance }: Instr, keys: unknown) {
   }
   return false;
 }
+/** Whether a call is made by `call`, `apply` or a bound function. */
+export const givesReceiver = ({ instance: { fn }, x }: Instr) =>
+  fn.prelude ? /^(call|apply)$/.test(fn.name) || fn.node.parent?.arguments?.[0]?.name === "callWith" : !!x.explicitThis;
 export function keyOf(v: Instr): Key | undefined {
   const c = constantOf(v.type);
   return c && (typeof c.value === "symbol" ? c.value : v.type.cls.length ? undefined : String(c.value));
@@ -437,6 +440,8 @@ const seemsConstructor = ({ prelude, classNode, node }: Fn): boolean =>
 export class Inference {
   /** For a second attempt: past MAX_COPIES, calls of a built-in on mixed operands share an instance. */
   sharesCopies = false;
+  /** The function of the prelude that "call", "apply" and "bind" use for a built-in method that a computed key finds. */
+  callerOfFound = "callLeftOut";
   #copied = new Map<Fn, Set<Instr>>();
   classes = new Map<string, Class>();
   instances = new Map<string, Instance>();
@@ -1716,6 +1721,12 @@ export class Inference {
     if (!this.#regions.has(key)) this.#regions.set(key, { id: this.#regions.size, parent });
     return this.#regions.get(key)!;
   }
+  #callerOfLeftOut(i: Instr, receiver: Type) {
+    if (i.op !== "call") return "throwLeftOut";
+    if (this.callerOfFound === "callLeftOut" || !givesReceiver(i)) return "callLeftOut";
+    const plain = [null, this.snapshot.realm.Object.prototype];
+    return parts(receiver).every(part => plain.includes(this.builtinAbove(part))) ? "callLeftOut" : this.callerOfFound;
+  }
   #callsComputed(i: Instr) {
     const read = base(i.args[0]);
     // Where it may find an accessor, that read has become a call.
@@ -1760,7 +1771,7 @@ export class Inference {
       c = this.classOf(this.snapshot.prelude(i.op === "new" ? "constructInherited" : "callInherited"));
     // Leaving every such call to the engine would expose the arguments of any function that comes out of a table.
     else if (c.inherited && !this.#callsComputed(i))
-      c = this.classOf(this.snapshot.prelude(i.op === "call" ? "callLeftOut" : "throwLeftOut"));
+      c = this.classOf(this.snapshot.prelude(this.#callerOfLeftOut(i, receiver)));
     else if (i.op === "new" && !this.snapshot.open && this.snapshot.prelude("WRAPPERS").has(c.singleton))
       c = this.classOf(this.snapshot.prelude("WRAPPERS").get(c.singleton));
     else if (i.x?.super && !this.snapshot.open && c.singleton === this.snapshot.realm.Object)

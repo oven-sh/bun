@@ -291,7 +291,7 @@ class Trace {
   }
   abort = () => {
     const [exchange, { reason }] = [this.exchange, this.signal];
-    if (exchange) return exchange.fail(reason, true);
+    if (exchange) return exchange.hearAbort();
     (this.outcomes.forEach(outcome => outcome?.settle(() => reason)), this.link.close());
   };
   get isWatched() {
@@ -482,7 +482,9 @@ function offerTurn(holder) {
   (waiting--, (holder.hasTurn = false));
   if (queued.length) $prelude.soon(startQueued);
 }
-const [LEAST_STALL, MAX_AHEAD] = [100, 2 ** 20];
+const [LEAST_STALL, MAX_AHEAD, MAX_READS_AHEAD] = [100, 2 ** 20, 64];
+/** With more than that to go, Bun mostly pauses before the end. */
+const MAX_REST = MAX_UNREAD + 2 ** 16;
 /**
  * By chance, Bun gets some bodies of up to that size whole. So many more paused ones take no more memory than it does.
  * Without a length it is fewer, since the others may be read ahead in vain.
@@ -549,6 +551,12 @@ class Download {
     if (exchange.link.missed) exchange.wake();
     (exchange.link?.socket.onEnd(), $sys.setContext(context));
   }
+  /** In Bun, the signal can then only stop the connection. */
+  noteWrite() {
+    const exchange = this.#exchange;
+    exchange.isWritten = true;
+    if (!exchange.hasLength && exchange.plan.signal?.aborted === false) exchange.link?.socket.markInput();
+  }
   get sizeHint() {
     const { received, left, isChunked } = this.#exchange;
     return received + (isChunked || left === Infinity ? 0 : left);
@@ -576,6 +584,8 @@ class Exchange {
   mayDelayEnd = true;
   source;
   decoder;
+  /** Whether its latest piece came of the same input as the one before. */
+  hadMore;
   /** What was decoded before a reader asked for it. */
   firstPiece;
   failure;
@@ -609,7 +619,10 @@ class Exchange {
   callsCheck;
   proxy;
   proxyLines;
-  abort = () => this.fail(this.plan.signal.reason, true);
+  /** See "noteWrite" and "takeRest". */
+  isWritten;
+  isTakingRest;
+  abort = () => this.hearAbort();
 
   /** Remains have no plan. */
   constructor(plan) {
@@ -1170,7 +1183,8 @@ class Exchange {
     return end;
   }
   decode(bytes) {
-    return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, MAX_CHUNK);
+    const limit = this.isTakingRest && this.firstPiece ? MAX_REST - MAX_CHUNK : MAX_CHUNK;
+    return (this.decoder ??= new (require("./compression").Decompressor)(this.coding)).push(bytes, limit);
   }
   decodeFirstPiece() {
     const bytes = joinOwned(this.unread.splice(0));
@@ -1232,7 +1246,8 @@ class Exchange {
   }
   takePiece() {
     let bytes;
-    if (!this.decoder?.hasMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
+    this.hadMore = this.decoder?.hasMore;
+    if (!this.hadMore) ((bytes = joinOwned(this.unread)), (this.unread = []), (this.unreadSize = 0));
     return this.coding ? this.decode(bytes) : bytes;
   }
   get hasDecoded() {
@@ -1241,6 +1256,7 @@ class Exchange {
   /** Gives a waiting reader all that has arrived. */
   deliver(isAsked) {
     const { source, link } = this;
+    if (this.isTakingRest) return;
     if (link?.dozer) this.wake();
     // For one job, the signal can still fail the next read.
     const endsLater = isAsked && this.unreadSize > 0 && this.plan.signal;
@@ -1288,6 +1304,35 @@ class Exchange {
 
   // Ending
 
+  hearAbort() {
+    if (!this.isWritten || !this.takeRest()) return this.fail(this.plan.signal.reason, true);
+    this.plan.signal = undefined;
+    this.deliver();
+  }
+  /** Reads what Bun's thread would have read by now. Returns whether that completes the body. */
+  takeRest() {
+    const [context, socket] = [$sys.context(), this.link?.socket];
+    // The signal may have stopped the server as well. Then only a length tells that the body is whole, or an end from before.
+    const endsByClose = socket && !this.hasLength && !this.isChunked;
+    if (endsByClose && !socket.hadEndedAtMark) return false;
+    // Bun has paused within an input that makes more than two pieces.
+    if (this.hadMore && this.decoder?.hasMore) return false;
+    [this.isTakingRest, this.maxUnread] = [true, MAX_REST];
+    try {
+      for (let n = 0; this.link; n++) {
+        if (n > MAX_READS_AHEAD || this.unreadSize + (this.left < Infinity ? this.left : 0) > MAX_REST) return false;
+        if (this.link.missed) this.wake();
+        else if (this.isPaused) this.resume();
+        else if (!socket.readNow() || (this.isChunked && socket.isPastMark)) return false;
+      }
+      if (endsByClose && socket.channel.hasReadGoodbye === false) return false;
+      if (this.failure || this.decodeUpTo(MAX_REST)) return false;
+      // An end that is only tolerated does not count.
+      return !this.failure && (this.decoder?.isFinished ?? (this.isChunked || !this.isCutShort));
+    } finally {
+      ((this.isTakingRest = false), $sys.setContext(context));
+    }
+  }
   /** Bun pauses by the decoded size, so a reader gets that much before it hears of a cut. */
   delaysEnd(sizeWithEnd) {
     const { source, stage } = this;
@@ -1340,6 +1385,7 @@ class Exchange {
   }
   finish(isClean, reason) {
     this.stage = DONE;
+    if (this.isTakingRest) reason = this.plan.signal.reason;
     this.plan.signal?.removeEventListener("abort", this.abort);
     (this.release(isClean, reason), this.load?.close(), this.endTurn());
   }
@@ -1352,6 +1398,8 @@ class Exchange {
     if (!this.source) return this.result.reject(error);
     if (!isUrgent && (!this.source.feed || this.source.hasMoved)) return this.deliver();
     this.unreadSize = this.unread.length = 0;
+    // "takeRest" has added to it, and one abort may end many downloads before the next collection.
+    if (this.firstPiece?.length >= MAX_REST) $sys.freeBytes(this.firstPiece);
     this.decoder = this.firstPiece = this.decoder?.close();
     if (!this.source.accepts()) return;
     this.source.isBroken = !this.plan.signal?.aborted;

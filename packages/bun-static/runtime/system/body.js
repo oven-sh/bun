@@ -296,6 +296,9 @@ class Body {
   showFailure() {
     this.#source?.feed?.showFailure?.();
   }
+  noteMoveOfFetched() {
+    if (this.#source?.mirror) this.#source.mirror.isOfFetch = true;
+  }
   clone() {
     (this.#source?.feed?.stopDelayingEnd?.(), this.showFailure());
     const feed = this.#source?.feed;

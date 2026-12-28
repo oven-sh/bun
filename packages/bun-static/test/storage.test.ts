@@ -89,6 +89,27 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("an end that comes during an abort does not complete a download", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `let peer, reply;
+        const socket = { data: x => void ((peer = x).setNoDelay(true), x.write("HTTP/1.1 200 OK\\r\\n" + reply)) };
+        for (const tls of [undefined, ${JSON.stringify(tls)}])
+          for (const isChunked of [false, true]) {
+            const { port } = Bun.listen({ hostname: "127.0.0.1", port: 0, tls, socket });
+            const controller = new AbortController();
+            const options = { signal: AbortSignal.any([controller.signal]), tls: { rejectUnauthorized: false } };
+            reply = isChunked ? "Transfer-Encoding: chunked\\r\\n\\r\\n1\\r\\na\\r\\n" : "\\r\\na";
+            const written = Bun.write("file", await fetch((tls ? "https" : "http") + "://127.0.0.1:" + port, options));
+            controller.signal.onabort = () => (isChunked ? peer.write("0\\r\\n\\r\\n") : peer.end());
+            controller.abort();
+            console.log(await written.catch(error => error.name));
+          }
+        process.exit();`,
+    });
+    await build(`${directory}/main.mjs`, `${directory}/main`);
+    expect(await run([`${directory}/main`])).toMatchObject({ stdout: "AbortError\n".repeat(4), exitCode: 0 });
+  });
+
   test("an idle program gives up the lock of a dropped statement", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import { Database } from "bun:sqlite";

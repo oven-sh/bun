@@ -102,4 +102,33 @@ for (const count of [10, 1e5]) {
       console.log(count, first, how, ...(await written));
     }
 }
+
+// An abort comes too late for a body that has arrived, whether or not the loop has read it.
+const gzipped = bytes => [coded("gzip", bytes.length), bytes];
+const BODIES = {
+  length: ["Content-Length: 30000", "a".repeat(3e4)],
+  chunks: ["Transfer-Encoding: chunked", "3\r\nabc\r\n0\r\n\r\n"],
+  gzip: gzipped(Bun.gzipSync("a".repeat(3e5))),
+  part: ["Content-Length: 30001", "a".repeat(3e4)],
+  "some chunks": ["Transfer-Encoding: chunked", "3\r\nabc\r\n"],
+  "large gzip": gzipped(Bun.gzipSync("a".repeat(2e7))),
+};
+const moved = response =>
+  process.env.ENGINE_AT ? (0, eval)(`/* bun:jsc ${process.pid} */ x => x`)(response) : response;
+const cases = [];
+for (const [name, [fields, body]] of Object.entries(BODIES))
+  for (const [how, wrap] of Object.entries({ ...WRAPPERS, moved, new: response => new Response(response.body) })) {
+    const controller = new AbortController();
+    const source = wrap(await download(fields, "", controller));
+    cases.push({ file: `${name} ${how}`, body, controller, source, socket: peer });
+  }
+for (const { socket, body } of cases) socket.setNoDelay().write(body);
+Bun.sleepSync(500);
+const results = cases.map(async ({ file, controller, source }) => {
+  const written = write(source, file);
+  controller.abort();
+  const [result, end] = await written;
+  return `abort ${file} ${result === DOMException.ABORT_ERR || [result, end]}`;
+});
+console.log((await Promise.all(results)).join("\n"));
 process.exit();

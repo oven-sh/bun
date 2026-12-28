@@ -95,6 +95,7 @@ class Message {
     const pairs = own && !own.movedWith ? initOf(own) : undefined;
     const { stream, type } = body;
     const real = (this.real = withBodyInEngine(name, body, content => make(content, pairs)));
+    if (name === "Response" && this.url) body.noteMoveOfFetched();
     if (fields && pairs && type && !fields.has("content-type"))
       callInEngine("Headers", "delete", headersOf(real), ["content-type"]);
     // The engine has a copy, and the two objects may be collected much later.

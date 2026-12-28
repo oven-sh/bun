@@ -220,7 +220,8 @@ class Connection {
     return Object.assign(codedError("ERR_TLS_CERT_ALTNAME_INVALID", "checkServerIdentity has refused"), { cause });
   }
 
-  onRecords() {
+  onRecords(size) {
+    if (this.#beforeMark >= 0) this.#beforeMark -= size;
     if (this.#stage === "tls") this.#redialIfLate(this.channel);
   }
   onHandshake(isComplete, error) {
@@ -243,6 +244,7 @@ class Connection {
     this.handlers.open();
   }
   onData(bytes) {
+    if (this.#beforeMark >= 0 && !this.channel?.below) this.#beforeMark -= bytes.length;
     this.handlers.data(bytes);
   }
   onDrain(errno) {
@@ -298,6 +300,27 @@ class Connection {
   }
   resume() {
     this.channel?.pause(false);
+  }
+  /** How much has yet to be read of what had arrived at "markInput". */
+  #beforeMark = -1;
+  markInput() {
+    if (this.#isClosed) return;
+    if ($sys.socketEvents(this.fd, POLLRDHUP)) this.#beforeMark = Infinity;
+    // With two layers of TLS, the size of a read is not known here.
+    else this.#beforeMark = this.channel.below?.below ? -1 : $sys.queuedInput(this.fd);
+  }
+  get hadEndedAtMark() {
+    return this.#beforeMark === Infinity;
+  }
+  get isPastMark() {
+    return this.#beforeMark < 0;
+  }
+  /** Passes on the next event of the input. Returns whether there was one. */
+  readNow() {
+    let { channel } = this;
+    while (channel.below) channel = channel.below;
+    const events = !this.#isClosed && $sys.socketEvents(channel.fd, READABLE);
+    return !!events && (channel.watch.callback(events), true);
   }
   readAfterReset() {
     return this.channel.readAfterReset();

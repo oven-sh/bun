@@ -3587,6 +3587,7 @@ pub(crate) fn write_file_internal(
                             if !failed {
                                 // SAFETY: scoped exclusive write; the stream now belongs to the sink.
                                 unsafe { *body_value = BodyValue::Used };
+                                readable.tell_static_tier(cx.global())?;
                             }
                             return Ok(ControlFlow::Break(promise));
                         }

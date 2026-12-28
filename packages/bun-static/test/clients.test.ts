@@ -2170,6 +2170,8 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
         "wraps.cjs": `const Module = require("node:module"), { runMain } = Module;
         Module.runMain = (...args) => (console.log("wrapped"), runMain(...args));`,
         "throws.cjs": `throw new Error("of the preload");`,
+        "variable.cjs": `process.env.ADDED = "2";`,
+        "removes.cjs": `const { env } = process; ${start} delete env.ADDED;`,
         "lazy.cjs": `${start} const { getBuiltinModule } = process;
         const pin = name => /https$/.test(name) && (getBuiltinModule(name).globalAgent.options.checkServerIdentity = () => new Error());
         process.getBuiltinModule = name => (pin(name), getBuiltinModule(name));`,
@@ -2181,6 +2183,8 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       // Without the system library, the program begins before the engine.
       if (flags !== "--without=parts")
         expect(await compare({ BUN_OPTIONS: "-r ./settings.cjs --import ./wraps.cjs" })).toEndWith("answered\n");
+      if (flags !== "--without=parts")
+        for (const name of ["variable", "removes"]) await compare({ ADDED: "1", BUN_OPTIONS: `-r ./${name}.cjs` });
       // A hook for the loading of modules gets those of the library too.
       const lazy = await run(program.cwd, ["./main", server.url.href], { BUN_OPTIONS: "-r ./lazy.cjs" });
       if (flags !== "--without=parts") expect(lazy.stdout).toEndWith("refused\n");

@@ -3965,6 +3965,12 @@ function bridge(roots, units, open) {
   OPERATIONS.failTopLevel = error => (topLevel ??= newResolvers()).reject(error);
   const promiseOfEntry = isWaiting => (isWaiting ? (topLevel ??= newResolvers()) : topLevel)?.promise;
   OPERATIONS.isInPreload = () => isInPreload;
+  /** A preload may have changed them before "process.env" was the program's, or have kept that object. */
+  OPERATIONS.copyVariables = copy => {
+    for (const name of new Set([...Object.keys(copy), ...Object.getOwnPropertyNames(env)]))
+      if (!Object.hasOwn(env, name)) delete copy[name];
+      else if (env[name] !== copy[name]) env[name] === undefined ? delete copy[name] : (copy[name] = env[name]);
+  };
   const isWaiting = binding.run();
   if (!isInPreload) return promiseOfEntry(isWaiting);
   /** A hook such as require-in-the-middle only changes a module once that is loaded, which static code does without the engine. */

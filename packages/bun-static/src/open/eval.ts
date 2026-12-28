@@ -243,7 +243,7 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
           !name.startsWith("__")
         )
           continue;
-        if (scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
+        if (scope.node.type === "Program" && scope.vars.has("__addModule") && loaderDeclarations().has(name)) continue;
         if (scope.node.type === "Program" && mayUse(name) && !sees(name)) continue;
         const isOuter = scope.fn !== first.fn || (body?.start < call.start && isApartFrom(body, scope.vars.get(name)!));
         if (isOuter && !names.has(name) && mayUse(name)) outer.push(name);

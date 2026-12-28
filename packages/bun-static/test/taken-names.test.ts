@@ -229,4 +229,8 @@ describe.skipIf(!hasTier)("the names", () => {
       const [A, B] = __esm(() => class { #own; static has = x => #own in x; });
       console.log(process.argv.length, A.has(new A()), A.has(new B()));`,
   });
+
+  agrees("of the loader in the text of an eval", {
+    "main.cjs": `function f(__addModule, text) { return eval(text); } console.log(f(1, "__add" + "Module".padEnd(process.argv.length)));`,
+  });
 });

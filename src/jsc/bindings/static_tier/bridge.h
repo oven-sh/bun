@@ -2303,6 +2303,8 @@ static void end_setup(void) {
 }
 static B host_has_realms(void) { return BRIDGE.has_realms; }
 static B host_has_changed_texts(void) { return !BRIDGE.changed_texts.isEmpty(); }
+// As "giveBack" of engine.js. A stream of bytes needs it for each chunk.
+static void request_detach(JSObject* buffer) { Binding::make_request(BRIDGE.realm, DETACH_OP, 1, [&](u64) -> JSValue { return buffer; }); }
 // See `takeSteps` in open/host.js.
 static void tell_steps(const Bridge::ChangedText& change) {
   auto& vm = BRIDGE.realm->vm();

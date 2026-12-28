@@ -24,6 +24,8 @@ struct BufferWatches {
   };
   // A watchpoint leaves its list when the buffer is detached or destroyed. Then its slot is free.
   struct Group : Node {
+    // A bit for each slot that has an id.
+    u64 used { 0 };
     u32 ids[WIDTH] {};
     std::optional<JSC::ChainedWatchpoint> slots[WIDTH];
     explicit Group(JSC::InlineWatchpointSet& parent) : Node(parent) { for (auto& slot : slots) slot.emplace(BRIDGE.realm, set); }
@@ -47,12 +49,15 @@ struct BufferWatches {
         else next = skipped = 0;
       }
       Group& group = *groups[next / WIDTH];
-      if (u32 n = next++ % WIDTH; !group.slots[n]->isOnList()) return group.ids[n] = id, set.add(&*group.slots[n]);
+      if (u32 n = next++ % WIDTH; !group.slots[n]->isOnList()) return group.used |= 1ul << n, group.ids[n] = id, set.add(&*group.slots[n]);
     }
   }
   void find_in(Group& group) {
-    for (u32 n = 0; n < WIDTH; n++) {
-      JSObject* o = group.ids[n] && !group.slots[n]->isOnList() ? peek_at_wrapper(std::exchange(group.ids[n], 0)) : nullptr;
+    for (u64 left = group.used; left; left &= left - 1) {
+      u32 n = std::countr_zero(left);
+      if (group.slots[n]->isOnList()) continue;
+      group.used &= ~(1ul << n);
+      JSObject* o = peek_at_wrapper(group.ids[n]);
       // After its destruction or "releaseBytes", something else may have its id.
       if (o && o->type() == JSC::ArrayBufferType && uncheckedDowncast<JSC::JSArrayBuffer>(o)->impl()->isDetached()) detached.constructAndAppend(o->vm(), o);
     }
@@ -88,6 +93,7 @@ OUTLINE void note_told(JSValue buffer) {
   auto& all = *BRIDGE.buffer_watches;
   if (all.find(); !all.detached.isEmpty() && JSValue(all.detached.last().get()) == buffer) all.detached.removeLast();
 }
+static void request_detach(JSObject* buffer);
 OUTLINE void tell_detached(void) {
   auto& vm = BRIDGE.realm->vm();
   auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -95,7 +101,7 @@ OUTLINE void tell_detached(void) {
   if (scope.exception()) return;
   for (all.find(); !all.detached.isEmpty();) {
     auto buffer = all.detached.takeLast();
-    BRIDGE.depth++, call_part(PART(GiveBack), { buffer.get() }), BRIDGE.depth--;
+    BRIDGE.depth++, request_detach(buffer.get()), BRIDGE.depth--;
     if (!scope.exception()) continue;
     // The stack is full, or a script has timed out.
     scope.clearExceptionExceptTermination();

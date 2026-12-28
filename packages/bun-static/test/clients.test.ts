@@ -1567,6 +1567,24 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
           https().get(url, { ca, headers }, answer => answer.resume().on("end", () => setImmediate(done, answer.statusCode))).on("error", done))
           .catch(error => error).then(x => x.message ?? x);`;
 
+      test("applies with the flag that the warning or the error names", async () => {
+        using server = secureServer();
+        const files = { "compiled.cjs": text, "loaded.cjs": text };
+        using main = await built(program(evaluated), ["--without=inference"], files);
+        using remedied = await built(program(evaluated), ["--without", "system"], files);
+        for (const name of ["session", "method"])
+          for (const indices of ["01", "10"]) {
+            const args = ["/loaded.cjs", server.url.href, name, ...indices];
+            const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", ...args];
+            const { stdout } = await run(main.cwd, cmd, { WARM: "1", NODE_NO_WARNINGS: undefined });
+            const messages = stdout.match(/^.*(does not see|has replaced|was replaced).*$/gm);
+            expect(messages, `${name} ${indices}`).not.toBeNull();
+            for (const message of messages!)
+              expect(message).toEndWith('Build with "--without system" to make it apply');
+            expect(await remedied.compare(args)).toBe("stopped\n");
+          }
+      });
+
       test.each(TWO_TIERS)("is not missed in silence by a client, %s", async (flags, other) => {
         using server = secureServer();
         using main = await built(program(other), flags.split(" "), { "compiled.cjs": text, "loaded.cjs": text });

@@ -30,9 +30,9 @@ import {
   nearest,
   packageOf,
   READS_DISK,
-  TAKES_PRELOADS,
   returns,
   rewrite,
+  TAKES_PRELOADS,
 } from "./loader";
 import { dataForDevelopment } from "./modules/development";
 import { withOwnDirnames } from "./modules/dirnames";

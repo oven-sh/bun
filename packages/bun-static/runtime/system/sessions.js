@@ -24,7 +24,7 @@ const [IDLE, RESERVED_LOCAL, RESERVED_REMOTE, CLOSED_LOCAL, CLOSED_REMOTE, CLOSE
 const [HEADERS_FRAME, RESET_FRAME, PING_FRAME, ALTSVC_FRAME, ORIGIN_FRAME] = [1, 3, 6, 10, 12];
 const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
-const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
+const [LIBRARY_PROTOCOL_ERROR, EBADF, ECONNRESET] = [-505, -9, -104];
 const [SOL_SOCKET, SO_ERROR] = [1, 4];
 const POLLRDHUP = 0x2000;
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
@@ -137,6 +137,8 @@ class H2FrameParser {
   #refused = [];
   #refusedSize = 0;
   #hasRejectedSend = false;
+  /** Whether TLS has known of one. It may close without telling. */
+  #hasLateRejection = false;
   #isWriting = false;
   #willFlush = false;
   #hasCompressionError = false;
@@ -297,6 +299,23 @@ class H2FrameParser {
       if (handle === this.#handle) handle.close();
     });
   }
+  /**
+   * When the socket has closed, before its streams are cancelled. A rejected send has taken the error that a read would have found.
+   * Only those whose input is incomplete get it, in place of their end, and they never throw it.
+   */
+  failCutStreams() {
+    if (!this.#isServer || (!this.#hasRejectedSend && !this.#hasLateRejection)) return;
+    this.forEachStream((stream, isClosed) => {
+      if (isClosed || stream.destroyed || stream.closed || stream._readableState.ended) return;
+      // A request without a whole response is told that it is aborted, and one without a reader misses nothing.
+      if (!stream.writableEnded || stream.readableFlowing === null) return;
+      // Without a listener, the end is all that the program would hear. A pipe to the stream only passes errors on.
+      const pipes = Math.max(stream.listenerCount("unpipe"), stream.listenerCount("drain"));
+      if (stream.listenerCount("error") <= pipes) return;
+      stream.rstCode = CANCEL;
+      stream.on("error", () => {}).destroy(require("./errors").systemError(ECONNRESET, "write"));
+    });
+  }
   /** For the handler of errors. #tellError sees to that case. */
   hasRejectedSend() {
     return false;
@@ -408,6 +427,7 @@ class H2FrameParser {
     if (status === 0 && (!channel || this.#handle?.reader === this)) this.#isFull = true;
     if (status < 0) (this.#refused.unshift(bytes), (this.#refusedSize += bytes.length));
     if (status < 0 && this.#isDirect) this.#reject();
+    if (status === 0) this.#hasLateRejection ||= this.isPeerGone();
   }
   /** Returns 0 unless queued data has become frames. */
   flush(hasDrained) {

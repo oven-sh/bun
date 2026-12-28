@@ -561,10 +561,14 @@ class Download {
     this.#exchange = exchange;
   }
   open(source) {
-    source.start();
+    (this.noteUse(), source.start());
   }
   cancel(reason) {
     this.#exchange.fail(reason, true);
+  }
+  noteUse() {
+    const exchange = this.#exchange;
+    if (exchange.isUntouched) ((exchange.isUntouched = false), exchange.upload && exchange.hold(true));
   }
   /** A reader would first get what has arrived. */
   showFailure() {
@@ -623,6 +627,8 @@ class Exchange {
   isPaused;
   isCutShort;
   isOrphan;
+  /** Whether it sends a stream, and nothing has asked for the body of its response. */
+  isUntouched;
   hasBody;
   hasTurn;
   isQueued;
@@ -841,16 +847,19 @@ class Exchange {
     const { load, link } = this;
     const end = hasRoom => {
       this.upload = undefined;
+      if (this.isUntouched) this.hold(true);
       if (this.source) load.close();
       if (hasRoom) this.drain();
       if (this.link && this.isPaused) this.pause();
     };
-    (this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error))).begin(isBlocked);
+    this.upload = load.sinkTo(link.socket, end, error => this.failInTurn(error));
+    this.upload.onFull = () => this.isUntouched && this.hold(true);
+    this.upload.begin(isBlocked);
   }
   drain() {
     (this.watchTime(), this.stallTimer?.refresh());
     if (this.source) this.movedAt = $prelude.clock(1);
-    if (this.upload) this.upload.resume();
+    if (this.upload) (this.upload.resume(), this.isUntouched && this.hold(false));
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
 
@@ -883,9 +892,10 @@ class Exchange {
   stopStallTimer() {
     this.stallTimer &&= clearTimeout(this.stallTimer);
   }
-  /** Keeps the process alive if that is wanted, or there is an upload. */
+  /** Keeps the process alive if that is wanted, or there is an upload. Behind an untouched response, a stream that has nothing to send has to see to that itself. */
   hold(isWanted) {
-    this.link?.socket.hold(!this.isPaused && (isWanted || !!this.upload));
+    const { upload } = this;
+    this.link?.socket.hold(!this.isPaused && (isWanted || (!!upload && (!this.isUntouched || upload.isFull))));
   }
   resume() {
     const { socket } = this.link;
@@ -1088,7 +1098,7 @@ class Exchange {
       0,
     );
     this.source.feed = this.source.origin = feed;
-    if (this.streams) feed.source = this.source;
+    if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
     this.source.onWaitForEnd = () => {

@@ -59,6 +59,24 @@ const kinds = {
     KEEPERS.push(new Function("{ body }", "/* bun:jsc */ with ({}) return () => body.text(); //" + tier));
     return crowd("", new Function("r", "/* bun:jsc */ with (r) body.locked; //" + tier));
   },
+  /** Nothing is left that could write more. */
+  starved: async () => (await send("", ignore), console.log(0)),
+  async touched() {
+    const { controller, text: response } = await send("", r => r);
+    await Bun.sleep(10);
+    const { body } = response;
+    setTimeout(async () => (controller.close(), console.log((await readAll(body.getReader())) - 1)), 100).unref();
+  },
+  async full() {
+    let left = 20;
+    const { promise, resolve } = Promise.withResolvers();
+    async function pull(controller) {
+      await promise;
+      left-- ? controller.enqueue(new Uint8Array(2 ** 23)) : (console.log(0), process.exit());
+    }
+    await fetch(url, { method: "POST", body: new ReadableStream({ pull }) });
+    resolve();
+  },
   /** Other responses go first. */
   async mixed() {
     const uploads = [];

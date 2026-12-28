@@ -115,7 +115,7 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
-    test.each(["idle", "paused", "heavy", "crossed", "mixed"])(
+    test.each(["idle", "paused", "heavy", "crossed", "mixed", "starved", "touched", "full"])(
       "a stream that is sent behind an early response: %s",
       async kind => {
         await using server = createServer((request, response) => {

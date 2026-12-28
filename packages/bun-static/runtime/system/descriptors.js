@@ -184,7 +184,7 @@ const SETTLING = 20;
 /** Returns -1 if it has not searched. */
 function look(now, allowance = AS_PRECAUTION) {
   const hasFailed = allowance !== AS_PRECAUTION;
-  const { 0: most, 1: free, 2: files, 3: collectible } = $sys.descriptorUse($prelude.engineLeads(), count);
+  const { 0: most, 1: free, 2: files } = $sys.descriptorUse($prelude.engineLeads(), count);
   limit = most;
   const end = $prelude.clock(1);
   LOOKS.charge(now, end);
@@ -197,9 +197,7 @@ function look(now, allowance = AS_PRECAUTION) {
   [survivors, others] = [Math.min(survivors, held), Math.max(files - count, 0)];
   const reserve = $prelude.engineLeads() ? FOR_ENGINE : 1;
   const isOut = hasFailed || (held >= FEW && free < reserve && $sys.countFreeDescriptors(reserve, 1024) < reserve);
-  // While there is room, the pause would cost a server more descriptors than so few. See uncollected.rs.
-  const isWorthPause = 32 * held >= limit && Math.max(count, collectible) >= FEW;
-  if (held < FEW || !(isOut || isWorthPause)) return ((due = manySince = 0), -1);
+  if (held < FEW || (32 * held < limit && !isOut)) return ((due = manySince = 0), -1);
   manySince ||= now;
   const added = held - survivors;
   const pause = doublings => Math.max(30, 16 * cost) * (isOut ? 1 : 8) * 2 ** Math.min(doublings, 5);
@@ -220,6 +218,12 @@ function look(now, allowance = AS_PRECAUTION) {
   if (!hasFailed && now < relievedAt + TICK && now < grownAt + SETTLING) return ((due = grownAt + SETTLING), -1);
   const { young, full } = allowance;
   if (now < young.nextAt) return ((due = young.nextAt), -1);
+  // While there is room, the pause would cost a server more descriptors than it could find. The count passes for a search in vain.
+  if (!isOut && !mayFindEnough()) {
+    searchedAt = $prelude.clock(1);
+    [survivors, cost, failures] = [held, searchedAt - end, failures + 1];
+    return (young.charge(end, searchedAt), (due = owedAt = 0), -1);
+  }
   const paidAt = Math.max(full.nextAt, isOut || isUrgent ? 0 : sizePaidAt);
   const isThorough = now >= paidAt;
   const found = search(held, isThorough, isOut, allowance);
@@ -227,6 +231,12 @@ function look(now, allowance = AS_PRECAUTION) {
   [due, nextCount] = [searchedAt + pause(failures), count + 4];
   return found;
 }
+/** Only a FinalizationRegistry gives an owner to the files of uncollected.rs. */
+const mayFindEnough = () =>
+  count >= FEW ||
+  $prelude.hooks.hasRegistrations?.() ||
+  $sys.hasCollectibleFiles(FEW, limit) ||
+  $sys.engineHasRegistrations();
 const sizeOfHeaps = () => $prelude.heapSize() - $prelude.sizeOfBuffers() + $sys.sizeOfEngine();
 
 /** A collection that takes fewer milliseconds only waits for its share. */

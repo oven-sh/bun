@@ -12,7 +12,11 @@
 #include "ZigGlobalObject.h"
 #include "headers-handwritten.h"
 #include "libusockets.h"
+#include <JavaScriptCore/DeferGCInlines.h>
+#include <JavaScriptCore/HeapIterationScope.h>
+#include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/Protect.h>
+#include <JavaScriptCore/SubspaceInlines.h>
 #include <bun-usockets/src/internal/internal.h>
 #include <condition_variable>
 #include <deque>
@@ -417,13 +421,19 @@ NEVER_INLINE static void wakeEngineWithin(us_loop_t* loop, uint64_t milliseconds
 // An estimate, from a few hundred descriptors at most. It takes about ten system calls while few are open.
 struct DescriptorUse {
     int limit = 0, free = 0, open = 0;
-    // Those that are no sockets, if many are open, and those of them that a collection might close.
-    int files = 0, collectible = 0;
+    // Those that are no sockets, if many are open.
+    int files = 0;
     int calls = 0;
+    // Any process with the engine has about so many.
+    static constexpr int usual = 16;
+    static bool isOpenFile(int fd)
+    {
+        int type;
+        socklen_t size = sizeof type;
+        return getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK;
+    }
     explicit DescriptorUse(bool countsFiles)
     {
-        // Any process with the engine has about so many.
-        constexpr int usual = 16;
         rlimit limits;
         limit = getrlimit(RLIMIT_NOFILE, &limits) ? 0 : std::min<rlim_t>(limits.rlim_cur, INT_MAX / 2);
         // It is odd, since sockets and files often take turns.
@@ -438,10 +448,8 @@ struct DescriptorUse {
         if (!countsFiles || open < limit / 32)
             return;
         for (int fd : found) {
-            int type;
-            socklen_t size = sizeof type;
-            if (calls++, getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK)
-                files += stride, collectible += Bun__StaticTier__isUncollected(fd) ? 0 : stride;
+            if (calls++, isOpenFile(fd))
+                files += stride;
         }
     }
 };
@@ -451,7 +459,50 @@ static List descriptorUse(bool countsFiles, int owned)
 {
     ownedDescriptors = owned;
     DescriptorUse use(countsFiles);
-    return { use.limit, use.free, use.files, use.collectible };
+    return { use.limit, use.free, use.files };
+}
+// Whether so many files are open beside those of uncollected.rs. Any number of them could lie between samples.
+static bool hasCollectibleFiles(int wanted, int limit)
+{
+    pollfd batch[256];
+    for (int next = DescriptorUse::usual; next < limit;) {
+        size_t count = 0;
+        for (; next < limit && count < std::size(batch); next++) {
+            if (!Bun__StaticTier__isUncollected(next))
+                batch[count++] = { next, 0, 0 };
+        }
+        // It tells which are closed, with one call for all.
+        ::poll(batch, count, 0);
+        for (auto& entry : std::span(batch, count)) {
+            if (!(entry.revents & POLLNVAL) && DescriptorUse::isOpenFile(entry.fd) && !--wanted)
+                return true;
+        }
+    }
+    return false;
+}
+// Whether a FinalizationRegistry of the engine waits for an object, and may then close any descriptor.
+static bool engineHasRegistrations()
+{
+    auto* global = defaultGlobalObject();
+    auto* space = global ? global->vm().heap.finalizationRegistrySpace<JSC::SubspaceAccess::Concurrently>() : nullptr;
+    if (!space)
+        return false;
+    JSC::DeferGCForAWhile deferred(global->vm());
+    JSC::HeapIterationScope scope(global->vm().heap);
+    bool isFound = false;
+    space->forEachLiveCell([&](JSC::HeapCell* cell, JSC::HeapCell::Kind) {
+        if (isFound)
+            return;
+        auto* registry = static_cast<JSC::JSFinalizationRegistry*>(cell);
+        auto* function = dynamicDowncast<JSC::JSFunction>(registry->internalField(JSC::JSFinalizationRegistry::Field::Callback).get());
+        Locker locker { registry->cellLock() };
+        // That of node:diagnostics_channel has the names of channels, in any server.
+        if (function && function->isHostOrBuiltinFunction())
+            isFound = registry->liveRegistrations(locker).containsIf([](auto& entry) { return !entry.heldValue.isString() && !entry.heldValue.isSymbol(); });
+        else
+            isFound = registry->liveCount(locker);
+    });
+    return isFound;
 }
 static double sizeOfEngine() { return Memory::runtime->sizeOfEngine(); }
 static void closeAtOnce(bool isOn) { Bun__StaticTier__closeAtOnce(isOn); }
@@ -1891,7 +1942,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(hasCollectibleFiles), STATIC_NATIVE(engineHasRegistrations), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

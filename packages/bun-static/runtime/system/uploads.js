@@ -86,6 +86,7 @@ class Load {
   }
   #open(target) {
     const own = withTypeErrors(() => openAgain(target));
+    $sys.noteCollectible(own);
     (openFiles++, (this.#guard = $prelude.whenUnused(closerOf(own))));
     this.file.range.store = new (require("./bunfile").Store)(own);
     return own;

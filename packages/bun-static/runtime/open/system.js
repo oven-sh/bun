@@ -27,6 +27,7 @@
  * - closeAbandoned(isRareCall) comes when there are no descriptors left. It returns whether it has closed any. "reliefs" changes whenever it has.
  * - makeRoomFor(name) does that before a call on a thread, if the call would find none.
  * - lookAtDescriptors() comes between turns of the engine while many are open, and untilSearch() between those of a static loop.
+ * - hasRegistrations() tells those searches whether a FinalizationRegistry waits for an object.
  * - mindPorts() comes before the loop waits, and when the engine takes the lead.
  * - handOver(), shareChannels() and numberListeners() come when the engine takes the lead.
  */

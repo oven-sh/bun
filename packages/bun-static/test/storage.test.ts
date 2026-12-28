@@ -326,6 +326,11 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       close: fd => fs.closeSync(fd),
       handle: () => fs.promises.open("large"),
       sink: () => Bun.file("out").writer(),
+      register(fd, owner = {}) {
+        (globalThis.registry ??= new FinalizationRegistry(held => fs.closeSync(held.fd))).register(owner, { fd });
+        return owner;
+      },
+      channel: () => void (globalThis.channel ??= process.getBuiltinModule("diagnostics_channel").channel("name")),
       port: Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(Bun.file("large")) }).port,
     }))(process.getBuiltinModule("fs"))`;
     const [without, withOwner] = ["kept EMFILE collected\n", "collected EMFILE collected\n"];
@@ -339,13 +344,18 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       handleOfEngine: withOwner,
       sinkAfterNumber: withOwner,
       sinkAfterCloseInEngine: withOwner,
+      registered: withOwner,
+      registeredInEngine: withOwner,
+      besideChannel: without,
+      sinkBetweenSamples: withOwner,
     };
     const found: Record<string, string> = {};
     await Promise.all(
       Object.keys(expected).map(async kind => {
         // A search is due within a second.
         const time = expected[kind] === without ? "1500" : "30000";
-        const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$0" "$@"', output, kind, time];
+        const limit = kind === "sinkBetweenSamples" ? 1024 : 200;
+        const cmd = ["/bin/sh", "-c", `ulimit -n ${limit}; exec "$0" "$@"`, output, kind, time];
         const { stdout, stderr } = await run(cmd, { IN_ENGINE });
         found[kind] = stdout + stderr;
       }),

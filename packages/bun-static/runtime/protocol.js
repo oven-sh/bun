@@ -148,7 +148,7 @@ const TIMER_NAMES = "setTimeout setInterval setImmediate clearTimeout clearInter
  * With "isOriginal", the value is the one that the tier itself began with.
  */
 const MIRRORED = `net: connect createConnection
-net.Socket.prototype: connect emit
+net.Socket.prototype: connect emit blockList
 net.Server.prototype: listen
 tls: connect createSecureContext checkServerIdentity
 tls.TLSSocket.prototype: connect emit _start

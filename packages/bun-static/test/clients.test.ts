@@ -2235,6 +2235,21 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([])).toBe("replaced\n");
   });
 
+  test("the engine's requests heed a list of blocked addresses that all sockets inherit", async () => {
+    using server = rawServer(() => ok("body"));
+    const source = `const net = require("node:net");
+      (net.Socket.prototype.blockList = new net.BlockList()).addAddress(process.argv[3]);
+      if (process.argv[4]) Object.defineProperty(net.Socket.prototype, "blockList", { writable: false });
+      ${required};`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const end = x => (console.log(x.code ?? "answered"), process.exit());
+        if (!Reflect.set(new (require("node:net").Socket)(), "blockList", undefined)) console.log("fixed");
+        require("node:http").get("http://127.0.0.1:${server.port}", end).on("error", end);`,
+    });
+    expect(await program.compare(["/loaded.cjs", "127.0.0.1"])).toBe("ERR_IP_BLOCKED\n");
+    expect(await program.compare(["/loaded.cjs", "127.0.0.2", "1"])).toBe("fixed\nanswered\n");
+  });
+
   test.each(["--without=inference", "--without=inference --sealed", "--without=parts"])(
     "preloads with %s",
     async flags => {

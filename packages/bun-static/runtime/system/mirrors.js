@@ -9,9 +9,10 @@ function ownMember(o, key) {
 }
 const isOriginal = ({ keys, first }, key, d) => !!keys && $isObject(d?.value) && d.value === first[key];
 /** The other tier may have yet to load a subclass, which assigns its methods. */
-const loosen = (path, d) => path.endsWith(".prototype") && d?.writable === false && (d.writable = true);
+const loosen = (path, key, d) =>
+  path.endsWith(".prototype") && key !== "blockList" && d?.writable === false && (d.writable = true);
 function tell(it, key, d) {
-  loosen(it.path, d);
+  loosen(it.path, key, d);
   const fields = d ? [...Object.entries(d).flat(), "isOriginal", isOriginal(it, key, d)] : [];
   $prelude.engine("mirror", it.path, key, ...fields);
 }
@@ -56,7 +57,7 @@ function take(path, key, d) {
   if (!it) return false;
   const { o, first } = it;
   if (d && "setting" in d) return key.startsWith("set") ? o[key](d.setting) : Reflect.set(o, key, d.setting);
-  loosen(path, d);
+  loosen(path, key, d);
   // The engine's own modules are better off with its own version.
   if (isOriginal(it, key, d)) tell(it, key, d);
   else if (d?.isOriginal && $isObject(d.value)) d.value = first[key];

@@ -99,7 +99,12 @@ template<typename Unit> struct Tokens {
   }
   OUTLINE P shared_excerpt(P s, u64 from, u64 to) {
     u64 misses = std::exchange(unshared_texts, 0);
-    return V_P(shared_text((Unit*)DATA(s) + from, to - from, [&] { return unshared_texts = misses, str_excerpt(s, from, to); }));
+    return V_P(shared_text((Unit*)DATA(s) + from, to - from, [&] {
+      if (unshared_texts = misses; to - from <= 24) return str_slice(s, from, to);
+      // A view would keep its document alive with all the later ones that share it.
+      P copy = str_new(to - from, sizeof(Unit) - 1);
+      return copy_bytes(DATA(copy), DATA(s) + from * sizeof(Unit), (to - from) * sizeof(Unit)), copy;
+    }));
   }
   // From its quote on. Null if it is none.
   template<B is_key> ALWAYS_INLINE P string() {

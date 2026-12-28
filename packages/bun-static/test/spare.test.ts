@@ -53,6 +53,20 @@ test.concurrent.skipIf(!hasTier || isASAN)(
 );
 
 test.concurrent.skipIf(!hasTier || isASAN)(
+  "a string that JSON.parse shares keeps no other document alive",
+  async () => {
+    using directory = tempDir("bun-static-spare", {});
+    const [source, exe] = [join(import.meta.dir, "spare/documents.mjs"), `${directory}/main`];
+    await run({}, bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--without=parts");
+    const [least, expected] = await run({ BUN_STATIC_MEMORY_MB: "200" }, exe);
+    const [megabytes, row] = await run({ BUN_STATIC_MEMORY_MB: "200" }, exe, "twice");
+    expect(row).toBe(expected);
+    expect(+megabytes).toBeLessThan(1.15 * +least);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
   "instances of a class without methods take no more than literals",
   async () => {
     using directory = tempDir("bun-static-spare", {});

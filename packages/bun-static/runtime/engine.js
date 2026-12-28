@@ -1009,11 +1009,11 @@ function bridge(roots, units, open) {
   let lastCopy;
   /** For a function that only reads it, and shows it to no code. A wrapper for each object in it would take far longer. */
   function dataOf(o, how) {
-    if (!isWrapper(o) || hasRealms) return o;
+    if (!isWrapper(o) || (hasRealms && how !== Copy.TREE)) return o;
     if (binding.turns() !== lastTurn) epoch++;
     const whole = copyAtOnce(o, how);
     // The printer is about to ask for the members.
-    const data = !whole ? collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
+    const data = !whole ? !hasRealms && collectionOfData(o) : lastCopy === how ? whole[0] : void renewed(o, whole);
     return ((lastTurn = binding.turns()), data || o);
   }
   /**
@@ -1042,7 +1042,7 @@ function bridge(roots, units, open) {
     const C = kind === "Map" ? Map : kind === "Set" && Set;
     if (!C || Reflect.getPrototypeOf(o) !== C.prototype || Reflect.ownKeys(o).length) return;
     const list = request(Op.CONTENTS, o);
-    const items = list && copyAtOnce(list, Copy.TREE)?.[0];
+    const items = list && copyAtOnce(list, Copy.WIDE_TREE)?.[0];
     return (binding.release(list), items && new C(items));
   }
   const [copyIds, originals, functionMakers] = [new WeakMap(), new WeakMap(), new Map()];

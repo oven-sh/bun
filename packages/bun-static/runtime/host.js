@@ -1192,12 +1192,13 @@ const PRINTED_ELEMENTS = 102;
 /**
  * Sends the properties of a plain object or array at once. With a Copy other than SHALLOW, it sends all that they lead to, breadth first,
  * or else nothing. That has to be plain data, and not much more than its widest parts, since a printer may leave out what is deep.
+ * What asks for a TREE reads all of it, and no prototype.
  */
 const literalSender = (narrow, isShown) => (root, how) => {
   "use shared";
   "use reserve";
   const [items, sizes] = [[root], []];
-  const isTree = how === Copy.TREE || how === Copy.SMALL_TREE;
+  const isTree = how === Copy.TREE || how === Copy.SMALL_TREE || how === Copy.WIDE_TREE;
   const isWhole = how === Copy.PRINTED || isTree;
   const addresses = isTree ? new Set() : undefined;
   const room = how === Copy.SMALL_TREE ? COPIED_ELEMENTS : isWhole ? 2 ** 23 : 2 ** 28;
@@ -1208,12 +1209,12 @@ const literalSender = (narrow, isShown) => (root, how) => {
       continue;
     }
     const o = narrow(x);
-    if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o))) return false;
+    if (!o || !isPlainKind(kindOf(o)) || (isWhole && !isBareLiteral(o, how === Copy.TREE))) return false;
     const length = how === Copy.PRINTED && $is(o, "array") && !$isSparse(o) ? o.length : 0;
     const most = length > PRINTED_ELEMENTS ? PRINTED_ELEMENTS : isWhole ? 2 ** 28 : COPIED_ELEMENTS;
     if (!pushMembers(o, items, room - from, most, how < 0 ? -how & 0x7fffffff : 0)) return false;
     widest = $max(widest, $max(length, items.length - from));
-    if (items.length > 256 + (widest < 64 ? 4 : isTree ? 4096 : 32) * widest) return false;
+    if (how !== Copy.TREE && items.length > 256 + (widest < 64 ? 4 : isTree ? 4096 : 32) * widest) return false;
     if (addresses && addresses.size === addresses.add($c_address_of(o)).size) return false;
     $push(sizes, length > most ? -length : items.length - from);
   }
@@ -1233,9 +1234,10 @@ const literalSender = (narrow, isShown) => (root, how) => {
   return (awaitEngine(), true);
 };
 const isPlainKind = kind => kind === "Object" || kind === "Array";
-const isBareLiteral = o =>
+const isBareLiteral = (o, mayBeInstance) =>
   typeof o === "object" &&
-  $prototypeOf(o) === ($is(o, "list") ? Array.prototype : Object.prototype) &&
+  ($prototypeOf(o) === ($is(o, "list") ? Array.prototype : Object.prototype) ||
+    (__open && mayBeInstance && !$is(o, "list"))) &&
   (!__open || !$c_dyn_has_slots(o));
 /** Appends the elements, or the keys and values, with `false` in front of an unlisted key. */
 function pushMembers(o, items, room, most, first) {
@@ -1301,7 +1303,7 @@ function pushArgument(items, x, kind) {
   "use shared";
   if (!$is(x, "object") || kind === Argument.BODY) return ($push(items, undefined), $push(items, x), isInertPart(x));
   const o = kind === Argument.PRIMITIVE ? undefined : plainArgument(x);
-  if (!o || kindOf(o) !== (kind === Argument.PARTS ? "Array" : "Object") || !isBareLiteral(o)) return false;
+  if (!o || kindOf(o) !== (kind === Argument.PARTS ? "Array" : "Object") || !isBareLiteral(o, false)) return false;
   const members = [];
   if (!pushMembers(o, members, MAX_COPIED_MEMBERS, 2 ** 28, 0)) return false;
   if (kind === Argument.PARTS) {

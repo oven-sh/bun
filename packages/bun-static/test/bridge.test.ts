@@ -21,6 +21,8 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     ["plain", "closed"],
     ["plain", "open"],
     ["plain", "parts"],
+    ["trees", "open"],
+    ["trees", "parts"],
     ["originals", "open"],
     ["natives", "open"],
     ["natives", "parts"],
@@ -57,6 +59,16 @@ describe.concurrent.skipIf(!hasTier)("the bridge", () => {
     const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, "--check", ...flags);
     expect(build).toMatchObject({ stdout: expect.stringMatching(note), exitCode: 0 });
     expect(await run(exe)).toEqual(expected);
+  });
+
+  test("a serializer gets no wrapper for each object of a tree", async () => {
+    using directory = tempDir("bun-static-bridge", {});
+    const [entry, exe] = [join(import.meta.dir, "bridge/trees.js"), `${directory}/main`];
+    const build = await run(bunExe(), join(import.meta.dir, "../cli.ts"), entry, "-o", exe, ...MODES.open.flags);
+    expect(build).toMatchObject({ stdout: expect.stringMatching(MODES.open.note), exitCode: 0 });
+    const { stdout, stderr } = await run("env", "BUN_STATIC_STATS=requests", exe, "counted");
+    expect(stdout).toBe((await run(bunExe(), entry, "counted")).stdout);
+    expect(stderr.split("\n").length).toBeLessThan(500);
   });
 
   test("AOT applies an array with its present length", async () => {

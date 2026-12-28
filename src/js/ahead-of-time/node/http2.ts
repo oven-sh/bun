@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 1dee7e704af445c20388af209e9764b3defb6f8e62221b77627cb0eeb1238332.
+// Written against that file with the SHA-256 c1b7919f7a8639f73f30fb332a6d113078750e9039b923c990fd43e0863d5902.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -411,6 +411,13 @@ const kSendingHeaders = Symbol("sendingHeaders");
 const kSettingsAckGraceTimer = Symbol("settingsAckGraceTimer");
 // node: a socket can be bound to at most one Http2Session (ERR_HTTP2_SOCKET_BOUND).
 const kBoundSession = Symbol("boundSession");
+// On a socket of the static tier's own node:net. See FOR_TLS in network.build.ts.
+const kStaticNet = Symbol.for("::bunStaticNet::");
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
+// As in net.ts.
+function staticNetOf(stream: any) {
+  return isStaticTierRunning ? stream?.[kStaticNet] : undefined;
+}
 const kInspect = Symbol.for("nodejs.util.inspect.custom");
 let addAbortListener: typeof import("internal/abort_listener").default.addAbortListener | undefined; // lazy internal/abort_listener
 let priorityDeprecationWarned = false;
@@ -5333,6 +5340,7 @@ class ClientHttp2Session extends Http2Session {
   #closeCalled: boolean = false;
   /// connected indicates that the connection/socket is connected
   #connected: boolean = false;
+  #writeStatic: ((socket: unknown, buffer: Buffer) => boolean) | false | undefined = undefined;
 
   #socket_proxy: import("node:net").Socket | import("node:tls").TLSSocket | undefined;
   #parser: $Node.H2FrameParser | null;
@@ -5677,7 +5685,8 @@ class ClientHttp2Session extends Http2Session {
       if (transportClosed) return writeToClosedTransport(self, socket);
       if (socket && !socket.writableEnded && self.#connected) {
         // redirect writes to socket
-        return socket.write(buffer) === false ? 0 : 1;
+        const writeStatic = (self.#writeStatic ??= staticNetOf(socket)?.writeForHttp2 ?? false);
+        return (writeStatic ? writeStatic(socket, buffer) : socket.write(buffer)) === false ? 0 : 1;
       }
       return -1;
     },
@@ -5781,7 +5790,7 @@ class ClientHttp2Session extends Http2Session {
       destroySessionInternally(this);
       return;
     }
-    this.destroy(error);
+    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2?.(error) ?? error);
   }
   #onDrain() {
     const parser = this.#parser;

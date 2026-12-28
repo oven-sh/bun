@@ -411,7 +411,7 @@ function bridge(roots, units, open) {
         // The last operand of each is the other, or its id. See `url_of_query`.
         if (open && !o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
         times.set((o ??= new URL(a)), a);
-        return open ? followed(o, id, b) : withProperties(o, [...arguments].slice(4));
+        return open ? followed(o, id, b) : withProperties(followed(o, id, true), [...arguments].slice(4));
       case "query":
         if (open && c && id > 0) o ??= binding.queryOfCopy(c);
         if (o && typeof times.get(o) === "object") return o;
@@ -423,7 +423,7 @@ function bridge(roots, units, open) {
           if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
           for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
-        return (times.set((o ??= new URLSearchParams(a)), a), open ? followed(o, id, b) : o);
+        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b || !open));
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
@@ -513,7 +513,7 @@ function bridge(roots, units, open) {
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
     return binding.resume();
   }
-  /** The copy of a URL or a query only tells of its changes if the original does. */
+  /** The copy of a URL or a query only tells of its changes if the original does, or for the warning of a closed program. */
   function followed(o, id, tells) {
     return tells && id > 0 ? binding.followText(o, id) : o;
   }
@@ -524,6 +524,8 @@ function bridge(roots, units, open) {
   }
   /** If the program has changed the original too, that may have been later. */
   function update(o, kind) {
+    if (!open && (kind === "url" || kind === "query"))
+      return isQuiet() || warnOfUnseen("a change to the engine's copy of a URL");
     const [now, sent] = [stateOf(o, kind), times.get(o)];
     // The reply may renew the copy.
     if (request(Op.RENEW, o, kind, now, sent) && Object.is(times.get(o), sent)) times.set(o, now);
@@ -1318,7 +1320,7 @@ function bridge(roots, units, open) {
   const SPECIAL = new WeakSet([fetch, performance.now, Object.freeze, Function.prototype.call, ...methods.keys()]);
   /** Text crosses much faster than instances. */
   const jsonResponse = Response.json;
-  SPECIAL.add(jsonResponse);
+  SPECIAL.add(jsonResponse).add(getBuiltinModule);
   function respondWithJSON(value, options) {
     const text = request(Op.JSON, value);
     if (text) return new Response(text, jsonResponse(null, options));
@@ -1476,6 +1478,8 @@ function bridge(roots, units, open) {
         : key === root || STREAMS.includes(key);
     if (!isHolder && !HOLDERS.has(key)) return;
     followedBuiltins.add(o);
+    // The library's classes of streams cross as these. Nothing else would lead to followModule.
+    if (root === "node:stream" && staticModules !== undefined) getBuiltinModule(root);
     if (!ISOLATED_MODULES.includes(path) || exposedModules.has(o)) binding.followObject(o);
   }
   const followedBuiltins = new Set();
@@ -1834,7 +1838,7 @@ function bridge(roots, units, open) {
       const { value, get, set, configurable } = Reflect.getOwnPropertyDescriptor(module, key);
       if (isHolder) {
         // A getter loads what it gives.
-        if (!isOwnFunction(get)) followMember(value, key);
+        if (!isOwnFunction(get) && !followingGetters.has(get)) followMember(value, key);
         else if (Reflect.defineProperty(module, key, { get: following(get, key) })) binding.forgetChange(module, key);
       } else if (!isOwnFunction(value ?? set)) continue;
       else if (set && !configurable) {
@@ -2199,6 +2203,7 @@ function bridge(roots, units, open) {
     if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
     if (f === runScript && scriptTexts.has(self)) (expectChanges(scriptTexts.get(self)), scriptTexts.delete(self));
+    if (open && f === getBuiltinModule) return OPERATIONS.module(args[0]);
     if (MARKERS.has(f)) anchor(args[0]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);
@@ -2757,6 +2762,8 @@ function bridge(roots, units, open) {
       return d && { __proto__: null, ...d };
     }
     const isSameMember = (a, b) => (a && b ? Object.keys(a).every(name => Object.is(a[name], b[name])) : a === b);
+    /** Those that a global agent gives itself. A replaced "on" may have wrapped them, and does so in both tiers. */
+    const firstListeners = new Set();
     function addMirrored(path, o, keys) {
       const [first, last] = [new Map(), new Map()];
       for (const key of keys ?? Object.keys(o)) {
@@ -2767,6 +2774,7 @@ function bridge(roots, units, open) {
       }
       const it = { path, o, keys, first, last };
       mirrored.push(it);
+      if (path.endsWith("globalAgent")) for (const f of Object.values(o._events ?? {})) firstListeners.add(f);
       mirrors.set(o, key => (keys?.includes(key) ?? typeof key === "string") && (tellMirrored(it, key), true));
       if (overwritten) binding.followObject(o);
     }
@@ -2803,7 +2811,12 @@ function bridge(roots, units, open) {
         knowsSetting = before;
       }
     }
-    const withApply = (f, apply) => new Proxy(f, { __proto__: null, apply });
+    /** For each proxy of the next function, the function behind it. */
+    const proxied = new WeakMap();
+    function withApply(f, apply) {
+      const proxy = new Proxy(f, { __proto__: null, apply });
+      return (proxied.set(proxy, f), proxy);
+    }
     /** Takes a member that is a function or has a setter, and what to tell if not its argument. */
     function followSetting(path, o, key, read) {
       const d = ownMember(o, key);
@@ -2842,7 +2855,10 @@ function bridge(roots, units, open) {
           const chosen = methodFor(self);
           if (chosen !== method) return Reflect.apply(chosen, self, args);
           if (key === "removeSocket" && isWrapper(args[0])) guardPool(self, args[1]);
-          if (key === "connect" && mayLackMethods) warnOfHooks();
+          if (key === "connect") checkSocket(self, Array.isArray(args[0]) ? args[0][0] : args[0]);
+          if (key === "listen") checkOwnServer(self);
+          if (key === "addRequest") checkAgent(self, args[0]);
+          if (key === "onSocket") checkRequest(self, args[0]);
           return key === "addRequest" ? pickSocket(method, self, args) : Reflect.apply(method, self, args);
         });
         (first.set(key, value), takeChange(path, key, { __proto__: null, value }));
@@ -2953,6 +2969,7 @@ function bridge(roots, units, open) {
     /** Takes the name of a built-in module that code has got. */
     function noteModule(name) {
       if (!hasCopies || isFindingSymbols) return;
+      noteBases();
       if (unobserved.size && /^(node:)?(_?http|net)/.test(name)) observeRest();
       if (!followsChannels && /^(node:)?diagnostics_channel$/.test(name) && !isSubscribing)
         ((followsChannels = true), request(Op.MIRROR, "channels", ""));
@@ -2969,30 +2986,295 @@ function bridge(roots, units, open) {
       }
     }
 
-    // A hook that decides whether a connection may go on must not be left out, so a connection that would miss one is refused.
-
     let comparesClass = false;
     const noteText = text =>
       void (comparesClass ||= text.includes("TLSSocket") && RegExp(COMPARES_TLS_SOCKET).test(text));
-    /** Those that static code has replaced in its version of a prototype, and that the one here lacks. */
-    function lackedMethods(path) {
-      const it = mirroredAt(path);
-      const keys = it && request(Op.MIRROR, "replaced", path);
-      return keys ? keys.split(" ").filter(key => key in it.o && !additions.get(it.o)?.has(key)) : [];
+
+    // A hook is a function in the modules of the network, or in their classes, that is not Bun's. It may decide whether a connection goes on.
+    // If only one tier has it, the clients and servers of the other must not miss it in silence.
+    // The tier with the hook does not make them instead: they would be of other classes, and the checks of their own code would fail.
+    //
+    // There are too many ways to install one. So this compares what the tiers have, and does not go by how it got there.
+
+    /** The objects that may have or inherit a hook. It is for the first of its line, which is in MIRRORED, and for what inherits from that. */
+    const HOOKED = [
+      ["net.Socket.prototype", "net"],
+      ["tls.TLSSocket.prototype", "tls"],
+      ["http.ClientRequest.prototype", "http.IncomingMessage.prototype"],
+      ["_http_agent.Agent.prototype"],
+      ["_http_agent.globalAgent", "_http_agent.globalAgent._events"],
+      ["https.Agent.prototype"],
+      ["https.globalAgent", "https.globalAgent._events"],
+    ];
+    /** By the class of a server, those of its connections. An https.Server is a tls.Server too. */
+    const SERVERS = {
+      "net.Server": ["net.Socket"],
+      "tls.Server": ["tls.TLSSocket"],
+      "http.Server": ["net.Socket", "http.IncomingMessage", "http.OutgoingMessage", "http.ServerResponse"],
+      "https.Server": ["http.IncomingMessage", "http.OutgoingMessage", "http.ServerResponse"],
+    };
+    /** An object of MIRRORED, its listeners, or the prototype of a class, if its module has been loaded. */
+    function hookedAt(path) {
+      if (mirroredAt(path)) return mirroredAt(path).o;
+      if (path === "https.Server.prototype") return ofHttpsServers;
+      if (path === "tls.Server.prototype" && ofHttpsServers && !loadedModules.has("tls"))
+        return Reflect.getPrototypeOf(ofHttpsServers);
+      const [name, key, last] = path.split(".");
+      if (last === "_events") return mirroredAt(`${name}.${key}`)?.o._events;
+      const C = last && loadedModules.get(name) && firstAt(loadedModules.get(name), key);
+      if (isOwnFunction(C)) return C.prototype;
     }
-    /** The like for the other direction. */
-    function ownMethods({ o }) {
-      const isOriginal = f => isOwnFunction(f) && !/^(bound|deprecated)\b/.test(ownValue(f, "name"));
-      const isReplaced = ([key, former]) =>
-        (former !== Former.ABSENT || key in Reflect.getPrototypeOf(o)) &&
-        (key === Symbol.for("::buntls::") || isMethodOfBun(key)) &&
-        typeof ownValue(o, key) === "function" &&
-        !isOriginal(checked.get(o[key]) ?? o[key]) &&
-        !additions.get(o)?.has(key);
-      return [...(overwritten?.get(o) ?? [])].filter(isReplaced).map(([key]) => String(key));
+    /** Takes a field of a descriptor. Bun has deprecated accessors of its own. */
+    function isHook(field, f) {
+      if (typeof f !== "function" || followingGetters.has(f)) return false;
+      const behind = proxied.get(f) ?? unpatched.get(f)?.[0];
+      if (behind) return isHook(field, behind);
+      if (isWrapper(f)) return request(Op.MIRROR, "hook", field, "value", f);
+      return !isOwnFunction(f) || (field === "value" && WRAPS_FUNCTION.test(ownValue(f, "name")));
     }
     let methodsOfBun;
     const isMethodOfBun = key => (methodsOfBun ??= new Set(request(Op.MIRROR, "methods", "").split(" "))).has(key);
+    /** Whether a client may come to a member. It may store any field, but calls no new method with a name of its own. */
+    function mayBeCalled(o, path, key, field) {
+      if (key in Object.prototype || key === INSPECT_KEY || key === Symbol.dispose) return false;
+      if (!field || key === "_construct" || path.endsWith("._events") || (isMethodOfBun(key) && key in o)) return true;
+      return path.includes(".") && (field === "set" || typeof key === "symbol");
+    }
+    const INSPECT_KEY = Symbol.for("nodejs.util.inspect.custom");
+    /** Each tier has its own private symbols. So what overrides a method in one may only be a new member in the other. */
+    const isSameHook = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && (b[3] || !a[3]);
+    /** By object, for each: the key, the field of the descriptor, the function, and whether it overrides a symbol. */
+    const ownHooks = new Map();
+    function findOwnHooks(o, parent) {
+      const [hooks, shared] = [[], mirrored.find(it => it.o === o)?.keys];
+      for (const key of Reflect.ownKeys(o))
+        for (const [field, value] of Object.entries(ownMember(o, key)))
+          // The listeners of an emitter have no prototype.
+          for (const f of !parent && Array.isArray(value) ? value : [value])
+            if (!shared?.includes(key) && !firstListeners.has(f) && isHook(field, f))
+              hooks.push([key, field, f, typeof key === "symbol" && !!parent && key in parent]);
+      return (binding.rememberObject(o), hooks);
+    }
+    /** As in system/mirrors.js. */
+    function hooksOf(o) {
+      if (!o || o === Object.prototype) return [];
+      if (isWrapper(o) || isProxy(o)) return [["[[Prototype]]", "", o]];
+      const parent = Reflect.getPrototypeOf(o);
+      const { hooks } = ownHooks.getOrInsertComputed(o, () => ({ hooks: findOwnHooks(o, parent), parent }));
+      return [...hooks, ...hooksOf(parent)];
+    }
+    /** An agent changes with each of its sockets. */
+    function hasSameHooks(o) {
+      const { hooks, parent } = ownHooks.get(o);
+      ownHooks.delete(o);
+      if (parent !== Reflect.getPrototypeOf(o)) return false;
+      const present = (hooksOf(o), ownHooks.get(o).hooks);
+      return present.length === hooks.length && present.every((hook, n) => isSameHook(hook, hooks[n]));
+    }
+    /** By path, until static code changes one. */
+    const staticHooks = new Map();
+    function staticHooksAt(path) {
+      if (staticHooks.has(path)) return staticHooks.get(path);
+      const given = request(Op.MIRROR, "hooks", path);
+      const hooks = given && Array.from(given, hook => [...hook]);
+      return (staticHooks.set(path, hooks), hooks);
+    }
+    /** Any request has static code take those changes here that it does share. */
+    const tellChanges = () => request(Op.MIRROR, "compares", "");
+    const memberOf = (o, key) => o && (ownMember(o, key) ?? memberOf(Reflect.getPrototypeOf(o), key));
+    function compareHooks(path, base = path) {
+      const o = hookedAt(path);
+      const given = o && hookedAt(base) && staticHooksAt(path);
+      if (!given) return [];
+      const ours = hooksOf(o);
+      // The library has some of the members here. Any other function of Bun's may call one of the program's, as a mock does.
+      const counts = ([key, field, f]) =>
+        field
+          ? isHook(field, f) || (!isWrapper(f) && memberOf(o, key)?.[field] !== f)
+          : !mirrored.some(it => it.o === f);
+      const theirs = given.filter(counts);
+      // What replaces a class only has the original of its own tier, even if both modules export it.
+      const isShared = (hook, others, isOfProgram) =>
+        (path.includes(".") || !/(Socket|Server)$/.test(String(hook[0])) || isWrapper(hook[2]) !== isOfProgram) &&
+        others.some(other => isSameHook(hook, other));
+      const isStored = (key, f) => ownValue(o, key) === f && overwritten?.get(o)?.has(key);
+      const only = (hooks, others, isOfProgram) =>
+        hooks
+          .filter(hook => !isShared(hook, others, isOfProgram) && mayBeCalled(o, path, ...hook))
+          .map(([key, , f, , isOwn = isStored(key, f)]) => ({ path, key, f, base, isOfProgram, isOwn }));
+      return [...only(ours, theirs, false), ...only(theirs, ours, true)];
+    }
+    /** The last result of unsharedHooks, until either tier changes or loads such an object. */
+    let comparison;
+    /** The like for missedByServer, by its arguments. */
+    const serverComparisons = new Map();
+    function forgetChangedHooks() {
+      for (let o; (o = binding.takeChangedObject());) {
+        const last = comparison;
+        comparison = undefined;
+        hasSameHooks(o) ? (comparison = last) : serverComparisons.clear();
+      }
+    }
+    /** Those for clients that one tier lacks. */
+    function unsharedHooks() {
+      forgetChangedHooks();
+      if (!comparison || comparison.changes !== staticChanges) {
+        tellChanges();
+        const all = HOOKED.flatMap(paths => paths.flatMap(path => compareHooks(path, paths[0])));
+        const hooks = all.filter(hook => hook.key !== "Server" && (isRefused(hook) || !reported.has(idOfHook(hook))));
+        const ifInProgram = hooks.length ? Hooks.ALL_IN_PROGRAM : Hooks.ALL_IN_BOTH;
+        const finding = hooks.every(hook => hook.isOfProgram) ? ifInProgram : Hooks.UNKNOWN;
+        comparison = { hooks, finding, changes: staticChanges };
+      }
+      return (binding.rememberFinding(comparison.finding), comparison.hooks);
+    }
+    let staticChanges = 0;
+    function misses(o, { base, isOfProgram }) {
+      const holder = hookedAt(base);
+      if (o === holder || inherits(o, holder)) return isOfProgram;
+      return !isOfProgram && request(Op.MIRROR, base, "", "instance", o);
+    }
+    /** Takes sockets, requests and agents. Returns why they must not be used, if there is a reason. */
+    function refusalOfParts(...parts) {
+      for (const hook of unsharedHooks()) {
+        if (!parts.some(o => o && misses(o, hook))) continue;
+        if (isRefused(hook))
+          return refusalOfTier(!hook.isOfProgram, `has replaced "${String(hook.key)}" of TLSSocket.prototype`);
+        warnOfHook(hook);
+      }
+    }
+    const isRefused = ({ path, key, isOwn }) =>
+      path === "tls.TLSSocket.prototype" && isOwn && (key === Symbol.for("::buntls::") || isMethodOfBun(key));
+    /** No later client needs to be checked for these. */
+    const reported = new Set();
+    const idOfHook = ({ path, key, isOfProgram }) => `${path} ${String(key)} ${isOfProgram}`;
+    function warnOfHook(hook) {
+      if (reported.has(idOfHook(hook))) return;
+      const { path, key, f, isOfProgram } = hook;
+      // Several classes may inherit it.
+      for (const other of [hook, ...(comparison?.hooks ?? [])])
+        if (other.key === key && other.f === f) reported.add(idOfHook(other));
+      comparison = undefined;
+      if (isOfProgram) warnOfMissed(key, "node:" + path);
+      else if (!isQuiet()) warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}`);
+    }
+    function refusalOfTier(isOfProgram, reason) {
+      const names = ["statically compiled code", "code that is not statically compiled"];
+      const [client, other] = isOfProgram ? names : names.reverse();
+      return `A TLS connection of ${client} is not supported, because ${other} ${reason}`;
+    }
+    function refuseWith(refusal) {
+      if (refusal) throw new Error(refusal);
+    }
+    // Static code calls these for its own objects too.
+    function checkSocket(socket, options) {
+      if (options?.fd != null) checkSentSocket();
+      else if (unsharedHooks().length) refuseWith(refusalOfParts(socket));
+    }
+    /** It may be for any server, and that need not listen. */
+    function checkSentSocket() {
+      const names = ["net.Server", "tls.Server", "http.Server"].filter(
+        name => !ownServers.has(name) && hookedAt(name + ".prototype"),
+      );
+      for (const name of names) ownServers.add(name);
+      if (names.length) (checkServer(false, ...names), checkBases());
+    }
+    function checkAgent(agent, clientRequest) {
+      if (unsharedHooks().length) refuseWith(refusalOfParts(agent, clientRequest));
+    }
+    /** The socket may be older than the hook. */
+    function checkRequest(clientRequest, socket) {
+      for (const hook of unsharedHooks())
+        if (socket && (misses(clientRequest, hook) || misses(socket, hook))) warnOfHook(hook);
+    }
+    /** Takes the keys of SERVERS that it is an instance of. */
+    function missedByServer(isOfProgram, ...names) {
+      forgetChangedHooks();
+      const id = isOfProgram + names.join();
+      if (serverComparisons.has(id)) return serverComparisons.get(id);
+      tellChanges();
+      const classes = new Set(names.flatMap(name => [name, ...SERVERS[name]]));
+      const modules = ["net", "tls"].filter(name => names.includes(name + ".Server"));
+      const hooks = [...modules, ...classes.values().map(name => name + ".prototype")].flatMap(path =>
+        compareHooks(path),
+      );
+      const missed = hooks.filter(hook => hook.isOfProgram !== isOfProgram);
+      return (serverComparisons.set(id, missed), missed);
+    }
+    function checkServer(isOfProgram, ...names) {
+      const missed = missedByServer(isOfProgram, ...names);
+      // Several of them may inherit the same one.
+      for (const [hook] of Map.groupBy(missed, hook => hook.key).values()) warnOfHook(hook);
+    }
+    /** Those keys for all that have listened here. */
+    const ownServers = new Set();
+    function checkOwnServer(server) {
+      for (const name of Object.keys(SERVERS)) {
+        const prototype = hookedAt(name + ".prototype");
+        if (prototype && inherits(server, prototype)) ownServers.add(name);
+      }
+      checkServer(false, ...ownServers);
+      checkBases();
+    }
+    /** A module keeps the classes that it finds, and may have been loaded sooner than in Bun. */
+    const BASES = { __proto__: null, tls: ["net.Socket", "net.Server"], http2: ["net.Server", "tls.Server"] };
+    const classAt = path => ownValue(loadedModules.get(path.split(".")[0]) ?? {}, path.split(".")[1]);
+    /** Those classes, by the name of each module that has been loaded. */
+    const foundBases = new Map();
+    function noteBases() {
+      for (const name in BASES)
+        if (!foundBases.has(name) && (loadedModules.has(name) || loadedRoots.has("node:" + name)))
+          foundBases.set(
+            name,
+            BASES[name].map(path => [path, classAt(path)]),
+          );
+    }
+    function checkBases() {
+      for (const [name, bases] of foundBases)
+        for (const [path, found] of bases)
+          if (classAt(path) !== found && isHook("value", classAt(path)) && !isQuiet())
+            warnOnce(`node:${name} was loaded before ${path} was replaced, and goes on using the original`);
+    }
+    /** The proxy for each "listen". Two classes have the same. */
+    const checkingListens = new Map();
+    function checkServers(prototype) {
+      const check = (listen, self, args) => (checkOwnServer(self), Reflect.apply(listen, self, args));
+      const listen = prototype && ownValue(prototype, "listen");
+      if (isOwnFunction(listen))
+        putMember(prototype, "listen", {
+          value: checkingListens.getOrInsertComputed(listen, f => withApply(f, check)),
+        });
+    }
+    /** Their prototype, once code has come to it. */
+    let ofHttpsServers;
+    /** The class extends what tls.Server is when it is first used, so this must not read it sooner. */
+    function checkServersOfHttps(module) {
+      function follow(key, field, prototypeOf) {
+        const f = ownMember(module, key)?.[field];
+        function apply(f, self, args) {
+          const result = Reflect.apply(f, self, args);
+          if (!ofHttpsServers) (serverComparisons.clear(), checkServers((ofHttpsServers = prototypeOf(result))));
+          return result;
+        }
+        if (!f || isHook(field, f)) return;
+        const proxy = withApply(f, apply);
+        if (field === "get") followingGetters.add(proxy);
+        putMember(module, key, { [field]: proxy });
+      }
+      if (isOwnFunction(ownValue(module, "Server"))) checkServers((ofHttpsServers = module.Server.prototype));
+      follow("Server", "get", C => C.prototype);
+      follow("createServer", "value", Reflect.getPrototypeOf);
+    }
+    /** Static code is about to change one, or has loaded a module. */
+    function forgetHooks(hasLoaded) {
+      (staticChanges++, staticHooks.clear(), serverComparisons.clear());
+      if (hasLoaded) comparison = undefined;
+      // If there are none here, it has them all whatever it does.
+      const isPlain = ({ hooks, parent }) => !hooks.length && !isWrapper(parent) && !isProxy(parent);
+      const hasNone = comparison?.finding && ownHooks.values().every(isPlain);
+      binding.rememberFinding(hasNone ? Hooks.ALL_IN_PROGRAM : Hooks.UNKNOWN);
+      if (ownServers.size) enqueue(() => checkServer(false, ...ownServers));
+    }
     /** Whether code may be handed a socket that it has not asked for. */
     function hasHooks() {
       const isHooked = ({ o, keys, first }) =>
@@ -3002,47 +3284,46 @@ function bridge(roots, units, open) {
       const channels = ["net.client.socket", ...stages("http.client.request"), ...stages("http2.client.stream")];
       return mirrored.some(isHooked) || (nameOfChannels !== undefined && channels.some(hasSubscribers));
     }
-    /** Returns why a client of TLS must not connect, if there is a reason. */
-    function refusalOfClient(isOfProgram) {
-      const it = mirroredAt("tls.TLSSocket.prototype");
-      const [key] = !it ? [] : isOfProgram ? ownMethods(it) : lackedMethods(it.path);
-      const names = ["statically compiled code", "code that is not statically compiled"];
-      const [client, other] = isOfProgram ? names : names.reverse();
-      const start = `A TLS connection of ${client} is not supported, because ${other}`;
-      if (key) return `${start} has replaced "${key}" of TLSSocket.prototype`;
-      if ((isOfProgram ? comparesClass : request(Op.MIRROR, "compares", "")) && hasHooks())
-        return `${start} tells a TLSSocket by its constructor or prototype. Use "instanceof"`;
-    }
-    /** Whether static code has changed a member of those prototypes that is not kept the same. */
-    let mayLackMethods = false;
-    /** What replaces the other methods of plain sockets and of requests mostly counts or logs, so a client goes on without it. */
-    function warnOfHooks() {
-      for (const path of ["net.Socket.prototype", "http.ClientRequest.prototype"])
-        for (const key of lackedMethods(path)) warnOfMissed(key, "node:" + path);
-    }
-    /** For each proxy of the next function, the method behind it. */
-    const checked = new WeakMap();
-    function checkClients({ prototype }) {
-      const seen = new WeakSet();
+    /** Returns why a client of TLS must not connect even if it has all hooks, if there is a reason. */
+    const refusalOfClient = isOfProgram =>
+      (isOfProgram ? comparesClass : request(Op.MIRROR, "compares", "")) &&
+      hasHooks() &&
+      refusalOfTier(isOfProgram, 'tells a TLSSocket by its constructor or prototype. Use "instanceof"');
+    function checkClients(TLSSocket) {
+      const [{ prototype }, seen] = [TLSSocket, new WeakSet()];
       function check(method, self, args) {
         if (inherits(self, prototype) && !self.isServer && !seen.has(self)) {
-          const refusal = refusalOfClient(false);
-          if (refusal) throw new Error(refusal);
+          refuseWith(refusalOfParts(self) || refusalOfClient(false));
+          // node:tls keeps the class that it finds, and may have been loaded sooner than in Bun.
+          const Socket = ownValue(loadedModules.get("net") ?? {}, "Socket");
+          if (Socket !== Reflect.getPrototypeOf(TLSSocket) && isHook("value", Socket) && !isQuiet())
+            warnOnce("node:tls was loaded before net.Socket was replaced, and goes on using the original");
           seen.add(self);
         }
         return Reflect.apply(method, self, args);
       }
       // "connect" of the module calls the first ahead of any hook. Every handshake needs the second.
-      for (const key of ["_releaseControl", Symbol.for("::buntls::")]) {
-        const method = ownValue(prototype, key);
-        const value = withApply(method, check);
-        (checked.set(value, method), putMember(prototype, key, { value }));
-      }
+      for (const key of ["_releaseControl", Symbol.for("::buntls::")])
+        putMember(prototype, key, { value: withApply(ownValue(prototype, key), check) });
+    }
+    /** By path, the global agents of static code that have a proxy for one that has yet to be loaded here. */
+    const waitingAgents = new Map();
+    /** A global agent reads its proxy from the environment when it is made. The variable may be gone when the other tier makes its own. */
+    function shareProxy(path, isNew, hasReadEnvironment, getAgent) {
+      const own = mirroredAt(path)?.o;
+      if (own && isNew) return void (own.options?.proxyEnv && copyProxy(own, getAgent()));
+      if (hasReadEnvironment) own ? copyProxy(getAgent(), own) : waitingAgents.set(path, getAgent());
+    }
+    function copyProxy(from, to) {
+      const key = networkSymbol("kProxyConfig");
+      if (from[key]) to[key] = from[key];
     }
     function joinCopies(module, name) {
       const classes = { net: "Socket", tls: "TLSSocket", http: "ClientRequest", https: "Agent", _http_agent: "Agent" };
       const C = Object.hasOwn(classes, name) && firstAt(module, classes[name]);
+      ((comparison = undefined), serverComparisons.clear(), binding.rememberFinding(Hooks.UNKNOWN));
       if (isOwnFunction(C)) acceptInstances(C, name);
+      noteBases();
       if (name === "tls") {
         if (isOwnFunction(C)) checkClients(C);
         followSetting(name, module, "setDefaultCACertificates", module.getCACertificates);
@@ -3052,14 +3333,17 @@ function bridge(roots, units, open) {
       if (name === "net")
         for (const end of ["", "AttemptTimeout"]) followSetting(name, module, "setDefaultAutoSelectFamily" + end);
       if (name === "http") {
+        checkServers(hookedAt("http.Server.prototype"));
         const apply = (f, self, args) => (loadHolder("https"), Reflect.apply(f, self, args));
         Reflect.set(module, "setGlobalProxyFromEnv", withApply(module.setGlobalProxyFromEnv, apply));
         binding.forgetChange(module, "setGlobalProxyFromEnv");
         followSetting(name, module, "maxHeaderSize");
       }
+      if (name === "https") checkServersOfHttps(module);
       if (name.startsWith("dns")) followSetting(name, module, "setDefaultResultOrder");
       for (const it of mirrored.filter(({ path }) => path.split(".")[0] === name)) {
         if (it.path.endsWith(".prototype")) acceptStaticObjects(it);
+        if (waitingAgents.has(it.path)) copyProxy(waitingAgents.get(it.path), it.o);
         waitingChanges.get(it.path)?.forEach((d, key) => takeChange(it.path, key, d));
         waitingChanges.delete(it.path);
       }
@@ -3157,11 +3441,18 @@ function bridge(roots, units, open) {
       },
       callMember: (module, path, ...args) => quietly(() => memberAt(module, path)(...args)),
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),
+      shareProxy,
       askForChanges,
       refusalOfClient,
+      hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),
+      forgetHooks,
+      checkSocket,
+      checkAgent,
+      checkRequest,
+      checkServer,
       warnOfLostHook: (path, key) => warnOfMissed(key, "node:" + path),
       /** Another module may load that one, which nothing would tell of. */
-      expectRefusals: () => void ((mayLackMethods = true), loadedModules.size && loadHolder("tls")),
+      expectRefusals: () => void (loadedModules.size && loadHolder("tls")),
       /** The engine makes sockets and servers for the handles that another process sends or asks for. */
       expectHandles: (isStarting, name) => observe(name, undefined, isStarting),
       mirror(path, key, ...fields) {
@@ -3169,6 +3460,7 @@ function bridge(roots, units, open) {
         for (let n = 0; n < fields.length; n += 2) d[fields[n]] = fields[n + 1];
         takeChange(path, key, fields.length ? d : undefined);
       },
+      agentClasses: () => [loadedModules.get("http")?.Agent, loadedModules.get("https")?.Agent],
       methodFor(path, key, self) {
         const it = mirroredAt(path);
         return it && inherits(self, it.o) ? it.first.get(key) : undefined;
@@ -3676,6 +3968,12 @@ function bridge(roots, units, open) {
   OPERATIONS.failTopLevel = error => (topLevel ??= newResolvers()).reject(error);
   const promiseOfEntry = isWaiting => (isWaiting ? (topLevel ??= newResolvers()) : topLevel)?.promise;
   OPERATIONS.isInPreload = () => isInPreload;
+  /** A preload may have changed them before "process.env" was the program's, or have kept that object. */
+  OPERATIONS.copyVariables = copy => {
+    for (const name of new Set([...Object.keys(copy), ...Object.getOwnPropertyNames(env)]))
+      if (!Object.hasOwn(env, name)) delete copy[name];
+      else if (env[name] !== copy[name]) env[name] === undefined ? delete copy[name] : (copy[name] = env[name]);
+  };
   const isWaiting = binding.run();
   if (!isInPreload) return promiseOfEntry(isWaiting);
   /** A hook such as require-in-the-middle only changes a module once that is loaded, which static code does without the engine. */

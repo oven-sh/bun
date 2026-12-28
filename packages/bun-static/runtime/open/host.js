@@ -413,7 +413,7 @@ function renewIfUnchanged(o, kind, values) {
   "use shared";
   if (kind === null) return takeSteps(o, values);
   // Such a copy has all that the program has done to the original.
-  const isFollowed = __mentions.otherCode && (kind === "url" || kind === "query") && o.$$isCopied !== TextCopy.NONE;
+  const isFollowed = (kind === "url" || kind === "query") && o.$$isCopied !== TextCopy.NONE;
   if (!isFollowed && values.length > 3 && !sameValueZero(stateOfOriginal(o, kind), values[3])) return false;
   const outer = renewedText;
   try {
@@ -703,7 +703,7 @@ function replyAboutKey(request, count) {
   let hasContext = false;
   try {
     (takeContext(), (hasContext = true));
-    if (__mentions.otherCode && sharesURLs && $c_host_has_changed_texts()) catchUpFor(o, name);
+    if (sharesURLs && $c_host_has_changed_texts()) catchUpFor(o, name);
     result = sendable(serveKey(request, count, o, name, value, last));
     (giveContext(), $c_host_text(replyName));
     replyName = "return";

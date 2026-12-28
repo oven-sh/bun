@@ -45,12 +45,12 @@ let sharesURLs = false;
 const TextCopy = { NONE: true, CURRENT: 1, BEHIND: 2 };
 function afterChangeOfQuery(query, change, name, text) {
   "use inline";
-  if (__open && __mentions.otherCode && sharesURLs && (query.$$isCopied === TextCopy.CURRENT || query.$$idOfURL))
+  if (__open && sharesURLs && (query.$$isCopied === TextCopy.CURRENT || query.$$idOfURL))
     noteChangedQuery(query, change, name, text);
 }
 function sendAsText(o, kind, text) {
   "use reserve";
-  if (!__open || !__mentions.otherCode) return sendCopy(kind, text);
+  if (!__open) return sendCopy(kind, text);
   sharesURLs = true;
   if (o.$$isCopied === TextCopy.NONE) o.$$isCopied = TextCopy.CURRENT;
   if (kind === "url" && o.$$query) return sendWithQuery(o, text);
@@ -65,15 +65,10 @@ function hrefOf(url) {
   return (url.$$href = $c_url_part(href, SEARCH, 1, textOfQuery(query)));
 }
 function changeURL(url, href) {
-  const isOtherQuery =
-    __open &&
-    __mentions.otherCode &&
-    sharesURLs &&
-    url.$$query?.$$isCopied === TextCopy.CURRENT &&
-    changesQuery(url, href);
+  const isOtherQuery = __open && sharesURLs && url.$$query?.$$isCopied === TextCopy.CURRENT && changesQuery(url, href);
   if (url.$$query) replaceQuery(url.$$query, $c_url_part(href, SEARCH, 0, ""));
   url.$$href = href;
-  if (!__open || !__mentions.otherCode || !sharesURLs) return;
+  if (!__open || !sharesURLs) return;
   if (url.$$isCopied === TextCopy.CURRENT) noteChangedText(url);
   if (isOtherQuery) noteChangedText(url.$$query);
 }
@@ -118,7 +113,7 @@ URL_PARTS.forEach((name, part) =>
 function addQuery(url) {
   "use inline";
   const query = (url.$$query = new URLSearchParams($c_url_part(hrefOf(url), SEARCH, 0, "")));
-  if (__open && __mentions.otherCode && sharesURLs && url.$$isCopied !== TextCopy.NONE) linkQuery(url);
+  if (__open && sharesURLs && url.$$isCopied !== TextCopy.NONE) linkQuery(url);
   return query;
 }
 addMembers("URL.prototype", {

@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http2 from "node:http2";
+import net from "node:net";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 
@@ -122,4 +123,87 @@ describe.skipIf(!hasTier || isASAN)("brim, the wrappers of bodies", () => {
     },
     120_000,
   );
+});
+
+describe.skipIf(!hasTier || isASAN)("the headers of requests that wait in Bun.serve", () => {
+  let directory: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    directory = tempDir("bun-static-headers", { digits: "0123456789" });
+    const here = (path: string) => join(import.meta.dir, path);
+    const cmd = [bunExe(), here("../cli.ts"), here("scarcity/listed.mjs"), "-o", "server", "--without", "inference"];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  type Fields = [string, string][];
+  async function start() {
+    const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: "100" };
+    const proc = Bun.spawn(["./server"], { cwd: String(directory), env });
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    async function ask(path: string, fields: Fields = []) {
+      const socket = net.connect(port, "127.0.0.1");
+      const lines = fields.map(field => field.join(": ") + "\r\n").join("");
+      socket.write("GET " + path + " HTTP/1.0\r\n" + lines + "\r\n", "latin1");
+      return JSON.parse(String(Buffer.concat(await socket.toArray())).split("\r\n\r\n")[1]);
+    }
+    /** Returns the size of the heap while all wait, and their answers. */
+    async function hold(requests: [string, Fields][]) {
+      const answers = [];
+      for (const request of requests)
+        if (answers.push(ask(...request)) % 100 === 0) while ((await ask("/count")) < answers.length);
+      return { size: await ask("/size"), answers: await Promise.all(answers) };
+    }
+    return { ask, hold, [Symbol.dispose]: () => proc.kill(9) };
+  }
+  const many = (n: number): Fields =>
+    Array.from({ length: 190 }, (_, k) => [(k % 2 ? "x-" : "X-") + n + "-" + k, ["", "a", "\xe9\t\xff"][k] ?? "v" + k]);
+
+  test("are small with rare names, and keep their changes", async () => {
+    using server = await start();
+    const repeated = ["a", "twice", "set-cookie", "Twice", "Set-Cookie"].map((name, n) => [name, "v" + n]) as Fields;
+    const pathOf = (n: number) => ["/set", "/twice", "/set-cookie", "/step"][n % 100] ?? "/read";
+    const all = Array.from({ length: 1600 }, (_, n): [string, Fields] => [pathOf(n), [...repeated, ...many(n)]]);
+    const { size, answers } = await server.hold(all);
+    for (const [n, [path, fields]] of all.entries()) {
+      const headers = new Headers(fields);
+      path === "/set" ? headers.set("twice", "c") : headers.delete(path.slice(1));
+      expect(answers[n]).toEqual([headers.get("twice"), ...headers]);
+    }
+    expect(size).toBeLessThan(55);
+  }, 120_000);
+
+  test.each(["/copy", "/rebuild"])(
+    "are small after %s",
+    async path => {
+      using server = await start();
+      const repeated = ["a", "twice", "set-cookie", "Twice", "Set-Cookie"].map((name, n) => [name, "v" + n]) as Fields;
+      const all = Array.from({ length: 1600 }, (_, n): [string, Fields] => [path, [...repeated, ...many(n)]]);
+      const { size, answers } = await server.hold(all);
+      for (const [n, [, fields]] of all.entries()) {
+        const headers = new Headers(fields);
+        (headers.delete("a"), headers.append("twice", ""), headers.set("new", "n"));
+        expect(answers[n]).toEqual(["v1, v3, ", null, "v0", null, ...headers]);
+      }
+      expect(size).toBeLessThan(55);
+    },
+    120_000,
+  );
+
+  test("do not keep a repeated name each time", async () => {
+    using server = await start();
+    function repeated(n: number) {
+      const fields: Fields = Array.from({ length: 150 }, (_, k) => [
+        n + (k % 2 ? "X" : "x").repeat(90),
+        k % 3 ? "" : "v",
+      ]);
+      for (const name of ["cookie", "set-cookie", "range"])
+        fields.push([name, "bytes=1-2"], [name, "bytes=3-4"], [name, "bytes=5-6"]);
+      return fields;
+    }
+    const all = Array.from({ length: 4000 }, (_, n): [string, Fields] => [n % 100 ? "/read" : "/file", repeated(n)]);
+    const { size, answers } = await server.hold(all);
+    expect(answers).toEqual(all.map(([path, fields]) => (path === "/file" ? 12 : [null, ...new Headers(fields)])));
+    expect(size).toBeLessThan(40);
+  }, 120_000);
 });

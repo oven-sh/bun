@@ -665,7 +665,7 @@ static Items responseParserStep(uint64_t id, uint32_t operation, Bytes input, ui
 
 extern "C" void* Bun__StaticHTTP__newForServer(uint32_t defaultHeaderSize);
 extern "C" void Bun__StaticHTTP__freeForServer(void*);
-extern "C" void Bun__StaticHTTP__readForServer(void*, const uint8_t*, size_t, size_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, Items*, decltype(addFact));
+extern "C" void Bun__StaticHTTP__readForServer(void*, const uint8_t*, size_t, size_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, uint32_t maxSeparateFields, Items*, decltype(addFact));
 struct RequestParser {
     us_unique_ptr<void, Bun__StaticHTTP__freeForServer> state;
 };
@@ -674,13 +674,13 @@ static uint64_t requestParser(uint32_t defaultHeaderSize)
     return Handles<RequestParser>::add(std::unique_ptr<RequestParser>(new RequestParser { decltype(RequestParser::state)(Bun__StaticHTTP__newForServer(defaultHeaderSize)) }));
 }
 static void requestParserFree(uint64_t id) { Handles<RequestParser>::remove(id); }
-static Value requestParserRead(uint64_t id, Bytes input, uint32_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency)
+static Value requestParserRead(uint64_t id, Bytes input, uint32_t start, uint32_t maxHeaderSize, uint32_t maxFields, uint32_t leniency, uint32_t maxSeparateFields)
 {
     auto* parser = Handles<RequestParser>::get(id);
     if (!parser || start >= input.size())
         return {};
     Items out;
-    Bun__StaticHTTP__readForServer(parser->state.get(), input.data(), input.size(), start, maxHeaderSize, maxFields, leniency, &out, addFact);
+    Bun__StaticHTTP__readForServer(parser->state.get(), input.data(), input.size(), start, maxHeaderSize, maxFields, leniency, maxSeparateFields, &out, addFact);
     return out;
 }
 

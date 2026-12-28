@@ -124,6 +124,7 @@ const OF_RUNTIME: Record<string, string> = {
   pendingPromise: "pending_promise",
   tryFulfill: "try_fulfill",
   tryReact: "try_react",
+  fieldsOfLines: "fields_of_lines",
   objectOfFields: "object_of_fields",
   readDocument: "read_document",
   fileStatus: "file_status",

@@ -268,3 +268,46 @@ describe.concurrent.skipIf(!hasTier)("found in the system library", () => {
     });
   });
 });
+
+test.skipIf(!hasTier)(
+  "a client of the engine's node:http2 gets no EPIPE for its own writes to the program's socket",
+  async () => {
+    using directory = tempDir("bun-static-lost", {
+      "main.js": `
+        import { once } from "node:events";
+        import http2 from "node:http2";
+        import net from "node:net";
+        const server = net.createServer().listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const socket = net.connect(server.address().port, "127.0.0.1");
+        const session = http2.connect("http://a", { createConnection: () => socket });
+        const stream = session.request({ ":method": "POST" });
+        const given = Object.assign(new Error("of another stream"), { code: "EPIPE", syscall: "write" });
+        const codes = {};
+        for (const [name, o] of Object.entries({ session, stream }))
+          o.on("error", error => (codes[name] = error === given ? "given" : error.code));
+        process.on("exit", () => console.log(JSON.stringify(codes)));
+        const [peer] = await once(server, "connection");
+        stream.write("last");
+        // With unread input, closing would be a reset.
+        await new Promise(resolve => peer.on("data", bytes => bytes.includes("last") && resolve()));
+        await new Promise(resolve => stream.write("", resolve));
+        (peer.destroy(), server.close());
+        // The first write is answered by a reset, which the next one finds.
+        const writer = { stream, socket }[process.argv[2]];
+        if (writer) (writer.write(Buffer.alloc(30000)), writer.write(Buffer.alloc(30000)));
+        else socket.destroy(given);
+      `,
+    });
+    const options = { cwd: String(directory), env: bunEnv, stderr: "pipe" } as const;
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    await using build = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags], options);
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
+    for (const [cause, code] of Object.entries({ stream: "ECONNRESET", socket: "EPIPE", destroy: "given" })) {
+      await using proc = Bun.spawn(["./main", cause], options);
+      expect(await proc.stdout.json()).toEqual({ session: code, stream: code });
+      expect(await proc.exited).toBe(0);
+    }
+  },
+  600_000,
+);

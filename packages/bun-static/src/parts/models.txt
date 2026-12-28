@@ -263,7 +263,7 @@ runtime:
   uninitialized()
   native(=, array)                 text b[]; varies; r = unknown
   context()                        varies; r = unknown
-  set_context object_of_fields(_)  keep a; r = unknown
+  set_context fields_of_lines object_of_fields(_)  keep a; r = unknown
   copy_of_bytes(=, =, =)           r = unknown
   copy_as_buffer(=, =, =)          r = unknown
   take_input(_)                    varies; r = unknown

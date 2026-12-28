@@ -2,7 +2,7 @@
 // Until an upgrade, it stands between the channel and the handle of node:net.
 
 const { copyLast } = require("./channels");
-const { NodeHTTPResponse, guarded } = require("./responses");
+const { NodeHTTPResponse, guarded, areJoined } = require("./responses");
 
 const [EBADF, EPIPE, ECONNRESET] = [-9, -32, -104];
 /** Why it does not read. */
@@ -12,6 +12,12 @@ const [HEAD, BODY, END, DONE] = [0, 1, 2, 3];
 const ASKS_FOR_UPGRADE = 6;
 const [MAX_CORKED, MAX_JOINED, PARSE_ERROR_TIMEOUT] = [128 * 1024, 128 * 1024, 10e3];
 const latin1 = text => Buffer.from(text, "latin1");
+
+/** A request keeps more headers than this in one text, unless its listener reads them. */
+const MAX_SEPARATE_FIELDS = 24;
+/** After so many of those in a row, the parser makes that text already. That is faster unless they are read. */
+const MIN_JOINED_IN_A_ROW = 16;
+let joinedInARow = 0;
 
 /** What may have output that waits. */
 const corkable = new Set();
@@ -189,6 +195,7 @@ class NodeHTTPServerSocket {
         server.maxHeaderSize,
         server.maxHeadersCount,
         server.leniency,
+        joinedInARow === MIN_JOINED_IN_A_ROW ? MAX_SEPARATE_FIELDS : 2 ** 30,
       );
       let [at, leaves] = [0, false];
       while (list[at] !== DONE) {
@@ -229,7 +236,9 @@ class NodeHTTPServerSocket {
     const awaitsDrain = !!this.#current?.awaitsDrain;
     if (this.unsent || awaitsDrain) this.#pause(FOR_FLOOD, true);
     const waits = !this.#owesNothing || awaitsDrain;
-    const response = new NodeHTTPResponse(this, list.slice(at + 8, end), hasBody, isAncient, isLast, waits);
+    const fields = end === at + 9 ? list[at + 8] : list.slice(at + 8, end);
+    const hasMany = areJoined(fields) || fields.length > 2 * MAX_SEPARATE_FIELDS;
+    const response = new NodeHTTPResponse(this, fields, hasBody, isAncient, isLast, waits);
     waits ? this.#waiting.push(response) : this.#begin(response, isLast);
     const handsOff = isConnect || (!hasBody && (bits & ASKS_FOR_UPGRADE) === ASKS_FOR_UPGRADE);
     const rest = handsOff && after ? Buffer.from(input.subarray(input.length - after)) : undefined;
@@ -238,6 +247,7 @@ class NodeHTTPServerSocket {
     response.dispatch(context, () =>
       onRequest(url, method, bits, response, hasBody, this, false, this.#duplex, !!isAncient, rest, waits),
     );
+    if (hasMany) joinedInARow = response.joinFields() ? Math.min(joinedInARow + 1, MIN_JOINED_IN_A_ROW) : 0;
     if (!this.closed) this.#hasPartialBody = hasBody;
     return (this.updateHold(), !this.closed && (!this.#isShutDown || this.#readsBehindShutdown));
   }

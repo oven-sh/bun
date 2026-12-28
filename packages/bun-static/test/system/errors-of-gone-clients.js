@@ -2,6 +2,7 @@
 import { readSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
+import { PassThrough } from "node:stream";
 import tls from "node:tls";
 import { checkpoint, log } from "./common.js";
 import { key, leaf } from "./peers/network.json";
@@ -11,6 +12,8 @@ const ignore = () => {};
 const frame = (type, flags, id, ...payload) => [0, 0, payload.length, type, flags, 0, 0, 0, id, ...payload];
 const FRAMES = {
   get: frame(1, 5, 1, 0x82, 0x86, 0x84, 1, 1, 97),
+  post: frame(1, 4, 1, 0x83, 0x86, 0x84, 1, 1, 97),
+  end: frame(0, 1, 1, 97, 98),
   settings: frame(4, 0, 0),
   ping: frame(6, 0, 0, ...Buffer.alloc(8)),
   pong: frame(6, 1, 0, ...Buffer.alloc(8)),
@@ -62,3 +65,29 @@ for (const before of ["", "ping ", "ping settings ", "settings ping ping ping "]
       await serve(input, (stream, ways) => (stream.on("error", error => errors.push(error.code)), ways[way]()));
       log(way, input, errors);
     }
+
+/** Whether the stream has had an error that only the program's listeners have heard. */
+async function isLeftToProgram(input, handler, isSecure) {
+  let result = false;
+  function onError() {
+    // This one, and that of serve().
+    result = this.listenerCount("error") === 2;
+  }
+  await serve(input, (stream, ways) => void handler(stream.on("error", onError), ways), isSecure);
+  return result;
+}
+const USES = {
+  "waits": ignore,
+  "reads": stream => stream.resume(),
+  "is piped to": stream => new PassThrough().pipe(stream),
+  "echoes": stream => stream.pipe(stream),
+};
+for (const isSecure of [false, true])
+  for (const last of ["pong", "zero", "end zero"])
+    for (const [manner, use] of Object.entries(USES)) {
+      const handler = (stream, ways) => (use(stream), ways.reset());
+      log(isSecure, last, manner, await isLeftToProgram(`post ping ${last}`, handler, isSecure));
+    }
+// The program's own errors are its to handle.
+log(await isLeftToProgram("post", stream => (stream.session.close(), stream.destroy(new Error("own")))));
+log(await isLeftToProgram("post", stream => stream.session.destroy(new Error("own"))));

@@ -40,12 +40,12 @@ const afterJobs = f => queueMicrotask(() => process.nextTick(f));
 const hasError = handle => $sys.socketOption(handle.fd, SOL_SOCKET, SO_ERROR, -1) > 0;
 const hasHungUp = handle => !!handle && $sys.socketEvents(handle.fd, POLLRDHUP) > 0;
 const releaser = id => () => $sys.h2Free(id);
-/** Its client has gone. The stream gets the error of the session only while its input arrives or is read, and never throws it. */
+/** On a server's session or stream that fails by the protocol or by its socket, and not by a call of the program. */
+const CUT_OFF = Symbol("cutOff");
+/** Its client has gone. The stream gets the error of the session only while its input arrives or is read. */
 function prepareForError(stream) {
-  if (stream.destroyed) return;
-  const listens = stream.listenerCount("error");
-  if (!stream._readableState.ended) listens || stream.on("error", () => {});
-  else if (!listens || stream.readableFlowing === null || stream.readableEnded) stream.destroy();
+  if (stream.destroyed || !stream._readableState.ended) return;
+  if (!stream.listenerCount("error") || stream.readableFlowing === null || stream.readableEnded) stream.destroy();
 }
 function checkId(id, name) {
   if (Number.isInteger(id)) return;
@@ -210,7 +210,18 @@ class H2FrameParser {
   #fail(code, debug) {
     this.#tellError(code, this.#run(DESCRIBE)[1], debug && latin1(debug));
   }
+  #cutOff(sessionOrStream) {
+    if (this.#isServer && $isObject(sessionOrStream)) sessionOrStream[CUT_OFF] = true;
+  }
+  /**
+   * The stream's _destroy asks this if it has an error. If so, that goes to the listeners, but is not thrown.
+   * Whether the stream was still open depends on what had been sent by then, which is not always what Bun would have sent.
+   */
+  static isCutOff(session, stream) {
+    return session[CUT_OFF] || stream[CUT_OFF];
+  }
   #tellError(code, lastId, debug) {
+    this.#cutOff(this.#session);
     this.#tell(session => {
       if (this.#isServer && code < 0 && this.isPeerGone()) this.forEachStream(prepareForError);
       this.#handlers.error(session, code, lastId, debug);
@@ -726,8 +737,8 @@ class H2FrameParser {
     if (this.#holdsInput) return;
     // It comes before the immediates, unless one answer leads to the next.
     if (!this.#hasHeldInput) {
-      afterJobs(() => afterJobs(() => this.readHeldInput()));
-      setImmediate(() => ((this.#hasHeldInput = false), this.readHeldInput()));
+      afterJobs(() => afterJobs(() => this.#readHeldInput()));
+      setImmediate(() => ((this.#hasHeldInput = false), this.#readHeldInput()));
     }
     this.#holdsInput = this.#hasHeldInput = true;
   }
@@ -772,7 +783,12 @@ class H2FrameParser {
     const [list, at] = [this.#events, this.#nextEvent];
     return at >= list.length || (list[at] === ON_REJECTED && this.#rejections + 1 < this.#maxRejections);
   }
+  /** The session calls this when its socket has closed or failed. */
   readHeldInput() {
+    this.#readHeldInput();
+    if (this.#streams.size || this.#unread.length) this.#cutOff(this.#session);
+  }
+  #readHeldInput() {
     if (this.#holdsInput) ((this.#holdsInput = false), this.#receive());
   }
   #receive() {
@@ -820,6 +836,7 @@ class H2FrameParser {
         if (a && !this.#pings) return this.#fail(LIBRARY_PROTOCOL_ERROR, "unsolicited PING ACK");
         return ((this.#pings -= a), this.#tell(handlers.ping, x, !!a));
       case ON_GO_AWAY:
+        if (a) this.#cutOff(this.#session);
         return this.#tell(handlers.goaway, a, b, x);
       case ON_WINDOW:
         this.#hasNewWindows = true;
@@ -856,7 +873,7 @@ class H2FrameParser {
       case ON_RESET:
         if (!stream) return;
         if (detail === CANCEL) this.#tell(handlers.aborted, stream.context);
-        else this.#tell(handlers.streamError, stream.context, detail);
+        else (this.#cutOff(stream.context), this.#tell(handlers.streamError, stream.context, detail));
         return this.#afterClose(stream);
       case ON_REJECTED:
         if (++this.#rejections < this.#maxRejections) return;

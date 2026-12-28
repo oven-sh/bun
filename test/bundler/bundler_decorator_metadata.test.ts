@@ -726,6 +726,25 @@ var Reflect2;
 `;
 
 describe("bundler", () => {
+  itBundled("decorator_metadata/ArrayOfImportedClassDoesNotRenameIt", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import { Order } from "./order";
+        console.log(Order.name);
+      `,
+      "/order.ts": /* ts */ `
+        import { Item } from "./item";
+        export class Order { static item = Item; }
+        export function dec(...args: any[]) {}
+      `,
+      "/item.ts": /* ts */ `
+        import { Order, dec } from "./order";
+        export class Item { @dec orders: Order[] = []; }
+      `,
+      "/tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true, "emitDecoratorMetadata": true } }`,
+    },
+    run: { stdout: "Order" },
+  });
   itBundled("decorator_metadata/KeyOfDecoratedFieldNamesItsClass", {
     files: {
       "/entry.ts": /* ts */ `

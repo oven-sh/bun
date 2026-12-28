@@ -11,6 +11,8 @@ use bun_core::strings;
 #[derive(Default)]
 pub(crate) struct ImportScanner<'a> {
     pub stmts: &'a mut [Stmt],
+    /// The names that were taken out of imports while bundling, in source order.
+    pub removed_names: Vec<Ref>,
 }
 
 // `StoreStr` literal helper — keeps `Some(raw_str(b"…"))` ergonomic at the
@@ -297,6 +299,9 @@ impl<'a> ImportScanner<'a> {
                             // Remove the symbol if it's never used outside a dead code region
                             if removable!(default_name.ref_) {
                                 st.default_name = None;
+                                if p.options.bundle {
+                                    scanner.removed_names.push(default_name.ref_);
+                                }
                             }
                         }
 
@@ -357,6 +362,8 @@ impl<'a> ImportScanner<'a> {
                                         items[items_end] = items[idx];
                                     }
                                     items_end += 1;
+                                } else if p.options.bundle {
+                                    scanner.removed_names.push(ref_);
                                 }
                             }
 
@@ -420,9 +427,14 @@ impl<'a> ImportScanner<'a> {
                         }
                     }
 
-                    let _ = did_remove_star_loc;
-
                     let namespace_ref = st.namespace_ref;
+                    if did_remove_star_loc && p.options.bundle {
+                        let path = p.import_records.items()[import_record_index as usize]
+                            .path
+                            .text;
+                        p.symbols[namespace_ref.inner_index() as usize].original_name =
+                            p.import_namespace_name(path);
+                    }
                     // `import defer * as ns` must keep its namespace binding
                     // (see the matching guard above): converting it to a
                     // clause import would lose the defer phase entirely.

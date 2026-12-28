@@ -11,6 +11,31 @@ const CDN_PUBLIC_PATH = "https://cdn.example/app/";
 const cdnUrls = (source: string) => [...source.matchAll(/"(https:\/\/cdn\.example\/[^"]+)"/g)].map(match => match[1]);
 
 describe("bundler", () => {
+  for (const [name, clause, type] of [
+    ["Named", "{ Order, value }", "Order"],
+    ["Default", "Order, { value }", "Order"],
+    ["Star", "value, * as Order", "Order.Order"],
+  ]) {
+    itBundled("edgecase/ImportOfTypeDoesNotRenameClass" + name, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import { Order } from "./order";
+          console.log(Order.name);
+        `,
+        "/order.ts": /* ts */ `
+          import { Item } from "./item";
+          export class Order { static item = Item; }
+          export const value = 1;
+          export { ${name === "Star" ? "value" : "Order"} as default };
+        `,
+        "/item.ts": /* ts */ `
+          import ${clause} from "./order";
+          export class Item { orders: ${type}[] = []; get value() { return value; } }
+        `,
+      },
+      run: { stdout: "Order" },
+    });
+  }
   itBundled("edgecase/VarNamedArgumentsInBlock", {
     files: {
       "/entry.js": /* js */ `

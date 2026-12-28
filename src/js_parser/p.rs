@@ -3649,6 +3649,14 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         );
     }
 
+    /// "./foo.js" => "import_foo"
+    pub(crate) fn import_namespace_name(&self, path: &[u8]) -> &'a [u8] {
+        let base = fs::PathName::init(path).non_unique_name_string_base();
+        bun_alloc::arena_format!(in self.arena, "import_{}", bun_core::fmt::fmt_identifier(base))
+            .into_bump_str()
+            .as_bytes()
+    }
+
     pub(crate) fn process_import_statement(
         &mut self,
         stmt_: S::Import,
@@ -3806,14 +3814,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             // TODO: not sure how to handle macro remappings for namespace imports
         } else {
-            let path_name = fs::PathName::init(path.text);
-            let name: &'a [u8] = bun_alloc::arena_format!(
-                in self.arena,
-                "import_{}",
-                bun_core::fmt::fmt_identifier(path_name.non_unique_name_string_base())
-            )
-            .into_bump_str()
-            .as_bytes();
+            let name = self.import_namespace_name(path.text);
             stmt.namespace_ref = self.new_symbol(js_ast::symbol::Kind::Other, name);
             VecExt::append(&mut self.current_scope.generated, stmt.namespace_ref);
         }
@@ -8147,6 +8148,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 part.stmts = bun_ast::StoreSlice::new_mut(result.stmts);
                 if part.stmts.is_empty() {
                     continue;
+                }
+
+                // Nothing links these to what they imported, which would become "Foo2" if they got the name first.
+                if !result.removed_names.is_empty() {
+                    let mut removed = result.removed_names.iter().peekable();
+                    (part.declared_symbols).retain(|ref_| removed.next_if_eq(&&ref_).is_none());
                 }
 
                 if self.module_scope().contains_direct_eval && part.declared_symbols.len() > 0 {

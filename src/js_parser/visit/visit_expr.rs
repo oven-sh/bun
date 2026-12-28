@@ -1920,7 +1920,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require(first, &state);
                         return;
                     }
-                    Data::EIf(..) => {
+                    it if matches!(it, Data::EIf(..))
+                        || p.split_read_of_mode_constant(first).is_some() =>
+                    {
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
@@ -1977,7 +1979,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         *e = p.transpose_require_resolve_known_string(first, expr.loc);
                         return;
                     }
-                    Data::EIf(..) => {
+                    it if matches!(it, Data::EIf(..))
+                        || p.split_read_of_mode_constant(first).is_some() =>
+                    {
                         // require.resolve(FOO  ? '123' : '456')
                         //  =>
                         // FOO ? require.resolve('123') : require.resolve('456')

@@ -958,6 +958,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arg: Expr,
         leaf: &mut impl FnMut(&mut Self, Expr) -> Expr,
     ) -> Option<Expr> {
+        if let Some((read, path)) = self.split_read_of_mode_constant(arg) {
+            return Some(read.join_with_comma(self.transpose_each_branch(path, leaf)?));
+        }
         let js_ast::ExprData::EIf(first) = arg.data else {
             return Some(leaf(self, arg));
         };
@@ -971,7 +974,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             link.yes = self.transpose_each_branch(link.yes, leaf)?;
             let no = link.no;
             let js_ast::ExprData::EIf(next) = no.data else {
-                link.no = leaf(self, no);
+                link.no = self.transpose_each_branch(no, leaf)?;
                 return Some(root);
             };
             link.no = Expr::init(E::If { ..*next }, no.loc);
@@ -2251,6 +2254,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             js_ast::ExprData::EString(string) => self.new_expr(&*string, loc),
             _ => Expr { data, loc },
         })
+    }
+
+    /// "require(isDev ? 'a' : 'b')" has become "require((+isDev, 'b'))", which is only bundled as "+isDev, require('b')".
+    pub(crate) fn split_read_of_mode_constant(&self, mut path: Expr) -> Option<(Expr, Expr)> {
+        let mut reads: Option<Expr> = None;
+        while self.outer_mode_constants > 0
+            && let js_ast::ExprData::EBinary(it) = path.data
+            && it.op == js_ast::op::Code::BinComma
+        {
+            reads = Some(reads.map_or(it.left, |reads| reads.join_with_comma(it.left)));
+            path = it.right;
+        }
+        Some((reads?, path))
     }
 
     /// This function is very very hot.

@@ -129,6 +129,39 @@ test.concurrent
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier).each(["package.js", "main.js --without bundler", "main.js --without linker"])(
+  "a constant chooses the module that a function loads: %s",
+  async command => {
+    const flag = 'const isDev = process.env.NODE_ENV !== "production";';
+    using cwd = tempDir("bun-static-mode", {
+      "dev.js": 'console.log("only-for-developers");',
+      "node_modules/logger/index.js": `${flag}
+        function load() { return require(isDev ? "./verbose.js" : "./quiet.js"); }
+        module.exports = load;`,
+      "node_modules/logger/quiet.js": 'module.exports = "quiet";',
+      "package.js": 'console.log(require("logger")());',
+      "page.js": 'export const title = "page";',
+      "main.js": `try { load(); } catch (error) { console.log(error.name); }
+        ${flag}
+        function load() { return require(isDev ? "./dev.js" : "logger"); }
+        async function main() {
+          console.log(load()(), require(process.argv[2] ? "path" : isDev ? "absent" : "logger").name);
+          console.log(require(isDev && process.argv[2] ? "absent" : !isDev ? "logger" : "absent").name);
+          console.log(require.resolve(isDev ? "./dev.js" : "./page.js").endsWith("/page.js"));
+          const { title } = await import(isDev ? "./dev.js" : "./page.js");
+          console.log(title, await import(isDev ? "./dev.js" : "absent").catch(error => error.code));
+        }
+        main();`,
+    });
+    await build(`${cwd}`, command);
+    expect(await run(`${cwd}`, ["./main"])).toBe(
+      command === "package.js" ? "quiet\n" : "ReferenceError\nquiet load\nload\ntrue\npage ERR_MODULE_NOT_FOUND\n",
+    );
+    expect(readFileSync(`${cwd}/main`).includes("only-for-developers")).toBe(false);
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier).each(["bundler", "linker"])(
   "the build names the files for development that stay, without the %s",
   async without => {

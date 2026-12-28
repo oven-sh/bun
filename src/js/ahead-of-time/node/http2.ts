@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c1b7919f7a8639f73f30fb332a6d113078750e9039b923c990fd43e0863d5902.
+// Written against that file with the SHA-256 f82f943410b596bb403aa2a0c286d18d175219ca95f1aded07c29aa7a8c7ed65.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -6011,6 +6011,7 @@ class ClientHttp2Session extends Http2Session {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
       socket[kCarriesHttp2] = true;
+      staticNetOf(socket)?.beginHttp2?.(socket);
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";

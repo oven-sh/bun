@@ -62,8 +62,12 @@ const ERROR_FOR_HTTP2 = `error => errorsOfHttp2?.has(error) && error.code === "E
 /** With TLS over another stream, Bun's session hears the errors of that too. */
 const WRITE_FOR_HTTP2 = `(socket, chunk) => {
   const below = socket[kupgraded];
-  if (!below || (below instanceof Socket && !below.encrypted))
-    (unsentOfHttp2 ??= new WeakMap()).set(socket, (unsentOfHttp2.get(socket) ?? 0) + chunk.length);
+  if (!below || (below instanceof Socket && !below.encrypted)) {
+    const unsent = (unsentOfHttp2 ??= new WeakMap()).get(socket);
+    if (unsent === undefined || socket._handle?.reader)
+      require("./firstSettings").noteOutput(socket, chunk, unsent === undefined);
+    unsentOfHttp2.set(socket, (unsent ?? 0) + chunk.length);
+  }
   return socket.write(chunk);
 }`;
 /** Notes the errors that a handle raises while nothing but such a session has written. After any other write, its count is NaN. */
@@ -82,7 +86,13 @@ const notesErrorsOfHttp2: Patch[] = [
   ["const status = socket.writeBuffered(", "const isOfHttp2 = !!unsentOfHttp2 && takeOfHttp2(this, chunk); $&"],
   ["writeHandle: socket, writeCallback: callback,", "$& isOfHttp2,"],
   ['new ErrnoException(status, "write", reason);', "$& if (req.isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
-  ['uv().UV_EPIPE : status, "write");', "$& if (isOfHttp2) (errorsOfHttp2 ??= new WeakSet()).add(err);"],
+  [
+    'uv().UV_EPIPE : status, "write");',
+    `$& if (isOfHttp2) {
+      (errorsOfHttp2 ??= new WeakSet()).add(err);
+      if (require("./firstSettings").takesFailure(socket, callback, err)) return;
+    }`,
+  ],
 ];
 /** See kStaticNet in net.ts and http2.ts. */
 const FOR_TLS = `{
@@ -93,6 +103,7 @@ const FOR_TLS = `{
   hasEnded: socket => !!socket[kended] && !socket[kclosed],
   give: (socket, own, engine) => require("./adoption").give(socket._handle, own, engine),
   detach: socket => detachSocket(socket),
+  beginHttp2: socket => void ((socket.readableLength || socket.bytesRead) && require("./firstSettings").noteEarlyInput(socket)),
   writeForHttp2: ${WRITE_FOR_HTTP2},
   errorForHttp2: ${ERROR_FOR_HTTP2},
 }`;

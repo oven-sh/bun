@@ -311,3 +311,104 @@ test.skipIf(!hasTier)(
   },
   600_000,
 );
+
+test.skipIf(!hasTier)(
+  "jobs of a client of the engine's node:http2 run between its settings and what ends it in the same read",
+  async () => {
+    using directory = tempDir("bun-static-lost", {
+      "main.js": `
+        import { once } from "node:events";
+        import http2 from "node:http2";
+        import net from "node:net";
+        const server = net.createServer({ noDelay: true }).listen(0, "127.0.0.1");
+        await once(server, "listening");
+        const socket = net.connect({ port: server.address().port, host: "127.0.0.1", noDelay: true });
+        const [peer] = await once(server, "connection");
+        const kind = process.argv[2];
+        // So many bytes of the settings are in the socket before it has a session.
+        const early = kind === "begun" ? 2 : 0;
+        if (early) (peer.write(Buffer.alloc(early)), await once(socket, "readable"));
+        const session = http2.connect("http://a", { createConnection: () => socket }).on("error", () => {});
+        session.on("ping", () => console.log("ping"));
+        if (kind === "readable") socket.on("readable", () => { while (socket.read()); });
+        await once(peer, "data");
+        const frame = (type, flags, stream, payload) => [0, 0, payload.length, type, flags, 0, 0, 0, stream, ...payload];
+        const zeros = size => Array(size).fill(0);
+        const next = {
+          goaway: frame(7, 0, 0, zeros(8)),
+          refusal: frame(7, 0, 0, [...zeros(7), 11]),
+          invalid: frame(4, 0, 0, zeros(1)),
+          reset: [],
+          begun: frame(7, 0, 0, zeros(8)),
+          readable: frame(6, 0, 0, zeros(8)),
+          destroy: frame(6, 0, 0, zeros(8)),
+          ping: frame(6, 0, 0, zeros(8)),
+        };
+        peer.on("error", () => {}).write(Buffer.from([...frame(4, 0, 0, []).slice(early), ...next[kind]]));
+        // The client's answer to the settings then fails.
+        if (kind === "reset" || kind === "ping") peer.resetAndDestroy();
+        server.close();
+        await new Promise(resolve => session.on("remoteSettings", resolve));
+        for (let n = 0; n < 20; n++) await n;
+        console.log(session.destroyed || session.closed ? "ended" : "open");
+        session.on("close", () => console.log("closed"));
+        if (kind === "destroy" || kind === "readable") socket.destroy();
+      `,
+    });
+    const options = { cwd: String(directory), env: bunEnv, stderr: "pipe" } as const;
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    await using build = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags], options);
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
+    for (const cmd of [[bunExe(), "main.js"], ["./main"]]) {
+      const results = await Promise.all(
+        ["goaway", "refusal", "invalid", "reset", "begun", "ping", "destroy", "readable"].map(async kind => {
+          await using proc = Bun.spawn([...cmd, kind], options);
+          return [kind, await proc.stdout.text(), await proc.exited];
+        }),
+      );
+      expect(results).toEqual(
+        results.map(([kind]) => [
+          kind,
+          /ping|destroy|readable/.test(String(kind)) ? "open\nping\nclosed\n" : "open\nclosed\n",
+          0,
+        ]),
+      );
+    }
+  },
+  600_000,
+);
+
+test.skipIf(!hasTier)(
+  "a client of the engine's node:http2 ends if it cannot answer the settings of a peer that stays",
+  async () => {
+    using directory = tempDir("bun-static-lost", {
+      "main.js": `
+        import http2 from "node:http2";
+        import net from "node:net";
+        const session = http2.connect("http://a", { createConnection: () => net.connect("socket") });
+        session.on("error", () => {}).on("close", () => console.log("closed"));
+        await new Promise(resolve => session.on("remoteSettings", resolve));
+        session.request().on("error", () => {}).resume();
+      `,
+    });
+    const options = { cwd: String(directory), env: bunEnv, stderr: "pipe" } as const;
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    await using build = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags], options);
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
+    const [settings, update] = ["000000040000000000", "00000408000000000000000001"];
+    using _ = Bun.listen({
+      unix: join(String(directory), "socket"),
+      allowHalfOpen: true,
+      // Only the reading side is shut down, so the client gets EPIPE and no end.
+      socket: {
+        data: peer => void (peer.pause(), peer.shutdown(true), peer.write(Buffer.from(settings + update, "hex"))),
+        end() {},
+      },
+    });
+    for (const cmd of [[bunExe(), "main.js"], ["./main"]]) {
+      await using proc = Bun.spawn(cmd, { ...options, timeout: 60_000 });
+      expect([await proc.stdout.text(), await proc.exited]).toEqual(["closed\n", 0]);
+    }
+  },
+  600_000,
+);

@@ -5887,6 +5887,7 @@ class ClientHttp2Session extends Http2Session {
       socket = options.createConnection(url, options);
       this[bunHTTP2Socket] = socket;
       socket[kCarriesHttp2] = true;
+      staticNetOf(socket)?.beginHttp2?.(socket);
 
       if (socket.connecting || socket.secureConnecting) {
         const connectEvent = socket instanceof tls.TLSSocket ? "secureConnect" : "connect";

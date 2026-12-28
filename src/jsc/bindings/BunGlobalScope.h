@@ -24,6 +24,9 @@ public:
     DECLARE_INFO;
 
     static bool setPrototype(JSC::JSObject*, JSC::JSGlobalObject*, JSC::JSValue prototype, bool shouldThrowIfCantSet);
+
+protected:
+    void finishCreation(JSC::VM&);
 };
 
 } // namespace Bun

@@ -237,7 +237,7 @@ fn print_warnings(files: &[(Path, Warning)]) {
         ),
         (
             Warning::HasInvalidMap,
-            "The source map in the output of a plugin is invalid. Line numbers are those of the output for",
+            "The source map in the output of a plugin is invalid or an index map, which is not supported. Line numbers are those of the output for",
         ),
         (
             Warning::HasMapOfOtherText,

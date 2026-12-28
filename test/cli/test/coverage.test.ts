@@ -1632,7 +1632,8 @@ const reasons = {
   unread: "Failed to read the file. Coverage is not measured for",
   unparsed: "Failed to parse the code. Coverage is not measured for",
   differs: "The code was not the same each time it was loaded. Coverage is of one version of",
-  invalidMap: "The source map in the output of a plugin is invalid. Line numbers are those of the output for",
+  invalidMap:
+    "The source map in the output of a plugin is invalid or an index map, which is not supported. Line numbers are those of the output for",
   otherText:
     "The source map in the output of a plugin is not about the text of the file. Line numbers are those of the output for",
 };
@@ -3721,7 +3722,7 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     ],
     [
       "it is about another text",
-      [`${reasons.otherText} and 6 more`],
+      [`${reasons.otherText} and 4 more`],
       [
         ["another name", url(["b.svelte"], ";AAEA")],
         ["from another folder", url(["from another folder/a.svelte"], ";AAEA")],
@@ -3732,13 +3733,11 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["another root", url(["a.svelte"], ";AAEA", { sourceRoot: ".." })],
         ["another text", url(["a.svelte"], ";AAEA", { sourcesContent: [file + " "] })],
         ["no name", url([null], ";AAEA")],
-        ["no source", url([], "")],
-        ["sections", `data:application/json,{"sections":[{"offset":{"line":0,"column":0},"map":${json}}]}`],
       ],
     ],
     [
-      "it is invalid",
-      [`${reasons.invalidMap} and 7 more`],
+      "it is invalid or an index map",
+      [`${reasons.invalidMap} and 12 more`],
       [
         ["the file is too short", url([""], ";AAKA")],
         ["the code is", url([""], ";;;AAAA")],
@@ -3749,6 +3748,11 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
         ["a number that does not end", url([""], ";AAAg")],
         ["what is no digit", url([""], ";+BAAA,!AAAA")],
         ["no mappings", `data:application/json,{"sources":[""]}`],
+        ["sections", `data:application/json,{"sections":[{"offset":{"line":0,"column":0},"map":${json}}]}`],
+        ["sections and mappings", url([""], ";AAEA", { sections: [] })],
+        ["no mappings of another file", `data:application/json,{"sources":["b.svelte"]}`],
+        ["no sources", `data:application/json,{"mappings":";AAEA"}`],
+        ["no object", "data:application/json,null"],
         ["no JSON", "data:application/json,{"],
         ["no base64", "data:application/json;base64,{"],
         ["no data", "data:"],
@@ -3760,6 +3764,8 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
       [
         ["no line is mapped", url([""], ";;")],
         ["all is from another file", url(["", "b.js"], ";ACAA")],
+        ["no source", url([], "")],
+        ["only mappings", `data:application/json,{"mappings":""}`],
       ],
     ],
   ])("is not used if %s", (_, messages, rows) => check(allGive("2,1", rows), "", messages));
@@ -3865,10 +3871,14 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
 
   test("goes by the syntax of the file if that is known", () =>
     check(
-      mapped([
-        ["text", three, "2,1 3,1 4,1", `<a>\n${next}\n/* c8 ignore file */\n</a>`],
-        ["an error", three, "4,1", `<a>\n${next}\n3\n</b>`],
-      ]),
+      [
+        ...mapped([
+          ["text", three, "2,1 3,1 4,1", `<a>\n${next}\n/* c8 ignore file */\n</a>`],
+          ["an error", three, "4,1", `<a>\n${next}\n3\n</b>`],
+        ]),
+        ...allGive("", [["no code", url([""], ""), "//"]]),
+        ...allGive("2,1", [["no code and no source", url([], ""), "//"]]),
+      ],
       `[loader]\n".svelte" = "js"`,
     ));
 });

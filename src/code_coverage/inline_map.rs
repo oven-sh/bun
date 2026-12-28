@@ -145,16 +145,21 @@ impl InlineMap {
         let source = Source::init_path_string("sourcemap.json", &*json);
         let json =
             ParsedJson::parse_json(&source, &Log::init()).map_err(|_| Warning::HasInvalidMap)?;
+        let mappings = json.root.get(b"mappings");
+        let mappings = mappings.filter(|_| json.root.get(b"sections").is_none());
+        let mappings = mappings.as_ref().and_then(Expr::as_utf8_string_literal);
+        let mappings = mappings.ok_or(Warning::HasInvalidMap)?;
         let are_file = find_file(&json.root, path, file.text);
-        if !are_file.contains(&true) {
+        let is_about_file = are_file.contains(&true);
+        if !is_about_file && !are_file.is_empty() {
             return Err(Some(Warning::HasMapOfOtherText));
         }
-        let segments = (json.root.get(b"mappings"))
-            .and_then(|it| decode(it.as_utf8_string_literal()?, &are_file, code, file))
-            .ok_or(Warning::HasInvalidMap)?;
+        let segments = decode(mappings, &are_file, code, file).ok_or(Warning::HasInvalidMap)?;
         let has_no_code = || find_places(syntax, file.text).is_some_and(|it| it.counters() == 0);
         // How tools say that they have none.
-        if segments.is_empty() && !(syntax.loader.is_javascript_like() && has_no_code()) {
+        if segments.is_empty()
+            && !(is_about_file && syntax.loader.is_javascript_like() && has_no_code())
+        {
             return Err(None);
         }
         let mut ends_of_heads: Vec<u32> = starts.map(|it| tree.end_of_token_before(it)).collect();

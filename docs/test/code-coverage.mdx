@@ -359,7 +359,7 @@ plugin({
 ```
 
 - The positions are as good as the source map. What it doesn't map to the file is not in the report. Code that the plugin adds is, if it is mapped.
-- The source map has to be about the file as it is on disk. `sourcesContent` has to have its text or, without that, `sources` its name.
+- The source map has to be about the file as it is on disk. `sourcesContent` has to have its text or, without that, `sources` its name. Index maps, which have `sections`, are not supported.
 - [Comments](#excluding-code-from-coverage) that leave out lines or the file are read from the file. If Bun can't parse it, any such text after `/*`, `//`, `#` or `<!--` is a comment. The others have to be in the code that `onLoad` returns, and so do those that leave out lines if there is no source map.
 
 `bun-plugin-svelte` does this for `.svelte` and `.svelte.js` files, but not for `.svelte.ts` files. Unless you set `forceSide: "client"`, it compiles for the server. What Svelte leaves out there, like `$effect` and inline event handlers, is not in the report.

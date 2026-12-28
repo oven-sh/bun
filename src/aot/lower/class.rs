@@ -93,6 +93,7 @@ pub(in crate::lower) struct ClassPlan {
     pub(in crate::lower) injected_elements: Vec<ClassElement>,
     pub(in crate::lower) static_elements: Vec<ClassElement>,
     pub(in crate::lower) elements_behind_class: Vec<ClassElement>,
+    #[cfg_attr(mordant, allow(field_valid_only_when))] // Empty without standard decorators.
     pub(in crate::lower) decorations: Vec<Decoration>,
     pub(in crate::lower) instance_method_initializers: Option<u32>,
     pub(in crate::lower) initializer_list_count: u32,

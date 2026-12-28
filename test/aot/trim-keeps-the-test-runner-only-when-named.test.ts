@@ -137,7 +137,7 @@ describe.skipIf(!!without("--trim support"))("in a trimmed executable", () => {
     const text = `import { codeCoverageForFile } from "bun:jsc";
 try { codeCoverageForFile(import.meta.path); } catch (error) { console.log(error.message); }`;
     expect(await shownBy(text, ["--trim"])).toEqual({ stdout: "No source for file\n", exitCode: 0 });
-  }, 600_000);
+  });
 
   test("a program that imports bun:test has its matchers", async () => {
     const shown = { stdout: "caught: Error\nheld\n", exitCode: 0 };

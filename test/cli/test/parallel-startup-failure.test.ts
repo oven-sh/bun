@@ -119,5 +119,4 @@ test.skipIf(!hasHook).each(["BUN_TEST_WORKER_EXIT_BEFORE_READY", "BUN_TEST_WORKE
     expect(stderr).not.toContain("before it reported the coverage");
     expect(exitCode).toBe(1);
   },
-  60_000,
 );

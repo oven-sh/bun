@@ -223,4 +223,10 @@ describe.skipIf(!hasTier)("the names", () => {
     "--without",
     "linker",
   );
+
+  agrees("of a wrapper, for a function that runs twice", {
+    "main.mjs": `const __esm = f => [f(), f()];
+      const [A, B] = __esm(() => class { #own; static has = x => #own in x; });
+      console.log(process.argv.length, A.has(new A()), A.has(new B()));`,
+  });
 });

@@ -91,6 +91,29 @@ console.log(returns);`,
     for (const size of ["400", "600", "800"]) expect(+(await run(cwd, "./main", size)).stdout).toBeLessThan(12);
   }, 300_000);
 
+  /** For each wave of so many rows. It is the least of a few runs, since it goes by the clock. */
+  async function collectionsFor(count: number, row: string) {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `const state = { rows: [] };
+for (let n = 0; n < 100; n++) {
+  for (let id = 0; id < +process.argv[2]; id++) state.rows.push(${row});
+  state.rows.length = 0;
+}`,
+    });
+    await build(cwd, "--without", "inference");
+    const runs = await Promise.all([1, 2, 3].map(() => run(cwd, "./main", `${count}`)));
+    return Math.min(...runs.map(({ collections }) => collections)) / 100;
+  }
+
+  test("counts on the pages that it keeps because they have come back", async () => {
+    const row = `{ id, tags: [id, n], text: ("row " + id).padEnd(100, "ab").toUpperCase() }`;
+    expect(await collectionsFor(2e5, row)).toBeLessThan(13);
+  }, 300_000);
+
+  test("counts on the pages of buffers if collections take much of the time", async () => {
+    expect(await collectionsFor(1e4, "{ id, bytes: new Uint8Array(4000) }")).toBeLessThan(5.5);
+  }, 300_000);
+
   test("counts on free pages outside of the heap too", async () => {
     using cwd = tempDir("bun-static-waves", {
       "main.mjs": `const row = id => ({ id, name: "row " + id, tags: [id, id + 1] });

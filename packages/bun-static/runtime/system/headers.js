@@ -9,6 +9,11 @@ const KNOWN = $data.knownHeaders;
 const KNOWN_KEYS = $data.knownHeaderKeys;
 const COOKIES = "set-cookie";
 const recentNames = new Map();
+const knownNames = new Map();
+/** Names only count as rare for so many headers after there have been too many, and with little memory or in a long head. */
+const RARE_PERIOD = 16384;
+let restOfRarePeriod = 0;
+const newName = (key, spelling, isKnown) => ({ key, spelling, isKnown, inRequests: IN_REQUESTS[key], uses: 0 });
 /** Undefined if it is not valid. */
 function nameOf(given) {
   let name = recentNames.get(given);
@@ -16,8 +21,16 @@ function nameOf(given) {
   if (name || !given || /[^\w!#$%&'*+.^`|~-]/.test(given)) return name;
   const key = given.toLowerCase();
   const at = KNOWN_KEYS.indexOf(` ${key} `) + 1;
-  name = { key, spelling: at ? KNOWN.substr(at, key.length) : given, isKnown: at > 0, inRequests: IN_REQUESTS[key] };
-  if (recentNames.size > 255) recentNames.clear();
+  if (!at) name = newName(key === given ? given : key, given, false);
+  else if (!(name = knownNames.get(at)))
+    knownNames.set(
+      at,
+      (name = newName(KNOWN.substr(at, key.length).toLowerCase(), KNOWN.substr(at, key.length), true)),
+    );
+  if (recentNames.size > 255) {
+    recentNames.clear();
+    if ($sys.usesFifthOfMemory()) restOfRarePeriod = RARE_PERIOD;
+  }
   if (given.length < 128) recentNames.set(given, name);
   return name;
 }
@@ -37,12 +50,32 @@ const NAME_OF_COOKIES = { key: COOKIES, spelling: COOKIES, isKnown: true };
 // prettier-ignore
 const IN_REQUESTS = { "__proto__": null, "icy-metaint": "Icy-Metaint", "last-event-id": "Last-Event-Id", "sourcemap": "Sourcemap", "x-sourcemap": "X-Sourcemap" };
 
+const MIN_USES = 16;
+/** The object of a name that few requests share would take more than all else of a header. */
+const isRare = name => !name.isKnown && name.uses < MIN_USES && !name.inRequests;
+function lowerCase(spelling) {
+  const key = spelling.toLowerCase();
+  return key === spelling ? spelling : key;
+}
+const keyOf = name => (typeof name === "string" ? lowerCase(name) : name.key);
+const isKnown = name => typeof name !== "string" && name.isKnown;
+
+/** The last Fields with a long list or rare names that have been given positions or a listing. Earlier ones give those up. */
+const roomy = [];
+const [LONG_LIST, MAX_ROOMY] = [64, 8];
+/** Those that are needed again and again keep them. */
+const MAX_TRIMS = 8;
+
 class Fields {
-  /** Names and values in turn, in the order of their arrival. */
+  /** Names and values in turn, in the order of their arrival. A rare name may be just its spelling. */
   #list = [];
   /** Of a long list, by key. Searching it has to have cost more than this does. */
   #positions;
   #searches = 0;
+  #trims = 0;
+  #hasSpellings = false;
+  /** If those may have capitals: the keys that the program has been given for them, after an empty one. Copies share it. */
+  #keys;
   #cookies;
   /** Keys and values in turn, as they are iterated. */
   #listing;
@@ -59,20 +92,62 @@ class Fields {
   #takeLines() {
     const lines = this.#arrival.headerLines();
     this.#arrival = undefined;
+    const { size } = recentNames;
     for (let n = 0; n < lines.length; n += 2) {
       const given = lines[n];
-      this.#store(nameOf(given) ?? { key: given.toLowerCase(), spelling: given, isKnown: false }, lines[n + 1], true);
+      this.#store(nameOf(given) ?? newName(given.toLowerCase(), given, false), lines[n + 1], true);
+    }
+    if (this.#list.length > LONG_LIST && recentNames.size < size) restOfRarePeriod = RARE_PERIOD;
+    if (restOfRarePeriod && this.#list.length > 8) this.#spellRareNames(true);
+  }
+  #noteRoom() {
+    if (!restOfRarePeriod && !$sys.usesFifthOfMemory()) return;
+    if (this.#trims >= MAX_TRIMS || roomy.includes(this) || roomy.push(this) <= MAX_ROOMY) return;
+    const other = roomy.shift();
+    // Iterators need the listings from before and after "withdraw".
+    const listing =
+      other.#listing?.beforeWithdrawal || other.#listing?.includes("content-encoding") ? other.#listing : undefined;
+    (other.#forgetPositions(), other.#trims++);
+    [other.#list, other.#listing] = [other.#list.slice(), listing];
+    if (restOfRarePeriod) other.#spellRareNames(false);
+  }
+  /** Those with capitals lose their key, so that is only for new ones. */
+  #spellRareNames(withCapitals) {
+    const list = this.#list;
+    for (let n = 0; n < list.length; n += 2) {
+      const name = list[n];
+      if (typeof name === "string" || !isRare(name)) continue;
+      if (name.key !== name.spelling) {
+        if (!withCapitals) continue;
+        this.#keys ??= [];
+      }
+      ((list[n] = name.spelling), (this.#hasSpellings = true));
     }
   }
   #positionOf(key) {
     const list = this.#list;
-    if (list.length > 64 && ++this.#searches > 16) return (this.#positions ??= this.#index()).get(key) ?? -1;
+    if (list.length > LONG_LIST && ++this.#searches > 16) return (this.#positions ??= this.#index()).get(key) ?? -1;
+    if (this.#hasSpellings) return this.#positionAmongSpellings(key);
     for (let n = 0; n < list.length; n += 2) if (list[n].key === key) return n;
+    return -1;
+  }
+  #positionAmongSpellings(key) {
+    const list = this.#list;
+    for (let n = 0; n < list.length; n += 2) {
+      const name = list[n];
+      if (
+        typeof name !== "string"
+          ? name.key === key
+          : name.length === key.length && (this.#keys ? name.toLowerCase() : name) === key
+      )
+        return n;
+    }
     return -1;
   }
   #index() {
     const positions = new Map();
-    for (let n = 0; n < this.#list.length; n += 2) positions.set(this.#list[n].key, n);
+    for (let n = 0; n < this.#list.length; n += 2) positions.set(keyOf(this.#list[n]), n);
+    if (this.#list.length > LONG_LIST) this.#noteRoom();
     return positions;
   }
   #forgetPositions() {
@@ -87,14 +162,18 @@ class Fields {
       return (checkGrowth(this.#cookies.length, 8), void this.#cookies.push(text));
     }
     const at = this.#positionOf(key);
-    if (at < 0) (this.#positions?.set(key, list.length), list.push(name, text));
-    else list[at + 1] = appends ? `${list[at + 1]}${key === "cookie" ? "; " : ", "}${text}` : text;
+    if (at >= 0)
+      return void (list[at + 1] = appends ? `${list[at + 1]}${key === "cookie" ? "; " : ", "}${text}` : text);
+    this.#positions?.set(key, list.length);
+    list.push(name, text);
+    if (restOfRarePeriod && (restOfRarePeriod--, isRare(name))) name.uses++;
   }
   /** Of a valid name and value. */
   put(name, text, appends) {
     if (this.#arrival) this.#takeLines();
     if (this.facts && (name.key === "content-encoding" || name.key === "content-length")) this.facts = 0;
     this.#store(name, text, appends);
+    if (restOfRarePeriod && isRare(name)) this.#noteRoom();
   }
   add(given, value, appends) {
     if ($sys.isFieldValue(value)) return this.put(validName(`${given}`), value, appends);
@@ -140,6 +219,7 @@ class Fields {
     if (this.#arrival) this.#takeLines();
     const out = new Fields();
     [out.#list, out.#cookies, out.facts] = [this.#list.slice(), this.#cookies?.slice(), this.facts];
+    [out.#keys, out.#hasSpellings] = [this.#keys, this.#hasSpellings];
     return out;
   }
   /** Themselves, or else a copy of what the engine has now. */
@@ -151,8 +231,12 @@ class Fields {
     if (this.#arrival) this.#takeLines();
     const [out, list] = [[], this.#list];
     if (this.#cookies) for (const cookie of this.#cookies) out.push(NAME_OF_COOKIES, cookie);
-    for (let n = 0; n < list.length; n += 2) if (list[n].isKnown) out.push(list[n], list[n + 1]);
-    for (let n = 0; n < list.length; n += 2) if (!list[n].isKnown) out.push(list[n], list[n + 1]);
+    for (let n = 0; n < list.length; n += 2) if (isKnown(list[n])) out.push(list[n], list[n + 1]);
+    for (let n = 0; n < list.length; n += 2) {
+      const name = list[n];
+      if (!isKnown(name))
+        out.push(typeof name === "string" ? newName(lowerCase(name), name, false) : name, list[n + 1]);
+    }
     return out;
   }
   /** The same in one text. The function gives that of a name and a value. */
@@ -162,9 +246,9 @@ class Fields {
     let [text, others] = ["", ""];
     if (this.#cookies) for (const cookie of this.#cookies) text += textOf(COOKIES, cookie);
     for (let n = 0; n < list.length; n += 2) {
-      const { spelling, isKnown } = list[n];
-      if (isKnown) text += textOf(spelling, list[n + 1]);
-      else others += textOf(spelling, list[n + 1]);
+      const name = list[n];
+      if (isKnown(name)) text += textOf(name.spelling, list[n + 1]);
+      else others += textOf(typeof name === "string" ? name : name.spelling, list[n + 1]);
     }
     return text + others;
   }
@@ -186,16 +270,35 @@ class Fields {
   }
   /** Spellings and values in turn, as a client sends them. */
   forRequest() {
-    return this.#sortedBy(name => name.inRequests ?? name.spelling);
+    return this.#sortedBy(name => (typeof name === "string" ? name : (name.inRequests ?? name.spelling)));
   }
   /** Only to be read. */
   listing() {
-    return (this.#listing ??= this.#sortedBy(name => name.key));
+    if (this.#listing) return this.#listing;
+    if (this.#arrival) this.#takeLines();
+    this.#listing = this.#sortedBy(this.#hasSpellings ? this.#keysForProgram() : name => name.key);
+    if (this.#list.length > LONG_LIST || this.#hasSpellings) this.#noteRoom();
+    return this.#listing;
+  }
+  /** Like "keyOf". The program may keep each result, so none is made twice, except that short ones are not noted the first time. */
+  #keysForProgram() {
+    const keys = this.#keys;
+    if (!keys) return keyOf;
+    const count = keys.length;
+    if (!count) keys.push("");
+    let at = 0;
+    return name => {
+      const key = keyOf(name);
+      if (typeof name !== "string" || key === name || (!count && key.length < 24)) return key;
+      // They usually come in the same order.
+      if (count > 1 && (keys[++at] === key || (at = keys.indexOf(key)) > 0)) return keys[at];
+      return (keys.push(key), key);
+    };
   }
   toJSON() {
     if (this.#arrival) this.#takeLines();
-    const [known, others, list] = [[], [], this.#list];
-    for (let n = 0; n < list.length; n += 2) (list[n].isKnown ? known : others).push([list[n].key, list[n + 1]]);
+    const [known, others, list, keyFor] = [[], [], this.#list, this.#keysForProgram()];
+    for (let n = 0; n < list.length; n += 2) (isKnown(list[n]) ? known : others).push([keyFor(list[n]), list[n + 1]]);
     if (this.#cookies) known.push([COOKIES, this.cookies()]);
     return Object.fromEntries([...known, ...others]);
   }

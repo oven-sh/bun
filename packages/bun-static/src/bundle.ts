@@ -33,6 +33,7 @@ import {
   returns,
   rewrite,
 } from "./loader";
+import { dataForDevelopment } from "./modules/development";
 import { withOwnDirnames } from "./modules/dirnames";
 import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import { MarkedNamespaces } from "./modules/exports";
@@ -1154,6 +1155,11 @@ async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, cont
   for (const path of others.filter(path => possible?.has(path)).sort())
     (made.warnings ??= []).push(
       `"${relative("", path)}" is in the executable although the branch that loads it never runs. If that is for development, have it test process.env.NODE_ENV itself`,
+    );
+  const shared = new Set(own).difference(new Set(others));
+  for (const path of needed ? await dataForDevelopment(entries, shared, needed, !!made.inputs) : [])
+    (made.warnings ??= []).push(
+      `data of "${relative("", path)}" may be in the executable although the branch that reads it never runs. If that is for development, have it test process.env.NODE_ENV itself`,
     );
   return made;
 }

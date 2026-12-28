@@ -212,3 +212,38 @@ test.skipIf(!hasTier).each(["alone.js", "imports.js"])("reads of NODE_ENV move n
     [1, 2, 3].map(n => ({ line: n, column: line.indexOf("warn") + 1 })),
   );
 });
+
+test.skipIf(!hasTier).each(["bundler", "linker"])(
+  "the build names the imported data for development that stays, without the %s",
+  async without => {
+    const uses = {
+      "imported": "console.log(isDev ? { data } : (data => data)(1));",
+      "key": "console.log(isDev ? data.development : data.production);",
+      "returned": 'export function f() { if (process.env.NODE_ENV === "production") return; console.log(data); } f();',
+      "variable":
+        "import { Mode } from './flag.js'; @(() => {}) class A {} let mode: Mode = process.env.NODE_ENV; switch (mode) { case 'test': console.log(data as {}); }",
+      "fine-direct": 'if (process.env.NODE_ENV !== "production") console.log(data);',
+      "fine-exported": "if (isDev) console.log(data); export { data };",
+      "fine-loaded": 'if (isDev) console.log(data); import("./fine-loaded.json").then(console.log);',
+      "fine-off": "if (isOff) console.log(data);",
+      "fine-read": "if (isDev) console.log(data.production.port); console.log(data.production);",
+      "fine-unknown": "if (isDev || process.argv[2]) console.log(data);",
+    };
+    const files: Record<string, string> = {
+      "flag.js": 'export const isOff = false, isDev = process.env.NODE_ENV !== "production";',
+      "main.js": "",
+    };
+    for (const [name, use] of Object.entries(uses)) {
+      files["main.js"] += `import "./${name}.ts";`;
+      files[`${name}.json`] = '{ "development": { "port": 1 }, "production": { "port": 2 } }';
+      files[`${name}.ts`] = `import { isDev, isOff } from "./flag.js"; import data from "./${name}.json"; ${use}`;
+    }
+    using cwd = tempDir("bun-static-mode", files);
+    const { warnings } = await flatten(`${cwd}/main.js`, true, { script: "main.js", without: [without] }, {});
+    expect(warnings).toEqual(
+      ["imported", "key", ...(without === "linker" ? ["returned"] : []), "variable"].map(name =>
+        expect.stringContaining(`/${name}.json" may be in the executable although the branch`),
+      ),
+    );
+  },
+);

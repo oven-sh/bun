@@ -161,8 +161,8 @@ async function buildWithAOT(
       loader: GIVEN_LOADERS,
       compile: { aot: true, aotTesting, outfile: join(directory, "program") },
       plugins: [
-        { name: "types", setup: build => void build.onLoad({ filter: /(?<!\.d)\.[cm]?tsx?$/ }, withoutChecks) },
         ...plugins,
+        { name: "types", setup: build => void build.onLoad({ filter: /(?<!\.d)\.[cm]?tsx?$/ }, withoutChecks) },
       ],
       metafile: true,
       throw: false,
@@ -171,13 +171,22 @@ async function buildWithAOT(
     rmSync(directory, { recursive: true, force: true });
   }
 }
-/** Undefined if AOT cannot load the program. */
-export async function contentsByAOT(entrypoints: string[], define = {}): Promise<Contents | undefined> {
+/** Undefined if AOT cannot load the program. `texts` has JavaScript to take the place of some files. */
+export async function contentsByAOT(
+  entrypoints: string[],
+  define = {},
+  texts?: Map<string, string>,
+): Promise<Contents | undefined> {
   // AOT adds them as entries, which the metafile does not show.
   const followed = new Set<string>();
   const note = ({ path, kind }: Bun.OnResolveArgs) =>
     void (kind === "entry-point-build" && !entrypoints.includes(path) && followed.add(path));
-  const plugin: Bun.BunPlugin = { name: "entries", setup: build => void build.onResolve({ filter: /^\// }, note) };
+  function setup(build: Bun.PluginBuilder) {
+    build.onResolve({ filter: /^\// }, note);
+    const filter = texts && RegExp(`^(${Array.from(texts.keys(), RegExp.escape).join("|")})$`);
+    if (filter) build.onLoad({ filter }, ({ path }) => ({ contents: texts.get(path)!, loader: "js" }));
+  }
+  const plugin = { name: "entries", setup };
   const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"], [plugin], define);
   if (!success) return;
   const data = new Set(Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))));

@@ -98,13 +98,12 @@ export class Order {
     this.#hasContexts =
       source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !/__later(?!\.markNamespace\?)/.test(source);
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;
-    // Those sections are parsed, so one must not start in a template.
-    const isCode = this.#awaits || forCycles ? testForCode(source) : undefined;
-    const all = Map.groupBy(sectionsOf(source, metafile, isCode), ({ path }) => path);
+    // Sections are parsed and edited, so one must not start in a template.
+    const all = Map.groupBy(sectionsOf(source, metafile, testForCode(source)), ({ path }) => path);
     for (const path of contents.keys()) {
       const sections = all.get(path) ?? [];
       const text = sections.map(({ start, end }) => source.slice(start, end)).join("");
-      const [wrapper] = isCode ? findInCode(text, RegExp(WRAPPER, "gm")) : [WRAPPER.exec(text)];
+      const [wrapper] = this.#awaits || forCycles ? findInCode(text, RegExp(WRAPPER, "gm")) : [WRAPPER.exec(text)];
       modules.set(path, { path, sections, text, wrapper: wrapper?.[1], imports: [], scripts: 0n });
     }
     for (const [n, m] of scripts.map(path => modules.get(path)!).entries())

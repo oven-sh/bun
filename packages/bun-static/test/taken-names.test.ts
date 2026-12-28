@@ -269,4 +269,23 @@ describe.skipIf(!hasTier)("the names", () => {
     "main.mjs": `import { f } from "./a/a.mjs"; console.log(f(), __dirname);`,
     "a/a.mjs": "/*! license */\nexport const f = () => __dirname;",
   });
+
+  agrees(
+    "of a file in a line of a template",
+    {
+      "main.mjs": `import "./a.mjs"; console.log(require("./a.mjs").text());`,
+      "a.mjs":
+        'import "./b.mjs"; import n from "./c.cjs"; export const text = () => n; console.log(`\n// main.mjs\n${n}`);',
+      "b.mjs": `console.log("b");`,
+      "c.cjs": `console.log("c"); module.exports = 1;`,
+    },
+    "--without",
+    "linker",
+  );
+  for (const start of ["", "#!/usr/bin/env bun\n"])
+    agrees(`of a first file that starts with a comment${start && ", after a hashbang"}`, {
+      "main.mjs": start + `import { seen } from "./a.mjs"; import { x } from "polyfill"; console.log(x, seen);`,
+      "a.mjs": "/*! license */\nexport const seen = globalThis.added;",
+      "node_modules/polyfill/index.js": `"use strict"; globalThis.added = 5; exports.x = 1;`,
+    });
 });

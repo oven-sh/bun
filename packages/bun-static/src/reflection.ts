@@ -1,10 +1,14 @@
 // Finds the calls for which a closed program may need any method of a built-in, while it only has those of `callLeftOut`.
+import { loopsAround, reachedFrom, writtenIn } from "./computes";
 import { givesReceiver, helpersIn, parts, testsOwnKey } from "./infer";
 import { admits, keysOf } from "./keys";
 import { hasDirective } from "./lower";
-import type { Plan } from "./plan";
+import { targets, type Plan } from "./plan";
 import { isFunction, type Node } from "./scope";
 import type { Instr } from "./ssa";
+
+/** A program that computes with the data of its templates has most, and one that only shows results about none. */
+const MAX_BLURRED_SHARE = 0.25;
 
 const leaves = (s: Node): boolean =>
   s?.type === "BlockStatement" ? leaves(s.body.at(-1)) : /^(Return|Throw|Break|Continue)Statement$/.test(s?.type);
@@ -62,4 +66,31 @@ export function reflectiveCalls(plan: Plan) {
   if (!calls.length) return calls;
   const searched = searchedBuiltins(plan);
   return calls.filter(i => parts(i.args[1].type).some(part => searched.has(inference.builtinAbove(part))));
+}
+
+/** The engine would get a copy, and `lastIndex` would not come back. */
+export function passesPattern({ inference }: Plan, { args: [, receiver, first], x }: Instr) {
+  const given = first?.type.cls.flatMap(c => (x.spread ? c.elements.type.cls : c)) ?? [];
+  return [...receiver.type.cls, ...given].some(c => inference.inherits(c, inference.snapshot.realm.RegExp.prototype));
+}
+
+const positionOf = ({ node }: Instr) => `${node.start} ${node.end}`;
+const readsIn = (plan: Plan) =>
+  writtenIn(plan).filter(
+    i => i.op === "get" && i.node?.type === "MemberExpression" && i.node.parent?.callee !== i.node,
+  );
+
+/** The positions of the reads that the program seems to repeat, and that only find its own values. */
+export function exactReads(plan: Plan) {
+  const repeats = (i: Instr) => loopsAround(i) || (i.op !== "entry" && plan.recursions.has(i));
+  const called = reachedFrom([...plan.owner.keys().filter(repeats).flatMap(targets)], f => f.instrs().flatMap(targets));
+  const reads = readsIn(plan).filter(i => repeats(i) || called.has(i.instance));
+  const vague = reads.filter(i => i.type.cls.some(c => c.host || c.inherited));
+  return new Set(reads.map(positionOf)).difference(new Set(vague.map(positionOf)));
+}
+
+/** What the engine sees may hold anything. Parts guess layouts and numbers there, and a closed program does not. */
+export function blursMany(exact: Set<string>, plan: Plan) {
+  const vague = readsIn(plan).filter(i => i.type.cls.some(c => c.host));
+  return exact.intersection(new Set(vague.map(positionOf))).size > Math.max(1, MAX_BLURRED_SHARE * exact.size);
 }

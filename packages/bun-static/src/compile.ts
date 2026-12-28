@@ -58,7 +58,7 @@ import { Linker } from "./parts/link";
 import { prebuild } from "./parts/prebuilt";
 import { placeAt } from "./places";
 import { Plan } from "./plan";
-import { reflectiveCalls } from "./reflection";
+import { blursMany, exactReads, passesPattern, reflectiveCalls } from "./reflection";
 import { brokenNoHeapContracts, leftToCollector, locate, summaryOf } from "./report";
 import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
@@ -322,6 +322,9 @@ function withFoundMethods(first: Plan, flat: string, options: CompileOptions) {
       // The methods that it has so far will have to do.
     }
   };
+  const exact = exactReads(first);
+  const whole = !calls.some(i => passesPattern(first, i)) && attempt("forwardFound");
+  if (whole && !blursMany(exact, whole)) return whole;
   // Only the latest snapshot can be compiled.
   return attempt("callFound") ?? planClosed(flat, "", options);
 }

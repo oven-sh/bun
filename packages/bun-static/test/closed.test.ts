@@ -203,6 +203,9 @@ describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has 
       expect((await agrees(evaluator(data, texts, call))).isClosed).toBe(true);
     },
   );
+  test("may be a function of a constructor", async () => {
+    await agrees(evaluator("Number, Array", "Number.isInteger.n Array.of.n"));
+  });
   test("recurs as deeply as the program's own functions", async () => {
     const data = `list: [n], down: () => (depth++ < 3000 ? invoke(at("list", method), data.list, data.down) : depth)`;
     await agrees(`let depth = 0; const method = "flatMap".slice(n >> 3);` + evaluator(data, "list.flatMap.down"));

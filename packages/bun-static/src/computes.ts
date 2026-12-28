@@ -27,10 +27,10 @@ function* outward(node: Node) {
   for (let n = node; n && !isFunction(n); n = n.parent) yield n;
 }
 const isLoop = (n: Node) => /^(For|While|DoWhile)/.test(n.type);
-const loopsAround = ({ node }: Instr) => [...outward(node)].filter(isLoop).length;
+export const loopsAround = ({ node }: Instr) => [...outward(node)].filter(isLoop).length;
 const countSites = (instrs: Instr[]) => new Set(instrs.map(i => i.node)).size;
 
-const writtenIn = ({ instances }: Plan) => instances.filter(f => !f.fn.prelude).flatMap(f => f.instrs());
+export const writtenIn = ({ instances }: Plan) => instances.filter(f => !f.fn.prelude).flatMap(f => f.instrs());
 /** Most of a package never runs, or only once. */
 function outsideOfPackages(plan: Plan) {
   const { origins, source } = plan.inference.snapshot;
@@ -131,7 +131,7 @@ function repeatsWork(n: Node) {
   return REPEATS.test(name) && !isChore(n.callee.object, n.arguments[0]?.body);
 }
 const workIn = (n: Node) => [...reachedFrom([n], children)].filter(repeatsWork);
-function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
+export function reachedFrom<T>(first: T[], next: (from: T) => T[]) {
   const all = new Set(first);
   for (const f of all) for (const other of next(f)) all.add(other);
   return all;

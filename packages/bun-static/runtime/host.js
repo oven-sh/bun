@@ -1785,6 +1785,7 @@ const callerOfFound = otherwise => function callee(...args) {
   return result === null ? otherwise(callee, this, ...args) : result;
 };
 const callFound = callerOfFound(() => throwLeftOut());
+const forwardFound = callerOfFound(forward);
 /** Null if it does not have the method. */
 function callOnValue(f, x, a, b) {
   "use rare";

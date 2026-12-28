@@ -224,6 +224,8 @@ RARE void relieve_both(void) {
   repeats = was_precaution && !is_pressed && engine_before - size > 8 * (i64)PAGE * std::abs(pages_before - (i64)pages_in_use()) ? repeats + 1 : 0;
   if (repeats > 1 && !Natives::Loop::isServing() && has_memory_for(2 * size)) return (void)(least_engine_size = size);
   end_pressure();
+  // As in "collect_from". A server may never get there while memory is short.
+  if (suspects_build(false)) begin_pressure(0, false);
 }
 
 RARE void run_parser(size_t length, const std::function<void()>&);

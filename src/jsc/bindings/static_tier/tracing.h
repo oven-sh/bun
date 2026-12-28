@@ -1614,6 +1614,16 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "upper.h"
 #include "recursion.h"
 #include "stops.h"
+RARE void sweep_patterns(Marker& m) {
+  auto sweep = [&](auto& entry) {
+    if (!entry.pattern) return;
+    if (m.reason & MOVING || m.is_dead(entry.pattern)) entry.pattern = 0, live_patterns.count--;
+    else if (!is_old(entry.pattern)) vector_push(&live_patterns.young, entry.hash);
+  };
+  std::span young(live_patterns.young.items, std::exchange(live_patterns.young.length, 0));
+  if (m.reason & (FULLY | MOVING)) std::ranges::for_each(live_patterns.all, sweep);
+  else for (u32 hash : young) sweep(live_patterns.find(hash));
+}
 // The bytes up to the last collection.
 NO_ROOT i64 earlier_allocated;
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
@@ -1714,8 +1724,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   if (doubts) settle_doubts(m);
   if (has_recent_texts)
     for (auto& recent : recent_texts) if (recent.string >= HEAP && (reason & MOVING || m.is_dead(recent.string))) recent = {};
-  if (live_patterns.count)
-    for (auto& entry : live_patterns.all) if (entry.pattern && (reason & MOVING || m.is_dead(entry.pattern))) entry.pattern = 0, live_patterns.count--;
+  if (live_patterns.count) sweep_patterns(m);
   if (has_trimmed_arrays)
     for (Trimmed& known : trimmed_arrays) if (known.array >= HEAP && (reason & MOVING || m.is_dead(known.array))) known = {};
   if (FENCING) review_fences(m);

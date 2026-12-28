@@ -345,6 +345,8 @@ NO_ROOT struct LivePatterns {
   std::span<Entry> all;
   // Of the entries with a pattern, and of those with a hash.
   u32 count, taken;
+  // The hashes of the patterns that a young collection may find dead.
+  VectorOf<u32> young;
 
   Entry& find(u32 hash) {
     for (u32 n = mix(hash);; n++) if (Entry& entry = all[n & (all.size() - 1)]; !entry.hash || entry.hash == hash) return entry;

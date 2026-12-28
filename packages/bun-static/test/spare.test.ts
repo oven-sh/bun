@@ -33,6 +33,26 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=c
 );
 
 test.concurrent.skipIf(!hasTier || isASAN)(
+  "patterns that cannot be shared cost no more for the attempt",
+  async () => {
+    using directory = tempDir("bun-static-spare", {});
+    const [source, exe] = [join(import.meta.dir, "spare/patterns.mjs"), `${directory}/main`];
+    await run({}, bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", exe, "--without=closed,parts");
+    const [plenty, limit] = [{ BUN_STATIC_MEMORY_MB: "100000" }, { BUN_STATIC_MEMORY_MB: "400" }];
+    const [[least], [megabytes]] = [await run(plenty, exe), await run(limit, exe)];
+    expect(+megabytes).toBeLessThan(+least + 5);
+    let ratio = Infinity;
+    // A whole run takes several times as long while other processes need the caches.
+    for (let tries = 0; tries < 6 && ratio >= 2; tries++) {
+      const [[, shortest], [, time]] = await Promise.all([plenty, limit].map(env => run(env, exe, "repeats")));
+      ratio = +time / +shortest;
+    }
+    expect(ratio).toBeLessThan(2);
+  },
+  600_000,
+);
+
+test.concurrent.skipIf(!hasTier || isASAN)(
   "instances of a class without methods take no more than literals",
   async () => {
     using directory = tempDir("bun-static-spare", {});

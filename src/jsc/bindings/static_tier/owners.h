@@ -79,7 +79,8 @@ public:
       while (at != stretches.end() && at->owner == word) bytes += at++->bytes;
       // The heap cannot be extended here. Each bin may need a page, and some are shunned.
       B fits = total + bytes <= most && !may_be_unmapped((page_top + BINS + 2 * ROUND_PAGES + shunned_count + 2) * PAGE + 2 * (total + bytes));
-      fits && m.is_dead(owner) && is_plain(owner) && are_copies_smaller(bytes, owner) ? void(total += bytes) : m.keep_cell(owner);
+      if (fits && m.is_dead(owner) && is_plain(owner) && are_copies_smaller(bytes, owner)) total += bytes, note_freed_text(size_of_cell(owner) - bytes);
+      else m.keep_cell(owner);
     }
     if (total) each_lonely_view([&](P view) {
       Address owner = OWNER(view);

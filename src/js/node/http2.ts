@@ -5666,7 +5666,7 @@ class ClientHttp2Session extends Http2Session {
       destroySessionInternally(this);
       return;
     }
-    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2(error) ?? error);
+    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2?.(error) ?? error);
   }
   #onDrain() {
     const parser = this.#parser;

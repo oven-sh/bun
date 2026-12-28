@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 5ec84205aab0460cd83900c89c59d2d7d4c92516377693a525a197cf424d6efb.
+// Written against that file with the SHA-256 c1b7919f7a8639f73f30fb332a6d113078750e9039b923c990fd43e0863d5902.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -5790,7 +5790,7 @@ class ClientHttp2Session extends Http2Session {
       destroySessionInternally(this);
       return;
     }
-    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2(error) ?? error);
+    this.destroy(staticNetOf(this[bunHTTP2Socket])?.errorForHttp2?.(error) ?? error);
   }
   #onDrain() {
     const parser = this.#parser;

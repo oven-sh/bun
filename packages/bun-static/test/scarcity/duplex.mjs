@@ -1,5 +1,5 @@
 // Sends streams to a server that answers at once, and later adds their sizes. Prints how many have gone wrong.
-import { closeSync, openSync, promises, writeFileSync } from "node:fs";
+import { closeSync, openSync, promises, truncateSync, writeFileSync } from "node:fs";
 const [url, kind, tier] = process.argv.slice(2);
 if (tier === "engine") new Function("/* bun:jsc */ " + tier);
 async function send(path, use, signal) {
@@ -65,7 +65,23 @@ function countFree() {
   } catch {}
   return all.map(fd => closeSync(fd)).length;
 }
+const LARGE = 2 ** 26;
+const large = ends => new ReadableStream({ start: c => (c.enqueue(new Uint8Array(LARGE)), ends && c.close()) });
+/** The server does not read this. */
+const leave = async body => (await fetch(url + "deaf", { method: "POST", body }), console.log(0));
+/** It reads this after a long time, and only the request can keep the process alive until then. */
+async function waitForServer(body, use) {
+  const response = await fetch(url + "late", { method: "POST", body });
+  setTimeout(async () => console.log((await response.text()) - LARGE), 7500).unref();
+  await use?.(response);
+}
 const kinds = {
+  stalled: () => leave(large(false)),
+  "stalled-end": () => leave(large(true)),
+  "stalled-file": () => (writeFileSync(tier, ""), truncateSync(tier, LARGE), leave(Bun.file(tier))),
+  "late-use": () => waitForServer(large(true), async r => (await Bun.sleep(6500), r.body)),
+  "relayed-text": async () => waitForServer((await fetch(url + "large")).textStream()),
+  relayed: async () => waitForServer((await fetch(url + "large")).body),
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
   async copies() {

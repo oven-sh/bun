@@ -125,6 +125,12 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       "starved",
       "touched",
       "full",
+      "stalled",
+      "stalled-end",
+      "stalled-file",
+      "late-use",
+      "relayed",
+      "relayed-text",
       "fitting",
       "few",
       "copies",
@@ -137,8 +143,11 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       async kind => {
         await using server = createServer((request, response) => {
           let size = 0;
+          if (request.url === "/large") return void response.end(Buffer.alloc(2 ** 26));
           response.write(Buffer.alloc(request.url === "/paused" ? 300_000 : 1, " "));
           if (request.method === "GET") return;
+          if (request.url === "/deaf" || request.url === "/late") request.pause();
+          if (request.url === "/late") setTimeout(() => request.resume(), 10_000);
           request.on("data", bytes => (size += bytes.length)).on("end", () => response.end(String(size)));
         });
         await once(server.listen(0, "127.0.0.1"), "listening");

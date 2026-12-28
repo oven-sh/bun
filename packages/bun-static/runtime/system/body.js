@@ -218,6 +218,7 @@ class Body {
     if (kind === STREAM || kind === FAILED || (kind === BLOB && this.content.range)) {
       const source = this.source();
       const text = kind === FAILED ? source : require("./consumers").decodedSource(source);
+      if (source.origin) (decodedOrigins ??= new WeakMap()).set(text, source.origin.constructor);
       return (this.take(), streamOf(text));
     }
     const [source, text] = [lazySource(), $prelude.stateOfPromise(this.read("text"))[1]];
@@ -326,6 +327,9 @@ class Body {
 /** Nothing changes it. */
 const NO_BODY = new Body(NULL);
 
+let decodedOrigins;
+/** The class of the first feed of a stream, or of the stream whose text it has. */
+const classOfOrigin = source => source.origin?.constructor ?? decodedOrigins?.get(source);
 /** Whether only the engine can make a body of it. This has no effects. */
 function isBodyForEngine(x) {
   if (!$isObject(x)) return false;
@@ -387,4 +391,5 @@ module.exports = {
   alreadyUsed,
   bodyFrom,
   isBodyForEngine,
+  classOfOrigin,
 };

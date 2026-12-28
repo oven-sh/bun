@@ -46,6 +46,8 @@ class Load {
   /** A text or bytes. */
   content;
   source;
+  /** Whether that may be a download, which keeps Bun alive while it waits for room. */
+  isRelayed = false;
   /** A Part with a known size. */
   file;
   /** What has been declared of the last two. */
@@ -134,6 +136,7 @@ class Load {
   constructor(body, compresses, isPlain, isRefused) {
     body.lift(false);
     const { kind, content } = body;
+    this.isRelayed = body.isForeign;
     if (kind === STREAM || kind === FAILED) return void (this.source = body.source());
     body.take();
     if (kind !== BLOB) return void this.#takeContent(content);

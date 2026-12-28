@@ -4,7 +4,7 @@ const { joinOwned, joinShort, nothing } = require("./interfaces");
 const { Fields, headersOf, nameOf, trimmed } = require("./headers");
 const { Source, Deferred, DONE: SETTLED, react } = require("./readable");
 const { NATIVE_STREAM, DECODED_FROM } = require("./contents");
-const { NO_BODY, Body } = require("./body");
+const { NO_BODY, Body, classOfOrigin } = require("./body");
 const { receivedResponse, knownMethod } = require("./bodies");
 const { connect } = require("./sockets");
 const {
@@ -448,6 +448,14 @@ $prelude.hooks.requests = {
 
 /** An upload behind an unread response keeps the process alive for so long after its latest progress. */
 const STALL_TIME = 500;
+/** Behind an untouched one, it does for so many ticks without progress. Bun does not wait at all. */
+const MAX_STILL_TICKS = 5;
+let stillTimer;
+const watchStill = () => (stillTimer ??= inBackground(countStill, FAST_TICK));
+function countStill() {
+  stillTimer = undefined;
+  links.forEach(link => (link.user ?? link.dozer?.exchange)?.countStill?.());
+}
 const SWEEP_TIME = 5000;
 let sweeper;
 /** A busy program may never get to such a collection by itself. The longer a body stays unread, the rarer these are. */
@@ -623,7 +631,9 @@ class Download {
   }
   noteUse() {
     const exchange = this.#exchange;
-    if (exchange.isUntouched) ((exchange.isUntouched = false), exchange.upload && exchange.hold(true));
+    if (!exchange.isUntouched) return;
+    exchange.isUntouched = false;
+    if (exchange.upload || exchange.stillTicks) exchange.hold(true);
   }
   /** A reader would first get what has arrived. */
   showFailure() {
@@ -706,9 +716,12 @@ class Exchange {
   isPaused;
   isCutShort;
   isOrphan;
-  /** Whether it sends a stream, and nothing has asked for the body of its response. */
+  /** Whether it sends a stream or a file, and nothing has asked for the body of its response. */
   isUntouched;
   hasDelayedEnd;
+  /** For how long the socket has had that many bytes to send. */
+  stillTicks = 0;
+  stillSize = 0;
   hasBody;
   hasTurn;
   isQueued;
@@ -727,6 +740,7 @@ class Exchange {
     const { url, fields, load, signal, compression } = (this.plan = plan);
     this.streams = !!load?.source;
     if (load?.source || load?.file) this.load = load;
+    if (this.streams) load.isRelayed ||= classOfOrigin(load.source) === Download;
     [this.content, plan.load] = [load?.content];
     if (signal?.aborted) return void this.abort();
     try {
@@ -942,7 +956,8 @@ class Exchange {
   drain() {
     (this.watchTime(), this.stallTimer?.refresh());
     if (this.source) this.movedAt = $prelude.clock(1);
-    if (this.upload) (this.upload.resume(), this.isUntouched && this.hold(false));
+    this.stillTicks = 0;
+    if (this.upload) (this.upload.resume(), this.isUntouched && this.upload && this.hold(false));
     else if (this.stage !== TUNNEL) this.isSent = true;
   }
 
@@ -977,8 +992,17 @@ class Exchange {
   }
   /** Keeps the process alive if that is wanted, or there is an upload. Behind an untouched response, a stream that has nothing to send has to see to that itself. */
   hold(isWanted) {
-    const { upload } = this;
-    this.link?.socket.hold(!this.isPaused && (isWanted || (!!upload && (!this.isUntouched || upload.isFull))));
+    const { upload, isUntouched } = this;
+    const sends = !!upload && (!isUntouched || ((upload.isFull || !this.streams) && this.stillTicks < MAX_STILL_TICKS));
+    this.link?.socket.hold(!this.isPaused && (isWanted || sends));
+    if (isUntouched && (isWanted || sends)) watchStill();
+  }
+  countStill() {
+    if (!this.isUntouched || this.isSent || !this.link || this.load.isRelayed) return;
+    const { unsent } = this.link.socket;
+    if (!unsent || unsent !== this.stillSize) [this.stillSize, this.stillTicks] = [unsent, 0];
+    if (!unsent && this.streams) return;
+    ++this.stillTicks < MAX_STILL_TICKS ? watchStill() : this.hold(false);
   }
   resume() {
     const { socket } = this.link;
@@ -1182,6 +1206,7 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
+    else if (this.upload) this.isUntouched = status !== 101;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => {
       if (!this.source.isDisturbed) feed.stopDelayingEnd();

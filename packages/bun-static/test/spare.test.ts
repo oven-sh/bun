@@ -115,3 +115,27 @@ test.concurrent.skipIf(!hasTier || isASAN).each([
   },
   600_000,
 );
+
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=closed,parts"])(
+  "replaced rows are freed even if only their elements need new memory, %s",
+  async flag => {
+    using directory = tempDir("bun-static-spare", {});
+    const [source, exe] = [join(import.meta.dir, "spare/replaced.mjs"), `${directory}/main`];
+    const cli = [bunExe(), join(import.meta.dir, "../cli.ts"), source, flag, "-o"];
+    await run({}, ...cli, exe);
+    await run({}, ...cli, `${exe}-checked`, "--check");
+    await run({ BUN_STATIC_INSPECT: "1" }, ...cli, `${exe}-inspected`);
+    for (const kind of ["filled", "pushed", "typed"]) {
+      // Up to 120 MB of them are alive.
+      const [limited, sum] = await run({ BUN_STATIC_MEMORY_MB: "180" }, exe, kind, "30000");
+      const [unlimited] = await run({}, exe, kind, "30000");
+      expect(+limited, kind).toBeLessThan(180);
+      expect(+unlimited, kind).toBeLessThan(250);
+      expect(sum).toBe((await run({}, bunExe(), source, kind, "30000"))[1]);
+      const [, expected] = await run({}, bunExe(), source, kind, "500");
+      expect((await run({}, `${exe}-checked`, kind, "500"))[1]).toBe(expected);
+      expect((await run({ BUN_STATIC_INSPECT: "1x3" }, `${exe}-inspected`, kind, "500"))[1]).toBe(expected);
+    }
+  },
+  600_000,
+);

@@ -1203,8 +1203,8 @@ export class Emitter {
   }
   #grow(array: Value, c: Class, count: Node, isFull: Node) {
     const operands = [array.code, count, this.#elementSize(c)];
-    if (!this.ownership.mayLackRoom(this.instr)) return when(unlikely(isFull), native("array_grow", ...operands));
-    const grows = native("array_grows", ...operands);
+    if (!this.ownership.mayLackRoom(this.instr)) return when(unlikely(isFull), native("inferred_grow", ...operands));
+    const grows = native("inferred_grows", ...operands);
     // See `RESUMES`.
     return this.instr.block.handler
       ? seq([
@@ -2102,7 +2102,7 @@ export class Emitter {
       }
       case "typed":
         return this.allocate(i.cls!, o => [
-          native("array_zeroed", o.code, this.index(b), this.#elementSize(i.cls!)),
+          native("inferred_zeroed", o.code, this.index(b), this.#elementSize(i.cls!)),
           this.#finish(o),
         ]);
       case "call":

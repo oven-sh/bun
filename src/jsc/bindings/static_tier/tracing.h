@@ -7,6 +7,7 @@
 //
 // These are all the places where a collection may start. Each kind has its own test under BUN_STATIC_STRESS.
 // 1. In the runtime, where it takes an object, a string or the large storage of an array, or asks for room. Not in "alloc" or "flatten".
+//    Without parts, also where generated code asks for storage of any size. See "give_storage".
 //    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
 //    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
 // 2. On the way back to generated code, from whatever may call "flatten" or returns a cell that it has just taken. See returns.h. That includes functions
@@ -1907,6 +1908,21 @@ OUTLINE void pace_large_cell(i64 bytes) {
   else if (!HAS_PARTS && until_collection < bytes && 4 * until_collection < 4 * allowance - bytes && bytes > full_work / 2 && bytes > marked_bytes / 8) collect(AMID_OBJECT | FULLY);
   else if (until_collection < bytes && 2 * until_collection < allowance + bytes / 4) collect(AMID_OBJECT | (bytes > 2 * full_work && bytes > headroom / 2 ? FULLY : 0));
 }
+// Inferred code takes the cells that it has dropped without asking, so it may never need a run. But storage that has survived a collection is only free after another.
+// So that code may collect wherever it gives an array storage, as it does anyway if that is large. Mostly a new object comes first, which leaves less to guess at.
+template<auto give, typename Size> OUTLINE auto give_storage_late(P a, u64 count, Size size) {
+  B is_urgent = is_pressed || ceiling_bytes || -until_collection > marked_bytes / 4 + (1 << 20) || STRESSING || program.inspects;
+  if (UNLIKELY(is_urgent) && count * size <= MAX_SMALL) collect(AMID_OBJECT);
+  TAIL give(a, count, size);
+}
+template<auto give, typename Size> static auto give_storage(P a, u64 count, Size size) {
+  if (STRESSING && !HAS_PARTS) provoke();
+  if (UNLIKELY(until_collection < 0) && !HAS_PARTS) TAIL give_storage_late<give>(a, count, size);
+  TAIL give(a, count, size);
+}
+constexpr auto inferred_grow = give_storage<array_grow, u32>;
+constexpr auto inferred_grows = give_storage<array_grows, u32>;
+constexpr auto inferred_zeroed = give_storage<array_zeroed, u64>;
 static void start_tracing(void) {
   Natives::Memory::runtime = &MEMORY_RUNTIME, state.sure_elements = MAX_SMALL / 8, start_budget();
   scratch_size = lean.is_on ? std::clamp(still_allowed().least() / 256, SEGMENT, SCRATCH_SIZE) : SCRATCH_SIZE;

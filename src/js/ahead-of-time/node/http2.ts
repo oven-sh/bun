@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http2.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7d124ed988819cd551ef439df22c56504753b0409cc9dce27a2f3dc5bac97d65.
+// Written against that file with the SHA-256 831b3b145c2c7a96d918d10cdbc41bb022c1e25a957438b91d3eb17208231e7f.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:http2"
@@ -6285,12 +6285,6 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
-    // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
-    const closingSocket = this.#closingSocket;
-    if (closingSocket) {
-      (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);
-      queueMicrotask(FunctionPrototypeBind.$call(hideClosingSocket, undefined, this));
-    }
     // Set once a stream id was allocated.
     let allocated = false;
     try {
@@ -6450,6 +6444,12 @@ class ClientHttp2Session extends Http2Session {
       }
 
       if (this.destroyed) {
+        // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
+        const closingSocket = this.#closingSocket;
+        if (closingSocket) {
+          (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);
+          queueMicrotask(FunctionPrototypeBind.$call(hideClosingSocket, undefined, this));
+        }
         const req = new ClientHttp2Stream(undefined, this, headers);
         process.nextTick(destroyWithInvalidSessionNT, req);
         publishClientStreamCreated(req, headers);

@@ -6161,12 +6161,6 @@ class ClientHttp2Session extends Http2Session {
   }
 
   request(headers?: HeadersObject | any[] | null, options?: ClientRequestOptions) {
-    // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
-    const closingSocket = this.#closingSocket;
-    if (closingSocket) {
-      (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);
-      queueMicrotask(FunctionPrototypeBind.$call(hideClosingSocket, undefined, this));
-    }
     // Set once a stream id was allocated.
     let allocated = false;
     try {
@@ -6326,6 +6320,12 @@ class ClientHttp2Session extends Http2Session {
       }
 
       if (this.destroyed) {
+        // grpc-js 1.9 reads `session.socket.destroyed` right after request(), and retries without yielding if that throws.
+        const closingSocket = this.#closingSocket;
+        if (closingSocket) {
+          (closingSockets ??= new (require("internal/primordials").SafeWeakMap)()).set(this, closingSocket);
+          queueMicrotask(FunctionPrototypeBind.$call(hideClosingSocket, undefined, this));
+        }
         const req = new ClientHttp2Stream(undefined, this, headers);
         process.nextTick(destroyWithInvalidSessionNT, req);
         publishClientStreamCreated(req, headers);

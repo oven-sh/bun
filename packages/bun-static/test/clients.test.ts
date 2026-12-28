@@ -2336,6 +2336,25 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([])).toBe("replaced\n");
   });
 
+  test("the standard streams work if other code has replaced the streams of node:fs", async () => {
+    const replace = `const fs = require("node:fs");
+      for (const key of ["ReadStream", "WriteStream"]) {
+        const Old = fs[key];
+        fs[key] = function (...args) { Old.apply(this, args); };
+        fs[key].prototype = Object.create(Old.prototype);
+      }`;
+    const source = `if (process.argv[2]) ${required};
+      if (process.argv[3]) require("./compiled.cjs");
+      await process.stdin.toArray();
+      for (const text of "abc") process.stdout.write(text);
+      process.exit();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": replace, "compiled.cjs": replace });
+    for (const twice of ["", "1"]) {
+      expect(await program.compare(["/loaded.cjs", twice])).toBe("abc");
+      expect(await program.compare(["", twice], { BUN_OPTIONS: "--preload ./loaded.cjs" })).toBe("abc");
+    }
+  });
+
   test("the engine's requests heed a list of blocked addresses that all sockets inherit", async () => {
     using server = rawServer(() => ok("body"));
     const source = `const net = require("node:net");

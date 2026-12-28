@@ -13,6 +13,8 @@ export const data = {
 export const patches: Area["patches"] = {
   "builtins/ProcessObjectInternals": [
     [/^module\.exports\.(?!getStdioWriteStream|getStdinStream|createOnWarning)[^]*?^\}\n/gm, ""],
+    ["new fs.WriteStream(", `new ($$classOfStdio(fs, "WriteStream"))(`],
+    [`require("node:fs").ReadStream`, `$$classOfStdio(require("node:fs"), "ReadStream")`],
     ["Bun.stdin.stream()", `require("./standardInput").streamOfInput()`],
     ["native.$bunNativePtr", `require("./standardInput").handleOfInput()`],
     ["native.getReader()", `require("./standardInput").lockInputFor(stream)`],

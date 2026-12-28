@@ -52,14 +52,15 @@ test("__esModule is only in the namespace of a module that was required", async 
       }
       const has = namespace =>
         [namespace.__esModule, "__esModule" in namespace, Reflect.has(namespace, "__esModule")].join();
-      // One \`in\` sees both, often enough for the JIT, which must not take the answer for one as the answer for the other.
-      function count() {
-        const counts = { outer: 0, inner: 0 };
-        for (let i = 0; i < 1e4; i++) if ("__esModule" in (i % 2 ? outer : inner)) counts[i % 2 ? "outer" : "inner"]++;
-        return JSON.stringify(counts);
+      const objects = { outer, inner, proxy: new Proxy(inner, {}), heir: Object.create(inner) };
+      // The JIT must not change an answer, nor take the one for an object as the one for the next.
+      function count(object) {
+        let count = 0;
+        for (let i = 0; i < 2e4; i++) if ("__esModule" in object) count++;
+        return count;
       }
       const print = title =>
-        console.log(title, "outer", has(outer), "inner", has(inner), typeof interopModule(outer).z, count());
+        console.log(title, typeof interopModule(outer).z, ...Object.values(objects).flatMap(it => [has(it), count(it)]));
 
       print("import:");
       createRequire(import.meta.url)("./inner.mjs");
@@ -67,17 +68,23 @@ test("__esModule is only in the namespace of a module that was required", async 
       inner.__esModule = false;
       print("unset:");
       console.log("exported:", has(marked));
+
+      const end = {};
+      const closesCycle = { get has() { Object.setPrototypeOf(end, new Proxy(end, {})); } };
+      Object.setPrototypeOf(end, new Proxy(Object.create(inner), closesCycle));
+      console.log("cycle:", typeof ("__esModule" in end));
     `,
   });
   await using proc = Bun.spawn({ cmd: [bunExe(), "main.mjs"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toBe("");
   expect(stdout.trim().split("\n")).toEqual([
-    `import: outer ,false,false inner ,false,false object {"outer":0,"inner":0}`,
+    `import: object ,false,false 0 ,false,false 0 ,false,false 0 ,false,false 0`,
     // require() returns the namespace that import gives, so Vitest's code is misled from here on.
-    `require: outer ,false,false inner true,true,true undefined {"outer":0,"inner":5000}`,
-    `unset: outer ,false,false inner ,false,false object {"outer":0,"inner":0}`,
+    `require: undefined ,false,false 0 true,true,true 20000 ,true,true 20000 ,true,true 20000`,
+    `unset: object ,false,false 0 ,false,false 0 ,false,false 0 ,false,false 0`,
     `exported: true,true,true`,
+    `cycle: boolean`,
   ]);
   expect(exitCode).toBe(0);
 });

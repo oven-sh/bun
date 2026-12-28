@@ -17,7 +17,8 @@ async function runIn(cwd: string, ...cmd: string[]) {
 async function expectLittleMemory(flag: string, setup: string, steps: string[], megabytes: number) {
   using cwd = tempDir("bun-static-ties", {
     "main.mjs": `import { readFileSync } from "node:fs";
-      const text = n => (n + 100000 + ",").repeat(9000), bytes = n => new Uint8Array(63000).fill(n);
+      const written = text => (text.includes("#") ? "" : text);
+      const text = n => written((n + 100000 + ",").repeat(9000)), bytes = n => new Uint8Array(63000).fill(n);
       const turn = () => new Promise(done => setImmediate(done));
       let last;
       ${setup}

@@ -22,23 +22,25 @@ const holders = [
 ];
 
 const kept = ["", "", "", "", "", ""];
+// A repetition takes no room until it is read.
+const written = text => (text.includes("\0") ? "" : text);
 function make() {
   const size = [1024, 1100, 1100, 1100, 3000, 9000, 9000, 40_000, 70_000, 300_000][below(10)];
   const unit = (below(4) ? "a" : "\u3042") + (1e8 + below(1e6));
   const [way, old] = [below(8), kept[below(kept.length)]];
   if (way === 0) return unit.repeat(size / 10 + 99).slice(7, 7 + size);
-  if (way === 1) return unit.repeat(size / 20) + "-" + unit.repeat(size / 20 + 3);
+  if (way === 1) return written(unit.repeat(size / 20)) + "-" + written(unit.repeat(size / 20 + 3));
   if (way === 2) {
     let text = "";
     while (text.length < Math.min(size, 9000)) text += unit;
     return text;
   }
-  if (way > 5 || old.length < 1100) return unit.repeat(size / 10 + 1);
+  if (way > 5 || old.length < 1100) return written(unit.repeat(size / 10 + 1));
   return way === 3 ? old : way === 4 ? old + unit : old.slice(below(50));
 }
 const junk = [];
 function churn(count) {
-  while (count--) junk[below(20)] = ("j" + count).repeat(below(3) ? 3 : 400);
+  while (count--) junk[below(20)] = written(("j" + count).repeat(below(3) ? 3 : 400));
 }
 
 const held = [];

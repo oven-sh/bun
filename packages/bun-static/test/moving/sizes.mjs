@@ -44,6 +44,8 @@ const cases = {
   },
   "texts that nothing reads"() {
     kept = Array.from({ length: 1000 }, (_, n) => (n + " €").repeat(n % 2 ? 400 : 2500));
+    // A repetition takes no room until it is read.
+    kept = kept.filter(text => !text.includes("#"));
     return atRest(12);
   },
   "more of them than one rest compresses"() {

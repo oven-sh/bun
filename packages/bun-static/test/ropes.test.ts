@@ -1,4 +1,4 @@
-// See static_tier/ropes.h. With --check, code that reads a rope without flattening it ends the program.
+// See static_tier/ropes.h and repeats.h. With --check, code that reads a rope without flattening it ends the program.
 
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -12,7 +12,8 @@ const MODES = {
   sealed: ["--without", "inference", "--sealed"],
 };
 const PORTABLE: Record<string, string> = process.arch === "x64" ? { SIMDUTF_FORCE_IMPLEMENTATION: "westmere" } : {};
-const PRELUDE = `const zero = Math.min(process.argv.length, 0), flat = (s, n) => s.repeat(n + zero);
+const PRELUDE = `const zero = Math.min(process.argv.length, 0), lazy = (s, n) => s.repeat(n + zero);
+  const flat = (s, n) => ((s = lazy(s, n)).includes("\\x7f") ? "" : s);
   let state = 1;
   const below = n => (state = (state * 48271) % 2147483647) % n;
   function digest(s) { let sum = s.length; for (let n = 0; n < s.length; n++) sum = (sum * 31 + s.charCodeAt(n)) | 0; return sum; }`;
@@ -57,6 +58,8 @@ const DYNAMIC_USES = `({ [R]: 1 })[F] ¦ ({ [F]: 1 })[R] ¦ R in {} ¦ [1][R] ¦
   Bun.hash(R) ¦ Bun.stringWidth(R) ¦ Bun.stripANSI(R) ¦ Bun.escapeHTML(R) ¦ path.basename(R) ¦ path.join(R, R) ¦ path.resolve("/", R) ¦
   fs.existsSync(R) ¦ URL.parse(R, "http://a/") ¦ URL.canParse(R) ¦ new URLSearchParams(R) ¦ [...new Intl.Segmenter().segment(R)].length ¦
   new Error(R).stack.slice(0, F.length) ¦ (/b/.test(R), RegExp.rightContext) ¦ (0, eval)("s => s")(R) ¦ Bun.gunzipSync(Bun.gzipSync(R)).length`;
+// Bun replaces the lone surrogates of a path, which Node keeps.
+const WELL_FORMED_USES = DYNAMIC_USES.replace(/path\.\w+\(.*?\)/g, "$&.toWellFormed()");
 const IMPORTS = `import fs from "node:fs"; import path from "node:path";`;
 const SHOW = `
   function show(name, use) {
@@ -75,11 +78,17 @@ const SHOW_COLD = `
     for (const [n, s] of texts().entries()) try { sum = (sum * 7 + digest(use(() => cold[n], s))) | 0; } catch { sum++; }
     console.log(name, sum);
   }`;
-const uses = (list: string, isCold = false) => `
-  import { createHash } from "node:crypto";
+const SUMS = `
   const bases = [flat("ab c\\n", 2000), flat("ab\\"é", 3000), flat("ab€😀", 2000), flat("1", 9500), flat(" ", 9500)];
   const makers = [s => s + "7", s => s.slice(0, 3) + s.slice(3) + "7", s => s + "€",
-    s => JSON.stringify({ s }), s => JSON.stringify([s, 7]) + "\\n", s => s + "\\ud83d" + flat("\\ude00", 1)];
+    s => JSON.stringify({ s }), s => JSON.stringify([s, 7]) + "\\n", s => s + "\\ud83d" + flat("\\ude00", 1)];`;
+const REPETITIONS = `
+  const bases = ["ab c7\\n", "ab\\"é", "ab€😀", "17", "  ", "\\ude00b\\ud83d"];
+  const makers = [s => lazy(s, 2500), s => lazy(s, 600), s => "".padEnd(9504 + zero, s), s => lazy(flat(s, 2100) + "7", 2),
+    s => lazy(lazy(s, 600) + "7", 3), s => "€" + lazy(s, 600) + "7"];`;
+const uses = (list: string, isCold = false, ropes = SUMS) => `
+  import { createHash } from "node:crypto";
+  ${ropes}
   ${isCold ? SHOW_COLD : SHOW}
   ${list
     .split(/\s+¦\s+/)
@@ -285,6 +294,86 @@ const TREES = `
   }
   for (let n = 0; n < 150; n++) console.log(digest(tree(n % 7)), kept.splice(0, 3).map(digest).join());`;
 
+const RANDOM_REPEATS = `
+  import { createHash } from "node:crypto";
+  const sha = x => createHash("sha1").update(x).digest("hex"), pick = list => list[below(list.length)];
+  const letters = ["a", "b", "\\"", "é", "€", "😀", "\\ud83d", "\\ude00"], pool = ["ab"], any = () => pick(pool);
+  const word = (count, kinds = pick([2, 4, 4, 6, 8])) => Array.from({ length: count }, () => letters[below(kinds)]).join("");
+  const fresh = () => word(pick([1 + below(18), below(300), 254 + below(5), 2046 + below(5), 4094 + below(5)]));
+  const text = word(30000, 4), unit = () => (below(2) ? fresh() : below(4) ? any() : text.substr(below(9000), below(2000)));
+  const size = () => pick([below(40), 254 + below(5), 510 + below(5), 1022 + below(5), 4094 + below(5), 8170 + below(30), below(30000)]);
+  const times = s => Math.floor(size() / (s.length || 1)) + below(3);
+  const put = s => { pool[below(Math.min(pool.length + 1, 40))] = s.length < 60000 ? s : "ab"; };
+  const makers = [
+    s => s.repeat(times(s)), s => s.repeat(times(s)), s => s.repeat(2).repeat(2), s => "".padEnd(size(), s), s => word(3).padEnd(size(), s), s => any().padStart(size(), s),
+    s => new Array(times(s)).join(s), s => [null, undefined, null, below(2) ? null : "x"].join(s), s => s + s, s => s + any(), s => word(2) + s + word(2),
+    s => s.slice(0, -below(9)), s => JSON.stringify([s]), s => String.raw({ raw: ["<", word(2), any()] }, s, below(9)),
+    s => { for (const end = size(); s && s.length < end; ) s += s; return s; },
+    // These append to a unit.
+    s => { s += "."; for (let n = below(9); n--; ) { put(s.repeat(3)); s += word(2); put("".padEnd(size(), s)); s += "-"; } return s; },
+    s => { for (let n = 0; n < 3; n++) { s += "ab"; s += "cd"; s += s.repeat(2); } return s; },
+  ];
+  const reads = [s => s, s => s.charAt(below(s.length + 1)), s => "" + s.codePointAt(below(s.length + 1)), s => s.substr(below(s.length + 1), below(300)),
+    s => { let sum = 0; for (let n = below(s.length + 1), end = Math.min(n + below(5), s.length); n < end; n++) sum = 31 * sum + s.charCodeAt(n); return "" + sum; },
+    s => s.substr(below(s.length + 1), below(5000)), s => "" + s.indexOf(word(2), s.length - below(400)), s => "" + s.lastIndexOf(word(2)), s => "" + s.endsWith(word(1)),
+    s => "" + s.isWellFormed(), s => "" + Buffer.byteLength(s), s => sha(s), s => sha(Buffer.from(s)), s => [s, "€"].join(), s => "" + (s < any())];
+  for (let n = 0; n < 4000; n++) {
+    put(pick(makers)(unit())); /* pause */
+    if (below(2)) console.log(digest(pick(reads)(any())));
+  }
+  console.log(pool.map(digest).join());`;
+
+// With a profile, these are in the region, where the next ones would take their places.
+const SHORT_LIVED_UNITS = `
+  const text = flat("abcdefghijklmnopqrstuvwxyz", 24), kept = [];
+  function sum(n) { const s = n + text; return s + s; }
+  function template(n) { const s = \`\${n}:\${text}\`; return \`\${s}\${s}\`; }
+  function slice(n) { const s = text.slice(n % 9); return s + s; }
+  function holes(n) { const s = n + "abc"; return new Array(300).join(s); }
+  function edits(n) {
+    const s = n + text;
+    for (let k = 0; k < 40; k++) kept.push(s.replace("c", "" + k), s.replace(/$/g, "" + k));
+  }
+  function main() {
+    for (let n = 0; n < 2000; n++) kept.push(sum(n), template(n), slice(n), holes(n));
+    for (let n = 0; n < 50; n++) edits(n);
+  }
+  main();
+  console.log(kept.map(digest).join());`;
+// Each of these would take 100 MB.
+const UNREAD_REPEATS = `
+  const before = process.memoryUsage.rss(), text = flat("abc", 2e4) + "@", kept = [];
+  const makers = [
+    (s, size) => s.repeat(size / 9), (s, size) => ("€" + s).repeat(size / 10), (s, size) => s.repeat(size / 27).repeat(3), (s, size) => (s.repeat(size / 27) + "\\n").repeat(3),
+    (s, size) => text.substr(s.length, size / 2).padEnd(size / 2, s).repeat(2), (s, size) => "<" + s.repeat(size / 9) + ">", (s, size) => s.padEnd(size, "abc"), (s, size) => s.padStart(size, s),
+    (s, size) => new Array(101).join(s.repeat(size / 900)), (s, size) => { for (s = s.repeat(200); s.length < size; ) s += s; return s; },
+    (s, size) => ((s = s.repeat(size / 9)).slice(0, 5) && s.charCodeAt(99) && Buffer.byteLength(s) ? s : ""),
+  ];
+  for (const size of process.env.BUN_STATIC_MEMORY_MB ? [2e6] : [6e3, 1e5, 9e5])
+    for (const [k, make] of makers.entries()) {
+      for (let n = 0; n < 1e8 / size; n++) kept.push(make(1e7 + n + "-", size));
+      if (process.memoryUsage.rss() - before > 70e6 || kept.splice(0).some(s => s.length < size * 0.89)) console.log(size, k);
+    }
+  console.log(true);`;
+// The first loop makes nothing else. What the second keeps lies among what it drops.
+const READ_REPEATS = `
+  const before = process.memoryUsage.rss(), kept = [];
+  for (const count of [600, 4000, 1e5, 2e6]) for (let n = 0; n < 2e8 / count; n++) state += lazy("ab", count).indexOf("c") + 1;
+  const dropped = process.memoryUsage.rss() - before;
+  for (let n = 0; n < 2e5; n++) { const s = lazy("ab", 550); if (!s.includes("c") && n % 8 === 0) kept.push(s); }
+  console.log(state, dropped < 30e6, process.memoryUsage.rss() - before < 70e6, kept.length);`;
+const JOINED_HOLES = `
+  const list = new Array(999), see = separator => console.log(digest(list.join(separator)), state);
+  see(), see(""), see("ab");
+  see({ toString: () => ((list.length = 5), "ab") }), see({ toString: () => ((list.length = 999), "ab") }), see({ toString: () => ((list[998] = 1), "ab") });
+  delete list[998];
+  for (const holder of [Array.prototype, Object.prototype, list]) {
+    (holder[7] = "x"), see("ab");
+    Object.defineProperty(holder, 3, { get: () => void state++, set() {}, configurable: true }), see("ab");
+    delete holder[7], see("ab"), delete holder[3];
+  }
+  try { new Array(3000).join(flat("a", 1e6)); } catch (error) { console.log(error.name, error.message); }`;
+
 describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, flags) => {
   const checked = [...flags, "--check"];
   test("a rope reads like its text", () =>
@@ -297,12 +386,29 @@ describe.concurrent.skipIf(!hasTier).each(Object.entries(MODES))("%s", (mode, fl
       checked,
       ["", "2"].map(seed => ({ BUN_STATIC_STRESS: seed })),
     ));
+  test("a repetition reads like its text", () =>
+    mode === "closed"
+      ? agrees(uses(USES, false, REPETITIONS), checked)
+      : agrees(IMPORTS + uses(`${USES} ¦ ${WELL_FORMED_USES}`, false, REPETITIONS), checked));
+  test("random repetitions", () =>
+    agrees(RANDOM_REPEATS, checked, [
+      {},
+      { BUN_STATIC_STRESS: "2", BUN_STATIC_FENCES: "1" },
+      { BUN_STATIC_STRESS: "3", BUN_STATIC_AUDIT: "1" },
+    ]));
+  test("a unit outlives its owner", () => agrees(SHORT_LIVED_UNITS, checked, [{}, { BUN_STATIC_STRESS: "2" }]));
+  test("a repetition that nothing reads is not written", () =>
+    agrees(UNREAD_REPEATS, flags, [{}, { BUN_STATIC_MEMORY_MB: "1000" }], "true\n", 60));
+  test("repetitions that are read leave no more garbage than other strings", () =>
+    agrees(READ_REPEATS, flags, [{}], "1 true true 25000\n", 60));
+  if (mode === "open" || mode === "parts") test("holes are joined", () => agrees(JOINED_HOLES, checked));
   if (flags.includes("inference")) {
     test("random texts of JSON", () => agrees(TEXTS_OF_JSON, checked, [{}, { BUN_STATIC_STRESS: "2" }, PORTABLE]));
     for (const [name, text] of Object.entries({
       reads: IMPORTS + uses(`${USES} ¦ ${DYNAMIC_USES}`, true),
       sums: RANDOM,
       JSON: TEXTS_OF_JSON,
+      repetitions: RANDOM_REPEATS,
       holders: ACROSS_JOBS,
       blocks: coldBlocks(1000, 40, "pause()"),
     }))

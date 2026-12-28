@@ -224,7 +224,7 @@ OUTLINE void next_run(u32 bin, u32 reason) {
   if (INSPECTS(RUNS)) TAIL Fast::inspect_run(bin, reason);
   if (check_in_heap(); STRESSING && reason != NEVER) provoke();
   if (UNLIKELY(until_collection < 0) && reason != NEVER) TAIL collect_for_run(bin, reason);
-  if (UNLIKELY(until_collection < 0)) postpone_collection();
+  if (UNLIKELY(until_collection < 0) && !is_flattening) postpone_collection();
   Run& run = state.runs[bin];
   Page& page = *state.current[bin];
   u64 first = ((clear_until[bin] - 1) & -PAGE) + SWEPT(page), bytes = 64 * run.size;

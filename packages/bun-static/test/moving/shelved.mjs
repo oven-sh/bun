@@ -8,7 +8,9 @@ const below = n => ((seed = (Math.imul(seed, 1103515245) + 12345) | 0) >>> 8) % 
 const pick = list => list[below(list.length)];
 const UNITS = ["plain", 'a"b\\c\n', "é ÿ", "字 \t", "😀x", "\ud800", "  "];
 const file = "shelved-" + process.pid;
-const fresh = () => (below(99) + pick(UNITS) + pick(UNITS)).repeat(pick([90, 900, 4000, 9000, 20000]));
+// A repetition takes no room until it is read.
+const written = text => (text.includes("\0") ? "" : text);
+const fresh = () => written((below(99) + pick(UNITS) + pick(UNITS)).repeat(pick([90, 900, 4000, 9000, 20000])));
 const [kept, map, record] = [[], new Map(), {}];
 const any = () => pick(kept);
 const makers = [

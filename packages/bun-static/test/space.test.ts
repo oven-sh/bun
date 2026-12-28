@@ -125,7 +125,8 @@ describe.concurrent.skipIf(!hasTier)("space", () => {
   ])(
     "a part lets go of its owner %s",
     async (_, source) => {
-      const start = `const partOfText = n => (n + "-abcdefghij").repeat(160).slice(5, 65).toLowerCase();`;
+      const start = `const written = text => (text.includes("#") ? "" : text);
+        const partOfText = n => written((n + "-abcdefghij").repeat(160)).slice(5, 65).toLowerCase();`;
       using directory = tempDir("bun-static-space", { "main.mjs": start + source + PRINT_PEAK });
       const exe = `${directory}/main`;
       await build(exe + ".mjs", exe, MODES.inferred);

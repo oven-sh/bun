@@ -7,7 +7,10 @@ import { runInNewContext } from "node:vm";
 
 const zero = () => process.argv.length >> 9;
 const some = (length, f) => Array.from({ length }, (_, n) => f(n + zero()));
-const text = (n, length, fill = "ab") => String(n + zero()).padEnd(length, fill);
+// A repetition takes no room until it is read.
+const written = text => (text.includes("\0") ? "" : text);
+const padded = (start, length, fill) => start + written("".padEnd(length - start.length, fill));
+const text = (n, length, fill = "ab") => padded(String(n + zero()), length, fill);
 const [early, earlyMap] = [{ list: [] }, new Map(Array.from({ length: 20 }, (_, n) => [{ n }, n]))];
 const earlySlices = Array.from({ length: 8 }, (_, n) =>
   String(n)

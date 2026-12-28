@@ -19,7 +19,7 @@ const all = positionals.length
 // On 16 processors, four tests at once. The others take under a minute on average.
 // prettier-ignore
 const MINUTES: Record<string, number> = {
-  long: 11, upper: 7, system: 6.5, parts: 6, margins: 6, ropes: 6, choice: 5, checkers: 4.5, "found-memory": 3.5,
+  long: 11, upper: 7, system: 6.5, parts: 6, margins: 6, ropes: 7, choice: 5, checkers: 4.5, "found-memory": 3.5,
   language: 3.5, scarcity: 3.5, solver: 3, changes: 3, "found-growth": 3, static: 3, packages: 3, "found-modules": 2.5,
   modules: 2.5, shortcuts: 2.5, outside: 2.5, "found-system": 2, dropped: 2, forecasts: 2, storage: 2, steps: 2,
   annotations: 2, crowds: 2, ownership: 2, utilities: 2, "harden-ordinary": 2, "found-bridge": 2, serve: 2, dist: 2,

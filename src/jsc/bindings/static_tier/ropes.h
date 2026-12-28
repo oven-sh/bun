@@ -2,7 +2,7 @@
 // A long sum that cannot be written in place is only copied once something reads it. See "Ropes" in DESIGN.md.
 //
 // - No string of up to MAX_COPIED characters is a rope, and nothing in the image, the build or the region.
-// - Flattening makes it a view, at least until the job ends. That does not collect, and leaves the runs alone, so it can happen wherever a string is read.
+// - Flattening makes it a view, at least until the job ends. That does not collect, and leaves alone the runs that any code counts on, so it can happen wherever a string is read.
 //   Only an operation that has not begun yet makes room for it, with "flatten_first", "gets_flat" or "str_can_be_flat". Any other collects on its way back. See returns.h.
 // - It may take the room of a buffer, as the sums would have. So an append has to claim its room before it reads its operands.
 // - A flat piece may be longer than its share, since an append lengthens it in place or a slice shortens the rope. No piece is ever handed out.
@@ -10,11 +10,13 @@
 // It has the flags of a view, and lies among the objects.
 struct __attribute__((may_alias)) Rope { Sequence head; R left, right; u32 split; u16 uses, kind; };
 #define ROPE(s) ((Rope*)(s))
-constexpr u64 MAX_USES = 24, SHELVED = 0xfffe, COMPRESSED = 0xffff;
-// Of a rope. See cold.h, shelf.h and drafts.h. To its readers, a shelved one is compressed.
+constexpr u64 MAX_USES = 24, REPEATED = 0xfffd, SHELVED = 0xfffe, COMPRESSED = 0xffff;
+// Of a rope. See cold.h, shelf.h, drafts.h and repeats.h. To its readers, a shelved one is compressed.
 INLINE B is_shelved(P rope) { return ROPE(rope)->kind == SHELVED; }
 INLINE B is_compressed(P rope) { return ROPE(rope)->kind >= SHELVED; }
-INLINE B is_draft(P rope) { return is_compressed(rope) || TAG(R_P(ROPE(rope)->right)) != STRING_TAG; }
+INLINE B is_repeat(P rope) { return ROPE(rope)->kind == REPEATED; }
+INLINE P unit_of(P repeat) { return R_P(ROPE(repeat)->left); }
+INLINE B is_draft(P rope) { return ROPE(rope)->kind >= REPEATED || TAG(R_P(ROPE(rope)->right)) != STRING_TAG; }
 INLINE B is_sum(P s) { return is_rope(s) && !is_draft(s); }
 static B has_reading_credit(P), stays_cold(P, u64 count), may_copy_cold(P, u64 count);
 // Whether flattening takes no time, and there has been no need to keep it from that.
@@ -24,7 +26,12 @@ static B matches_on_shelf(P, P part, u64 at);
 static i64 find_in_cold(P, P part, u64 from);
 // Counts a read of so many characters. A rope that is read over and over is better off flat.
 INLINE B is_seldom_read(P rope, u64 count) { return is_compressed(rope) ? stays_cold(rope, count) : (ROPE(rope)->uses = std::min(ROPE(rope)->uses + std::clamp<u64>(32 * count / LEN(rope), 1, 8), MAX_USES)) < MAX_USES; }
-static void copy_draft(P to, u32 wide, P s, u64 from, u64 count), encode_rope(P to, u64 size, P s), hash_rope(P context, u64 size, P s), expand(P s);
+INLINE B may_share_operands(void);
+// A short one only has as many left as take the time to flatten it, unless memory matters more.
+INLINE u16 first_uses(u64 length) { return may_share_operands() ? 0 : MAX_USES - std::min(8 + 16 * length / MAX_SMALL, MAX_USES); }
+RARE P doubled_as_rope(P s);
+OUTLINE void copy_repeated(P to, u32 wide, P unit, u64 period, u64 from, u64 count);
+static void copy_draft(P to, u32 wide, P s, u64 from, u64 count), encode_rope(P to, u64 size, P s), hash_rope(P context, u64 size, P s), expand(P s), flatten_repeat(P s);
 static B has_whole_pieces(P s);
 static u64 size_of_rope(P s);
 // Whether it can be turned into UTF-8 as a rope. Otherwise it is flat now.
@@ -35,6 +42,7 @@ OUTLINE void copy_range(P to, u32 wide, P s, u64 from, u64 count) {
   // The shorter side takes the recursion.
   while (is_rope(s)) {
     P left = R_P(ROPE(s)->left), right = R_P(ROPE(s)->right);
+    if (is_repeat(s)) return copy_repeated(to, wide, left, ROPE(s)->split, from, count);
     if (is_draft(s) && is_seldom_read(s, count)) return copy_draft(to, wide, s, from, count);
     if (is_draft(s)) flatten(s);
     else if (i64 first = ROPE(s)->split - from; first <= 0) s = right, from = -first;
@@ -57,9 +65,18 @@ static P long_string(u64 length, u32 wide) {
   is_flattening = false, PAGE_OF(s)->has_only_numbers = PAGE_OF(s)->is_string = !PAGE_OF(s)->size;
   return *(Sequence*)s = Sequence { { STRING_TAG }, length, P_R(s + 16), wide }, s;
 }
-// The short ropes of "has_many_copies" would take a page each. To take one of the last pages for cells may collect, which only parts allow here.
+// It gets the cell that "str_new" would take, since a page of its own would never fill the holes of others.
+// Generated code has no use for the runs of such long strings, and the runtime takes from one right after it has looked.
+static P string_in_hole(u64 length, u32 wide) {
+  is_flattening = true;
+  u32 size = 16 + (length << wide), bin = bin_of(size);
+  P s = (suits_span(size) ? take_from_span(size) : 0) ?: (has_cell(bin) ? void() : next_run(bin, NEVER), take_from_run(bin));
+  return is_flattening = false, set_sequence(s, STRING_TAG, length, P_R(s + 16), wide), s;
+}
+// Short ropes would take a page each. To take one of the last pages for cells may collect, which only parts allow here.
 static P string_for_rope(u64 length, u32 wide) {
   B shares_page = HAS_PARTS || (length > MAX_COPIED && !is_prebuilding && page_top * PAGE + (2 << 20) < heap_end());
+  if (u64 size = 16 + (length << wide); shares_page && size > MAX_TABULATED && size <= MAX_SMALL && !is_collecting) return string_in_hole(length, wide);
   return shares_page ? string_apart(length, wide) : long_string(length, wide);
 }
 // The longer piece of a sum, of that piece and so on, while they are a good part of it. These are the earlier states of a string that grows.
@@ -91,6 +108,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
   InHeap in_heap;
   if (is_collection_overdue() && !is_collecting) collect_on_return(AMID_OBJECT | FULLY);
   if (is_compressed(s)) return expand(s);
+  if (is_repeat(s)) return flatten_repeat(s);
   u64 length = LEN(s), wide = IS_WIDE(s);
   Spine main { s };
   while (main.is_long() && is_sum(main.piece)) main.descend();
@@ -104,7 +122,7 @@ RARE __attribute__((preserve_most)) void flatten_rope(P s) {
     sum.outgrows(), sum.move(string_for_rope), (is_draft(s) ? copy_draft : copy_range)(sum.data, wide, s, 0, length);
     copying_credit = i64_min(copying_credit + 32 * length, 16 << 20), last_flattened = length << wide;
   }
-  for (Spine next { s }; next.is_long() && is_rope(s = next.piece) && !is_compressed(s) && IS_WIDE(s) == wide;) {
+  for (Spine next { s }; next.is_long() && is_rope(s = next.piece) && !is_compressed(s) && !is_repeat(s) && IS_WIDE(s) == wide;) {
     P data = sum.data + (next.from << wide);
     if (!is_draft(s)) next.descend();
     if (LEN(sum.buffer) >= HUGE_TEXT) PAGE_OF(data)->starts_view = true;
@@ -118,7 +136,7 @@ static void collect_before_rope(u64 bytes) {
   if (state.used_pages > (pages_then = std::min(pages_then, state.used_pages)) + bytes / 2 / PAGE) collect_before(bytes), pages_then = state.used_pages;
 }
 INLINE u64 size_when_flat(P s) { return 16 + ((u64)LEN(s) << IS_WIDE(s)); }
-static B is_shallow(P s, u32 depth) { return !is_rope(s) || (depth && is_sum(s) && is_shallow(R_P(ROPE(s)->left), depth - 1) && is_shallow(R_P(ROPE(s)->right), depth - 1)); }
+static B is_shallow(P s, u32 depth) { return !is_rope(s) || is_repeat(s) || (depth && is_sum(s) && is_shallow(R_P(ROPE(s)->left), depth - 1) && is_shallow(R_P(ROPE(s)->right), depth - 1)); }
 // In the room of its buffer.
 static B flattens_in_place(P rope) {
   if (!is_draft(rope)) cramped = { rope, false }, flatten_rope(rope), cramped = {};
@@ -175,8 +193,19 @@ OUTLINE B fills_window(P s, u64 from, u64 count) {
   }
   return copy_range(DESK.window, IS_WIDE(s), s, from, count), true;
 }
+// How much of it is in repetitions, as far as a look into so many sums shows.
+static u64 repeated_length(P s, u32& sums) {
+  if (!is_sum(s) || !sums) return is_rope(s) && is_repeat(s) ? LEN(s) : 0;
+  u64 right = repeated_length(R_P(ROPE(s)->right), --sums);
+  return right + repeated_length(R_P(ROPE(s)->left), sums);
+}
+INLINE B is_mostly_repeated(P s, u32 sums = 40) { return 2 * repeated_length(s, sums) >= LEN(s); }
 RARE i64 str_rope_code(P s, u64 n) {
   if (n >= LEN(s)) return str_code(s, n);
+  // A loop only gets on its track if the string is flat after two rounds. See hoisting.ts.
+  NO_ROOT u64 next;
+  if (u64 at = (u64)s << 32 | n; at == std::exchange(next, at + 1) && is_mostly_repeated(s) && gets_flat(s)) return str_code(s, n);
+  if (is_repeat(s) && !is_rope(unit_of(s))) return is_seldom_read(s, 1) || !gets_flat(s) ? str_code(unit_of(s), (u32)n % ROPE(s)->split) : str_code(s, n);
   if (!fills_window(s, n, 1)) {
     if (gets_flat(s)) return str_code(s, n);
     copy_range(DESK.window, IS_WIDE(s), s, n, 1);
@@ -186,7 +215,10 @@ RARE i64 str_rope_code(P s, u64 n) {
 // For a character that may well be the only one to be read. It may collect.
 INLINE i64 str_lone_code(P s, u64 n) { return UNLIKELY(is_rope(s)) ? str_rope_code(s, n) : str_code(s, n); }
 
-INLINE B suits_rope(u64 length) { return length > (STRESSING && stress.seed > 1 && !stress.below(4) ? MAX_COPIED : MAX_SMALL) && program.has_ropes && !is_prebuilding; }
+INLINE B suits_rope(u64 length, u64 most = MAX_SMALL) { return length > (STRESSING && stress.seed > 1 && !stress.below(4) ? MAX_COPIED : most) && program.has_ropes && !is_prebuilding; }
+// Beyond HUGE of the prelude, a built-in throws if the heap has no room for its result, which a later read could not. That is no loss if the memory ends first.
+RARE B may_defer_huge(u64 length) { return (memory_ends_first || fresh_bytes + (i64)length <= FIRST_CHECK ? void() : check_memory(0)), memory_ends_first; }
+INLINE B may_defer(u64 length) { return LIKELY(length <= 1 << 20) || may_defer_huge(length); }
 // A part of a text would keep all of it. The rest of a buffer is likely to be in use anyway.
 INLINE B is_most_of_text(P s) { return !(EXTRA(s) & VIEW) || is_rope(s) || LEN(s) >= LEN(R_P(OWNER(s))) / 4 * (EXTRA(R_P(OWNER(s))) & BUFFER ? 1 : 3); }
 // Many sums with the same operand would fill the heap with its copies. So they are ropes while a large heap grows with them, unless ropes have been read lately.
@@ -278,22 +310,23 @@ RARE B has_long_pieces(P s, u64 length) {
 INLINE B grows_in_pieces(P s, u64 length) { return UNLIKELY(length > 4 * HUGE_TEXT) && has_long_pieces(s, length); }
 INLINE P start_of_flat(P s, u64 length) { return str_view(EXTRA(s) & VIEW ? R_P(OWNER(s)) : s, DATA(s), length); }
 OUTLINE P concat(u64 count, P* parts);
+static P rope_of_two(P left, P right) {
+  u64 length = LEN(left) + LEN(right);
+  note_length(length);
+  P s = new_cell(sizeof(Rope), true);
+  return *ROPE(s) = Rope { { { STRING_TAG }, length, 0, IS_WIDE(left) | IS_WIDE(right) | VIEW }, P_R(left), P_R(right), LEN(left), first_uses(length), 0 }, s;
+}
 OUTLINE P rope_of(u64 count, P* parts, u64 longest) {
   auto piece_of = [](u64 count, P* parts) { return as_piece(count > 1 ? concat(count, parts) : *parts); };
-  auto join = [](P left, P right) {
-    note_length(LEN(left) + LEN(right));
-    P s = new_cell(sizeof(Rope), true);
-    return *ROPE(s) = Rope { { { STRING_TAG }, LEN(left) + LEN(right), 0, IS_WIDE(left) | IS_WIDE(right) | VIEW }, P_R(left), P_R(right), LEN(left), 0, 0 }, s;
-  };
   collect_before_rope(LEN(parts[longest]) << IS_WIDE(parts[longest]));
   P main = unowned(parts[longest]), sum = main;
   // Two short pieces at the end fit in one cell, and need only one rope.
   if (UNLIKELY(is_frugal) && count == 2 && !longest && is_sum(main) && LEN(parts[1]) && LEN(main) - ROPE(main)->split + LEN(parts[1]) <= 16)
-    if (P left = R_P(ROPE(main)->left), ends[] = { R_P(ROPE(main)->right), parts[1] }; LEN(left) == ROPE(main)->split && LEN(left) + LEN(*ends) == LEN(main)) return join(left, piece_of(2, ends));
-  if (P front = longest ? piece_of(longest, parts) : EMPTY; LEN(front)) sum = join(front, sum);
-  if (P back = ++longest < count ? piece_of(count - longest, parts + longest) : EMPTY; LEN(back)) sum = join(sum, back);
+    if (P left = R_P(ROPE(main)->left), ends[] = { R_P(ROPE(main)->right), parts[1] }; LEN(left) == ROPE(main)->split && LEN(left) + LEN(*ends) == LEN(main)) return rope_of_two(left, piece_of(2, ends));
+  if (P front = longest ? piece_of(longest, parts) : EMPTY; LEN(front)) sum = rope_of_two(front, sum);
+  if (P back = ++longest < count ? piece_of(count - longest, parts + longest) : EMPTY; LEN(back)) sum = rope_of_two(sum, back);
   // The result is new in any case.
-  return sum != main ? sum : is_rope(main) ? join(main, EMPTY) : start_of_flat(main, LEN(main));
+  return sum != main ? sum : is_rope(main) ? rope_of_two(main, EMPTY) : start_of_flat(main, LEN(main));
 }
 // Or null, and then it is flat.
 OUTLINE P slice_for_lack_of_room(P s, u64 from, u64 length) {
@@ -309,7 +342,7 @@ OUTLINE P slice_for_lack_of_room(P s, u64 from, u64 length) {
 OUTLINE P slice_of_rope(P s, u64 from, u64 length) {
   if (is_at_hand(s)) return 0;
   if (fills_window(s, from, length)) return IS_WIDE(s) ? str_narrowed(DESK.window, length) : str_latin1(DESK.window, length);
-  if (P copy = length > MAX_COPIED && (is_compressed(s) ? may_copy_cold(s, length) : length <= LEN(s) / 4 && is_draft(s)) ? str_new(length, IS_WIDE(s)) : 0) return copy_range(DATA(copy), IS_WIDE(s), s, from, length), copy;
+  if (P copy = length > MAX_COPIED && (is_compressed(s) ? may_copy_cold(s, length) : length <= LEN(s) / 4 && is_draft(s) && (!is_repeat(s) || is_seldom_read(s, length))) ? str_new(length, IS_WIDE(s)) : 0) return copy_range(DATA(copy), IS_WIDE(s), s, from, length), copy;
   // What is left is to take back the last few characters.
   if (from || length <= MAX_COPIED || LEN(s) - length > MAX_COPIED) return 0;
   while (is_sum(s) && length <= ROPE(s)->split) s = R_P(ROPE(s)->left);

@@ -9,7 +9,9 @@ const below = count => (seed = (seed * 48271) % 2147483647) % count;
 function note(text) {
   for (let i = text.length - 1; i >= 0; i -= 509) sum = (sum * 31 + text.charCodeAt(i)) | 0;
 }
-const fresh = () => (seed + ["-abc", "-é", "-あ"][below(3)]).repeat(3e3 + below(scale < 1 ? 2e4 : 2e5));
+// A repetition takes no room until it is read.
+const written = text => (text.includes("\0") ? "" : text);
+const fresh = () => written((seed + ["-abc", "-é", "-あ"][below(3)]).repeat(3e3 + below(scale < 1 ? 2e4 : 2e5)));
 const hold = data => new MessageEvent("message", { data });
 const ours = Array.from({ length: 8 }, fresh);
 const theirs = ours.map(hold);

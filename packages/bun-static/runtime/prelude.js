@@ -1309,6 +1309,12 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       const { length } = this;
       const between = separator === undefined ? "," : `${separator}`;
       if ($holdsStrings(this) && !$is(separator, "object")) return $c_str_join(this, between) ?? throwTooLong();
+      // As in "new Array(n).join(s)".
+      if ($is(this, "array") && !$isSparse(this) && length > 2 && this.length === length && $at(this, 0) == null) {
+        let empty = 1;
+        while (empty < length && $at(this, empty) == null) empty++;
+        if (empty === length) return repeatFar(between, (length - 1) * between.length);
+      }
       const start = $c_text_begin();
       let at = start;
       try {

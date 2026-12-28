@@ -21,7 +21,9 @@ function leave(megabytes) {
 }
 const leaveExactly = megabytes => (Bun.gc(true), leave(megabytes), Bun.gc(true));
 const assignments = (length, separator) => Array.from({ length }, (_, n) => `_${n}=a`).join(separator);
-const textOf = (n, length) => (n + (n % 2 ? "é\n" : "字\n")).padEnd(16, ".").repeat(length / 16);
+// A repetition takes no room until it is read.
+const written = text => (text.includes("\0") ? "" : text);
+const textOf = (n, length) => written((n + (n % 2 ? "é\n" : "字\n")).padEnd(16, ".").repeat(length / 16));
 function refuses(...actions) {
   for (const action of actions) {
     let error;

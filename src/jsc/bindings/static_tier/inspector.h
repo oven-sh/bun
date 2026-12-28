@@ -479,6 +479,7 @@ public:
     if (is_rope(s)) {
       need(has_objects(*PAGE_OF(s)) && EXTRA(s) & VIEW && LEN(s) > MAX_COPIED, "a string has no characters");
       need(ROPE(s)->kind != COMPRESSED || EXTRA(s) >> 3, "a compressed string has no hash");
+      need(!is_repeat(s) || (ROPE(s)->split > 1 && ROPE(s)->split <= LEN(s) / 2 && !ROPE(s)->right), "a repetition does not have its unit twice");
       return value((P)&ROPE(s)->left, ROPE(s)->left), value((P)&ROPE(s)->right, ROPE(s)->right);
     }
     u32 owner = EXTRA(s) & VIEW ? +OWNER(s) : P_R(s);

@@ -58,6 +58,7 @@ INLINE P escape_some(P out, B wide, P s, u64& n, u64 end, u64 most);
 // Gives it a range in order, while it returns true, as strings that only last for the call. No pair is split between two of them.
 OUTLINE void write_draft(P s, i64 from, i64 to, auto take) {
   if (is_compressed(s)) return write_cold(s, from, to, take);
+  if (is_repeat(s)) return write_repeat(s, from, to, take);
   constexpr u64 STEP = 1024;
   static_assert(sizeof DESK.escaped >= 2 * (6 * STEP + ESCAPE_SLACK));
   // The stack may be the engine's, which no string can point to.
@@ -103,6 +104,7 @@ INLINE void expect_size(B holds) {
   if (UNLIKELY(!holds)) die("a text was measured wrongly");
 }
 static void copy_draft(P to, u32 wide, P s, u64 from, u64 count) {
+  if (is_repeat(s)) return copy_range(to, wide, s, from, count);
   u32 at = 0;
   write_draft(s, from, from + count, [&](P piece) { return copy_range(to + (at << wide), wide, piece, 0, LEN(piece)), at += LEN(piece), true; });
   if (expect_size(at == count); count == LEN(s) && !is_compressed(s)) eager_texts[ROPE(s)->kind] = CHECKING ? 0 : 15;
@@ -120,9 +122,13 @@ static B every_piece(P s, u32 length, auto&& take, u32 depth = 0) {
   Rope r = *ROPE(s);
   return is_draft(s) ? take(s) : depth < 64 && every_piece(R_P(r.left), r.split, take, depth + 1) && every_piece(R_P(r.right), length - r.split, take, depth + 1);
 }
-static B is_whole_piece(P s) { return is_rope(s) || !IS_WIDE(s) || simdutf::validate_utf16((char16_t*)DATA(s), LEN(s)); }
+static B is_whole_piece(P s) { return is_rope(s) ? !is_repeat(s) || has_whole_units(s) : !IS_WIDE(s) || simdutf::validate_utf16((char16_t*)DATA(s), LEN(s)); }
 static B has_whole_pieces(P s) { return every_piece(s, LEN(s), [](P piece) { return is_whole_piece(piece); }); }
 static u64 size_of_piece(P s) {
+  if (is_rope(s) && is_repeat(s)) {
+    Sequence unit = start_of_unit(s, ROPE(s)->split), rest = start_of_unit(s, LEN(s) % unit.length);
+    return LEN(s) / unit.length * size_of_piece((P)&unit) + (rest.length ? size_of_piece((P)&rest) : 0);
+  }
   return is_rope(s) ? ROPE(s)->split : IS_WIDE(s) ? simdutf::utf8_length_from_utf16((char16_t*)DATA(s), LEN(s)) : simdutf::utf8_length_from_latin1(DATA(s), LEN(s));
 }
 // For the "split" of a compressed string, where 0 is for unknown.
@@ -136,7 +142,10 @@ static void write_rope(P s, auto take) {
 }
 static void encode_rope(P to, u64 size, P s) {
   P end = to + size;
+  // Repeated ASCII is copied, as it would be if it were flat.
+  B is_copied = size == LEN(s) && is_mostly_repeated(s);
   write_rope(s, [&](P piece) {
+    if (is_copied && !IS_WIDE(piece)) return expect_size(to + LEN(piece) <= end), copy_bytes(std::exchange(to, to + LEN(piece)), DATA(piece), LEN(piece));
     expect_size(to + 3ul * LEN(piece) <= end || to + size_of_piece(piece) <= end);
     to += IS_WIDE(piece) ? simdutf::convert_valid_utf16_to_utf8((char16_t*)DATA(piece), LEN(piece), to) : simdutf::convert_latin1_to_utf8(DATA(piece), LEN(piece), to);
   });

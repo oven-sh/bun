@@ -423,7 +423,7 @@ In the checks, `types.ts` reports the string that doubles in some runs. `drops.t
 | json, lodash                                | Side tables and reflection                                                                                                       |
 | glob-to-regexp                              | Patterns made at run time are interpreted                                                                                        |
 | air, earley-boyer                           | air is open, with getters that are not inlined. 2x to 3.5x                                                                       |
-| Strings that are joined and never read      | Only sums of more than 8 KB are ropes, so others are copied                                                                      |
+| Strings that are joined and never read      | Only sums of more than 8 KB and repetitions of more than 1 KB are ropes. Beyond a million characters, see `may_defer`            |
 | Listing an unchanged object, a long literal | No list of keys is cached, and no storage is shared until a write. Each takes time for every key or element                      |
 | Loops over the engine's buffers and arrays  | A trip for each store to a property, each callback of `sort`, and most methods of a buffer. A handle for each element. 3x to 50x |
 

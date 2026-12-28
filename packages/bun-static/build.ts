@@ -14,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { startCompilerIn } from "./src/bootstrap";
+import { refuseOtherBun } from "./src/checkout";
 import { compileWithRuntime, copyRuntime } from "./src/compile";
 import { currentDist, DIST, isWhole, seal } from "./src/dist";
 import { buildEngines } from "./src/engines";
@@ -48,6 +49,7 @@ if (process.argv[2] !== "--isolated") {
   process.execve!(HOME.bun, [HOME.bun, import.meta.path, "--isolated"], { ...env, BUN_STATIC_DIST: DIST });
 }
 
+refuseOtherBun();
 const directory = currentDist();
 if (existsSync(directory) && !(isWhole(directory) && isWhole(directory, "hashes")))
   rmSync(directory, { recursive: true, force: true });

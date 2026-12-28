@@ -38,4 +38,9 @@ export const SHORTCUTS = new Map(
   rows("shortcut").flatMap(([, name, ...codes]) => codes.map(code => [spelled(code), name])),
 );
 export const PART_LINKS = rows("link").map(([, ...words]) => spelled(words.join(" ")));
-if (!FUNCTIONS.size) throw new Error(`${TARGET} has no static tier. README.md says how to build a Bun that does.`);
+if (!FUNCTIONS.size) {
+  console.error(
+    `error: ${TARGET} has no static tier. That takes a recent Bun for Linux with glibc, not a hardened one.`,
+  );
+  process.exit(1);
+}

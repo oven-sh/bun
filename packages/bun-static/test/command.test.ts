@@ -1,7 +1,7 @@
 // What the command says to a mistake.
 
 import { describe, expect, test } from "bun:test";
-import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { appendFileSync, cpSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, tempDir } from "../../../test/harness";
 import { plant } from "./plant";
@@ -33,18 +33,37 @@ describe.concurrent.skipIf(!hasTier)("the command", () => {
     });
   });
 
-  test("warns of a Bun from another checkout", async () => {
+  test("refuses a Bun from another checkout", async () => {
     using cwd = tempDir("bun-static-command", FILES);
     const [cli, sources] = [plant(`${cwd}`), `${cwd}/src`];
     rmSync(sources);
-    for (const name of ["js", "jsc"])
+    for (const name of ["js", "jsc", "runtime"])
       cpSync(join(CLI, "../../../src", name), join(sources, name), { recursive: true, verbatimSymlinks: true });
     const build = () => run(cwd, cli, "main.ts", "-o", "main", "--image");
+    for (const name of [
+      "runtime/cli/static_tier_utilities.rs",
+      "runtime/server/static_tier/exchange.rs",
+      "jsc/webcore/dom_url_static_tier.rs",
+      "jsc/bindings/static_tier/layout.h",
+      "jsc/bindings/ErrorCode.ts",
+    ]) {
+      const before = readFileSync(join(sources, name));
+      appendFileSync(join(sources, name), "\n");
+      const stderr = expect.stringMatching(new RegExp(`^error: .* was not built from .* ${Bun.revision}\\b.*\n$`));
+      expect([name, await build()]).toEqual([name, { stdout: "", stderr, exitCode: 1 }]);
+      expect(await run(cwd, join(cli, "../build.ts"))).toEqual({ stdout: "", stderr, exitCode: 1 });
+      writeFileSync(join(sources, name), before);
+    }
     expect(await build()).toMatchObject({ stderr: "", exitCode: 0 });
-    appendFileSync(join(sources, "jsc/bindings/ErrorCode.ts"), "\n");
-    expect(await build()).toMatchObject({
-      stderr: expect.stringMatching(/^warning: .* was not built from this checkout.*\n$/),
-      exitCode: 0,
+  });
+
+  test("refuses a Bun without the tier", async () => {
+    using cwd = tempDir("bun-static-command", FILES);
+    const script = `process.env.BUN_STATIC_TARGET = "/bin/true"; await import(${JSON.stringify(CLI)});`;
+    expect(await run(cwd, "-e", script)).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(/^error: \/bin\/true has no static tier.*glibc.*\n$/),
+      exitCode: 1,
     });
   });
 

@@ -5,12 +5,16 @@ It runs before JavaScriptCore starts. `bun compile` does not call it yet.
 
 [DESIGN.md](DESIGN.md) explains how it works. [DEVELOPING.md](DEVELOPING.md) has how to build, test and measure it, and the open work.
 
-It needs Linux with glibc on x64 or ARM64, and a Bun built from this checkout. `bun` below is that build.
+It needs Linux with glibc on x64 or ARM64, and a checkout of the commit that Bun was built from, also after `bun upgrade`.
+The build refuses a checkout in which the tier's native code differs. It does not notice other differences.
 
 ```sh
-# In the repository's root. Without --trimmable, each executable has all of Bun.
+# In the repository's root. With a Bun that you have installed:
+git checkout $(bun -p Bun.revision)
+# Or build one. Without --trimmable, each executable has all of Bun.
 bun run build:release --trimmable=on
 export PATH=$PWD/build/release:$PATH
+
 cd packages/bun-static
 bun install
 bun run build # optional: it makes the builds of programs faster

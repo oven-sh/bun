@@ -79,6 +79,9 @@ const patterns = {
       "src/jsc/bindings/static_tier/**/*.{cpp,h}",
       "src/jsc/bindings/BunStatic*.{cpp,h}",
       "src/jsc/bindings/ErrorCode.ts",
+      "src/jsc/webcore/*static_tier.rs",
+      "src/runtime/**/*static_*.rs",
+      "src/runtime/server/static_tier/*.rs",
     ],
   },
   /** one page per lint rule, read by generate-lint-docs.ts */

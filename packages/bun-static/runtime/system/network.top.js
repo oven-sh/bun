@@ -81,6 +81,7 @@ var $areHooksCompared;
 function $takeMirrored(path, key, d) {
   if (path === "start") return $startMirrors(key);
   if (path === "channels") return void $optional("./followers");
+  if (path === "files") return void $optional("./served-files");
   if (path === "input")
     return !d.socket.connecting && !d.socket.destroyed && $sys.socketHasInput(d.socket._handle?.fd ?? -1);
   if (path === "methods") return $mirrors.METHODS;

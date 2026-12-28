@@ -1866,6 +1866,32 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([text])).toBe("0\n");
   });
 
+  test.each([
+    ["with code from the disk", "--allow-code-from-disk", ""],
+    [
+      "in a worker",
+      "--without=inference",
+      'if (require("node:cluster").isPrimary) require("node:cluster").fork(); else',
+    ],
+  ])("respondWithFile does not miss a hook of node:fs in silence %s", async (_, flag, start) => {
+    const source = `const [fs, http2] = [require("node:fs"), require("node:http2")];
+      const [key, path] = process.argv.slice(2), old = fs[key];
+      if (old) fs[key] = (...args) => old(...args);
+      function respond(stream) {
+        if (path) stream.respondWithFile(path);
+        else stream.respond(), stream.end();
+      }
+      ${start} http2.createServer().on("stream", respond).listen(0, "127.0.0.1", function () {
+        http2.connect("http://127.0.0.1:" + this.address().port).request().resume().on("end", () => process.exit());
+      });`;
+    using program = await built(source, [flag]);
+    for (const key of ["open", "createReadStream"]) {
+      expect(await withWarnings(program, [key, "ca.pem"])).toContain(`has done to "${key}" of node:fs`);
+      expect(await withWarnings(program, [key])).toBe("");
+    }
+    expect(await withWarnings(program, ["none", "ca.pem"])).toBe("");
+  });
+
   test("a context trusts the same in the engine if its options or the defaults have changed since", async () => {
     using server = secureServer();
     const source = `const tls = require("node:tls");

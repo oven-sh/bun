@@ -3002,6 +3002,7 @@ function bridge(roots, units, open) {
       if (!hasCopies || isFindingSymbols) return;
       noteBases();
       if (unobserved.size && /^(node:)?(_?http|net)/.test(name)) observeRest();
+      if (/^(node:)?http2$/.test(name)) request(Op.MIRROR, "files", "");
       // Their classes are compared as those of node:http.
       if (/^(node:)?_http_(incoming|outgoing|server|common)$/.test(name)) loadHolder("http");
       if (!followsChannels && /^(node:)?diagnostics_channel$/.test(name) && !isSubscribing)
@@ -3490,6 +3491,7 @@ function bridge(roots, units, open) {
       checkSocket,
       checkAgent,
       checkRequest,
+      followFiles: () => void (expectChanges(), getBuiltinModule("fs")),
       checkServer,
       warnOfLostHook: (path, key) => warnOfMissed(key, "node:" + path),
       /** Another module may load that one, which nothing would tell of. */

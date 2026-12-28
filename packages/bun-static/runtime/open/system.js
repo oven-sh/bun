@@ -447,6 +447,10 @@ function watchForHooks(o) {
   if (!isWatched(o)) (([o.$$twinIn, o.$$isOnlyForHooks] = ["", true]), $c_dyn_watch(objectOnly(o)));
   return (o.$$mayHaveHooks = true);
 }
+function beforeEachChange(o, f) {
+  if (!isWatched(o)) (([o.$$twinIn, o.$$isOnlyForHooks] = ["", true]), $c_dyn_watch(o));
+  o.$$beforeChange = f;
+}
 /** The last of the members of prototypes that only the engine finds. Each has the one before. A string stands for the private symbol with that description, and has a getter. */
 let engineMembers;
 function memberForEngine(o, key) {
@@ -478,6 +482,7 @@ function changeMirrored(o, key, d) {
   // See $checkListening in system/network.top.js.
   if ((key === "listen" || key === "serve") && isBuiltin(o) && o.$$path === '["Bun"]' && (hasValue(d) || d?.get))
     SYSTEM_HOOKS["Bun." + key] = hasValue(d) ? d.value : d.get;
+  if ($hasOwn(o, "$$beforeChange")) $call(o.$$beforeChange, undefined, key, d && fromDescriptor(d));
   if ($hasOwn(o, "$$mayHaveHooks")) SYSTEM_HOOKS.changeHooks(o, key, d, heldMember(o, key));
   if ($hasOwn(o, "$$pair") && (changePaired(o, key, d), !$hasOwn(o, "$$mirrored"))) return true;
   if ($hasOwn(o, "$$ownProperties") && $hasOwn(o, "$$twinIn")) return (o.$$ownProperties.follow(key, d), true);
@@ -1755,6 +1760,7 @@ const SYSTEM = {
   lendInput: f => tellEngine("lendInput", f, "stdin"),
   mirror: (o, path) => mirror(o, path),
   watchForHooks: o => watchForHooks(o),
+  beforeEachChange: (o, f) => beforeEachChange(objectOnly(o), f),
   /** Whether static code is known to have all hooks of the engine, and with true, the engine all of static code. */
   hasAllHooks: inBoth => $c_host_has_finding(inBoth ? Hooks.ALL_IN_BOTH : Hooks.ALL_IN_PROGRAM),
   isOfLibrary: f => isOfLibrary(f) && !$hasOwn(f, "$$boundTarget"),

@@ -1993,7 +1993,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
   else if (program.has_system && !is_launching) watch_memory();
   if (UNLIKELY(is_descending)) review_descent();
-  if (UNLIKELY(page_sleep) && do_sleepers_hold_much()) collect(reason | FULLY);
+  if (UNLIKELY(page_sleep) && !(reason & MOVING) && do_sleepers_hold_much()) collect(reason | FULLY);
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
   if (!--depth) collection_stage = NO_COLLECTION;
@@ -2052,6 +2052,8 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);
   if (reason & MOVING) shelves |= unshelve_cells();
   if (!shelves || reason & (MOVING | TIGHTLY)) collect(reason);
+  // As in "collect_from", which cannot tell whether cells can still move.
+  while (UNLIKELY(page_sleep) && reason & MOVING && do_sleepers_hold_much()) collect(upper_size || lacks_pages_for(most_moved) ? reason & ~MOVING : reason);
   // That may have started an upper heap.
   if (shelves && !upper_size) shelve_strings();
   // It will take this program a while to grow back.

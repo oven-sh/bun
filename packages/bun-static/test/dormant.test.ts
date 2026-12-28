@@ -66,6 +66,21 @@ describe.concurrent.skipIf(!hasSmallPages || isASAN)("pages", () => {
       else expect(total).toBeGreaterThan(500);
     });
 
+  test("are reviewed after a move if they hold much", async () => {
+    using cwd = tempDir("bun-static-dormant", {});
+    await build(cwd, "holders.mjs", "--check", "--with=dormancy", "--without=inference");
+    const expected = await run(cwd, [bunExe(), pathOf("holders.mjs"), "4000"]);
+    let total = 0;
+    for (const BUN_STATIC_PRESSURE of [undefined, "1"])
+      for (const seed of ["1", "2", "3", "4"]) {
+        const env = { BUN_STATIC_STRESS: seed + "x100", BUN_STATIC_PRESSURE };
+        const { stdout, pages } = await run(cwd, ["./main", "4000"], env);
+        expect(stdout).toBe(expected.stdout);
+        total += pages;
+      }
+    expect(total).toBeGreaterThan(100);
+  });
+
   test("wake for good when an upper heap starts, and never sleep under a limit", async () => {
     using cwd = tempDir("bun-static-dormant", {});
     const flags = ["--check", "--with=dormancy", "--without=inference"];

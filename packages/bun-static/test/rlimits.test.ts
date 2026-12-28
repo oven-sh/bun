@@ -401,6 +401,8 @@ test.skipIf(!hasTier || isASAN)("a huge URL has no copies but those of the parse
     const [isRight, copies] = stdout.split(" ");
     expect([name, isRight, Math.max(+copies, most), stderr, exitCode]).toEqual([name, "true", most, "", 0]);
   }
+  const nearLimit = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=130", "./main", "decoded");
+  expect(nearLimit).toEqual({ stdout: "true 1\n", stderr: "", exitCode: 0 });
 });
 
 test.skipIf(!hasTier || isASAN)("the parser of URLs gets the addresses of the heap's free pages", async () => {

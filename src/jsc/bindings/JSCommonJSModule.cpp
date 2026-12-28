@@ -1352,7 +1352,7 @@ void JSCommonJSModule::forgetCompiledModulesAmongChildren()
     recordsBesideModuleObjects().find(this)->value.compiledModulesAmongChildren.clear();
 }
 
-// For a Proxy or the global object of a node:vm context the lookup is the read. One that throws exports undefined, like a getter that throws.
+// For a Proxy or the global object of a node:vm context the lookup is the read. A name whose read throws is not exported.
 static bool lookUpExport(JSC::JSGlobalObject* globalObject, JSObject* exports, const Identifier& name, PropertySlot& slot)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
@@ -1360,9 +1360,7 @@ static bool lookUpExport(JSC::JSGlobalObject* globalObject, JSObject* exports, c
     if (!scope.exception()) [[likely]]
         return has;
     TRY_CLEAR_EXCEPTION(scope, false);
-    slot.disableCaching();
-    slot.setValue(exports, static_cast<unsigned>(PropertyAttribute::None), jsUndefined());
-    return true;
+    return false;
 }
 
 JSCommonJSModule::~JSCommonJSModule()

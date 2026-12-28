@@ -26,7 +26,7 @@ test.each([
   ["a Proxy", `new Proxy(target, {})`],
   ["a Proxy with a get trap", `new Proxy({ ok: 1, throws: 2 }, { get: (_, key) => target[key] })`],
   ["the global object of a node:vm context", `require("node:vm").runInNewContext("this", target)`],
-])("an export of %s whose read throws is undefined", async (_, exported) => {
+])("an export of %s whose read throws is left out", async (_, exported) => {
   using dir = tempDir("cjs-export-read-throws", {
     "a.cjs": `
       const target = { ok: 1, get throws() { throw new Error("read"); } };
@@ -34,12 +34,12 @@ test.each([
     `,
   });
   const namespace = await import(join(String(dir), "a.cjs"));
-  expect([namespace.ok, "throws" in namespace, namespace.throws]).toEqual([1, true, undefined]);
+  expect([namespace.ok, "throws" in namespace]).toEqual([1, false]);
   expect(namespace.default.ok).toBe(1);
   expect(() => namespace.default.throws).toThrow("read");
 });
 
-test("a default export of a node:vm context whose read throws is undefined", async () => {
+test("a default export of a node:vm context whose read throws is module.exports", async () => {
   using dir = tempDir("cjs-default-read-throws", {
     "a.cjs": `
       const target = { __esModule: true, ok: 1, get default() { throw new Error("read"); } };
@@ -47,7 +47,7 @@ test("a default export of a node:vm context whose read throws is undefined", asy
     `,
   });
   const namespace = await import(join(String(dir), "a.cjs"));
-  expect([namespace.ok, "default" in namespace, namespace.default]).toEqual([1, true, undefined]);
+  expect([namespace.ok, namespace.default.ok]).toEqual([1, 1]);
 });
 
 test("arraylike", () => {

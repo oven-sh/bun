@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
 import { emulateLoader } from "../src/loader";
+import { Exchange } from "../src/modules/names";
 import { Origins } from "../src/origins";
 import { parse } from "../src/parse";
 import { boundNames, children, type Node } from "../src/scope";
@@ -87,10 +88,82 @@ test.each([
   expect(() => load(printed.replaceAll(old, by))).toThrow("unknown helper of the bundler");
 });
 
+test("a name cannot be exchanged with two others", () => {
+  for (const pairs of ["a b,a c", "a b,b c", "a c,b c"])
+    expect(() => new Exchange(pairs.split(",").map(pair => pair.split(" ")))).toThrow("cannot exchange");
+});
+
 describe.skipIf(!hasTier)("the names", () => {
   agrees("of the parameter of __commonJS", {
     "main.cjs": `console.log("ran", module.parent); function f(s) { var mod = eval(s); } f("1");`,
   });
   for (const [way, text] of waysToTake(OF_RUNTIME.filter(name => !name.startsWith("__"))))
     agrees(`of the helpers' variables ${way}`, { "main.cjs": text + LOADS }, "--without", "linker");
+
+  const ADDED = "__aboveExports __thisModule __thisModule0 __entry0 __entry1 __unused0 __unused1".split(" ");
+  for (const [way, text] of waysToTake(OF_RUNTIME.filter(name => name.startsWith("__")).concat(ADDED)))
+    agrees(`of the helpers ${way}`, { "main.cjs": text + LOADS }, "--without", "linker");
+  agrees(
+    "of a wrapper that the bundle lacks",
+    { "main.mjs": `var __commonJS = [1]; try { console.log(require("script"), __commonJS); } catch {}` },
+    "--without",
+    "linker",
+  );
+  agrees(
+    "of a helper that a package takes from another file",
+    {
+      "main.cjs": `import("built").then(all => console.log(all.default));`,
+      "node_modules/built/index.js": `const { __toESM } = require("./runtime.js"); module.exports = [__toESM(require("script"), 1), __toESM()];`,
+      "node_modules/built/runtime.js": "exports.__toESM = (mod, ...rest) => rest;",
+    },
+    "--without",
+    "linker",
+  );
+  agrees("of the functions for a computed require", {
+    "main.cjs": `console.log(require("computed"));`,
+    "node_modules/computed/index.js": `module.exports = [1].map(__requireOwn => require("./" + __requireOwn + ".js") + typeof __keyOf);`,
+    "node_modules/computed/1.js": "module.exports = 1;",
+  });
+
+  agrees(
+    "of files that are not ASCII",
+    {
+      "入口.cjs": `try { console.log(require("./古い.cjs").self); } catch {}
+        import("./新しい.mjs").then(() => import("./古い.cjs")).then(all => console.log(Object.keys(all)));`,
+      "古い.cjs": PACKAGES["node_modules/script/index.js"],
+      "新しい.mjs": `import { self } from "./é.cjs"; import { f } from "./è.cjs"; console.log(self, f());`,
+      "é.cjs": "exports.self = (function () { return typeof this; })();",
+      "è.cjs": `"use strict"; module.exports = Object({ f() { return typeof this; } });`,
+    },
+    "--without",
+    "linker",
+  );
+
+  agrees(
+    "in a line of a template that looks like a comment",
+    {
+      "main.cjs": 'console.log(`\n// ${require("./é.cjs")}`);',
+      "é.cjs": "module.exports = module.parent === require.main;",
+    },
+    "--without",
+    "linker",
+  );
+  agrees(
+    "after an escape in the text of an eval",
+    {
+      "main.cjs": String.raw`with ({ __toESM: 1, __thisModule: 2, __esm: () => 3 })
+      console.log(eval("0;\t__toESM"), eval("0;\xa0__thisModule"), eval("0;\u2028__toESM"), __esm()); ${LOADS}`,
+    },
+    "--without",
+    "linker",
+  );
+  agrees(
+    "that the functions for module objects give way to",
+    {
+      "main.mjs": `import "./other.cjs"; export const __adopt = [1]; console.log(__adopt, typeof __adoptOfLoader);`,
+      "other.cjs": `console.log(require("child"), module.children.length);`,
+    },
+    "--without",
+    "linker",
+  );
 });

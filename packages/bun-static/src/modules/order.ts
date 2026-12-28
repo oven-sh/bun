@@ -13,6 +13,7 @@ import { applyEdits, saysUseStrict, WITH, type Edit } from "../sloppy";
 import { AwaitingModules, HAS_CONTEXTS, LEAVE_CONTEXT, unitsIn, unitsReached } from "./awaits";
 import { cyclesIn, waysIntoCycles, withBarrels } from "./cycles";
 import { reach } from "./graph";
+import { helpersOf } from "./names";
 import { sectionsOf, type Section } from "./sections";
 
 /** What two modules can share without importing each other. */
@@ -93,8 +94,7 @@ export class Order {
     const scripts = Object.entries(metafile.inputs)
       .flatMap(([name, { format }]) => (format === "cjs" ? resolve(name) : []))
       .filter(path => imported.has(path));
-    const helpers = source.slice(0, Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
-    this.#awaits = helpers.includes("var __esm = ") && source.includes(" = __esm(async ");
+    this.#awaits = helpersOf(source).includes("var __esm = ") && source.includes(" = __esm(async ");
     this.#hasContexts =
       source.search(PLAIN_REQUEST) >= 0 && HAS_CONTEXTS.test(source) && !/__later(?!\.markNamespace\?)/.test(source);
     if (!(scripts.length || this.#awaits || this.#hasContexts || forCycles) || !contents.has(entry)) return;

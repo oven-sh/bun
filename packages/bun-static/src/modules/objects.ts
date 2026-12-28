@@ -7,6 +7,7 @@ import { mentions, statementsOf } from "../parse";
 import { boundNames, children, type Node, type Var } from "../scope";
 import { resolveAlone, type Edit } from "../sloppy";
 import { READS_REQUIRERS } from "./missing";
+import { unusedName } from "./names";
 import { importOrder } from "./order";
 import { loaderDeclarations, loaderFor } from "./output";
 import { evaluatesModule, isTested, MAX_WRITTEN, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
@@ -215,8 +216,8 @@ export class ModuleObjects {
     const isDeclared = (name: string) =>
       loaderDeclarations().has(name) || /^__(loadFor|parentFor|moduleOf_.*)$/.test(name);
     const taken = new Set(source.match(/\b__\w+/g)?.filter(name => names.has(name) && isDeclared(name)));
-    const renamed = (text: string) =>
-      text.replace(/(?<![\w/])__\w+/g, name => (taken.has(name) ? name + "OfLoader" : name));
+    const others = new Map(taken.values().map(name => [name, unusedName(name + "OfLoader", source)]));
+    const renamed = (text: string) => text.replace(/(?<![\w/])__\w+/g, name => others.get(name) ?? name);
     for (const edit of edits) edit[2] = renamed(edit[2]);
     const main = described.has(entry) ? renamed(make(entry, ", null, true")) : undefined;
     return { edits, helper: helperFor(keys.has("children")), main };

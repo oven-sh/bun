@@ -9,6 +9,7 @@ import { statementsOf } from "../parse";
 import { boundNames, children, isFunction, type Node } from "../scope";
 import { isTarget } from "./file";
 import { reach } from "./graph";
+import { helpersOf } from "./names";
 
 const NAME = /(?:[\w$]|\\u\{\w+\})+/.source;
 const WHOLE_NAME = RegExp(String.raw`(?<![\w$]|[^.]\.)${NAME}(?![\w$([\\]|\??\.(?!(?:then|catch|finally)\())`, "g");
@@ -43,7 +44,7 @@ export class MarkedNamespaces {
 
   /** Nothing if the program cannot tell. The bundler's helpers come before the first file. */
   static of(source: string, metafile: Bun.BuildMetafile, runsDisk: boolean, sealed?: boolean) {
-    const files = source.slice(Math.max(source.search(/\n\/[/*] (?!@bun)/), 0));
+    const files = source.slice(helpersOf(source).length);
     if (/__(export|reExport|toESM)\(/.test(files) && (runsDisk || DESCRIBES.test(files)))
       return new MarkedNamespaces(source, metafile, ruleForBuiltins(sealed));
   }

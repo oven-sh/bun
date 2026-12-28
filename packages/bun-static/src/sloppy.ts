@@ -40,7 +40,7 @@ function withoutWith(id: Node, around: Node[]): Edit[] {
   const { name, parent: p, v } = id;
   const isInside = ({ node }: Scope, { body }: Node) => node.start >= body.start && node.end <= body.end;
   const objects = around.filter(s => !v || !isInside(v.scope, s)).map(s => `__with${s.start}`);
-  if (!objects.length || (/^(eval$|require_|__[a-z]\w{3})/.test(name) && p.callee === id)) return [];
+  if (!objects.length || (/^(eval$|require_|__(?!esm\d)[a-z]\w{3})/.test(name) && p.callee === id)) return [];
   return lookFirstIn(objects, id);
 }
 export const accessorsOf = (name: string) =>

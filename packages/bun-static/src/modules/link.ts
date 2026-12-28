@@ -268,7 +268,7 @@ class ModuleLinker {
       // The loader has everything for those.
       if (isOwn && features.requiresAnything) continue;
       const kindOf = (n: Node) => {
-        if (n.callee?.name === "__requireValue") return "require";
+        if (/^__requireValue\d*$/.test(n.callee?.name)) return "require";
         // `var module = module || {}` declares the parameter again.
         const isParameter = format === "cjs" && n.name === "module" && n.v === variables.get(n.name);
         if (!n.isUse || (n.v && !isParameter) || imports.has(n.name)) return;

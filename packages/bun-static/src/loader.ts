@@ -240,7 +240,9 @@ export function emulateLoader(
       requests.set(callee.name, (requests.get(callee.name) ?? 0) + 1 + repeats);
       if (isTried) tried.add(callee.name);
     }
-    if (callee?.name === "__toESM" && helpers.has(callee.name)) imports.push(Object.assign(n, { file }));
+    // A file may have a function of its own by that name.
+    if (callee?.name === "__toESM" && helpers.has(callee.name) && !origins.wordAt(callee.start).startsWith(callee.name))
+      imports.push(Object.assign(n, { file }));
     if (callee?.name === "__reExport" && helpers.has(callee.name) && n.arguments[1]?.name)
       stars.set(n.arguments[1], file);
     if (callee?.name === "__reExport" && helpers.has(callee.name)) marks?.addStar(n);

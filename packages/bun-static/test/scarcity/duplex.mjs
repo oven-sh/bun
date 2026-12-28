@@ -1,4 +1,5 @@
 // Sends streams to a server that answers at once, and later adds their sizes. Prints how many have gone wrong.
+import { closeSync, openSync } from "node:fs";
 const [url, kind, tier] = process.argv.slice(2);
 if (tier === "engine") new Function("/* bun:jsc */ " + tier);
 async function send(path, use, signal) {
@@ -44,7 +45,41 @@ async function crowd(path, use = ignore) {
   console.log(dropped.filter(({ reasons }) => !reasons || (reasons[0] ?? "stop") !== "stop").length);
   process.exit();
 }
+/** In Bun, the scope of the result keeps the response. */
+function inScope(response) {
+  const isFine = [200, 201].some(status => status === response.status);
+  return () => isFine;
+}
+async function outlast(count, path, meanwhile) {
+  const uploads = [];
+  while (uploads.length < count) uploads.push(await send(path, inScope));
+  await meanwhile?.(uploads);
+  await new Promise(setImmediate);
+  console.log(uploads.filter(upload => upload.reasons || !upload.text()).length);
+  process.exit();
+}
+function countFree() {
+  const all = [];
+  try {
+    for (;;) all.push(openSync("/dev/null"));
+  } catch {}
+  return all.map(fd => closeSync(fd)).length;
+}
 const kinds = {
+  fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
+  few: () => outlast(5, "", countFree),
+  apart: () =>
+    outlast(20, "log", async () => {
+      for (let n = 0; n < 1200; n++) (await send("item/" + n, ignore), await Bun.sleep(3));
+    }),
+  busy: () =>
+    outlast(20, "", async uploads => {
+      for (let n = 0; n < 1200; n++) {
+        const { reasons, controller } = uploads[n % uploads.length];
+        if (!reasons) controller.enqueue(new Uint8Array(1));
+        (await send("", ignore), await Bun.sleep(3));
+      }
+    }),
   idle: () => crowd(""),
   paused: () => crowd("paused"),
   /** What has arrived is freed, but they all go on. */

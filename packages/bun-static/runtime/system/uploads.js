@@ -164,6 +164,7 @@ class Sink {
   #unblock;
   isFull = false;
   onFull;
+  wroteAt = 0;
   #writes = 0;
   #load;
   #socket;
@@ -237,6 +238,7 @@ class Sink {
     const hasRoom = this.#socket.write(
       joinBytes(framing && size === undefined ? [`${count.toString(16)}\r\n`, chunk, "\r\n"] : [chunk]),
     );
+    this.wroteAt = $prelude.clock(1);
     if ((this.isFull = !hasRoom)) this.onFull();
     if (this.blocked || (hasRoom && ++this.#writes % WRITES_PER_TURN)) return count;
     ({ promise: this.blocked, resolve: this.#unblock } = Promise.withResolvers());

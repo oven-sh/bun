@@ -323,7 +323,6 @@ function cutRemains(most, before = Infinity) {
 }
 // The connection has to keep an exchange that sends a stream. One whose response has been collected is an orphan, and goes on.
 const usersWhere = test => [...links].map(link => link.user).filter(user => user && test(user));
-/** Returns how many dropped responses that collection has found. */
 function findWith(collect, senders) {
   const hidden = senders.filter(sender => !sender.isOrphan);
   const cells = hidden.map(sender => sender.hideSource());
@@ -332,9 +331,34 @@ function findWith(collect, senders) {
   } finally {
     hidden.forEach((sender, n) => sender.restoreSource(cells[n]));
   }
-  return hidden.filter(sender => sender.isOrphan).length + findDropped();
+  findDropped();
 }
-const orphans = () => usersWhere(user => user.isOrphan && !user.isSent).sort((a, b) => a.movedAt - b.movedAt);
+let [hasCutOrphans, searchPaidAt] = [false, 0];
+/** The last resort, since Bun may keep their responses through the scope of a closure. Takes a part of them, and returns how many. */
+function cutOrphans(part) {
+  const [senders, now] = [usersWhere(user => user.mayBeOrphan), $prelude.clock(1)];
+  if (senders.length <= CROWD) return 0;
+  const orphans = () => senders.filter(sender => sender.isOrphan);
+  if (now >= searchPaidAt) {
+    const search = collect => 2 * (orphans().length - CROWD) < senders.length && findWith(collect, senders);
+    (search(() => $prelude.collectYoung()), search(() => $prelude.releaseUnused(true)));
+    if ($prelude.engineLeads()) search(() => ($prelude.engine("collect"), $prelude.releaseUnused(true)));
+    if (orphans().length <= CROWD) searchPaidAt = now + 50 * ($prelude.clock(1) - now);
+  }
+  // Those go first that have stood still, and whose like have piled up.
+  const groups = new Map();
+  const all = orphans().map(orphan => ({
+    orphan,
+    group: groups.getOrInsert(orphan.link.key + /^[^\d?]*/.exec(targetOf(orphan.plan.url))[0], { size: 0 }),
+    time: now - Math.max(orphan.movedAt, orphan.upload?.wroteAt ?? 0),
+  }));
+  for (const { group } of all) group.size++;
+  const rank = ({ group, time }) => group.size * Math.min(time, FAST_TICK);
+  const count = Math.min(Math.max(Math.ceil(part * all.length), CROWD), all.length - CROWD);
+  if (count <= 0) return 0;
+  for (const { orphan } of all.sort((a, b) => rank(b) - rank(a) || b.time - a.time).slice(0, count)) orphan.cut();
+  return ($prelude.hooks.reliefs++, (hasCutOrphans = true), count);
+}
 /** Of those that may be orphans, after the latest search. */
 let wantedBytes = 0;
 /** Frees what has arrived for orphans. */
@@ -443,7 +467,7 @@ function countNeglected(isRecount) {
   cutRemains(remains - MAX_OLD_REMAINS, now - SHORT_GRACE);
   cutRemains(remains > MAX_REMAINS ? [...links].filter(hasRemains).length - MAX_REMAINS : 0);
   if (senders) lighten(usersWhere(user => user.mayBeOrphan));
-  if (2 * (count + remains + senders) < CROWD || keepReserve() || !count) return;
+  if (2 * (count + remains + senders) < CROWD || keepReserve(senders) || !count) return;
   // No more connections may follow.
   if (!isRecount && count >= CROWD)
     (clearTimeout(recount), (recount = inBackground(() => countNeglected(true), 1.1 * FAST_TICK)));
@@ -462,14 +486,20 @@ function countNeglected(isRecount) {
   else if (stuck + ofUploads > mostStuck) mostStuck = Math.min(2 * mostStuck, 8 * LEAST_STUCK);
   lastCount = Math.max(count, 0);
 }
+const LEAST_RESERVE = 4;
 /** Not all that opens a descriptor can try again. Returns whether it has closed any. */
-function keepReserve() {
+function keepReserve(senders) {
   const reserve = CROWD + (links.size >> 6);
   const free = $sys.countFreeDescriptors(reserve + 3 * untilCount, 1024 + 4 * links.size);
   // An upload takes two, and so does a server that passes a request on.
   untilCount = Math.max(Math.ceil((free - reserve) / 3), reserve >> 2);
+  if (free >= reserve) return false;
   // A large program that keeps them all pays for no full collection.
-  return free < reserve && nearLimit(CROWD + (links.size >> 1), hasDropped || $prelude.heapSize() < SMALL_HEAP);
+  if (nearLimit(CROWD + (links.size >> 1), hasDropped || $prelude.heapSize() < SMALL_HEAP)) return true;
+  if (senders <= CROWD) return false;
+  // They may all fit, but the lookup of a name needs a few.
+  if (hasCutOrphans || free <= LEAST_RESERVE) return cutOrphans(1 / 4) > 0;
+  return ((untilCount = Math.min(untilCount, free - LEAST_RESERVE)), false);
 }
 /** Its result closes about so many links, and returns whether there was any. A program may keep them all, so time has to pay for a search in vain. */
 function newSearch() {
@@ -479,29 +509,22 @@ function newSearch() {
     if (start < paidAt) return;
     ($prelude.hooks.loosen(), loosen(STALL_TIME));
     if (isThorough) links.forEach(link => link.user?.dozeIfUnread?.());
-    const senders = usersWhere(user => user.mayBeOrphan);
-    const enough = Math.min(([...links].filter(link => link.dozer).length + senders.length) / 2, CROWD);
+    const enough = Math.min([...links].filter(link => link.dozer).length / 2, CROWD);
     if (!enough) return;
-    let found = findWith(() => $prelude.collectYoung(), senders);
-    if (found < enough && isThorough) found += findWith(() => $prelude.releaseUnused(true), senders);
+    let found = ($prelude.collectYoung(), findDropped());
+    if (found < enough && isThorough) found += ($prelude.releaseUnused(true), findDropped());
     if (found < enough && isThorough && $prelude.engineLeads())
-      found += findWith(() => ($prelude.engine("collect"), $prelude.releaseUnused(true)), senders);
+      found += ($prelude.engine("collect"), $prelude.releaseUnused(true), findDropped());
     if (found < enough && (isThorough || !found)) paidAt = start + 50 * ($prelude.clock(1) - start);
   }
   return (count, isThorough) => {
     const before = links.size;
     const cut = () => (cutRemains(count - before + links.size), links.size < before);
-    // They come last, since the program notices that.
-    function cutOrphans() {
-      const all = orphans();
-      if (all.length >= CROWD || count === Infinity) for (const orphan of all.slice(0, count)) orphan.cut();
-      return links.size < before;
-    }
-    return (findDropped(), cut() || (search(isThorough), cut()) || cutOrphans()) && !!++$prelude.hooks.reliefs;
+    return (findDropped(), cut() || (search(isThorough), cut())) && !!++$prelude.hooks.reliefs;
   };
 }
 const [nearLimit, atLimit] = [newSearch(), newSearch()];
-const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true));
+const relieve = ($prelude.hooks.relieve = () => atLimit(Infinity, true) || cutOrphans(1 / 4) > 0);
 $prelude.hooks.reliefs = 0;
 $prelude.hooks.closeAbandoned = () => closeAbandoned?.() || relieve();
 

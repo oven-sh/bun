@@ -482,8 +482,13 @@ function fallBackToInterface(made, F, target) {
 }
 const isBeingMade = o => making > 0 && $hasOwn(o, "$$interface");
 function changeMirrored(o, key, d) {
-  // See $checkListening in system/network.top.js.
-  if ((key === "listen" || key === "serve") && isBuiltin(o) && o.$$path === '["Bun"]' && (hasValue(d) || d?.get))
+  // See $checkOriginal in system/network.top.js.
+  if (
+    (key === "listen" || key === "serve" || key === "spawn" || key === "spawnSync") &&
+    isBuiltin(o) &&
+    o.$$path === '["Bun"]' &&
+    (hasValue(d) || d?.get)
+  )
     SYSTEM_HOOKS["Bun." + key] = hasValue(d) ? d.value : d.get;
   if ($hasOwn(o, "$$beforeChange")) $call(o.$$beforeChange, undefined, key, d && fromDescriptor(d));
   if ($hasOwn(o, "$$mayHaveHooks")) SYSTEM_HOOKS.changeHooks(o, key, d, heldMember(o, key));

@@ -125,8 +125,8 @@ function $takeMirrored(path, key, d) {
   if (id === "_http_agent") $optional("node/_http_agent");
   return $mirrors?.take(path, key, d);
 }
-/** Bun's modules listen through "Bun.listen" and "Bun.serve", and so call what has replaced those. The library's do not. */
-function $checkListening(module, key) {
+/** Bun's modules go through "Bun.listen", "Bun.spawn" and the like, and so call what has replaced those. The library's do not. */
+function $checkOriginal(users, key) {
   const f = $prelude.hooks[key];
   if (typeof f !== "function" || $prelude.isOfLibrary(f)) return;
   $prelude.hooks[key] = undefined;
@@ -136,7 +136,7 @@ function $checkListening(module, key) {
   const mayBeSentry = key === "Bun.serve" && "__SENTRY__" in globalThis;
   if (mayBeSentry && (isHost ? $prelude.engine("isProxy", f) : $prelude.partsOfProxy(f))) return;
   $prelude.printError(
-    `warn: the statically compiled servers of ${module} do not call what has replaced ${key}. Build with "--without system" to make it apply\n`,
+    `warn: the statically compiled ${users} do not call what has replaced ${key}. Build with "--without system" to make it apply\n`,
   );
 }
 /** See sharing.js. */

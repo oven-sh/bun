@@ -2363,6 +2363,17 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await after("imports.mjs", "hooks.cjs", "sync.mjs")).toBe("111111111\n");
   });
 
+  test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
+    const source = `const { spawnSync } = Bun;
+      if (process.argv[2]) Bun.spawnSync = (...args) => spawnSync(...args);
+      for (const text of "ab") console.log(require("node:child_process").execSync("echo " + text).toString().trim());`;
+    using program = await built(source, ["--without", "inference"]);
+    expect(await withWarnings(program, [])).toBe("a\nb\n");
+    expect(await withWarnings(program, ["1"])).toBe(
+      'warn: the statically compiled functions of child_process do not call what has replaced Bun.spawnSync. Build with "--without system" to make it apply\na\nb\n',
+    );
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

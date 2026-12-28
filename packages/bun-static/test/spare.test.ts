@@ -66,6 +66,20 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=inference"])(
+  "a pattern that has died is not shared, %s",
+  async flag => {
+    using directory = tempDir("bun-static-spare", {});
+    const [source, exe] = [join(import.meta.dir, "spare/turnover.mjs"), `${directory}/main`];
+    await run({ BUN_STATIC_INSPECT: "1" }, bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", exe, flag);
+    const expected = await run({}, bunExe(), source);
+    // Without a limit, nothing would be shared.
+    for (let seed = 1; seed <= 8; seed++)
+      expect(await run({ BUN_STATIC_INSPECT: `${seed}x3`, BUN_STATIC_MEMORY_MB: "100" }, exe)).toEqual(expected);
+  },
+  600_000,
+);
+
 test.concurrent.skipIf(!hasTier || isASAN)(
   "instances of a class without methods take no more than literals",
   async () => {

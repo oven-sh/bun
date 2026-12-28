@@ -11,6 +11,7 @@
 // https://github.com/oven-sh/bun/issues/15931
 
 import { describe, expect, test } from "bun:test";
+import { Worker as NodeWorker } from "node:worker_threads";
 
 describe("self.postMessage transfer list", () => {
   async function roundtrip(body: string, expectedMessages: number) {
@@ -199,4 +200,25 @@ describe("Worker#postMessage transfer list", () => {
       port2.close();
     }
   });
+});
+
+test("a Worker that is terminated while it reads a transfer list catches nothing", async () => {
+  const caught = new Int32Array(new SharedArrayBuffer(4));
+  const source = `
+    const { parentPort, workerData } = require("node:worker_threads");
+    const transfer = new Set();
+    structuredClone(1, { transfer });
+    parentPort.postMessage(0);
+    for (;;) try { structuredClone(1, { transfer }) } catch { workerData[0] = 1 }`;
+  await Promise.all(
+    Array.from({ length: 8 }, async () => {
+      await using worker = new NodeWorker(source, { eval: true, workerData: caught });
+      await new Promise((resolve, reject) => {
+        worker.on("message", resolve).on("error", reject);
+        worker.on("exit", code => reject(new Error(`exited with ${code}`)));
+      });
+      await worker.terminate();
+    }),
+  );
+  expect(caught[0]).toBe(0);
 });

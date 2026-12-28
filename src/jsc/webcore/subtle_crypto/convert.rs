@@ -11,7 +11,7 @@ use crate::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
 pub(super) use crate::generated_bindgen::subtle_crypto::CryptoMember as Member;
 use crate::generated_bindgen::subtle_crypto::KeyUsage;
 use crate::js_array_buffer::{JSArrayBuffer, JSArrayBufferView};
-use crate::webcore::webidl::for_each_in_sequence_with;
+use crate::webcore::webidl::for_each_in_sequence_or;
 use crate::{ErrorCode, JSArray, JSObject, JSType};
 
 pub(super) const TOO_LARGE: &str = "Input data is too large";
@@ -370,14 +370,10 @@ pub(super) fn usages<'a>(
     sequence: JsLocal<'a>,
     place: Place,
 ) -> Result<'a, Usages> {
-    let object = sequence.downcast::<JSObject>();
-    let method = object.map(|it| it.iterator_property(cx)).transpose()?;
-    let Some((object, method)) = object.zip(method.flatten().and_then(JsLocal::as_callable)) else {
-        return Err(place.invalid_type(&cx.heap, "cannot be converted to sequence."));
-    };
+    let error = |heap: &JsHeap<'a>| place.invalid_type(heap, "cannot be converted to sequence.");
     let mut usages = Usages::empty();
     let mut index = 0usize;
-    for_each_in_sequence_with(cx, object, method, size_of::<u32>(), |cx, item| {
+    for_each_in_sequence_or(cx, sequence, size_of::<u32>(), &error, &mut |cx, item| {
         if item.to_js().is_symbol() {
             return Err(cx.heap.error_with_code(
                 ErrorCode::ERR_INVALID_ARG_TYPE,

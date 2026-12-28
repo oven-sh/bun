@@ -1,6 +1,7 @@
 //! The ways in which script says what to transfer.
 
 use super::structured_clone::{Failure, TransferList};
+use super::webidl::for_each_in_sequence_or;
 use crate::bindgen::{Error, IntoError as _, JsHeap, JsLocal, JsScope, OrdinaryElements, Result};
 use crate::{BuiltinName, ErrorCode, JSArray, JSObject, MarkedList};
 
@@ -95,24 +96,14 @@ fn read_iterable_with_errors<'a>(
     if read_plain_array(value, list) {
         return Ok(());
     }
-    let missing = |cx: &JsScope<'a>| not_iterable_error(&cx.heap);
-    let iterable = value.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
-    let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
-    let iterator = method.ok_or_else(|| missing(cx))?.call(cx, iterable, &[])?;
-    let iterator = iterator.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
-    let next = iterator.get(cx, BuiltinName::next)?.as_callable();
-    let next = next.ok_or_else(|| missing(cx))?;
-    loop {
-        let result = next.call(cx, iterator, &[])?.downcast::<JSObject>();
-        let result = result.ok_or_else(|| missing(cx))?;
-        let Some(item) = result.value_of_iterator_result(cx)? else {
-            return Ok(());
-        };
+    let size = size_of::<JsLocal<'a, JSObject>>();
+    for_each_in_sequence_or(cx, value, size, not_iterable_error, &mut |cx, item| {
         list.push(
             item.downcast()
                 .ok_or_else(|| error_for_primitive(&cx.heap))?,
         );
-    }
+        Ok(())
+    })
 }
 
 fn read_member<'a>(

@@ -3044,7 +3044,10 @@ it.each<[string, string, any]>([
   ["[1] 'foo' is not a valid enum value of type KeyUsage.", "ERR_INVALID_ARG_VALUE", ["encrypt", "foo"]],
   ["[0] is a Symbol and cannot be converted to a string.", "ERR_INVALID_ARG_TYPE", [Symbol()]],
   [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: 1 }],
-])("keyUsages%s", async (reason, code, usages) => {
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => 1 }],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => ({}) }],
+  [" cannot be converted to sequence.", "ERR_INVALID_ARG_TYPE", { [Symbol.iterator]: () => ({ next: () => 1 }) }],
+])("keyUsages%s (%#)", async (reason, code, usages) => {
   const error = (context: string) => ({ name: "TypeError", code, message: context + reason });
   const imported = crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
   await expect(imported).rejects.toMatchObject(error("Failed to execute 'importKey' on 'SubtleCrypto': 5th argument"));
@@ -3053,6 +3056,19 @@ it.each<[string, string, any]>([
   expect(() => createSecretKey(Buffer.alloc(16)).toCryptoKey("AES-GCM", true, usages)).toThrow(
     expect.objectContaining(error("Value")),
   );
+  expect(() => createSecretKey(Buffer.alloc(16)).toCryptoKey("unknown", true, usages)).toThrow(
+    expect.objectContaining({ name: "NotSupportedError", message: "Unrecognized algorithm name" }),
+  );
+});
+
+it("keyUsages can be any iterable, and an invalid one is not closed", async () => {
+  const importWith = (usages: any) => crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", true, usages);
+  expect((await importWith(new Set(["encrypt", "decrypt"]))).usages).toEqual(["encrypt", "decrypt"]);
+  const usages = (function* () {
+    yield* ["encrypt", "foo", "decrypt"];
+  })();
+  await expect(importWith(usages)).rejects.toMatchObject({ code: "ERR_INVALID_ARG_VALUE" });
+  expect([...usages]).toEqual(["decrypt"]);
 });
 
 describe("what a script can do in the middle of a call", () => {

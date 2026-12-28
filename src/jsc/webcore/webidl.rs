@@ -9,11 +9,14 @@ use bun_core::strings::CodeUnits;
 use bun_core::{EncodedSlice, WTFString};
 use bun_sort::{SortByText as _, TextPart};
 
-use crate::bindgen::{Callable, DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements, Result};
+use crate::bindgen::{
+    Callable, DirectValue, Error, JsHeap, JsLocal, JsScope, OrdinaryElements, Result,
+};
 use crate::js_final_object::{OtherProperties, OwnProperty, StringFields};
 use crate::js_object::{Identifier, Writable};
 use crate::{
-    ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult, MarkedList,
+    BuiltinName, ErrorCode, JSArray, JSCompiledObject, JSFinalObject, JSObject, JSString, JsResult,
+    MarkedList,
 };
 
 pub type Pair = (WTFString, WTFString);
@@ -171,19 +174,44 @@ pub(super) fn for_each_in_sequence<'a>(
     })
 }
 
-/// As [`for_each_in_sequence`], once `sequence[Symbol.iterator]` has been read.
-pub(super) fn for_each_in_sequence_with<'a>(
+/// `createSequenceConverter` of Node's lib/internal/webidl.js, which does not close the iterator.
+pub(super) fn for_each_in_sequence_or<'a>(
     cx: &mut JsScope<'a>,
-    sequence: JsLocal<'a, JSObject>,
-    iterator_method: JsLocal<'a, Callable>,
+    sequence: JsLocal<'a>,
     element_size: usize,
-    mut each: impl FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
-) -> JsResult<()> {
+    not_a_sequence: &dyn Fn(&JsHeap<'a>) -> Error<'a>,
+    each: &mut dyn FnMut(&mut JsScope<'a>, JsLocal<'a>) -> Result<'a, ()>,
+) -> Result<'a, ()> {
     let mut room = Room::for_elements_of(element_size);
-    sequence.try_for_each_with(cx, iterator_method, |cx, element| {
-        each(cx, element).map_err(|error| error.into_js_error(cx.global()))?;
-        room.take(cx)
-    })
+    let array = sequence.downcast::<JSArray>();
+    if let Some(array) = array.filter(|it| it.is_iterated_unobservably()) {
+        let mut index = 0;
+        while index < array.length() {
+            let element = sequence.to_js().get_index(cx.global(), index)?;
+            let element = JsLocal::new(&cx.heap, element);
+            each(cx, element)?;
+            room.take(cx)?;
+            index += 1;
+        }
+        return Ok(());
+    }
+    let missing = |cx: &JsScope<'a>| not_a_sequence(&cx.heap);
+    let iterable = sequence.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
+    let method = iterable.get(cx, BuiltinName::iterator)?.as_callable();
+    let method = method.ok_or_else(|| missing(cx))?;
+    let iterator = method.call_in_loop(cx, iterable, [])?;
+    let iterator = iterator.downcast::<JSObject>().ok_or_else(|| missing(cx))?;
+    let next = iterator.get(cx, BuiltinName::next)?.as_callable();
+    let next = next.ok_or_else(|| missing(cx))?;
+    loop {
+        let result = next.call_in_loop(cx, iterator, [])?.downcast::<JSObject>();
+        let result = result.ok_or_else(|| missing(cx))?;
+        let Some(element) = result.value_of_iterator_result(cx)? else {
+            return Ok(());
+        };
+        each(cx, element)?;
+        room.take(cx)?;
+    }
 }
 
 fn convert_pair<'a>(

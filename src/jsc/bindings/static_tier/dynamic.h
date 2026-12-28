@@ -712,7 +712,10 @@ OUTLINE void grow_slots(Body* b) {
   set_slots(b, slots, capacity);
   forget_keys(s);
   // Nothing is learned from a dictionary, whose size is up to the input.
-  if (Shape* above = b->proto && b->proto != REALM->object && !(s->flags & UNIQUE) && !s->has_heap_keys ? shape_of(R_P(b->proto)) : 0; above && above->flags & UNIQUE) {
+  Shape* above = b->proto && b->proto != REALM->object && !(s->flags & UNIQUE) && !s->has_heap_keys ? shape_of(R_P(b->proto)) : 0;
+  // A prototype gets a shape of its own once something is looked up there. That may never happen for a class that only defines fields.
+  if (!HAS_PARTS && above && !(above->flags & UNIQUE) && shape_find(above, REALM->constructor_key) >= 0) above = make_unique(body_of(R_P(b->proto)));
+  if (above && above->flags & UNIQUE) {
     // A few large objects are no reason to make all of them large.
     if (above->credit >= 4) above->credit -= 4;
     else above->expected = expected_after(above, s->count);

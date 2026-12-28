@@ -593,7 +593,7 @@ function bridge(roots, units, open) {
   const nativeHooks = {
     __proto__: null,
     /** For `ask_static_tier` in ReadableStream.rs. */
-    beforeWrite: stream => checksOfStreams.get(stream)?.(),
+    beforeWrite: (stream, hasTakenBody) => checksOfStreams.get(stream)?.(hasTakenBody),
     /** Before the timer of the collector collects. A dropped statement or connection keeps its lock until its handle has gone too. */
     tick(hasLock) {
       eachTick?.();

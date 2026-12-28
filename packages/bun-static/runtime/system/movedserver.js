@@ -1,4 +1,5 @@
 // A server of the engine that has taken over the port of a static one, since a reload has needed that.
+// Each connection follows with its first event that finds no response pending. See passOnConnections in StaticLoop.cpp.
 
 const { Response } = require("./bodies");
 const { METHODS, contentOf } = require("./routes");
@@ -46,12 +47,12 @@ function optionsForEngine(listener, given) {
     websocket: convertedWebSocket(listener, options.websocket),
   };
 }
-/** Makes the client ask again. The last response closes the connection. The address is relative, since a proxy may have changed the rest. */
-function reconnect({ url }) {
+/** Makes the client ask again, and by then the engine has the connection. The address is relative, since a proxy may have changed the rest. */
+function askAgain({ url }) {
   const location = "./" + url.slice(url.split("?", 1)[0].lastIndexOf("/") + 1);
   return new Response(null, { status: 307, headers: { location } });
 }
-/** For requests that had begun to arrive at the static server. It cannot send the contents of some routes. */
+/** For requests that the static server reads before their connection can follow. It cannot send the contents of some routes. */
 function withoutEngine(routes) {
   // Both servers have a copy of these bytes.
   let room = 2 ** 20;
@@ -59,8 +60,8 @@ function withoutEngine(routes) {
     if (typeof route !== "object" || !route) return route;
     const [add, , , body] = contentOf("/", route) ?? [];
     const size = add === $sys.serverBytesRoute ? body.length : 0;
-    return add && size <= room ? ((room -= size), route) : reconnect;
+    return add && size <= room ? ((room -= size), route) : askAgain;
   });
 }
 
-module.exports = { optionsForEngine, withoutEngine, reconnect };
+module.exports = { optionsForEngine, withoutEngine, askAgain };

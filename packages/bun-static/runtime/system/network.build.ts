@@ -231,6 +231,8 @@ export const patches: Area["patches"] = {
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],
     // It is a number by then.
     ["fd instanceof FileHandle", "false"],
+    // The first is the server's. A reset behind a GOAWAY is no error, see isEconnresetAfterGoaway.
+    [/parser\.forEachStream\(streamCancel\)/, "this[kGoawayCode] === undefined && parser.failCutStreams(), $&"],
     mirrors("http2"),
   ],
   "node/_http_client": [

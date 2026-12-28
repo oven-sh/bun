@@ -28,6 +28,7 @@
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/uio.h>
@@ -48,6 +49,8 @@ extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
+extern "C" uint64_t Bun__StaticTier__formerListener(us_socket_group_t*);
+extern "C" void uws_listen_socket_take_over(us_listen_socket_t*, us_socket_t*);
 extern "C" void Bun__StaticTier__runJobs();
 extern "C" bool Bun__StaticTier__hasDeferredWork();
 extern "C" void Bun__StaticTier__passCheckpoint();
@@ -125,6 +128,7 @@ namespace Loop {
 
 static void beforeInputOfPoll(us_poll_t*);
 static int needsRelief(us_poll_t*);
+static void passOnConnections(std::span<epoll_event>, us_loop_t*);
 
 static int poller()
 {
@@ -163,10 +167,16 @@ static int putLodgerFirst(std::span<epoll_event> events)
     return count;
 }
 // One turn serves every socket that is ready, with the bounds of us_internal_drain_ready_polls.
-extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
+// The other loop, if any, takes the connections of the servers that have moved there.
+extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop, us_loop_t* other)
 {
+    auto run = [&](std::span<epoll_event> events) {
+        if (other) [[unlikely]]
+            passOnConnections(events, other);
+        us_loop_run_events(loop, events.data(), events.size());
+    };
     bool hasMore = eventsOfLodger && std::to_address(unserved.end()) == std::to_address(batch.end());
-    us_loop_run_events(loop, batch.data(), std::exchange(eventsOfLodger, 0));
+    run(batch.first(std::exchange(eventsOfLodger, 0)));
     for (int left = 48; hasMore && left; left--) {
         std::span room(std::max(&roomForEvents[1023], unserved.data()) - 1023, unserved.data());
         auto events = room.first(std::max(epoll_wait(poller(), room.data(), room.size(), 0), 0));
@@ -179,7 +189,7 @@ extern "C" void Bun__StaticTier__runLodger(us_loop_t* loop)
             else
                 unserved = { unserved.data() - 1, unserved.size() + 1 }, unserved[0] = events[n];
         }
-        us_loop_run_events(loop, events.data(), count);
+        run(events.first(count));
     }
 }
 
@@ -307,6 +317,49 @@ static bool someListener(us_loop_t* loop, auto test)
 static bool listens(us_loop_t* loop)
 {
     return someListener(loop, [](auto&) { return true; });
+}
+
+// See movedserver.js. The engine's server is known by the inode of its listening socket, since it may be gone at any time.
+static uint64_t inodeOf(us_listen_socket_t& listener)
+{
+    struct stat status;
+    return fstat(us_poll_fd(&listener.s.p), &status) ? 0 : status.st_ino;
+}
+static us_socket_t* connectionOf(const epoll_event& event)
+{
+    auto* socket = static_cast<us_socket_t*>(event.data.ptr);
+    return socket && us_internal_poll_type(static_cast<us_poll_t*>(event.data.ptr)) == POLL_TYPE_SOCKET ? socket : nullptr;
+}
+// As in server.rs.
+struct FormerListener {
+    us_socket_group_t* group;
+    uint64_t inode;
+};
+extern "C" FormerListener Bun__StaticTier__noteMove(us_listen_socket_t* listener)
+{
+    // The next wait finds these again, and then they can be passed on.
+    for (int n = loopOfLodger->current_ready_poll + 1; n < loopOfLodger->num_ready_polls; n++) {
+        auto& event = loopOfLodger->ready_polls[n];
+        if (auto* socket = connectionOf(event); socket && socket->group == listener->accept_group)
+            event.data.ptr = nullptr;
+    }
+    return { listener->accept_group, inodeOf(*listener) };
+}
+// Clears the events of those that have gone.
+NEVER_INLINE static void passOnConnections(std::span<epoll_event> events, us_loop_t* loop)
+{
+    for (auto& event : events) {
+        auto* socket = connectionOf(event);
+        uint64_t inode = socket ? Bun__StaticTier__formerListener(socket->group) : 0;
+        if (!inode)
+            continue;
+        someListener(loop, [&](auto& listener) {
+            bool isSuccessor = listener.accept_group->vtable == socket->group->vtable && inodeOf(listener) == inode;
+            return isSuccessor && (uws_listen_socket_take_over(&listener, socket), true);
+        });
+        if (socket->group->loop == loop)
+            event.data.ptr = nullptr;
+    }
 }
 
 // The engine reports nothing, so that other programs do not pay for this.

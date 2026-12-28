@@ -46,6 +46,8 @@ function dropQueue(channel, size) {
   [channel.queue, channel.offset] = [[], 0];
   if (size && has(channel.owner, "onLoss")) channel.owner.onLoss(size);
 }
+/** The owner may pause instead of hearing of the end of the input. That comes again when it resumes. It gets the size of what came with the end. */
+const delaysEnd = (owner, size) => has(owner, "delaysEnd") && owner.delaysEnd(size);
 
 /** As in uSockets, so many steps in each turn. Otherwise all the connections of a burst begin their work at once. */
 const MAX_HANDSHAKES = 5;
@@ -155,6 +157,7 @@ class Channel {
     return wasReset && (this.#onReset(), true);
   }
   #onEnd() {
+    if (delaysEnd(this.owner, 0)) return;
     if (this.wantsEnd && !this.unsent) this.#finish(0);
     else ((this.hasEnded = true), this.#update(), this.owner.onEnd());
   }
@@ -310,6 +313,7 @@ class SecureChannel {
   /** Whether the end of the handshake was kept from the peer, which can then read nothing more. */
   isMute = false;
   hasReadGoodbye = false;
+  #owesGoodbye = false;
   hasWrittenAfterEnd = false;
   staysHalfOpen = true;
   /** Whether no code of the program is on the stack below the input that is being read. */
@@ -444,11 +448,15 @@ class SecureChannel {
     if (bytes.length && !this.isClosed) ($sys.setContext(context), this.owner.onData(bytes));
     if (retriesLater) this.onDrain(0);
     if (end === undefined) return;
+    if (end === true && (this.#owesGoodbye = this.delaysEnd(bytes.length))) return;
     if (bytes.length && has(this.owner, "finishEvent")) this.owner.finishEvent();
     $sys.setContext(context);
     // Whoever awaits the handshake still finds the connection.
     if (end === true) isFirst ? queueMicrotask(() => process.nextTick(() => this.#onGoodbye())) : this.#onGoodbye();
     else if (!this.isClosed) (this.owner.onFailure(codedError("EPROTO", end)), this.onClose(0));
+  }
+  delaysEnd(size) {
+    return !this.isClosed && delaysEnd(this.owner, size);
   }
   #onGoodbye() {
     if (has(this.below, "stopWaiting")) this.below.stopWaiting();
@@ -517,6 +525,9 @@ class SecureChannel {
   }
   pause(isPaused) {
     this.below.pause(isPaused);
+    if (isPaused || !this.#owesGoodbye) return;
+    this.#owesGoodbye = false;
+    $prelude.soon(() => this.isClosed || this.#onGoodbye());
   }
   catchUp() {
     if (has(this.below, "catchUp")) this.below.catchUp();

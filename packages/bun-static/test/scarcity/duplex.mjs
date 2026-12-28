@@ -1,0 +1,71 @@
+// Sends streams to a server that answers at once, and later adds their sizes. Prints how many have gone wrong.
+const [url, kind, tier] = process.argv.slice(2);
+if (tier === "engine") new Function("/* bun:jsc */ " + tier);
+async function send(path, use, signal) {
+  const upload = {};
+  const body = new ReadableStream({
+    start: controller => (upload.controller = controller).enqueue(new Uint8Array(1)),
+    cancel: reason => void (upload.reasons = [reason]),
+  });
+  upload.text = await fetch(url + path, { method: "POST", body, signal }).then(use);
+  return upload;
+}
+const ignore = () => {};
+async function readAll(reader) {
+  let text = "";
+  for (let step; !(step = await reader.read()).done;) text += Buffer.from(step.value);
+  return text;
+}
+const later = (x, finish) => () => finish(x);
+const KEEPERS = [
+  r => later(r, r => r.text()),
+  r => later(r.clone(), r => r.text()),
+  r => later(r.body, body => new Response(body).text()),
+  r => later(r.body.getReader(), readAll),
+  r => later(r.body.tee()[1].getReader(), readAll),
+  r => later(r.body.pipeThrough(new TextDecoderStream()).getReader(), readAll),
+  r => later(r.text(), text => text),
+  r => later(r.blob(), async blob => (await blob).text()),
+];
+async function crowd(path, use = ignore) {
+  const [kept, dropped, aborter] = [[], [], new AbortController()];
+  for (let n = 0; n < 1200; n++) {
+    if (n % 30) dropped.push(await send(path, use, aborter.signal));
+    else kept.push(await send(path, KEEPERS[kept.length % KEEPERS.length]));
+  }
+  for (const { controller, text } of kept) {
+    (controller.enqueue(new Uint8Array(2)), controller.close());
+    if (+(await text()) !== 3) throw new Error("a kept response is wrong");
+  }
+  aborter.abort("stop");
+  await new Promise(setImmediate);
+  // Most were cut, and the others have heard of the signal.
+  if (dropped.at(-1).reasons[0] !== "stop") throw new Error("the newest was cut");
+  console.log(dropped.filter(({ reasons }) => !reasons || (reasons[0] ?? "stop") !== "stop").length);
+  process.exit();
+}
+const kinds = {
+  idle: () => crowd(""),
+  paused: () => crowd("paused"),
+  /** What has arrived is freed, but they all go on. */
+  async heavy() {
+    const [uploads, before] = [[], process.memoryUsage.rss()];
+    while (uploads.length < 400) uploads.push(await send("paused", ignore));
+    if (process.memoryUsage.rss() > before + 2 ** 26) throw new Error("their bodies are kept");
+    console.log(uploads.filter(upload => upload.reasons).length);
+    process.exit();
+  },
+  crossed() {
+    KEEPERS.push(new Function("{ body }", "/* bun:jsc */ with ({}) return () => body.text(); //" + tier));
+    return crowd("", new Function("r", "/* bun:jsc */ with (r) body.locked; //" + tier));
+  },
+  /** Other responses go first. */
+  async mixed() {
+    const uploads = [];
+    while (uploads.length < 50) uploads.push(await send("", ignore));
+    for (let n = 0; n < 1200; n++) await fetch(url);
+    console.log(uploads.filter(upload => upload.reasons).length);
+    process.exit();
+  },
+};
+kinds[kind]();

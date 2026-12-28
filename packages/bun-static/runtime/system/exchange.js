@@ -321,6 +321,33 @@ function cutRemains(most) {
   const all = most > 0 ? [...links].filter(hasRemains).sort((a, b) => a.user.movedAt - b.user.movedAt) : [];
   for (const link of all.slice(0, most)) link.user.expire();
 }
+// The connection has to keep an exchange that sends a stream. One whose response has been collected is an orphan, and goes on.
+const usersWhere = test => [...links].map(link => link.user).filter(user => user && test(user));
+/** Returns how many dropped responses that collection has found. */
+function findWith(collect, senders) {
+  const hidden = senders.filter(sender => !sender.isOrphan);
+  const cells = hidden.map(sender => sender.hideSource());
+  try {
+    collect();
+  } finally {
+    hidden.forEach((sender, n) => sender.restoreSource(cells[n]));
+  }
+  return hidden.filter(sender => sender.isOrphan).length + findDropped();
+}
+const orphans = () => usersWhere(user => user.isOrphan && !user.isSent).sort((a, b) => a.movedAt - b.movedAt);
+/** Of those that may be orphans, after the latest search. */
+let wantedBytes = 0;
+/** Frees what has arrived for orphans. */
+function lighten(senders) {
+  for (const { isOrphan, unread } of senders) if (isOrphan) unread.length = 0;
+  const weigh = () => senders.reduce((sum, { isOrphan, unreadSize }) => sum + (isOrphan ? 0 : unreadSize), 0);
+  wantedBytes = Math.min(wantedBytes, weigh());
+  const least = LEAST_STUCK + ($prelude.heapSize() - $prelude.sizeOfBuffers()) / 4;
+  if (weigh() < least + 2 * wantedBytes) return;
+  findWith(() => $prelude.collectYoung(), senders);
+  if (weigh() > 4 * least - 3 * LEAST_STUCK) findWith(() => $prelude.releaseUnused(true), senders);
+  wantedBytes = weigh();
+}
 const { afterCollection, afterDemandedCollection, closeAbandoned } = $prelude.hooks;
 $prelude.hooks.afterCollection = () => (afterCollection?.(), findDropped());
 $prelude.hooks.afterDemandedCollection = () => (afterDemandedCollection?.(), findDropped(), cutRemains(Infinity));
@@ -397,11 +424,12 @@ const mayBeDropped = link => link.dozer || link.user?.isIdle?.(STALL_TIME);
 const loosen = time => links.forEach(link => link.user?.isIdle?.(time) && link.user.doze(true));
 let recount;
 function countNeglected(isRecount) {
-  let [count, stuck, ofUploads, remains] = [0, 0, 0, 0];
+  let [count, stuck, ofUploads, remains, senders] = [0, 0, 0, 0, 0];
   links.forEach(link => {
     link.lookAtDozer();
     const { user } = link;
     if (hasRemains(link)) return void remains++;
+    if (user?.mayBeOrphan) return void senders++;
     if (!mayBeDropped(link) && !user?.isNeglected) return;
     count++;
     if (user) user.isSent ? (stuck += user.unreadSize) : (ofUploads += user.unreadSize + user.unsent / 16);
@@ -411,7 +439,8 @@ function countNeglected(isRecount) {
   if (count + remains < CROWD || 2 * count < lastCount || !crowdedSince) crowdedSince = now;
   [untilCount, lastCount, survivors] = [CROWD + (links.size >> 4), count, Math.min(survivors, count)];
   cutRemains(remains - MAX_REMAINS);
-  if (2 * (count + remains) < CROWD || keepReserve() || !count) return;
+  if (senders) lighten(usersWhere(user => user.mayBeOrphan));
+  if (2 * (count + remains + senders) < CROWD || keepReserve() || !count) return;
   // No more connections may follow.
   if (!isRecount && count >= CROWD)
     (clearTimeout(recount), (recount = inBackground(() => countNeglected(true), 1.1 * FAST_TICK)));
@@ -447,18 +476,25 @@ function newSearch() {
     if (start < paidAt) return;
     ($prelude.hooks.loosen(), loosen(STALL_TIME));
     if (isThorough) links.forEach(link => link.user?.dozeIfUnread?.());
-    const enough = Math.min([...links].filter(link => link.dozer).length / 2, CROWD);
+    const senders = usersWhere(user => user.mayBeOrphan);
+    const enough = Math.min(([...links].filter(link => link.dozer).length + senders.length) / 2, CROWD);
     if (!enough) return;
-    let found = ($prelude.collectYoung(), findDropped());
-    if (found < enough && isThorough) found += ($prelude.releaseUnused(true), findDropped());
+    let found = findWith(() => $prelude.collectYoung(), senders);
+    if (found < enough && isThorough) found += findWith(() => $prelude.releaseUnused(true), senders);
     if (found < enough && isThorough && $prelude.engineLeads())
-      found += ($prelude.engine("collect"), $prelude.releaseUnused(true), findDropped());
+      found += findWith(() => ($prelude.engine("collect"), $prelude.releaseUnused(true)), senders);
     if (found < enough && (isThorough || !found)) paidAt = start + 50 * ($prelude.clock(1) - start);
   }
   return (count, isThorough) => {
     const before = links.size;
     const cut = () => (cutRemains(count - before + links.size), links.size < before);
-    return (findDropped(), cut() || (search(isThorough), cut())) && !!++$prelude.hooks.reliefs;
+    // They come last, since the program notices that.
+    function cutOrphans() {
+      const all = orphans();
+      if (all.length >= CROWD || count === Infinity) for (const orphan of all.slice(0, count)) orphan.cut();
+      return links.size < before;
+    }
+    return (findDropped(), cut() || (search(isThorough), cut()) || cutOrphans()) && !!++$prelude.hooks.reliefs;
   };
 }
 const [nearLimit, atLimit] = [newSearch(), newSearch()];
@@ -518,6 +554,8 @@ const [TUNNEL, HEAD, DATA, SIZE_LINE, END_OF_CHUNK, TRAILER, DONE] = [0, 1, 2, 3
 class Download {
   /** Only the reader gets them. */
   ownsChunks = true;
+  /** So that what has only the feed keeps it while it is hidden. */
+  source;
   #exchange;
   constructor(exchange) {
     this.#exchange = exchange;
@@ -584,6 +622,7 @@ class Exchange {
   isReused;
   isPaused;
   isCutShort;
+  isOrphan;
   hasBody;
   hasTurn;
   isQueued;
@@ -914,6 +953,29 @@ class Exchange {
     // That waits for the end, and has the stream.
     if (source.mirror) this.trace.outcomes[0] = undefined;
   }
+  /** Or is one. A mirror always waits for the end. */
+  get mayBeOrphan() {
+    const { source } = this;
+    if (!this.streams || this.isSent || !source) return false;
+    return this.isUnwanted || (!!source.mirror && !source.isDisturbed && !source.isLocked);
+  }
+  /** For one collection, during which no code of the program runs. */
+  hideSource() {
+    const cell = new WeakSet().add(this.source);
+    return ((this.source = undefined), cell);
+  }
+  restoreSource(cell) {
+    if ((this.source = $prelude.firstKey(cell))) return;
+    this.source = new Source(nothing, nothing, 0);
+    this.coding = this.firstPiece = this.decoder = this.decoder?.close();
+    this.isOrphan = hasDropped = true;
+    ((this.unread = []), offerTurn(this.link));
+  }
+  /** The stream of its request is cancelled in a later task. */
+  cut() {
+    this.link.close(true);
+    $prelude.soon(() => ($sys.setContext(this.context), this.stage === DONE || this.finish(false)));
+  }
   wake() {
     const { link } = this;
     const { missed, dozer } = link;
@@ -1026,6 +1088,7 @@ class Exchange {
       0,
     );
     this.source.feed = this.source.origin = feed;
+    if (this.streams) feed.source = this.source;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
     this.source.onWaitForEnd = () => {

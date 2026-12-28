@@ -109,6 +109,15 @@ function closeFound() {
   finalize?.();
   while (abandoned.length) closeOne();
 }
+/** The engine would leave it to its threads to close their files, and those may be busy. */
+function collectInEngine() {
+  $sys.closeAtOnce(true);
+  try {
+    $prelude.engine("collect");
+  } finally {
+    $sys.closeAtOnce(false);
+  }
+}
 const noteRelief = () => ($prelude.hooks.reliefs = ($prelude.hooks.reliefs ?? 0) + 1);
 /** Takes about how many are open, and returns about how many it has closed. */
 function search(held, isThorough, isOut, allowance) {
@@ -122,13 +131,13 @@ function search(held, isThorough, isOut, allowance) {
   if ((isThorough &&= 4 * found < held && !(hasFailed && found >= FEW))) {
     [thoroughAt, held] = [start, countOfBoth() + found];
     // An owner that has crossed is in a cycle through both heaps.
-    if ($prelude.engineLeads()) $prelude.engine("collect");
+    if ($prelude.engineLeads()) collectInEngine();
     if (count) ($prelude.releaseUnused(true), closeFound());
     [found, costOfFull] = [ownBefore - count, $prelude.clock(1) - start];
     // A call that can go on does not wait for a count of those of the engine.
     if (held >= ownBefore + FEW && !(hasFailed && found)) {
       found = Math.max(found, held - countOfBoth());
-      // The engine leaves it to its threads to close them.
+      // Its threads may still be closing those that one of its own collections has found.
       for (let time = 1; hasFailed && time <= 4 && found < FEW; time *= 2)
         ($prelude.sleep(time), (found = Math.max(found, held - countOfBoth())));
     }

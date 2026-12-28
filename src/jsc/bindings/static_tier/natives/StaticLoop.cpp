@@ -47,6 +47,7 @@ extern std::atomic<bool (*)(bool)> Bun__makeRoomForChild;
 extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
+extern "C" void Bun__StaticTier__closeAtOnce(bool);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" uint64_t Bun__StaticTier__formerListener(us_socket_group_t*);
@@ -451,6 +452,7 @@ static List descriptorUse(bool countsFiles, int owned)
     return { use.limit, use.free, use.files };
 }
 static double sizeOfEngine() { return Memory::runtime->sizeOfEngine(); }
+static void closeAtOnce(bool isOn) { Bun__StaticTier__closeAtOnce(isOn); }
 // The engine cannot collect the owner of a file while a dead object of the program has that. See runtime/system/descriptors.js.
 static uint64_t nextLookAtDescriptors;
 NEVER_INLINE static void lookAtDescriptors(us_loop_t* loop)
@@ -1885,7 +1887,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

@@ -284,6 +284,9 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     await build(source, output);
     const env = {
       ...bunEnv,
+      UV_THREADPOOL_SIZE: "2",
+      OCCUPIER:
+        "for (const salt of 'ab') process.getBuiltinModule('crypto').pbkdf2('', salt, 2e9, 8, 'sha1', () => {})",
       WRITER: "Bun.file('out').writer()",
       OPENER:
         "(length, fs = process.getBuiltinModule('fs')) => { for (const fd of Array.from({ length }, () => fs.openSync('large'))) fs.closeSync(fd) }",
@@ -301,7 +304,7 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       ["engine", "idle"],
       ["stream", "start", "open", "grow", "open"],
     );
-    cases.push(["stream", "grow", "insist"]);
+    cases.push(["stream", "grow", "insist"], ["engine", "occupy", "open"]);
     for (const [kind, ...uses] of cases) {
       using cwd = tempDir("bun-static-storage", {});
       const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$@"', "", ...(isASAN ? ["setarch", "-R"] : []), output];

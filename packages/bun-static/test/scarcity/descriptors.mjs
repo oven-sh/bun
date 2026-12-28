@@ -62,6 +62,8 @@ const uses = {
   start: withNoneLeft(() => inEngine("OPENER")(1)),
   /** From then on, a search in vain is too slow to be repeated for nothing. */
   grow: () => void (globalThis.objects = Array.from({ length: 2e6 }, (_, n) => ({ n, next: [n] }))),
+  /** From then on, the threads of the engine have no time to close anything. */
+  occupy: () => void inEngine("OCCUPIER"),
   /** A call of another kind keeps failing first. */
   async insist() {
     await openMany();

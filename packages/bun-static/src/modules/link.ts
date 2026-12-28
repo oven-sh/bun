@@ -37,6 +37,7 @@ import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Hos
 import { fullName, isMissing, mayExtend, READS_REQUIRERS } from "./missing";
 import { loaderDeclarations, Output } from "./output";
 import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
+import { keysBehind, literalWithoutUnread } from "./unread";
 
 const STATES = { NEW: 0, FETCHING: 1, FETCHED: 2, LOADED: 3, LINKED: 4, EVALUATING: 5, EVALUATED: 6 };
 /** The loader and the code around the modules use these. */
@@ -184,6 +185,8 @@ class ModuleLinker {
   #exportRules = new Map<File, [string, Rule][]>();
   /** The CommonJS files all of whose names are needed. */
   #copied = new Set<File>();
+  /** Of the exports of data, the keys behind each use. */
+  #keysRead = new Map<Binding, string[][]>();
   #declarations = new Set<string>();
   /** What happens when a module is linked. */
   #links = new Map<File, Set<string>>();
@@ -328,7 +331,8 @@ class ModuleLinker {
 
   // Uses
 
-  #use(b: Binding, from?: File, written = ""): string {
+  #use(b: Binding, from?: File, written = "", n?: Node): string {
+    if (b.file.format === "data") this.#keysRead.getOrInsert(b, []).push(n ? keysBehind(n) : []);
     if (b.isDeferred) return `(__deferred(${this.#numbers.get(b.file)}, ${this.#namespaceGetter(b.file)}))`;
     if (b.file.format !== "host") this.#live.add(b.file);
     if (b.v) this.#needed.add(b.v);
@@ -341,8 +345,8 @@ class ModuleLinker {
     const check = from && this.#names.exposed.has(from) && this.#names.check(b, written);
     return check ? `(${check}${b.name})` : b.name;
   }
-  #read({ candidates, which }: Resolution, from: File, written: string) {
-    if (candidates.length === 1) return this.#use(candidates[0], from, written);
+  #read({ candidates, which }: Resolution, from: File, written: string, n?: Node) {
+    if (candidates.length === 1) return this.#use(candidates[0], from, written, n);
     return `(${candidates.map(b => `${which} === ${b.id} ? ${this.#use(b, from, written)} : `).join("")}void 0)`;
   }
   #editImport(file: File, n: Node, imported: Import) {
@@ -364,7 +368,7 @@ class ModuleLinker {
       [found, written] = [member, key];
     }
     for (const b of found.candidates) if (b.isNamespace && isPassedIn(file, n)) this.#passed.add(b.file);
-    const value = this.#read(found, file, written);
+    const value = this.#read(found, file, written, n);
     const text = first ? `(${first}${value})` : value;
     if (text[0] !== "(") this.#meanings.set(n, found.candidates[0].v);
     this.#replace(file, n, text);
@@ -868,6 +872,10 @@ class ModuleLinker {
   #dataOf(file: File) {
     const [keys, value] = [this.#names.members.get(file) ?? new Map(), file.value as any];
     const isWhole = this.#required.has(file) || keys.has("default");
+    if (keys.has("default") && file.isOwn && !file.text && !this.#required.has(file)) {
+      const uses = [...keys].flatMap(([key, b]) => (key === "default" ? (this.#keysRead.get(b) ?? []) : [[key]]));
+      return literalWithoutUnread(literalOf(value), uses);
+    }
     return file.text || literalOf(isWhole ? value : Object.fromEntries(keys.keys().map(key => [key, value?.[key]])));
   }
   #emitRequirer(file: File, isImported: boolean) {

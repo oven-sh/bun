@@ -61,6 +61,7 @@ import { editsOfReceivers } from "./modules/receivers";
 import { sectionsOf } from "./modules/sections";
 import { caveatsOfModules, declaresReserved, showsLoader } from "./modules/signs";
 import { bareNamesOf, isFollowedData, mayBeGivenPackage } from "./modules/subpaths";
+import { bundleWithoutUnread } from "./modules/unread";
 import { DeadZones } from "./modules/zones";
 import { lastUpTo, Origins, OwnOrigins, shownPath } from "./origins";
 import { mentions, statementsOf } from "./parse";
@@ -916,7 +917,8 @@ function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons
     bundle.metafile &&
     MarkedNamespaces.of(bundle.source, bundle.metafile, !!options?.allowCodeFromDisk, options?.sealed);
   let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects, marks));
-  if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
+  if (bundle.metafile)
+    source = bundleWithoutUnread(new Order(source, bundle.metafile, entry).corrected, bundle.metafile);
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
   source = withErrorsOfRequire(source, entry, bundle.metafile);

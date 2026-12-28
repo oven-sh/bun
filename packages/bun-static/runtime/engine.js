@@ -3002,6 +3002,8 @@ function bridge(roots, units, open) {
       if (!hasCopies || isFindingSymbols) return;
       noteBases();
       if (unobserved.size && /^(node:)?(_?http|net)/.test(name)) observeRest();
+      // Their classes are compared as those of node:http.
+      if (/^(node:)?_http_(incoming|outgoing|server|common)$/.test(name)) loadHolder("http");
       if (!followsChannels && /^(node:)?diagnostics_channel$/.test(name) && !isSubscribing)
         ((followsChannels = true), request(Op.MIRROR, "channels", ""));
     }

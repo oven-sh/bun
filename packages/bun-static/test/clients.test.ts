@@ -26,6 +26,11 @@ async function built(source: string, flags = ["--without", "inference"], files =
   }
   return { cwd, compare, [Symbol.dispose]: () => directory[Symbol.dispose]() };
 }
+/** Returns both outputs together. */
+async function withWarnings({ cwd }: { cwd: string }, args: string[], variables = {}) {
+  const cmd = ["sh", "-c", '"$@" 2>&1', "sh", "./main", ...args];
+  return (await run(cwd, cmd, { NODE_NO_WARNINGS: undefined, ...variables })).stdout;
+}
 /** It answers with the port of the client. */
 const secureServer = (more = {}) =>
   Bun.serve({
@@ -2366,6 +2371,22 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       stderr: expect.stringContaining("of the program"),
       exitCode: 1,
     });
+  });
+
+  test("a client does not miss a hook through _http_outgoing or _http_incoming in silence", async () => {
+    using server = rawServer(() => ok("body"));
+    const hook = `const key = process.argv[3];
+      const { prototype } = key === "setHeader" ? require("_http_outgoing").OutgoingMessage : require("_http_incoming").IncomingMessage;
+      const old = prototype[key];
+      if (old) prototype[key] = function (...args) { return old.apply(this, args); };`;
+    const source = `if (process.argv[2]) ${required}; else { ${hook} }
+      require("node:http").get("http://127.0.0.1:${server.port}", () => process.exit());`;
+    using program = await built(source, ["--allow-code-from-disk"], { "loaded.cjs": hook });
+    for (const file of ["", "/loaded.cjs"]) {
+      for (const key of ["setHeader", "_addHeaderLine"])
+        expect(await withWarnings(program, [file, key])).toContain(`has done to "${key}" of node:http.`);
+      expect(await withWarnings(program, [file, "none"])).toBe("");
+    }
   });
 
   test("a worker of a cluster gets the messages that were sent during its preloads", async () => {

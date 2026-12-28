@@ -185,13 +185,19 @@ function keepAttached(bytes, receive) {
   const count = change => {
     const writers = (writersOfBuffers.get(buffer) ?? 0) + change;
     writers ? writersOfBuffers.set(buffer, writers) : writersOfBuffers.delete(buffer);
-    if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, writers > 0);
+    if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, writers > 0 || isEmbeddedMemory(buffer));
   };
   return (count(1), length => void (soon(() => count(-1)), receive(length)));
 }
 const isOnThread = buffer => writersOfBuffers.size > 0 && writersOfBuffers.has(buffer);
-const staysAttached = buffer =>
-  isOnThread(buffer) || (__mentions.detaches && !__mentions.transfer && !!buffer.$$isMemory);
+/** See ../wasm.js. */
+const isEmbeddedMemory = buffer => __mentions.detaches && !!buffer.$$isMemory;
+const staysAttached = buffer => isOnThread(buffer) || isEmbeddedMemory(buffer);
+function grownMemory(buffer, length) {
+  buffer.$$isMemory = false;
+  if (engineLeads && exposedIds.has(buffer)) engine("pin", buffer, isOnThread(buffer));
+  return buffer.transfer(length);
+}
 const BYTES_OF_DETACHED = new Bytes(0);
 /** After this, a detached buffer's memory only stays for as long as one of its views does, or the engine uses it. */
 const dropBytes = buffer => void (buffer.$$bytes = BYTES_OF_DETACHED);
@@ -215,7 +221,7 @@ for (const name of ["transfer", "transferToFixedLength"])
       if (whole) return whole;
       const moved = new ArrayBuffer(length === undefined ? this.$$bytes.length : length);
       if (this.$$detached) throwTypeError("Receiver is detached");
-      if (__mentions.wasm && this.$$latestOfMemory)
+      if ((__mentions.wasm && this.$$latestOfMemory) || isEmbeddedMemory(this))
         throwTypeError("Receiver cannot be detached because it is WebAssembly.Memory");
       if ($is(moved, "host"))
         engine("new", Uint8Array, moved).set(viewOfBuffer($typed("Uint8Array", 0), this).slice(0, moved.byteLength));

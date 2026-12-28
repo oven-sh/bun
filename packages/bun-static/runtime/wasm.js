@@ -54,10 +54,12 @@ class Memory {
     this.$$instance = state;
   }
   get buffer() {
-    const { buffer } = memoryOf(this.$$instance);
-    // The engine must not take it away. But a memory that may grow does so by a transfer.
-    if (__open ? __mentions.detaches && !__mentions.transfer : __mentions.byteStreams) buffer.$$isMemory = true;
-    return buffer;
+    const state = this.$$instance;
+    if (state.shown) return state.shown;
+    const { buffer } = memoryOf(state);
+    // Only "grow" may detach it.
+    if (__open ? __mentions.detaches : __mentions.byteStreams) buffer.$$isMemory = true;
+    return (state.shown = buffer);
   }
   grow(delta) {
     const [state, more] = [this.$$instance, Math.trunc(delta)];
@@ -66,7 +68,8 @@ class Memory {
     if (pages + more > Math.min(state.module.maximum, MAX_PAGES))
       throw new RangeError("WebAssembly.Memory.grow would exceed the memory's declared maximum size");
     if (!__open || !__mentions.transfer) return $unsupported("growing the memory of WebAssembly");
-    return ((state.memory = new Uint8Array(state.memory.buffer.transfer((pages + more) << 16))), pages);
+    state.shown = undefined;
+    return ((state.memory = new Uint8Array(grownMemory(state.memory.buffer, (pages + more) << 16))), pages);
   }
 }
 class Global {
@@ -104,7 +107,9 @@ class Instance {
     if (!isEmbedded(given)) return engine("new", Instance, given, imports);
     if (!takes(imports)) throwTypeError("second argument to WebAssembly.Instance must be undefined or an Object");
     const module = embedded[given.$$embedded];
-    this.$$exports = Object.freeze(module.exportsFor({ module, words: int32sOf(module.words), memory: undefined }));
+    this.$$exports = Object.freeze(
+      module.exportsFor({ module, words: int32sOf(module.words), memory: undefined, shown: undefined }),
+    );
   }
   get exports() {
     return this.$$exports;

@@ -320,6 +320,13 @@ function presentExport(o, key) {
   return ((o.$$imports ??= $create(null))[key] = BOUND_EXPORTS[key][1]);
 }
 const BOUND_EXPORTS = Object.create(null);
+/** A descriptor calls no getter of the program, which could see the refusal. Nor does it load a member once the engine leads, which then takes milliseconds. */
+function checkExport(o, key) {
+  "use shared";
+  "use rare";
+  const get = $is(o, "object") && $c_dyn_flags(o, key) >= ACCESSOR ? $c_dyn_own(o, key)[0] : undefined;
+  if (isOfProgram(get) || (engineLeads && get)) throwTypeError("This export is left for later");
+}
 /** It would bring in the prelude's versions of the modules that the library replaces. */
 const spelledModule = name => undefined;
 __native(__module, name => {
@@ -374,17 +381,9 @@ function namespaceOf(name, isFirst = false) {
     if (added.includes(key)) readQuietly(get);
   }
   $c_dyn_put(namespace, Symbol.toStringTag, "Module", UNLISTED | READ_ONLY | PERMANENT);
-  // By the rule for getters of src/namespaces.ts. The data of the process is its state, which a build must not read.
-  markNamespace(namespace, "0");
-  if (id !== "process") namespace.$$exporter = module;
+  // Rule.BUILT_IN of src/namespaces.ts.
+  markNamespace(namespace, "3");
   return ($c_dyn_close(namespace, 0), namespace);
-}
-/** A member that its module has loaded costs nothing to read. This returns its new flags. */
-function settledExport(namespace, key, flags) {
-  const module = namespace.$$exporter;
-  if (!(flags & ACCESSOR) || !$is(module, "object") || isExotic(module)) return flags;
-  if (key === "default" || !($c_dyn_flags(module, key) & ACCESSOR)) $c_dyn_get_for(namespace, key, namespace);
-  return $c_dyn_flags(namespace, key);
 }
 /** Each sets the variable of a named import. */
 const importers = [];
@@ -690,6 +689,8 @@ const fieldsOfDescriptor = d =>
 function giveLead() {
   "use rare";
   const context = $c_dyn_context();
+  // What the library has begun to make cannot be left half done.
+  if (making) refusesEngine = false;
   beginSetup();
   try {
     ($c_dyn_enter(undefined), handOver(), engine("expectCopies"), replayChanges());

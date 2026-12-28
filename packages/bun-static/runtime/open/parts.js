@@ -27,7 +27,9 @@ globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runParts());
 function keepImport(o, key) {
   if (IMPORTS[key]?.includes(o)) (o.$$imports ??= $create(null))[key] = imported(o, key);
 }
-const imported = (o, key) => (o.$$imports && key in o.$$imports ? o.$$imports[key] : presentExport(o, key));
+const imported = (o, key) =>
+  o.$$imports && key in o.$$imports ? o.$$imports[key] : (refusesEngine && checkExport(o, key), presentExport(o, key));
+const checkExport = (o, key) => {};
 const presentExport = (o, key) => o[key];
 __native(__module, name => {
   "use generic";

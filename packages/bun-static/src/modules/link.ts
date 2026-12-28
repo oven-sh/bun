@@ -12,7 +12,7 @@ import {
   variablesIn,
   virtualPath,
 } from "../loader";
-import { DESCRIBES, isPassed, Rule, rulesOf } from "../namespaces";
+import { DESCRIBES, isPassed, Rule, ruleForBuiltins, rulesOf } from "../namespaces";
 import { mayName, RENAMED } from "../open/eval";
 import { shownPath } from "../origins";
 import { mentions } from "../parse";
@@ -621,7 +621,8 @@ class ModuleLinker {
     const members = [...keys].sort().flatMap(key => {
       const found = this.#names.resolve(file, key);
       for (const b of found.candidates) if (b.isNamespace) this.#passed.add(b.file);
-      if (found.candidates.some(b => b.file.format === "host")) rules.push([key, Rule.GETTER]);
+      if (found.candidates.some(b => b.file.format === "host"))
+        rules.push([key, ruleForBuiltins(this.graph.host.sealed)]);
       return found.which ? { key: keyOf(key), which: found.which, value: this.#read(found, file, key) } : [];
     });
     const copies = sources

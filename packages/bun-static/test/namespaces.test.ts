@@ -432,3 +432,74 @@ test.skipIf(!hasTier)(
   },
   TIME,
 );
+
+describe.concurrent.skipIf(!hasTier)("the descriptor of a built-in's member", () => {
+  const look = `export const look = (ns, keys) => keys.map(key => {
+    const d = Object.getOwnPropertyDescriptor(ns, key);
+    return [key, d.writable, d.value === ns[key]].join();
+  }).join(" ");`;
+  for (const flags of [PARTS, SEALED]) {
+    test(
+      `has the value of one that is not loaded yet with ${flags.join(" ")}`,
+      async () => {
+        const main = `import * as fs from "node:fs"; import * as util from "node:util"; import * as self from "node:process";
+        import { look } from "look";
+        const seen = [look(fs, ["promises"]), look(util, ["promisify", "inspect"]), look(self, ["argv", "pid", "exitCode"])];
+        console.log(seen.join(), self.pid === process.pid);`;
+        expect(await agrees(main, { look }, flags)).toMatchObject({ hasEngine: false });
+      },
+      TIME,
+    );
+    test(
+      `leaves one of the engine's for later with ${flags.join(" ")}`,
+      async () => {
+        const main = `import * as net from "node:net"; import * as vm from "node:vm"; import * as zlib from "node:zlib";
+        import { copy } from "look";
+        const [a, b, c] = [net, vm, zlib].map(copy);
+        console.log(new a.SocketAddress().address, b.constants === vm.default.constants, typeof c.ZipFile);`;
+        await agrees(main, { look: COPY }, flags);
+      },
+      TIME,
+    );
+  }
+  for (const flags of [[], OPEN, PARTS])
+    test.each(FORMS)(
+      `has the value of one that a module exports again %s ${flags.join(" ")}`,
+      async (_, head) => {
+        const main = `${head} import * as named from "named"; import * as star from "star"; import { look } from "look";
+        const both = () => look(named, ["join", "EOL"]) + look(star, ["sep", "resolve"]), early = both();
+        console.log(early, process.argv.length && both());`;
+        const named = 'export { join } from "node:path"; export { EOL } from "node:os";';
+        await agrees(main, { look, named, star: 'export * from "node:path"; export const own = 1;' }, flags);
+      },
+      TIME,
+    );
+  test(
+    "does not refuse the engine to a getter of the program",
+    async () => {
+      const main = `import fs, * as ns from "node:fs"; import { copy } from "look";
+      let failures = 0;
+      Object.defineProperty(fs, "Utf8Stream", { get() { try { return new Bun.Transpiler(); } catch { failures++; } } });
+      console.log(typeof copy(ns).open, failures);`;
+      await agrees(main, { look: COPY }, PARTS);
+    },
+    TIME,
+  );
+  test.each(FORMS)(
+    "keeps a copy of exports prebuilt %s",
+    async (_, head) => {
+      const main = `${head} import { copied } from "user"; console.log(typeof copied.promises);`;
+      const user = 'import * as ns from "named"; import { copy } from "look"; export const copied = copy(ns);';
+      async function leftWith(look: string) {
+        using dir = directoryFor(main, { look, user, named: 'export { promises } from "node:fs";' });
+        const flags = ["-o", "program", "--keep", "kept", ...SEALED];
+        expect(await run(dir, bunExe(), join(import.meta.dir, "../cli.ts"), "main.js", ...flags)).toMatchObject({
+          exitCode: 0,
+        });
+        return await Bun.file(join(`${dir}`, "kept/left.txt")).text();
+      }
+      expect(await leftWith(COPY)).toBe(await leftWith("export const copy = o => Object.keys(o);"));
+    },
+    TIME,
+  );
+});

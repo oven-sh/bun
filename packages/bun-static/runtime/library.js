@@ -422,15 +422,28 @@ const isExport = (o, key, flags) =>
   (flags & (UNLISTED | PERMANENT)) === PERMANENT && typeof key !== "symbol" && isMarked(o);
 /** Its descriptor, unless it is to be seen as the getter that it is. So is one that throws. */
 function exportOf(o, key, isGetter) {
-  const [GETTER, DATA] = ["0", "2"];
+  const [GETTER, DATA, BUILT_IN] = ["0", "2", "3"];
   const rules = o.$$exportRules;
   if (typeof rules !== "string") return;
   const at = rules.length > 1 ? rules.indexOf(`<${key}>`) : -1;
   const rule = isGetter ? rules[at < 0 ? 0 : at - 1] : DATA;
   try {
+    if (rule === BUILT_IN)
+      return { value: builtinExport(o, key), writable: true, enumerable: true, configurable: false };
     const value = rule === GETTER ? undefined : __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
     if (value !== undefined || rule === DATA) return { value, writable: true, enumerable: true, configurable: false };
   } catch {}
+}
+/** While it is set, a request that would give the engine the lead throws instead. */
+let refusesEngine = false;
+function builtinExport(o, key) {
+  const outer = refusesEngine;
+  try {
+    refusesEngine = true;
+    return __open ? $c_dyn_get_for(o, key, o) : $ownValue(o, key);
+  } finally {
+    refusesEngine = outer;
+  }
 }
 /** Why an export with that value cannot become `d`, or "". */
 function refusedExport(d, value) {

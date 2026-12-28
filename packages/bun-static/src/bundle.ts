@@ -905,11 +905,13 @@ const filesIn = ({ metafile }: Bundle) =>
     Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
   );
 const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
-function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, runsDisk = false) {
+function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, options?: FlattenOptions) {
   useNames(bundle.origins.names());
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
   const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
-  const marks = bundle.metafile && MarkedNamespaces.of(bundle.source, bundle.metafile, runsDisk);
+  const marks =
+    bundle.metafile &&
+    MarkedNamespaces.of(bundle.source, bundle.metafile, !!options?.allowCodeFromDisk, options?.sealed);
   let source = openDatabases(emulateLoader(bundle, entry, isScript, editsOfReceivers(bundle), zones, objects, marks));
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
@@ -943,6 +945,7 @@ export interface FlattenOptions {
   script: string;
   assetNaming?: string;
   allowCodeFromDisk?: boolean;
+  sealed?: boolean;
   otherEntries?: string[];
   assets?: string[];
   without?: string[];
@@ -977,6 +980,7 @@ async function link(
     hasAssets: lessons.assets.length > 0,
     forwarding: lessons.forwarding,
     runsDisk: !!options.allowCodeFromDisk,
+    sealed: options.sealed,
     readsDisk: !!options.allowCodeFromDisk || !!options.otherEntries?.length,
     reveal: (path, text) => revealer.reveal(path, text, !path.includes("/node_modules/")),
     async embed(path) {
@@ -1082,12 +1086,11 @@ async function combine(entry: string, options: FlattenOptions) {
         if (!(error instanceof NeedsBundler)) throw error;
       }
     const ordered = (made: Bundle) => withCyclesInOrder(made, entry, options, lessons);
-    let loaded = load(await ordered(await bundling), entry, false, lessons, options.allowCodeFromDisk);
+    let loaded = load(await ordered(await bundling), entry, false, lessons, options);
     for (const path of loaded.unwrapped ?? []) lessons.wrapped.add(path);
     const again = loaded.unwrapped && (await bundle(entry, options.assetNaming, lessons).then(ordered, () => {}));
     // A module object is no reason for another file to be in the executable.
-    if (again && filesIn(again).isSubsetOf(filesIn(loaded)))
-      loaded = load(again, entry, false, lessons, options.allowCodeFromDisk);
+    if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons, options);
     return { ...loaded, warnings: warningsIf(false) };
   }
   if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();

@@ -7,13 +7,17 @@ import { isFunction, type Node } from "./scope";
 
 /** As "exportOf" of the prelude. */
 export const Rule = {
-  /** It may load a part of a built-in module, or run code of the program. It is described as the getter that it is. */
+  /** It may run code of the program, or keep statements from being prebuilt. It is described as the getter that it is. */
   GETTER: 0,
   /** In a cycle, it may get its value later than in Bun, or lack its dead zone. Until then it is described as a getter, so that a copy gets that too. */
   ONCE_DEFINED: 1,
   DATA: 2,
+  /** A member of a built-in module. It is data, unless the engine would have to start for it. */
+  BUILT_IN: 3,
 } as const;
 export type Rule = (typeof Rule)[keyof typeof Rule];
+/** For what a module exports from a built-in one. A sealed build cannot load most of those, and would leave all that depends on the descriptor. */
+export const ruleForBuiltins = (sealed?: boolean) => (sealed ? Rule.GETTER : Rule.BUILT_IN);
 /** The literal for a mark. */
 export const rulesOf = (usual: Rule, all: [string, Rule][] = []) =>
   JSON.stringify(usual + all.map(([key, rule]) => (rule === usual ? "" : `${rule}<${key}>`)).join(""));
@@ -102,7 +106,7 @@ export const WATCH_NAMESPACES = `(__build_marks, refusedExport) => {
     const rules = __build_marks.get(o), at = rules.indexOf("<" + key + ">"), rule = d.get ? +rules[at < 0 ? 0 : at - 1] : ${Rule.DATA};
     try {
       const value = rule === ${Rule.GETTER} ? undefined : o[key];
-      if (value !== undefined || rule === ${Rule.DATA}) return { value, writable: true, enumerable: true, configurable: false };
+      if (value !== undefined || rule >= ${Rule.DATA}) return { value, writable: true, enumerable: true, configurable: false };
     } catch {}
     return d;
   }

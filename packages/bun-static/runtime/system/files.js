@@ -369,7 +369,7 @@ function start(name, call, resolve, reject, key) {
   request(name, call, function finish(reply) {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
-    if (errno === EMFILE && name !== "cp" && !call.signal?.aborted && hasHadRelief(reliefs)) {
+    if (errno === EMFILE && !call.signal?.aborted && hasHadRelief(reliefs)) {
       (({ reliefs } = $prelude.hooks), request(name, call, finish));
       return void (call.views && holdViews(call));
     }
@@ -441,7 +441,7 @@ for (const key in OPERATIONS) {
     if (typeof content === "number" && !$prelude.mayOpenAgain(content)) return readOpened(content, call);
     let reply, errno;
     do reply = $sys.fileCall(name, call.file, call.other, call.a, call.b, call.c, call.d);
-    while ((errno = reply.pop()) && name !== "cp" && $prelude.mayOpenAgain(errno));
+    while ((errno = reply.pop()) && $prelude.mayOpenAgain(errno));
     if (errno) throw errorOf(errno, reply, call, key);
     return call.convert(reply);
   };

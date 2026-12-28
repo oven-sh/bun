@@ -1,5 +1,5 @@
 // Sends streams to a server that answers at once, and later adds their sizes. Prints how many have gone wrong.
-import { closeSync, openSync } from "node:fs";
+import { closeSync, openSync, promises, writeFileSync } from "node:fs";
 const [url, kind, tier] = process.argv.slice(2);
 if (tier === "engine") new Function("/* bun:jsc */ " + tier);
 async function send(path, use, signal) {
@@ -68,6 +68,18 @@ function countFree() {
 const kinds = {
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
+  async copies() {
+    writeFileSync("original", "a");
+    const kept = [];
+    while (kept.length < 300) await send("", r => kept.push(r));
+    for (let free = countFree(); free--;) openSync("/dev/null");
+    kept.length = 0;
+    // A search in vain is not repeated at once.
+    await Bun.sleep(3000);
+    await promises.cp("original", "copy");
+    console.log(0);
+    process.exit();
+  },
   apart: () =>
     outlast(20, "log", async () => {
       for (let n = 0; n < 1200; n++) (await send("item/" + n, ignore), await Bun.sleep(3));

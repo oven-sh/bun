@@ -127,6 +127,7 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       "full",
       "fitting",
       "few",
+      "copies",
       "apart",
       "busy",
       "limited",

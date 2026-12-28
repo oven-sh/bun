@@ -83,6 +83,16 @@ pub trait StandaloneModuleGraph: Send + Sync {
         search: &ExtensionSearch<'_>,
     ) -> Option<&'static [u8]> {
         use bun_options_types::standalone_path::is_bun_standalone_file_path;
+        let remembered = self.compiled_program().and_then(|program| {
+            let key = program.key_of_search(specifier, load_kind, search)?;
+            Some((program, key))
+        });
+        if let Some((program, key)) = &remembered
+            && program.was_searched_in_vain(key)
+        {
+            return None;
+        }
+        let mut is_left_to_disk = false;
         let is_embedded =
             is_bun_standalone_file_path(specifier) || is_bun_standalone_file_path(source_dir);
         // `resolve` adds `.js` to `./a/.`.
@@ -133,10 +143,14 @@ pub trait StandaloneModuleGraph: Send + Sync {
                 false => return None,
             };
             let path = program.public_path_of_source(public_root, &on_build_machine)?;
-            if bun_sys::exists_z(&on_build_machine) || program.holds_module_at(&path) {
+            if program.holds_module_at(&path) {
                 return None;
             }
             let file = find_among_files(public_root, &path)?;
+            if bun_sys::exists_z(&on_build_machine) {
+                is_left_to_disk = true;
+                return None;
+            }
             let is_found_in_image = || {
                 let module = program.resolve_module_on_disk(
                     public_root,
@@ -153,7 +167,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
             Some(entry_point) => entry_point.module_path,
             None => name,
         });
-        module.or_else(|| {
+        let module = module.or_else(|| {
             let program = self.compiled_program()?;
             let public_root = self.base_public_path_with_default_suffix();
             let module = program.resolve_module_through_root_folders(
@@ -173,7 +187,12 @@ pub trait StandaloneModuleGraph: Send + Sync {
                     search,
                 )
             })
-        })
+        });
+        // The disk may lose its file.
+        if let Some((program, key)) = remembered.filter(|_| module.is_none() && !is_left_to_disk) {
+            program.note_vain_search(&key);
+        }
+        module
     }
     /// `CompiledProgram::resolve_package`.
     fn resolve_package(
@@ -269,7 +288,15 @@ mod tests {
         }
     }
 
+    thread_local! {
+        static LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    }
+
     fn find_compiled_module(path: &[u8]) -> Option<&'static [u8]> {
+        LOOKUPS.set(LOOKUPS.get() + 1);
+        if bun_core::runs_no_compiled_program() {
+            return None;
+        }
         COMPILED_MODULES.into_iter().find(|&module| module == path)
     }
 
@@ -297,13 +324,22 @@ mod tests {
         source_dir: &[u8],
         specifier: &[u8],
     ) -> Option<&'static [u8]> {
+        resolve_module_by(graph, source_dir, specifier, LoadKind::Require)
+    }
+
+    fn resolve_module_by(
+        graph: &FakeGraph,
+        source_dir: &[u8],
+        specifier: &[u8],
+        load_kind: LoadKind,
+    ) -> Option<&'static [u8]> {
         let extensions = [&b".ts"[..], b".js"].map(Box::<[u8]>::from);
         let search = ExtensionSearch {
             extensions: &extensions,
             extra_extensions: &[],
             rewritten_extensions: &|_, _| &[],
         };
-        graph.resolve_module(source_dir, specifier, LoadKind::Require, &search)
+        graph.resolve_module(source_dir, specifier, load_kind, &search)
     }
 
     #[test]
@@ -398,6 +434,59 @@ mod tests {
             None
         );
         assert_eq!(resolve_module_from(&graph, b"/elsewhere/", b"./lib"), None);
+    }
+
+    fn graph_built_in_project() -> FakeGraph {
+        let program = graph_with_compiled_program().program;
+        FakeGraph {
+            program: program.map(|it| it.with_root_on_build_machine(Some(b"/project"))),
+        }
+    }
+
+    #[test]
+    fn path_of_build_machine_is_searched_in_vain_once() {
+        let graph = graph_built_in_project();
+        let searches = |path: &[u8]| {
+            let before = LOOKUPS.get();
+            (resolve_module(&graph, path), LOOKUPS.get() > before)
+        };
+        assert_eq!(searches(b"/project/absent"), (None, true));
+        assert_eq!(searches(b"/project/absent"), (None, false));
+        for _ in 0..2 {
+            assert_eq!(searches(b"/project/lib"), (Some(COMPILED_MODULES[1]), true));
+        }
+    }
+
+    #[test]
+    fn vain_search_of_require_hides_nothing_from_import() {
+        let mut graph = graph_built_in_project();
+        let mark = crate::compiled_program::CompiledPackageName {
+            path: b"/$bunfs/root/lib//.",
+            required: None,
+            imported: None,
+            hides_other_paths: false,
+            is_hidden_from_require: true,
+            is_hidden_from_import: false,
+        };
+        graph.program = (graph.program).map(|it| it.with_package_names(Box::new([mark])));
+        let find = |load_kind| resolve_module_by(&graph, ROOT, b"/project/lib", load_kind);
+        assert_eq!(find(LoadKind::Require), None);
+        assert_eq!(find(LoadKind::Import), Some(COMPILED_MODULES[1]));
+    }
+
+    #[test]
+    fn vain_search_of_thread_without_image_is_not_remembered() {
+        let graph = graph_built_in_project();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                bun_core::run_no_compiled_program_on_this_thread();
+                assert_eq!(resolve_module(&graph, b"/project/lib"), None);
+            });
+        });
+        assert_eq!(
+            resolve_module(&graph, b"/project/lib"),
+            Some(COMPILED_MODULES[1])
+        );
     }
 
     #[test]

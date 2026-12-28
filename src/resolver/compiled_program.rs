@@ -4,8 +4,10 @@ use core::cmp::Ordering;
 use std::sync::OnceLock;
 
 use bun_ast::ImportKind;
+use bun_collections::StringSet;
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{Path, SEP, is_sep};
+use bun_threading::Guarded;
 
 use crate::package_json::{Package, split_at_star};
 use crate::resolver::{Resolver, WrittenIn, path_in_node_modules};
@@ -185,6 +187,8 @@ pub struct CompiledProgram {
     pub common_start_of_source_paths: OnceLock<Option<Box<[u8]>>>,
     /// `StandaloneModuleGraph::find_folders_above_root_with_code`
     pub folders_above_root_with_code: OnceLock<Box<[usize]>>,
+    /// The `key_of_search` of those that found nothing. Not in the resolver, of which other threads use bitwise copies.
+    vain_searches: Guarded<StringSet>,
 }
 
 /// Answers the public path of the module compiled at that path, in memory that is never freed.
@@ -722,6 +726,7 @@ impl CompiledProgram {
             module_listing: OnceLock::new(),
             common_start_of_source_paths: OnceLock::new(),
             folders_above_root_with_code: OnceLock::new(),
+            vain_searches: Guarded::new(StringSet::new()),
         }
     }
 
@@ -908,6 +913,49 @@ impl CompiledProgram {
         }
         let below_root = [b"./", Path::relative(root, path).as_bytes()].concat();
         self.join_public_path(public_root, public_root, &below_root)
+    }
+
+    /// A program with `root_on_build_machine` searches itself for every path on disk that it loads. `None`: the search is not remembered.
+    pub(crate) fn key_of_search(
+        &self,
+        path: &[u8],
+        load_kind: LoadKind,
+        search: &ExtensionSearch<'_>,
+    ) -> Option<Vec<u8>> {
+        const MAX_PATH_LENGTH: usize = 4096;
+        let is_remembered = self.root_on_build_machine.is_some()
+            && bun_paths::is_fully_qualified(path)
+            && !is_bun_standalone_file_path(path)
+            && path.len() < MAX_PATH_LENGTH
+            // Without the image nothing is found, whatever the executable holds.
+            && self.module_lookup.get().is_some()
+            && !bun_core::runs_no_compiled_program();
+        if !is_remembered {
+            return None;
+        }
+        let mut key = Vec::with_capacity(path.len() + 128);
+        key.push(load_kind as u8);
+        key.extend_from_slice(&path.len().to_ne_bytes());
+        key.extend_from_slice(path);
+        for extension in search.extensions.iter().chain(search.extra_extensions) {
+            key.extend_from_slice(extension);
+            key.push(0);
+        }
+        Some(key)
+    }
+
+    pub(crate) fn was_searched_in_vain(&self, key: &[u8]) -> bool {
+        self.vain_searches.lock().contains(key)
+    }
+
+    pub(crate) fn note_vain_search(&self, key: &[u8]) {
+        // A program may make the paths from what it is asked for, so that there is no end of them.
+        const MAX_REMEMBERED: usize = 1024;
+        let mut searches = self.vain_searches.lock();
+        if searches.count() >= MAX_REMEMBERED {
+            searches.clear_and_free();
+        }
+        searches.insert(key);
     }
 
     /// Where the root directory lies below the folder of this executable, wherever it is installed.

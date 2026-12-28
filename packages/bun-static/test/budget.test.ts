@@ -153,3 +153,33 @@ test.skipIf(!hasTier || isASAN)(
   },
   300_000,
 );
+
+test.skipIf(!hasTier || isASAN)(
+  "a server finds a small limit once it has had a request",
+  async () => {
+    const source = `const { promise, resolve } = Promise.withResolvers();
+      console.log(Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => (resolve(), new Response()) }).port);
+      // The loop has to come round, and the first timer may be due before that.
+      await promise, await Bun.sleep(1), await Bun.sleep(1);
+      let most = 0;
+      for (let n = 0; n < 100_000; n++) {
+        const row = { self: null, text: ("n" + n).padEnd(900, "x").toUpperCase() };
+        state.held[n % +process.argv[2]] = row.self = row;
+        if (n % 100 === 0) most = Math.max(most, megabytes("RssAnon"));
+      }
+      console.error(state.held[0].self.text.length === 900 && most);
+      process.exit();`;
+    using directory = tempDir("bun-static-budget", { "main.mjs": START + source });
+    const exe = `${directory}/main`;
+    await run([bunExe(), join(import.meta.dir, "../cli.ts"), exe + ".mjs", "-o", exe, "--without=inference"]);
+    // Every other run would find it in time by chance.
+    for (const limit of [8, 9, 10].flatMap(limit => [limit, limit, limit])) {
+      const env = { ...bunEnv, BUN_STATIC_MEMORY_MB: `${limit}` };
+      await using server = Bun.spawn({ cmd: [exe, `${1000 * (limit - 5)}`], stderr: "pipe", env });
+      const port = parseInt(Buffer.from((await server.stdout.getReader().read()).value!).toString());
+      await fetch(`http://127.0.0.1:${port}/`);
+      expect(parseFloat(await server.stderr.text())).toBeLessThan(limit + 2);
+    }
+  },
+  300_000,
+);

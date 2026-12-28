@@ -143,13 +143,17 @@ struct Joint final : JSC::HeapAnalyzer {
   }
   // Whether what only the pairs lead to has about so many bytes. The marks are only borrowed.
   UNSANITIZED B leads_to(Marker& m, i64 bytes) {
-    List<R> found;
+    List<R> found, storage;
+    // A detached view has lost its length, but not its storage. Other views may keep that too, or a live buffer may own it by now.
+    auto weigh_detached = [&](P view) {
+      if (Address cell = Marker::bytes_kept_by(view); m.is_dead(cell))
+        put_bit(live_bits, cell, true), storage.append((R)cell), bytes -= is_outside(BYTES_OF(view)) ? KEEPER(cell).size() : size_of_cell(cell);
+    };
     auto reach = [&](V v) {
       if (bytes <= 0 || !m.is_dead(v)) return;
       put_bit(live_bits, v, true), found.append((R)v), bytes -= size_of_cell(v);
       if (P p = V_P(v); TAG(p) == STRING_TAG) bytes -= EXTRA(p) & VIEW ? LEN(p) : 0;
-      // A detached one has lost its length, but not its storage.
-      else if (view_epoch && is_typed(p) && HEADER(p) & (OWNS_BYTES | KEEPS_BYTES) && !LEN(p)) bytes -= is_outside(BYTES_OF(p)) ? bytes : size_of_cell(P_R(BYTES_OF(p)));
+      else if (view_epoch && is_typed(p) && !LEN(p)) weigh_detached(p);
       else if (is_indexed(p)) bytes -= LEN(p) * (is_typed(p) ? owns_bytes(p) : 8l);
     };
     u64 next = 0;
@@ -162,6 +166,7 @@ struct Joint final : JSC::HeapAnalyzer {
         if (bytes <= 0) break;
       }
     for (R p : found) put_bit(live_bits, p, false);
+    for (R p : storage) put_bit(live_bits, p, false);
     return bytes <= 0;
   }
   UNSANITIZED void put_back(Marker& m, B keeps_all) {

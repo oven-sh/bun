@@ -210,3 +210,23 @@ test.skipIf(!hasTier || isASAN).each(["parts", "inference"])(
   },
   600_000,
 );
+
+test.skipIf(!hasTier || isASAN)(
+  "detached views do not bring about full collections of the engine",
+  async () => {
+    using directory = tempDir("bun-static-joint", {});
+    async function run(cmd: string[], env = {}) {
+      await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: { ...bunEnv, ...env } });
+      const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+      return stderr;
+    }
+    const [cli, source] = [join(import.meta.dir, "../cli.ts"), join(import.meta.dir, "joint/detached.mjs")];
+    await run([bunExe(), cli, source, "-o", "main", "--without", "inference"]);
+    for (const how of ["given away", "left behind"]) {
+      const log = await run(["./main", how], { BUN_JSC_logGC: "1", BUN_GARBAGE_COLLECTOR_LEVEL: "0" });
+      expect(log.split("FullCollection").length - 1, how).toBeLessThan(20);
+    }
+  },
+  600_000,
+);

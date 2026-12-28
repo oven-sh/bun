@@ -43,7 +43,6 @@ import { TARGET } from "./home";
 import { Inference } from "./infer";
 import { runsText, withCompiledModules } from "./library";
 import { FOLDS_NO_METHOD, homeOf, virtualPath } from "./loader";
-import { OF_ENVIRONMENT } from "./modules/file";
 import { resolveName } from "./modules/graph";
 import { mayNeedItOften, needsSystemLibrary, type Made } from "./needs";
 import { OpenEmitter } from "./open/emit";
@@ -64,6 +63,8 @@ import { RUNTIME } from "./runtime";
 import { originalNames, useNames } from "./scope";
 import { addSegments, bindAtOnce } from "./segments";
 import { BrokenRule, namesForEngine, rulesOf } from "./signatures";
+import { findInCode } from "./skim";
+import { applyEdits } from "./sloppy";
 import {
   forgetSnapshots,
   NeedsRunTime,
@@ -663,11 +664,11 @@ function embed(file: string, image: ImageBytes, hasPayload: boolean, hasOptions:
   return () => write(fieldOf(image, "reads") ? 1 + +mapsByPage : 0, true);
 }
 
-/** Runs `bun compile` for an executable that is going to have an image. */
-export function compileWithRuntime(args: string[], cwd?: string, isChecked = false) {
+/** Runs `bun compile` for an executable that is going to have an image. With `setsMode`, it replaces NODE_ENV. */
+export function compileWithRuntime(args: string[], cwd?: string, isChecked = false, setsMode = false) {
   // Both tiers have to see the same environment, and the static one reads neither file.
-  const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig", "--env=disable"];
-  for (const name of Object.keys(OF_ENVIRONMENT)) flags.push(`--define=${name}=${name}`);
+  const flags = ["--no-script", "--no-compile-autoload-dotenv", "--no-compile-autoload-bunfig"];
+  flags.push("--define=import.meta.env=import.meta.env", ...(setsMode ? [] : ["--env=disable"]));
   const kept = {
     BUN_STATIC_KEEPS_RUNTIME: "1",
     BUN_STATIC_KEEPS_CHECKS: isChecked ? "1" : undefined,
@@ -864,14 +865,24 @@ async function buildEngine(
     namesFiles ||= modules.length > 0;
     for (const [name, contents] of added) roots.add(`--asset=${dirname(write(name, contents))}`);
   }
+  // A worker may also start from an asset.
+  const hasOtherCode =
+    workers.size || unwrapped.length || startsItself || files.keys().some(name => extname(name) === extname(script));
+  const setsMode = !!hasOtherCode && !given.noBundle;
+  // In the functions of the bundle, only what was spelled in another way is left.
+  if (setsMode)
+    program = applyEdits(
+      program,
+      Array.from(
+        findInCode(program, /(?<=\bprocess\.env)\.((?:NODE|BUN)_ENV)(?![\w$\\])/g),
+        ({ 0: found, 1: key, index }) => [index, index + found.length, `["${key}"]`],
+      ),
+    );
   // Static code has one thread, so the engine runs the workers.
   const entries = [
     write(script, `// @ts-nocheck\n${assets}${imports.join("")}${program}`),
     ...[...workers].map(([name, path]) => write(name, `import ${JSON.stringify(path)};`)),
   ];
-  // A worker may also start from an asset.
-  const hasOtherCode =
-    workers.size || unwrapped.length || startsItself || files.keys().some(name => extname(name) === extname(script));
   const ordering: string[] = [];
   if (!given.without?.includes("order")) {
     if (given.record) ordering.push("--aot-record-order");
@@ -900,6 +911,7 @@ async function buildEngine(
       ],
       given.noFunctionSource ? dirname(home) : undefined,
       given.check,
+      setsMode,
     );
   }
   progress("starts on the engine");

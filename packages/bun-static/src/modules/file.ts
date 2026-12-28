@@ -39,15 +39,13 @@ const OWN_MAKER = /\bcreateRequire(\([^()]*\) \{|(:| =) (\(|function\b|async\b))
 /** The program has something that only the bundler can do. */
 export class NeedsBundler extends Error {}
 
-/** Marks what `bun compile` would replace, until `withDefaultMode`. A read keeps its length there. */
+/** NODE_ENV and BUN_ENV are left to the mode of the build, as in AOT. A define would also replace `process.env["NODE_ENV"]`. */
+export const define = { "import.meta.env": "process.env", ...GIVEN_DEFINES };
+/** What `staticTierMode` marks those other forms with, until `withDefaultMode`. A read keeps its length there. */
 export const MODE = "NODE_ENV__or_as_production";
-// Bun would otherwise fill these in from the environment of the build.
-export const OF_ENVIRONMENT = {
-  "process.env.NODE_ENV": `process.env.${MODE}`,
-  "process.env.BUN_ENV": "process.env.BUN_ENV",
-  "import.meta.env": "process.env",
-};
-export const define = { ...OF_ENVIRONMENT, ...GIVEN_DEFINES };
+export const WITH_MODE = { staticTierMode: true };
+const UNDECIDED = { "process.env.NODE_ENV": "process.env.NODE_ENV", "process.env.BUN_ENV": "process.env.BUN_ENV" };
+const READS_MODE = /_ENV(?<=\.\s*(NODE|BUN)_ENV)\b/;
 const transpilers = new Map<string, Bun.Transpiler>();
 export function transpile(path: string, source: string, options: Bun.TranspilerOptions) {
   const isTyped = options.loader!.startsWith("ts");
@@ -61,6 +59,7 @@ export function transpile(path: string, source: string, options: Bun.TranspilerO
     // It would throw a warning.
     logLevel: "error",
     staticTierSourceMap: true,
+    ...WITH_MODE,
     ...MACROS,
   } as Bun.TranspilerOptions;
   const transpiler = transpilers.getOrInsertComputed(JSON.stringify(all), () => new Bun.Transpiler(all));
@@ -154,6 +153,7 @@ async function bundleAlone(path: string, text: string) {
     external: ["*"],
     env: "disable",
     define,
+    ...WITH_MODE,
     loader: GIVEN_LOADERS,
     sourcemap: "external",
     metafile: true,
@@ -237,6 +237,9 @@ export function typeIn(options: Node | undefined, ...keys: string[]) {
   return options && (constantOf(options) ?? null);
 }
 
+/** Longer code is taken to have a sign of its format, since it is slow to parse. */
+const MAX_WITHOUT_SIGN = 100_000;
+const lostSigns = new Map<string, string>();
 export class File {
   /** The engine has what is of the host. A file that is missing or broken is data whose value throws. */
   format: "esm" | "cjs" | "data" | "host" = "data";
@@ -330,7 +333,7 @@ export class File {
   }
   /** `undeclared` gets the names that sloppy code assigns. */
   async readCode(reveal: (text: string) => string, undeclared: Undeclared) {
-    const original = withoutWrapper(readFileSync(this.path, "utf8"));
+    const original = File.withFormatKept(this.path, withoutWrapper(readFileSync(this.path, "utf8")));
     if (IMPORTS_MACRO.test(original)) throw new NeedsBundler();
     let origins: Origins, isModule: boolean;
     try {
@@ -342,16 +345,7 @@ export class File {
       if (!/^(BuildMessage|AggregateError|SyntaxError)$/.test(error.name)) throw error;
       return this.breakWith(`new SyntaxError(${JSON.stringify((error.errors?.[0] ?? error).message)})`);
     }
-    const uses = (...names: string[]) =>
-      names.some(name => this.freeNames.has(name) || this.variables.get(name)?.kind === "var");
-    const isOfScripts = /"type":\s*"commonjs"/.test(nearest("package.json", this.path));
-    const seemsScript = uses("require", "__dirname", "__filename") || saysUseStrict(original) || isOfScripts;
-    const isMarked =
-      uses("exports", "module") ||
-      this.returns ||
-      (!isModule && !this.metas.length && this.body.some(hasThis)) ||
-      hasInCode(this.text, WITH) ||
-      (seemsScript && !/\.m[jt]s$/.test(this.path) && !isInModulePackage(this.path));
+    const isMarked = this.#isMarked(original, isModule);
     this.isUnmarked = !isMarked && !isModule && /\.c[jt]s$/.test(this.path);
     const isCommonJS = isMarked || (this.isUnmarked && this.form !== "import");
     this.format = isCommonJS && !isModule ? "cjs" : "esm";
@@ -375,6 +369,44 @@ export class File {
     this.origins = origins.after(this.text);
     this.#findCalls();
     return this;
+  }
+  /** Whether it has a sign of CommonJS. */
+  #isMarked(original: string, isModule: boolean) {
+    const uses = (...names: string[]) =>
+      names.some(name => this.freeNames.has(name) || this.variables.get(name)?.kind === "var");
+    const isOfScripts = /"type":\s*"commonjs"/.test(nearest("package.json", this.path));
+    const seemsScript = uses("require", "__dirname", "__filename") || saysUseStrict(original) || isOfScripts;
+    return (
+      uses("exports", "module") ||
+      this.returns ||
+      (!isModule && !this.metas.length && this.body.some(hasThis)) ||
+      hasInCode(this.text, WITH) ||
+      (seemsScript && !/\.m[jt]s$/.test(this.path) && !isInModulePackage(this.path))
+    );
+  }
+  /** A file keeps its format if the only sign of that is in a branch that NODE_ENV rules out. This gives it another. */
+  static withFormatKept(path: string, text: string) {
+    if (!READS_MODE.test(text) || IMPORTS_MACRO.test(text)) return text;
+    return text + lostSigns.getOrInsertComputed(Bun.hash(text) + path, () => File.#lostSign(path, text));
+  }
+  static #lostSign(path: string, text: string) {
+    /** "exports" is a sign that the bundler also goes by, and "script" is another. */
+    const signWith = (define: Record<string, string>, maxParsed = Infinity) => {
+      const [file, loader] = [new File(path), loaderOf(path) === "js" ? "jsx" : loaderOf(path)] as const;
+      file.text = withoutInjected(transpile(path, text, { loader, target: "bun", inline: true, define }).text);
+      if (file.text.length > maxParsed) return "exports";
+      if (file.#scan()) return "module";
+      if (file.freeNames.has("exports") || file.freeNames.has("module")) return "exports";
+      if (file.#isMarked(text, false)) return "script";
+    };
+    try {
+      const left = signWith(define, MAX_WITHOUT_SIGN);
+      if (left === "module" || left === "exports") return "";
+      const sign = signWith({ ...UNDECIDED, ...define }) ?? left;
+      return sign === left ? "" : sign === "module" ? "\n;export {};" : "\n;Object(exports);";
+    } catch {
+      return "";
+    }
   }
   #scanCommonJS(isSloppy: boolean, undeclared: Undeclared) {
     const program = this.body[0]?.parent;

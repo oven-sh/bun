@@ -708,7 +708,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // "a['b']" => "a.b"
         if p.options.features.minify_syntax && !p.options.features.is_library {
             if let Some(mut s) = e_.index.data.e_string() {
-                if !s.is_utf16() && s.is_identifier(p.arena) {
+                if !s.is_utf16()
+                    && s.is_identifier(p.arena)
+                    // The mode would replace that form
+                    && !(p.define.has_static_tier_mode
+                        && (s.eql_comptime(b"NODE_ENV") || s.eql_comptime(b"BUN_ENV")))
+                {
                     let dot = p.new_expr(
                         E::Dot {
                             name: s.data,

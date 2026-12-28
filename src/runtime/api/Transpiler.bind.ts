@@ -44,6 +44,8 @@ export const TranspilerOptions = b.dictionary(
     sourcemap: TranspilerSourcemap.nullable,
     // Internal, for packages/bun-static: `transformSync` ends its output with a source map.
     staticTierSourceMap: flag,
+    // Internal, for the same: NODE_ENV is that of `Bun.build`, not that of this process.
+    staticTierMode: flag,
     packages: b.string.utf8.nullable,
     treeShaking: flag,
     trimUnusedImports: flag,

@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
-import { GIVEN_LOADERS } from "./bunfig";
+import { GIVEN_DEFINES, GIVEN_LOADERS } from "./bunfig";
 import {
   COMPUTES,
   contentsByAOT,
@@ -38,6 +38,7 @@ import {
   assignsFields,
   DEFERS,
   define,
+  File,
   IMPORTS_MACRO,
   isTarget,
   isUnfinished,
@@ -47,6 +48,7 @@ import {
   NeedsBundler,
   SOURCE_PHASE,
   transpile,
+  WITH_MODE,
   withMarkedPhase,
   withoutInjected,
   withoutWrapper,
@@ -592,7 +594,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
         (lessons.respelled.has(path) || hidesHelper ? respell : String)(
           lessons.returning.has(path)
             ? `${text.replace(/^(#!.*\n)?/, "$&(() => {")}\n})(Object(exports));`
-            : withoutWrapper(text),
+            : File.withFormatKept(path, withoutWrapper(text)),
           lessons.helpers,
         ) + (lessons.wrapped.has(path) ? "\n;Object(exports);" : "");
       const unchanged =
@@ -605,7 +607,16 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       }
       try {
         // With Bun as its target, the transpiler would escape the raw strings of a tag.
-        const options = { loader: "ts", define: { "process.browser": "false", ...define } } as const;
+        // The bundler replaces "import.meta.env" itself, or it would take its NODE_ENV for the mode. That only has a default.
+        const options = {
+          loader: "ts",
+          define: {
+            "process.browser": "false",
+            "import.meta.env": "import.meta.env",
+            ...(GIVEN_DEFINES["import.meta.env"] ? {} : { "import.meta.env.NODE_ENV": `process.env.${MODE}` }),
+            ...GIVEN_DEFINES,
+          },
+        } as const;
         const typed = loaderOf(path) === "js" ? undefined : transpile(path, original, options);
         const source = typed ? withoutInjected(typed.text) : original;
         const contents = revealer.reveal(path, source);
@@ -623,6 +634,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
     format: "esm",
     env: "disable",
     define,
+    ...WITH_MODE,
     loader: GIVEN_LOADERS,
     publicPath: EMBEDDED,
     naming: { asset: assetNaming },
@@ -855,6 +867,7 @@ async function transpileAlone(entry: string, open: boolean) {
     (alone.includes("defer") && hasInCode(alone, DEFERS)) ||
     loader === "tsx" ||
     WRAPPED.test(text) ||
+    File.withFormatKept(entry, text) !== text ||
     isUnfinished(alone) ||
     assignsFields(entry, alone) ||
     (/^export\b/m.test(alone) &&

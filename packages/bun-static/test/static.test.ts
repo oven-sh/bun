@@ -299,9 +299,9 @@ suite("library", () => {
     expect(await run(await unchecked(body))).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
 
-  test("NODE_ENV is read at run time", async () => {
-    const { exe } = await build("", "console.log(process.env.NODE_ENV);");
-    expect(await run("env", "NODE_ENV=other", exe)).toEqual({ stdout: "other\n", stderr: "", exitCode: 0 });
+  test("NODE_ENV is only read at run time by a key in brackets", async () => {
+    const { exe } = await build("", 'console.log(process.env.NODE_ENV, process.env["NODE_ENV"]);');
+    expect(await run("env", "NODE_ENV=other", exe)).toEqual({ stdout: "production other\n", stderr: "", exitCode: 0 });
   });
 
   test("an assigned stack is an ordinary property", async () => {
@@ -1034,7 +1034,7 @@ await Bun.file(exe).delete();
 
   test("both tiers see the environment of the run", async () => {
     const { exe } = await executable(
-      `console.log(process.env.NODE_ENV, n > 2 ? new Function("return 1")() : 0);`,
+      `console.log(process.env["NODE_ENV"], n > 2 ? new Function("return 1")() : 0);`,
       "--allow-traps",
     );
     expect((await run("env", "NODE_ENV=staging", exe)).stdout).toBe("staging 0\n");

@@ -82,6 +82,7 @@ pub(crate) struct Config {
     pub(crate) no_macros: bool,
     pub(crate) repl_mode: bool,
     pub(crate) static_tier_source_map: bool,
+    pub(crate) static_tier_mode: bool,
 }
 
 impl Default for Config {
@@ -109,6 +110,7 @@ impl Default for Config {
             no_macros: false,
             repl_mode: false,
             static_tier_source_map: false,
+            static_tier_mode: false,
         }
     }
 }
@@ -370,6 +372,10 @@ impl Config {
 
         if let Some(flag) = object.static_tier_source_map {
             self.static_tier_source_map = flag;
+        }
+
+        if let Some(flag) = object.static_tier_mode {
+            self.static_tier_mode = flag;
         }
 
         if let Some(minify) = &object.minify {
@@ -948,6 +954,9 @@ impl JSTranspiler {
 
         transpiler.options.no_macros = config.no_macros;
         transpiler.options.env.behavior = options::EnvBehavior::disable;
+        if config.static_tier_mode {
+            transpiler.set_node_env(options::RequestedNodeEnv::ProductionByDefault);
+        }
         if let Err(err) = (vm.log).redirect_to(&config.log, || transpiler.configure_defines()) {
             let log = &config.log;
             if log.has_any() {
@@ -956,6 +965,9 @@ impl JSTranspiler {
                 );
             }
             return Err(global.throw_error(err, "Failed to load define"));
+        }
+        if config.static_tier_mode {
+            transpiler.options.define.use_static_tier_mode();
         }
 
         if config.macro_map.count() > 0 {

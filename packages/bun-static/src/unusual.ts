@@ -44,6 +44,27 @@ export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string)
     if (subject.cls.some(c => c.code?.fn.prelude && c.code.fn.parent?.name === "bind"))
       return "the kind of a bound function";
 
+  // If anything that is read there may have been given such a property, the program means that one.
+  const member = i.op === "get" || i.op === "has" ? keyOf(i.args[1]) : undefined;
+  if (
+    (member === "line" || member === "column" || member === "sourceURL") &&
+    subject.cls.some(c => !c.host) &&
+    subject.cls.every(
+      c =>
+        c.host ||
+        (inference.inherits(c, Error.prototype) && !c.has(member) && !c.fields.has(member) && !(member in c.proto)),
+    )
+  )
+    return "the place of an error";
+  // The default, by way of a subclass.
+  if (
+    member === "setMaxListeners" &&
+    subject.cls.length &&
+    subject.cls.every(c => c.code && inference.inherits(c, inference.snapshot.prelude("EventEmitter"))) &&
+    i.node.arguments?.length === 1
+  )
+    return "changing the default limit of listeners";
+
   // In Bun, an error has its own.
   if (i.op === "new" && isA(i.type, Error))
     for (const c of i.type.cls)

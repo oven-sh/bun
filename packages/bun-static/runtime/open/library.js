@@ -232,7 +232,7 @@ for (const name of ["transfer", "transferToFixedLength"])
   });
 const hashOf = key => $hash(typeof key === "bigint" ? key.$$value : key);
 /** From the build. */
-const isKeptArguments = x => __mentions.keptArguments && x.$$arguments && $hasOwn(x, "$$arguments");
+const isKeptArguments = x => x.$$arguments && $hasOwn(x, "$$arguments");
 /** Asking for its tag may have revoked it. */
 function wasArray(x) {
   "use shared";

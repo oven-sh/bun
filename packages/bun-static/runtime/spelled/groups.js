@@ -1,5 +1,5 @@
 // Groups of what may or may not be the console. The engine only prints everything once one has begun.
-// Spelled, without the system library: \.groupEnd\?\.\(
+// Spelled, without the system library: ^(?=[^]*?\bconsole\b(?!\.\w| [\w=!]))[^]*?([."]group\b|\bgroup(Collapsed|End)\b)|\.groupEnd\?\.\(
 
 let printInGroup;
 function beginGroup(method, items) {

@@ -30,6 +30,59 @@ const PROGRAMS: Record<string, Program> = {
     source: `const reporter = {}; console.log(process.argv.length); reporter.groupEnd?.();`,
     needsNoEngine: true,
   },
+  ...Object.fromEntries(
+    Object.entries({
+      "groups under a computed key": `for (const key of ["log", "group", "log", "groupEnd", "log"]) console[key](n);`,
+      "groups of a renamed console": `const out = console; out.group(n); out.log(n); out.groupEnd(n); out.log(n);`,
+      "the last match of a renamed RegExp": `const R = RegExp; /b./.test("ab" + n); console.log(R.lastMatch);`,
+      "the captures of a renamed RegExp": `const R = RegExp; /(b)(.)/.test("ab" + n); console.log(R["$" + n]);`,
+      "the last match in an optional chain": `/b./.test("ab" + n); console.log(RegExp?.input);`,
+      "a symbol of patterns from a renamed Symbol": `const S = Symbol, key = S.replace;
+        console.log("a".replace({ [key]: () => n }, ""));`,
+      "a symbol of patterns from the global object": `const { split } = globalThis.Symbol;
+        console.log("a".split({ [split]: () => n }));`,
+      "a whole match with the flag d": `console.log(JSON.stringify({ ...("ab" + n).match(/b(.)/d) }));`,
+      "the flag d in a string": `console.log(Object.keys(new RegExp(n, "gd").exec(n)));`,
+      "seal without its holder": `const { seal } = Object, list = seal([0, n]);
+        try { list.shift(); } catch {}
+        console.log(list.join(), Object.isFrozen(seal({})));`,
+      "the line of an error": `console.log(typeof new Error(n).line);`,
+      "the place of an error that was taken apart": `const { line, column } = new Error(n); console.log(typeof line, typeof column);`,
+      "a place that is copied to an error": `console.log(JSON.stringify(Object.assign(new Error(), { line: n, code: n })));`,
+      "those who wait, in the stack of an error that was taken apart": `async function fail() { await 0; throw new Error(n); }
+        async function waiter() { await fail(); }
+        waiter().catch(({ message, stack: text }) => console.log(message, text.includes("waiter")));`,
+      "the limit of listeners by way of a subclass": `Bus.setMaxListeners(n); console.log(new Bus().getMaxListeners());
+        // Before: import { EventEmitter } from "node:events"; class Bus extends EventEmitter {}`,
+      "arguments that the build has put in a list": `console.log(Object.prototype.toString.call(calls[n - 2]));
+        // Before: const calls = []; function note() { calls.push(arguments); } note(1);`,
+      "a field named apply that changes a rest parameter": `class Step { apply = (_, list) => list.push(0); }
+        function run(...list) { new Step().apply(null, list); return list.length; }
+        console.log(run(n));`,
+    }).flatMap(([name, text]) => {
+      const [body, before = ""] = text.split("// Before:");
+      const source = `${before}\n(n => { ${body} })(process.argv.length);`;
+      return [undefined, "closed,parts", "inference"].map(without => [
+        `${name}, without ${without}`,
+        { source, without },
+      ]);
+    }),
+  ),
+  "a place that is copied to what only inherits from an error": {
+    source: `const error = Object.create(Error.prototype);
+      for (const key of ["line", "code"]) if (process.argv.length && !(key in error)) error[key] = 1;
+      console.log(JSON.stringify(error));`,
+    without: "closed,parts",
+  },
+  "a place that is copied to an error without frames": {
+    source: `Error.stackTraceLimit = process.argv.length - 2;
+      console.log(JSON.stringify(Object.assign(new Error(), { line: 1 })));`,
+    without: "closed,parts",
+  },
+  "a renamed console and another kind of group": {
+    source: `const out = console, user = { group: process.argv.length }; out[user.group ? "log" : "warn"](user.group);`,
+    needsNoEngine: true,
+  },
   "a context that an optional call enters": {
     source: `import { AsyncLocalStorage } from "node:async_hooks";
       const storage = new AsyncLocalStorage();

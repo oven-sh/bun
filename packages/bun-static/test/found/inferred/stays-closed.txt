@@ -13,3 +13,8 @@ const Async = (async () => {}).constructor; | return [async () => zero, () => ze
 const Plain = function* () {}.constructor, Async = async function* () {}.constructor; | return [function* () { yield zero; }, async function* () { yield zero; }].map(f => [f instanceof Plain, f instanceof Async, f instanceof Function]);
 const proto = Object.getPrototypeOf(async () => {}); | return [async () => zero, () => zero].map(f => Object.getPrototypeOf(f) === proto);
 const Async = (async () => {}).constructor; function parses(text) { try { return !!new Async(text); } catch { return false; } } const found = ["await 1", "("].map(parses); | return found.slice(zero);
+class Failure extends Error { constructor(line) { super(); this.line = line; } } | try { throw zero ? new TypeError() : new Failure(3); } catch (error) { return error.line; }
+const S = Symbol, key = S.iterator; | return (S => S.replace({ toString: () => "0" }, "1"))("a" + zero) + typeof key;
+const fail = () => { throw Object.assign(new Error(), { line: 3 }); }; | try { fail(); } catch (error) { return error.line; }
+class Failure extends Error { line = 3; column; } | const error = new Failure(); return [error.line, typeof error.column];
+function Failure() {} Failure.prototype = Object.create(Error.prototype); Failure.prototype.line = 3; | return new Failure().line;

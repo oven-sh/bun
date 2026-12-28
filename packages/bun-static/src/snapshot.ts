@@ -175,9 +175,23 @@ export function functionName(f: unknown): string | undefined {
   return typeof name === "string" ? name : undefined;
 }
 /** What a program does not spell, it hardly uses, and inference need not allow for. */
-/** Also if it is destructured, or read from another name that `Symbol` has got nearby. */
-const SYMBOL_OF_PATTERNS =
-  /Symbol(\.(match|replace|search|split)|(?<=\b(match(All)?|replace|search|split)\b[^{}]{0,200}\} = Symbol)|[;,](?<=(?<alias>[\w$]+) = Symbol.)[^]{0,3000}?\[\k<alias>\.(match(All)?|replace|search|split)\])/;
+/** Whether a member of a global is read or destructured, also by way of a variable that has been given that global. */
+function readsMember(text: ProgramText, global: string, key: string) {
+  const aliases = text.all(RegExp(String.raw`${global}[;,](?<=(?<![\w$])([\w$]+) = (?:\w+\.)?${global}.)`, "g"));
+  return [global, ...aliases].some(alias => {
+    const name = String.raw`${RegExp.escape(alias)}(?![\w$])(?<![\w$].{${alias.length}})`;
+    // A short name stands for other things too, whose methods are called.
+    const read = String.raw`(\??\.|(\?\.)?\[["\x60])(${key})(?![\w(])`;
+    // A minifier gives it to other variables further on.
+    const near = alias.length < 3 ? String.raw`= (\w+\.)?${global}[;,][^]{0,3000}?` : "";
+    return text.has(
+      RegExp(String.raw`${near}${name}(${read}|(?<=\s(${key})[\s:,][^{}]{0,200}\} = (\w+\.)?[\w$]+)[;,])`),
+    );
+  });
+}
+const readsSymbolOfPatterns = (text: ProgramText) =>
+  text.has(/Symbol\.(match|replace|search|split)/) ||
+  readsMember(text, "Symbol", "match|matchAll|replace|search|split");
 /** Without the system library, that is the engine's, which detaches each chunk. */
 const makesByteStream = (text: ProgramText) =>
   !text.hasSystem && text.has(/\btype(:| =) "bytes"/) && text.has(/\benqueue\b/);
@@ -190,9 +204,9 @@ const runsOtherCode = (text: ProgramText) =>
 /** Code from a string may use these as well, which runtime/evaluator/texts.js looks out for. */
 const SPELLINGS = {
   spreadable: /isConcatSpreadable/,
-  patternProtocol: SYMBOL_OF_PATTERNS,
+  patternProtocol: readsSymbolOfPatterns,
   ownPatterns: (text: ProgramText) =>
-    text.has(SYMBOL_OF_PATTERNS) ||
+    readsSymbolOfPatterns(text) ||
     text.has(
       /extends RegExp|RegExp(\.prototype(?!\.\w+[.;,)])|\[Symbol|, Symbol)|\.exec = |(?<![.\w])exec(: |\(.*\) \{)|"(exec|lastIndex|flags|global|unicode)", \{|PrototypeOf\(\//,
     ),
@@ -200,20 +214,22 @@ const SPELLINGS = {
     /PrototypeOf\((.*(\.iterator\]|\.(values|keys|entries|matchAll))\(|\w*\b[iI]t(er\w*)?\d*\))|\(\)\.__proto__|\bIterator\.prototype(?!\.\w+[.;,)])|Object\.prototype(\.|, ")return/,
   testRunner: (text: ProgramText) => text.has(/\buseFakeTimers\b/) && text.has(/"bun:test"\)|\bBun\.jest\(/),
   tracedTimers: /\bnode\.async_hooks\b/,
-  indices: /\bindices\b/,
+  // Or the flag, since a match can be printed or copied whole.
+  indices: /\bindices\b|\/[gimsuvy]*d[gimsuvy]*([,;)]|\.exec\(|$)|RegExp\(.{1,200}, "[gimsuvy]*d[gimsuvy]*"\)/m,
   rawJSON: /\brawJSON\b/,
   converters: (text: ProgramText) => !text.hasSystem && text.has(/\bnew (Response|Request|Blob|Headers)\b/),
   newResponse: /\bnew Response\b/,
   newRequest: /\bnew Request\b/,
   newBlob: /\bnew Blob\b/,
   newHeaders: /\bnew Headers\b/,
-  lastMatch:
-    /RegExp(\.(\$|last|left|right|input)|\[)|\.\$[1-9]\b|"\$1"\]|\b(lastParen|(left|right)Context)\b|\} = RegExp\b/,
+  lastMatch: (text: ProgramText) =>
+    text.has(
+      /RegExp(\.(\$|last|left|right|input)|\[)|\.\$[1-9]\b|"\$1"\]|\b(lastParen|(left|right)Context)\b|\} = RegExp\b/,
+    ) || readsMember(text, "RegExp", /lastMatch|input|\$([1-9_&+\x60']|(?=" \+|\$\{))/.source),
   defining: /definePropert|__define[GS]etter__/,
   restoresPrototype: /(setPrototypeOf\w*\)?\([^,\n]+,|\.__proto__ =) [\w.$]*[pP]roto/,
   emitterOfProcess: /\bprocess\._(events|maxListeners)/,
-  closing: /preventExtensions|\.seal\b/,
-  keptArguments: /(return|=) arguments[;,]/,
+  closing: /preventExtensions|\bseal\b(?! \w)/,
   uncaught: /uncaughtException/i,
   unhandled: /unhandledRejection|\bModuleGraph\b/,
   emitterOptions:
@@ -232,11 +248,22 @@ const SPELLINGS = {
   nativeCode: /"bun:ffi"|\bBun\.FFI\b|\bdlopen\b|(?<!(With\(|[=!]== )")\.node["`]/,
   moduleGraphs: (text: ProgramText) => text.has(/\bModuleGraph\b/) || text.has(READS_DISK),
   sendsJSON: (text: ProgramText) => text.has(/\bResponse\.json\b/) && !text.has("rawJSON"),
-  stack: /\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/,
+  // Parsers have one too. So a key in a pattern only counts if that seems to be about an error.
+  stack: (text: ProgramText) =>
+    text.has(/\.stack\b(?!\.(push|pop|length)\b|\[)|\bstack\d* \} = (new |e)/) ||
+    text.has(
+      /\bstack(?=([,:][^{}();]{0,100}|\s+)\}( = |\) (=>|\{)))((?<=(catch \(\{|\bmessage[,:])[^{}();]{0,100})|[^{}();]{0,100}(\bmessage\b|\} = err))/,
+    ),
   stackKey: /"stack"/,
   frameNames:
     /\bstack\b.{0,9}\.(split|match|replace|includes)\(|\.(exec|test)\(.*\bstack\)|prepareStackTrace|getCallSites/i,
-  errorPlace: /\.(line|column|sourceURL)\b/,
+  // A mere key does not count beside errors that have no place, since those would seem to have one.
+  errorPlace: (text: ProgramText) =>
+    text.has(/\.(line|column|sourceURL)\b|\b(line|column|sourceURL)\b[^{}();]{0,200}\} = /) ||
+    (text.has(
+      /"(line|column|sourceURL)\b|\b(line|column|sourceURL)(?<=[{,]\s+\w+)([,:][^{}();]{0,200}| = [^{}();]{0,200}|\s+)\}/,
+    ) &&
+      !text.has(/Error\.(prototype[,;)]|stackTraceLimit)|, Error\)/)),
   hooksTraces: (text: ProgramText) => text.has(/prepare|StackTrace\b(?<!captureStackTrace)/) || text.has(READS_DISK),
   embedded: (text: ProgramText) =>
     text.has(/"(file:\/\/)?\/\$bunfs\/|\bargv(\[1\]|\.(at|slice)\(1\b)/) ||
@@ -1029,7 +1056,7 @@ export class Snapshot {
   }
   #definesApply?: boolean;
   get definesApply() {
-    return (this.#definesApply ??= !this.parts && /(?<![\w$.])apply[(:]|\.apply = /.test(this.source));
+    return (this.#definesApply ??= !this.parts && /(?<![\w$.])apply([(:,]| [=}]|$)|\.apply = /m.test(this.source));
   }
   /** A large program in parts spells too much for some guesses. */
   get isSmall() {

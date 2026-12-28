@@ -132,14 +132,23 @@ function bridge(roots, units, open) {
    */
   const unnamed = new Map();
   for (let n = 0; open && n < open.marks.length; n++) unnamed.set(open.marks[n], n);
-  let namesAll = false;
+  let [namesAll, namesGlobals] = [false, false];
+  /**
+   * In the place of a root: all globals, the modules that followModule does not hear of, and their classes.
+   * Their other members may read the environment when they are made.
+   */
+  const GLOBALS = "*";
+  const isOfGlobals = ([root, ...steps]) =>
+    /^[^:]+$|:(buffer|module|sqlite|string_decoder)$/.test(root) &&
+    steps.every(([how, key]) => how === "value" && (key === "prototype" || isCapital(key[0])));
   /** With `root`, only those whose paths start there. Returns whether `wanted` is among them. */
   function nameMarked(mark, root, wanted) {
     const left = unnamed.get(mark);
     const listed = typeof left === "number" ? open.named(left) : left;
-    if (!listed || (root && !listed.includes(`,["${root}"`))) return false;
+    if (!listed || (root && root !== GLOBALS && !listed.includes(`,["${root}"`))) return false;
     // An object that is only above a member may have a better path elsewhere.
-    const isDue = path => !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
+    const isDue = path =>
+      root === GLOBALS ? isOfGlobals(path) : !root || (path[0] === root && !path.some(step => step[0] === "prototype"));
     const { now = [], later } = Object.groupBy(parse(listed), x => (isDue(x[1]) ? "now" : "later"));
     unnamed.delete(mark);
     let isFound = false;
@@ -155,12 +164,27 @@ function bridge(roots, units, open) {
     if (later && namesAll) nameMarked(mark);
     return isFound;
   }
+  /** Each path leads back to nameAllOf. With a full stack, every level would try all marks again. */
+  const rootsBeingNamed = new Set();
+  function nameAllOf(root) {
+    if (rootsBeingNamed.has(root)) return;
+    try {
+      rootsBeingNamed.add(root);
+      for (const mark of [...unnamed.keys()]) nameMarked(mark, root);
+    } finally {
+      rootsBeingNamed.delete(root);
+    }
+  }
   /** The modules that have been loaded. */
   const loadedRoots = new Set();
   /** Comes before whatever could change a mark, where a path leads, or what a module finds when it loads. Any code but Bun's own could. */
   function nameAll() {
     // Loading the modules has effects that a preload must not cause, such as connecting a worker of a cluster.
-    if (isInPreload) return void nameMarked(null);
+    if (isInPreload) {
+      nameMarked(null);
+      if (!namesGlobals) ((namesGlobals = true), nameAllOf(GLOBALS));
+      return;
+    }
     namesAll = true;
     if (!unnamed.size) return;
     for (const mark of [...unnamed.keys()]) nameMarked(mark);
@@ -274,7 +298,7 @@ function bridge(roots, units, open) {
     if (open?.postsMessages) findSerializers(name.replace("node:", ""), module);
     if (__givers) findGivers(name.replace("node:", ""), module);
     if (open) RUNS_CODE.test(name) ? nameAll() : nameMarked(name);
-    if (isInPreload) for (const mark of [...unnamed.keys()]) nameMarked(mark, name);
+    if (isInPreload) nameAllOf(name);
     return module;
   }
   /** What each function that stands for an accessor of static code reads or writes. */
@@ -1791,6 +1815,8 @@ function bridge(roots, units, open) {
     network?.noteModule(name);
     if (Object(module) !== module || isProxy(module) || followedModules.has(module)) return;
     followedModules.add(module);
+    // See nameAll.
+    if (isInPreload && roots.has(name)) moduleAt(name);
     // Static code may know it as a member of that one.
     if (/\/(strict|win32)$/.test(name)) getBuiltinModule(name.split("/")[0]);
     const hasVersion = followedBuiltins.has(module) || (staticModules?.includes(` ${name.split("/")[0]}`) ?? true);

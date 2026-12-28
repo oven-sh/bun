@@ -2264,6 +2264,42 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
+  test("a check in a preload applies without a module of the network", async () => {
+    const source = `import http from "node:http"; import fs from "node:fs";
+      const { url } = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("secret") });
+      const server = http.createServer((request, response) => response.end("secret"));
+      await new Promise(done => server.listen(0, "127.0.0.1", done));
+      const get = url => outcome(() => fetch(url));
+      console.log(await get(url), await get("http://127.0.0.1:" + server.address().port),
+        require("node:buffer").isUtf8(new Uint8Array(1)) && fs.readFileSync("file", "utf8"));
+      process.exit();`;
+    const preloads = {
+      "events.cjs": [
+        `const { prototype } = require("node:events"), { emit } = prototype;
+        prototype.emit = function (name, request, response) {
+          return name === "request" ? response.end("denied") : emit.apply(this, arguments);
+        };`,
+        "secret denied secret",
+      ],
+      "serve.mjs": [
+        `const { serve } = Bun;
+        Bun.serve = options => serve({ ...options, fetch: options.fetch && (() => new Response("denied")) });`,
+        "denied secret secret",
+      ],
+      "response.mjs": [
+        `globalThis.Response = class extends Response { constructor() { super("denied"); } };`,
+        "denied secret secret",
+      ],
+      "fs.mjs": [`import fs from "node:fs"; fs.readFileSync = () => "denied";`, "secret secret denied"],
+      "buffer.cjs": [`require("node:buffer").isUtf8 = () => false;`, "secret secret false"],
+      "console.cjs": [`const { log } = console; console.log = () => log("denied");`, "denied"],
+    };
+    const files = Object.fromEntries(Object.entries(preloads).map(([name, [text]]) => [name, text]));
+    using program = await built(source, ["--allow-code-from-disk"], { ...files, file: "secret" });
+    for (const [name, [, expected]] of Object.entries(preloads))
+      expect(await program.compare([], { BUN_OPTIONS: `--preload ./${name}` })).toBe(expected + "\n");
+  });
+
   test.each([
     'import "node:path"; const report = console.log;',
     'module.exports = require("node:path"); const report = console.log;',

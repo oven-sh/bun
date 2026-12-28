@@ -1,6 +1,6 @@
 // What node:tls needs of native code.
 
-const { VERSIONS, contextFor, defaults, ownBytes } = require("./contexts");
+const { NAMES, VERSIONS, contextFor, defaults, isSame, ownBytes, settingsOf } = require("./contexts");
 
 const authorities = kind => () => Object.freeze($sys.knownAuthorities(kind));
 $provide("NodeTLS.cpp:getBundledRootCertificates", authorities("bundled"));
@@ -20,9 +20,8 @@ $provide("NodeTLS.cpp:parseCACertificates", given => {
     ...(lists.includes(undefined) ? $engineNative("NodeTLS.cpp:parseCACertificates")(given) : new Set(lists.flat())),
   ];
 });
-$provide("node_tls_binding.bind.ts:getDefaultCACertificateTypes", () =>
-  ["bundled", "system", "extra"].filter((_, n) => $sys.authoritySources()[n] ?? true),
-);
+const defaultKinds = () => ["bundled", "system", "extra"].filter((_, n) => $sys.authoritySources()[n] ?? true);
+$provide("node_tls_binding.bind.ts:getDefaultCACertificateTypes", defaultKinds);
 $provide("node_tls_binding.bind.ts:getDefaultCA", () => defaults.ca?.slice());
 $provide("node_tls_binding.bind.ts:setDefaultCA", list =>
   $prelude.giveLater("node_tls_binding.bind.ts", "setDefaultCA", (defaults.ca = list)),
@@ -35,6 +34,16 @@ $provide("rare_data.bind.ts:setTLSDefaultCiphers", list => {
 $provide("SSLConfig.bind.ts:protocolVersionCode", name => VERSIONS[name] ?? 0);
 
 const realClass = () => $engineNative("SecureContext.bind.ts:SecureContext");
+/** The options as they were when they gave the settings. Their lists and bytes may have changed since, and so may the defaults. */
+function asBuilt(options, settings) {
+  if (isSame(settingsOf($optionsIn(options), true), settings)) return options;
+  let [ca, key, cert, crl, passphrase, ciphers] = settings;
+  if (defaults.ca && !settings[NAMES.indexOf("caFile")])
+    ca ??= [...defaultKinds(), "openssl"].flatMap(kind => $sys.knownAuthorities(kind));
+  if (defaults.ciphers !== undefined) ciphers ??= $sys.tlsDefaultCiphers();
+  const minVersion = settings[NAMES.indexOf("minVersion")];
+  return { __proto__: options, ca, key, cert, crl, passphrase, ciphers, minVersion };
+}
 /** The engine gets one of its own with the same options and changes. It also words the errors. */
 class SecureContext {
   #options;
@@ -48,7 +57,8 @@ class SecureContext {
     if (!this.#built) $prelude.engine("list", this);
   }
   #makeReal() {
-    const real = realClass()[this.#isPrivate ? "createPrivate" : "intern"](this.#options);
+    const options = this.#built ? asBuilt(this.#options, this.#built.settings) : this.#options;
+    const real = realClass()[this.#isPrivate ? "createPrivate" : "intern"](options);
     for (const [name, value] of this.#changes) real[name](value);
     if (this.#isPrivate && this.#built) $prelude.engine("followContext", real, SecureContext.#follow);
     return real;
@@ -72,7 +82,7 @@ class SecureContext {
   #change(name, value, needsEngine) {
     if (needsEngine || $prelude.crossed(this)) return this.#tell(name, value);
     if (name !== "addCACert") this.#changes = this.#changes.filter(other => other[0] !== name);
-    this.#changes.push([name, value]);
+    this.#changes.push([name, ArrayBuffer.isView(value) ? Buffer.from(ownBytes(value)) : value]);
   }
   static intern(options) {
     const made = new SecureContext(options, false);

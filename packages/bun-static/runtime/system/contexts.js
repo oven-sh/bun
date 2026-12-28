@@ -141,6 +141,7 @@ module.exports = {
   contextFor,
   defaults,
   withDefaults,
+  isSame,
   ownBytes,
   settingsOf,
   stampOf,

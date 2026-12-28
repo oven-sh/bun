@@ -1838,6 +1838,30 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([text])).toBe("0\n");
   });
 
+  test("a context trusts the same in the engine if its options or the defaults have changed since", async () => {
+    using server = secureServer();
+    const source = `const tls = require("node:tls");
+      const read = () => require("node:fs").readFileSync("ca.pem");
+      const [list, bytes, added] = [[tls.rootCertificates[0]], read(), read()];
+      const contexts = [{ ca: list }, { ca: bytes }, {}, {}].map(options => tls.createSecureContext(options));
+      contexts[2].context.addCACert(added);
+      for (const authorities of [[], list, [read()]]) {
+        tls.setDefaultCACertificates(authorities);
+        contexts.push(tls.createSecureContext());
+      }
+      list.push(read()), bytes.fill(0), added.fill(0);
+      tls.setDefaultCACertificates(process.argv[4] ? [read()] : []);
+      const connect = new Function("port", "secureContext", process.argv[2]);
+      for (const context of contexts)
+        console.log(await new Promise(done =>
+          connect(+process.argv[3], context).on("secureConnect", () => done(1)).on("error", () => done(0))));
+      process.exit();`;
+    using program = await built(source);
+    const text = `/* bun:jsc */ return process.getBuiltinModule("tls").connect(port, "127.0.0.1", { secureContext })`;
+    for (const last of ["", "1"])
+      expect(await program.compare([text, `${server.port}`, last])).toBe("0\n1\n1\n0\n0\n0\n1\n");
+  });
+
   test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
     const source = `const [stream, net] = [require("node:stream"), require("node:net")];
       new Function("given", process.argv[2])(${given});

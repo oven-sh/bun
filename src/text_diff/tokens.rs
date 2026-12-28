@@ -5,8 +5,8 @@
 //! match, so whatever cannot change it is left out of the search: the common head, most of the common tail, and tokens
 //! that only one side has.
 //!
-//! Lines are first searched as text (`follow`). Other tokens, and lines if that gives up, get a number each
-//! ([`diff_ids`]). Past the limits on work the script can be longer than the shortest.
+//! Texts are first searched as they are (`follow`). If that gives up, their tokens get a number each ([`diff_ids`]).
+//! Past the limits on work the script can be longer than the shortest.
 
 use core::cmp::Ordering;
 
@@ -14,11 +14,11 @@ use bun_core::identifier::is_identifier_part;
 use bun_core::strings::{
     CodeUnits, PathByte, byte_bits, copy_u8_into_u16, count_char, is_js_whitespace,
 };
-use bun_core::{EncodedSlice, slice_as_bytes};
+use bun_core::{EncodedSlice, bytes_at, slice_as_bytes};
 use bun_wyhash::Wyhash;
 
 use crate::bit_rows::{Matches, diff_short};
-use crate::lines::{Followed, Lines, follow};
+use crate::follow::{Followed, Lines, Text, Tokens, Units, follow};
 use crate::patch::trim;
 use crate::{EMPTY, Elem, Hunk, Interner, Key, MAX_LEN, diff_shared_tokens, search_bounded};
 
@@ -28,6 +28,7 @@ pub trait Unit: PathByte + Into<u32> {
     fn push_lowercase(text: &[Self], out: &mut Vec<Self>);
 }
 impl Unit for u8 {
+    #[inline(never)]
     fn push_lowercase(text: &[u8], out: &mut Vec<u8>) {
         let is_upper =
             |unit: u8| unit.is_ascii_uppercase() | matches!(unit, 0xC0..=0xD6 | 0xD8..=0xDE);
@@ -90,6 +91,7 @@ fn is_same_block(latin1: &[u8], utf16: &[u16]) -> bool {
     pairs.fold(0, |all, (&one, &other)| all | u16::from(one) ^ other) == 0
 }
 
+#[inline(never)]
 fn common_prefix_across(latin1: &[u8], utf16: &[u16]) -> usize {
     #[inline(always)]
     fn by<const N: usize>(latin1: &[u8], utf16: &[u16], from: usize) -> usize {
@@ -101,6 +103,7 @@ fn common_prefix_across(latin1: &[u8], utf16: &[u16]) -> usize {
     by::<1>(latin1, utf16, same)
 }
 
+#[inline(never)]
 fn common_suffix_across(latin1: &[u8], utf16: &[u16]) -> usize {
     #[inline(always)]
     fn by<const N: usize>(latin1: &[u8], utf16: &[u16], from: usize) -> usize {
@@ -114,7 +117,7 @@ fn common_suffix_across(latin1: &[u8], utf16: &[u16]) -> usize {
 }
 
 #[inline(always)]
-fn common_prefix<A: Unit, B: Unit>(a: &[A], b: &[B]) -> usize {
+pub(crate) fn common_prefix<A: Unit, B: Unit>(a: &[A], b: &[B]) -> usize {
     #[inline(always)]
     fn of_one_width<T: Unit>(a: &[T], b: &[T]) -> usize {
         // `memcmp` is the fastest way through a long head.
@@ -288,11 +291,10 @@ impl Class {
 impl Split {
     /// For each unit, whether it is in the same token of [`Split::Words`] as the one before it.
     #[inline]
-    fn joined<T: Unit>(text: &[T]) -> impl Iterator<Item = bool> {
-        let mut expected = None;
+    fn joined<T: Unit>(text: &[T], expected: &mut Option<Class>) -> impl Iterator<Item = bool> {
         text.iter().map(move |&unit| {
             let (class, next) = Class::of(unit.into());
-            core::mem::replace(&mut expected, next) == Some(class)
+            core::mem::replace(expected, next) == Some(class)
         })
     }
 
@@ -307,8 +309,19 @@ impl Split {
             Split::Chars => {
                 1 + usize::from(is_high(rest[0]) && rest.get(1).is_some_and(|&low| is_low(low)))
             }
-            Split::Words => 1 + Self::joined(rest).skip(1).take_while(|&it| it).count(),
+            Split::Words => {
+                1 + Self::joined(rest, &mut None)
+                    .skip(1)
+                    .take_while(|&it| it)
+                    .count()
+            }
         }
+    }
+
+    /// [`Self::end`] out of line: the common tail is read from many places.
+    #[inline(never)]
+    fn end_in_tail<T: Unit>(self, text: &[T], at: usize) -> usize {
+        self.end(text, at)
     }
 
     pub fn count<T: Unit>(self, text: &[T]) -> usize {
@@ -317,7 +330,7 @@ impl Split {
             (Split::Lines, _) => count_newlines(text) + unterminated,
             (Split::Chars, CodeUnits::U8(text)) => text.len(),
             (Split::Chars, CodeUnits::U16(text)) => text.len() - count_pairs(text),
-            (Split::Words, _) => Self::joined(text).filter(|joined| !joined).count(),
+            (Split::Words, _) => count_words(text),
         }
     }
 
@@ -346,7 +359,7 @@ impl Split {
         if self.is_boundary(a, a.len() - tail) && self.is_boundary(b, b.len() - tail) {
             return tail;
         }
-        a.len() - self.end(a, a.len() - tail)
+        a.len() - self.end_in_tail(a, a.len() - tail)
     }
 
     /// What is between the common head and the common tail.
@@ -360,12 +373,20 @@ impl Split {
 
     /// `from`, and where each code point of `text[from..to]` ends.
     fn char_offsets<T: Unit>(text: &[T], from: usize, to: usize) -> Vec<u32> {
-        let mut offsets = Vec::with_capacity(16);
+        const BLOCK: usize = 32;
+        let mut offsets = Vec::with_capacity(to - from + 16);
         offsets.push(from as u32);
         let mut at = from;
         while at < to {
-            at = Split::Chars.end(text, at);
-            offsets.push(at as u32);
+            let end = to.min(at + BLOCK);
+            if !has_high_surrogate(&text[at..end]) {
+                offsets.extend(at as u32 + 1..end as u32 + 1);
+                at = end;
+            }
+            while at < end {
+                at = Split::Chars.end(text, at);
+                offsets.push(at as u32);
+            }
         }
         offsets
     }
@@ -374,15 +395,28 @@ impl Split {
     fn word_offsets<T: Unit>(text: &[T], from: usize, to: usize) -> Vec<u32> {
         let (mut offsets, mut tokens) = (Vec::with_capacity((to - from).min(256) + 16), 0);
         let (mut expected, mut at) = (None, from as u32);
-        for block in text[from..to].chunks(256) {
-            offsets.resize(tokens + block.len(), 0);
+        for block in text[from..to].chunks(WORD_BLOCK) {
+            if offsets.len() < tokens + block.len() {
+                offsets.resize(tokens + (to - at as usize).min(4 * WORD_BLOCK), 0);
+            }
             let (starts, mut count) = (&mut offsets[tokens..], 0);
-            // Written whether or not a token starts here: no branch to predict.
-            for &unit in block {
-                let (class, next) = Class::of(unit.into());
-                starts[count] = at;
-                count += usize::from(expected != Some(class));
-                (expected, at) = (next, at + 1);
+            if let Some(mut bits) = ascii_word_starts(block, &mut expected) {
+                count = bits.count_ones() as usize;
+                // Eight at a time, also past the last: fewer branches to predict.
+                for starts in starts[..count.next_multiple_of(8)].as_chunks_mut::<8>().0 {
+                    for start in starts {
+                        *start = at + bits.trailing_zeros();
+                        bits &= bits.wrapping_sub(1);
+                    }
+                }
+                at += WORD_BLOCK as u32;
+            } else {
+                // Written whether or not a token starts here: no branch to predict.
+                for is_joined in Self::joined(block, &mut expected) {
+                    starts[count] = at;
+                    count += usize::from(!is_joined);
+                    at += 1;
+                }
             }
             tokens += count;
         }
@@ -391,7 +425,7 @@ impl Split {
         offsets
     }
 
-    fn offsets(self, text: CodeUnits<'_>, from: usize, to: usize) -> Vec<u32> {
+    pub(crate) fn offsets(self, text: CodeUnits<'_>, from: usize, to: usize) -> Vec<u32> {
         as_slice!(text => match self {
             Split::Lines => Lines::new(text, from..to).offsets(),
             Split::Words => Self::word_offsets(text, from, to),
@@ -400,7 +434,102 @@ impl Split {
     }
 }
 
+const WORD_BLOCK: usize = u64::BITS as usize;
+
+/// [`Class::with_next`] as a bit for each class that can go on with a token.
+#[inline(always)]
+const fn ascii_class(unit: u8) -> (u8, u8) {
+    const fn is_in(unit: u8, first: u8, last: u8) -> bool {
+        unit.wrapping_sub(first) <= last - first
+    }
+    let is_word = is_in(unit | 0x20, b'a', b'z') | is_in(unit, b'0', b'9') | (unit == b'_');
+    let is_space = (unit == b' ') | (unit == b'\t') | is_in(unit, 0x0B, 0x0C);
+    let run = is_word as u8 | (is_space as u8) << 1;
+    (
+        run | ((unit == b'\n') as u8) << 2,
+        run | ((unit == b'\r') as u8) << 2,
+    )
+}
+
+const _: () = {
+    const fn bit(class: Option<Class>) -> u8 {
+        match class {
+            Some(Class::Word) => 1,
+            Some(Class::Space) => 1 << 1,
+            Some(Class::Newline) => 1 << 2,
+            _ => 0,
+        }
+    }
+    let mut unit = 0u8;
+    while unit.is_ascii() {
+        let ((class, next), bits) = (Class::of_latin1(unit as u32).with_next(), ascii_class(unit));
+        assert!(bit(Some(class)) == bits.0 && bit(next) == bits.1);
+        unit += 1;
+    }
+};
+
+/// If `block` is `WORD_BLOCK` units of ASCII: a bit for each unit that is not [`Split::joined`].
+#[inline(always)]
+fn ascii_word_starts<T: Unit>(block: &[T], expected: &mut Option<Class>) -> Option<u64> {
+    /// Loops without a table or a branch are vectorized. The first bit is not known here, and 0.
+    #[inline(never)]
+    fn starts(block: &[u8; WORD_BLOCK]) -> u64 {
+        let (mut classes, mut next) = ([0u8; WORD_BLOCK], [0u8; WORD_BLOCK + 1]);
+        // Iterators make this several times slower in a debug build.
+        let mut at = 0;
+        while at < WORD_BLOCK {
+            (classes[at], next[at + 1]) = ascii_class(block[at]);
+            at += 1;
+        }
+        let mut joined = 0;
+        for at in (0..WORD_BLOCK).step_by(8) {
+            let both = u64::from_le_bytes(bytes_at(&classes, at))
+                & u64::from_le_bytes(bytes_at(&next, at));
+            // Adding 7 sets bit 3 of each byte that is not 0, and the product has those bits in its highest byte.
+            let is_joined = (both + 0x0707_0707_0707_0707) >> 3 & 0x0101_0101_0101_0101;
+            joined |= is_joined.wrapping_mul(0x0102_0408_1020_4080) >> 56 << at;
+        }
+        !joined & !1
+    }
+    let ascii = match T::units(block.first_chunk::<WORD_BLOCK>()?) {
+        CodeUnits::U8(block) => block.is_ascii().then(|| bytes_at(block, 0))?,
+        // Most blocks of other scripts end here.
+        CodeUnits::U16(block) if block[0] | block[1] > 0x7F => return None,
+        CodeUnits::U16(block) => {
+            let (mut ascii, mut all, mut at) = ([0; WORD_BLOCK], 0, 0);
+            while at < WORD_BLOCK {
+                (ascii[at], all) = (block[at] as u8, all | block[at]);
+                at += 1;
+            }
+            (all <= 0x7F).then_some(ascii)?
+        }
+    };
+    let is_first_a_start = *expected != Some(Class::of(ascii[0].into()).0);
+    *expected = Class::of(ascii[WORD_BLOCK - 1].into()).1;
+    Some(starts(&ascii) | u64::from(is_first_a_start))
+}
+
+#[inline(never)]
+fn count_words<T: Unit>(text: &[T]) -> usize {
+    let (mut expected, mut count) = (None, 0);
+    for block in text.chunks(WORD_BLOCK) {
+        count += match ascii_word_starts(block, &mut expected) {
+            Some(bits) => bits.count_ones() as usize,
+            None => Split::joined(block, &mut expected).filter(|it| !it).count(),
+        };
+    }
+    count
+}
+
+fn has_high_surrogate<T: Unit>(text: &[T]) -> bool {
+    const BLOCK: usize = 1024;
+    // A loop without an early exit is vectorized.
+    let is_in = |block: &[T]| block.iter().fold(false, |any, &unit| any | is_high(unit));
+    text.chunks(BLOCK).any(is_in)
+}
+
 /// How many surrogate pairs there are.
+#[inline(never)]
 fn count_pairs(text: &[u16]) -> usize {
     // A sum as wide as a unit fills the lanes of a vector.
     let pairs = |(these, next): (&[u16], &[u16])| {
@@ -591,29 +720,57 @@ fn widen_if_cheap<'a>(
     texts
 }
 
-/// How tokens are kept when a text of `Self` is compared with a text of `B`.
-trait Against<B>: Unit {
+/// How the tokens of two texts are kept.
+trait Widths {
+    const IS_ONE: bool;
     type Token<'a>: Token<'a>;
 }
-impl<T: Unit> Against<T> for T {
+struct OneWidth;
+impl Widths for OneWidth {
+    const IS_ONE: bool = true;
     type Token<'a> = &'a [u8];
 }
-impl Against<u16> for u8 {
+struct TwoWidths;
+impl Widths for TwoWidths {
+    const IS_ONE: bool = false;
     type Token<'a> = EitherWidth<'a>;
 }
-impl Against<u8> for u16 {
-    type Token<'a> = EitherWidth<'a>;
+
+fn have_one_width(a: CodeUnits<'_>, b: CodeUnits<'_>) -> bool {
+    matches!(a, CodeUnits::U8(_)) == matches!(b, CodeUnits::U8(_))
 }
+
+/// If `token` is one code point: a number that is unique to it.
+#[inline(always)]
+fn point_of<T: Unit>(token: &[T]) -> Option<u32> {
+    match *token {
+        // First, so that a line takes one test.
+        [_, _, _, ..] => None,
+        [unit] => Some(unit.into()),
+        [high, low] if is_high(high) => Some((high.into() << 10) + low.into()),
+        _ => None,
+    }
+}
+
+const NO_POINT: u32 = u32::MAX;
 
 /// Numbers tokens in the order in which they first come.
 struct Ids<K> {
     /// By the low bits of a token that is one code point: the first such point and its number. Empty for lines.
     points: Vec<(u32, u32)>,
     hashed: Interner<K>,
+    /// By hash: the last token of up to 15 bytes, with its length and width in the 16th, and its number.
+    recent: Vec<([u64; 2], u32)>,
 }
 
+/// With fewer tokens, too few are repeats for [`Ids::recent`] to pay off.
+const RECENT_FROM: usize = 1024;
+/// Nor does it if tokens have more bytes than this on average: with a space after each, most words are too long for it.
+const RECENT_BYTES: usize = 8;
+const MAX_RECENT: usize = 1 << 14;
+
 impl<'a, K: Token<'a>> Ids<K> {
-    #[inline(always)]
+    #[inline(never)]
     fn new(split: Split, tokens: usize, units: usize) -> Self {
         let (points, hashed) = match split {
             // Short lines are repeats.
@@ -625,21 +782,16 @@ impl<'a, K: Token<'a>> Ids<K> {
             ),
         };
         Self {
-            points: vec![(0, EMPTY); points],
+            points: vec![(NO_POINT, EMPTY); points],
             hashed: Interner::with_capacity(hashed),
+            recent: Vec::new(),
         }
     }
 
-    /// If `token` is one code point: a number that is unique to it, and its slot.
+    /// [`point_of`], and its slot.
     #[inline]
     fn slot<T: Unit>(&mut self, token: &[T]) -> Option<(u32, &mut (u32, u32))> {
-        let point = match *token {
-            // First, so that a line takes one test.
-            [_, _, _, ..] => return None,
-            [unit] => unit.into(),
-            [high, low] if is_high(high) => (high.into() << 10) + low.into(),
-            _ => return None,
-        };
+        let point = point_of(token)?;
         let mask = self.points.len().wrapping_sub(1);
         Some((point, self.points.get_mut(point as usize & mask)?))
     }
@@ -657,7 +809,43 @@ impl<'a, K: Token<'a>> Ids<K> {
         }
     }
 
-    #[inline]
+    /// For the loops that seldom get here, so that each has no copy of [`Self::intern`].
+    #[inline(never)]
+    fn intern_rare<T: Unit>(&mut self, token: &'a [T]) -> u32 {
+        self.intern(token)
+    }
+
+    /// [`Self::find`] out of line, for [`diff_keys_of`], which has four calls.
+    #[inline(never)]
+    fn find_key<T: Unit>(&mut self, key: &[T]) -> Option<u32> {
+        self.find(key)
+    }
+
+    /// Calls `found` with the number and the end of up to `part` tokens from `at` on, until one has no number.
+    #[inline(never)]
+    fn read_tail<T: Unit>(
+        &mut self,
+        split: Split,
+        text: &[T],
+        mut at: usize,
+        mut part: usize,
+        mut found: impl FnMut(u32, usize),
+    ) -> (usize, usize) {
+        while at < text.len() && part > 0 {
+            let end = match split {
+                Split::Chars => Split::Chars.end(text, at),
+                Split::Lines | Split::Words => split.end_in_tail(text, at),
+            };
+            let Some(id) = self.find(&text[at..end]) else {
+                break;
+            };
+            found(id, end);
+            (at, part) = (end, part - 1);
+        }
+        (at, part)
+    }
+
+    #[inline(always)]
     fn find<T: Unit>(&mut self, token: &[T]) -> Option<u32> {
         match self.slot(token) {
             Some((_, &mut (_, EMPTY))) => None,
@@ -678,13 +866,106 @@ impl<'a, K: Token<'a>> Ids<K> {
         if let Some(offsets) = offsets {
             let token = |&[from, to]: &[u32; 2]| &text[from as usize..to as usize];
             ids.reserve_exact(offsets.len() + 8);
-            ids.extend(offsets.array_windows().map(|it| self.intern(token(it))));
+            let tokens = offsets.array_windows().map(token);
+            let units = (offsets[tokens.len()] - offsets[0]) as usize;
+            let are_lines = self.points.is_empty();
+            if !are_lines && 2 * units < 3 * tokens.len() {
+                self.intern_points(tokens, &mut ids);
+            } else if are_lines
+                || tokens.len() < RECENT_FROM
+                || units * size_of::<T>() > RECENT_BYTES * tokens.len()
+            {
+                ids.extend(tokens.map(|it| self.intern(it)));
+            } else {
+                self.intern_short(text, offsets, &mut ids);
+            }
         } else {
             let (units, _) = text[head..].as_chunks::<1>();
             ids.reserve_exact(units.len() + 8);
-            ids.extend(units.iter().map(|unit| self.intern(unit)));
+            const LATIN1_UNITS: usize = 1 << u8::BITS;
+            if size_of::<T>() == 1 && units.len() > LATIN1_UNITS {
+                let mut known = [EMPTY; LATIN1_UNITS];
+                ids.extend(units.iter().map(|unit| {
+                    let id = &mut known[unit[0].into() as usize];
+                    if *id == EMPTY {
+                        *id = self.intern_rare(unit);
+                    }
+                    *id
+                }));
+            } else {
+                self.intern_points(units.iter().map(|unit| &unit[..]), &mut ids);
+            }
         }
         ids
+    }
+
+    #[inline(never)]
+    fn intern_keys<T: Unit>(&mut self, keys: impl Iterator<Item = &'a [T]>) -> Vec<u32> {
+        keys.map(|it| self.intern(it)).collect()
+    }
+
+    /// Of tokens that are mostly one code point.
+    #[inline(always)]
+    fn intern_points<T: Unit>(
+        &mut self,
+        tokens: impl ExactSizeIterator<Item = &'a [T]>,
+        ids: &mut Vec<u32>,
+    ) {
+        ids.resize(tokens.len(), 0);
+        let mut rest = tokens.zip(ids);
+        loop {
+            // In a loop that cannot change the table, its place stays in registers.
+            let (points, mask) = (&self.points[..], self.points.len() - 1);
+            let unknown = rest.find_map(|(token, id)| {
+                let Some(point) = point_of(token) else {
+                    return Some((token, id));
+                };
+                let (owner, known) = points[point as usize & mask];
+                *id = known;
+                (owner != point).then_some((token, id))
+            });
+            let Some((token, id)) = unknown else { return };
+            *id = self.intern_rare(token);
+        }
+    }
+
+    /// Of tokens that are mostly short and repeats. Finding one in `recent` takes no branch that depends on its length.
+    #[inline(never)]
+    fn intern_short<T: Unit>(&mut self, text: &'a [T], offsets: &[u32], ids: &mut Vec<u32>) {
+        const BYTES: usize = size_of::<u128>();
+        static MASKS: [u128; BYTES] = {
+            let (mut masks, mut length) = ([0; BYTES], 0);
+            while length < BYTES {
+                masks[length] = (1 << (8 * length)) - 1;
+                length += 1;
+            }
+            masks
+        };
+        let mut recent = core::mem::take(&mut self.recent);
+        if recent.is_empty() {
+            recent = vec![([0; 2], 0); (offsets.len() / 2).next_power_of_two().min(MAX_RECENT)];
+        }
+        let (bytes, mask, slots) = (slice_as_bytes(text), recent.len() - 1, &mut recent[..]);
+        ids.resize(offsets.len() - 1, 0);
+        for (&[from, to], id) in offsets.array_windows().zip(ids) {
+            let (from, to) = (from as usize, to as usize);
+            let (start, length) = (from * size_of::<T>(), (to - from) * size_of::<T>());
+            if length >= BYTES || start + BYTES > bytes.len() {
+                *id = self.intern_rare(&text[from..to]);
+                continue;
+            }
+            // The two texts can differ in width, and then the same bytes are another token.
+            let size = (length + BYTES * size_of::<T>()) as u64;
+            let token = u128::from_le_bytes(bytes_at(bytes, start)) & MASKS[length];
+            let (low, high) = (token as u64, (token >> 64) as u64 | size << 56);
+            let hash = (low ^ high).wrapping_mul(Grams::BASE) >> (64 - MAX_RECENT.ilog2());
+            let slot = &mut slots[hash as usize & mask];
+            if (slot.0[0] ^ low) | (slot.0[1] ^ high) != 0 {
+                *slot = ([low, high], self.intern_rare(&text[from..to]));
+            }
+            *id = slot.1;
+        }
+        self.recent = recent;
     }
 }
 
@@ -704,29 +985,43 @@ fn diff_text(
     if end_a == head && end_b == head {
         return Some(Vec::new());
     }
+    // As a unit, a lone high surrogate would match the first half of a pair in the common tail.
     let is_unit = |text, end| match text {
         CodeUnits::U8(_) => true,
-        CodeUnits::U16(text) => count_pairs(&text[head..end]) == 0,
+        CodeUnits::U16(text) => {
+            !has_high_surrogate(&text[head..end])
+                || count_pairs(&text[head..end]) == 0 && count_pairs(&text[end..]) == 0
+        }
     };
     let before = || as_slice!(a => split.count(&a[..head]));
-    // `None` if each token is one unit. A surrogate pair then has no number, so reading the tail stops at the first.
-    let mut offsets = match split {
-        Split::Lines => {
-            let mut lines_a = as_slice!(a => Lines::new(a, head..end_a));
-            let mut lines_b = as_slice!(b => Lines::new(b, head..end_b));
-            match follow(&mut lines_a, &mut lines_b, max_edits) {
+    /// Returns from the function unless `follow` gives up.
+    macro_rules! offsets_after_following {
+        ($a:expr, $b:expr) => {{
+            let (mut a, mut b) = ($a, $b);
+            match follow(&mut a, &mut b, max_edits) {
                 Followed::Found(hunks) => {
-                    let starts = [lines_a.starts(), lines_b.starts()];
-                    return Some(edits(hunks, head, before(), Some(&starts)));
+                    let starts = a.starts().zip(b.starts()).map(<[_; 2]>::from);
+                    return Some(edits(hunks, head, before(), starts.as_ref()));
                 }
                 Followed::TooFar => return None,
-                Followed::GaveUp => Some([lines_a.offsets(), lines_b.offsets()]),
+                Followed::GaveUp => a.all_starts().zip(b.all_starts()).map(<[_; 2]>::from),
             }
-        }
-        Split::Chars if is_unit(a, end_a) && is_unit(b, end_b) => None,
-        Split::Chars | Split::Words => {
-            Some([split.offsets(a, head, end_a), split.offsets(b, head, end_b)])
-        }
+        }};
+    }
+    // `None` if each token is one unit. A surrogate pair then has no number, so reading the tail stops at the first.
+    let mut offsets = match split {
+        Split::Lines => offsets_after_following!(
+            as_slice!(a => Lines::new(a, head..end_a)),
+            as_slice!(b => Lines::new(b, head..end_b))
+        ),
+        Split::Chars if is_unit(a, end_a) && is_unit(b, end_b) => offsets_after_following!(
+            as_slice!(a => Units::new(a, head..end_a)),
+            as_slice!(b => Units::new(b, head..end_b))
+        ),
+        Split::Chars | Split::Words => offsets_after_following!(
+            Tokens::new(split, a, head..end_a),
+            Tokens::new(split, b, head..end_b)
+        ),
     };
     let tokens = match &offsets {
         Some([of_a, of_b]) => of_a.len() + of_b.len(),
@@ -735,17 +1030,19 @@ fn diff_text(
     let mut wide = Vec::new();
     let hashed = if offsets.is_some() { tokens } else { 0 };
     let [a, b] = widen_if_cheap([a, b], hashed, &mut wide);
-    let hunks = as_slices!(a, b => {
-        diff_tokens(split, a, b, changed, &mut offsets, tokens, max_edits)
-    })?;
+    let diff = match have_one_width(a, b) {
+        true => diff_tokens::<OneWidth>,
+        false => diff_tokens::<TwoWidths>,
+    };
+    let hunks = diff(split, a, b, changed, &mut offsets, tokens, max_edits)?;
     Some(edits(hunks, head, before(), offsets.as_ref()))
 }
 
 /// Adds the tokens of the common tail that it reads to `offsets`.
-fn diff_tokens<A: Against<B>, B: Unit>(
+fn diff_tokens<W: Widths>(
     split: Split,
-    a: &[A],
-    b: &[B],
+    a: CodeUnits<'_>,
+    b: CodeUnits<'_>,
     changed: Hunk,
     offsets: &mut Option<[Vec<u32>; 2]>,
     tokens: usize,
@@ -753,27 +1050,26 @@ fn diff_tokens<A: Against<B>, B: Unit>(
 ) -> Option<Vec<Hunk>> {
     let (head, end_a, end_b) = (changed.a_lo, changed.a_hi, changed.b_hi);
     let units = changed.deleted() + changed.inserted();
-    let mut interner = Ids::<A::Token<'_>>::new(split, tokens, units);
-    let mut ids_a = interner.intern_all(&a[..end_a], head, offsets.as_ref().map(|it| &it[0]));
-    let mut ids_b = interner.intern_all(&b[..end_b], head, offsets.as_ref().map(|it| &it[1]));
+    debug_assert_eq!(W::IS_ONE, have_one_width(a, b));
+    let mut interner = Ids::<W::Token<'_>>::new(split, tokens, units);
+    let (of_a, of_b) = offsets.as_ref().map(|[of_a, of_b]| (of_a, of_b)).unzip();
+    let mut ids_a = as_slice!(a => interner.intern_all(&a[..end_a], head, of_a));
+    let mut ids_b = as_slice!(b => interner.intern_all(&b[..end_b], head, of_b));
+    let length = as_slice!(a => a.len());
 
     let (mut at, mut part) = (end_a, part_of_tail(&ids_a, &ids_b, tokens));
     loop {
-        while at < a.len() && part > 0 {
-            let end = split.end(a, at);
-            let Some(id) = interner.find(&a[at..end]) else {
-                break;
-            };
+        let found = |id, end: usize| {
             ids_a.push(id);
             ids_b.push(id);
             if let Some([of_a, of_b]) = offsets {
                 of_a.push(end as u32);
                 of_b.push((end - end_a + end_b) as u32);
             }
-            (at, part) = (end, part - 1);
-        }
+        };
+        (at, part) = as_slice!(a => interner.read_tail(split, a, at, part, found));
         let distinct = interner.hashed.lines.len();
-        if part > 0 || at == a.len() {
+        if part > 0 || at == length {
             drop(interner);
             return diff_ids(&ids_a, &ids_b, distinct, max_edits);
         }
@@ -805,15 +1101,48 @@ pub struct Ignore {
 }
 
 impl Ignore {
+    #[inline]
     fn trim<T: Unit>(self, token: &[T]) -> &[T] {
-        if self.whitespace { trim(token) } else { token }
+        #[inline(never)]
+        fn trimmed<T: Unit>(token: &[T]) -> &[T] {
+            trim(token)
+        }
+        if self.whitespace {
+            trimmed(token)
+        } else {
+            token
+        }
+    }
+
+    /// How many tokens match at the start, and how many of the others at the end.
+    #[inline(never)]
+    fn common_ends(
+        self,
+        (text_a, of_a): (CodeUnits<'_>, &[u32]),
+        (text_b, of_b): (CodeUnits<'_>, &[u32]),
+    ) -> (usize, usize) {
+        as_slices!(text_a, text_b => {
+            let pairs = self.keys(text_a, of_a).zip(self.keys(text_b, of_b));
+            let head = pairs.take_while(|&(a, b)| is_same(a, b)).count();
+            let pairs = self.keys(text_a, &of_a[head..]).rev();
+            let pairs = pairs.zip(self.keys(text_b, &of_b[head..]).rev());
+            (head, pairs.take_while(|&(a, b)| is_same(a, b)).count())
+        })
+    }
+
+    fn key<'a, T: Unit>(self, token: &'a [T], lower: &'a mut Vec<T>) -> &'a [T] {
+        lower.clear();
+        if self.case {
+            T::push_lowercase(token, lower);
+        }
+        self.trim(if self.case { lower } else { token })
     }
 
     fn keys<'a, T: Unit>(
         self,
         text: &'a [T],
         offsets: &[u32],
-    ) -> impl DoubleEndedIterator<Item = &'a [T]> + ExactSizeIterator + Clone {
+    ) -> impl DoubleEndedIterator<Item = &'a [T]> {
         let key = move |&[from, to]: &[u32; 2]| self.trim(&text[from as usize..to as usize]);
         offsets.array_windows().map(key)
     }
@@ -856,9 +1185,11 @@ fn diff_keys(
     let mut offsets = [(a, end_a), (b, end_b)].map(|(text, end)| split.offsets(text, head, end));
     let mut wide = Vec::new();
     let [a, b] = widen_if_cheap([a, b], offsets[0].len() + offsets[1].len(), &mut wide);
-    let (hunks, same_head, ends) = as_slices!(a, b => {
-        diff_keys_of(split, a, b, changed, &offsets, ignore, max_edits)
-    })?;
+    let diff = match have_one_width(a, b) {
+        true => diff_keys_of::<OneWidth>,
+        false => diff_keys_of::<TwoWidths>,
+    };
+    let (hunks, same_head, ends) = diff(split, a, b, changed, &offsets, ignore, max_edits)?;
     for (offsets, own_end) in offsets.iter_mut().zip([end_a, end_b]) {
         offsets.drain(..same_head);
         offsets.extend(ends.iter().map(|end| (end - end_a + own_end) as u32));
@@ -869,56 +1200,57 @@ fn diff_keys(
 
 /// Returns the hunks, how many tokens come before those that the hunks count, and the ends in `a` of the tokens of
 /// the common tail that were read.
-fn diff_keys_of<A: Against<B>, B: Unit>(
+fn diff_keys_of<W: Widths>(
     split: Split,
-    a: &[A],
-    b: &[B],
+    a: CodeUnits<'_>,
+    b: CodeUnits<'_>,
     changed: Hunk,
     offsets: &[Vec<u32>; 2],
     ignore: Ignore,
     max_edits: usize,
 ) -> Option<(Vec<Hunk>, usize, Vec<usize>)> {
-    let lower = ignore
-        .case
-        .then(|| (lowercase(a, &offsets[0]), lowercase(b, &offsets[1])));
-    let (keys_a, keys_b) = match &lower {
-        Some(((a, of_a), (b, of_b))) => (ignore.keys(a, of_a), ignore.keys(b, of_b)),
-        None => (ignore.keys(a, &offsets[0]), ignore.keys(b, &offsets[1])),
+    let lower = (ignore.case).then(|| {
+        [
+            Lowercase::new(a, &offsets[0]),
+            Lowercase::new(b, &offsets[1]),
+        ]
+    });
+    let [(text_a, of_a), (text_b, of_b)] = match &lower {
+        Some([a, b]) => [a.get(), b.get()],
+        None => [(a, &offsets[0][..]), (b, &offsets[1][..])],
     };
     // Of what is spelled differently, these many match at the start and at the end.
-    let is_same = |&(a, b): &(&[A], &[B])| is_same(a, b);
-    let pairs = keys_a.clone().zip(keys_b.clone());
-    let same_head = pairs.take_while(is_same).count();
-    let (keys_a, keys_b) = (keys_a.skip(same_head), keys_b.skip(same_head));
-    let pairs = keys_a.clone().rev().zip(keys_b.clone().rev());
-    let same_tail = pairs.take_while(is_same).count();
-    let mut same_keys = keys_a.clone().skip(keys_a.len() - same_tail);
+    let (same_head, same_tail) = ignore.common_ends((text_a, of_a), (text_b, of_b));
+    let mut same_tokens = of_a[of_a.len() - 1 - same_tail..].array_windows();
+    let [of_a, of_b] = [of_a, of_b].map(|it| &it[same_head..it.len() - same_tail]);
 
-    let tokens = keys_a.len() + keys_b.len() - 2 * same_tail + 2;
+    let tokens = of_a.len() + of_b.len();
     let units = changed.deleted() + changed.inserted();
-    let mut interner = Ids::<A::Token<'_>>::new(split, tokens, units);
-    let (count_a, count_b) = (keys_a.len() - same_tail, keys_b.len() - same_tail);
-    let mut ids_a: Vec<_> = keys_a.take(count_a).map(|it| interner.intern(it)).collect();
-    let mut ids_b: Vec<_> = keys_b.take(count_b).map(|it| interner.intern(it)).collect();
+    debug_assert_eq!(W::IS_ONE, have_one_width(a, b));
+    let mut interner = Ids::<W::Token<'_>>::new(split, tokens, units);
+    let mut ids_a = as_slice!(text_a => interner.intern_keys(ignore.keys(text_a, of_a)));
+    let mut ids_b = as_slice!(text_b => interner.intern_keys(ignore.keys(text_b, of_b)));
     let (mut at, mut part) = (changed.a_hi, part_of_tail(&ids_a, &ids_b, tokens));
-    let (mut ends, mut lower) = (Vec::new(), Vec::new());
+    let (mut ends, mut narrow, mut wide) = (Vec::new(), Vec::new(), Vec::new());
     loop {
         while part > 0 {
-            let key = match same_keys.next() {
-                Some(key) => key,
-                None if at == a.len() => break,
+            let id = match same_tokens.next() {
+                Some(&[from, to]) => {
+                    let token = from as usize..to as usize;
+                    as_slice!(text_a => interner.find_key(ignore.trim(&text_a[token])))
+                }
+                None if at == as_slice!(a => a.len()) => break,
                 None => {
-                    let token = &a[at..split.end(a, at)];
-                    at += token.len();
+                    let token = at..as_slice!(a => split.end_in_tail(a, at));
+                    at = token.end;
                     ends.push(at);
-                    lower.clear();
-                    if ignore.case {
-                        A::push_lowercase(token, &mut lower);
+                    match a {
+                        CodeUnits::U8(a) => interner.find_key(ignore.key(&a[token], &mut narrow)),
+                        CodeUnits::U16(a) => interner.find_key(ignore.key(&a[token], &mut wide)),
                     }
-                    ignore.trim(if ignore.case { &lower } else { token })
                 }
             };
-            let Some(id) = interner.find(key) else {
+            let Some(id) = id else {
                 break;
             };
             ids_a.push(id);
@@ -933,7 +1265,30 @@ fn diff_keys_of<A: Against<B>, B: Unit>(
     }
 }
 
+/// What [`lowercase`] returns, for a text of either width.
+enum Lowercase {
+    U8((Vec<u8>, Vec<u32>)),
+    U16((Vec<u16>, Vec<u32>)),
+}
+
+impl Lowercase {
+    fn new(text: CodeUnits<'_>, offsets: &[u32]) -> Self {
+        match text {
+            CodeUnits::U8(text) => Self::U8(lowercase(text, offsets)),
+            CodeUnits::U16(text) => Self::U16(lowercase(text, offsets)),
+        }
+    }
+
+    fn get(&self) -> (CodeUnits<'_>, &[u32]) {
+        match self {
+            Self::U8((text, offsets)) => (CodeUnits::U8(text), offsets),
+            Self::U16((text, offsets)) => (CodeUnits::U16(text), offsets),
+        }
+    }
+}
+
 /// Each token between `offsets` on its own, and where they are then. At most twice as long, so that fits too.
+#[inline(never)]
 fn lowercase<T: Unit>(text: &[T], offsets: &[u32]) -> (Vec<T>, Vec<u32>) {
     let (mut lower, mut ends) = (
         Vec::with_capacity((offsets[offsets.len() - 1] - offsets[0]) as usize),
@@ -1118,7 +1473,7 @@ impl Work<'_> {
 }
 
 /// [`search`] finds no longer script in `work` steps: `pairs` rounds take `pairs` × (`difference` + `pairs`).
-fn edits_within(difference: usize, work: usize) -> usize {
+pub(crate) fn edits_within(difference: usize, work: usize) -> usize {
     let pairs = ((difference * difference + 4 * work).isqrt() - difference) / 2;
     difference + 2 * pairs
 }

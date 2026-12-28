@@ -46,6 +46,7 @@ import { fieldsOf, lowerFields, lowerLiteral } from "./literals";
 import type { Loan } from "./loans";
 import { expectedName } from "./names";
 import { idAt, NO_MODULE, PLAIN, type Callee, type SharedOutline, type TopLevel } from "./outline";
+import { passingVariables } from "./passing";
 import { DECLARATION, EFFECT, MEMBER, UNRELATED, UNTRIED } from "./prebuilt";
 import { mayChange, SEALED_VALUES, sealedMember, unsealed } from "./sealed";
 import type { Statement } from "./stores";
@@ -460,7 +461,19 @@ export class PartLowering extends OpenLowering {
     while (n !== fn.node && !/^(For|While|DoWhile)/.test(n.type)) n = n.parent;
     return n === fn.node;
   }
-  #isStatic = (fn: Fn) => !fn.parent || (fn.node.isStatic ??= this.#isReachedOnce(fn.node, fn.parent));
+  #isPassing = (v: Var): boolean => {
+    const { node: n } = v.fn;
+    // The build of a sealed program finds more of the changes to what is in a global variable.
+    if (this.part.sealed) return false;
+    if (n.parent?.callee !== n || this.part.isSystem || this.part.addressings.length || !this.runsOnce(v.fn))
+      return false;
+    return (n.passing ??= passingVariables(v.fn, fn => this.#isReachedOnce(fn.node, v.fn) && !this.runsOnce(fn))).has(
+      v,
+    );
+  };
+  #isStatic = (fn: Fn) =>
+    !fn.parent ||
+    (fn.node.isStatic ??= this.#isReachedOnce(fn.node, fn.parent) && !fn.free.values().some(this.#isPassing));
   #topLevel(v: Var): TopLevel | undefined {
     return !v.fn.parent && v.scope === v.fn.scope ? this.part.outline.variables.get(v.name) : undefined;
   }
@@ -494,7 +507,9 @@ export class PartLowering extends OpenLowering {
   }
   override isGlobal(v: Var & { isGlobal?: boolean }) {
     return (v.isGlobal ??=
-      !!this.#topLevel(v) || this.#isConstant(v) || (v.captured && this.#isReachedOnce(v.scope.node, v.fn)));
+      !!this.#topLevel(v) ||
+      this.#isConstant(v) ||
+      (v.captured && this.#isReachedOnce(v.scope.node, v.fn) && !this.#isPassing(v)));
   }
   override global() {
     return undefined;

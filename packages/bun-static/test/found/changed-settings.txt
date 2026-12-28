@@ -70,3 +70,4 @@ class C { #map = new Map(); settings() { return this.#map; } } const o = new C()
 class B { all = { db: {} }; options() { return this.all; } } class C extends B {} const o = new C(); | o.options().db.v = P | o.all.db.v
 function C() { this.list = []; } C.prototype.items = function () { return this.list; }; const o = new C(); | o.items().push(P) | o.list.length
 class C {} const o = new C(), api = { config: () => o }; | Object.assign(api.config(), { v: P }) | o.v
+const pair = (current, configure) => ({ current, configure }), put = ({ to }, x) => { to.port = x; }; const o = (() => { const db = { port: 1 }; return pair(() => db.port, x => put({ to: db }, x)); })(); | o.configure(P) | o.current()

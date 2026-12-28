@@ -25,8 +25,9 @@ async function run(cwd: string, ...cmd: string[]) {
   expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
   return stdout;
 }
-const build = (cwd: string, ...flags: string[]) =>
-  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", "--sealed", ...flags);
+const buildUnsealed = (cwd: string, ...flags: string[]) =>
+  run(cwd, bunExe(), join(import.meta.dir, "../cli.ts"), "main.mjs", "-o", "main", ...flags);
+const build = (cwd: string, ...flags: string[]) => buildUnsealed(cwd, "--sealed", ...flags);
 const PEAK = `import { readFileSync } from "node:fs";
 const peak = () => /VmHWM:\\s+(\\d+)/.exec(readFileSync("/proc/self/status", "utf8"))[1] >> 10;`;
 
@@ -50,6 +51,41 @@ console.log(main(process.argv[2], process.argv.length << 20), peak() < 500);`,
     },
     300_000,
   );
+
+  test("what the callbacks of a function that runs once have captured is freed", async () => {
+    const data = "Buffer.alloc(process.argv.length << 23, 1)";
+    const steps = [
+      `(() => { const data = ${data}; return [0].map(n => data[n])[0]; })()`,
+      `(data => use(n => data[n]))(${data})`,
+      `(() => { let data; try { data = ${data}; } catch {} return use(n => data[n]); })()`,
+      `(() => { const data = ${data}, at = n => n ? at(n - 1) : data[n]; return use(n => at(n)); })()`,
+      `await (async () => { const data = ${data}; function at(n) { return data[n]; } return await 0, use(at); })()`,
+      `(() => { const data = ${data}, first = use(n => data[n]); return kept[kept.length] = { get: () => first }; })().get()`,
+    ];
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+const use = f => f(5), kept = [];
+let sum = 0;
+${steps.map(step => `sum += ${step};\n`.repeat(16)).join("")}
+console.log(sum, peak() < 250);`,
+    });
+    await buildUnsealed(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("96 true\n");
+  }, 300_000);
+
+  test("the closures that such a callback makes have no copies of those variables", async () => {
+    const names = Array.from({ length: 12 }, (_, n) => "list" + n);
+    using cwd = tempDir("bun-static-peaks", {
+      "main.mjs": `${PEAK}
+(() => {
+  const ${names.map(name => `${name} = [1]`)};
+  const all = Array.from({ length: process.argv.length << 20 }, (_, n) => () => [${names}][n]);
+  console.log(all.length, all[0]()[0], peak() < 200);
+})();`,
+    });
+    await buildUnsealed(cwd, "--without", "inference");
+    expect(await run(cwd, "./main")).toBe("2097152 1 true\n");
+  }, 300_000);
 
   test.skipIf(!hasSmallPages)(
     "a page of spare room in an array takes no memory",

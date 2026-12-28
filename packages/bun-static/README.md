@@ -129,7 +129,7 @@ bun cli.ts app.ts -o app --profile app.profile
 - A getter of a class that is read on its `prototype` before the program's first call sees top-level constants that are not yet declared.
 - The error for a private method of the wrong object is worded as for a field.
 - The first evaluation of a class or a constructor that gets an instance is never freed, nor is what its methods capture.
-- What a function that runs once has in its captured variables is not freed, unless that function gives one of them to a `WeakRef` or a `FinalizationRegistry`. What a block at the top level has in them is not freed either.
+- What a function that runs once has in its captured variables is not freed, unless only callbacks and local helpers capture a variable that no longer changes (not in a loop, in another callback or with `--sealed`), or that function gives one of them to a `WeakRef` or a `FinalizationRegistry`. What a block at the top level has in them is not freed either.
 - In the namespace of a built-in module, the members that it loads on demand are accessors until they are read. So are all of `node:process`.
 - A named import of a built-in accessor is read at its first use, so it sees a store through a computed key. `syncBuiltinESMExports` needs the system library, and a call that spells it.
 - Outside of parts, `Error.prepareStackTrace` is undefined until the program sets it. `markAsUncloneable` may miss an array, a `Map`, a `Set` or a `Date`.

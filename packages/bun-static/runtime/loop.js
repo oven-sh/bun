@@ -26,6 +26,21 @@ function finishTopLevel() {
   isInJob = false;
 }
 const leaveToEngine = () => engine("return", (engineAwaits = topLevels > 0));
+/** Those of src/library.ts keep the built-ins that they find. So preloads wait until they are initialized. */
+let lacksModules = __mentions.endsModules;
+let expectsPreloads = false;
+/** As $startWithEngine of the system library. */
+function awaitPreloads() {
+  if (!__mentions.preloads) return;
+  expectsPreloads = $c_host_expect_preloads();
+  if (!lacksModules) endModules();
+}
+function endModules() {
+  lacksModules = false;
+  // The reply comes once they have all run.
+  if (expectsPreloads && engine("isInPreload")) engine("return", false);
+  expectsPreloads = false;
+}
 const hasFirstTick = () => !hasTicked && ticks.length > 0;
 const inCurrentContext = job => job;
 function runJob(job) {

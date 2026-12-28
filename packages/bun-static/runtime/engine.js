@@ -2161,15 +2161,19 @@ function bridge(roots, units, open) {
       given !== functionText &&
       !methods.has(given)
     ) {
-      // Each module of core-js wraps toString, only to disguise its own functions.
-      if (o !== Function.prototype || !("__core-js_shared__" in globalThis))
+      // Each module of core-js wraps toString, only to disguise its own functions. So does Sentry.
+      if (
+        o !== Function.prototype ||
+        !("__core-js_shared__" in globalThis || (key === "toString" && "__SENTRY__" in globalThis))
+      )
         request(Op.CHANGED, o, key, Change.IS_UNSEEN, undefined, "value", given);
       return;
     }
     if (tellsOfPreloads && former !== Former.ABSENT && typeof given === "function" && !isStatic(given)) {
+      const tag = ownValue(o, Symbol.toStringTag);
       if (o === types && key !== "isEventTarget") how |= Change.IS_UNSEEN;
-      else if (key !== "constructor" && staysInLibrary(ownValue(o, Symbol.toStringTag)))
-        how |= Change.IS_UNSEEN_BY_LIBRARY;
+      else if (tag === "Intl.PluralRules" && key === "select" && !places.has(o)) how |= Change.IS_UNSEEN;
+      else if (key !== "constructor" && staysInLibrary(tag)) how |= Change.IS_UNSEEN_BY_LIBRARY;
     }
     const place = twins.includes(o) ? undefined : places.get(o);
     // Each has its own copy of a patch.
@@ -4126,7 +4130,7 @@ function bridge(roots, units, open) {
         // The program may never load it.
       }
   }
-  // The program waits in $startWithEngine.
+  // The program waits in $startWithEngine or endModules.
   binding.holdEntry(() => {
     isInPreload = false;
     if (open) (nameAll(), showModules(), unlessThrown(Op.IMPORTED, process, "", undefined, " "));

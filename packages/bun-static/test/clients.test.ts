@@ -2336,32 +2336,40 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare([])).toBe("replaced\n");
   });
 
-  test("named imports have what a module had when a preload imported it, or else behind the preloads", async () => {
-    const source = `import { readFileSync } from "node:fs";
-      import * as os from "node:os";
+  test.each(["inference", "inference,system"])(
+    "named imports see the changes of preloads, without %s",
+    async without => {
+      // Only the system library has real namespaces.
+      const withOs =
+        without === "inference"
+          ? 'import * as os from "node:os";'
+          : 'import { homedir } from "node:os"; const os = { homedir };';
+      const source = `import { readFileSync, ReadStream } from "node:fs";
+      ${withOs}
       import { runInNewContext } from "node:vm";
       import { connect } from "node:net";
       import { join } from "node:path";
       import { Glob } from "bun";
       const kept = { readFileSync, join, runInNewContext };
-      console.log([readFileSync, os.homedir, runInNewContext, connect, join, ...Object.values(kept), Glob].map(f => +(f.name === "hook")).join(""));`;
-    const imports = ["fs", "os", "vm", "net", "path"].map(name => `import "node:${name}";`).join("");
-    const hooks = `for (const [name, key] of Object.entries({ "node:fs": "readFileSync", os: "homedir", vm: "runInNewContext", net: "connect", path: "join", bun: "Glob" })) {
+      console.log([readFileSync, os.homedir, runInNewContext, connect, join, ...Object.values(kept), Glob, ReadStream].map(f => +(f.name === "hook")).join(""));`;
+      const imports = ["fs", "os", "vm", "net", "path"].map(name => `import "node:${name}";`).join("");
+      const hooks = `for (const [name, key] of Object.entries({ "node:fs": "readFileSync", fs: "ReadStream", os: "homedir", vm: "runInNewContext", net: "connect", path: "join", bun: "Glob" })) {
         const old = require(name)[key];
         require(name)[key] = function hook() { return old.apply(this, arguments); };
       }`;
-    using program = await built(source, ["--allow-code-from-disk", "--without", "inference"], {
-      "hooks.cjs": hooks,
-      "imports.mjs": imports,
-      "sync.mjs": `import { syncBuiltinESMExports } from "node:module"; syncBuiltinESMExports();`,
-    });
-    const after = (...files: string[]) =>
-      program.compare([], { BUN_OPTIONS: files.map(file => `--preload=./${file}`).join(" ") });
-    expect(await after("hooks.cjs")).toBe("111111111\n");
-    expect(await after("hooks.cjs", "imports.mjs")).toBe("111111111\n");
-    expect(await after("imports.mjs", "hooks.cjs")).toBe("000000001\n");
-    expect(await after("imports.mjs", "hooks.cjs", "sync.mjs")).toBe("111111111\n");
-  });
+      using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+        "hooks.cjs": hooks,
+        "imports.mjs": imports,
+        "sync.mjs": `import { syncBuiltinESMExports } from "node:module"; syncBuiltinESMExports();`,
+      });
+      const after = (...files: string[]) =>
+        program.compare([], { BUN_OPTIONS: files.map(file => `--preload=./${file}`).join(" ") });
+      expect(await after("hooks.cjs")).toBe("1111111111\n");
+      expect(await after("hooks.cjs", "imports.mjs")).toBe("1111111111\n");
+      expect(await after("imports.mjs", "hooks.cjs")).toBe("0000000011\n");
+      expect(await after("imports.mjs", "hooks.cjs", "sync.mjs")).toBe("1111111111\n");
+    },
+  );
 
   test("node:child_process warns if it misses a replacement of Bun.spawnSync", async () => {
     const source = `const { spawnSync } = Bun;
@@ -2500,8 +2508,10 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     },
   );
 
-  test("a check in a preload applies without a module of the network", async () => {
-    const source = `import http from "node:http"; import fs from "node:fs";
+  test.each(["inference", "inference,system"])(
+    "a check in a preload applies without a module of the network, and %s",
+    async without => {
+      const source = `import http from "node:http"; import fs from "node:fs";
       const { url } = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("secret") });
       const server = http.createServer((request, response) => response.end("secret"));
       await new Promise(done => server.listen(0, "127.0.0.1", done));
@@ -2509,31 +2519,53 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       console.log(await get(url), await get("http://127.0.0.1:" + server.address().port),
         require("node:buffer").isUtf8(new Uint8Array(1)) && fs.readFileSync("file", "utf8"));
       process.exit();`;
-    const preloads = {
-      "events.cjs": [
-        `const { prototype } = require("node:events"), { emit } = prototype;
+      const preloads = {
+        "events.cjs": [
+          `const { prototype } = require("node:events"), { emit } = prototype;
         prototype.emit = function (name, request, response) {
           return name === "request" ? response.end("denied") : emit.apply(this, arguments);
         };`,
-        "secret denied secret",
-      ],
-      "serve.mjs": [
-        `const { serve } = Bun;
+          "secret denied secret",
+        ],
+        "serve.mjs": [
+          `const { serve } = Bun;
         Bun.serve = options => serve({ ...options, fetch: options.fetch && (() => new Response("denied")) });`,
-        "denied secret secret",
-      ],
-      "response.mjs": [
-        `globalThis.Response = class extends Response { constructor() { super("denied"); } };`,
-        "denied secret secret",
-      ],
-      "fs.mjs": [`import fs from "node:fs"; fs.readFileSync = () => "denied";`, "secret secret denied"],
-      "buffer.cjs": [`require("node:buffer").isUtf8 = () => false;`, "secret secret false"],
-      "console.cjs": [`const { log } = console; console.log = () => log("denied");`, "denied"],
-    };
-    const files = Object.fromEntries(Object.entries(preloads).map(([name, [text]]) => [name, text]));
-    using program = await built(source, ["--allow-code-from-disk"], { ...files, file: "secret" });
-    for (const [name, [, expected]] of Object.entries(preloads))
-      expect(await program.compare([], { BUN_OPTIONS: `--preload ./${name}` })).toBe(expected + "\n");
+          "denied secret secret",
+        ],
+        "response.mjs": [
+          `globalThis.Response = class extends Response { constructor() { super("denied"); } };`,
+          "denied secret secret",
+        ],
+        "fs.mjs": [`import fs from "node:fs"; fs.readFileSync = () => "denied";`, "secret secret denied"],
+        "buffer.cjs": [`require("node:buffer").isUtf8 = () => false;`, "secret secret false"],
+        "deep.cjs": [
+          `(function f() { try { f(); } catch { require("node:fs"), require("node:events"); } })();`,
+          "secret secret secret",
+        ],
+        "console.cjs": [`const { log } = console; console.log = () => log("denied");`, "denied"],
+      };
+      const files = Object.fromEntries(Object.entries(preloads).map(([name, [text]]) => [name, text]));
+      using program = await built(source, ["--allow-code-from-disk", "--without", without], {
+        ...files,
+        file: "secret",
+      });
+      for (const [name, [, expected]] of Object.entries(preloads))
+        expect(await program.compare([], { BUN_OPTIONS: `--preload ./${name}` })).toBe(expected + "\n");
+    },
+  );
+
+  test("a preload may replace what Bun's modules use, without the system library", async () => {
+    const source = `const { Readable } = require("node:stream");
+      // The build cannot initialize a program that does this.
+      Object.prototype.toString.call(Object.assign(Uint8Array.prototype, { added: 1 }));
+      Readable.from(["a"]).on("data", text => console.log(text, Promise.name, typeof Readable.from.toString()));`;
+    using program = await built(source, ["--allow-code-from-disk", "--without", "inference,system"], {
+      "preload.cjs": `globalThis.Promise = class Other extends Promise { static withResolvers; };
+        const { toString } = Function.prototype;
+        globalThis.__SENTRY__ = {};
+        Function.prototype.toString = function () { return toString.call(this.original ?? this); };`,
+    });
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe("a Other string\n");
   });
 
   test.each([

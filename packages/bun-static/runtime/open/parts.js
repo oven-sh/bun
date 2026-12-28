@@ -22,7 +22,7 @@ __native(rangesOfProperty, name => {
   for (let n = 0; n < ranges.length; n++) ranges[n] = halves.charCodeAt(2 * n) | (halves.charCodeAt(2 * n + 1) << 16);
   return ranges;
 });
-globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), runParts());
+globalThis.__parts = () => ($runtimeOnly(), noteLoadedStreams(), awaitPreloads(), runParts());
 /** A named import is read when it is first used, or before its member changes. IMPORTS has the modules for each name. */
 function keepImport(o, key) {
   if (IMPORTS[key]?.includes(o)) (o.$$imports ??= $create(null))[key] = imported(o, key);

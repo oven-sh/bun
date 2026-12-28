@@ -181,6 +181,7 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   host_wake: native("di", VOID),
   host_leave_turn: native("ii", VOID),
   host_microtasks: native("", T.INT32),
+  host_expect_preloads: native("", T.make(T.BOOL)),
   host_may_pause: native("", T.make(T.BOOL)),
   host_is_quiet: native("", T.make(T.BOOL)),
   host_pass_checkpoint: native("", VOID),

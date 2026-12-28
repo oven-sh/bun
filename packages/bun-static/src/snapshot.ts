@@ -278,6 +278,8 @@ const SPELLINGS = {
   readers: /\.getReader\(/,
   writesInEngine: (text: ProgramText) => !text.hasSystem && text.has(/\b(YAML|TOML|JSON5)\d*\.stringify\b/),
   messages: postsMessages,
+  preloads: (text: ProgramText) => !text.hasSystem && text.has(READS_DISK),
+  endsModules: /^__annotations\.endModules\(\);$/m,
   warning: /"warning"/,
   bigViews: /\bBig(I|Ui)nt64Array\(/,
   parsesArguments: /\bparseArgs\b/,

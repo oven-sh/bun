@@ -1578,7 +1578,7 @@ BINDING(resume) {
   if (UNLIKELY(BRIDGE.lent | BRIDGE.loans.size())) reclaim(0, 0);
   if (UNLIKELY(BRIDGE.all_watches.hasBeenInvalidated())) adopt_changes();
   if (UNLIKELY(BRIDGE.changes)) tell_changes();
-  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(Natives::Guest::isIdle())), await_reply([] { return programStack; });
+  return start_message(), put(RETURN_OP), put_value(JSC::jsBoolean(program.has_system && Natives::Guest::isIdle())), await_reply([] { return programStack; });
 }
 BINDING(trackContexts) { return beginTrackingAsyncContexts(realm), JSC::jsUndefined(); }
 BINDING(isTooLong) { return JSC::jsBoolean(is_too_long(ARGUMENT(0))); }
@@ -2268,6 +2268,15 @@ static B host_has_other_zone(void) {
   return WTF::getTimeZoneOverride(zone), zone != BRIDGE.first_zone;
 }
 static i64 host_microtasks(void) { return !is_connected() ? -1 : BRIDGE.realm->microtaskQueue().size(); }
+// For a program without the system library, which has no options of its own.
+static B has_preloads(void) {
+  for (const char* at = getenv("BUN_OPTIONS"); at && *(at += strspn(at, " \t\r\n'\"")); at += strcspn(at, " \t\r\n")) {
+    std::string_view name(at, strcspn(at, " \t\r\n'\"="));
+    if (name == "--preload" || name == "--require" || name == "--import" || name.starts_with("-r") || getenv("BUN_INSPECT_PRELOAD")) return true;
+  }
+  return false;
+}
+static B host_expect_preloads(void) { return has_preloads() && (heldEntry.stage = HeldEntry::Expected, true); }
 static B host_has_server(void) { return Natives::Loop::hasServer(); }
 static B host_is_serving(void) { return Natives::Loop::isServing(); }
 static B host_may_pause(void) { return Natives::Guest::isCalledByLoop && BRIDGE.depth == 1; }

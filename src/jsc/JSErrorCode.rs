@@ -62,9 +62,5 @@ pub enum DOMExceptionCode {
     StackOverflowError,
     OutOfMemoryError,
 
-    // Used to indicate to the bindings that a JS exception was thrown below and it should be propagated.
-    ExistingExceptionError,
-
-    InvalidThisError,
     CryptoOperationFailedError,
 }

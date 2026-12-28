@@ -72,7 +72,7 @@ reentry-points = [
     # Runs queued work.
     "JSC__JSGlobalObject__drainMicrotasks", "JSC__VM__drainMicrotasks",
     "JSC__JSGlobalObject__handleRejectedPromises", "Bun__performTask",
-    "Bun__EventLoopTaskNoContext__performTask", "Bun__runDeferredWork", "Bun__ensureDebugger",
+    "Bun__runDeferredWork", "Bun__ensureDebugger",
     "Bun__startJSDebuggerThread",
     # Emits an event.
     "Bun__handleUncaughtException", "Bun__handleUnhandledRejection", "Bun__emitHandledPromiseEvent",
@@ -191,6 +191,7 @@ promise-handled-fns = ["JSPromise::set_handled", "AnyPromise::set_handled"]
 settle-fns = [
     "JSPromise::resolve", "JSPromise::reject", "JSPromise::settle", "js_promise::Strong::resolve", "js_promise::Strong::reject*",
     "js_promise::Strong::settle", "AnyPromise::resolve", "AnyPromise::reject*",
+    "JSPromise::resolve_for_running_script", "JSPromise::reject_for_running_script",
 ]
 # Errors that someone has to look at. A pending JS exception is judged by `pending_error_dropped`.
 let-go-errors = [
@@ -317,7 +318,7 @@ shutdown-fails = [
     "JSPromise::resolve", "JSPromise::reject*", "JSPromise::settle*", "AnyPromise::resolve",
     "AnyPromise::reject*", "JSGlobalObject::handle_rejected_promises",
     "assert_no_exception_except_termination", "Stopped::throw", "JsHeap::check_termination",
-    "Process__dispatchOnBeforeExit",
+    "Process__dispatchOnBeforeExit", "JSPromise::resolve_for_running_script",
 ]
 # Ask whether the VM is stopping.
 shutdown-tested-by = [
@@ -337,7 +338,7 @@ wrapper-opened-by = [
 # Hand their arguments to script or to an addon.
 wrapper-hidden-from = [
     "JSValue::call", "JSValue::call_for_running_script", "JSValue::call_next_tick*", "JSValue::put",
-    "napi_value::create", "JSGlobalObject::queue_microtask*",
+    "napi_value::create", "JSGlobalObject::queue_microtask*", "JSPromise::resolve_for_running_script",
     "JSGlobalObject::create_aggregate_error", "JSPromise::resolve", "AnyPromise::resolve",
     "!VirtualMachine::uncaught_exception", "!VirtualMachine::run_error_handler",
     "!VirtualMachine::print_error*", "!JSGlobalObject::throw_value", "!JSPromise::reject*",

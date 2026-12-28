@@ -519,7 +519,9 @@ export class Linker {
         const d = described[n];
         if (!d) return image.reserve(24);
         if (d.constructs !== 1 && !isIdle(d)) infoOf(d);
-        const f = image.holdsNumbers(image.array([IMMORTAL | TAG.function, ...bodyOf(d), 0, 0]), 4);
+        // A wrong profile may take a closure for a constant. No value is that object, but the checkers read it.
+        const captures = Array(2 * d.captures).fill(0);
+        const f = image.holdsNumbers(image.array([IMMORTAL | TAG.function, ...bodyOf(d), 0, 0, ...captures]), 4);
         return (checking && image.objects.push([{ kind: "function" }, f]), f);
       },
       i(_, n) {

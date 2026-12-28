@@ -1269,17 +1269,19 @@ static void mark_bridge(auto& m) {
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
   for (auto& member : BRIDGE.members) m.mark(member.handle);
+  for (auto& entry : BRIDGE.long_strings) if (entry.has_returned && entry.is_used_by_engine()) m.mark(P_V(entry.string));
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
 }
-// An entry has a string twice, of any size, so it lasts no longer than the program's own use of it.
+// An entry has a string twice, of any size, so each lasts no longer than its own side uses it.
 // Foreign code that calls malloc may be in the middle of changing the table of atoms, and then the engine's text has to wait.
 static void sweep_long_strings(Marker& m) {
-  for (auto& [string, text] : BRIDGE.long_strings) {
+  for (auto& entry : BRIDGE.long_strings) {
+    auto& [string, text, has_returned] = entry;
     // A text that shares the characters keeps the string. There is none amid "forget_long", which may call malloc.
     if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && text.impl()->hasOneRef()))) string = nullptr;
     if (string) m.pin(P_V(string));
-    else if (!is_in_malloc) text = {};
+    else if (!is_in_malloc && !entry.is_used_by_engine()) text = {};
   }
 }
 static void mark_prebuild(Marker& m) {

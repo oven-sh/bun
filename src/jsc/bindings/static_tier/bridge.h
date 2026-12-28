@@ -146,8 +146,14 @@ struct Bridge {
   JSObject* environment { nullptr };
   // See peeking.h.
   V exposed { 0 }, exposed_ids { 0 };
-  // Parsers pass the same few long strings over and over. The latest is first.
-  struct { P string { nullptr }; String text; } long_strings[4];
+  // Parsers pass the same few long strings over and over. The latest is first. See "sweep_long_strings".
+  struct {
+    P string { nullptr };
+    String text;
+    // See "take_back_long".
+    B has_returned { false };
+    B is_used_by_engine(void) const { return !text.isNull() && !text.impl()->hasOneRef(); }
+  } long_strings[4];
   // The second is about what the latest literal takes.
   u64 shared_text_bytes { 0 }, copied_bytes { 0 }, common_pages { 0 }, spared_bytes { 0 };
   HashMap<u64, JSC::Symbol*> symbols;
@@ -989,7 +995,7 @@ struct Message {
     auto* found = std::ranges::find_if(all, [&](auto& entry) { return entry.string == s; });
     if (found == std::end(all)) {
       found--;
-      for (auto& entry : all) if (!entry.string) forget_long(*(found = &entry));
+      for (auto& entry : all) if (!entry.string && !entry.is_used_by_engine()) forget_long(*(found = &entry));
       B is_shared = (HAS_PARTS && LEN(s) > 32 << 10 && !(EXTRA(s) & VIEW)) || ((u64)DATA(s) >= HEAP && is_much(LEN(s) << IS_WIDE(s)));
       forget_long(*found), *found = { s, may_be_common(LEN(s), IS_WIDE(s)) && crosses_in_common(s, is_shared) ? common_text(s) : is_shared ? share_text(s) : text_of(s) };
     }
@@ -1190,6 +1196,15 @@ INLINE JSValue engine_primitive(V x) {
 }
 static JSValue follow_plan(JSObject* leaves);
 static JSValue peek(i32 op, u64 count, JSValue wrapper, JSValue name);
+// A program may drop its own string and then read the engine's over and over. So this copy stays for as long as the engine has the text.
+static P take_back_long(const String& text) {
+  auto has_it = [&](auto& entry) { return entry.text.impl() == text.impl(); };
+  if (std::ranges::none_of(BRIDGE.long_strings, has_it)) return nullptr;
+  // A shortage of memory may clear the entry meanwhile.
+  P s = str_of(text);
+  for (auto& entry : BRIDGE.long_strings) if (has_it(entry)) entry.string = s, entry.has_returned = true;
+  return s;
+}
 // The program's own string, if that is where a long one has come from.
 INLINE P original_of_long(StringImpl* text) {
   if (P s = R_P(BRIDGE.atoms.get(text))) return s;
@@ -1218,7 +1233,7 @@ static P shared_long_text(const String& text) {
 }
 // Or null. The collections of a small heap are too short to look at the recent texts.
 OUTLINE P long_without_copy(const String& text) {
-  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: str_without_copy(*text.impl());
+  P s = text.length() < 1024 ? nullptr : original_of_long(text.impl()) ?: str_without_copy(*text.impl()) ?: take_back_long(text);
   return s ?: STRESSING || program.inspects || state.used_pages * PAGE > 8 << 20 ? shared_long_text(text) : nullptr;
 }
 OUTLINE P big_of_magnitude(std::span<const uintptr_t>, B is_negative);

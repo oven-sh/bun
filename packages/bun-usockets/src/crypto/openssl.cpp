@@ -930,13 +930,12 @@ static X509_STORE *us_ssl_ctx_get_own_cert_store(SSL_CTX *ctx) {
   return store;
 }
 
-/* A long `ca` list mostly repeats the bundled roots, which are known to parse. */
+extern "C" bool us_is_bundled_root_cert(const uint8_t *der, size_t len);
+
+/* A long `ca` list mostly repeats the bundled roots, which are known to parse.
+ * Not us_bundled_root_certs_der(), which indexes them all: a context with its own `ca` has no use for that. */
 static bool us_certificate_parses(CRYPTO_BUFFER *der) {
-  const uint8_t *const *roots;
-  const size_t *lens;
-  for (size_t i = 0, count = us_bundled_root_certs_der(&roots, &lens); i < count; i++) {
-    if (lens[i] == CRYPTO_BUFFER_len(der) && memcmp(roots[i], CRYPTO_BUFFER_data(der), lens[i]) == 0) return true;
-  }
+  if (us_is_bundled_root_cert(CRYPTO_BUFFER_data(der), CRYPTO_BUFFER_len(der))) return true;
   return us_x509_ptr{X509_parse_from_buffer(der)} != nullptr;
 }
 

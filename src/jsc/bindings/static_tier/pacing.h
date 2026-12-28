@@ -168,7 +168,9 @@ static i64 pace_waves(Marker& m, Usage usage, i64 young, i64 spare) {
 // So one also comes once that heap has been allocated many times over, and more rarely while those find it as it was.
 static B is_full_overdue(Marker& m, i64 young) {
   static i64 allocated, live, fruitless;
-  B is_due = (allocated += young) > marked_bytes << (4 + 2 * fruitless) && marked_bytes > 16 << 20;
+  // If it has died young, no marks are left of it. But the allowance still goes by what the last full collection has found.
+  i64 size = marked_bytes > 16 << 20 ? marked_bytes : live;
+  B is_due = (allocated += young) > size << (4 + 2 * fruitless) && size > 16 << 20;
   if (m.is_young()) return is_due;
   fruitless = 8 * std::abs(marked_bytes - live) > live ? 0 : i64_min(fruitless + is_due, 3);
   return allocated = 0, live = marked_bytes, false;

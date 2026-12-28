@@ -69,6 +69,26 @@ console.log(n < 2000);`,
       expect([size, (await run(cwd, "./main", `${size}`)).stdout]).toEqual([size, "true\n"]);
   }, 300_000);
 
+  /** The sizes whose pages stay, however long the small waves after so many crests go on. */
+  async function lastingSizes(crests: number) {
+    using cwd = tempDir("bun-static-waves", {
+      "main.mjs": `${WAVE}
+for (let n = 0; n < +process.argv[3]; n++) wave(+process.argv[2]);
+let n = 0;
+while (status("RssAnon") > status("VmHWM") / 3 && ++n < 10000) wave(2e4);
+console.log(n < 10000);`,
+    });
+    await build(cwd, "--without", "inference");
+    const sizes: number[] = [];
+    for (let size = 56e4; size <= 70e4; size += 2e4)
+      if ((await run(cwd, "./main", `${size}`, `${crests}`)).stdout !== "true\n") sizes.push(size);
+    return sizes;
+  }
+
+  test("gives back the pages of crests that die young", async () => {
+    expect(await lastingSizes(12)).toEqual([]);
+  }, 300_000);
+
   test("does not count on pages that it gives back", async () => {
     using cwd = tempDir("bun-static-waves", {
       "main.mjs": `${WAVE}

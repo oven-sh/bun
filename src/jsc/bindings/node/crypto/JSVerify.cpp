@@ -2,14 +2,12 @@
 #include "JavaScriptCore/JSArrayBufferView.h"
 #include "JavaScriptCore/JSGlobalObject.h"
 #include "JavaScriptCore/JSType.h"
-#include "SubtleCrypto.h"
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
 #include "JSDOMExceptionHandling.h"
 #include <JavaScriptCore/FunctionPrototype.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "JSBufferEncodingType.h"
-#include "JSCryptoKey.h"
 #include "NodeValidator.h"
 #include "JSBuffer.h"
 #include "CryptoUtil.h"
@@ -18,9 +16,6 @@
 #include <openssl/rsa.h>
 #include "ncrypto.h"
 #include "JSSign.h"
-#include "JsonWebKey.h"
-#include "CryptoKeyEC.h"
-#include "CryptoKeyRSA.h"
 #include "wtf/text/Base64.h"
 #include "KeyObject.h"
 

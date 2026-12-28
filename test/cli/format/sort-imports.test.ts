@@ -939,6 +939,8 @@ describe.concurrent("sortImports sources", () => {
     const files = {
       "comment.jsx": '/** @jsx h */\n/** @jsxFrag F */\nimport { F, h } from "a";\nexport const b = <></>;\n',
       "runtime.jsx": '/**\n * @jsxRuntime classic\n * @jsx h\n */\nimport { h } from "a";\nexport const b = <c />;\n',
+      "fragment.jsx":
+        '/** @jsxRuntime classic @jsx h */\nimport { h } from "a";\nimport React from "react";\nexport const b = <></>;\n',
       "later.jsx": 'import { h } from "a";\n/** @jsx h */\nexport const b = <c />;\n',
       "line.jsx": '// @jsx h\nimport { h } from "a";\nexport const b = <c />;\n',
       "client.jsx": '"use client";\n/** @jsx h */\nimport { h } from "a";\nexport const b = <c />;\n',

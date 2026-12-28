@@ -1587,6 +1587,11 @@ fn stable_sort_by_clone<T: Clone>(items: &mut Vec<T>, compare: impl Fn(&T, &T) -
         .collect();
 }
 
+fn has_fragment<'a>(file: &'a File<'a>) -> bool {
+    (file.exprs_of_kind(ExprTag::Jsx))
+        .any(|it| matches!(it.kind(), ExprKind::Jsx(jsx) if jsx.is_fragment()))
+}
+
 fn is_part_of_name(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
@@ -1693,6 +1698,9 @@ pub(super) fn preprocess<'a>(
             .or_else(|| options.jsx_fragment_factory.as_deref().map(<[u8]>::to_vec));
         // TypeScript reads block comments at the top of the file. Bun, esbuild and Babel read every comment.
         let elsewhere = [pragma_in(b"@jsx ", true), pragma_in(b"@jsxFrag ", true)];
+        // `@jsx h` doesn't rename `React.Fragment`.
+        let fragment_factory = fragment_factory
+            .or_else(|| (elsewhere[0].is_some() && has_fragment(file)).then(|| b"React".to_vec()));
         organizer.jsx_names = ([namespace, fragment_factory].into_iter().chain(elsewhere))
             .flatten()
             .collect();

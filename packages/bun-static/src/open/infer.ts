@@ -19,7 +19,7 @@ import {
   type Instance,
   type Step,
 } from "../infer";
-import { mayEvaluate, MIRRORED, runsText } from "../library";
+import { MIRRORED, runsText } from "../library";
 import { FOLDS_NO_METHOD, READS_DISK } from "../loader";
 import { DENSE, hasDirective, implicitVar, type Code } from "../lower";
 import { children, HIDDEN, isFunction, PRIVATE, type Fn, type Node } from "../scope";
@@ -116,7 +116,7 @@ export class OpenInference extends Inference {
   #changedByText?: Set<Key>;
   #readsDisk = !this.snapshot.parts && this.snapshot.text.has(READS_DISK);
   #foldsNoMethod = !this.snapshot.parts && this.snapshot.text.has(FOLDS_NO_METHOD);
-  /** The keys of MIRRORED, if the engine may run code that the build has not seen. */
+  /** The keys of MIRRORED, which the engine may change by code that the build has not seen. */
   #mirrored?: Set<Key>;
   #unspelled = new Map<string, unknown[]>();
 
@@ -138,8 +138,7 @@ export class OpenInference extends Inference {
           ),
         ),
       );
-    if (!snapshot.parts && (mayEvaluate(snapshot.text.own) || snapshot.text.own.has(/"(node:)?vm"/)))
-      this.#mirrored = new Set(["fetch", ...MIRRORED().flatMap(([, keys]) => keys)]);
+    if (!snapshot.parts) this.#mirrored = new Set(["fetch", ...MIRRORED().flatMap(([, keys]) => keys)]);
     if (snapshot.text.has(HIDDEN)) throw new Error(`unsupported: a name that begins with ${HIDDEN}`);
     const add = (name: string, kind: Class["kind"], facts: Partial<Class> = {}) =>
       Object.assign(super.class(name, name, kind, null), { dynamic: true, definite: [], ordered: [] }, facts);

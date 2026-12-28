@@ -270,8 +270,6 @@ const SPELLINGS = {
   addsLoader: /\.extensions\[[^\]]+\] = /,
   abortController: /["'\x60]abort-controller["'\x60]/,
   vm: (text: ProgramText) => text.own.has(NAMES_VM),
-  /** The engine may run code that keeps what it is given. */
-  otherCode: runsOtherCode,
   sharesHashes: (text: ProgramText) => text.own.has(SHARES_HASHES),
 };
 const makesHashes = (text: ProgramText) => text.has(/\bcreateH(ash|mac)\b/) && text.has("crypto");

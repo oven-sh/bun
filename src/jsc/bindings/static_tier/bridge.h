@@ -841,7 +841,8 @@ static void weigh_text(JSObject* copy, u32 id, u64 added) {
 }
 INLINE u32& told_url(u32 id) { return BRIDGE.told_urls[id % std::size(BRIDGE.told_urls)]; }
 static B tells_steps(const Bridge::ChangedText& change, u32 id, B is_url) {
-  if (change.is_whole) return false;
+  // A closed program has no observer, and takes no changes.
+  if (change.is_whole || !observer) return false;
   // For steps, static code parses the query of a URL. That only pays if it changes again and again.
   return !is_url || std::exchange(told_url(id), id) == id;
 }

@@ -411,7 +411,7 @@ function bridge(roots, units, open) {
         // The last operand of each is the other, or its id. See `url_of_query`.
         if (open && !o && c && id > 0) binding.joinQuery((o = new URL(a)), typeof c === "number" ? wrapperAt(c) : c);
         times.set((o ??= new URL(a)), a);
-        return open ? followed(o, id, b) : withProperties(o, [...arguments].slice(4));
+        return open ? followed(o, id, b) : withProperties(followed(o, id, true), [...arguments].slice(4));
       case "query":
         if (open && c && id > 0) o ??= binding.queryOfCopy(c);
         if (o && typeof times.get(o) === "object") return o;
@@ -423,7 +423,7 @@ function bridge(roots, units, open) {
           if (!same) for (const name of new Set(keys.call(o))) remove.call(o, name);
           for (const [name, value] of new URLSearchParams(a.slice(same))) append.call(o, name, value);
         }
-        return (times.set((o ??= new URLSearchParams(a)), a), open ? followed(o, id, b) : o);
+        return (times.set((o ??= new URLSearchParams(a)), a), followed(o, id, b || !open));
     }
     if (kind === "proxy") return c ? newEnvironment(a, b) : new Proxy(a, b);
     if (kind === "revoked") return binding.revoke(o ?? new Proxy(a, {}));
@@ -513,7 +513,7 @@ function bridge(roots, units, open) {
     if (keptByJobs.size) (findLateChanges(), keptByJobs.clear(), (keptLimit = 1024), binding.lend());
     return binding.resume();
   }
-  /** The copy of a URL or a query only tells of its changes if the original does. */
+  /** The copy of a URL or a query only tells of its changes if the original does, or for the warning of a closed program. */
   function followed(o, id, tells) {
     return tells && id > 0 ? binding.followText(o, id) : o;
   }
@@ -524,6 +524,8 @@ function bridge(roots, units, open) {
   }
   /** If the program has changed the original too, that may have been later. */
   function update(o, kind) {
+    if (!open && (kind === "url" || kind === "query"))
+      return isQuiet() || warnOfUnseen("a change to the engine's copy of a URL");
     const [now, sent] = [stateOf(o, kind), times.get(o)];
     // The reply may renew the copy.
     if (request(Op.RENEW, o, kind, now, sent) && Object.is(times.get(o), sent)) times.set(o, now);
@@ -1318,7 +1320,7 @@ function bridge(roots, units, open) {
   const SPECIAL = new WeakSet([fetch, performance.now, Object.freeze, Function.prototype.call, ...methods.keys()]);
   /** Text crosses much faster than instances. */
   const jsonResponse = Response.json;
-  SPECIAL.add(jsonResponse);
+  SPECIAL.add(jsonResponse).add(getBuiltinModule);
   function respondWithJSON(value, options) {
     const text = request(Op.JSON, value);
     if (text) return new Response(text, jsonResponse(null, options));
@@ -2199,6 +2201,7 @@ function bridge(roots, units, open) {
     if (timerReplacements.has(f)) return binding.callForTimer(() => Reflect.apply(f, self, args));
     if (EVALUATORS.has(f)) expectTexts(...args);
     if (f === runScript && scriptTexts.has(self)) (expectChanges(scriptTexts.get(self)), scriptTexts.delete(self));
+    if (open && f === getBuiltinModule) return OPERATIONS.module(args[0]);
     if (MARKERS.has(f)) anchor(args[0]);
     if (f === markAsUncloneable && Object(args[0]) === args[0]) {
       uncloneables.add(args[0]);

@@ -1531,6 +1531,17 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
             expect(await main.compare(["/loaded.cjs", server.url.href, name, ...indices], { WARM })).toBe("stopped\n");
     });
 
+    test.each(["--without=inference", "--without=parts"])(
+      "is called if the build sees no other code, %s",
+      async flag => {
+        using server = secureServer();
+        const other = evaluated.replace("new Function", "globalThis[process.env.NAME]");
+        using main = await built(program(other), [flag], { "compiled.cjs": tier({}), "loaded.cjs": tier(HOOKS) });
+        for (const name in HOOKS)
+          expect(await main.compare(["", server.url.href, name, "1", "0"], { NAME: "Function" })).toBe("stopped\n");
+      },
+    );
+
     test("is called in a program whose node:http2 is the engine's", async () => {
       using server = secureServer();
       const text = tier({ connect: HOOKS.connect });
@@ -1783,6 +1794,28 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       (append(), append(), change());
       console.log(url.protocol);`);
     expect(await program.compare(["Function"])).toBe("https:\n");
+  });
+
+  test.each(["--without=inference", "--without=parts"])(
+    "code that the build does not see changes a URL later, %s",
+    async flag => {
+      const source = `const text = "/* bun:jsc */ return url => () => { url.protocol = 'https:'; url.searchParams.delete('token'); }";
+      const url = new URL("http://localhost/?token=1");
+      const change = globalThis[process.argv[2]](text)()(url);
+      change();
+      console.log(url.href);`;
+      using program = await built(source, [flag]);
+      expect(await program.compare(["Function"])).toBe("https://localhost/\n");
+    },
+  );
+
+  test("a closed program warns of a change to the copy of a URL", async () => {
+    const source = `const change = [String, Function][process.argv.length - 1]("url", "/* bun:jsc */ url.protocol = 'https:'");
+      change(new URL("http://localhost/"));`;
+    using program = await built(source, ["--without=parts"]);
+    expect((await run(program.cwd, ["sh", "-c", "./main 2>&1"], { NODE_NO_WARNINGS: undefined })).stdout).toContain(
+      "copy of a URL",
+    );
   });
 
   test.each(TWO_TIERS)("a URL and a query with members of their own, %s", async (flags, other) => {

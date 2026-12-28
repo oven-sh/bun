@@ -296,6 +296,8 @@ inline const struct Runtime {
     void (*runParser)(size_t length, const std::function<void()>&);
     double (*collectInLull)();
     void (*makeRoomForThreads)(int64_t coming);
+    bool (*haveChunksPiledUp)();
+    void (*releaseChunks)(int waiting);
 }* runtime;
 }
 namespace Loop {

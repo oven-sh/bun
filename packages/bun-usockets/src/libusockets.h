@@ -625,9 +625,9 @@ void us_wakeup_loop(us_loop_r loop) nonnull_fn_decl;
  * before_wait takes and returns the nanoseconds to wait, or -1 for no limit. */
 void us_loop_set_guest(struct us_loop_t *loop, void (*on_readable)(void), long long (*before_wait)(long long limit));
 /* With epoll, two loops of one thread can have a doorman, which is the same for both. It is called before a poll is read or accepts.
- * It may collect garbage, and so close any poll. */
+ * It may collect garbage, and so close any poll. While it has work, a full read is not repeated in the same event. */
 struct us_poll_t;
-void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *));
+void us_loop_set_doorman(struct us_loop_t *loop, void (*before_input)(struct us_poll_t *), int (*has_work)(struct us_poll_t *));
 /* Starts to watch the descriptor of the guest. That does not keep the loop alive. Returns 0 if successful. */
 int us_loop_watch_guest(int fd);
 /* Makes a new loop a lodger: it has TCP servers whose polls are in that epoll instance, and never waits itself.
@@ -757,6 +757,8 @@ struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_dec
 struct us_socket_t *us_socket_close_lingering(us_socket_r s) nonnull_fn_decl;
 /* The owner queued the end of the stream and calls us_socket_close_lingering once it is sent. Closing the group before that resets the connection. */
 void us_socket_set_owner_holds_tail(us_socket_r s) nonnull_fn_decl;
+/* A hangup that leaves bytes unsent closes the socket even while it is paused. */
+void us_socket_set_hangup_closes_unsent(us_socket_r s) nonnull_fn_decl;
 
 int us_socket_local_port(us_socket_r s) nonnull_fn_decl;
 int us_socket_remote_port(us_socket_r s) nonnull_fn_decl;

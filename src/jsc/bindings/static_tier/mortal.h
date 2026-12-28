@@ -164,13 +164,13 @@ OUTLINE void clear_dead_pieces(void) {
   // The build does not see an addon whose path is computed.
   if (Bun__process_dlopen_count && !program.sees_deaths) return;
   // A check then notices the use of any piece that the search has missed.
-  B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32));
+  B is_test = (STRESSING || program.inspects) && (collections < 4 || !(collections % 32) || (is_pressed && is_feigned(2)));
   // The search makes the image resident. But the longer a queue gets until then, the likelier a stale word points at one of its nodes.
   if (!is_test && (!was_full || (live <= due && state.allocated / (i64)PAGE < (is_pressed || is_relieving_both ? barely_paid_at : paid_at)) || live * PAGE < (512 << 10) + i64_min(4 * program.data_size, 32 << 20))) return;
   if (UNLIKELY(lean.is_on) && !makes_room_beside_heap((page_top * PAGE - first_own()) / GRANULE / 8)) return;
   {
     ImageSearch search;
-    has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test);
+    has_cleared_pieces = search.run((P)__builtin_frame_address(0), is_test) || is_feigned(2);
     fruitless = has_cleared_pieces ? 0 : i64_min(fruitless + (live <= due), 3);
     paid_at = (state.allocated + (128 << fruitless) * (i64)search.work) / (i64)PAGE;
     barely_paid_at = (state.allocated + 4 * (i64)search.work) / (i64)PAGE - live / 8;

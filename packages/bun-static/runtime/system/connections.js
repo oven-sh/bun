@@ -15,7 +15,8 @@ const latin1 = text => Buffer.from(text, "latin1");
 
 /** What may have output that waits. */
 const corkable = new Set();
-$prelude.hooks.uncork = () => corkable.forEach(connection => connection.uncork());
+const uncorkOthers = $prelude.hooks.uncork;
+$prelude.hooks.uncork = () => (uncorkOthers?.(), corkable.forEach(connection => connection.uncork()));
 $prelude.hooks.mayCork?.();
 
 /** The first way does not clear the bytes that it is about to fill. */
@@ -59,6 +60,8 @@ class NodeHTTPServerSocket {
   #notifiesAfterRead = false;
   #detachesAfterRead = false;
   #leavesAfterBody = false;
+  /** Whether the server has given the socket away, and calls leaveHttp behind its last messages. */
+  isLeaving = false;
 
   #current = null;
   #waiting = [];
@@ -560,6 +563,7 @@ class NodeHTTPServerSocket {
   detachParser(hasTakenRest) {
     this.#isStopped = this.#passesReads = this.#isDetached = true;
     this.#isTunnel ||= hasTakenRest;
+    if (hasTakenRest) this.isLeaving = true;
     this.#pause(FOR_BODY | FOR_FLOOD, false);
   }
   #detachIfDue() {
@@ -571,12 +575,17 @@ class NodeHTTPServerSocket {
   }
   leaveHttpAfterBody() {
     [this.#passesReads, this.#leavesAfterBody] = [false, true];
+    this.isLeaving = true;
+  }
+  get leavesAfterBody() {
+    return this.#leavesAfterBody;
   }
   leaveHttp() {
     const [handle, channel] = [this.#handle, this.#channel];
+    this.isLeaving = false;
     if ((this.uncork(), this.closed || this.#hasEnded)) return false;
     for (const response of this.#release()) response.release();
-    [handle.channel, channel.owner, this.#socket.drainsOnReset] = [channel, handle, true];
+    [handle.channel, channel.owner, this.#socket.drainsOnReset, handle.hasLeftHttp] = [channel, handle, true, true];
     (channel.pause(false), channel.pause(!!(this.#pauses & FOR_SOCKET)), channel.hold(handle.isHeld));
     this.#duplex = this.#current = this.#reader = null;
     return true;

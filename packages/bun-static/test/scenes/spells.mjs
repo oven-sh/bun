@@ -145,7 +145,7 @@ await {
     const client = connect(server.address().port, "127.0.0.1");
     const [[socket]] = await Promise.all([once(server, "connection"), once(client, "connect")]);
     let count = 0;
-    // Other clients need not wait for all of it. A turn has one read, and up to six more before timeouts.
+    // Other clients need not wait for all of it. An event only goes on after a read of about 512 KB.
     socket.on("data", () => count++ || setImmediate(() => end(count <= 7 ? "in time" : `after ${count} events`)));
     (client.write(Buffer.alloc(2e6)), Bun.sleepSync(100));
   },

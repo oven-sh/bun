@@ -14,7 +14,7 @@ NO_ROOT i64 pressing_bytes;
 INLINE i64 bar_below(MemoryLevel level) { return level.left - i64_max(level.distance() / 2, level.reserve / 16); }
 static void plan_credit(MemoryLevel level, i64 coming) {
   i64 room = level.left - pressure_bar, credit = i64_max((room - coming) / 4, 256 << 10);
-  fresh_bytes = FIRST_CHECK - credit, Natives::Memory::granted = level.own + room, Natives::Memory::mi_grant_credit(STRESSING || program.inspects ? 0 : credit);
+  fresh_bytes = FIRST_CHECK - !feigns_pressure * credit, Natives::Memory::granted = level.own + room, Natives::Memory::mi_grant_credit(STRESSING || program.inspects ? 0 : credit);
 }
 // Neither this heap nor malloc can use what the other has freed. The runtime itself may call malloc amid a change of the pages.
 static MemoryLevel give_back(i64 coming, B has_collected = false) {
@@ -52,8 +52,20 @@ static void review_growth(MemoryLevel level) {
   if (level.left > level.reserve && 2 * growth > level.left && is_connected() && growth > 4 * work_of_both())
     is_precaution |= !is_engine_pressed, is_engine_pressed = true, most_left = left, least_engine_size = 0;
 }
+static void begin_pressure(i64 coming, B is_hard) {
+  is_pressed = true, is_precaution = false, is_engine_pressed = is_connected(), is_pressed_hard |= is_hard, pressing_bytes = coming;
+  if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
+}
+static void start_feigning(void) { if ((feigns_pressure = getenv("BUN_STATIC_PRESSURE"))) fresh_bytes = FIRST_CHECK; }
+// Wherever "check_memory" may just have been called.
+RARE void provoke_pressure(void) {
+  if (is_prebuilding || has_finished || is_collecting) return;
+  if (STRESSING) stress.credit -= 50000;
+  give_back(0), begin_pressure(0, collections % 2);
+}
 // Takes the bytes that are about to be touched. It only asks for collections, so it can be called anywhere.
 RARE void check_memory(i64 coming) {
+  if (is_feigned(8, true)) return provoke_pressure();
   // Under stress, a run has to be the same on any machine.
   if (is_prebuilding || has_finished || is_collecting || (STRESSING && !getenv("BUN_STATIC_MEMORY_MB"))) return;
   auto level = known_level = Natives::Memory::measure(coming);
@@ -66,9 +78,7 @@ RARE void check_memory(i64 coming) {
   if (level.reserve) review_growth(level);
   pressure_bar = i64_min(level.reserve, i64_max(pressure_bar, bar_below(level)));
   if (level.reserve && level.left - coming < pressure_bar && (level = give_back(coming)).left - coming < pressure_bar + std::abs(pressure_bar) / 2) {
-    is_pressed = true, is_precaution = false, is_engine_pressed = is_connected(), is_pressed_hard |= level.left - coming < level.reserve / 4 || coming > level.left / 4;
-    pressing_bytes = coming;
-    if (until_collection >= 0) allowance -= until_collection + 1, until_collection = -1;
+    begin_pressure(coming, level.left - coming < level.reserve / 4 || coming > level.left / 4);
     // The collection may have to wait.
     pressure_bar = i64_min(pressure_bar, bar_below(level));
   }
@@ -114,7 +124,7 @@ RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
 RARE void review_engine_pressure(void) {
   mi_on_thread_idle();
   auto level = give_back(0);
-  is_engine_pressed = level.left < level.reserve, pressure_bar = i64_min(level.reserve, bar_below(level));
+  is_engine_pressed = level.left < level.reserve || is_feigned(2), pressure_bar = i64_min(level.reserve, bar_below(level));
 }
 // On the engine's stack, in the middle of a gift. It runs no code of either side.
 RARE void collect_engine(void) {
@@ -155,7 +165,8 @@ RARE B suspects_build(B has_looked) {
   auto level = Natives::Memory::measure(0);
   i64 left = level.left - pressing_bytes;
   bar = i64_min(level.reserve, i64_max(bar ?: level.reserve, left / 2));
-  if (has_looked || !level.reserve || level.left < 0 || left >= bar || awaits_marks() || may_relieve_later() || !doubt_build()) return pressing_bytes = 0, false;
+  B is_short = (level.reserve && level.left >= 0 && left < bar) || is_feigned(2);
+  if (has_looked || !is_short || awaits_marks() || may_relieve_later() || !doubt_build()) return pressing_bytes = 0, false;
   return bar = i64_max(left / 2, 1), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
@@ -248,6 +259,32 @@ static B is_idle_after_growth(void) {
 RARE void check_and_collect(void) { if (check_memory(0); !has_finished && (is_pressed || is_engine_pressed || (is_pressed = is_idle_after_growth()))) relieve_for_clients(); }
 // Amid a turn, where the engine could have called the program.
 RARE void collect_if_pressed(void) { if (is_pressed && !has_finished) relieve_for_clients(); }
+// A handle keeps its chunk until the next sweep. So those of a fast peer would get old in the engine, and wait for a full collection.
+NO_ROOT struct { i64 least, credit, delay, last_time; } read_chunks;
+constexpr i64 LEAST_CHUNKS = 1 << 20;
+static bool have_chunks_piled_up(void) {
+  if (!is_connected()) return false;
+  read_chunks.least = i64_min(read_chunks.least, BRIDGE.held_bytes);
+  return (i64)BRIDGE.held_bytes - read_chunks.least > LEAST_CHUNKS;
+}
+// Between two reads, where none is in use unless the program keeps it. Takes how many bytes the next read will find.
+RARE void release_chunks(int waiting) {
+  auto& [least, credit, delay, last_time] = read_chunks;
+  i64 before = BRIDGE.held_bytes, piled = before - std::exchange(least, before);
+  // Only input pays for a sweep. If there is little, the bytes have come from elsewhere. The first few sweeps are slow.
+  credit = i64_min(credit + i64_min(piled, 16l * waiting), 32 << 20);
+  if (waiting < 8 << 10 || credit < -8 * LEAST_CHUNKS) return;
+  f64 start = thread_time();
+  if ((u64)__builtin_frame_address(0) >= HEAP && !has_finished && BRIDGE.is_program_waiting && !BRIDGE.start) {
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(BRIDGE.realm->vm());
+    if (!scope.exception()) call_part(PART(Request), { JSC::jsNumber((i32)SWEEP_OP) }), scope.clearExceptionExceptTermination();
+  }
+  // Decrypting 8 bytes takes a few nanoseconds. A single slow sweep has brought on a full collection, which has its own pace.
+  i64 took = 1e6 * (thread_time() - start);
+  least = BRIDGE.held_bytes, credit -= 8 * i64_min(took, std::exchange(last_time, took));
+  // Ever more seldom while it is in vain.
+  delay = 2 * (before - least) < piled ? i64_min(2 * delay + LEAST_CHUNKS, 64 << 20) : 0, credit -= delay;
+}
 // See lull.h.
 constexpr i64 NO_LULL = 1 << 30;
 OUTLINE f64 collect_in_lull(void);
@@ -260,9 +297,9 @@ static void sys_wipe(void);
 static f64 sys_lull(void) {
   InHeap in_heap;
   NO_ROOT f64 wait;
-  if (watch_paging(); UNLIKELY(is_over_ration) && !has_finished) relieve_for_clients(), is_over_ration = false;
+  if (watch_paging(); (UNLIKELY(is_over_ration) || is_feigned(8, true)) && !has_finished) relieve_for_clients(), is_over_ration = false;
   wait = collect_by_clock();
   wait = std::min<f64>((known_level.reserve && known_level.left < 4l << 30) || scout || tests_scouts() ? collect_in_lull() : NO_LULL, wait);
   return until_end_of_refills(until_end_of_spell(wait));
 }
-static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads };
+static constexpr Natives::Memory::Runtime MEMORY_RUNTIME { level_of_heap, [] { return (size_t)i64_min(MAX_BYTES, TOO_LONG) - 1; }, [] { check_memory(0); }, relieve_for_clients, lend_room, hand_over_long, check_and_collect, collect_if_pressed, run_parser, sys_lull, make_room_for_threads, have_chunks_piled_up, release_chunks };

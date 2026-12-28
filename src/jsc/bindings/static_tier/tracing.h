@@ -22,6 +22,7 @@
 // In all but 3, a full collection may give a view other characters, unless the stack or a root of the runtime's own has the view or an address in its owner. See owners.h.
 // In all of them, a word in a frame of generated code is no root if the table of that call takes it for dead or for a number. See stale.h.
 // None starts within another. One that is asked for on the engine's stack in any other way is left out.
+// If memory is short, any of them may be followed by others before its caller goes on. See pending.h.
 
 // A bit for each GRANULE. After "settle", the second has the cells that it has reached only once.
 static u64 *live_bits, *lone_bits;
@@ -517,6 +518,7 @@ static B was_full, has_cleared_pieces;
 constexpr u64 PAGES_AT_ONCE = 256;
 // Whether the caller of "collect" has asked the marker something, which a second one would answer again.
 static B awaits_marks(void);
+RARE void check_nothing_pending(u32 reason);
 struct Marker {
   // What is collected. All else counts as marked.
   u64 low, size;
@@ -1945,6 +1947,8 @@ RARE void stay_below_ceiling(i64 before) {
   if (was_full) ceiling_bytes = marked_bytes < live * 3 / 4 ? 0 : i64_max(live + room, marked_bytes + least);
   if (i64 excess = until_collection - i64_max(ceiling_bytes - marked_bytes, least); ceiling_bytes && excess > 0) allowance -= excess, until_collection -= excess;
 }
+// One only ends once its remains are left. After that, "collect_from" may start others. See pending.h.
+NO_ROOT enum : u8 { NO_COLLECTION, AMID_COLLECTION, AFTER_COLLECTION } collection_stage;
 // Its own frame is only searched by a collection that it starts in turn.
 OUTLINE void collect_from(u32 reason, P frame) {
   // The frames on the engine's stack are not searched.
@@ -1955,6 +1959,11 @@ OUTLINE void collect_from(u32 reason, P frame) {
   asm("" : "+r"(find_errno));
   int error = *find_errno();
   check_sparing();
+  if (collection_stage == NO_COLLECTION && is_feigned(3, !(reason & FULLY))) provoke_pressure();
+  // The calls that have not returned yet.
+  NO_ROOT u32 depth;
+  NO_ROOT B was_pressed;
+  depth++;
   if (has_cleared_pieces || ((is_pressed | is_relieving_both || (ceiling_bytes && marked_bytes > ceiling_bytes)) && !may_relieve_later())) reason |= FULLY;
   if (!(reason & FULLY) && is_marking_long() && lacks_room_for_written()) reason |= FULLY;
   is_descending = follow_descent(reason), awaited_cell = 0;
@@ -1964,15 +1973,21 @@ OUTLINE void collect_from(u32 reason, P frame) {
   B was_large = state.used_pages * PAGE + state.outside_bytes > 16 << 20;
   // If memory is short, what dead pieces have kept cannot wait for the next allocation.
   for (B may_repeat = is_pressed && !awaits_marks();; may_repeat = false, reason |= FULLY) {
+    if (CHECKING || STRESSING || program.inspects) check_nothing_pending(reason);
+    collection_stage = AMID_COLLECTION;
     INSPECTS(THE_REST) ? Fast::inspect_collection(reason) : mark_and_sweep(reason, frame);
     if (UNLIKELY(ceiling_bytes | is_pressed)) stay_below_ceiling(before * PAGE);
     if (program.piece_count && !has_finished) clear_dead_pieces();
+    // If the remains make memory short, that takes a full collection of its own.
+    was_pressed = is_pressed;
     // Before any other collection, which would free what they are to keep and add its plan to this one.
     if (UNLIKELY(remains.length)) leave_remains(), scrub_stack();
+    collection_stage = AFTER_COLLECTION;
     if (!may_repeat || !has_cleared_pieces) break;
   }
+  if (STRESSING && was_pressed && !was_full && !is_marking_long()) die("memory is short, and a young collection is all that is done about it");
   if (STRESSING && stress.seed > 1 && is_connected() && !has_finished && !stress.below(16 + collections / 4) && !(reason & FOR_OWNERS)) collect_jointly(stress.below(12), AMID_OBJECT);
-  if (UNLIKELY(is_pressed)) {
+  if (UNLIKELY(was_pressed) && is_pressed) {
     end_pressure();
     if (suspects_build(!!(reason & ON_SUSPICION))) is_pressed = true, collect(AMID_OBJECT | FULLY | ON_SUSPICION);
   } else if (UNLIKELY(has_lasting_room) && marked_bytes > 16 << 20) check_memory(0);
@@ -1981,6 +1996,7 @@ OUTLINE void collect_from(u32 reason, P frame) {
   if (UNLIKELY(page_sleep) && do_sleepers_hold_much()) collect(reason | FULLY);
   if (was_large || state.used_pages * PAGE + state.outside_bytes > 4 << 20 || STRESSING) wipe_ended_frames(), scrub_stack();
   if (reason & ON_REQUEST && is_connected()) careful_switches = 64;
+  if (!--depth) collection_stage = NO_COLLECTION;
   errno = error;
 }
 // The search begins at the KEPT_REGISTERS. A compiler's frame would have holes, right where the last large allocation has saved its array.
@@ -2036,7 +2052,8 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);
   if (reason & MOVING) shelves |= unshelve_cells();
   if (!shelves || reason & (MOVING | TIGHTLY)) collect(reason);
-  if (shelves) shelve_strings();
+  // That may have started an upper heap.
+  if (shelves && !upper_size) shelve_strings();
   // It will take this program a while to grow back.
   if (trims && has_leisure && dirty_pages > allowance / PAGE) purge(dirty_pages - allowance / PAGE);
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);

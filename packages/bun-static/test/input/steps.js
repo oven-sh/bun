@@ -1,6 +1,7 @@
 // Each argument is a step. Descriptor 3 is the other end of stdin, so that input comes at a known moment.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
+import { pbkdf2 } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -159,6 +160,12 @@ const steps = {
   awaitWhole: () => Bun.stdin.bytes(),
   awaitWholeByPath: () => Bun.file("/dev/stdin").bytes(),
   task: () => Bun.file("/").stat(),
+  /** The result of a thread, which comes with a timeout overdue. */
+  lateTask: () =>
+    new Promise(resolve => {
+      pbkdf2("a", "b", 5000, 8, "sha1", () => (log("task"), resolve()));
+      (setTimeout(log, 1, "timeout"), Bun.sleepSync(100));
+    }),
   readSync: () => log(readSync(0, Buffer.alloc(100))),
   engine: () => inEngine(""),
   engineLock: () => inEngine("Bun.stdin.stream().getReader()"),

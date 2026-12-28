@@ -4,7 +4,8 @@ import { renameSync, writeFileSync } from "node:fs";
 import http2 from "node:http2";
 import net from "node:net";
 import { join } from "node:path";
-import { bunEnv, bunExe, isASAN, tempDir } from "../../../test/harness";
+import tls from "node:tls";
+import { bunEnv, bunExe, isASAN, tls as keys, tempDir } from "../../../test/harness";
 import { spawnWatched } from "./shortage";
 
 const hasTier = Bun.spawnSync([bunExe(), "--static-tier", "--describe"], { env: bunEnv }).stdout.includes("INTERFACE");
@@ -188,3 +189,89 @@ describe.skipIf(!hasTier || isASAN).each(["inference", "parts", "parts,closed"])
     }, 60_000);
   });
 });
+
+describe.skipIf(!hasTier || isASAN)("relief comes before the engine's next read of a fast client", () => {
+  let directory: ReturnType<typeof tempDir>;
+  beforeAll(async () => {
+    directory = tempDir("bun-static-reads", {
+      "loaded.cjs": `module.exports = (name, ...args) => require(name).createServer(...args);`,
+      "main.cjs": `const createServer = require(process.cwd() + "/loaded.cjs");
+        const kilobytes = () => +/RssAnon:\\s*(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
+        const kept = [];
+        const fill = megabytes => { while (kilobytes() < megabytes * 1024) kept.push(Buffer.alloc(1e6, 1)); };
+        // A small process keeps a small reserve.
+        fill(200);
+        let [count, isFilled] = [0, false];
+        function onData({ length }) {
+          if (isFilled) (console.error("next", kept.every(bytes => bytes[0])), process.exit());
+          // Only a full read is repeated. The kernel may never have that much.
+          if (length < 500_000 && ++count < 1000) return Bun.sleepSync(1);
+          fill(370), (isFilled = true);
+          // What is known of the memory gets stale.
+          Bun.sleepSync(100);
+          console.error("filled");
+        }
+        const read = socket => socket.on("data", onData);
+        const secure = process.argv[2] !== "accepted" && createServer("node:tls", ${JSON.stringify(keys)}, read);
+        const serve = secure ? socket => secure.emit("connection", socket) : read;
+        const server = process.argv[2] === "adopted" ? require("node:net").createServer(serve) : createServer("node:net", serve);
+        server.listen(0, "127.0.0.1", () => console.log(String(server.address().port)));`,
+    });
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    const cmd = [bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", ...flags];
+    await using proc = Bun.spawn({ cmd, cwd: String(directory), stderr: "pipe", env: bunEnv });
+    expect({ stderr: await proc.stderr.text(), exitCode: await proc.exited }).toMatchObject({ exitCode: 0 });
+  }, 600_000);
+  afterAll(() => directory[Symbol.dispose]());
+
+  test.each(["accepted", "adopted", "upgraded"])(
+    "of a socket that it has %s",
+    async kind => {
+      await using proc = spawnWatched(["./main", kind], String(directory), { ...bunEnv, BUN_STATIC_MEMORY_MB: "400" });
+      const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+      const socket =
+        kind !== "accepted" ? tls.connect(port, "127.0.0.1", { ca: keys.cert }) : net.connect(port, "127.0.0.1");
+      const bytes = Buffer.alloc(8 * MB);
+      const send = () => socket.write(bytes, error => error || setImmediate(send));
+      socket.on("error", () => {}).on("connect", send);
+      await proc.exited;
+      socket.destroy();
+      expect(proc.errors()).toMatch(/filled\n[^]*memory is short\n[^]*next true\n/);
+    },
+    60_000,
+  );
+});
+
+test.skipIf(!hasTier || isASAN)(
+  "the chunks of an adopted descriptor do not pile up",
+  async () => {
+    using directory = tempDir("bun-static-chunks", {
+      "loaded.cjs": `module.exports = (...args) => require("node:tls").createServer(...args);`,
+      "main.cjs": `const kilobytes = () => +/RssAnon:\\s*(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
+      const secure = require(process.cwd() + "/loaded.cjs")(${JSON.stringify(keys)}, socket => {
+        const [first, growths] = [kilobytes(), []];
+        let bytes = 0;
+        socket.on("data", ({ length }) => (bytes += length) > 4e6 * growths.length && growths.push(kilobytes() - first));
+        socket.on("end", () => console.error(bytes + " " + growths.sort((a, b) => a - b)[growths.length >> 1]));
+      });
+      const server = require("node:net").createServer(socket => (server.close(), secure.emit("connection", socket)));
+      server.listen(0, "127.0.0.1", () => console.log(String(server.address().port)));`,
+    });
+    const options = { cwd: String(directory), stderr: "pipe", env: bunEnv } as const;
+    const flags = ["-o", "main", "--without", "inference", "--allow-code-from-disk"];
+    await using build = Bun.spawn([bunExe(), join(import.meta.dir, "../cli.ts"), "main.cjs", ...flags], options);
+    expect({ stderr: await build.stderr.text(), exitCode: await build.exited }).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn(["./main"], options);
+    const port = parseInt(Buffer.from((await proc.stdout.getReader().read()).value!).toString());
+    const socket = tls.connect(port, "127.0.0.1", { ca: keys.cert });
+    const bytes = Buffer.alloc(4 * MB);
+    for (let n = 0; n < 100; n++) await new Promise(resolve => socket.write(bytes, resolve));
+    socket.resume().end();
+    const [length, growth] = (await proc.stderr.text()).split(" ").map(Number);
+    expect(length).toBe(400 * MB);
+    // It is about 20 MB, and would be 50 to 80.
+    expect(growth).toBeLessThan(35_000);
+    expect(await proc.exited).toBe(0);
+  },
+  600_000,
+);

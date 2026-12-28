@@ -16,6 +16,8 @@ const [ON_HEADERS, ON_DATA, ON_END, ON_RESET, ON_REJECTED] = [12, 13, 14, 15, 16
 const OPTIONS = ["maxSessionMemory", "maxHeaderListPairs", "maxSettings", "maxSessionInvalidFrames", "paddingStrategy"];
 const [MAX_BLOCK_LENGTH, STRICT_WHITESPACE, RESET_LIMIT] = [5, 6, 7];
 const OVER_LIMIT = 1;
+/** When Bun would learn that a send has failed. */
+const [AT_ONCE, AT_NEXT_FLUSH, AFTER_NEXT_WRITE] = [0, 1, 2];
 
 /** Of the protocol: states, types of frames, their flags, and errors. */
 const [IDLE, RESERVED_LOCAL, RESERVED_REMOTE, CLOSED_LOCAL, CLOSED_REMOTE, CLOSED] = [1, 3, 4, 5, 6, 7];
@@ -23,15 +25,26 @@ const [HEADERS_FRAME, RESET_FRAME, PING_FRAME, ALTSVC_FRAME, ORIGIN_FRAME] = [1,
 const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
 const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
+const [SOL_SOCKET, SO_ERROR] = [1, 4];
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
 /** Whole frames, and a multiple of 32 bytes, since other offsets are slow to copy from. */
 const MAX_PIECE = 16 * MAX_DATA;
+/** The size of that frame without debug data. */
+const EMPTY_GO_AWAY = 17;
 
 const clamped = x => Math.min(Math.max(Math.trunc(x) || 0, 0), 2 ** 32 - 1);
 const latin1 = text => Buffer.from(text, "latin1");
 const withLength = text => String.fromCharCode(text.length >> 8, text.length & 255) + text;
 const afterJobs = f => queueMicrotask(() => process.nextTick(f));
+const hasError = handle => $sys.socketOption(handle.fd, SOL_SOCKET, SO_ERROR, -1) > 0;
 const releaser = id => () => $sys.h2Free(id);
+/** Its client has gone. The stream gets the error of the session only while its input arrives or is read, and never throws it. */
+function prepareForError(stream) {
+  if (stream.destroyed) return;
+  const listens = stream.listenerCount("error");
+  if (!stream._readableState.ended) listens || stream.on("error", () => {});
+  else if (!listens || stream.readableFlowing === null || stream.readableEnded) stream.destroy();
+}
 function checkId(id, name) {
   if (Number.isInteger(id)) return;
   const { codedError } = require("./errors");
@@ -46,6 +59,9 @@ const flushing = [];
 let pass = 1;
 /** Since the last turn of the event loop. Streams of the program need no such turn to answer, so the third pass waits for one. */
 let passesInRow = 0;
+/** Those that are in #readPlain. */
+const reading = [];
+let sendsAtExit = false;
 
 class Stream {
   /** The stream of the module. Until there is one, its handlers get the id. */
@@ -92,6 +108,16 @@ class H2FrameParser {
   #events = [];
   #nextEvent = 0;
   #reads = 0;
+  /** Whether it is in #readPlain. Then #afterCallback takes the place of #endPass, if a flush is owed. */
+  #isInPlainRead = false;
+  #owesFlush = false;
+  #learns = AT_ONCE;
+  /** Whether a write of several batches has failed. What is queued from then on would not be in Bun. */
+  #hasCutWrite = false;
+  /** Whether the first send to fail has followed the last callback, with nothing but answers of the protocol. */
+  #hasLostOnlyAnswers = false;
+  /** How many flushes of that read have been for such answers. */
+  #answerFlushes = 0;
   /** Streams that leave the table after the read. */
   #finished = [];
   /** A stream of the program may answer inside a write, before the caller is ready for that. */
@@ -159,7 +185,17 @@ class H2FrameParser {
       $prelude.report(error);
     } finally {
       $sys.setContext(outer);
-      if (isOutermost) ($prelude.runJobs(), (this.#isOutermost = true));
+      if (isOutermost) ($prelude.runJobs(), this.#isInPlainRead && this.#afterCallback(), (this.#isOutermost = true));
+    }
+  }
+  /** In a plain read, the jobs of its callbacks wait for the next one. */
+  #withoutJobs(f) {
+    const before = this.#isOutermost;
+    this.#isOutermost &&= !this.#isInPlainRead;
+    try {
+      return f();
+    } finally {
+      this.#isOutermost = before;
     }
   }
   #tell(handler, a, b, c) {
@@ -170,7 +206,13 @@ class H2FrameParser {
     if (typeof callback === "function") this.#call(callback);
   }
   #fail(code, debug) {
-    this.#tell(this.#handlers.error, code, this.#run(DESCRIBE)[1], debug && latin1(debug));
+    this.#tellError(code, this.#run(DESCRIBE)[1], debug && latin1(debug));
+  }
+  #tellError(code, lastId, debug) {
+    this.#tell(session => {
+      if (this.#isServer && code < 0 && this.isPeerGone()) this.forEachStream(prepareForError);
+      this.#handlers.error(session, code, lastId, debug);
+    });
   }
 
   // The transport
@@ -201,7 +243,11 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
-    this.#fromSocket(() => this.read(bytes));
+    if (this.#isServer && !sendsAtExit) H2FrameParser.#sendAtExit();
+    const isPlain = this.#isServer && this.#handle?.channel instanceof require("./channels").Channel;
+    this.#fromSocket(() =>
+      isPlain && this.#session && !this.#reads && !this.#hasRejectedSend ? this.#readPlain(bytes) : this.read(bytes),
+    );
   }
   onDrain(errno) {
     if (errno) return this.#reject();
@@ -210,20 +256,44 @@ class H2FrameParser {
   }
   onClose() {
     (this.#leave(), (this.#hasHandleClosed = true));
+    if (this.#hasRejectedSend && this.#isServer) $prelude.soon(() => this.#endSocket());
+  }
+  /** Ends a half-open socket, unless the program has more to read or to send. */
+  #endSocket() {
+    if (!this.#session || this.#handle) return;
+    const isInUse = stream =>
+      $isObject(stream) &&
+      !stream.destroyed &&
+      (!stream.writableEnded || !stream._readableState.ended || !stream.readableFlowing || stream.readableLength);
+    for (const { context, waitsForTrailers, queue } of this.#streams.values())
+      if (isInUse(context) || (waitsForTrailers && !queue && !context.sentTrailers && !context.destroyed)) return;
+    for (const weak of this.#unread) if (isInUse(weak.deref())) return;
+    this.#tell(this.#handlers.write, Buffer.alloc(0), true);
   }
   #reject() {
     if (this.#hasRejectedSend) return;
     this.#hasRejectedSend = true;
     const [handle, readsOn] = [this.#handle, !this.#isServer || !this.#reads];
-    $prelude.soon(() => {
+    const { Channel } = require("./channels");
+    // The event that is being read would go on to the end of the input. In Bun, only TLS gets that far.
+    // Jobs also run in the middle of a frame, so #readPlain chooses the moment itself.
+    (readsOn || this.#isInPlainRead || !(handle.channel instanceof Channel) ? $prelude.soon : afterJobs)(() => {
       // A peer that refuses the rest of a request may have said why. TLS has already waited for that.
       const channel = readsOn && handle === this.#handle && handle.channel;
-      if (channel instanceof require("./channels").Channel) channel.readWaiting();
+      if (channel instanceof Channel) channel.readWaiting();
       if (handle === this.#handle) handle.close();
     });
   }
+  /** For the handler of errors. #tellError sees to that case. */
   hasRejectedSend() {
-    return this.#hasRejectedSend;
+    return false;
+  }
+  isPeerGone() {
+    const channel = this.#handle?.channel;
+    // TLS tells of it only after the input.
+    return (
+      this.#hasRejectedSend || (!!channel && require("./channels").has(channel, "lateErrno") && channel.lateErrno < 0)
+    );
   }
 
   // Output
@@ -238,6 +308,7 @@ class H2FrameParser {
     return this.#unsent + this.#queuedSize;
   }
   #flushSoon() {
+    if (this.#isInPlainRead) return void (this.#owesFlush = true);
     if (this.#willFlush) return;
     this.#willFlush = true;
     if (flushing.push(this) > 1) return;
@@ -248,6 +319,15 @@ class H2FrameParser {
   static #endPass() {
     pass++;
     for (const parser of flushing.splice(0)) parser.#afterJobs();
+  }
+  /** The process may exit before the jobs have run. This calls no code of the program. */
+  static #sendAtExit() {
+    const { uncork } = $prelude.hooks;
+    $prelude.hooks.uncork = () => {
+      uncork?.();
+      for (const parser of [...flushing, ...reading]) if (parser.#isServer && parser.#isDirect) parser.#send();
+    };
+    ((sendsAtExit = true), $prelude.hooks.mayCork?.());
   }
   #afterJobs() {
     this.#willFlush = false;
@@ -275,17 +355,29 @@ class H2FrameParser {
   #prepare() {
     for (let other; (other = holder) && other !== this; other.#send()) holder = undefined;
   }
-  /** After a frame has been added. */
+  /** After a frame has been added. Only the frames of a long write have another limit. */
   #wrote(limit = MAX_FRAME) {
     this.#prepare();
     if (!this.#isDirect) holder = this;
-    this.#flushSoon();
-    if (this.#run(OUTPUT_SIZE) > limit) this.#send();
+    // As in flush_batch_vectored, those ask for no flush, and leave their failure to the next one.
+    const isBatch = limit !== MAX_FRAME && this.#isInPlainRead;
+    if (!isBatch) (this.#noteWrite(), this.#flushSoon());
+    if (this.#run(OUTPUT_SIZE) <= limit) return;
+    const wasRejected = this.#hasRejectedSend;
+    this.#send();
+    if (isBatch && this.#hasRejectedSend && !wasRejected) this.#learns = AT_NEXT_FLUSH;
+  }
+  #noteWrite() {
+    if (this.#learns === AFTER_NEXT_WRITE) this.#learns = AT_NEXT_FLUSH;
   }
   #writeFrame(type, id, payload) {
     (this.#prepare(), this.#run(FRAME, id, type, 0, payload), this.#wrote());
   }
+  #writeToStream(bytes) {
+    return this.#withoutJobs(() => this.#tell(this.#handlers.write, bytes, this.#hasHandleClosed)) ?? EBADF;
+  }
   #send() {
+    if (this.#learns === AT_NEXT_FLUSH) this.#learns = AT_ONCE;
     const channel = this.#handle?.channel;
     const size = this.#run(OUTPUT_SIZE);
     const fresh = $sys.h2Output(this.#id, channel?.isReady && !this.#refusedSize ? channel.fd : -1);
@@ -296,9 +388,7 @@ class H2FrameParser {
     if (channel?.wantsEnd) return;
     const bytes = parts.length > 1 ? Buffer.concat(parts) : parts[0];
     [this.#refused, this.#refusedSize, this.#isWriting] = [[], 0, bytes !== fresh];
-    const status = channel
-      ? +channel.write(bytes)
-      : (this.#tell(this.#handlers.write, bytes, this.#hasHandleClosed) ?? EBADF);
+    const status = channel ? +channel.write(bytes) : this.#writeToStream(bytes);
     this.#isWriting = false;
     if (status >= 0 && this.#handle) this.#handle.bytesWritten += bytes.length;
     // A second session on a socket does not hear when that drains.
@@ -311,6 +401,7 @@ class H2FrameParser {
     if (hasDrained && !this.#handle) this.#isFull = false;
     if (this.#isWriting) return 0;
     if (holder === this) holder = undefined;
+    this.#owesFlush &&= this.#hasCompressionError || this.#hasUntried;
     if (this.#refusedSize || this.#run(OUTPUT_SIZE)) this.#send();
     if (this.#isSendingQueues || !this.#queuedFrames) return 0;
     let count = 0;
@@ -427,13 +518,20 @@ class H2FrameParser {
     const flags = ends && !stream.waitsForTrailers ? END_STREAM : 0;
     const padding = bytes.length ? PADDED : 0;
     let [sent, waits] = [0, false];
+    if (flags | padding) this.#noteWrite();
     if (flags | padding && bytes.length <= MAX_DATA && !this.#isBehind && !stream.queue) this.#prepare();
     do {
       if (!this.#run(TAKES_DATA, id)) return (this.#confirm(callback), false);
       if (waits || this.#isBehind || stream.queue) return (this.#enqueue(stream, bytes, sent, callback, ends), 0);
       const count = flags | padding && this.#run(DATA, id, sent, flags | padding, bytes);
       [sent, waits] = [sent + count, !count];
-      this.#wrote(bytes.length <= MAX_DATA ? MAX_FRAME : count && sent < bytes.length ? MAX_BATCH : 0);
+      const endsBatch = count ? sent === bytes.length : sent > 0 || !this.#isInPlainRead;
+      this.#wrote(bytes.length <= MAX_DATA ? MAX_FRAME : endsBatch ? 0 : MAX_BATCH);
+      if (this.#learns !== AT_ONCE && bytes.length > MAX_PIECE) {
+        this.#hasCutWrite = true;
+        // Bun sends all of it in one call, which succeeds if the first batch does.
+        if (this.#refusedSize < sent) this.#learns = AFTER_NEXT_WRITE;
+      }
       // A stream of the program may have opened the window meanwhile.
       if (waits && !this.#isDirect && sent < bytes.length) {
         const more = this.#run(TAKES_DATA, id) && !stream.queue && this.#run(DATA, id, sent, flags | padding, bytes);
@@ -631,10 +729,54 @@ class H2FrameParser {
     }
     this.#holdsInput = this.#hasHeldInput = true;
   }
+  /**
+   * For an event of a server's socket without TLS. A rejected send closes that in the middle of the input, and the session follows.
+   * So it flushes and closes when Bun does, or the program would get other requests from a client that has gone.
+   */
+  #readPlain(bytes) {
+    this.#run(FEED, 0, 0, 0, bytesOf(bytes));
+    [this.#isInPlainRead, this.#owesFlush, this.#hasLostOnlyAnswers, this.#answerFlushes] = [true, false, false, 0];
+    reading.push(this);
+    try {
+      this.#takeFrames();
+    } finally {
+      reading.pop();
+      [this.#isInPlainRead, this.#learns] = [false, AT_ONCE];
+      if (this.#owesFlush && !this.#hasRejectedSend) this.#flushSoon();
+    }
+    const handle = this.#hasRejectedSend && this.#handle;
+    // A flush behind the close ends a half-open socket, and this one may be the last.
+    // If nothing of the program's has failed or waits, and no read would fail, #endSocket lets it read its requests first.
+    if (handle && (!this.#hasLostOnlyAnswers || this.#queuedFrames || hasError(handle)))
+      this.#call(() => handle.close());
+    this.#flushAll();
+  }
+  /** As on_auto_flush, behind all the jobs: either one flush, or the close for a rejected send once the frame is over. */
+  #afterCallback() {
+    const onlyAnswers = !this.#owesFlush && !this.#hasRejectedSend;
+    this.#hasLostOnlyAnswers = false;
+    const closes = this.#hasRejectedSend && this.#learns === AT_ONCE;
+    if (this.#isSendingQueues || !(closes ? this.#isFrameOver : this.#owesFlush || this.#run(OUTPUT_SIZE))) return;
+    // Two sends find a client that had gone before the read. The other answers to a flood can share one.
+    if (onlyAnswers && ++this.#answerFlushes > 2) return;
+    const outer = $sys.context();
+    $sys.setContext(undefined);
+    closes ? this.#handle?.close() : this.#afterJobs();
+    this.#hasLostOnlyAnswers = onlyAnswers && this.#hasRejectedSend;
+    ($sys.setContext(outer), $prelude.runJobs());
+  }
+  /** Whether the frame has no more callbacks. */
+  get #isFrameOver() {
+    const [list, at] = [this.#events, this.#nextEvent];
+    return at >= list.length || (list[at] === ON_REJECTED && this.#rejections + 1 < this.#maxRejections);
+  }
   readHeldInput() {
     if (this.#holdsInput) ((this.#holdsInput = false), this.#receive());
   }
   #receive() {
+    (this.#takeFrames(), this.#flushAll());
+  }
+  #takeFrames() {
     (this.#prepare(), this.#run(BEGIN_READ, 0, +!!this.#unsent), this.#reads++);
     try {
       for (let goesOn = true; this.#takeEvents(), goesOn && this.#session; goesOn = this.#events.pop())
@@ -644,7 +786,6 @@ class H2FrameParser {
       if (!--this.#reads) while (this.#finished.length) this.#forgetIfDone(this.#finished.pop());
     }
     this.#events.length = 0;
-    this.#flushAll();
   }
   #takeEvents() {
     for (let list, at; (at = this.#nextEvent) < (list = this.#events).length;) {
@@ -661,7 +802,9 @@ class H2FrameParser {
     const handlers = this.#handlers;
     switch (event) {
       case ON_ERROR:
-        return (a && this.#tell(handlers.error, a, b, x), this.#tell(handlers.end, b, x));
+        // Bun has sent what precedes the GOAWAY by now, which may find the client gone.
+        if (this.#isServer && this.#isDirect && this.#run(OUTPUT_SIZE) > EMPTY_GO_AWAY + (x?.length ?? 0)) this.#send();
+        return (a && this.#tellError(a, b, x), this.#tell(handlers.end, b, x));
       case ON_INVALID_FRAMES:
         return this.#fail("ERR_HTTP2_TOO_MANY_INVALID_FRAMES");
       case ON_LOCAL_SETTINGS:
@@ -677,7 +820,8 @@ class H2FrameParser {
       case ON_GO_AWAY:
         return this.#tell(handlers.goaway, a, b, x);
       case ON_WINDOW:
-        return ((this.#hasNewWindows = true), this.flush());
+        this.#hasNewWindows = true;
+        return this.#hasCutWrite ? this.#withoutJobs(() => this.flush()) : this.flush();
       case ON_ALTSVC:
         return this.#tell(handlers.altsvc, x.slice(0, b), x.slice(b), a);
       case ON_ORIGIN:
@@ -688,6 +832,8 @@ class H2FrameParser {
     }
   }
   #onStreamEvent(event, id, detail, x) {
+    // Those answers go before a stream's handlers, or they could fail where Bun has nothing to send.
+    if (this.#answerFlushes > 2 && this.#isInPlainRead) ((this.#answerFlushes = 2), this.#handle && this.#send());
     const [handlers, stream] = [this.#handlers, this.#streams.get(id)];
     switch (event) {
       case ON_OPEN:

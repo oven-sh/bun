@@ -131,6 +131,11 @@ describe.skipIf(!hasTier)("stdin", () => {
       });
     }
   }
+  // Bun polls between a task and a timeout. If the thread is slow, the timeout comes before the task.
+  test.concurrent("input comes before an overdue timeout if a task has begun to listen", async () => {
+    const order = /^(task\ndata .*\ntimeout|timeout\ntask\ndata .*)\nend\n$/;
+    for (const kind of STREAMS) await expectOutput(kind, "feed lateTask listen task wait end", order);
+  });
   test.concurrent("one of two streams gets each chunk", async () => {
     for (const readers of ["listen other", "listen cross other", "cross other listen"])
       await expectOutput(

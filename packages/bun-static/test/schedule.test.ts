@@ -28,6 +28,9 @@ describe.skipIf(!hasTier)("a server", () => {
     ["reads from one client before it accepts the next", "crowd"],
     ["reads as much before a timeout", "timeout"],
     ["does not read as much again before a timeout", "backlog"],
+    ["runs the immediates between two events of a client", "immediates"],
+    ["reads as much from other sockets beside such a client", "neighbor"],
+    ["does not read as much again before an immediate if a timeout is due", "overdue"],
     ["reads datagrams before a timeout of the engine", "datagrams"],
     ["streams one file before the next", "files"],
   ])(

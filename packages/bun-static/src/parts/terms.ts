@@ -51,7 +51,9 @@ const KEEPS_WIDTH = /^(Add|Sub|Mul|Neg|Clz|Bit(And|Or|Xor)|Shl|[SZ]Shr)$/;
 /** How many tests of phis a path remembers, and how many steps a proof may take for each block. */
 const [MAX_PENDING, STEPS] = [3, 40];
 
-const MAY_WRITE = new RegExp(`^(Store|Invoke(?! i ${[...FUNCTIONS.keys()].indexOf("part_count_block") + 1} ))`);
+/** These only count or test what the program does. */
+const OBSERVERS = ["part_count_block", "part_expect"].map(name => [...FUNCTIONS.keys()].indexOf(name) + 1);
+const MAY_WRITE = new RegExp(`^(Store|Invoke(?! i (${OBSERVERS.join("|")}) ))`);
 
 export class Terms {
   /** By line. */

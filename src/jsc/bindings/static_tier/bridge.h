@@ -174,6 +174,10 @@ struct Bridge {
   // See host_access. 0 until it is known.
   WTF::Vector<u8> accesses { 0 };
   u64 held_bytes { 0 }, lasting_bytes { 0 }, sent_bytes { 0 }, engine_bytes { 0 }, sent_objects { 0 }, swept_at { 0 }, dropped_bytes { 0 };
+  // See new_bytes_behind.
+  i64 claimed_bytes { 0 };
+  // The new bytes that "share_bytes" has kept out of the engine's count since its last collection.
+  u64 uncounted_bytes { 0 };
   MonotonicTime next_full_collection;
   // The least that the heap of the engine has been since growth last led to a collection of both.
   u64 relieved_bytes { 0 };
@@ -390,9 +394,15 @@ static void anchor_wrapper(JSObject* o) {
   JSValue id = static_id(o);
   if (id.isNumber() && peek_at_wrapper(id.asNumber()) == o) BRIDGE.anchored.set(table_key(id.asNumber()), JSC::Strong<JSObject>(o->vm(), o));
 }
+u64 allocated_earlier(JSC::Heap&);
+template<auto member> struct AllocatedEarlier { friend u64 allocated_earlier(JSC::Heap& heap) { return heap.*member; } };
+template struct AllocatedEarlier<&JSC::Heap::m_bytesAllocatedInPastCycles>;
+// What its last collection has left, and what it has allocated since.
+INLINE u64 most_in_engine(JSC::Heap& heap) { return heap.sizeAfterLastCollection() + heap.totalBytesAllocated() - allocated_earlier(heap); }
 static u64 engine_size(void) {
   auto& heap = BRIDGE.realm->vm().heap;
-  return heap.objectSpace().capacity() + heap.extraMemorySize();
+  // Until it collects, its extra memory has all of a memory of WebAssembly for each buffer that this has had.
+  return heap.objectSpace().capacity() + std::min<u64>(heap.extraMemorySize(), most_in_engine(heap) + BRIDGE.uncounted_bytes);
 }
 // A wrapper that stays as long as its object can hold a whole context, and its weight does not show that.
 static B has_engine_grown(void) {
@@ -533,6 +543,7 @@ RARE i64 review_wasm(Marker&);
 static u64 pages_of_windows(void);
 RARE void follow_wasm_tables(void);
 RARE Ref<JSC::ArrayBuffer> share_wasm_bytes(P bytes, Ref<JSC::ArrayBuffer>&&);
+RARE u64 count_wasm_bytes(P bytes);
 static JSValue real_wasm_memory(JSC::JSGlobalObject*, u64 address);
 }
 }
@@ -579,6 +590,16 @@ static u64 bytes_behind(JSObject* o) {
   if (o->type() <= JSC::LastJSCObjectType) return 0;
   return std::max(o->estimatedSizeInBytes(BRIDGE.realm->vm()), Bun__StaticWeb__contentSize(JSValue::encode(o)));
 }
+// Any number of views and buffers may have the same bytes, and each may cross again and again. That must not pass for new memory each time.
+// So all that they claim is at most a few times what the engine has allocated. Most programs stay below that, and their handles count in full.
+static u64 new_bytes_behind(JSObject* o) {
+  constexpr i64 TIMES = 4;
+  u64 bytes = bytes_behind(o);
+  if (LIKELY(bytes <= PAGE) || o->type() > JSC::LastJSCObjectType) return bytes;
+  auto& heap = BRIDGE.realm->vm().heap;
+  i64 all = TIMES * heap.totalBytesAllocated(), left = std::clamp<i64>(all - BRIDGE.claimed_bytes, 0, TIMES * most_in_engine(heap)), claim = i64_min(bytes - PAGE, left);
+  return BRIDGE.claimed_bytes = all - left + claim, PAGE + claim;
+}
 // In place of an access, for a small view among very many handles. It is hardly ever part of a cycle, so it is no reason to look for those.
 constexpr u8 CRUMB = 255;
 INLINE B is_crumb(u64 id) { return BRIDGE.accesses[id] == CRUMB; }
@@ -593,7 +614,7 @@ static i32 host_id(JSObject* o) {
   if (BRIDGE.free_ids.isEmpty()) BRIDGE.free_ids.append(BRIDGE.hosts.size()), BRIDGE.hosts.add_slot(), BRIDGE.sizes.append(0), BRIDGE.accesses.append(0);
   i32 id = BRIDGE.free_ids.takeLast();
   BRIDGE.hosts.set(id, o), BRIDGE.accesses[id] = 0;
-  u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : bytes_behind(o), UINT32_MAX);
+  u32 size = BRIDGE.sizes[id] = std::min<u64>(o == BRIDGE.deserialized.object ? std::exchange(BRIDGE.deserialized, {}).bytes : new_bytes_behind(o), UINT32_MAX);
   if (UNLIKELY(BRIDGE.hosts.size() - BRIDGE.free_ids.size() > (STRESSING ? 64 : 1 << 16)) && o->type() == JSC::Uint8ArrayType && size <= Hosts::MAX_PARKED) note_crumb(id);
   BRIDGE.sent_bytes += size, BRIDGE.held_bytes += size, BRIDGE.weight += host_weight(id);
   return id;
@@ -661,12 +682,14 @@ RARE void release_waitable(void) {
 }
 // See pressure.h.
 static B is_near_limit(void);
-static JSObject* share_bytes(P bytes, B is_shared) {
+// So many of them have been counted with an earlier buffer.
+static JSObject* share_bytes(P bytes, B is_shared, u64 counted = 0) {
   auto buffer = is_shared ? share_among_threads(bytes) : buffer_around(bytes);
   if (HAS_WASM && !owns_bytes(bytes)) buffer = share_wasm_bytes(bytes, WTF::move(buffer));
   auto* structure = BRIDGE.realm->arrayBufferStructure(buffer->sharingMode());
   // Near the limit, each collection that the engine starts is a full one, and its heap is so small that a few buffers start one. Their weight counts anyway.
-  u64 uncounted = is_near_limit() ? buffer->byteLength() : 0;
+  u64 uncounted = is_near_limit() ? buffer->byteLength() : counted;
+  BRIDGE.uncounted_bytes += uncounted - counted;
   return JSC::JSArrayBuffer::create(BRIDGE.realm->vm(), structure, WTF::move(buffer), uncounted);
 }
 
@@ -920,6 +943,15 @@ static void keep_recent_bytes(JSObject* o) {
   auto storage = buffer ? Bridge::Storage { buffer, {} } : Bridge::Storage { nullptr, { o->vm(), o } };
   if (BRIDGE.recent_bytes.set((void*)bytes.data(), WTF::move(storage)).isNewEntry) BRIDGE.recent_size += 128 + bytes.size();
 }
+// A borrower also keeps the program's view, which would show if that demands a collection. Only then is it worth a buffer.
+OUTLINE void drop_recent_views(void) {
+  JSC::DeferGCForAWhile deferred(BRIDGE.realm->vm());
+  for (auto* all : { &BRIDGE.recent_bytes, &BRIDGE.earlier_bytes })
+    for (auto& storage : all->values()) {
+      auto* view = static_cast<JSC::JSArrayBufferView*>(storage.view.get());
+      if (view && (view->borrowsVector() || view->hasArrayBuffer()) && (storage.buffer = view->possiblySharedBuffer())) storage.view.clear();
+    }
+}
 OUTLINE void drop_recent_bytes(void) { BRIDGE.recent_bytes.clear(), BRIDGE.earlier_bytes.clear(), BRIDGE.recent_size = 0; }
 // Where to keep the buffer for the innermost function of the program above that frame, if there is one.
 template<typename Buffer> INLINE Buffer* place_of_addressed(WTF::Vector<Addressed<Buffer>>& by_functions, WTF::Vector<Addressed<Buffer>>& by_modules, void* from) {
@@ -1067,7 +1099,8 @@ struct Message {
     u64 weight = WRAPPER_BYTES;
     if (word == Word::Buffer || word == Word::Shared) {
       P bytes = pointer();
-      if (!o) o = watched_buffer(share_bytes(bytes, word == Word::Shared), id), weight += LEN(bytes);
+      u64 counted = HAS_WASM && !o && !owns_bytes(bytes) ? count_wasm_bytes(bytes) : 0;
+      if (!o) o = watched_buffer(share_bytes(bytes, word == Word::Shared, counted), id), weight += LEN(bytes) - counted;
       note_buffer_loan(id);
     } else if (word > Word::Buffer) {
       if (!realm->vm().isSafeToRecurseSoft()) return JSC::throwStackOverflowError(realm, scope), JSValue();
@@ -2099,7 +2132,7 @@ BINDING(pinBuffer) {
   auto* buffer = downcast<JSC::JSArrayBuffer>(ARGUMENT(0))->impl();
   return ARGUMENT(1).isTrue() ? buffer->pin() : buffer->unpin(), JSC::jsUndefined();
 }
-BINDING(collect) { return collect_both(ON_REQUEST), BRIDGE.releases_left = INT64_MAX, JSC::jsUndefined(); }
+BINDING(collect) { return drop_recent_views(), collect_both(ON_REQUEST), BRIDGE.releases_left = INT64_MAX, JSC::jsUndefined(); }
 }
 template<auto f> static JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES bound(JSC::JSGlobalObject* realm, JSC::CallFrame* frame) { return JSValue::encode(f(realm, frame)); }
 static JSObject* new_binding(JSC::JSGlobalObject* realm) {

@@ -50,6 +50,14 @@ if (isWild) {
     await file.slice(1).text(),
     await new Response(file).text(),
   ]);
+  for (const after of ["0123456789", "01", undefined]) {
+    const path = directory + "/changed";
+    writeFileSync(path, "01234");
+    const changed = Bun.file(path);
+    const { size } = changed;
+    after ? writeFileSync(path, after) : unlinkSync(path);
+    await show("changed", async () => [size, changed.slice(1).size, await changed.slice(1).text()]);
+  }
   await show("sizes", () => [Bun.file(directory + "/absent").size, new Blob(["ab"]).size]);
   await show("printed", () => [Bun.inspect(file).replace(directory, ""), String(file), Object.keys(file), file]);
   await show("copy", async () => [await Bun.write(directory + "/b", file), await Bun.write(file, "x"), file.size]);

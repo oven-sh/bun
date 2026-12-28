@@ -26,6 +26,8 @@ RARE void renew_credit(size_t coming) {
   if (!pthread_equal(pthread_self(), Natives::Memory::threadOfProgram)) return Natives::Memory::renewCreditOfThread(coming);
   if (is_in_malloc || is_collecting || has_finished) return;
   SetForScope is_inside(is_in_malloc, true);
+  // The collection may have to wait, as with "may_relieve_later".
+  if (is_feigned(64 + collections / 8, true)) return provoke_pressure(), waiting_frame && !HAS_WASM && collections % 4 ? collect_for_foreign_code() : (void)0;
   if (STRESSING && !getenv("BUN_STATIC_MEMORY_MB")) {
     if (stress.seed && waiting_frame && !HAS_WASM && (stress.credit += 100 * stress.effort) > 0 && !stress.below(8 + collections / 64)) collect_for_foreign_code();
     return;

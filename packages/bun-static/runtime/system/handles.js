@@ -23,7 +23,8 @@ class Handle {
   isOpen = false;
   isWriting = false;
   isWriteOnly = false;
-  /** The handle of TLS that has taken over the channel. */
+  hasLeftHttp = false;
+  /** The handle of TLS that has taken over the channel. A RawHandle of adoption.js has itself. */
   above = undefined;
   /** The session of HTTP/2 that takes the input in the place of the handlers. */
   reader = undefined;
@@ -55,6 +56,8 @@ class Handle {
   onClose(errno) {
     const { isOpen, channel } = this;
     [this.channel, this.isOpen] = [undefined, false];
+    // A session of node:http2 reports a read that fails, but not the reset that a write has found.
+    if (this.reader?.isPeerGone()) errno = 0;
     this.reader?.onClose();
     if (!isOpen) return (errno || channel) && this.handlers.connectError(this, { errno: errno || ECANCELED });
     this.#cancelWrite();
@@ -221,21 +224,12 @@ function takeOver(raw, options) {
   raw.above.channel.acceptor = $optionsIn(raw).listener;
   return [raw, raw.above];
 }
-/** The like for a plain socket. See CARRY_TLS in network.build.ts. */
-function handOver(raw, socket, handlers) {
-  if (raw?.channel?.isHttp) raw.channel.leaveHttp();
-  if (!raw?.channel || raw.above) return;
-  const { channel } = raw;
-  const handle = (raw.above = channel.owner = new Handle());
-  [handle.channel, handle.data, handle.handlers, handle.isOpen] = [channel, socket, { ...handlers, data, close }, true];
-  function data(_, bytes) {
-    ((raw.bytesRead += bytes.length), handlers.data(handle, bytes));
-  }
-  function close(_, error) {
-    (handlers.close(handle, error), raw.onClose(0));
-  }
-  (channel.hold(true), channel.pause(false));
-  return [raw, handle];
+/** Whether the engine's TLS cannot do the like, and takes the socket as a stream. See adoption.js. */
+function isBusy(handle) {
+  if (!(handle instanceof Handle) || handle.isWriteOnly || handle.reader) return true;
+  if (!handle.channel || handle.above) return false;
+  if (handle.channel.isHttp && !handle.channel.isLeaving && !handle.writeQueueSize) handle.channel.leaveHttp();
+  return !(handle.channel instanceof channels().Channel) || handle.writeQueueSize > 0;
 }
 function openSoon(handle) {
   const { channel } = handle;
@@ -259,7 +253,10 @@ $provide("socket_body.bind.ts:upgradeTLSDeferred", (raw, options) => {
 });
 // That makes node:net treat a socket of the engine as any other stream.
 $provide("socket_body.bind.ts:isNamedPipeSocket", handle => !(handle instanceof Handle));
-$provide("socket_body.bind.ts:getBytesRead", handle => handle.bytesRead ?? 0);
+$provide(
+  "socket_body.bind.ts:getBytesRead",
+  handle => (handle.bytesRead ?? 0) + (handle.above === handle ? handle.bytesReadByEngine : 0),
+);
 $provide("socket_body.bind.ts:hasPendingRead", handle => $sys.socketHasInput(handle?.fd ?? -1));
 $provide("socket_body.bind.ts:checkServerIdentityInHandshake", (handle, checks) => (handle.checksName = checks));
 const nothing = () => {};
@@ -268,6 +265,7 @@ $provide("socket_body.bind.ts:releaseHeldFlight", handle => {
   if (top && channels().has(top, "onDestroy")) top.onDestroy();
 });
 $provide("socket_body.bind.ts:firstFlightBeforeFin", nothing);
+$provide("socket_body.bind.ts:hangupClosesUnsent", nothing);
 $provide("node_http_binding.bind.ts:httpConnectionOf", handle =>
   handle?.channel?.isHttp ? handle.channel : undefined,
 );
@@ -366,7 +364,7 @@ function sendSocket(socket, keepsOpen) {
   return { native, type: "net.Socket", fd: native.fd, closes: !keepsOpen };
 }
 
-/** The engine's TLS reads one of these sockets as a stream. Those who have read it so far must not hear what follows. */
+/** The engine's TLS may read one of these sockets as a stream. Those who have read it so far must not hear what follows. */
 function endPlainText(socket, wrap) {
   const names = socket?._handle instanceof Handle ? ["data", "readable"] : [];
   const earlier = names.map(name => socket.rawListeners(name));
@@ -375,4 +373,4 @@ function endPlainText(socket, wrap) {
   return made;
 }
 
-module.exports = { Handle, bytesOf, endPlainText, handOver, listen, sendServer, sendSocket };
+module.exports = { Handle, bytesOf, endPlainText, isBusy, listen, sendServer, sendSocket };

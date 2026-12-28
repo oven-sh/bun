@@ -138,6 +138,7 @@ class FileReader {
   #isArmed = false;
   /** The count of polls at that time. */
   #armedAt = 0;
+  #isArmedByTask = false;
   #lateRound = 0;
   /** The time of Bun's first poll, or zero if that is over. */
   #firstPoll;
@@ -337,7 +338,7 @@ class FileReader {
     if (this.#isPaused || this.#type === FILE) return;
     const errno = this.#watch.want(READABLE);
     if (errno) return this.#fail(errno, "epoll_ctl");
-    [this.#isArmed, this.#armedAt] = [true, polling.count];
+    [this.#isArmed, this.#armedAt, this.#isArmedByTask] = [true, polling.count, $prelude.isInTask()];
     if (!this.#isRival && this.#feed.target === 0) ((this.#isRival = true), rivals.push(this));
     ($prelude.awaitNextPoll(), this.#linger());
   }
@@ -455,7 +456,11 @@ class FileReader {
     // A read that has been waiting all along gets it at once, unless an immediate is next.
     const { round, count, hasImmediates } = polling;
     const isOverdue = this.#armedAt !== count && this.#isHeld && this.#isAsked() && !hasImmediates;
-    if (round && !isOverdue && (this.#lateRound ||= round) === round) return $prelude.awaitNextPoll();
+    if (round && !isOverdue && (this.#lateRound ||= round) === round) {
+      // Bun polls between a task and the timeouts, but not between an event and those.
+      if (this.#isArmedByTask) this.#watch.putOff();
+      return $prelude.awaitNextPoll();
+    }
     [this.#isArmed, this.#lateRound] = [false, 0];
     if (this.#isTerminal) $prelude.hurry();
     this.#readChunks(events, true);

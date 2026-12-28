@@ -31,6 +31,8 @@ public:
   B is_provoked = false;
   // So many of the next allocations collect too, and an object gets old while it is filled.
   u32 streak = 0;
+  // See "is_feigned".
+  u32 feigned = 0;
 
   // The books. A cell is "used" once it is handed out, and "kept" once it has survived. One that is "skipped" is free, though the collector cannot tell.
 
@@ -770,7 +772,7 @@ static void start_inspector(u32 seed) {
   if (!seed || STRESSING) return;
   if (seed == ~0u) seed = 1 + sys_random() * 1e9;
   inspector = new (map_room(sizeof(Inspector))) Inspector(seed, 1000 * (given && strchr(given, 'x') ? atof(strchr(given, 'x') + 1) : 1));
-  program.inspects = INSPECTS_RUNS | INSPECTS_PAUSES | INSPECTS_THE_REST;
+  program.inspects = INSPECTS_RUNS | INSPECTS_PAUSES | INSPECTS_THE_REST, start_feigning();
   // Whoever has started this process may not tell that it has crashed.
   static struct sigaction outer, own;
   own.sa_flags = SA_SIGINFO | SA_ONSTACK, own.sa_sigaction = [](int, siginfo_t* info, void*) {
@@ -832,6 +834,11 @@ OUTLINE void inspect_pause(u32 reason) {
   if (reason || is_move_overdue || is_shelving_due || until_collection < allowance / 8)
     wipe_stack<512>(), program.inspects ^= INSPECTS_PAUSES, collect_between_jobs(reason), program.inspects ^= INSPECTS_PAUSES;
   is_move_overdue = HAS_PARTS;
+}
+// Collections leave no credit, so this has its own.
+static B inspector_feigns(u32 times, B needs_credit) {
+  Inspector& in = *inspector;
+  return in.phase == Inspector::RUNNING && in.chance(times) && (!needs_credit || (in.feigned < 64 + collections / 16 && ++in.feigned));
 }
 static B inspector_wants(Whim whim) {
   switch (Inspector& in = *inspector; whim) {

@@ -421,8 +421,8 @@ function bridge(roots, units, open) {
     if (kind === "coder") return a ? new TextDecoder(a, { fatal: b, ignoreBOM: c }) : new TextEncoder();
     if (kind === "file") {
       const file = a === 0 ? Bun.stdin : Bun.file(a);
-      // Only then does a slice count from the end.
-      if (b) Reflect.get(file, "size");
+      // Slices and streams end at the size that the program was told. A write to an earlier copy may have ended that.
+      if (b) c ? Reflect.get(file, "size") : binding.seenOfFile(file, 8 /* Seen.KEEP_SIZE */, b);
       return file;
     }
     if (kind === "bound") return newWrapper(binding.blankBeside(a, b), id);

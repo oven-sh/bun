@@ -4808,6 +4808,13 @@ export class PartEmitter {
     const result: Value = flow
       ? this.#inline(flow, [f, self, ...args], this.#count, this.#taker, target)
       : { type: ANY, rep: "V", line: run() };
+    // It may have loaded "this" from a cell, to which only "super()" stores.
+    if (classNode && flow && result.line && result.type & OBJECT)
+      this.claims?.known.push({
+        line: result.line,
+        known: { ...UNKNOWN, may: MAY.object | MAY.function },
+        from: this.lines.length,
+      });
     if (classNode) return this.#as(result, "V");
     if (!(result.type & OBJECT)) return self.line!;
     const other = () =>

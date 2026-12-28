@@ -581,6 +581,7 @@ BEGIN_UNSANITIZED
 END_UNSANITIZED
 #include "borrowers.h"
 #include "joint.h"
+#include "pending.h"
 #include "webassembly.h"
 #include "parcels.h"
 #include "outings.h"

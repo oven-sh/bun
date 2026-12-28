@@ -2688,7 +2688,7 @@ function writeJSON(at, x, gap, indent, depth, replacer, names, ancestor) {
   }
   const first = (at = $c_text_unit(at, 123));
   for (const key of names ?? namesOf(x, false)) {
-    const given = names ? x[key] : ownValue(x, key);
+    const given = names || (!__open && replacer && !isStillOwn(x, key)) ? x[key] : ownValue(x, key);
     if (!replacer && typeof given === "number") at = $c_text_number($c_text_key(at, first, inner, key), given);
     else if (!replacer && typeof given === "string") at = $c_text_quote($c_text_key(at, first, inner, key), given);
     else {

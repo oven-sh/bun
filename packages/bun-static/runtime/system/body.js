@@ -207,6 +207,11 @@ class Body {
   asStream() {
     return this.#kind === NULL ? null : (this.#stream ??= require("./readable").streamOf(this.source()));
   }
+  /** As that, when the program asks for it. */
+  shownStream() {
+    if (!this.#stream) this.#source?.feed?.noteStream?.();
+    return this.asStream();
+  }
   textStream() {
     const { lazySource, streamOf } = require("./readable");
     const { kind } = this;
@@ -292,7 +297,7 @@ class Body {
     this.#source?.feed?.showFailure?.();
   }
   clone() {
-    this.showFailure();
+    (this.#source?.feed?.stopDelayingEnd?.(), this.showFailure());
     const feed = this.#source?.feed;
     if (this.kind === STREAM && feed?.readsRepeatably?.() !== false) this.lift();
     const kind = this.#kind;

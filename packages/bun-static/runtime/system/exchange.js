@@ -169,7 +169,8 @@ class Link {
       this.#deferred.push([name, value]);
       $prelude.soon(() => this.#hear(...this.#deferred.shift()));
     };
-    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close") };
+    const delaysEnd = size => !this.#deferred.length && (this.user ?? this.dozer?.exchange)?.delaysEnd?.(size);
+    const handlers = { open: pass("open"), data: pass("data"), drain: pass("drain"), close: pass("close"), delaysEnd };
     if (links.size >= CROWD && --untilCount <= 0) countNeglected();
     this.socket = connect(options, handlers, true);
     links.add(this);
@@ -534,6 +535,20 @@ class Download {
     const { failure, plan } = this.#exchange;
     if (failure || plan.signal?.aborted) this.cancel(failure ? failure.error : plan.signal.reason);
   }
+  /** Bun moves what it has decoded to the stream, and reads on. */
+  noteStream() {
+    const exchange = this.#exchange;
+    exchange.receivedBeforeStream = exchange.received;
+    if (exchange.hasDelayedEnd && (exchange.lookAhead(), exchange.link?.missed)) exchange.wake();
+  }
+  /** After a clone, or a reader that has left without a read, Bun may read on. */
+  stopDelayingEnd() {
+    const [exchange, context] = [this.#exchange, $sys.context()];
+    exchange.mayDelayEnd = false;
+    if (!exchange.hasDelayedEnd || !exchange.link) return;
+    if (exchange.link.missed) exchange.wake();
+    (exchange.link?.socket.onEnd(), $sys.setContext(context));
+  }
   get sizeHint() {
     const { received, left, isChunked } = this.#exchange;
     return received + (isChunked || left === Infinity ? 0 : left);
@@ -557,6 +572,8 @@ class Exchange {
   unreadSize = 0;
   maxUnread = MAX_UNREAD;
   received = 0;
+  receivedBeforeStream = -1;
+  mayDelayEnd = true;
   source;
   decoder;
   /** What was decoded before a reader asked for it. */
@@ -584,6 +601,7 @@ class Exchange {
   isReused;
   isPaused;
   isCutShort;
+  hasDelayedEnd;
   hasBody;
   hasTurn;
   isQueued;
@@ -1027,7 +1045,10 @@ class Exchange {
     );
     this.source.feed = this.source.origin = feed;
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
-    this.source.onRelease = () => (this.hold(false), offerTurn(this.link));
+    this.source.onRelease = () => {
+      if (!this.source.isDisturbed) feed.stopDelayingEnd();
+      (this.hold(false), offerTurn(this.link));
+    };
     this.source.onWaitForEnd = () => {
       if (this.failure) this.endSoon();
       if (this.link?.dozer) this.wake();
@@ -1179,12 +1200,34 @@ class Exchange {
       while (this.link && (link.missed?.length || link.socket.readAfterReset())) if (link.missed) this.wake();
     $sys.setContext(context);
     if (!this.coding || this.failure || (this.stage === DONE && this.source.feed && this.decodeAhead())) return;
-    if (this.firstPiece?.length >= MAX_CHUNK || !(this.unreadSize || this.decoder?.hasMore)) return;
+    this.decodeUpTo(MAX_CHUNK);
+  }
+  /** Returns whether there is that much to read. */
+  decodeUpTo(size) {
+    if (!this.coding) return this.unreadSize >= size;
     try {
-      const piece = this.takePiece();
-      if (piece.length) this.firstPiece = this.firstPiece ? joinOwned([this.firstPiece, piece]) : piece;
+      while (!(this.firstPiece?.length >= size)) {
+        if (!this.unreadSize && !this.decoder?.hasMore) return false;
+        const piece = this.takePiece();
+        if (piece.length) this.firstPiece = this.firstPiece ? joinOwned([this.firstPiece, piece]) : piece;
+      }
+      return true;
     } catch {
       this.fail(this.decodingError());
+    }
+  }
+  /** As that, without so many of the last bytes. If it can, it keeps nothing of the result. */
+  wouldDecodeTo(size, without) {
+    const count = this.unreadSize - without;
+    if (!this.coding) return count >= size;
+    if (this.decoder) return without ? this.firstPiece?.length >= size : this.decodeUpTo(size);
+    const decoder = new (require("./compression").Decompressor)(this.coding);
+    try {
+      return count > 0 && decoder.push(Buffer.concat(this.unread, count), size).length >= size;
+    } catch {
+      return false;
+    } finally {
+      decoder.close();
     }
   }
   takePiece() {
@@ -1245,6 +1288,18 @@ class Exchange {
 
   // Ending
 
+  /** Bun pauses by the decoded size, so a reader gets that much before it hears of a cut. */
+  delaysEnd(sizeWithEnd) {
+    const { source, stage } = this;
+    if (!source || source.lock || !this.isSent || this.isPaused || !this.mayDelayEnd) return false;
+    if (stage === TRAILER || (stage === DATA && this.left === Infinity)) return false;
+    // See "noteStream". With its larger reads, Bun may have had all of a plain body by then.
+    const isInStream = this.receivedBeforeStream >= (this.coding ? 1 : 0);
+    const size = (isInStream ? 2 : 1) * MAX_UNREAD;
+    // A pause for what has come with the end would be too late.
+    if (!this.wouldDecodeTo(size, sizeWithEnd)) return !!this.failure;
+    return (this.pause(), (this.hasDelayedEnd = true));
+  }
   close(cause) {
     const { stage, plan } = this;
     if (stage === HEAD && this.isReused && !this.streams && isIdempotent(plan.method))

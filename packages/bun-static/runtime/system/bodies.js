@@ -143,7 +143,7 @@ function addBodyMembers(C, stateOf) {
     },
     get body() {
       const state = ownState(this);
-      return state ? state.body.asStream() : readInEngine(name, "body", this);
+      return state ? state.body.shownStream() : readInEngine(name, "body", this);
     },
     get bodyUsed() {
       return ownState(this)?.body.isDisturbed ?? readInEngine(name, "bodyUsed", this);

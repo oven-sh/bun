@@ -4,6 +4,7 @@
 // - open() once it is connected and the server is verified, and again after startTLS.
 // - data(bytes), and drain() after a write that returned false.
 // - close(error) unless the caller has closed it. There is no error at the end of the input. One has a "code", and a "stage": lookup, connect, tls or transfer.
+// - delaysEnd(size), if it has that, before the end of the input. See channels.js.
 //
 // "tls" has Bun's options, or for most of them a "context" from contextFor. Only "rejectUnauthorized: false" turns verification off.
 // Verified connections with the same context and "sessionKey" resume each other's sessions, as in session_cache.rs.
@@ -249,6 +250,9 @@ class Connection {
   }
   onLoss(size) {
     this.#lost += size;
+  }
+  delaysEnd(size) {
+    return !!this.handlers.delaysEnd?.(size);
   }
   onEnd() {
     this.onClose(0);

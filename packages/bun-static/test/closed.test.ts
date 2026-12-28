@@ -13,7 +13,7 @@ async function run(...cmd: string[]) {
 const hasTier = !(await run(process.execPath, "--static-tier", "--describe")).exitCode;
 
 /** Checks a run without arguments against Bun, and returns one with an argument. */
-async function agrees(body: string, rules = "", top = "", flags: string[] = []) {
+async function agrees(body: string, rules = "", top = "", flags: string[] = [], stderr: unknown = "") {
   using directory = mkdtempDisposableSync(join(tmpdir(), "bun-static-closed-"));
   const [entry, exe, signatures] = ["a.mjs", "a", "a.sig"].map(name => join(directory.path, name));
   await Bun.write(signatures, rules);
@@ -27,10 +27,11 @@ async function agrees(body: string, rules = "", top = "", flags: string[] = []) 
   );
   const cli = join(import.meta.dir, "../cli.ts");
   const build = await run(process.execPath, cli, entry, "-o", exe, "--check", "--signatures", signatures, ...flags);
-  expect(build).toMatchObject({ stderr: "", exitCode: 0 });
+  expect(build).toMatchObject({ stderr, exitCode: 0 });
   expect(await run(exe)).toEqual({ ...(await run(process.execPath, entry)), exitCode: 0 });
   return { isClosed: !build.stdout.includes("dynamic"), ...(await run(exe, "x")) };
 }
+const LACKS_METHODS = expect.stringMatching(/^warning: .* unusual built-in method .*\.(call|apply|bind)\(.*\n$/);
 const RENAME = `Object.defineProperty(f, "name", { value: "f" + n });`;
 
 test.concurrent.skipIf(!hasTier).each([
@@ -178,6 +179,8 @@ test.concurrent
           show(name, [[], [2], [-1], [8, 3], ["a"], ["-", "$&+"], [null, true]].map(args => invoke(path([key, name], data), data[key], args)));`,
       "closed",
       "function path(keys, o) { for (const key of keys) o = o?.[key]; return o; }",
+      [],
+      LACKS_METHODS,
     );
     // The method of a string that has the same name does not stand in.
     expect({ isClosed, stdout }).toEqual({ isClosed: true, stdout: '["TypeError"]\n' });
@@ -208,7 +211,13 @@ describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has 
   });
   test("recurs as deeply as the program's own functions", async () => {
     const data = `list: [n], down: () => (depth++ < 3000 ? invoke(at("list", method), data.list, data.down) : depth)`;
-    await agrees(`let depth = 0; const method = "flatMap".slice(n >> 3);` + evaluator(data, "list.flatMap.down"));
+    await agrees(
+      `let depth = 0; const method = "flatMap".slice(n >> 3);` + evaluator(data, "list.flatMap.down"),
+      "",
+      "",
+      [],
+      LACKS_METHODS,
+    );
   });
   test("checks the arguments of getOrInsertComputed", async () => {
     const data = "map: new Map([[n, 1]]), weak: new WeakMap(), zero: -0";
@@ -217,13 +226,21 @@ describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has 
     expect((await agrees(evaluator(data, texts, call))).isClosed).toBe(true);
   });
   test("advances a pattern", async () => {
-    await agrees(evaluator(`pattern: /a/y, text: "a" + n`, "pattern.test.text pattern.test.text"));
+    await agrees(
+      evaluator(`pattern: /a/y, text: "a" + n`, "pattern.test.text pattern.test.text"),
+      "",
+      "",
+      [],
+      LACKS_METHODS,
+    );
   });
   test("leaves a program closed that computes with other data", async () => {
     expect((await agrees(ROWS + SUMS + evaluator("list: [n, 1]", "list.toSorted"))).isClosed).toBe(true);
   });
   test("leaves a program closed that computes with the same data", async () => {
-    expect((await agrees(ROWS + SUMS + evaluator("rows", "rows.toReversed"))).isClosed).toBe(true);
+    expect((await agrees(ROWS + SUMS + evaluator("rows", "rows.toReversed"), "", "", [], LACKS_METHODS)).isClosed).toBe(
+      true,
+    );
   });
   test.each(["if (!o || !Object.hasOwn(o, key)) return", "if (!{}.hasOwnProperty.call(o, key)) { throw key; }"])(
     "is not expected after %s",

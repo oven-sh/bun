@@ -311,9 +311,15 @@ function planOpen(
   }
 }
 /** Infers a closed program again if it may call any method that a computed key has found. */
-function withFoundMethods(first: Plan, flat: string, options: CompileOptions) {
-  const calls = reflectiveCalls(first);
-  if (!calls.length) return first;
+function withFoundMethods(first: Plan, flat: string, signatures: string, options: CompileOptions) {
+  const calls = first.errors.length ? [] : reflectiveCalls(first);
+  if (!calls.length) return { plan: first };
+  const caveat =
+    "if a computed key finds an unusual built-in method for this call, it throws a TypeError, which " +
+    '"--without closed" avoids: ' +
+    locate(first, first.inference.snapshot.source, calls[0]);
+  // Other types could break a rule that holds now.
+  if (options.strict || signatures || USES_NO_HEAP.test(flat)) return { plan: first, caveat };
   const attempt = (callerOfFound: string) => {
     try {
       const plan = planClosed(flat, "", options, { callerOfFound });
@@ -324,9 +330,9 @@ function withFoundMethods(first: Plan, flat: string, options: CompileOptions) {
   };
   const exact = exactReads(first);
   const whole = !calls.some(i => passesPattern(first, i)) && attempt("forwardFound");
-  if (whole && !blursMany(exact, whole)) return whole;
+  if (whole && !blursMany(exact, whole)) return { plan: whole };
   // Only the latest snapshot can be compiled.
-  return attempt("callFound") ?? planClosed(flat, "", options);
+  return { plan: attempt("callFound") ?? planClosed(flat, "", options), caveat };
 }
 /** Otherwise the memory of what has been tried in vain would add to that of what comes next. */
 async function releaseAttempts() {
@@ -445,10 +451,13 @@ export async function compileProgram(entry: string, signatures: string, options:
         // That may have made a snapshot, and only the latest one can be compiled.
         plan = planClosed(bundle.source, signatures, options);
       }
-      // Other types could break a rule that holds now.
-      const hasRules = options.strict || signatures || USES_NO_HEAP.test(bundle.source);
-      if (!forSystem && !hasRules && !plan.errors.length) plan = withFoundMethods(plan, bundle.source, options);
-      if (!forSystem) return { ...bundle, ...(await compileImage(bundle, plan, options)), reason: undefined };
+      if (!forSystem) {
+        let caveat: string | undefined;
+        ({ plan, caveat } = withFoundMethods(plan, bundle.source, signatures, options));
+        const result = await compileImage(bundle, plan, options);
+        if (caveat) result.caveats.push(caveat);
+        return { ...bundle, ...result, reason: undefined };
+      }
       reason = forSystem;
     } catch (error: any) {
       if (options.strict || error instanceof BrokenRule || error instanceof ToolFailure) throw error;

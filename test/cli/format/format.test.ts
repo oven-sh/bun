@@ -5054,6 +5054,7 @@ function f(a, b, c, d) {}
         '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %}\n  id="a"\n/>\n',
       "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
       "comment.html": "<!--[if mso]>{% if a\n  or b %}<![endif]-->\n",
+      "comment.mjml": "<!--[if mso]>{% if a\n  or b %}<![endif]-->\n",
       "d.mjml": `<mj-text {% if a == b %}align="left"{% endif %}>\n  ${"c".repeat(70)}\n  {% if d %}\n</mj-text>\n`,
     };
     const result = await format(files, [], { reads: Object.keys(files) });

@@ -266,7 +266,7 @@ impl<'a> Tree<'a> {
             }
             // The line break in `{% a⏎b %}` stays, so `<![endif]-->` would be broken too.
             let text = node.span.of(options.original_text);
-            if Words::new(text, options.parser == Parser::Html)
+            if Words::new(text, options.parser.has_template_tags())
                 .any(|word| strings::contains_char(word, b'\n'))
             {
                 return true;

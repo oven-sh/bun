@@ -1698,9 +1698,10 @@ pub(super) fn preprocess<'a>(
             .or_else(|| options.jsx_fragment_factory.as_deref().map(<[u8]>::to_vec));
         // TypeScript reads block comments at the top of the file. Bun, esbuild and Babel read every comment.
         let elsewhere = [pragma_in(b"@jsx ", true), pragma_in(b"@jsxFrag ", true)];
-        // `@jsx h` doesn't rename `React.Fragment`.
+        // `@jsx h` and `jsxFactory` don't rename `React.Fragment`.
+        let has_factory = namespace.is_some() || elsewhere[0].is_some();
         let fragment_factory = fragment_factory
-            .or_else(|| (elsewhere[0].is_some() && has_fragment(file)).then(|| b"React".to_vec()));
+            .or_else(|| (has_factory && has_fragment(file)).then(|| b"React".to_vec()));
         organizer.jsx_names = ([namespace, fragment_factory].into_iter().chain(elsewhere))
             .flatten()
             .collect();

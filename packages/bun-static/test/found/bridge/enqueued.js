@@ -55,6 +55,8 @@ async function main(size) {
   let calls = 0;
   make().forEach((_, i, all) => calls++ || controller.enqueue(all));
   await show("counted", calls);
+  const source = Buffer.alloc(size, 7);
+  await show("a source", Uint8Array.from(source, (x, i) => (i || controller.enqueue(source), x)).length);
 
   controller.enqueue(fromBuild);
   fromBuild[0] = 9;

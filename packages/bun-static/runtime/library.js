@@ -150,7 +150,8 @@ const copyOfView = view => (view instanceof Buffer ? new Uint8Array(view) : new 
 implement(TypedArray, {
   from(source, f, self) {
     // The callback may detach it.
-    if (!__open && __mentions.byteStreams && f !== undefined && $is(source, "typed")) source = source.slice();
+    if (!__open && __mentions.byteStreams && f !== undefined && $is(source, "typed"))
+      source = (checkAttached(source), copyOfView(source));
     return f === undefined && $is(source, "typed") ? new this(source) : new this(Array.from(source, f, self));
   },
   of(...items) {

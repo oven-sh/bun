@@ -81,6 +81,8 @@ describe.concurrent.skipIf(!hasTier)("found by fuzzing the bridge", () => {
     ["enqueued", "--without parts --check"],
     ["enqueued", "--without closed,parts --check"],
     ["enqueued", "--without inference,system"],
+    ["enqueued-memory", "--without parts --check"],
+    ["enqueued-memory", "--without closed,parts --check"],
     ["taken-buffers", "--without closed,parts --check"],
     ["added-properties", "--without closed,parts --check"],
     ["added-properties", "--without inference"],

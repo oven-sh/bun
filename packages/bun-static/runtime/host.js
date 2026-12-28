@@ -206,7 +206,10 @@ function sender(objects, ids, writes) {
     // Built-ins of the engine do not accept a proxy for most of these, so it makes one of its own.
     if ($is(o, "typed")) sendView(o, o.constructor.name);
     else if (o instanceof DataView && o.$$view) sendView(o.$$view, "DataView");
-    else if (o instanceof ArrayBuffer && o.$$bytes) ($c_host_text("buffer"), $c_host_bytes(o.$$bytes));
+    else if (__mentions.byteStreams && o instanceof ArrayBuffer && o.$$isMemory) {
+      ($c_host_text("pinned"), $c_host_reference(Tag.STATIC, id));
+      ($c_host_text("buffer"), $c_host_bytes(o.$$bytes), $c_host_number(Tag.END));
+    } else if (o instanceof ArrayBuffer && o.$$bytes) ($c_host_text("buffer"), $c_host_bytes(o.$$bytes));
     else if (o instanceof RegExp && o.$$pattern)
       sendCopy("pattern", o.$$pattern.source, o.$$pattern.flags, o.$$lastIndex);
     else if (primitiveIn(o) !== undefined) ($c_host_text("primitive"), send(o.$$primitive), $c_host_number(Tag.END));

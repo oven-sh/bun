@@ -349,6 +349,7 @@ fn set_hash(url: &mut Parsed, value: EncodedSlice<'_>) -> bool {
     true
 }
 
+#[inline(always)]
 fn set_search(url: &mut Parsed, value: EncodedSlice<'_>) -> core::result::Result<(), AllocError> {
     if value.len == 0 {
         url.remove_query();
@@ -598,7 +599,11 @@ impl DOMURL {
         if kind.to_js().get_number() == Some(text_change::WHOLE.into())
             && let Some(href) = name.downcast::<JSString>()
         {
-            self.set_href(this, heap, href)?;
+            // As `set_href`, which gets slower if it has a second caller.
+            let result = parse(heap, href, None, |url| {
+                self.replace(this, heap, url, Sets::Query)
+            })?;
+            result.ok_or_else(|| invalid_url(heap, href, None))???;
             return Ok(JsLocal::UNDEFINED);
         }
         let params = self.get_search_params(this, heap)?.payload_guard();

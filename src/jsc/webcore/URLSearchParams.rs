@@ -270,15 +270,29 @@ impl URLSearchParams {
         name: JsLocal<'a, JSString>,
         value: Option<JsLocal<'a, JSString>>,
     ) -> JsResult<()> {
+        match self.static_id.get() {
+            None => self.remove::<false>(heap, name, value),
+            Some(_) => self.remove::<true>(heap, name, value),
+        }
+    }
+
+    /// The removed pairs have to outlast `note_change`. That would cost a query that is no copy too.
+    #[inline(always)]
+    fn remove<'a, const IS_COPY: bool>(
+        &self,
+        heap: &JsHeap<'a>,
+        name: JsLocal<'a, JSString>,
+        value: Option<JsLocal<'a, JSString>>,
+    ) -> JsResult<()> {
         let name = name.resolve(heap)?;
         let value = value.map(|it| it.resolve(heap)).transpose()?;
         let is_removed = |pair: &Pair| matches(pair, &name, value.as_deref());
         let removed = webidl::remove_all(&mut self.pairs.borrow_mut(), 0, is_removed);
-        let kind = match value {
-            Some(_) => text_change::DELETE_PAIR,
-            None => text_change::DELETE,
-        };
-        self.note_change(kind, Some(&name), value.as_deref());
+        match value.as_deref() {
+            _ if !IS_COPY => self.has_changed.set(true),
+            None => self.note_change(text_change::DELETE, Some(&name), None),
+            value => self.note_change(text_change::DELETE_PAIR, Some(&name), value),
+        }
         heap.release(removed)
     }
 

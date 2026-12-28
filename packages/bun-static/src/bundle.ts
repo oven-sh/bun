@@ -33,6 +33,7 @@ import {
   returns,
   rewrite,
 } from "./loader";
+import { withOwnDirnames } from "./modules/dirnames";
 import { storesThroughAlias, UNCOUNTED, withCountedMembers } from "./modules/enums";
 import { MarkedNamespaces } from "./modules/exports";
 import {
@@ -954,7 +955,8 @@ function load(printed: Bundle, entry: string, isScript = false, lessons?: Lesson
   for (const name of lessons?.helpers ?? []) names.set(name + "_", name);
   useNames(names);
   const exchange = (printed.metafile ? usualNames : freeNames)(printed.source);
-  const origins = exchange.inTextOf(printed.origins);
+  const separate = withOwnDirnames(printed.origins, printed.metafile);
+  const origins = exchange.inTextOf(separate);
   const bundle = { ...printed, source: origins.text, origins };
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
   const objects = bundle.metafile && new ModuleObjects(bundle.source, bundle.metafile, entry, lessons);
@@ -973,6 +975,7 @@ function load(printed: Bundle, entry: string, isScript = false, lessons?: Lesson
   return {
     ...printed,
     source,
+    origins: separate,
     ...(objects?.unwrapped.length ? { unwrapped: objects.unwrapped } : {}),
     links: marked.filter((s, n) => /^(Import|Export)/.test(s.type) && s.start !== marked[n - 1]?.start),
   };

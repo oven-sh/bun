@@ -233,4 +233,40 @@ describe.skipIf(!hasTier)("the names", () => {
   agrees("of the loader in the text of an eval", {
     "main.cjs": `function f(__addModule, text) { return eval(text); } console.log(f(1, "__add" + "Module".padEnd(process.argv.length)));`,
   });
+
+  agrees("__dirname and __filename in two modules", {
+    "main.ts": `import { paths } from "./a/a.ts"; console.log(paths(), __dirname, __filename, String(paths));`,
+    "a/a.ts": "export const paths = () => [__dirname, __filename];",
+  });
+  agrees(
+    "__dirname and __filename in each kind of file",
+    {
+      "main.mjs": `import { a } from "./a/a.mjs"; import { b } from "./b/b.cjs"; import c from "./c/c.cjs";
+        const { d } = await import("./é/d.mjs"), __dirname2 = [1];
+        console.log(JSON.stringify([a(), b(), c(), d(), __dirname, __dirname2, __filename]));`,
+      "a/a.mjs": `__filename += "!";
+        export const a = () => [{ __dirname }, { __filename: 1 }.__filename, __filename, (__dirname => __dirname)(2)];`,
+      "b/b.cjs": `"use strict"; exports.b = () => [__dirname, __filename];`,
+      "c/c.cjs": "module.exports = () => [__dirname, __filename];",
+      "é/d.mjs": "const directory = () => __dirname; export function d() { return [directory(), __filename]; }",
+    },
+    "--without",
+    "linker",
+  );
+  agrees(
+    "__dirname and __filename in evaluated text",
+    {
+      "main.mjs": `import "./a/a.mjs"; import "./b/b.mjs"; import "./c/c.mjs"; console.log(__dirname, __filename);`,
+      "a/a.mjs": `__dirname += "/sub"; console.log(eval("__dirname"));`,
+      "b/b.mjs": `eval("__dirname = 1"); console.log(__dirname);`,
+      "c/c.mjs": `function f() { return { __dirname: __dirname, __filename }; }
+        console.log(new Function("__dirname", "__filename", "return (" + f + ")()")(2, 3));`,
+    },
+    "--without",
+    "linker",
+  );
+  agrees("__dirname in a first file that starts with a comment", {
+    "main.mjs": `import { f } from "./a/a.mjs"; console.log(f(), __dirname);`,
+    "a/a.mjs": "/*! license */\nexport const f = () => __dirname;",
+  });
 });

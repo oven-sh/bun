@@ -24,7 +24,7 @@ const [IDLE, RESERVED_LOCAL, RESERVED_REMOTE, CLOSED_LOCAL, CLOSED_REMOTE, CLOSE
 const [HEADERS_FRAME, RESET_FRAME, PING_FRAME, ALTSVC_FRAME, ORIGIN_FRAME] = [1, 3, 6, 10, 12];
 const [END_STREAM, PADDED] = [1, 8];
 const [FRAME_SIZE_ERROR, REFUSED_STREAM, CANCEL, COMPRESSION_ERROR, ENHANCE_YOUR_CALM] = [6, 7, 8, 9, 11];
-const [LIBRARY_PROTOCOL_ERROR, EBADF] = [-505, -9];
+const [LIBRARY_PROTOCOL_ERROR, EBADF, ECONNRESET] = [-505, -9, -104];
 const [SOL_SOCKET, SO_ERROR] = [1, 4];
 const POLLRDHUP = 0x2000;
 const [MAX_FRAME, MAX_DATA, MAX_BATCH, WITHOUT_CALLBACK] = [16384, 16374, 256 * 1024, 16];
@@ -38,7 +38,6 @@ const latin1 = text => Buffer.from(text, "latin1");
 const withLength = text => String.fromCharCode(text.length >> 8, text.length & 255) + text;
 const afterJobs = f => queueMicrotask(() => process.nextTick(f));
 const hasError = handle => $sys.socketOption(handle.fd, SOL_SOCKET, SO_ERROR, -1) > 0;
-const hasHungUp = handle => !!handle && $sys.socketEvents(handle.fd, POLLRDHUP) > 0;
 const releaser = id => () => $sys.h2Free(id);
 /** On a server's session or stream that fails by the protocol or by its socket, and not by a call of the program. */
 const CUT_OFF = Symbol("cutOff");
@@ -118,8 +117,9 @@ class H2FrameParser {
   #hasCutWrite = false;
   /** Whether the first send to fail has followed the last callback, with nothing but answers of the protocol. */
   #hasLostOnlyAnswers = false;
-  /** How many flushes of that read have been for such answers. */
+  /** How many flushes of that read have been for such answers, and how many of those behind the client's end. */
   #answerFlushes = 0;
+  #flushesBehindEnd = 0;
   /** Streams that leave the table after the read. */
   #finished = [];
   /** A stream of the program may answer inside a write, before the caller is ready for that. */
@@ -137,6 +137,8 @@ class H2FrameParser {
   #refused = [];
   #refusedSize = 0;
   #hasRejectedSend = false;
+  /** Whether TLS has known of one. It may close without telling. */
+  #hasLateRejection = false;
   #isWriting = false;
   #willFlush = false;
   #hasCompressionError = false;
@@ -232,6 +234,7 @@ class H2FrameParser {
 
   #attach(handle) {
     if (!(handle instanceof Handle)) return false;
+    if (!sendsAtExit) H2FrameParser.#sendAtExit();
     [this.#handle, this.#hasHandleClosed, this.#isFull] = [handle, false, false];
     return ((handle.reader ??= this), true);
   }
@@ -256,7 +259,6 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
-    if (this.#isServer && !sendsAtExit) H2FrameParser.#sendAtExit();
     const isPlain = this.#isServer && this.#handle?.channel instanceof require("./channels").Channel;
     this.#fromSocket(() =>
       isPlain && this.#session && !this.#reads && !this.#hasRejectedSend ? this.#readPlain(bytes) : this.read(bytes),
@@ -295,6 +297,23 @@ class H2FrameParser {
       const channel = readsOn && handle === this.#handle && handle.channel;
       if (channel instanceof Channel) channel.readWaiting();
       if (handle === this.#handle) handle.close();
+    });
+  }
+  /**
+   * When the socket has closed, before its streams are cancelled. A rejected send has taken the error that a read would have found.
+   * Only those whose input is incomplete get it, in place of their end, and they never throw it.
+   */
+  failCutStreams() {
+    if (!this.#isServer || (!this.#hasRejectedSend && !this.#hasLateRejection)) return;
+    this.forEachStream((stream, isClosed) => {
+      if (isClosed || stream.destroyed || stream.closed || stream._readableState.ended) return;
+      // A request without a whole response is told that it is aborted, and one without a reader misses nothing.
+      if (!stream.writableEnded || stream.readableFlowing === null) return;
+      // Without a listener, the end is all that the program would hear. A pipe to the stream only passes errors on.
+      const pipes = Math.max(stream.listenerCount("unpipe"), stream.listenerCount("drain"));
+      if (stream.listenerCount("error") <= pipes) return;
+      stream.rstCode = CANCEL;
+      stream.on("error", () => {}).destroy(require("./errors").systemError(ECONNRESET, "write"));
     });
   }
   /** For the handler of errors. #tellError sees to that case. */
@@ -338,7 +357,7 @@ class H2FrameParser {
     const { uncork } = $prelude.hooks;
     $prelude.hooks.uncork = () => {
       uncork?.();
-      for (const parser of [...flushing, ...reading]) if (parser.#isServer && parser.#isDirect) parser.#send();
+      for (const parser of [...flushing, ...reading]) if (parser.#isDirect) parser.#send();
     };
     ((sendsAtExit = true), $prelude.hooks.mayCork?.());
   }
@@ -408,6 +427,7 @@ class H2FrameParser {
     if (status === 0 && (!channel || this.#handle?.reader === this)) this.#isFull = true;
     if (status < 0) (this.#refused.unshift(bytes), (this.#refusedSize += bytes.length));
     if (status < 0 && this.#isDirect) this.#reject();
+    if (status === 0) this.#hasLateRejection ||= this.isPeerGone();
   }
   /** Returns 0 unless queued data has become frames. */
   flush(hasDrained) {
@@ -749,6 +769,7 @@ class H2FrameParser {
   #readPlain(bytes) {
     this.#run(FEED, 0, 0, 0, bytesOf(bytes));
     [this.#isInPlainRead, this.#owesFlush, this.#hasLostOnlyAnswers, this.#answerFlushes] = [true, false, false, 0];
+    this.#flushesBehindEnd = 0;
     reading.push(this);
     try {
       this.#takeFrames();
@@ -771,12 +792,17 @@ class H2FrameParser {
     const closes = this.#hasRejectedSend && this.#learns === AT_ONCE;
     if (this.#isSendingQueues || !(closes ? this.#isFrameOver : this.#owesFlush || this.#run(OUTPUT_SIZE))) return;
     // The answers to a flood can share a send, unless one of their own could find the client gone. It may go during the read.
-    if (onlyAnswers && ++this.#answerFlushes > 2 && !hasHungUp(this.#handle)) return;
+    if (onlyAnswers && ++this.#answerFlushes > 2 && !this.#maySendFail()) return;
     const outer = $sys.context();
     $sys.setContext(undefined);
     closes ? this.#handle?.close() : this.#afterJobs();
     this.#hasLostOnlyAnswers = onlyAnswers && this.#hasRejectedSend;
     ($sys.setContext(outer), $prelude.runJobs());
+  }
+  /** The end of a client that still reads looks the same as that of one that has gone. Two sends tell them apart. */
+  #maySendFail() {
+    const events = this.#handle ? $sys.socketEvents(this.#handle.fd, POLLRDHUP) : 0;
+    return events === POLLRDHUP ? ++this.#flushesBehindEnd <= 2 : events > 0;
   }
   /** Whether the frame has no more callbacks. */
   get #isFrameOver() {

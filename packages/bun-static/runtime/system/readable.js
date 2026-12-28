@@ -143,7 +143,10 @@ class Source {
    */
   feed;
   #hadFeed = false;
-  /** What it reads from, if that has "showFailure()", which fails the stream now if a read would only find a failure later. */
+  /**
+   * What it reads from, if that has "showFailure()", which fails the stream now if a read would only find a failure later.
+   * It may have "noteWrite()", for when Bun.write has taken the stream from a Response that "fetch" has made.
+   */
   origin;
   /** Those of contents.js. */
   facts = 0;
@@ -432,6 +435,9 @@ class Fork {
     const { source } = this;
     source.origin?.showFailure();
     if (source.state === ERRORED) this.branches.forEach(branch => branch.fail(source.error));
+  }
+  noteWrite() {
+    if (this.isOfClones) this.source.origin?.noteWrite?.();
   }
   /** Of the present lock. */
   passErrorOn() {

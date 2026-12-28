@@ -272,36 +272,36 @@ class Listener {
   /** The new routes for the connections that are still here. A body cannot be read once the engine has had it. */
   #readRemaining(given) {
     if (!this.isOpen || !$isObject(given)) return;
-    const { optionsForEngine, withoutEngine, reconnect } = require("./movedserver");
+    const { optionsForEngine, withoutEngine, askAgain } = require("./movedserver");
     const converted = optionsForEngine(this, given);
     const { fetch, routes = converted.static } = converted;
     const read = routes => readOptions({ __proto__: null, fetch, routes }, this);
-    return read(withoutEngine(routes)) ?? read({ "/*": reconnect });
+    return read(withoutEngine(routes)) ?? read({ "/*": askAgain });
   }
   #reloadInEngine(given, remaining = this.#readRemaining(given)) {
-    const { optionsForEngine, reconnect } = require("./movedserver");
+    const { optionsForEngine, askAgain } = require("./movedserver");
     this.real.reload(optionsForEngine(this, given));
     const { error, webSocket, websocket } = $optionsIn(given);
     const handlers = [webSocket, websocket].find(isGiven);
     if (handlers) this.webSocket = require("./peers").readWebSocketOptions(handlers) ?? this.webSocket;
     if (isGiven(error)) this.onError = { callback: error, context: $sys.context() };
     if (!this.isOpen || !remaining || this.configure(remaining)) return;
-    this.configure({ ...remaining, routes: require("./routes").readRoutes({ "/*": reconnect }) });
+    this.configure({ ...remaining, routes: require("./routes").readRoutes({ "/*": askAgain }) });
   }
   closeIdle() {
     return this.#isClosing ? 0 : call($sys.serverCloseIdle, [this.id]);
   }
   /** Whether its connections still take requests, although the engine's server has the port. */
-  #finishesPipelines = false;
+  #hasSuccessor = false;
   stop(closesAll, hasSuccessor = false) {
     const closed = this.isOpen ? (this.#closed ??= Promise.withResolvers()).promise : Promise.resolve();
     if (
       this.isListening ||
-      (this.#finishesPipelines && !this.#isClosing) ||
+      (this.#hasSuccessor && !this.#isClosing) ||
       (closesAll && !this.isTerminated && !this.#isClosing)
     ) {
       if (this.isListening) $sys.noteListener(this.#fd, false, false);
-      [this.isListening, this.isTerminated, this.#finishesPipelines] = [false, closesAll, hasSuccessor];
+      [this.isListening, this.isTerminated, this.#hasSuccessor] = [false, closesAll, hasSuccessor];
       contextsInUse.delete(this);
       if (closesAll) this.hold(false);
       this.#isClosing = true;

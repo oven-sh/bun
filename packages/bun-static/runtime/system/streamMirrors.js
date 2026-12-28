@@ -40,6 +40,8 @@ class SourceMirror {
   #isReading = false;
   #isPouring = false;
   #hasEnded = false;
+  /** Whether it is the body of a Response that has moved there, and that "fetch" has made. */
+  isOfFetch = false;
   constructor(source) {
     this.#source = source;
     this.#isOfFeed = source.isOfFeed;
@@ -53,7 +55,11 @@ class SourceMirror {
       source.chunkSize,
     );
     if (source.origin || source.feed?.statusOfFile)
-      $prelude.engine("beforeWrite", this.real, () => (source.origin?.showFailure(), source.origin?.descriptor?.()));
+      $prelude.engine("beforeWrite", this.real, hasTakenBody =>
+        hasTakenBody
+          ? this.isOfFetch && source.origin?.noteWrite?.()
+          : (source.origin?.showFailure(), source.origin?.descriptor?.()),
+      );
     (this.#poll(), this.update(), this.end());
     // Something in the engine may wait for the end, which a download would not know of.
     const end = () => this.end();

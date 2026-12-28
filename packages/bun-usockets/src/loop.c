@@ -239,7 +239,7 @@ static uint32_t us_internal_idle_sweeps(struct us_loop_t *loop) {
 }
 
 /* Counts the idle sweeps that the poll slept through as if they had run on time. */
-static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
+__attribute__((always_inline)) static void us_internal_skip_idle_sweeps(struct us_loop_t *loop, uint32_t idle_sweeps, long long wait_end_ns) {
     struct us_internal_loop_data_t *data = &loop->data;
     const long long now = (long long) us_internal_monotonic_ns();
     const long long since_first = us_internal_sooner(now, wait_end_ns) - data->sweep_next_tick_ns;

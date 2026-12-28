@@ -25,26 +25,12 @@ function __accessProp(key) {
 // also copy the properties to "module.exports" in addition to our module's
 // internal ESM export object.
 export var __reExport = (target, mod, secondTarget) => {
-  // An external CommonJS re-export target may set "module.exports" to null,
-  // undefined, or a primitive; only objects and functions have named exports.
-  var keys = (mod && typeof mod === "object") || typeof mod === "function" ? __getOwnPropNames(mod) : [];
-  for (let key of keys)
+  __forEachExport(mod, (key, enumerable) => {
     if (!__hasOwnProp.call(target, key) && key !== "default")
-      __defProp(target, key, {
-        get: __accessProp.bind(mod, key),
-        enumerable: true,
-      });
-
-  if (secondTarget) {
-    for (let key of keys)
-      if (!__hasOwnProp.call(secondTarget, key) && key !== "default")
-        __defProp(secondTarget, key, {
-          get: __accessProp.bind(mod, key),
-          enumerable: true,
-        });
-
-    return secondTarget;
-  }
+      __defProp(target, key, { get: __accessProp.bind(mod, key), enumerable });
+  });
+  if (secondTarget) __reExport(secondTarget, mod);
+  return secondTarget;
 };
 
 /*__PURE__*/
@@ -68,15 +54,9 @@ export var __toESM = (mod, isNodeMode, target) => {
       ? __defProp(target, "default", { value: mod, enumerable: true })
       : target;
 
-  // A CommonJS module may legitimately set "module.exports" to null,
-  // undefined, or a primitive; only objects and functions have named exports.
-  if ((mod && typeof mod === "object") || typeof mod === "function")
-    for (let key of __getOwnPropNames(mod))
-      if (!__hasOwnProp.call(to, key))
-        __defProp(to, key, {
-          get: __accessProp.bind(mod, key),
-          enumerable: true,
-        });
+  __forEachExport(mod, (key, enumerable) => {
+    if (!__hasOwnProp.call(to, key)) __defProp(to, key, { get: __accessProp.bind(mod, key), enumerable });
+  });
 
   if (canCache) cache.set(mod, to);
   return to;
@@ -419,4 +399,30 @@ export var __exportCjs = /* @__PURE__ */ (target, getters, setters) => {
       enumerable: true,
       configurable: true,
     });
+};
+
+// Calls back with each own property name of a module's exports, and whether its namespace lists it.
+// A non-enumerable accessor is hidden. A non-enumerable value is not: https://github.com/oven-sh/bun/issues/4432
+export var __forEachExport = (mod, callback, proto) => {
+  // A CommonJS module may legitimately set "module.exports" to null,
+  // undefined, or a primitive; only objects and functions have named exports.
+  if ((mod && typeof mod === "object") || typeof mod === "function") {
+    var names = __getOwnPropNames(mod),
+      hidden,
+      i = 0;
+    // `--dts` type-checks this. A parameter is "any" there, and the type "Object" has no "__lookupGetter__".
+    proto = Object.prototype;
+    try {
+      // "Object.keys" of a module namespace object initializes its lazy exports.
+      var keys = Object.isExtensible(mod) || mod[Symbol.toStringTag] !== "Module" ? Object.keys(mod) : names;
+      // A descriptor for every name would initialize "process.stdout" and "console._stdout".
+      for (var key of names)
+        if (key === keys[i]) i++;
+        else if (proto.__lookupGetter__.call(mod, key) || proto.__lookupSetter__.call(mod, key))
+          (hidden ??= __create(null))[key] = __getOwnPropDesc(mod, key)?.enumerable === false;
+    } catch {
+      // A Proxy that cannot describe its properties, or an engine without "__lookupGetter__"
+    }
+    for (var key of names) callback(key, !hidden?.[key] || key === "default");
+  }
 };

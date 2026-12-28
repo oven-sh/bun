@@ -440,8 +440,8 @@ describe("bytecode cache portability", () => {
     expectOutputs(outputs);
   });
 
-  // Last moved on every platform at once by the bundler, which passes a bare function to `__commonJS` and `__esm`: the
-  // `js` and the bytecode of the bundles that wrap a module.
+  // Last moved on every platform at once by the bundler, whose `__toESM` and `__reExport` call `__forEachExport`: the
+  // `js` and the bytecode of the bundles that use them.
   function expectOutputs(outputs: Record<string, unknown>) {
     expect(
       outputs,
@@ -506,10 +506,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode happy-dom/lib/index.js": {
-          "js": "719c591e7a84c3b3edcd86d1c96f5c946ea5fb68621b7b2a1a82055577b7e620",
+          "js": "a7fb85f79be8db7d0d241f8be2ab73b64bbad844e2974d06269a8b4f7688d2c2",
           "jsc": {
-            "bytes": 2207280,
-            "sha256": "9959f91c7f71f0f6359fb3ddb45a51c3a5163ce9d9aab9c4c58d3070d3392b20",
+            "bytes": 2209008,
+            "sha256": "760b0edd37c4d19100cc14523ae70cc289601a7db469434d05506baa6c8fdcde",
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
@@ -520,10 +520,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode libraries.js": {
-          "js": "0253a5c6257de3564f8385864fe2f3bcd664bd186fb9d545b493c3ead2294295",
+          "js": "dbe8b447b462c2015f6dea185b094771ecaeee4cf514f9fc2a550308038a000a",
           "jsc": {
-            "bytes": 20932488,
-            "sha256": "4e35f3bc63bb06fbd724b31dd8cb68fbb470970b86ec665a579474d4bfa28b9a",
+            "bytes": 20934296,
+            "sha256": "c2497cfea4e619bd1401bede6215eb452392c855cedfb3347f265d349f552d0a",
           },
         },
         "bun build --bytecode lodash/lodash.js": {

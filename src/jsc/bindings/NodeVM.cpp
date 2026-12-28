@@ -1923,12 +1923,16 @@ JSC_DEFINE_HOST_FUNCTION(vmModule_createContext, (JSGlobalObject * globalObject,
 
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (sandbox) {
-        // Store context in WeakMap for isContext checks
-        zigGlobalObject->vmModuleContextMap()->set(vm, sandbox, targetContext);
-    }
+    // Store context in WeakMap for isContext checks and countContexts
+    zigGlobalObject->vmModuleContextMap()->set(vm, targetContext->contextObject(), targetContext);
 
     return JSValue::encode(targetContext->contextObject());
+}
+
+// For measureMemory(). A WeakRef of each context would keep it, and all that it holds, until the job ends.
+JSC_DEFINE_HOST_FUNCTION(vmModule_countContexts, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsNumber(defaultGlobalObject(globalObject)->vmModuleContextMap()->size()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(vmModule_isContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
@@ -2059,6 +2063,9 @@ JSC::JSValue createNodeVMBinding(Zig::GlobalObject* globalObject)
     obj->putDirect(
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "isContext"_s)),
         JSC::JSFunction::create(vm, globalObject, 0, "isContext"_s, vmModule_isContext, ImplementationVisibility::Public), 0);
+    obj->putDirect(
+        vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "countContexts"_s)),
+        JSC::JSFunction::create(vm, globalObject, 0, "countContexts"_s, vmModule_countContexts, ImplementationVisibility::Public), 0);
     obj->putDirect(
         vm, JSC::PropertyName(JSC::Identifier::fromString(vm, "compileFunction"_s)),
         JSC::JSFunction::create(vm, globalObject, 0, "compileFunction"_s, vmModuleCompileFunction, ImplementationVisibility::Public), 0);

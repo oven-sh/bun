@@ -59,10 +59,13 @@ function filesOf({ settings, stamp }) {
   const texts = paths.map(path => textOfFile(path, it));
   return texts.every((text, n) => text === it.texts[n]) ? it.texts : (it.texts = texts);
 }
+/** Of a large file, only this and its stamp are kept. Its text would put off the collection of contexts. */
+const UNREAD = "\0";
 function textOfFile(path, entry) {
   // A pipe can only be read once.
   const status = path && $sys.fileCall("stat", path, "", true);
   if (!status || status.pop() || (status[2] & 0o170000) !== 0o100000) return;
+  if (status[7] > 16384) return UNREAD + [0, 1, 7, 14, 15].map(n => status[n]);
   const reply = $sys.fileCall("readFile", path, "latin1", 0, 0, 0, 0);
   const text = !reply.pop() && typeof reply[0] === "string" ? reply[0] : undefined;
   // A file may change faster than its time does.
@@ -76,7 +79,7 @@ function withFirstFiles(options, settings, files) {
   const present = pathsOf(settings).map(path => textOfFile(path));
   for (const [n, name] of CONTENTS.entries()) {
     if (!files[n] || files[n] === present[n]) continue;
-    if (name === "key" || !UNUSUAL_BLOCK.test(files[n]))
+    if (files[n][0] !== UNREAD && (name === "key" || !UNUSUAL_BLOCK.test(files[n])))
       options = { __proto__: options, [name]: files[n], [name + "File"]: undefined };
     else
       $prelude.printError(

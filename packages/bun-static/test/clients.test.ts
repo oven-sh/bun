@@ -1939,6 +1939,22 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     );
   });
 
+  test("a context does not keep a large file, and warns if the engine finds it changed", async () => {
+    using server = secureServer();
+    const source = `const [fs, tls] = [require("node:fs"), require("node:tls")];
+      const get = new Function("url", "secureContext", process.argv[2]);
+      fs.writeFileSync("a", tls.rootCertificates.join("\\n"));
+      const context = tls.createSecureContext({ caFile: "a" });
+      if (process.argv[4]) fs.writeFileSync("a", tls.rootCertificates[0]);
+      await new Promise(done => get(process.argv[3], context).on("error", done));`;
+    using program = await built(source);
+    const text = `/* bun:jsc */ return process.getBuiltinModule("https").get(url, { secureContext, agent: false })`;
+    expect(await withWarnings(program, [text, server.url.href])).toBe("");
+    expect(await withWarnings(program, [text, server.url.href, "change"])).toBe(
+      "warn: the caFile of a TLS context has changed, and code that is not statically compiled reads it again\n",
+    );
+  });
+
   test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
     const source = `const [stream, net] = [require("node:stream"), require("node:net")];
       new Function("given", process.argv[2])(${given});

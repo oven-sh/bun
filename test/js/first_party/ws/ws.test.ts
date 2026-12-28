@@ -2212,3 +2212,23 @@ describe("client TLS options", () => {
     });
   });
 });
+
+it("connects with a Proxy around an agent that has an answer for every symbol", async () => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls: serverIdentity,
+    fetch: (request, server) => void server.upgrade(request),
+    websocket: { open: ws => void ws.send("hi"), message() {} },
+  });
+  const agent = new Proxy(new https.Agent({ ca: serverIdentity.cert }), {
+    get: (target, key, receiver) =>
+      typeof key === "symbol" && !(key in target) ? false : Reflect.get(target, key, receiver),
+  });
+  const ws = new WebSocket(`wss://127.0.0.1:${server.port}`, { agent });
+  try {
+    expect(String((await once(ws, "message"))[0])).toBe("hi");
+  } finally {
+    ws.terminate();
+  }
+});

@@ -83,6 +83,7 @@ const acceptsOthers = (path: string): Patch => [
 /** See NETWORK_SYMBOLS in engine.js. */
 const sharedSymbols = (names: string) =>
   names.split(" ").map((name): Patch => [`Symbol("${name}")`, `__annotations.symbol("network", "${name}")`]);
+const tierIsRunning: Patch = [/\$newCppFunction\(.*"jsFunctionIsStaticTierRunning".*\)/, "true"];
 const agentForAll: Patch = ["globalAgent: new Agent(", "globalAgent: $newForAll(Agent, "];
 const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch => [
   /^function Server\(.*/m,
@@ -91,6 +92,7 @@ const serverOfEngine = (module: string, condition = "$isClusterWorker()"): Patch
 
 export const patches: Area["patches"] = {
   "thirdparty/ws": [
+    tierIsRunning,
     [/Bun\.SHA1\.hash\((.*?) \+ GUID, "base64"\)/g, "$sys.framesAcceptValue($1)"],
     [/globalThis\.(?=(set|clear)Timeout)/g, ""],
     ["value instanceof Blob", "!$$isPlainBytes(value) && $&"],
@@ -99,6 +101,7 @@ export const patches: Area["patches"] = {
   ],
   "node:net": [
     noTracing,
+    tierIsRunning,
     [/const setImmediate = .*/, ""],
     [`require("internal/cluster/isPrimary")`, "{ isPrimary: true }"],
     [`require("node:cluster")`, "undefined"],

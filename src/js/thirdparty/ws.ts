@@ -57,6 +57,7 @@ const kListener = Symbol("kListener");
 // The static tier (packages/bun-static) has its own copy of node:http. Only that copy's agents and servers have these.
 const kStaticAgents = Symbol.for("::bunStaticAgents::");
 const kStaticLeaveHttp = Symbol.for("::bunStaticLeaveHttp::");
+const isStaticTierRunning: boolean = $newCppFunction("ObjectBindings.cpp", "jsFunctionIsStaticTierRunning", 0)();
 const kNative = Symbol("kNative");
 const kNativeOptions = Symbol("kNativeOptions");
 const kOptions = Symbol("kOptions");
@@ -2427,7 +2428,7 @@ function extractAgentOptions(agent: Agent): {
 
 // Whether `agent` overrides how connections are made.
 function hasCustomConnect(agent: Agent): boolean {
-  const classes = agent[kStaticAgents]?.();
+  const classes = isStaticTierRunning ? agent[kStaticAgents]?.() : undefined;
   const { prototype } = (classes?.[0] ?? lazyHttp().Agent) as unknown as { prototype: Agent };
 
   return (
@@ -3462,7 +3463,7 @@ function nativeResponse(req: ServerRequest, socket: ServerSocket): unknown {
   const leaveHttp = server?.[(kLeaveHttp ??= require("internal/http").kLeaveHttp)];
   if (leaveHttp === undefined) {
     // A trap of a Proxy around a static server or socket does not find the member, which both inherit.
-    if (server)
+    if (isStaticTierRunning && server)
       (server[kStaticLeaveHttp] ?? Object.getPrototypeOf(socket)?.[kStaticLeaveHttp])?.$call(server, socket, req);
     return undefined;
   }

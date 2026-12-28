@@ -426,6 +426,31 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "closed,parts", "inference"]
     expect(await outputOf(source)).toBe("true object");
   }, 600_000);
 
+  test("keeps the bytes of any kind of view that has gone", async () => {
+    const source = `const kinds = {
+        own: size => make(size),
+        part: size => make(size + 8).subarray(8),
+        shown: size => [make(size)].find(view => view.buffer),
+        ofBuffer: size => new Uint8Array(new ArrayBuffer(size + 8), 8),
+        shared: size => new Uint8Array(new SharedArrayBuffer(size)),
+      };
+      function pack(makeOne, size, byte) {
+        const addresses = [];
+        for (let n = 0; n < 8; n++) addresses.push(ptr(makeOne(size).fill(byte)));
+        return addresses;
+      }
+      const lost = [];
+      for (const kind in kinds)
+        for (const size of [8, 100, 3000, 30000]) {
+          const addresses = pack(kinds[kind], size, 1);
+          for (let n = 0; n < 2; n++) Bun.gc(true);
+          for (let n = 0; n < 200; n++) globalThis.other = kinds[kind](size).fill(2);
+          if (addresses.some(at => read.u8(at) !== 1 || read.u8(at, size - 1) !== 1)) lost.push(kind + size);
+        }
+      console.log("lost:", lost.join() || "none");`;
+    expect(await outputOf(source)).toBe("lost: none");
+  }, 600_000);
+
   test("a function that leads to it keeps its variables", async () => {
     const path = join(import.meta.dir, "stale", "held.mjs");
     expect(await outputOf(`import ${JSON.stringify(path)};`)).toBe("lost: none");

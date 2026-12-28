@@ -200,7 +200,9 @@ describe.concurrent.skipIf(!hasTier).each(["parts", "inference"])("the engine's 
     const source = await Bun.file(join(import.meta.dir, "bridge", name)).text();
     using directory = tempDir("bun-static-bridge", { "main.js": prefix + source });
     const [cli, exe] = [join(import.meta.dir, "../cli.ts"), `${directory}/main`];
-    expect(await run(bunExe(), cli, `${exe}.js`, "-o", exe, "--without", without)).toMatchObject({ exitCode: 0 });
+    // Otherwise ptr() would not need the engine.
+    const flags = ["--without", without + ",ffi"];
+    expect(await run(bunExe(), cli, `${exe}.js`, "-o", exe, ...flags)).toMatchObject({ exitCode: 0 });
     const { stderr, ...rest } = await run("env", "BUN_JSC_logGC=1", "BUN_GARBAGE_COLLECTOR_LEVEL=0", exe, ...args);
     expect(rest).toEqual({ stdout: (await run(bunExe(), `${exe}.js`, ...args)).stdout, exitCode: 0 });
     return Array.from(stderr.matchAll(/=> (Eden|Full)Collection, ca=(\d+)/g), ([, kind, size]) => ({ kind, size }));

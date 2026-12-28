@@ -46,6 +46,7 @@ struct World {
   std::mutex lock;
   // As in the bridge. See keep_addressed and keep_recent_bytes there. Typed arrays do not move.
   WTF::Vector<Addressed<V>> addressed, addressed_by_modules;
+  // Each is a view, or the cell of its bytes plus ONLY_BYTES.
   WTF::Vector<V> recent_views, earlier_views;
   u64 recent_size;
   u32 recent_positions[64];
@@ -356,12 +357,25 @@ INLINE V string_at(V f, V pointer, V offset, V length) {
 
 // Collections
 
+constexpr V ONLY_BYTES = 1;
+// To keep the view would show if the program demands a collection. But foreign bytes, and those of WebAssembly, only last with their buffer.
+RARE UNSANITIZED V without_view(Marker& m, V view) {
+  if (view & ONLY_BYTES || is_asleep(view) || !LEN(view) || (HAS_WASM && !owns_bytes(V_P(view)))) return view;
+  P bytes = BYTES_OF(view);
+  Address cell = is_outside(bytes) ? outside->keeper_at(bytes) : m.cell_at((u64)bytes);
+  return cell && !has_objects(*PAGE_OF(cell)) ? cell + ONLY_BYTES : view;
+}
+
 RARE UNSANITIZED void mark(Marker& m, P frame) {
   m.guess(world->serve);
   for (Entry* entry : std::span(world->entries, world->entry_count)) if (entry->is_open || entry->waiting_calls) m.guess(entry->record);
   drop_addressed(world->addressed, (u64)frame);
   for (auto* all : { &world->addressed, &world->addressed_by_modules }) for (auto& one : *all) m.guess(one.buffer);
-  for (auto* all : { &world->recent_views, &world->earlier_views }) for (V view : *all) m.guess(view);
+  for (auto* all : { &world->recent_views, &world->earlier_views })
+    for (V& view : *all) {
+      if (m.reason & ON_REQUEST) view = without_view(m, view);
+      m.guess(view & ~ONLY_BYTES);
+    }
 }
 
 // Once the marks are final.

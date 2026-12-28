@@ -431,8 +431,8 @@ RARE void run_parser(size_t length, const std::function<void()>& parse) {
 INLINE B is_huge_url(u64 length) { return UNLIKELY(length > (STRESSING && stress.seed % 2 ? 16 : HUGE_TEXT)); }
 // The parser may keep it, so "forget_url" has to follow if it is lent.
 INLINE String text_for_parser(P s, B lends) { return lends ? view_of(s).toStringWithoutCopying() : text_of(s); }
-// What the parser has made of "text", which it has got as "given". It forgets both. Empty if there is no room.
-RARE P take_from_parser(StringImpl* result, P text, const String& given) {
+// What the parser has made of "text", which it has got as "given", and of "more_units". It forgets all that. Empty if there is no room.
+RARE P take_from_parser(StringImpl* result, P text, const String& given, u64 more_units = 0) {
   String made = result;
   forget_url();
   B is_same = made.impl() == given.impl();
@@ -441,7 +441,9 @@ RARE P take_from_parser(StringImpl* result, P text, const String& given) {
   // That may collect, and move the characters of the text.
   if (!str_fits(made.length(), 0)) return EMPTY;
   if (made.is8Bit() && is_same) return str_of(view_of(text));
-  if (made.is8Bit()) return (is_last_owner(made) ? str_without_copy(*made.impl()) : nullptr) ?: str_of_spent(WTF::move(made));
+  // With shared pages, a program that parses one long URL after another needs a higher limit. They only pay if escapes have multiplied the length.
+  B may_share = made.length() > 2 * (LEN(text) + more_units) && is_last_owner(made);
+  if (made.is8Bit()) return (may_share ? str_without_copy(*made.impl()) : nullptr) ?: str_of_spent(WTF::move(made));
   return str_narrowed((is_same ? view_of(text) : StringView(made)).span16().data(), made.length());
 }
 // It cannot fail, so garbage has to go first.
@@ -509,7 +511,7 @@ static P url_part(P href, u64 part, B changes, P given) {
   if (keep(P_V(given)); !result) die("out of memory");
   if (lends) {
     u64 length = result->length();
-    P taken = take_from_parser(result, href, whole);
+    P taken = take_from_parser(result, href, whole, LEN(given));
     if (keep(P_V(href)); LEN(taken) != length) die("out of memory");
     return taken;
   }

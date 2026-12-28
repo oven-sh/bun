@@ -405,6 +405,14 @@ test.skipIf(!hasTier || isASAN)("a huge URL has no copies but those of the parse
   expect(nearLimit).toEqual({ stdout: "true 1\n", stderr: "", exitCode: 0 });
 });
 
+test.skipIf(!hasTier || isASAN)("a long URL that has hardly grown shares no pages with the parser", async () => {
+  const source = `import ${JSON.stringify(join(import.meta.dir, "scarcity/many-urls.mjs"))};`;
+  using cwd = await build(source, "--without=inference");
+  const { stdout, stderr, exitCode } = await run(cwd, "env", "BUN_STATIC_MEMORY_MB=200", "./main");
+  const [areRight, megabytes] = stdout.split(" ");
+  expect([areRight, +megabytes < 12, stderr, exitCode]).toEqual(["true", true, "", 0]);
+});
+
 test.skipIf(!hasTier || isASAN)("the parser of URLs gets the addresses of the heap's free pages", async () => {
   using cwd = await build(
     `const text = Buffer.alloc(2 ** 25, "a ").toString("latin1");

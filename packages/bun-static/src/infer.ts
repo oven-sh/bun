@@ -899,7 +899,14 @@ export class Inference {
     return (part.bits & T.STRING ? realm.String : part.bits & T.NUMBER ? realm.Number : realm.Boolean).prototype;
   }
   inherits(c: Class, proto: any) {
-    return c.proto === proto || Object.prototype.isPrototypeOf.call(proto, c.proto);
+    const first = this.#flavoredProto(c) ?? c.proto;
+    return first === proto || Object.prototype.isPrototypeOf.call(proto, first);
+  }
+  /** That of an async function or a generator that is made at run time. Lookups pass over it. */
+  #flavoredProto(c?: Class): object | undefined {
+    if (!c?.code || c.singleton || c.code.resume) return;
+    const { async, generator } = c.code.fn.node;
+    if (async || generator) return this.snapshot.prelude("FUNCTION_PROTOTYPES")[+!!async + 2 * +!!generator];
   }
 
   // Properties
@@ -2422,7 +2429,9 @@ export class Inference {
           .map(f => ({ type: this.read(f), how: "trap" }));
         if (i.arms.length) return i.arms.map(arm => this.fail("the prototype of a class created at run time", arm))[0];
         i.arms = parts(a).map(type => {
-          const proto = this.protoOf(type);
+          // Only these answer the program. The bridge would expose its constructor, which has no code.
+          const isShown = /^(prototypeOf|__proto__)$/.test(this.current.fn.name);
+          const proto = (isShown && this.#flavoredProto(type.cls[0])) || this.protoOf(type);
           return {
             type,
             how: "named",

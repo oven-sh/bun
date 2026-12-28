@@ -36,6 +36,14 @@ export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string)
   // Loggers copy an error this way. What is caught may also be of the engine.
   if (i.op === "call" && asksForOwnStack(inference, i)) return "the own properties of an error";
 
+  if (
+    i.op === "instanceof" &&
+    inference.snapshot.prelude("FUNCTION_PROTOTYPES").findIndex((o: object) => o.constructor === i.args[1].type.only) >
+      0
+  )
+    if (subject.cls.some(c => c.code?.fn.prelude && c.code.fn.parent?.name === "bind"))
+      return "the kind of a bound function";
+
   // In Bun, an error has its own.
   if (i.op === "new" && isA(i.type, Error))
     for (const c of i.type.cls)

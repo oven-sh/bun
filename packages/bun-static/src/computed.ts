@@ -143,7 +143,12 @@ export const contentsOf = ({ inputs }: Bun.BuildMetafile): Contents =>
       imports.map(i => ({ name: i.original ?? i.path, file: resolve(i.path), kind: i.kind, type: i.with?.type })),
     ]),
   );
-async function buildWithAOT(entrypoints: string[], aotTesting: string[] = [], plugins: Bun.BunPlugin[] = []) {
+async function buildWithAOT(
+  entrypoints: string[],
+  aotTesting: string[] = [],
+  plugins: Bun.BunPlugin[] = [],
+  define = {},
+) {
   const directory = mkdtempSync(join(tmpdir(), "bun-static-"));
   const withoutChecks = async ({ path, loader }: Bun.OnLoadArgs) => ({
     contents: (await Bun.file(path).text()).replace(/^(#!.*\n)?/, "$&// @ts-nocheck\n"),
@@ -152,7 +157,7 @@ async function buildWithAOT(entrypoints: string[], aotTesting: string[] = [], pl
   try {
     return await Bun.build({
       entrypoints,
-      define: GIVEN_DEFINES,
+      define: { ...GIVEN_DEFINES, ...define },
       loader: GIVEN_LOADERS,
       compile: { aot: true, aotTesting, outfile: join(directory, "program") },
       plugins: [
@@ -167,13 +172,13 @@ async function buildWithAOT(entrypoints: string[], aotTesting: string[] = [], pl
   }
 }
 /** Undefined if AOT cannot load the program. */
-export async function contentsByAOT(entrypoints: string[]): Promise<Contents | undefined> {
+export async function contentsByAOT(entrypoints: string[], define = {}): Promise<Contents | undefined> {
   // AOT adds them as entries, which the metafile does not show.
   const followed = new Set<string>();
   const note = ({ path, kind }: Bun.OnResolveArgs) =>
     void (kind === "entry-point-build" && !entrypoints.includes(path) && followed.add(path));
   const plugin: Bun.BunPlugin = { name: "entries", setup: build => void build.onResolve({ filter: /^\// }, note) };
-  const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"], [plugin]);
+  const { success, metafile } = await buildWithAOT(entrypoints, ["InputsOnly"], [plugin], define);
   if (!success) return;
   const data = new Set(Object.entries(metafile!.inputs).flatMap(([name, { format }]) => (format ? [] : resolve(name))));
   const contents = contentsOf(metafile!);

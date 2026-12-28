@@ -1211,7 +1211,7 @@ class ModuleLinker {
       READS_REQUIRERS: spells(READS_REQUIRERS),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
-    return { origins, names: names.originalNames };
+    return { origins, names: names.originalNames, inputs: Array.from(live, file => file.path) };
   }
 }
 

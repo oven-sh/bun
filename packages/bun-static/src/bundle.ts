@@ -46,8 +46,10 @@ import {
   MAX_BLANK_DATA,
   MODE,
   NeedsBundler,
+  READS_MODE,
   SOURCE_PHASE,
   transpile,
+  UNDECIDED,
   WITH_MODE,
   withMarkedPhase,
   withoutInjected,
@@ -96,6 +98,8 @@ export interface Bundle {
   /** Files that the program reads, and whether it needs more than their names. */
   data?: Map<string, boolean>;
   listed?: Listing[];
+  /** The paths of the modules that the linker has taken. */
+  inputs?: string[];
   /** Where its modules will differ from Bun's. */
   warnings?: string[];
   /** Those that no file names. They are loaded by their paths. */
@@ -985,7 +989,7 @@ async function link(
       .flatMap(s => s.declarations ?? [s])
       .flatMap((d: Node) => boundNames(d.id).map(id => stemOf(id.name))),
   );
-  const { origins, names } = await linkModules({
+  const { origins, names, inputs } = await linkModules({
     entry,
     script: options.script,
     hasAssets: lessons.assets.length > 0,
@@ -1046,6 +1050,7 @@ async function link(
     addons: lessons.addons,
     assets,
     origins,
+    inputs,
   });
 }
 /** The bundler puts the first value of a member of an enum where that is read, even if it is assigned. So a use that remains counts as a store. */
@@ -1078,6 +1083,26 @@ async function withCyclesInOrder(made: Bundle, entry: string, options: FlattenOp
     made = await bundle(entry, options.assetNaming, lessons).catch(() => made);
   }
 }
+/** AOT also follows NODE_ENV through imports, variables and control flow. This names the files that it leaves out that way. */
+async function withWarningsOfMode(made: ReturnType<typeof load>, { entries, contents }: Lessons) {
+  const modules = made.inputs ?? Array.from(filesIn(made), name => resolve(name));
+  const own = [...new Set([...modules, ...made.workers, ...(made.data?.keys() ?? [])])].filter(
+    path => path[0] === "/" && !homeOf(path) && !entries.includes(path),
+  );
+  const readsMode = (path: string) =>
+    (entries.includes(path) || /\.[cm]?[jt]sx?$/.test(path)) &&
+    existsSync(path) &&
+    READS_MODE.test(readFileSync(path, "utf8"));
+  if (!own.length || ![...entries, ...modules].some(readsMode)) return made;
+  const needed = contents ?? (await contentsByAOT(entries));
+  const others = own.filter(path => needed?.has(path) === false);
+  const possible = others.length ? await contentsByAOT(entries, UNDECIDED) : undefined;
+  for (const path of others.filter(path => possible?.has(path)).sort())
+    (made.warnings ??= []).push(
+      `"${relative("", path)}" is in the executable although the branch that loads it never runs. If that is for development, have it test process.env.NODE_ENV itself`,
+    );
+  return made;
+}
 /** The linker takes a program that could tell a bundle from Bun's loader, or that the bundler refuses. */
 async function combine(entry: string, options: FlattenOptions) {
   const { without = [], otherEntries = [] } = options;
@@ -1104,9 +1129,13 @@ async function combine(entry: string, options: FlattenOptions) {
     if (again && filesIn(again).isSubsetOf(filesIn(loaded))) loaded = load(again, entry, false, lessons, options);
     return { ...loaded, warnings: warningsIf(false) };
   }
-  if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry"))) return choose();
+  const finish = (chosen: ReturnType<typeof load>) => withWarningsOfMode(chosen, lessons);
+  if (made && (assignsToEnum(made.source) || helpersOf(made.source).includes("var __commonJSRetry")))
+    return choose().then(finish);
   // The bundler lets a bad pattern through.
-  return choose(made).catch(error => (made && error instanceof SyntaxError ? choose() : Promise.reject(error)));
+  return choose(made)
+    .catch(error => (made && error instanceof SyntaxError ? choose() : Promise.reject(error)))
+    .then(finish);
 }
 
 /** An unset NODE_ENV reads as "production". The environment stays as it is, so that no child inherits that. */

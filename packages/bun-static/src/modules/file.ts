@@ -44,8 +44,11 @@ export const define = { "import.meta.env": "process.env", ...GIVEN_DEFINES };
 /** What `staticTierMode` marks those other forms with, until `withDefaultMode`. A read keeps its length there. */
 export const MODE = "NODE_ENV__or_as_production";
 export const WITH_MODE = { staticTierMode: true };
-const UNDECIDED = { "process.env.NODE_ENV": "process.env.NODE_ENV", "process.env.BUN_ENV": "process.env.BUN_ENV" };
-const READS_MODE = /_ENV(?<=\.\s*(NODE|BUN)_ENV)\b/;
+export const UNDECIDED = {
+  "process.env.NODE_ENV": "process.env.NODE_ENV",
+  "process.env.BUN_ENV": "process.env.BUN_ENV",
+};
+export const READS_MODE = /_ENV(?<=\.\s*(NODE|BUN)_ENV)\b/;
 const transpilers = new Map<string, Bun.Transpiler>();
 export function transpile(path: string, source: string, options: Bun.TranspilerOptions) {
   const isTyped = options.loader!.startsWith("ts");

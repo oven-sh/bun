@@ -129,6 +129,27 @@ test.concurrent
   600_000,
 );
 
+test.skipIf(!hasTier).each(["bundler", "linker"])(
+  "the build names the files for development that stay, without the %s",
+  async without => {
+    using cwd = tempDir("bun-static-mode", {
+      ...FILES,
+      "flag.js": 'export const isOff = false, isDev = process.env.NODE_ENV !== "production";',
+      "tools.js": 'import settings from "./dev.json"; console.log(settings);',
+      "main.js": `import { isDev, isOff } from "./flag.js";
+      if (isDev) import("./tools.js");
+      else import("./short.js");
+      if (isOff) import("./alone.js");
+      if (process.env.NODE_ENV !== "production") import("./pages/a.js");`,
+    });
+    const { warnings } = await flatten(`${cwd}/main.js`, true, { script: "main.js", without: [without] }, {});
+    expect(warnings).toEqual([
+      expect.stringContaining('/dev.json" is in the executable although the branch'),
+      expect.stringContaining('/tools.js" is in the executable although the branch'),
+    ]);
+  },
+);
+
 test.concurrent.skipIf(!hasTier).each(["main.js --without bundler", "main.js --without linker", "0.js"])(
   "a branch for development still decides the format of its file: %s",
   async command => {

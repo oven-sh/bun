@@ -2,6 +2,7 @@
 
 use super::ast::{Attribute, Flags, Id, Kind, Node, Span, Tree};
 use super::data::{self, Display};
+use super::printer::Words;
 use super::{Options, Parser};
 use crate::options::HtmlWhitespaceSensitivity;
 use bun_core::strings;
@@ -261,6 +262,13 @@ impl<'a> Tree<'a> {
                 return true;
             }
             if !node.has(Flags::IS_COMPLETE) {
+                return true;
+            }
+            // The line break in `{% a⏎b %}` stays, so `<![endif]-->` would be broken too.
+            let text = node.span.of(options.original_text);
+            if Words::new(text, options.parser == Parser::Html)
+                .any(|word| strings::contains_char(word, b'\n'))
+            {
                 return true;
             }
         }

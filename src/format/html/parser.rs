@@ -5,7 +5,6 @@ use super::ast::{Attribute, Flags, Id, Kind, Node, Span, StartTagComment, Tree};
 use super::data::{self, TagDefinition};
 use super::error::{ErrorKind, SyntaxError};
 use super::lexer::{self, ContentType, GetTagContentType, LexedAttribute, Parts, Token, TokenType};
-use super::utilities::is_pre_like;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 
@@ -166,7 +165,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         let open = || self.container_stack.iter();
         if open().any(|&it| self.is_called(it, b"body"))
             && open().any(|&it| self.needs_end_tag(it))
-            && !open().any(|&it| is_pre_like(&self.tree[it]))
+            && !open().any(|&it| data::is_pre_tag(&self.tree[it].name.to_ascii_lowercase()))
         {
             for &container in &self.container_stack {
                 self.tree[container].flags |= Flags::IS_LEFT_OPEN;

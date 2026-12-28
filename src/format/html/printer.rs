@@ -897,7 +897,7 @@ impl<'t> Words<'t> {
         is_copied.then_some(at as u32)
     }
 
-    fn new(text: &'t [u8], has_tags: bool) -> Self {
+    pub(super) fn new(text: &'t [u8], has_tags: bool) -> Self {
         Words {
             rest: Some(text),
             may_be_closed: [has_tags; 4],

@@ -3659,9 +3659,14 @@ function f(a, b, c, d) {}
     const files = {
       "header.html": '<body>\n  <div class="a">\n    <nav>b</nav>\n    <main>\n',
       "optional.html": "<body><p>a<p>b\n",
+      "pre.html": "<body><PRE>\na\n",
     };
     const result = await formatChecked(files, [], { reads: Object.keys(files) });
-    expect(result.files).toEqual({ ...files, "optional.html": "<body>\n  <p>a</p>\n  <p>b</p>\n</body>\n" });
+    expect(result.files).toEqual({
+      ...files,
+      "optional.html": "<body>\n  <p>a</p>\n  <p>b</p>\n</body>\n",
+      "pre.html": "<body>\n  <pre>\na\n</pre>\n</body>\n",
+    });
     expect(result.exitCode).toBe(0);
   });
 
@@ -5048,6 +5053,7 @@ function f(a, b, c, d) {}
       "b.html":
         '<input\n  type="checkbox"\n  name="a"\n  {% if form.a.value and form.b.value %}checked{% endif %}\n  id="a"\n/>\n',
       "c.html": "<p>\n  one <% a(\n  " + "b".repeat(70) + ") %>\n  three\n</p>\n",
+      "comment.html": "<!--[if mso]>{% if a\n  or b %}<![endif]-->\n",
       "d.mjml": `<mj-text {% if a == b %}align="left"{% endif %}>\n  ${"c".repeat(70)}\n  {% if d %}\n</mj-text>\n`,
     };
     const result = await format(files, [], { reads: Object.keys(files) });

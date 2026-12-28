@@ -966,7 +966,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // Is this a chain of expressions and comma operators?
-        if items.len() > 0 {
+        if let Some(mut value) = items.iter().copied().reduce(Expr::join_with_comma) {
             p.log_expr_errors(&mut errors);
             if spread_range.len > 0 {
                 p.log()
@@ -974,7 +974,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 return Err(crate::Error::SyntaxError);
             }
 
-            let mut value = Expr::join_all_with_comma(items);
             p.mark_expr_as_parenthesized(&mut value);
             return Ok(value);
         }

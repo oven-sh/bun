@@ -712,21 +712,6 @@ impl Expr {
         )
     }
 
-    pub fn join_all_with_comma(all: &[Expr]) -> Expr {
-        debug_assert!(!all.is_empty());
-        match *all {
-            [only] => only,
-            [first, second] => Expr::join_with_comma(first, second),
-            _ => {
-                let mut expr = all[0];
-                for it in &all[1..] {
-                    expr = Expr::join_with_comma(expr, *it);
-                }
-                expr
-            }
-        }
-    }
-
     pub fn extract_numeric_values_in_safe_range(left: &Data, right: &Data) -> Option<[f64; 2]> {
         let l_value = left.extract_numeric_value()?;
         let r_value = right.extract_numeric_value()?;

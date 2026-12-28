@@ -2392,6 +2392,20 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     );
   });
 
+  test("the library's objects are instances of other code's wrapper of their class", async () => {
+    const source = `const fs = require("node:fs");
+      ${required};
+      const made = [fs.statSync("/"), fs.readdirSync("/", { withFileTypes: true })[0], {}];
+      console.log([fs.Stats, fs.Dirent, fs.Dir].map(C => made.map(o => +(o instanceof C)).join("")).join());`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const fs = require("node:fs");
+        fs.Stats = Object.assign(function () {}, { prototype: fs.Stats.prototype });
+        fs.Dirent = new Proxy(fs.Dirent, {});
+        fs.Dir = class extends fs.Dirent {};`,
+    });
+    expect(await program.compare(["/loaded.cjs"])).toBe("100,010,000\n");
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

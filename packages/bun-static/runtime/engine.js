@@ -2100,6 +2100,17 @@ function bridge(roots, units, open) {
       if (isOverflow(error)) throw error;
     }
   }
+  /** For other code's wrapper of a module's class, and for the prototype of both, the system library's version of that prototype. */
+  const ownPrototypes = new WeakMap();
+  /** Comes before static code has the wrapper in the place of its class. */
+  function noteClass(C) {
+    const { prototype } = C;
+    if (!places.has(prototype)) return;
+    const own = ownPrototypes.get(prototype) ?? unlessThrown(Op.OWN_VERSION, process, ...places.get(prototype));
+    if (own) ownPrototypes.set(prototype, own).set(C, own);
+  }
+  const { isPrototypeOf } = Object.prototype;
+  const isOfOwnVersion = (o, C) => ownPrototypes.has(C) && Reflect.apply(isPrototypeOf, ownPrototypes.get(C), [o]);
   /** The change may be to getOrInsert, which AOT does not lock. */
   const entryOf = (map, key, first) => (map.has(key) || map.set(key, first), map.get(key));
   function tellChange(o, key, how, old) {
@@ -2183,6 +2194,8 @@ function bridge(roots, units, open) {
     }
     if (former === Former.ABSENT && first === undefined) entryOf(additions, o, new Set()).add(key);
     const wasAdded = !d && additions.get(o)?.delete(key);
+    if (holder !== o && typeof d?.value === "function" && typeof key === "string" && isClassName(key))
+      noteClass(d.value);
     const taken = tell(holder);
     // Nothing else tells of the length of a list.
     if (!d && Array.isArray(o) && o !== Array.prototype)
@@ -2659,7 +2672,7 @@ function bridge(roots, units, open) {
     set: (o, key, value) => void (o[key] = value),
     has: (o, key) => key in o,
     delete: (o, key) => delete o[key],
-    instanceof: (o, C) => o instanceof C,
+    instanceof: (o, C) => o instanceof C || (!!overwritten && isStatic(o) && isOfOwnVersion(o, C)),
     isAnyArrayBuffer,
     textOfData: (o, ancestor, gap, indent) => binding.textOfData(o, ancestor, gap, indent) ?? OPERATIONS.rawText(o),
     textOfElements: binding.textOfData,
@@ -2900,7 +2913,6 @@ function bridge(roots, units, open) {
         });
       }
     }
-    const { isPrototypeOf } = Object.prototype;
     const inherits = (o, prototype) => Reflect.apply(isPrototypeOf, prototype, [o]);
     /** What replaces a method gets the objects of both tiers, but only has the original of its own. */
     function acceptStaticObjects({ path, o, first }) {

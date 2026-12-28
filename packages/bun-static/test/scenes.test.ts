@@ -183,7 +183,10 @@ describe.concurrent.skipIf(!hasTier)("as in Bun", () => {
     const where = [(server.address() as AddressInfo).port, directory];
     const calls = product([...kinds, "a reader of the engine", "a late reader"], ["none", "static", "engine"], [where]);
     calls.push(...product(ofRefills, ["static", "engine"], [where]));
-    const fixed = Object.fromEntries([...kinds, ...ofRefills].map(kind => [kind, ["in time"]]));
+    // A timeout of the engine has all its steps anyway.
+    const ofImmediates = "a streamed answer that is handled in immediates";
+    calls.push(...product([ofImmediates], ["static"], [where]));
+    const fixed = Object.fromEntries([...kinds, ...ofRefills, ofImmediates].map(kind => [kind, ["in time"]]));
     await compare("spells.mjs", PARTS, calls, fixed);
   });
 

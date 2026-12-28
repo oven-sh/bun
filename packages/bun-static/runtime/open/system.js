@@ -1116,7 +1116,7 @@ function noteEndOfTask() {
   "use shared";
   if (immediates.length && $at(immediates, immediates.length - 1).$$number > openTaskBegan) {
     if (!isWaitingTimer(immediateOfTasks)) tasksBegan = openTaskBegan;
-    ((immediateOfTasks = $at(immediates, immediates.length - 1)), (stepsLeft = 0));
+    ((immediateOfTasks = $at(immediates, immediates.length - 1)), (stepsLeft = refillsLeft = 0));
   }
   openTaskBegan = -1;
 }

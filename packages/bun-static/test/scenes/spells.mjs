@@ -177,7 +177,9 @@ await {
     const server = createServer().listen(0, "127.0.0.1");
     await once(server, "listening");
     const socket = connect(server.address().port, "127.0.0.1");
-    const onChunk = () => (socket.write("a"), setImmediate(() => {}), Bun.sleepSync(1));
+    const onChunk = () => (socket.write("a"), Bun.sleepSync(1));
+    const repeat = () => setImmediate(repeat);
+    repeat();
     await isStreamedInTime(3e6, "size=3000000", { onChunk });
   },
   "two streamed answers": () => isStreamedInTime(6e6, "size=3000000", { count: 2 }),
@@ -187,6 +189,8 @@ await {
   "a streamed answer that is read slowly": () =>
     isStreamedLess(4.5e6, "size=4500000", { spell: 100, onChunk: () => Bun.sleepSync(50) }),
   "a streamed answer that is encoded": () => isStreamedLess(4e6, "size=4000000&encoded=1"),
+  "a streamed answer that is handled in immediates": () =>
+    isStreamedLess(2e6, "size=3000000", { onChunk: () => setImmediate(() => Bun.sleepSync(1)) }),
   async "tasks beside a streamed answer"() {
     for (let n = 0; n < 20; n++) {
       let [size, most] = [0, 0];

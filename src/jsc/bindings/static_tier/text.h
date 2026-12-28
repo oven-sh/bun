@@ -830,10 +830,12 @@ INLINE u32 hash_of_samples(P data, u64 size) {
   if (size < 8) return mix(size < 4 ? UNTYPED(u16, data) | (u8)data[size - 1] << 16 | size << 24 : UNTYPED(u32, data) + 0x85ebca6bul * UNTYPED(u32, data + size - 4) + size);
   return mix((UNTYPED(u64, data) * 0x85ebca6b + UNTYPED(u64, data + (size - 8) / 2)) * 0xc2b2ae35 + UNTYPED(u64, data + size - 8) + size);
 }
-// See "shared_text" in json.h. The collector takes out those that die or may move.
+// See "shared_text" in json_tokens.h. The collector takes out those that die or may move.
 PROCESS_VARIABLES
 static struct { R string; u32 hash; } recent_texts[2048];
 static B has_recent_texts;
+// While it finds none, it only looks now and then.
+INLINE B is_worth_a_look(u64& misses) { return ++misses <= 256 || misses % 31 == 0; }
 // From 2 to 16 characters of Latin-1. It reads a whole chunk.
 OUTLINE P shared_short_text(P data, u64 length) {
   Chunk chunk = CHUNK(data) & first_bytes(length);

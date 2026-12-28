@@ -1211,11 +1211,10 @@ INLINE P original_of_long(StringImpl* text) {
   for (auto& entry : BRIDGE.long_strings) if (text == entry.text.impl() && entry.string) return entry.string;
   return nullptr;
 }
-// The same text may cross any number of times, and be kept each time. See "shared_text" in json.h.
+// The same text may cross any number of times, and be kept each time. See "shared_text" in json_tokens.h.
 static P shared_long_text(const String& text) {
-  // While it finds none, it only looks now and then.
   NO_ROOT u64 misses;
-  if (++misses > 256 && misses % 31) return nullptr;
+  if (!is_worth_a_look(misses)) return nullptr;
   u32 hash = hash_of_samples(characters_of(text), text.sizeInBytes());
   // Two that take turns must not evict each other.
   auto pair = [&] { return std::span(recent_texts + (hash % std::size(recent_texts) & -2), 2); };

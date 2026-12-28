@@ -10,10 +10,35 @@ static u8 last_key;
 static B is_next_list_short;
 static B expects_short_list(void) { return is_next_list_short; }
 // How many fewer than four elements it has room for.
-NO_ROOT u8 unwanted_room;
+NO_ROOT i8 unwanted_room;
+// The most that an array is made with room for.
+constexpr u64 MAX_FITTED_LIST = 28;
 static B expects_one_element(void) { return unwanted_room == 3; }
 static P dyn_expected_array(void) { return empty_array(4 - unwanted_room); }
-static void expect_length(u64 length) { is_next_list_short = is_frugal && (length <= 2 || length > 6), unwanted_room = is_next_list_short ? 3 - (length == 2) : 0; }
+static void expect_length(u64 length) {
+  is_next_list_short = is_frugal && (length <= 2 || length > 6), unwanted_room = is_next_list_short ? 3 - (length == 2) : 0;
+  // A 3 may stand for any length.
+  if (UNLIKELY(fits_lists) && length != 3) unwanted_room = length - 1 < MAX_FITTED_LIST ? 4 - length : 3;
+}
+// Without an early exit, this is vectorized.
+template<typename Unit> PURE B same_units(const Unit* units, const u8* bytes, u64 length) {
+  Unit differences = 0;
+  for (u64 n = 0; n < length; n++) differences |= units[n] ^ bytes[n];
+  return !differences;
+}
+// The records of a document repeat many of their values. So a string is looked for among those that have lately been read.
+static P shelve_new_string(P, P earlier);
+template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto make) {
+  if (length < 2) return P_V(length ? str_unit(*units) : EMPTY);
+  u32 hash = hash_of_samples((P)units, length * sizeof(Unit));
+  auto& recent = recent_texts[hash % std::size(recent_texts)];
+  if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == length && !is_rope(s))
+    if (IS_WIDE(s) == sizeof(Unit) - 1 ? same_bytes(DATA(s), (P)units, length * sizeof(Unit)) : !IS_WIDE(s) && same_units(units, (u8*)DATA(s), length)) return P_V(s);
+  P s = make();
+  if (UNLIKELY(LEN(s) > MAX_SMALL)) s = shelve_new_string(s, R_P(recent.string));
+  return recent = { P_R(s), hash }, has_recent_texts = true, P_V(s);
+}
+NO_ROOT u64 unshared_texts;
 template<typename Unit> struct Tokens {
   P s;
   const Unit* units = (Unit*)DATA(s);
@@ -72,12 +97,17 @@ template<typename Unit> struct Tokens {
       if (count += t.at - from; t.at == end) return { out, end };
     }
   }
+  OUTLINE P shared_excerpt(P s, u64 from, u64 to) {
+    u64 misses = std::exchange(unshared_texts, 0);
+    return V_P(shared_text((Unit*)DATA(s) + from, to - from, [&] { return unshared_texts = misses, str_excerpt(s, from, to); }));
+  }
   // From its quote on. Null if it is none.
   template<B is_key> ALWAYS_INLINE P string() {
     u64 from = ++at;
     P out;
     if (skip_plain(); UNLIKELY(here() != '"')) std::tie(out, at) = unescaped(s, from);
     else if (!is_key && sizeof(Unit) == 1 && UNLIKELY(is_frugal) && at - from - 2 < 15) out = shared_short_text((P)(units + from), at - from);
+    else if (!is_key && !HAS_PARTS && UNLIKELY(saves_room) && at - from - 2 < MAX_SMALL && is_worth_a_look(unshared_texts)) out = shared_excerpt(s, from, at);
     else out = is_key ? key_slice(s, from, at) : at - from <= 24 ? str_slice(s, from, at) : str_excerpt(s, from, at);
     return at++, out;
   }
@@ -109,9 +139,21 @@ template<typename Unit> struct Tokens {
     for (u64 n = 1; n < std::min<u64>(rest, 48) && length < 3 && units[n] != ']';) length += units[n++] == ',';
     return length;
   }
+  // Of a short list with no list or object in it. Otherwise 3. Strings may mislead it.
+  OUTLINE u64 count_elements(P text, u64 rest) {
+    for (u64 n = 1, length = 1; n < std::min(rest, 16 * MAX_FITTED_LIST); n += 16) {
+      u64 brackets = hits_of((Chunk)(((CHUNK(text + n) | 32) == '{') | (CHUNK(text + n) == ']')));
+      length += std::popcount(hits_of((Chunk)(CHUNK(text + n) == ',')) & ~brackets & (brackets - 1)) / HIT_BITS;
+      if (length > MAX_FITTED_LIST) return length;
+      if (brackets) return text[n + first_of(brackets)] == ']' ? length : 3;
+    }
+    return 3;
+  }
   OUTLINE V leaf(P s) {
     Tokens t { s };
     i32 c = t.peek();
+    if (sizeof(Unit) == 1 && c == '[' && UNLIKELY(fits_lists))
+      if (u64 length = count_elements((P)(t.units + t.at), t.length - t.at); length != 3) return expect_length(length), t.take(), 0;
     if (c == '[' || c == '{') return expect_length(UNLIKELY(is_frugal) && c == '[' ? guess_length(t.units + t.at, t.length - t.at) : 3), t.take(), 0;
     V value = c == '"' ? P_V(t.template string<false>()) : c <= '9' ? t.number() : c == 't' ? 3 * t.word("true") : c == 'f' ? 2 * t.word("false") : t.word("null");
     return value ? (t.take(), keep(P_V(s)), value) : t.fail();

@@ -224,24 +224,6 @@ static struct JSONStep { R from; Key key; R to; } json_steps[512];
 // The latest of those for short keys in ASCII, by their first bytes. With the text up to the colon, neither the end of a key nor its string is needed.
 static struct { u8 text[32]; R from, to; u16 size, place; } json_leaps[256];
 static u8 json_leap_numbers[2048], last_json_leap;
-// Without an early exit, this is vectorized.
-template<typename Unit> PURE B same_units(const Unit* units, const u8* bytes, u64 length) {
-  Unit differences = 0;
-  for (u64 n = 0; n < length; n++) differences |= units[n] ^ bytes[n];
-  return !differences;
-}
-// The records of a document repeat many of their values. So a string is looked for among those that have lately been read.
-static P shelve_new_string(P, P earlier);
-template<typename Unit> INLINE V shared_text(const Unit* units, u64 length, auto make) {
-  if (length < 2) return P_V(length ? str_unit(*units) : EMPTY);
-  u32 hash = hash_of_samples((P)units, length * sizeof(Unit));
-  auto& recent = recent_texts[hash % std::size(recent_texts)];
-  if (P s = R_P(recent.string); recent.hash == hash && s && LEN(s) == length && !is_rope(s))
-    if (IS_WIDE(s) == sizeof(Unit) - 1 ? same_bytes(DATA(s), (P)units, length * sizeof(Unit)) : !IS_WIDE(s) && same_units(units, (u8*)DATA(s), length)) return P_V(s);
-  P s = make();
-  if (UNLIKELY(LEN(s) > MAX_SMALL)) s = shelve_new_string(s, R_P(recent.string));
-  return recent = { P_R(s), hash }, has_recent_texts = true, P_V(s);
-}
 // With "is_utf8", the source is a range of bytes, so nothing may become a view of it.
 // With "is_tight", the result might not fit, so it looks at the heap after each stretch of the text.
 template<typename Unit, B is_utf8 = false, B is_tight = false> struct JSONReader {

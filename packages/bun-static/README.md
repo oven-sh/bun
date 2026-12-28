@@ -762,6 +762,7 @@ Known bugs:
 - The image is read from `/proc/self/exe`, or else from the path that was executed. So an executable that cannot read itself does not run, nor one that the `ld.so` of a glibc before 2.36 starts.
 - In a closed program, an `Object.assign` that throws may have copied indices and symbols in the order of their insertion.
 - A computed name may miss a package, or the `exports` and `imports` of the program's `package.json`, unless its file spells the name or a start like `"#locales/"`. That way, it finds no data that a statement imports. As in AOT, such a start does not bring in all of its directory, so use a relative path for that. A replaced `require.resolve`, and a mock of `bun:test`, may be passed over.
+- An import of a name that a built-in module lacks may give `undefined`, with a warning, where Bun throws a `SyntaxError`.
 - `import defer` of a built-in module gives its usual namespace. In a package, `import.defer` of a computed name runs the module at once.
 - **`readdirSync` and `existsSync` below `import.meta.dir` see only the files that are embedded.** Add the others with `--asset`. The build warns if one of the program's own files lists a directory that is there in part, unless it tests for other endings than those of the missing files.
 - `require.cache[eval("__filename")]`, which ncc writes, may throw a `ReferenceError`.

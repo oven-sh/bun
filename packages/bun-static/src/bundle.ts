@@ -54,6 +54,7 @@ import {
 } from "./modules/file";
 import { reach, resolveName } from "./modules/graph";
 import { linkModules } from "./modules/link";
+import { errorOfImport, missingExports, withErrorsOfRequire } from "./modules/missing";
 import { ModuleObjects } from "./modules/objects";
 import { Order } from "./modules/order";
 import { editsOfReceivers } from "./modules/receivers";
@@ -782,9 +783,7 @@ async function bundle(entry: string, assetNaming: string | undefined, lessons: L
       const bytes = Buffer.from(edited.get(file) ?? (await Bun.file(file).text()));
       lessons.missing.add(`${file} ${bytes.subarray(offset + 1, offset + length - 1)} async`);
     } else if (file !== entry && (specifier || /^(No matching export|Ambiguous import)/.test(message))) {
-      const error = specifier
-        ? `Object.assign(new Error(${JSON.stringify(`Cannot find ${specifier[0] === "." ? "module" : "package"} '${specifier}'`)}), { code: "ERR_MODULE_NOT_FOUND" })`
-        : `new SyntaxError(${JSON.stringify(message)})`;
+      const error = specifier ? errorOfImport(specifier, file, entry) : `new SyntaxError(${JSON.stringify(message)})`;
       const cause = lessons.failing.get(resolve(/ in "(.*?)"/.exec(message)?.[1] ?? ""));
       lessons.failing.set(file, cause ?? `throw ${error}; export {};`);
       lessons.firstFailure ??= failure;
@@ -904,7 +903,6 @@ const filesIn = ({ metafile }: Bundle) =>
   new Set(
     Object.values(metafile!.outputs).flatMap(({ inputs, entryPoint = [] }) => Object.keys(inputs).concat(entryPoint)),
   );
-const REFUSED_REQUIRE = /\(\(\)=>\{throw new Error\("Cannot require module "\+("[^"]*")\);\}\)\(\)/g;
 function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons, options?: FlattenOptions) {
   useNames(bundle.origins.names());
   const zones = bundle.metafile && new DeadZones(bundle.source, bundle.origins);
@@ -916,14 +914,7 @@ function load(bundle: Bundle, entry: string, isScript = false, lessons?: Lessons
   if (bundle.metafile) source = new Order(source, bundle.metafile, entry).corrected;
   // The later stages know the bundler's spelling.
   source = source.replace(/^var \{require\}=import\.meta;/, "var require = import.meta.require;");
-  source = applyEdits(
-    source,
-    Array.from(findInCode(source, REFUSED_REQUIRE), ({ 0: found, 1: name, index }) => [
-      index,
-      index + found.length,
-      `(()=>{const error=new Error("Cannot find module '"+${name}+"'");error.code="MODULE_NOT_FOUND";throw error})()`,
-    ]),
-  );
+  source = withErrorsOfRequire(source, entry, bundle.metafile);
   const pieces = source.split(LINK);
   source = pieces.join("");
   let at = 0;
@@ -1153,7 +1144,18 @@ export async function flatten(
     mark += `\n${READS_DISK}\n/* defaultMaxListeners captureRejections INSPECT_MAX_BYTES */\n`;
   if (options.allowCodeFromDisk && !options.without?.includes("timeouts")) mark += `\n${LIMITS_FROM_DISK}\n`;
   const flat = imports.join("") + parts.join("") + source.slice(at) + mark;
-  return { source: withDefaultMode(flat, files.origins), ...files };
+  // The linker throws for those of a module that is loaded later.
+  const missing = missingExports(source)
+    .filter(({ name }) => !source.includes(`Export named '${name}' not found`))
+    .map(
+      ({ name, module }) =>
+        `"${module}" has no export named "${name}". It will be undefined, where Bun throws a SyntaxError`,
+    );
+  return {
+    source: withDefaultMode(flat, files.origins),
+    ...files,
+    warnings: [...(files.warnings ?? []), ...new Set(missing)],
+  };
 }
 
 /** The declarations that stand for an import. */

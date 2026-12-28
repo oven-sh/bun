@@ -34,6 +34,7 @@ import {
   type Request,
 } from "./file";
 import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
+import { isMissing, READS_REQUIRERS } from "./missing";
 import { loaderDeclarations, Output } from "./output";
 import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 
@@ -551,7 +552,7 @@ class ModuleLinker {
         `__importName(${quote(this.#pathOf(file))}, ${file.defers(n) ? null : this.#gated(file, n)}, `,
       );
     if (file.freeNames.has("eval") && !this.#isWrapper(file)) this.#showNames(file);
-    if (file.isOwn) this.#checkImports(file);
+    if (file.isOwn || this.#lacksBuiltin(file)) this.#checkImports(file);
   }
   /** The text of an `eval` knows the variables as they were written. */
   #showNames(file: File) {
@@ -576,6 +577,12 @@ class ModuleLinker {
       const wanted = members.filter(member => isNamed(member.slice(4, member.indexOf("("))));
       if (wanted.length) this.#out.edit(file, p.end - 1, p.end, `, { ${RENAMED}: true, ${wanted} })`);
     }
+  }
+  #lacksBuiltin({ imports }: File) {
+    const texts = () => this.#files.map(file => file.text);
+    return imports
+      .values()
+      .some(({ name, request: { target } }) => name && target.format === "host" && isMissing(name, target.path, texts));
   }
   #checkImports(file: File) {
     const check = ({ which }: Resolution, missing: string, ambiguous: string) => {
@@ -1185,6 +1192,7 @@ class ModuleLinker {
       MARKS: this.#requiresModules || setsMarks,
       SETS_MARKS: setsMarks,
       ASKS_IF_FROZEN: spells(ASKS_IF_FROZEN),
+      READS_REQUIRERS: spells(READS_REQUIRERS),
     });
     for (const file of live) if (file.format === "cjs") origins.commonJS.add(shownPath(relative("", file.path)));
     return { origins, names: names.originalNames };

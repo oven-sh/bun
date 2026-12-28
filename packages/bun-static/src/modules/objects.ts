@@ -6,6 +6,7 @@ import { virtualPath } from "../loader";
 import { mentions, statementsOf } from "../parse";
 import { boundNames, children, type Node, type Var } from "../scope";
 import { resolveAlone, type Edit } from "../sloppy";
+import { READS_REQUIRERS } from "./missing";
 import { importOrder } from "./order";
 import { loaderDeclarations, loaderFor } from "./output";
 import { evaluatesModule, isTested, MAX_WRITTEN, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
@@ -208,6 +209,7 @@ export class ModuleObjects {
       FORWARDS: !!forwarders,
       LENDS: keys.has("require"),
       MAIN: filenameOf(entry),
+      READS_REQUIRERS: READS_REQUIRERS.test(source),
     };
     edits.push([top, top, loaderFor(names, constants) + added]);
     const isDeclared = (name: string) =>

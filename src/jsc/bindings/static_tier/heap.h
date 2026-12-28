@@ -212,7 +212,7 @@ enum {
 };
 // For IF_NEW, until the next collection. An operation has to clear it if it returns a cell without a header.
 NO_ROOT u64 awaited_cell;
-OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason);
+OUTLINE void collect(u32 reason), collect_for(i64 bytes), next_run(u32 bin, u32 reason), catch_up_on_return(void);
 static void start_tracing(void), rest_tracing(void), doubt_clean_pages(void), end_tracing(void), end_runs(void), forget_storage(P), note_prototype(Address);
 // A collection on request goes on in the engine, which asks for more of them. For so many switches, those skip dead words too.
 // Each switch also clears the stack, since the frames that serve one leave some words as they were, in every turn.
@@ -711,8 +711,9 @@ INLINE u32 bin_of_numbers(u32 bin) {
   // They must not pass for a view, nor for a string at the end of the build.
   return UNLIKELY(bin == VIEW_SIZE / 4 || is_prebuilding) ? OF_WORDS + bin : bin;
 }
-// This never collects.
+// This never collects, but its operation may on the way back.
 INLINE P take_storage(u32 bin, StorageKind kind = OF_WORDS) {
+  if (STRESSING) catch_up_on_return();
   bin = kind == OF_NUMBERS ? bin_of_numbers(bin) : kind + bin;
   if (P cell = R_P(state.free[bin])) return state.free[bin] = ((FreeCell*)cell)->next, cell;
   if (UNLIKELY(!has_cell(bin))) next_run(bin, NEVER);
@@ -740,8 +741,12 @@ static u32 move_fence(P cell);
 INLINE u32 room_of_cell(P cell) { return FENCING ? move_fence(cell) : PAGE_OF(cell)->size; }
 INLINE u64 with_fence(u64 size) { return !FENCING ? size : size <= MAX_SMALL ? std::min(size + FENCE, MAX_SMALL) : size + FENCE; }
 INLINE P fenced(P cell, u64 asked, u64 used = 0) { return FENCING ? fence_cell(cell, used, asked) : cell; }
+OUTLINE P alloc_pages_of_storage(u64 size, B zeroed) {
+  if (UNLIKELY(until_collection < 0) || STRESSING) catch_up_on_return();
+  return alloc_pages(size, zeroed);
+}
 INLINE P alloc_long_storage(u64 size, StorageKind kind, B zeroed = false) {
-  P p = alloc_pages(size, zeroed);
+  P p = alloc_pages_of_storage(size, zeroed);
   if (kind == OF_NUMBERS) PAGE_OF(p)->has_only_numbers = true;
   if (kind == OF_VALUES) PAGE_OF(p)->bin = OF_VALUES;
   return p;

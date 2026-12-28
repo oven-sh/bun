@@ -10,7 +10,7 @@
 //    Without parts, also where generated code asks for storage of any size. See "give_storage".
 //    Its frames are guessed at, so a pointer into a cell will do, but not one to its end. With AMID_OBJECT, an object that the stack
 //    points at may be unfinished. Any other must be whole. The stores that fill a cell which the stack points at need no barrier.
-// 2. On the way back to generated code, from whatever may call "flatten" or returns a cell that it has just taken. See returns.h. That includes functions
+// 2. On the way back to generated code, from whatever may call "alloc" or "flatten", or returns a cell that it has just taken. See returns.h. That includes functions
 //    that only "read". No frame of the runtime is left, so all that is still needed has to be in the result, in a root or in "state.pair".
 //    Only the result may be unfinished, and only in a program with a realm.
 // 3. In malloc, while "waiting_frame" says that a native or the engine runs. See budget.h. Their frames are not searched, so they only
@@ -224,7 +224,7 @@ OUTLINE void next_run(u32 bin, u32 reason) {
   if (INSPECTS(RUNS)) TAIL Fast::inspect_run(bin, reason);
   if (check_in_heap(); STRESSING && reason != NEVER) provoke();
   if (UNLIKELY(until_collection < 0) && reason != NEVER) TAIL collect_for_run(bin, reason);
-  if (UNLIKELY(until_collection < 0) && !is_flattening) postpone_collection();
+  if (UNLIKELY(until_collection < 0) && !is_flattening) postpone_collection(), catch_up_on_return();
   Run& run = state.runs[bin];
   Page& page = *state.current[bin];
   u64 first = ((clear_until[bin] - 1) & -PAGE) + SWEPT(page), bytes = 64 * run.size;
@@ -1921,6 +1921,15 @@ template<auto give, typename Size> static auto give_storage(P a, u64 count, Size
 constexpr auto inferred_grow = give_storage<array_grow, u32>;
 constexpr auto inferred_grows = give_storage<array_grows, u32>;
 constexpr auto inferred_zeroed = give_storage<array_zeroed, u64>;
+// The runtime takes storage amid an operation, where it cannot collect. Mostly a new object comes soon, but not in a loop that only makes the old ones grow.
+// Without parts, "give_storage" comes first. See returns.h.
+OUTLINE void catch_up_on_return(void) {
+  if (collection_stage != NO_COLLECTION || is_collecting || is_prebuilding) return;
+  B is_overdue = is_pressed || -until_collection > (ceiling_bytes ? 0 : marked_bytes / 4) + (1 << 20) || (program.inspects && collections % 2);
+  // It may replace the detour of a rope.
+  if (is_overdue) collect_on_return(AMID_OBJECT | (detoured_address ? detour_reason & FULLY : 0));
+  else if (STRESSING) provoke_detour();
+}
 static void start_tracing(void) {
   Natives::Memory::runtime = &MEMORY_RUNTIME, state.sure_elements = MAX_SMALL / 8, start_budget();
   scratch_size = lean.is_on ? std::clamp(still_allowed().least() / 256, SEGMENT, SCRATCH_SIZE) : SCRATCH_SIZE;

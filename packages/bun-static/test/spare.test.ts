@@ -139,3 +139,25 @@ test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=c
   },
   600_000,
 );
+
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=closed,parts", "--without=inference"])(
+  "garbage is freed even if only the growth of older objects needs new memory, %s",
+  async flag => {
+    using directory = tempDir("bun-static-spare", {});
+    const [source, exe] = [join(import.meta.dir, "spare/grown.mjs"), `${directory}/main`];
+    const cli = [bunExe(), join(import.meta.dir, "../cli.ts"), source, flag, "-o"];
+    await run({}, ...cli, exe);
+    await run({}, ...cli, `${exe}-checked`, "--check");
+    await run({ BUN_STATIC_INSPECT: "1" }, ...cli, `${exe}-inspected`);
+    for (const kind of ["pushed", "indexed", "named", "large"]) {
+      // Up to 120 MB are alive.
+      const [limited, sum] = await run({ BUN_STATIC_MEMORY_MB: "180" }, exe, kind, "30000");
+      expect(+limited, kind).toBeLessThan(180);
+      expect(sum).toBe((await run({}, bunExe(), source, kind, "30000"))[1]);
+      const [, expected] = await run({}, bunExe(), source, kind, "500");
+      expect((await run({}, `${exe}-checked`, kind, "500"))[1]).toBe(expected);
+      expect((await run({ BUN_STATIC_INSPECT: "1x3" }, `${exe}-inspected`, kind, "500"))[1]).toBe(expected);
+    }
+  },
+  600_000,
+);

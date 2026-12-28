@@ -1,6 +1,7 @@
 // Code from a string runs in runtime/evaluator, or in the engine's interpreter. A direct `eval` gets at the variables around it through accessors.
 
 import vm from "node:vm";
+import { RESERVED } from "../modules/bindings";
 import { loaderDeclarations } from "../modules/output";
 import type { Origins } from "../origins";
 import { parse, statementsOf } from "../parse";
@@ -10,6 +11,7 @@ import {
   children,
   contains,
   isClass,
+  originalNames,
   privateMembers,
   resolve,
   type Node,
@@ -17,7 +19,7 @@ import {
   type Var,
 } from "../scope";
 import { findInCode } from "../skim";
-import { accessorsOf, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
+import { accessorsAs, applyEdits, lookFirstIn, NAMES_IN_TEXT, type Edit } from "../sloppy";
 
 /** The function or the member of a class that `this` belongs to. */
 function ownerOf(n: Node): Node {
@@ -106,18 +108,23 @@ function isApartFrom(body: Node, v: Var): boolean {
   );
 }
 const listOf = (ids: Node[]) => `",${[...new Set(ids.map(id => id.name))]},"`;
+const declaredByTexts = (source: string) =>
+  new Set(source.matchAll(/\b(?:var|function) (\w+)(?<=["'`].{0,200})/g).map(([, name]) => name));
 /** Code would be slow if it had to look for these, so it only does if the source has a declaration. Otherwise one is warned of. */
-function fixedBuiltins(source: string) {
+function fixedBuiltins(declared: Set<string>) {
   const fixed = new Set<string>(vm.runInNewContext("Object.getOwnPropertyNames(this)"));
   for (const name of "Bun Buffer URL Worker console global performance process".split(" ")) fixed.add(name);
   for (const name of ["escape", "unescape"]) fixed.delete(name);
-  for (const [, name] of source.matchAll(/\b(?:var|function) (\w+)(?<=["'`].{0,200})/g)) fixed.delete(name);
+  for (const name of declared) fixed.delete(name);
   return fixed.add("eval").add("globalThis");
 }
 function shareDeclared(bodies: Set<Node>, program: Node, source: string) {
   if (!bodies.size) return [];
   const edits: Edit[] = [];
-  const fixed = fixedBuiltins(source);
+  const declared = declaredByTexts(source);
+  const fixed = fixedBuiltins(declared);
+  const mayBeMadeUp = ({ name, v }: Node) =>
+    /^(__|require_|init_)/.test(name) && (v || !declared.has(name) || RESERVED.test(name));
   function visit(n: Node, objects: string[], body?: Node) {
     if (bodies.has(n)) {
       const { start } = n.body.find((s: Node) => !s.directive);
@@ -136,7 +143,8 @@ function shareDeclared(bodies: Set<Node>, program: Node, source: string) {
       n.isUse &&
       n.name &&
       (n.v ? isAround(n.v.scope, body!) || isApartFrom(body!, n.v) : !fixed.has(n.name)) &&
-      !/^(__|require(_|$)|init_|arguments$)/.test(n.name)
+      !/^(require|arguments)$/.test(n.name) &&
+      !mayBeMadeUp(n)
     )
       edits.push(
         ...(n.v || (n.name in globalThis && n.parent.operator !== "typeof")
@@ -213,6 +221,8 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const names = new Set(["require"]);
   const [outer, lexical, local]: string[][] = [[], [], []];
   const ofProgram = new Set<string>();
+  /** What `respell` has made of the variables that were named like a helper of the bundler. */
+  const respelled = new Map<string, string>();
   let [around, isInClass] = [call.parent, false];
   for (; !(around.scope ?? around.fn); around = around.parent)
     if (isClass(around) && (isInClass = true) && around.id) names.add(around.id.name);
@@ -220,10 +230,8 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const body = first.fn.parent ? first.fn.node.body : first.fn.node;
   for (let scope: Scope | null = first; scope; scope = scope.parent)
     for (const { name, kind, ready } of scope.vars.values())
-      if (
-        kind !== "this" &&
-        !/^(%.*|arguments|eval|__(aboveExports|commonJS|esm|require|stored|topScope\w+))$/.test(name)
-      ) {
+      if (kind !== "this" && !/^(%.*|arguments|eval|__(stored|topScope\w+))$/.test(name)) {
+        if (scope.node.type === "Program" && /^__(aboveExports|commonJS|esm|require)$/.test(name)) continue;
         if (WITH_OBJECT.test(name) && call.start < ready) continue;
         if (call.end <= scope.node.discriminant?.end) continue;
         // A default value does not see the variables of the body.
@@ -243,6 +251,8 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
         if (scope.node.type !== "Program") local.push(name);
         else if (!names.has(name)) ofProgram.add(name);
         names.add(name);
+        const written = originalNames.get(name)!;
+        if (name === written?.concat("_") && !names.has(written)) (names.add(written), respelled.set(written, name));
       }
   const isSloppy = first.fn.isSloppy && !isInClass;
   const isReserved = (name: string) =>
@@ -255,7 +265,9 @@ function editFor(call: Node, bodies: Set<Node>, caches: string[], source: string
   const mayKeep = !isSloppy && !isInBody && known === undefined && !visible.some(name => WITH_OBJECT.test(name));
   const lasting = visible.filter(name => mayKeep && ofProgram.has(name));
   const accessors = (name: string) =>
-    ofProgram.has(name) && sees(name) === "reads" ? `get ${name}() { return ${name}; }` : accessorsOf(name);
+    ofProgram.has(name) && sees(name) === "reads"
+      ? `get ${name}() { return ${name}; }`
+      : accessorsAs(name, respelled.get(name) ?? name);
   const members = visible
     .filter(name => !mayKeep || !ofProgram.has(name))
     .map(name => (WITH_OBJECT.test(name) ? name : accessors(name)));

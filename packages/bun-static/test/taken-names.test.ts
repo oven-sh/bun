@@ -206,4 +206,14 @@ describe.skipIf(!hasTier)("the names", () => {
     "--without",
     "bundler",
   );
+
+  agrees("of helpers in the text of an eval", {
+    "main.cjs": `require("bundled"); ${LOADS}`,
+    "node_modules/bundled/index.js": `var __commonJS = 1, __toESM = () => {}, __export = 2, __export_ = 3;
+      for (const text of ["__commonJS++", "__toESM.name", "__export + __export_"]) console.log(eval(text + " ".repeat(process.argv.length)));
+      module.exports = (__require => console.log(eval("__" + "require".padEnd(process.argv.length)), __commonJS))(4);`,
+  });
+  agrees("of helpers that an eval declares", {
+    "main.cjs": `function f() { eval("var __esm = 1; var init_x = 2"); return __esm + init_x; } console.log(f());`,
+  });
 });

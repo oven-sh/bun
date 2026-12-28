@@ -43,8 +43,9 @@ function withoutWith(id: Node, around: Node[]): Edit[] {
   if (!objects.length || (/^(eval$|require_|__(?!esm\d)[a-z]\w{3})/.test(name) && p.callee === id)) return [];
   return lookFirstIn(objects, id);
 }
-export const accessorsOf = (name: string) =>
-  `get ${name}() { return ${name}; }, set ${name}(__build_value) { ${name} = __build_value; }`;
+export const accessorsAs = (key: string, name: string) =>
+  `get ${key}() { return ${name}; }, set ${key}(__build_value) { ${name} = __build_value; }`;
+export const accessorsOf = (name: string) => accessorsAs(name, name);
 
 const NAMES = /(?<![\w$]|[^.]\.)[A-Za-z_$\xaa-\uffff][\w$\xaa-\uffff]*/g;
 /** Without its keys and the words of its strings, if it can tell. */
@@ -174,12 +175,13 @@ function parsesAsModule(source: string) {
     return false;
   }
 }
-/** Renames the variables that only a script can have, and that the bundler refuses. Also those that are `taken`, unless an `eval` spells them. */
+const bodiesOfWith = (n: Node): Node[] => (n.type === "WithStatement" ? [n.body] : children(n).flatMap(bodiesOfWith));
+/** Renames the variables that only a script can have, and that the bundler refuses. Also those that are `taken`, unless an `eval` or a `with` spells them. */
 export function respell(source: string, taken?: Set<string>) {
   const edits: Edit[] = [];
   /** To a script, `await (x)` is a call. */
   let isModule: boolean | undefined;
-  const texts = `${taken?.size && source.match(/\beval\s*\(\s*(["'`]).*?\1/g)}`;
+  let texts = `${taken?.size && source.match(/\beval\s*\(\s*(["'`]).*?\1/g)}`;
   const isOdd = (name: string) =>
     /^(arguments|eval|await|yield)$/.test(name) || (taken?.has(name) && !texts.includes(name));
   function visit(n: Node) {
@@ -198,7 +200,9 @@ export function respell(source: string, taken?: Set<string>) {
     for (const child of n.shorthand ? [n.value] : children(n)) visit(child);
   }
   try {
-    visit(resolveAlone(parse(source, { sourceType: "script", allowReturnOutsideFunction: true })));
+    const program = resolveAlone(parse(source, { sourceType: "script", allowReturnOutsideFunction: true }));
+    if (taken?.size) texts += bodiesOfWith(program).map(({ start, end }) => source.slice(start, end));
+    visit(program);
   } catch {}
   return applyEdits(source, edits);
 }

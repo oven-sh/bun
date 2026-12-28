@@ -76,13 +76,13 @@ struct Sorter {
     }
     move(to, left, stop - left);
   }
-  void sort(void) {
-    u32 start = 0, end = sort_run(0), depth = 0;
-    if (end == count) return;
+  void sort(void) { if (u32 end = sort_run(0); end < count) merge_runs(end); }
+  [[gnu::noinline]] void merge_runs(u32 end) {
+    u32 start = 0, depth = 0;
     array_reserve(V_P(list), 2 * count, 8);
     memset(DATA(list) + 8ul * count, 0, 8ul * count), LEN(list) = 2 * count;
-    // Their powers rise.
-    struct { u32 start; i32 power; } waiting[34];
+    // Their powers rise. Making the list has left the address of the next page here, which would keep whatever a comparison makes there.
+    struct { u32 start; i32 power; } waiting[34] {};
     while (start < count) {
       u32 next = end < count ? sort_run(end) : count;
       i32 power = end < count ? std::countl_zero((u32)(((u64)(start + end) << 30) / count ^ ((u64)(end + next) << 30) / count)) : -1;

@@ -753,6 +753,22 @@ test.concurrent.skipIf(!hasTier || isASAN)(
   600_000,
 );
 
+test.concurrent.skipIf(!hasTier || isASAN).each(["--without=parts", "--without=inference"])(
+  "the frames of a built-in keep nothing that its callback makes, %s",
+  async flag => {
+    using cwd = tempDir("bun-static-stale", {});
+    const run = (...cmd: string[]) => runIn(`${cwd}`, ...cmd);
+    const source = join(import.meta.dir, "stale/callers.mjs");
+    await run(bunExe(), join(import.meta.dir, "../cli.ts"), source, "-o", "main", flag);
+    for (const name of (await run("./main"))[0].split(" ")) {
+      const [first, megabytes] = await run("./main", name);
+      expect(first).toBe("4001000");
+      expect(+megabytes, name).toBeLessThan(50);
+    }
+  },
+  600_000,
+);
+
 test.skipIf(!hasTier)("a compiler that cannot read the live words is refused", () => {
   const { stderr, exitCode } = Bun.spawnSync([bunExe(), "--static-tier", "--assemble", "--unlinked"], { env: bunEnv });
   expect(`${stderr}`).toContain("older than this Bun");

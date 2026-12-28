@@ -101,7 +101,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOwnFunctionsWithoutParameters, (JSC::JSGl
         RETURN_IF_EXCEPTION(scope, void());
         if (!isOwn || !descriptor.value() || !descriptor.value().isCallable())
             return;
-        JSValue length = descriptor.value().get(globalObject, vm.propertyNames->length);
+        JSValue length = descriptor.value().get(globalObject, JSC::Identifiers::lengthAtom());
         RETURN_IF_EXCEPTION(scope, void());
         if (!length.isNumber() || length.asNumber())
             return;
@@ -109,11 +109,11 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOwnFunctionsWithoutParameters, (JSC::JSGl
         RETURN_IF_EXCEPTION(scope, void());
         if (!answer.isObject() || answer.isCallable())
             return;
-        bool hasIterator = asObject(answer)->hasProperty(globalObject, vm.propertyNames->iteratorSymbol);
+        bool hasIterator = asObject(answer)->hasProperty(globalObject, JSC::Identifiers::iteratorSymbol());
         RETURN_IF_EXCEPTION(scope, void());
         if (!hasIterator)
             return;
-        makersOfIterators.append(key.isSymbol() ? JSValue(Symbol::create(vm, static_cast<SymbolImpl&>(*key.impl()))) : JSValue(jsString(vm, key.string())));
+        makersOfIterators.append(key.isSymbol() ? JSValue(Symbol::create(vm, static_cast<SymbolImpl&>(*key.impl()))) : JSValue(jsString(vm, key.string().impl())));
         makersOfIterators.append(descriptor.value());
     };
     // Reflect.ownKeys lists symbols after strings.
@@ -122,8 +122,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOwnFunctionsWithoutParameters, (JSC::JSGl
             if (key.isSymbol() != takesSymbols)
                 continue;
             callUnder(key);
-            RETURN_IF_EXCEPTION(scope, {});
+            RETURN_IF_EXCEPTION(scope, (makersOfIterators.overflowCheckNotNeeded(), encodedJSValue()));
         }
+    }
+    if (makersOfIterators.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return {};
     }
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), makersOfIterators)));
 }
@@ -264,7 +268,7 @@ String uncompiledCallerFile(VM& vm, CallFrame* callFrame)
     if (origin.isNull() || !url.isValid() || !url.protocolIsFile())
         return {};
     String path = url.fileSystemPath();
-    bool isFile = FileSystem::fileTypeFollowingSymlinks(path) == FileSystem::FileType::Regular;
+    bool isFile = FileSystem::fileTypeFollowingSymlinks(path.impl()) == FileSystem::FileType::Regular;
     return isFile && !isCompiledModule(path) ? path : String();
 }
 
@@ -539,7 +543,7 @@ static bool isCommonJSModuleUnderActualKey(Zig::GlobalObject* globalObject, cons
     if (!isBunTest || !key.endsWith("?actual"_s))
         return false;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
-    JSValue entry = testFileRequireMap(globalObject)->get(globalObject, jsString(globalObject->vm(), key));
+    JSValue entry = testFileRequireMap(globalObject)->get(globalObject, jsString(globalObject->vm(), key.impl()));
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return false;
@@ -709,7 +713,7 @@ static JSPromise* sourceAfterRelease(JSGlobalObject* lexicalGlobalObject, Abstra
     MarkedArgumentBuffer fetch;
     fetch.append(record);
     fetch.append(jsNumber(module.index()));
-    fetch.append(jsString(vm, record->moduleKey().string()));
+    fetch.append(jsString(vm, record->moduleKey().string().impl()));
     JSArray* heldFetch = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), fetch);
     RETURN_IF_EXCEPTION(scope, nullptr);
     RELEASE_AND_RETURN(scope, sourceAfterFactories(globalObject, JSPromise::create(vm, globalObject->promiseStructure()), heldFetch));
@@ -825,7 +829,7 @@ JSPromise* compiledModuleSource(Zig::GlobalObject* globalObject, const String& k
     MarkedArgumentBuffer fetch;
     fetch.append(record);
     fetch.append(jsNumber(module->index()));
-    fetch.append(jsString(vm, key));
+    fetch.append(jsString(vm, key.impl()));
     if (turn && isAlone && !AOT::hasPendingMock(globalObject, *module)) [[unlikely]]
         fetch.append(jsNumber(AOT::momentOfLoads(globalObject)));
     JSArray* heldFetch = constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), fetch);
@@ -873,8 +877,8 @@ void noteRequirerOfLoadedModule(Zig::GlobalObject* globalObject, JSCommonJSModul
     JSValue file = requirer->filename();
     if (!key || !key.isString() || !file || !file.isString())
         return;
-    String requiredPath = asString(key)->tryGetValue().data;
-    String requirerPath = asString(file)->tryGetValue().data;
+    String requiredPath { asString(key)->tryGetValue()->get() };
+    String requirerPath { asString(file)->tryGetValue()->get() };
     if (requiredPath.isNull() || requirerPath.isNull())
         return;
     ModuleLocker moduleLocker;
@@ -973,7 +977,7 @@ bool resumeDelegatedRequire(Zig::GlobalObject* globalObject, JSCommonJSModule* t
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     // Set before the body runs, as in `bun run`: a second call does not evaluate a file that threw.
     target->hasEvaluated = true;
-    requireCompiledModuleInto(globalObject, target, AOT::ModuleID(handed.module), jsString(getVM(globalObject), path));
+    requireCompiledModuleInto(globalObject, target, AOT::ModuleID(handed.module), jsString(getVM(globalObject), path.impl()));
     RETURN_IF_EXCEPTION(scope, false);
     return true;
 }
@@ -1009,7 +1013,7 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
     }
     // In a test run willSetExtensionLoader() already removed files of this kind from the program.
     if (JSValue loader = reloadsFilesFromDisk() ? JSValue() : loaderOfProgramForFile(globalObject, path)) {
-        JSString* key = jsString(vm, path);
+        JSString* key = jsString(vm, path.impl());
         // A compiled require() on another thread would run the file on an object that is still the loader's. It knows no
         // path, and waits for the claim of AOT::Modules::claimEvaluation().
         ModuleClaim claim;
@@ -1035,7 +1039,7 @@ bool requireCompiledModule(Zig::GlobalObject* globalObject, JSCommonJSModule* ta
         // The object stays in the cache, as in `bun run`, so the loader is called once for a file.
         return true;
     }
-    JSString* key = jsString(vm, path);
+    JSString* key = jsString(vm, path.impl());
     JSCommonJSModule* requirer = target->m_parent.get();
     bool isFirstRequire = requirer && !AOT::parentModuleObject(globalObject, *module);
     RETURN_IF_EXCEPTION(scope, false);
@@ -1100,9 +1104,9 @@ static void requireCompiledModuleInto(Zig::GlobalObject* globalObject, JSCommonJ
             JSValue filename = isBunTest && AOT::evaluatedBy(globalObject, module) == AOT::LoadedBy::Nobody ? requirer->filename() : JSValue();
             RETURN_IF_EXCEPTION(scope, void());
             if (filename && filename.isString()) {
-                required = key->value(globalObject);
+                required = key->value(globalObject)->get();
                 RETURN_IF_EXCEPTION(scope, void());
-                requiredBy = asString(filename)->value(globalObject);
+                requiredBy = asString(filename)->value(globalObject)->get();
                 RETURN_IF_EXCEPTION(scope, void());
             }
         }
@@ -1173,7 +1177,7 @@ static void takeForModuleObjectOfFile(Zig::GlobalObject* globalObject, JSCommonJ
         return;
     AOT::ModuleObjects objects;
     objects.module = target;
-    objects.require = attachRequireFunction(vm, globalObject, target, jsString(vm, path));
+    objects.require = attachRequireFunction(vm, globalObject, target, jsString(vm, path.impl()));
     RETURN_IF_EXCEPTION(scope, void());
     target->compiledModule = module.index();
     // Its parent is the one that the program created it with, not the first requirer.
@@ -1331,7 +1335,7 @@ void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, b
         auto* module = JSCommonJSModule::create(globalObject, keyOfOriginal, original, true, JSValue());
         RETURN_IF_EXCEPTION(scope, );
         scope.release();
-        testFileRequireMap(globalObject)->set(globalObject, jsString(globalObject->vm(), keyOfOriginal), module);
+        testFileRequireMap(globalObject)->set(globalObject, jsString(globalObject->vm(), keyOfOriginal.impl()), module);
         return;
     }
     auto module = restoresOriginal && reloadsFilesFromDisk() ? compiledModuleForPath(key) : std::nullopt;
@@ -1344,7 +1348,7 @@ void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, b
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     // An earlier end created the module object, the later mock stashed it, and the loader's own move restored it.
-    JSValue moved = Bun::testFileRequireMap(globalObject)->get(globalObject, jsStringWithCache(vm, key));
+    JSValue moved = Bun::testFileRequireMap(globalObject)->get(globalObject, jsStringWithCache(vm, key.impl()));
     RETURN_IF_EXCEPTION(scope, );
     if (auto* present = moved.isCell() ? dynamicDowncast<JSCommonJSModule>(moved.asCell()) : nullptr) {
         JSValue exports = present->exportsObject();
@@ -1360,7 +1364,7 @@ void didUnmockCompiledFile(Zig::GlobalObject* globalObject, const String& key, b
         back = JSCommonJSModule::create(globalObject, key, original, true, JSValue());
     RETURN_IF_EXCEPTION(scope, );
     scope.release();
-    Bun::testFileRequireMap(globalObject)->set(globalObject, jsStringWithCache(vm, key), back);
+    Bun::testFileRequireMap(globalObject)->set(globalObject, jsStringWithCache(vm, key.impl()), back);
 }
 
 void willMockReloadedFile(Zig::GlobalObject* globalObject, const String& key, JSValue loadedExports)
@@ -1412,7 +1416,7 @@ void willResetModules(Zig::GlobalObject* globalObject, ASCIILiteral call, bool k
         auto module = findModuleForPath(file);
         if (!module || !AOT::rejectsReload(globalObject, *module))
             continue;
-        throwException(globalObject, scope, createError(globalObject, makeString("Cannot load '"_s, file, "' again after "_s, call, ": the build found nothing that calls it, so the code that imports the file was compiled for a module that loads once. Call it in a file that the tests import."_s)));
+        throwException(globalObject, scope, createError(globalObject, makeString("Cannot load '"_s, file, "' again after "_s, call, ": the build found nothing that calls it, so the code that imports the file was compiled for a module that loads once. Call it in a file that the tests import."_s).impl()));
         return;
     }
     AOT::clearMockLoadErrors(globalObject);
@@ -1651,7 +1655,7 @@ static JSObject* attachRequireFunction(VM& vm, Zig::GlobalObject* globalObject, 
     if (ownRequire && isRequireFunctionOf(globalObject, module, ownRequire))
         return asObject(ownRequire);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    String pathText = path->value(globalObject);
+    String pathText { path->value(globalObject)->get() };
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSObject* require = JSCommonJSModule::createBoundRequireFunction(vm, globalObject, pathText, nullptr, module);
     RETURN_IF_EXCEPTION(scope, nullptr);
@@ -1735,7 +1739,7 @@ static void storeOnModuleObject(Zig::GlobalObject* globalObject, JSCommonJSModul
     auto scope = DECLARE_THROW_SCOPE(vm);
     module->compiledModule = compiled.index();
     if (traits.contains(AOT::ModuleObjectTrait::IsMain))
-        module->m_id.set(vm, module, jsString(vm, String("."_s)));
+        module->m_id.set(vm, module, jsString(vm, String("."_s).releaseImpl()));
     if (traits.contains(AOT::ModuleObjectTrait::HasExportsVariable)) {
         bindExportsVariable(globalObject, module);
         RETURN_IF_EXCEPTION(scope, void());
@@ -1770,7 +1774,7 @@ static void createRequirer(JSGlobalObject* realm, JSObject* importMeta, AOT::Mod
     }
 
     // The program replaced import.meta.require with a value that is not bound to a module object.
-    String path = meta->pathProperty.getInitializedOnMainThread(meta)->value(realm);
+    String path { meta->pathProperty.getInitializedOnMainThread(meta)->value(realm)->get() };
     RETURN_IF_EXCEPTION(scope, void());
     JSObject* ownRequire = JSCommonJSModule::createBoundRequireFunction(vm, realm, path, meta->moduleGraph());
     RETURN_IF_EXCEPTION(scope, void());
@@ -1891,7 +1895,7 @@ JSValue mainModuleOfExecutable(Zig::GlobalObject* globalObject)
     JSValue main = JSValue::decode(BunObject_getter_main(globalObject));
     RETURN_IF_EXCEPTION(scope, {});
     if (main.isString()) {
-        String path = asString(main)->value(globalObject);
+        String path { asString(main)->value(globalObject)->get() };
         RETURN_IF_EXCEPTION(scope, {});
         // `Bun.main = require.resolve("./other.cjs")` stores the path on the build machine.
         if (String known = pathInExecutable(path); !known.isNull())
@@ -1974,7 +1978,7 @@ static JSObject* captureRuntimeModuleExports(JSGlobalObject* globalObject, JSVal
     }
     if (object)
         return appendInternalModuleExports(uncheckedDowncast<Zig::GlobalObject>(globalObject), object, names, values);
-    names.append(getVM(globalObject).propertyNames->defaultKeyword);
+    names.append(JSC::Identifiers::defaultAtom());
     values.append(value);
     return nullptr;
 }
@@ -1998,7 +2002,7 @@ static JSValue requireNativeModule(JSGlobalObject* realm, JSString* specifier)
 {
     auto& vm = getVM(realm);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    String text = specifier->value(realm);
+    String text { specifier->value(realm)->get() };
     RETURN_IF_EXCEPTION(scope, {});
     BunString name = Bun::toString(text);
     JSValue exports = resolveAndFetchBuiltinModule(uncheckedDowncast<Zig::GlobalObject>(realm), &name);
@@ -2496,6 +2500,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &requireExtensions,
     &createAsyncModuleRequiredError,
     &createLoadError,
+    nullptr, // findErrorOfLoadByName
     &appendModuleChildren,
     &findModuleWithAttributes,
     &ensureResolveFunction,
@@ -2558,7 +2563,7 @@ const AOT::ModuleHost compiledModuleHost = {
     &mayFactoryRequestModules,
 };
 // A member missing from the initializer is null, which tells the engine that the host does not support it.
-static_assert(sizeof(AOT::ModuleHost) == 71 * sizeof(void*));
+static_assert(sizeof(AOT::ModuleHost) == 72 * sizeof(void*));
 
 void recordRefusedLoad(JSGlobalObject*, const String& path);
 bool recordAddonLoadedFromDisk(JSGlobalObject*, const String& path);
@@ -2649,12 +2654,12 @@ JSValue parentSeenBy(Zig::GlobalObject* globalObject, JSString* id, JSValue pare
     RETURN_IF_EXCEPTION(scope, {});
     auto required = id->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
-    auto compiled = compiledModuleForPath(path);
+    auto compiled = compiledModuleForPath(path->get());
     // As requesterForRequire(), by the identity of the object: its holder counts as code of the executable.
     bool requestsAsImageCode = compiledModuleOf(requirer) || requirer->isCreatedByImageCode;
-    if ((!compiled && !requestsAsImageCode) || isCompiledModule(required))
+    if ((!compiled && !requestsAsImageCode) || isCompiledModule(required->get()))
         return parent;
-    bool isExecutableDiskCode = !runsCompiledModules() && isReadAsCode(globalObject, required);
+    bool isExecutableDiskCode = !runsCompiledModules() && isReadAsCode(globalObject, required->get());
     if (!isExecutableDiskCode && (!compiled || AOT::canExposeModuleObject(requirer->globalObject(), *compiled)))
         return parent;
     RELEASE_AND_RETURN(scope, JSCommonJSModule::create(globalObject, requesterForRequire, JSValue(), false, jsUndefined()));
@@ -2663,8 +2668,8 @@ JSValue parentSeenBy(Zig::GlobalObject* globalObject, JSString* id, JSValue pare
 static JSObject* createCodeNotCompiledError(JSGlobalObject* globalObject, const String& message)
 {
     auto& vm = getVM(globalObject);
-    JSObject* error = JSC::createError(globalObject, message);
-    Bun::putDirectNamed(vm, error, "code"_s, jsString(vm, String("ERR_CODE_NOT_COMPILED"_s)));
+    JSObject* error = JSC::createError(globalObject, message.impl());
+    Bun::putDirectNamed(vm, error, "code"_s, jsString(vm, String("ERR_CODE_NOT_COMPILED"_s).releaseImpl()));
     return error;
 }
 

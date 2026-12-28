@@ -56,6 +56,8 @@ const programs = [
   "modules/constants-that-hold-a-required-es-module/main.cjs",
   "modules/names-behind-shown-barrels.cjs",
   "modules/require-and-resolve/main.js",
+  "names-met-first-as-texts/an-atom-first-made-from-a-two-byte-string.mjs",
+  "names-met-first-as-texts/every-question-under-a-key-from-outside.mjs",
   "numbers/tests-as-numbers.cjs",
   "numbers/whole-results-of-fractions.mjs",
   "objects-created-below-an-object/makers-below-a-written-null-at-the-top-of-a-file-answer-as-plain-objects.js",

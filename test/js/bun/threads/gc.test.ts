@@ -121,6 +121,25 @@ test.concurrent("a debugger that attaches late pauses the main thread, and the o
   expect([functionName, result.value, await read(proc.stdout, /collected/)]).toEqual(["work", "main", "collected"]);
 });
 
+test.concurrent("a debugger lists the elements of a sparse array under its lock", async () => {
+  const source = `
+    globalThis.array = [];
+    new Thread(() => (array[1e6] = array[1e9] = 0)).join();
+    setInterval(() => {}, 1000);
+    console.log("ready");`;
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "--useJSThreads", "--inspect=127.0.0.1:0", "-e", source],
+    env: { ...bunEnv, BUN_JSC_validateCellLocks: "2" },
+    stderr: "pipe",
+  });
+  const [url] = await Promise.all([read(proc.stderr, /ws:\S+(?=\s)/), read(proc.stdout, /ready/)]);
+
+  const { send } = await attachDebugger(url);
+  const { objectId } = (await send("Runtime.evaluate", { expression: "array" })).result;
+  const { properties } = await send("Runtime.getProperties", { objectId, ownProperties: true, fetchCount: 2 });
+  expect(properties.map((it: any) => it.name)).toEqual(["1000000", "1000000000", "__proto__"]);
+});
+
 test.concurrent("inspector.open() before the first thread pauses in a function that has already run", async () => {
   using dir = tempDir("threads-inspector-open", {
     "main.js": `

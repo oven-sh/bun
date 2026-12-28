@@ -226,9 +226,9 @@ JSC_DEFINE_HOST_FUNCTION(setImmediatePromisifyCustomGetter, (JSGlobalObject * gl
     return JSValue::encode(BUN_REQUIRE_INTERNAL_MODULE(defaultGlobalObject(globalObject), NodeTimersPromises, "setImmediate.@@@nodejs.util.promisify.custom", "setImmediate"_s));
 }
 
-static Identifier promisifyCustomSymbol(VM& vm)
+static Identifier promisifyCustomSymbol()
 {
-    return Identifier::fromUid(vm.symbolRegistry().symbolForKey("nodejs.util.promisify.custom"_s));
+    return Identifier::fromUid(WTF::SymbolRegistry::symbolForKey(*"nodejs.util.promisify.custom"_si));
 }
 
 static JSValue createTimerFunction(VM& vm, JSObject* owner, ASCIILiteral name, NativeFunction function, NativeFunction promisifyCustomGetter)
@@ -238,7 +238,7 @@ static JSValue createTimerFunction(VM& vm, JSObject* owner, ASCIILiteral name, N
     // Node's lib/timers.js shape: an enumerable, non-configurable, getter-only accessor. A CustomAccessor getter is cached per Structure, so each timer needs its own GetterSetter.
     auto* getter = JSFunction::create(vm, globalObject, 0, "get"_s, promisifyCustomGetter, ImplementationVisibility::Public);
     timerFunction->putDirectAccessor(globalObject,
-        promisifyCustomSymbol(vm),
+        promisifyCustomSymbol(),
         GetterSetter::create(vm, globalObject, getter, jsUndefined()),
         PropertyAttribute::Accessor | PropertyAttribute::DontDelete | 0);
     return timerFunction;
@@ -374,7 +374,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] __attribute__((minsize)) JSC::EncodedJS
         auto* setTimeout = create("setTimeout"_s, functionFakeSetTimeout);
         auto* promisified = createPromisified(setTimeout, "setTimeout"_s, functionFakeSetTimeoutPromisified);
         RETURN_IF_EXCEPTION(scope, {});
-        setTimeout->putDirect(vm, promisifyCustomSymbol(vm), promisified);
+        setTimeout->putDirect(vm, promisifyCustomSymbol(), promisified);
         // @testing-library/dom detects Jest's fake timers by an own `clock` property on setTimeout.
         setTimeout->putDirect(vm, Identifier::fromString(vm, "clock"_s), jsBoolean(true));
         return JSValue::encode(setTimeout);
@@ -389,7 +389,7 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] __attribute__((minsize)) JSC::EncodedJS
         auto* setImmediate = create("setImmediate"_s, functionFakeSetImmediate);
         auto* promisified = createPromisified(setImmediate, "setImmediate"_s, functionFakeSetImmediatePromisified);
         RETURN_IF_EXCEPTION(scope, {});
-        setImmediate->putDirect(vm, promisifyCustomSymbol(vm), promisified);
+        setImmediate->putDirect(vm, promisifyCustomSymbol(), promisified);
         return JSValue::encode(setImmediate);
     }
     case FakeTimerFunction::ClearImmediate:
@@ -506,7 +506,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__FakeTimers__processO
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__FakeTimers__dateConstructor(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
-    return JSValue::encode(globalObject->datePrototype()->getDirect(vm, vm.propertyNames->constructor));
+    return JSValue::encode(globalObject->datePrototype()->getDirect(vm, JSC::Identifiers::constructorAtom()));
 }
 
 extern "C" bool Bun__FakeTimers__isNativeFunction(JSC::EncodedJSValue value)

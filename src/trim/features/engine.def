@@ -291,7 +291,6 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function hasTakenOverRejection (^|\s)Bun::Bindgen::hasTakenOverRejection\(
   cxx-function report_rejection ^bun_jsc::js_threads::runner::report_rejection$
   cxx-function RetainedStrings (^|\s)JSC::RetainedStrings::removeDeadOwners\(
-  cxx-function SharedAtoms (^|\s)WTF::SharedAtoms::(add|find)[<(]
   cxx-function jsCreateSQLChangesTuple (^|\s)WebCore::jsCreateSQLChangesTuple\(
   cxx-function jsFollowSignal (^|\s)Bun::jsFollowSignal\(
   cxx-function SharedLoaderSettings ^<bun_jsc::js_threads::loader::SharedLoaderSettings>::copy_to$

@@ -1,5 +1,6 @@
 //@ requireOptions("--useJSThreads=1")
 load("./resources/harness.js", "caller relative");
+load("./resources/lockstep.js", "caller relative");
 
 {
     const regExp = /(a)/g;
@@ -68,4 +69,21 @@ for (const source of ["b", "(?=b)"]) {
         shouldBe(indices.length, 1500);
         shouldBe(new Set(indices).size, 1500);
     }
+}
+
+// A pattern that is a rope keeps its width when it is found in the cache, since another thread may be reading it.
+{
+    const wide = new RegExp("\u0100the same pattern in two widths".slice(1));
+    shouldBe(is8BitString(wide.source), false);
+    const concatenate = (a, b) => a + b;
+    for (const rope of [concatenate("the same pattern", " in two widths"), "<the same pattern in two widths>".slice(1, -1)]) {
+        shouldBe(new RegExp(rope).source, wide.source);
+        shouldBe(is8BitString(rope), true);
+    }
+}
+
+// A long substring is resolved by one thread while the others look it up.
+{
+    const text = "a".repeat(3000);
+    raceOnEach(2000, () => text.slice(1), pattern => shouldBe(new RegExp(pattern).source.length, 2999));
 }

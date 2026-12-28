@@ -93,7 +93,7 @@ extern "C" void Bun__JSThreads__unlockWord(ThreadLocks::Word* word)
 
 extern "C" NEVER_INLINE EncodedJSValue Bun__JSThreads__createConcurrentAccessError(JSGlobalObject* globalObject, const BunString* message)
 {
-    return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString(), JSValue()));
+    return JSValue::encode(ErrorInstance::create(globalObject->vm(), globalObject->threadClassStructure(ThreadClass::ConcurrentAccessError), message->toWTFString().impl(), JSValue()));
 }
 
 extern "C" void Bun__JSThreads__releasePages(void* start, size_t length)
@@ -180,7 +180,7 @@ class ThreadHost final : public ThreadScheduler::Client {
     void reportDeadlock(VM& vm, const String& message) final
     {
         auto* globalObject = defaultGlobalObject(vm);
-        Bun__JSThreads__reportUnjoined(globalObject, JSValue::encode(createError(globalObject, message)));
+        Bun__JSThreads__reportUnjoined(globalObject, JSValue::encode(createError(globalObject, message.impl())));
     }
 
     bool runsTests() final { return isBunTest; }
@@ -446,6 +446,7 @@ class ThreadHost final : public ThreadScheduler::Client {
         MarkedArgumentBuffer owners;
         MarkedArgumentBuffer asyncContexts;
         stateOfThisThread->rejectedPromises.drainTo(stateOfThisThread->ownerOfRejectedPromises, promises, owners, asyncContexts);
+        RELEASE_ASSERT(!promises.hasOverflowed() && !owners.hasOverflowed() && !asyncContexts.hasOverflowed());
         Vector<std::tuple<JSPromise*, JSObject*, JSValue>> rejections;
         for (size_t i = 0; i < promises.size(); ++i) {
             keep(promises.at(i));
@@ -600,7 +601,7 @@ extern "C" bool Bun__JSThreads__judgeDeferredErrors(VM* vm, bool runsReactions)
 extern "C" EncodedJSValue Bun__JSThreads__takeOverdueErrors(JSGlobalObject* globalObject, bool isExit)
 {
     String text = callRemovable<RemovableFeature::Threads, RemovedFeatureStub::Abort, DeferredErrors::takeOverdue>(globalObject->vm(), isExit);
-    return JSValue::encode(text.isNull() ? jsUndefined() : jsString(globalObject->vm(), makeString("Unhandled on a thread that is blocked or busy: "_s, text)));
+    return JSValue::encode(text.isNull() ? jsUndefined() : jsString(globalObject->vm(), makeString("Unhandled on a thread that is blocked or busy: "_s, text).releaseImpl()));
 }
 
 extern "C" void Bun__JSThreads__willEndLastTestFile(VM* vm)

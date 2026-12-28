@@ -51,7 +51,7 @@ static bool call(VM& vm, JSGlobalObject* globalObject, JSValue timerObject, JSVa
             unsigned length = butterfly->length();
             args.ensureCapacity(length);
             for (unsigned i = 0; i < length; ++i) {
-                args.append(butterfly->get(i));
+                args.appendWithCrashOnOverflow(butterfly->get(i));
             }
         } else if (!argumentsValue.isUndefined()) {
             // Otherwise, it's a single argument.

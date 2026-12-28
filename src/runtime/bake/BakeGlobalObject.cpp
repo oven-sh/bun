@@ -30,7 +30,7 @@ bakeModuleLoaderImportModule(JSC::JSGlobalObject* global,
         RELEASE_AND_RETURN(scope, JSC::importModule(global, JSC::Identifier::fromString(vm, keyString), JSC::Identifier(), WTF::move(parameters), nullptr, phase));
     }
 
-    if (!sourceOrigin.isNull() && sourceOrigin.string().startsWith("bake:/"_s)) {
+    if (!sourceOrigin.isNull() && WTF::startsWith(sourceOrigin.string(), "bake:/"_s)) {
         WTF::String refererString = sourceOrigin.string();
 
         BunString refererBunString = Bun::toString(refererString);
@@ -71,7 +71,7 @@ JSC::Identifier bakeModuleLoaderResolve(JSC::JSGlobalObject* jsGlobal,
     }
 
     if (auto string = dynamicDowncast<JSC::JSString>(key)) {
-        auto keyView = string->getString(global);
+        WTF::String keyView = string->getString(global);
         RETURN_IF_EXCEPTION(scope, {});
 
         if (keyView.startsWith("bake:/"_s)) {
@@ -119,7 +119,7 @@ JSC::JSPromise* bakeModuleLoaderFetch(JSC::JSGlobalObject* globalObject,
     Bake::GlobalObject* global = uncheckedDowncast<Bake::GlobalObject>(globalObject);
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto moduleKey = key.toWTFString(globalObject);
+    WTF::String moduleKey = key.toWTFString(globalObject);
     if (scope.exception()) [[unlikely]]
         return rejectedInternalPromise(globalObject, scope.exception()->value());
 
@@ -128,7 +128,7 @@ JSC::JSPromise* bakeModuleLoaderFetch(JSC::JSGlobalObject* globalObject,
             BunString moduleKeyBunString = Bun::toString(moduleKey);
             auto source = Bun::OwnedString::adopt(BakeProdLoad(global->m_perThreadData, &moduleKeyBunString));
             if (!source.isDead()) {
-                JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(moduleKey));
+                JSC::SourceOrigin origin = JSC::SourceOrigin(WTF::URL(moduleKey.impl()));
                 JSC::SourceCode sourceCode = JSC::SourceCode(Bake::SourceProvider::create(
                     globalObject,
                     source.transferToWTFString(),
@@ -155,7 +155,7 @@ JSC::JSPromise* bakeModuleLoaderFetch(JSC::JSGlobalObject* globalObject,
             BunString bakePrefixRemovedBunString = Bun::toString(bakePrefixRemoved);
             bakePrefixRemoved = BakeToWindowsPath(&bakePrefixRemovedBunString).transferToWTFString();
 #endif
-            JSString* bakePrefixRemovedString = jsNontrivialString(vm, bakePrefixRemoved);
+            JSString* bakePrefixRemovedString = jsNontrivialString(vm, bakePrefixRemoved.impl());
             JSValue bakePrefixRemovedJsvalue = bakePrefixRemovedString;
             RELEASE_AND_RETURN(scope, Zig::GlobalObject::moduleLoaderFetch(globalObject, loader, bakePrefixRemovedJsvalue, referrer, WTF::move(parameters), WTF::move(script)));
         }

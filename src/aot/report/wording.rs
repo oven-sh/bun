@@ -22,6 +22,7 @@ pub(super) enum Topic {
     /// `super()` reads the `__proto__` of a class.
     Inheritance,
     DynamicImport,
+    BuiltinImport,
     BoundFunction,
     DataFile,
     CommonJsExports,
@@ -60,6 +61,7 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::Origin(reason) => origin_code(reason),
         Topic::Inheritance => "inheritance",
         Topic::DynamicImport => "dynamic-import",
+        Topic::BuiltinImport => "builtin-import",
         Topic::BoundFunction => "bound-function",
         Topic::DataFile => "data-file",
         Topic::CommonJsExports => "commonjs-exports",
@@ -80,6 +82,14 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             named: None,
             unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
             fix: "If you know the path, use a static import",
+        },
+        Topic::BuiltinImport => Wording {
+            named: Some((
+                "The compiler can't rely on the import of ",
+                ", because other code may replace it",
+            )),
+            unnamed: "The compiler can't rely on this import, because other code may replace it",
+            fix: "If nothing is meant to replace it and it's also a global, like Buffer, remove the import. Otherwise don't assign to the module or pass it on, and avoid eval() and import paths that aren't constants",
         },
         Topic::BoundFunction => Wording {
             named: None,
@@ -296,6 +306,7 @@ pub(super) fn is_optional(topic: Topic) -> bool {
         topic,
         Topic::Inheritance
             | Topic::DynamicImport
+            | Topic::BuiltinImport
             | Topic::Origin(
                 TypeOriginReason::BuiltinProperty
                     | TypeOriginReason::CheckedElement

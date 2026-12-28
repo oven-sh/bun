@@ -57,6 +57,46 @@ function wide(text) {
     });
 }
 
+// One thread drops the last reference to a key while others list the keys.
+{
+    const padding = "k".repeat(70);
+    const isKey = key => assert(key.startsWith(padding) && /^\d+$/.test(key.slice(padding.length)));
+    const readers = [
+        object => Object.keys(object),
+        object => Object.entries(object).map(([key]) => key),
+        object => Reflect.ownKeys({ ...object }),
+        object => Object.keys(Object.assign({ }, object)),
+        object => Object.keys(Object.getOwnPropertyDescriptors(object)),
+        object => JSON.stringify([object, object]).match(/(?<=")\w+(?=":)/g) ?? [],
+        object => JSON.stringify(object, (key, value) => value).match(/(?<=")\w+(?=":)/g) ?? [],
+        object => { const keys = []; for (const key in object) keys.push(key); return keys; },
+    ];
+    const shared = { object: { }, isDone: false };
+    inParallel(4, thread => {
+        for (let i = thread; thread && !Atomics.load(shared, "isDone"); ++i)
+            readers[i % readers.length](shared.object).forEach(isKey);
+        for (let round = 0; !thread && round < 20; ++round) {
+            // The keys of JSON text have no JSString, and a reviver deletes them.
+            const text = `{${Array.from({ length: 150 }, (_, i) => `"${padding}${round * 150 + i}":${i}`)}}`;
+            JSON.parse(text, function (key) {
+                if (key)
+                    shared.object = this;
+            });
+            if (round % 4 === 3)
+                edenGC();
+        }
+        Atomics.store(shared, "isDone", true);
+    });
+}
+
+// Threads hash a string and make it the atom of its text, all through the one reference of its cell.
+{
+    const name = i => "o".repeat(i & 1 ? 70 : 5) + i;
+    const strings = Array.from({ length: 2000 }, (_, i) => narrow(name(i)));
+    const results = inParallel(4, thread => strings.map(string => thread & 1 ? new Set([string]) : { __proto__: null, [string]: true }));
+    results.forEach((holders, thread) => holders.forEach((holder, i) => assert(thread & 1 ? holder.has(name(i)) : holder[name(i)])));
+}
+
 // An array of atoms that one thread has made is searched by another.
 {
     const arrays = new Thread(() => [["alpha", "beta", "gamma"], "alpha beta gamma".split(" ")]).join();

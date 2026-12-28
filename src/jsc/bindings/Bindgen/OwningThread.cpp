@@ -265,7 +265,7 @@ JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject* globalObject, JSC
     auto settle = [&vm, ticket, answer, result, name = cell->classInfo()->className](bool isGivenUp) {
         vm.deferredWorkTimer->scheduleWorkSoonIfActive(ticket, [&vm, answer, result, name, isGivenUp](auto&) {
             if (isGivenUp)
-                return result->reject(vm, JSC::createError(result->realm(), makeString("Deadlock: the thread that has this "_s, name, " is waiting for this thread to end. Use asyncJoin() instead of join()"_s)));
+                return result->reject(vm, JSC::createError(result->realm(), makeString("Deadlock: the thread that has this "_s, name, " is waiting for this thread to end. Use asyncJoin() instead of join()"_s).impl()));
             if (answer->status() == JSC::JSPromise::Status::Fulfilled)
                 return result->fulfill(vm, answer->result());
             result->reject(vm, answer->result());

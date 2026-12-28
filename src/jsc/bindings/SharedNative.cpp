@@ -118,7 +118,7 @@ extern "C" JSC::EncodedJSValue Bun__JSThreads__keepToThisThread(JSC::JSGlobalObj
     auto* function = downcast<JSC::JSFunction>(JSC::JSValue::decode(encodedFunction).asCell());
     markAsOfThisThread(globalObject, function);
     auto* forward = JSC::JSFunction::create(vm, globalObject, 0, emptyString(), jsCallOnThreadOfThis, JSC::ImplementationVisibility::Private);
-    return JSC::JSValue::encode(JSC::JSBoundFunction::create(vm, globalObject, forward, function, JSC::ArgList(), function->originalLength(vm), JSC::jsString(vm, function->name(vm)), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
+    return JSC::JSValue::encode(JSC::JSBoundFunction::create(vm, globalObject, forward, function, JSC::ArgList(), function->originalLength(vm), JSC::jsString(vm, function->name(vm).impl()), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted)));
 }
 
 JSC::JSCell* standInOnThisThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)

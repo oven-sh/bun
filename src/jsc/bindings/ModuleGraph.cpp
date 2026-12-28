@@ -50,7 +50,7 @@ using namespace JSC;
 // shared module executables on.
 
 static Identifier moduleGraphSlotName(VM& vm) { return WebCore::builtinNames(vm).moduleGraphPrivateName(); }
-static Identifier moduleLoaderSlotName(VM& vm) { return vm.propertyNames->builtinNames().moduleLoaderPrivateName(); }
+static Identifier moduleLoaderSlotName(VM&) { return JSC::Identifiers::moduleLoaderPrivateName(); }
 
 // The graph whose overlay `scope` is, or null.
 static JSModuleGraph* moduleGraphOfOverlay(VM& vm, JSScope* scope)
@@ -243,7 +243,7 @@ static bool deliverToOnError(Zig::GlobalObject* globalObject, JSModuleGraph* gra
     JSObject* onError = graph->onError();
     MarkedArgumentBuffer args;
     args.append(error);
-    args.append(jsString(vm, String(kind)));
+    args.append(jsString(vm, String(kind).releaseImpl()));
     // The handler is its maker's: it runs in the context the graph was made in (the host's, or the
     // enclosing graph's), so what it throws, rejects or starts is that context's.
     ErrorHandlerContextScope inMakersContext(globalObject, graph->maker());
@@ -388,7 +388,7 @@ Structure* createModuleGraphFrameStructure(VM& vm, JSGlobalObject* globalObject)
 {
     auto& names = WebCore::builtinNames(vm);
     Structure* structure = JSFinalObject::createStructure(vm, globalObject, jsNull(), NumberOfFrameProperties);
-    const Identifier properties[] = { names.storagePublicName(), vm.propertyNames->value, names.prevPublicName(), names.maskedPublicName() };
+    const Identifier properties[] = { names.storagePublicName(), JSC::Identifiers::valueAtom(), names.prevPublicName(), names.maskedPublicName() };
     for (PropertyOffset expected = 0; expected < NumberOfFrameProperties; expected++) {
         PropertyOffset offset;
         structure = Structure::addPropertyTransition(vm, structure, properties[expected], 0, offset);
@@ -455,7 +455,7 @@ JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue
             continue;
         JSObject* copy = constructEmptyObject(vm, globalObject->moduleGraphFrameStructure());
         copy->putDirectOffset(vm, FrameStorage, getField(frame, names.storagePublicName()));
-        copy->putDirectOffset(vm, FrameValue, getField(frame, vm.propertyNames->value));
+        copy->putDirectOffset(vm, FrameValue, getField(frame, JSC::Identifiers::valueAtom()));
         copy->putDirectOffset(vm, FramePrev, result);
         copy->putDirectOffset(vm, FrameMasked, getField(frame, names.maskedPublicName()));
         result = copy;
@@ -710,7 +710,7 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
     // is no graph's module.)
     bool becomesMain = mayBecomeMain && !m_mainPath && !Bun::isBuiltinModule(key.string());
     if (becomesMain)
-        m_mainPath.set(vm, this, jsString(vm, key.string()));
+        m_mainPath.set(vm, this, jsString(vm, key.string().impl()));
     if (vm.isThreadVM()) [[unlikely]] {
         JSPromise* imported = loader->requestImportModuleForKey(globalObject, key, referrer, nullptr, nullptr, JSC::ModulePhase::Evaluation, /* referrerAsyncOrder */ -1);
         RETURN_IF_EXCEPTION(scope, nullptr);
@@ -962,7 +962,7 @@ void JSModuleGraphPrototype::finishCreation(VM& vm, JSGlobalObject*)
 {
     Base::finishCreation(vm);
     reifyStaticPropertyTable(vm, JSModuleGraph::info(), JSModuleGraphPrototypeTableValues, *this);
-    putDirectWithoutTransition(vm, vm.propertyNames->disposeSymbol, getDirect(vm, Identifier::fromString(vm, "dispose"_s)), static_cast<unsigned>(PropertyAttribute::DontEnum));
+    putDirectWithoutTransition(vm, JSC::Identifiers::disposeSymbol(), getDirect(vm, Identifier::fromString(vm, "dispose"_s)), static_cast<unsigned>(PropertyAttribute::DontEnum));
     putToStringTagWithoutTransition(vm, this, info());
 }
 
@@ -998,7 +998,7 @@ private:
     void finishCreation(VM& vm, JSGlobalObject*, JSObject* prototype)
     {
         Base::finishCreation(vm, 1, "ModuleGraph"_s, PropertyAdditionMode::WithoutStructureTransition);
-        putDirectWithoutTransition(vm, vm.propertyNames->prototype, prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
+        putDirectWithoutTransition(vm, JSC::Identifiers::prototypeAtom(), prototype, PropertyAttribute::DontEnum | PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly);
         putDirectCustomAccessor(vm, Identifier::fromString(vm, "current"_s), CustomGetterSetter::create(vm, jsModuleGraphConstructorGetter_current, nullptr), PropertyAttribute::CustomAccessor | PropertyAttribute::ReadOnly | PropertyAttribute::DontEnum);
     }
 };

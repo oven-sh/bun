@@ -89,7 +89,10 @@ const countMappedBytes = (file: Buffer) => getMappedSegments(file).reduce((sum, 
 // went up by that. Before oven-sh/bun#48478 they measured 68,847,648 and 26,351,648 with it, against 68,430,152 and 25,975,112 with the engine before it.
 // Both restated with oven-sh/WebKit#1036: they measured 69,803,456 and 27,164,096.
 // The first went up by 260,000 with oven-sh/bun#49771: it measured 70,170,933 with zip, against 69,908,867 without.
-const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_340_000 };
+// A third exception: the engine of WebKit 21abe0163801 (oven-sh/WebKit#1234). At its commit 0dc4110ba2 CI measured 71,453,020 and 19,433,820, against 70,371,648 and
+// 19,339,584 with the engine before it. The first bound is that and 346,980 of room for the commits behind 0dc4110ba2, which CI had not measured when this was set: with
+// them, and with what main got in the meantime, all of Bun is 234,112 bytes larger in a local link.
+const mostMappedBytes: Record<string, number> = { "": 71_800_000, "--trim": 27_340_000 };
 // The bytes of the feature ImageCompiler in the trim table: about 22.50 MB when this was set, with about the 250 KB of room it had before.
 // Restated once, where the compiler was merged: it measured 23,647,988.
 // And once with oven-sh/bun#47605, from what CI measured there and 1%: 23,755,040.
@@ -107,7 +110,9 @@ const mostMappedBytes: Record<string, number> = { "": 70_410_000, "--trim": 27_3
 // And with the engine of WebKit fc50d56f0c92 (oven-sh/WebKit#1164), from 31,215,596, against 31,187,091 with the engine before it.
 // And with oven-sh/WebKit#1174, from 31,718,404 in a local link, against 31,015,248 with main: the last commits of #1174 are not in it.
 // And with oven-sh/WebKit#1189, from 31,820,947 in a local link, rounded up to the next 10,000.
-const mostBytesOfCompiler = 31_830_000;
+// And with the engine of WebKit 21abe0163801 (oven-sh/WebKit#1234), from 32,506,438 that CI measured at its commit 0dc4110ba2 and 1%, against 31,763,242 with the engine
+// before it. The commits behind 0dc4110ba2 are not in that number.
+const mostBytesOfCompiler = 32_840_000;
 
 const importsItsArguments = `
   import { join } from "node:path";

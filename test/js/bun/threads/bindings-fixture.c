@@ -43,3 +43,12 @@ napi_value make_external(napi_env env) {
   napi_create_external_arraybuffer(env, bytes, sizeof(bytes), finalize, 0, &result);
   return result;
 }
+
+napi_value make_external_string(napi_env env) {
+  static char text[512];
+  napi_value result;
+  bool copied;
+  for (int i = 0; i < sizeof(text); i++) text[i] = 'a';
+  node_api_create_external_string_latin1(env, text, sizeof(text), finalize, 0, &result, &copied);
+  return result;
+}

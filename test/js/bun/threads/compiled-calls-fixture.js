@@ -462,6 +462,17 @@ const cases = {
     }
   },
 
+  getterThrowsLateInList() {
+    const list = Object.defineProperty(hidden(range(60)), 50, { get: () => check(false, "from the getter") });
+    let message;
+    try {
+      opaque(Reflect.construct)(All, list);
+    } catch (error) {
+      message = error.message;
+    }
+    check(message === "from the getter", message);
+  },
+
   callTakesListAtOneMoment: () => useListInRace([4, 60], list => opaque(all(...list))),
   callWithWordsTakesListAtOneMoment: () => useListInRace([3, 60], list => all(0, ...list).slice(1)),
   constructionTakesListAtOneMoment: () => useListInRace([3], list => Reflect.construct(All, list).values),

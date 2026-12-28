@@ -454,6 +454,58 @@ const cases = {
     );
   },
 
+  // Each table counts a reference to each name.
+  ownDictionariesGetSameNames() {
+    const expected = names.join();
+    for (let round = 0; round < 20; round++) {
+      const table = Object.create(null);
+      for (const name of names) table[name] = round;
+      check(Object.keys(table).join(), expected);
+    }
+  },
+
+  // The name of a field has no atom until something asks for it.
+  fieldsAreFirstAskedForUnderComputedKeys() {
+    const object = hide({ new0: 0, new1: 1, new2: 2, new3: 3, new4: 4, new5: 5, new6: 6, new7: 7, new8: 8 });
+    const spellings = [n => hide("new") + n, n => ["new", n].join(""), n => ["\u20acnew", n].join("").slice(1)];
+    const ask = () => {
+      for (const [index, spell] of spellings.entries()) {
+        check(get(object, spell(index)), index);
+        check(isIn(object, spell(index + 3)), true);
+        check(isOwn(object, spell(index + 6)), true);
+        check(isIn(object, spell(9)), false);
+      }
+    };
+    race(ask, ask, i => put(object, "other", i));
+  },
+
+  keysAreResolvedWhileLookedUp() {
+    const object = fill(literal(), names.slice(0, 32));
+    const makeKey = (_, n) => (n & 1 ? hide("the name of no property ") + n : ["\u20ack", n].join("").slice(1));
+    meet(
+      () => Array.from({ length: 32 }, makeKey),
+      keys => keys.forEach((key, n) => check(get(object, key), n & 1 ? undefined : names[n])),
+      keys => keys.forEach(key => encodeURI(key)),
+    );
+  },
+
+  // Nothing but the property keeps the name, since a key this long is compared and does not become an atom.
+  longNameIsDeletedAboveWhileCompared() {
+    const makeKey = round => ["k".repeat(1 << 18), round].join("");
+    function make(round) {
+      const above = fill(parsed(), names);
+      for (const name of names) remove(above, name);
+      put(above, makeKey(round), 1);
+      return { above, heir: Object.create(above), keys: [makeKey(round), makeKey(round), makeKey(round)] };
+    }
+    meet(
+      round => [make(round), Bun.gc(true)][0],
+      ({ heir, keys }, turns) => isIn(heir, keys[turns & 1]),
+      ({ above, keys }) => remove(above, keys[2]),
+      ({ heir, keys }) => check(isIn(heir, keys[0]), false),
+    );
+  },
+
   siteReadsStorageOfSeveralStructures() {
     const make = number => {
       const object = hide(new Map());

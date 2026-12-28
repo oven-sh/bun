@@ -98,7 +98,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
     WTF::UTF8CString hostCString;
     if (hostValue.isString()) {
 
-        auto str = hostValue.toWTFString(globalObject);
+        String str = hostValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         hostCString = toUTF8CString(str);
         if (!str.isEmpty())
@@ -135,7 +135,8 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
             createError(globalObject,
                 makeString("Failed to start server \""_s,
                     String::fromLatin1(host),
-                    ":"_s, port, "\". Is port already in use?"_s)));
+                    ":"_s, port, "\". Is port already in use?"_s)
+                    .impl()));
         return JSC::JSValue::encode(JSC::jsUndefined());
     }
 
@@ -495,7 +496,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartSamplingProfiler,
 
     auto scope = DECLARE_THROW_SCOPE(vm);
     if (directoryValue.isString()) {
-        auto path = directoryValue.toWTFString(globalObject);
+        String path = directoryValue.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
         if (!path.isEmpty()) {
             if (path.contains(static_cast<UChar>(0))) {
@@ -549,7 +550,7 @@ static JSValue jsonValueToJS(JSGlobalObject* globalObject, JSON::Value& value)
         for (auto& entry : *value.asObject()) {
             JSValue property = jsonValueToJS(globalObject, entry.value);
             RETURN_IF_EXCEPTION(scope, {});
-            object->putDirectMayBeIndex(globalObject, Identifier::fromString(vm, entry.key), property);
+            object->putDirectMayBeIndex(globalObject, Identifier::fromString(vm, String { entry.key.get() }), property);
             RETURN_IF_EXCEPTION(scope, {});
         }
         return object;
@@ -759,14 +760,14 @@ JSC_DEFINE_HOST_FUNCTION(functionSetTimeZone, (JSGlobalObject * globalObject, Ca
 
     if (!WTF::setTimeZoneOverride(timeZoneName)) {
         throwTypeError(globalObject, scope,
-            makeString("Invalid timezone: \""_s, timeZoneName, "\""_s));
+            makeString("Invalid timezone: \""_s, timeZoneName, "\""_s).impl());
         return {};
     }
     Bun::resetDateCachesAfterTimeZoneChange(vm);
     WTF::Vector<char16_t, 32> buffer;
     WTF::getTimeZoneOverride(buffer);
     WTF::String timeZoneString(buffer.span());
-    return JSValue::encode(jsString(vm, timeZoneString));
+    return JSValue::encode(jsString(vm, timeZoneString.impl()));
 }
 
 extern "C" EncodedJSValue Bun__JSThreads__keepToThisThread(JSGlobalObject*, EncodedJSValue function);
@@ -790,6 +791,10 @@ JSC_DEFINE_HOST_FUNCTION(functionRunProfiler, (JSGlobalObject * globalObject, Ca
     }
 
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    if (args.hasOverflowed()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, throwScope);
+        return {};
+    }
     if (callbackValue.isUndefinedOrNull() || !callbackValue.isCallable()) {
         throwException(globalObject, throwScope, createTypeError(globalObject, "First argument must be a function."_s));
         return JSValue::encode(JSValue {});

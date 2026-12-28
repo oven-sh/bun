@@ -47,6 +47,7 @@ describe.each([
   test.each([
     "restrictedObjectsRefuse",
     "overflowLetsGoOfList",
+    "getterThrowsLateInList",
     "callTakesListAtOneMoment",
     "callWithWordsTakesListAtOneMoment",
     "constructionTakesListAtOneMoment",

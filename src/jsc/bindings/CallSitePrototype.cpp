@@ -244,7 +244,7 @@ JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToString, (JSGlobalObject * globalObje
         JSC::throwOutOfMemoryError(globalObject, scope);
         return {};
     }
-    return JSC::JSValue::encode(jsString(vm, sb.toString()));
+    return JSC::JSValue::encode(jsString(vm, sb.toString().impl()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(callSiteProtoFuncToJSON, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))

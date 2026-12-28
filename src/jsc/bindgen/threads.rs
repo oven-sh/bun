@@ -181,8 +181,8 @@ pub fn without_locks<R>(f: impl FnOnce() -> R) -> R {
 
 pub const fn assert_usable_by_any_thread<T: Sync>() {}
 
-/// What a `"locked"` class asks of its struct. It is less than `Send`: the threads of a realm have
-/// one table of atoms and can use each other's weak handles, so they can pass on a `WTFString` or a `WeakObject`.
+/// What a `"locked"` class asks of its struct. It is less than `Send`: the threads of a realm
+/// use each other's strings and weak handles, so they can pass on a `WTFString` or a `WeakObject`.
 ///
 /// # Safety
 /// Any other count or cell that the struct shares is a `SharedRefCount`, or only used under one lock.

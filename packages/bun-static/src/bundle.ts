@@ -1149,7 +1149,7 @@ export async function flatten(
     .filter(({ name }) => !source.includes(`Export named '${name}' not found`))
     .map(
       ({ name, module }) =>
-        `"${module}" has no export named "${name}". It will be undefined, where Bun throws a SyntaxError`,
+        `"${module}" has no export named "${name}". It may be undefined, and Bun throws a SyntaxError unless the program adds it`,
     );
   return {
     source: withDefaultMode(flat, files.origins),

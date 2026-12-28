@@ -41,8 +41,16 @@ const PROGRAMS: Record<string, Record<string, string>> = {
   },
   "a built-in export, in a package with a fallback": {
     "main.mjs": 'console.log(await import("p").then(p => p.f(), e => e.name + e.message));',
-    "node_modules/p/index.js":
-      'import { format, absent } from "node:util"; export const f = () => format(typeof absent);',
+    "node_modules/p/index.js": 'import { format, absent } from "util"; export const f = () => format(typeof absent);',
+  },
+  "a built-in export, in a program that only reads members of that module": {
+    "main.mjs":
+      'import fs from "fs"; import "q"; console.log(fs.existsSync("/"), await import("p").catch(e => e.message));',
+    "node_modules/q/index.js": 'const files = require("fs"); files.statSync("/"); require("fs").statSync("/");',
+    "node_modules/p/index.js": 'import { absent } from "node:fs"; export const f = () => absent();',
+  },
+  "text that spells an import loads nothing": {
+    "main.mjs": `console.log('import { a } from "sqlite"; import { a } from "test"; import { a } from "_tls_wrap";');`,
   },
   "types and text are no missing exports": {
     "main.ts": `import { PathLike, existsSync } from "node:fs"; import * as types from "./types";
@@ -54,6 +62,24 @@ const PROGRAMS: Record<string, Record<string, string>> = {
 describe.skipIf(!hasTier).concurrent.each(["", "--without=inference"])("flags: %s", flag => {
   test.each(Object.keys(PROGRAMS))("%s", name => agrees(PROGRAMS[name], flag ? [flag] : []), TIME);
 });
+test.skipIf(!hasTier).concurrent.each([
+  ["fs", 'const fs = require("fs"); add(fs);'],
+  ["fs", 'add(require("node:fs"));'],
+  ["fs/promises", 'const fs = require("fs"); add(fs.promises);'],
+])(
+  "a package may import a computed name of %s after %s",
+  async (module, adding) => {
+    using dir = tempDir("static-missing", {
+      "main.mjs": 'import "adds"; console.log((await import("p")).f());',
+      "node_modules/adds/index.js": `function add(o) { for (const key of ["stat"]) o[key + "Later"] = o[key]; } ${adding}`,
+      "node_modules/p/index.js": `import { statLater } from "${module}"; export const f = path => path ? statLater(path) : 1;`,
+    });
+    expect(await run(dir, bunExe(), CLI, "main.mjs", "-o", "program")).toMatchObject({ exitCode: 0 });
+    expect(await run(dir, "./program")).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+    expect(await run(dir, bunExe(), "main.mjs")).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  },
+  TIME,
+);
 test.skipIf(!hasTier)(
   "a warning names a built-in export that keeps Bun from starting",
   async () => {

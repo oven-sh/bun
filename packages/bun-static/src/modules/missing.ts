@@ -2,7 +2,7 @@
 
 import { isBuiltin } from "node:module";
 import { virtualPath } from "../loader";
-import { findInCode, hasInCode } from "../skim";
+import { findInCode } from "../skim";
 import { applyEdits } from "../sloppy";
 import { sectionsOf } from "./sections";
 
@@ -40,22 +40,39 @@ export function errorOfImport(specifier: string, file: string, entry: string) {
 }
 
 const IMPORT = /\bimport (?:[\w$]+, )?\{([^}]*)\} from "([\w:/]+)";/gm;
+const withPrefix = (module: string) => "node:" + module.replace("node:", "");
+/** As Bun's errors have it. */
+export const fullName = (module: string) =>
+  isBuiltin(module) && isBuiltin(withPrefix(module)) ? withPrefix(module) : module;
 /** A worker of a cluster has other names than the build, and so has a process with a channel. */
 const isOfNode = (module: string) =>
-  isBuiltin("node:" + module.replace("node:", "")) && !/cluster|process$(?<!_process)/.test(module);
-/** Whether a module of Node's lacks it, and none of the texts may add it. Bun does not run a module that imports such a name. */
+  isBuiltin(module) && fullName(module).startsWith("node:") && !/cluster|process$(?<!_process)/.test(module);
+/** Whether a module of Node's lacks it, and none of the texts spells it as a key. Bun does not run a module that imports such a name. */
 export function isMissing(name: string, module: string, texts: () => string[]) {
   if (!/^\w+$/.test(name) || name === "default" || !isOfNode(module) || name in require(module)) return false;
   const asKey = RegExp(String.raw`\.${name}\b|"${name}"|[{,]\s+(get |async )?\*?${name}(:|,|\s+\}|\(.*\) \{)`);
   return !texts().some(text => asKey.test(text.replace(IMPORT, "")));
 }
+/** Whether the text does more with the module than read its members, so that it may add computed names. */
+export function mayExtend(text: string, module: string) {
+  const [outer, inner = "default"] = module.replace("node:", "").split("/");
+  const name = `"(?:node:)?${outer}(?:/${inner})?"`;
+  // An import statement settles the names of its own module.
+  const imports = `\\bfrom "(?:node:)?${module.replace("node:", "")}"`;
+  const read = String.raw`\.(?!(?:default|${inner})\b)\w`;
+  const uses = RegExp(
+    String.raw`${imports}|${name}\)${read}|(${name})(?<=(?:(?<![\w$.])([\w$]+) = _*require\()?${name})`,
+    "g",
+  );
+  return text.matchAll(uses).some(([, other, variable]) => {
+    if (!variable) return !!other;
+    return RegExp(String.raw`(?<![\w$"/:])${RegExp.escape(variable)}(?![\w$]|${read}| = _*require\()`).test(text);
+  });
+}
 export const missingExports = (source: string) =>
-  [...source.matchAll(IMPORT)].flatMap(([statement, list, module]) =>
+  [...findInCode(source, IMPORT)].flatMap(([, list, module]) =>
     list
       .split(",")
       .map(clause => ({ name: clause.trim().split(" ")[0], module }))
-      .filter(
-        ({ name }) =>
-          isMissing(name, module, () => [source]) && hasInCode(source, RegExp(RegExp.escape(statement), "g")),
-      ),
+      .filter(({ name }) => isMissing(name, module, () => [source])),
   );

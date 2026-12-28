@@ -34,7 +34,7 @@ import {
   type Request,
 } from "./file";
 import { Graph, hostName, inOrder, isOfBun, PLUGIN, reach, resolveName, type Host } from "./graph";
-import { isMissing, READS_REQUIRERS } from "./missing";
+import { fullName, isMissing, mayExtend, READS_REQUIRERS } from "./missing";
 import { loaderDeclarations, Output } from "./output";
 import { LISTS_MEMBERS, Relatives, SHOW_MAIN, SOURCES } from "./relatives";
 
@@ -582,7 +582,13 @@ class ModuleLinker {
     const texts = () => this.#files.map(file => file.text);
     return imports
       .values()
-      .some(({ name, request: { target } }) => name && target.format === "host" && isMissing(name, target.path, texts));
+      .some(
+        ({ name, request: { target } }) =>
+          name &&
+          target.format === "host" &&
+          isMissing(name, target.path, texts) &&
+          !texts().some(text => mayExtend(text, target.path)),
+      );
   }
   #checkImports(file: File) {
     const check = ({ which }: Resolution, missing: string, ambiguous: string) => {
@@ -604,7 +610,7 @@ class ModuleLinker {
     for (const [local, imported] of file.imports) {
       const [{ name }, { target }] = [imported, imported.request];
       if (!file.identifiers.some(n => n.name === local) && (isTyped || !target.isOwn)) continue;
-      const where = `in module '${this.#pathOf(target)}'.`;
+      const where = `in module '${fullName(this.#pathOf(target))}'.`;
       const missing =
         name === "default" ? `Missing 'default' export ${where}` : `Export named '${name}' not found ${where}`;
       if (name === "default" && this.#shares && target.isOwn && target.format === "cjs")

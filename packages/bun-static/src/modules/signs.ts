@@ -12,7 +12,7 @@ import { RESERVED } from "./bindings";
 import { isMistakenForScript } from "./file";
 import { PLUGIN, reach } from "./graph";
 import { REFLECTS } from "./link";
-import { missingExports } from "./missing";
+import { mayExtend, missingExports } from "./missing";
 import { importOrder, postorder } from "./order";
 import { importsPatched, unseenPatches } from "./patches";
 import { sectionsOf } from "./sections";
@@ -131,7 +131,8 @@ export function showsLoader({ source, metafile }: Bundle, lessons: Lessons) {
   if (spells(LOOKS_AT_ITSELF) || own.some(isMistaken)) return true;
   if (unseenPatches(source, metafile!, contents, lessons.entries[0]).some(({ isLate }) => isLate)) return true;
   if (isLarge) return spells(CHANGES_LOADER) || (own.length > 1 && (spells(DISPOSES) || awaitsBeforeEntry(source)));
-  if (source.includes("\nvar init_") && missingExports(source).length) return true;
+  if (source.includes("\nvar init_") && missingExports(source).some(({ module }) => !mayExtend(source, module)))
+    return true;
   if (spells(PLUGIN) || (contents.size > 2 && awaitsBeforeEntry(source))) return true;
   if (declaresReserved(source) || importsPatched(source, metafile!) || reenteredScript(contents, formats)) return true;
   if (source.includes("__export(") && texts.some(text => REFLECTS.test(text) && /\* as \w+ from|\bimport\(/.test(text)))

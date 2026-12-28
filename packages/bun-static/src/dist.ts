@@ -25,15 +25,13 @@ function notesOf(path: string) {
   return Buffer.concat(notes);
 }
 
-/** The directory for these sources and this Bun. It does not depend on where those are, or on the times of the files. */
-export function currentDist() {
-  const hashes: unknown[] = [];
+export function forEachSource(visit: (name: string, bytes: Buffer, path: string) => void) {
   function add(name: string, path: string) {
     const stats = statSync(path, { throwIfNoEntry: false });
     if (stats?.isDirectory()) for (const inner of readdirSync(path).sort()) add(`${name}/${inner}`, `${path}/${inner}`);
     if (!stats?.isFile()) return;
     const bytes = readFileSync(path);
-    hashes.push(name, Bun.hash.xxHash3(bytes));
+    visit(name, bytes, path);
     // These take tables from Bun's other sources.
     if (name.endsWith(".build.ts"))
       for (const [, other] of `${bytes}`.matchAll(/"((?:\.\.\/){4}src\/[^"]+)"/g))
@@ -41,6 +39,12 @@ export function currentDist() {
   }
   for (const name of SOURCES) add(name, ownFile(name));
   add("acorn", Bun.resolveSync("acorn", HOME.sources));
+}
+
+/** The directory for these sources and this Bun. It does not depend on where those are, or on the times of the files. */
+export function currentDist() {
+  const hashes: unknown[] = [];
+  forEachSource((name, bytes) => hashes.push(name, Bun.hash.xxHash3(bytes)));
   const [notes, { size, mtimeMs }] = [notesOf(HOME.bun), statSync(HOME.bun)];
   hashes.push(Bun.hash.xxHash3(notes), size, notes.includes("\x03\0\0\0GNU\0") || mtimeMs);
   return join(DIST, Bun.hash.xxHash3(hashes.join("\n")).toString(16).padStart(16, "0"));

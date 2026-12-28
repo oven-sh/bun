@@ -21,6 +21,14 @@ bun run build # optional: it makes the builds of programs faster
 bun cli.ts app.ts -o app --explain
 ```
 
+`bun pack.ts` makes a package that needs no checkout. It only works with the commit of Bun that has made it.
+
+```sh
+bun add --dev ./bun-static-*.tgz
+bun run --cwd node_modules/bun-static build # optional, as above
+bun run bun-static app.ts -o app
+```
+
 **The build runs the program's top-level code**, up to the first statement that touches the outside world.
 As with a build script, only compile code that you would run.
 Unless it is [sealed](#starting-from-the-builds-memory), a program [in parts](#tiers) keeps nothing of that, and runs all of its code at run time.

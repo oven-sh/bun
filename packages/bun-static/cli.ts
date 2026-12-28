@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import { compileFastest } from "./src/bootstrap";
 import { IGNORED_SETTINGS } from "./src/bunfig";

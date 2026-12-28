@@ -14,7 +14,9 @@ const HASHED = [
   "src/runtime/**/*static_*.rs",
   "src/runtime/server/static_tier/*.rs",
 ];
-const ROOT = ownFile("../../..");
+export const ROOT = ownFile("../../..");
+/** Only a package of pack.ts has this file. */
+export const REVISION = ownFile("../revision");
 
 /** By the hash of src/codegen/generate-static-tier-sources.ts. A copy of the compiler may come without those files. */
 function isOfOtherCheckout() {
@@ -27,6 +29,13 @@ function isOfOtherCheckout() {
 
 /** The executable could crash or give wrong results. */
 export function refuseOtherBun() {
+  const revision = existsSync(REVISION) && readFileSync(REVISION, "utf8");
+  if (revision && revision !== Bun.revision) {
+    const { version } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8"));
+    const [wanted, found] = [`${version} (${revision.slice(0, 9)})`, `${Bun.version} (${Bun.revision.slice(0, 9)})`];
+    console.error(`error: this bun-static is for Bun ${wanted}. Install the one for Bun ${found}.`);
+    process.exit(1);
+  }
   if (!isOfOtherCheckout()) return;
   const otherwise = TARGET === HOME.bun ? `, or use an unchanged checkout of ${Bun.revision}` : "";
   console.error(`error: ${TARGET} was not built from this checkout. Build it again${otherwise}.`);

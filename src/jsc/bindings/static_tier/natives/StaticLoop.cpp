@@ -994,7 +994,7 @@ static void runNextJob(std::unique_lock<std::mutex>& locker)
     auto end = isPaced ? MonotonicTime::now() : start;
     locker.lock();
     if (isPaced)
-        pace.remove(job), pace.lastEnd = end, pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
+        pace.remove(job), pace.lastEnd = std::max(pace.lastEnd, end), pace.usualTime += (std::min(end - start, 1_ms) - pace.usualTime) / 32;
     else if (isHeld)
         pace.remove(job);
     if (isComputation(job)) {

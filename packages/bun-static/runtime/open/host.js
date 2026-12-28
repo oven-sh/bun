@@ -112,6 +112,7 @@ function sendObject(o) {
   // See static_tier/borrowers.h. Once `staysAttached` has returned, a view that a native call has also has its buffer.
   if (__inParts && $is(o, "typed") && (staysAttached(o), $c_dyn_send_view(o))) return;
   let id = exposedIds.get(o);
+  const isNew = id === undefined;
   if (id === undefined) (exposedIds.set(o, (id = newId())), exposed.set(id, o));
   const isDecorated = mayBeDecorated(o) && isCopiedKind(o) && (hasDecorated = o.$$wasDecorated = true);
   if (isDecorated) ($c_host_reference(Tag.STATIC, id), $c_host_text("decorated"));
@@ -133,11 +134,29 @@ function sendObject(o) {
   else if ($hasOwn(o, "$$time")) (__mentions.vm && shareDate(o), sendCopy("date", o.$$time));
   else if ($hasOwn(o, "$$isCopied") && o.$$send) o.$$send();
   else if ($hasOwn(o, "$$handled")) sendPromise(o);
+  else if (__inParts && isNew && awaitedClasses && awaitedClassOf(o)) sendInstance(o, id);
   else $c_host_text(isRealError(o) ? "error" : "object");
   // A copy must not have its prototype of the main realm again, not even until it has asked.
   if (!isDecorated) return;
   send($is(prototype, "host") ? prototype : prototype && undefined);
   (sendPrimitive(!!($state(o) & CLOSED)), $c_host_number(Tag.END));
+}
+/** The last of the classes of the library that the engine hears of with their first instance. Each has the one before. */
+let awaitedClasses;
+function awaitedClassOf(o) {
+  "use reserve";
+  "use shared";
+  for (; $is(o, "object") && !$is(o, "host"); o = $prototypeOf(o))
+    for (let it = awaitedClasses; it; it = it.earlier) if (it.prototype === o) return it;
+}
+/** See expectInstances in engine.js. */
+function sendInstance(o, id) {
+  "use reserve";
+  "use shared";
+  "use rare";
+  ($c_host_text("instance"), $c_host_reference(Tag.STATIC, id), $c_host_text(isRealError(o) ? "error" : "object"));
+  for (let it; (it = awaitedClassOf(o)); it.prototype = undefined) sendPrimitive(it.path);
+  $c_host_number(Tag.END);
 }
 const isForeign = x => $is(x, "host") && $c_host_origin(x.$$id | 0) === Origin.FOREIGN;
 function innermostOf(f) {

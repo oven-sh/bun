@@ -404,6 +404,8 @@ function bridge(roots, units, open) {
     currentVariables ??= () => variables;
     return (environment = binding.noteEnvironment(new Proxy(variables, handler)));
   }
+  /** The paths of the library's classes of which an instance has crossed, and for the others, what is to run then. */
+  const [crossedClasses, atFirstInstance] = [new Set(), new Map()];
   /** Makes or renews what stands for a static object of a kind that a plain wrapper will not do for. */
   function copy(kind, o, id, a, b, c, d) {
     switch (kind) {
@@ -420,6 +422,10 @@ function bridge(roots, units, open) {
         if (b !== undefined || (hasRealms && !o)) Reflect.setPrototypeOf(a, b ?? null);
         if (c) closing.add(a);
         return (undecorated.add(a), binding.followLater(), a);
+      case "instance":
+        for (let n = 4; n < arguments.length; n++)
+          (crossedClasses.add(arguments[n]), atFirstInstance.get(arguments[n])?.());
+        return a;
       case "pinned":
         return (pinBuffer(a, true), a);
       case "pattern":
@@ -2922,12 +2928,14 @@ function bridge(roots, units, open) {
     const hasInstance = Function.prototype[Symbol.hasInstance];
     /**
      * Makes "instanceof" true for the objects of the system library's version of a class too.
-     * Code goes by that to choose between TLS and plain text, and to keep the settings of an agent.
+     * Code goes by that to choose between TLS and plain text, to keep the settings of an agent, and to tell which events to check.
+     * Takes the name of the module for the class of its clients, and otherwise the path of the class.
      */
     function acceptInstances(C, name) {
       const [{ prototype }, known] = [C, new WeakMap()];
       const isVersion = o => request(Op.MIRROR, name, "", "prototype", o);
-      // Bun's modules would take over the handle of a net.Socket, and cannot use a static one.
+      // Bun's modules would take over the handle of a socket or a server, and cannot use a static one.
+      const isForModules = name !== "net" && !name.includes(".");
       const { value } = {
         value(o) {
           // A proxy of the class has its prototype too.
@@ -2937,13 +2945,18 @@ function bridge(roots, units, open) {
           while ((o = Reflect.getPrototypeOf(o))) {
             if (o === prototype) return true;
             if (isWrapper(o) && known.getOrInsertComputed(o, isVersion))
-              return name !== "net" || !binding.isCalledByModule();
+              return isForModules || !binding.isCalledByModule();
           }
           return false;
         },
       };
       if (Object.hasOwn(C, Symbol.hasInstance)) return;
       putMember(C, Symbol.hasInstance, { value, configurable: true });
+    }
+    /** Bun's compiled modules leave their fast paths for a class with a new member. So this waits until there is a need. */
+    function expectInstances(C, path) {
+      if (crossedClasses.has(path)) acceptInstances(C, path);
+      else atFirstInstance.set(path, () => acceptInstances(C, path));
     }
     /** The modules that have only been loaded for their symbols. Static code need not keep up with those until other code has one. */
     const unobserved = new Map();
@@ -3314,11 +3327,15 @@ function bridge(roots, units, open) {
     let ofHttpsServers;
     /** The class extends what tls.Server is when it is first used, so this must not read it sooner. */
     function checkServersOfHttps(module) {
+      function note(prototype) {
+        const C = (checkServers((ofHttpsServers = prototype)), prototype && ownValue(prototype, "constructor"));
+        if (isOwnFunction(C)) expectInstances(C, "https.Server");
+      }
       function follow(key, field, prototypeOf) {
         const f = ownMember(module, key)?.[field];
         function apply(f, self, args) {
           const result = Reflect.apply(f, self, args);
-          if (!ofHttpsServers) (serverComparisons.clear(), checkServers((ofHttpsServers = prototypeOf(result))));
+          if (!ofHttpsServers) (serverComparisons.clear(), note(prototypeOf(result)));
           return result;
         }
         if (!f || isHook(field, f)) return;
@@ -3326,7 +3343,7 @@ function bridge(roots, units, open) {
         if (field === "get") followingGetters.add(proxy);
         putMember(module, key, { [field]: proxy });
       }
-      if (isOwnFunction(ownValue(module, "Server"))) checkServers((ofHttpsServers = module.Server.prototype));
+      if (isOwnFunction(ownValue(module, "Server"))) note(module.Server.prototype);
       follow("Server", "get", C => C.prototype);
       follow("createServer", "value", Reflect.getPrototypeOf);
     }
@@ -3388,6 +3405,10 @@ function bridge(roots, units, open) {
       const C = Object.hasOwn(classes, name) && firstAt(module, classes[name]);
       ((comparison = undefined), serverComparisons.clear(), binding.rememberFinding(Hooks.UNKNOWN));
       if (isOwnFunction(C)) acceptInstances(C, name);
+      const keys = name === "http" ? ["IncomingMessage", "OutgoingMessage", "ServerResponse"] : [];
+      if (name === "net" || name === "tls" || name === "http")
+        for (const key of ["Server", ...keys])
+          if (isOwnFunction(firstAt(module, key))) expectInstances(firstAt(module, key), `${name}.${key}`);
       noteBases();
       if (name === "tls") {
         if (isOwnFunction(C)) checkClients(C);

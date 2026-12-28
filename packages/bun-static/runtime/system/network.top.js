@@ -45,6 +45,7 @@ var $mirrors;
 var $hooked;
 function $noteHooked(name, C) {
   ($hooked ??= { __proto__: null })[name + ".prototype"] = C.prototype;
+  $accept(name, C.prototype);
   $mirrors?.forgetHooks(true);
 }
 function $mirror(path, o, keys, first, load) {
@@ -66,6 +67,7 @@ function $startMirrors(wanted, isNew) {
 var $accepted;
 function $accept(module, prototype) {
   $accepted = { module, prototype, earlier: $accepted };
+  if (module.includes(".")) $prelude.awaitInstance(module, prototype);
 }
 function $isAccepted(module, prototype) {
   for (let it = $accepted; it; it = it.earlier) if (it.module === module) return it.prototype === prototype;
@@ -153,7 +155,9 @@ function $leavesHttpClasses(makesPlainServer = false) {
 /** Frameworks put the prototypes of a module under each request, so they have to see the classes that their servers use. */
 function $classOfServers(key, Ours) {
   if (!(key.startsWith("node:http.") ? $leavesHttpClasses() : $leavesTlsServers())) return $standsFor(Ours, key);
-  const [Real, test] = [$inEngine(key), Function.prototype[Symbol.hasInstance]];
+  const Real = $inEngine(key);
+  // Other code may have given it one.
+  const test = (Object.hasOwn(Real, Symbol.hasInstance) ? Real : Function.prototype)[Symbol.hasInstance];
   function value(o) {
     return test.call(this, o) || (this === Real && o instanceof Ours);
   }

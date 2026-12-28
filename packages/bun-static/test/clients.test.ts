@@ -2281,6 +2281,53 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
         }
   });
 
+  test.each(TWO_TIERS)(
+    "a check knows the other tier's servers and messages by their classes, %s",
+    async (flags, other) => {
+      const tier = `const modules = { net: require("node:net"), tls: require("node:tls"), http: require("node:http"), https: require("node:https") };
+      const paths = "net.Server tls.Server http.Server https.Server http.IncomingMessage http.OutgoingMessage http.ServerResponse";
+      const classesOf = o => paths.split(" ").filter(path => o instanceof path.split(".").reduce((o, key) => o[key], modules)).join();
+      module.exports = { modules, classesOf };`;
+      const source = `const tiers = [require("./compiled.cjs"), ${other}];
+      const [{ modules }, { classesOf }] = process.argv[3] ? tiers.reverse() : tiers;
+      const server = modules.http.createServer((request, response) => {
+        const servers = Object.values(modules).map(module => module.createServer());
+        for (const o of [server, request, response, request.socket, {}, ...servers]) console.log(classesOf(o));
+        process.exit();
+      });
+      server.listen(0, "127.0.0.1", () => fetch("http://127.0.0.1:" + server.address().port));`;
+      using program = await built(source, flags.split(" "), { "compiled.cjs": tier, "loaded.cjs": tier });
+      for (const isReversed of ["", "1"])
+        expect(await program.compare(["/loaded.cjs", isReversed])).toContain("http.Server\nhttp.IncomingMessage\n");
+    },
+  );
+
+  test("the classes of the engine stay as they are until it has an instance of the library", async () => {
+    const source = `const { server, marked } = ${required};
+      server.listen(0, "127.0.0.1", () => void require("node:http").get("http://127.0.0.1:" + server.address().port, response => {
+        console.log(marked(), marked(response));
+        process.exit();
+      }));`;
+    using program = await built(source, ["--allow-code-from-disk"], {
+      "loaded.cjs": `const http = require("node:http");
+        exports.server = http.createServer((request, response) => response.end());
+        exports.marked = () => JSON.stringify(["Server", "IncomingMessage", "OutgoingMessage", "ServerResponse"]
+          .filter(key => Object.hasOwn(http[key], Symbol.hasInstance)));`,
+    });
+    expect(await withWarnings(program, ["/loaded.cjs"])).toBe('[] ["IncomingMessage"]\n');
+  });
+
+  test("a class of servers keeps the Symbol.hasInstance that other code has given it", async () => {
+    using program = await built(
+      `${required}; console.log(1 instanceof require("node:http").Server);`,
+      ["--allow-code-from-disk"],
+      {
+        "loaded.cjs": `Object.defineProperty(require("node:http").Server, Symbol.hasInstance, { value: x => x === 1 });`,
+      },
+    );
+    expect(await program.compare(["/loaded.cjs"])).toBe("true\n");
+  });
+
   test("the engine's ws calls what has replaced https.request", async () => {
     const source = `import https from "node:https"; import WebSocket from "ws";
       https.request = () => (console.log("replaced"), process.exit());

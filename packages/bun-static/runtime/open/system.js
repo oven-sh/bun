@@ -1790,6 +1790,7 @@ const SYSTEM = {
   /** That result, if there is one yet. */
   crossed: o => o.$$real,
   isInBoth: o => $is(o, "host") || isBuiltin(o) || $hasOwn(o, "$$twinAt"),
+  awaitInstance: (path, prototype) => void (awaitedClasses = { path, prototype, earlier: awaitedClasses }),
   showToEngine: (holder, key, value) => void (engineMembers = { holder, key, value, earlier: engineMembers }),
   tellOfMask,
   trackContexts: () => void (tracksContexts ||= (engineLeads && engine("trackContexts"), true)),

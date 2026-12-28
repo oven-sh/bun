@@ -188,6 +188,7 @@ export const patches: Area["patches"] = {
       "$& if ($mirrors && options.fd == null) $mirrors.checkSocket(this); if (isTLS) $mirrors?.checkClient();",
     ],
     accepted("net", "Socket"),
+    accepted("net.Server", "Server"),
     mirrors("net"),
   ],
   // An import is put off until its first use, when the program may have replaced that function.

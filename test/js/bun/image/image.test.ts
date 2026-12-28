@@ -1427,6 +1427,18 @@ describe("Bun.Image", () => {
       await expect(new Bun.Image(cornersPng).png().write(String(dir))).rejects.toThrow();
     });
 
+    test(".write(file) updates the size of a Bun.file() that was asked for it", async () => {
+      using dir = tempDir("image-write-size", { "out.png": "abc" });
+      const file = Bun.file(join(String(dir), "out.png"));
+      expect(file.size).toBe(3);
+      const written = await new Bun.Image(cornersPng).png().write(file);
+      expect({
+        size: file.size,
+        streamed: (await new Response(file.stream()).bytes()).length,
+        sliced: (await file.slice(1).bytes()).length,
+      }).toEqual({ size: written, streamed: written, sliced: written - 1 });
+    });
+
     test(".write(dest) refuses the Blob destinations Bun.write refuses, with the same error", async () => {
       using dir = tempDir("image-write-blob-dest", { "src.png": Buffer.from(cornersPng) });
       const caught = async (fn: () => unknown): Promise<any> => {

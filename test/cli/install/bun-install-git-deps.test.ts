@@ -3990,6 +3990,56 @@ test.concurrent("a commit is installed under the hash that identifies it", async
   expect(exitCode).toBe(0);
 });
 
+test.concurrent.each(["heads", "tags"])("a locked commit is installed beside refs/%s/<its hash>", async kind => {
+  using dir = tempDir("git-dep-ref-named-by-hash", {});
+  const root = String(dir);
+  const bare = await makeSharedRepo(root, [{ name: "dep", branch: "main" }]);
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#main` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+
+  const ref = `refs/${kind}/${branchCommits(bare).main}`;
+  await commitTo(bare, [{ ref, message: "other", files: packageFiles("dep", "other") }]);
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const { stderr, exitCode } = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(diagnostics(stderr)).toEqual([]);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+  expect(exitCode).toBe(0);
+});
+
+const gitKnowsSha256 = Bun.spawnSync(["git", "init", "-h"], { env: gitEnv, stderr: "pipe" });
+test.concurrent.skipIf(!`${gitKnowsSha256.stdout}${gitKnowsSha256.stderr}`.includes("--object-format")).each([
+  ["sha1", "sha256"],
+  ["sha256", "sha1"],
+])("a %s hash is not a name in a %s repository", async (before, after) => {
+  using dir = tempDir("git-dep-other-format", {});
+  const root = String(dir);
+  const bare = join(root, "repo.git");
+  async function create(format: string, marker: string) {
+    rmSync(bare, { recursive: true, force: true });
+    await git(root, "init", "-q", "--bare", `--object-format=${format}`, bare);
+    await commitTo(bare, [{ ref: "refs/heads/main", message: marker, files: packageFiles("dep", marker) }]);
+  }
+  await create(before, "main");
+  const commit = branchCommits(bare).main;
+  const project = writeProject(root, { dep: `git+${pathToFileURL(bare)}#${commit}` });
+  expect((await runInstall(project, join(root, "first"), {})).exitCode).toBe(0);
+  expect(await installedVersionOf(project, "dep")).toBe("main");
+
+  await create(after, "other");
+  await git(bare, "update-ref", `refs/tags/${commit}`, "refs/heads/main");
+  rmSync(join(project, "node_modules"), { recursive: true });
+
+  const locked = await runInstall(project, join(root, "second"), {}, "--frozen-lockfile");
+  expect(locked.stderr).toContain(`git commit "${commit}" for "dep" is not a SHA-`);
+  expect(locked.exitCode).toBe(1);
+
+  rmSync(join(project, "bun.lock"));
+  const unlocked = await runInstall(project, join(root, "third"), {});
+  expect(unlocked.stderr).toContain(`no commit matching "${commit}" found for "dep"`);
+  expect(unlocked.exitCode).toBe(1);
+});
+
 test.concurrent("a git dependency with a submodule, under the user's own settings for submodules", async () => {
   using dir = tempDir("git-dep-submodule-settings", { gitconfig: "[submodule]\n\trecurse = true\n\tactive = .\n" });
   const root = String(dir);

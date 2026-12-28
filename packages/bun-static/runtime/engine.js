@@ -6,6 +6,8 @@ function bridge(roots, units, open) {
   // Preloads come first. See HeldEntry in BunStaticTier.cpp.
   if (typeof binding === "function") return binding(__start);
   let isInPreload = binding.isInPreload();
+  /** Static code only hears of their last changes with the request behind them. */
+  let tellsOfPreloads = isInPreload;
   const { idOf, handlerOf, newWrapper, wrapperAt, hostAt, setKnownLength, setPosition, collect } = binding;
   // The program may delete these, or put something in their place that leads back here.
   const { Buffer, Date, Request, Response, TextDecoder, TextEncoder, URL, URLSearchParams, WeakRef } = globalThis;
@@ -2086,6 +2088,10 @@ function bridge(roots, units, open) {
     o === Function.prototype
       ? key === "toString"
       : COLLECTIONS.includes(o) && methods.has(firstValues.get(o)?.get(key));
+  /** The same goes for most of util.types, and for these interfaces, whose instances of the system library cross as wrappers. */
+  const staysInLibrary = name =>
+    typeof name === "string" &&
+    /Stream.|(Transform|coder|ompression)Stream$|QueuingStrategy$|^DOMException$/.test(name);
   /** It may run a getter of the program's. Only a full stack is worth another try. */
   function unlessThrown(...args) {
     try {
@@ -2148,6 +2154,11 @@ function bridge(roots, units, open) {
       if (o !== Function.prototype || !("__core-js_shared__" in globalThis))
         request(Op.CHANGED, o, key, Change.IS_UNSEEN, undefined, "value", given);
       return;
+    }
+    if (tellsOfPreloads && former !== Former.ABSENT && typeof given === "function" && !isStatic(given)) {
+      if (o === types && key !== "isEventTarget") how |= Change.IS_UNSEEN;
+      else if (key !== "constructor" && staysInLibrary(ownValue(o, Symbol.toStringTag)))
+        how |= Change.IS_UNSEEN_BY_LIBRARY;
     }
     const place = twins.includes(o) ? undefined : places.get(o);
     // Each has its own copy of a patch.
@@ -4107,6 +4118,7 @@ function bridge(roots, units, open) {
   binding.holdEntry(() => {
     isInPreload = false;
     if (open) (nameAll(), showModules(), unlessThrown(Op.IMPORTED, process, "", undefined, " "));
+    tellsOfPreloads = false;
     if (startsInJob !== undefined) OPERATIONS.prepareTicks(startsInJob);
     return promiseOfEntry(binding.resume());
   });

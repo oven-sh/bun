@@ -2374,6 +2374,24 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     );
   });
 
+  test("static code keeps a function whose wrapper in a preload would not take its objects", async () => {
+    const source = `console.log(require("node:util").types.isMap(new Map()));
+      console.log((await new ReadableStream({ pull: c => c.enqueue(1) }).getReader().read()).value);`;
+    using program = await built(source + "export {};", ["--allow-code-from-disk", "--without", "inference"], {
+      "preload.cjs": `for (const [o, key] of [[require("node:util").types, "isMap"], [ReadableStreamDefaultReader.prototype, "read"]]) {
+        const old = o[key];
+        o[key] = function () { return old.apply(this, arguments); };
+      }
+      // As core-js does.
+      DOMException.prototype.constructor = function DOMException() {};`,
+    });
+    const warning = (key: string) =>
+      `warn: statically compiled code does not see what other code has done to "${key}" of a built-in\n`;
+    expect(await withWarnings(program, [], { BUN_OPTIONS: "--preload ./preload.cjs" })).toBe(
+      warning("read") + warning("isMap") + "true\n1\n",
+    );
+  });
+
   test("the standard streams work if other code has replaced the streams of node:fs", async () => {
     const replace = `const fs = require("node:fs");
       for (const key of ["ReadStream", "WriteStream"]) {

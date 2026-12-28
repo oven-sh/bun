@@ -1002,6 +1002,7 @@ function takeChange(o, key, how, old, given) {
   if (how & Change.IS_ALIAS && $c_dyn_flags(o, key) >= 0) return Taken.BACK;
   if (isLocked(o, key)) return (reportLocked(key), Taken.NOT);
   settleMember(o, key);
+  if (how & Change.IS_UNSEEN_BY_LIBRARY && $hasOwn(o, "$$interface")) how |= Change.IS_UNSEEN;
   if (!isBuiltin(o) && (how & 3) !== Former.ACCESSOR && hasValue(given) && hasOnlyGetter(o, key)) return Taken.NOT;
   const isVariable = isGlobal && typeof key === "string" && !isNamedGlobal(key);
   const d = isVariable || how & Change.IS_UNSEEN ? given : memberAfter(o, key, how, old, given);

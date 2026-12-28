@@ -135,7 +135,6 @@ function $checkListening(module, key) {
   // Sentry puts a proxy there to wrap "fetch" and "routes", which node:http does not pass.
   const mayBeSentry = key === "Bun.serve" && "__SENTRY__" in globalThis;
   if (mayBeSentry && (isHost ? $prelude.engine("isProxy", f) : $prelude.partsOfProxy(f))) return;
-  if (process.env.NODE_NO_WARNINGS === "1" || $prelude.hooks.isQuiet()) return;
   $prelude.printError(
     `warn: the statically compiled servers of ${module} do not call what has replaced ${key}. Build with "--without system" to make it apply\n`,
   );

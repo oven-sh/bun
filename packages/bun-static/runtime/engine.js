@@ -1578,7 +1578,8 @@ function bridge(roots, units, open) {
   const remedyFor = owner =>
     /^node:(net|tls|https?|_http_agent)\b/.test(owner) ? '. Build with "--without system" to make it apply' : "";
   function warnOfMissed(key, owner) {
-    if (isQuiet()) return;
+    // Warnings are mostly turned off for the sake of deprecations, and a missed hook of the network may be a check of access.
+    if (isQuiet() && (!remedyFor(owner) || /STATUS_CODES|METHODS/.test(owner + String(key)))) return;
     warnOnce(
       `code that is not statically compiled does not see what the program has done to "${String(key)}" of ${owner}${remedyFor(owner)}`,
     );
@@ -2155,12 +2156,8 @@ function bridge(roots, units, open) {
       ((first ?? former) !== Former.ABSENT || inheritsOwnMethod(o, key))
     ) {
       const name = [place[0], place[1], String(key)].join(".");
-      if (first === undefined)
-        process.emitWarning(
-          name +
-            " was replaced by code outside of this executable, and its own code goes on using the original" +
-            remedyFor(name),
-        );
+      const text = `${name} was replaced by code outside of this executable, and its own code goes on using the original${remedyFor(name)}`;
+      if (first === undefined) isQuiet() && remedyFor(name) ? warnOnce(text) : process.emitWarning(text);
       return void entryOf(earlier, key, former);
     }
     if (former === Former.ABSENT && first === undefined) entryOf(additions, o, new Set()).add(key);
@@ -3233,8 +3230,7 @@ function bridge(roots, units, open) {
         if (other.key === key && other.f === f) reported.add(idOfHook(other));
       comparison = undefined;
       if (isOfProgram) warnOfMissed(key, "node:" + path);
-      else if (!isQuiet())
-        warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}${remedyFor("node:" + path)}`);
+      else warnOfUnseen(`what other code has done to "${String(key)}" of node:${path}${remedyFor("node:" + path)}`);
     }
     function refusalOfTier(isOfProgram, reason) {
       const names = ["statically compiled code", "code that is not statically compiled"];
@@ -3310,7 +3306,7 @@ function bridge(roots, units, open) {
     function checkBases() {
       for (const [name, bases] of foundBases)
         for (const [path, found] of bases)
-          if (classAt(path) !== found && isHook("value", classAt(path)) && !isQuiet())
+          if (classAt(path) !== found && isHook("value", classAt(path)))
             warnOnce(`node:${name} was loaded before ${path} was replaced, and goes on using the original`);
     }
     /** The proxy for each "listen". Two classes have the same. */
@@ -3378,7 +3374,7 @@ function bridge(roots, units, open) {
           refuseWith(refusalOfParts(self) || refusalOfClient(false));
           // node:tls keeps the class that it finds, and may have been loaded sooner than in Bun.
           const Socket = ownValue(loadedModules.get("net") ?? {}, "Socket");
-          if (Socket !== Reflect.getPrototypeOf(TLSSocket) && isHook("value", Socket) && !isQuiet())
+          if (Socket !== Reflect.getPrototypeOf(TLSSocket) && isHook("value", Socket))
             warnOnce("node:tls was loaded before net.Socket was replaced, and goes on using the original");
           seen.add(self);
         }

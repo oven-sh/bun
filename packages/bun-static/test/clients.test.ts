@@ -2469,6 +2469,34 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     });
   });
 
+  test("the warning of a missed hook of the network cannot be turned off with the others", async () => {
+    const tier = `const http = require("node:http"), { prototype } = http.ClientRequest;
+      exports.hook = () => {
+        const [{ end }, { serve }] = [prototype, Bun];
+        prototype.end = function (...args) { return end.apply(this, args); };
+        Bun.serve = options => serve(options);
+      };
+      exports.use = () => http.createServer(() => process.exit()).listen(0, "127.0.0.1", function () {
+        http.get("http://127.0.0.1:" + this.address().port);
+      });`;
+    const source = `const tiers = [require("./compiled.cjs"), ${required}];
+      if (process.argv[3]) tiers.reverse();
+      tiers[0].hook(), tiers[1].use();`;
+    using program = await built(source, ["--allow-code-from-disk"], { "compiled.cjs": tier, "loaded.cjs": tier });
+    for (const isReversed of ["", "1"]) {
+      const args = ["/loaded.cjs", isReversed];
+      const warningsOf = async (variables = {}) =>
+        (await withWarnings(program, args, variables))
+          .match(/(?<=(warn|Warning): ).*/g)
+          ?.sort()
+          .join("\n");
+      const warnings = await warningsOf();
+      expect(warnings).toContain('has done to "end" of node:http.ClientRequest.prototype');
+      for (const variables of [{ NODE_NO_WARNINGS: "1" }, { BUN_OPTIONS: "--no-warnings" }])
+        expect(await warningsOf(variables)).toBe(warnings);
+    }
+  });
+
   test("a client does not miss a hook through _http_outgoing or _http_incoming in silence", async () => {
     using server = rawServer(() => ok("body"));
     const hook = `const key = process.argv[3];

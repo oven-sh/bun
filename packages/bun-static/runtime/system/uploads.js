@@ -136,7 +136,7 @@ class Load {
   constructor(body, compresses, isPlain, isRefused) {
     body.lift(false);
     const { kind, content } = body;
-    this.isRelayed = body.isForeign;
+    this.isRelayed = body.isForeign && body.mayBeNative;
     if (kind === STREAM || kind === FAILED) return void (this.source = body.source());
     body.take();
     if (kind !== BLOB) return void this.#takeContent(content);

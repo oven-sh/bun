@@ -126,6 +126,11 @@ class Body {
   get isForeign() {
     return this.#kind === STREAM && !this.#inflow && (!this.#source || this.#source.hasMoved);
   }
+  /** Whether such a stream may read straight from a connection or a file. */
+  get mayBeNative() {
+    const source = this.#source ?? require("./readable").movedSourceOf(this.#stream);
+    return (!!source && !!classOfOrigin(source)) || $prelude.engine("mayHaveNativeSource", this.#stream);
+  }
   /** Whether it has been fetched, and nothing has asked for its stream. If that is empty, its JSON is null in Bun. */
   get isDownload() {
     return !!this.#source && !!(this.#facts & NATIVE_STREAM) && !this.#stream;

@@ -258,6 +258,15 @@ extern "C" uint16_t WebStream__pollForStaticTier(JSC::EncodedJSValue possibleStr
     return flags;
 }
 
+// The text stream of a static body counts, since that of any other body has a native source.
+extern "C" bool ReadableStream__mayHaveNativeSource(JSC::EncodedJSValue possibleReadableStream)
+{
+    auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));
+    if (!stream || (stream->m_nativePtr.get() && stream->m_nativePtr.get().isCell()))
+        return true;
+    return stream->m_controllerKind == ControllerKind::Default && uncheckedDowncast<JSReadableStreamDefaultController>(stream->m_controller.get())->m_algorithms.kind == SourceKind::TextDecode;
+}
+
 extern "C" void ReadableStream__showStaticUse(JSC::EncodedJSValue possibleReadableStream, uint8_t flags)
 {
     auto* stream = dynamicDowncast<JSReadableStream>(JSValue::decode(possibleReadableStream));

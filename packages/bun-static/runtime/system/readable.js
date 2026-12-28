@@ -493,7 +493,7 @@ function makeRealStream() {
   withOwnProperties(real, this, () => source.hasMoved || source.mirror.takeQueue());
   return (source.mirror?.takeQueue(true), real);
 }
-let mirrorOf;
+let mirrorOf, movedSourceOf;
 
 /** The text is for the error. */
 function callbackOf(f, owner, key) {
@@ -663,6 +663,7 @@ class ReadableStream {
   }
   static {
     mirrorOf = o => o.#source.mirror;
+    movedSourceOf = o => (#source in o ? o.#source : undefined);
     $hasReadableBrand = o => $isObject(o) && #source in o;
     $readableStateOf = (o, isToLock) => {
       const source = $isObject(o) && #source in o ? o.#source : undefined;
@@ -834,4 +835,4 @@ $provide("ReadableStreamDefaultController", ReadableStreamDefaultController);
 $provide("ReadableStreamDefaultReader", ReadableStreamDefaultReader);
 // prettier-ignore
 module.exports = { OPEN, CLOSED, ERRORED, DONE, upon, react, Deferred, promiseOf, samePromise, asPromise, quietly, callIn, attempt, algorithm, doNothing, linked, areCallbacks, strategyOf, refusal,
-  detached, dataOfLock, Outcome, Queue, Source, Lock, ReadableStream, streamOf, sourceOf, lazySource, emptySource, openFeed, tee, drain };
+  detached, dataOfLock, Outcome, Queue, Source, Lock, ReadableStream, streamOf, movedSourceOf, sourceOf, lazySource, emptySource, openFeed, tee, drain };

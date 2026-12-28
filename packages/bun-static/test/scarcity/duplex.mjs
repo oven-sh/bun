@@ -67,11 +67,11 @@ function countFree() {
 }
 const LARGE = 2 ** 26;
 const large = ends => new ReadableStream({ start: c => (c.enqueue(new Uint8Array(LARGE)), ends && c.close()) });
-/** The server does not read this. */
-const leave = async body => (await fetch(url + "deaf", { method: "POST", body }), console.log(0));
+/** The server does not read this. With a Request, the engine does not take over for a stream of its own. */
+const leave = async body => (await fetch(new Request(url + "deaf", { method: "POST", body })), console.log(0));
 /** It reads this after a long time, and only the request can keep the process alive until then. */
 async function waitForServer(body, use) {
-  const response = await fetch(url + "late", { method: "POST", body });
+  const response = await fetch(new Request(url + "late", { method: "POST", body }));
   setTimeout(async () => console.log((await response.text()) - LARGE), 7500).unref();
   await use?.(response);
 }
@@ -98,6 +98,11 @@ const kinds = {
   "crossed-body": () => useCrossed("x.body"),
   "crossed-text": () => useCrossed("x.textStream()"),
   "crossed-clone": () => useCrossed("x.clone().body"),
+  "stalled-moved": () => leave(inEngine("x.locked, x", large(false))),
+  "relayed-moved": async () => waitForServer(inEngine("x.body", await fetch(url + "large"))),
+  "stalled-engine": () => leave(inEngine("new ReadableStream({ start: c => c.enqueue(new Uint8Array(x)) })", LARGE)),
+  "relayed-engine": async () => waitForServer((await inEngine("fetch(x)", url + "large")).body),
+  "relayed-engine-text": async () => waitForServer(inEngine("x.textStream()", await fetch(url + "large"))),
   fitting: async () => (await send("", ignore), outlast(countFree() - 8, "")),
   few: () => outlast(5, "", countFree),
   async copies() {

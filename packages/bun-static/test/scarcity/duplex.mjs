@@ -216,6 +216,15 @@ const kinds = {
     console.log(left + +(await wanted.text.text()) - 1);
     process.exit();
   },
+  /** A function that waits keeps the response that it was given. */
+  async "limited-given"() {
+    const { promise, resolve } = Promise.withResolvers();
+    const wait = async response => response.ok && (await promise);
+    const upload = await send("", r => void wait(r));
+    const left = await pileUp();
+    resolve(console.log(left + +!!upload.reasons));
+    process.exit();
+  },
   /** Other responses go first. */
   async mixed() {
     const uploads = [];

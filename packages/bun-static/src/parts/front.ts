@@ -228,6 +228,9 @@ export class Front {
     const [hasSloppy, showsPrivate] = [source.includes('"use sloppy"'), source.includes("deepMatch")];
     const patches = options.sealed ? patchesIn(source.slice(system.length)) : new Set<string>();
     const seesDeaths = ["WeakRef", "FinalizationRegistry"].some(name => source.includes(name, system.length));
+    const mayUpload = [/\bfetch\b/, /\bbody\b/, /[sS]tream\b|\.body\b|async (function ?)?\*|asyncIterator/].every(
+      word => word.test(source.slice(system.length)),
+    );
     const hasContexts = HAS_CONTEXTS.test(source.slice(system.length));
     const addressings = findAddressings(new ProgramText(source.slice(system.length))).map(at => at + system.length);
     this.hasTimeLimits = NAMES_VM.test(source.slice(system.length));
@@ -288,6 +291,7 @@ export class Front {
       explains: !!options.explain,
       showsPrivate,
       seesDeaths,
+      mayUpload,
       hasContexts,
       addressings,
       collects: /\b(gc(\?\.)?\(|fullGC\b|gcAndSweep\b)/.test(source.slice(system.length)),

@@ -127,6 +127,7 @@ export interface Setup {
   mayHaveTimeLimits: boolean;
   showsPrivate: boolean;
   seesDeaths: boolean;
+  mayUpload: boolean;
   hasContexts: boolean;
   addressings: number[];
   collects: boolean;
@@ -355,6 +356,7 @@ function load(start: number, end: number) {
     hidesNames: setup.hidesNames && !isSystem,
     showsPrivate: setup.showsPrivate,
     seesDeaths: setup.seesDeaths,
+    mayUpload: setup.mayUpload,
     hasContexts: setup.hasContexts,
     // An owned struct cannot have a second reference.
     addressings: hasOwnedFields(start, end) ? [] : setup.addressings,

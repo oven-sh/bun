@@ -203,6 +203,8 @@ export interface Part {
   showsPrivate: boolean;
   /** The program can tell when an object is collected. */
   seesDeaths: boolean;
+  /** It may send a stream, which can end when its response is collected. */
+  mayUpload: boolean;
   /** It can tell asynchronous contexts apart. */
   hasContexts: boolean;
   /** See ../addresses.ts. */
@@ -1124,6 +1126,9 @@ export class PartLowering extends OpenLowering {
     const bare = this.runtime("stepped", this.frame);
     const unpack = () => this.valueOfStep(this.helper("iteratorResult", this.runtime("awaited", this.frame)), finish);
     return this.if(this.#isHole(bare), unpack, () => bare);
+  }
+  protected override get mayUpload() {
+    return this.part.mayUpload && !this.part.isSystem;
   }
   protected override get seesDeaths() {
     return this.part.seesDeaths && !this.part.isSystem;

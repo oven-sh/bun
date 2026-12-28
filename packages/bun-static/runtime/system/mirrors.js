@@ -22,10 +22,11 @@ function acceptInstances({ path, o, first }) {
   if (typeof C === "function" && Object.isExtensible(C) && !Object.hasOwn(C, Symbol.hasInstance))
     $standsFor(C, `node:${path === "https" ? path : "http"}.${path === "http" ? "ClientRequest" : "Agent"}`);
 }
-function follow(it) {
+function follow(it, isNew) {
   if (followed[it.path]) return;
   const { path, o, keys, first } = (followed[it.path] = it);
   acceptInstances(it);
+  if (path.endsWith("globalAgent")) $prelude.engine("shareProxy", path, isNew, !!o.options?.proxyEnv, () => o);
   $prelude.mirror(o, path);
   for (const key of keys ? keys.split(",") : new Set([...Object.keys(first), ...Object.getOwnPropertyNames(o)])) {
     const d = Reflect.getOwnPropertyDescriptor(o, key);

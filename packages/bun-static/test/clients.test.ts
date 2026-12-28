@@ -1812,6 +1812,21 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
     expect(await program.compare(["/loaded.cjs", server.url.href])).toBe("200 refused\n");
   });
 
+  test("a global agent keeps its proxy if the variable is gone when the other tier makes its own", async () => {
+    using proxy = rawServer(() => ok("proxy"));
+    using server = rawServer(() => ok("direct"));
+    const text = `module.exports = () => require("node:http");`;
+    const source = `const tiers = [require("./compiled.cjs"), ${evaluated}];
+      const [port, a, b] = process.argv.slice(2);
+      tiers[a]().globalAgent;
+      delete process.env.HTTP_PROXY;
+      tiers[b]().get("http://127.0.0.1:" + port, answer => answer.on("data", bytes => (console.log(String(bytes)), process.exit())));`;
+    using program = await built(source, undefined, { "compiled.cjs": text, "loaded.cjs": text });
+    const variables = { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: `http://127.0.0.1:${proxy.port}` };
+    for (const indices of ["01", "10"])
+      expect(await program.compare([`${server.port}`, ...indices], variables)).toBe("proxy\n");
+  });
+
   test("a proxy that is set after the engine has seen an agent or a socket", async () => {
     const loaded = `module.exports = { see: o => ({ ...o }), get: name => require("node:" + name).get(name + "://localhost:1") };`;
     const source = `import net from "node:net";

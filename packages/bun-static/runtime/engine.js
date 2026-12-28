@@ -3304,6 +3304,18 @@ function bridge(roots, units, open) {
       for (const key of ["_releaseControl", Symbol.for("::buntls::")])
         putMember(prototype, key, { value: withApply(ownValue(prototype, key), check) });
     }
+    /** By path, the global agents of static code that have a proxy for one that has yet to be loaded here. */
+    const waitingAgents = new Map();
+    /** A global agent reads its proxy from the environment when it is made. The variable may be gone when the other tier makes its own. */
+    function shareProxy(path, isNew, hasReadEnvironment, getAgent) {
+      const own = mirroredAt(path)?.o;
+      if (own && isNew) return void (own.options?.proxyEnv && copyProxy(own, getAgent()));
+      if (hasReadEnvironment) own ? copyProxy(getAgent(), own) : waitingAgents.set(path, getAgent());
+    }
+    function copyProxy(from, to) {
+      const key = networkSymbol("kProxyConfig");
+      if (from[key]) to[key] = from[key];
+    }
     function joinCopies(module, name) {
       const classes = { net: "Socket", tls: "TLSSocket", http: "ClientRequest", https: "Agent", _http_agent: "Agent" };
       const C = Object.hasOwn(classes, name) && firstAt(module, classes[name]);
@@ -3329,6 +3341,7 @@ function bridge(roots, units, open) {
       if (name.startsWith("dns")) followSetting(name, module, "setDefaultResultOrder");
       for (const it of mirrored.filter(({ path }) => path.split(".")[0] === name)) {
         if (it.path.endsWith(".prototype")) acceptStaticObjects(it);
+        if (waitingAgents.has(it.path)) copyProxy(waitingAgents.get(it.path), it.o);
         waitingChanges.get(it.path)?.forEach((d, key) => takeChange(it.path, key, d));
         waitingChanges.delete(it.path);
       }
@@ -3426,6 +3439,7 @@ function bridge(roots, units, open) {
       },
       callMember: (module, path, ...args) => quietly(() => memberAt(module, path)(...args)),
       expectCopies: () => ((hasCopies = true), new Map(loadedModules).forEach(joinCopies)),
+      shareProxy,
       askForChanges,
       refusalOfClient,
       hasUnsharedHooks: ofEitherTier => unsharedHooks().some(hook => ofEitherTier || !hook.isOfProgram),

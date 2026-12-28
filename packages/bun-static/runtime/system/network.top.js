@@ -50,16 +50,17 @@ function $noteHooked(name, C) {
 function $mirror(path, o, keys, first, load) {
   if (keys.includes(",emit")) first.emit = o.emit;
   $mirrored = { path, o, keys, first, load, copy: undefined, earlier: $mirrored };
-  if ($wantedMirrors) $startMirrors($wantedMirrors);
+  if ($wantedMirrors) $startMirrors($wantedMirrors, true);
 }
 /** The members that such an object began with. */
 function $firstMembers(path) {
   for (let it = $mirrored; ; it = it.earlier) if (it.path === path) return it.first;
 }
-function $startMirrors(wanted) {
+function $startMirrors(wanted, isNew) {
   $wantedMirrors = wanted;
   for (let it = $mirrored; it; it = it.earlier)
-    if (wanted === "all" || it.path === "http2" || !it.path.includes("http")) ($mirrors ??= it.load()).follow(it);
+    if (wanted === "all" || it.path === "http2" || !it.path.includes("http"))
+      ($mirrors ??= it.load()).follow(it, isNew);
 }
 /** The last of the prototypes that acceptInstances in engine.js asks about. Each has the one before. */
 var $accepted;

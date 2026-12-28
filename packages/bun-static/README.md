@@ -732,7 +732,7 @@ Known bugs:
 - A `URL`, `URLSearchParams`, `TextDecoder` or `TextEncoder` cannot be made for a `new.target` whose prototype does not inherit from theirs. The getters of such a `DataView` throw, and `ArrayBuffer.isView` may be false for it.
 - In a closed program, a computed read of `arguments` may find a method of arrays. At the top of a CommonJS file, `arguments` is not what Bun passes. `RegExp.$1` may show a match of the library to a script of `node:vm`.
 - In a closed program, `Object.assign` does not wrap a target that only may be a primitive, or any with `--strict`, and `arguments.length` only takes what an array's does.
-- In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn`, descriptors and lists of own names may miss it where they also meet other objects.
+- In a closed program, an error inherits its `stack` until one is stored, so `Object.hasOwn` and descriptors miss it if the program never spells `"stack"`. So do these and lists of own names as callbacks or bound functions.
 - An error may have a `stack` for `in` with a computed key even after `delete`, and lists one that `Reflect.set` gives it as only the receiver. In an open program, a `join` that its own separator enters again overflows the stack.
 - `defineProperty` takes an error's `line`, `column` or `sourceURL` that has not been read for absent. A message calls `arguments` an instance of `Object`. As in AOT, there is no `ShadowRealm`. Outside of parts, a `Response` may not inherit what a computed key adds to `Object.prototype`.
 - In the engine, `Reflect.set` of a name with a static array as only the receiver is refused.

@@ -30,3 +30,7 @@ const hasOwn = (o, k) => k in o; function read(o, k) { if (hasOwn(o, k)) return 
 function hasOwnKey(o, k) { return k.length > 0; } function read(o, k) { if (hasOwnKey(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
 const hasOwn_x = (o, k) => k in o; function read(o, k) { if (hasOwn_x(o, k)) return o[k]; } | return typeof read({ a: 1 }, "toString".slice(zero));
 const tools = { hasOwn: (o, k) => Object.hasOwn(o, k) ? true : k in o }; const read = (o, k) => tools.hasOwn(o, k) && o[k]; | return typeof read({ a: 1 }, "toString".slice(zero));
+const names = o => Object.getOwnPropertyNames(o); | return [{ a: 1 }, new Error(zero)].map(o => names(o).includes("stack"));
+const has = Object.prototype.hasOwnProperty; | return has.call(new Error(zero), "stack");
+class Failure extends Error {} | return new Failure(zero).hasOwnProperty("stack");
+const pick = (o, keys) => keys.filter(key => Object.hasOwn(o, key)); | return pick(new Error(zero), ["name", "message", "stack"]);

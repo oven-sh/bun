@@ -10,6 +10,22 @@ import { NULLISH, type Type } from "./types";
 /** The members that built-ins read off a pattern or a promise. */
 const FOLLOWED = /^(exec|flags|global|unicode|constructor|then)$/;
 
+/** An error of a closed program inherits its `stack`. Code that asks mostly takes any object, so one class of errors is enough. */
+function asksForOwnStack(inference: Plan["inference"], i: Instr) {
+  const { realm, paths, prototypes } = inference.snapshot;
+  const [f, receiver, ...given] = i.args
+    .slice(+(i.args[0].type.only === realm.Function.prototype.call))
+    .map(v => v.type);
+  const name = `${paths.get(f.only)?.flat().at(-1)}`;
+  const [object, key] = name === "hasOwnProperty" ? [receiver, ...given] : given;
+  const asks = /^(hasOwn|hasOwnProperty|getOwnPropertyDescriptor)$/.test(name)
+    ? key && realm.__mentions.stackKey && admits(keysOf(key), "stack")
+    : /^(getOwnPropertyNames|getOwnPropertyDescriptors|ownKeys)$/.test(name);
+  const isError = (c: Class) =>
+    !c.host && inference.inherits(c, realm.Error.prototype) && !(c.singleton && prototypes.has(c.singleton));
+  return asks && object?.cls.some(isError);
+}
+
 /** `callee` is the path of the built-in that `i` calls. A type with other classes too may only be imprecise, and says nothing. */
 export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string): string | undefined {
   const { RegExp, Promise, Error } = inference.snapshot.realm;
@@ -18,17 +34,7 @@ export function unusualUse({ inference, owner }: Plan, i: Instr, callee: string)
     !!t?.cls.length && t.cls.every(c => inference.inherits(c, C.prototype));
 
   // Loggers copy an error this way. What is caught may also be of the engine.
-  const listsHidden = /,(getOwnPropertyNames|getOwnPropertyDescriptors|ownKeys)$/.test(callee);
-  if (listsHidden || (/,(hasOwn|getOwnPropertyDescriptor)$/.test(callee) && second && keyOf(i.args[3]) === "stack")) {
-    const own = first?.cls.filter(c => !c.host) ?? [];
-    if (
-      own.length &&
-      own.every(
-        c => inference.inherits(c, Error.prototype) && !(c.singleton && inference.snapshot.prototypes.has(c.singleton)),
-      )
-    )
-      return "the own properties of an error";
-  }
+  if (i.op === "call" && asksForOwnStack(inference, i)) return "the own properties of an error";
 
   // In Bun, an error has its own.
   if (i.op === "new" && isA(i.type, Error))

@@ -372,16 +372,28 @@ function isOneFree() {
  */
 const hasRoomByNow = (name, call, syscall) =>
   syscall === "open" && onlyReads(name, call) && !call.hasHadRoom && (call.hasHadRoom = isOneFree());
+/** Takes a text, bytes or a descriptor. */
+const isRelative = path => path !== undefined && typeof path !== "number" && path[0] !== "/" && path[0] !== 47;
+/** A glob has been given the directory. A copy of a Blob has no second path if it has a descriptor. */
+const needsDirectory = (name, { file, other }) =>
+  name !== "glob" && (isRelative(file) || ((name === "cp" || name.startsWith("copy")) && !!other && isRelative(other)));
 function start(name, call, resolve, reject, key) {
   // Its error then has the name that was tried.
   if (key === "mkdtemp") call.a = true;
   resolve = $unlessDisposed(resolve, key === "open" ? closeUnclaimed : undefined);
   reject = $unlessDisposed(reject);
   let { reliefs } = $prelude.hooks;
+  const directory = $sys.directoryChanges();
   request(name, call, function finish(reply) {
     if (call.views) releaseViews(call);
     const errno = reply.pop();
-    if (errno === EMFILE && !call.signal?.aborted && (hasRoomByNow(name, call, reply[0]) || hasHadRelief(reliefs))) {
+    if (
+      errno === EMFILE &&
+      !call.signal?.aborted &&
+      // Its path would name another file.
+      !(directory !== $sys.directoryChanges() && needsDirectory(name, call)) &&
+      (hasRoomByNow(name, call, reply[0]) || hasHadRelief(reliefs))
+    ) {
       (({ reliefs } = $prelude.hooks), request(name, call, finish));
       return void (call.views && holdViews(call));
     }

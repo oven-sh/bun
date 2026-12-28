@@ -396,6 +396,37 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
       });
   });
 
+  test("a relative path gets no second try in another directory", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        import { resolve } from "node:path";
+        const chdir = process.env.CODE ? require("node:vm").runInThisContext(process.env.CODE) : to => process.chdir(to);
+        for (const name of "ab") (fs.mkdirSync(name), await fs.promises.writeFile(name + "/file", name));
+        await fs.promises.copyFile("a/file", "a/copy");
+        chdir("a");
+        for (const path of ["file", Buffer.from("file"), resolve("file"), Buffer.from(resolve("file"))]) {
+          const taken = [];
+          try {
+            while (true) taken.push(fs.openSync("/dev/null"));
+          } catch {}
+          const result = fs.promises.readFile(path, "utf8").catch(error => error.code);
+          Bun.sleepSync(100);
+          chdir("../b");
+          for (const fd of taken) fs.closeSync(fd);
+          console.log(await result);
+          chdir("../a");
+        }`,
+    });
+    const output = join(String(directory), "main");
+    await build(`${output}.mjs`, output);
+    for (const variables of [{}, { CODE: "Bun.version, to => process.chdir(to)" }])
+      expect(await run(["/bin/sh", "-c", 'ulimit -n 100; exec "$0"', output], variables)).toMatchObject({
+        stdout: "EMFILE\nEMFILE\na\na\n",
+        stderr: "",
+        exitCode: 0,
+      });
+  });
+
   test("a form's file without a name has none in the engine", async () => {
     await expectOutput(
       `const form = new FormData();

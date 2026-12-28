@@ -125,7 +125,7 @@ struct Joint final : JSC::HeapAnalyzer {
   // On the program's stack
 
   // A young collection finds the elements of an old array by their cards, whatever its length is. So they are taken out.
-  UNSANITIZED void take_out(Marker& m) {
+  void take_out(Marker& m) {
     marker = &m, is_joint = true;
     for (u32 kind : { EXPOSED, EXPOSED_IDS, HANDLES }) {
       P list = tables[kind].list = list_of(kind);
@@ -142,7 +142,7 @@ struct Joint final : JSC::HeapAnalyzer {
     }
   }
   // Whether what only the pairs lead to has about so many bytes. The marks are only borrowed.
-  UNSANITIZED B leads_to(Marker& m, i64 bytes) {
+  B leads_to(Marker& m, i64 bytes) {
     List<R> found;
     auto reach = [&](V v) {
       if (bytes <= 0 || !m.is_dead(v)) return;
@@ -162,7 +162,7 @@ struct Joint final : JSC::HeapAnalyzer {
     for (R p : found) put_bit(live_bits, p, false);
     return bytes <= 0;
   }
-  UNSANITIZED void put_back(Marker& m, B keeps_all) {
+  void put_back(Marker& m, B keeps_all) {
     for (u32 kind : { EXPOSED, EXPOSED_IDS, HANDLES }) {
       auto [list, taken] = tables[kind];
       if (taken.empty()) continue;
@@ -198,7 +198,7 @@ struct Joint final : JSC::HeapAnalyzer {
   }
   // The engine only needs the bytes of these, and not what they lead to.
   static B is_only_storage(P owner) { return TAG(owner) == STRING_TAG || owns_bytes(owner); }
-  UNSANITIZED void mark_under_way(Marker& m) {
+  void mark_under_way(Marker& m) {
     List<u64> ids = ids_under_way();
     auto is_under_way = [&](Tag tag, u32 id) { return std::ranges::binary_search(ids, tagged(tag, id)); };
     for (auto [o, at] : tables[HANDLES].taken) if (ids.size() && m.is_dead(o) && is_under_way(Tag::Host, at)) m.mark(o);
@@ -213,7 +213,7 @@ struct Joint final : JSC::HeapAnalyzer {
     if (m.top != mark_stack) (*go_on)(false);
   }
   // Nothing can see an owner that has not been marked by now. What it leads to may have lost its other half.
-  static UNSANITIZED void mark_storage(Marker& m) {
+  static void mark_storage(Marker& m) {
     if (!BRIDGE.lock.isHeld()) forget_released_bytes();
     for (P owner : BRIDGE.shared.values()) {
       if (m.is_dead(P_V(owner)) && TAG(owner) != STRING_TAG) clear_references(owner);
@@ -222,7 +222,7 @@ struct Joint final : JSC::HeapAnalyzer {
     }
     mark_heirs(m), is_joint = false;
   }
-  UNSANITIZED void answer(Marker& m) {
+  void answer(Marker& m) {
     Pairs both[2] {};
     List<Pair> more;
     pairs = both, views = &more;
@@ -234,7 +234,7 @@ struct Joint final : JSC::HeapAnalyzer {
     weight_after_full = BRIDGE.weight, owes_full = false;
     if (!m.is_young()) least_of_pairs = size_of_pairs(), least_marked = INT64_MAX;
   }
-  UNSANITIZED void keep_all(Marker& m) {
+  void keep_all(Marker& m) {
     put_back(m, true), mark_heirs(m), is_joint = false;
     for (P owner : BRIDGE.shared.values()) m.mark(P_V(owner));
   }
@@ -295,7 +295,7 @@ struct Joint final : JSC::HeapAnalyzer {
   // In the engine's collector, which may be on its own thread while this one waits
 
   // Returns whether it has marked anything.
-  UNSANITIZED B poll(JSC::SlotVisitor* visitor) {
+  B poll(JSC::SlotVisitor* visitor) {
     B has_marked = false;
     for (auto& [all, open] : std::span(pairs, 2))
       for (u64 n = open; n--;) {
@@ -312,7 +312,7 @@ struct Joint final : JSC::HeapAnalyzer {
     return has_marked || mark_weak_views();
   }
   // An entry of a weak table, or a WeakRef, would notice that its view has been replaced.
-  UNSANITIZED B mark_weak_views(void) {
+  B mark_weak_views(void) {
     if (views->isEmpty()) return false;
     WTF::Vector<u32> keys;
     for (Waiting w : *waiting) if (marker->is_dead(w.key) && is_tagged(w.key, I8_TAG, BUFFER_TAG)) keys.append(w.key.word);
@@ -382,7 +382,7 @@ struct Joint final : JSC::HeapAnalyzer {
   void setLabelForCell(JSC::JSCell*, const String&) final {}
 
   // Neither side has kept half of a pair whose other half is gone. It only reads the tables, and none of the above.
-  static UNSANITIZED void verify(void) {
+  static void verify(void) {
     if (P list = list_of(HANDLES))
       for (u32 id = 1; id < LEN(list); id++) if (Elements(list).first(id) && !BRIDGE.hosts.slots[id]) die("a handle has lost its object");
     HashSet<u64> exposed;
@@ -543,7 +543,7 @@ RARE void take_census(B is_on_engine) {
   RELEASE_ASSERT(collect_both(ON_REQUEST));
   careful_switches = 255;
   dprintf(1, "census");
-  Mover::each_page([](u64 n, Page& page) UNSANITIZED {
+  Mover::each_page([](u64 n, Page& page) {
     for (P cell = PAGE_START(n); !is_span(page) && page.size && cell < PAGE_START(n) + page.carved; cell += page.size)
       if (has_bit(live_bits, P_V(cell)) && TAG(cell) == STRING_TAG && LEN(cell) == 12)
         if (auto* name = (char*)memmem(cell, page.size, "\xce\xcf\xc4\xc5" "1", 5)) dprintf(1, " %d", atoi(std::string(name + 5, 7).c_str()));
@@ -552,7 +552,7 @@ RARE void take_census(B is_on_engine) {
 }
 
 // For BUN_STATIC_DROP. Takes each wrapper that any collection could take here. No program may notice that.
-RARE UNSANITIZED void drop_wrappers(void) {
+RARE void drop_wrappers(void) {
   NO_ROOT u32 visits[1 << 14];
   if (!is_connected() || has_finished || is_collecting || !BRIDGE.wrappers.size() || !can_engine_collect()) return;
   auto& vm = BRIDGE.realm->vm();

@@ -931,21 +931,21 @@ struct Marker {
   // Guesses. Nothing says which words of a root are references, so any that could be one is taken for one.
 
   // The texts of the image spell addresses all over the heap, and would pin a fixed share of the long strings. Nothing there points into one.
-  B is_spelled(P at) {
+  UNSANITIZED B is_spelled(P at) {
     if (LIKELY(!(reason & MOVING)) || ((u64)at - IMAGE >= program.data_size && !(reason & SHELVING))) return false;
     Page& page = *PAGE_OF(UNTYPED(u32, at));
     if (!page.is_loose || page.size || UNTYPED(u32, at) <= page.head * PAGE + 16) return false;
     // In the heap only a view does, next to the address of its owner.
     return (u64)at - IMAGE < program.data_size || (u64)at - HEAP < HEAP_END - HEAP || is_stray(page.head * PAGE, UNTYPED(u32, at), at);
   }
-  template<typename Visit> [[gnu::noinline]] void each_upper_word(P at, P end, Visit& visit) {
+  template<typename Visit> [[gnu::noinline]] UNSANITIZED void each_upper_word(P at, P end, Visit& visit) {
     auto consider = [&](Address address) { if (is_inside(address) && !is_in_canary(at)) work += 8, pin(address), visit(address, at); };
     for (work += end - at; at < end; at += 4) consider(UNTYPED(u32, at)), each_upper_reading(at, consider);
   }
   // The next place with an address of outside.h, or else the end. The last one may reach past that.
-  [[gnu::noinline]] static P find_outside(P at, P end) {
+  [[gnu::noinline]] UNSANITIZED static P find_outside(P at, P end) {
     u32 first = (u64)outside->base >> 32, count = (outside->extent >> 32) + 2;
-    auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)(at + 4))[n] - first, ((Words*)(at + 4))[n + 1] - first); };
+    auto least = [&](u32 n) UNSANITIZED { return __builtin_elementwise_min(((Words*)(at + 4))[n] - first, ((Words*)(at + 4))[n + 1] - first); };
     while (at < end) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < count)) at += 64;
       for (P stop = std::min(at + 64, end); at < stop; at += 4) if (outside->has(UNTYPED(P, at)) && !is_in_canary(at)) return at;
@@ -953,14 +953,14 @@ struct Marker {
     return end;
   }
   // The address of a block passes for that of its keeper.
-  template<typename Visit> [[gnu::noinline]] void each_keeper(P at, P end, Visit visit) {
+  template<typename Visit> [[gnu::noinline]] UNSANITIZED void each_keeper(P at, P end, Visit visit) {
     for (; (at = find_outside(at, end)) < end; at += 4) if (Address cell = outside->keeper_at(UNTYPED(P, at))) work += 32, pin(cell), visit(cell, at);
   }
-  template<typename Visit> void each_word(P at, P end, Visit visit) {
+  template<typename Visit> UNSANITIZED void each_word(P at, P end, Visit visit) {
     if (UNLIKELY(state.outside_bytes)) each_keeper(at, end, visit);
     if (UNLIKELY(low + size > UPPER)) return each_upper_word(at, end, visit);
     u32 low = this->low, size = this->size;
-    auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)at)[n] - low, ((Words*)at)[n + 1] - low); };
+    auto least = [&](u32 n) UNSANITIZED { return __builtin_elementwise_min(((Words*)at)[n] - low, ((Words*)at)[n + 1] - low); };
     for (work += (end - at) / 8; at < end;) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < size)) at += 64;
       for (P stop = std::min(at + 64, end); at < stop; at += 4) if (is_inside(UNTYPED(u32, at)) && !is_spelled(at) && !is_in_canary(at)) work += 8, pin(UNTYPED(u32, at)), visit(UNTYPED(u32, at), at);
@@ -1032,7 +1032,7 @@ struct Marker {
   List<Address> pinned;
   std::bitset<4096> may_be_pinned;
   // Half of any number or foreign pointer is likely to hit a huge cell. A true pointer far into one has 64 bits, unless a view of a string starts there.
-  static B is_stray(Address cell, Address word, P at) {
+  UNSANITIZED static B is_stray(Address cell, Address word, P at) {
     if (LIKELY(word - cell < MAX_SYSTEM_PAGE) || size_of_cell(cell) < 8 * HUGE_TEXT || PAGE_OF(word)->starts_view || UNTYPED(u64, at) == word) return false;
     if (has_no_references(*PAGE_OF(cell))) return true;
     // For a list, this is left to the frames that wait for a callback, since those of a server are full of such words.
@@ -1043,7 +1043,7 @@ struct Marker {
   List<Address> texts_before_words;
   // An owned array that "shift" has emptied may point at the end of its storage. The high half of an address may look like its flags.
   template<typename Visit> void each_pointee(P from, P to, Visit visit) {
-    each_word(from, to, [&](Address word, P at) {
+    each_word(from, to, [&](Address word, P at) UNSANITIZED {
       if (Address cell = cell_at(word); cell && !is_stray(cell, word, at)) visit(cell);
       if (Address cell = reason & FULLY && word % 4 == 0 && has_no_references(*PAGE_OF(word - 1)) ? cell_at(word - 1) : 0; cell && cell + size_of_cell(cell) == word && (UNTYPED(u64, at) == word || !is_stray(cell, word - 1, at)) && is_dead(cell)) texts_before_words.append(cell);
       if (Address cell = UNLIKELY(UNTYPED(u32, at + 4) == (OWNS_DATA | SHIFTED)) && UNTYPED(u64, at) != word ? cell_at(word - 1) : 0) visit(cell);
@@ -1056,11 +1056,11 @@ struct Marker {
         if (stress.below(2) && cell_at(p) == p) pins ? pinned.append(p), (void)(may_be_pinned[p / 16 % 4096] = true) : found.append(p);
   }
   // A compiler may keep new.target only as it is in state.call, since it folds the shifts that take it out and put it back.
-  void each_packed_target(P from, auto visit) {
+  UNSANITIZED void each_packed_target(P from, auto visit) {
     P at = (P)((u64)from & -8), end = first_frame;
     // Of the high half of such a word.
     u32 first = low >> (32 - TARGET_SHIFT), range = (size >> (32 - TARGET_SHIFT)) + 1;
-    auto least = [&](u32 n) { return __builtin_elementwise_min(((Words*)at)[n] - first, ((Words*)at)[n + 1] - first); };
+    auto least = [&](u32 n) UNSANITIZED { return __builtin_elementwise_min(((Words*)at)[n] - first, ((Words*)at)[n + 1] - first); };
     while (at < end) {
       while (at + 64 <= end && !hits_of(__builtin_elementwise_min(least(0), least(2)) < range)) at += 64;
       for (P stop = std::min(at + 64, end); at < stop; at += 8)
@@ -1076,7 +1076,7 @@ struct Marker {
     if (HAS_PARTS) each_packed_target(from, keep);
     SkippedWords skipped { from };
     // A small heap has not leaked much yet.
-    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word<true>([&](P at) { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
+    if (reason & FULLY && (STRESSING || reason & ON_REQUEST || careful_switches || state.used_pages * PAGE + state.outside_bytes > 1 << 20)) work += each_stale_word<true>([&](P at) UNSANITIZED { if (skipped.covers(at) && (upper_size || is_inside(UNTYPED(u32, at)) || is_outside(UNTYPED(P, at)))) skipped.add(at); });
     skipped.each_range_between([&](P start, P end) { each_pointee(start, end, keep); });
     if (STRESSING && stress.seed && reason & AMID_OBJECT && !stress.below(4)) invent_stale_words();
     std::ranges::sort(pinned), removeRepeatedElements(pinned), cells_on_stack = pinned.size();
@@ -1352,8 +1352,8 @@ static void mark_roots(Marker& m, P frame, B defers_owners = false) {
 static u64 pages_at_shunning;
 INLINE B is_shunning_due(void) { return state.used_pages > pages_at_shunning / 4 * 5 + ((16 << 20) + 8ul * program.data_size) / PAGE; }
 RARE void shun_pages(Marker& m, P frame) {
-  auto search = [](Marker&, P at, P end) {
-    auto shun = [&](Address p) {
+  auto search = [](Marker&, P at, P end) UNSANITIZED {
+    auto shun = [&](Address p) UNSANITIZED {
       u64 n = p / PAGE;
       if (n < FIRST_PAGE || n >= std::min(page_top + 4 * state.used_pages, PAGE_LIMIT) || (page_state[n] == USED && state.pages[n].size)) return;
       // Only the stack may point into the middle of a cell.

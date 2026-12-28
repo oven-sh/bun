@@ -553,6 +553,7 @@ PROCESS_VARIABLES
 #include "stress.h"
 BEGIN_UNSANITIZED
 #include "stale.h"
+END_UNSANITIZED
 #include "tracing.h"
 #include "twins.h"
 #include "targets.h"
@@ -563,6 +564,7 @@ BEGIN_UNSANITIZED
 #include "reviews.h"
 #include "scout.h"
 #include "lull.h"
+BEGIN_UNSANITIZED
 #include "census.h"
 #include "doubts.h"
 #include "fences.h"

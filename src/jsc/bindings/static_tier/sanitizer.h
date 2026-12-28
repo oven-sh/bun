@@ -1,6 +1,7 @@
 // clang-format off
 // What the address sanitizer has to be told, and the state of stress.h. A release build only has the second, for --check.
 
+// The collector only needs it where it reads each word of a frame or of the variables, with the red zones between them.
 #define UNSANITIZED __attribute__((no_sanitize("address")))
 #define BEGIN_UNSANITIZED _Pragma("clang attribute push(UNSANITIZED, apply_to = function)")
 #define END_UNSANITIZED _Pragma("clang attribute pop")

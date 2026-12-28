@@ -367,7 +367,7 @@ static UNSANITIZED void list_stale_words(Marker& m, const u64* left_bits) {
   });
   // What lists have once held.
   [](auto*... v) { (std::fill(v->items + v->length, v->items + v->capacity, 0), ...); }(weak_tables_made, weak_tables_made + 1, unique_bodies, &shapes_of_owned, &retired_shapes);
-  auto wipe = [](auto& list, u64 taken) { for (u64 n = 0; n < list.capacity(); n++) if (n < taken || n >= list.size()) list.begin()[n].pointer = 0; };
+  auto wipe = [](auto& list, u64 taken) UNSANITIZED { for (u64 n = 0; n < list.capacity(); n++) if (n < taken || n >= list.size()) list.begin()[n].pointer = 0; };
   if (the_bridge) wipe(BRIDGE.incoming, BRIDGE.taken), wipe(BRIDGE.outgoing, 0);
   // That empties the engine's free lists, each of which has a random secret.
   std::optional<JSC::HeapIterationScope> pause;

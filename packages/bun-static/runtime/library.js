@@ -521,11 +521,20 @@ function describe(o, name) {
     configurable: !(flags & PERMANENT),
   };
 }
+function namesOfBuiltin(o) {
+  const members = (o.$$ownNames ?? ask("listing the properties of a built-in", o.$$path)).split("\n").slice(1);
+  const additions = $is(o, "inherited") ? o : o.$$additions;
+  if (additions === undefined) return members;
+  const [indices, rest, added] = [[], [], []];
+  $keys(added, additions, 2);
+  for (const name of added)
+    if (!members.includes(name)) $push(name !== "length" && isElementKey(name) ? indices : rest, name);
+  return append(append(indices, members), rest);
+}
 function ownNames(o) {
   "use dense";
   if (!$is(o, "object")) return typeof o === "string" ? [...keysOf(o, false), "length"] : keysOf(o, false);
-  if ($is(o, "shared"))
-    return (o.$$ownNames ?? ask("listing the properties of a built-in", o.$$path)).split("\n").slice(1);
+  if ($is(o, "shared")) return namesOfBuiltin(o);
   if ($is(o, "closure") && $is(o, "constructor")) return $unsupported(".prototype of a run-time function", o);
   const out = [];
   if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && pushText(out, `${i}`);

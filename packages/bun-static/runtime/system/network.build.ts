@@ -222,6 +222,8 @@ export const patches: Area["patches"] = {
   "node/http2": [
     ownParts,
     [/^const \{ \$data \} = .*\n.*/m, ""],
+    // It needs the listener even if it has others, since that of pipe() throws the error again.
+    [`this[kPush] && this.listenerCount("error") === 0`, "(($&) || H2FrameParser.isCutOff(session, this))"],
     // Without a descriptor it only makes an error that nobody sees.
     [/^function tryClose\(fd\) \{/m, "$& if (fd === undefined) return;"],
     // It is a number by then.

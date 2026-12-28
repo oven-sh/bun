@@ -390,6 +390,7 @@ const CLASS_TESTS: Record<string, (c: Class) => unknown> = {
   "%shared": c => c.shared,
   "%closure": c => c.code && !c.singleton,
   "%ordinary": c => c.singleton?.prototype && !Object.hasOwn(c.singleton, Symbol.hasInstance),
+  "%inherited": c => c.inherited,
   "%leftOut": c => c.inherited && c.name === "a built-in method",
   "%constructor": c =>
     (c.singleton

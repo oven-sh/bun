@@ -438,17 +438,18 @@ check(
 
 const REGISTRY = 'Symbol.for("registry")';
 check(
-  "a sealed namespace gets a value under a registered symbol, once",
+  "a sealed namespace gets a value under a registered symbol, but no accessor",
   `const attempt = (...args) => { try { return !!Object.defineProperty(...args); } catch { return false; } };
   const read = () => Reflect[${REGISTRY}]?.list[0];
   function main() {
     console.log(read(), attempt(Reflect, ${REGISTRY}, { value: { list: [zero] }, writable: true }), read());
     Reflect[Object.getOwnPropertySymbols(Reflect).at(-1)].list = ["other"];
-    console.log(read(), attempt(Reflect, ${REGISTRY}, { value: 1 }), attempt(Math, ${REGISTRY}, { get() {} }));
+    console.log(read(), attempt(Reflect, ${REGISTRY}, { value: { list: [1.5] } }), read());
+    console.log(attempt(Math, ${REGISTRY}, { get() {} }));
   }
   main();`,
   SEALED,
-  "undefined true 0\nother false false\n",
+  "undefined true 0\nother true 1.5\nfalse\n",
 );
 
 check("a declaration sees what a polyfill has added to Reflect", {

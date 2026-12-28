@@ -256,6 +256,11 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
       "Object.getPrototypeOf([]).unseen = f",
       "Object.defineProperty(String.prototype, 'red', { get: f })",
       "Object.prototype.extra = f",
+      "({}).hasOwnProperty.call = f",
+      "({}).toString.prototype = f",
+      "({}).valueOf[Symbol.toPrimitive] = f",
+      "Object.added = 1; Object.keys = f",
+      "Object.added = 2; Object.__defineGetter__('added', f)",
       "Error.captureStackTrace(Object.prototype)",
       "RegExp.prototype.__defineGetter__('test', f)",
       "Object.defineProperty(Array, Symbol.species, { writable: true })",
@@ -292,6 +297,9 @@ describe.concurrent.skipIf(!hasTier)("compilation in parts", () => {
     expect(await build(directory, "--sealed")).toMatchObject({ exitCode: 0 });
     expect(await run(directory + "/main")).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
   });
+
+  test("but it can count the words that an object inherits", async () =>
+    agrees({ "main.js": await Bun.file(join(import.meta.dir, "parts/tallies.js")).text() }, "--sealed"));
 
   test("guesses of a profile that turn out wrong", async () => {
     const main = await Bun.file(join(import.meta.dir, "parts/guesses.js")).text();

@@ -405,6 +405,8 @@ const throwLeftOut = () =>
   );
 const FIXED_PROTOTYPE = "Cannot set __proto__ through a computed key in statically compiled code";
 const storePrototype = value => void (($is(value, "object") || value === null) && throwTypeError(FIXED_PROTOTYPE));
+const storeLastPrototype = value =>
+  void ($is(value, "object") && throwTypeError("Cannot set prototype of immutable prototype object"));
 const throwFixedPrototype = () =>
   throwTypeError("Cannot replace the prototype of a constructor through a computed key. Build with --without closed");
 function deleteFromPrimitive(_, key) {

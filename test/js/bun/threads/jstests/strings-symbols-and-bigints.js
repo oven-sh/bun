@@ -77,6 +77,25 @@ load("./resources/harness.js", "caller relative");
     objects.forEach((object, i) => assert(results.every(symbols => symbols[i] === results[0][i] && object[symbols[i]] === i)));
 }
 
+// A dead symbol leaves the registry. An entry that stayed would find the symbol with the same text that has its address now.
+for (let round = 0; round < 4; ++round) {
+    const name = i => "d".repeat(100) + round + i;
+    const count = 4;
+    new Thread(() => {
+        // The rest push the first ones out of the list of recent ones.
+        for (let i = 0; i < 2000; ++i)
+            Symbol.for(name(i));
+    }).join();
+    gc();
+    inParallel(count, i => {
+        const text = name(i);
+        const others = Array.from({ length: 2000 }, () => Symbol(text));
+        assert(!others.includes(Symbol.for(text)));
+        for (let j = 0; j < 2000; ++j)
+            shouldBe(Symbol.keyFor(Symbol.for(name(j))), name(j));
+    });
+}
+
 // A symbol that threads contend for may become immortal, long after it was made. It keeps its cell.
 {
     const symbol = new Thread(() => Symbol("contended")).join();

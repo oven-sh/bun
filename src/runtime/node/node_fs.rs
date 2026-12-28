@@ -1636,6 +1636,14 @@ mod _async_tasks {
                 Ok(res) => FsReturn::fs_to_js(res, global_object),
             };
             completion.ensure_still_alive();
+            // It is for a FileHandle, which can be collected.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            if matches!(F, NodeFSFunctionEnum::Open)
+                && success
+                && let (FsCompletion::Promise(_), Ok(fd)) = (completion, &converted)
+            {
+                sys::uncollected::forget(fd.to_int32());
+            }
 
             let aborted = if Self::HAVE_ABORT_SIGNAL && converted.is_ok() {
                 args.signal()
@@ -5629,6 +5637,13 @@ impl NodeFS {
                 if is_write {
                     let is_whole = args.flags.as_int() & sys::O::TRUNC != 0;
                     note_opened_for_write(named.slice(), is_whole);
+                }
+                // The static tier's streams and sinks come here too, with that flag.
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                if bun_jsc::event_loop::Bun__StaticTier__isRunning()
+                    && args.flags.as_int() & sys::O::NONBLOCK == 0
+                {
+                    sys::uncollected::note(fd);
                 }
                 Ok(fd)
             }

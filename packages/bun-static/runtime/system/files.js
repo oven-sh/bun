@@ -97,6 +97,7 @@ const withData = (call, data) => (typeof data === "string" ? call : withViews(ca
 const withSignal = (call, signal) => ((call.signal = signalOf(signal)), call);
 const first = r => r[0];
 const all = r => r;
+const forFileHandle = r => ($sys.noteCollectible(r[0]), r[0]);
 const toNull = () => null;
 const isOne = r => r[0] === 1;
 const foundStats = r => (r.length ? statsOf(r) : undefined);
@@ -433,6 +434,7 @@ for (const key in OPERATIONS) {
         require("./interfaces").codedTypeError("ERR_INVALID_ARG_TYPE", "path must be a string or a file descriptor"),
       );
     if (!call) return realBinding()[key](...args);
+    if (key === "open") call.convert = forFileHandle;
     return call.signal?.aborted
       ? Promise.reject(abortError(call.signal))
       : new Promise((resolve, reject) => start(name, call, resolve, reject, key));

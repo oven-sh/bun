@@ -317,6 +317,42 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("files that no collection would close bring one on only at the limit", async () => {
+    using directory = tempDir("bun-static-storage", {});
+    const output = join(String(directory), "main");
+    await build(join(import.meta.dir, "scarcity/unowned-descriptors.mjs"), output);
+    const IN_ENGINE = `(fs => ({
+      open: () => fs.openSync("large"),
+      close: fd => fs.closeSync(fd),
+      handle: () => fs.promises.open("large"),
+      sink: () => Bun.file("out").writer(),
+      port: Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(Bun.file("large")) }).port,
+    }))(process.getBuiltinModule("fs"))`;
+    const [without, withOwner] = ["kept EMFILE collected\n", "collected EMFILE collected\n"];
+    const expected: Record<string, string> = {
+      number: without,
+      stream: without,
+      response: without,
+      numberOfEngine: without,
+      responseOfEngine: without,
+      handle: withOwner,
+      handleOfEngine: withOwner,
+      sinkAfterNumber: withOwner,
+      sinkAfterCloseInEngine: withOwner,
+    };
+    const found: Record<string, string> = {};
+    await Promise.all(
+      Object.keys(expected).map(async kind => {
+        // A search is due within a second.
+        const time = expected[kind] === without ? "1500" : "30000";
+        const cmd = ["/bin/sh", "-c", 'ulimit -n 200; exec "$0" "$@"', output, kind, time];
+        const { stdout, stderr } = await run(cmd, { IN_ENGINE });
+        found[kind] = stdout + stderr;
+      }),
+    );
+    expect(found).toEqual(expected);
+  });
+
   test("a file that a thread could not open gets a descriptor that has been closed before its reply", async () => {
     using directory = tempDir("bun-static-storage", {
       "main.mjs": `import fs from "node:fs";

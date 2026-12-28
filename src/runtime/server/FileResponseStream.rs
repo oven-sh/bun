@@ -114,6 +114,10 @@ impl StreamFd {
 
 impl From<File> for StreamFd {
     fn from(file: File) -> Self {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        if bun_jsc::event_loop::Bun__StaticTier__isRunning() {
+            sys::uncollected::note(file.fd());
+        }
         Self(file.into())
     }
 }

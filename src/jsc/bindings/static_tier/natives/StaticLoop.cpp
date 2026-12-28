@@ -48,6 +48,8 @@ extern "C" void Bun__atexit(void (*)(void));
 extern "C" void Bun__StaticCodec__freeSpare();
 extern "C" void Bun__StaticTier__holdLoop(bool);
 extern "C" void Bun__StaticTier__closeAtOnce(bool);
+extern "C" bool Bun__StaticTier__isUncollected(int fd);
+extern "C" void Bun__StaticTier__forgetUncollected(int fd);
 extern "C" bool Bun__StaticTier__isHeld(us_listen_socket_t*, uint8_t kind, void* owner);
 extern "C" void Bun__StaticTier__queueImmediates(bool endsTurn);
 extern "C" uint64_t Bun__StaticTier__formerListener(us_socket_group_t*);
@@ -415,8 +417,8 @@ NEVER_INLINE static void wakeEngineWithin(us_loop_t* loop, uint64_t milliseconds
 // An estimate, from a few hundred descriptors at most. It takes about ten system calls while few are open.
 struct DescriptorUse {
     int limit = 0, free = 0, open = 0;
-    // Those that are no sockets, if many are open.
-    int files = 0;
+    // Those that are no sockets, if many are open, and those of them that a collection might close.
+    int files = 0, collectible = 0;
     int calls = 0;
     explicit DescriptorUse(bool countsFiles)
     {
@@ -439,7 +441,7 @@ struct DescriptorUse {
             int type;
             socklen_t size = sizeof type;
             if (calls++, getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && errno == ENOTSOCK)
-                files += stride;
+                files += stride, collectible += Bun__StaticTier__isUncollected(fd) ? 0 : stride;
         }
     }
 };
@@ -449,10 +451,11 @@ static List descriptorUse(bool countsFiles, int owned)
 {
     ownedDescriptors = owned;
     DescriptorUse use(countsFiles);
-    return { use.limit, use.free, use.files };
+    return { use.limit, use.free, use.files, use.collectible };
 }
 static double sizeOfEngine() { return Memory::runtime->sizeOfEngine(); }
 static void closeAtOnce(bool isOn) { Bun__StaticTier__closeAtOnce(isOn); }
+static void noteCollectible(int fd) { Bun__StaticTier__forgetUncollected(fd); }
 // The engine cannot collect the owner of a file while a dead object of the program has that. See runtime/system/descriptors.js.
 static uint64_t nextLookAtDescriptors;
 NEVER_INLINE static void lookAtDescriptors(us_loop_t* loop)
@@ -1868,6 +1871,7 @@ static void forgetDescriptor(int fd)
 {
     if (clients && fd >= 0)
         clients->clear(fd);
+    Bun__StaticTier__forgetUncollected(fd);
     awaitOutbox(fd);
 }
 static void leaveDescriptorToEngine(int fd)
@@ -1887,7 +1891,7 @@ std::span<const Native> all()
 {
     static constexpr Native natives[] = { STATIC_NATIVE(changeWatch), STATIC_NATIVE(nextEvent), STATIC_NATIVE(sizeOfBatch), STATIC_NATIVE(isAccepted), STATIC_NATIVE(jobSignal), STATIC_NATIVE(startJob),
         STATIC_NATIVE(takeJob), STATIC_NATIVE(setJobSignal), STATIC_NATIVE(noteListener), STATIC_NATIVE(readSome), STATIC_NATIVE(readClient), STATIC_NATIVE(writeSome), STATIC_NATIVE(sendBetween), STATIC_NATIVE(closeDescriptor), STATIC_NATIVE(leaveDescriptorToEngine),
-        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
+        STATIC_NATIVE(postToEngine), STATIC_NATIVE(engineHasRejections), STATIC_NATIVE(takeFile), STATIC_NATIVE(turnOfLoop), STATIC_NATIVE(awaitJob), STATIC_NATIVE(descriptorUse), STATIC_NATIVE(sizeOfEngine), STATIC_NATIVE(closeAtOnce), STATIC_NATIVE(noteCollectible), STATIC_NATIVE(startPlainJob), STATIC_NATIVE(takePlainJob), STATIC_NATIVE(expectPlainJob), STATIC_NATIVE(grantWishes), STATIC_NATIVE(usesFifthOfMemory), STATIC_NATIVE(hasMuchMemory), STATIC_NATIVE(isShortOfMemory) };
     return natives;
 }
 

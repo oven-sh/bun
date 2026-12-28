@@ -1076,6 +1076,8 @@ pub use mmap::Mmap;
 #[cfg(test)]
 mod native_test_shims;
 pub mod private_copy;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub mod uncollected;
 pub use file::{File, MaybeOwnedFile, ReadToEndResult};
 pub mod dir;
 pub use dir::*;

@@ -1916,6 +1916,29 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       expect(await program.compare([text, `${server.port}`, last])).toBe("0\n1\n1\n0\n0\n0\n1\n");
   });
 
+  test("a context trusts the same in the engine if its files have changed since", async () => {
+    using server = secureServer({ ca: tls.cert, requestCert: true, rejectUnauthorized: true });
+    const source = `const [fs, tls] = [require("node:fs"), require("node:tls")];
+      const [ours, other] = [fs.readFileSync("ca.pem"), tls.rootCertificates[0]];
+      const get = new Function("url", "secureContext", process.argv[2]);
+      for (const [first, later] of [[other, ours], [ours, other], [ours], [ours, ours]]) {
+        fs.writeFileSync("a", first + "\\n" + (process.argv[4] ?? "")), fs.writeFileSync("b", ours), fs.copyFileSync("key.pem", "c");
+        const context = tls.createSecureContext({ caFile: "a", certFile: "b", keyFile: "c" });
+        if (later) fs.writeFileSync("a", later);
+        else for (const name of "abc") fs.unlinkSync(name);
+        console.log(await new Promise(done =>
+          get(process.argv[3], context).on("response", () => done(1)).on("error", () => done(0))));
+      }
+      process.exit();`;
+    using program = await built(source, undefined, { "key.pem": tls.key });
+    const text = `/* bun:jsc */ return process.getBuiltinModule("https").get(url, { secureContext, agent: false })`;
+    expect(await program.compare([text, server.url.href])).toBe("0\n1\n1\n1\n");
+    const block = "-----BEGIN OTHER-----\nAAAA\n-----END OTHER-----\n";
+    expect(await withWarnings(program, [text, server.url.href, block])).toContain(
+      "warn: the caFile of a TLS context has changed",
+    );
+  });
+
   test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
     const source = `const [stream, net] = [require("node:stream"), require("node:net")];
       new Function("given", process.argv[2])(${given});

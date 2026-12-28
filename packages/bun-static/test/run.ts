@@ -1,8 +1,8 @@
 // Runs the tests as CI does: each file in a process of its own.
 // bun test/run.ts [--shard 1/4] [static system ...]
 
-import { readdirSync } from "node:fs";
-import { availableParallelism, totalmem } from "node:os";
+import { readdirSync, statfsSync } from "node:fs";
+import { availableParallelism, freemem, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import * as ci from "../../../scripts/buildkite.ts";
@@ -81,6 +81,33 @@ function report(file: string, output: string) {
   });
 }
 
+// A job reports nothing if Buildkite ends it for its time, or if its machine stops answering.
+const progress = `progress-${process.env.BUILDKITE_STEP_KEY}-${shard}`;
+const lostIn = Number(process.env.BUILDKITE_RETRY_COUNT) && ci.getBuildMetadata(progress);
+if (lostIn) report(lostIn, "error: the previous attempt of this job ended in this file");
+let running: { file: string; since: number; lacks: Set<string> };
+function begin(file: string) {
+  running = { file, since: performance.now(), lacks: new Set() };
+  if (ci.isBuildkite) Bun.spawnSync(["buildkite-agent", "meta-data", "set", progress, file], { timeout: 30_000 });
+}
+function reportLack(what: string) {
+  const { file, since, lacks } = running;
+  if (lacks.has(what)) return;
+  lacks.add(what);
+  const seconds = Math.round((performance.now() - since) / 1000);
+  const left = files.length - files.findIndex(name => `test/${name}` === file) - 1;
+  report(file, `error: the job is almost out of ${what}, ${seconds} s into this file, with ${left} more`);
+}
+function checkRoom() {
+  const { bavail, bsize } = statfsSync(tmpdir());
+  if (freemem() < totalmem() / 10) reportLack("memory");
+  if (bavail * bsize < 2 ** 31) reportLack("disk space");
+}
+begin("build.ts");
+const minutesOfJob = Number(process.env.BUILDKITE_TIMEOUT);
+if (minutesOfJob) setTimeout(reportLack, (minutesOfJob - 3) * 60_000 - performance.now(), "time").unref();
+if (ci.isBuildkite) setInterval(checkRoom, 250).unref();
+
 // A change of src/js or of WebKit mostly ends here.
 const NO_TIER = "error: this Bun has no static tier, so its tests would all be skipped";
 const obstacle = hasTier ? await failureOf("build.ts") : (console.error(NO_TIER), NO_TIER);
@@ -90,22 +117,9 @@ if (obstacle !== undefined) {
   process.exit(1);
 }
 
-// A job that Buildkite ends for its time reports nothing.
-let running = { file: files[0], since: performance.now() };
-function reportDelay() {
-  const seconds = Math.round((performance.now() - running.since) / 1000);
-  const left = files.length - files.indexOf(running.file) - 1;
-  report(
-    `test/${running.file}`,
-    `error: the job is almost out of time, ${seconds} s into this file, with ${left} more`,
-  );
-}
-const minutesOfJob = Number(process.env.BUILDKITE_TIMEOUT);
-if (minutesOfJob) setTimeout(reportDelay, (minutesOfJob - 3) * 60_000 - performance.now()).unref();
-
 const failed: string[] = [];
 for (const file of files) {
-  running = { file, since: performance.now() };
+  begin(`test/${file}`);
   const output = await failureOf(`test/${file}`, "test", "--timeout=900000", `--max-concurrency=${concurrency}`);
   if (output === undefined) continue;
   failed.push(file);

@@ -317,6 +317,39 @@ describe.concurrent.skipIf(!hasTier)("storage", () => {
     }
   });
 
+  test("a file that a thread could not open gets a descriptor that has been closed before its reply", async () => {
+    using directory = tempDir("bun-static-storage", {
+      "main.mjs": `import fs from "node:fs";
+        import net from "node:net";
+        import { promisify } from "node:util";
+        if (process.env.CODE) require("node:vm").runInThisContext(process.env.CODE);
+        // A server leaves its files to threads.
+        await new Promise(resolve => net.createServer().unref().listen(0, "127.0.0.1", resolve));
+        await fs.promises.writeFile("file", "text");
+        const taken = [];
+        for (const frees of [true, false])
+          for (const call of [promisify(fs.open), fs.promises.readFile, path => Bun.file(path).text()]) {
+            try {
+              while (true) taken.push(fs.openSync("/dev/null"));
+            } catch {}
+            const result = call("file").then(() => "done", error => error.code);
+            // Like a collection, it keeps the loop from its closes.
+            Bun.sleepSync(100);
+            if (frees) fs.closeSync(taken.pop());
+            console.log(await result);
+          }`,
+    });
+    const output = join(String(directory), "main");
+    await build(`${output}.mjs`, output);
+    const stdout = "done\ndone\ndone\nEMFILE\nEMFILE\nEMFILE\n";
+    for (const variables of [{}, { CODE: "Bun.version" }])
+      expect(await run(["/bin/sh", "-c", 'ulimit -n 100; exec "$0"', output], variables)).toMatchObject({
+        stdout,
+        stderr: "",
+        exitCode: 0,
+      });
+  });
+
   test("a form's file without a name has none in the engine", async () => {
     await expectOutput(
       `const form = new FormData();

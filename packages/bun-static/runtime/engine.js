@@ -3460,6 +3460,7 @@ function bridge(roots, units, open) {
         for (let n = 0; n < fields.length; n += 2) d[fields[n]] = fields[n + 1];
         takeChange(path, key, fields.length ? d : undefined);
       },
+      agentClasses: () => [loadedModules.get("http")?.Agent, loadedModules.get("https")?.Agent],
       methodFor(path, key, self) {
         const it = mirroredAt(path);
         return it && inherits(self, it.o) ? it.first.get(key) : undefined;

@@ -1827,6 +1827,17 @@ describe.concurrent.skipIf(!hasTier)("settings of the network hold for the code 
       expect(await program.compare([`${server.port}`, ...indices], variables)).toBe("proxy\n");
   });
 
+  test("a WebSocket connects by itself if it has a plain agent of the engine", async () => {
+    const source = `const [WebSocket, tls] = [require("ws"), require("node:tls")];
+      const [agent, { connect }] = [new Function(process.argv[2])(), tls];
+      let calls = 0;
+      tls.connect = (...args) => (calls++, connect(...args));
+      new WebSocket("wss://127.0.0.1:1", { agent }).on("error", () => console.log(calls));`;
+    using program = await built(source);
+    const text = `/* bun:jsc */ return new (process.getBuiltinModule("https").Agent)()`;
+    expect(await program.compare([text])).toBe("0\n");
+  });
+
   test.each(["stream", "stream.Readable"])("other code that is given %s changes what sockets inherit", async given => {
     const source = `const [stream, net] = [require("node:stream"), require("node:net")];
       new Function("given", process.argv[2])(${given});

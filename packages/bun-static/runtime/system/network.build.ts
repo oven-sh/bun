@@ -137,6 +137,11 @@ export const patches: Area["patches"] = {
     tierIsRunning,
     [/Bun\.SHA1\.hash\((.*?) \+ GUID, "base64"\)/g, "$sys.framesAcceptValue($1)"],
     [/globalThis\.(?=(set|clear)Timeout)/g, ""],
+    // Otherwise each agent of the engine would seem to have its own way to connect.
+    [
+      "agent[kStaticAgents]?.()",
+      `$& ?? ($$extendsOtherVersion(agent, "node:http.Agent") ? $$prelude.engine("agentClasses") : undefined)`,
+    ],
     ["value instanceof Blob", "!$$isPlainBytes(value) && $&"],
     [/error\.\$detail/g, `require("./frames").detailOf(error)`],
     ["Buffer.from(crypto.getRandomValues(new Uint8Array(16)).buffer)", `require("node:crypto").randomBytes(16)`],

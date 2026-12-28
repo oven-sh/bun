@@ -70,6 +70,19 @@ describe.concurrent.skipIf(!hasTier)("WebAssembly in parts", () => {
     expect(+(await run([program + "-unsupported"])).stdout).toBeLessThan(100 * 2 ** 20);
   }, 600_000);
 
+  test.each(["inference", "parts"])(
+    "runs node:wasi without %s",
+    async without => {
+      using files = tempDir("bun-static-wasi", {});
+      const [entry, executable] = [join(import.meta.dir, "webassembly/wasi.js"), `${program}-wasi-${without}`];
+      await run([bunExe(), cli, entry, "-o", executable, "--without", without]);
+      const { stdout } = await run([bunExe(), entry, `${files}`]);
+      expect(await run([executable, `${files}`])).toMatchObject({ stdout });
+      expect(await run([executable, `${files}`, "unseen"])).toMatchObject({ stdout });
+    },
+    600_000,
+  );
+
   async function expectFreed(name: string) {
     const { stdout, hasEngine } = await run([program, name], { BUN_STATIC_STATS: "1" });
     expect(hasEngine).toBe(false);

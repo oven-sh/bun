@@ -383,6 +383,36 @@ function watchMemory() {
   }
   memoryTimer = inBackground(watchMemory, MEMORY_TICK);
 }
+// Orphans may keep much. Once they have piled up with a good part of the memory, a collection ends each one, as with AOT.
+const [LEAST_PILE, ROOM_PER_BYTE] = [3, 8];
+let [endsOrphans, arrivals, sizeBefore, leastGrowth, orphanTimer, orphanPause] = [false, 0, Infinity, 0];
+const collectAll = () => ($prelude.engineLeads() && $prelude.engine("collect"), $prelude.releaseUnused(true));
+/** An upload goes on behind the head of its response. */
+function noteSender() {
+  const size = $prelude.heapSize();
+  sizeBefore = Math.min(sizeBefore, size);
+  if (++arrivals >= LEAST_PILE && size - sizeBefore > Math.max(leastGrowth, LEAST_STUCK, sizeBefore / 8)) {
+    leastGrowth = 1.5 * (size - sizeBefore);
+    if (endsOrphans || $sys.isShortOfMemory(ROOM_PER_BYTE * (size - sizeBefore))) $prelude.soon(endOrphans);
+  }
+  if (endsOrphans && !(orphanTimer && orphanPause === FAST_TICK)) watchOrphans(FAST_TICK);
+}
+function watchOrphans(pause, least = 0) {
+  clearTimeout(orphanTimer);
+  orphanTimer = inBackground(endOrphans, Math.max((orphanPause = pause), least));
+}
+function endOrphans() {
+  const [senders, start] = [usersWhere(user => user.mayBeOrphan), $prelude.clock(1)];
+  orphanTimer = clearTimeout(orphanTimer);
+  if (senders.length < (endsOrphans ? 1 : LEAST_PILE)) return void ([sizeBefore, leastGrowth] = [Infinity, 0]);
+  findWith(collectAll, senders);
+  const [orphans, growth] = [senders.filter(sender => sender.isOrphan), $prelude.heapSize() - sizeBefore];
+  endsOrphans ||= orphans.length >= LEAST_PILE && growth > LEAST_STUCK && $sys.isShortOfMemory(ROOM_PER_BYTE * growth);
+  if (!endsOrphans) return;
+  for (const orphan of orphans) orphan.cut();
+  if (orphans.length) [sizeBefore, leastGrowth] = [Infinity, 0];
+  watchOrphans(orphans.length ? FAST_TICK : Math.min(2 * orphanPause, SLOW_TICK), 50 * ($prelude.clock(1) - start));
+}
 /** What their streams keep is unknown. So a few are not to blame for a shortage, unless their number still grows. */
 function limitSenders(count) {
   if (count >= PILE) memoryTimer ??= inBackground(watchMemory, MEMORY_TICK);
@@ -1264,6 +1294,7 @@ class Exchange {
     this.source.feed = this.source.origin = feed;
     if (this.streams) [feed.source, this.isUntouched] = [this.source, status !== 101];
     else if (this.upload) this.isUntouched = status !== 101;
+    if (this.streams && !this.isSent) noteSender();
     this.source.facts = NATIVE_STREAM | (fields.facts = DECODED_FROM[this.coding] ?? 0);
     this.source.onRelease = () => {
       if (!this.source.isDisturbed) feed.stopDelayingEnd();

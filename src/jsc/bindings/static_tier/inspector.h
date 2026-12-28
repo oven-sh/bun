@@ -486,17 +486,25 @@ public:
     need(P_R(DATA(s)) >= owner + 16 && P_R(DATA(s)) + bytes_of_text(s) <= owner + size_of_cell(owner), "characters are outside of their cell", owner);
     if (EXTRA(s) & VIEW) need(!has_no_references(*PAGE_OF(s)), "a view is among flat strings"), check_card(P_R(s) + 16, owner);
   }
+  // The marker skips the references that can only lead to the image, and so does "walk". But mortal.h may have to guess them.
+  void check_fixed_elements(P o) {
+    if (!is_indexed(o) || is_dynamic(o) || is_typed(o) || !LEN(o) || !is_in_pages((u64)DATA(o))) return;
+    for (const Outline& outline = OUTLINE_OF(o); auto step : outline.fixed_steps(true))
+      for (P row = DATA(o), end = row + (u64)LEN(o) * outline.element_size; row < end; row += outline.element_size)
+        if (V v = follow(row, step); work += 2, V_is_ref(v) && is_in_image(v))
+          need(!has_no_references(*PAGE_OF(start_of_cell(P_R(row)))) && may_refer(v, row + step.offset), "a search would miss a reference", v, P_R(row + step.offset));
+  }
   // Garbage is held to the same rules, since a stale word may point at it.
   void check_objects(void) {
     each_page([&](u64 n, Page&) { std::fill_n(claimed + n * WORDS_OF_PAGE, WORDS_OF_PAGE, 0); });
     memset((P)unused + (u64)NEW_SYMBOLS / GRANULE / 8, 0, symbol_bytes / GRANULE / 8 + 1);
     for (u32 n : std::span(far_symbols.items, far_symbols.length)) put_bit(unused, P_R(numbered_symbol(n)), false);
     for (u32 n : std::span(unused_symbols.items, unused_symbols.length)) put_bit(unused, P_R(numbered_symbol(n)), true);
-    for (u32 o : image_objects) walk(holder = R_P(o), *this);
+    for (u32 o : image_objects) walk(holder = R_P(o), *this), check_fixed_elements(holder);
     each_page([&](u64 n, Page& page) {
       if (has_objects(page)) each_bit(n, [&](u64 at) { return used[at]; }, [&](u32 o) {
         if (work += 20, holder = R_P(o); is_unfinished(o)) return;
-        need(TAG(holder) < std::max<u32>(program.tags, program.realm ? ZERO_TAG + 1 : 0), "a cell has never been filled"), walk(holder, *this);
+        need(TAG(holder) < std::max<u32>(program.tags, program.realm ? ZERO_TAG + 1 : 0), "a cell has never been filled"), walk(holder, *this), check_fixed_elements(holder);
       });
     });
     holder = 0;

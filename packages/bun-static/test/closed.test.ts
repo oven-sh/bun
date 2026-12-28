@@ -210,6 +210,12 @@ describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has 
     const data = `list: [n], down: () => (depth++ < 3000 ? invoke(at("list", method), data.list, data.down) : depth)`;
     await agrees(`let depth = 0; const method = "flatMap".slice(n >> 3);` + evaluator(data, "list.flatMap.down"));
   });
+  test("checks the arguments of getOrInsertComputed", async () => {
+    const data = "map: new Map([[n, 1]]), weak: new WeakMap(), zero: -0";
+    const call = "[1, key => (show(1 / key > 0), n)].map(make => attempt(() => show(f.call(self, x, make))))";
+    const texts = "map.$.n map.$.zero weak.$.n".replaceAll("$", "getOrInsertComputed");
+    expect((await agrees(evaluator(data, texts, call))).isClosed).toBe(true);
+  });
   test("advances a pattern", async () => {
     await agrees(evaluator(`pattern: /a/y, text: "a" + n`, "pattern.test.text pattern.test.text"));
   });

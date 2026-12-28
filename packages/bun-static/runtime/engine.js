@@ -708,9 +708,14 @@ function bridge(roots, units, open) {
     for (const name of ["getOrInsert", "getOrInsertComputed"])
       methods.set(proto[name], function (key, x) {
         if (!isWrapper(this)) return proto[name].call(this, key, x);
-        if (!request(Op.METHOD, this, "has", key))
-          request(Op.METHOD, this, "set", key, name === "getOrInsert" ? x : x(key));
-        return request(Op.METHOD, this, "get", key);
+        const computes = name !== "getOrInsert";
+        const isWeak = proto === WeakMap.prototype;
+        // An empty one throws for wrong arguments.
+        if (computes && typeof x !== "function") proto[name].call(isWeak ? new WeakMap() : new Map(), key, x);
+        if (request(Op.METHOD, this, "has", key)) return request(Op.METHOD, this, "get", key);
+        if (isWeak && Object(key) !== key) proto[name].call(new WeakMap(), key, Object);
+        const value = computes ? x(key === 0 ? 0 : key) : x;
+        return (request(Op.METHOD, this, "set", key, value), value);
       });
   function sourceText() {
     return isWrapper(this) ? request(Op.SOURCE, this) : textOfFunction(this);

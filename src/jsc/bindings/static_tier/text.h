@@ -151,6 +151,10 @@ INLINE void str_copy(P to, u64 at, P from) {
 constexpr u32 MAX_OUTGROWN = 3;
 INLINE B are_sums_kept(void);
 INLINE u32 as_buffer(u64 capacity) { return std::min<u64>(capacity, MAX_LENGTH - 1) << 3 | BUFFER; }
+// The least in which a text can grow to that length by whole chunks.
+INLINE u64 size_of_buffer(u64 length, u64 wide) { return 16 + ((length + 16) << wide); }
+// The length that such a text gets room for, given the usual one. See stops.h.
+INLINE u64 length_at_stop(u64 length, u64 usual, u64 wide = 0) { return (next_stop(text_stops, size_of_buffer(length, wide), size_of_buffer(usual, wide)) - size_of_buffer(0, wide)) >> wide; }
 // Whether the pages of a buffer have room for so many more characters, although its header cannot tell.
 RARE B has_far_room(P buffer, u64 more, u64 length) {
   u64 end = (u64)DATA(buffer) + ((LEN(buffer) + more) << IS_WIDE(buffer)) + 16;
@@ -187,6 +191,7 @@ struct Growth {
     u64 room = !growing || (length > 32 * HUGE_TEXT && 6 * (before + after) >= middle) ? 0 : length >= TOO_LONG / 2 ? i64_max(TOO_LONG - 1 - length, 0) : before && !front && LEN(buffer) == EXTRA(buffer) >> 3 ? length / 8 : length;
     // Where such sums fill the heap, a short append only takes the next power of two, which wastes nothing of a page.
     if (room && UNLIKELY(are_sums_kept()) && length < MAX_SMALL && after < length / 32 && !before && !front) room = ((std::bit_ceil((length << wide) + 64) - 32) >> wide) - length;
+    if (UNLIKELY(text_stops) && !before && !front) room = ((next_stop(text_stops, size_of_buffer(length, wide), ((length + room) << wide) + 16) - 16) >> wide) - length;
     // The collector cannot trim a cell that the engine has, so it only gets room for 16 such appends, and the rest of its last page.
     B stays_common = growing && is_common(buffer) && may_be_common(length, wide);
     if (stays_common && length < 32 * HUGE_TEXT) room = ((((((length + std::clamp(16 * (before + after), length / 16, length)) << wide) + 32) | (PAGE - 1)) - 31) >> wide) - length;
@@ -435,8 +440,9 @@ OUTLINE P str_concat_onto(u64 count, P* parts) {
   if (u64 more = length - LEN(first); can_grow(first, more)) return grown(first, more, parts + 1, parts + count);
   if (u64 more = length - ANY_WIDE - LEN(first); more <= MAX_COPIED && can_grow_wide(first, more)) return grown_wide(first, more, parts + 1, parts + count);
   if (length > MAX_COPIED || LEN(first) < MIN_GROWING) return str_concat(count, parts);
-  P buffer = str_in(roomy_bin(3 * length), length);
-  EXTRA(buffer) = (3 * length + 16) << 3 | BUFFER;
+  u64 most = length_at_stop(length, 3 * length);
+  P buffer = str_in(roomy_bin(most), length);
+  EXTRA(buffer) = (most + 16) << 3 | BUFFER;
   return copy_parts(buffer + 16, parts, parts + count), str_view(buffer, buffer + 16, length);
 }
 OUTLINE P str_append_any(P a, P b) { return LEN(b) ? str_concat_onto(2, std::array { a, b }.data()) : unowned(a); }
@@ -471,7 +477,7 @@ OUTLINE P str_extend_all(u64 count, P* parts, P own) {
   if (UNLIKELY(length >= ANY_WIDE) && parts[0] == own) return extend_wide(count, parts, length - ANY_WIDE);
   if (parts[0] == own && grows_own(own, length - left)) return copy_parts(DATA(own) + left, parts + 1, parts + count), own;
   if (UNLIKELY(length > MAX_COPIED || (parts[0] != own && EXTRA(parts[0]) & VIEW))) return str_concat_onto(count, parts);
-  P out = str_in(roomy_bin(parts[0] == own ? 2 * length + 32 : length + 16), length);
+  P out = str_in(roomy_bin(parts[0] == own ? length_at_stop(length, 2 * length + 32) : length + 16), length);
   return copy_parts(out + 16, parts, parts + count), out;
 }
 OUTLINE P str_extend_any(P a, P b, P own) {

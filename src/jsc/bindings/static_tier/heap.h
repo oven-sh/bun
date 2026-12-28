@@ -1051,6 +1051,15 @@ INLINE void blank_spare_room(P data, u64 used, u64 bytes) {
   for (memset(data + used, 0, at - used); at < bytes; at += 4096)
     if (at < PAGE || !WAS_CLEAN(*PAGE_OF(data + at))) clear_sparingly((u64*)(data + at), (u64*)(data + std::min(bytes, at + 4096)));
 }
+// A bit for each bin that a growing list or text does not skip. See stops.h.
+NO_ROOT u64 list_stops, text_stops;
+// Whether the heap is much of the memory that there is, and whether lists have had a stop since, in a program with dynamic objects.
+NO_ROOT B saves_room, fits_lists;
+// The size for what needs so many bytes, and would usually get more.
+INLINE u64 next_stop(u64 stops, u64 needed, u64 usual) {
+  if (LIKELY(!stops) || needed > MAX_SMALL) return usual;
+  return (stops &= -1ul << bin_of(needed)) ? std::min<u64>(bin_size(std::countr_zero(stops)), usual) : usual;
+}
 template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   if (may_refuse && count > MAX_LENGTH) return false;
   if (count > MAX_LENGTH) die("out of memory: an array of more than 2^29 elements");
@@ -1060,6 +1069,7 @@ template<B may_refuse> INLINE B move_elements(P a, u64 count, u32 size) {
   // A short queue would move every few steps.
   u64 least = (EXTRA(a) & 3) == (OWNS_DATA | SHIFTED) ? std::clamp<u64>(2 * PAGE_OF(DATA(a) - 1)->size, 16, 256) : 16;
   u64 bytes = usable_size(i64_max(regained_capacity(a, i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul))) * size, least));
+  if (!(EXTRA(a) & SHIFTED)) bytes = next_stop(list_stops, count * size, bytes);
   if (UNLIKELY(bytes > 1 << 20) && is_near_end(bytes) && !(bytes = affordable_storage(a, count * size, bytes, size))) return true;
   // Growing in place could take the room that the error needs.
   if (may_refuse && UNLIKELY(bytes >= 8 * state.sure_elements) && !has_pages_for(bytes)) return false;
@@ -1078,8 +1088,9 @@ OUTLINE void array_move(P a, u64 count, u32 size) { move_elements<false>(a, coun
 OUTLINE B array_moves(P a, u64 count, u32 size) { return move_elements<true>(a, count, size); }
 INLINE B stays_short(P a, u64 count, u32 size) { return count <= 32 && (size == 4 || size == 8) && !(EXTRA(a) & SHIFTED); }
 INLINE void grow_short(P a, u64 count, u32 size) {
-  u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32, bin = state.bins[capacity * size / 4];
-  P old = DATA(a), data = take_storage(bin, kind_of_elements(a));
+  u32 capacity = count <= 4 ? 4 : count <= 8 && !LEN(a) ? 8 : count <= 16 ? 16 : 32;
+  if (UNLIKELY(list_stops)) capacity = next_stop(list_stops, count * size, capacity * size) >> std::countr_zero(size);
+  P old = DATA(a), data = take_storage(state.bins[capacity * size / 4], kind_of_elements(a));
   if (LEN(a)) (ASAN_ENABLED ? copy_bytes : copy_chunks)(data, old, LEN(a) * size);
   set_data(a, data);
   if (std::exchange(EXTRA(a), capacity << 2 | OWNS_DATA) & OWNS_DATA) dealloc(old);

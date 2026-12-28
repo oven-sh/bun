@@ -105,7 +105,7 @@ OUTLINE V extend_slowly(V a, V b, V own) {
   P out = V_P(a);
   if (a != UNTYPED(V, own) || wide != IS_WIDE(a) || !takes_more(out, LEN(b))) {
     if (a != UNTYPED(V, own) || length > MAX_COPIED) return UNTYPED(V, own) = add_texts(a, b);
-    str_copy(out = str_new(2 * length + 32, wide), 0, V_P(a));
+    str_copy(out = str_new(length_at_stop(length, 2 * length + 16, wide) + 16, wide), 0, V_P(a));
   }
   return LEN(out) = length, EXTRA(out) &= 7, str_copy(out, left, V_P(b)), UNTYPED(V, own) = P_V(out);
 }

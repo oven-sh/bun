@@ -104,14 +104,15 @@ RARE void consider_scavenger(B takes_much) {
   if (has_it || !program.has_system || is_launching) return;
   if (auto level = Natives::Memory::measure(16 << 20); (has_it = level.reserve && (takes_much ? level.left < PLENTY : !level.hasMoreThan(PLENTY))) && mi_on_thread_idle_start()) mi_on_thread_idle_end();
 }
-RARE B is_much_memory(i64 bytes) {
+template<B may_measure> INLINE B is_much_of_memory(i64 bytes) {
   if (is_prebuilding || has_finished) return false;
   if (STRESSING && stress.seed) return stress.below(2);
   if (INSPECTOR_WANTS(TO_SHARE)) return true;
-  if ((asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
+  if (may_measure && (asked_bytes += bytes) > i64_max(known_level.left / 16, 2 << 20)) known_level = Natives::Memory::measure(bytes), asked_bytes = 0;
   auto is_near = [&](i64 left) { return left > -known_level.reserve && left < i64_max(16 * bytes, 2 * known_level.reserve); };
   return known_level.reserve && (is_near(known_level.left) || is_near(known_level.room()));
 }
+RARE B is_much_memory(i64 bytes) { return is_much_of_memory<true>(bytes); }
 // For a long text that grows. Room takes no memory until it is used, so it gets enough not to move again.
 RARE u64 lasting_room(u64 length, u64 wide, u64 room) {
   if (!is_much_memory(length << wide) || known_level.left > (i64)(16 * length << wide)) return room;

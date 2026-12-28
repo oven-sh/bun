@@ -1607,6 +1607,7 @@ INLINE i64 least_heap(void) { return HAS_PARTS ? (512 << 10) + i64_min(program.c
 #include "tour.h"
 #include "upper.h"
 #include "recursion.h"
+#include "stops.h"
 // The bytes up to the last collection.
 NO_ROOT i64 earlier_allocated;
 static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
@@ -1621,6 +1622,7 @@ static void plan_collection(Marker& m, Usage usage, MonotonicTime start) {
   (program.realm ? fits_objects : makes_trays) = is_frugal && (STRESSING || usage.live > 512 << 20 || is_much_memory(usage.live));
   if (last_fitting) memset(fittings, 0, sizeof fittings), last_fitting = nullptr, last_fitted = nullptr;
   if (!makes_trays && tray_steps) tray_steps = nullptr;
+  review_stops(usage.live);
   grace = 0;
   // A cache of the build that is replaced leaves the heap about twice as large, and no more.
   // So the work of the full collections pays for a complete one too, which then earns the heap no more room than they do.

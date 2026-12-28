@@ -84,6 +84,8 @@ class Watch {
   /** The "dueBy" of its latest share, and how many events that has had. */
   #shareOf = 0;
   #shared = 0;
+  /** The round of its last event, if the callback has left that for another. */
+  #putOffIn = 0;
   /** The large reads of a share may take as long as it has gone without any. So a stream that is served in each turn gets none. */
   #largeUntil = 0;
   /** Whether the next read has Bun's size. */
@@ -165,15 +167,20 @@ class Watch {
     if (watch && watch.#events & READABLE && $sys.socketHasData(fd)) (watch.deliver(READABLE), $prelude.runJobs());
   }
   deliver(events) {
-    [this.#servedBefore, this.#servedAt] = [this.#servedAt, lastLook];
+    [this.#servedBefore, this.#servedAt, this.#putOffIn] = [this.#servedAt, lastLook, 0];
     ($sys.setContext(this.context), this.callback(events));
     if (this.#endOfLarge < 0) this.#endOfLarge = $prelude.clock(1);
+  }
+  /** The callback takes nothing of this event. If there is another round, that has it again. */
+  putOff() {
+    this.#putOffIn = polling.round;
   }
   /** Whether the events belong to its share for timeouts that were due by that time. */
   takesForShare(time, events) {
     if (this.#newAt >= time && !this.isOfThread) return false;
     if (this.#shareOf !== time)
       (this.#beginShare(), ([this.#shareOf, this.#shared] = [time, +(this.#servedAt >= time)]));
+    else if (this.#putOffIn && this.#putOffIn !== polling.round) return true;
     return (!this.#shared || this.#goesOn(this.#shared, events)) && (this.#shared++, true);
   }
   #beginShare() {

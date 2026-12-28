@@ -1635,6 +1635,8 @@ const SYSTEM = {
   hasFailed: () => hasFailed,
   hasImmediates: () => immediates.length > 0,
   timeoutsWait: () => dueBy > 0,
+  /** That includes its ticks and jobs. */
+  isInTask: () => openTaskBegan >= 0,
   hasTimeoutBy: time => timeouts.length > 0 && $at(timeouts, 0).$$due <= numberOnly(time),
   /** Whether Bun would get to the first poll even if that many jobs of other threads were done by then. */
   isSureToPoll: jobCount =>

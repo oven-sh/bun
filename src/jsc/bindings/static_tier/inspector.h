@@ -592,7 +592,7 @@ public:
     auto add = [&](auto p) { if ((V)p >= HEAP && V_is_ref((V)p)) need(cell_with((V)p), "the runtime has a free cell", (V)p), roots.add({ 0, start_of_cell((V)p) }); };
     for (V v : { context_handle, module_errors, withheld_values, job_loop.job, (V)environment, HAS_PARTS ? UNTYPED(V, R_P(parts.thrown)) : 0 }) add(v);
     if (!the_bridge) return;
-    for (auto& entry : BRIDGE.long_strings) add(entry.string);
+    for (auto& entry : BRIDGE.long_strings) need(!entry.string || cell_with((V)entry.string), "the bridge remembers a free cell", (V)entry.string);
     for (auto& item : BRIDGE.outgoing) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
     for (auto& item : BRIDGE.incoming.span().subspan(std::min<u64>(BRIDGE.taken, BRIDGE.incoming.size()))) if (V_is_ref((V)item.pointer) && is_value((V)item.pointer)) add(item.pointer);
   }

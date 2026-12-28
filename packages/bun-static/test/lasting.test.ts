@@ -297,6 +297,12 @@ describe.concurrent.skipIf(!hasTier)("nothing is kept by", () => {
     count: 1e7,
     end: "JSON.stringify(rows).length",
   });
+  lasts("long texts that the engine has seen", "closed open", 70, {
+    // Otherwise the peak depends on how soon the engine's collector gets a processor.
+    step: `Bun.gc(true);
+      sum += Bun.stringWidth(String(n % 10).repeat(16e6 + n), { countAnsiEscapeCodes: true });`,
+    count: 30,
+  });
 });
 
 describe.concurrent.skipIf(!hasTier)("the targets of weak references in a queue are kept by", () => {

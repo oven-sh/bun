@@ -1266,10 +1266,19 @@ static void mark_bridge(auto& m) {
   auto guess = [&](P p) { if (m.is_inside(P_V(p))) m.guess(P_R(p)); };
   for (auto& item : BRIDGE.outgoing) guess(item.pointer);
   for (u64 n = BRIDGE.taken; n < BRIDGE.incoming.size(); n++) guess(BRIDGE.incoming[n].pointer);
-  for (auto& entry : BRIDGE.long_strings) guess(entry.string);
   for (auto& member : BRIDGE.members) m.mark(member.handle);
   if (!is_joint) for (P p : BRIDGE.shared.values()) m.mark(P_V(p));
   m.work += 8 * (BRIDGE.outgoing.size() + BRIDGE.incoming.size() + BRIDGE.shared.size());
+}
+// An entry has a string twice, of any size, so it lasts no longer than the program's own use of it.
+// Foreign code that calls malloc may be in the middle of changing the table of atoms, and then the engine's text has to wait.
+static void sweep_long_strings(Marker& m) {
+  for (auto& [string, text] : BRIDGE.long_strings) {
+    // A text that shares the characters keeps the string. There is none amid "forget_long", which may call malloc.
+    if (string && (text.isNull() || m.is_dead(P_V(string)) || (text.impl()->isExternal() && text.impl()->hasOneRef()))) string = nullptr;
+    if (string) m.pin(P_V(string));
+    else if (!is_in_malloc) text = {};
+  }
 }
 static void mark_prebuild(Marker& m) {
   auto& b = *prebuild;
@@ -1674,6 +1683,7 @@ OUTLINE void mark_and_sweep(u32 reason, P frame = (P)currentStackPointer()) {
   m.finish(), settle_weakly(m), show_weak_lists(m), m.settle_shapes_of_owned();
   if (reason & COMPLETELY) m.settle_shapes(unique_bodies[1], 0);
   m.settle_shapes(unique_bodies[0], old.bodies, { &once.bodies, &twice.bodies });
+  if (the_bridge) sweep_long_strings(m);
   if (m.defers_owners) Owners(m).settle();
   if (!(reason & AMID_EPOCH)) twice = std::exchange(once, { unique_bodies[0].length, permanent_cells[0].length, far_symbols.length });
   if (has_finished) once = twice = {};

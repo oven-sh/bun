@@ -4055,6 +4055,14 @@ describe.each([
     expect(check(getSites(context))).toEqual({ array: true, site: true, method: true, json: true, error: true });
   });
 
+  test("the constructor of a call site is the CallSite of its context", () => {
+    const context = contextWithCallSites();
+    const site = runInContext("new Error().stack[0]", context);
+    expect(site.constructor.prototype).toBe(Object.getPrototypeOf(site));
+    expect(site.constructor).toBeInstanceOf(runInContext("Function", context));
+    expect(() => new site.constructor()).toThrow(runInContext("Error", context));
+  });
+
   test("each context has one CallSite prototype of its own", () => {
     const [first, second] = [contextWithCallSites(), contextWithCallSites()];
     runInContext("Object.getPrototypeOf(new Error().stack[0]).added = 1;", first);
@@ -4196,6 +4204,13 @@ describe.each<[string, (code: string, context: object, importModuleDynamically: 
     expect(await run('import("dep")', context, () => new Lazy(() => {}))).toBe(module.namespace);
   });
 
+  test("calls the replaced then() of another context", async () => {
+    const lazy = runInNewContext("Promise.prototype.then = resolve => resolve(value); Promise.resolve();", {
+      value: pathNamespace,
+    });
+    expect(await run('import("dep")', createContext({}), () => lazy)).toBe(pathNamespace);
+  });
+
   test("reads an overridden namespace getter", async () => {
     const context = createContext({});
     const module = Object.defineProperty(synthetic(context), "namespace", { get: () => pathNamespace });
@@ -4229,6 +4244,273 @@ test.each<[string, (code: string, importModuleDynamically: any) => unknown]>([
   expect(await run('import("dep")', () => plain)).toBe(plain);
   expect(await run('import("dep")', () => wrapper)).toBe(plain);
   expect(await run('import("dep")', async () => wrapper)).toBe(wrapper);
+});
+
+test.concurrent("a failed import() in an afterEvaluate context is unhandled only if nothing catches it", async () => {
+  const code = `
+    const vm = require("node:vm");
+    const text = error => error.code ?? error.message;
+    process.on("unhandledRejection", error => console.log("unhandled", text(error)));
+    for (const importModuleDynamically of [
+      undefined,
+      () => { throw new Error("throws"); },
+      async () => { throw new Error("rejected"); },
+      async () => { await null; throw new Error("rejects"); },
+      async () => { await null; },
+    ]) {
+      const context = vm.createContext({ caught: error => console.log("caught", text(error)) }, { microtaskMode: "afterEvaluate" });
+      const imports = '[() => import("dep").catch(e => caught(e)), () => import.source("dep").catch(e => caught(e)), () => import("dep"), () => import.source("dep")]';
+      for (const run of vm.runInContext(imports, context, { importModuleDynamically })) {
+        run();
+        await new Promise(setImmediate);
+        console.log("evaluation");
+        vm.runInContext("", context);
+        await new Promise(setImmediate);
+      }
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  const expected = [
+    "ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING",
+    "throws",
+    "rejected",
+    "rejects",
+    "ERR_VM_MODULE_NOT_MODULE",
+  ].map(
+    text =>
+      `evaluation\ncaught ${text}\nevaluation\ncaught ${text}\nunhandled ${text}\nevaluation\nunhandled ${text}\nevaluation\n`,
+  );
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected.join(""), stderr: "", exitCode: 0 });
+});
+
+test.concurrent("a module's failed import() is reported without another evaluation of its context", async () => {
+  const code = `
+    const vm = require("node:vm");
+    process.on("unhandledRejection", error => console.log(error.code ?? error.message));
+    for (const importModuleDynamically of [
+      () => {},
+      async () => { await null; throw new Error("rejects"); },
+      () => ({ then: (_, reject) => reject(new Error("thenable")) }),
+      vm.runInNewContext('async () => { await null; throw new Error("other context"); }'),
+    ]) {
+      const context = vm.createContext({}, { microtaskMode: "afterEvaluate" });
+      const module = new vm.SourceTextModule('import("dep");', { context, importModuleDynamically });
+      await module.link(() => {});
+      await module.evaluate();
+      await new Promise(setImmediate);
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "ERR_VM_MODULE_NOT_MODULE\nrejects\nthenable\nother context\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.each([false, true])("imports in an afterEvaluate context settle in order (pending: %p)", async pending => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext(
+    '() => Promise.race([import("a"), import("b")]).catch(String).then(v => { globalThis.value = v; })',
+    context,
+    {
+      async importModuleDynamically(specifier) {
+        if (pending) await null;
+        if (specifier === "b") throw new Error("b");
+        return pathNamespace as any;
+      },
+    },
+  )();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.each(["during", "outside"])("settled imports keep their order %s an afterEvaluate evaluation", async when => {
+  const context = createContext({ order: [] }, { microtaskMode: "afterEvaluate" });
+  const results = { a: () => Promise.reject(new Error()), b: () => pathNamespace, c: async () => pathNamespace };
+  const code = '() => { for (const name of "abc") import(name).catch(() => {}).then(() => order.push(name)); }';
+  runInContext(when === "during" ? `(${code})()` : code, context, {
+    importModuleDynamically: name => results[name](),
+  })?.();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.order).toEqual(["a", "b", "c"]);
+});
+
+test.each([
+  ['import("node:path")', "function"],
+  ["import(Symbol())", "TypeError"],
+  ['import("node:path", 1)', "TypeError"],
+])("%s settles with the default loader in an afterEvaluate context", async (code, expected) => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext(`${code}.then(m => typeof m.join, e => e.name).then(v => { globalThis.value = v; })`, context, {
+    importModuleDynamically: constants.USE_MAIN_CONTEXT_DEFAULT_LOADER,
+  });
+  await import("node:path");
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(expected);
+});
+
+test("an import() of a fulfilled promise settles within the evaluation of an afterEvaluate context", () => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  runInContext('import("dep").then(value => { globalThis.value = value; })', context, {
+    importModuleDynamically: async () => pathNamespace as any,
+  });
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.each<[string, (module: SourceTextModule) => unknown]>([
+  ["a module", module => module],
+  ["a namespace", module => module.namespace],
+  ["a fulfilled promise", async module => module],
+  ["a thenable", module => ({ then: (resolve: (value: unknown) => void) => resolve(module) })],
+])("an import() of its importer waits for it in an afterEvaluate context, given %s", async (_, give) => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  const importer = new SourceTextModule('import "dep"; export const value = 1;', { context });
+  const dep = new SourceTextModule(
+    'import("importer").then(({ value }) => value).catch(String).then(value => { globalThis.value = value; });',
+    { context, importModuleDynamically: () => give(importer) as any },
+  );
+  await importer.link(() => dep);
+  await importer.evaluate();
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.value).toBe(1);
+});
+
+test("import() in a module of an afterEvaluate context keeps the AsyncLocalStorage store", async () => {
+  const storage = new AsyncLocalStorage();
+  const context = createContext({ storage }, { microtaskMode: "afterEvaluate" });
+  const module: SourceTextModule = new SourceTextModule(
+    'import("self"); export function then() { globalThis.store = storage.getStore(); }',
+    { context, importModuleDynamically: () => module },
+  );
+  await module.link(() => module);
+  await storage.run("store", () => module.evaluate());
+  await new Promise(setImmediate);
+  runInContext("", context);
+  expect(context.store).toBe("store");
+});
+
+test("a top-level await of import() waits for the next evaluation of an afterEvaluate context", async () => {
+  const context = createContext({}, { microtaskMode: "afterEvaluate" });
+  const module = new SourceTextModule('globalThis.value = await import("dep");', {
+    context,
+    importModuleDynamically: () => pathNamespace as any,
+  });
+  await module.link(() => module);
+  module.evaluate();
+  await new Promise(setImmediate);
+  expect(context.value).toBeUndefined();
+  runInContext("", context);
+  expect(context.value).toBe(pathNamespace);
+});
+
+test.concurrent("an import() of its importer waits for it when Promise.prototype.then is replaced", async () => {
+  const code = `
+    const vm = require("node:vm");
+    const { then } = Promise.prototype;
+    Promise.prototype.then = function (a, b) { return then.call(this, a, b); };
+    const context = vm.createContext({ log: console.log }, { microtaskMode: "afterEvaluate" });
+    const importer = new vm.SourceTextModule('import "dep"; export const value = "value";', { context });
+    const dep = new vm.SourceTextModule('import("importer").then(m => log(m.value))', {
+      context,
+      importModuleDynamically: () => importer,
+    });
+    await importer.link(() => dep);
+    await importer.evaluate();
+    await new Promise(setImmediate);
+    vm.runInContext("", context);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "value\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  ["a subclass of Promise", "", "class extends Promise {}"],
+  [
+    "a replaced Promise.prototype.then",
+    "const { then } = Promise.prototype; Promise.prototype.then = function (a, b) { return then.call(this, a, b); };",
+    "Promise",
+  ],
+])("an import() settles within the evaluation of an afterEvaluate context, given %s", async (_, setup, constructor) => {
+  const code = `
+    import vm from "node:vm";
+    import * as path from "node:path";
+    ${setup}
+    const context = vm.createContext({}, { microtaskMode: "afterEvaluate" });
+    vm.runInContext('import("dep").then(value => { globalThis.value = value; })', context, {
+      importModuleDynamically: () => (${constructor}).resolve(path),
+    });
+    console.log(context.value === path);
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+});
+
+test.concurrent("the error of an import() has a stack when no JavaScript is running", async () => {
+  const code = `
+    const vm = require("node:vm");
+    for (const [code, importModuleDynamically] of [
+      ['import("dep")', () => {}],
+      ['import("dep")', () => new vm.SourceTextModule("")],
+      ['import.source("dep")', () => new vm.SyntheticModule([], () => {}, { identifier: "dep" })],
+    ]) {
+      const error = await vm.runInNewContext(code, {}, { importModuleDynamically }).catch(error => error);
+      console.log(error.stack?.split("\\n")[0]);
+    }
+  `;
+  // A debug build shows private frames, so its errors always have one.
+  const env = { ...bunEnv, BUN_JSC_showPrivateScriptsInStackTraces: "0" };
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: [
+      "Error: Provided module is not an instance of Module",
+      "Error: Module status must not be unlinked or linking",
+      "SyntaxError: Source phase import object is not defined for module 'dep'",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
+test.each<[string, (context: object) => unknown, string]>([
+  [
+    "compileFunction()",
+    parsingContext => compileFunction("a b", [], { parsingContext, filename: "plugin.js" }),
+    "plugin.js:1\na b\n  ^\n\nSyntaxError",
+  ],
+  ["SourceTextModule", context => new SourceTextModule("a b", { context }), "SyntaxError"],
+  [
+    "SourceTextModule with cachedData",
+    context => new SourceTextModule("a b", { context, cachedData: Buffer.alloc(16) }),
+    "SyntaxError",
+  ],
+  [
+    "link()",
+    context =>
+      new SourceTextModule('import { x } from "dep";', { context }).link(() => new SourceTextModule("", { context })),
+    "SyntaxError",
+  ],
+  ["import()", context => runInContext('import("dep")', context), "TypeError"],
+  ["import() in eval()", context => runInContext("eval", context)('import("dep")'), "Error"],
+])("the error of %s has a stack when the Error.stackTraceLimit of its context is 0", async (_, fail, header) => {
+  const context = createContext({});
+  runInContext("Error.stackTraceLimit = 0", context);
+  const error: any = await Promise.try(fail, context).catch(error => error);
+  expect(error.stack).toBe(`${header}: ${error.message}`);
+});
+
+test("the error of import() has no stack when its context has no Error.stackTraceLimit", async () => {
+  const error = await runInNewContext('delete Error.stackTraceLimit; import("dep").catch(error => error)');
+  expect([error.code, error.stack]).toEqual(["ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING", undefined]);
 });
 
 test("a module does not keep the context that imported it alive", async () => {

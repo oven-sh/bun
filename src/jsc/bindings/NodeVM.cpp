@@ -7,6 +7,7 @@
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
 #include "ErrorCode.h"
+#include "FormatStackTraceForJS.h"
 #include <JavaScriptCore/SourceOrigin.h>
 #include <JavaScriptCore/SourceProvider.h>
 
@@ -26,6 +27,9 @@
 #include "wtf/text/ExternalStringImpl.h"
 
 #include "JavaScriptCore/FunctionPrototype.h"
+#include "JavaScriptCore/JSModuleLoader.h"
+#include "JavaScriptCore/JSPromisePrototype.h"
+#include "JavaScriptCore/LinkTimeConstant.h"
 #include "JavaScriptCore/FunctionConstructor.h"
 #include "JavaScriptCore/HeapAnalyzer.h"
 
@@ -458,6 +462,17 @@ static bool isVMModule(JSGlobalObject* globalObject, JSObject* object)
     return found;
 }
 
+// True also if that `then` was replaced. Node's `await` skips it too, except for a subclass.
+static bool inheritsThenOfMainRealm(JSGlobalObject* globalObject, JSPromise* promise)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    PropertySlot slot(promise, PropertySlot::InternalMethodType::VMInquiry, &vm);
+    bool found = promise->getPropertySlot(globalObject, vm.propertyNames->then, slot);
+    RETURN_IF_EXCEPTION(scope, false);
+    return found && !slot.isTaintedByOpaqueObject() && slot.slotBase() == defaultGlobalObject(globalObject)->promisePrototype();
+}
+
 // What to do with a result that is neither a vm.Module nor a namespace. Node always rejects.
 enum class NonModuleResult : uint8_t {
     Reject,
@@ -524,6 +539,51 @@ static JSC::EncodedJSValue finishImport(JSGlobalObject* globalObject, JSValue re
     return {};
 }
 
+static JSPromise* finishImportInAfterEvaluateContext(NodeVMGlobalObject* context, JSPromise* promise, bool referrerIsModule, bool isSourcePhase, NonModuleResult nonModuleResult)
+{
+    VM& vm = context->vm();
+    auto* mainRealm = defaultGlobalObject(context);
+    auto* importPromise = JSPromise::create(vm, context->promiseStructure());
+
+    auto finishOnce = [promise, importPromise, isSourcePhase, nonModuleResult, didRun = false](JSGlobalObject* context, CallFrame*) mutable -> JSC::EncodedJSValue {
+        VM& vm = context->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        if (std::exchange(didRun, true))
+            return JSValue::encode(jsUndefined());
+        if (promise->status() == JSPromise::Status::Rejected) {
+            scope.release();
+            importPromise->reject(vm, promise->result());
+            return JSValue::encode(jsUndefined());
+        }
+        JSValue result = JSValue::decode(finishImport(context, promise->result(), isSourcePhase, nonModuleResult));
+        if (scope.exception()) [[unlikely]] {
+            importPromise->rejectWithCaughtException(vm, scope);
+            return JSValue::encode(jsUndefined());
+        }
+        scope.release();
+        importPromise->resolve(context, vm, result);
+        return JSValue::encode(jsUndefined());
+    };
+    auto* finish = JSNativeStdFunction::create(vm, context, 0, {}, WTF::move(finishOnce), promise, importPromise);
+
+    if (!referrerIsModule) {
+        // The context's queue comes first during an evaluation, and the main queue outside one.
+        promise->performPromiseThenExported(vm, context, finish, finish, jsUndefined());
+        promise->performPromiseThenExported(vm, mainRealm, finish, finish, jsUndefined());
+        return importPromise;
+    }
+
+    // The context's queue runs between the modules of a graph, before an importer has run. The main queue runs after them.
+    auto subscribe = [promise, finish](JSGlobalObject* context, CallFrame*) -> JSC::EncodedJSValue {
+        promise->performPromiseThenExported(context->vm(), defaultGlobalObject(context), finish, finish, jsUndefined());
+        return JSValue::encode(jsUndefined());
+    };
+    auto* ready = JSPromise::create(vm, mainRealm->promiseStructure());
+    ready->fulfill(vm, jsUndefined());
+    ready->performPromiseThenExported(vm, mainRealm, JSNativeStdFunction::create(vm, context, 0, {}, WTF::move(subscribe), promise, finish), jsUndefined(), jsUndefined());
+    return importPromise;
+}
+
 static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const SourceOrigin& sourceOrigin, JSValue dynamicImportCallback, JSValue owner, JSC::ModulePhase phase)
 {
     VM& vm = globalObject->vm();
@@ -558,11 +618,16 @@ static JSPromise* importModuleInner(JSGlobalObject* globalObject, JSString* modu
     if (!isSourcePhase && !referrerIsModule)
         nonModuleResult = promise ? NonModuleResult::Use : NonModuleResult::PreferNamespaceProperty;
 
-    if (!promise || !promise->isThenFastAndNonObservable()) {
+    bool isOrdinaryPromise = promise && (promise->isThenFastAndNonObservable() || inheritsThenOfMainRealm(globalObject, promise));
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (!isOrdinaryPromise) {
         promise = JSPromise::create(vm, globalObject->promiseStructure());
         promise->resolve(globalObject, vm, result);
         RETURN_IF_EXCEPTION(scope, nullptr);
     }
+
+    if (auto* context = dynamicDowncast<NodeVMGlobalObject>(globalObject); context && context->hasOwnMicrotaskQueue())
+        RELEASE_AND_RETURN(scope, finishImportInAfterEvaluateContext(context, promise, referrerIsModule, isSourcePhase, nonModuleResult));
 
     auto* transformer = JSNativeStdFunction::create(vm, globalObject, 1, {}, [isSourcePhase, nonModuleResult](JSGlobalObject* globalObject, CallFrame* callFrame) -> JSC::EncodedJSValue {
         return finishImport(globalObject, callFrame->argument(0), isSourcePhase, nonModuleResult);
@@ -796,6 +861,7 @@ bool handleException(JSGlobalObject* globalObject, VM& vm, NakedPtr<JSC::Excepti
 void decorateParseErrorStack(JSGlobalObject* globalObject, VM& vm, JSObject* error, StringView sourceString, const String& url, const JSC::ParserError& parseError, OrdinalNumber lineOffset)
 {
     UNUSED_PARAM(globalObject);
+    ensureErrorHasStack(vm, error);
     auto* errorInstance = dynamicDowncast<ErrorInstance>(error);
     // Stack overflow and out-of-memory ParserErrors have no position to point at.
     if (!errorInstance || parseError.line() < 0)
@@ -1214,6 +1280,36 @@ static void replaceCallerGetter(VM& vm, JSObject* functionPrototype)
     functionPrototype->putDirectOffset(vm, offset, CustomGetterSetter::create(vm, jsNodeVmFunctionCaller, accessor->setter()));
 }
 
+// JSC's globalFuncImportModule without its second promise, which would adopt the loader's only at the next evaluation.
+static JSC_DECLARE_HOST_FUNCTION(importModuleInAfterEvaluateContext);
+JSC_DEFINE_HOST_FUNCTION(importModuleInAfterEvaluateContext, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+
+    // The arguments are those of ImportNode::emitBytecode().
+    auto* loader = dynamicDowncast<JSModuleLoader>(callFrame->argument(3));
+    RELEASE_ASSERT(loader && callFrame->argument(2).isInt32());
+    auto phase = static_cast<JSC::ModulePhase>(callFrame->argument(2).asInt32());
+    auto sourceOrigin = callFrame->callerSourceOrigin(vm);
+
+    auto* specifier = callFrame->argument(0).toString(globalObject);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
+    auto* loaded = loader->importModule(globalObject, specifier, callFrame->argument(1), sourceOrigin, phase);
+    RETURN_IF_EXCEPTION(scope, JSValue::encode(JSPromise::rejectedPromiseWithCaughtException(globalObject, scope)));
+    if (loaded->realm() == globalObject)
+        return JSValue::encode(loaded);
+
+    // USE_MAIN_CONTEXT_DEFAULT_LOADER.
+    scope.release();
+    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
+    if (loaded->status() == JSPromise::Status::Fulfilled)
+        promise->fulfill(vm, loaded->result());
+    else
+        promise->resolve(globalObject, vm, loaded);
+    return JSValue::encode(promise);
+}
+
 void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -1233,6 +1329,7 @@ void NodeVMGlobalObject::finishCreation(JSC::VM& vm)
     // after a script/module evaluation in this context.
     if (m_contextOptions.ownMicrotaskQueue) {
         setMicrotaskQueue(JSC::MicrotaskQueue::create(vm));
+        m_linkTimeConstants[static_cast<unsigned>(LinkTimeConstant::importModule)].set(vm, this, JSFunction::create(vm, this, 0, "importModule"_s, importModuleInAfterEvaluateContext, ImplementationVisibility::Private));
         // Defeat JSC's cross-realm promise fast paths for promises created in
         // this context. With the fast paths active, awaiting/resolving one of
         // this context's (settled) promises from another realm enqueues the
@@ -1800,29 +1897,25 @@ static JSPromise* moduleLoaderImportModuleInner(NodeVMGlobalObject* globalObject
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-
     if (sourceOrigin.fetcher() == nullptr && sourceOrigin.url().isEmpty()) {
         if (globalObject->dynamicImportCallback().isCallable()) {
             RELEASE_AND_RETURN(scope, NodeVM::importModuleInner(globalObject, moduleName, WTF::move(parameters), sourceOrigin, globalObject->dynamicImportCallback(), JSValue {}, phase));
         }
 
-        promise->reject(vm, createErrorInRealm(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
-        return promise;
+        throwException(globalObject, scope, createErrorInRealm(globalObject, ErrorCode::ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING, "A dynamic import callback was not specified."_s));
+        return nullptr;
     }
 
     // Default behavior copied from JSModuleLoader::importModule
     auto moduleNameString = moduleName->value(globalObject);
-    RETURN_IF_EXCEPTION(scope, promise->rejectWithCaughtException(vm, scope));
+    RETURN_IF_EXCEPTION(scope, nullptr);
 
-    scope.release();
     // The specifier comes from JS. Past `String::MaxLength`, `makeString` calls `CRASH()` and `tryMakeString` returns null.
     auto message = tryMakeString("Could not import the module '"_s, moduleNameString.data, "'."_s);
-    if (!message) [[unlikely]]
-        promise->reject(vm, createOutOfMemoryError(globalObject));
-    else
-        promise->reject(vm, createError(globalObject, message));
-    return promise;
+    JSObject* error = message.isNull() ? createOutOfMemoryError(globalObject) : createError(globalObject, message);
+    ensureErrorHasStack(vm, error);
+    throwException(globalObject, scope, error);
+    return nullptr;
 }
 
 JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalObject, JSC::JSModuleLoader* moduleLoader, JSC::JSString* moduleName, RefPtr<JSC::ScriptFetchParameters> parameters, const JSC::SourceOrigin& sourceOrigin, JSC::ModulePhase phase)
@@ -1832,13 +1925,8 @@ JSPromise* NodeVMGlobalObject::moduleLoaderImportModule(JSGlobalObject* globalOb
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     JSPromise* result = NodeVM::importModule(nodeVmGlobalObject, moduleName, parameters, sourceOrigin, phase);
-    // importModule runs the user's dynamic-import callback, which can throw
-    // and leave a null result; surface that as a rejected promise instead of
-    // falling through with the exception pending.
-    if (scope.exception()) [[unlikely]] {
-        auto* promise = JSPromise::create(vm, globalObject->promiseStructure());
-        return promise->rejectWithCaughtException(vm, scope);
-    }
+    // import() rejects its promise with the exception.
+    RETURN_IF_EXCEPTION(scope, nullptr);
     if (result) {
         return result;
     }

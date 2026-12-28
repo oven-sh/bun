@@ -317,9 +317,9 @@ function findDropped() {
 }
 const hasRemains = link => link.user instanceof Remains;
 /** The oldest go first. */
-function cutRemains(most) {
+function cutRemains(most, before = Infinity) {
   const all = most > 0 ? [...links].filter(hasRemains).sort((a, b) => a.user.movedAt - b.user.movedAt) : [];
-  for (const link of all.slice(0, most)) link.user.expire();
+  for (const link of all.slice(0, most)) if (link.user.movedAt < before) link.user.expire();
 }
 // The connection has to keep an exchange that sends a stream. One whose response has been collected is an orphan, and goes on.
 const usersWhere = test => [...links].map(link => link.user).filter(user => user && test(user));
@@ -415,7 +415,9 @@ const [CROWD, LEAST_STUCK, WEIGHT_OF_LINK, SMALL_HEAP, MAX_REMAINS] = [16, 2 ** 
 /** Bun cuts a dropped response when it collects. Its timer starts with the first period, and may change to the second after that long. */
 const [FAST_TICK, SLOW_TICK] = [1000, 30000];
 /** How long one may go on that is dropped at that time. */
-const graceAt = time => (time + 2 * FAST_TICK < SLOW_TICK ? FAST_TICK : 2 * SWEEP_TIME);
+const graceAt = time => (time + 2 * FAST_TICK < SLOW_TICK ? FAST_TICK : SLOW_TICK);
+/** But only so many of them for longer than that, and for so many more reads. */
+const [MAX_OLD_REMAINS, SHORT_GRACE, LATE_READS] = [2 ** 10, 2 * SWEEP_TIME, 4];
 let [untilCount, lastCount, crowdedSince, survivors] = [0, 0, 0, 0];
 /** So many unread bytes do not wait for a tick. It grows while none of them were dropped. */
 let mostStuck = LEAST_STUCK;
@@ -438,7 +440,8 @@ function countNeglected(isRecount) {
   // It may be another crowd.
   if (count + remains < CROWD || 2 * count < lastCount || !crowdedSince) crowdedSince = now;
   [untilCount, lastCount, survivors] = [CROWD + (links.size >> 4), count, Math.min(survivors, count)];
-  cutRemains(remains - MAX_REMAINS);
+  cutRemains(remains - MAX_OLD_REMAINS, now - SHORT_GRACE);
+  cutRemains(remains > MAX_REMAINS ? [...links].filter(hasRemains).length - MAX_REMAINS : 0);
   if (senders) lighten(usersWhere(user => user.mayBeOrphan));
   if (2 * (count + remains + senders) < CROWD || keepReserve() || !count) return;
   // No more connections may follow.
@@ -447,7 +450,7 @@ function countNeglected(isRecount) {
   const size = $prelude.heapSize() - $prelude.sizeOfBuffers();
   // Bun would have collected by now.
   if (ofUploads > Math.max(2 * mostStuck, size / 6)) ($prelude.hooks.loosen(), loosen(STALL_TIME));
-  else if (now > crowdedSince + FAST_TICK) (loosen(graceAt(now)), (crowdedSince = now));
+  else if (now > crowdedSince + FAST_TICK) (loosen(Math.min(graceAt(now), SHORT_GRACE)), (crowdedSince = now));
   else if (stuck > mostStuck)
     links.forEach(({ user }) => user?.isSent && user.unreadSize > WEIGHT_OF_LINK && user.doze());
   else return;
@@ -1378,6 +1381,7 @@ class Exchange {
 }
 /** Skips the rest of a response that has been collected. Bun may not have found it yet, and its server may still be at work. */
 class Remains extends Exchange {
+  lateReads = 0;
   static stateOf({ stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan }) {
     return [stage, left, text, isChunked, lifetime, unreadSize, movedAt, plan.pool];
   }
@@ -1405,7 +1409,8 @@ class Remains extends Exchange {
     } catch {
       return this.expire();
     }
-    if (this.stage !== DONE) return;
+    if (this.stage !== DONE)
+      return $prelude.clock(1) > this.movedAt + SHORT_GRACE && ++this.lateReads >= LATE_READS && this.expire();
     if (at < bytes.length || !this.lifetime) return this.expire();
     this.trace.signal?.removeEventListener("abort", this.trace.abort);
     this.link.rest(this.pool, this.lifetime);

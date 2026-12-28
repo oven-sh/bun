@@ -82,7 +82,8 @@ describe.skipIf(!hasTier || isASAN)("surges", () => {
       },
       60_000,
     );
-    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed"])(
+    const slow = tier === "static" ? ["late"] : [];
+    test.each(["large", "near", "high", "upload", "files", "burst", "timeout", "watched", "crossed", ...slow])(
       "forgotten requests go on unless they are in the way: %s",
       async kind => {
         /** Until when each has to last. */

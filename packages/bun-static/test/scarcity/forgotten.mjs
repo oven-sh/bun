@@ -38,6 +38,13 @@ const kinds = {
     for (const end = Date.now() + 4000; (await ask("open")) > 50; await Bun.sleep(10))
       if (Date.now() > end) throw new Error("they stay open");
   },
+  /** By then, Bun only collects every 30 seconds. */
+  async late() {
+    await Bun.sleep(31_000);
+    await drop(40, "spare");
+    await Bun.sleep(12_000);
+    if ((await ask("open")) < 40) throw new Error("they are cut");
+  },
   async timeout() {
     const response = await fetch(url + "spare", { timeout: 1000 });
     Bun.gc(true);

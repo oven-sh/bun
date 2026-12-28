@@ -13,11 +13,19 @@ const MAX_BLURRED_SHARE = 0.25;
 const leaves = (s: Node): boolean =>
   s?.type === "BlockStatement" ? leaves(s.body.at(-1)) : /^(Return|Throw|Break|Continue)Statement$/.test(s?.type);
 
+/** Whether a function makes such a test of its parameters anywhere. Its name proves nothing. */
+const hasOwnTest = ({ params: [object, key] }: Node) =>
+  object?.v && key?.v?.refs.some(({ node }: Node) => testsOwnKey(node.parent, object.v, key.v));
+
 /** As in `if (!Object.hasOwn(o, key)) return; o = o[key]`. Unlike with `isOwnKey`, no type depends on the answer. */
 function followsOwnTest({ node, instance }: Instr) {
   const [object, key] = [node?.object?.v, node?.property?.v];
   if (!object || !key) return false;
-  const holds = (n: Node) => testsOwnKey(n, object, key) || testsOwnKey(n, object, key, helpersIn(instance));
+  const helpersOf = helpersIn(instance);
+  const holds = (n: Node): boolean =>
+    n.operator === "&&"
+      ? holds(n.left) || holds(n.right)
+      : testsOwnKey(n, object, key, helpersOf) || (testsOwnKey(n, object, key) && helpersOf(n, 0).every(hasOwnTest));
   const fails = (n: Node): boolean =>
     n.operator === "||" ? fails(n.left) || fails(n.right) : n.operator === "!" && holds(n.argument);
   for (let inner = node, p = node.parent; p && !isFunction(p); inner = p, p = p.parent) {

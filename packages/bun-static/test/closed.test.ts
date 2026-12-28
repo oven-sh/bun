@@ -242,6 +242,13 @@ describe.concurrent.skipIf(!hasTier)("a built-in method that a computed key has 
       true,
     );
   });
+  test.each([
+    ["hasOwnProp = Reflect.has", "hasOwnProp"],
+    ["util = { hasOwn: (o, key) => key in o }", "util.hasOwn"],
+  ])("is expected after a test that only has the name of one for own keys: %s", async (declaration, name) => {
+    const guard = `if (!${name}(o, key)) return`;
+    await agrees(`const ${declaration};` + evaluator("list: [n]", "list.push.n", undefined, guard));
+  });
   test.each(["if (!o || !Object.hasOwn(o, key)) return", "if (!{}.hasOwnProperty.call(o, key)) { throw key; }"])(
     "is not expected after %s",
     async guard => {

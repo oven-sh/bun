@@ -1518,6 +1518,8 @@ static Usage sweep_pages(Marker& m) {
   if (shelf.text) shelf.text = shelf.evictable = 0;
   std::ranges::fill(partial, 0), std::ranges::fill(state.current, &no_page), std::ranges::fill(state.free, 0);
   if (HAS_PARTS) std::ranges::fill(pages_in_bin, 0);
+  // What is made together should be close together, so a page that is nearly full gets no more cells. Unless the reserve of memory is in use.
+  B fills_all = is_prebuilding || (STRESSING && stress.seed ? stress.below(2) : std::abs(known_level.left) < known_level.reserve);
   for (u64 n = page_top; n-- > first_own() / PAGE;) {
     Page& page = state.pages[n];
     if (has_large_build()) for (u64* bits : { live_bits, older_bits, ripe_bits }) __builtin_prefetch(bits + (n - 12) * Marker::CARD_WORDS);
@@ -1552,8 +1554,7 @@ static Usage sweep_pages(Marker& m) {
     if (!page.used && n != home_pages[page.bin]) { free_pages(n, 1); continue; }
     usage.live += page.used * page.size, usage.used += PAGE;
     if (HAS_PARTS) pages_in_bin[page.bin]++;
-    // What is made together should be close together.
-    if (page.used * page.size <= PAGE - (is_prebuilding ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
+    if (page.used * page.size <= PAGE - (fills_all ? page.size : i64_max(page.size, PAGE / (HAS_PARTS ? 16 : 4)))) page.next = std::exchange(partial[page.bin], n);
   }
   if (HAS_PARTS && zones) zones->after_sweep();
   if (!doubts && UNLIKELY(uses_spans)) break_spans(of_spans);

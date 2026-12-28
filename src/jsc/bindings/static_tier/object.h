@@ -532,7 +532,8 @@ typedef struct Description {
   u32 is_record;
   // Whether a member that has been deleted is no member of that object any more. Its key may come back in the side table.
   u32 loses_members;
-  u32 padding;
+  // Of a symbol or a bigint, even where all the rest is 0.
+  u32 is_primitive;
 } Description;
 #define DESCRIPTIONS ((const Description*)R_P(program.descriptions))
 // What an object is given under a computed "__proto__" is in its side table, under a key that is no string and is never listed.
@@ -758,7 +759,7 @@ OUTLINE u32 store_key(P o, Key key, V value, B defines) {
   const Member* own = find_member(o, key);
   u32 flags = flags_for_store(o, key, own, defines) & (READ_ONLY | ACCESSOR | PROTO_SETTER);
   if (UNLIKELY(flags)) {
-    B is_prototype = value == 1 || (V_is_ref(value) && TAG(V_P(value)) != STRING_TAG);
+    B is_prototype = value == 1 || (V_is_ref(value) && TAG(V_P(value)) != STRING_TAG && !DESCRIPTIONS[TAG(V_P(value))].is_primitive);
     if (flags & PROTO_SETTER && !own && DESCRIPTION(o)->table && value != P_V(o)) {
       Entry* given = table_find(table_of(o), GIVEN_PROTOTYPE);
       B has_setter = !given || given->value != 1;

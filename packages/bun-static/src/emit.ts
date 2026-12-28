@@ -249,6 +249,8 @@ const INDEX_AS_KEY = add(shl(INDEX, 1), 1);
 const IS_STRAY = not(below(INDEX, 2 ** 32 - 1));
 /** As in object.h. */
 const PROTO_SETTER = 32;
+/** The word of that field in a `Description`. */
+const IS_PRIMITIVE = 15;
 
 export class Emitter {
   plan: Plan;
@@ -2659,6 +2661,7 @@ export class Emitter {
     const descriptions = new Uint32Array(16 * (plan.tags.size + 16));
     for (const c of classes) {
       if (c.reflected) descriptions.set(this.#description(c), 16 * plan.tags.get(c)!);
+      if (c.kind === "symbol" || c.kind === "bigint") descriptions[16 * plan.tags.get(c)! + IS_PRIMITIVE] = 1;
       if (!c.dynamic) outlines.set(this.#outline(c), 4 * plan.tags.get(c)!);
     }
     const flags = this.#questions.keys().filter(name => this.#questions.get(name)!.some(c => this.unique.has(c)));

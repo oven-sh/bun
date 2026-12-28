@@ -51,6 +51,12 @@ test.concurrent.skipIf(!hasTier).each([
   expect((await agrees(body)).isClosed).toBe(true);
 });
 
+test.concurrent.skipIf(!hasTier).each(["{}", "[]"])("%s takes no symbol or bigint as __proto__", async table => {
+  const body = `const table = ${table}, key = "__proto__".slice(n >> 3);
+  for (const value of [Symbol(), BigInt(n), BigInt(n >> 3)]) (table[key] = value), show(typeof table[key]);`;
+  expect((await agrees(body)).isClosed).toBe(true);
+});
+
 describe.concurrent.skipIf(!hasTier)("the name and length of a closure", () => {
   test.each([
     `show(f.name); ${RENAME} show(f.name, make().name, f.length, f(1));`,

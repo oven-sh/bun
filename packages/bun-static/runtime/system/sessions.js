@@ -232,6 +232,7 @@ class H2FrameParser {
 
   #attach(handle) {
     if (!(handle instanceof Handle)) return false;
+    if (!sendsAtExit) H2FrameParser.#sendAtExit();
     [this.#handle, this.#hasHandleClosed, this.#isFull] = [handle, false, false];
     return ((handle.reader ??= this), true);
   }
@@ -256,7 +257,6 @@ class H2FrameParser {
     }
   }
   onData(bytes) {
-    if (this.#isServer && !sendsAtExit) H2FrameParser.#sendAtExit();
     const isPlain = this.#isServer && this.#handle?.channel instanceof require("./channels").Channel;
     this.#fromSocket(() =>
       isPlain && this.#session && !this.#reads && !this.#hasRejectedSend ? this.#readPlain(bytes) : this.read(bytes),
@@ -338,7 +338,7 @@ class H2FrameParser {
     const { uncork } = $prelude.hooks;
     $prelude.hooks.uncork = () => {
       uncork?.();
-      for (const parser of [...flushing, ...reading]) if (parser.#isServer && parser.#isDirect) parser.#send();
+      for (const parser of [...flushing, ...reading]) if (parser.#isDirect) parser.#send();
     };
     ((sendsAtExit = true), $prelude.hooks.mayCork?.());
   }

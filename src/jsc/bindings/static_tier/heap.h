@@ -233,6 +233,8 @@ INLINE B collect_without_engine(void) { return collect_jointly(OLD_IN_PROGRAM | 
 // Between two jobs, little is half done, and cells can move. So a collection comes early there, if no more than so many bytes are left.
 OUTLINE void collect_between_jobs(u32 reason);
 static B is_move_overdue, is_shelving_due, is_touring;
+// Whether memory is running out, so that the next pause is to move as much as a rest would.
+NO_ROOT B is_move_needed;
 INLINE B wants_pause(i64 bytes) { return UNLIKELY(until_collection < bytes || is_move_overdue | is_shelving_due | is_touring); }
 INLINE void pause_between_jobs(i64 bytes) {
   if (wants_pause(bytes) || STRESSING) collect_between_jobs(0);

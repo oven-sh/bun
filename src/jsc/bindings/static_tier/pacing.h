@@ -201,7 +201,7 @@ static i64 pace_parts(Marker& m, Usage usage, i64 before, i64 young, i64 room) {
     last_live = usage.live, last_old = old_bytes(), least_room = room / 2;
     if (m.reason & MOVING || last_live < live_after_move) live_after_move = last_live;
     // Slices may be keeping long texts alive.
-    is_move_overdue = last_live > 2 * live_after_move + (16 << 20) + 4 * full_work;
+    is_move_overdue = is_move_needed || last_live > 2 * live_after_move + (16 << 20) + 4 * full_work;
   }
   i64 spare = (headroom + haste) >> has_leisure;
   filled_holes = -(1 << 20) - haste;

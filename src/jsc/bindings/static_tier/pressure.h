@@ -144,6 +144,20 @@ RARE void collect_engine_too(void) {
   if (is_pressed = was_pressed; has_collected) collected_too_at = collections, review_engine_pressure();
 }
 #include "ration.h"
+RARE B may_relieve_later(void);
+static B awaits_marks(void);
+// What frees more than a collection does, but takes too long for each one. However seldom it comes otherwise, it has to be tried before memory runs out.
+// That is once the reserve is in use, and again whenever half of what was left has gone.
+struct LastResort {
+  i64 bar;
+  B is_due(MemoryLevel level, i64 left) {
+    bar = i64_min(level.reserve, i64_max(bar ?: level.reserve, left / 2));
+    B is_short = (level.reserve && level.left >= 0 && left < bar) || is_feigned(2);
+    return is_short && !awaits_marks() && !may_relieve_later();
+  }
+  void put_off(i64 left) { bar = i64_max(left / 2, 1); }
+  B comes(MemoryLevel level) { return is_due(level, level.left) && (put_off(level.left), true); }
+};
 // After the collection.
 RARE void end_pressure(void) {
   if (is_engine_pressed) collect_engine_too();
@@ -153,21 +167,19 @@ RARE void end_pressure(void) {
   if (is_in_malloc) known_level = level;
   else own_after_relief = level.own, is_over_ration = false;
   least_own = i64_min(least_own, level.own);
+  // A hole only takes a cell of its own size, and only a move gives it back.
+  NO_ROOT LastResort move;
+  if (HAS_PARTS && move.comes(level)) is_move_needed = is_move_overdue = true;
   is_pressed = is_pressed_hard = false, pressure_bar = i64_min(level.reserve, bar_below(level)), plan_credit(level, 0);
 }
-RARE B may_relieve_later(void);
 OUTLINE B doubt_build(void);
-static B awaits_marks(void);
 // If that has not helped, what was dropped may hang on a dead object of the build. Returns whether to collect again for those.
 RARE B suspects_build(B has_looked) {
-  // Before the next time, half of what was left after this one has to go.
-  NO_ROOT i64 bar;
+  NO_ROOT LastResort look;
   auto level = Natives::Memory::measure(0);
   i64 left = level.left - pressing_bytes;
-  bar = i64_min(level.reserve, i64_max(bar ?: level.reserve, left / 2));
-  B is_short = (level.reserve && level.left >= 0 && left < bar) || is_feigned(2);
-  if (has_looked || !is_short || awaits_marks() || may_relieve_later() || !doubt_build()) return pressing_bytes = 0, false;
-  return bar = i64_max(left / 2, 1), true;
+  if (!look.is_due(level, left) || has_looked || !doubt_build()) return pressing_bytes = 0, false;
+  return look.put_off(left), true;
 }
 // See hosts.h. Calls the function with how many of these ids can be parked, if those are enough.
 static void consider_parking(auto&& ids, u64 least, auto park) {

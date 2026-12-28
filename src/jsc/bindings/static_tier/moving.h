@@ -131,6 +131,7 @@ class Mover {
     each_page([&](u64 n, Page& page) { count += page.is_loose && page.bin < BINS ? count_bits(live_bits, n) : 0; });
     while (count > 1024 && !has_room_for(std::bit_ceil(2 * count) * sizeof(u32))) count /= 2;
     std::span<u32> known((u32*)Scratch::calloc(std::bit_ceil(2 * count) * sizeof(u32)), std::bit_ceil(2 * count));
+    most_bytes -= known.size_bytes();
     each_page([&](u64 n, Page& page) {
       if (page.is_loose && page.bin < BINS) each_movable(n, [&](P s) {
         if (!is_flat_string(s, page)) return;
@@ -220,7 +221,7 @@ public:
     auto has_views = [left = (i64)((16 << 20) / PAGE)](Page& page) mutable { return (page.bin == bin_of(VIEW_SIZE) || page.bin == BINS + bin_of(sizeof(Rope))) && left-- > 0; };
     // A large heap takes several rests, or one would make a new peak.
     sparse_credit = reason & SHELVING ? 0 : reason & TIGHTLY ? (32 << 20) + state.used_pages * PAGE / 64 : INT64_MAX;
-    auto is_sparse = [&](Page& page) { return page.used * page.size < (page.bin < BINS ? PAGE / 4 : most) && (sparse_credit -= page.used * page.size) > 0; };
+    auto is_sparse = [&](Page& page) { return page.used * page.size < (page.bin < BINS && !is_move_needed ? PAGE / 4 : most) && (sparse_credit -= page.used * page.size) > 0; };
     each_page([&](u64, Page& page) {
       page.is_loose = !page.size ? state.pages[page.head].is_string : is_span(page) ? true : STRESSING ? !stress.seed || stress.below(16) : has_views(page) || is_sparse(page) || INSPECTOR_WANTS(TO_MOVE);
     });
@@ -234,7 +235,7 @@ public:
       });
   }
   void move_cells(void) {
-    most_bytes = state.used_pages * PAGE + memory_to_spare();
+    most_bytes = state.used_pages * PAGE + room_for_move();
     settle_views();
     merge_strings();
     if (credit > 0) compress_strings();

@@ -469,6 +469,8 @@ static B was_full, has_cleared_pieces;
 // Whether the caller of "collect" has asked the marker something, which a second one would answer again.
 static B awaits_marks(void);
 RARE void check_nothing_pending(u32 reason);
+// A move that makes room starts with little of it, so its two more sets of marks count.
+static i64 room_for_move(void) { return i64_max(memory_to_spare() - is_move_needed * 2 * state.used_pages * PAGE / GRANULE / 8, 0); }
 struct Marker {
   // What is collected. All else counts as marked.
   u64 low, size;
@@ -494,7 +496,7 @@ struct Marker {
   List<Values> long_lists;
   // For moving.h: where the references into loose pages are, the cells that stay, the tables whose keys may not,
   // and the views. Their owners are not marked yet. What there is no memory to list is pinned.
-  u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? memory_to_spare() : PLENTY;
+  u64 room_for_lists = (reason & (MOVING | SHELVING)) == MOVING && !upper_size ? room_for_move() : PLENTY;
   // Without all places, few pages can be emptied. So those may take three quarters of what is left.
   u64 max_places = upper_size ? 1 : std::min(state.used_pages * PAGE / 16, room_for_lists * 3 / 8 + 1);
   u32 *places = reason & MOVING ? (u32*)Scratch::malloc(max_places * sizeof(u32)) : 0, *end_of_places = places;
@@ -1839,6 +1841,9 @@ OUTLINE void collect_between_jobs(u32 reason) {
   u64 most_moved = marked_inside() + std::clamp<i64>(allowance - until_collection, 0, state.used_pages * PAGE) + (ALL_BINS + 2 * ROUND_PAGES + HEAP_END / ROUND_HALF + 2 * state.used_pages * PAGE / FINER_HALF + shunned_count) * PAGE;
   B can_move = program.moves && !upper_size && !is_prebuilding && !doubts && !census && !lacks_room_beside_heap(state.used_pages * PAGE / 2), may_move = can_move && !lacks_pages_for(most_moved);
   B shelves = (std::exchange(is_shelving_due, false) || (is_provoked && shelf.text && stress.seed % 2 && stress.below(2))) && can_move && has_shelf();
+  if (is_move_needed) is_move_needed = is_move_overdue = may_move && (purge(), room_for_move());
+  B is_needed = is_move_needed;
+  if (is_needed) reason |= FULLY | TIGHTLY;
   is_move_overdue |= may_move && !is_launching && MonotonicTime::now() > move_paid_at && !are_ages_forgotten && is_compression_due();
   if (is_provoked || (is_move_overdue && may_move) || (old_bytes() > full_at && !(program.tours && leaves_to_tour(reason)))) reason |= FULLY;
   if (may_move && reason & FULLY && (is_move_overdue || is_move_due() || reason & TIGHTLY || STRESSING)) reason |= MOVING;
@@ -1852,6 +1857,7 @@ OUTLINE void collect_between_jobs(u32 reason) {
   if (!shelves || reason & (MOVING | TIGHTLY)) collect(reason);
   // That may have started an upper heap.
   if (shelves && !upper_size) shelve_strings();
+  if (is_needed) is_move_needed = false, purge(), rest_tracing(), check_memory(0);
   // It will take this program a while to grow back.
   if (trims && has_leisure && dirty_pages > allowance / PAGE) purge(dirty_pages - allowance / PAGE);
   if (STRESSING) std::swap(stress.credit, stress.moving_credit);

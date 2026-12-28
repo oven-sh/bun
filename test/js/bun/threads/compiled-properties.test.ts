@@ -63,6 +63,7 @@ describe.each([
     "fieldsAreFirstAskedForUnderComputedKeys",
     "keysAreResolvedWhileLookedUp",
     "longNameIsDeletedAboveWhileCompared",
+    "objectsAreComparedWhileNamesMove",
     "siteReadsStorageOfSeveralStructures",
     "absentKeyAppearsAbove",
     "absentNameAppearsAbove",

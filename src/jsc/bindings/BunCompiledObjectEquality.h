@@ -54,7 +54,6 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         };
         return PropertyWalk::forEachOwnPropertyAsCreated(vm, object, visit) == PropertyWalk::Result::Completed;
     }
-    JSC::SharedCellLocker locker { object };
     JSC::Structure* structure = object->structure();
     if (!listsOwnProperties(structure))
         return false;
@@ -66,6 +65,14 @@ inline bool collectOwnEnumerableProperties(JSC::VM& vm, JSC::JSObject* object, O
         return true;
     });
     return true;
+}
+
+// Names are compared by address. One that a thread deleted between the two lists could give its address to another.
+NEVER_INLINE inline bool collectOwnEnumerablePropertiesWithThreads(JSC::VM& vm, JSC::JSObject* o1, OwnEnumerableProperties& properties1, JSC::JSObject* o2, OwnEnumerableProperties& properties2)
+{
+    JSC::SharedCellLocker locker1 { o1 };
+    JSC::SharedCellLocker locker2 { o2 };
+    return collectOwnEnumerableProperties(vm, o1, properties1) && collectOwnEnumerableProperties(vm, o2, properties2);
 }
 
 // The Structure of a compiled object doesn't say which properties it has.
@@ -130,7 +137,10 @@ std::optional<bool> compareCompiledObjectProperties(JSC::JSGlobalObject* globalO
 
     OwnEnumerableProperties properties1;
     OwnEnumerableProperties properties2;
-    if (!collectOwnEnumerableProperties(vm, o1, properties1) || !collectOwnEnumerableProperties(vm, o2, properties2))
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (!collectOwnEnumerablePropertiesWithThreads(vm, o1, properties1, o2, properties2))
+            return std::nullopt;
+    } else if (!collectOwnEnumerableProperties(vm, o1, properties1) || !collectOwnEnumerableProperties(vm, o2, properties2))
         return std::nullopt;
     if (properties1.names == properties2.names) {
         for (size_t i = 0; i < properties1.names.size(); i++) {

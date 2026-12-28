@@ -850,6 +850,19 @@ const cases = {
     writer.join();
   },
 
+  // The second gets each name that the first has lost, as it could get the address of a name that was freed.
+  objectsAreComparedWhileNamesMove() {
+    class Point {
+      x = 1;
+    }
+    const keys = ["a", "b", "c"];
+    const [first, second] = [JSON.parse(`{"x":1,"b":1}`), hide(new Point())];
+    put(second, "a", 1);
+    const move = (object, i) => (put(object, keys[(i + 1) % 3], 1), remove(object, keys[i % 3]));
+    const compare = () => check(Bun.deepEquals(first, second), false);
+    race(i => (move(first, i + 1), move(second, i)), compare, compare, compare);
+  },
+
   arrayThatIsPrototypeIsShifted() {
     const array = lengthen(fill([], ["x", "y", "z"]));
     array.shift();

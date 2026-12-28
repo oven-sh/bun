@@ -24,6 +24,7 @@ using namespace JSC;
 using namespace WebCore;
 
 JSC_DECLARE_HOST_FUNCTION(functionImportMeta__resolve);
+JSC_DECLARE_HOST_FUNCTION(functionImportMeta__importWithoutWaiting);
 
 class ImportMetaObject final : public JSC::JSDestructibleObject {
 public:
